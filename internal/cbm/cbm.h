@@ -867,14 +867,14 @@ typedef struct {
      * same pair a usage carries; NULL for other languages and non-member
      * writes. One pointer keeps the record near main's size. */
     const CBMVbMemberRef *vb_member;
-    bool is_write;                 // true = write, false = read
-    bool is_member_access;         // var_name is the field half of a selector/member LHS
-                                   // (`t.err = x` → "err"); the receiver is stripped here,
-                                   // so this is the only record of selector shape (#1962)
-    bool local_shadow;             // VB6 only: a local or parameter of the enclosing
-                                   // procedure binds var_name here (`Dim FontName`), so
-                                   // the write names no module member. Default false.
-    uint32_t site_start_byte;      // the written name's start byte; 0 when not recorded
+    bool is_write;            // true = write, false = read
+    bool is_member_access;    // var_name is the field half of a selector/member LHS
+                              // (`t.err = x` → "err"); the receiver is stripped here,
+                              // so this is the only record of selector shape (#1962)
+    bool local_shadow;        // VB6 only: a local or parameter of the enclosing
+                              // procedure binds var_name here (`Dim FontName`), so
+                              // the write names no module member. Default false.
+    uint32_t site_start_byte; // the written name's start byte; 0 when not recorded
 } CBMReadWrite;
 
 typedef struct {
