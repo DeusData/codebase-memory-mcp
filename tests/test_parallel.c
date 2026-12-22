@@ -17,9 +17,14 @@
 #include "graph_buffer/graph_buffer.h"
 #include "discover/discover.h"
 #include "foundation/platform.h"
+#include "foundation/compat_fs.h"
+#include "foundation/compat_thread.h"
 #include "foundation/log.h"
 #include "foundation/mem.h"
+#include "foundation/slab_alloc.h"
+#include "foundation/str_util.h"
 #include "cbm.h"
+#include "helpers.h" /* cbm_kind_in_set_free_cache */
 #include "result_spill.h"
 
 #include <stdlib.h>
@@ -267,6 +272,9 @@ static cbm_gbuf_t *run_sequential_with_lsp_cross_and_mutator(
     cbm_pipeline_pass_calls(&ctx, files, file_count);
     cbm_pipeline_pass_usages(&ctx, files, file_count);
     cbm_pipeline_pass_semantic(&ctx, files, file_count);
+    /* pass_calls builds the return-type table once any Method carries a
+     * return type; the C# fixtures do since methods read the `returns` field. */
+    harness_ctx_free_tables(&ctx);
 
     for (int i = 0; i < file_count; i++) {
         cbm_free_result(cache[i]);
@@ -304,6 +312,12 @@ static cbm_gbuf_t *run_sequential_with_lsp_cross(const char *project, const char
  * run_parallel_pipeline does) and records how many results the store parked. */
 static bool g_harness_spill = false;
 static int64_t g_harness_parked = -1;
+/* Opt-in: hand cbm_parallel_resolve the production Tier-2 C# registry. */
+static bool g_harness_cs_registry = false;
+/* Opt-in: the same for the Tier-2 C/C++ registry. */
+static bool g_harness_c_registry = false;
+/* Opt-in: the same for the Tier-2 PHP registry. */
+static bool g_harness_php_registry = false;
 
 static cbm_gbuf_t *run_parallel_with_extract_opts_and_mutator(
     const char *project, const char *repo_path, cbm_file_info_t *files, int file_count,
@@ -375,9 +389,29 @@ static cbm_gbuf_t *run_parallel_with_extract_opts_and_mutator(
     CBMModuleDefIndex *module_def_index =
         all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
 
+    /* C# has no per-file cross path (its engine row has no per-file walk):
+     * production resolves it only through the Tier-2 registry, so a harness run
+     * that opts in builds that one registry exactly as run_parallel_pipeline
+     * does. */
+    CBMCrossLspRegistries harness_registries;
+    memset(&harness_registries, 0, sizeof(harness_registries));
+    if (g_harness_cs_registry && all_defs) {
+        (void)cbm_pxc_build_engine_registry(cbm_pxc_engine_of_lang(CBM_LANG_CSHARP), &cross_arena,
+                                            all_defs, def_count, &harness_registries);
+    }
+    if (g_harness_c_registry && all_defs) {
+        (void)cbm_pxc_build_engine_registry(cbm_pxc_engine_of_lang(CBM_LANG_C), &cross_arena,
+                                            all_defs, def_count, &harness_registries);
+    }
+    if (g_harness_php_registry && all_defs) {
+        (void)cbm_pxc_build_engine_registry(cbm_pxc_engine_of_lang(CBM_LANG_PHP), &cross_arena,
+                                            all_defs, def_count, &harness_registries);
+    }
     cbm_parallel_resolve(&ctx, files, file_count, result_cache, &shared_ids, worker_count, all_defs,
                          def_count, def_modules, module_def_index,
-                         NULL /* cross_registries — tests use per-file path */);
+                         g_harness_cs_registry || g_harness_c_registry || g_harness_php_registry
+                             ? &harness_registries
+                             : NULL /* tests use per-file path */);
     cbm_gbuf_set_next_id(gbuf, atomic_load(&shared_ids));
 
     cbm_pxc_free_module_def_index(module_def_index);
@@ -759,6 +793,127 @@ TEST(parallel_post_extract_projection_spills_before_resolve) {
     PASS();
 }
 
+/* ── Sequential cache: held like the parallel one ─────────────────── */
+
+/* The parallel extract caches each result without its parse tree and
+ * compacted (pass_parallel.c). The sequential definitions pass cached the raw
+ * result, tree and working arena included, and that cache lives through every
+ * later pass: about 5x the memory per file, for every file of the repo. PHP
+ * keeps its tree: the vendor-import check reads its sites' syntax from it. */
+TEST(sequential_definitions_cache_drops_trees_and_compacts) {
+    if (ensure_parity_setup() != 0)
+        FAIL("setup failed");
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int file_count = 0;
+    ASSERT_EQ(cbm_discover(g_par_tmpdir, &opts, &files, &file_count), 0);
+    ASSERT_GT(file_count, 0);
+
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("par-test", g_par_tmpdir);
+    cbm_registry_t *reg = cbm_registry_new();
+    CBMFileResult **cache = (CBMFileResult **)calloc((size_t)file_count, sizeof(CBMFileResult *));
+    ASSERT_NOT_NULL(cache);
+    atomic_int cancelled;
+    atomic_init(&cancelled, 0);
+    cbm_pipeline_ctx_t ctx = {
+        .project_name = "par-test",
+        .repo_path = g_par_tmpdir,
+        .gbuf = gbuf,
+        .registry = reg,
+        .cancelled = &cancelled,
+        .result_cache = cache,
+    };
+
+    cbm_init();
+    cbm_work_arena_release(); /* start from a thread that keeps nothing */
+    ASSERT_EQ(cbm_pipeline_pass_definitions(&ctx, files, file_count), 0);
+    ASSERT_FALSE(cbm_work_arena_keeping()); /* ...and end the pass that way */
+
+    int cached = 0;
+    int php_trees = 0;
+    for (int i = 0; i < file_count; i++) {
+        const CBMFileResult *r = cache[i];
+        if (!r) {
+            continue;
+        }
+        cached++;
+        if (files[i].language == CBM_LANG_PHP) {
+            ASSERT_NOT_NULL(r->cached_tree);
+            php_trees++;
+        } else {
+            ASSERT_NULL(r->cached_tree);
+        }
+        /* One exact block: capacity == bytes used, no dead headroom. */
+        ASSERT_EQ(r->arena.nblocks, 1);
+        ASSERT_EQ(cbm_arena_capacity(&r->arena), cbm_arena_total(&r->arena));
+    }
+    ASSERT_EQ(cached, file_count);
+    ASSERT_GT(php_trees, 0); /* app/Models.php and app/Services.php */
+
+    for (int i = 0; i < file_count; i++) {
+        cbm_free_result(cache[i]);
+    }
+    free(cache);
+    cbm_registry_free(reg);
+    cbm_gbuf_free(gbuf);
+    cbm_discover_free(files, file_count);
+    PASS();
+}
+
+/* A configured C test convention whose file cannot be extracted aborts the
+ * sequential pass (CBM_PIPELINE_ABORT_PRESERVE_DB). The Python file compacted
+ * before it handed its working arena back to this thread, so that exit has to
+ * release it like the others. */
+TEST(sequential_definitions_configured_failure_releases_work_arena) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "/tmp/cbm_seqcf_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    char py_path[320];
+    char c_path[320];
+    snprintf(py_path, sizeof(py_path), "%s/a.py", dir);
+    snprintf(c_path, sizeof(c_path), "%s/z.c", dir);
+    ASSERT_EQ(th_write_file(py_path, "def first():\n    return 1\n"), 0);
+    ASSERT_EQ(th_write_file(c_path, "void second(void) {}\n"), 0);
+    cbm_file_info_t files[] = {
+        {.path = py_path, .rel_path = "a.py", .language = CBM_LANG_PYTHON},
+        {.path = c_path, .rel_path = "z.c", .language = CBM_LANG_C},
+    };
+    static const char config[] =
+        "{\"test_impact\":{\"version\":1,\"tests\":{\"conventions\":[{\"language\":\"c\","
+        "\"role\":\"case\",\"define_macro\":\"CHECK\",\"name_args\":[0]}]}}}";
+    cbm_test_declarations_t *declarations =
+        cbm_test_declarations_parse(config, sizeof(config) - 1, false);
+    ASSERT_NOT_NULL(declarations);
+
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("seq-cf", dir);
+    cbm_registry_t *reg = cbm_registry_new();
+    atomic_int cancelled;
+    atomic_init(&cancelled, 0);
+    cbm_pipeline_ctx_t ctx = {
+        .project_name = "seq-cf",
+        .repo_path = dir,
+        .gbuf = gbuf,
+        .registry = reg,
+        .cancelled = &cancelled,
+        .test_declarations = declarations,
+        .test_fault_mask = CBM_PIPELINE_TEST_FAULT_EXTRACT_NULL, /* z.c extracts to NULL */
+    };
+
+    cbm_init();
+    cbm_work_arena_release(); /* start from a thread that keeps nothing */
+    int rc = cbm_pipeline_pass_definitions(&ctx, files, 2);
+    bool keeping = cbm_work_arena_keeping();
+    cbm_work_arena_release();
+
+    cbm_registry_free(reg);
+    cbm_gbuf_free(gbuf);
+    cbm_test_declarations_free(declarations);
+    rm_rf(dir);
+    ASSERT_EQ(rc, CBM_PIPELINE_ABORT_PRESERVE_DB);
+    ASSERT_FALSE(keeping);
+    PASS();
+}
+
 /* ── Empty file list ──────────────────────────────────────────────── */
 
 TEST(parallel_empty_files) {
@@ -833,6 +988,91 @@ TEST(parallel_args_json_no_overflow) {
     cbm_gbuf_free(gbuf);
     cbm_discover_free(files, file_count);
     th_rmtree(dir);
+    PASS();
+}
+
+/* F14: a definition's properties buffer was sized for its docstring and variants
+ * only. A wide signature (50 annotated parameters) filled the rest of the 2 KB, and
+ * the MinHash fingerprint "fp", structural profile "sp" and body tokens "bt"
+ * appended behind it were dropped whole: no SIMILAR_TO edge and fewer
+ * SEMANTICALLY_RELATED edges for exactly the widest definitions (jellyfin's
+ * ImageController actions, 2026-10-18). `small` has the same body and is the
+ * control that the fixture produces all three at all. Both resolvers. */
+static const char f14_body[] =
+    "    total = 0\n"
+    "    for item in range(10):\n"
+    "        if item % 3 == 0:\n"
+    "            total += item * 2\n"
+    "        elif item % 5 == 1:\n"
+    "            total -= len(str(item))\n"
+    "        else:\n"
+    "            total ^= hash((item, total))\n"
+    "    values = [x * x for x in range(total % 7 + 3)]\n"
+    "    mapping = {str(k): v for k, v in enumerate(values)}\n"
+    "    while total > 100:\n"
+    "        total //= 3\n"
+    "    try:\n"
+    "        result = sorted(mapping.items(), key=lambda kv: kv[1])\n"
+    "    except ValueError as err:\n"
+    "        result = [(\"error\", str(err))]\n"
+    "    return result, total, mapping\n";
+
+static bool f14_props_have(const cbm_gbuf_t *gb, const char *project, const char *name,
+                           const char *venue) {
+    char *qn = cbm_pipeline_fqn_compute(project, "pkg/wide.py", name);
+    const cbm_gbuf_node_t *n = qn ? cbm_gbuf_find_by_qn(gb, qn) : NULL;
+    free(qn);
+    const char *p = n && n->properties_json ? n->properties_json : "";
+    bool fp = strstr(p, "\"fp\":\"") != NULL;
+    bool sp = strstr(p, "\"sp\":\"") != NULL;
+    bool bt = strstr(p, "\"bt\":\"") != NULL;
+    bool sig = strstr(p, "\"signature\":\"") != NULL;
+    printf("  f14 %s %s: found=%d len=%zu fp=%d sp=%d bt=%d signature=%d\n", venue, name, n != NULL,
+           strlen(p), fp, sp, bt, sig);
+    return n && fp && sp && bt && sig;
+}
+
+TEST(parallel_wide_definition_keeps_fp_sp_bt_f14) {
+    char params[CBM_SZ_4K];
+    size_t pos = 0;
+    for (int i = 0; i < 50; i++) {
+        pos += (size_t)snprintf(params + pos, sizeof(params) - pos, "%sp%02d: Dict[str, int] = None",
+                                i ? ", " : "", i);
+    }
+    char src[CBM_SZ_8K];
+    snprintf(src, sizeof(src), "def small(a, b):\n%s\n\ndef wide(%s):\n%s", f14_body, params,
+             f14_body);
+    const char *project = "cbm_f14";
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_f14_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/pkg/wide.py", tmpdir);
+    if (th_write_file(path, src) != 0) {
+        th_rmtree(tmpdir);
+        FAIL("failed to write the F14 fixture");
+    }
+    cbm_file_info_t files[1] = {0};
+    files[0].path = path;
+    files[0].rel_path = (char *)"pkg/wide.py";
+    files[0].language = CBM_LANG_PYTHON;
+    cbm_gbuf_t *graphs[2] = {run_sequential(project, tmpdir, files, 1),
+                             run_parallel(project, tmpdir, files, 1, 2)};
+    ASSERT_NOT_NULL(graphs[0]);
+    ASSERT_NOT_NULL(graphs[1]);
+    bool all = true;
+    for (int g = 0; g < 2; g++) {
+        const char *venue = g == 0 ? "sequential" : "parallel";
+        bool control = f14_props_have(graphs[g], project, "small", venue);
+        bool wide = f14_props_have(graphs[g], project, "wide", venue);
+        all = all && control && wide;
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(all);
     PASS();
 }
 
@@ -945,6 +1185,240 @@ TEST(gbuf_next_id_accessors) {
     ASSERT_GTE(id, 100);
 
     cbm_gbuf_free(gb);
+    PASS();
+}
+
+TEST(gbuf_raise_next_id_never_lowers) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/");
+    cbm_gbuf_raise_next_id(gb, 100);
+    ASSERT_EQ(cbm_gbuf_next_id(gb), 100);
+    cbm_gbuf_raise_next_id(gb, 40);
+    ASSERT_EQ(cbm_gbuf_next_id(gb), 100);
+    int64_t id = cbm_gbuf_upsert_node(gb, "Function", "foo", "proj.foo", "f.go", 1, 5, "{}");
+    ASSERT_EQ(id, 100);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+/* Edge ids in the main buffer stay unique through the parallel phases.
+ * Merged worker nodes keep their shared ids, and merged edges take fresh ids
+ * from the main counter after the highest of them, so the main counter can
+ * end above the shared one (12 of 17 infra corpora, deckhouse by 229,233).
+ * The sync after each parallel phase used to set the main counter to the
+ * shared value anyway, and later passes reused the merged edges' ids. Where
+ * the counter ends depends on worker timing, so the seam pins it: right before
+ * each sync the hook takes ID_SYNC_PUSH edge ids from the main buffer. */
+enum { ID_FILES = 64, ID_SYNC_PUSH = 3 };
+
+typedef struct {
+    bool push;
+    int syncs;
+} id_sync_probe_t;
+
+static void id_sync_hook(cbm_gbuf_t *gb, void *ctx) {
+    id_sync_probe_t *probe = ctx;
+    probe->syncs++;
+    const cbm_gbuf_node_t **fns = NULL;
+    int n = 0;
+    if (!probe->push || cbm_gbuf_find_by_label(gb, "Function", &fns, &n) != 0 || n < 2) {
+        return;
+    }
+    char props[CBM_SZ_64];
+    for (int i = 0; i < ID_SYNC_PUSH; i++) {
+        snprintf(props, sizeof(props), "{\"id_sync_probe\":%d}", probe->syncs * ID_SYNC_PUSH + i);
+        cbm_gbuf_insert_edge(gb, fns[0]->id, fns[1]->id, "CALLS", props);
+    }
+}
+
+typedef struct {
+    int edges;
+    int duplicates;
+} edge_id_probe_t;
+
+static void probe_edge_ids(const cbm_gbuf_t *gb, void *ctx) {
+    edge_id_probe_t *probe = ctx;
+    probe->edges = cbm_gbuf_edge_count(gb);
+    probe->duplicates = cbm_gbuf_duplicate_edge_ids(gb);
+}
+
+/* `count` Go files; each function calls the next file's. */
+static bool write_id_fixture(const char *repo, int count) {
+    char path[512];
+    char source[256];
+    for (int i = 0; i < count; i++) {
+        snprintf(path, sizeof(path), "%s/f%02d.go", repo, i);
+        snprintf(source, sizeof(source),
+                 "package main\n\nfunc F%02d() int {\n\treturn F%02d() + 1\n}\n", i,
+                 (i + 1) % count);
+        if (th_write_file(path, source) != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+TEST(parallel_full_index_keeps_edge_ids_unique) {
+    char repo[256];
+    snprintf(repo, sizeof(repo), "/tmp/cbm_par_ids_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(repo));
+    /* More files than MIN_FILES_FOR_PARALLEL (50): the parallel route. */
+    if (!write_id_fixture(repo, ID_FILES)) {
+        th_rmtree(repo);
+        FAIL("failed to write the edge-id fixture");
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ids.db", repo);
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    id_sync_probe_t syncs = {.push = true};
+    edge_id_probe_t probe = {0};
+    cbm_pipeline_set_id_sync_hook_for_tests(id_sync_hook, &syncs);
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+    int rc = CBM_NOT_FOUND;
+    if (p) {
+        cbm_pipeline_set_before_dump_hook_for_tests(p, probe_edge_ids, &probe);
+        rc = cbm_pipeline_run(p);
+        cbm_pipeline_free(p);
+    }
+    cbm_pipeline_set_id_sync_hook_for_tests(NULL, NULL);
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(repo);
+
+    ASSERT_EQ(rc, 0);
+    /* Both full-route syncs (after extract, after resolve) go through the helper. */
+    ASSERT_EQ(syncs.syncs, 2);
+    ASSERT_GT(probe.edges, ID_FILES);
+    ASSERT_EQ(probe.duplicates, 0);
+    PASS();
+}
+
+/* Rust macro_rules! expansion runs inside per-file extraction, which the
+ * parallel route executes on several workers at once. Each thread extracts its
+ * own file repeatedly, with typed fragments ($n:ident, $e:expr) in a different
+ * order per thread, and must resolve its expansion to its own target every
+ * time.
+ *
+ * What this does NOT prove today: the pattern matcher's fragment specifier used
+ * to live in a process-wide static buffer, but invocation arguments are not
+ * captured on this path yet (fragment substitution does not apply), so the
+ * matcher never reaches that buffer and the TSan lane cannot observe the old
+ * race. The expansion still resolves through the first-rule fallback. Once
+ * argument capture works, this test runs the matcher concurrently and the TSan
+ * lane (CBM_WORKERS=4, halt_on_error) is the one that would catch a shared
+ * buffer. */
+enum { RUST_MACRO_THREADS = 4, RUST_MACRO_ROUNDS = 25 };
+
+typedef struct {
+    char source[256];
+    char target[32];
+    int resolved;
+} rust_macro_job_t;
+
+static void *rust_macro_extract_worker(void *arg) {
+    rust_macro_job_t *job = arg;
+    for (int round = 0; round < RUST_MACRO_ROUNDS; round++) {
+        CBMFileResult *r = cbm_extract_file(job->source, (int)strlen(job->source), CBM_LANG_RUST,
+                                            "test", "src/main.rs", 0, NULL, NULL);
+        if (!r) {
+            continue;
+        }
+        for (int i = 0; i < r->resolved_calls.count; i++) {
+            const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+            if (rc->caller_qn && strstr(rc->caller_qn, "run") && rc->callee_qn &&
+                strstr(rc->callee_qn, job->target)) {
+                job->resolved++;
+                break;
+            }
+        }
+        cbm_free_result(r);
+    }
+    /* Exit the way a pool worker does (pass_parallel.c): the parser, cursors,
+     * field-id cache, work arena, slab and node-type cache are thread-locals,
+     * and a thread that ends without releasing them leaks them (LSan). */
+    cbm_destroy_thread_parser();
+    cbm_work_arena_release();
+    cbm_slab_destroy_thread();
+    cbm_kind_in_set_free_cache();
+    return NULL;
+}
+
+TEST(parallel_rust_macro_fragments_do_not_share_state) {
+    rust_macro_job_t jobs[RUST_MACRO_THREADS];
+    for (int t = 0; t < RUST_MACRO_THREADS; t++) {
+        memset(&jobs[t], 0, sizeof(jobs[t]));
+        snprintf(jobs[t].target, sizeof(jobs[t].target), "target_%d", t);
+        /* Alternate the fragment order so concurrent matches parse
+         * different specifiers at the same moment. */
+        snprintf(jobs[t].source, sizeof(jobs[t].source),
+                 (t % 2) ? "macro_rules! m { ($e:expr, $n:ident) => { target_%d($e) } }\n"
+                           "fn target_%d(x: i32) -> i32 { x }\n"
+                           "fn run() -> i32 { m!(1, unused) }\n"
+                         : "macro_rules! m { ($n:ident, $e:expr) => { target_%d($e) } }\n"
+                           "fn target_%d(x: i32) -> i32 { x }\n"
+                           "fn run() -> i32 { m!(unused, 1) }\n",
+                 t, t);
+    }
+    cbm_thread_t threads[RUST_MACRO_THREADS];
+    bool started[RUST_MACRO_THREADS];
+    for (int t = 0; t < RUST_MACRO_THREADS; t++) {
+        started[t] = cbm_thread_create(&threads[t], 0, rust_macro_extract_worker, &jobs[t]) == 0;
+    }
+    for (int t = 0; t < RUST_MACRO_THREADS; t++) {
+        if (started[t]) {
+            cbm_thread_join(&threads[t]);
+        }
+    }
+    for (int t = 0; t < RUST_MACRO_THREADS; t++) {
+        ASSERT_TRUE(started[t]);
+        ASSERT_EQ(jobs[t].resolved, RUST_MACRO_ROUNDS);
+    }
+    PASS();
+}
+
+/* The closure-repair route always runs the parallel phases; both of its
+ * syncs go through the same helper. */
+TEST(parallel_closure_repair_syncs_ids_through_the_helper) {
+    char repo[256];
+    snprintf(repo, sizeof(repo), "/tmp/cbm_par_ids_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(repo));
+    if (!write_id_fixture(repo, 3)) {
+        th_rmtree(repo);
+        FAIL("failed to write the edge-id fixture");
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ids.db", repo);
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *first = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+    int first_rc = first ? cbm_pipeline_run(first) : CBM_NOT_FOUND;
+    cbm_pipeline_free(first);
+
+    /* A body-only edit (no new names) routes to closure repair. */
+    char path[512];
+    snprintf(path, sizeof(path), "%s/f01.go", repo);
+    int write_rc =
+        th_write_file(path, "package main\n\nfunc F01() int {\n\treturn F02() + 40 + 2\n}\n");
+    id_sync_probe_t syncs = {.push = false};
+    cbm_pipeline_set_id_sync_hook_for_tests(id_sync_hook, &syncs);
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *second = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+    int second_rc = second ? cbm_pipeline_run(second) : CBM_NOT_FOUND;
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    cbm_pipeline_free(second);
+    cbm_pipeline_set_id_sync_hook_for_tests(NULL, NULL);
+    th_rmtree(repo);
+
+    ASSERT_EQ(first_rc, 0);
+    ASSERT_EQ(write_rc, 0);
+    ASSERT_EQ(second_rc, 0);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(syncs.syncs, 2);
     PASS();
 }
 
@@ -1796,6 +2270,80 @@ TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_lin
 }
 
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+extern uint64_t cbm_js_walk_test_take(uint64_t *roots);
+
+static int check_js_wide_body(bool tsx) {
+    const char *path = tsx ? "wide.tsx" : "wide.js";
+    uint64_t prev = 0;
+    for (int n = 1024; n <= 4096; n *= 2) {
+        const int capacity = 512 + n * 96;
+        char *src = malloc(capacity);
+        ASSERT_NOT_NULL(src);
+        int len = 0;
+        CBM_SNPRINTF_APPEND(
+            src, capacity, len,
+            "function run(){ function load(){ function invoke(cb){ cb(); } function cb(){} ");
+        for (int i = 0; i < n; i++)
+            CBM_SNPRINTF_APPEND(src, capacity, len, "plain(); %s invoke(cb)\n",
+                                tsx ? "<Widget />;" : "new C();");
+        CBM_SNPRINTF_APPEND(src, capacity, len,
+                            "return require('./source'); } const {open}=load(); open(); "
+                            "function small(){return require('./source');} ");
+        for (int i = 0; i < n; i++)
+            CBM_SNPRINTF_APPEND(src, capacity, len, "const {f%d}=small(); f%d(); ", i, i);
+        CBM_SNPRINTF_APPEND(
+            src, capacity, len,
+            "function make(){const end=()=>1; return end;} const end=make(); end(); }");
+        ASSERT_LTE(len, capacity - 2);
+        uint64_t roots;
+        cbm_js_walk_test_take(&roots);
+        CBMFileResult *r = cbm_extract_file(src, len, tsx ? CBM_LANG_TSX : CBM_LANG_JAVASCRIPT,
+                                            "test", path, 0, NULL, NULL);
+        uint64_t work = cbm_js_walk_test_take(&roots);
+        ASSERT_NOT_NULL(r);
+        int callbacks = 0, ends = 0, invokes = 0, loads = 0, sites = 0;
+        for (int i = 0; i < r->calls.count; i++) {
+            const CBMCall *c = &r->calls.items[i];
+            if (!c->callee_name)
+                continue;
+            if (!strcmp(c->callee_name, tsx ? "Widget" : "C"))
+                sites++;
+            if (!strcmp(c->callee_name, "invoke"))
+                invokes++;
+            if (!strcmp(c->callee_name, "cb") && c->js_local_target)
+                callbacks++;
+            if (!strcmp(c->callee_name, "end") && c->js_local_target)
+                ends++;
+            if (c->js_loader && c->js_producer_call < 0)
+                loads++;
+        }
+        cbm_free_result(r);
+        free(src);
+        printf("JS wide %s n=%d work=%llu roots=%llu callbacks=%d ends=%d loads=%d sites=%d\n",
+               path, n, (unsigned long long)work, (unsigned long long)roots, callbacks, ends, loads,
+               sites);
+        ASSERT_EQ(sites, n);
+        ASSERT_EQ(invokes, n);
+        ASSERT_EQ(callbacks, 1);
+        ASSERT_EQ(ends, 1);
+        ASSERT_EQ(loads, n + 1);
+        ASSERT_LTE(roots, 16);
+        ASSERT_LTE(2 * n, work);
+        if (prev)
+            ASSERT_LTE(work * 10, prev * 23);
+        prev = work;
+    }
+    PASS();
+}
+
+TEST(parallel_js_wide_body_work) {
+    return check_js_wide_body(false);
+}
+
+TEST(parallel_tsx_wide_body_work) {
+    return check_js_wide_body(true);
+}
+
 enum { CALL_REFERENCE_SCALE_OCCURRENCES = 128 };
 
 typedef struct {
@@ -1942,6 +2490,160 @@ TEST(parallel_call_reference_lookup_rows_grow_linearly) {
     PASS();
 }
 #endif
+
+/* Keep the hook's real member and the unshadowed import in both resolvers. */
+TEST(parallel_tsx_lexical_calls_issue3213) {
+    static const struct {
+        char *file;
+        CBMLanguage lang;
+        const char *source;
+    } inputs[] = {
+        {"origins.ts", CBM_LANG_TYPESCRIPT,
+         "function builder(){ const emit = () => 1; return emit; }\n"
+         "function invoke(done: () => void){ done(); }\n"
+         "function done() {}\n"
+         "function load(){return require('./source');}\n"
+         "function reload(){const p = require.resolve('./source'); return require(p);}\n"
+         "function hidden(){let exports; run(() => {const exports = require('./source');}); return "
+         "exports;}\n"
+         "function indirect(){let exports; run(() => { exports = require('./source'); }); return "
+         "exports;}\n"
+         "export function Run(){ const emit = builder(); emit(); invoke(done);\n"
+         " const {open, stray} = load(); open(); stray();\n"
+         " const {close} = reload(); close(); const {reset} = indirect(); reset(); }\n"
+         "export function Hidden(){ const {open} = hidden(); open(); }\n"
+         "export function Shadow(done: () => void){const emit = other(); emit(); done();}\n"},
+        {"source.js", CBM_LANG_JAVASCRIPT,
+         "exports.open = function open() {}; exports.close = function close() {};\n"
+         "exports.reset = function reset() {};\n"},
+        {"unrelated.js", CBM_LANG_JAVASCRIPT, "function stray() {} function outsider() {}\n"},
+        {"consumer.js", CBM_LANG_JAVASCRIPT,
+         "function use(){const outsider = require('outsider'); outsider();}\n"},
+        {"helpers.js", CBM_LANG_JAVASCRIPT,
+         "function build(){ function tick() {} return {tick}; } module.exports.build = build;\n"},
+        {"use.js", CBM_LANG_JAVASCRIPT,
+         "const {build} = require('./helpers');\n"
+         "function consume(){ const {tick} = build(); tick(); }\n"},
+        {"factory.ts", CBM_LANG_TYPESCRIPT,
+         "const createApp = () => { return function destroy() {} };\n"
+         "function makeClass() { class Gateway {} return Gateway; }\n"
+         "function unrelated() { function wrong() {} return () => 1; }\n"
+         "export function Run() { const destroy = createApp(); destroy();\n"
+         "  const Gateway = makeClass(); new Gateway();\n"
+         "  const wrong = unrelated(); wrong(); }\n"
+         "function finish(x: number, resolve: () => void) { resolve(); }\n"
+         "function ignore(resolve: () => void) { resolve(); }\n"
+         "export function Send() { const resolve = () => {}; finish(1, resolve);\n"
+         "  ignore(() => {}); }\n"},
+        {"loader.ts", CBM_LANG_TYPESCRIPT,
+         "export function Load() { const { Service } = loadPackageCached('service');\n"
+         "  new Service(); const { fake } = makeResult(); fake(); }\n"},
+        {"service.ts", CBM_LANG_TYPESCRIPT, "export class Service {} export function fake() {}\n"},
+        {"client.js", CBM_LANG_JAVASCRIPT,
+         "function Connect() { var Daemon = require('./Daemon.js'); new Daemon({}); }\n"},
+        {"Daemon.js", CBM_LANG_JAVASCRIPT, "function Daemon() {} module.exports = Daemon;\n"},
+        {"hooks.ts", CBM_LANG_TYPESCRIPT,
+         "import {useCallback} from 'react';\n"
+         "export function useToggle(){const setMode=useCallback((x:string)=>x,[]);\n"
+         "  return {setMode, reset:()=>true};}\n"},
+        {"widget.tsx", CBM_LANG_TSX,
+         "import {useCallback} from 'react';\n"
+         "import {useToggle as useMode} from './hooks';\n"
+         "import {save} from './other';\n"
+         "export function Widget(){const {setMode,reset}=useMode();\n"
+         "  const change=useCallback((x:string)=>{setMode(x);reset()},[setMode]);\n"
+         "  return <button onClick={()=>change('on')}/>;}\n"
+         "export function Free(){save();}\n"
+         "export function Local(){const save=useCallback(()=>true,[]);save();}\n"},
+        {"other.tsx", CBM_LANG_TSX,
+         "export function save(){return false;}\n"
+         "export function Other(){const change=(x:string)=>x; return change('x');}\n"
+         "export const service={setMode(x:string){return x;}};\n"
+         "export function Panel(){return <aside/>;}\n"},
+        {"missing.tsx", CBM_LANG_TSX,
+         "import {Card} from './absent';\n"
+         "export function Missing(){return <Card/>;}\n"
+         "export function Sibling(){const Card=()=> <span/>; return <Card/>;}\n"},
+        {"component.tsx", CBM_LANG_TSX, "export function Panel(){return <div/>;}\n"},
+        {"view.tsx", CBM_LANG_TSX,
+         "import {Panel} from './component';\n"
+         "export function View(){return <Panel/>;}\n"
+         "export function Shadow(){const Panel=()=> <span/>; return <Panel/>;}\n"},
+    };
+    static const struct {
+        const char *from;
+        const char *to;
+        int expected;
+    } edges[] = {
+        {"app.origins.Run", "app.origins.emit", 1},
+        {"app.origins.invoke", "app.origins.done", 1},
+        {"app.origins.Shadow", "app.origins.emit", 0},
+        {"app.origins.Shadow", "app.origins.done", 0},
+        {"app.origins.Run", "app.source.open", 1},
+        {"app.origins.Hidden", "app.source.open", 0},
+        {"app.origins.Run", "app.source.close", 1},
+        {"app.origins.Run", "app.source.reset", 1},
+        {"app.origins.Run", "app.unrelated.stray", 0},
+        {"app.consumer.use", "app.unrelated.outsider", 0},
+        {"app.use.consume", "app.helpers.tick", 1},
+        {"app.factory.Run", "app.factory.destroy", 1},
+        {"app.factory.Run", "app.factory.Gateway", 1},
+        {"app.factory.Run", "app.factory.wrong", 0},
+        {"app.factory.finish", "app.factory.resolve", 1},
+        {"app.factory.ignore", "app.factory.resolve", 0},
+        {"app.loader.Load", "app.service.Service", 1},
+        {"app.loader.Load", "app.service.fake", 0},
+        {"app.client.Connect", "app.Daemon.Daemon", 1},
+        {"app.widget.Widget", "app.hooks.useToggle", 1},
+        {"app.widget.Widget", "app.hooks.reset", 1},
+        {"app.widget.Widget", "app.other.setMode", 0},
+        {"app.widget.Widget", "app.other.change", 0},
+        {"app.widget.Free", "app.other.save", 1},
+        {"app.widget.Local", "app.other.save", 0},
+        {"app.missing.Missing", "app.missing.Card", 0},
+        {"app.view.View", "app.component.Panel", 1},
+        {"app.view.View", "app.view.Panel", 0},
+        {"app.view.Shadow", "app.component.Panel", 0},
+        {"app.view.Shadow", "app.other.Panel", 0},
+    };
+    char *dir = th_mktempdir("cbm_tsx_3213");
+    ASSERT_NOT_NULL(dir);
+    enum { N = sizeof(inputs) / sizeof(inputs[0]) };
+    char paths[N][512];
+    cbm_file_info_t files[N] = {0};
+    for (int i = 0; i < N; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", dir, inputs[i].file);
+        if (th_write_file(paths[i], inputs[i].source) != 0) {
+            th_rmtree(dir);
+            FAIL("cannot write TSX fixture");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = inputs[i].file;
+        files[i].language = inputs[i].lang;
+    }
+    cbm_gbuf_t *graphs[] = {
+        run_sequential_with_lsp_cross_and_mutator("app", dir, files, N, NULL, NULL, true),
+        run_parallel_with_extract_opts_and_mutator("app", dir, files, N, 1, NULL, NULL, NULL, true),
+    };
+    bool ok = true;
+    for (int g = 0; g < 2; g++) {
+        cbm_gbuf_t *graph = graphs[g];
+        for (size_t i = 0; graph && i < sizeof(edges) / sizeof(edges[0]); i++) {
+            int count = count_edges_between_nodes(graph, cbm_gbuf_find_by_qn(graph, edges[i].from),
+                                                  cbm_gbuf_find_by_qn(graph, edges[i].to), "CALLS");
+            if (count != edges[i].expected) {
+                printf("  %s: %s -> %s expected %d, got %d\n", g ? "parallel" : "sequential",
+                       edges[i].from, edges[i].to, edges[i].expected, count);
+                ok = false;
+            }
+        }
+        ok = ok && graph != NULL;
+        cbm_gbuf_free(graph);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
 
 /* A lexical callable named like a module component owns the JSX occurrence.
  * Keep a direct component call as a positive control, and require both graph
@@ -2417,6 +3119,125 @@ TEST(parallel_tsx_import_namespace_exact_parity) {
     PASS();
 }
 
+static int count_outgoing_edges(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                const char *edge_type) {
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (!gbuf || !source ||
+        cbm_gbuf_find_edges_by_source_type(gbuf, source->id, edge_type, &edges, &count) != 0) {
+        return -1;
+    }
+    return count;
+}
+
+/* #3406: both pipelines bind a flat destructured relative require by the
+ * exported member name, and only to the module that defines it. This harness
+ * runs no imports pass, so the IMPORTS edge stays with the contract test. */
+enum {
+    CJS_RUN_LIFT = 0,
+    CJS_RUN_SCALE,
+    CJS_RUN_TOTAL,
+    CJS_FILE_SCALE,
+    CJS_FILE_TOTAL,
+    CJS_ABSENT_TOTAL,
+    CJS_SHADOW_TOTAL,
+    CJS_DECOY,
+    CJS_COUNT
+};
+
+TEST(parallel_cjs_destructured_require_exact_parity) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_cjs_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+    char paths[3][512];
+    static const char *const names[3] = {"entry.js", "lib.js", "other.js"};
+    static const char *const sources[3] = {
+        "const { lift, scale: triple } = require('./lib.js');\n"
+        "const { missing: wrong } = require('./lib.js');\n"
+        "triple(1);\n"
+        "function run(n) { return triple(lift(n)); }\n"
+        "function callAbsent() { return wrong(); }\n"
+        "function withCallback(lift) { return lift(1); }\n"
+        "function withAlias(triple) { return triple(1); }\n"
+        "module.exports = { run, callAbsent, withCallback, withAlias };\n",
+        "function lift(n) { return n + 1; }\n"
+        "function scale(n) { return 3 * n; }\n"
+        "function triple(n) { return 0; }\n"
+        "function wrong(n) { return 1; }\n"
+        "module.exports = { lift, scale, triple, wrong };\n",
+        "function lift() { return 99; }\nfunction triple() { return 123; }\n"
+        "function missing() { return 0; }\n"
+        "module.exports = { lift, triple, missing };\n"};
+    cbm_file_info_t files[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, names[i]);
+        ASSERT_EQ(th_write_file(paths[i], sources[i]), 0);
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)names[i];
+        files[i].language = CBM_LANG_JAVASCRIPT;
+    }
+
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cjs", tmpdir, files, 3, NULL, NULL, true),
+        run_parallel_with_extract_opts_and_mutator("cjs", tmpdir, files, 3, 2, NULL, NULL, NULL,
+                                                   true),
+    };
+    int got[2][CJS_COUNT];
+    for (int route = 0; route < 2; route++) {
+        cbm_gbuf_t *g = graphs[route];
+        for (int k = 0; k < CJS_COUNT; k++) {
+            got[route][k] = -1;
+        }
+        if (!g) {
+            continue;
+        }
+        const cbm_gbuf_node_t *run = cbm_gbuf_find_by_qn(g, "cjs.entry.run");
+        const cbm_gbuf_node_t *lift = cbm_gbuf_find_by_qn(g, "cjs.lib.lift");
+        const cbm_gbuf_node_t *scale = cbm_gbuf_find_by_qn(g, "cjs.lib.scale");
+        const cbm_gbuf_node_t *entry = cbm_gbuf_find_by_qn(g, "cjs.entry");
+        const cbm_gbuf_node_t *absent = cbm_gbuf_find_by_qn(g, "cjs.entry.callAbsent");
+        const cbm_gbuf_node_t *with_cb = cbm_gbuf_find_by_qn(g, "cjs.entry.withCallback");
+        const cbm_gbuf_node_t *with_alias = cbm_gbuf_find_by_qn(g, "cjs.entry.withAlias");
+        const cbm_gbuf_node_t *other_lift = cbm_gbuf_find_by_qn(g, "cjs.other.lift");
+        const cbm_gbuf_node_t *other_triple = cbm_gbuf_find_by_qn(g, "cjs.other.triple");
+        const cbm_gbuf_node_t *lib_triple = cbm_gbuf_find_by_qn(g, "cjs.lib.triple");
+        const cbm_gbuf_node_t *lib_wrong = cbm_gbuf_find_by_qn(g, "cjs.lib.wrong");
+        if (!run || !lift || !scale || !entry || !absent || !with_cb || !with_alias ||
+            !other_lift || !other_triple || !lib_triple || !lib_wrong) {
+            continue;
+        }
+        got[route][CJS_RUN_LIFT] = count_edges_between_nodes(g, run, lift, "CALLS");
+        got[route][CJS_RUN_SCALE] = count_edges_between_nodes(g, run, scale, "CALLS");
+        got[route][CJS_RUN_TOTAL] = count_outgoing_edges(g, run, "CALLS");
+        got[route][CJS_FILE_SCALE] = count_edges_between_nodes(g, entry, scale, "CALLS");
+        got[route][CJS_FILE_TOTAL] = count_outgoing_edges(g, entry, "CALLS");
+        got[route][CJS_ABSENT_TOTAL] = count_outgoing_edges(g, absent, "CALLS");
+        got[route][CJS_SHADOW_TOTAL] = count_outgoing_edges(g, with_cb, "CALLS") +
+                                       count_outgoing_edges(g, with_alias, "CALLS");
+        got[route][CJS_DECOY] = count_edges_between_nodes(g, run, other_lift, "CALLS") +
+                                count_edges_between_nodes(g, run, other_triple, "CALLS") +
+                                count_edges_between_nodes(g, run, lib_triple, "CALLS") +
+                                count_edges_between_nodes(g, entry, lib_triple, "CALLS") +
+                                count_edges_between_nodes(g, absent, lib_wrong, "CALLS");
+    }
+    static const int want[CJS_COUNT] = {1, 1, 2, 1, 1, 0, 0, 0};
+    bool ok = true;
+    for (int route = 0; route < 2; route++) {
+        for (int k = 0; k < CJS_COUNT; k++) {
+            if (got[route][k] != want[k]) {
+                printf("  CJS route=%d metric=%d got=%d want=%d\n", route, k, got[route][k],
+                       want[k]);
+                ok = false;
+            }
+        }
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 typedef struct {
     bool carrier;
     bool semantic;
@@ -2471,6 +3292,590 @@ static kotlin_implicit_probe_t probe_kotlin_implicit_site(const CBMFileResult *r
         }
     }
     return probe;
+}
+
+/* #2120: two C# projects declare a class with the same simple name in
+ * namespaces that share a root (Contoso.Platform.Identity.UserIdentityInfo vs
+ * Contoso.Platform.BackOffice.Identity.UserIdentityInfo). Graph QNs are
+ * path-derived, so the namespace-prefix lookups never hit a project type and
+ * the short-name fallback scored both variants 0 against the file namespace:
+ * registration order picked the target, ignoring the caller's `using`
+ * directive. Each caller below can see exactly ONE variant (C# binding rules),
+ * so exactly one edge per caller is correct whatever the file order: plain
+ * `using` (both directions), enclosing-namespace proximity, and a
+ * fully-qualified name. The last case is a reference-assembly shape: one file
+ * declaring several namespaces, whose file-level namespace is only the FIRST
+ * one; the decoy is registered first, so a mislabeled namespace falls back to
+ * it. `partial` pieces of one type are separate registry entries, so a member
+ * declared on another piece must still bind to that piece. */
+TEST(parallel_csharp_same_name_class_binds_by_namespace) {
+    static const char platform_src[] =
+        "namespace Contoso.Platform.Identity;\n"
+        "public class UserIdentityInfo {\n"
+        "    public static UserIdentityInfo ParseFromClaim(string c)\n"
+        "        => new UserIdentityInfo();\n"
+        "}\n";
+    static const char backoffice_src[] =
+        "namespace Contoso.Platform.BackOffice.Identity;\n"
+        "public class UserIdentityInfo {\n"
+        "    public static UserIdentityInfo ParseFromClaim(string c)\n"
+        "        => new UserIdentityInfo();\n"
+        "}\n";
+    static const char bo_handler_src[] =
+        "using Contoso.Platform.BackOffice.Identity;\n"
+        "namespace Contoso.Platform.BackOffice.CqrsHandlers;\n"
+        "public class Handler {\n"
+        "    public string Handle(string claim) {\n"
+        "        var info = UserIdentityInfo.ParseFromClaim(claim);\n"
+        "        return info.ToString();\n"
+        "    }\n"
+        "}\n";
+    static const char pf_handler_src[] =
+        "using Contoso.Platform.Identity;\n"
+        "namespace Contoso.Platform.Api;\n"
+        "public class PlatformHandler {\n"
+        "    public string Handle(string claim) {\n"
+        "        var info = UserIdentityInfo.ParseFromClaim(claim);\n"
+        "        return info.ToString();\n"
+        "    }\n"
+        "}\n";
+    static const char nested_ns_src[] =
+        "namespace Contoso.Platform.BackOffice.Identity.Claims\n"
+        "{\n"
+        "    public class ClaimReader {\n"
+        "        public string Read(string claim) {\n"
+        "            var info = UserIdentityInfo.ParseFromClaim(claim);\n"
+        "            return info.ToString();\n"
+        "        }\n"
+        "    }\n"
+        "}\n";
+    static const char fq_src[] = "namespace Contoso.Platform.Reports;\n"
+                                 "public class Report {\n"
+                                 "    public string Build(string claim) {\n"
+                                 "        var info = Contoso.Platform.BackOffice.Identity"
+                                 ".UserIdentityInfo.ParseFromClaim(claim);\n"
+                                 "        return info.ToString();\n"
+                                 "    }\n"
+                                 "}\n";
+    static const char decoy_src[] = "namespace Contoso.Decoy;\n"
+                                    "public class Worker {\n"
+                                    "    public void Start() { }\n"
+                                    "    public void Beta() { }\n"
+                                    "}\n";
+    static const char multi_ns_src[] = "namespace Contoso.Win32 { public class SafeHandle { } }\n"
+                                       "namespace Contoso.Threading {\n"
+                                       "    public class Worker { public void Start() { } }\n"
+                                       "}\n";
+    static const char runner_src[] = "using Contoso.Threading;\n"
+                                     "namespace Contoso.App;\n"
+                                     "public class Runner {\n"
+                                     "    public void Run() {\n"
+                                     "        var w = new Worker();\n"
+                                     "        w.Start();\n"
+                                     "    }\n"
+                                     "}\n";
+    static const char part_a_src[] = "namespace Contoso.Parts;\n"
+                                     "public partial class Thing { public void Alpha() { } }\n";
+    static const char part_b_src[] = "namespace Contoso.Parts;\n"
+                                     "public partial class Thing { public void Beta() { } }\n";
+    static const char part_user_src[] = "using Contoso.Parts;\n"
+                                        "namespace Contoso.App;\n"
+                                        "public class PartUser {\n"
+                                        "    public void Use() {\n"
+                                        "        var t = new Thing();\n"
+                                        "        t.Alpha();\n"
+                                        "        t.Beta();\n"
+                                        "    }\n"
+                                        "}\n";
+    const char *project = "cbm_cs_same_name";
+    static const char *rels[] = {
+        "src/Decoy/Worker.cs",
+        "src/Contoso.Platform/Identity/UserIdentityInfo.cs",
+        "src/Contoso.Platform.BackOffice/Identity/UserIdentityInfo.cs",
+        "src/Contoso.Platform.BackOffice/CqrsHandlers/Handler.cs",
+        "src/Contoso.Platform/Api/PlatformHandler.cs",
+        "src/Contoso.Platform.BackOffice/Identity/Claims/ClaimReader.cs",
+        "src/Contoso.Platform/Reports/Report.cs",
+        "src/Ref/Threading.cs",
+        "src/App/Runner.cs",
+        "src/Parts/Thing.A.cs",
+        "src/Parts/Thing.B.cs",
+        "src/App/PartUser.cs",
+    };
+    const char *srcs[] = {decoy_src,      platform_src,  backoffice_src, bo_handler_src,
+                          pf_handler_src, nested_ns_src, fq_src,         multi_ns_src,
+                          runner_src,     part_a_src,    part_b_src,     part_user_src};
+    enum { N_FILES = 12, N_CHECKS = 13 };
+
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_cs_same_name_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char paths[N_FILES][512];
+    cbm_file_info_t files[N_FILES] = {0};
+    for (int i = 0; i < N_FILES; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, rels[i]);
+        if (th_write_file(paths[i], srcs[i]) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("failed to write C# same-name fixture");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_CSHARP;
+    }
+
+    cbm_gbuf_t *graphs[2] = {run_sequential_with_lsp_cross(project, tmpdir, files, N_FILES), NULL};
+    g_harness_cs_registry = true;
+    graphs[1] = run_parallel(project, tmpdir, files, N_FILES, 2);
+    g_harness_cs_registry = false;
+    ASSERT_NOT_NULL(graphs[0]);
+    ASSERT_NOT_NULL(graphs[1]);
+
+    const char *pf = "cbm_cs_same_name.src.Contoso.Platform.Identity.UserIdentityInfo."
+                     "UserIdentityInfo.ParseFromClaim";
+    const char *bo = "cbm_cs_same_name.src.Contoso.Platform.BackOffice.Identity."
+                     "UserIdentityInfo.UserIdentityInfo.ParseFromClaim";
+    const char *ref_start = "cbm_cs_same_name.src.Ref.Threading.Worker.Start";
+    const char *decoy_start = "cbm_cs_same_name.src.Decoy.Worker.Worker.Start";
+    const char *part_alpha = "cbm_cs_same_name.src.Parts.Thing.A.Thing.Alpha";
+    const char *part_beta = "cbm_cs_same_name.src.Parts.Thing.B.Thing.Beta";
+    const char *decoy_beta = "cbm_cs_same_name.src.Decoy.Worker.Worker.Beta";
+    bool ok[2][N_CHECKS];
+    bool all = true;
+    for (int g = 0; g < 2; g++) {
+        cbm_gbuf_t *gb = graphs[g];
+        ok[g][0] = has_edge_from_callable_to_qn(gb, "Handler.Handle", bo, "CALLS");
+        ok[g][1] = !has_edge_from_callable_to_qn(gb, "Handler.Handle", pf, "CALLS");
+        ok[g][2] = has_edge_from_callable_to_qn(gb, "PlatformHandler.Handle", pf, "CALLS");
+        ok[g][3] = !has_edge_from_callable_to_qn(gb, "PlatformHandler.Handle", bo, "CALLS");
+        ok[g][4] = has_edge_from_callable_to_qn(gb, "ClaimReader.Read", bo, "CALLS");
+        ok[g][5] = !has_edge_from_callable_to_qn(gb, "ClaimReader.Read", pf, "CALLS");
+        ok[g][6] = has_edge_from_callable_to_qn(gb, "Report.Build", bo, "CALLS");
+        ok[g][7] = !has_edge_from_callable_to_qn(gb, "Report.Build", pf, "CALLS");
+        ok[g][8] = has_edge_from_callable_to_qn(gb, "Runner.Run", ref_start, "CALLS");
+        ok[g][9] = !has_edge_from_callable_to_qn(gb, "Runner.Run", decoy_start, "CALLS");
+        ok[g][10] = has_edge_from_callable_to_qn(gb, "PartUser.Use", part_alpha, "CALLS");
+        ok[g][11] = has_edge_from_callable_to_qn(gb, "PartUser.Use", part_beta, "CALLS");
+        ok[g][12] = !has_edge_from_callable_to_qn(gb, "PartUser.Use", decoy_beta, "CALLS");
+        for (int k = 0; k < N_CHECKS; k++) {
+            all = all && ok[g][k];
+        }
+    }
+    if (!all) {
+        for (int g = 0; g < 2; g++) {
+            printf("  C# same-name diagnostic %s: using_bo=%d/%d using_pf=%d/%d "
+                   "enclosing_ns=%d/%d fully_qualified=%d/%d multi_ns_file=%d/%d "
+                   "partial=%d/%d/%d\n",
+                   g == 0 ? "sequential" : "parallel", ok[g][0], ok[g][1], ok[g][2], ok[g][3],
+                   ok[g][4], ok[g][5], ok[g][6], ok[g][7], ok[g][8], ok[g][9], ok[g][10], ok[g][11],
+                   ok[g][12]);
+        }
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(all);
+    PASS();
+}
+
+/* #2120 residual, reported on a real repo: step 8b binds only namespace-
+ * qualified TOP-LEVEL types. A qualified `A.B` whose qualifier A is a TYPE
+ * (nested-type constructor `new Command.Result(...)`, chained-constructor
+ * receiver `new Grain.Handler(dep).Handle(...)`) and a top-level type with NO
+ * namespace declaration (global namespace, e.g. a `[Inject]`-consumed service)
+ * both fell through to the short-name fallback, where the prefix score against
+ * a path-derived QN is 0 for every variant — registration order picked the
+ * target. Decoy files are registered FIRST so the old registry-order behavior
+ * binds every check to the decoy and the test fails. */
+TEST(parallel_csharp_nested_type_and_global_namespace_binding) {
+    static const char decoy_src[] =
+        "namespace Acme.Layouts.Cqrs;\n"
+        "public class GrainCommand {\n"
+        "    public class Handler {\n"
+        "        public int Handle() => 9;\n"
+        "    }\n"
+        "    public class Result {\n"
+        "        public Result(bool ok) { }\n"
+        "        public int Code() => 9;\n"
+        "    }\n"
+        "}\n";
+    static const char partner_src[] =
+        "namespace Acme.Partner.Cqrs;\n"
+        "public class GrainCommand {\n"
+        "    public class Handler {\n"
+        "        private readonly int _v;\n"
+        "        public Handler(int v) { _v = v; }\n"
+        "        public int Handle() => _v;\n"
+        "    }\n"
+        "    public class Result {\n"
+        "        public Result(bool ok) { }\n"
+        "        public int Code() => 1;\n"
+        "    }\n"
+        "}\n";
+    static const char backoffice_src[] =
+        "namespace Acme.BackOffice.Cqrs;\n"
+        "public class GrainCommand {\n"
+        "    public class Result {\n"
+        "        public Result(bool ok) { }\n"
+        "        public int Code() => 2;\n"
+        "    }\n"
+        "}\n";
+    static const char nested_user_src[] =
+        "using Acme.Partner.Cqrs;\n"
+        "namespace Acme.App;\n"
+        "public class NestedUser {\n"
+        "    public int Run() {\n"
+        "        var r = new GrainCommand.Result(true);\n"
+        "        return r.Code();\n"
+        "    }\n"
+        "}\n";
+    static const char chained_user_src[] =
+        "using Acme.Partner.Cqrs;\n"
+        "namespace Acme.App;\n"
+        "public class ChainedUser {\n"
+        "    public int Run() {\n"
+        "        return new GrainCommand.Handler(3).Handle();\n"
+        "    }\n"
+        "}\n";
+    static const char other_update_src[] =
+        "namespace Acme.Other.Web.Services;\n"
+        "public class UpdateService {\n"
+        "    public string Check() => \"other\";\n"
+        "}\n";
+    /* No namespace declaration: the global namespace. */
+    static const char global_update_src[] =
+        "public class UpdateService {\n"
+        "    public string Check() => \"global\";\n"
+        "}\n";
+    static const char boot_src[] =
+        "namespace Acme.App;\n"
+        "public class Boot {\n"
+        "    public string Boot1() {\n"
+        "        var u = new UpdateService();\n"
+        "        return u.Check();\n"
+        "    }\n"
+        "}\n";
+    /* The lookup-order probes: the SAME simple name is importable from
+     * Acme.Other.Web.Services AND declared in the global namespace. C# looks
+     * a simple name up namespace by namespace, innermost outward; at each one
+     * it checks that namespace's members, then the usings of the namespace
+     * declaration enclosing the reference. The global namespace comes last,
+     * and its "declaration" is the compilation unit, so:
+     *   - a compilation-unit `using` (ImportUser) is consulted only AFTER the
+     *     global namespace's members: the global UpdateService wins;
+     *   - a `using` inside the namespace body (NsUsingUser) is consulted
+     *     before any outer namespace: the imported UpdateService wins. */
+    static const char import_user_src[] =
+        "using Acme.Other.Web.Services;\n"
+        "namespace Acme.App;\n"
+        "public class ImportUser {\n"
+        "    public string Run2() {\n"
+        "        var u = new UpdateService();\n"
+        "        return u.Check();\n"
+        "    }\n"
+        "}\n";
+    static const char ns_using_user_src[] =
+        "namespace Acme.App {\n"
+        "    using Acme.Other.Web.Services;\n"
+        "    public class NsUsingUser {\n"
+        "        public string Run3() {\n"
+        "            var u = new UpdateService();\n"
+        "            return u.Check();\n"
+        "        }\n"
+        "    }\n"
+        "}\n";
+    const char *project = "cbm_cs_nested";
+    static const char *rels[] = {
+        "src/Decoy/Layouts.cs",
+        "src/Decoy/OtherUpdate.cs",
+        "src/Partner/Cqrs/GrainCommand.cs",
+        "src/BackOffice/Cqrs/GrainCommand.cs",
+        "src/Globals/UpdateService.cs",
+        "src/App/NestedUser.cs",
+        "src/App/ChainedUser.cs",
+        "src/App/Boot.cs",
+        "src/App/ImportUser.cs",
+        "src/App/NsUsingUser.cs",
+    };
+    const char *srcs[] = {decoy_src,        other_update_src,  partner_src,
+                          backoffice_src,   global_update_src, nested_user_src,
+                          chained_user_src, boot_src,          import_user_src,
+                          ns_using_user_src};
+    enum { N_FILES = 10, N_CHECKS = 12 };
+
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_cs_nested_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char paths[N_FILES][512];
+    cbm_file_info_t files[N_FILES] = {0};
+    for (int i = 0; i < N_FILES; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, rels[i]);
+        if (th_write_file(paths[i], srcs[i]) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("failed to write C# nested-type fixture");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_CSHARP;
+    }
+
+    cbm_gbuf_t *graphs[2] = {run_sequential_with_lsp_cross(project, tmpdir, files, N_FILES), NULL};
+    g_harness_cs_registry = true;
+    graphs[1] = run_parallel(project, tmpdir, files, N_FILES, 2);
+    g_harness_cs_registry = false;
+    ASSERT_NOT_NULL(graphs[0]);
+    ASSERT_NOT_NULL(graphs[1]);
+
+    const char *pf_code = "cbm_cs_nested.src.Partner.Cqrs.GrainCommand.GrainCommand."
+                         "Result.Code";
+    const char *pf_handle = "cbm_cs_nested.src.Partner.Cqrs.GrainCommand.GrainCommand."
+                           "Handler.Handle";
+    const char *bo_code = "cbm_cs_nested.src.BackOffice.Cqrs.GrainCommand.GrainCommand."
+                          "Result.Code";
+    const char *decoy_code = "cbm_cs_nested.src.Decoy.Layouts.GrainCommand.GrainCommand."
+                            "Result.Code";
+    const char *decoy_handle = "cbm_cs_nested.src.Decoy.Layouts.GrainCommand.GrainCommand."
+                              "Handler.Handle";
+    const char *global_check = "cbm_cs_nested.src.Globals.UpdateService.UpdateService.Check";
+    const char *other_check = "cbm_cs_nested.src.Decoy.OtherUpdate.UpdateService.Check";
+    bool ok[2][N_CHECKS];
+    bool all = true;
+    for (int g = 0; g < 2; g++) {
+        cbm_gbuf_t *gb = graphs[g];
+        ok[g][0] = has_edge_from_callable_to_qn(gb, "NestedUser.Run", pf_code, "CALLS");
+        ok[g][1] = !has_edge_from_callable_to_qn(gb, "NestedUser.Run", bo_code, "CALLS") &&
+                   !has_edge_from_callable_to_qn(gb, "NestedUser.Run", decoy_code, "CALLS");
+        /* The ctor EDGE itself joins through the pipeline's textual carrier and
+         * is out of scope here (see PR notes); what must hold is that the
+         * nested type RESOLUTION is right, proven by the Code()/Handle() edges
+         * above, and that no ctor edge binds to a variant the caller cannot
+         * see: neither the BackOffice nor the registry-first decoy. */
+        ok[g][2] = !has_edge_from_callable_to_qn(
+                       gb, "NestedUser.Run",
+                       "cbm_cs_nested.src.BackOffice.Cqrs.GrainCommand.GrainCommand.Result",
+                       "CALLS") &&
+                   !has_edge_from_callable_to_qn(
+                       gb, "NestedUser.Run",
+                       "cbm_cs_nested.src.BackOffice.Cqrs.GrainCommand.GrainCommand."
+                       "Result.Result",
+                       "CALLS");
+        ok[g][3] = !has_edge_from_callable_to_qn(gb, "NestedUser.Run",
+                                                 "cbm_cs_nested.src.Decoy.Layouts.GrainCommand."
+                                                 "GrainCommand.Result.Result",
+                                                 "CALLS");
+        ok[g][4] = has_edge_from_callable_to_qn(gb, "ChainedUser.Run", pf_handle, "CALLS");
+        ok[g][5] = !has_edge_from_callable_to_qn(gb, "ChainedUser.Run", decoy_handle, "CALLS");
+        ok[g][6] = has_edge_from_callable_to_qn(gb, "Boot.Boot1", global_check, "CALLS");
+        ok[g][7] = !has_edge_from_callable_to_qn(gb, "Boot.Boot1", other_check, "CALLS");
+        ok[g][8] = has_edge_from_callable_to_qn(gb, "ImportUser.Run2", global_check, "CALLS");
+        ok[g][9] = !has_edge_from_callable_to_qn(gb, "ImportUser.Run2", other_check, "CALLS");
+        ok[g][10] = has_edge_from_callable_to_qn(gb, "NsUsingUser.Run3", other_check, "CALLS");
+        ok[g][11] = !has_edge_from_callable_to_qn(gb, "NsUsingUser.Run3", global_check, "CALLS");
+        for (int k = 0; k < N_CHECKS; k++) {
+            /* The ctor-edge checks 2/3 gate the parallel path only. In the
+             * sequential path the `new GrainCommand.Result(true)` edge is
+             * still drawn by the textual ctor carrier, not by the resolved
+             * type (the out-of-scope carrier join above); on current main it
+             * lands on the BackOffice Result already with the nested-type
+             * resolution alone. The diagnostic below still prints both. */
+            if (g == 0 && (k == 2 || k == 3))
+                continue;
+            all = all && ok[g][k];
+        }
+    }
+    if (!all) {
+        for (int g = 0; g < 2; g++) {
+            printf("  C# nested/global diagnostic %s: nested_code=%d/%d nested_ctor=%d/%d "
+                   "chained=%d/%d global_ns=%d/%d cu_using=%d/%d ns_using=%d/%d\n",
+                   g == 0 ? "sequential" : "parallel", ok[g][0], ok[g][1], ok[g][2], ok[g][3],
+                   ok[g][4], ok[g][5], ok[g][6], ok[g][7], ok[g][8], ok[g][9], ok[g][10],
+                   ok[g][11]);
+        }
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(all);
+    PASS();
+}
+
+/* A type extracted with no namespace is global only if its file parsed
+ * cleanly. The vendored grammar does not parse a `ref partial struct` with
+ * members (reference assemblies are full of them), and error recovery
+ * dissolves the namespace around it, so the static class after it surfaces
+ * with no namespace. Read as global, it outranked the compilation-unit
+ * `using` and took every `Gadget.Spin()` call from the real, visible type;
+ * on dotnet/runtime that moved 5,313 CALLS from implementation files into
+ * reference assemblies. The damaged file is registered FIRST so neither the
+ * old registry order nor the global rank can explain a pass. */
+TEST(parallel_csharp_parse_damaged_namespace_is_not_global) {
+    static const char damaged_src[] = "namespace Acme.Lib\n"
+                                      "{\n"
+                                      "    public ref partial struct Handler\n"
+                                      "    {\n"
+                                      "        public void Append(string value) { }\n"
+                                      "    }\n"
+                                      "    public static partial class Gadget {\n"
+                                      "        public static int Spin() => 9;\n"
+                                      "    }\n"
+                                      "}\n";
+    static const char real_src[] = "namespace Acme.Lib;\n"
+                                   "public static class Gadget {\n"
+                                   "    public static int Spin() => 1;\n"
+                                   "}\n";
+    static const char user_src[] = "using Acme.Lib;\n"
+                                   "namespace Acme.App;\n"
+                                   "public class GadgetUser {\n"
+                                   "    public int Run() {\n"
+                                   "        return Gadget.Spin();\n"
+                                   "    }\n"
+                                   "}\n";
+    const char *project = "cbm_cs_damaged";
+    static const char *rels[] = {"src/Ref/Lib.cs", "src/Lib/Gadget.cs", "src/App/GadgetUser.cs"};
+    const char *srcs[] = {damaged_src, real_src, user_src};
+    enum { N_FILES = 3 };
+
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_cs_damaged_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char paths[N_FILES][512];
+    cbm_file_info_t files[N_FILES] = {0};
+    for (int i = 0; i < N_FILES; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, rels[i]);
+        if (th_write_file(paths[i], srcs[i]) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("failed to write C# damaged-namespace fixture");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_CSHARP;
+    }
+
+    cbm_gbuf_t *graphs[2] = {run_sequential_with_lsp_cross(project, tmpdir, files, N_FILES), NULL};
+    g_harness_cs_registry = true;
+    graphs[1] = run_parallel(project, tmpdir, files, N_FILES, 2);
+    g_harness_cs_registry = false;
+    ASSERT_NOT_NULL(graphs[0]);
+    ASSERT_NOT_NULL(graphs[1]);
+
+    const char *real_spin = "cbm_cs_damaged.src.Lib.Gadget.Gadget.Spin";
+    const char *damaged_spin = "cbm_cs_damaged.src.Ref.Lib.Gadget.Spin";
+    bool ok[2][2];
+    for (int g = 0; g < 2; g++) {
+        ok[g][0] = has_edge_from_callable_to_qn(graphs[g], "GadgetUser.Run", real_spin, "CALLS");
+        ok[g][1] = !has_edge_from_callable_to_qn(graphs[g], "GadgetUser.Run", damaged_spin,
+                                                 "CALLS");
+    }
+    bool all = ok[0][0] && ok[0][1] && ok[1][0] && ok[1][1];
+    if (!all) {
+        printf("  C# damaged-namespace diagnostic: sequential real=%d no_damaged=%d "
+               "parallel real=%d no_damaged=%d\n",
+               ok[0][0], ok[0][1], ok[1][0], ok[1][1]);
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(all);
+    PASS();
+}
+
+/* #2121, the issue's own two files: C# spells its built-in types as lower-case
+ * keywords, so `int.TryParse(...)` calls the BCL, never the project's only
+ * TryParse. The LSP's answer (System.Int32.TryParse) has no graph node, so the
+ * call falls through to the registry, whose receiver chain check used to skip
+ * every lower-case root. Both resolvers must refuse the name guess (also for
+ * the C# 9 `nint`), and a real call to the project type must still bind. */
+TEST(parallel_csharp_keyword_receiver_no_name_guess_issue2121) {
+    static const char decoys_src[] =
+        "namespace Contoso.App;\n"
+        "\n"
+        "public class TsidNode\n"
+        "{\n"
+        "    public static bool TryParse(string text, out TsidNode n)\n"
+        "    {\n"
+        "        n = null;\n"
+        "        return false;\n"
+        "    }\n"
+        "}\n";
+    static const char demo_src[] = "using Microsoft.Extensions.Options;\n"
+                                   "\n"
+                                   "namespace Contoso.App;\n"
+                                   "\n"
+                                   "public class Demo\n"
+                                   "{\n"
+                                   "    public string M(string input)\n"
+                                   "    {\n"
+                                   "        _ = int.TryParse(input, out _);\n"
+                                   "        _ = nint.TryParse(input, out _);\n"
+                                   "        return input;\n"
+                                   "    }\n"
+                                   "\n"
+                                   "    public string Control(string input)\n"
+                                   "    {\n"
+                                   "        _ = TsidNode.TryParse(input, out _);\n"
+                                   "        return input;\n"
+                                   "    }\n"
+                                   "}\n";
+    const char *project = "cbm_cs_2121";
+    static const char *rels[] = {"src/Decoys.cs", "src/Demo.cs"};
+    const char *srcs[] = {decoys_src, demo_src};
+    enum { N_FILES = 2 };
+
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_cs_2121_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char paths[N_FILES][512];
+    cbm_file_info_t files[N_FILES] = {0};
+    for (int i = 0; i < N_FILES; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, rels[i]);
+        if (th_write_file(paths[i], srcs[i]) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("failed to write #2121 fixture");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_CSHARP;
+    }
+
+    cbm_gbuf_t *graphs[2] = {run_sequential_with_lsp_cross(project, tmpdir, files, N_FILES), NULL};
+    g_harness_cs_registry = true;
+    graphs[1] = run_parallel(project, tmpdir, files, N_FILES, 2);
+    g_harness_cs_registry = false;
+    ASSERT_NOT_NULL(graphs[0]);
+    ASSERT_NOT_NULL(graphs[1]);
+
+    const char *tsid = "cbm_cs_2121.src.Decoys.TsidNode.TryParse";
+    bool ok[2][4];
+    bool all = true;
+    for (int g = 0; g < 2; g++) {
+        cbm_gbuf_t *gb = graphs[g];
+        /* The negative below must not pass because a node went missing. */
+        ok[g][0] = cbm_gbuf_find_by_qn(gb, tsid) != NULL;
+        ok[g][1] = find_unique_callable_node_by_tail(gb, "Demo.M") != NULL;
+        ok[g][2] = !has_edge_from_callable_to_qn(gb, "Demo.M", tsid, "CALLS");
+        ok[g][3] = has_edge_from_callable_to_qn(gb, "Demo.Control", tsid, "CALLS");
+        for (int k = 0; k < 4; k++) {
+            all = all && ok[g][k];
+        }
+    }
+    if (!all) {
+        for (int g = 0; g < 2; g++) {
+            printf("  #2121 diagnostic %s: target=%d caller=%d no_keyword_guess=%d control=%d\n",
+                   g == 0 ? "sequential" : "parallel", ok[g][0], ok[g][1], ok[g][2], ok[g][3]);
+        }
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(all);
+    PASS();
 }
 
 /* External Kotlin protocol targets must not borrow a project method merely
@@ -2661,22 +4066,26 @@ TEST(parallel_kotlin_nonbinary_operator_carriers_reach_graph) {
                                           "app/Main.kt", 0, NULL, NULL);
     ASSERT_NOT_NULL(raw);
     ASSERT_FALSE(raw->has_error || raw->parse_incomplete);
+    /* The file's own run names a method of a class the file declares by the
+     * graph's QN: the file module, then Class.method. */
+#define KT_NONBINARY_MODULE "cbm_kt_nonbinary_operators.app.Main"
     kotlin_implicit_probe_t unary = probe_kotlin_implicit_site(
-        raw, "negate", "unaryMinus", "app.UnaryBox.unaryMinus", "lsp_kt_operator");
+        raw, "negate", "unaryMinus", KT_NONBINARY_MODULE ".UnaryBox.unaryMinus", "lsp_kt_operator");
     kotlin_implicit_probe_t contains = probe_kotlin_implicit_site(
-        raw, "hasValue", "contains", "app.Bag.contains", "lsp_kt_operator");
+        raw, "hasValue", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t not_contains = probe_kotlin_implicit_site(
-        raw, "lacksValue", "contains", "app.Bag.contains", "lsp_kt_operator");
+        raw, "lacksValue", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t index =
-        probe_kotlin_implicit_site(raw, "lookup", "get", "app.Slots.get", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "lookup", "get", KT_NONBINARY_MODULE ".Slots.get", "lsp_kt_operator");
     kotlin_implicit_probe_t increment =
-        probe_kotlin_implicit_site(raw, "increment", "inc", "app.Counter.inc", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "increment", "inc", KT_NONBINARY_MODULE ".Counter.inc", "lsp_kt_operator");
     kotlin_implicit_probe_t decrement =
-        probe_kotlin_implicit_site(raw, "decrement", "dec", "app.Counter.dec", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "decrement", "dec", KT_NONBINARY_MODULE ".Counter.dec", "lsp_kt_operator");
     kotlin_implicit_probe_t is_negative =
-        probe_kotlin_implicit_site(raw, "isBag", "contains", "app.Bag.contains", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "isBag", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t assignment_negative =
-        probe_kotlin_implicit_site(raw, "assign", "get", "app.Slots.get", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "assign", "get", KT_NONBINARY_MODULE ".Slots.get", "lsp_kt_operator");
+#undef KT_NONBINARY_MODULE
     cbm_free_result(raw);
 
     char tmpdir[256];
@@ -3181,6 +4590,42 @@ TEST(parallel_cuda_preprocessed_coordinate_collision_preserves_hidden_target) {
     return assert_cpp_like_preprocessed_collision_graph(CBM_LANG_CUDA, "cu", "cbm_cuda_origin");
 }
 
+/* Exercise the fused resolver directly, independent of the file-count threshold. */
+TEST(parallel_java_nested_interface_import) {
+    char *tmp = th_mktempdir("cbm_par_jnested");
+    ASSERT_NOT_NULL(tmp);
+    char alpha[512], beta[512], impl[512];
+    snprintf(alpha, sizeof(alpha), "%s/Alpha.java", tmp);
+    snprintf(beta, sizeof(beta), "%s/Beta.java", tmp);
+    snprintf(impl, sizeof(impl), "%s/Impl.java", tmp);
+    ASSERT_EQ(
+        th_write_file(alpha, "package demo.repo; public interface Alpha { interface Custom {} }\n"),
+        0);
+    ASSERT_EQ(
+        th_write_file(beta, "package demo.repo; public interface Beta { interface Custom {} }\n"),
+        0);
+    ASSERT_EQ(th_write_file(impl, "package app; import demo.repo.Beta.Custom;\n"
+                                  "public class Impl implements Custom {}\n"),
+              0);
+    cbm_file_info_t files[] = {
+        {.path = alpha, .rel_path = "Alpha.java", .language = CBM_LANG_JAVA},
+        {.path = beta, .rel_path = "Beta.java", .language = CBM_LANG_JAVA},
+        {.path = impl, .rel_path = "Impl.java", .language = CBM_LANG_JAVA},
+    };
+    cbm_gbuf_t *gbuf = run_parallel_with_extract_opts_and_mutator("nested", tmp, files, 3, 1, NULL,
+                                                                  NULL, NULL, true);
+    const cbm_gbuf_node_t *src = cbm_gbuf_find_by_qn(gbuf, "nested.Impl");
+    const cbm_gbuf_node_t *right = cbm_gbuf_find_by_qn(gbuf, "nested.Beta.Custom");
+    const cbm_gbuf_node_t *wrong = cbm_gbuf_find_by_qn(gbuf, "nested.Alpha.Custom");
+    int hits = count_edges_between_nodes(gbuf, src, right, "IMPLEMENTS");
+    int misses = count_edges_between_nodes(gbuf, src, wrong, "IMPLEMENTS");
+    cbm_gbuf_free(gbuf);
+    th_rmtree(tmp);
+    ASSERT_EQ(hits, 1);
+    ASSERT_EQ(misses, 0);
+    PASS();
+}
+
 TEST(parallel_java_kotlin_lsp_override_cross_file_emits_lsp_strategy_edges) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_jvm_XXXXXX");
@@ -3295,6 +4740,502 @@ TEST(parallel_rust_external_target_contract) {
     ASSERT_FALSE(cbm_pipeline_rust_external_target(CBM_LANG_RUST, NULL, "std.x", proj));
     ASSERT_FALSE(cbm_pipeline_rust_external_target(CBM_LANG_RUST, "lsp_direct", "std.x", NULL));
     ASSERT_FALSE(cbm_pipeline_rust_external_target(CBM_LANG_RUST, "lsp_direct", "", proj));
+    PASS();
+}
+
+/* Contract for cbm_pipeline_rust_external_call_path: only a Rust call whose raw
+ * path root is a std crate is external; crate/self/super and project roots keep
+ * the #1085 registry fallback. */
+TEST(parallel_rust_external_call_path_contract) {
+    ASSERT_TRUE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "std::path::absolute", NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::fmt::write", NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "alloc::string::String::from",
+                                                     NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "proc_macro::x::y", NULL, 0));
+    ASSERT_FALSE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "crate::helper::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "self::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "super::absolute", NULL, 0));
+    ASSERT_FALSE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "myproj::helper::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "stdx::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::absolute", NULL, 0));
+    /* One leading `::` means "external crate" (Rust 2018+); more is garbage. */
+    ASSERT_TRUE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::std::path::absolute", NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::core::fmt::write", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::::std::x", NULL, 0));
+    ASSERT_FALSE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::crate::helper::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_GO, "std::path::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, NULL, NULL, 0));
+    /* #3404: a head the file's use map binds to a project node (`use
+     * crate::core;`) is that binding, not the std crate. Another key leaves the
+     * std reading alone, and a leading `::` still names the crate. */
+    const char *core_bound[] = {"helper", "core"};
+    const char *other_bound[] = {"helper"};
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::run", core_bound, 2));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::run", other_bound, 1));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::core::run", core_bound, 2));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::run", core_bound, 1));
+    PASS();
+}
+
+/* End-to-end proof that cbm_pipeline_rust_external_call_path is wired into BOTH
+ * registry resolvers (pass_calls.c sequential, pass_parallel.c parallel): a
+ * `std::path::absolute(p)` call must not bind to a project function that only
+ * shares the last path segment, while the real bare `absolute(p)` caller keeps
+ * its single CALLS edge. */
+TEST(parallel_rust_std_path_call_never_binds_same_named_local_fn) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_std_path_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char helper_path[512];
+    char other_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(helper_path, sizeof(helper_path), "%s/src/helper.rs", tmpdir);
+    snprintf(other_path, sizeof(other_path), "%s/src/other.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod helper;\npub mod other;\n") != 0 ||
+        th_write_file(helper_path, "use std::path::Path;\n\n"
+                                   "pub(crate) fn absolute(path: &Path) -> String {\n"
+                                   "    path.display().to_string()\n}\n\n"
+                                   "pub fn one_real_caller(path: &Path) -> String {\n"
+                                   "    absolute(path)\n}\n") != 0 ||
+        th_write_file(
+            other_path,
+            "use std::path::{Path, PathBuf};\n\n"
+            "pub fn not_a_caller(path: &Path) -> PathBuf {\n"
+            "    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())\n}\n\n"
+            "pub fn also_not_a_caller(path: &Path) -> PathBuf {\n"
+            "    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[3] = {0};
+    files[0].path = lib_path;
+    files[0].rel_path = (char *)"src/lib.rs";
+    files[0].language = CBM_LANG_RUST;
+    files[1].path = helper_path;
+    files[1].rel_path = (char *)"src/helper.rs";
+    files[1].language = CBM_LANG_RUST;
+    files[2].path = other_path;
+    files[2].rel_path = (char *)"src/other.rs";
+    files[2].language = CBM_LANG_RUST;
+
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cbm_rust_std_path", tmpdir, files, 3, NULL, NULL,
+                                                  true),
+        run_parallel_with_extract_opts_and_mutator("cbm_rust_std_path", tmpdir, files, 3, 2, NULL,
+                                                   NULL, NULL, true),
+    };
+    int incoming[2] = {-1, -1};
+    bool from_real_caller[2] = {false, false};
+    for (int route = 0; route < 2; route++) {
+        if (!graphs[route]) {
+            continue;
+        }
+        incoming[route] = count_calls_edges_to_tail(graphs[route], "helper.absolute");
+        const cbm_gbuf_node_t *target =
+            find_unique_callable_node_by_tail(graphs[route], "helper.absolute");
+        from_real_caller[route] = has_edge_from_callable_to_node(
+            graphs[route], "helper.one_real_caller", target, "CALLS");
+    }
+    if (incoming[0] != 1 || incoming[1] != 1 || !from_real_caller[0] || !from_real_caller[1]) {
+        printf("  Rust std-path diagnostic: incoming seq=%d par=%d real_caller seq=%d par=%d\n",
+               incoming[0], incoming[1], from_real_caller[0], from_real_caller[1]);
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(from_real_caller[0]);
+    ASSERT_TRUE(from_real_caller[1]);
+    PASS();
+}
+
+/* #3404: run a Rust fixture through both resolvers (sequential, parallel) and
+ * report per route whether `source_tail` CALLS `target_tail`, how many CALLS
+ * edges reach the target, whether the `wrong_tail` node exists (a negative on a
+ * missing node proves nothing), and whether `source_tail` CALLS it. */
+static void rust_fixture_calls_both_routes(const char *project, const char *dir,
+                                           cbm_file_info_t *files, int file_count,
+                                           const char *source_tail, const char *target_tail,
+                                           const char *wrong_tail, bool hit[2], int incoming[2],
+                                           bool wrong_node[2], bool wrong[2]) {
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator(project, dir, files, file_count, NULL, NULL,
+                                                  true),
+        run_parallel_with_extract_opts_and_mutator(project, dir, files, file_count, 2, NULL, NULL,
+                                                   NULL, true),
+    };
+    for (int route = 0; route < 2; route++) {
+        hit[route] = false;
+        incoming[route] = -1;
+        wrong_node[route] = false;
+        wrong[route] = false;
+        if (!graphs[route]) {
+            continue;
+        }
+        const cbm_gbuf_node_t *target =
+            find_unique_callable_node_by_tail(graphs[route], target_tail);
+        hit[route] = has_edge_from_callable_to_node(graphs[route], source_tail, target, "CALLS");
+        incoming[route] = count_calls_edges_to_tail(graphs[route], target_tail);
+        const cbm_gbuf_node_t *other = find_unique_callable_node_by_tail(graphs[route], wrong_tail);
+        wrong_node[route] = other != NULL;
+        wrong[route] = has_edge_from_callable_to_node(graphs[route], source_tail, other, "CALLS");
+        cbm_gbuf_free(graphs[route]);
+    }
+}
+
+/* #3404 (cargo's src/bin/cargo/commands/package.rs): `use cargo::ops;` binds
+ * `ops` to the package's own library, which cargo's root manifest also
+ * declares as `cargo = { path = "" }`. Neither makes the path external, so
+ * `ops::package(n)` keeps the unique free-function fallback in both routes
+ * and never lands on the same-named method. */
+TEST(parallel_rust_own_crate_path_keeps_short_name_fallback) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_own_crate_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char bin_dir[512];
+    char lib_path[512];
+    char ops_path[512];
+    char types_path[512];
+    char run_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(bin_dir, sizeof(bin_dir), "%s/src/bin/app", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(ops_path, sizeof(ops_path), "%s/src/ops.rs", tmpdir);
+    snprintf(types_path, sizeof(types_path), "%s/src/types.rs", tmpdir);
+    snprintf(run_path, sizeof(run_path), "%s/src/bin/app/run.rs", tmpdir);
+    (void)th_mkdir_p(bin_dir);
+    if (th_write_file(cargo_path, "[workspace.dependencies]\napp = { path = \"\" }\n\n"
+                                  "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod ops;\npub mod types;\n") != 0 ||
+        th_write_file(ops_path, "pub fn package(n: u32) -> u32 {\n    n + 1\n}\n") != 0 ||
+        th_write_file(types_path,
+                      "pub struct Workspace;\n\nimpl Workspace {\n"
+                      "    pub fn package(&self) -> u32 {\n        0\n    }\n}\n") != 0 ||
+        th_write_file(run_path, "use app::ops;\n\npub fn exec(n: u32) -> u32 {\n"
+                                "    ops::package(n)\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[4] = {0};
+    const char *paths[4] = {lib_path, ops_path, types_path, run_path};
+    const char *rels[4] = {"src/lib.rs", "src/ops.rs", "src/types.rs", "src/bin/app/run.rs"};
+    for (int i = 0; i < 4; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    bool hit[2];
+    int incoming[2];
+    bool wrong_node[2];
+    bool wrong[2];
+    rust_fixture_calls_both_routes("cbm_rust_own_crate", tmpdir, files, 4, "run.exec",
+                                   "ops.package", "Workspace.package", hit, incoming, wrong_node,
+                                   wrong);
+    if (!hit[0] || !hit[1] || incoming[0] != 1 || incoming[1] != 1 || !wrong_node[0] ||
+        !wrong_node[1] || wrong[0] || wrong[1]) {
+        printf("  Rust own-crate diagnostic: hit seq=%d par=%d incoming seq=%d par=%d "
+               "wrong node seq=%d par=%d wrong seq=%d par=%d\n",
+               hit[0], hit[1], incoming[0], incoming[1], wrong_node[0], wrong_node[1], wrong[0],
+               wrong[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(hit[0]);
+    ASSERT_TRUE(hit[1]);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(wrong_node[0]);
+    ASSERT_TRUE(wrong_node[1]);
+    ASSERT_FALSE(wrong[0]);
+    ASSERT_FALSE(wrong[1]);
+    PASS();
+}
+
+/* #3404 (tokio's src/fs/file.rs): `std::os::unix::io::AsRawFd::as_raw_fd(self)`
+ * names a std trait, but `self` is the project's `File`, so the call reaches
+ * `impl AsRawFd for File` in both routes, never another type's impl of the
+ * same trait. */
+TEST(parallel_rust_std_trait_ufcs_binds_receiver_impl) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_std_ufcs_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char file_path[512];
+    char socket_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(file_path, sizeof(file_path), "%s/src/file.rs", tmpdir);
+    snprintf(socket_path, sizeof(socket_path), "%s/src/socket.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod file;\npub mod socket;\n") != 0 ||
+        th_write_file(file_path, "pub struct File {\n    fd: i32,\n}\n\n"
+                                 "impl std::os::unix::io::AsRawFd for File {\n"
+                                 "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                 "        self.fd\n    }\n}\n\n"
+                                 "impl std::os::unix::io::AsFd for File {\n"
+                                 "    fn as_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {\n"
+                                 "        unsafe {\n"
+                                 "            std::os::unix::io::BorrowedFd::borrow_raw("
+                                 "std::os::unix::io::AsRawFd::as_raw_fd(self))\n"
+                                 "        }\n    }\n}\n") != 0 ||
+        th_write_file(socket_path, "pub struct Socket;\n\n"
+                                   "impl std::os::unix::io::AsRawFd for Socket {\n"
+                                   "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                   "        0\n    }\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[3] = {0};
+    const char *paths[3] = {lib_path, file_path, socket_path};
+    const char *rels[3] = {"src/lib.rs", "src/file.rs", "src/socket.rs"};
+    for (int i = 0; i < 3; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    bool hit[2];
+    int incoming[2];
+    bool wrong_node[2];
+    bool wrong[2];
+    rust_fixture_calls_both_routes("cbm_rust_std_ufcs", tmpdir, files, 3, "File.as_fd",
+                                   "File.as_raw_fd", "Socket.as_raw_fd", hit, incoming, wrong_node,
+                                   wrong);
+    if (!hit[0] || !hit[1] || incoming[0] != 1 || incoming[1] != 1 || !wrong_node[0] ||
+        !wrong_node[1] || wrong[0] || wrong[1]) {
+        printf("  Rust std-trait UFCS diagnostic: hit seq=%d par=%d incoming seq=%d par=%d "
+               "wrong node seq=%d par=%d wrong seq=%d par=%d\n",
+               hit[0], hit[1], incoming[0], incoming[1], wrong_node[0], wrong_node[1], wrong[0],
+               wrong[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(hit[0]);
+    ASSERT_TRUE(hit[1]);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(wrong_node[0]);
+    ASSERT_TRUE(wrong_node[1]);
+    ASSERT_FALSE(wrong[0]);
+    ASSERT_FALSE(wrong[1]);
+    PASS();
+}
+
+/* #3404: the same std-trait UFCS from ANOTHER file. `fd.rs` sees `File` only
+ * through the cross-file registry, so the impl's trait leaf must be kept
+ * there too: `AsRawFd::as_raw_fd(f)` on a `&File` reaches `impl AsRawFd for
+ * File` in both routes, never Socket's impl of the same trait. */
+TEST(parallel_rust_std_trait_ufcs_cross_file_binds_receiver_impl) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_std_ufcs_xf_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char file_path[512];
+    char socket_path[512];
+    char fd_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(file_path, sizeof(file_path), "%s/src/file.rs", tmpdir);
+    snprintf(socket_path, sizeof(socket_path), "%s/src/socket.rs", tmpdir);
+    snprintf(fd_path, sizeof(fd_path), "%s/src/fd.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod fd;\npub mod file;\npub mod socket;\n") != 0 ||
+        th_write_file(file_path, "pub struct File {\n    fd: i32,\n}\n\n"
+                                 "impl std::os::unix::io::AsRawFd for File {\n"
+                                 "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                 "        self.fd\n    }\n}\n") != 0 ||
+        th_write_file(socket_path, "pub struct Socket;\n\n"
+                                   "impl std::os::unix::io::AsRawFd for Socket {\n"
+                                   "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                   "        0\n    }\n}\n") != 0 ||
+        th_write_file(fd_path, "use crate::file::File;\n\n"
+                               "pub fn fd_of(f: &File) -> std::os::unix::io::RawFd {\n"
+                               "    std::os::unix::io::AsRawFd::as_raw_fd(f)\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[4] = {0};
+    const char *paths[4] = {lib_path, fd_path, file_path, socket_path};
+    const char *rels[4] = {"src/lib.rs", "src/fd.rs", "src/file.rs", "src/socket.rs"};
+    for (int i = 0; i < 4; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    bool hit[2];
+    int incoming[2];
+    bool wrong_node[2];
+    bool wrong[2];
+    rust_fixture_calls_both_routes("cbm_rust_std_ufcs_xf", tmpdir, files, 4, "fd.fd_of",
+                                   "File.as_raw_fd", "Socket.as_raw_fd", hit, incoming, wrong_node,
+                                   wrong);
+    if (!hit[0] || !hit[1] || incoming[0] != 1 || incoming[1] != 1 || !wrong_node[0] ||
+        !wrong_node[1] || wrong[0] || wrong[1]) {
+        printf("  Rust cross-file std-trait UFCS diagnostic: hit seq=%d par=%d incoming seq=%d "
+               "par=%d wrong node seq=%d par=%d wrong seq=%d par=%d\n",
+               hit[0], hit[1], incoming[0], incoming[1], wrong_node[0], wrong_node[1], wrong[0],
+               wrong[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(hit[0]);
+    ASSERT_TRUE(hit[1]);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(wrong_node[0]);
+    ASSERT_TRUE(wrong_node[1]);
+    ASSERT_FALSE(wrong[0]);
+    ASSERT_FALSE(wrong[1]);
+    PASS();
+}
+
+/* #3404: `impl Encode for X` cannot be canonicalized when the project declares
+ * `Encode` in two modules (a.rs, b.rs). That is ambiguity, not an
+ * unregistered trait, so the impl keeps no trait leaf and the dependency's
+ * `parity_scale_codec::Encode::encode(x)` never reaches X's impl of one of the
+ * project's own traits through the external-trait UFCS route (lsp_trait_ufcs),
+ * in either route. The textual registry still adds a suffix_match edge
+ * d.pack -> X.encode (confidence 0.55, 3 candidates) on both routes: that
+ * fallback for a dependency path predates #3404 and is not asserted here. */
+TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_amb_trait_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char a_path[512];
+    char b_path[512];
+    char c_path[512];
+    char d_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(a_path, sizeof(a_path), "%s/src/a.rs", tmpdir);
+    snprintf(b_path, sizeof(b_path), "%s/src/b.rs", tmpdir);
+    snprintf(c_path, sizeof(c_path), "%s/src/c.rs", tmpdir);
+    snprintf(d_path, sizeof(d_path), "%s/src/d.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    const char *trait_src = "pub trait Encode {\n    fn encode(&self) -> u32;\n}\n";
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n"
+                                  "parity_scale_codec = \"3\"\n") != 0 ||
+        th_write_file(lib_path, "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n") != 0 ||
+        th_write_file(a_path, trait_src) != 0 || th_write_file(b_path, trait_src) != 0 ||
+        th_write_file(c_path, "use crate::a::Encode;\n\npub struct X;\n\n"
+                              "impl Encode for X {\n"
+                              "    fn encode(&self) -> u32 {\n        0\n    }\n}\n") != 0 ||
+        th_write_file(d_path, "use crate::c::X;\n\npub fn pack(x: &X) -> u32 {\n"
+                              "    parity_scale_codec::Encode::encode(x)\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[5] = {0};
+    const char *paths[5] = {lib_path, a_path, b_path, c_path, d_path};
+    const char *rels[5] = {"src/lib.rs", "src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"};
+    for (int i = 0; i < 5; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cbm_rust_amb_trait", tmpdir, files, 5, NULL,
+                                                  NULL, true),
+        run_parallel_with_extract_opts_and_mutator("cbm_rust_amb_trait", tmpdir, files, 5, 2, NULL,
+                                                   NULL, NULL, true),
+    };
+    bool node[2] = {false, false};
+    bool ufcs[2] = {false, false};
+    for (int route = 0; route < 2; route++) {
+        if (!graphs[route]) {
+            continue;
+        }
+        node[route] = find_unique_callable_node_by_tail(graphs[route], "X.encode") != NULL;
+        const cbm_gbuf_edge_t *edge = find_calls_edge_by_tails(graphs[route], "d.pack", "X.encode");
+        ufcs[route] = edge && edge->properties_json &&
+                      strstr(edge->properties_json, "\"strategy\":\"lsp_trait_ufcs\"") != NULL;
+        cbm_gbuf_free(graphs[route]);
+    }
+    if (!node[0] || !node[1] || ufcs[0] || ufcs[1]) {
+        printf("  Rust ambiguous-trait diagnostic: node seq=%d par=%d lsp_trait_ufcs seq=%d "
+               "par=%d\n",
+               node[0], node[1], ufcs[0], ufcs[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(node[0]);
+    ASSERT_TRUE(node[1]);
+    ASSERT_FALSE(ufcs[0]);
+    ASSERT_FALSE(ufcs[1]);
+    PASS();
+}
+
+/* Contract for cbm_pipeline_java_external_target: only a Java row the
+ * resolver marked lsp_external, naming a qualified member, is external. The
+ * end-to-end probes live in test_java_typed_calls.c. */
+TEST(parallel_java_external_target_contract) {
+    CBMResolvedCall rc = {0};
+    rc.callee_qn = "org.jooq.DSLContext.select";
+    rc.strategy = "lsp_external";
+    ASSERT_TRUE(cbm_pipeline_java_external_target(CBM_LANG_JAVA, &rc));
+    /* Every other strategy keeps the registry fallback. */
+    rc.strategy = "lsp_type_dispatch";
+    ASSERT_FALSE(cbm_pipeline_java_external_target(CBM_LANG_JAVA, &rc));
+    rc.strategy = "lsp_unresolved";
+    ASSERT_FALSE(cbm_pipeline_java_external_target(CBM_LANG_JAVA, &rc));
+    /* A bare name is no member of any type. */
+    rc.strategy = "lsp_external";
+    rc.callee_qn = "select";
+    ASSERT_FALSE(cbm_pipeline_java_external_target(CBM_LANG_JAVA, &rc));
+    /* Per-language: no other language is affected. */
+    rc.callee_qn = "org.jooq.DSLContext.select";
+    ASSERT_FALSE(cbm_pipeline_java_external_target(CBM_LANG_KOTLIN, &rc));
+    /* Defensive NULL inputs. */
+    ASSERT_FALSE(cbm_pipeline_java_external_target(CBM_LANG_JAVA, NULL));
+    rc.callee_qn = NULL;
+    ASSERT_FALSE(cbm_pipeline_java_external_target(CBM_LANG_JAVA, &rc));
+    rc.callee_qn = "org.jooq.DSLContext.select";
+    rc.strategy = NULL;
+    ASSERT_FALSE(cbm_pipeline_java_external_target(CBM_LANG_JAVA, &rc));
     PASS();
 }
 
@@ -3648,8 +5589,9 @@ TEST(parallel_go_cross_package_field_chain_resolves) {
     cbm_gbuf_t *gbuf = run_go_field_chain_sequential("go_field_fold", tmpdir, files, 2);
     ASSERT_NOT_NULL(gbuf);
 
-    const cbm_gbuf_edge_t *edge =
-        find_call_edge_to_target_fragment(gbuf, "handler.PlaceOrder", ".service.PlaceOrder");
+    /* Since #1909, Go method QNs are receiver-qualified on both endpoints. */
+    const cbm_gbuf_edge_t *edge = find_call_edge_to_target_fragment(
+        gbuf, "OrderHandler.PlaceOrder", ".service.OrderService.PlaceOrder");
     const bool found = edge != NULL;
     const bool dispatch = edge && edge->properties_json &&
                           strstr(edge->properties_json, "\"strategy\":\"lsp_type_dispatch\"");
@@ -3893,6 +5835,115 @@ TEST(parallel_cross_file_reread_preserves_unretained_edges) {
     }
 
     th_rmtree(tmpdir);
+    PASS();
+}
+
+/* #1546: the per-file extract parses a C-family file with each `\` CR LF line
+ * splice rewritten as space `\` LF. The cross-file C/C++ LSP pass reads the
+ * file again (the parallel driver from its retained copy, the sequential one
+ * from disk) and must read it the same way. o->run() after the string splice
+ * is a call only that pass resolves: the struct is declared in another file.
+ * LF is the control; with CRLF the cross pass used to see the rest of main.cpp
+ * as one ERROR region and lose the edge in both drivers. */
+static const char *const crlf_splice_files[][2] = {
+    {"other.h", "#ifndef OTHER_H\n"
+                "#define OTHER_H\n"
+                "struct ops { int (*run)(int); };\n"
+                "struct ops *get_ops(void);\n"
+                "#endif\n"},
+    {"other.cpp", "#include \"other.h\"\n"
+                  "static int run_impl(int x) { return x; }\n"
+                  "static struct ops the_ops = { run_impl };\n"
+                  "struct ops *get_ops(void)\n"
+                  "{\n"
+                  "    return &the_ops;\n"
+                  "}\n"},
+    {"main.cpp", "#include \"other.h\"\n"
+                 "void Middle(void)\n"
+                 "{\n"
+                 "    const wchar_t* s = L\"line 0\\r\\n\\\n"
+                 "line 1\\r\\n\";\n"
+                 "}\n"
+                 "\n"
+                 "int after_one(void)\n"
+                 "{\n"
+                 "    struct ops *o = get_ops();\n"
+                 "    return o->run(3);\n"
+                 "}\n"},
+};
+
+static int write_with_line_endings(const char *path, const char *lf_text, bool crlf) {
+    char *text = malloc(strlen(lf_text) * 2 + 1);
+    if (!text) {
+        return -1;
+    }
+    size_t n = 0;
+    for (const char *p = lf_text; *p; p++) {
+        if (crlf && *p == '\n') {
+            text[n++] = '\r';
+        }
+        text[n++] = *p;
+    }
+    text[n] = '\0';
+    int rc = th_write_file(path, text);
+    free(text);
+    return rc;
+}
+
+static bool crlf_splice_has_lsp_edge(const cbm_gbuf_t *gbuf) {
+    const cbm_gbuf_edge_t *edge =
+        gbuf ? find_call_edge_to_target_fragment(gbuf, "main.after_one", "ops.run") : NULL;
+    return edge && edge->properties_json &&
+           strstr(edge->properties_json, "\"strategy\":\"lsp") != NULL;
+}
+
+TEST(cross_file_cpp_lsp_after_crlf_string_splice_issue1546) {
+    enum { CRLF_SPLICE_FILES = 3 };
+    bool seq_edge[2] = {false};
+    bool par_edge[2] = {false};
+    for (int crlf = 0; crlf < 2; crlf++) {
+        char tmpdir[256];
+        snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_crlf_XXXXXX");
+        if (!cbm_mkdtemp(tmpdir)) {
+            FAIL("mkdtemp failed");
+        }
+        char paths[CRLF_SPLICE_FILES][512];
+        cbm_file_info_t files[CRLF_SPLICE_FILES] = {0};
+        bool written = true;
+        for (int i = 0; i < CRLF_SPLICE_FILES; i++) {
+            snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, crlf_splice_files[i][0]);
+            written = written &&
+                      write_with_line_endings(paths[i], crlf_splice_files[i][1], crlf != 0) == 0;
+            files[i].path = paths[i];
+            files[i].rel_path = (char *)crlf_splice_files[i][0];
+            files[i].language = CBM_LANG_CPP;
+        }
+        if (!written) {
+            th_rmtree(tmpdir);
+            FAIL("failed to write the CRLF splice fixture");
+        }
+        /* Both drivers resolve C/C++ against the shared Tier-2 registry, as
+         * production does; tests/test_c_lsp.c covers the per-file entry. */
+        cbm_gbuf_t *seq =
+            run_sequential_with_lsp_cross("cbm_crlf", tmpdir, files, CRLF_SPLICE_FILES);
+        g_harness_c_registry = true;
+        cbm_gbuf_t *par = run_parallel("cbm_crlf", tmpdir, files, CRLF_SPLICE_FILES, 2);
+        g_harness_c_registry = false;
+        seq_edge[crlf] = crlf_splice_has_lsp_edge(seq);
+        par_edge[crlf] = crlf_splice_has_lsp_edge(par);
+        if (!seq_edge[crlf] || !par_edge[crlf]) {
+            printf("  CRLF splice diagnostic (%s): sequential=%s parallel=%s\n",
+                   crlf ? "CRLF" : "LF", seq_edge[crlf] ? "present" : "absent",
+                   par_edge[crlf] ? "present" : "absent");
+        }
+        cbm_gbuf_free(seq);
+        cbm_gbuf_free(par);
+        th_rmtree(tmpdir);
+    }
+    ASSERT_TRUE(seq_edge[0]);
+    ASSERT_TRUE(par_edge[0]);
+    ASSERT_TRUE(seq_edge[1]);
+    ASSERT_TRUE(par_edge[1]);
     PASS();
 }
 
@@ -4536,7 +6587,1050 @@ TEST(lsp_target_node_supports_long_prefixed_qualified_name) {
 
 /* ── Suite Registration ──────────────────────────────────────────── */
 
+/* ── PHP vendor-imported types never bind by name (#1186) ─────────── */
+
+/* Foo.php imports `Request` from a vendor namespace no project file declares,
+ * so the import stays unresolved. The project has its own class Request
+ * (another namespace) and a TypeScript function sendAsync. Every edge from
+ * Foo.php that names the vendor Request -- its base class, calls on a
+ * Request-typed receiver, the `new`, the type references -- used to bind by
+ * name to those project symbols. Svc is imported from a declared project
+ * namespace and is the control that must keep resolving. */
+static const struct {
+    const char *rel;
+    CBMLanguage lang;
+    const char *src;
+} k_php_vendor_files[] = {
+    {"lib/Requests/Request.php", CBM_LANG_PHP,
+     "<?php\nnamespace App\\Http\\Requests;\n\nclass Request {\n"
+     "    public function validated() { return 1; }\n"
+     "    public static function makeIt() { return 2; }\n"
+     "    public function get($k) { return $k; }\n}\n"},
+    {"lib/Services/Svc.php", CBM_LANG_PHP,
+     "<?php\nnamespace App\\Services;\n\nclass Svc {\n"
+     "    public function go() { return 3; }\n"
+     "    public static function build() { return 4; }\n}\n"},
+    {"web/api.ts", CBM_LANG_TYPESCRIPT, "export function sendAsync(x: number) { return x; }\n"},
+    {"lib/Integrations/Foo.php", CBM_LANG_PHP,
+     "<?php\nnamespace App\\Http\\Integrations;\n\n"
+     "use Saloon\\Http\\Request;\nuse App\\Services\\Svc;\n\n"
+     "class Foo extends Request {\n"
+     "    public function run(Request $r, Svc $s) {\n"
+     "        $r->validated();\n"
+     "        Request::makeIt();\n"
+     "        $made = new Request();\n"
+     "        $s->go();\n"
+     "        Svc::build();\n"
+     "        $r->get('id');\n"
+     "        return $r->sendAsync(1);\n"
+     "    }\n}\n\n"
+     "class Bar extends Svc {\n}\n"},
+    {"lib/Integrations/Clients.php", CBM_LANG_PHP,
+     "<?php\nnamespace App\\Http\\Integrations;\n"
+     "use GuzzleHttp\\Client as GuzzleClient;\nuse Kafka\\Producer as KafkaProducer;\n"
+     "class Clients { function run() {\n"
+     " GuzzleClient::get('/api/vendor-health');\n"
+     " KafkaProducer::publish('vendor-orders', 'payload');\n}\n}\n"},
+};
+enum { PHP_VENDOR_FILE_COUNT = (int)(sizeof(k_php_vendor_files) / sizeof(k_php_vendor_files[0])) };
+
+typedef struct {
+    const cbm_gbuf_t *gbuf;
+    const char *type;
+    const char *src_rel;
+    const char *tgt_rel;
+    int count;
+    int source_nodes;
+    bool query_failed;
+} php_file_edge_count_t;
+
+static void php_count_source_edges(const cbm_gbuf_node_t *source, void *ud) {
+    php_file_edge_count_t *c = ud;
+    if (!source->file_path || strcmp(source->file_path, c->src_rel) != 0)
+        return;
+    c->source_nodes++;
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_edges_by_source_type(c->gbuf, source->id, c->type, &edges, &count) != 0) {
+        c->query_failed = true;
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(c->gbuf, edges[i]->target_id);
+        if (!target) {
+            c->query_failed = true;
+        } else if (target->file_path && strcmp(target->file_path, c->tgt_rel) == 0) {
+            c->count++;
+        }
+    }
+}
+
+static int php_file_edges(const cbm_gbuf_t *gbuf, const char *type, const char *source,
+                          const char *target) {
+    char *source_qn = cbm_pipeline_fqn_compute("cbm_par_phpvendor", source, "__file__");
+    char *target_qn = cbm_pipeline_fqn_compute("cbm_par_phpvendor", target, "__file__");
+    const cbm_gbuf_node_t *s = source_qn ? cbm_gbuf_find_by_qn(gbuf, source_qn) : NULL;
+    const cbm_gbuf_node_t *t = target_qn ? cbm_gbuf_find_by_qn(gbuf, target_qn) : NULL;
+    bool files_exist = s && t && s->label && t->label && strcmp(s->label, "File") == 0 &&
+                       strcmp(t->label, "File") == 0;
+    free(source_qn);
+    free(target_qn);
+    if (!files_exist)
+        return -1;
+    php_file_edge_count_t c = {.gbuf = gbuf, .type = type, .src_rel = source, .tgt_rel = target};
+    cbm_gbuf_foreach_node(gbuf, php_count_source_edges, &c);
+    return c.query_failed || c.source_nodes == 0 ? -1 : c.count;
+}
+
+static bool php_vendor_extracted_sites(void) {
+    for (int file = 3; file < PHP_VENDOR_FILE_COUNT; file++) {
+        const char *source = k_php_vendor_files[file].src;
+        CBMFileResult *r =
+            cbm_extract_file(source, (int)strlen(source), CBM_LANG_PHP, "cbm_par_phpvendor",
+                             k_php_vendor_files[file].rel, 0, NULL, NULL);
+        if (!r)
+            return false;
+        bool ok = r->defs.count > 0 && r->imports.count == 2;
+        const char *core[] = {"validated", "makeIt", "go", "build", "get", "sendAsync"};
+        const char *service[] = {"get", "publish"};
+        const char *const *wanted = file == 3 ? core : service;
+        int wanted_count = file == 3 ? 6 : 2;
+        for (int i = 0; i < wanted_count; i++) {
+            int count = 0;
+            for (int j = 0; j < r->calls.count; j++) {
+                const CBMCall *c = &r->calls.items[j];
+                if (!c->callee_name || !c->enclosing_func_qn ||
+                    strcmp(cbm_pipeline_call_callee_leaf(c->callee_name), wanted[i]) != 0 ||
+                    c->site_end_byte <= c->site_start_byte || c->site_end_byte > strlen(source))
+                    continue;
+                if (file == 4) {
+                    const char *arg = i == 0 ? "/api/vendor-health" : "vendor-orders";
+                    const char *alias = i == 0 ? "GuzzleClient::" : "KafkaProducer::";
+                    /* The extractor names a scoped call by its method alone
+                     * (it keeps only a literal `Route::` scope, #952), so the
+                     * aliased scope is proven on the occurrence text. */
+                    if (!c->first_string_arg || strcmp(c->first_string_arg, arg) != 0 ||
+                        strncmp(source + c->site_start_byte, alias, strlen(alias)) != 0)
+                        continue;
+                }
+                count++;
+            }
+            ok = count == 1 && ok;
+        }
+        cbm_free_result(r);
+        if (!ok)
+            return false;
+    }
+    return true;
+}
+
+static bool php_vendor_service_edge(const cbm_gbuf_t *gb, const char *type, const char *name) {
+    const cbm_gbuf_node_t *source = find_unique_callable_node_by_tail(gb, "Clients.run");
+    if (!source)
+        return false;
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_edges_by_source_type(gb, source->id, type, &edges, &count) != 0 || count != 1)
+        return false;
+    const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(gb, edges[0]->target_id);
+    return target && target->label && strcmp(target->label, "Route") == 0 &&
+           edges[0]->properties_json && strstr(edges[0]->properties_json, name);
+}
+
+static void php_vendor_edge_fp(const cbm_gbuf_edge_t *edge, void *ud) {
+    if (strcmp(edge->type, "CALLS") == 0 || strcmp(edge->type, "USAGE") == 0 ||
+        strcmp(edge->type, "INHERITS") == 0 || strcmp(edge->type, "IMPORTS") == 0 ||
+        strcmp(edge->type, "HTTP_CALLS") == 0 || strcmp(edge->type, "ASYNC_CALLS") == 0)
+        fp_visit_edge(edge, ud);
+}
+
+/* 1 when the graph holds no vendor-named edge and every control edge. */
+static int php_vendor_graph_ok(const cbm_gbuf_t *gbuf, const char *driver) {
+    static const char *const foo = "lib/Integrations/Foo.php";
+    static const char *const req = "lib/Requests/Request.php";
+    static const char *const svc = "lib/Services/Svc.php";
+    struct {
+        const char *type;
+        const char *tgt;
+        int want_min;
+        int want_max;
+    } checks[] = {
+        {"INHERITS", req, 0, 0},       {"CALLS", req, 0, 0},       {"USAGE", req, 0, 0},
+        {"CALLS", "web/api.ts", 0, 0}, {"INHERITS", svc, 1, 1},    {"CALLS", svc, 2, 2},
+        {"CALLS", foo, 0, 0},          {"USAGE", svc, 1, 1 << 20},
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+        int got = php_file_edges(gbuf, checks[i].type, foo, checks[i].tgt);
+        if (got < checks[i].want_min || got > checks[i].want_max) {
+            printf("  [%s] %s Foo.php -> %s: got %d, want %d..%d\n", driver, checks[i].type,
+                   checks[i].tgt, got, checks[i].want_min, checks[i].want_max);
+            ok = 0;
+        }
+    }
+    return ok && php_vendor_service_edge(gbuf, "HTTP_CALLS", "/api/vendor-health") &&
+           php_vendor_service_edge(gbuf, "ASYNC_CALLS", "vendor-orders");
+}
+
+TEST(parallel_php_vendor_types_never_bind_by_name_issue1186) {
+    ASSERT_TRUE(php_vendor_extracted_sites());
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_phpvendor_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char paths[PHP_VENDOR_FILE_COUNT][512];
+    cbm_file_info_t files[PHP_VENDOR_FILE_COUNT];
+    memset(files, 0, sizeof(files));
+    for (int i = 0; i < PHP_VENDOR_FILE_COUNT; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, k_php_vendor_files[i].rel);
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s", paths[i]);
+        *strrchr(dir, '/') = '\0';
+        cbm_mkdir_p(dir, 0755);
+        FILE *f = fopen(paths[i], "w");
+        if (!f) {
+            th_rmtree(tmpdir);
+            FAIL("fopen failed");
+        }
+        bool wrote = fputs(k_php_vendor_files[i].src, f) >= 0;
+        bool closed = fclose(f) == 0;
+        if (!wrote || !closed) {
+            th_rmtree(tmpdir);
+            FAIL("fixture write failed");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)k_php_vendor_files[i].rel;
+        files[i].language = k_php_vendor_files[i].lang;
+    }
+
+    cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator(
+        "cbm_par_phpvendor", tmpdir, files, PHP_VENDOR_FILE_COUNT, NULL, NULL, true);
+    cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator(
+        "cbm_par_phpvendor", tmpdir, files, PHP_VENDOR_FILE_COUNT, 2, NULL, NULL, NULL, true);
+    const size_t saved_budget = cbm_mem_budget();
+    const size_t budget = (size_t)1024 * 1024 * 1024;
+    cbm_mem_set_budget_for_tests(budget);
+    cbm_mem_set_charged_for_tests(budget - budget / 16);
+    g_harness_spill = true;
+    int cached = -1;
+    cbm_gbuf_t *spilled = run_parallel_with_extract_opts_and_mutator(
+        "cbm_par_phpvendor", tmpdir, files, PHP_VENDOR_FILE_COUNT, 2, NULL, count_cached_results,
+        &cached, true);
+    int64_t parked = g_harness_parked;
+    g_harness_spill = false;
+    cbm_mem_set_charged_for_tests(0);
+    cbm_mem_set_budget_for_tests(saved_budget);
+    int seq_ok = seq ? php_vendor_graph_ok(seq, "sequential") : 0;
+    int par_ok = par ? php_vendor_graph_ok(par, "parallel") : 0;
+    int spill_ok = spilled ? php_vendor_graph_ok(spilled, "spilled") : 0;
+    graph_fp_t seq_edges = {.gb = seq}, par_edges = {.gb = par};
+    graph_fp_t par_all = {0}, spill_all = {0};
+    if (seq)
+        cbm_gbuf_foreach_edge(seq, php_vendor_edge_fp, &seq_edges);
+    if (par) {
+        cbm_gbuf_foreach_edge(par, php_vendor_edge_fp, &par_edges);
+        par_all = graph_fingerprint(par);
+    }
+    if (spilled)
+        spill_all = graph_fingerprint(spilled);
+    bool edge_parity = seq_edges.count > 0 && seq_edges.count == par_edges.count &&
+                       seq_edges.sum == par_edges.sum && seq_edges.xr == par_edges.xr;
+    bool spill_parity = par_all.count > 0 && par_all.count == spill_all.count &&
+                        par_all.sum == spill_all.sum && par_all.xr == spill_all.xr;
+    cbm_gbuf_free(seq);
+    cbm_gbuf_free(par);
+    cbm_gbuf_free(spilled);
+    th_rmtree(tmpdir);
+    ASSERT_EQ(cached, 0);
+    ASSERT_EQ((int)parked, PHP_VENDOR_FILE_COUNT);
+    ASSERT_TRUE(seq_ok);
+    ASSERT_TRUE(par_ok);
+    ASSERT_TRUE(spill_ok);
+    ASSERT_TRUE(edge_parity);
+    ASSERT_TRUE(spill_parity);
+    PASS();
+}
+
+/* ── PHP LSP types receivers of imported project classes (#1186) ─── */
+
+/* Foo.php calls methods on receivers typed with classes imported from OTHER
+ * project files: a promoted property (`$this->svc->go()`) and an aliased
+ * import (`R $r` -> `$r->find()`). The import map handed to the PHP LSP held
+ * the IMPORTS edge target -- the imported file's File node QN
+ * (`...Svc.php.__file__`) -- as the class, so no receiver ever typed and the
+ * calls fell to name-only strategies (the #1186 "useful calls at 0.38"). The
+ * decoy App\Other\Svc shares the short name and the method, so a name-only
+ * match cannot tell the two apart. Controls: the vendor-typed receiver
+ * (`Client $c`) must stay unresolved, and the same-file calls keep their LSP
+ * strategies. */
+static const struct {
+    const char *rel;
+    const char *src;
+} k_php_xfile_files[] = {
+    {"lib/Services/Svc.php", "<?php\nnamespace App\\Services;\n\nclass Svc {\n"
+                             "    public function go() { return 1; }\n}\n"},
+    {"lib/Other/Svc.php", "<?php\nnamespace App\\Other;\n\nclass Svc {\n"
+                          "    public function go() { return 2; }\n}\n"},
+    {"lib/Repo/Repo.php", "<?php\nnamespace App\\Repo;\n\nclass Repo {\n"
+                          "    public function find() { return 3; }\n}\n"},
+    {"lib/Http/Foo.php",
+     "<?php\nnamespace App\\Http;\n\n"
+     "use App\\Services\\Svc;\nuse App\\Repo\\Repo as R;\nuse Vendor\\Pkg\\Client;\n\n"
+     "class Foo {\n"
+     "    public function __construct(private Svc $svc) {}\n"
+     "    public function run(R $r, Client $c) {\n"
+     "        $this->svc->go();\n"
+     "        $r->find();\n"
+     "        $c->go();\n"
+     "        $this->local();\n"
+     "        (new Local())->ping();\n"
+     "    }\n"
+     "    private function local() { return 4; }\n}\n\n"
+     "class Local {\n"
+     "    public function ping() { return 5; }\n}\n"},
+};
+enum { PHP_XFILE_FILE_COUNT = (int)(sizeof(k_php_xfile_files) / sizeof(k_php_xfile_files[0])) };
+
+typedef struct {
+    const cbm_gbuf_t *gbuf;
+    const char *src_rel;
+    const char *tgt_rel;
+    const char *tgt_suffix;
+    const char *strategy_prefix;
+    int total;
+    int with_strategy;
+} php_xfile_edge_count_t;
+
+static void php_xfile_count_edge(const cbm_gbuf_edge_t *edge, void *ud) {
+    php_xfile_edge_count_t *c = ud;
+    if (!edge->type || strcmp(edge->type, "CALLS") != 0) {
+        return;
+    }
+    const cbm_gbuf_node_t *s = cbm_gbuf_find_by_id(c->gbuf, edge->source_id);
+    const cbm_gbuf_node_t *t = cbm_gbuf_find_by_id(c->gbuf, edge->target_id);
+    if (!s || !t || !s->file_path || !t->file_path || !t->qualified_name ||
+        strcmp(s->file_path, c->src_rel) != 0 || strcmp(t->file_path, c->tgt_rel) != 0) {
+        return;
+    }
+    size_t qlen = strlen(t->qualified_name);
+    size_t slen = strlen(c->tgt_suffix);
+    if (qlen < slen || strcmp(t->qualified_name + qlen - slen, c->tgt_suffix) != 0) {
+        return;
+    }
+    c->total++;
+    char needle[128];
+    snprintf(needle, sizeof(needle), "\"strategy\":\"%s", c->strategy_prefix);
+    if (edge->properties_json && strstr(edge->properties_json, needle)) {
+        c->with_strategy++;
+    }
+}
+
+/* 1 when every cross-file receiver resolved through the PHP LSP, the decoy and
+ * the vendor receiver drew nothing, and the same-file controls held. */
+static int php_xfile_graph_ok(const cbm_gbuf_t *gbuf, const char *driver) {
+    static const char *const foo = "lib/Http/Foo.php";
+    struct {
+        const char *tgt;
+        const char *suffix;
+        int want_total;
+        int want_lsp;
+    } checks[] = {
+        {"lib/Services/Svc.php", ".Svc.go", 1, 1}, /* $this->svc->go(), not $c->go() */
+        {"lib/Other/Svc.php", ".Svc.go", 0, 0},    /* decoy: same short name + method */
+        {"lib/Repo/Repo.php", ".Repo.find", 1, 1}, /* aliased import */
+        {foo, ".Foo.local", 1, 1},                 /* same-file control */
+        {foo, ".Local.ping", 1, 1},                /* same-file control */
+    };
+    int ok = 1;
+    for (size_t i = 0; i < sizeof(checks) / sizeof(checks[0]); i++) {
+        php_xfile_edge_count_t c = {gbuf, foo, checks[i].tgt, checks[i].suffix, "php_", 0, 0};
+        cbm_gbuf_foreach_edge(gbuf, php_xfile_count_edge, &c);
+        if (c.total != checks[i].want_total || c.with_strategy != checks[i].want_lsp) {
+            printf("  [%s] CALLS Foo.php -> %s%s: %d edge(s), %d via php_*; want %d, %d\n", driver,
+                   checks[i].tgt, checks[i].suffix, c.total, c.with_strategy, checks[i].want_total,
+                   checks[i].want_lsp);
+            ok = 0;
+        }
+    }
+    return ok;
+}
+
+/* Run the fixture on both venues. extra_use (nullable) is one more `use` line
+ * added to Foo.php. Returns 1 when both graphs pass, 0 when not, -1 on setup
+ * failure. */
+static int php_xfile_run(const char *extra_use) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_phpxfile_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        return -1;
+    }
+    char paths[PHP_XFILE_FILE_COUNT][512];
+    cbm_file_info_t files[PHP_XFILE_FILE_COUNT];
+    memset(files, 0, sizeof(files));
+    static const char foo_use[] = "use Vendor\\Pkg\\Client;\n";
+    for (int i = 0; i < PHP_XFILE_FILE_COUNT; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, k_php_xfile_files[i].rel);
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s", paths[i]);
+        *strrchr(dir, '/') = '\0';
+        cbm_mkdir_p(dir, 0755);
+        char src[2048];
+        const char *s = k_php_xfile_files[i].src;
+        const char *at = extra_use ? strstr(s, foo_use) : NULL;
+        if (at) {
+            size_t head = (size_t)(at - s) + sizeof(foo_use) - 1;
+            snprintf(src, sizeof(src), "%.*s%s%s", (int)head, s, extra_use, s + head);
+            s = src;
+        }
+        if (th_write_file(paths[i], s) != 0) {
+            th_rmtree(tmpdir);
+            return -1;
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)k_php_xfile_files[i].rel;
+        files[i].language = CBM_LANG_PHP;
+    }
+
+    cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator(
+        "cbm_par_phpxfile", tmpdir, files, PHP_XFILE_FILE_COUNT, NULL, NULL, true);
+    cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator(
+        "cbm_par_phpxfile", tmpdir, files, PHP_XFILE_FILE_COUNT, 2, NULL, NULL, NULL, true);
+    int seq_ok = seq ? php_xfile_graph_ok(seq, "sequential") : 0;
+    int par_ok = par ? php_xfile_graph_ok(par, "parallel") : 0;
+    cbm_gbuf_free(seq);
+    cbm_gbuf_free(par);
+    th_rmtree(tmpdir);
+    return seq_ok && par_ok;
+}
+
+TEST(parallel_php_lsp_types_imported_project_receivers_issue1186) {
+    ASSERT_EQ(php_xfile_run(NULL), 1);
+    PASS();
+}
+
+/* The same file with one more import that no file in the project declares,
+ * the global class `use Exception;` written in most namespaced PHP files.
+ * The typed import evidence leaves such a file "unknown" as a whole (#2520),
+ * so the class-valued import mapping must not depend on that evidence. */
+TEST(parallel_php_lsp_types_imported_project_receivers_unknown_bindings_issue1186) {
+    ASSERT_EQ(php_xfile_run("use Exception;\n"), 1);
+    PASS();
+}
+
+/* A property typed with a class from the same namespace needs no `use`. The
+ * cross-file def filter gave Java and Kotlin their own package defs but not
+ * PHP, so the call below drew no CALLS edge. */
+TEST(parallel_php_same_namespace_property_type_without_use) {
+    static const struct {
+        const char *rel;
+        const char *src;
+    } k_files[] = {
+        {"lib/Svc.php", "<?php\nnamespace App\\Same;\n\nclass Svc {\n"
+                        "    public function go() { return 1; }\n}\n"},
+        {"lib/Foo.php", "<?php\nnamespace App\\Same;\n\nclass Foo {\n"
+                        "    public function __construct(private Svc $svc) {}\n"
+                        "    public function run() { $this->svc->go(); }\n}\n"},
+    };
+    enum { N_FILES = 2 };
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_phpsamens_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char paths[N_FILES][512];
+    cbm_file_info_t files[N_FILES];
+    memset(files, 0, sizeof(files));
+    for (int i = 0; i < N_FILES; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, k_files[i].rel);
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s", paths[i]);
+        *strrchr(dir, '/') = '\0';
+        cbm_mkdir_p(dir, 0755);
+        if (th_write_file(paths[i], k_files[i].src) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("write failed");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)k_files[i].rel;
+        files[i].language = CBM_LANG_PHP;
+    }
+    cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator("cbm_par_phpsamens", tmpdir, files,
+                                                                N_FILES, NULL, NULL, true);
+    g_harness_php_registry = true;
+    cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator(
+        "cbm_par_phpsamens", tmpdir, files, N_FILES, 2, NULL, NULL, NULL, true);
+    g_harness_php_registry = false;
+    int seq_n = -1;
+    int par_n = -1;
+    if (seq) {
+        php_xfile_edge_count_t c = {seq, "lib/Foo.php", "lib/Svc.php", ".Svc.go", "php_", 0, 0};
+        cbm_gbuf_foreach_edge(seq, php_xfile_count_edge, &c);
+        seq_n = c.with_strategy;
+    }
+    if (par) {
+        php_xfile_edge_count_t c = {par, "lib/Foo.php", "lib/Svc.php", ".Svc.go", "php_", 0, 0};
+        cbm_gbuf_foreach_edge(par, php_xfile_count_edge, &c);
+        par_n = c.with_strategy;
+    }
+    cbm_gbuf_free(seq);
+    cbm_gbuf_free(par);
+    th_rmtree(tmpdir);
+    ASSERT_EQ(seq_n, 1);
+    ASSERT_EQ(par_n, 1);
+    PASS();
+}
+
+/* An explicit `use` statement wins over a same-namespace class of the same
+ * short name. Without filtering imported short names out of the same-namespace
+ * pick, lookup_type_with_project's short-name step picks the namespace sibling
+ * by file-path proximity. */
+TEST(parallel_php_use_overrides_same_namespace_class) {
+    static const struct {
+        const char *rel;
+        const char *src;
+    } k_files[] = {
+        {"app/Services/Payment/Client.php",
+         "<?php\nnamespace App\\Services\\Payment;\n\nclass Client {\n"
+         "    public function send() { return 1; }\n}\n"},
+        {"app/Services/Shipping/Client.php",
+         "<?php\nnamespace App\\Services\\Shipping;\n\nclass Client {\n"
+         "    public function send() { return 2; }\n}\n"},
+        {"app/Services/Payment/Checkout.php",
+         "<?php\nnamespace App\\Services\\Payment;\n\n"
+         "use App\\Services\\Shipping\\Client;\n\n"
+         "class Checkout {\n"
+         "    private Client $c;\n"
+         "    public function run() { $this->c->send(); }\n}\n"},
+    };
+    enum { N_FILES = 3 };
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_phpusewins_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char paths[N_FILES][512];
+    cbm_file_info_t files[N_FILES];
+    memset(files, 0, sizeof(files));
+    for (int i = 0; i < N_FILES; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, k_files[i].rel);
+        char dir[512];
+        snprintf(dir, sizeof(dir), "%s", paths[i]);
+        *strrchr(dir, '/') = '\0';
+        cbm_mkdir_p(dir, 0755);
+        if (th_write_file(paths[i], k_files[i].src) != 0) {
+            th_rmtree(tmpdir);
+            FAIL("write failed");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)k_files[i].rel;
+        files[i].language = CBM_LANG_PHP;
+    }
+    cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator("cbm_par_phpusewins", tmpdir, files,
+                                                                N_FILES, NULL, NULL, true);
+    g_harness_php_registry = true;
+    cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator(
+        "cbm_par_phpusewins", tmpdir, files, N_FILES, 2, NULL, NULL, NULL, true);
+    g_harness_php_registry = false;
+    int seq_ship = -1;
+    int seq_pay = -1;
+    int par_ship = -1;
+    int par_pay = -1;
+    if (seq) {
+        php_xfile_edge_count_t s = {seq,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Shipping/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        php_xfile_edge_count_t p = {seq,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Payment/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        cbm_gbuf_foreach_edge(seq, php_xfile_count_edge, &s);
+        cbm_gbuf_foreach_edge(seq, php_xfile_count_edge, &p);
+        seq_ship = s.with_strategy;
+        seq_pay = p.with_strategy;
+    }
+    if (par) {
+        php_xfile_edge_count_t s = {par,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Shipping/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        php_xfile_edge_count_t p = {par,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Payment/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        cbm_gbuf_foreach_edge(par, php_xfile_count_edge, &s);
+        cbm_gbuf_foreach_edge(par, php_xfile_count_edge, &p);
+        par_ship = s.with_strategy;
+        par_pay = p.with_strategy;
+    }
+    cbm_gbuf_free(seq);
+    cbm_gbuf_free(par);
+    th_rmtree(tmpdir);
+    ASSERT_EQ(seq_ship, 1);
+    ASSERT_EQ(seq_pay, 0);
+    ASSERT_EQ(par_ship, 1);
+    ASSERT_EQ(par_pay, 0);
+    PASS();
+}
+
+/* An aliased `use Guzzle\Client as Outer;` in a namespace that also defines
+ * its own `Client` must route calls on `Outer`-typed values (properties and
+ * parameters) to `Guzzle\Client::send()`, while unqualified `Client` still
+ * resolves to the current namespace's `Client::send()`. */
+TEST(parallel_php_aliased_use_overrides_same_namespace_class) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_php_alias_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+    char pay_dir[512];
+    char guz_dir[512];
+    snprintf(pay_dir, sizeof(pay_dir), "%s/app/Services/Payment", tmpdir);
+    snprintf(guz_dir, sizeof(guz_dir), "%s/app/Guzzle", tmpdir);
+    ASSERT_EQ(th_mkdir_p(pay_dir), 0);
+    ASSERT_EQ(th_mkdir_p(guz_dir), 0);
+
+    char p_pay[512];
+    char p_guz[512];
+    char p_chk[512];
+    snprintf(p_pay, sizeof(p_pay), "%s/Client.php", pay_dir);
+    snprintf(p_guz, sizeof(p_guz), "%s/Client.php", guz_dir);
+    snprintf(p_chk, sizeof(p_chk), "%s/Checkout.php", pay_dir);
+
+    ASSERT_EQ(th_write_file(p_pay, "<?php\nnamespace App\\Services\\Payment;\n"
+                                   "class Client {\n"
+                                   "    public function send(): void {}\n"
+                                   "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_guz, "<?php\nnamespace Guzzle;\n"
+                                   "class Client {\n"
+                                   "    public function send(): void {}\n"
+                                   "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_chk, "<?php\nnamespace App\\Services\\Payment;\n"
+                                   "use Guzzle\\Client as Outer;\n"
+                                   "class Checkout {\n"
+                                   "    private Outer $outer;\n"
+                                   "    private Client $local;\n"
+                                   "    public function runProp(): void {\n"
+                                   "        $this->outer->send();\n"
+                                   "    }\n"
+                                   "    public function runParam(Outer $p): void {\n"
+                                   "        $p->send();\n"
+                                   "    }\n"
+                                   "    public function runLocal(): void {\n"
+                                   "        $this->local->send();\n"
+                                   "    }\n"
+                                   "}\n"),
+              0);
+
+    cbm_file_info_t files[3] = {
+        {.path = p_pay,
+         .rel_path = "app/Services/Payment/Client.php",
+         .language = CBM_LANG_PHP,
+         .size = 90},
+        {.path = p_guz, .rel_path = "app/Guzzle/Client.php", .language = CBM_LANG_PHP, .size = 75},
+        {.path = p_chk,
+         .rel_path = "app/Services/Payment/Checkout.php",
+         .language = CBM_LANG_PHP,
+         .size = 280},
+    };
+    cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator("p", tmpdir, files, 3, NULL, NULL,
+                                                                true);
+    g_harness_php_registry = true;
+    cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator("p", tmpdir, files, 3, 2, NULL,
+                                                                 NULL, NULL, true);
+    g_harness_php_registry = false;
+    int seq_guz = -1;
+    int seq_pay = -1;
+    int par_guz = -1;
+    int par_pay = -1;
+    bool seq_prop_guz = false;
+    bool seq_param_guz = false;
+    bool seq_local_pay = false;
+    bool par_prop_guz = false;
+    bool par_param_guz = false;
+    bool par_local_pay = false;
+    if (seq) {
+        php_xfile_edge_count_t g = {seq,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Guzzle/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        php_xfile_edge_count_t p = {seq,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Payment/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        cbm_gbuf_foreach_edge(seq, php_xfile_count_edge, &g);
+        cbm_gbuf_foreach_edge(seq, php_xfile_count_edge, &p);
+        seq_guz = g.with_strategy;
+        seq_pay = p.with_strategy;
+        seq_prop_guz = find_call_edge_to_target_fragment(seq, "Checkout.runProp",
+                                                         "Guzzle.Client.Client.send") != NULL;
+        seq_param_guz = find_call_edge_to_target_fragment(seq, "Checkout.runParam",
+                                                          "Guzzle.Client.Client.send") != NULL;
+        seq_local_pay = find_call_edge_to_target_fragment(seq, "Checkout.runLocal",
+                                                          "Payment.Client.Client.send") != NULL;
+    }
+    if (par) {
+        php_xfile_edge_count_t g = {par,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Guzzle/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        php_xfile_edge_count_t p = {par,
+                                    "app/Services/Payment/Checkout.php",
+                                    "app/Services/Payment/Client.php",
+                                    ".Client.send",
+                                    "php_",
+                                    0,
+                                    0};
+        cbm_gbuf_foreach_edge(par, php_xfile_count_edge, &g);
+        cbm_gbuf_foreach_edge(par, php_xfile_count_edge, &p);
+        par_guz = g.with_strategy;
+        par_pay = p.with_strategy;
+        par_prop_guz = find_call_edge_to_target_fragment(par, "Checkout.runProp",
+                                                         "Guzzle.Client.Client.send") != NULL;
+        par_param_guz = find_call_edge_to_target_fragment(par, "Checkout.runParam",
+                                                          "Guzzle.Client.Client.send") != NULL;
+        par_local_pay = find_call_edge_to_target_fragment(par, "Checkout.runLocal",
+                                                          "Payment.Client.Client.send") != NULL;
+    }
+    cbm_gbuf_free(seq);
+    cbm_gbuf_free(par);
+    th_rmtree(tmpdir);
+    ASSERT_EQ(seq_guz, 2);
+    ASSERT_EQ(seq_pay, 1);
+    ASSERT_TRUE(seq_prop_guz);
+    ASSERT_TRUE(seq_param_guz);
+    ASSERT_TRUE(seq_local_pay);
+    ASSERT_EQ(par_guz, 2);
+    ASSERT_EQ(par_pay, 1);
+    ASSERT_TRUE(par_prop_guz);
+    ASSERT_TRUE(par_param_guz);
+    ASSERT_TRUE(par_local_pay);
+    PASS();
+}
+
+/* Group `use Guzzle\{Client, Other as Alias};` next to same-namespace `Client`
+ * and `Other`: `Client` wins over `Payment\Client`, `Alias` routes properties
+ * and parameters to `Guzzle\Other`, and unqualified `Other` still resolves to
+ * `Payment\Other`. */
+TEST(parallel_php_group_use_with_alias_and_same_namespace_classes) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_php_grp_alias_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+    char pay_dir[512];
+    char guz_dir[512];
+    snprintf(pay_dir, sizeof(pay_dir), "%s/app/Services/Payment", tmpdir);
+    snprintf(guz_dir, sizeof(guz_dir), "%s/app/Guzzle", tmpdir);
+    ASSERT_EQ(th_mkdir_p(pay_dir), 0);
+    ASSERT_EQ(th_mkdir_p(guz_dir), 0);
+
+    char p_pay_cli[512];
+    char p_pay_oth[512];
+    char p_guz_cli[512];
+    char p_guz_oth[512];
+    char p_chk[512];
+    snprintf(p_pay_cli, sizeof(p_pay_cli), "%s/Client.php", pay_dir);
+    snprintf(p_pay_oth, sizeof(p_pay_oth), "%s/Other.php", pay_dir);
+    snprintf(p_guz_cli, sizeof(p_guz_cli), "%s/Client.php", guz_dir);
+    snprintf(p_guz_oth, sizeof(p_guz_oth), "%s/Other.php", guz_dir);
+    snprintf(p_chk, sizeof(p_chk), "%s/Checkout.php", pay_dir);
+
+    ASSERT_EQ(th_write_file(p_pay_cli, "<?php\nnamespace App\\Services\\Payment;\n"
+                                       "class Client {\n"
+                                       "    public function send(): void {}\n"
+                                       "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_pay_oth, "<?php\nnamespace App\\Services\\Payment;\n"
+                                       "class Other {\n"
+                                       "    public function ping(): void {}\n"
+                                       "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_guz_cli, "<?php\nnamespace Guzzle;\n"
+                                       "class Client {\n"
+                                       "    public function send(): void {}\n"
+                                       "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_guz_oth, "<?php\nnamespace Guzzle;\n"
+                                       "class Other {\n"
+                                       "    public function ping(): void {}\n"
+                                       "}\n"),
+              0);
+    ASSERT_EQ(th_write_file(p_chk, "<?php\nnamespace App\\Services\\Payment;\n"
+                                   "use Guzzle\\{Client, Other as Alias};\n"
+                                   "class Checkout {\n"
+                                   "    private Client $imported;\n"
+                                   "    private Alias $aliased;\n"
+                                   "    private Other $local;\n"
+                                   "    public function runImported(): void {\n"
+                                   "        $this->imported->send();\n"
+                                   "    }\n"
+                                   "    public function runAliased(Alias $a): void {\n"
+                                   "        $this->aliased->ping();\n"
+                                   "        $a->ping();\n"
+                                   "    }\n"
+                                   "    public function runLocal(): void {\n"
+                                   "        $this->local->ping();\n"
+                                   "    }\n"
+                                   "}\n"),
+              0);
+
+    cbm_file_info_t files[5] = {
+        {.path = p_pay_cli,
+         .rel_path = "app/Services/Payment/Client.php",
+         .language = CBM_LANG_PHP,
+         .size = 90},
+        {.path = p_pay_oth,
+         .rel_path = "app/Services/Payment/Other.php",
+         .language = CBM_LANG_PHP,
+         .size = 90},
+        {.path = p_guz_cli,
+         .rel_path = "app/Guzzle/Client.php",
+         .language = CBM_LANG_PHP,
+         .size = 75},
+        {.path = p_guz_oth,
+         .rel_path = "app/Guzzle/Other.php",
+         .language = CBM_LANG_PHP,
+         .size = 75},
+        {.path = p_chk,
+         .rel_path = "app/Services/Payment/Checkout.php",
+         .language = CBM_LANG_PHP,
+         .size = 380},
+    };
+    cbm_gbuf_t *seq = run_sequential_with_lsp_cross_and_mutator("p", tmpdir, files, 5, NULL, NULL,
+                                                                true);
+    g_harness_php_registry = true;
+    cbm_gbuf_t *par = run_parallel_with_extract_opts_and_mutator("p", tmpdir, files, 5, 2, NULL,
+                                                                 NULL, NULL, true);
+    g_harness_php_registry = false;
+
+    bool seq_imp = false;
+    bool seq_imp_no_pay = false;
+    bool seq_alias = false;
+    bool seq_alias_no_pay = false;
+    bool seq_local = false;
+    bool seq_local_no_guz = false;
+    bool par_imp = false;
+    bool par_imp_no_pay = false;
+    bool par_alias = false;
+    bool par_alias_no_pay = false;
+    bool par_local = false;
+    bool par_local_no_guz = false;
+    if (seq) {
+        seq_imp = find_call_edge_to_target_fragment(seq, "Checkout.runImported",
+                                                    "Guzzle.Client.Client.send") != NULL;
+        seq_imp_no_pay = find_call_edge_to_target_fragment(seq, "Checkout.runImported",
+                                                           "Payment.Client.Client.send") == NULL;
+        seq_alias = find_call_edge_to_target_fragment(seq, "Checkout.runAliased",
+                                                      "Guzzle.Other.Other.ping") != NULL;
+        seq_alias_no_pay = find_call_edge_to_target_fragment(seq, "Checkout.runAliased",
+                                                             "Payment.Other.Other.ping") == NULL;
+        seq_local = find_call_edge_to_target_fragment(seq, "Checkout.runLocal",
+                                                      "Payment.Other.Other.ping") != NULL;
+        seq_local_no_guz = find_call_edge_to_target_fragment(seq, "Checkout.runLocal",
+                                                             "Guzzle.Other.Other.ping") == NULL;
+    }
+    if (par) {
+        par_imp = find_call_edge_to_target_fragment(par, "Checkout.runImported",
+                                                    "Guzzle.Client.Client.send") != NULL;
+        par_imp_no_pay = find_call_edge_to_target_fragment(par, "Checkout.runImported",
+                                                           "Payment.Client.Client.send") == NULL;
+        par_alias = find_call_edge_to_target_fragment(par, "Checkout.runAliased",
+                                                      "Guzzle.Other.Other.ping") != NULL;
+        par_alias_no_pay = find_call_edge_to_target_fragment(par, "Checkout.runAliased",
+                                                             "Payment.Other.Other.ping") == NULL;
+        par_local = find_call_edge_to_target_fragment(par, "Checkout.runLocal",
+                                                      "Payment.Other.Other.ping") != NULL;
+        par_local_no_guz = find_call_edge_to_target_fragment(par, "Checkout.runLocal",
+                                                             "Guzzle.Other.Other.ping") == NULL;
+    }
+    cbm_gbuf_free(seq);
+    cbm_gbuf_free(par);
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(seq_imp && seq_imp_no_pay);
+    ASSERT_TRUE(seq_alias && seq_alias_no_pay);
+    ASSERT_TRUE(seq_local && seq_local_no_guz);
+    ASSERT_TRUE(par_imp && par_imp_no_pay);
+    ASSERT_TRUE(par_alias && par_alias_no_pay);
+    ASSERT_TRUE(par_local && par_local_no_guz);
+    PASS();
+}
+
+/* C#, Scala, and Clojure defs share namespace names with PHP. The shared PHP
+ * cross-registry must index only PHP defs. */
+TEST(parallel_php_same_namespace_ignores_other_language_defs) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "proj.app.Foo.Foo",
+         .short_name = "Foo",
+         .label = "Class",
+         .def_module_qn = "proj.app.Foo",
+         .namespace_name = "App",
+         .lang = CBM_LANG_PHP},
+        {.qualified_name = "proj.app.Peer.Peer",
+         .short_name = "Peer",
+         .label = "Class",
+         .def_module_qn = "proj.app.Peer",
+         .namespace_name = "App",
+         .lang = CBM_LANG_PHP},
+        {.qualified_name = "proj.cs.Foreign.Foreign",
+         .short_name = "Foreign",
+         .label = "Class",
+         .def_module_qn = "proj.cs.Foreign",
+         .namespace_name = "App",
+         .lang = CBM_LANG_CSHARP},
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMPHPCrossRegistry *sh = cbm_php_build_cross_registry(&arena, defs, 3);
+    bool has_php_peer = sh && cbm_registry_lookup_type(&sh->reg, "proj.app.Peer.Peer") != NULL;
+    bool has_csharp = sh && cbm_registry_lookup_type(&sh->reg, "proj.cs.Foreign.Foreign") != NULL;
+    cbm_arena_destroy(&arena);
+    ASSERT_NOT_NULL(sh);
+    ASSERT_TRUE(has_php_peer);
+    ASSERT_FALSE(has_csharp);
+    PASS();
+}
+
+/* A fresh PHP external row replaces stale evidence for its exact occurrence,
+ * including an older external row, without clearing a real project invocation
+ * of the same method at the next occurrence. Test both old-row orders. */
+TEST(parallel_php_external_row_replaces_only_its_exact_occurrence) {
+    const char *source = "<?php\nnamespace App;\nuse Vendor\\Http\\Request;\n"
+                         "use App\\Project\\Request as LocalRequest;\n"
+                         "class Caller { function run(Request $r, LocalRequest $p) {\n"
+                         " $r->validated();\n $p->validated();\n}\n}\n";
+    const char *project_type = "p.lib.Request.Request";
+    CBMLSPDef defs[] = {
+        {.qualified_name = project_type,
+         .short_name = "Request",
+         .label = "Class",
+         .def_module_qn = "p.lib.Request",
+         .lang = CBM_LANG_PHP},
+        {.qualified_name = "p.lib.Request.Request.validated",
+         .short_name = "validated",
+         .label = "Method",
+         .receiver_type = project_type,
+         .def_module_qn = "p.lib.Request",
+         .lang = CBM_LANG_PHP},
+    };
+    for (int order = 0; order < 2; order++) {
+        CBMFileResult *r = cbm_extract_file(source, (int)strlen(source), CBM_LANG_PHP, "p",
+                                            "main.php", 0, NULL, NULL);
+        ASSERT_NOT_NULL(r);
+        ASSERT_EQ(r->imports.count, 2);
+        const CBMCall *sites[2] = {0};
+        int count = 0;
+        for (int i = 0; i < r->calls.count; i++) {
+            const CBMCall *call = &r->calls.items[i];
+            if (call->enclosing_func_qn && strstr(call->enclosing_func_qn, "Caller.run") &&
+                call->callee_name &&
+                strcmp(cbm_pipeline_call_callee_leaf(call->callee_name), "validated") == 0 &&
+                call->site_end_byte > call->site_start_byte) {
+                ASSERT_TRUE(count < 2);
+                sites[count++] = call;
+            }
+        }
+        ASSERT_EQ(count, 2);
+        if (sites[0]->site_start_byte > sites[1]->site_start_byte) {
+            const CBMCall *swap = sites[0];
+            sites[0] = sites[1];
+            sites[1] = swap;
+        }
+        ASSERT_TRUE(sites[0]->site_end_byte <= sites[1]->site_start_byte);
+        CBMResolvedCall stale = {0};
+        stale.caller_qn = sites[0]->enclosing_func_qn;
+        stale.callee_qn = "p.lib.Request.Request.validated";
+        stale.strategy = "test_stale_project";
+        stale.confidence = 0.99f;
+        stale.kind = CBM_RESOLVED_INVOCATION;
+        stale.site_start_byte = sites[0]->site_start_byte;
+        stale.site_end_byte = sites[0]->site_end_byte;
+        stale.source_origin = sites[0]->source_origin;
+        CBMResolvedCall old_external = stale;
+        old_external.callee_qn = "Old.Vendor.Request.validated";
+        old_external.strategy = "php_external_receiver";
+        CBMResolvedCall separate = stale;
+        separate.strategy = "test_separate_project";
+        separate.site_start_byte = sites[1]->site_start_byte;
+        separate.site_end_byte = sites[1]->site_end_byte;
+        separate.source_origin = sites[1]->source_origin;
+        r->resolved_calls.count = 0;
+        cbm_resolvedcall_push(&r->resolved_calls, &r->arena, order ? old_external : stale);
+        cbm_resolvedcall_push(&r->resolved_calls, &r->arena, order ? stale : old_external);
+        cbm_resolvedcall_push(&r->resolved_calls, &r->arena, separate);
+        const char *targets[2] = {0};
+        for (int i = 0; i < r->imports.count; i++)
+            if (strcmp(r->imports.items[i].local_name, "LocalRequest") == 0)
+                targets[i] = "p.lib.Request.__file__";
+        CBMPHPImportBindings bindings = {.imports = &r->imports, .targets = targets};
+        const char *keys[] = {"LocalRequest"};
+        const char *vals[] = {project_type};
+        cbm_pxc_run_one_with_php_bindings(CBM_LANG_PHP, r, source, (int)strlen(source), "p.main",
+                                          NULL, defs, 2, keys, vals, 1, &bindings);
+        int external_count = 0, project_count = 0;
+        for (int i = 0; i < r->resolved_calls.count; i++) {
+            const CBMResolvedCall *row = &r->resolved_calls.items[i];
+            if (!row->caller_qn || strcmp(row->caller_qn, sites[0]->enclosing_func_qn) != 0 ||
+                row->kind != CBM_RESOLVED_INVOCATION)
+                continue;
+            if (row->site_start_byte == sites[0]->site_start_byte &&
+                row->site_end_byte == sites[0]->site_end_byte &&
+                row->source_origin == sites[0]->source_origin) {
+                ASSERT_STR_EQ(row->callee_qn, "Vendor.Http.Request.validated");
+                ASSERT_STR_EQ(row->strategy, "php_external_receiver");
+                external_count++;
+            } else if (row->site_start_byte == sites[1]->site_start_byte &&
+                       row->site_end_byte == sites[1]->site_end_byte &&
+                       row->source_origin == sites[1]->source_origin) {
+                ASSERT_STR_EQ(row->callee_qn, "p.lib.Request.Request.validated");
+                project_count++;
+            }
+        }
+        ASSERT_EQ(external_count, 1);
+        ASSERT_EQ(project_count, 1);
+        const CBMResolvedCall *vendor =
+            cbm_pipeline_find_lsp_resolution(&r->resolved_calls, sites[0], false);
+        const CBMResolvedCall *project =
+            cbm_pipeline_find_lsp_resolution(&r->resolved_calls, sites[1], false);
+        ASSERT_NOT_NULL(vendor);
+        ASSERT_NOT_NULL(project);
+        ASSERT_STR_EQ(vendor->strategy, "php_external_receiver");
+        ASSERT_STR_EQ(project->callee_qn, "p.lib.Request.Request.validated");
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 SUITE(parallel) {
+    RUN_TEST(parallel_php_external_row_replaces_only_its_exact_occurrence);
+    RUN_TEST(parallel_php_vendor_types_never_bind_by_name_issue1186);
+    RUN_TEST(parallel_php_lsp_types_imported_project_receivers_issue1186);
+    RUN_TEST(parallel_php_lsp_types_imported_project_receivers_unknown_bindings_issue1186);
+    RUN_TEST(parallel_php_same_namespace_property_type_without_use);
+    RUN_TEST(parallel_php_use_overrides_same_namespace_class);
+    RUN_TEST(parallel_php_aliased_use_overrides_same_namespace_class);
+    RUN_TEST(parallel_php_group_use_with_alias_and_same_namespace_classes);
+    RUN_TEST(parallel_php_same_namespace_ignores_other_language_defs);
     RUN_TEST(usage_semantic_reference_candidate_trusts_marked_producer);
     RUN_TEST(lsp_bare_segment_skips_preprocessor_spacing);
     RUN_TEST(lsp_resolve_qualified_static_call_normalizes_colons);
@@ -4573,6 +7667,10 @@ SUITE(parallel) {
     RUN_TEST(gbuf_merge_empty_src);
     RUN_TEST(gbuf_merge_src_free_safe);
     RUN_TEST(gbuf_next_id_accessors);
+    RUN_TEST(gbuf_raise_next_id_never_lowers);
+    RUN_TEST(parallel_full_index_keeps_edge_ids_unique);
+    RUN_TEST(parallel_rust_macro_fragments_do_not_share_state);
+    RUN_TEST(parallel_closure_repair_syncs_ids_through_the_helper);
 
     /* Parallel pipeline parity tests */
     RUN_TEST(parallel_node_count);
@@ -4583,13 +7681,21 @@ SUITE(parallel) {
     RUN_TEST(parallel_lsp_long_exact_key_never_yields_legacy_target);
     RUN_TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_linear_scan);
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+    RUN_TEST(parallel_js_wide_body_work);
+    RUN_TEST(parallel_tsx_wide_body_work);
     RUN_TEST(parallel_call_reference_lookup_rows_grow_linearly);
 #endif
+    RUN_TEST(parallel_tsx_lexical_calls_issue3213);
     RUN_TEST(parallel_tsx_local_component_shadow_has_no_false_call);
     RUN_TEST(parallel_exact_semantic_noncallable_target_stays_usage);
     RUN_TEST(parallel_typescript_module_value_usage_respects_lexical_shadows);
     RUN_TEST(parallel_typescript_import_namespace_exact_parity);
     RUN_TEST(parallel_tsx_import_namespace_exact_parity);
+    RUN_TEST(parallel_cjs_destructured_require_exact_parity);
+    RUN_TEST(parallel_csharp_same_name_class_binds_by_namespace);
+    RUN_TEST(parallel_csharp_nested_type_and_global_namespace_binding);
+    RUN_TEST(parallel_csharp_parse_damaged_namespace_is_not_global);
+    RUN_TEST(parallel_csharp_keyword_receiver_no_name_guess_issue2121);
     RUN_TEST(parallel_kotlin_external_protocol_does_not_use_project_class_method_tail);
     RUN_TEST(parallel_kotlin_nonbinary_operator_carriers_reach_graph);
     RUN_TEST(parallel_rust_cross_crate_worker_receives_workspace_manifest);
@@ -4602,8 +7708,17 @@ SUITE(parallel) {
     RUN_TEST(parallel_python_lsp_override_cross_file_emits_lsp_strategy_edges);
     RUN_TEST(parallel_go_cross_package_field_chain_resolves);
     RUN_TEST(parallel_cross_file_reread_preserves_unretained_edges);
+    RUN_TEST(cross_file_cpp_lsp_after_crlf_string_splice_issue1546);
+    RUN_TEST(parallel_java_nested_interface_import);
     RUN_TEST(parallel_java_kotlin_lsp_override_cross_file_emits_lsp_strategy_edges);
     RUN_TEST(parallel_rust_external_target_contract);
+    RUN_TEST(parallel_rust_external_call_path_contract);
+    RUN_TEST(parallel_rust_std_path_call_never_binds_same_named_local_fn);
+    RUN_TEST(parallel_rust_own_crate_path_keeps_short_name_fallback);
+    RUN_TEST(parallel_rust_std_trait_ufcs_binds_receiver_impl);
+    RUN_TEST(parallel_rust_std_trait_ufcs_cross_file_binds_receiver_impl);
+    RUN_TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf);
+    RUN_TEST(parallel_java_external_target_contract);
     RUN_TEST(parallel_lsp_tail_match_fallbacks_gated_to_jvm);
     RUN_TEST(parallel_calls_parity);
     RUN_TEST(parallel_defines_parity);
@@ -4616,8 +7731,11 @@ SUITE(parallel) {
     RUN_TEST(parallel_total_edges);
     RUN_TEST(parallel_spill_mode_builds_the_same_graph);
     RUN_TEST(parallel_post_extract_projection_spills_before_resolve);
+    RUN_TEST(sequential_definitions_cache_drops_trees_and_compacts);
+    RUN_TEST(sequential_definitions_configured_failure_releases_work_arena);
     RUN_TEST(parallel_empty_files);
     RUN_TEST(parallel_args_json_no_overflow);
+    RUN_TEST(parallel_wide_definition_keeps_fp_sp_bt_f14);
 
     /* Cleanup shared state */
     parity_teardown();

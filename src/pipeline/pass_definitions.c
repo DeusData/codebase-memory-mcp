@@ -16,10 +16,12 @@ enum { PD_RING = 4, PD_RING_MASK = 3, PD_JSON_MARGIN = 10, PD_ESC_MARGIN = 3, PD
 /* Fixed bytes around a serialized JSON field: ,"key":"value" / ,"key":[...]
  * -> comma + 2 key quotes + colon + 2 value quotes (resp. brackets). */
 enum { PD_JSON_FIELD_OVERHEAD = 6 };
+enum { PD_SWIFT_PROPS_MARGIN = 80 };
 #include "pipeline/pipeline.h"
 #include <stdint.h>
 #include <ctype.h>
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/site_bind.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
 #include "foundation/mem_core.h" /* cbm_alloc/cbm_free: the grown properties buffer */
@@ -29,6 +31,7 @@ enum { PD_JSON_FIELD_OVERHEAD = 6 };
 #include "foundation/mem_core.h"
 #include "foundation/str_util.h"
 #include "cbm.h"
+#include "helpers.h" /* cbm_is_test_file */
 #include "arena.h"
 #include "iris_export_xml.h"
 #include "simhash/minhash.h"
@@ -204,6 +207,24 @@ static void append_json_string(char *buf, size_t bufsize, size_t *pos, const cha
     *pos = p;
 }
 
+/* Append an already-serialized JSON value verbatim: ,"key":<json>. Atomic like
+ * append_json_string. For `variants`, which extraction builds as a JSON array
+ * of objects (cbm.h). Twin of pass_parallel.c -- keep both in sync. */
+static void append_json_raw(char *buf, size_t bufsize, size_t *pos, const char *key,
+                            const char *json) {
+    if (!json || json[0] == '\0') {
+        return;
+    }
+    size_t required = strlen(key) + strlen(json) + PD_JSON_FIELD_OVERHEAD;
+    if (*pos + required + PD_ESC_SPACE > bufsize) {
+        return; /* whole field would not fit — skip it atomically */
+    }
+    int w = snprintf(buf + *pos, bufsize - *pos, ",\"%s\":%s", key, json);
+    if (w > 0 && (size_t)w < bufsize - *pos) {
+        *pos += (size_t)w;
+    }
+}
+
 /* Append a JSON array of strings: ,"key":["a","b","c"]. Atomic like
  * append_json_string: emitted only if the whole array fits. */
 static void append_json_str_array(char *buf, size_t bufsize, size_t *pos, const char *key,
@@ -290,7 +311,18 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def)
         return;
     }
     size_t pos = (size_t)n;
+    if (def->qn_sig_off && bufsize - pos > PD_SWIFT_PROPS_MARGIN) {
+        pos += (size_t)snprintf(buf + pos, bufsize - pos,
+                                ",\"param_default_mask\":\"%016llx\",\"selector_param_count\":%u",
+                                (unsigned long long)def->param_default_mask,
+                                (unsigned)def->selector_param_count);
+    }
+    append_json_string(buf, bufsize, &pos, "call_selector", def->call_selector);
     append_json_string(buf, bufsize, &pos, "docstring", def->docstring);
+    /* The buffer is sized for every field below (pd_props_buf), so none can be
+     * squeezed out. */
+    append_json_raw(buf, bufsize, &pos, "variants", def->variants);
+    append_json_string(buf, bufsize, &pos, "variant_key", def->variant_key);
     append_json_string(buf, bufsize, &pos, "signature", def->signature);
     append_json_string(buf, bufsize, &pos, "return_type", def->return_type);
     append_json_string(buf, bufsize, &pos, "parent_class", def->parent_class);
@@ -300,8 +332,13 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def)
     append_json_str_array(buf, bufsize, &pos, "param_types", def->param_types);
     append_json_string(buf, bufsize, &pos, "route_path", def->route_path);
     append_json_string(buf, bufsize, &pos, "route_method", def->route_method);
+    append_json_string(buf, bufsize, &pos, "client_route_path", def->client_route_path);
     append_json_string(buf, bufsize, &pos, "http_client", def->http_client);
     append_json_string(buf, bufsize, &pos, "http_base_url", def->http_base_url);
+    /* A document definition's facts (an ADR's id, status, date, ...): key, value pairs. */
+    for (const char **kv = def->extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
+        append_json_string(buf, bufsize, &pos, kv[0], kv[SKIP_ONE]);
+    }
 
     /* MinHash fingerprint — append if present and buffer has room. */
     if (def->fingerprint && def->fingerprint_k > 0 &&
@@ -327,17 +364,75 @@ static void build_def_props(char *buf, size_t bufsize, const CBMDefinition *def)
     }
 }
 
-/* A def's properties buffer: CBM_SZ_2K for every other field plus the whole
- * serialized docstring field, which has no length cap (a field that does not
- * fit is dropped whole). Returns `stack` for a def without a docstring, or
- * when the larger buffer cannot be allocated. Twin of pass_parallel.c -- keep
- * both in sync. */
+/* Upper bound of build_def_props' fixed prefix: the Function/Method metrics
+ * literal (about 330 B) with nine ints and seven true/false/test_role strings at
+ * their widest stays under 600 B. */
+enum { PD_PROPS_PREFIX_MAX = CBM_SZ_1K };
+
+/* Serialized size of one optional field as append_json_string emits it
+ * (0 when the field is absent). */
+static size_t pd_str_field_len(const char *key, const char *val) {
+    return val && val[0] ? strlen(key) + def_json_escaped_len(val) + PD_JSON_FIELD_OVERHEAD : 0;
+}
+
+/* Serialized size of a string array as append_json_str_array emits it. */
+static size_t pd_arr_field_len(const char *key, const char **arr) {
+    if (!arr || !arr[0]) {
+        return 0;
+    }
+    size_t n = strlen(key) + PD_JSON_FIELD_OVERHEAD;
+    for (int i = 0; arr[i]; i++) {
+        n += def_json_escaped_len(arr[i]) + PD_ESC_SPACE + (i > 0 ? SKIP_ONE : 0);
+    }
+    return n;
+}
+
+/* A def's properties buffer, sized so EVERY field build_def_props appends fits:
+ * the fixed metrics prefix (PD_PROPS_PREFIX_MAX) plus each optional field's
+ * whole serialized form. A field that does not fit is dropped whole, so a buffer
+ * sized for only some of them let a long signature, decorator list or parameter
+ * list squeeze out the MinHash fingerprint ("fp"), structural profile ("sp") and
+ * body tokens ("bt") behind them: no SIMILAR_TO edge and fewer
+ * SEMANTICALLY_RELATED edges for exactly the widest definitions (jellyfin's
+ * ImageController actions, 2026-10-18). fp/sp/bt are appended behind their own
+ * room checks, so both the check's reserve and the field are counted. Returns
+ * `stack` when everything fits it, or when the larger buffer cannot be
+ * allocated. Twin of pass_parallel.c -- keep both in sync. */
 static char *pd_props_buf(const CBMDefinition *def, char *stack, size_t *size) {
-    if (!def->docstring || !def->docstring[0]) {
+    size_t need = PD_PROPS_PREFIX_MAX + pd_str_field_len("docstring", def->docstring);
+    need += pd_str_field_len("call_selector", def->call_selector);
+    if (def->variants && def->variants[0]) {
+        need += strlen("variants") + strlen(def->variants) + PD_JSON_FIELD_OVERHEAD;
+    }
+    need += pd_str_field_len("variant_key", def->variant_key) +
+            pd_str_field_len("signature", def->signature) +
+            pd_str_field_len("return_type", def->return_type) +
+            pd_str_field_len("parent_class", def->parent_class) +
+            pd_arr_field_len("decorators", def->decorators) +
+            pd_arr_field_len("base_classes", def->base_classes) +
+            pd_arr_field_len("param_names", def->param_names) +
+            pd_arr_field_len("param_types", def->param_types) +
+            pd_str_field_len("route_path", def->route_path) +
+            pd_str_field_len("route_method", def->route_method) +
+            pd_str_field_len("client_route_path", def->client_route_path) +
+            pd_str_field_len("http_client", def->http_client) +
+            pd_str_field_len("http_base_url", def->http_base_url);
+    for (const char **kv = def->extra_props; kv && kv[0] && kv[SKIP_ONE]; kv += PAIR_LEN) {
+        need += pd_str_field_len(kv[0], kv[SKIP_ONE]);
+    }
+    if (def->fingerprint && def->fingerprint_k > 0) {
+        need += CBM_MINHASH_HEX_LEN + CBM_MINHASH_JSON_OVERHEAD + SKIP_ONE;
+    }
+    if (def->structural_profile) {
+        need += CBM_AST_PROFILE_BUF + pd_str_field_len("sp", def->structural_profile) + SKIP_ONE;
+    }
+    if (def->body_tokens) {
+        need += CBM_SZ_512 + pd_str_field_len("bt", def->body_tokens) + SKIP_ONE;
+    }
+    need += PD_ESC_SPACE; /* the closing '}' + NUL */
+    if (need <= *size) {
         return stack;
     }
-    size_t need =
-        *size + strlen("docstring") + def_json_escaped_len(def->docstring) + PD_JSON_FIELD_OVERHEAD;
     char *buf = cbm_alloc(CBM_MEM_CLASS_GBUF_STRING, need);
     if (!buf) {
         return stack;
@@ -348,7 +443,7 @@ static char *pd_props_buf(const CBMDefinition *def, char *stack, size_t *size) {
 
 /* Add a file's own doc (Go package comment, Rust inner docs) to its File
  * node as "docstring". Twin of pass_parallel.c -- keep both in sync. */
-static void pd_add_file_doc(const cbm_gbuf_node_t *file_node, const char *doc) {
+static void pd_add_file_doc(cbm_gbuf_t *gb, const cbm_gbuf_node_t *file_node, const char *doc) {
     if (!file_node || !doc || !doc[0]) {
         return;
     }
@@ -373,15 +468,32 @@ static void pd_add_file_doc(const cbm_gbuf_node_t *file_node, const char *doc) {
     }
     neu[pos++] = '}';
     neu[pos] = '\0';
-    (void)cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)file_node, neu);
+    (void)cbm_gbuf_node_set_properties_json(gb, (cbm_gbuf_node_t *)file_node, neu);
     cbm_free(CBM_MEM_CLASS_GBUF_STRING, neu);
 }
 
-/* Process one definition: create node, register, DEFINES + DEFINES_METHOD edges.
- * `file_doc`, the file's own doc (passed with its first def only), goes on the
- * File node. */
+/* DEFINES_METHOD from a method's type, and the parent edge of a diagram
+ * element. Both look the parent up by QN, so the parent's node must exist. */
+static void link_def_parents(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, int64_t node_id) {
+    if (node_id <= 0) {
+        return;
+    }
+    if (def->parent_class && def->label && strcmp(def->label, "Method") == 0) {
+        const cbm_gbuf_node_t *parent = cbm_gbuf_find_by_qn(ctx->gbuf, def->parent_class);
+        if (parent) {
+            cbm_gbuf_insert_edge(ctx->gbuf, parent->id, node_id, "DEFINES_METHOD", "{}");
+        }
+    }
+    cbm_pipeline_diagram_parent_edge(ctx, def, node_id);
+}
+
+/* Process one definition: create node, register, DEFINES edge. `file_doc`,
+ * the file's own doc (passed with its first def only), goes on the File node.
+ * `link_parents` links its DEFINES_METHOD / diagram parent right away; with
+ * the result cache the pass links them once every file is registered. */
 static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const char *rel,
-                        const char *file_doc, CBMLanguage lang) {
+                        const char *file_doc, CBMLanguage lang, size_t module_prefix_len,
+                        bool link_parents) {
     if (!def->qualified_name || !def->name) {
         return;
     }
@@ -389,31 +501,92 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
     size_t props_size = sizeof(stack);
     char *props = pd_props_buf(def, stack, &props_size);
     build_def_props(props, props_size, def);
-    int64_t node_id = cbm_gbuf_upsert_node(
-        ctx->gbuf, def->label ? def->label : "Function", def->name, def->qualified_name,
-        def->file_path ? def->file_path : rel, (int)def->start_line, (int)def->end_line, props);
+    const char *def_rel = def->file_path ? def->file_path : rel;
+    char marked[CBM_SZ_4K];
+    const char *qn = def->label && strcmp(def->label, "Module") == 0
+                         ? cbm_stem_marks_module_qn(ctx->stem_marks, def->qualified_name, def_rel,
+                                                    lang, marked, sizeof(marked))
+                         : def->qualified_name;
+    int64_t node_id =
+        cbm_gbuf_upsert_node(ctx->gbuf, def->label ? def->label : "Function", def->name, qn,
+                             def_rel, (int)def->start_line, (int)def->end_line, props);
     if (props != stack) {
         cbm_free(CBM_MEM_CLASS_GBUF_STRING, props);
+    }
+    /* Per definition, like pass_parallel.c: overloads sharing this QN each keep
+     * their own route (the merged node properties hold only one of them). */
+    if (node_id > 0) {
+        cbm_pipeline_emit_def_route(ctx->gbuf, node_id, def, def_rel);
     }
     /* Registry membership is defined ONCE by cbm_label_is_registry_symbol
      * (helpers.c): callables + type-like containers (INHERITS/IMPLEMENTS/method/
      * field resolution), Variable/Field (READS/WRITES resolution), and Table/View
      * (SQL FROM/JOIN lineage). pass_parallel.c and pipeline_incremental.c seed
-     * through the same predicate, so the three registries cannot diverge. */
+     * through the same predicate, so the three registries cannot diverge.
+     * A generated member is registered by qualified name only, at all three.
+     * The registry's test verdict is the extractor's, OR the extractor's own
+     * file rule (cbm_is_test_file) on the node's file and language, OR the
+     * test-double path rule (cbm_registry_test_double_path), at all three.
+     * The file rule is needed because the extractor gives a definition the
+     * file's verdict only for functions, methods and the module: a variable,
+     * field or class in a test file keeps is_test=false, and ranked as real
+     * code it beat production candidates on proximity. Ranking only: the
+     * stored is_test property is untouched. */
     if (node_id > 0 && cbm_label_is_registry_symbol(def->label)) {
-        cbm_registry_add_lang(ctx->registry, def->name, def->qualified_name, def->label, lang);
+        if (cbm_def_props_typed_only(def->extra_props)) {
+            cbm_registry_add_typed_only(ctx->registry, def->qualified_name, def->label);
+        } else if (cbm_def_props_generated(def->extra_props)) {
+            cbm_registry_add_qn_only(ctx->registry, def->qualified_name, def->label);
+        } else {
+            bool is_test = def->is_test || cbm_is_test_file(def_rel, lang) ||
+                           cbm_registry_test_double_path(def_rel);
+            cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
+                                            def->label, lang, module_prefix_len, is_test);
+        }
+        if (def->qn_sig_off) {
+            cbm_registry_set_swift_signature(ctx->registry, def->qualified_name,
+                                             def->param_default_mask, def->selector_param_count,
+                                             def->call_selector);
+        }
     }
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
     const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
-    pd_add_file_doc(file_node, file_doc);
+    pd_add_file_doc(ctx->gbuf, file_node, file_doc);
     if (file_node && node_id > 0) {
         cbm_gbuf_insert_edge(ctx->gbuf, file_node->id, node_id, "DEFINES", "{}");
     }
     free(file_qn);
-    if (def->parent_class && def->label && strcmp(def->label, "Method") == 0) {
-        const cbm_gbuf_node_t *parent = cbm_gbuf_find_by_qn(ctx->gbuf, def->parent_class);
-        if (parent && node_id > 0) {
-            cbm_gbuf_insert_edge(ctx->gbuf, parent->id, node_id, "DEFINES_METHOD", "{}");
+    if (link_parents) {
+        link_def_parents(ctx, def, node_id);
+    }
+}
+
+/* Parent links of the definitions cached in Phase 1, made once EVERY file's
+ * nodes exist. A method is often defined in a file the directory walk returns
+ * before its type's file (a Go method in another file of its package, an
+ * out-of-line C++ method in foo.cpp before foo.h); linking it while files were
+ * still being registered found no parent, so the sequential pipeline lost the
+ * edge -- and the IMPLEMENTS / OVERRIDE edges derived from it -- that the
+ * parallel registry build (pass_parallel.c register_and_link_def) keeps. */
+static void link_cached_def_parents(cbm_pipeline_ctx_t *ctx, CBMFileResult **cache,
+                                    int file_count) {
+    for (int i = 0; i < file_count; i++) {
+        if (cbm_pipeline_check_cancel(ctx)) {
+            return;
+        }
+        const CBMFileResult *result = cache[i];
+        if (!result) {
+            continue;
+        }
+        for (int d = 0; d < result->defs.count; d++) {
+            const CBMDefinition *def = &result->defs.items[d];
+            if (!def->parent_class || !def->qualified_name) {
+                continue;
+            }
+            const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(ctx->gbuf, def->qualified_name);
+            if (node) {
+                link_def_parents(ctx, def, node->id);
+            }
         }
     }
 }
@@ -517,7 +690,9 @@ int cbm_pipeline_create_env_configures_for_file(cbm_pipeline_ctx_t *ctx,
 /* Create IMPORTS edges for one file's imports.  Mirrors the resolution
  * logic in pass_parallel.c register_and_link_def — keep the two in sync. */
 static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
-                                        const char *rel, CBMHashTable *namespace_map) {
+                                        const char *rel, CBMLanguage language,
+                                        CBMHashTable *namespace_map,
+                                        const cbm_scala_index_t *scala_index) {
     int count = 0;
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
     const cbm_gbuf_node_t *source_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
@@ -525,20 +700,25 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
         free(file_qn);
         return 0;
     }
-    for (int j = 0; j < result->imports.count; j++) {
-        const CBMImport *imp = &result->imports.items[j];
-        if (!imp->module_path) {
-            continue;
-        }
-        const cbm_gbuf_node_t *target =
-            cbm_pipeline_resolve_import_node(ctx, rel, file_qn, imp, namespace_map);
-        if (target && target->id != source_node->id) {
-            char esc_ln[CBM_SZ_128];
-            cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
-            char imp_props[CBM_SZ_256];
-            snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"}", esc_ln);
-            cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS", imp_props);
-            count++;
+    if (cbm_language_for_filename(rel) == CBM_LANG_PHP) {
+        count = cbm_pipeline_php_create_import_edges(ctx, result, rel, file_qn, source_node,
+                                                     namespace_map);
+    } else {
+        for (int j = 0; j < result->imports.count; j++) {
+            const CBMImport *imp = &result->imports.items[j];
+            if (!imp->module_path) {
+                continue;
+            }
+            const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
+                ctx, rel, file_qn, language, imp, namespace_map, scala_index);
+            if (target && target->id != source_node->id) {
+                char esc_ln[CBM_SZ_128];
+                cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
+                char imp_props[CBM_SZ_256];
+                snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"}", esc_ln);
+                cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS", imp_props);
+                count++;
+            }
         }
     }
     free(file_qn);
@@ -704,9 +884,17 @@ bool cbm_pipeline_coverage_marker_test_join(CBMFileResult *aggregate, const CBMF
  * class independently (preserving the upstream parser behavior), then compose
  * every extracted carrier into one result for the normal registry/call/usage/
  * semantic passes. */
-CBMFileResult *cbm_pipeline_extract_objectscript_export(
+static CBM_TLS cbm_objectscript_export_extractor_t objectscript_export_test_extractor;
+
+void cbm_pipeline_set_objectscript_export_extractor_for_tests(
+    cbm_objectscript_export_extractor_t extractor) {
+    objectscript_export_test_extractor = extractor;
+}
+
+CBMFileResult *cbm_pipeline_extract_objectscript_export_with_timeout(
     const char *source, int source_len, const char *project_name, const char *rel_path,
-    const CBMMacroTable *macro_table, const CBMReturnTypeTable *return_type_table) {
+    const CBMMacroTable *macro_table, const CBMReturnTypeTable *return_type_table,
+    int64_t timeout_micros) {
     CBMArena export_arena;
     cbm_arena_init(&export_arena);
     int class_count = 0;
@@ -736,10 +924,13 @@ CBMFileResult *cbm_pipeline_extract_objectscript_export(
     }
     aggregate->cached_lang = CBM_LANG_OBJECTSCRIPT_UDL;
 
+    cbm_objectscript_export_extractor_t extract = objectscript_export_test_extractor
+                                                      ? objectscript_export_test_extractor
+                                                      : cbm_extract_file_ex;
     for (int ci = 0; ci < class_count; ci++) {
-        CBMFileResult *part = cbm_extract_file_ex(
-            udl_strings[ci], (int)strlen(udl_strings[ci]), CBM_LANG_OBJECTSCRIPT_UDL, project_name,
-            rel_path, CBM_EXTRACT_BUDGET, NULL, NULL, macro_table, return_type_table);
+        CBMFileResult *part = extract(udl_strings[ci], (int)strlen(udl_strings[ci]),
+                                      CBM_LANG_OBJECTSCRIPT_UDL, project_name, rel_path,
+                                      timeout_micros, NULL, NULL, macro_table, return_type_table);
         if (!part) {
             continue;
         }
@@ -787,6 +978,14 @@ CBMFileResult *cbm_pipeline_extract_objectscript_export(
     aggregate->imports_count = aggregate->imports.count;
     cbm_arena_destroy(&export_arena);
     return aggregate;
+}
+
+CBMFileResult *cbm_pipeline_extract_objectscript_export(
+    const char *source, int source_len, const char *project_name, const char *rel_path,
+    const CBMMacroTable *macro_table, const CBMReturnTypeTable *return_type_table) {
+    return cbm_pipeline_extract_objectscript_export_with_timeout(
+        source, source_len, project_name, rel_path, macro_table, return_type_table,
+        CBM_EXTRACT_BUDGET);
 }
 
 #undef OBJECTSCRIPT_EXPORT_APPEND_ARRAY
@@ -838,6 +1037,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
                 }
                 cbm_free(CBM_MEM_CLASS_EXTRACT, local_cache);
             }
+            cbm_work_arena_release();
             return CBM_NOT_FOUND;
         }
 
@@ -901,15 +1101,16 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
 
         /* Studio Export XML is transformed to one cacheable aggregate so later
          * passes see the same calls/usages/semantic carriers as native UDL. */
+        CBMIncludeScope include_scope = cbm_pipeline_include_scope(ctx);
         CBMFileResult *result =
             cbm_pipeline_test_force_extract_null(ctx, lang) ? NULL
             : lang == CBM_LANG_OBJECTSCRIPT_EXPORT
                 ? cbm_pipeline_extract_objectscript_export(source, source_len, ctx->project_name,
                                                            rel, ctx->macro_table, NULL)
-                : cbm_extract_file_ex_with_tests(source, source_len, lang, ctx->project_name, rel,
-                                                 CBM_EXTRACT_BUDGET, NULL,
-                                                 NULL /* no extra defines or include paths */,
-                                                 ctx->macro_table, NULL, ctx->test_declarations);
+                : cbm_extract_file_ex_with_tests(
+                      source, source_len, lang, ctx->project_name, rel, CBM_EXTRACT_BUDGET, NULL,
+                      NULL /* no extra defines or include paths */, ctx->macro_table, NULL,
+                      ctx->test_declarations, &include_scope);
         free(source);
 
         if (!cbm_pipeline_test_extraction_ok(ctx, lang, result)) {
@@ -953,10 +1154,13 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
                 "test_declarations");
         }
 
-        /* Create nodes for each definition */
+        /* Create nodes for each definition. A Python file's module QN bounds
+         * the registry's function-local detection to this file. */
         const char *file_doc = result->module_doc; /* goes with the first def */
+        size_t symbol_prefix_len = cbm_pipeline_fqn_symbol_prefix_len(ctx->project_name, rel);
         for (int d = 0; d < result->defs.count; d++) {
-            process_def(ctx, &result->defs.items[d], rel, file_doc, lang);
+            process_def(ctx, &result->defs.items[d], rel, file_doc, lang, symbol_prefix_len,
+                        !local_cache);
             file_doc = NULL;
             total_defs++;
         }
@@ -966,17 +1170,36 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         total_calls += result->calls.count;
 
         if (local_cache) {
+            /* The cache lives through every later pass: hold the result as the
+             * parallel extract does (pass_parallel.c), without its tree (the
+             * cross-file LSP re-parses) and compacted. A PHP result keeps its
+             * tree: the vendor-import check reads each call and usage site's
+             * syntax from it (php_import_kind_at_site, pass_pkgmap.c), and this
+             * route keeps no source to fall back on. */
+            if (lang != CBM_LANG_PHP) {
+                cbm_free_tree(result);
+            }
+            cbm_result_compact(result);
             local_cache[i] = result;
         } else {
             /* Cache unavailable: imports for this file can still only
              * resolve to defs already in the graph, but the file's
              * own defs are now persisted before the lookup. No namespace
              * map is available without the cache (single-file scope). */
-            total_imports += create_import_edges_for_file(ctx, result, rel, NULL);
+            total_imports +=
+                create_import_edges_for_file(ctx, result, rel, files[i].language, NULL, NULL);
             create_channel_edges_for_file(ctx, result, rel);
+            cbm_pipeline_diagram_arrows(ctx, result);
             cbm_pipeline_create_env_configures_for_file(ctx, result, rel);
             cbm_free_result(result);
         }
+    }
+    cbm_work_arena_release(); /* the working arena compaction kept between files */
+
+    /* Every file's nodes exist now: link methods and diagram elements to
+     * their parents (without the cache each file linked its own above). */
+    if (local_cache) {
+        link_cached_def_parents(ctx, local_cache, file_count);
     }
 
     /* Phase 2: now that all extraction results are cached and Module
@@ -986,16 +1209,19 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     if (local_cache) {
         /* Build a namespace/package → File-QN map so that namespace imports
          * (C# `using`, Java/Kotlin `import`, PHP `use`) resolve to the file
-         * that declares the namespace. */
-        const char **rels = (const char **)calloc((size_t)file_count, sizeof(char *));
-        if (rels) {
+         * that declares the namespace, and the Scala top-level index. */
+        CBMHashTable *namespace_map = NULL;
+        cbm_scala_index_t *scala_index = NULL;
+        const char **namespaces =
+            cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)file_count * sizeof(char *));
+        if (namespaces) {
             for (int i = 0; i < file_count; i++) {
-                rels[i] = files[i].rel_path;
+                namespaces[i] = local_cache[i] ? local_cache[i]->namespace_name : NULL;
             }
+            cbm_pipeline_import_maps_build(ctx, files, file_count, namespaces, &namespace_map,
+                                           &scala_index);
+            cbm_free(CBM_MEM_CLASS_OTHER, namespaces);
         }
-        CBMHashTable *namespace_map =
-            cbm_pipeline_namespace_map_build(ctx->project_name, local_cache, rels, file_count);
-        free(rels);
         for (int i = 0; i < file_count; i++) {
             if (cbm_pipeline_check_cancel(ctx)) {
                 break;
@@ -1004,12 +1230,35 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             if (!result) {
                 continue;
             }
-            total_imports +=
-                create_import_edges_for_file(ctx, result, files[i].rel_path, namespace_map);
+            total_imports += create_import_edges_for_file(
+                ctx, result, files[i].rel_path, files[i].language, namespace_map, scala_index);
             create_channel_edges_for_file(ctx, result, files[i].rel_path);
+            cbm_pipeline_diagram_arrows(ctx, result);
             cbm_pipeline_create_env_configures_for_file(ctx, result, files[i].rel_path);
         }
-        cbm_pipeline_namespace_map_free(namespace_map);
+        /* The shared layer's scope (site_bind.h): every file is extracted and
+         * its IMPORTS made; built once, before any resolver. The route that
+         * runs the resolvers frees it. Mirrors pipeline.c's parallel route. */
+        if (!ctx->site_scope) {
+            struct timespec st;
+            cbm_clock_gettime(CLOCK_MONOTONIC, &st);
+            ctx->site_scope = cbm_pipeline_site_scope_build(ctx, files, file_count, local_cache,
+                                                            NULL, 0, NULL, 0);
+            if (ctx->site_scope) {
+                struct timespec now;
+                cbm_clock_gettime(CLOCK_MONOTONIC, &now);
+                long ms = (long)((now.tv_sec - st.tv_sec) * CBM_MSEC_PER_SEC +
+                                 (now.tv_nsec - st.tv_nsec) / CBM_NSEC_PER_MSEC);
+                char ms_buf[CBM_SZ_32];
+                snprintf(ms_buf, sizeof(ms_buf), "%ld", ms);
+                cbm_log_info("pass.timing", "pass", "site_scope", "elapsed_ms", ms_buf);
+            }
+        }
+        /* Publish instead of free — see the twin in pass_parallel.c (#1355).
+         * Only the Scala index is pass-local. */
+        cbm_pipeline_import_maps_free(NULL, scala_index);
+        cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
+        cbm_pipeline_set_nsmap(namespace_map);
         if (owns_local_cache) {
             for (int i = 0; i < file_count; i++) {
                 if (local_cache[i]) {
@@ -1018,7 +1267,17 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             }
             cbm_free(CBM_MEM_CLASS_EXTRACT, local_cache);
         }
+    } else if (!ctx->site_scope) {
+        /* No result cache (its allocation failed): no scope of the shared
+         * layer either, so every site keeps main's answer, as for a language
+         * without a row (never a wrong answer; the parallel route, which always
+         * has its cache, answers). Logged so a run that degraded shows it. */
+        cbm_log_warn("site_bind.scope_skipped", "reason", "no_result_cache", "effect",
+                     "main_decides_every_site");
     }
+
+    cbm_registry_build_swift_owners(ctx->registry, ctx->gbuf, ctx->repo_path, ctx->excluded_dirs,
+                                    ctx->excluded_count);
 
     cbm_log_info("pass.done", "pass", "definitions", "defs", itoa_log(total_defs), "calls",
                  itoa_log(total_calls), "imports", itoa_log(total_imports), "errors",
@@ -1032,5 +1291,6 @@ configured_failure:
         }
         cbm_free(CBM_MEM_CLASS_EXTRACT, local_cache);
     }
+    cbm_work_arena_release(); /* compaction keeps it between files: release on every exit */
     return CBM_PIPELINE_ABORT_PRESERVE_DB;
 }

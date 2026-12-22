@@ -6,7 +6,9 @@
  * run ever sees: C-family #if/#else, C#/F# #if, Rust #[cfg], Swift #if,
  * Go build-tagged files, D version blocks, Erlang -ifdef, Haskell CPP,
  * Fortran .F90 preprocessing, Verilog `ifdef, Elixir/Python/Ruby/PHP
- * definitions under an `if`, and C platform files (foo_win.c / foo_posix.c).
+ * definitions under an `if`. C platform files (foo_win.c / foo_posix.c) are
+ * the exception: each keeps its own node and path QN, so it is found by its
+ * file, and they share a `variant_key` (cv_platform_check below).
  *
  * Every fixture defines `pick` twice — variant A calls `alpha`, variant B
  * calls `beta` — plus a `caller` that calls `pick`. The graph must hold:
@@ -28,6 +30,7 @@
 #include <pipeline/pipeline_internal.h>
 #include <store/store.h>
 #include <sqlite3.h>
+#include "helpers.h" /* cbm_fqn_compute: the path-derived QN of a definition */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -232,6 +235,119 @@ TEST(cv_cpp_class_members) {
     PASS();
 }
 
+static bool cv_check_deep_elif_class_member(int extra_files) {
+    enum { ELIF_ARMS = 19, TOTAL_VARIANTS = 20, MAX_FILES = 64 };
+    if (extra_files < 0 || extra_files + 1 > MAX_FILES) {
+        return false;
+    }
+    char src[4096];
+    size_t pos = 0;
+    int w =
+        snprintf(src + pos, sizeof(src) - pos, "struct P {\n  void alpha() {}\n  void beta() {}\n");
+    bool ok = (w > 0 && pos + (size_t)w < sizeof(src));
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < ELIF_ARMS && ok; i++) {
+        const char *kw = (i == 0) ? "#if" : "#elif";
+        w = snprintf(src + pos, sizeof(src) - pos, "%s A_%d\n  void pick() { alpha(); }\n", kw, i);
+        ok = (w > 0 && pos + (size_t)w < sizeof(src));
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(src + pos, sizeof(src) - pos,
+                     "#else\n  void pick() { beta(); }\n"
+                     "  void fallback_only() { beta(); }\n#endif\n"
+                     "  void caller() { pick(); fallback_only(); }\n};\n"
+                     "struct Decoy {\n  void gamma() {}\n  void pick() { gamma(); }\n"
+                     "  void fallback_only() { gamma(); }\n};\n");
+        ok = (w > 0 && pos + (size_t)w < sizeof(src));
+    }
+    if (!ok) {
+        return false;
+    }
+    cv_file_t files[MAX_FILES];
+    char names[MAX_FILES][32];
+    files[0].name = "pick.cpp";
+    files[0].content = src;
+    for (int i = 0; i < extra_files; i++) {
+        snprintf(names[i], sizeof(names[i]), "pad_%02d.cpp", i);
+        files[i + 1].name = names[i];
+        files[i + 1].content = "int pad_anchor(void) { return 0; }\n";
+    }
+    cv_proj_t p;
+    if (!cv_index(&p, files, extra_files + 1)) {
+        cv_cleanup(&p);
+        return false;
+    }
+    char qn_pick[512];
+    char qn_fallback[512];
+    char qn_alpha[512];
+    char qn_beta[512];
+    char qn_caller[512];
+    char qn_decoy_pick[512];
+    char qn_decoy_fallback[512];
+    char qn_decoy_gamma[512];
+    snprintf(qn_pick, sizeof(qn_pick), "%s.pick.P.pick", p.project);
+    snprintf(qn_fallback, sizeof(qn_fallback), "%s.pick.P.fallback_only", p.project);
+    snprintf(qn_alpha, sizeof(qn_alpha), "%s.pick.P.alpha", p.project);
+    snprintf(qn_beta, sizeof(qn_beta), "%s.pick.P.beta", p.project);
+    snprintf(qn_caller, sizeof(qn_caller), "%s.pick.P.caller", p.project);
+    snprintf(qn_decoy_pick, sizeof(qn_decoy_pick), "%s.pick.Decoy.pick", p.project);
+    snprintf(qn_decoy_fallback, sizeof(qn_decoy_fallback), "%s.pick.Decoy.fallback_only",
+             p.project);
+    snprintf(qn_decoy_gamma, sizeof(qn_decoy_gamma), "%s.pick.Decoy.gamma", p.project);
+
+    const char *node_sql =
+        "SELECT COUNT(*) FROM nodes WHERE project=?1 AND qualified_name=?2 AND label='Method'";
+    const char *variants_sql =
+        "SELECT COALESCE(MAX(json_array_length(properties,'$.variants')),0) "
+        "FROM nodes WHERE project=?1 AND qualified_name=?2 AND label='Method'";
+    const char *edge_sql = "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                           "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND e.type='CALLS' "
+                           "AND s.qualified_name=?2 AND t.qualified_name=?3";
+
+    int p_nodes = cv_count(&p, node_sql, qn_pick, NULL);
+    int p_variants = cv_count(&p, variants_sql, qn_pick, NULL);
+    int fb_nodes = cv_count(&p, node_sql, qn_fallback, NULL);
+    int to_alpha = cv_count(&p, edge_sql, qn_pick, qn_alpha);
+    int to_beta = cv_count(&p, edge_sql, qn_pick, qn_beta);
+    int fb_to_beta = cv_count(&p, edge_sql, qn_fallback, qn_beta);
+    int caller_to_p = cv_count(&p, edge_sql, qn_caller, qn_pick);
+    int caller_to_fb = cv_count(&p, edge_sql, qn_caller, qn_fallback);
+    int caller_to_decoy = cv_count(&p, edge_sql, qn_caller, qn_decoy_pick);
+    int caller_to_decoy_fb = cv_count(&p, edge_sql, qn_caller, qn_decoy_fallback);
+    int decoy_nodes = cv_count(&p, node_sql, qn_decoy_pick, NULL);
+    int decoy_variants = cv_count(&p, variants_sql, qn_decoy_pick, NULL);
+    int decoy_to_gamma = cv_count(&p, edge_sql, qn_decoy_pick, qn_decoy_gamma);
+
+    ok = (p_nodes == 1 && p_variants == TOTAL_VARIANTS && fb_nodes == 1 && to_alpha == 1 &&
+          to_beta == 1 && fb_to_beta == 1 && caller_to_p == 1 && caller_to_fb == 1 &&
+          caller_to_decoy == 0 && caller_to_decoy_fb == 0 && decoy_nodes == 1 &&
+          decoy_variants == 0 && decoy_to_gamma == 1);
+    if (!ok) {
+        fprintf(stderr,
+                "  [cpp_deep_elif extra=%d] nodes=%d variants=%d (want %d) fb=%d ->alpha=%d "
+                "->beta=%d fb->beta=%d caller->P=%d caller->fb=%d caller->Decoy=%d "
+                "caller->DecoyFb=%d decoy_nodes=%d decoy_variants=%d decoy->gamma=%d\n",
+                extra_files, p_nodes, p_variants, TOTAL_VARIANTS, fb_nodes, to_alpha, to_beta,
+                fb_to_beta, caller_to_p, caller_to_fb, caller_to_decoy, caller_to_decoy_fb,
+                decoy_nodes, decoy_variants, decoy_to_gamma);
+    }
+    cv_cleanup(&p);
+    return ok;
+}
+
+TEST(cv_cpp_class_member_deep_elif_chain) {
+    /* Sequential (<=50 files) and parallel (>50 files) must both keep all 20
+     * variant spans across the #if/#elif/#else chain and wire calls cleanly. */
+    ASSERT_TRUE(cv_check_deep_elif_class_member(0));
+    ASSERT_TRUE(cv_check_deep_elif_class_member(51));
+    PASS();
+}
+
 TEST(cv_objc_methods) {
     CV_ONE("objc", "P.m",
            "@implementation P\n- (void)alpha {}\n- (void)beta {}\n#if TARGET_OS_IPHONE\n"
@@ -399,6 +515,45 @@ TEST(cv_elixir_compile_time_if) {
     PASS();
 }
 
+/* A multi-clause function under a compile-time `if`. Each branch's clauses
+ * fold into one definition spanning them (the clause fold), and the two
+ * branches stay two variants of one identity: exactly the spans 5-6 and 8-9,
+ * neither one span per clause (no fold) nor one span over both branches (a
+ * fold across the branch boundary). */
+TEST(cv_elixir_multi_clause_under_if) {
+    static const cv_file_t files[] = {{"pick.ex", "defmodule Pick do\n"                   /* 1 */
+                                                  "  def alpha(_), do: :ok\n"             /* 2 */
+                                                  "  def beta(_), do: :ok\n"              /* 3 */
+                                                  "  if Code.ensure_loaded?(:win32) do\n" /* 4 */
+                                                  "    def pick(0), do: alpha(0)\n"       /* 5 */
+                                                  "    def pick(n), do: alpha(n)\n"       /* 6 */
+                                                  "  else\n"                              /* 7 */
+                                                  "    def pick(0), do: beta(0)\n"        /* 8 */
+                                                  "    def pick(n), do: beta(n)\n"        /* 9 */
+                                                  "  end\n"                               /* 10 */
+                                                  "  def caller, do: pick(1)\n"           /* 11 */
+                                                  "end\n"}};                              /* 12 */
+    cv_proj_t p;
+    ASSERT_TRUE(cv_index(&p, files, 1));
+    cv_result_t r = cv_measure(&p, "pick", "alpha", "beta", "caller");
+    const char *span_do =
+        "SELECT COUNT(*) FROM nodes n, json_each(n.properties,'$.variants') v "
+        "WHERE n.project=?1 AND n.name=?2 AND n.label IN " CV_DEF_LABELS
+        " AND json_extract(v.value,'$.start_line')=5 AND json_extract(v.value,'$.end_line')=6";
+    const char *span_else =
+        "SELECT COUNT(*) FROM nodes n, json_each(n.properties,'$.variants') v "
+        "WHERE n.project=?1 AND n.name=?2 AND n.label IN " CV_DEF_LABELS
+        " AND json_extract(v.value,'$.start_line')=8 AND json_extract(v.value,'$.end_line')=9";
+    int do_spans = cv_count(&p, span_do, "pick", NULL);
+    int else_spans = cv_count(&p, span_else, "pick", NULL);
+    cv_cleanup(&p);
+    ASSERT_TRUE(cv_expect("elixir_multi_clause", r));
+    ASSERT_EQ(r.variant_spans, 2);
+    ASSERT_EQ(do_spans, 1);
+    ASSERT_EQ(else_spans, 1);
+    PASS();
+}
+
 /* Verilog: the identity only. Module instantiation produces no CALLS edge in
  * this graph even without any `ifdef (a general Verilog gap, not a variant
  * one), so the body and caller edges are not this suite's to assert. */
@@ -417,15 +572,122 @@ TEST(cv_verilog_ifdef) {
     PASS();
 }
 
-/* C platform files: the same function in foo_win.c and foo_posix.c is one
- * definition with two variants, and a caller in a shared file binds to it. */
+/* One text value from SQL with text parameters (as cv_count); false when the
+ * query fails or returns no row or NULL. */
+static bool cv_text(cv_proj_t *p, const char *sql, const char *a, const char *b, char *out,
+                    size_t n) {
+    sqlite3 *db = cbm_store_get_db(p->store);
+    sqlite3_stmt *stmt = NULL;
+    out[0] = '\0';
+    if (!db || sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+        sqlite3_finalize(stmt);
+        return false;
+    }
+    int params = sqlite3_bind_parameter_count(stmt);
+    const char *values[] = {p->project, a, b};
+    for (int i = 0; i < params && i < 3; i++) {
+        sqlite3_bind_text(stmt, i + 1, values[i], -1, SQLITE_TRANSIENT);
+    }
+    const char *text =
+        sqlite3_step(stmt) == SQLITE_ROW ? (const char *)sqlite3_column_text(stmt, 0) : NULL;
+    if (text) {
+        snprintf(out, n, "%s", text);
+    }
+    sqlite3_finalize(stmt);
+    return text != NULL;
+}
+
+/* One platform variant of `pick`: its file, the function its body calls, and
+ * the other variant's callee, which must not be reached from it. */
+typedef struct {
+    const char *file;
+    const char *callee;
+    const char *other_callee;
+} cv_platform_t;
+
+/* C platform variants (foo_win.c / foo_posix.c, src/unix/ vs src/win/): every
+ * definition keeps its own node under its path-derived QN, the QN its file
+ * and name compute (findability: a lookup by that QN finds it); it calls what
+ * its own body calls; all of them carry the platform-neutral QN
+ * `<project>.<neutral>.pick` as variant_key, which relates them, and no
+ * `variants` list; a caller in a shared file binds to one of them. */
+static int cv_platform_check(const char *lang, const cv_file_t *files, int count,
+                             const cv_platform_t *variants, int variant_count,
+                             const char *neutral) {
+    cv_proj_t p;
+    if (!cv_index(&p, files, count)) {
+        fprintf(stderr, "  [%s] fixture could not be indexed\n", lang);
+        cv_cleanup(&p);
+        return 0;
+    }
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    char want_key[512];
+    snprintf(want_key, sizeof(want_key), "%s.%s.pick", p.project, neutral);
+    int ok = 1;
+    int nodes = cv_count(&p,
+                         "SELECT COUNT(DISTINCT qualified_name) FROM nodes WHERE project=?1 "
+                         "AND name='pick' AND label='Function'",
+                         NULL, NULL);
+    if (nodes != variant_count) {
+        fprintf(stderr, "  [%s] pick nodes=%d, want %d\n", lang, nodes, variant_count);
+        ok = 0;
+    }
+    const char *calls = "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                        "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND "
+                        "e.type='CALLS' AND s.qualified_name=?2 AND t.name=?3";
+    for (int i = 0; i < variant_count; i++) {
+        const cv_platform_t *v = &variants[i];
+        const char *want_qn = cbm_fqn_compute(&arena, p.project, v->file, "pick");
+        char qn[512];
+        char key[512];
+        bool found = cv_text(&p,
+                             "SELECT qualified_name FROM nodes WHERE project=?1 AND name='pick' "
+                             "AND label='Function' AND file_path=?2",
+                             v->file, NULL, qn, sizeof(qn));
+        bool keyed = found && cv_text(&p,
+                                      "SELECT json_extract(properties,'$.variant_key') FROM nodes "
+                                      "WHERE project=?1 AND qualified_name=?2",
+                                      qn, NULL, key, sizeof(key));
+        int own = found ? cv_count(&p, calls, qn, v->callee) : -1;
+        int other = found ? cv_count(&p, calls, qn, v->other_callee) : -1;
+        if (!found || !want_qn || strcmp(qn, want_qn) != 0 || !keyed ||
+            strcmp(key, want_key) != 0 || own != 1 || other != 0) {
+            fprintf(stderr, "  [%s] %s: qn=%s (want %s) variant_key=%s (want %s) ->%s=%d ->%s=%d\n",
+                    lang, v->file, found ? qn : "-", want_qn ? want_qn : "?", keyed ? key : "-",
+                    want_key, v->callee, own, v->other_callee, other);
+            ok = 0;
+        }
+    }
+    int listed = cv_count(&p,
+                          "SELECT COUNT(*) FROM nodes WHERE project=?1 AND name='pick' "
+                          "AND json_extract(properties,'$.variants') IS NOT NULL",
+                          NULL, NULL);
+    int from_caller = cv_count(&p,
+                               "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id "
+                               "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND "
+                               "e.type='CALLS' AND s.name='caller' AND t.name='pick'",
+                               NULL, NULL);
+    if (listed != 0 || from_caller < 1) {
+        fprintf(stderr, "  [%s] pick nodes with variants=%d caller->pick=%d\n", lang, listed,
+                from_caller);
+        ok = 0;
+    }
+    cbm_arena_destroy(&arena);
+    cv_cleanup(&p);
+    return ok;
+}
+
+/* C platform files: the same function in foo_win.c and foo_posix.c. */
 TEST(cv_c_platform_files) {
     static const cv_file_t files[] = {
         {"src/plat_win.c", "void alpha(void);\nvoid pick(void) { alpha(); }\n"},
         {"src/plat_posix.c", "void beta(void);\nvoid pick(void) { beta(); }\n"},
         {"src/plat.c", "void alpha(void) {}\nvoid beta(void) {}\nvoid pick(void);\n"
                        "void caller(void) { pick(); }\n"}};
-    ASSERT_TRUE(cv_run("c_platform_files", files, 3, "pick", "alpha", "beta", "caller"));
+    static const cv_platform_t variants[] = {{"src/plat_win.c", "alpha", "beta"},
+                                             {"src/plat_posix.c", "beta", "alpha"}};
+    ASSERT_TRUE(cv_platform_check("c_platform_files", files, 3, variants, 2, "src.plat"));
     PASS();
 }
 
@@ -437,13 +699,16 @@ TEST(cv_c_platform_directories) {
         {"src/win/fs.c", "void beta(void);\nvoid pick(void) { beta(); }\n"},
         {"src/core.c", "void alpha(void) {}\nvoid beta(void) {}\nvoid pick(void);\n"
                        "void caller(void) { pick(); }\n"}};
-    ASSERT_TRUE(cv_run("c_platform_dirs", files, 3, "pick", "alpha", "beta", "caller"));
+    static const cv_platform_t variants[] = {{"src/unix/fs.c", "alpha", "beta"},
+                                             {"src/win/fs.c", "beta", "alpha"}};
+    ASSERT_TRUE(cv_platform_check("c_platform_dirs", files, 3, variants, 2, "src.fs"));
     PASS();
 }
 
 /* Not variants: static functions are file-local even in platform files, and
  * same-named external functions in files without a platform token may belong
- * to different programs. Each keeps its own node. */
+ * to different programs. Each keeps its own node, and none carries a
+ * variant_key. */
 TEST(cv_c_non_variants_keep_their_nodes) {
     static const cv_file_t files[] = {{"src/plat_win.c", "static void pick(void) {}\n"},
                                       {"src/plat_posix.c", "static void pick(void) {}\n"},
@@ -459,9 +724,14 @@ TEST(cv_c_non_variants_keep_their_nodes) {
                            "SELECT COUNT(DISTINCT qualified_name) FROM nodes WHERE project=?1 "
                            "AND name='helper' AND label='Function'",
                            NULL, NULL);
+    int keyed = cv_count(&p,
+                         "SELECT COUNT(*) FROM nodes WHERE project=?1 "
+                         "AND json_extract(properties,'$.variant_key') IS NOT NULL",
+                         NULL, NULL);
     cv_cleanup(&p);
     ASSERT_EQ(picks, 2);
     ASSERT_EQ(helpers, 2);
+    ASSERT_EQ(keyed, 0);
     PASS();
 }
 
@@ -499,11 +769,13 @@ TEST(cv_no_cross_language_name_binding) {
 
 /* ── Incremental: a definition written in several files ───────────────
  * Closure repair re-parses only the changed files and their recorded
- * dependents. `pick` written in two platform files is ONE node; editing
- * either file must re-parse the other too, or the repair drops the other
- * variant's span and calls (when the edited file holds the node) or keeps
- * the edited file's stale ones. After each edit the repaired graph must be
- * the graph a full index of the same tree builds. */
+ * dependents. `Pick` written in two Go build-tagged files is ONE node;
+ * editing either file must re-parse the other too, or the repair drops the
+ * other variant's span and calls (when the edited file holds the node) or
+ * keeps the edited file's stale ones. C platform files are separate nodes
+ * whose shared variant_key comes from each file alone, so the changed file
+ * is all a repair re-parses. After each edit the repaired graph must be the
+ * graph a full index of the same tree builds. */
 
 static bool cv_pipeline(const char *repo, const char *db, cbm_incremental_route_t *route) {
     cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
@@ -520,7 +792,8 @@ static bool cv_pipeline(const char *repo, const char *db, cbm_incremental_route_
     return ok;
 }
 
-/* CALLS edges by name plus pick's variant spans, one line each. */
+/* CALLS edges by qualified name, every node's variant spans and every node's
+ * variant_key, one line each. */
 static bool cv_signature(const char *db_path, char *out, size_t n) {
     sqlite3 *db = NULL;
     if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
@@ -528,10 +801,15 @@ static bool cv_signature(const char *db_path, char *out, size_t n) {
         return false;
     }
     const char *sql =
-        "SELECT line FROM (SELECT s.name || '>' || t.name AS line FROM edges e "
-        "JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id WHERE e.type='CALLS' "
-        "UNION ALL SELECT 'variants ' || json_extract(properties,'$.variants') FROM nodes "
-        "WHERE name='pick' AND label='Function') ORDER BY line";
+        "SELECT line FROM (SELECT s.qualified_name || '>' || t.qualified_name AS line "
+        "FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.type='CALLS' "
+        "UNION ALL SELECT 'variants ' || qualified_name || ' ' || "
+        "json_extract(properties,'$.variants') FROM nodes "
+        "WHERE json_extract(properties,'$.variants') IS NOT NULL "
+        "UNION ALL SELECT 'key ' || qualified_name || ' ' || "
+        "json_extract(properties,'$.variant_key') FROM nodes "
+        "WHERE json_extract(properties,'$.variant_key') IS NOT NULL) ORDER BY line";
     sqlite3_stmt *stmt = NULL;
     bool ok = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK;
     out[0] = '\0';
@@ -571,33 +849,79 @@ static bool cv_edit_matches_full(const char *repo, const char *dbdir, const char
     return ok;
 }
 
+/* Write `files` into a fresh repository and index it once (the base the
+ * edits repair). */
+static bool cv_incremental_base(char *repo, size_t repo_n, char *dbdir, size_t dbdir_n,
+                                const cv_file_t *files, int count) {
+    snprintf(repo, repo_n, "%s", th_mktempdir("cbm-cvinc"));
+    snprintf(dbdir, dbdir_n, "%s", th_mktempdir("cbm-cvdb"));
+    bool ok = repo[0] && dbdir[0];
+    for (int i = 0; ok && i < count; i++) {
+        ok = cv_write(repo, &files[i]);
+    }
+    char inc_db[600];
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", dbdir);
+    return ok && cv_pipeline(repo, inc_db, NULL);
+}
+
 TEST(cv_incremental_variant_partners) {
     char repo[300];
     char dbdir[300];
-    snprintf(repo, sizeof(repo), "%s", th_mktempdir("cbm-cvinc"));
-    snprintf(dbdir, sizeof(dbdir), "%s", th_mktempdir("cbm-cvdb"));
-    ASSERT_TRUE(repo[0] && dbdir[0]);
+    static const cv_file_t files[] = {
+        {"go.mod", "module example.com/cvinc\n\ngo 1.22\n"},
+        {"pick/util.go", "package pick\n\nfunc alpha() {}\nfunc beta() {}\nfunc gammaFn() {}\n"},
+        {"pick/pick_linux.go", "//go:build linux\npackage pick\n\nfunc Pick() { alpha() }\n"},
+        {"pick/pick_windows.go", "//go:build windows\npackage pick\n\nfunc Pick() { beta() }\n"},
+        {"pick/caller.go", "package pick\n\nfunc Caller() { Pick() }\n"},
+    };
+    ASSERT_TRUE(cv_incremental_base(repo, sizeof(repo), dbdir, sizeof(dbdir), files,
+                                    (int)(sizeof(files) / sizeof(files[0]))));
+    static char sig[8192];
+    /* Edit each variant file in turn (one of them holds the node). */
+    ASSERT_TRUE(cv_edit_matches_full(
+        repo, dbdir, "pick/pick_linux.go",
+        "//go:build linux\npackage pick\n\nfunc Pick() { alpha(); gammaFn() }\n", sig,
+        sizeof(sig)));
+    ASSERT_TRUE(strstr(sig, "cvinc.pick.Pick>cvinc.pick.beta\n") &&
+                strstr(sig, "cvinc.pick.Pick>cvinc.pick.gammaFn\n"));
+    ASSERT_TRUE(cv_edit_matches_full(repo, dbdir, "pick/pick_windows.go",
+                                     "//go:build windows\npackage pick\n\nfunc Pick() {\n"
+                                     "\tbeta()\n}\n",
+                                     sig, sizeof(sig)));
+    ASSERT_TRUE(strstr(sig, "cvinc.pick.Pick>cvinc.pick.alpha\n") &&
+                strstr(sig, "cvinc.pick.Pick>cvinc.pick.beta\n"));
+    th_rmtree(repo);
+    th_rmtree(dbdir);
+    PASS();
+}
+
+/* C platform files: each variant keeps its own node, calls and variant_key
+ * through a repair of either file. */
+TEST(cv_incremental_platform_files) {
+    char repo[300];
+    char dbdir[300];
     static const cv_file_t files[] = {
         {"util.c", "void alpha(void) {}\nvoid beta(void) {}\nvoid gamma_fn(void) {}\n"},
         {"pick_linux.c", "void pick(void) { alpha(); }\n"},
         {"pick_win.c", "void pick(void) { beta(); }\n"},
         {"caller.c", "void caller(void) { pick(); }\n"},
     };
-    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
-        ASSERT_TRUE(cv_write(repo, &files[i]));
-    }
-    char inc_db[600];
-    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", dbdir);
-    ASSERT_TRUE(cv_pipeline(repo, inc_db, NULL));
+    ASSERT_TRUE(cv_incremental_base(repo, sizeof(repo), dbdir, sizeof(dbdir), files,
+                                    (int)(sizeof(files) / sizeof(files[0]))));
     static char sig[8192];
-    /* Edit each variant file in turn (one of them holds the node). */
     ASSERT_TRUE(cv_edit_matches_full(repo, dbdir, "pick_linux.c",
                                      "void pick(void) { alpha(); gamma_fn(); }\n", sig,
                                      sizeof(sig)));
-    ASSERT_TRUE(strstr(sig, "pick>beta\n") && strstr(sig, "pick>gamma_fn\n"));
+    ASSERT_TRUE(strstr(sig, "cvinc.pick_linux.pick>cvinc.util.gamma_fn\n") &&
+                strstr(sig, "cvinc.pick_win.pick>cvinc.util.beta\n") &&
+                strstr(sig, "key cvinc.pick_linux.pick cvinc.pick.pick\n") &&
+                strstr(sig, "key cvinc.pick_win.pick cvinc.pick.pick\n"));
     ASSERT_TRUE(cv_edit_matches_full(repo, dbdir, "pick_win.c", "void pick(void) {\n  beta();\n}\n",
                                      sig, sizeof(sig)));
-    ASSERT_TRUE(strstr(sig, "pick>alpha\n") && strstr(sig, "pick>beta\n"));
+    ASSERT_TRUE(strstr(sig, "cvinc.pick_linux.pick>cvinc.util.alpha\n") &&
+                strstr(sig, "cvinc.pick_win.pick>cvinc.util.beta\n") &&
+                strstr(sig, "key cvinc.pick_linux.pick cvinc.pick.pick\n") &&
+                strstr(sig, "key cvinc.pick_win.pick cvinc.pick.pick\n"));
     th_rmtree(repo);
     th_rmtree(dbdir);
     PASS();
@@ -607,6 +931,7 @@ SUITE(conditional_variants) {
     RUN_TEST(cv_c_preprocessor);
     RUN_TEST(cv_cpp_elif);
     RUN_TEST(cv_cpp_class_members);
+    RUN_TEST(cv_cpp_class_member_deep_elif_chain);
     RUN_TEST(cv_objc_methods);
     RUN_TEST(cv_cuda);
     RUN_TEST(cv_csharp_class_members);
@@ -626,10 +951,12 @@ SUITE(conditional_variants) {
     RUN_TEST(cv_pascal_ifdef);
     RUN_TEST(cv_julia_static_if);
     RUN_TEST(cv_elixir_compile_time_if);
+    RUN_TEST(cv_elixir_multi_clause_under_if);
     RUN_TEST(cv_verilog_ifdef);
     RUN_TEST(cv_c_platform_files);
     RUN_TEST(cv_c_platform_directories);
     RUN_TEST(cv_c_non_variants_keep_their_nodes);
     RUN_TEST(cv_no_cross_language_name_binding);
     RUN_TEST(cv_incremental_variant_partners);
+    RUN_TEST(cv_incremental_platform_files);
 }

@@ -3076,15 +3076,34 @@ static int toml_legacy_classify_assignment(const char *data, const toml_assignme
     return TOML_EDIT_OK;
 }
 
+/* Codex writes an approval for each tool as [<entry>.tools.<tool>] directly
+ * under the server table it rewrote (#2873). */
+static int toml_is_tool_approval_table(const toml_header_t *header,
+                                       const toml_key_path_t *desired) {
+    return !header->array && header->path.count == desired->count + 2U &&
+           toml_key_path_has_prefix(&header->path, desired) &&
+           strcmp(toml_key_path_segment(&header->path, desired->count), "tools") == 0;
+}
+
 /* Copy existing into output without the one owned legacy table. Returns
  * TOML_EDIT_OK (output holds the result, unchanged when the table is absent),
- * TOML_EDIT_FOREIGN for a same-name table that is not ours, or TOML_EDIT_ERR. */
+ * TOML_EDIT_FOREIGN for a same-name table that is not ours, or TOML_EDIT_ERR.
+ * Every header of the file is checked before anything is written: a
+ * sub-table of the entry anywhere is foreign, except, with adopt_tools, the
+ * tool-approval tables directly below the entry, which are part of it (the
+ * #2228 attached rule). They go with the table, or, when begin_marker is set,
+ * the table and they are wrapped in a new marker pair instead, so the managed
+ * upsert that follows keeps them with our entry inside it. */
 static int toml_strip_legacy_table(const char *existing, size_t existing_len,
-                                   const toml_key_path_t *desired, toml_buffer_t *output) {
+                                   const toml_key_path_t *desired, int adopt_tools,
+                                   const char *begin_marker, const char *end_marker,
+                                   toml_buffer_t *output) {
     size_t cursor = 0U;
     toml_line_t line;
     int multiline_state = TOML_STRING_NONE;
     int target_active = 0;
+    int run_active = 0;
+    int adopted = 0;
     int target_count = 0;
     int target_foreign = 0;
     int target_array_seen = 0;
@@ -3122,14 +3141,26 @@ static int toml_strip_legacy_table(const char *existing, size_t existing_len,
                         target_count = 1;
                     }
                     target_active = 1;
+                    run_active = 1;
                     memset(&shape, 0, sizeof(shape));
                     edit_start = header.edit_start;
-                } else if (target_active) {
-                    if (descendant || !toml_legacy_schema_is_owned(&shape)) {
+                } else if (run_active) {
+                    if (target_active && !toml_legacy_schema_is_owned(&shape)) {
                         target_foreign = 1;
                     }
-                    edit_end = header.edit_start;
                     target_active = 0;
+                    if (descendant && adopt_tools &&
+                        toml_is_tool_approval_table(&header, desired)) {
+                        adopted = 1; /* the entry runs on through its approvals */
+                    } else {
+                        target_foreign |= descendant;
+                        edit_end = header.edit_start;
+                        run_active = 0;
+                    }
+                } else if (descendant) {
+                    /* A sub-table of the entry anywhere else: judged here, before
+                     * anything is written, not by the upsert after the strip. */
+                    target_foreign = 1;
                 }
             }
             toml_header_dispose(&header);
@@ -3164,15 +3195,27 @@ static int toml_strip_legacy_table(const char *existing, size_t existing_len,
     if (target_count == 0) {
         return toml_buffer_append(output, existing, existing_len);
     }
-    if (toml_buffer_append(output, existing, edit_start) != TOML_EDIT_OK ||
-        toml_buffer_append(output, existing + edit_end, existing_len - edit_end) != TOML_EDIT_OK) {
+    if (toml_buffer_append(output, existing, edit_start) != TOML_EDIT_OK) {
         return TOML_EDIT_ERR;
     }
-    return TOML_EDIT_OK;
+    if (begin_marker && adopted) {
+        const char *newline = toml_newline_style(existing, existing_len);
+        if (toml_buffer_append_cstr(output, begin_marker) != TOML_EDIT_OK ||
+            toml_buffer_append_cstr(output, newline) != TOML_EDIT_OK ||
+            toml_buffer_append(output, existing + edit_start, edit_end - edit_start) !=
+                TOML_EDIT_OK ||
+            (output->data[output->len - 1U] != '\n' &&
+             toml_buffer_append_cstr(output, newline) != TOML_EDIT_OK) ||
+            toml_buffer_append_cstr(output, end_marker) != TOML_EDIT_OK ||
+            toml_buffer_append_cstr(output, newline) != TOML_EDIT_OK) {
+            return TOML_EDIT_ERR;
+        }
+    }
+    return toml_buffer_append(output, existing + edit_end, existing_len - edit_end);
 }
 
-int cbm_toml_remove_legacy_table(const char *file_path, const char *table_name,
-                                 const char *begin_marker, const char *end_marker) {
+static int toml_legacy_edit(const char *file_path, const char *table_name, const char *begin_marker,
+                            const char *end_marker, int adopt_tools, int wrap) {
     if (!toml_valid_path(file_path) || !table_name || !toml_valid_marker(begin_marker) ||
         !toml_valid_marker(end_marker) || strcmp(begin_marker, end_marker) == 0) {
         return TOML_EDIT_ERR;
@@ -3226,7 +3269,8 @@ int cbm_toml_remove_legacy_table(const char *file_path, const char *table_name,
 
     toml_buffer_t output = {0};
     if (result == TOML_EDIT_OK) {
-        result = toml_strip_legacy_table(scan, scan_len, &desired, &output);
+        result = toml_strip_legacy_table(scan, scan_len, &desired, adopt_tools,
+                                         wrap ? begin_marker : NULL, end_marker, &output);
     }
     if (result == TOML_EDIT_OK) {
         result = toml_write_atomic(file_path, existing, existing_len,
@@ -3238,6 +3282,17 @@ int cbm_toml_remove_legacy_table(const char *file_path, const char *table_name,
     free(existing);
     return result;
 }
+
+int cbm_toml_remove_legacy_table(const char *file_path, const char *table_name,
+                                 const char *begin_marker, const char *end_marker) {
+    return toml_legacy_edit(file_path, table_name, begin_marker, end_marker, 0, 0);
+}
+
+int cbm_toml_adopt_legacy_table(const char *file_path, const char *table_name,
+                                const char *begin_marker, const char *end_marker, int wrap) {
+    return toml_legacy_edit(file_path, table_name, begin_marker, end_marker, 1, wrap);
+}
+
 typedef struct {
     size_t start, end;
 } toml_codex_edit_t;
@@ -3379,7 +3434,8 @@ static int toml_codex_inline_is_owned(const char *data, size_t start, size_t end
     toml_string_t type = {0};
     toml_string_t command = {0};
     toml_string_t windows = {0};
-    const char *expected_matcher = event == 0 ? "startup|resume|clear|compact" : "*";
+    const char *expected_matcher =
+        event == 0 ? "startup|resume|clear|compact" : (event == 1 ? "*" : "Bash");
     int result = 0;
     if (toml_codex_take(data, end, &pos, "[") != TOML_EDIT_OK ||
         toml_codex_take(data, end, &pos, "{") != TOML_EDIT_OK)
@@ -3432,11 +3488,15 @@ done:
     toml_string_dispose(&windows);
     return result;
 }
+/* include_pretool renders the current block: the lifecycle pair plus a PreToolUse
+ * Bash hook, so Codex shell searches get graph context in flow. Without it the
+ * function renders the previous block (lifecycle pair only), which installs up to
+ * v0.12 wrote and which upgrades and uninstalls must still recognize as owned. */
 static int toml_codex_build_block(const char *command, const char *command_windows,
-                                  toml_buffer_t *block) {
+                                  int include_pretool, toml_buffer_t *block) {
     char escaped[8192];
     char escaped_windows[8192];
-    char rendered[24576];
+    char rendered[32768];
     if (cbm_toml_escape_basic_string(command, escaped, sizeof(escaped)) != TOML_EDIT_OK ||
         cbm_toml_escape_basic_string(command_windows, escaped_windows, sizeof(escaped_windows)) !=
             TOML_EDIT_OK ||
@@ -3455,6 +3515,16 @@ static int toml_codex_build_block(const char *command, const char *command_windo
                            "type = \"command\"\ncommand = \"%s\"\n"
                            "command_windows = \"%s\"\ntimeout = 5\n",
                            escaped, escaped_windows, escaped, escaped_windows);
+    if (written > 0 && (size_t)written < sizeof(rendered) && include_pretool) {
+        int more = snprintf(rendered + written, sizeof(rendered) - (size_t)written,
+                            "\n[[hooks.PreToolUse]]\nmatcher = \"Bash\"\n\n"
+                            "[[hooks.PreToolUse.hooks]]\n"
+                            "type = \"command\"\ncommand = \"%s\"\n"
+                            "command_windows = \"%s\"\ntimeout = 5\n",
+                            escaped, escaped_windows);
+        written =
+            more > 0 && (size_t)more < sizeof(rendered) - (size_t)written ? written + more : -1;
+    }
     return written > 0 && (size_t)written < sizeof(rendered)
                ? toml_buffer_append(block, rendered, (size_t)written)
                : TOML_EDIT_ERR;
@@ -3485,19 +3555,24 @@ static size_t toml_codex_owned_span(const char *data, size_t len, const char *be
         }
         toml_assignment_dispose(&assignment);
     }
-    toml_buffer_t block = {0};
-    toml_buffer_t expected = {0};
-    if (toml_codex_current_command_is_owned(values[0].data, values[0].len) &&
-        toml_codex_current_command_is_owned(values[1].data, values[1].len) &&
-        toml_codex_build_block(values[0].data, values[1].data, &block) == TOML_EDIT_OK &&
-        (marked ? toml_append_managed(&expected, begin_marker, end_marker, block.data, newline)
-                : toml_append_normalized_text(&expected, block.data, block.len, newline)) ==
-            TOML_EDIT_OK &&
-        expected.len <= len && memcmp(expected.data, data, expected.len) == 0) {
-        result = expected.len;
+    /* Either generation is ours: the current block with PreToolUse first, then the
+     * previous lifecycle-only block, so upgrade and uninstall never strand it. */
+    for (int include_pretool = 1; include_pretool >= 0 && result == 0U; --include_pretool) {
+        toml_buffer_t block = {0};
+        toml_buffer_t expected = {0};
+        if (toml_codex_current_command_is_owned(values[0].data, values[0].len) &&
+            toml_codex_current_command_is_owned(values[1].data, values[1].len) &&
+            toml_codex_build_block(values[0].data, values[1].data, include_pretool, &block) ==
+                TOML_EDIT_OK &&
+            (marked ? toml_append_managed(&expected, begin_marker, end_marker, block.data, newline)
+                    : toml_append_normalized_text(&expected, block.data, block.len, newline)) ==
+                TOML_EDIT_OK &&
+            expected.len <= len && memcmp(expected.data, data, expected.len) == 0) {
+            result = expected.len;
+        }
+        toml_buffer_dispose(&expected);
+        toml_buffer_dispose(&block);
     }
-    toml_buffer_dispose(&expected);
-    toml_buffer_dispose(&block);
 done:
     toml_string_dispose(&values[0]);
     toml_string_dispose(&values[1]);
@@ -3509,14 +3584,21 @@ static int toml_codex_add_edit(toml_codex_edit_t *edits, size_t *count, size_t s
     edits[(*count)++] = (toml_codex_edit_t){.start = start, .end = end};
     return TOML_EDIT_OK;
 }
+/* Inline forms Codex may normalize our hooks to (#1432). SessionStart and
+ * SubagentStart must be ours or the edit is refused. A foreign inline PreToolUse
+ * is the user's own hook: it is kept, and *foreign_pretool tells the caller to
+ * leave PreToolUse out of the block, because TOML cannot hold an inline array and
+ * array-of-tables entries for the same key. */
 static int toml_codex_scan_inline(const char *data, size_t len, toml_codex_edit_t *edits,
-                                  size_t *edit_count, int found[2],
+                                  size_t *edit_count, int found[3], int *foreign_pretool,
                                   cbm_toml_codex_hook_failure_t *failure) {
-    toml_key_path_t wanted[2] = {{0}};
+    toml_key_path_t wanted[3] = {{0}};
     toml_key_path_t scope = {0};
     if (toml_parse_key_path("hooks.SessionStart", 0U, strlen("hooks.SessionStart"), &wanted[0]) !=
             TOML_EDIT_OK ||
         toml_parse_key_path("hooks.SubagentStart", 0U, strlen("hooks.SubagentStart"), &wanted[1]) !=
+            TOML_EDIT_OK ||
+        toml_parse_key_path("hooks.PreToolUse", 0U, strlen("hooks.PreToolUse"), &wanted[2]) !=
             TOML_EDIT_OK) {
         toml_codex_set_failure(failure, CBM_TOML_CODEX_HOOK_FAILURE_EDIT_BUILD);
         goto error;
@@ -3554,9 +3636,12 @@ static int toml_codex_scan_inline(const char *data, size_t len, toml_codex_edit_
                     toml_codex_set_failure(failure, CBM_TOML_CODEX_HOOK_FAILURE_EDIT_BUILD);
                     goto error;
                 }
-                int event = toml_key_path_equal(&full_key, &wanted[0])
-                                ? 0
-                                : (toml_key_path_equal(&full_key, &wanted[1]) ? 1 : -1);
+                int event = -1;
+                for (int candidate = 0; candidate < 3 && event < 0; ++candidate) {
+                    if (toml_key_path_equal(&full_key, &wanted[candidate])) {
+                        event = candidate;
+                    }
+                }
                 toml_key_path_dispose(&full_key);
                 if (event >= 0) {
                     size_t tail = assignment.value_end;
@@ -3564,12 +3649,14 @@ static int toml_codex_scan_inline(const char *data, size_t len, toml_codex_edit_
                     size_t payload_start = toml_codex_payload_start(data, len);
                     size_t edit_start = line.start == 0U ? payload_start : line.start;
                     cbm_toml_codex_hook_failure_t event_failure = CBM_TOML_CODEX_HOOK_FAILURE_NONE;
-                    ++found[event];
-                    if (found[event] > 1) {
+                    int owned = !assignment.multiline_value && tail == line.content_end &&
+                                toml_codex_inline_is_owned(data, assignment.value_start,
+                                                           assignment.value_end, event);
+                    if (event == 2 && !owned) {
+                        *foreign_pretool = 1;
+                    } else if (++found[event] > 1) {
                         event_failure = CBM_TOML_CODEX_HOOK_FAILURE_CONFLICTING_HOOKS;
-                    } else if (assignment.multiline_value || tail != line.content_end ||
-                               !toml_codex_inline_is_owned(data, assignment.value_start,
-                                                           assignment.value_end, event)) {
+                    } else if (!owned) {
                         event_failure = CBM_TOML_CODEX_HOOK_FAILURE_AMBIGUOUS_OWNERSHIP;
                     } else if (toml_codex_add_edit(edits, edit_count, edit_start, line.full_end) !=
                                TOML_EDIT_OK) {
@@ -3600,14 +3687,19 @@ done:
     toml_key_path_dispose(&scope);
     toml_key_path_dispose(&wanted[0]);
     toml_key_path_dispose(&wanted[1]);
+    toml_key_path_dispose(&wanted[2]);
     return result;
 }
 int cbm_toml_reconcile_codex_hooks_detailed(const char *file_path, const char *begin_marker,
                                             const char *end_marker, const char *command,
                                             const char *command_windows,
                                             cbm_toml_codex_hook_action_t action, int check_only,
-                                            cbm_toml_codex_hook_failure_t *failure) {
+                                            cbm_toml_codex_hook_failure_t *failure,
+                                            int *pretool_written) {
     toml_codex_set_failure(failure, CBM_TOML_CODEX_HOOK_FAILURE_NONE);
+    if (pretool_written) {
+        *pretool_written = 0;
+    }
     if (!toml_valid_path(file_path) || !toml_valid_marker(begin_marker) ||
         !toml_valid_marker(end_marker) || strcmp(begin_marker, end_marker) == 0 || !command ||
         !command_windows ||
@@ -3616,7 +3708,7 @@ int cbm_toml_reconcile_codex_hooks_detailed(const char *file_path, const char *b
         return TOML_EDIT_ERR;
     }
     toml_buffer_t block = {0};
-    if (toml_codex_build_block(command, command_windows, &block) != TOML_EDIT_OK) {
+    if (toml_codex_build_block(command, command_windows, 1, &block) != TOML_EDIT_OK) {
         toml_buffer_dispose(&block);
         toml_codex_set_failure(failure, CBM_TOML_CODEX_HOOK_FAILURE_COMMAND_RENDER);
         return TOML_EDIT_ERR;
@@ -3687,14 +3779,22 @@ int cbm_toml_reconcile_codex_hooks_detailed(const char *file_path, const char *b
             pos += owned_len - 1U;
         }
     }
-    int inline_found[2] = {0};
-    if (toml_codex_scan_inline(existing, existing_len, edits, &edit_count, inline_found, failure) !=
-        TOML_EDIT_OK) {
+    int inline_found[3] = {0};
+    int foreign_pretool = 0;
+    if (toml_codex_scan_inline(existing, existing_len, edits, &edit_count, inline_found,
+                               &foreign_pretool, failure) != TOML_EDIT_OK) {
         goto error;
     }
-    if (markerless_count && (has_pair || inline_found[0] || inline_found[1])) {
+    if (markerless_count && (has_pair || inline_found[0] || inline_found[1] || inline_found[2])) {
         toml_codex_set_failure(failure, CBM_TOML_CODEX_HOOK_FAILURE_CONFLICTING_HOOKS);
         goto error;
+    }
+    if (foreign_pretool) {
+        toml_buffer_dispose(&block);
+        if (toml_codex_build_block(command, command_windows, 0, &block) != TOML_EDIT_OK) {
+            toml_codex_set_failure(failure, CBM_TOML_CODEX_HOOK_FAILURE_COMMAND_RENDER);
+            goto error;
+        }
     }
     for (size_t i = 0U; i < edit_count; ++i) {
         for (size_t j = i + 1U; j < edit_count; ++j) {
@@ -3737,6 +3837,8 @@ int cbm_toml_reconcile_codex_hooks_detailed(const char *file_path, const char *b
                                             output.len, &snapshot);
     if (result != TOML_EDIT_OK) {
         toml_codex_set_failure(failure, CBM_TOML_CODEX_HOOK_FAILURE_CONFIG_WRITE);
+    } else if (pretool_written) {
+        *pretool_written = action == CBM_TOML_CODEX_HOOK_UPSERT && !foreign_pretool;
     }
 error:
     toml_buffer_dispose(&output);
@@ -3749,5 +3851,5 @@ int cbm_toml_reconcile_codex_hooks(const char *file_path, const char *begin_mark
                                    const char *command_windows, cbm_toml_codex_hook_action_t action,
                                    int check_only) {
     return cbm_toml_reconcile_codex_hooks_detailed(file_path, begin_marker, end_marker, command,
-                                                   command_windows, action, check_only, NULL);
+                                                   command_windows, action, check_only, NULL, NULL);
 }

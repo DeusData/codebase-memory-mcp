@@ -9,13 +9,9 @@
 # the clang-analyzer lane do not cover dynamically. halt_on_error stays ON:
 # a finding is a bug (or an interceptor gap to triage), never board data.
 #
-# VENUES: the CI test-msan job (x86-64) is AUTHORITATIVE and runs with no
-# exclusions. The local container is arm64, where deep-recursion suites
-# overflow their thread stacks under instrumentation — MSan's shadow/stack
-# handling is materially better supported on x86-64, so that limitation may
-# be architectural, and the local ladder has no faithful x86-64 emulation to
-# decide it. An accepted venue divergence for this lane specifically: the
-# exclusions below are the LOCAL default only, and CI overrides them away.
+# VENUES: the CI test-msan job (x86-64, authoritative) and the local arm64
+# container (test-infrastructure/docker-compose.yml, service test-msan) both
+# run this script with the same exclusion list below.
 #
 # Usage: scripts/msan.sh [suite ...]   (default: full suite)
 set -euo pipefail
@@ -33,12 +29,10 @@ fi
 # one cannot be shadowed); its headers live under the MSan prefix.
 # MSAN_ORIGINS: 2 = full origin chains (best reports, heaviest frames),
 # 1 = immediate origin only, 0 = none. Detection is IDENTICAL at every level;
-# only report quality differs, so lowering it is the first lever to try when
-# frame inflation overflows a deep-recursion suite.
-# Default 1 on this lane: identical DETECTION at every level (only report
-# depth differs), and the frame savings are what lets the deep-recursion
-# grammar suites fit their stacks under instrumentation. Export
-# MSAN_ORIGINS=2 locally when chasing a specific report's origin chain.
+# only report quality differs.
+# Default 1 on this lane: the immediate origin is enough to locate a read, and
+# the lighter frames keep the lane cheaper. Export MSAN_ORIGINS=2 locally when
+# chasing a specific report's origin chain.
 MSAN_ORIGINS="${MSAN_ORIGINS:-1}"
 if [ "$MSAN_ORIGINS" = "0" ]; then
     MSAN_ORIGIN_FLAG=""
@@ -57,6 +51,20 @@ MSAN_SAN="-fsanitize=memory $MSAN_ORIGIN_FLAG -fno-omit-frame-pointer -isystem $
 # without _GNU_SOURCE and zstd loses qsort_r.
 ZSTD_EXTRA="-D_GNU_SOURCE -include stdint.h"
 
+# Verified compiler cache (when ccache is installed in the image and not
+# disabled): CCACHE_COMPILERCHECK=content keys every entry on compiler content
+# plus preprocessed source, so stale hits are impossible by construction.
+USE_CCACHE=0
+if [ "${CBM_NO_CCACHE:-0}" != "1" ] && command -v ccache >/dev/null 2>&1; then
+    USE_CCACHE=1
+    export CCACHE_COMPILERCHECK=content
+    export CCACHE_DIR="${CCACHE_DIR:-$ROOT/.ccache}"
+    export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2500M}"
+    if [ -d /usr/lib/ccache ]; then
+        export PATH="/usr/lib/ccache:$PATH"
+    fi
+fi
+
 # Always clean: make does not encode flags into dependencies, so a build dir
 # populated under different stdlib/sanitizer flags silently mixes objects
 # (observed: a stage-1 probe's libstdc++ objects surviving into the libc++
@@ -69,12 +77,24 @@ make -j"$(nproc)" -f Makefile.cbm build/msan/test-runner \
     ZSTD_EXTRA_CFLAGS="$ZSTD_EXTRA" \
     CXX_STDLIB_FLAGS="-stdlib=libc++ -nostdinc++ -isystem $MSAN_PREFIX/include/c++/v1" \
     CXX_STDLIB="-L$MSAN_PREFIX/lib -Wl,-rpath,$MSAN_PREFIX/lib -lc++ -lc++abi"
+if [ "$USE_CCACHE" -eq 1 ]; then
+    ccache -s || true
+fi
 
-export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=1:print_stats=0}"
-# Origin tracking inflates every frame; the grammar-corpus suites drive the
-# deepest parser recursion in the tree. Raise what can be raised (main-thread
-# stack via RLIMIT_STACK, worker stacks via the sanitized-build-only knob in
-# cbm_thread_create) — see the exclusion note below for what this does NOT fix.
+# fast_unwind_on_fatal=1: a report's stack is walked with frame pointers (this
+# build keeps them, -fno-omit-frame-pointer) instead of the default slow
+# unwinder, which in this image is the MSan-instrumented libunwind. With the
+# slow unwinder, reporting an uninitialized read exhausted the main thread's
+# stack, so the report never printed and MSan aborted with "stack-overflow"
+# followed by "nested bug in the same thread" instead. That disguise kept five
+# suites excluded as deep recursion while they hid a real read (the WIT
+# scanner's create function returned nothing; see the grammar MANIFEST.md).
+# Measured on the same tree and test: slow unwind aborts at the 256 MiB stack
+# limit, fast unwind prints the use-of-uninitialized-value report.
+export MSAN_OPTIONS="${MSAN_OPTIONS:-halt_on_error=1:print_stats=0:fast_unwind_on_fatal=1}"
+# Instrumented frames are several times larger than plain ones, so give the
+# stacks headroom: the main thread via RLIMIT_STACK, worker threads via the
+# sanitized-build-only knob in cbm_thread_create.
 ulimit -s 262144 2>/dev/null || true
 export CBM_THREAD_STACK_MB="${CBM_THREAD_STACK_MB:-256}"
 export LD_LIBRARY_PATH="$MSAN_PREFIX/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -102,34 +122,33 @@ fi
 
 echo "=== MSan lane: $(clang --version | head -1) ==="
 
-# KNOWN RED — THREE DISTINCT CAUSES, whitelisted per cause (O10)
+# KNOWN RED — whitelisted per cause (O10). Only (B) is still excluded.
 #
-# The x86-64 CI leg deliberately runs this lane WITHOUT these exclusions, to
-# settle which limits are architectural. It has now done so, and it SPLIT the
-# seven suites an earlier version of this block lumped together as one cause.
-# That earlier claim -- "seven suites abort with stack-overflow" -- was wrong
-# for two of them and is corrected here.
+# (A) "STACK-OVERFLOW" — FIXED, no longer excluded. Five suites
+#     (grammar_regression grammar_labels pipeline lang_contract
+#     grammar_probe_e) aborted on both arm64 and x86-64 with "MemorySanitizer:
+#     stack-overflow" followed by "nested bug in the same thread, aborting".
+#     It was never deep recursion. MSan crashed while REPORTING real
+#     uninitialized reads (see fast_unwind_on_fatal above): the WIT scanner's
+#     create function returned nothing (the four grammar suites), and
+#     githistory_coupling_limits_output left its commits' timestamps
+#     uninitialized (pipeline). Both are fixed and the suites are back in the
+#     lane. The crashing thread was the MAIN thread: MSan's "T<n>" is the OS
+#     thread id, and every abort showed T<n> equal to the pid. An earlier
+#     version of this block read it as a worker-thread ordinal, which is why
+#     the worker-stack knob, MSAN_ORIGINS and CBM_WORKERS=1 never changed
+#     anything and why it proposed a byte-measuring recursion guard.
 #
-# (A) STACK-OVERFLOW under instrumentation — FIVE suites:
-#       grammar_regression grammar_labels pipeline lang_contract grammar_probe_e
-#     Each aborts with "MemorySanitizer: stack-overflow" followed by "nested bug
-#     in the same thread, aborting". The fault is always the same pc (inside
-#     MSan's memset interceptor -- the instruction that happens to touch the
-#     guard page, not the recursion source) on a pipeline worker thread. It
-#     reproduces on BOTH arm64 (local) and x86-64 (CI logged 5 overflows), so it
-#     is NOT the aarch64 shadow-mapping artifact an earlier note here claimed.
-#
-# (B) INSTALL/ACTIVATION failures — cli. NOT an overflow. On x86-64 the suite
+# (B) INSTALL/ACTIVATION failures — cli / cli_b. NOT an overflow. On x86-64 the suite
 #     runs to completion: 253 passed, 5 failed, every failure in the install or
 #     activation path. The parent process's install returns 1, with
 #     "agent_config agent=OpenClaw op=mcp_install" reported just above it; the
 #     suite is green on every other venue. MSan reported ZERO
 #     use-of-uninitialized-value here, so excluding it costs no uninit coverage
 #     -- which is the only thing this lane exists to provide.
-#     NOT DIAGNOSED, and honestly so: the local lane is arm64, where these
-#     suites hit (A) long before reaching this code, so there is no faithful
-#     venue to iterate in and each attempt costs a ~30min CI round trip.
-#     Recorded as a follow-up rather than guessed at from a log.
+#     NOT DIAGNOSED yet. Recorded as a follow-up rather than guessed at from a
+#     log; with (A) understood, the local arm64 container is a usable venue
+#     for it (scripts/msan.sh cli cli_b).
 #
 # (C) RSS BUDGET — incremental. FIXED rather than excluded, so it is no longer
 #     in the list below: the budget assertion is now skipped under
@@ -139,76 +158,249 @@ echo "=== MSan lane: $(clang --version | head -1) ==="
 #     instead would blind the guard on the platforms where it does work. The
 #     suite stays IN this lane and keeps its uninitialized-read coverage.
 #
-# WHAT WAS TRIED for (A) — each disproven by measurement, do not repeat:
-#  1. RLIMIT_STACK 8 -> 64 -> 256 MiB, and `ulimit -s unlimited`. No effect;
-#     the crashing thread is not the main thread.
-#  2. CBM_THREAD_STACK_MB at 256 MiB and at 1024 MiB (the cap). The knob is
-#     verified compiled in (CBM_SANITIZED_BUILD is defined for this lane) and
-#     the floor is applied in cbm_thread_create for both the default and
-#     explicit-size paths. The fault address did not move by a single byte
-#     between 256 MiB and 1024 MiB -- a 4x stack increase changing nothing is
-#     what rules out "the stack is merely too small".
-#  3. MSAN_ORIGINS 2 -> 1 -> 0. Detection is identical at every level and 0
-#     gives the smallest frames; same thread, same address. Frame inflation is
-#     not the trigger.
-#  4. One suite per process (the sharding below). It removed the cumulative
-#     thread-ordinal effect an earlier note suspected, and thousands of tests
-#     now run before the wall, but the deep suites still abort.
-#  5. CBM_WORKERS=1, to push the recursion onto the main thread where the
-#     rlimit does apply. Still a worker thread, still overflows.
+# WHY (B) IS EXCLUDED RATHER THAN LEFT RED: the lane is gating. A permanently
+# red gate teaches everyone to ignore it and hides the findings the other
+# suites produce, which is the entire reason this lane exists. The exclusion is
+# narrow, named, and expires when the install failure is diagnosed. It is not a
+# claim that cli / cli_b are covered, and the lane says so when it runs (below).
 #
-# WHAT THIS POINTS AT (the follow-up, not a guess to act on blindly): the
-# recursion guards this tree does have -- see the stack_overflow_a/b/c suites,
-# which pass -- bound DEPTH, while the resource actually exhausted is BYTES.
-# Instrumented frames are several times larger, so the byte budget is gone
-# before the depth counter trips. If that is right, the fix is a guard that
-# measures remaining stack rather than counted depth, and it would make these
-# suites pass under every sanitizer rather than papering over one lane.
-#
-# WHY (A) AND (B) ARE EXCLUDED RATHER THAN LEFT RED: the lane is gating. A
-# permanently red gate teaches everyone to ignore it, and it hides the
-# uninitialized-read findings the other ~130 suites DO produce -- which is the
-# entire reason this lane exists. Each exclusion is narrow, named, and expires
-# with its own fix: (A) when the recursion guard measures bytes, (B) when the
-# install failure is diagnosed on a venue that can run it. Neither is a claim
-# that those suites are covered.
-MSAN_EXCLUDE="${MSAN_EXCLUDE-grammar_regression grammar_labels pipeline cli lang_contract grammar_probe_e}"
+# LESSON FROM (A): an MSan abort that is not a use-of-uninitialized-value
+# report is a reporting failure until proven otherwise. Look for the read
+# first (fast unwinding prints it), not for a stack limit.
+MSAN_EXCLUDE="${MSAN_EXCLUDE-cli cli_b}"
 
 if [ "$#" -gt 0 ]; then
     ./build/msan/test-runner "$@"
-elif true; then
+else
     # One suite per process: a fresh process per suite keeps one suite's
     # thread/allocator state from reaching the next, and makes a failure name
     # exactly one suite. Suite enumeration comes from --list-suites, whose
     # completeness the sharding union guard already proves; the known-red set
     # documented above is skipped by name and nothing else is.
-    fails=""
-    for suite in $(./build/msan/test-runner --list-suites); do
+    all_suites="$(./build/msan/test-runner --list-suites)"
+    # Fail loudly if an entry matches no suite: a typo (or a TEST name given
+    # where a SUITE name is required) would otherwise exclude nothing silently.
+    # A case match, not `printf | grep -q`, which pipefail can turn into a
+    # false failure when grep exits early.
+    for e in $MSAN_EXCLUDE; do
+        case $'\n'"$all_suites"$'\n' in
+            *$'\n'"$e"$'\n'*) ;;
+            *)
+                echo "FATAL: MSAN_EXCLUDE entry '$e' is not a suite name" >&2
+                exit 1
+                ;;
+        esac
+    done
+    if [ -n "$MSAN_EXCLUDE" ]; then
+        echo "WARNING: running a PARTIAL sanitizer lane — excluded: $MSAN_EXCLUDE" >&2
+        echo "WARNING: a green result here does NOT mean the tree is MSan-clean." >&2
+    fi
+    # Run the non-excluded suites in parallel via the canonical parent-owned
+    # wave scheduler (scripts/run-test-wave.py), keeping the exact same
+    # FLEX/EXCL tail isolation, deterministic LPT sharding, shard-manifest
+    # emission, and union guard as scripts/run-tests-parallel.sh.
+    SHARD_INDEX=1
+    SHARD_TOTAL=1
+    if [ -n "${CBM_TEST_SHARD:-}" ]; then
+        if ! printf '%s' "$CBM_TEST_SHARD" | grep -qE '^[0-9]+/[0-9]+$'; then
+            echo "FATAL: CBM_TEST_SHARD must be i/N, got '$CBM_TEST_SHARD'" >&2
+            exit 1
+        fi
+        SHARD_INDEX="${CBM_TEST_SHARD%%/*}"
+        SHARD_TOTAL="${CBM_TEST_SHARD##*/}"
+        if [ "$SHARD_TOTAL" -lt 1 ] || [ "$SHARD_INDEX" -lt 1 ] ||
+            [ "$SHARD_INDEX" -gt "$SHARD_TOTAL" ]; then
+            echo "FATAL: CBM_TEST_SHARD out of range: $CBM_TEST_SHARD" >&2
+            exit 1
+        fi
+    fi
+
+    msan_shard_filter() {
+        local phase="${1:-par}"
+        awk -v idx="$SHARD_INDEX" -v total="$SHARD_TOTAL" -v phase="$phase" -v skip_perf="${CBM_SKIP_PERF:-0}" '
+            BEGIN {
+                w["incremental"] = (skip_perf == "1") ? 1 : 500
+                w["complexity"] = 240
+                w["complexity_b"] = 230
+                w["c_lsp_b"] = 180
+                w["c_lsp"] = 175
+                w["php_member_walk"] = 162
+                w["doc_mentions_e"] = 130
+                w["doc_mentions_b"] = 125
+                w["doc_mentions_jvm"] = 120
+                w["pipeline_semantic_manifest_repro"] = 115
+                w["pipeline_semantic_manifest_repro_b"] = 115
+                w["doc_mentions"] = 110
+                w["doc_mentions_d"] = 110
+                w["java_type_scope"] = 110
+                w["java_type_scope_b"] = 105
+                w["doc_mentions_cost"] = 100
+                w["stack_overflow_c"] = 100
+                w["pipeline"] = 90
+                w["pipeline_d"] = 90
+                w["pipeline_b"] = 80
+                w["stack_overflow_b"] = 65
+                w["test_impact_git"] = 64
+                w["grammar_probe_f"] = 63
+                w["grammar_probe_f_b"] = 63
+                w["daemon_frontend"] = 62
+                w["stack_overflow_a"] = 55
+                w["mcp"] = 49
+                w["type_scope"] = 48
+                w["pipeline_c"] = 45
+                w["edge_types_probe"] = 37
+                w["httpd"] = 30
+                w["extraction"] = 28
+                w["edge_imports"] = 27
+                w["py_lsp"] = 24
+                w["lsp_resolution_probe"] = 23
+                w["lang_contract"] = 22
+                w["daemon_runtime"] = 20
+                w["mcp_supervisor"] = 18
+                w["node_creation_probe"] = 18
+                w["test_impact_git_b"] = 18
+                w["test_impact_git_c"] = 18
+                w["watcher"] = 12
+                w["subprocess"] = 10
+                w["index_supervisor"] = 8
+                w["cs_lsp_bench"] = (skip_perf == "1") ? 1 : 30
+                w["py_lsp_bench"] = (skip_perf == "1") ? 1 : 30
+                w["py_lsp_scale"] = (skip_perf == "1") ? 1 : 30
+            }
+            {
+                lines[NR] = $0
+                wt[NR] = ($0 in w) ? w[$0] : 5
+            }
+            END {
+                for (i = 1; i <= NR; i++) {
+                    ord[i] = i
+                    k = i
+                    while (k > 1 && wt[ord[k]] > wt[ord[k - 1]]) {
+                        tmp = ord[k]
+                        ord[k] = ord[k - 1]
+                        ord[k - 1] = tmp
+                        k--
+                    }
+                }
+                for (s = 1; s <= total; s++) load[s] = 0
+                for (i = 1; i <= NR; i++) {
+                    if (phase == "flex") {
+                        best = total
+                        for (s = total - 1; s >= 1; s--) {
+                            if (load[s] < load[best]) best = s
+                        }
+                    } else if (phase == "excl" && total > 1) {
+                        best = 2
+                        for (s = 3; s <= total; s++) {
+                            if (load[s] < load[best]) best = s
+                        }
+                        if (load[1] < load[best]) best = 1
+                    } else {
+                        best = 1
+                        for (s = 2; s <= total; s++) {
+                            if (load[s] < load[best]) best = s
+                        }
+                    }
+                    load[best] += wt[ord[i]]
+                    if (best == idx) print lines[ord[i]]
+                }
+            }
+        '
+    }
+
+    LOGDIR="build/msan/test-logs"
+    rm -rf "$LOGDIR"
+    mkdir -p "$LOGDIR"
+    ACTIVE_FILE="$LOGDIR/suites-active.txt"
+    PAR_FILE="$LOGDIR/suites-parallel.txt"
+    FLEX_FILE="$LOGDIR/suites-tail-flex.txt"
+    EXCL_FILE="$LOGDIR/suites-tail-excl.txt"
+    EXPECT_FILE="$LOGDIR/suites-expect.txt"
+    RESULTS_FILE="$LOGDIR/results.txt"
+    : > "$ACTIVE_FILE"
+    : > "$PAR_FILE"
+    : > "$FLEX_FILE"
+    : > "$EXCL_FILE"
+    : > "$RESULTS_FILE"
+    # Match scripts/run-tests-parallel.sh's grouping (mcp stays in the parallel
+    # wave; daemon family, cli/cli_b, mcp_supervisor, and extraction run in
+    # TAIL_EXCL), plus keep c_lsp / c_lsp_b in TAIL_EXCL under MSan so their
+    # high shadow+origin memory footprint does not overlap 3 other parallel
+    # MSan suites and trigger swap thrashing on 16 GiB CI runners.
+    SERIAL_SUITES="cli cli_b subprocess watcher incremental httpd ui index_resilience mcp_supervisor \
+        extraction c_lsp c_lsp_b \
+        stack_overflow_a stack_overflow_b stack_overflow_c \
+        index_supervisor daemon_application daemon_runtime daemon_frontend \
+        daemon_bootstrap daemon_ipc"
+    TAIL_EXCL="cli cli_b mcp_supervisor index_supervisor daemon_application daemon_runtime \
+        daemon_frontend daemon_bootstrap daemon_ipc extraction c_lsp c_lsp_b"
+    for suite in $all_suites; do
         case " $MSAN_EXCLUDE " in
             *" $suite "*)
                 echo "=== msan: $suite SKIPPED (known-red, see the block above) ==="
                 continue
                 ;;
         esac
-        echo "=== msan: $suite ==="
-        ./build/msan/test-runner "$suite" || fails="$fails $suite"
+        echo "$suite" >> "$ACTIVE_FILE"
+        case " $SERIAL_SUITES " in
+            *" $suite "*)
+                case " $TAIL_EXCL " in
+                    *" $suite "*) echo "$suite" >> "$EXCL_FILE" ;;
+                    *) echo "$suite" >> "$FLEX_FILE" ;;
+                esac
+                ;;
+            *) echo "$suite" >> "$PAR_FILE" ;;
+        esac
     done
+    msan_shard_filter par < "$PAR_FILE" > "$PAR_FILE.shard" && mv "$PAR_FILE.shard" "$PAR_FILE"
+    msan_shard_filter flex < "$FLEX_FILE" > "$FLEX_FILE.shard" && mv "$FLEX_FILE.shard" "$FLEX_FILE"
+    msan_shard_filter excl < "$EXCL_FILE" > "$EXCL_FILE.shard" && mv "$EXCL_FILE.shard" "$EXCL_FILE"
+    cat "$PAR_FILE" "$FLEX_FILE" "$EXCL_FILE" > "$EXPECT_FILE"
+
+    {
+        echo "leg=${CBM_TEST_LEG:-msan-clang21}"
+        echo "shard=${SHARD_INDEX}/${SHARD_TOTAL}"
+        echo "list_sha256=$(sort "$ACTIVE_FILE" | { sha256sum 2>/dev/null || shasum -a 256; } | awk '{print $1}')"
+        echo "selection_sha256=none"
+        echo "--- slice ---"
+        cat "$EXPECT_FILE"
+    } > "$LOGDIR/shard-manifest.txt"
+
+    MSAN_JOBS="${CBM_MSAN_JOBS:-$(nproc)}"
+    echo "=== MSan parallel wave: $(wc -l < "$EXPECT_FILE" | tr -d ' ') of $(wc -l < "$ACTIVE_FILE" | tr -d ' ') suites (shard ${SHARD_INDEX}/${SHARD_TOTAL}), $MSAN_JOBS jobs ==="
+    run_msan_wave() {
+        local sfile="$1" jobs="$2"
+        python3 "$ROOT/scripts/run-test-wave.py" \
+            --suite-file "$sfile" \
+            --log-dir "$LOGDIR" \
+            --results-file "$RESULTS_FILE" \
+            --jobs "$jobs" \
+            --timeout "${CBM_SUITE_TIMEOUT:-900}" \
+            --slow-timeout "${CBM_SUITE_TIMEOUT_SLOW:-3600}" \
+            --kill-grace 15 \
+            ./build/msan/test-runner
+    }
+    run_msan_wave "$PAR_FILE" "$MSAN_JOBS"
+    run_msan_wave "$FLEX_FILE" "${CBM_TAIL_JOBS:-2}"
+    run_msan_wave "$EXCL_FILE" 1
+
+    # Union guard: every non-excluded suite produced exactly one result.
+    MISSING=$(comm -23 <(sort "$EXPECT_FILE") <(awk '{print $1}' "$RESULTS_FILE" | sort -u))
+    EXTRA=$(comm -13 <(sort "$EXPECT_FILE") <(awk '{print $1}' "$RESULTS_FILE" | sort -u))
+    DUPES=$(awk '{print $1}' "$RESULTS_FILE" | sort | uniq -d)
+    if [ -n "$MISSING" ] || [ -n "$EXTRA" ] || [ -n "$DUPES" ]; then
+        echo "FAIL: MSan suite union mismatch (missing=[$MISSING] extra=[$EXTRA] dupes=[$DUPES])" >&2
+        exit 1
+    fi
+    echo "── 8 slowest MSan suites ──"
+    sort -t '=' -k6,6 -rn "$RESULTS_FILE" | head -8
+    fails=$(awk '$2 != "rc=0" { printf " %s", $1 }' "$RESULTS_FILE")
     if [ -n "$fails" ]; then
+        for f in $fails; do
+            echo "=== MSan failure log: $f ===" >&2
+            tail -80 "$LOGDIR/$f.log" >&2 || true
+        done
         echo "=== MSan lane FAILED suites:$fails ===" >&2
         exit 1
     fi
-else
-    echo "WARNING: running a PARTIAL sanitizer lane — excluded: $MSAN_EXCLUDE" >&2
-    echo "WARNING: a green result here does NOT mean the tree is MSan-clean." >&2
-    excl_pattern="$(printf '%s\n' $MSAN_EXCLUDE | tr '\n' '|' | sed 's/|$//')"
-    suites="$(./build/msan/test-runner --list-suites | grep -Evx "$excl_pattern")"
-    # Fail loudly if an entry matched no suite: a typo (or a TEST name given
-    # where a SUITE name is required) would otherwise exclude nothing silently.
-    for e in $MSAN_EXCLUDE; do
-        ./build/msan/test-runner --list-suites | grep -qx "$e" || {
-            echo "FATAL: MSAN_EXCLUDE entry '$e' is not a suite name" >&2; exit 1; }
-    done
-    echo "--- excluded: $MSAN_EXCLUDE (see the comment in $0) ---"
-    # shellcheck disable=SC2086  # deliberate word-splitting of the suite list
-    ./build/msan/test-runner $suites
 fi

@@ -1801,8 +1801,4 @@ void cbm_rust_stdlib_register(CBMTypeRegistry* reg, CBMArena* arena) {
     /* Common-crate seeds (serde/tokio/anyhow/clap/regex/log/futures/
      * parking_lot/once_cell/chrono/uuid/reqwest/rayon). */
     cbm_rust_crates_register(reg, arena);
-
-    /* Finalise: build hash buckets so per-file lookups are O(1)
-     * instead of O(n) over the ~2.5k registered entries. */
-    cbm_registry_finalize(reg);
 }

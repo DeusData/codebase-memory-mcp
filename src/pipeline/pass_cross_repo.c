@@ -13,12 +13,15 @@
 #include "pipeline/pipeline_internal.h" // cbm_route_canon_path
 #include "foundation/constants.h"
 #include "foundation/log.h"
+#include "foundation/mem_core.h"
 #include "foundation/platform.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
+#include "foundation/json_writer.h"
 #include "foundation/str_util.h"
 
 #include <sqlite3/sqlite3.h>
+#include <yyjson/yyjson.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,7 +34,6 @@ enum {
     CR_PATH_BUF = 4096,
     CR_QN_BUF = 512,
     CR_PROPS_BUF = 2048,
-    CR_MAX_EDGES = 4096,
     CR_DB_EXT_LEN = 3, /* strlen(".db") */
     CR_INIT_CAP = 32,
     CR_MAX_PROJECTS = 4096,
@@ -153,27 +155,38 @@ static bool cr_store_has_exact_project(cbm_store_t *store, const char *project) 
     return matches;
 }
 
-/* True when `project` is a usable cross-repo input: its store holds exactly
- * that project AND carries the schema the read-write open in
+typedef enum {
+    CR_PROJECT_USABLE = 0,
+    CR_PROJECT_MISSING, /* no store, or the store is not exactly this project */
+    CR_PROJECT_LEGACY,  /* exact project, but a pre-#768 schema (reindex required) */
+} cr_project_state_t;
+
+/* Classify `project` as a cross-repo input: usable when its store holds
+ * exactly that project AND carries the schema the read-write open in
  * cr_open_existing_project requires. Checking only the first let a pre-#768
  * store (still readable, so list_projects shows it) pass validation and the
  * ["*"] enumeration, then abort the whole run at its write open — after the
  * source's previous CROSS_* generation had already been deleted. The probe is
  * read-only, so the legacy store is left untouched for its reindex. (#2133) */
-static bool cr_project_exists(const char *project) {
+static cr_project_state_t cr_project_state(const char *project) {
     char path[CR_PATH_BUF];
     if (!cr_db_path(project, path, sizeof(path))) {
-        return false;
+        return CR_PROJECT_MISSING;
     }
     cbm_store_t *store = cbm_store_open_path_query(path);
-    bool exists = cr_store_has_exact_project(store, project);
-    if (exists && !cbm_store_edges_schema_current(store)) {
+    cr_project_state_t state =
+        cr_store_has_exact_project(store, project) ? CR_PROJECT_USABLE : CR_PROJECT_MISSING;
+    if (state == CR_PROJECT_USABLE && !cbm_store_edges_schema_current(store)) {
         cbm_log_warn("cross_repo.project_unusable", "project", project, "reason",
                      "pre_768_schema_reindex_required");
-        exists = false;
+        state = CR_PROJECT_LEGACY;
     }
     cbm_store_close(store);
-    return exists;
+    return state;
+}
+
+static bool cr_project_exists(const char *project) {
+    return cr_project_state(project) == CR_PROJECT_USABLE;
 }
 
 static cbm_store_t *cr_open_existing_project(const char *project) {
@@ -189,51 +202,61 @@ static cbm_store_t *cr_open_existing_project(const char *project) {
     return store;
 }
 
-/* Extract a JSON string property from properties_json.
- * Writes into buf, returns buf on success, NULL on miss. */
-static const char *json_str_prop(const char *json, const char *key, char *buf, size_t bufsz) {
-    if (!json || !key) {
-        return NULL;
-    }
-    char pat[CBM_SZ_128];
-    snprintf(pat, sizeof(pat), "\"%s\":\"", key);
-    const char *start = strstr(json, pat);
-    if (!start) {
-        return NULL;
-    }
-    start += strlen(pat);
-    const char *end = strchr(start, '"');
-    if (!end) {
-        return NULL;
-    }
-    size_t len = (size_t)(end - start);
-    if (len >= bufsz) {
-        len = bufsz - SKIP_ONE;
-    }
-    memcpy(buf, start, len);
-    buf[len] = '\0';
-    return buf;
+/* Parse a stored properties_json blob. Properties hold source text as its
+ * bytes, which need not be UTF-8. NULL (treated as "no properties") when the
+ * blob is absent or unparseable; release with yyjson_doc_free. */
+static yyjson_doc *cr_props_parse(const char *props) {
+    return props ? yyjson_read(props, strlen(props), YYJSON_READ_ALLOW_INVALID_UNICODE) : NULL;
 }
 
-/* Build CROSS_* edge properties JSON. */
-static void build_cross_props(char *buf, size_t bufsz, const char *target_project,
-                              const char *target_function, const char *target_file,
-                              const char *url_or_channel, const char *extra_key,
-                              const char *extra_val) {
-    int n = snprintf(buf, bufsz,
-                     "{\"target_project\":\"%s\",\"target_function\":\"%s\","
-                     "\"target_file\":\"%s\"",
-                     target_project ? target_project : "", target_function ? target_function : "",
-                     target_file ? target_file : "");
-    if (url_or_channel && url_or_channel[0]) {
-        n += snprintf(buf + n, bufsz - (size_t)n, ",\"%s\":\"%s\"",
-                      extra_key ? extra_key : "url_path", url_or_channel);
+/* Copy the string property `key` of a parsed properties document into buf,
+ * with its escapes decoded. Returns true if found: a non-empty string with no
+ * NUL that fits buf. buf is emptied otherwise, so an over-long value is a
+ * miss rather than a truncated value that could match the wrong route. A raw
+ * strstr/strchr scan stopped at an escaped quote and left a dangling
+ * backslash behind (#3266). */
+static bool cr_props_str(yyjson_doc *doc, const char *key, char *buf, size_t bufsz) {
+    yyjson_val *val = yyjson_obj_get(yyjson_doc_get_root(doc), key);
+    const char *str = yyjson_get_str(val);
+    size_t len = yyjson_get_len(val);
+    if (!str || len == 0 || len >= bufsz || memchr(str, '\0', len)) {
+        buf[0] = '\0';
+        return false;
     }
-    if (extra_val && extra_val[0]) {
-        n += snprintf(buf + n, bufsz - (size_t)n, ",\"%s\":\"%s\"",
-                      extra_key ? "transport" : "method", extra_val);
+    memcpy(buf, str, len + SKIP_ONE);
+    return true;
+}
+
+/* Build CROSS_* edge properties JSON. Every value is escaped by the writer:
+ * names, paths and URLs come from indexed source and may hold quotes or
+ * backslashes, and a malformed blob fails the insert (the edges table derives
+ * generated columns via json_extract). The result is heap-allocated with no
+ * size limit; release it with cbm_free(CBM_MEM_CLASS_OTHER, ...). NULL on
+ * allocation failure. (#3266) */
+static char *build_cross_props(const char *target_project, const char *target_function,
+                               const char *target_file, const char *url_or_channel,
+                               const char *extra_key, const char *extra_val) {
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : NULL;
+    char *json = NULL;
+    if (root) {
+        yyjson_mut_doc_set_root(doc, root);
+        bool ok = yyjson_mut_obj_add_str(doc, root, "target_project",
+                                         target_project ? target_project : "") &&
+                  yyjson_mut_obj_add_str(doc, root, "target_function",
+                                         target_function ? target_function : "") &&
+                  yyjson_mut_obj_add_str(doc, root, "target_file", target_file ? target_file : "");
+        if (ok && url_or_channel && url_or_channel[0]) {
+            ok = yyjson_mut_obj_add_str(doc, root, extra_key ? extra_key : "url_path",
+                                        url_or_channel);
+        }
+        if (ok && extra_val && extra_val[0]) {
+            ok = yyjson_mut_obj_add_str(doc, root, extra_key ? "transport" : "method", extra_val);
+        }
+        json = ok ? cbm_json_write_text(doc, cbm_json_writer_allocator(), NULL) : NULL;
     }
-    snprintf(buf + n, bufsz - (size_t)n, "}");
+    yyjson_mut_doc_free(doc);
+    return json;
 }
 
 /* Delete all CROSS_* edges for a project from a store. Cancellation is checked
@@ -468,9 +491,9 @@ static bool cr_path_matches_template(const char *concrete, const char *templ) {
  * the route QN into out_qn and return the handler id; returns 0 on no match.
  *
  * COST: this scans every Route node of the target project once per unmatched
- * HTTP_CALLS edge — O(calls × routes) per project pair. Acceptable while both
- * factors stay small (calls are capped at CR_MAX_EDGES and it only runs for
- * edges the exact lookup missed); revisit with a prepared template index if
+ * HTTP_CALLS edge — O(calls × routes) per project pair. It only runs for edges
+ * the exact lookup missed; no row count stops a scan (a cap decided which
+ * calls were matched at all); revisit with a prepared template index if
  * cross-repo matching ever shows up in profiles. (#523) */
 static int64_t find_route_handler_fuzzy(cbm_store_t *target_store, const char *concrete_path,
                                         const char *method, char *out_qn, size_t out_qn_sz,
@@ -491,11 +514,8 @@ static int64_t find_route_handler_fuzzy(cbm_store_t *target_store, const char *c
         return 0;
     }
     int64_t found = 0;
-    int scanned = 0;
     int step_rc = SQLITE_DONE;
-    while (scanned < CR_MAX_EDGES && !cr_cancel_requested(ctx) &&
-           (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
-        scanned++;
+    while (!cr_cancel_requested(ctx) && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
         const char *qn = (const char *)sqlite3_column_text(s, 0);
         if (!qn || strncmp(qn, "__route__", CR_ROUTE_PREFIX_LEN) != 0) {
             continue;
@@ -537,7 +557,7 @@ static int64_t find_route_handler_fuzzy(cbm_store_t *target_store, const char *c
             break;
         }
     }
-    if (!cr_cancel_requested(ctx) && scanned < CR_MAX_EDGES && step_rc != SQLITE_DONE) {
+    if (!cr_cancel_requested(ctx) && step_rc != SQLITE_DONE) {
         *failed = true;
     }
     if (sqlite3_finalize(s) != SQLITE_OK) {
@@ -554,11 +574,12 @@ static bool emit_cross_route_bidirectional(
     const char *route_qn, const char *handler_name, const char *handler_file, const char *url_path,
     const char *method, const char *edge_type, cr_run_context_t *ctx) {
     /* Forward: caller → local Route in source DB */
-    char fwd[CR_PROPS_BUF];
-    build_cross_props(fwd, sizeof(fwd), tgt_project, handler_name, handler_file, url_path,
-                      "url_path", method);
-    if (!insert_cross_edge(src_store, src_project, caller_id, local_route_id, edge_type, fwd,
-                           ctx)) {
+    char *fwd =
+        build_cross_props(tgt_project, handler_name, handler_file, url_path, "url_path", method);
+    bool fwd_inserted = fwd && insert_cross_edge(src_store, src_project, caller_id, local_route_id,
+                                                 edge_type, fwd, ctx);
+    cbm_free(CBM_MEM_CLASS_OTHER, fwd);
+    if (!fwd_inserted) {
         return false;
     }
 
@@ -598,10 +619,12 @@ static bool emit_cross_route_bidirectional(
         return false;
     }
 
-    char rev[CR_PROPS_BUF];
-    build_cross_props(rev, sizeof(rev), src_project, caller_name, caller_file, url_path, "url_path",
-                      method);
-    return insert_cross_edge(tgt_store, tgt_project, handler_id, tgt_route_id, edge_type, rev, ctx);
+    char *rev =
+        build_cross_props(src_project, caller_name, caller_file, url_path, "url_path", method);
+    bool rev_inserted = rev && insert_cross_edge(tgt_store, tgt_project, handler_id, tgt_route_id,
+                                                 edge_type, rev, ctx);
+    cbm_free(CBM_MEM_CLASS_OTHER, rev);
+    return rev_inserted;
 }
 
 /* A resolved route: the matched Route QN plus its handler's name and file. */
@@ -700,20 +723,27 @@ static cr_match_result_t match_http_routes(cbm_store_t *src_store, const char *s
     }
 
     int count = 0;
-    int scanned = 0;
     int step_rc = SQLITE_DONE;
     bool failed = false;
-    while (scanned < CR_MAX_EDGES && !cr_cancel_requested(ctx) &&
-           (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
-        scanned++;
+    while (!cr_cancel_requested(ctx) && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
         int64_t caller_id = sqlite3_column_int64(s, 0);
         int64_t route_id = sqlite3_column_int64(s, SKIP_ONE);
         const char *props = (const char *)sqlite3_column_text(s, PAIR_LEN);
 
         char url_path[CBM_SZ_256] = {0};
         char method[CBM_SZ_32] = {0};
-        json_str_prop(props, "url_path", url_path, sizeof(url_path));
-        json_str_prop(props, "method", method, sizeof(method));
+        yyjson_doc *props_doc = cr_props_parse(props);
+        cr_props_str(props_doc, "url_path", url_path, sizeof(url_path));
+        cr_props_str(props_doc, "method", method, sizeof(method));
+        if (!method[0]) {
+            char callee[CBM_SZ_256] = {0};
+            cr_props_str(props_doc, "callee", callee, sizeof(callee));
+            const char *m = callee[0] ? cbm_service_pattern_http_method(callee) : NULL;
+            if (m) {
+                snprintf(method, sizeof(method), "%s", m);
+            }
+        }
+        yyjson_doc_free(props_doc);
         if (!url_path[0]) {
             continue;
         }
@@ -759,7 +789,7 @@ static cr_match_result_t match_http_routes(cbm_store_t *src_store, const char *s
 
         count++;
     }
-    if (!failed && !cr_cancel_requested(ctx) && scanned < CR_MAX_EDGES && step_rc != SQLITE_DONE) {
+    if (!failed && !cr_cancel_requested(ctx) && step_rc != SQLITE_DONE) {
         failed = true;
     }
     if (sqlite3_finalize(s) != SQLITE_OK) {
@@ -791,20 +821,19 @@ static cr_match_result_t match_async_routes(cbm_store_t *src_store, const char *
     }
 
     int count = 0;
-    int scanned = 0;
     int step_rc = SQLITE_DONE;
     bool failed = false;
-    while (scanned < CR_MAX_EDGES && !cr_cancel_requested(ctx) &&
-           (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
-        scanned++;
+    while (!cr_cancel_requested(ctx) && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
         int64_t caller_id = sqlite3_column_int64(s, 0);
         int64_t route_id = sqlite3_column_int64(s, SKIP_ONE);
         const char *props = (const char *)sqlite3_column_text(s, PAIR_LEN);
 
         char url_path[CBM_SZ_256] = {0};
         char broker[CBM_SZ_128] = {0};
-        json_str_prop(props, "url_path", url_path, sizeof(url_path));
-        json_str_prop(props, "broker", broker, sizeof(broker));
+        yyjson_doc *props_doc = cr_props_parse(props);
+        cr_props_str(props_doc, "url_path", url_path, sizeof(url_path));
+        cr_props_str(props_doc, "broker", broker, sizeof(broker));
+        yyjson_doc_free(props_doc);
         if (!url_path[0]) {
             continue;
         }
@@ -831,17 +860,18 @@ static cr_match_result_t match_async_routes(cbm_store_t *src_store, const char *
             break;
         }
 
-        char edge_props[CR_PROPS_BUF];
-        build_cross_props(edge_props, sizeof(edge_props), tgt_project, handler_name, handler_file,
-                          url_path, "url_path", broker);
-        if (!insert_cross_edge(src_store, src_project, caller_id, route_id, "CROSS_ASYNC_CALLS",
-                               edge_props, ctx)) {
+        char *edge_props = build_cross_props(tgt_project, handler_name, handler_file, url_path,
+                                             "url_path", broker);
+        bool inserted = edge_props && insert_cross_edge(src_store, src_project, caller_id, route_id,
+                                                        "CROSS_ASYNC_CALLS", edge_props, ctx);
+        cbm_free(CBM_MEM_CLASS_OTHER, edge_props);
+        if (!inserted) {
             failed = !cr_cancel_requested(ctx);
             break;
         }
         count++;
     }
-    if (!failed && !cr_cancel_requested(ctx) && scanned < CR_MAX_EDGES && step_rc != SQLITE_DONE) {
+    if (!failed && !cr_cancel_requested(ctx) && step_rc != SQLITE_DONE) {
         failed = true;
     }
     if (sqlite3_finalize(s) != SQLITE_OK) {
@@ -911,11 +941,12 @@ static int try_match_channel_listener(cbm_store_t *src_store, const char *src_pr
     }
 
     /* Forward edge: emitter → local Channel */
-    char fwd[CR_PROPS_BUF];
-    build_cross_props(fwd, sizeof(fwd), tgt_project, listener_name, listener_file, channel_name,
-                      "channel_name", transport);
-    if (!insert_cross_edge(src_store, src_project, emitter_id, channel_id, "CROSS_CHANNEL", fwd,
-                           ctx)) {
+    char *fwd = build_cross_props(tgt_project, listener_name, listener_file, channel_name,
+                                  "channel_name", transport);
+    bool fwd_inserted = fwd && insert_cross_edge(src_store, src_project, emitter_id, channel_id,
+                                                 "CROSS_CHANNEL", fwd, ctx);
+    cbm_free(CBM_MEM_CLASS_OTHER, fwd);
+    if (!fwd_inserted) {
         return cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR;
     }
     if (cr_cancel_requested(ctx)) {
@@ -923,13 +954,12 @@ static int try_match_channel_listener(cbm_store_t *src_store, const char *src_pr
     }
 
     /* Reverse edge: listener → target Channel */
-    char rev[CR_PROPS_BUF];
-    build_cross_props(rev, sizeof(rev), src_project, caller_name, caller_file, channel_name,
-                      "channel_name", transport);
-    return insert_cross_edge(tgt_store, tgt_project, listener_id, tgt_channel_id, "CROSS_CHANNEL",
-                             rev, ctx)
-               ? 1
-               : (cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR);
+    char *rev = build_cross_props(src_project, caller_name, caller_file, channel_name,
+                                  "channel_name", transport);
+    bool rev_inserted = rev && insert_cross_edge(tgt_store, tgt_project, listener_id,
+                                                 tgt_channel_id, "CROSS_CHANNEL", rev, ctx);
+    cbm_free(CBM_MEM_CLASS_OTHER, rev);
+    return rev_inserted ? 1 : (cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR);
 }
 
 static cr_match_result_t match_channels(cbm_store_t *src_store, const char *src_project,
@@ -956,12 +986,9 @@ static cr_match_result_t match_channels(cbm_store_t *src_store, const char *src_
     }
 
     int count = 0;
-    int scanned = 0;
     int step_rc = SQLITE_DONE;
     bool failed = false;
-    while (scanned < CR_MAX_EDGES && !cr_cancel_requested(ctx) &&
-           (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
-        scanned++;
+    while (!cr_cancel_requested(ctx) && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
         const char *channel_name = (const char *)sqlite3_column_text(s, SKIP_ONE);
         const char *channel_qn = (const char *)sqlite3_column_text(s, PAIR_LEN);
         if (!channel_name || !channel_qn) {
@@ -977,7 +1004,9 @@ static cr_match_result_t match_channels(cbm_store_t *src_store, const char *src_
             break;
         }
         char transport[CBM_SZ_64] = {0};
-        json_str_prop(channel_props, "transport", transport, sizeof(transport));
+        yyjson_doc *props_doc = cr_props_parse(channel_props);
+        cr_props_str(props_doc, "transport", transport, sizeof(transport));
+        yyjson_doc_free(props_doc);
 
         int matched =
             try_match_channel_listener(src_store, src_project, tgt_store, tgt_project,
@@ -994,7 +1023,7 @@ static cr_match_result_t match_channels(cbm_store_t *src_store, const char *src_
             count++;
         }
     }
-    if (!failed && !cr_cancel_requested(ctx) && scanned < CR_MAX_EDGES && step_rc != SQLITE_DONE) {
+    if (!failed && !cr_cancel_requested(ctx) && step_rc != SQLITE_DONE) {
         failed = true;
     }
     if (sqlite3_finalize(s) != SQLITE_OK) {
@@ -1071,20 +1100,19 @@ static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *
     }
 
     int count = 0;
-    int scanned = 0;
     int step_rc = SQLITE_DONE;
     bool failed = false;
-    while (scanned < CR_MAX_EDGES && !cr_cancel_requested(ctx) &&
-           (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
-        scanned++;
+    while (!cr_cancel_requested(ctx) && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
         int64_t caller_id = sqlite3_column_int64(s, 0);
         int64_t route_id = sqlite3_column_int64(s, SKIP_ONE);
         const char *props = (const char *)sqlite3_column_text(s, PAIR_LEN);
 
         char svc_val[CBM_SZ_256] = {0};
         char meth_val[CBM_SZ_256] = {0};
-        json_str_prop(props, svc_key, svc_val, sizeof(svc_val));
-        json_str_prop(props, method_key, meth_val, sizeof(meth_val));
+        yyjson_doc *props_doc = cr_props_parse(props);
+        cr_props_str(props_doc, svc_key, svc_val, sizeof(svc_val));
+        cr_props_str(props_doc, method_key, meth_val, sizeof(meth_val));
+        yyjson_doc_free(props_doc);
         if (!svc_val[0] && !meth_val[0]) {
             continue;
         }
@@ -1126,7 +1154,7 @@ static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *
         }
         count++;
     }
-    if (!failed && !cr_cancel_requested(ctx) && scanned < CR_MAX_EDGES && step_rc != SQLITE_DONE) {
+    if (!failed && !cr_cancel_requested(ctx) && step_rc != SQLITE_DONE) {
         failed = true;
     }
     if (sqlite3_finalize(s) != SQLITE_OK) {
@@ -1139,8 +1167,33 @@ static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *
 
 static void free_project_list(char **projects, int count);
 
+/* Remember a store the ["*"] enumeration skipped, so the caller can name it
+ * instead of the run silently covering fewer projects than exist. */
+static bool cr_record_skip(cbm_cross_repo_result_t *result, const char *project,
+                           const char *reason) {
+    if (!result) {
+        return true;
+    }
+    cbm_cross_repo_skip_t *grown =
+        cbm_realloc(CBM_MEM_CLASS_OTHER, result->skipped_projects,
+                    ((size_t)result->skipped_count + 1U) * sizeof(*result->skipped_projects));
+    if (!grown) {
+        return false;
+    }
+    result->skipped_projects = grown;
+    char *name = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, project);
+    if (!name) {
+        return false;
+    }
+    grown[result->skipped_count].project = name;
+    grown[result->skipped_count].reason = reason;
+    result->skipped_count++;
+    return true;
+}
+
 /* When target_projects = ["*"], scan the cache directory for all .db files. */
-static int collect_all_projects(char ***out, cr_run_context_t *ctx) {
+static int collect_all_projects(char ***out, cr_run_context_t *ctx,
+                                cbm_cross_repo_result_t *result) {
     *out = NULL;
     const char *dir = cr_cache_dir();
     cbm_dir_t *d = cbm_opendir(dir);
@@ -1188,7 +1241,15 @@ static int collect_all_projects(char ***out, cr_run_context_t *ctx) {
         }
         memcpy(project, ent->name, project_length);
         project[project_length] = '\0';
-        if (!cbm_validate_project_name(project) || !cr_project_exists(project)) {
+        if (!cbm_validate_project_name(project)) {
+            continue;
+        }
+        cr_project_state_t state = cr_project_state(project);
+        if (state == CR_PROJECT_LEGACY && !cr_record_skip(result, project, "pre_768_schema")) {
+            failed = true;
+            break;
+        }
+        if (state != CR_PROJECT_USABLE) {
             continue;
         }
         if (count >= cap) {
@@ -1273,6 +1334,106 @@ static int collect_named_projects(const char **targets, int target_count, char *
     return unique_count;
 }
 
+/* ── Last-run marker ─────────────────────────────────────────────── */
+
+static bool cr_status_key(const char *project, char *buf, size_t bufsz) {
+    int written = snprintf(buf, bufsz, "cross_repo_last_run:%s", project);
+    return written > 0 && (size_t)written < bufsz;
+}
+
+/* Record this run in the SOURCE store's store_meta, next to the CROSS_*
+ * edges it just rewrote: a reindex that rebuilds the store drops both
+ * together, so the marker can never outlive the links it describes. Written
+ * once the source's previous CROSS_* generation was cleaned, whatever the
+ * outcome, because from then on the old summary no longer matches the graph.
+ * Project names are validated ([A-Za-z0-9._-]) or "*", so no JSON escaping is
+ * needed. Best-effort: a marker failure is logged, never fails the run. */
+static void cr_record_last_run(cbm_store_t *src_store, const char *project, const char **targets,
+                               int target_count, const cbm_cross_repo_result_t *result) {
+    char key[CR_QN_BUF];
+    if (!cr_status_key(project, key, sizeof(key))) {
+        return;
+    }
+    size_t cap = CR_PROPS_BUF;
+    for (int i = 0; i < target_count; i++) {
+        cap += (targets[i] ? strlen(targets[i]) : 0) + CR_COL_4;
+    }
+    char *json = cbm_alloc(CBM_MEM_CLASS_OTHER, cap);
+    if (!json) {
+        return;
+    }
+    char when[CBM_SZ_32];
+    time_t now = time(NULL);
+    struct tm tm_now;
+    if (!cbm_gmtime_r(&now, &tm_now) ||
+        strftime(when, sizeof(when), "%Y-%m-%dT%H:%M:%SZ", &tm_now) == 0) {
+        when[0] = '\0';
+    }
+    const char *outcome = result->failed ? "failed" : result->cancelled ? "cancelled" : "complete";
+    size_t len = (size_t)snprintf(
+        json, cap, "{\"last_run_at\":\"%s\",\"outcome\":\"%s\",\"targets\":[", when, outcome);
+    for (int i = 0; i < target_count && len < cap; i++) {
+        len += (size_t)snprintf(json + len, cap - len, "%s\"%s\"", i ? "," : "",
+                                targets[i] ? targets[i] : "");
+    }
+    if (len < cap) {
+        int total = result->http_edges + result->async_edges + result->channel_edges +
+                    result->grpc_edges + result->graphql_edges + result->trpc_edges;
+        len += (size_t)snprintf(json + len, cap - len,
+                                "],\"projects_scanned\":%d,\"total_cross_edges\":%d,"
+                                "\"skipped_projects\":%d}",
+                                result->projects_scanned, total, result->skipped_count);
+    }
+    if (len >= cap || cbm_store_meta_put(src_store, key, json) != CBM_STORE_OK) {
+        cbm_log_warn("cross_repo.status_unrecorded", "project", project);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, json);
+}
+
+bool cbm_cross_repo_add_status_json(struct yyjson_mut_doc *doc, struct yyjson_mut_val *parent,
+                                    cbm_store_t *store, const char *project) {
+    char key[CR_QN_BUF];
+    if (!doc || !parent || !store || !project || !cr_status_key(project, key, sizeof(key))) {
+        return false;
+    }
+    char *raw = NULL;
+    int rc = cbm_store_meta_get(store, key, &raw);
+    yyjson_doc *recorded = rc == CBM_STORE_OK ? yyjson_read(raw, strlen(raw), 0) : NULL;
+    cbm_free(CBM_MEM_CLASS_STORE, raw);
+    yyjson_val *recorded_root = recorded ? yyjson_doc_get_root(recorded) : NULL;
+    yyjson_mut_val *status = NULL;
+    if (yyjson_is_obj(recorded_root)) {
+        status = yyjson_val_mut_copy(doc, recorded_root);
+    }
+    if (!status) {
+        status = yyjson_mut_obj(doc);
+    }
+    yyjson_doc_free(recorded);
+    if (!status) {
+        return false;
+    }
+    /* "never_run" is the honest reading of an absent marker: no run with this
+     * project as the source has completed its cleanup since the store was
+     * (re)built. A target-side run still leaves its CROSS_* edges here. */
+    const char *state = rc == CBM_STORE_NOT_FOUND         ? "never_run"
+                        : yyjson_mut_obj_size(status) > 0 ? "ran"
+                                                          : "unavailable";
+    yyjson_mut_obj_add_str(doc, status, "status", state);
+    return yyjson_mut_obj_add_val(doc, parent, "cross_repo", status);
+}
+
+void cbm_cross_repo_result_free(cbm_cross_repo_result_t *result) {
+    if (!result) {
+        return;
+    }
+    for (int i = 0; i < result->skipped_count; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, result->skipped_projects[i].project);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, result->skipped_projects);
+    result->skipped_projects = NULL;
+    result->skipped_count = 0;
+}
+
 static cr_run_status_t add_match_count(int *total, cr_match_result_t matched) {
     *total += matched.count;
     return matched.status;
@@ -1304,7 +1465,7 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
     int resolved_count = 0;
 
     if (target_count == SKIP_ONE && target_projects[0] && strcmp(target_projects[0], "*") == 0) {
-        resolved_count = collect_all_projects(&resolved, &run);
+        resolved_count = collect_all_projects(&resolved, &run, &result);
     } else {
         resolved_count = collect_named_projects(target_projects, target_count, &resolved, &run);
     }
@@ -1442,6 +1603,7 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
         result.projects_scanned++;
     }
 
+    cr_record_last_run(src_store, project, target_projects, target_count, &result);
     cbm_store_close(src_store);
 
     free_project_list(resolved, resolved_count);

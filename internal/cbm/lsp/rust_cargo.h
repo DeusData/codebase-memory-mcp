@@ -57,6 +57,14 @@ void cbm_cargo_parse(CBMArena* arena, const char* src, int src_len,
  * paths. */
 bool cbm_cargo_is_known_dep(const CBMCargoManifest* m, const char* head);
 
+/* Is the first dotted segment of a canonical QN (e.g. `std.path.absolute`)
+ * a Rust standard-library root (std/core/alloc/proc_macro) or a declared
+ * dependency? The package's own name is the project's code, never external,
+ * and so is a path dependency (`x = { path = "..." }`) whose path stays
+ * inside the manifest's directory (the indexed root); `path = "../other"`
+ * stays external. `m` may be NULL: std roots are still recognised. */
+bool cbm_cargo_qn_root_is_external(const CBMCargoManifest* m, const char* qn);
+
 /* Find a workspace member by crate name. Returns NULL if absent. */
 const CBMCargoMember* cbm_cargo_find_member(const CBMCargoManifest* m,
     const char* name);

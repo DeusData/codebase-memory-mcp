@@ -2,9 +2,11 @@
  * test_artifact.c — Tests for persistent artifact export/import.
  */
 #include "test_framework.h"
+#include "sqlite3.h" /* vendored/sqlite3 — seed a legacy project_summaries row in ADR tests */
 #include "store/store.h"
 #include "pipeline/artifact.h"
 #include "pipeline/pipeline.h"
+#include "pipeline/pipeline_internal.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/log.h"
@@ -62,6 +64,21 @@ static void cleanup_dir(const char *path) {
     char cmd[2048];
     snprintf(cmd, sizeof(cmd), "rm -rf '%s'", path);
     (void)system(cmd);
+}
+
+/* Remove a destination graph DB (+ its -wal/-shm/-journal) while leaving the ADR
+ * sidecar "<db>.adr.db" in place. Import only runs when the graph DB is missing
+ * (try_artifact_bootstrap); this mirrors that shape so the import rename does not
+ * hit an existing file (which Windows refuses, unlike POSIX). */
+static void remove_graph_db_keep_sidecar(const char *db) {
+    char p[1200];
+    (void)cbm_unlink(db);
+    snprintf(p, sizeof(p), "%s-wal", db);
+    (void)cbm_unlink(p);
+    snprintf(p, sizeof(p), "%s-shm", db);
+    (void)cbm_unlink(p);
+    snprintf(p, sizeof(p), "%s-journal", db);
+    (void)cbm_unlink(p);
 }
 
 static void write_text_file(const char *path, const char *text) {
@@ -206,6 +223,226 @@ TEST(artifact_export_fast_roundtrip) {
     PASS();
 }
 
+/* The ADR travels with the exported artifact: it lives in the "<db>.adr.db"
+ * sidecar, and export must carry it into graph.db.zst so an import restores it
+ * into the destination's sidecar (round-2 review item 7d). */
+TEST(artifact_export_roundtrip_keeps_adr) {
+    setup_artifact_test();
+    create_test_db(g_db);
+
+    const char *adr_text = "# Decision\nThe team chose the sidecar design.";
+    cbm_store_t *src = cbm_store_open_path(g_db);
+    ASSERT_NOT_NULL(src);
+    ASSERT_EQ(cbm_store_adr_store(src, "test-proj", adr_text), CBM_STORE_OK);
+    cbm_store_close(src);
+
+    ASSERT_EQ(cbm_artifact_export(g_db, g_repo, "test-proj", CBM_ARTIFACT_FAST), 0);
+
+    char import_db[1024];
+    snprintf(import_db, sizeof(import_db), "%s/imported.db", g_tmpdir);
+    ASSERT_EQ(cbm_artifact_import(g_repo, import_db), 0);
+
+    /* The imported project starts with the team's ADR (restored into the
+     * destination sidecar by import). */
+    cbm_store_t *dst = cbm_store_open_path(import_db);
+    ASSERT_NOT_NULL(dst);
+    cbm_adr_t adr = {0};
+    ASSERT_EQ(cbm_store_adr_get(dst, "test-proj", &adr), CBM_STORE_OK);
+    ASSERT_NOT_NULL(adr.content);
+    ASSERT_STR_EQ(adr.content, adr_text);
+    cbm_store_adr_free(&adr);
+    cbm_store_close(dst);
+
+    /* The fresh destination sidecar is marked migrated after the import, so a
+     * later reindex's migrate-before-delete is a no-op. Opening the sidecar for
+     * the restore already commits the marker; the restore itself adds none. */
+    char side[1100];
+    snprintf(side, sizeof(side), "%s.adr.db", import_db);
+    sqlite3 *raw = NULL;
+    ASSERT_EQ(sqlite3_open_v2(side, &raw, SQLITE_OPEN_READONLY, NULL), SQLITE_OK);
+    sqlite3_stmt *st = NULL;
+    ASSERT_EQ(
+        sqlite3_prepare_v2(raw, "SELECT value FROM adr_meta WHERE key='migrated';", -1, &st, NULL),
+        SQLITE_OK);
+    ASSERT_EQ(sqlite3_step(st), SQLITE_ROW);
+    sqlite3_finalize(st);
+    sqlite3_close(raw);
+
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+/* Regression: a stale legacy `project_summaries` row that lingers in the graph DB
+ * after its ADR was migrated then DELETED must NOT resurrect through an export.
+ * With the sidecar empty, the snapshot must ship an empty table, so an import
+ * finds no ADR. (Before the DELETE-first fix, VACUUM INTO copied the stale row
+ * and import restored a deleted decision record.) */
+TEST(artifact_export_without_adr_does_not_resurrect_legacy_row) {
+    setup_artifact_test();
+    create_test_db(g_db);
+
+    /* Pre-sidecar layout: an ADR lingering only in the graph DB. */
+    sqlite3 *raw = NULL;
+    ASSERT_EQ(sqlite3_open(g_db, &raw), SQLITE_OK);
+    char *sql = sqlite3_mprintf(
+        "INSERT INTO project_summaries (project, summary, source_hash, created_at, updated_at) "
+        "VALUES (%Q, %Q, '', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z');",
+        "test-proj", "# Decision\nstale, later deleted");
+    ASSERT_NOT_NULL(sql);
+    ASSERT_EQ(sqlite3_exec(raw, sql, NULL, NULL, NULL), SQLITE_OK);
+    sqlite3_free(sql);
+    sqlite3_close(raw);
+
+    /* Migrate it into the sidecar (marker set), then DELETE it. The graph row
+     * still lingers; the sidecar is now migrated-but-empty. */
+    cbm_store_t *s = cbm_store_open_path(g_db);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_adr_migrate_once(s), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_adr_delete(s, "test-proj"), CBM_STORE_OK);
+    cbm_store_close(s);
+
+    ASSERT_EQ(cbm_artifact_export(g_db, g_repo, "test-proj", CBM_ARTIFACT_FAST), 0);
+
+    char import_db[1024];
+    snprintf(import_db, sizeof(import_db), "%s/imported.db", g_tmpdir);
+    ASSERT_EQ(cbm_artifact_import(g_repo, import_db), 0);
+
+    cbm_store_t *dst = cbm_store_open_path(import_db);
+    ASSERT_NOT_NULL(dst);
+    cbm_adr_t adr = {0};
+    ASSERT_EQ(cbm_store_adr_get(dst, "test-proj", &adr), CBM_STORE_NOT_FOUND);
+    cbm_store_adr_free(&adr);
+    cbm_store_close(dst);
+
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+/* An import must not clobber an ADR already present locally: the restore uses
+ * INSERT OR IGNORE, so the teammate's own decision record survives importing a
+ * shared artifact. */
+TEST(artifact_import_does_not_clobber_local_adr) {
+    setup_artifact_test();
+    create_test_db(g_db);
+
+    /* The shared artifact carries ADR "A". */
+    cbm_store_t *src = cbm_store_open_path(g_db);
+    ASSERT_NOT_NULL(src);
+    ASSERT_EQ(cbm_store_adr_store(src, "test-proj", "# Decision\nshared A"), CBM_STORE_OK);
+    cbm_store_close(src);
+    ASSERT_EQ(cbm_artifact_export(g_db, g_repo, "test-proj", CBM_ARTIFACT_FAST), 0);
+
+    /* The importing machine already has its own local ADR "B" for this project. */
+    char import_db[1024];
+    snprintf(import_db, sizeof(import_db), "%s/imported.db", g_tmpdir);
+    cbm_store_t *local = cbm_store_open_path(import_db);
+    ASSERT_NOT_NULL(local);
+    ASSERT_EQ(cbm_store_adr_store(local, "test-proj", "# Decision\nlocal B"), CBM_STORE_OK);
+    cbm_store_close(local);
+
+    /* Import only runs when the graph DB is missing (try_artifact_bootstrap), and
+     * Windows cannot rename over an existing file. Remove the destination graph DB
+     * (keeping the sidecar + its marker) to match production. */
+    remove_graph_db_keep_sidecar(import_db);
+    ASSERT_EQ(cbm_artifact_import(g_repo, import_db), 0);
+
+    /* Local B is preserved — the import did not overwrite it with shared A. */
+    cbm_store_t *dst = cbm_store_open_path(import_db);
+    ASSERT_NOT_NULL(dst);
+    cbm_adr_t adr = {0};
+    ASSERT_EQ(cbm_store_adr_get(dst, "test-proj", &adr), CBM_STORE_OK);
+    ASSERT_NOT_NULL(adr.content);
+    ASSERT_STR_EQ(adr.content, "# Decision\nlocal B");
+    cbm_store_adr_free(&adr);
+    cbm_store_close(dst);
+
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+/* The shared ADR must reach a teammate who has ALREADY indexed the project: their
+ * sidecar is marked migrated but has no ADR row, so the marker-gated migrate-once
+ * would skip it. Import restores-if-absent (ungated), so the artifact's ADR "A"
+ * arrives. (On main, import replaced the whole DB, so the ADR always came through;
+ * the sidecar must preserve that.) */
+TEST(artifact_import_restores_adr_when_local_absent) {
+    setup_artifact_test();
+    create_test_db(g_db);
+
+    /* The shared artifact carries ADR "A". */
+    cbm_store_t *src = cbm_store_open_path(g_db);
+    ASSERT_NOT_NULL(src);
+    ASSERT_EQ(cbm_store_adr_store(src, "test-proj", "# Decision\nshared A"), CBM_STORE_OK);
+    cbm_store_close(src);
+    ASSERT_EQ(cbm_artifact_export(g_db, g_repo, "test-proj", CBM_ARTIFACT_FAST), 0);
+
+    /* The destination is already indexed: a marked sidecar with NO ADR row. */
+    char import_db[1024];
+    snprintf(import_db, sizeof(import_db), "%s/imported.db", g_tmpdir);
+    create_test_db(import_db);
+    cbm_store_t *pre = cbm_store_open_path(import_db);
+    ASSERT_NOT_NULL(pre);
+    ASSERT_EQ(cbm_store_adr_migrate_once(pre), CBM_STORE_OK); /* marks the sidecar, no ADR */
+    cbm_adr_t none = {0};
+    ASSERT_EQ(cbm_store_adr_get(pre, "test-proj", &none), CBM_STORE_NOT_FOUND);
+    cbm_store_adr_free(&none);
+    cbm_store_close(pre);
+
+    /* Import only runs when the graph DB is missing; remove it (keep the marked
+     * sidecar) so the rename succeeds on Windows too. */
+    remove_graph_db_keep_sidecar(import_db);
+    ASSERT_EQ(cbm_artifact_import(g_repo, import_db), 0);
+
+    /* The shared ADR "A" is restored despite the pre-existing marker. */
+    cbm_store_t *dst = cbm_store_open_path(import_db);
+    ASSERT_NOT_NULL(dst);
+    cbm_adr_t adr = {0};
+    ASSERT_EQ(cbm_store_adr_get(dst, "test-proj", &adr), CBM_STORE_OK);
+    ASSERT_NOT_NULL(adr.content);
+    ASSERT_STR_EQ(adr.content, "# Decision\nshared A");
+    cbm_store_adr_free(&adr);
+    cbm_store_close(dst);
+
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+/* A failed ADR restore must not be silent (#2315 follow-up). A DIRECTORY at
+ * "<db>.adr.db" makes the sidecar open fail deterministically (no hook). The
+ * graph DB is already installed when the restore runs, so the import still
+ * succeeds (best-effort, unchanged), but the team ADR that did not arrive is
+ * logged with the store's reason instead of being dropped without a trace. */
+TEST(artifact_import_logs_failed_adr_restore) {
+    setup_artifact_test();
+    create_test_db(g_db);
+
+    cbm_store_t *src = cbm_store_open_path(g_db);
+    ASSERT_NOT_NULL(src);
+    ASSERT_EQ(cbm_store_adr_store(src, "test-proj", "# Decision\nshared A"), CBM_STORE_OK);
+    cbm_store_close(src);
+    ASSERT_EQ(cbm_artifact_export(g_db, g_repo, "test-proj", CBM_ARTIFACT_FAST), 0);
+
+    char import_db[1024];
+    snprintf(import_db, sizeof(import_db), "%s/imported.db", g_tmpdir);
+    char adr_dir[1100];
+    snprintf(adr_dir, sizeof(adr_dir), "%s.adr.db", import_db);
+    ASSERT_EQ(cbm_mkdir(adr_dir), 0);
+
+    capture_logs_start();
+    int rc = cbm_artifact_import(g_repo, import_db);
+    const char *logs = capture_logs_end();
+
+    ASSERT_EQ(rc, 0); /* the graph DB is installed; the restore stays best-effort */
+    ASSERT_TRUE(cbm_file_exists(import_db));
+    const char *line = strstr(logs, "level=warn msg=artifact.import err=adr_restore");
+    ASSERT_NOT_NULL(line);
+    /* The store's reason is carried (the text log format maps spaces to '_'). */
+    ASSERT(strstr(line, "detail=adr_sidecar_open") != NULL);
+
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
 TEST(artifact_export_best_roundtrip) {
     setup_artifact_test();
     create_test_db(g_db);
@@ -329,6 +566,82 @@ TEST(artifact_gitattributes_created) {
     ASSERT_TRUE(rd > 0);
     ASSERT_NOT_NULL(strstr(content, CBM_ARTIFACT_FILENAME " binary merge=ours"));
     ASSERT_TRUE(strstr(content, "merge=ours binary") == NULL);
+
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+/* Read a small file through the UTF-8 path layer (wide on Windows), so a
+ * non-ASCII path is never misread by the test's own ANSI CRT call. Returns the
+ * byte count, or 0 when the file cannot be opened or is empty. */
+static size_t read_small_file_utf8(const char *path, char *buf, size_t cap) {
+    buf[0] = '\0';
+    FILE *fp = cbm_fopen(path, "rb");
+    if (!fp) {
+        return 0;
+    }
+    size_t rd = fread(buf, 1, cap - 1, fp);
+    (void)fclose(fp);
+    buf[rd] = '\0';
+    return rd;
+}
+
+/* #1171: a repository (and a cache directory) under a non-ASCII path must
+ * export, report the artifact present, and import — also onto an existing
+ * cache db. On Windows the atomic writer used the ANSI CRT fopen + MoveFileExA
+ * and the existence check the ANSI stat, so CJK characters outside the active
+ * code page made every step fail. The same export also writes the
+ * .gitattributes merge=ours protection, which ensure_gitattributes created
+ * with the ANSI CRT open(): on Windows it was silently missing. The bytes are
+ * escaped UTF-8 for a CJK repo directory name and a CJK cache directory name
+ * (kept ASCII in source). */
+#define ART_CJK_REPO "\xe6\x8c\x81\xe4\xb9\x85\xe5\x8c\x96\xe5\xa4\x8d\xe7\x8e\xb0"
+#define ART_CJK_CACHE "\xe5\xaf\xbc\xe5\x85\xa5"
+TEST(artifact_roundtrip_non_ascii_paths) {
+    setup_artifact_test();
+    create_test_db(g_db);
+
+    char repo[1024];
+    snprintf(repo, sizeof(repo), "%s/cbm-" ART_CJK_REPO, g_tmpdir);
+    ASSERT_TRUE(cbm_mkdir_p(repo, 0755));
+
+    ASSERT_EQ(cbm_artifact_export(g_db, repo, "test-proj", CBM_ARTIFACT_FAST), 0);
+    char zst[1024];
+    snprintf(zst, sizeof(zst), "%s/.codebase-memory/graph.db.zst", repo);
+    ASSERT_TRUE(cbm_file_exists(zst));
+    ASSERT_TRUE(cbm_artifact_exists(repo));
+
+    char ga[1024];
+    snprintf(ga, sizeof(ga), "%s/.codebase-memory/.gitattributes", repo);
+    char ga_content[512];
+    ASSERT_TRUE(read_small_file_utf8(ga, ga_content, sizeof(ga_content)) > 0);
+    ASSERT_NOT_NULL(strstr(ga_content, CBM_ARTIFACT_FILENAME " binary merge=ours"));
+
+    /* Create-only-if-absent: a re-export never rewrites an existing
+     * .gitattributes the user may have edited. */
+    static const char user_ga[] = "# user-owned\n";
+    FILE *uga = cbm_fopen(ga, "wb");
+    ASSERT_NOT_NULL(uga);
+    ASSERT_TRUE(fputs(user_ga, uga) >= 0);
+    ASSERT_EQ(fclose(uga), 0);
+    ASSERT_EQ(cbm_artifact_export(g_db, repo, "test-proj", CBM_ARTIFACT_FAST), 0);
+    ASSERT_EQ(read_small_file_utf8(ga, ga_content, sizeof(ga_content)), strlen(user_ga));
+    ASSERT_STR_EQ(ga_content, user_ga);
+
+    char cache_dir[1024];
+    snprintf(cache_dir, sizeof(cache_dir), "%s/" ART_CJK_CACHE, g_tmpdir);
+    ASSERT_TRUE(cbm_mkdir_p(cache_dir, 0755));
+    char import_db[1024];
+    snprintf(import_db, sizeof(import_db), "%s/imported.db", cache_dir);
+    ASSERT_EQ(cbm_artifact_import(repo, import_db), 0);
+    /* Re-import replaces the existing cache db (the second-session path). */
+    ASSERT_EQ(cbm_artifact_import(repo, import_db), 0);
+
+    cbm_store_t *s = cbm_store_open_path(import_db);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_count_nodes(s, "test-proj"), 2);
+    ASSERT_EQ(cbm_store_count_edges(s, "test-proj"), 1);
+    cbm_store_close(s);
 
     cleanup_dir(g_tmpdir);
     PASS();
@@ -641,21 +954,16 @@ static void git_init(const char *repo) {
     runf("git -C \"%s\" config commit.gpgsign false", repo);
 }
 
-/* Portable local mtime_ns for assertions (mirrors artifact.c's art_stat_mtime_ns
- * and pipeline_incremental.c's stat_mtime_ns — all three must agree or a
- * restamped row would never match the incremental classifier). */
+/* Portable local mtime_ns for assertions (reads via cbm_path_info_utf8,
+ * matching semantic_manifest_hash_file, classify_files,
+ * coverage_path_freshness_capture, db_hashes_match_disk, and
+ * reconcile_restamp_rows). */
 static int64_t t_mtime_ns(const char *path) {
-    struct stat st;
-    if (stat(path, &st) != 0) {
+    cbm_path_info_t info;
+    if (cbm_path_info_utf8(path, &info) != 0) {
         return -1;
     }
-#ifdef __APPLE__
-    return (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + (int64_t)st.st_mtimespec.tv_nsec;
-#elif defined(_WIN32)
-    return (int64_t)st.st_mtime * 1000000000LL;
-#else
-    return (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
-#endif
+    return info.mtime_ns;
 }
 
 /* True iff <repo>/.codebase-memory/artifact.json contains substr. */
@@ -677,6 +985,15 @@ static int64_t row_mtime(cbm_file_hash_t *rows, int n, const char *rel) {
     for (int i = 0; i < n; i++) {
         if (strcmp(rows[i].rel_path, rel) == 0) {
             return rows[i].mtime_ns;
+        }
+    }
+    return -1;
+}
+
+static int64_t row_size(cbm_file_hash_t *rows, int n, const char *rel) {
+    for (int i = 0; i < n; i++) {
+        if (strcmp(rows[i].rel_path, rel) == 0) {
+            return rows[i].size;
         }
     }
     return -1;
@@ -1089,6 +1406,235 @@ TEST(artifact_reconcile_skips_without_git) {
     PASS();
 }
 
+TEST(artifact_reconcile_roundtrip_matches_incremental_and_export) {
+    setup_artifact_test();
+    char *proj = NULL;
+    BUILD_TRUSTED_REPO_OR_FAIL(proj);
+
+    char repoB[1024];
+    ASSERT(clone_to_b(repoB, sizeof(repoB)));
+
+    char dbB[1152];
+    int ndb = snprintf(dbB, sizeof(dbB), "%s/b.db", g_tmpdir);
+    ASSERT_TRUE(ndb > 0 && (size_t)ndb < sizeof(dbB));
+    ASSERT_EQ(cbm_artifact_import(repoB, dbB), 0);
+
+    const char *names[] = {"a.rs", "b.rs", "c.rs", "d.rs", "e.rs"};
+    const int64_t foreign_mtime = 12345;
+    for (int i = 0; i < 5; i++) {
+        ASSERT(stamp_row_mtime(dbB, proj, names[i], foreign_mtime, ""));
+    }
+
+    /* All 5 clean tracked files must restamp via cbm_path_info_utf8. */
+    ASSERT_EQ(cbm_artifact_reconcile_hashes(repoB, dbB, proj), 5);
+
+    cbm_store_t *s = cbm_store_open_path(dbB);
+    ASSERT_NOT_NULL(s);
+    cbm_file_hash_t *rows = NULL;
+    int n = 0;
+    ASSERT_EQ(cbm_store_get_file_hashes(s, proj, &rows, &n), CBM_STORE_OK);
+    for (int i = 0; i < 5; i++) {
+        char fpath[1152];
+        int nw = snprintf(fpath, sizeof(fpath), "%s/%s", repoB, names[i]);
+        ASSERT_TRUE(nw > 0 && (size_t)nw < sizeof(fpath));
+        cbm_path_info_t info;
+        ASSERT_EQ(cbm_path_info_utf8(fpath, &info), 0);
+        ASSERT_EQ(row_mtime(rows, n, names[i]), info.mtime_ns);
+        ASSERT_EQ(row_size(rows, n, names[i]), info.size);
+    }
+    cbm_store_free_file_hashes(rows, n);
+    cbm_store_close(s);
+
+    /* db_hashes_match_disk (checked during export) must agree with the
+     * restamped rows and emit the clean-basis marker on every platform. */
+    ASSERT_EQ(cbm_artifact_export(dbB, repoB, proj, CBM_ARTIFACT_FAST), 0);
+    ASSERT_TRUE(meta_contains(repoB, "\"reconcile_basis\""));
+    ASSERT_NULL(cbm_artifact_reconcile_basis_last_blocker());
+
+    /* classify_files (incremental classifier) must see all 5 reconciled files
+     * as unchanged and take the no-op path without re-parsing them. */
+    cbm_pipeline_t *p = cbm_pipeline_new(repoB, dbB, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(p);
+    ASSERT_TRUE(cbm_pipeline_set_project_name(p, proj));
+    ASSERT_STR_EQ(cbm_pipeline_project_name(p), proj);
+    cbm_pipeline_incremental_test_force_legacy_partial_once();
+    capture_logs_start();
+    int rc = cbm_pipeline_run(p);
+    const char *logs = capture_logs_end();
+    cbm_pipeline_free(p);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NOT_NULL(strstr(logs, "msg=incremental.classify"));
+    ASSERT_NOT_NULL(strstr(logs, "changed=0"));
+    ASSERT_NOT_NULL(strstr(logs, "unchanged=5"));
+    ASSERT_NOT_NULL(strstr(logs, "msg=incremental.noop"));
+
+    /* Mixed control: modify a.rs locally and re-import; only the 4 unchanged
+     * files restamp, a.rs keeps its foreign sentinel, and classify_files sees
+     * changed=1 unchanged=4. */
+    char a_path[1152];
+    int na = snprintf(a_path, sizeof(a_path), "%s/a.rs", repoB);
+    ASSERT_TRUE(na > 0 && (size_t)na < sizeof(a_path));
+    write_text_file(a_path, "pub fn f0() { let _x = 42; }\n");
+
+    char dbB2[1152];
+    int ndb2 = snprintf(dbB2, sizeof(dbB2), "%s/b2.db", g_tmpdir);
+    ASSERT_TRUE(ndb2 > 0 && (size_t)ndb2 < sizeof(dbB2));
+    ASSERT_EQ(cbm_artifact_import(repoB, dbB2), 0);
+    for (int i = 0; i < 5; i++) {
+        ASSERT(stamp_row_mtime(dbB2, proj, names[i], foreign_mtime, ""));
+    }
+    ASSERT_EQ(cbm_artifact_reconcile_hashes(repoB, dbB2, proj), 4);
+
+    s = cbm_store_open_path(dbB2);
+    ASSERT_NOT_NULL(s);
+    rows = NULL;
+    n = 0;
+    ASSERT_EQ(cbm_store_get_file_hashes(s, proj, &rows, &n), CBM_STORE_OK);
+    ASSERT_EQ(row_mtime(rows, n, "a.rs"), foreign_mtime);
+    for (int i = 1; i < 5; i++) {
+        char fpath[1152];
+        int nw = snprintf(fpath, sizeof(fpath), "%s/%s", repoB, names[i]);
+        ASSERT_TRUE(nw > 0 && (size_t)nw < sizeof(fpath));
+        cbm_path_info_t info;
+        ASSERT_EQ(cbm_path_info_utf8(fpath, &info), 0);
+        ASSERT_EQ(row_mtime(rows, n, names[i]), info.mtime_ns);
+        ASSERT_EQ(row_size(rows, n, names[i]), info.size);
+    }
+    cbm_store_free_file_hashes(rows, n);
+    cbm_store_close(s);
+
+    p = cbm_pipeline_new(repoB, dbB2, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(p);
+    ASSERT_TRUE(cbm_pipeline_set_project_name(p, proj));
+    cbm_pipeline_incremental_test_force_legacy_partial_once();
+    capture_logs_start();
+    rc = cbm_pipeline_run(p);
+    logs = capture_logs_end();
+    cbm_pipeline_free(p);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NOT_NULL(strstr(logs, "msg=incremental.classify"));
+    ASSERT_NOT_NULL(strstr(logs, "changed=1"));
+    ASSERT_NOT_NULL(strstr(logs, "unchanged=4"));
+
+    free(proj);
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+TEST(artifact_reconcile_skips_non_regular_and_symlink_rows) {
+    setup_artifact_test();
+    git_init(g_repo);
+
+    const char *names[] = {"a.rs", "b.rs", "c.rs", "d.rs", "e.rs"};
+    for (int i = 0; i < 5; i++) {
+        char p[1024];
+        int nw = snprintf(p, sizeof(p), "%s/%s", g_repo, names[i]);
+        ASSERT_TRUE(nw > 0 && (size_t)nw < sizeof(p));
+        char body[128];
+        int nb = snprintf(body, sizeof(body), "pub fn f%d() {}\n", i);
+        ASSERT_TRUE(nb > 0 && (size_t)nb < sizeof(body));
+        write_text_file(p, body);
+    }
+
+    /* Track a gitlink directory `sub` (mode 160000) so `sub` is in git ls-tree
+     * and clean in git diff, while on disk it is a directory (non-regular). */
+    char sub_dir[1152];
+    int ns = snprintf(sub_dir, sizeof(sub_dir), "%s/sub", g_repo);
+    ASSERT_TRUE(ns > 0 && (size_t)ns < sizeof(sub_dir));
+    ASSERT_TRUE(cbm_mkdir_p(sub_dir, 0755));
+    ASSERT_EQ(runf("git -C \"%s\" update-index --add --cacheinfo "
+                   "160000,1111111111111111111111111111111111111111,sub",
+                   g_repo),
+              0);
+
+#ifndef _WIN32
+    /* Track a symlink `link.rs -> a.rs` so it is tracked and clean in git diff,
+     * while on disk cbm_path_info_utf8 reports is_symlink=true. */
+    char link_a[1152];
+    int nl = snprintf(link_a, sizeof(link_a), "%s/link.rs", g_repo);
+    ASSERT_TRUE(nl > 0 && (size_t)nl < sizeof(link_a));
+    ASSERT_EQ(symlink("a.rs", link_a), 0);
+    ASSERT_EQ(runf("git -C \"%s\" add a.rs b.rs c.rs d.rs e.rs link.rs", g_repo), 0);
+#else
+    ASSERT_EQ(runf("git -C \"%s\" add a.rs b.rs c.rs d.rs e.rs", g_repo), 0);
+#endif
+    ASSERT_EQ(runf("git -C \"%s\" commit -qm init", g_repo), 0);
+
+    cbm_pipeline_t *p = cbm_pipeline_new(g_repo, g_db, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(p);
+    cbm_pipeline_set_persistence(p, true);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_pipeline_free(p);
+
+    char *proj = cbm_project_name_from_path(g_repo);
+    ASSERT_NOT_NULL(proj);
+    if (!meta_contains(g_repo, "\"reconcile_basis\"")) {
+        describe_missing_marker(g_repo);
+        free(proj);
+        FAIL(g_build_repo_err);
+    }
+    ASSERT_EQ(runf("git -C \"%s\" add .codebase-memory && "
+                   "git -C \"%s\" commit -qm artifact",
+                   g_repo, g_repo),
+              0);
+
+    char repoB[1024];
+    ASSERT(clone_to_b(repoB, sizeof(repoB)));
+
+    /* Modify a.rs in repoB as a changed-file control; b.rs..e.rs stay clean. */
+    char a_path[1152];
+    int na = snprintf(a_path, sizeof(a_path), "%s/a.rs", repoB);
+    ASSERT_TRUE(na > 0 && (size_t)na < sizeof(a_path));
+    write_text_file(a_path, "pub fn f0() { /* modified */ }\n");
+
+    char dbB[1152];
+    int ndb = snprintf(dbB, sizeof(dbB), "%s/b.db", g_tmpdir);
+    ASSERT_TRUE(ndb > 0 && (size_t)ndb < sizeof(dbB));
+    ASSERT_EQ(cbm_artifact_import(repoB, dbB), 0);
+
+    /* Inject foreign sentinels for: modified a.rs, unchanged b.rs, tracked
+     * non-regular directory sub, untracked.rs, and (POSIX) tracked symlink. */
+    const int64_t foreign_mtime = 12345;
+    ASSERT(stamp_row_mtime(dbB, proj, "a.rs", foreign_mtime, ""));
+    ASSERT(stamp_row_mtime(dbB, proj, "b.rs", foreign_mtime, ""));
+    ASSERT(stamp_row_mtime(dbB, proj, "sub", foreign_mtime, ""));
+    ASSERT(stamp_row_mtime(dbB, proj, "untracked.rs", foreign_mtime, ""));
+#ifndef _WIN32
+    ASSERT(stamp_row_mtime(dbB, proj, "link.rs", foreign_mtime, ""));
+#endif
+
+    /* Only the 4 unchanged regular files (b.rs..e.rs) may be restamped. */
+    ASSERT_EQ(cbm_artifact_reconcile_hashes(repoB, dbB, proj), 4);
+
+    cbm_store_t *s = cbm_store_open_path(dbB);
+    ASSERT_NOT_NULL(s);
+    cbm_file_hash_t *rows = NULL;
+    int n = 0;
+    ASSERT_EQ(cbm_store_get_file_hashes(s, proj, &rows, &n), CBM_STORE_OK);
+
+    char b_path[1152];
+    int nb = snprintf(b_path, sizeof(b_path), "%s/b.rs", repoB);
+    ASSERT_TRUE(nb > 0 && (size_t)nb < sizeof(b_path));
+    cbm_path_info_t b_info;
+    ASSERT_EQ(cbm_path_info_utf8(b_path, &b_info), 0);
+    ASSERT_EQ(row_mtime(rows, n, "b.rs"), b_info.mtime_ns);
+    ASSERT_EQ(row_size(rows, n, "b.rs"), b_info.size);
+
+    ASSERT_EQ(row_mtime(rows, n, "sub"), foreign_mtime);
+    ASSERT_EQ(row_mtime(rows, n, "a.rs"), foreign_mtime);
+    ASSERT_EQ(row_mtime(rows, n, "untracked.rs"), foreign_mtime);
+#ifndef _WIN32
+    ASSERT_EQ(row_mtime(rows, n, "link.rs"), foreign_mtime);
+#endif
+
+    cbm_store_free_file_hashes(rows, n);
+    cbm_store_close(s);
+
+    free(proj);
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
 SUITE(artifact) {
     RUN_TEST(artifact_fast_export_snapshots_live_wal_store);
     RUN_TEST(store_deep_integrity_detects_page_corruption);
@@ -1096,12 +1642,18 @@ SUITE(artifact) {
     RUN_TEST(artifact_repo_path_shell_safe_rejects_injection);
     RUN_TEST(artifact_repo_path_shell_safe_rejects_cmd_metachars_on_windows);
     RUN_TEST(artifact_export_fast_roundtrip);
+    RUN_TEST(artifact_export_roundtrip_keeps_adr);
+    RUN_TEST(artifact_export_without_adr_does_not_resurrect_legacy_row);
+    RUN_TEST(artifact_import_does_not_clobber_local_adr);
+    RUN_TEST(artifact_import_restores_adr_when_local_absent);
+    RUN_TEST(artifact_import_logs_failed_adr_restore);
     RUN_TEST(artifact_export_best_roundtrip);
     RUN_TEST(artifact_exists_check);
     RUN_TEST(artifact_commit_hash);
     RUN_TEST(artifact_schema_version_mismatch);
     RUN_TEST(artifact_import_missing);
     RUN_TEST(artifact_gitattributes_created);
+    RUN_TEST(artifact_roundtrip_non_ascii_paths);
     RUN_TEST(artifact_export_rename_failure_logs_specific_error);
     RUN_TEST(pipeline_persistence_export_failure_returns_error);
     RUN_TEST(artifact_import_rejects_size_mismatch);
@@ -1114,4 +1666,6 @@ SUITE(artifact) {
     RUN_TEST(artifact_reconcile_skips_unknown_commit);
     RUN_TEST(artifact_reconcile_skips_non_hex_commit);
     RUN_TEST(artifact_reconcile_skips_without_git);
+    RUN_TEST(artifact_reconcile_roundtrip_matches_incremental_and_export);
+    RUN_TEST(artifact_reconcile_skips_non_regular_and_symlink_rows);
 }

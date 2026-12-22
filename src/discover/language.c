@@ -64,6 +64,9 @@ static const ext_entry_t EXT_TABLE[] = {
      * markup lands in ERROR regions and is reported via parse_partial. */
     {".cshtml", CBM_LANG_CSHARP},
 
+    /* VB.NET */
+    {".vb", CBM_LANG_VISUALBASIC},
+
     /* Clojure */
     {".clj", CBM_LANG_CLOJURE},
     {".cljc", CBM_LANG_CLOJURE},
@@ -93,6 +96,7 @@ static const ext_entry_t EXT_TABLE[] = {
 
     /* Dockerfile */
     {".dockerfile", CBM_LANG_DOCKERFILE},
+    {".Dockerfile", CBM_LANG_DOCKERFILE},
 
     /* Elixir */
     {".ex", CBM_LANG_ELIXIR},
@@ -135,8 +139,12 @@ static const ext_entry_t EXT_TABLE[] = {
     {".F95", CBM_LANG_FORTRAN},
 
     /* GLSL */
+    {".comp", CBM_LANG_GLSL},
     {".frag", CBM_LANG_GLSL},
+    {".geom", CBM_LANG_GLSL},
     {".glsl", CBM_LANG_GLSL},
+    {".tesc", CBM_LANG_GLSL},
+    {".tese", CBM_LANG_GLSL},
     {".vert", CBM_LANG_GLSL},
 
     /* Go */
@@ -153,9 +161,11 @@ static const ext_entry_t EXT_TABLE[] = {
     /* Haskell */
     {".hs", CBM_LANG_HASKELL},
 
-    /* HCL / Terraform */
+    /* HCL / Terraform / OpenTofu */
     {".hcl", CBM_LANG_HCL},
     {".tf", CBM_LANG_HCL},
+    {".tofu", CBM_LANG_HCL},
+    {".tfvars", CBM_LANG_HCL},
 
     /* HTML */
     {".htm", CBM_LANG_HTML},
@@ -626,6 +636,21 @@ static const ext_entry_t EXT_TABLE[] = {
     {".clsp", CBM_LANG_CHIALISP},
     {".clib", CBM_LANG_CHIALISP},
     {".clinc", CBM_LANG_CHIALISP},
+    {".pdf", CBM_LANG_PDF},
+    /* AsciiDoc; `.asc` is left out: it is as often an ASCII-armored signature */
+    {".adoc", CBM_LANG_ASCIIDOC},
+    /* Diagram files, read without a grammar (diagram.c) */
+    {".puml", CBM_LANG_DIAGRAM},
+    {".plantuml", CBM_LANG_DIAGRAM},
+    {".iuml", CBM_LANG_DIAGRAM},
+    {".wsd", CBM_LANG_DIAGRAM},
+    {".dot", CBM_LANG_DIAGRAM},
+    {".gv", CBM_LANG_DIAGRAM},
+    {".d2", CBM_LANG_DIAGRAM},
+    {".drawio", CBM_LANG_DIAGRAM},
+    {".dio", CBM_LANG_DIAGRAM},
+    {".excalidraw", CBM_LANG_DIAGRAM},
+    {".asciidoc", CBM_LANG_ASCIIDOC},
 
     /* Slang */
     {".slang", CBM_LANG_SLANG},
@@ -647,6 +672,9 @@ static const ext_entry_t EXT_TABLE[] = {
 
     /* Scheme */
     {".ss", CBM_LANG_SCHEME},
+
+    /* Structured Text */
+    {".st", CBM_LANG_ST},
 
     /* Starlark */
     {".star", CBM_LANG_STARLARK},
@@ -715,7 +743,10 @@ typedef struct {
 
 static const filename_entry_t FILENAME_TABLE[] = {
     {"CMakeLists.txt", CBM_LANG_CMAKE},
+    {"Containerfile", CBM_LANG_DOCKERFILE},
     {"Dockerfile", CBM_LANG_DOCKERFILE},
+    {"openapi.json", CBM_LANG_OPENAPI}, /* API descriptions: their operations, not each key */
+    {"swagger.json", CBM_LANG_OPENAPI},
     {"GNUmakefile", CBM_LANG_MAKEFILE},
     {"Makefile", CBM_LANG_MAKEFILE},
     {"makefile", CBM_LANG_MAKEFILE},
@@ -724,6 +755,7 @@ static const filename_entry_t FILENAME_TABLE[] = {
     {"meson_options.txt", CBM_LANG_MESON},
     {"kustomization.yaml", CBM_LANG_KUSTOMIZE},
     {"kustomization.yml", CBM_LANG_KUSTOMIZE},
+    {"Kustomization", CBM_LANG_KUSTOMIZE}, /* kustomize's extensionless name */
     /* Note: FILENAME_TABLE uses case-sensitive strcmp, so mixed-case variants
      * (e.g. "Kustomization.yaml") are not matched here.  They fall through to
      * CBM_LANG_YAML and are re-classified by cbm_is_kustomize_file() in
@@ -837,6 +869,10 @@ static const char *LANG_NAMES[CBM_LANG_COUNT] = {
     [CBM_LANG_NIM] = "Nim",
     [CBM_LANG_SCHEME] = "Scheme",
     [CBM_LANG_CHIALISP] = "Chialisp",
+    [CBM_LANG_PDF] = "PDF",
+    [CBM_LANG_ASCIIDOC] = "AsciiDoc",
+    [CBM_LANG_DIAGRAM] = "Diagram",
+    [CBM_LANG_OPENAPI] = "OpenAPI",
     [CBM_LANG_FENNEL] = "Fennel",
     [CBM_LANG_FISH] = "Fish",
     [CBM_LANG_AWK] = "AWK",
@@ -926,6 +962,8 @@ static const char *LANG_NAMES[CBM_LANG_COUNT] = {
     [CBM_LANG_OBJECTSCRIPT_EXPORT] = "ObjectScript Export XML",
     [CBM_LANG_ARKTS] = "ArkTS",
     [CBM_LANG_PLSQL] = "PL/SQL",
+    [CBM_LANG_VISUALBASIC] = "VB.NET",
+    [CBM_LANG_ST] = "Structured Text",
     [CBM_LANG_VB6] = "Visual Basic 6",
 
 };
@@ -957,6 +995,35 @@ CBMLanguage cbm_language_for_extension(const char *ext) {
     return lang_for_extension(cbm_get_user_lang_config(), ext);
 }
 
+/* A container build file named for its variant: "Dockerfile.dev",
+ * "Dockerfile-test", "Containerfile.arm64". Not when the suffix is a language
+ * extension of its own (Dockerfile.j2 is a Jinja template) nor a BuildKit
+ * ignore file (Dockerfile.dockerignore). */
+static bool lang_dockerfile_variant(const cbm_userconfig_t *ucfg, const char *filename) {
+    static const char *const BASES[] = {"Dockerfile", "Containerfile"};
+    static const char DOCKERIGNORE[] = ".dockerignore";
+    for (size_t i = 0; i < sizeof(BASES) / sizeof(BASES[0]); i++) {
+        size_t bl = strlen(BASES[i]);
+        /* the base first: only a name that holds it has a character after it */
+        if (strncmp(filename, BASES[i], bl) != 0) {
+            continue;
+        }
+        char sep = filename[bl];
+        if ((sep != '.' && sep != '-' && sep != '_') || !filename[bl + SKIP_ONE]) {
+            continue;
+        }
+        size_t fl = strlen(filename);
+        if (fl >= sizeof(DOCKERIGNORE) - SKIP_ONE &&
+            strcmp(filename + fl - (sizeof(DOCKERIGNORE) - SKIP_ONE), DOCKERIGNORE) == 0) {
+            return false;
+        }
+        const char *last_dot = strrchr(filename, '.');
+        return !last_dot || last_dot < filename + bl ||
+               lang_for_extension(ucfg, last_dot) == CBM_LANG_COUNT;
+    }
+    return false;
+}
+
 static CBMLanguage lang_for_filename(const cbm_userconfig_t *ucfg, const char *filename) {
     if (!filename || !filename[0]) {
         return CBM_LANG_COUNT;
@@ -971,11 +1038,14 @@ static CBMLanguage lang_for_filename(const cbm_userconfig_t *ucfg, const char *f
 
     /* DotEnv variant filenames (".env.local", ".env.production", …): the
      * filename starts with ".env." but its last "extension" (e.g. ".local")
-     * is not a real language extension.  Match the dotenv convention used by
-     * pass_envscan/pass_infrascan (".env" exact, ".env." prefix, "*.env"
-     * suffix) so file-index routing agrees with direct extraction. */
+     * is not a real language extension.  Match the dotenv convention (".env"
+     * exact, ".env." prefix, "*.env" suffix) so file-index routing agrees with
+     * direct extraction. */
     if (strncmp(filename, ".env.", SLEN(".env.")) == 0) {
         return CBM_LANG_DOTENV;
+    }
+    if (lang_dockerfile_variant(ucfg, filename)) {
+        return CBM_LANG_DOCKERFILE;
     }
 
     /* Fall back to extension-based lookup.
@@ -996,6 +1066,9 @@ static CBMLanguage lang_for_filename(const cbm_userconfig_t *ucfg, const char *f
         CBMLanguage lang;
     } COMPOUND_EXT_TABLE[] = {
         {".blade.php", CBM_LANG_BLADE},
+        {".drawio.svg", CBM_LANG_DIAGRAM},     /* draw.io's editable SVG: its diagram, not XML */
+        {".excalidraw.svg", CBM_LANG_DIAGRAM}, /* an Excalidraw export with its scene */
+        {".excalidraw.json", CBM_LANG_DIAGRAM},
     };
     const char *p = strchr(filename, '.');
     while (p && p < last_dot) {
@@ -1026,6 +1099,51 @@ const char *cbm_language_name(CBMLanguage lang) {
         return "Unknown";
     }
     return LANG_NAMES[lang] ? LANG_NAMES[lang] : "Unknown";
+}
+
+/* Build and configuration languages: they have no cross-language call
+ * semantics (registry.c's cross-language guard). */
+bool cbm_language_is_build_config(CBMLanguage lang) {
+    return lang == CBM_LANG_MAKEFILE || lang == CBM_LANG_CMAKE || lang == CBM_LANG_YAML ||
+           lang == CBM_LANG_TOML || lang == CBM_LANG_JSON || lang == CBM_LANG_INI ||
+           lang == CBM_LANG_DOCKERFILE;
+}
+
+/* The languages kept in a deploy/ or deployed/ directory (discover.c
+ * CONFIG_ONLY_DIRS), by the classification above (name, then shebang): the
+ * build and configuration languages, every other configuration and
+ * infrastructure language, and the shell family. General-purpose program
+ * languages (the build copies the rule exists for), SQL and Groovy are not
+ * members; neither are the package manifests (cbm_discover_is_package_manifest),
+ * which discovery drops there by name whatever their language. */
+bool cbm_language_is_deployment_config(CBMLanguage lang) {
+    if (cbm_language_is_build_config(lang)) {
+        return true;
+    }
+    switch (lang) {
+    /* other configuration and infrastructure languages */
+    case CBM_LANG_PROPERTIES: /* .properties */
+    case CBM_LANG_XML:        /* web.xml, server and logging configuration */
+    case CBM_LANG_JSON5:
+    case CBM_LANG_JSONNET: /* .jsonnet, .libsonnet */
+    case CBM_LANG_JINJA2:  /* .j2: Ansible and Salt templates */
+    case CBM_LANG_KUSTOMIZE:
+    case CBM_LANG_GOTEMPLATE: /* Helm template helpers (_helpers.tpl), .gotmpl */
+    case CBM_LANG_HCL:        /* Terraform, OpenTofu, Packer, Nomad, Terragrunt */
+    case CBM_LANG_BICEP:
+    case CBM_LANG_NIX:
+    case CBM_LANG_PUPPET:
+    case CBM_LANG_PKL:
+    case CBM_LANG_DOTENV: /* .env, .env.*, *.env */
+    /* the shell family, by suffix or by shebang */
+    case CBM_LANG_BASH:
+    case CBM_LANG_ZSH:
+    case CBM_LANG_FISH:
+    case CBM_LANG_POWERSHELL:
+        return true;
+    default:
+        return false;
+    }
 }
 
 /* ── Shebang interpreter detection (extensionless scripts) ────────── */
@@ -1120,6 +1238,8 @@ enum {
     LANG_PROBE_LINE = 255,       /* a shebang first line; the ObjectScript export marker */
     LANG_PROBE_HEAD = CBM_SZ_4K, /* .m .cls .inc .frm .res */
     LANG_PROBE_CFC = CBM_SZ_16K, /* .cfc: a long license block may precede the first tag */
+    LANG_PROBE_ST = CBM_SZ_16K,  /* Structured Text: a long license block may precede the
+                                  * first declaration */
 };
 
 /* The first min(n, cap) bytes as a C string in dst[cap + 1]. The probes are
@@ -1379,6 +1499,107 @@ CBMLanguage cbm_disambiguate_res(const char *path) {
     return lang_res_bytes(head, n);
 }
 
+/* A make rule's targets end at a ':' followed by whitespace or the end of the
+ * file, which skips drive-letter colons ("C:/", "C:\"). */
+static bool is_rule_colon(const char *p, bool whole_file) {
+    char next = p[SKIP_ONE];
+    return *p == ':' && (next == ' ' || next == '\t' || next == '\r' || next == '\n' ||
+                         (next == '\0' && whole_file));
+}
+
+/* Bytes of D whitespace at p, or 0: space, tab, vertical tab, form feed, CR
+ * and the UTF-8 line and paragraph separators U+2028/U+2029, all of which split
+ * D tokens. '\n' ends the line and is the caller's. */
+static size_t d_space_len(const char *p) {
+    if (*p == ' ' || *p == '\t' || *p == '\v' || *p == '\f' || *p == '\r') {
+        return SKIP_ONE;
+    }
+    if (strncmp(p, "\xE2\x80\xA8", SLEN("\xE2\x80\xA8")) == 0 ||
+        strncmp(p, "\xE2\x80\xA9", SLEN("\xE2\x80\xA9")) == 0) {
+        return SLEN("\xE2\x80\xA8");
+    }
+    return 0;
+}
+
+/* True if the line at p is a make rule "target...: prereq..." whose targets all
+ * look like paths (contain '/', '\' or '.'); a backslash-escaped space stays
+ * inside its target. D source fails this: "public:", "@safe:", "extern(C):"
+ * and "import a.b : c" all have a non-path word or D punctuation before the
+ * colon. An attribute ('@', as in "@1.0:") or a comment between tokens
+ * ("public/+ +/:") is D even with a '.' or '/' before the colon, so a target
+ * holding either is never dep-info. */
+static bool is_dep_rule_line(const char *p, bool whole_file) {
+    bool in_target = false;
+    bool path_like = false;
+    bool any_target = false;
+    for (; *p && *p != '\n'; p++) {
+        if (is_rule_colon(p, whole_file)) {
+            return in_target ? path_like : any_target;
+        }
+        size_t space = d_space_len(p);
+        if (space) {
+            if (in_target && !path_like) {
+                return false;
+            }
+            in_target = false;
+            path_like = false;
+            p += space - SKIP_ONE;
+            continue;
+        }
+        if (strchr("(){};=\"',@", *p)) {
+            return false;
+        }
+        if (*p == '/' && (p[SKIP_ONE] == '*' || p[SKIP_ONE] == '+' || p[SKIP_ONE] == '/')) {
+            return false;
+        }
+        in_target = true;
+        any_target = true;
+        path_like = path_like || *p == '/' || *p == '\\' || *p == '.';
+        if (*p == '\\' && p[SKIP_ONE] == ' ') {
+            p++; /* escaped space: part of this target */
+        }
+    }
+    return false;
+}
+
+/* Disambiguate .d files: shared by D source and make-style dependency files
+ * written by rustc/cargo (target/<profile>/deps/<crate>-<hash>.d), gcc/clang -MD
+ * and CMake (<object>.o.d). Those are "target: prereq ..." rules, often tens of
+ * KB on one line, which the D grammar parses slowly into nothing but a module
+ * node, so they are reported as unsupported (CBM_LANG_COUNT). Defaults to D on
+ * any doubt (preserves existing behaviour). `n` is the count of head bytes buf
+ * was made from. */
+static CBMLanguage lang_d_text(const char *buf, size_t n) {
+    /* A colon at the end of buf only ends the rule if nothing was cut off. */
+    bool whole_file = n < LANG_PROBE_HEAD && strlen(buf) == n;
+
+    const char *p = buf;
+    if (strncmp(p, "\xEF\xBB\xBF", SLEN("\xEF\xBB\xBF")) == 0) {
+        p += SLEN("\xEF\xBB\xBF");
+    }
+    while (*p && isspace((unsigned char)*p)) {
+        p++;
+    }
+    /* A shebang or a leading D comment (including the DUB single-file
+     * "/+ dub.sdl:" recipe) is D; dep-info never starts that way. */
+    if (*p == '#' ||
+        (p[0] == '/' && (p[SKIP_ONE] == '/' || p[SKIP_ONE] == '*' || p[SKIP_ONE] == '+'))) {
+        return CBM_LANG_DLANG;
+    }
+    return is_dep_rule_line(p, whole_file) ? CBM_LANG_COUNT : CBM_LANG_DLANG;
+}
+
+CBMLanguage cbm_disambiguate_d(const char *path) {
+    unsigned char head[LANG_PROBE_HEAD];
+    size_t n = 0;
+    if (!lang_read_head(path, head, sizeof(head), &n)) {
+        return CBM_LANG_DLANG;
+    }
+    char buf[LANG_PROBE_HEAD + SKIP_ONE];
+    lang_head_text(buf, LANG_PROBE_HEAD, head, n);
+    return lang_d_text(buf, n);
+}
+
 /* Disambiguate .cls files: shared by InterSystems ObjectScript UDL, Salesforce
  * Apex and Visual Basic 6 class modules (#721). ObjectScript class files begin
  * with a line of the form "Class <UppercasePackage>..."; VB6 class modules
@@ -1415,38 +1636,150 @@ CBMLanguage cbm_disambiguate_cls(const char *path) {
     return lang_cls_text(buf);
 }
 
-/* Disambiguate .inc files: shared by BitBake include fragments and
- * InterSystems ObjectScript include (macro) files. ObjectScript .inc files are
- * predominantly macro definitions ("#define NAME ..." / "#def1arg NAME ...");
- * some also carry a "ROUTINE <Name>" header. The macro-preprocessor directives
- * are the strongest signal because that is the primary content of an .inc file,
- * whereas BitBake uses '#' only for "# comment" lines (always '#' + space).
- * We therefore match ObjectScript preprocessor directives ('#' immediately
- * followed by 'def'/';'), which BitBake never produces. Defaults to BitBake on
- * any doubt (preserves existing behaviour). */
+/* A complete leading token, followed by whitespace or punctuation, within a
+ * single line. In particular #include_extra is not #include. */
+static const char *lang_inc_word(const char *line, const char *end, const char *word) {
+    size_t n = strlen(word);
+    if ((size_t)(end - line) < n || strncmp(line, word, n) != 0 ||
+        (line + n < end && (isalnum((unsigned char)line[n]) || line[n] == '_'))) {
+        return NULL;
+    }
+    line += n;
+    while (line < end && isspace((unsigned char)*line)) {
+        line++;
+    }
+    return line;
+}
+
+/* Recipes can embed C in quoted strings or shell/Python tasks. Recognize the
+ * recipe's own syntax before inspecting those bodies as standalone C code. */
+static bool lang_inc_recipe_line(const char *line, const char *end) {
+    static const char *const words[] = {"require", "include", "inherit", "addtask", "python", NULL};
+    for (int i = 0; words[i]; i++) {
+        const char *tail = lang_inc_word(line, end, words[i]);
+        if (tail && tail > line + strlen(words[i])) {
+            return true;
+        }
+    }
+    if ((size_t)(end - line) >= SLEN("do_") && strncmp(line, "do_", SLEN("do_")) == 0) {
+        return true;
+    }
+    const char *p = line;
+    while (p < end && (isalnum((unsigned char)*p) || *p == '_' || *p == ':' || *p == '[' ||
+                       *p == ']' || *p == '-' || *p == '.')) {
+        p++;
+    }
+    if (p == line) {
+        return false;
+    }
+    while (p < end && isspace((unsigned char)*p)) {
+        p++;
+    }
+    return p < end && (*p == '=' || ((*p == '?' || *p == '+' || *p == ':' || *p == '.') &&
+                                     p + SKIP_ONE < end && p[SKIP_ONE] == '='));
+}
+
+/* Skip only leading whitespace and C comments, keeping block-comment state
+ * across lines. Recipe strings and bodies are handled before looking for C. */
+static const char *lang_inc_code(const char *line, const char *end, bool *block_comment) {
+    while (line < end) {
+        if (*block_comment) {
+            const char *close = strstr(line, "*/");
+            if (!close || close >= end) {
+                return end;
+            }
+            line = close + SLEN("*/");
+            *block_comment = false;
+            continue;
+        }
+        if (isspace((unsigned char)*line)) {
+            line++;
+            continue;
+        }
+        if ((size_t)(end - line) >= SLEN("/*") && strncmp(line, "/*", SLEN("/*")) == 0) {
+            *block_comment = true;
+            line += SLEN("/*");
+            continue;
+        }
+        break;
+    }
+    return line;
+}
+
+static bool lang_inc_c_code(const char *line, const char *end) {
+    static const char *const words[] = {
+        "extern", "static", "typedef", "namespace", "template",
+        "struct", "class",  "int",     "void",      NULL,
+    };
+    for (int i = 0; words[i]; i++) {
+        const char *tail = lang_inc_word(line, end, words[i]);
+        if (tail && tail < end && *tail != '=') {
+            return true;
+        }
+    }
+    const char *tail = lang_inc_word(line, end, "if");
+    return tail && tail < end && *tail == '(';
+}
+
+static bool lang_inc_directive(const char *line, const char *end, bool *c_family,
+                               bool *objectscript_define) {
+    line += SKIP_ONE; /* '#' */
+    while (line < end && isspace((unsigned char)*line)) {
+        line++;
+    }
+    if (lang_inc_word(line, end, "def1arg") || (line < end && *line == ';')) {
+        return true; /* Explicit ObjectScript directive. */
+    }
+    if (lang_inc_word(line, end, "define")) {
+        *objectscript_define = true;
+    }
+    const char *tail = lang_inc_word(line, end, "include");
+    if (tail && tail < end && (*tail == '"' || *tail == '<')) {
+        *c_family = true;
+    }
+    return false;
+}
+
+/* .inc is shared by C/C++, BitBake and ObjectScript. Select C++ for explicit
+ * C-family code (including C fragments); do not infer an enclosing include
+ * context. A lone #define and unknown content retain their existing defaults. */
 static CBMLanguage lang_inc_text(const char *buf) {
+    bool c_family = false;
+    bool objectscript_define = false;
+    bool block_comment = false;
     const char *line = buf;
     while (*line) {
-        /* ObjectScript include header: a line beginning "ROUTINE <Uppercase>". */
-        if (strncmp(line, "ROUTINE ", SLEN("ROUTINE ")) == 0 &&
-            isupper((unsigned char)line[SLEN("ROUTINE ")])) {
+        const char *end = strchr(line, '\n');
+        if (!end) {
+            end = line + strlen(line);
+        }
+        const char *code = lang_inc_code(line, end, &block_comment);
+        line = *end ? end + SKIP_ONE : end;
+        if (code == end) {
+            continue;
+        }
+        const char *tail = lang_inc_word(code, end, "ROUTINE");
+        if (tail && tail < end && isupper((unsigned char)*tail)) {
             return CBM_LANG_OBJECTSCRIPT_ROUTINE;
         }
-        /* ObjectScript macro directives — the primary content of .inc files.
-         * "#define"/"#def1arg" (macro defs) and "#;" (line comment). BitBake's
-         * only '#' use is "# comment" (hash + space), so these never collide. */
-        if (strncmp(line, "#define", SLEN("#define")) == 0 ||
-            strncmp(line, "#def1arg", SLEN("#def1arg")) == 0 ||
-            strncmp(line, "#;", SLEN("#;")) == 0) {
-            return CBM_LANG_OBJECTSCRIPT_ROUTINE;
+        if (*code == '#') {
+            if (lang_inc_directive(code, end, &c_family, &objectscript_define)) {
+                return CBM_LANG_OBJECTSCRIPT_ROUTINE;
+            }
+            continue;
         }
-        const char *nl = strchr(line, '\n');
-        if (!nl) {
-            break;
+        if ((size_t)(end - code) >= SLEN("//") && strncmp(code, "//", SLEN("//")) == 0) {
+            continue;
         }
-        line = nl + SKIP_ONE;
+        if (!c_family && lang_inc_recipe_line(code, end)) {
+            return CBM_LANG_BITBAKE;
+        }
+        c_family = c_family || lang_inc_c_code(code, end);
     }
-    return CBM_LANG_BITBAKE;
+    if (c_family) {
+        return CBM_LANG_CPP;
+    }
+    return objectscript_define ? CBM_LANG_OBJECTSCRIPT_ROUTINE : CBM_LANG_BITBAKE;
 }
 
 CBMLanguage cbm_disambiguate_inc(const char *path) {
@@ -1526,20 +1859,119 @@ CBMLanguage cbm_disambiguate_cfc(const char *path) {
     return lang_cfc_text(buf);
 }
 
+/* ── .st file gating (IEC 61131-3 Structured Text) ─────────────────── */
+
+/* True for a character that can continue an IEC identifier. */
+static bool st_ident_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+/* End of the IEC comment ("(* ... *)", "//" or C-style block comment) or, when
+ * skip_pragmas is set, the "{...}" pragma that opens at p; the end of the
+ * buffer when it is unterminated, so the caller sees no token; NULL when p
+ * opens neither. */
+static const char *st_trivia_end(const char *p, bool skip_pragmas) {
+    const char *close = NULL;
+    size_t close_len = PAIR_LEN;
+    if (p[0] == '(' && p[SKIP_ONE] == '*') {
+        close = strstr(p + PAIR_LEN, "*)");
+    } else if (p[0] == '/' && p[SKIP_ONE] == '*') {
+        close = strstr(p + PAIR_LEN, "*/");
+    } else if (p[0] == '/' && p[SKIP_ONE] == '/') {
+        close = strchr(p, '\n');
+        close_len = SKIP_ONE;
+    } else if (skip_pragmas && p[0] == '{') {
+        close = strchr(p, '}');
+        close_len = SKIP_ONE;
+    } else {
+        return NULL;
+    }
+    return close ? close + close_len : p + strlen(p);
+}
+
+/* Skip whitespace, comments and (when skip_pragmas is set) pragmas. */
+static const char *st_skip_trivia(const char *p, bool skip_pragmas) {
+    for (;;) {
+        while (*p && isspace((unsigned char)*p)) {
+            p++;
+        }
+        const char *end = st_trivia_end(p, skip_pragmas);
+        if (!end) {
+            return p;
+        }
+        p = end;
+    }
+}
+
+/* Declaration keywords a Structured Text source file can open with (the
+ * grammar's top-level items plus CLASS and the ABSTRACT/FINAL/INTERNAL
+ * modifiers that may precede them). Only VAR_GLOBAL may be followed by a
+ * pragma: after the others comes a name or another keyword. */
+typedef struct {
+    const char *keyword;
+    bool pragma_may_follow;
+} st_head_keyword_t;
+
+static const st_head_keyword_t ST_HEAD_KEYWORDS[] = {
+    {"PROGRAM", false},   {"FUNCTION_BLOCK", false}, {"FUNCTION", false},  {"INTERFACE", false},
+    {"CLASS", false},     {"TYPE", false},           {"NAMESPACE", false}, {"CONFIGURATION", false},
+    {"USING", false},     {"ABSTRACT", false},       {"FINAL", false},     {"INTERNAL", false},
+    {"VAR_GLOBAL", true},
+};
+
+/* True when p opens with an IEC declaration keyword (case-insensitive, whole
+ * word) followed by an identifier. The identifier requirement keeps out
+ * "Class {" (Pharo/Tonel) and "program(x) ::=" (StringTemplate). */
+static bool st_head_is_declaration(const char *p) {
+    for (size_t i = 0; i < sizeof(ST_HEAD_KEYWORDS) / sizeof(ST_HEAD_KEYWORDS[0]); i++) {
+        const char *kw = ST_HEAD_KEYWORDS[i].keyword;
+        size_t len = strlen(kw);
+        if (!starts_with_ci(p, kw) || st_ident_char(p[len])) {
+            continue;
+        }
+        const char *next = st_skip_trivia(p + len, ST_HEAD_KEYWORDS[i].pragma_may_follow);
+        return isalpha((unsigned char)*next) || *next == '_';
+    }
+    return false;
+}
+
+/* A head is Structured Text when its first token, past a UTF-8 BOM, comments
+ * and pragmas, is an IEC declaration keyword followed by a name. */
+static CBMLanguage lang_st_text(const char *buf) {
+    const char *p = buf;
+    if (strncmp(p, "\xEF\xBB\xBF", SLEN("\xEF\xBB\xBF")) == 0) {
+        p += SLEN("\xEF\xBB\xBF");
+    }
+    return st_head_is_declaration(st_skip_trivia(p, true)) ? CBM_LANG_ST : CBM_LANG_COUNT;
+}
+
+/* Gate .st files by content: the extension is shared by IEC 61131-3
+ * Structured Text, Smalltalk (Pharo/Tonel class files, GNU Smalltalk) and
+ * StringTemplate. A file is Structured Text only when its first token, past a
+ * UTF-8 BOM, comments and pragmas, is an IEC declaration keyword; anything
+ * else, including a read failure, is left unindexed (CBM_LANG_COUNT). */
+CBMLanguage cbm_disambiguate_st(const char *path) {
+    unsigned char head[LANG_PROBE_ST];
+    size_t n = 0;
+    if (!lang_read_head(path, head, sizeof(head), &n)) {
+        return CBM_LANG_COUNT;
+    }
+    char buf[LANG_PROBE_ST + SKIP_ONE];
+    lang_head_text(buf, LANG_PROBE_ST, head, n);
+    return lang_st_text(buf);
+}
+
 /* ── One classifier for a name plus its first bytes ──────────────── */
 
 /* JSON files that are configuration, not source worth indexing. */
 static const char *const IGNORED_JSON_FILES[] = {
-    "package.json",       "package-lock.json", "tsconfig.json",
-    "jsconfig.json",      "composer.json",     "composer.lock",
-    "yarn.lock",          "openapi.json",      "swagger.json",
-    "jest.config.json",   ".eslintrc.json",    ".prettierrc.json",
-    ".babelrc.json",      "tslint.json",       "angular.json",
-    "firebase.json",      "renovate.json",     "lerna.json",
-    "turbo.json",         ".stylelintrc.json", "pnpm-lock.json",
-    "deno.json",          "biome.json",        "devcontainer.json",
-    ".devcontainer.json", "launch.json",       "settings.json",
-    "extensions.json",    "tasks.json",        NULL};
+    "package.json",   "package-lock.json", "tsconfig.json",      "jsconfig.json",
+    "composer.json",  "composer.lock",     "yarn.lock",          "jest.config.json",
+    ".eslintrc.json", ".prettierrc.json",  ".babelrc.json",      "tslint.json",
+    "angular.json",   "firebase.json",     "renovate.json",      "lerna.json",
+    "turbo.json",     ".stylelintrc.json", "pnpm-lock.json",     "deno.json",
+    "biome.json",     "devcontainer.json", ".devcontainer.json", "launch.json",
+    "settings.json",  "extensions.json",   "tasks.json",         NULL};
 
 static bool lang_name_in(const char *name, const char *const *list) {
     for (int i = 0; list[i]; i++) {
@@ -1557,6 +1989,13 @@ static const char *lang_probe_extension(const char *filename) {
     return (dot && lang_name_in(dot, PROBED)) ? dot : NULL;
 }
 
+/* .d is shared by D and make-style dep-info (cargo, gcc -MD). Probe only while
+ * .d maps to D, so a user override to another language wins. */
+static bool lang_probe_d(CBMLanguage lang, const char *filename) {
+    const char *dot = strrchr(filename, '.');
+    return lang == CBM_LANG_DLANG && dot && strcmp(dot, ".d") == 0;
+}
+
 /* "<Export generator=" in the first line-probe bytes: an ObjectScript Studio
  * export, which is XML by name. */
 static bool lang_objectscript_export(const unsigned char *head, size_t n) {
@@ -1566,6 +2005,22 @@ static bool lang_objectscript_export(const unsigned char *head, size_t n) {
 }
 
 _Static_assert(LANG_PROBE_CFC == CBM_LANGUAGE_PROBE_MAX, "the longest probe is the public bound");
+_Static_assert(LANG_PROBE_ST <= CBM_LANGUAGE_PROBE_MAX, "the public bound covers the .st probe");
+
+/* A name that maps to Structured Text keeps it only when its head says so:
+ * the .st extension is shared by Smalltalk and StringTemplate. */
+static CBMLanguage lang_st_gate(CBMLanguage lang, const unsigned char *head, size_t head_len,
+                                bool readable) {
+    if (lang != CBM_LANG_ST) {
+        return lang;
+    }
+    if (!readable) {
+        return CBM_LANG_COUNT;
+    }
+    char buf[LANG_PROBE_ST + SKIP_ONE];
+    lang_head_text(buf, LANG_PROBE_ST, head, head_len);
+    return lang_st_text(buf);
+}
 
 size_t cbm_language_probe_bytes_with(const cbm_userconfig_t *config, const char *filename) {
     if (!filename) {
@@ -1578,6 +2033,12 @@ size_t cbm_language_probe_bytes_with(const cbm_userconfig_t *config, const char 
     const char *ext = lang_probe_extension(filename);
     if (ext) {
         return strcmp(ext, ".cfc") == 0 ? LANG_PROBE_CFC : LANG_PROBE_HEAD;
+    }
+    if (lang_probe_d(lang, filename)) {
+        return LANG_PROBE_HEAD;
+    }
+    if (lang == CBM_LANG_ST) {
+        return LANG_PROBE_ST;
     }
     return lang == CBM_LANG_XML ? LANG_PROBE_LINE : 0;
 }
@@ -1610,7 +2071,7 @@ CBMLanguage cbm_language_classify_with(const cbm_userconfig_t *config, const cha
             /* ObjectScript UDL, Apex or a Visual Basic 6 class module */
             lang = readable ? lang_cls_text(buf) : CBM_LANG_APEX;
         } else if (strcmp(ext, ".inc") == 0) {
-            /* BitBake or an ObjectScript include */
+            /* C/C++, BitBake or an ObjectScript include */
             lang = readable ? lang_inc_text(buf) : CBM_LANG_BITBAKE;
         } else if (cfc) {
             /* script or tag dialect */
@@ -1622,7 +2083,13 @@ CBMLanguage cbm_language_classify_with(const cbm_userconfig_t *config, const cha
             /* .res: ReScript, or a binary Godot / Windows resource (#2176) */
             lang = readable ? lang_res_bytes(head, head_len) : CBM_LANG_RESCRIPT;
         }
+    } else if (lang_probe_d(lang, filename)) {
+        /* D, or a make-style dep-info file */
+        char buf[LANG_PROBE_HEAD + SKIP_ONE];
+        lang_head_text(buf, LANG_PROBE_HEAD, head, head_len);
+        lang = readable ? lang_d_text(buf, head_len) : CBM_LANG_DLANG;
     }
+    lang = lang_st_gate(lang, head, head_len, readable);
     if (lang == CBM_LANG_XML && readable && lang_objectscript_export(head, head_len)) {
         return CBM_LANG_OBJECTSCRIPT_EXPORT;
     }

@@ -9,10 +9,14 @@
 #include "foundation/compat_thread.h"
 #include "foundation/log.h"
 #include "foundation/macos_acl.h"
+#include "foundation/mem_core.h"
 #include "foundation/platform.h"
 #include "foundation/private_file_lock_internal.h"
 #include "foundation/sha256.h"
 #include "foundation/secure_random.h"
+#ifdef _WIN32
+#include "foundation/win_utf8.h"
+#endif
 
 #include <errno.h>
 #include <limits.h>
@@ -21,6 +25,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__)
+#include <sys/vfs.h>
+#endif
 
 enum {
     CBM_DAEMON_IPC_SEND_TIMEOUT_MS = 5000,
@@ -28,6 +35,8 @@ enum {
     CBM_DAEMON_IPC_RETRY_INTERVAL_MS = 10,
     CBM_DAEMON_IPC_COORDINATION_CLEANUP_MS = 500,
     CBM_DAEMON_IPC_WINDOWS_RENDEZVOUS_RETRY_MS = 250,
+    CBM_DAEMON_IPC_RELEASE_ERROR = -1,
+    CBM_DAEMON_IPC_RELEASE_COMPLETE = 1,
 };
 
 /* Last private-namespace validation refusal, set at the exact failing check.
@@ -52,6 +61,76 @@ void cbm_daemon_ipc_set_validation_detail_for_testing(const char *detail) {
 
 const char *cbm_daemon_ipc_validation_detail(void) {
     return ipc_validation_detail_buffer;
+}
+
+/* #1717: a cache root on a network filesystem (a shared HPC home, an NFS or
+ * SMB mount) is ACCEPTED -- this is advice, never a refusal. SQLite's WAL mode
+ * relies on shared-memory locking that network filesystems do not provide
+ * reliably, so indexes there can be slow or corrupt. Detection is statfs
+ * f_type, Linux only; other platforms never warn. */
+static const char *ipc_network_fs_name(unsigned long magic) {
+    static const struct {
+        unsigned long magic;
+        const char *name;
+    } kinds[] = {
+        {0x6969UL, "NFS"},        {0xFF534D42UL, "CIFS"}, {0xFE534D42UL, "SMB2"},
+        {0x0BD00BD0UL, "Lustre"}, {0x47504653UL, "GPFS"},
+    };
+    for (size_t index = 0; index < sizeof(kinds) / sizeof(kinds[0]); index++) {
+        if (kinds[index].magic == magic) {
+            return kinds[index].name;
+        }
+    }
+    return NULL;
+}
+
+static atomic_bool g_ipc_network_cache_warned;
+#ifdef CBM_ENABLE_TEST_SEAMS
+static bool g_ipc_fs_magic_override_active;
+static unsigned long g_ipc_fs_magic_override;
+void cbm_daemon_ipc_set_fs_magic_for_test(bool active, unsigned long magic) {
+    g_ipc_fs_magic_override_active = active;
+    g_ipc_fs_magic_override = magic;
+    atomic_store(&g_ipc_network_cache_warned, false);
+}
+#endif
+
+static bool ipc_path_fs_magic(const char *path, unsigned long *magic_out) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (g_ipc_fs_magic_override_active) {
+        *magic_out = g_ipc_fs_magic_override;
+        return true;
+    }
+#endif
+#if defined(__linux__)
+    struct statfs status;
+    if (statfs(path, &status) != 0) {
+        return false;
+    }
+    /* f_type is a signed word on some ABIs; the magics are 32-bit. */
+    *magic_out = (unsigned long)status.f_type & 0xFFFFFFFFUL;
+    return true;
+#else
+    (void)path;
+    (void)magic_out;
+    return false;
+#endif
+}
+
+bool cbm_daemon_ipc_warn_if_network_cache_root(const char *cache_root) {
+    unsigned long magic = 0;
+    const char *kind = NULL;
+    if (!cache_root || !cache_root[0] || !ipc_path_fs_magic(cache_root, &magic) ||
+        !(kind = ipc_network_fs_name(magic))) {
+        return false;
+    }
+    if (atomic_exchange(&g_ipc_network_cache_warned, true)) {
+        return false; /* one warning per process */
+    }
+    cbm_log_warn("daemon.cache_root_network_fs", "path", cache_root, "fs", kind, "reason",
+                 "sqlite_wal_unreliable_on_network_fs", "hint",
+                 "set CBM_CACHE_DIR to local storage (docs/CONFIGURATION.md)");
+    return true;
 }
 
 static cbm_daemon_ipc_listen_failure_t ipc_listen_failure;
@@ -401,11 +480,17 @@ int cbm_daemon_ipc_wait_pending(const cbm_ipc_pending_ops_t *ops, uint32_t timeo
 #include <poll.h>
 #include <pthread.h>
 #include <stddef.h>
+#if !defined(__linux__)
+#include <pwd.h>
+#endif
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#ifdef __FreeBSD__
+#include <sys/ucred.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 #if defined(__linux__)
@@ -1185,6 +1270,13 @@ static int posix_named_shared_lock_try_acquire(const cbm_daemon_ipc_endpoint_t *
     return posix_named_lock_try_acquire_mode(endpoint, lock_name, true, fd_out, process_entry_out);
 }
 
+/* Never open and close the lifetime lock file in a process that may already
+ * hold it: fcntl(2) record locks are scoped to (process, inode), so that
+ * close would silently release every lock this process holds on the file,
+ * regardless of which fd took it. This lock is fcntl rather than flock for
+ * exactly this reason in reverse: flock locks survive a fork, fcntl locks
+ * do not, and a forked child must never appear to hold its parent's
+ * reservation. */
 static int posix_record_lock_set(int fd, short lock_type) {
     struct flock record_lock = {
         .l_type = lock_type,
@@ -1208,6 +1300,15 @@ static int posix_lifetime_lock_probe(const cbm_daemon_ipc_endpoint_t *endpoint,
     if (process_claimed < 0) {
         return -1;
     }
+    if (process_claimed == 1) {
+        /* Already held by this process per the in-process registry: trust
+         * that alone. Opening a throwaway fd on the lock file here and then
+         * closing it would release the real fcntl(2) record lock, which is
+         * scoped to (process, inode) rather than (fd, inode): closing any
+         * fd on this inode drops every lock this process holds on it, even
+         * one held via a different, still-open fd. */
+        return endpoint_runtime_still_valid(endpoint) ? 1 : -1;
+    }
 
     int fd = openat(endpoint->dir_fd, lock_name, O_RDWR | O_CLOEXEC | O_NOFOLLOW);
     if (fd < 0) {
@@ -1218,10 +1319,6 @@ static int posix_lifetime_lock_probe(const cbm_daemon_ipc_endpoint_t *endpoint,
         !endpoint_runtime_still_valid(endpoint)) {
         (void)close(fd);
         return -1;
-    }
-    if (process_claimed == 1) {
-        bool still_private = endpoint_runtime_still_valid(endpoint);
-        return close(fd) == 0 && still_private ? 1 : -1;
     }
     struct flock record_lock = {
         .l_type = F_WRLCK,
@@ -1260,11 +1357,13 @@ static int posix_lifetime_lock_try_acquire(const cbm_daemon_ipc_endpoint_t *endp
     process_lock_entry_t *process_entry = NULL;
     int process_result = process_lock_claim(endpoint, lock_name, &process_entry);
     if (process_result != 1) {
-        return process_result == 0 &&
-                       private_regular_file_at_is_safe(endpoint->dir_fd, lock_name, 1) &&
-                       endpoint_runtime_still_valid(endpoint)
-                   ? 0
-                   : -1;
+        /* Already held by this process per the in-process registry: trust
+         * that alone, the same as the probe's early return above. Calling
+         * private_regular_file_at_is_safe() here would open a throwaway fd
+         * on the lock file and close it, releasing the real fcntl(2) record
+         * lock this process holds, because that lock is scoped to (process,
+         * inode) rather than (fd, inode). */
+        return process_result == 0 && endpoint_runtime_still_valid(endpoint) ? 0 : -1;
     }
     int fd = openat(endpoint->dir_fd, lock_name, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0 || !fd_set_cloexec(fd)) {
@@ -1788,17 +1887,210 @@ static bool posix_directory_parent_secure(int directory_fd) {
  * never chmod'd or ACL-rewritten.  The euid-only enforcement that stops a
  * squatted private directory lives in the created/final/snapshot checks, not
  * here — this only walks ancestors. */
-static bool posix_directory_transition_secure(int parent_fd, int child_fd) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* #1717 seam: report one directory (by dev/ino) as owned by a foreign uid, so
+ * the foreign-owned-ancestor refusal and its diagnostic are testable without
+ * root (an unprivileged test cannot chown a directory to another account). */
+static bool g_posix_foreign_owner_active;
+static dev_t g_posix_foreign_owner_dev;
+static ino_t g_posix_foreign_owner_ino;
+static uid_t g_posix_foreign_owner_uid;
+bool cbm_daemon_ipc_posix_set_foreign_owned_dir_for_test(const char *directory_path,
+                                                         unsigned long foreign_uid) {
+    struct stat status;
+    g_posix_foreign_owner_active = false;
+    if (!directory_path || lstat(directory_path, &status) != 0 || !S_ISDIR(status.st_mode)) {
+        return false;
+    }
+    g_posix_foreign_owner_dev = status.st_dev;
+    g_posix_foreign_owner_ino = status.st_ino;
+    g_posix_foreign_owner_uid = (uid_t)foreign_uid;
+    g_posix_foreign_owner_active = true;
+    return true;
+}
+void cbm_daemon_ipc_posix_clear_foreign_owned_dir_for_test(void) {
+    g_posix_foreign_owner_active = false;
+}
+#endif
+
+static uid_t posix_directory_observed_owner(const struct stat *status) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (g_posix_foreign_owner_active && status->st_dev == g_posix_foreign_owner_dev &&
+        status->st_ino == g_posix_foreign_owner_ino) {
+        return g_posix_foreign_owner_uid;
+    }
+#endif
+    return status->st_uid;
+}
+
+enum { POSIX_OWNER_NAME_CAP = 33, POSIX_PASSWD_LINE_CAP = 1024 };
+
+/* The account name for uid, or "" when it cannot be named. Diagnostic only.
+ *
+ * Linux reads /etc/passwd directly instead of calling getpwuid(): the Linux
+ * release binary is statically linked against glibc, where getpwuid() loads the
+ * HOST's NSS modules at runtime -- a version-mismatch crash hazard exactly on
+ * the sssd/LDAP hosts (#1717's shared HPC filesystems) this message serves.
+ * A directory-service account is then shown by uid only. */
+static void posix_owner_name(uid_t uid, char out[POSIX_OWNER_NAME_CAP]) {
+    out[0] = '\0';
+#if defined(__linux__)
+    FILE *passwd = cbm_fopen("/etc/passwd", "r");
+    if (!passwd) {
+        return;
+    }
+    char line[POSIX_PASSWD_LINE_CAP];
+    while (fgets(line, sizeof(line), passwd)) {
+        char *name_end = strchr(line, ':');
+        char *password_end = name_end ? strchr(name_end + 1, ':') : NULL;
+        if (!password_end || name_end == line) {
+            continue;
+        }
+        char *uid_end = NULL;
+        errno = 0;
+        unsigned long line_uid = strtoul(password_end + 1, &uid_end, 10);
+        if (errno == 0 && uid_end != password_end + 1 && *uid_end == ':' &&
+            line_uid == (unsigned long)uid) {
+            (void)snprintf(out, POSIX_OWNER_NAME_CAP, "%.*s", (int)(name_end - line), line);
+            break;
+        }
+    }
+    (void)fclose(passwd);
+#else
+    struct passwd entry;
+    struct passwd *found = NULL;
+    char storage[POSIX_PASSWD_LINE_CAP];
+    if (getpwuid_r(uid, &entry, storage, sizeof(storage), &found) == 0 && found && found->pw_name) {
+        (void)snprintf(out, POSIX_OWNER_NAME_CAP, "%s", found->pw_name);
+    }
+#endif
+}
+
+/* The foreign-owned-ancestor refusal. The remedy is the part the reader acts
+ * on, so it must survive the fixed detail buffer: the path is shortened from
+ * the LEFT ("...") to fit, which keeps the refusing component at its end. */
+static void posix_foreign_owner_detail_set(const char *child_path, uid_t owner) {
+    char name[POSIX_OWNER_NAME_CAP];
+    posix_owner_name(owner, name);
+    char owner_text[64];
+    if (name[0]) {
+        (void)snprintf(owner_text, sizeof(owner_text), "uid %ld (%s)", (long)owner, name);
+    } else {
+        (void)snprintf(owner_text, sizeof(owner_text), "uid %ld", (long)owner);
+    }
+    char tail[sizeof(ipc_validation_detail_buffer)];
+    int tail_length = snprintf(tail, sizeof(tail),
+                               "' is owned by %s, not by you (uid %ld) or root; that account "
+                               "controls this path. Use a location whose parent directories are "
+                               "yours or root's (e.g. set CBM_CACHE_DIR)",
+                               owner_text, (long)geteuid());
+    if (tail_length < 0) {
+        return;
+    }
+    size_t used = (size_t)tail_length + 1; /* the opening quote */
+    size_t room = used < sizeof(ipc_validation_detail_buffer)
+                      ? sizeof(ipc_validation_detail_buffer) - 1 - used
+                      : 0;
+    size_t path_length = strlen(child_path);
+    const char *ellipsis = "";
+    const char *shown = child_path;
+    if (path_length > room) {
+        ellipsis = "...";
+        shown = child_path + path_length - (room > 3 ? room - 3 : 0);
+    }
+    ipc_validation_detail_set("'%s%s%s", ellipsis, shown, tail);
+}
+
+static bool posix_directory_transition_secure(int parent_fd, int child_fd, const char *child_path) {
     struct stat parent;
     struct stat child;
     if (parent_fd < 0 || child_fd < 0 || !posix_directory_parent_secure(parent_fd) ||
         fstat(parent_fd, &parent) != 0 || fstat(child_fd, &child) != 0 ||
         !S_ISDIR(parent.st_mode) || !S_ISDIR(child.st_mode) ||
-        !posix_directory_ancestor_owner_trusted(parent.st_uid) ||
-        !posix_directory_ancestor_owner_trusted(child.st_uid)) {
+        !posix_directory_ancestor_owner_trusted(posix_directory_observed_owner(&parent))) {
+        return false;
+    }
+    uid_t child_owner = posix_directory_observed_owner(&child);
+    if (!posix_directory_ancestor_owner_trusted(child_owner)) {
+        /* #1717: this refusal used to set no detail, so the caller printed
+         * "ancestry component validation failed (errno 17)" -- a stale EEXIST
+         * from the mkdirat() on the existing component, naming neither the
+         * directory nor the reason. The policy is unchanged: an account that
+         * owns an ancestor can rename or replace everything below it after
+         * this walk, so it could redirect the private directory. Name it. */
+        posix_foreign_owner_detail_set(child_path, child_owner);
         return false;
     }
     return true;
+}
+
+/* #3014 / #2916: where the system has O_PATH (Linux) or O_SEARCH (macOS), the
+ * walk holds each directory by a traversal-only handle. Every check below
+ * reads the handle (fstat, fstatfs, acl_get_fd_np), so the ownership, mode,
+ * ACL and symlink rules are unchanged, and a process confined by Landlock or
+ * macOS Seatbelt can validate ancestors it is not allowed to list: an O_RDONLY
+ * directory open needs the read-directory right on "/" and on every ancestor,
+ * while O_PATH/O_SEARCH needs none. A handle that is chmod'ed or handed to the
+ * caller is first reopened through itself, which cannot name another
+ * directory. */
+#if defined(__linux__) && !defined(O_PATH)
+#error "O_PATH is not visible; the private-directory walk needs it on Linux"
+#endif
+#if defined(__APPLE__) && !defined(O_SEARCH)
+#error "O_SEARCH is not visible; the private-directory walk needs it on macOS"
+#endif
+#ifdef O_PATH
+#define PRIVATE_DIRECTORY_WALK_OPEN (O_PATH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+#define PRIVATE_DIRECTORY_WALK_NEEDS_REOPEN 1
+#elif defined(__APPLE__) && defined(O_SEARCH)
+#define PRIVATE_DIRECTORY_WALK_OPEN (O_SEARCH | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+#define PRIVATE_DIRECTORY_WALK_NEEDS_REOPEN 1
+#else
+#define PRIVATE_DIRECTORY_WALK_OPEN (O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
+#endif
+
+/* Replace a walk handle with an ordinary directory descriptor for the same
+ * directory. False leaves *directory_fd as it was. */
+static bool private_directory_walk_reopen(int *directory_fd) {
+#ifdef PRIVATE_DIRECTORY_WALK_NEEDS_REOPEN
+    int opened = openat(*directory_fd, ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    if (opened < 0 || !fd_set_cloexec(opened)) {
+        if (opened >= 0) {
+            int saved_errno = errno;
+            (void)close(opened);
+            errno = saved_errno;
+        }
+        return false;
+    }
+    (void)close(*directory_fd);
+    *directory_fd = opened;
+#else
+    (void)directory_fd;
+#endif
+    return true;
+}
+
+static void posix_walk_syscall_detail_set(const char *op, const char *target_path, int errnum) {
+    char tail[sizeof(ipc_validation_detail_buffer)];
+    int tail_length =
+        snprintf(tail, sizeof(tail), " failed (errno %d: %s)", errnum, strerror(errnum));
+    if (tail_length < 0) {
+        return;
+    }
+    size_t tail_used = (size_t)tail_length < sizeof(tail) ? (size_t)tail_length : sizeof(tail) - 1;
+    size_t prefix_length = strlen(op) + 1;
+    size_t used = prefix_length + tail_used;
+    size_t room = used < sizeof(ipc_validation_detail_buffer)
+                      ? sizeof(ipc_validation_detail_buffer) - 1 - used
+                      : 0;
+    size_t path_length = strlen(target_path);
+    const char *ellipsis = "";
+    const char *shown = target_path;
+    if (path_length > room) {
+        ellipsis = "...";
+        shown = target_path + path_length - (room > 3 ? room - 3 : 0);
+    }
+    ipc_validation_detail_set("%s %s%s%s", op, ellipsis, shown, tail);
 }
 
 static int private_directory_tree_open(const char *directory_path) {
@@ -1810,8 +2102,12 @@ static int private_directory_tree_open(const char *directory_path) {
         return -1;
     }
     bool absolute = path[0] == '/';
-    int current_fd = open(absolute ? "/" : ".", O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    const char *walk_root = absolute ? "/" : ".";
+    int current_fd = open(walk_root, PRIVATE_DIRECTORY_WALK_OPEN);
     bool ok = current_fd >= 0 && fd_set_cloexec(current_fd);
+    if (!ok) {
+        posix_walk_syscall_detail_set("open", walk_root, errno);
+    }
     char *cursor = path;
     while (ok && *cursor == '/') {
         cursor++;
@@ -1862,18 +2158,30 @@ static int private_directory_tree_open(const char *directory_path) {
                 }
             }
             bool created = ok && mkdirat(current_fd, component, 0700) == 0;
-            if (!created && errno != EEXIST) {
+            if (ok && !created && errno != EEXIST) {
+                posix_walk_syscall_detail_set("mkdir", path, errno);
                 ok = false;
             }
-            int next_fd =
-                ok ? openat(current_fd, component, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW)
-                   : -1;
+            int next_fd = ok ? openat(current_fd, component, PRIVATE_DIRECTORY_WALK_OPEN) : -1;
+            if (ok && next_fd < 0) {
+                posix_walk_syscall_detail_set("open", path, errno);
+                ok = false;
+            }
             struct stat status;
-            ok = next_fd >= 0 && fd_set_cloexec(next_fd) && fstat(next_fd, &status) == 0 &&
-                 S_ISDIR(status.st_mode) && posix_directory_transition_secure(current_fd, next_fd);
+            ok = ok && next_fd >= 0 && fd_set_cloexec(next_fd) && fstat(next_fd, &status) == 0 &&
+                 S_ISDIR(status.st_mode) &&
+                 posix_directory_transition_secure(current_fd, next_fd, path);
             if (ok && created) {
-                ok = status.st_uid == geteuid() && fchmod(next_fd, 0700) == 0 &&
-                     cbm_macos_extended_acl_fd_clear(next_fd) &&
+                ok = status.st_uid == geteuid();
+                if (ok && !private_directory_walk_reopen(&next_fd)) {
+                    ipc_validation_detail_set(
+                        "%s: could not reopen the new directory '%s' to set its mode (errno %d; "
+                        "it needs owner execute permission and, in a sandbox, the right to "
+                        "list it)",
+                        directory_path, component, errno);
+                    ok = false;
+                }
+                ok = ok && fchmod(next_fd, 0700) == 0 && cbm_macos_extended_acl_fd_clear(next_fd) &&
                      cbm_macos_extended_acl_fd_is_empty(next_fd);
             }
             if (ok) {
@@ -1902,6 +2210,13 @@ static int private_directory_tree_open(const char *directory_path) {
     if (ok && final_status.st_uid != geteuid()) {
         ipc_validation_detail_set("%s: owner uid %ld, expected euid %ld", directory_path,
                                   (long)final_status.st_uid, (long)geteuid());
+        ok = false;
+    }
+    if (ok && !private_directory_walk_reopen(&current_fd)) {
+        ipc_validation_detail_set("%s: could not reopen the directory to set its mode (errno %d; "
+                                  "it needs owner execute permission and, in a sandbox, the "
+                                  "right to list it)",
+                                  directory_path, errno);
         ok = false;
     }
     if (ok && fchmod(current_fd, 0700) != 0) {
@@ -2438,9 +2753,33 @@ static int posix_record_artifact_status(const cbm_daemon_ipc_endpoint_t *endpoin
     return 1;
 }
 
+/* st_dev can change across a remount (for example, a WSL restart). Rebase
+ * only a decoded persisted identity onto its record's current filesystem and
+ * a retained anchor with the same inode. Callers must still corroborate the
+ * socket phase, link shape and ctime before granting deletion authority. */
+static void posix_socket_record_rebase_device(posix_socket_identity_t *identity,
+                                              dev_t record_device,
+                                              const posix_socket_identity_t *anchor) {
+    if (identity->device != record_device && anchor->device == record_device &&
+        identity->inode == anchor->inode) {
+        identity->device = anchor->device;
+    }
+}
+
+/* posix_socket_record_rebase_device for a record that decoded and an anchor
+ * that was read (posix_socket_path_identity_read returned 1). */
+static void posix_socket_record_rebase_valid(posix_socket_identity_t *identity,
+                                             posix_record_state_t record_state, dev_t record_device,
+                                             int anchor_state,
+                                             const posix_socket_identity_t *anchor) {
+    if (anchor_state > 0 && record_state == POSIX_RECORD_VALID) {
+        posix_socket_record_rebase_device(identity, record_device, anchor);
+    }
+}
+
 static int posix_socket_record_identity_corroborated(
     const cbm_daemon_ipc_endpoint_t *endpoint, const uint8_t magic[POSIX_SOCKET_RECORD_MAGIC_SIZE],
-    const posix_socket_record_t *record) {
+    const posix_socket_record_t *record, dev_t record_device) {
     if (!endpoint || !magic || !record) {
         return -1;
     }
@@ -2456,17 +2795,22 @@ static int posix_socket_record_identity_corroborated(
         return -1;
     }
 
+    posix_socket_identity_t identity = record->identity;
+    if (anchor_state > 0) {
+        posix_socket_record_rebase_device(&identity, record_device, &anchor);
+    }
+
     if (memcmp(magic, POSIX_SOCKET_PENDING_MAGIC, POSIX_SOCKET_RECORD_MAGIC_SIZE) == 0) {
         return stable_state == 0 && anchor_state == 1 && anchor_status.st_nlink == 1 &&
-                       posix_socket_identity_equal(&record->identity, &anchor)
+                       posix_socket_identity_equal(&identity, &anchor)
                    ? 1
                    : 0;
     }
     if (memcmp(magic, POSIX_SOCKET_MARKER_MAGIC, POSIX_SOCKET_RECORD_MAGIC_SIZE) == 0) {
         return stable_state == 1 && anchor_state == 1 && stable_status.st_nlink == 2 &&
                        anchor_status.st_nlink == 2 &&
-                       posix_socket_identity_equal(&record->identity, &stable) &&
-                       posix_socket_identity_equal(&record->identity, &anchor)
+                       posix_socket_identity_equal(&identity, &stable) &&
+                       posix_socket_identity_equal(&identity, &anchor)
                    ? 1
                    : 0;
     }
@@ -2523,7 +2867,8 @@ static int posix_socket_record_publication_recover(
         }
     }
 
-    int corroborated = posix_socket_record_identity_corroborated(endpoint, magic, &recovered);
+    int corroborated = posix_socket_record_identity_corroborated(endpoint, magic, &recovered,
+                                                                 recovered_status.st_dev);
     if (corroborated != 1) {
         return corroborated;
     }
@@ -2776,6 +3121,11 @@ static int posix_stale_generation_cleanup_locked(const cbm_daemon_ipc_endpoint_t
         result = 0;
         goto cleanup_done;
     }
+
+    posix_socket_record_rebase_valid(&marker.identity, marker_state, marker_status.st_dev,
+                                     anchor_state, &anchor_identity);
+    posix_socket_record_rebase_valid(&pending.identity, pending_state, pending_status.st_dev,
+                                     anchor_state, &anchor_identity);
 
     /* A durable pending record may complete the commit only when both names
      * still corroborate its exact anchor inode. It never authorizes deleting
@@ -3307,6 +3657,116 @@ void cbm_daemon_ipc_listener_close(cbm_daemon_ipc_listener_t *listener) {
     free(listener);
 }
 
+/* Touch results: 1 refreshed, 0 lost (the path no longer names the owned
+ * file), -1 transient (a still-valid file could not be refreshed). Touch
+ * through the held descriptor only after proving the path still names it:
+ * refreshing by path would keep a replacement inode fresh and hide the loss
+ * (#2178). */
+static int posix_touch_fold(int result, int next) {
+    return result == 0 || next == 0 ? 0 : (result < 0 || next < 0 ? -1 : 1);
+}
+
+/* Whether base_name still names the regular file (device, inode): 1 yes,
+ * 0 proven not (absent, another inode, a symlink or other non-regular
+ * entry), -1 undetermined (any other lookup failure, e.g. EIO or ESTALE). */
+static int posix_path_names_inode(int directory_fd, const char *base_name, dev_t device,
+                                  ino_t inode) {
+    struct stat by_path;
+    if (fstatat(directory_fd, base_name, &by_path, AT_SYMLINK_NOFOLLOW) != 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    return S_ISREG(by_path.st_mode) && by_path.st_dev == device && by_path.st_ino == inode ? 1 : 0;
+}
+
+/* utimensat changes the socket ctime recorded in .sock.identity for close and
+ * stale cleanup. futimens on the listening fd fails on macOS and does not
+ * refresh the published filesystem entry on Linux. */
+static int posix_touch_verify_socket_pair(const cbm_daemon_ipc_listener_t *listener) {
+    const char *names[] = {listener->socket_name, listener->socket_anchor_name};
+    int result = 1;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        struct stat status;
+        posix_socket_identity_t identity;
+        int intact;
+        if (fstatat(listener->dir_fd, names[i], &status, AT_SYMLINK_NOFOLLOW) != 0) {
+            intact = errno == ENOENT || errno == ENOTDIR ? 0 : -1;
+        } else {
+            intact = status.st_nlink == 2 && posix_socket_identity_from_stat(&status, &identity) &&
+                     posix_socket_identity_equal(&identity, &listener->socket_identity);
+        }
+        result = posix_touch_fold(result, intact);
+    }
+    return result;
+}
+
+static int posix_held_file_touch(int directory_fd, const char *base_name, int fd) {
+    struct stat by_handle;
+    if (fstat(fd, &by_handle) != 0) {
+        return -1;
+    }
+    int identity =
+        by_handle.st_nlink == 0
+            ? 0
+            : posix_path_names_inode(directory_fd, base_name, by_handle.st_dev, by_handle.st_ino);
+    if (identity <= 0) {
+        return identity;
+    }
+    return futimens(fd, NULL) == 0 ? 1 : -1;
+}
+
+static int posix_held_lock_touch(int directory_fd, const process_lock_entry_t *entry, int fd) {
+    return entry ? posix_held_file_touch(directory_fd, entry->lock_name, fd) : 0;
+}
+
+static int posix_identity_marker_touch(const cbm_daemon_ipc_listener_t *listener) {
+    /* The marker is not held open. Classify by path first, so a symlink or
+     * other replacement is loss; only then reopen it to refresh, where a
+     * failure (EMFILE, EACCES) says nothing about the file and is transient. */
+    int identity = posix_path_names_inode(listener->dir_fd, listener->socket_identity_name,
+                                          listener->identity_device, listener->identity_inode);
+    if (identity <= 0) {
+        return identity;
+    }
+    int marker_fd = openat(listener->dir_fd, listener->socket_identity_name,
+                           O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+    if (marker_fd < 0) {
+        return errno == ENOENT ? 0 : -1;
+    }
+    struct stat marker_status;
+    int result = -1;
+    if (fstat(marker_fd, &marker_status) == 0) {
+        /* Replaced between the lookup and the open. */
+        result = marker_status.st_dev != listener->identity_device ||
+                         marker_status.st_ino != listener->identity_inode
+                     ? 0
+                     : (futimens(marker_fd, NULL) == 0 ? 1 : -1);
+    }
+    (void)close(marker_fd);
+    return result;
+}
+
+int cbm_daemon_ipc_listener_touch(cbm_daemon_ipc_listener_t *listener,
+                                  cbm_daemon_ipc_participant_guard_t *external_guard) {
+    if (!listener || listener->dir_fd < 0 || listener->owner_pid != getpid() ||
+        !listener->lifetime_reservation) {
+        return 0;
+    }
+    int result =
+        posix_held_lock_touch(listener->dir_fd, listener->lifetime_reservation->process_entry,
+                              listener->lifetime_reservation->fd);
+    const cbm_daemon_ipc_participant_guard_t *guards[] = {listener->participant_guard,
+                                                          external_guard};
+    for (size_t i = 0; i < sizeof(guards) / sizeof(guards[0]); i++) {
+        if (guards[i]) {
+            result = posix_touch_fold(result, posix_held_lock_touch(listener->dir_fd,
+                                                                    guards[i]->legacy_process_entry,
+                                                                    guards[i]->legacy_fd));
+        }
+    }
+    result = posix_touch_fold(result, posix_identity_marker_touch(listener));
+    return posix_touch_fold(result, posix_touch_verify_socket_pair(listener));
+}
+
 int cbm_daemon_ipc_accept(cbm_daemon_ipc_listener_t *listener, uint32_t timeout_ms,
                           cbm_daemon_ipc_connection_t **connection_out) {
     if (connection_out) {
@@ -3520,9 +3980,34 @@ void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, ui
     (void)timeout_ms;
 }
 
+bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
+                                                   uint16_t flags) {
+    if (!connection || connection->fd < 0 ||
+        atomic_load_explicit(&connection->poisoned, memory_order_acquire)) {
+        return false;
+    }
+    uint8_t header[CBM_DAEMON_FRAME_HEADER_SIZE];
+    ssize_t available = recv(connection->fd, header, sizeof(header), MSG_PEEK | MSG_DONTWAIT);
+    if (available != (ssize_t)sizeof(header)) {
+        return false;
+    }
+    cbm_daemon_frame_t frame;
+    if (!cbm_daemon_frame_header_decode(header, &frame) ||
+        frame.type != CBM_DAEMON_FRAME_RESPONSE || frame.flags != flags || frame.length != 0) {
+        return false;
+    }
+    return true;
+}
+
 void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection) {
     if (connection && connection->fd >= 0) {
         (void)shutdown(connection->fd, SHUT_RDWR);
+    }
+}
+
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection) {
+    if (connection && connection->fd >= 0) {
+        (void)shutdown(connection->fd, SHUT_RD);
     }
 }
 
@@ -3538,6 +4023,15 @@ uint64_t cbm_daemon_ipc_connection_peer_pid(const cbm_daemon_ipc_connection_t *c
         return 0;
     }
     return (uint64_t)credentials.pid;
+#elif defined(__FreeBSD__)
+    struct xucred credentials;
+    socklen_t length = sizeof(credentials);
+    if (getsockopt(connection->fd, SOL_LOCAL, LOCAL_PEERCRED, &credentials, &length) != 0 ||
+        length != sizeof(credentials) || credentials.cr_version != XUCRED_VERSION ||
+        credentials.cr_uid != geteuid() || credentials.cr_pid <= 0) {
+        return 0;
+    }
+    return (uint64_t)credentials.cr_pid;
 #elif defined(SOL_LOCAL) && defined(LOCAL_PEERPID)
     pid_t peer_pid = 0;
     socklen_t length = sizeof(peer_pid);
@@ -3690,6 +4184,14 @@ bool cbm_daemon_ipc_participant_guard_release(cbm_daemon_ipc_participant_guard_t
     return true;
 }
 
+int cbm_daemon_ipc_participant_guard_touch(const cbm_daemon_ipc_endpoint_t *endpoint,
+                                           cbm_daemon_ipc_participant_guard_t *guard) {
+    if (!endpoint || !guard || guard->owner_pid != getpid()) {
+        return 0;
+    }
+    return posix_held_lock_touch(endpoint->dir_fd, guard->legacy_process_entry, guard->legacy_fd);
+}
+
 int cbm_daemon_ipc_local_transition_try_acquire(
     const cbm_daemon_ipc_endpoint_t *endpoint, cbm_daemon_ipc_local_transition_t **transition_out) {
     if (transition_out) {
@@ -3787,19 +4289,19 @@ bool cbm_daemon_ipc_local_transition_begin_work(cbm_daemon_ipc_local_transition_
     return true;
 }
 
-bool cbm_daemon_ipc_local_transition_release(cbm_daemon_ipc_local_transition_t **transition_io) {
+int cbm_daemon_ipc_local_transition_try_release(cbm_daemon_ipc_local_transition_t **transition_io) {
     if (!transition_io) {
-        return false;
+        return CBM_DAEMON_IPC_RELEASE_ERROR;
     }
     cbm_daemon_ipc_local_transition_t *transition = *transition_io;
     if (!transition) {
-        return true;
+        return CBM_DAEMON_IPC_RELEASE_COMPLETE;
     }
     if (transition->legacy_fd < 0 || !transition->legacy_process_entry ||
         transition->owner_pid != getpid() ||
         (!transition->work_begun &&
          (transition->startup_v2_fd < 0 || !transition->startup_v2_process_entry))) {
-        return false;
+        return CBM_DAEMON_IPC_RELEASE_ERROR;
     }
     posix_named_lock_release(transition->legacy_fd, transition->legacy_process_entry);
     if (!transition->work_begun) {
@@ -3807,7 +4309,7 @@ bool cbm_daemon_ipc_local_transition_release(cbm_daemon_ipc_local_transition_t *
     }
     free(transition);
     *transition_io = NULL;
-    return true;
+    return CBM_DAEMON_IPC_RELEASE_COMPLETE;
 }
 
 #else /* _WIN32 */
@@ -5100,10 +5602,19 @@ static bool win_private_directory_tree_secure(const wchar_t *directory_path) {
          * absolute drive path. */
         return false;
     }
-    wchar_t *path = wide_copy(directory_path);
+    /* Prefix the already validated drive-absolute spelling without resolving
+     * dot components: the component walk must still reject those itself. */
+    bool extended = length >= 240U;
+    size_t prefix_length = extended ? 4U : 0U;
+    wchar_t *path = cbm_calloc(CBM_MEM_CLASS_OTHER, (length + prefix_length + 1U) * sizeof(*path));
     if (!path) {
         return false;
     }
+    if (extended) {
+        wmemcpy(path, L"\\\\?\\", prefix_length);
+    }
+    wmemcpy(path + prefix_length, directory_path, length + 1U);
+    length = wcslen(path);
     for (size_t i = 0; i < length; i++) {
         if (path[i] == L'/') {
             path[i] = L'\\';
@@ -5111,11 +5622,11 @@ static bool win_private_directory_tree_secure(const wchar_t *directory_path) {
     }
     win_security_t security;
     if (!win_security_init(&security)) {
-        free(path);
+        cbm_free(CBM_MEM_CLASS_OTHER, path);
         return false;
     }
     bool ok = true;
-    size_t component_start = 3;
+    size_t component_start = 3U + prefix_length;
     for (size_t i = component_start; ok && i <= length; i++) {
         if (i < length && path[i] != L'\\') {
             continue;
@@ -5184,7 +5695,7 @@ static bool win_private_directory_tree_secure(const wchar_t *directory_path) {
     if (ok) {
         ok = win_runtime_directory_secure(path);
     }
-    free(path);
+    cbm_free(CBM_MEM_CLASS_OTHER, path);
     return ok;
 }
 
@@ -5252,8 +5763,8 @@ FILE *cbm_daemon_ipc_private_log_open(const char *directory_path, const char *ba
     wchar_t *wide_directory = utf8_to_wide(directory_path);
     char *path = string_format("%s/%s", directory_path, base_name);
     char *rotated_path = path ? string_format("%s.1", path) : NULL;
-    wchar_t *wide_path = path ? utf8_to_wide(path) : NULL;
-    wchar_t *wide_rotated = rotated_path ? utf8_to_wide(rotated_path) : NULL;
+    wchar_t *wide_path = path ? cbm_path_to_wide(path) : NULL;
+    wchar_t *wide_rotated = rotated_path ? cbm_path_to_wide(rotated_path) : NULL;
     if (!wide_directory || !path || !rotated_path || !wide_path || !wide_rotated ||
         !win_private_directory_tree_secure(wide_directory)) {
         free(wide_directory);
@@ -6002,35 +6513,39 @@ static void win_participant_group_release_complete(cbm_private_file_lock_t **gro
     }
 }
 
-static bool win_participant_state_release(const cbm_daemon_ipc_endpoint_t *endpoint,
-                                          cbm_private_lock_directory_t *directory,
-                                          cbm_private_file_lock_t **startup_v2_io,
-                                          win_legacy_mutex_guard_t **legacy_guard_io,
-                                          cbm_private_file_lock_t **group_io, HANDLE *sentinel_io) {
+static int win_participant_state_release(const cbm_daemon_ipc_endpoint_t *endpoint,
+                                         cbm_private_lock_directory_t *directory,
+                                         cbm_private_file_lock_t **startup_v2_io,
+                                         win_legacy_mutex_guard_t **legacy_guard_io,
+                                         cbm_private_file_lock_t **group_io, HANDLE *sentinel_io) {
     if (!endpoint || !directory || !startup_v2_io || !legacy_guard_io || !group_io ||
         !sentinel_io) {
-        return false;
+        return CBM_DAEMON_IPC_RELEASE_ERROR;
     }
     if (!*startup_v2_io) {
         int startup = win_startup_v2_try_acquire(directory, startup_v2_io);
         if (startup != 1) {
-            return false;
+            return startup;
         }
     }
     if (!*legacy_guard_io) {
         int legacy = win_legacy_mutex_guard_try_acquire(endpoint, legacy_guard_io);
         if (legacy != 1) {
-            (void)cbm_private_file_lock_release(startup_v2_io);
-            return false;
+            if (cbm_private_file_lock_release(startup_v2_io) != CBM_PRIVATE_FILE_LOCK_OK) {
+                return CBM_DAEMON_IPC_RELEASE_ERROR;
+            }
+            return legacy;
         }
     }
     if (!win_participant_group_release_locked(group_io, sentinel_io)) {
-        return false;
+        return CBM_DAEMON_IPC_RELEASE_ERROR;
     }
     if (!win_legacy_mutex_guard_release(legacy_guard_io)) {
-        return false;
+        return CBM_DAEMON_IPC_RELEASE_ERROR;
     }
-    return cbm_private_file_lock_release(startup_v2_io) == CBM_PRIVATE_FILE_LOCK_OK;
+    return cbm_private_file_lock_release(startup_v2_io) == CBM_PRIVATE_FILE_LOCK_OK
+               ? CBM_DAEMON_IPC_RELEASE_COMPLETE
+               : CBM_DAEMON_IPC_RELEASE_ERROR;
 }
 
 cbm_daemon_ipc_listener_t *cbm_daemon_ipc_listen_reserved(
@@ -6566,6 +7081,23 @@ void cbm_daemon_ipc_connection_close(cbm_daemon_ipc_connection_t *connection) {
 static int win_io_once(cbm_daemon_ipc_connection_t *connection, void *buffer, DWORD length,
                        bool writing, uint64_t deadline_ms, DWORD *transferred_out);
 
+bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
+                                                   uint16_t flags) {
+    if (!connection || connection->handle == INVALID_HANDLE_VALUE ||
+        atomic_load_explicit(&connection->poisoned, memory_order_acquire)) {
+        return false;
+    }
+    uint8_t header[CBM_DAEMON_FRAME_HEADER_SIZE];
+    cbm_daemon_frame_t frame;
+    DWORD transferred = 0;
+    if (!PeekNamedPipe(connection->handle, header, sizeof(header), &transferred, NULL, NULL) ||
+        transferred != sizeof(header) || !cbm_daemon_frame_header_decode(header, &frame) ||
+        frame.type != CBM_DAEMON_FRAME_RESPONSE || frame.flags != flags || frame.length != 0) {
+        return false;
+    }
+    return true;
+}
+
 void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, uint32_t timeout_ms) {
     if (!connection || connection->handle == INVALID_HANDLE_VALUE ||
         connection->role != CBM_DAEMON_IPC_PIPE_ROLE_ACCEPTED_SERVER ||
@@ -6598,6 +7130,42 @@ void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection
     if (connection->role == CBM_DAEMON_IPC_PIPE_ROLE_ACCEPTED_SERVER) {
         (void)DisconnectNamedPipe(connection->handle);
     }
+}
+
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection) {
+    if (connection && connection->handle != INVALID_HANDLE_VALUE) {
+        (void)CancelIoEx(connection->handle, NULL);
+    }
+}
+
+bool cbm_daemon_ipc_connection_drain_evicted(cbm_daemon_ipc_connection_t *connection) {
+    if (!connection || connection->handle == INVALID_HANDLE_VALUE ||
+        connection->role != CBM_DAEMON_IPC_PIPE_ROLE_ACCEPTED_SERVER) {
+        return true;
+    }
+    DWORD available = 0;
+    if (!PeekNamedPipe(connection->handle, NULL, 0, NULL, &available, NULL)) {
+        DWORD error = GetLastError();
+        return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+               error == ERROR_PIPE_NOT_CONNECTED;
+    }
+    if (available == 0) {
+        return false;
+    }
+    uint8_t discard[8 * 1024];
+    DWORD length = available < sizeof(discard) ? available : (DWORD)sizeof(discard);
+    DWORD transferred = 0;
+    int result =
+        win_io_once(connection, discard, length, false, ipc_deadline_after(0), &transferred);
+    if (result == 1) {
+        return transferred == 0;
+    }
+    if (result == 0 || PeekNamedPipe(connection->handle, NULL, 0, NULL, NULL, NULL)) {
+        return false;
+    }
+    DWORD error = GetLastError();
+    return error == ERROR_BROKEN_PIPE || error == ERROR_NO_DATA ||
+           error == ERROR_PIPE_NOT_CONNECTED;
 }
 
 uint64_t cbm_daemon_ipc_connection_peer_pid(const cbm_daemon_ipc_connection_t *connection) {
@@ -6806,9 +7374,9 @@ bool cbm_daemon_ipc_startup_lock_release(cbm_daemon_ipc_startup_lock_t **lock_io
     if (!lock) {
         return true;
     }
-    if (!win_participant_state_release(lock->endpoint, lock->directory, &lock->startup_v2_lock,
-                                       &lock->legacy_guard, &lock->group_lock,
-                                       &lock->legacy_sentinel)) {
+    if (win_participant_state_release(lock->endpoint, lock->directory, &lock->startup_v2_lock,
+                                      &lock->legacy_guard, &lock->group_lock,
+                                      &lock->legacy_sentinel) != CBM_DAEMON_IPC_RELEASE_COMPLETE) {
         return false;
     }
     cbm_private_lock_directory_close(lock->directory);
@@ -6871,15 +7439,29 @@ bool cbm_daemon_ipc_participant_guard_release(cbm_daemon_ipc_participant_guard_t
     if (!guard) {
         return true;
     }
-    if (!win_participant_state_release(
-            guard->endpoint, guard->directory, &guard->teardown_startup_v2_lock,
-            &guard->teardown_legacy_guard, &guard->group_lock, &guard->legacy_sentinel)) {
+    if (win_participant_state_release(guard->endpoint, guard->directory,
+                                      &guard->teardown_startup_v2_lock,
+                                      &guard->teardown_legacy_guard, &guard->group_lock,
+                                      &guard->legacy_sentinel) != CBM_DAEMON_IPC_RELEASE_COMPLETE) {
         return false;
     }
     cbm_private_lock_directory_close(guard->directory);
     free(guard);
     *guard_io = NULL;
     return true;
+}
+
+/* Windows has no age-based cleaner of the private runtime directory, and its
+ * held handles deny deletion; the #2178 heartbeat has nothing to refresh. */
+int cbm_daemon_ipc_listener_touch(cbm_daemon_ipc_listener_t *listener,
+                                  cbm_daemon_ipc_participant_guard_t *external_guard) {
+    (void)external_guard;
+    return listener ? 1 : 0;
+}
+
+int cbm_daemon_ipc_participant_guard_touch(const cbm_daemon_ipc_endpoint_t *endpoint,
+                                           cbm_daemon_ipc_participant_guard_t *guard) {
+    return endpoint && guard ? 1 : 0;
 }
 
 int cbm_daemon_ipc_local_transition_try_acquire(
@@ -6968,38 +7550,44 @@ bool cbm_daemon_ipc_local_transition_begin_work(cbm_daemon_ipc_local_transition_
     return true;
 }
 
-bool cbm_daemon_ipc_local_transition_release(cbm_daemon_ipc_local_transition_t **transition_io) {
+int cbm_daemon_ipc_local_transition_try_release(cbm_daemon_ipc_local_transition_t **transition_io) {
     if (!transition_io) {
-        return false;
+        return CBM_DAEMON_IPC_RELEASE_ERROR;
     }
     cbm_daemon_ipc_local_transition_t *transition = *transition_io;
     if (!transition) {
-        return true;
+        return CBM_DAEMON_IPC_RELEASE_COMPLETE;
     }
     if (!transition->endpoint || !transition->directory) {
-        return false;
+        return CBM_DAEMON_IPC_RELEASE_ERROR;
     }
     if (transition->group_lock || transition->legacy_sentinel != INVALID_HANDLE_VALUE ||
         transition->teardown_legacy_guard) {
-        if (!win_participant_state_release(transition->endpoint, transition->directory,
-                                           &transition->startup_v2_lock,
-                                           &transition->teardown_legacy_guard,
-                                           &transition->group_lock, &transition->legacy_sentinel)) {
-            return false;
+        int released = win_participant_state_release(
+            transition->endpoint, transition->directory, &transition->startup_v2_lock,
+            &transition->teardown_legacy_guard, &transition->group_lock,
+            &transition->legacy_sentinel);
+        if (released != CBM_DAEMON_IPC_RELEASE_COMPLETE) {
+            return released;
         }
     } else if (transition->startup_v2_lock &&
                cbm_private_file_lock_release(&transition->startup_v2_lock) !=
                    CBM_PRIVATE_FILE_LOCK_OK) {
-        return false;
+        return CBM_DAEMON_IPC_RELEASE_ERROR;
     }
     cbm_private_lock_directory_close(transition->directory);
     transition->directory = NULL;
     free(transition);
     *transition_io = NULL;
-    return true;
+    return CBM_DAEMON_IPC_RELEASE_COMPLETE;
 }
 
 #endif /* _WIN32 */
+
+bool cbm_daemon_ipc_local_transition_release(cbm_daemon_ipc_local_transition_t **transition_io) {
+    return cbm_daemon_ipc_local_transition_try_release(transition_io) ==
+           CBM_DAEMON_IPC_RELEASE_COMPLETE;
+}
 
 bool cbm_daemon_ipc_send_frame(cbm_daemon_ipc_connection_t *connection,
                                cbm_daemon_frame_type_t type, uint16_t flags, const void *payload,
@@ -7023,6 +7611,17 @@ bool cbm_daemon_ipc_send_frame(cbm_daemon_ipc_connection_t *connection,
         return false;
     }
     return true;
+}
+
+bool cbm_daemon_ipc_send_terminal_response(cbm_daemon_ipc_connection_t *connection,
+                                           uint16_t flags) {
+    if (!connection) {
+        return false;
+    }
+    atomic_store_explicit(&connection->poisoned, false, memory_order_release);
+    bool sent = cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_RESPONSE, flags, NULL, 0);
+    atomic_store_explicit(&connection->poisoned, true, memory_order_release);
+    return sent;
 }
 
 int cbm_daemon_ipc_receive_frame_bounded(cbm_daemon_ipc_connection_t *connection,

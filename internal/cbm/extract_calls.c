@@ -4,6 +4,7 @@
 #include "lang_specs.h"
 #include "macro_table.h"
 #include "extract_unified.h"
+#include "extract_url_fold.h" // URL constant folding (#706, #1147)
 #include "foundation/constants.h"
 #include "extract_node_stack.h"
 #include "service_patterns.h" // cbm_service_pattern_route_method (#952)
@@ -13,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <ctype.h>
+#include "resolve_stats.h"
 #if defined(CBM_KOTLIN_DEDUP_TEST_API) && CBM_KOTLIN_DEDUP_TEST_API
 #include <stdatomic.h>
 #endif
@@ -75,6 +77,14 @@ static const char *strip_quotes(CBMArena *a, const char *text) {
         return cbm_arena_strndup(a, text + CBM_QUOTE_OFFSET, (size_t)(len - CBM_QUOTE_PAIR));
     }
     return text;
+}
+
+/* A constant reference in a folding language (#706, #1147): when it does not
+ * fold to a usable value it stays unresolved -- the raw map entry may hold an
+ * unresolved "{}" base and is never a URL on its own. */
+static bool is_folded_reference(const CBMExtractCtx *ctx, const char *kind) {
+    return cbm_url_fold_lang(ctx->language) &&
+           (strcmp(kind, "identifier") == 0 || strcmp(kind, "member_expression") == 0);
 }
 
 // Callee suffixes for IRIS Python interop string-dispatch. Kept at file scope
@@ -267,14 +277,38 @@ static TSNode unwrap_await_callee(TSNode node) {
     return ts_node_named_child(node, 0);
 }
 
-static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *source) {
+static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *source,
+                                        CBMLanguage lang) {
     // Try "function" field
     TSNode func_node = ts_node_child_by_field_name(node, TS_FIELD("function"));
     func_node = unwrap_await_callee(func_node);
     if (!ts_node_is_null(func_node)) {
         const char *fk = ts_node_type(func_node);
+        /* Rust turbofish calls wrap the ordinary callee in a
+         * `generic_function` node. Normalize that wrapper before applying the
+         * common callee-kind checks so `f::<T>()`, `path::f::<N>()`, and
+         * `receiver.method::<T>()` retain the same callee text as plain calls.
+         * Keep this language-gated: other grammars use this node name for
+         * different shapes and have their own language-specific handling. */
+        if (lang == CBM_LANG_RUST && strcmp(fk, "generic_function") == 0) {
+            TSNode inner = ts_node_child_by_field_name(func_node, TS_FIELD("function"));
+            if (!ts_node_is_null(inner)) {
+                func_node = inner;
+                fk = ts_node_type(func_node);
+            }
+        }
         if (strcmp(fk, "selector_expression") == 0) {
             return resolve_chained_selector(a, func_node, source);
+        }
+        TSNode member = strcmp(fk, "field_expression") == 0
+                            ? ts_node_child_by_field_name(func_node, TS_FIELD("field"))
+                            : (TSNode){0};
+        if (!ts_node_is_null(member) && strcmp(ts_node_type(member), "template_method") == 0) {
+            TSNode mname = ts_node_child_by_field_name(member, TS_FIELD("name"));
+            if (!ts_node_is_null(mname)) {
+                uint32_t start = ts_node_start_byte(func_node);
+                return cbm_arena_strndup(a, source + start, ts_node_end_byte(mname) - start);
+            }
         }
         if (strcmp(fk, "identifier") == 0 || strcmp(fk, "simple_identifier") == 0 ||
             strcmp(fk, "attribute") == 0 || strcmp(fk, "member_expression") == 0 ||
@@ -418,10 +452,42 @@ static char *extract_wolfram_callee(CBMArena *a, TSNode node, const char *source
 
 // Language-specific callee extraction for FP and niche languages.
 // Swift callee extraction from call/constructor expressions.
+static TSNode swift_trailing_closure_inner(TSNode node) {
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "call_expression") != 0) {
+        return (TSNode){0};
+    }
+    TSNode inner = ts_node_named_child(node, 0);
+    if (ts_node_is_null(inner) || strcmp(ts_node_type(inner), "call_expression") != 0) {
+        return (TSNode){0};
+    }
+    TSNode suffix = cbm_find_child_by_kind(node, "call_suffix");
+    if (ts_node_is_null(suffix) ||
+        !ts_node_is_null(cbm_find_child_by_kind(suffix, "value_arguments")) ||
+        (ts_node_is_null(cbm_find_child_by_kind(suffix, "lambda_literal")) &&
+         ts_node_is_null(cbm_find_child_by_kind(node, "lambda_literal")))) {
+        return (TSNode){0};
+    }
+    return inner;
+}
+
+static TSNode swift_call_base(TSNode node) {
+    TSNode inner = swift_trailing_closure_inner(node);
+    while (!ts_node_is_null(inner)) {
+        node = inner;
+        inner = swift_trailing_closure_inner(node);
+    }
+    return node;
+}
+
 static char *extract_swift_callee(CBMArena *a, TSNode node, const char *source, const char *nk) {
     if (strcmp(nk, "call_expression") != 0 && strcmp(nk, "constructor_expression") != 0) {
         return NULL;
     }
+    TSNode wrapped = swift_trailing_closure_inner(ts_node_parent(node));
+    if (!ts_node_is_null(wrapped) && ts_node_eq(wrapped, node)) {
+        return NULL;
+    }
+    node = swift_call_base(node);
     if (ts_node_named_child_count(node) > 0) {
         TSNode callee = ts_node_named_child(node, 0);
         const char *ck = ts_node_type(callee);
@@ -709,6 +775,66 @@ static bool elixir_call_head_in(TSNode call, const char *source, const char *con
            call_node_text_in(ts_node_child(call, 0), source, heads);
 }
 
+/* A definition's head declares a name; it is never a call to it. The head under
+ * a guard is not the def's first argument -- `def f(x) when g` parses its whole
+ * head as a `when` binary_operator -- so the plain node comparison below stopped
+ * recognising it, and the inner `f(x)` was recorded as a call to `f`. Under the
+ * widened span that phantom lands inside the function's own node, and cbm.c
+ * decides self-recursion by line containment, so an ordinary two-clause guarded
+ * function reported itself recursive. `recursive` is a queryable node property
+ * and seeds the cycle detection in pass_complexity, so that is a load-bearing
+ * signal, not a cosmetic one. The suppression therefore travels with the fold
+ * rather than following it.
+ *
+ * The head comes from cbm_elixir_def_head_is (helpers.c) rather than a private
+ * peel here, because three files read this same node and all three have to
+ * agree on which node is the head, or a node one of them is treating as a
+ * definition name is recorded by another as a reference to that very name:
+ *   - extract_defs.c, extract_elixir_func_def, unwraps it to NAME the
+ *     definition. It and this file disagreeing mints the phantom above.
+ *   - extract_usages.c, is_elixir_def_binding, treats an identifier inside that
+ *     head as a binding occurrence rather than a reference, which is what keeps
+ *     a head suppressed here from re-emerging as a USAGE edge: a suppression in
+ *     one extractor of the unified walk only REMOVES a phantom if the others
+ *     also decline the node. The two files ask different questions of the same
+ *     helper -- this one whether the node IS the head or a `when` wrapper above
+ *     it, that one whether the node sits INSIDE the head -- so there is one
+ *     definition of the head and they cannot drift apart. That containment
+ *     stops at the head rather than covering the whole `when` operator, which
+ *     is deliberate in the other direction: only the parameters being BOUND are
+ *     excluded, and a parameter READ in the guard is a reference, exactly as
+ *     the same read in the body is.
+ *   - extract_unified.c, compute_elixir_func_qn, resolves a def's QN to open
+ *     the function's call scope and reads the head through the same helper.
+ *     Handed the `when` operator instead it returns NULL, no scope is pushed,
+ *     and every call in a guarded body is sourced from the File rather than
+ *     from the enclosing Function. That failure is independent of the two above
+ *     because it decides edge SOURCE, not edge existence.
+ *
+ * Suppressing the head does not only delete edges; it moves metadata on edges
+ * that SURVIVE, and that is worth stating because a caller reading an edge's
+ * `line` will see a different number than before. `edges` is UNIQUE on
+ * (source, target, type), so where the def-head phantom happened to be the
+ * dedup survivor for a pair, deleting it promotes some other row for that same
+ * pair and the surviving edge takes that row's `line`.
+ *
+ * Measured by indexing one 970-file Elixir lib tree with the binary built from
+ * this commit's parent and with this one, and diffing the `edges` rows out of
+ * the two SQLite stores keyed on (source QN, target QN, type): 2,436 edges go
+ * and NONE is added -- 2,104 CALLS and 332 USAGE. Of the 119,696 edges that
+ * survive, 1,054 record a different `line`.
+ *
+ * The typespec attributes -- `@spec f(t) :: u` and the @callback / @type family
+ * -- put the declared name in a `call` node too, and are deliberately NOT
+ * suppressed here. A def head can be, because extract_usages.c already treats a
+ * def's first argument as a binding. Nothing there treats a typespec subject as
+ * one, so declining it in this walk would not remove its phantom, it would
+ * RELABEL it: handle_usages reaches the bare identifier handle_calls just
+ * declined and mints a USAGE onto the same function, which under
+ * UNIQUE(source, target, type) is a separate row that no longer collides with
+ * the real call it used to hide behind, and which pass_importance then counts.
+ * A typespec phantom has to be removed before any extractor sees it, by
+ * skipping the whole subtree in the unified walk. */
 static bool elixir_call_is_definition_role(TSNode node, const char *source) {
     static const char *const structural_heads[] = {"def", "defp", "defmacro", "defmodule", NULL};
     static const char *const function_heads[] = {"def", "defp", "defmacro", NULL};
@@ -726,7 +852,7 @@ static bool elixir_call_is_definition_role(TSNode node, const char *source) {
         TSNode signature = ts_node_named_child_count(arguments) > 0
                                ? ts_node_named_child(arguments, 0)
                                : arguments;
-        return ts_node_eq(signature, node);
+        return cbm_elixir_def_head_is(signature, node);
     }
     return false;
 }
@@ -748,7 +874,23 @@ static bool call_node_is_definition_container(CBMLanguage lang, TSNode node, con
     if (lang == CBM_LANG_AGDA && strcmp(kind, "expr") == 0) {
         return agda_expr_is_definition_role(node);
     }
-    return lang == CBM_LANG_ELIXIR && strcmp(kind, "call") == 0 &&
+    /* A guarded head is a `when` binary_operator, not a `call`, and Elixir's
+     * call node types include binary_operator -- so the head reaches this walk
+     * and must be able to answer that it is a definition. A paren-less clause
+     * (`def f when g`) has no inner call at all, so the operator node itself
+     * reaches extract_callee_name and, with no callee of its own, takes that
+     * function's last resort -- the first identifier child -- minting a phantom
+     * CALLS edge onto the very function being defined.
+     *
+     * That last resort overrides a deliberate NULL for every Elixir
+     * binary_operator extract_scripting_callee declines (`=`, `<-`, `->`, `\\`,
+     * `::`, `when`), so `def g(c \\ 2)` still emits a phantom `c` and
+     * `e = target(d)` a phantom `e`. That is the pre-existing behaviour for
+     * those operators and is untouched here: only a `when` operator is
+     * admitted, so an operator definition's own head (`def a + b`) stays an
+     * ordinary node, as it was before guards were handled at all. */
+    return lang == CBM_LANG_ELIXIR &&
+           (strcmp(kind, "call") == 0 || cbm_elixir_is_when_guard(node)) &&
            elixir_call_is_definition_role(node, source);
 }
 
@@ -1026,15 +1168,60 @@ static char *extract_wgsl_callee(CBMArena *a, TSNode node, const char *source, c
     return NULL;
 }
 
-// Dart: the invocation `selector` (the `(...)` part) follows the callee
-// identifier as a sibling; `new_expression`'s first named child is the type.
+static bool dart_selector_has_arguments(TSNode node) {
+    return !ts_node_is_null(node) && strcmp(ts_node_type(node), "selector") == 0 &&
+           !ts_node_is_null(cbm_find_child_by_kind(node, "argument_part"));
+}
+
+static bool dart_node_text_is(TSNode node, const char *source, const char *text) {
+    if (ts_node_is_null(node)) {
+        return false;
+    }
+    uint32_t start = ts_node_start_byte(node);
+    size_t len = strlen(text);
+    return ts_node_end_byte(node) - start == len && memcmp(source + start, text, len) == 0;
+}
+
+/* Dart has no call node: each `selector` follows what it applies to. The
+ * identifier before one is invoked when that selector is the argument list, or
+ * leads to it as `!(...)`, `.call(...)`, `?.call(...)` or `!.call(...)`. A type
+ * name also keeps its member selector (`Api.create()`, a static or
+ * named-constructor call). Any other member selector reads a field, or calls a
+ * method on the value, not the value (#3074). Null when nothing is invoked. */
+static TSNode dart_invoked_identifier(TSNode selector, const char *source) {
+    TSNode id = ts_node_prev_named_sibling(selector);
+    if (ts_node_is_null(id) || strcmp(ts_node_type(id), "identifier") != 0) {
+        return (TSNode){0};
+    }
+    if (dart_selector_has_arguments(selector)) {
+        return id;
+    }
+    TSNode step = selector;
+    bool passed = false;
+    if (dart_node_text_is(step, source, "!")) {
+        step = ts_node_next_named_sibling(step);
+        passed = true;
+    }
+    if (dart_node_text_is(step, source, ".call") || dart_node_text_is(step, source, "?.call")) {
+        step = ts_node_next_named_sibling(step);
+        passed = true;
+    }
+    if (passed && dart_selector_has_arguments(step)) {
+        return id;
+    }
+    const char *name = source + ts_node_start_byte(id);
+    while (*name == '_') {
+        name++;
+    }
+    return isupper((unsigned char)*name) ? id : (TSNode){0};
+}
+
+// Dart: the callee identifier precedes its `selector` as a sibling;
+// `new_expression`'s first named child is the type.
 static char *extract_dart_callee(CBMArena *a, TSNode node, const char *source, const char *nk) {
     if (strcmp(nk, "selector") == 0) {
-        TSNode prev = ts_node_prev_named_sibling(node);
-        if (!ts_node_is_null(prev) && strcmp(ts_node_type(prev), "identifier") == 0) {
-            return cbm_node_text(a, prev, source);
-        }
-        return NULL;
+        TSNode id = dart_invoked_identifier(node, source);
+        return ts_node_is_null(id) ? NULL : cbm_node_text(a, id, source);
     }
     if (strcmp(nk, "new_expression") == 0 && ts_node_named_child_count(node) > 0) {
         TSNode head = ts_node_named_child(node, 0);
@@ -1521,6 +1708,142 @@ static char *extract_vb6_callee(CBMArena *a, TSNode node, const char *source, co
     return NULL;
 }
 
+/* VB.NET `New A.B.C(...)`: the grammar parses `New A` as a complete
+ * object_creation_expression (no argument list, no initializer) and `.B.C` as
+ * member accesses on it, so the enclosing invocation or indexing node is the
+ * real constructor call. True for that incomplete `New A` when a member access
+ * follows it; `New Foo().Bar()` creates a Foo and calls Bar, and `As New Foo`
+ * without parentheses constructs a Foo.
+ *
+ * The member access is recognised by the '.' after the node (blanks aside),
+ * not by ts_node_parent: that descends from the root, scanning siblings at
+ * every level, once per `New` in a WinForms InitializeComponent that holds
+ * thousands of them. Bytes are read only below the parsed tree's end minus
+ * one, which stays inside the source even when the parser was served an
+ * absent final newline (#2078). */
+static bool vb_new_is_chain_prefix(TSNode creation, const char *source) {
+    TSNode ty = ts_node_child_by_field_name(creation, TS_FIELD("type"));
+    if (ts_node_is_null(ty) || strcmp(ts_node_type(ty), "array_type") == 0 ||
+        !ts_node_is_null(ts_node_child_by_field_name(creation, TS_FIELD("arguments"))) ||
+        !ts_node_is_null(ts_node_child_by_field_name(creation, TS_FIELD("initializer")))) {
+        return false;
+    }
+    uint32_t limit = ts_node_end_byte(ts_tree_root_node(creation.tree));
+    for (uint32_t i = ts_node_end_byte(creation); i + SKIP_ONE < limit; i++) {
+        if (source[i] != ' ' && source[i] != '\t') {
+            return source[i] == '.';
+        }
+    }
+    return false;
+}
+
+/* The constructed type of a `New A.B.C` chain prefix (vb_new_is_chain_prefix)
+ * that no call encloses: `sb = New Text.StringBuilder` has no argument list,
+ * so no invocation or indexing node names the type. NULL when the dotted run
+ * is followed by '(' -- the enclosing call names it then (vb_callee). */
+static char *vb_new_chain_without_call(CBMArena *a, TSNode creation, const char *source) {
+    TSNode ty = ts_node_child_by_field_name(creation, TS_FIELD("type"));
+    uint32_t start = ts_node_start_byte(ty);
+    uint32_t limit = ts_node_end_byte(ts_tree_root_node(creation.tree));
+    uint32_t end = start;
+    while (end + SKIP_ONE < limit) {
+        unsigned char c = (unsigned char)source[end];
+        bool name_char = c == '_' || c == '.' || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                         (c >= '0' && c <= '9');
+        if (!name_char) {
+            break;
+        }
+        end++;
+    }
+    if (end == start || (end + SKIP_ONE < limit && source[end] == '(')) {
+        return NULL;
+    }
+    return cbm_arena_strndup(a, source + start, (size_t)(end - start));
+}
+
+/* Type name text with generic and array suffixes cut (`List(Of T)` -> "List"). */
+static char *vb_strip_type_suffix(char *text) {
+    if (!text) {
+        return NULL;
+    }
+    char *paren = strchr(text, '(');
+    if (paren) {
+        *paren = '\0';
+    }
+    return text[0] ? text : NULL;
+}
+
+/* VB.NET callee text for a call node (vb_call_types in lang_specs.c), NULL
+ * when the node names no callee.
+ *  - invocation_expression `F()` names it in `function`, and
+ *    array_access_expression `F(x)` in `array`: VB writes calls and indexing
+ *    alike, and the grammar reads a call with arguments as indexing.
+ *  - `Me.X()` / `MyClass.X()` are self-calls: the member name resolves like a
+ *    bare same-class call. The receiver is matched by node kind, so its
+ *    spelling (`me.`, `ME.`) does not matter in a case-insensitive language.
+ *  - object_creation_expression names the constructed type; an empty argument
+ *    list reads as an array rank (`New Customer()`), so an array_type there is
+ *    the type's element_type. See vb_new_is_chain_prefix for `New A.B.C()`. */
+static char *vb_callee(CBMArena *a, TSNode node, const char *source, const char *nk) {
+    if (strcmp(nk, "object_creation_expression") == 0) {
+        if (vb_new_is_chain_prefix(node, source)) {
+            return vb_new_chain_without_call(a, node, source);
+        }
+        TSNode ty = ts_node_child_by_field_name(node, TS_FIELD("type"));
+        if (!ts_node_is_null(ty) && strcmp(ts_node_type(ty), "array_type") == 0) {
+            ty = ts_node_child_by_field_name(ty, TS_FIELD("element_type"));
+        }
+        return ts_node_is_null(ty) ? NULL : vb_strip_type_suffix(cbm_node_text(a, ty, source));
+    }
+    TSNode callee = strcmp(nk, "invocation_expression") == 0
+                        ? ts_node_child_by_field_name(node, TS_FIELD("function"))
+                        : ts_node_child_by_field_name(node, TS_FIELD("array"));
+    if (ts_node_is_null(callee)) {
+        return NULL;
+    }
+    if (strcmp(ts_node_type(callee), "member_access_expression") == 0) {
+        TSNode obj = ts_node_child_by_field_name(callee, TS_FIELD("object"));
+        const char *ok = ts_node_is_null(obj) ? "" : ts_node_type(obj);
+        if (strcmp(ok, "me_expression") == 0 || strcmp(ok, "myclass_expression") == 0) {
+            TSNode member = ts_node_child_by_field_name(callee, TS_FIELD("member"));
+            return ts_node_is_null(member) ? NULL : cbm_node_text(a, member, source);
+        }
+        /* Walk the access chain to its root; `New A` there makes this call
+         * the constructor of A.B.C, spelled from the type to the chain end. */
+        TSNode root = obj;
+        while (!ts_node_is_null(root) &&
+               strcmp(ts_node_type(root), "member_access_expression") == 0) {
+            root = ts_node_child_by_field_name(root, TS_FIELD("object"));
+        }
+        if (!ts_node_is_null(root) &&
+            strcmp(ts_node_type(root), "object_creation_expression") == 0 &&
+            vb_new_is_chain_prefix(root, source)) {
+            TSNode ty = ts_node_child_by_field_name(root, TS_FIELD("type"));
+            uint32_t start = ts_node_start_byte(ty);
+            uint32_t end = ts_node_end_byte(callee);
+            return end > start ? vb_strip_type_suffix(
+                                     cbm_arena_strndup(a, source + start, (size_t)(end - start)))
+                               : NULL;
+        }
+    }
+    return cbm_node_text(a, callee, source);
+}
+
+/* Callee container of a routine_tag_call / extrinsic_function. Older routine
+ * grammars always wrapped the target in line_ref. Newer ones emit a bare
+ * label as method_name (`Do accept`) and a bare routine as routine_ref
+ * (`$$^Other`). All three have the same source text. */
+static TSNode objectscript_routine_callee_container(TSNode node) {
+    static const char *const kinds[] = {"line_ref", "method_name", "routine_ref", NULL};
+    for (int i = 0; kinds[i]; i++) {
+        TSNode child = cbm_find_child_by_kind(node, kinds[i]);
+        if (!ts_node_is_null(child)) {
+            return child;
+        }
+    }
+    return (TSNode){0};
+}
+
 static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *source,
                                           CBMLanguage lang) {
     const char *nk = ts_node_type(node);
@@ -1726,13 +2049,13 @@ static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *
             }
             return NULL;
         }
-        // $$label^routine extrinsic / routine tag call -> the line_ref text.
-        // The routine grammar keeps the leading `$$` as an unnamed token, so
-        // both call forms have the same exact named callee container.
+        // $$label^routine extrinsic / routine tag call -> the callee container
+        // text. The routine grammar keeps the leading `$$` as an unnamed token,
+        // so both call forms have the same exact named callee container.
         if (strcmp(nk, "extrinsic_function") == 0 || strcmp(nk, "routine_tag_call") == 0) {
-            TSNode line_ref = cbm_find_child_by_kind(node, "line_ref");
-            if (!ts_node_is_null(line_ref)) {
-                return cbm_node_text(a, line_ref, source);
+            TSNode callee = objectscript_routine_callee_container(node);
+            if (!ts_node_is_null(callee)) {
+                return cbm_node_text(a, callee, source);
             }
             return NULL;
         }
@@ -1805,8 +2128,103 @@ static const char *php_chain_prefix_arg(CBMArena *a, TSNode call_node, const cha
     return NULL;
 }
 
+/* Compose route-group prefix segments into one path. parts[] is inner-first;
+ * the result is outer-first with exactly one '/' between segments and a
+ * leading '/'. Returns NULL when no segment contributes or the result would
+ * be oversized (the route then stays un-prefixed). Shared by the Laravel
+ * (#952) and Go router-group (#686) prefix walks. */
+static const char *route_prefix_compose(CBMArena *a, const char *const *parts, int part_count) {
+    char buf[CBM_SZ_256];
+    size_t pos = 0;
+    for (int i = part_count - 1; i >= 0; i--) {
+        const char *seg = parts[i];
+        while (*seg == '/') {
+            seg++;
+        }
+        size_t sl = strlen(seg);
+        if (sl == 0) {
+            continue;
+        }
+        if (pos + sl + 2 >= sizeof(buf)) {
+            return NULL; /* oversized — leave path un-prefixed */
+        }
+        buf[pos++] = '/';
+        memcpy(buf + pos, seg, sl);
+        pos += sl;
+        while (pos > 1 && buf[pos - 1] == '/') {
+            pos--; /* strip trailing slash per segment */
+        }
+    }
+    buf[pos] = '\0';
+    return pos ? cbm_arena_strndup(a, buf, pos) : NULL;
+}
+
+/* Prepend a composed group prefix to a route path ("/x" + "/users" ->
+ * "/x/users"; a bare "/" route becomes the prefix itself). */
+static const char *route_path_with_prefix(CBMArena *a, const char *prefix, const char *path) {
+    const char *rel = path;
+    while (*rel == '/') {
+        rel++;
+    }
+    return rel[0] ? cbm_arena_sprintf(a, "%s/%s", prefix, rel)
+                  : cbm_arena_strndup(a, prefix, strlen(prefix));
+}
+
+/* The value of a plain PHP string literal ('...' or "..." with no
+ * interpolation or escapes), "" for an empty one; NULL for anything else. */
+static const char *php_plain_string_value(CBMArena *a, TSNode node, const char *source) {
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "string") != 0 && strcmp(kind, "encapsed_string") != 0) {
+        return NULL;
+    }
+    uint32_t nc = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < nc; i++) {
+        if (strcmp(ts_node_type(ts_node_named_child(node, i)), "string_content") != 0) {
+            return NULL;
+        }
+    }
+    return nc == 0 ? "" : cbm_node_text(a, ts_node_named_child(node, 0), source);
+}
+
+/* The first argument's value node of a PHP call (unwrapping `argument`). */
+static TSNode php_first_arg_value(TSNode call_node) {
+    TSNode none = {0};
+    TSNode args = ts_node_child_by_field_name(call_node, TS_FIELD("arguments"));
+    if (ts_node_is_null(args) || ts_node_named_child_count(args) == 0) {
+        return none;
+    }
+    TSNode arg = ts_node_named_child(args, 0);
+    if (strcmp(ts_node_type(arg), "argument") == 0) {
+        return ts_node_named_child_count(arg) == SKIP_ONE ? ts_node_named_child(arg, 0) : none;
+    }
+    return arg;
+}
+
+/* The literal 'prefix' of an attribute-array group (#1146):
+ * Route::group(['prefix' => 'v1/autocomplete', 'as' => ...], function () {...}),
+ * the form Firefly III's whole API is written in. */
+static const char *php_group_array_prefix(CBMArena *a, TSNode group_call, const char *source) {
+    TSNode attrs = php_first_arg_value(group_call);
+    if (ts_node_is_null(attrs) || strcmp(ts_node_type(attrs), "array_creation_expression") != 0) {
+        return NULL;
+    }
+    uint32_t nc = ts_node_named_child_count(attrs);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode el = ts_node_named_child(attrs, i);
+        if (strcmp(ts_node_type(el), "array_element_initializer") != 0 ||
+            ts_node_named_child_count(el) != PAIR_LEN) {
+            continue;
+        }
+        const char *key = php_plain_string_value(a, ts_node_named_child(el, 0), source);
+        if (key && strcmp(key, "prefix") == 0) {
+            return php_plain_string_value(a, ts_node_named_child(el, SKIP_ONE), source);
+        }
+    }
+    return NULL;
+}
+
 static const char *php_group_prefix_for_call(CBMArena *a, TSNode node, const char *source) {
-    const char *parts[PHP_PREFIX_PARTS_MAX];
+    const char *parts[PHP_PREFIX_PARTS_MAX] = {NULL};
     int part_count = 0;
     TSNode cur = ts_node_parent(node);
     for (int depth = 0; depth < PHP_GROUP_WALK_MAX && !ts_node_is_null(cur); depth++) {
@@ -1827,7 +2245,14 @@ static const char *php_group_prefix_for_call(CBMArena *a, TSNode node, const cha
                                         strcmp(ts_node_type(p), "scoped_call_expression") == 0)) {
                 TSNode gname = ts_node_child_by_field_name(p, TS_FIELD("name"));
                 char *gtxt = ts_node_is_null(gname) ? NULL : cbm_node_text(a, gname, source);
-                if (gtxt && strcmp(gtxt, "group") == 0) {
+                const char *array_prefix = gtxt && strcmp(gtxt, "group") == 0
+                                               ? php_group_array_prefix(a, p, source)
+                                               : NULL;
+                if (array_prefix) {
+                    if (part_count < PHP_PREFIX_PARTS_MAX) {
+                        parts[part_count++] = array_prefix; /* inner-first */
+                    }
+                } else if (gtxt && strcmp(gtxt, "group") == 0) {
                     /* Scan the receiver chain for prefix('...'). */
                     TSNode recv = ts_node_child_by_field_name(p, TS_FIELD("object"));
                     for (int hops = 0; hops < PHP_GROUP_WALK_MAX && !ts_node_is_null(recv);
@@ -1855,34 +2280,487 @@ static const char *php_group_prefix_for_call(CBMArena *a, TSNode node, const cha
         }
         cur = ts_node_parent(cur);
     }
-    if (part_count == 0) {
+    return route_prefix_compose(a, parts, part_count);
+}
+
+/* #686: compose Go router-group prefixes (Fiber, Gin, Echo: `g := app.Group("/admin")`
+ * then `g.Post("/x")`). Starting at the route call's receiver, follow:
+ *   - an identifier to the latest binding before the use (`:=`, `=`, `var`)
+ *     among the preceding statements of the enclosing blocks of the same
+ *     function (a re-bound variable uses the binding in effect at the call),
+ *   - a `recv.Group("<literal>", ...)` call to its literal prefix and receiver,
+ * until the root router (`fiber.New()`, `gin.Default()`, a parameter ...).
+ * A non-literal group prefix returns NULL: the route stays un-prefixed rather
+ * than carrying a guessed path. Groups passed across functions are not
+ * followed (parameters are roots). */
+enum { GO_GROUP_HOPS_MAX = 32 };
+
+static const char *go_string_literal_value(CBMArena *a, TSNode n, const char *source) {
+    const char *k = ts_node_type(n);
+    if (strcmp(k, "interpreted_string_literal") != 0 && strcmp(k, "raw_string_literal") != 0) {
         return NULL;
     }
-    /* parts[] is inner-first; compose outer-first. Ensure exactly one '/'
-     * between segments and a leading '/'. */
-    char buf[CBM_SZ_256];
-    size_t pos = 0;
-    for (int i = part_count - 1; i >= 0; i--) {
-        const char *seg = parts[i];
-        while (*seg == '/') {
-            seg++;
-        }
-        size_t sl = strlen(seg);
-        if (sl == 0) {
+    char *t = cbm_node_text(a, n, source);
+    size_t len = t ? strlen(t) : 0;
+    if (len < 2) {
+        return NULL;
+    }
+    t[len - 1] = '\0';
+    return t + 1;
+}
+
+/* 1 = `recv.Group("<lit>")` (receiver + literal written out), 0 = not a Group
+ * call, -1 = a Group call whose prefix is not a string literal. */
+static int go_group_call(CBMArena *a, TSNode expr, const char *source, TSNode *recv_out,
+                         const char **prefix_out) {
+    if (strcmp(ts_node_type(expr), "call_expression") != 0) {
+        return 0;
+    }
+    TSNode fn = ts_node_child_by_field_name(expr, TS_FIELD("function"));
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "selector_expression") != 0) {
+        return 0;
+    }
+    TSNode field = ts_node_child_by_field_name(fn, TS_FIELD("field"));
+    const char *ft = ts_node_is_null(field) ? NULL : cbm_node_text(a, field, source);
+    if (!ft || strcmp(ft, "Group") != 0) {
+        return 0;
+    }
+    *recv_out = ts_node_child_by_field_name(fn, TS_FIELD("operand"));
+    TSNode args = ts_node_child_by_field_name(expr, TS_FIELD("arguments"));
+    *prefix_out = NULL;
+    if (!ts_node_is_null(args) && ts_node_named_child_count(args) > 0) {
+        *prefix_out = go_string_literal_value(a, ts_node_named_child(args, 0), source);
+    }
+    return *prefix_out ? 1 : -1;
+}
+
+/* Value bound to `name` by one var_spec (`var a, b = x, y`), or a null node. */
+static TSNode go_var_spec_binding(CBMArena *a, TSNode spec, const char *name, const char *source) {
+    TSNode none = {0};
+    TSNode value = ts_node_child_by_field_name(spec, TS_FIELD("value"));
+    if (ts_node_is_null(value)) {
+        return none;
+    }
+    uint32_t idx = 0;
+    uint32_t nc = ts_node_named_child_count(spec);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_named_child(spec, i);
+        if (strcmp(ts_node_type(c), "identifier") != 0) {
             continue;
         }
-        if (pos + sl + 2 >= sizeof(buf)) {
-            return NULL; /* oversized — leave path un-prefixed */
+        const char *t = cbm_node_text(a, c, source);
+        if (t && strcmp(t, name) == 0) {
+            return idx < ts_node_named_child_count(value) ? ts_node_named_child(value, idx) : none;
         }
-        buf[pos++] = '/';
-        memcpy(buf + pos, seg, sl);
-        pos += sl;
-        while (pos > 1 && buf[pos - 1] == '/') {
-            pos--; /* strip trailing slash per segment */
+        idx++;
+    }
+    return none;
+}
+
+/* Value bound to `name` by statement `stmt`, or a null node. */
+static TSNode go_stmt_binding(CBMArena *a, TSNode stmt, const char *name, const char *source) {
+    TSNode none = {0};
+    const char *k = ts_node_type(stmt);
+    if (strcmp(k, "var_declaration") == 0 || strcmp(k, "var_spec_list") == 0) {
+        for (uint32_t i = ts_node_named_child_count(stmt); i > 0; i--) {
+            TSNode c = ts_node_named_child(stmt, i - 1);
+            TSNode v = strcmp(ts_node_type(c), "var_spec") == 0
+                           ? go_var_spec_binding(a, c, name, source)
+                           : go_stmt_binding(a, c, name, source);
+            if (!ts_node_is_null(v)) {
+                return v;
+            }
+        }
+        return none;
+    }
+    if (strcmp(k, "short_var_declaration") != 0 && strcmp(k, "assignment_statement") != 0) {
+        return none;
+    }
+    TSNode left = ts_node_child_by_field_name(stmt, TS_FIELD("left"));
+    TSNode right = ts_node_child_by_field_name(stmt, TS_FIELD("right"));
+    if (ts_node_is_null(left) || ts_node_is_null(right)) {
+        return none;
+    }
+    uint32_t nl = ts_node_named_child_count(left);
+    for (uint32_t i = 0; i < nl; i++) {
+        const char *t = cbm_node_text(a, ts_node_named_child(left, i), source);
+        if (t && strcmp(t, name) == 0) {
+            return i < ts_node_named_child_count(right) ? ts_node_named_child(right, i) : none;
         }
     }
-    buf[pos] = '\0';
-    return pos ? cbm_arena_strndup(a, buf, pos) : NULL;
+    return none;
+}
+
+static bool go_is_function_boundary(const char *k) {
+    return strcmp(k, "function_declaration") == 0 || strcmp(k, "method_declaration") == 0 ||
+           strcmp(k, "func_literal") == 0 || strcmp(k, "source_file") == 0;
+}
+
+/* A function of route registrations asks what each receiver is bound to, so one block's bindings
+ * are read once: every name each statement binds, by name and then in source order. A statement
+ * that names a variable but gives it no value has no row, as go_stmt_binding has no answer. */
+typedef struct {
+    const char *name;
+    uint32_t statement_start;
+    uint32_t order;
+    TSNode value;
+} go_binding_t;
+
+typedef struct {
+    const void *block;
+    go_binding_t *rows;
+    size_t count, capacity;
+} go_block_bindings_t;
+
+typedef struct {
+    go_block_bindings_t **slots;
+    size_t capacity, used;
+} go_bindings_table_t;
+
+static bool go_binding_add(CBMArena *a, go_block_bindings_t *block, TSNode statement,
+                           const char *name, const char *source) {
+    TSNode value = go_stmt_binding(a, statement, name, source);
+    if (ts_node_is_null(value)) {
+        return true;
+    }
+    if (block->count == block->capacity) {
+        size_t capacity = block->capacity ? block->capacity * 2 : 16;
+        go_binding_t *rows = cbm_arena_alloc(a, capacity * sizeof(*rows));
+        if (!rows) {
+            return false;
+        }
+        if (block->count) {
+            memcpy(rows, block->rows, block->count * sizeof(*rows));
+        }
+        block->rows = rows;
+        block->capacity = capacity;
+    }
+    block->rows[block->count] = (go_binding_t){.name = name,
+                                               .statement_start = ts_node_start_byte(statement),
+                                               .order = (uint32_t)block->count,
+                                               .value = value};
+    block->count++;
+    return true;
+}
+
+/* Every name a `var` statement declares, through its specs and their lists. */
+static bool go_var_names_add(CBMArena *a, go_block_bindings_t *block, TSNode statement, TSNode list,
+                             const char *source) {
+    uint32_t count = ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode child = ts_node_named_child(list, i);
+        const char *kind = ts_node_type(child);
+        if (strcmp(kind, "var_spec") == 0) {
+            uint32_t parts = ts_node_named_child_count(child);
+            for (uint32_t p = 0; p < parts; p++) {
+                TSNode part = ts_node_named_child(child, p);
+                const char *name = strcmp(ts_node_type(part), "identifier") == 0
+                                       ? cbm_node_text(a, part, source)
+                                       : NULL;
+                if (name && !go_binding_add(a, block, statement, name, source)) {
+                    return false;
+                }
+            }
+        } else if (strcmp(kind, "var_spec_list") == 0 &&
+                   !go_var_names_add(a, block, statement, child, source)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool go_statement_names_add(CBMArena *a, go_block_bindings_t *block, TSNode statement,
+                                   const char *source) {
+    const char *kind = ts_node_type(statement);
+    if (strcmp(kind, "var_declaration") == 0 || strcmp(kind, "var_spec_list") == 0) {
+        return go_var_names_add(a, block, statement, statement, source);
+    }
+    if (strcmp(kind, "short_var_declaration") != 0 && strcmp(kind, "assignment_statement") != 0) {
+        return true;
+    }
+    TSNode left = ts_node_child_by_field_name(statement, TS_FIELD("left"));
+    uint32_t count = ts_node_is_null(left) ? 0 : ts_node_named_child_count(left);
+    for (uint32_t i = 0; i < count; i++) {
+        const char *name = cbm_node_text(a, ts_node_named_child(left, i), source);
+        if (name && !go_binding_add(a, block, statement, name, source)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static int go_binding_order(const void *left, const void *right) {
+    const go_binding_t *a = left, *b = right;
+    int order = strcmp(a->name, b->name);
+    if (order) {
+        return order;
+    }
+    return a->order < b->order ? -1 : a->order > b->order;
+}
+
+static go_block_bindings_t *go_block_bindings_build(CBMArena *a, TSNode node, const char *source) {
+    go_block_bindings_t *block = cbm_arena_alloc(a, sizeof(*block));
+    if (!block) {
+        return NULL;
+    }
+    *block = (go_block_bindings_t){.block = node.id};
+    bool ok = true;
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        do {
+            TSNode statement = ts_tree_cursor_current_node(&cursor);
+            cbm_resolve_stats_add(CBM_RESOLVE_STAT_LOOKUP_PROBES, 1);
+            ok =
+                !ts_node_is_named(statement) || go_statement_names_add(a, block, statement, source);
+        } while (ok && ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    if (!ok) {
+        return NULL;
+    }
+    if (block->count > 1) {
+        qsort(block->rows, block->count, sizeof(*block->rows), go_binding_order);
+    }
+    return block;
+}
+
+static size_t go_block_hash(const void *id, size_t capacity) {
+    uint64_t value = (uint64_t)(uintptr_t)id >> 3;
+    value *= UINT64_C(0x9E3779B97F4A7C15);
+    return (size_t)(value ^ (value >> 29)) & (capacity - 1);
+}
+
+/* This block's bindings, read the first time anything in it asks. */
+static go_block_bindings_t *go_block_bindings_of(CBMExtractCtx *ctx, TSNode node) {
+    enum { GO_BLOCKS_FIRST = 16 };
+    CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+    go_bindings_table_t *table = ctx->go_block_bindings;
+    if (!table) {
+        table = cbm_arena_calloc(a, sizeof(*table));
+        go_block_bindings_t **slots =
+            table ? cbm_arena_calloc(a, GO_BLOCKS_FIRST * sizeof(*slots)) : NULL;
+        if (!slots) {
+            return NULL;
+        }
+        table->slots = slots;
+        table->capacity = GO_BLOCKS_FIRST;
+        ctx->go_block_bindings = table;
+    }
+    size_t at = go_block_hash(node.id, table->capacity);
+    while (table->slots[at]) {
+        if (table->slots[at]->block == node.id) {
+            return table->slots[at];
+        }
+        at = (at + 1) & (table->capacity - 1);
+    }
+    go_block_bindings_t *block = go_block_bindings_build(a, node, ctx->source);
+    if (!block) {
+        return NULL;
+    }
+    table->slots[at] = block;
+    table->used++;
+    if (table->used * 2 > table->capacity) {
+        size_t capacity = table->capacity * 2;
+        go_block_bindings_t **slots = cbm_arena_calloc(a, capacity * sizeof(*slots));
+        if (!slots) {
+            return NULL;
+        }
+        for (size_t i = 0; i < table->capacity; i++) {
+            if (table->slots[i]) {
+                size_t place = go_block_hash(table->slots[i]->block, capacity);
+                while (slots[place]) {
+                    place = (place + 1) & (capacity - 1);
+                }
+                slots[place] = table->slots[i];
+            }
+        }
+        table->slots = slots;
+        table->capacity = capacity;
+    }
+    return block;
+}
+
+/* The binding of `name` by the last statement in this block that starts before `before`. */
+static TSNode go_block_binding(const go_block_bindings_t *block, const char *name,
+                               uint32_t before) {
+    size_t low = 0, high = block->count;
+    while (low < high) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_LOOKUP_PROBES, 1);
+        size_t middle = low + (high - low) / 2;
+        const go_binding_t *row = &block->rows[middle];
+        int order = strcmp(row->name, name);
+        if (order < 0 || (order == 0 && row->statement_start < before)) {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    if (low == 0 || strcmp(block->rows[low - 1].name, name) != 0) {
+        return (TSNode){0};
+    }
+    return block->rows[low - 1].value;
+}
+
+/* Latest binding of `name` among the statements preceding `use` in its enclosing blocks, innermost
+ * block first; a null node when none. False when memory ran out and the answer is unknown. */
+static bool go_find_binding(CBMExtractCtx *ctx, TSNode use, const char *name, TSNode *binding) {
+    *binding = (TSNode){0};
+    TSNode child = use;
+    TSNode cur = ts_node_parent(use);
+    while (!ts_node_is_null(cur) && !go_is_function_boundary(ts_node_type(cur))) {
+        const char *k = ts_node_type(cur);
+        if (strcmp(k, "block") == 0 || strcmp(k, "statement_list") == 0) {
+            const go_block_bindings_t *block = go_block_bindings_of(ctx, cur);
+            if (!block) {
+                return false;
+            }
+            *binding = go_block_binding(block, name, ts_node_start_byte(child));
+            if (!ts_node_is_null(*binding)) {
+                return true;
+            }
+        }
+        child = cur;
+        cur = ts_node_parent(cur);
+    }
+    return true;
+}
+
+static const char *go_group_prefix_for_call(CBMExtractCtx *ctx, TSNode call) {
+    CBMArena *a = ctx->arena;
+    const char *source = ctx->source;
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "selector_expression") != 0) {
+        return NULL;
+    }
+    const char *parts[GO_GROUP_HOPS_MAX] = {NULL};
+    int part_count = 0;
+    TSNode recv = ts_node_child_by_field_name(fn, TS_FIELD("operand"));
+    for (int hop = 0; !ts_node_is_null(recv); hop++) {
+        if (hop >= GO_GROUP_HOPS_MAX) {
+            return NULL; /* chain too deep to trust: never a partial prefix */
+        }
+        const char *k = ts_node_type(recv);
+        if (strcmp(k, "parenthesized_expression") == 0 && ts_node_named_child_count(recv) > 0) {
+            recv = ts_node_named_child(recv, 0);
+            continue;
+        }
+        if (strcmp(k, "identifier") == 0) {
+            const char *name = cbm_node_text(a, recv, source);
+            TSNode bound = {0};
+            if (name && !go_find_binding(ctx, recv, name, &bound)) {
+                return NULL; /* never a partial prefix */
+            }
+            recv = bound;
+            continue; /* unbound (parameter, package var): root reached */
+        }
+        TSNode inner = {0};
+        const char *prefix = NULL;
+        int g = go_group_call(a, recv, source, &inner, &prefix);
+        if (g < 0) {
+            return NULL; /* dynamic prefix: do not guess */
+        }
+        if (g == 0) {
+            break; /* root router constructor or other expression */
+        }
+        parts[part_count++] = prefix; /* inner-first */
+        recv = inner;
+    }
+    return route_prefix_compose(a, parts, part_count);
+}
+
+/* Routes registered inside router groups must carry the composed path — the
+ * resolve passes only see the flat CBMCall, so the enclosing group chain can
+ * only be read here where the AST still exists. Laravel `prefix()->group()`
+ * closures (#952) and Go `x.Group("/p")` receivers (#686). Returns the route
+ * path to store (unchanged when no group prefix applies). */
+static const char *route_path_with_group_prefix(CBMExtractCtx *ctx, TSNode node,
+                                                const char *callee_name, const char *path) {
+    if (!path || path[0] != '/' || !callee_name ||
+        cbm_service_pattern_route_method(callee_name) == NULL) {
+        return path;
+    }
+    const char *gp = NULL;
+    if (ctx->language == CBM_LANG_PHP) {
+        gp = php_group_prefix_for_call(ctx->arena, node, ctx->source);
+    } else if (ctx->language == CBM_LANG_GO) {
+        gp = go_group_prefix_for_call(ctx, node);
+    }
+    return (gp && gp[0]) ? route_path_with_prefix(ctx->arena, gp, path) : path;
+}
+
+/* A Laravel route registrar receiver (#1146): the Route facade — also at the
+ * root of a registrar chain, Route::middleware('auth')->get(...) — or the
+ * $router instance route files are loaded with (RouteServiceProvider, Lumen).
+ * The same literal `Route` scope the #952 callee qualification accepts. */
+static bool php_is_laravel_registrar(CBMArena *a, TSNode call_node, const char *source) {
+    TSNode cur = call_node;
+    for (int hops = 0; hops < PHP_GROUP_WALK_MAX && !ts_node_is_null(cur); hops++) {
+        const char *kind = ts_node_type(cur);
+        if (strcmp(kind, "scoped_call_expression") == 0) {
+            TSNode scope = ts_node_child_by_field_name(cur, TS_FIELD("scope"));
+            const char *st = ts_node_is_null(scope) ? NULL : cbm_node_text(a, scope, source);
+            return st && strcmp(st, "Route") == 0;
+        }
+        if (strcmp(kind, "variable_name") == 0) {
+            const char *vt = cbm_node_text(a, cur, source);
+            return vt && strcmp(vt, "$router") == 0;
+        }
+        if (strcmp(kind, "member_call_expression") != 0) {
+            return false;
+        }
+        cur = ts_node_child_by_field_name(cur, TS_FIELD("object"));
+    }
+    return false;
+}
+
+/* Laravel accepts a route URI with or without its leading slash and trims
+ * '/' from both ends: Route::get('users', ...) serves /users, and '' is the
+ * group root. The route passes only mint a Route for a path that starts with
+ * '/', so give a recognised registration's literal URI its slash here, where
+ * the first argument is still at hand (#1146). Returns NULL — leave the call
+ * alone — for any other call, any non-literal URI, or one already slashed:
+ * `$request->get('name')`, `Cache::get('key')` and a collection's get('k')
+ * keep their argument. */
+static const char *php_laravel_route_uri(CBMArena *a, TSNode call_node, const char *source) {
+    static const char *const verbs[] = {"get", "post", "put", "patch", "delete", NULL};
+    TSNode mname = ts_node_child_by_field_name(call_node, TS_FIELD("name"));
+    const char *verb = ts_node_is_null(mname) ? NULL : cbm_node_text(a, mname, source);
+    bool is_verb = false;
+    for (int i = 0; verb && verbs[i] && !is_verb; i++) {
+        is_verb = strcmp(verb, verbs[i]) == 0;
+    }
+    if (!is_verb || !php_is_laravel_registrar(a, call_node, source)) {
+        return NULL;
+    }
+    TSNode arg0 = php_first_arg_value(call_node);
+    const char *uri = ts_node_is_null(arg0) ? NULL : php_plain_string_value(a, arg0, source);
+    if (!uri || uri[0] == '/') {
+        return NULL;
+    }
+    size_t len = strlen(uri);
+    while (len > 0 && uri[len - SKIP_ONE] == '/') {
+        len--;
+    }
+    return cbm_arena_sprintf(a, "/%.*s", (int)len, uri);
+}
+
+/* Is a Laravel registration's action (its last argument) a string — 'index'
+ * inside a Route::controller() group, 'UserController@show'? Such an action
+ * does not say which class owns the method, so resolving it could only guess a
+ * same-named function anywhere in the repo. */
+static bool php_route_action_is_string(TSNode call_node) {
+    TSNode args = ts_node_child_by_field_name(call_node, TS_FIELD("arguments"));
+    uint32_t nc = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+    if (nc < PAIR_LEN) {
+        return false;
+    }
+    TSNode action = ts_node_named_child(args, nc - SKIP_ONE);
+    if (strcmp(ts_node_type(action), "argument") == 0 &&
+        ts_node_named_child_count(action) == SKIP_ONE) {
+        action = ts_node_named_child(action, 0);
+    }
+    const char *kind = ts_node_type(action);
+    return strcmp(kind, "string") == 0 || strcmp(kind, "encapsed_string") == 0;
 }
 
 static bool is_nested_verilog_call_wrapper(CBMLanguage lang, TSNode node) {
@@ -1919,6 +2797,14 @@ static char *extract_callee_name(CBMArena *a, TSNode node, const char *source, C
         return extract_pkl_callee(a, node, source, ts_node_type(node));
     }
 
+    /* VB.NET: resolve here and return unconditionally, like Pkl. The generic
+     * constructor path would name `New System.Windows.Forms.Button()` after
+     * its misparsed `New System` prefix, and the first-identifier fallback
+     * would turn indexing into calls of anything. NULL means "not a call". */
+    if (lang == CBM_LANG_VISUALBASIC) {
+        return vb_callee(a, node, source, ts_node_type(node));
+    }
+
     // Helm / Go templates: resolve `include "x"` / `template "x"` to the
     // referenced named template so it links to the define'd Function (#338).
     if (lang == CBM_LANG_GOTEMPLATE) {
@@ -1939,11 +2825,15 @@ static char *extract_callee_name(CBMArena *a, TSNode node, const char *source, C
     // method is `new`.  The constructor body lives in `initialize`, so a callee
     // of "new" never resolves.  Redirect to the receiver type name so the call
     // links to the class/constructor like every other language's `new T()`.
+    // Scope-resolved receivers (`Admin::User.new`) get the same treatment —
+    // the callee carries the full constant path ("Admin::User"), whose bare
+    // leaf ("User") is what resolution joins on.
     if (lang == CBM_LANG_RUBY) {
         TSNode m = ts_node_child_by_field_name(node, TS_FIELD("method"));
         TSNode recv = ts_node_child_by_field_name(node, TS_FIELD("receiver"));
         if (!ts_node_is_null(m) && !ts_node_is_null(recv) &&
-            strcmp(ts_node_type(recv), "constant") == 0) {
+            (strcmp(ts_node_type(recv), "constant") == 0 ||
+             strcmp(ts_node_type(recv), "scope_resolution") == 0)) {
             char *mt = cbm_node_text(a, m, source);
             if (mt && strcmp(mt, "new") == 0) {
                 char *rt = cbm_node_text(a, recv, source);
@@ -1980,7 +2870,7 @@ static char *extract_callee_name(CBMArena *a, TSNode node, const char *source, C
     }
 
     // Try common field-based resolution first
-    char *name = extract_callee_from_fields(a, node, source);
+    char *name = extract_callee_from_fields(a, node, source, lang);
     if (name) {
         return name;
     }
@@ -2127,6 +3017,30 @@ static const char *python_iris_cls_callee(CBMExtractCtx *ctx, TSNode call_node) 
 
 // --- Unified handler: called once per node by the cursor walk ---
 
+/* Topic slots carry their literal identity even when a URL projection exists. */
+static bool is_topic_keyword(const char *key) {
+    static const char *keywords[] = {"topic",    "topic_id", "topic_name", "queue", "queue_name",
+                                     "queue_id", "subject",  "channel",    NULL};
+    for (int i = 0; key && keywords[i]; i++) {
+        if (strcmp(key, keywords[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Generic argument values stay raw. Only URL consumers may select the separate
+ * projection, and explicit topic slots never carry one. */
+static void fold_call_arg(CBMExtractCtx *ctx, TSNode node, CBMCallArg *ca) {
+    ca->value = cbm_url_fold_exact(ctx, node);
+    if (!is_topic_keyword(ca->keyword)) {
+        const char *url = cbm_url_fold_call_url(ctx, node);
+        if (url && (!ca->value || strcmp(url, ca->value) != 0)) {
+            ca->url_value = url;
+        }
+    }
+}
+
 // Process a keyword argument (keyword_argument or pair node).
 static void process_keyword_arg(CBMExtractCtx *ctx, TSNode arg_node, CBMCallArg *ca) {
     TSNode key_n = ts_node_child_by_field_name(arg_node, TS_FIELD("name"));
@@ -2139,6 +3053,11 @@ static void process_keyword_arg(CBMExtractCtx *ctx, TSNode arg_node, CBMCallArg 
     }
     if (!ts_node_is_null(val_n)) {
         ca->expr = cbm_node_text(ctx->arena, val_n, ctx->source);
+        /* Only a fully resolved fold is an exact value (#706, #1147). */
+        fold_call_arg(ctx, val_n, ca);
+        if (ca->value || is_folded_reference(ctx, ts_node_type(val_n))) {
+            return;
+        }
         if (strcmp(ts_node_type(val_n), "identifier") == 0 && ca->expr) {
             ca->value = lookup_string_constant(ctx, ca->expr);
         } else if (is_string_like(ts_node_type(val_n)) && ca->expr) {
@@ -2147,7 +3066,32 @@ static void process_keyword_arg(CBMExtractCtx *ctx, TSNode arg_node, CBMCallArg 
     }
 }
 
-static const char *extract_string_value(CBMExtractCtx *ctx, TSNode val_node);
+static TSNode swift_argument_value(TSNode arg);
+static const char *extract_string_value(CBMExtractCtx *ctx, TSNode val_node, bool url_context);
+
+/* Whether a call's callee is an HTTP client or a global fetch, which selects
+ * the URL projection of a folded argument (#706, #1147). The service-pattern
+ * scan is a linear strstr over every pattern, so it runs at most once per call
+ * and only when an argument reads the answer; computing it for every positional
+ * argument of every call made C# extraction 57 % slower. */
+typedef struct {
+    const char *callee_name;
+    int state; /* -1 not computed, 0 no, 1 yes */
+} url_context_t;
+
+static bool url_context_get(url_context_t *uc) {
+    if (uc->state < 0) {
+        uc->state = cbm_service_pattern_match(uc->callee_name) == CBM_SVC_HTTP ||
+                    cbm_service_pattern_is_global_fetch(uc->callee_name);
+    }
+    return uc->state == 1;
+}
+
+/* The URL context as the folding functions read it: outside the folding
+ * languages they return NULL whatever it is, so it is never computed there. */
+static bool url_context_for_fold(const CBMExtractCtx *ctx, url_context_t *uc) {
+    return cbm_url_fold_lang(ctx->language) && url_context_get(uc);
+}
 
 /* A JS/TS request-config object -- `http({url: `/users/${id}`, method: 'GET'})`,
  * `axios({url: '/orders'})`, the shape Orval and similar generators emit -- names
@@ -2173,7 +3117,8 @@ static bool config_object_callee_eligible(const CBMExtractCtx *ctx, const char *
     return !(clen >= glen && strcmp(callee_name + clen - glen, get_uri) == 0);
 }
 
-static const char *js_config_object_url(CBMExtractCtx *ctx, TSNode obj, const char *callee_name) {
+static const char *js_config_object_url(CBMExtractCtx *ctx, TSNode obj, const char *callee_name,
+                                        bool url_context) {
     if (strcmp(ts_node_type(obj), "object") != 0 ||
         !config_object_callee_eligible(ctx, callee_name)) {
         return NULL;
@@ -2191,7 +3136,144 @@ static const char *js_config_object_url(CBMExtractCtx *ctx, TSNode obj, const ch
         }
         const char *key = strip_quotes(ctx->arena, cbm_node_text(ctx->arena, key_n, ctx->source));
         if (key && strcmp(key, "url") == 0) {
-            return extract_string_value(ctx, val_n);
+            return extract_string_value(ctx, val_n, url_context);
+        }
+    }
+    return NULL;
+}
+
+/* Match a literal string slice case-insensitively against the 7 standard HTTP
+ * verbs and return the canonical uppercase static literal, or NULL. */
+static const char *canonical_http_method(const char *s, size_t len) {
+    static const char *const methods[] = {"GET",   "POST", "PUT",    "DELETE",
+                                          "PATCH", "HEAD", "OPTIONS"};
+    for (size_t i = 0; i < sizeof(methods) / sizeof(methods[0]); i++) {
+        const char *m = methods[i];
+        size_t mlen = strlen(m);
+        if (mlen != len) {
+            continue;
+        }
+        bool match = true;
+        for (size_t j = 0; j < mlen; j++) {
+            if (toupper((unsigned char)s[j]) != (unsigned char)m[j]) {
+                match = false;
+                break;
+            }
+        }
+        if (match) {
+            return m;
+        }
+    }
+    return NULL;
+}
+
+/* Extract a literal HTTP verb from a JS/TS string or interpolation-free
+ * template literal (unwrapping type-only TS wrappers like `'POST' as const`).
+ * Dynamic expressions and unknown verbs return NULL. */
+static const char *js_literal_http_method(const CBMExtractCtx *ctx, TSNode val_n) {
+    enum { WRAPPER_DEPTH_MAX = 4 };
+    for (int depth = 0; depth < WRAPPER_DEPTH_MAX && !ts_node_is_null(val_n); depth++) {
+        const char *vk = ts_node_type(val_n);
+        if (strcmp(vk, "parenthesized_expression") == 0 || strcmp(vk, "as_expression") == 0 ||
+            strcmp(vk, "satisfies_expression") == 0 || strcmp(vk, "non_null_expression") == 0) {
+            if (ts_node_named_child_count(val_n) == 0) {
+                return NULL;
+            }
+            val_n = ts_node_named_child(val_n, 0);
+            continue;
+        }
+        break;
+    }
+    if (ts_node_is_null(val_n)) {
+        return NULL;
+    }
+    const char *vk = ts_node_type(val_n);
+    if (strcmp(vk, "string") == 0) {
+        uint32_t start = ts_node_start_byte(val_n);
+        uint32_t end = ts_node_end_byte(val_n);
+        if (end <= start + CBM_QUOTE_PAIR || end > (uint32_t)ctx->source_len) {
+            return NULL;
+        }
+        char q = ctx->source[start];
+        if ((q != '\'' && q != '"') || ctx->source[end - SKIP_ONE] != q) {
+            return NULL;
+        }
+        return canonical_http_method(ctx->source + start + CBM_QUOTE_OFFSET,
+                                     (size_t)(end - start - CBM_QUOTE_PAIR));
+    }
+    if (strcmp(vk, "template_string") == 0) {
+        if (ts_node_named_child_count(val_n) != SKIP_ONE) {
+            return NULL;
+        }
+        TSNode frag = ts_node_named_child(val_n, 0);
+        if (strcmp(ts_node_type(frag), "string_fragment") != 0) {
+            return NULL;
+        }
+        uint32_t start = ts_node_start_byte(frag);
+        uint32_t end = ts_node_end_byte(frag);
+        if (end <= start || end > (uint32_t)ctx->source_len) {
+            return NULL;
+        }
+        return canonical_http_method(ctx->source + start, (size_t)(end - start));
+    }
+    return NULL;
+}
+
+/* Extract a literal HTTP verb from a JS/TS options/config object argument
+ * (`fetch(url, { method: 'POST' })`, `axios({ url: '/x', method: 'PUT' })`).
+ * Gated identically to `js_config_object_url`. Returns a static uppercase verb
+ * or NULL when absent, dynamic, or not one of the 7 standard HTTP methods. */
+static const char *js_config_object_method(const CBMExtractCtx *ctx, TSNode args,
+                                           const char *callee_name) {
+    if (!ctx->source || ctx->source_len <= 0 || !config_object_callee_eligible(ctx, callee_name)) {
+        return NULL;
+    }
+    uint32_t argc = ts_node_named_child_count(args);
+    for (uint32_t ai = 0; ai < argc; ai++) {
+        TSNode arg = ts_node_named_child(args, ai);
+        enum { OBJ_WRAPPER_MAX = 4 };
+        for (int depth = 0; depth < OBJ_WRAPPER_MAX && !ts_node_is_null(arg); depth++) {
+            const char *ak = ts_node_type(arg);
+            if (strcmp(ak, "parenthesized_expression") == 0 || strcmp(ak, "as_expression") == 0 ||
+                strcmp(ak, "satisfies_expression") == 0) {
+                if (ts_node_named_child_count(arg) == 0) {
+                    break;
+                }
+                arg = ts_node_named_child(arg, 0);
+                continue;
+            }
+            break;
+        }
+        if (ts_node_is_null(arg) || strcmp(ts_node_type(arg), "object") != 0) {
+            continue;
+        }
+        uint32_t n = ts_node_named_child_count(arg);
+        for (uint32_t i = 0; i < n; i++) {
+            TSNode pair = ts_node_named_child(arg, i);
+            if (strcmp(ts_node_type(pair), "pair") != 0) {
+                continue;
+            }
+            TSNode key_n = ts_node_child_by_field_name(pair, TS_FIELD("key"));
+            TSNode val_n = ts_node_child_by_field_name(pair, TS_FIELD("value"));
+            if (ts_node_is_null(key_n) || ts_node_is_null(val_n)) {
+                continue;
+            }
+            uint32_t ks = ts_node_start_byte(key_n);
+            uint32_t ke = ts_node_end_byte(key_n);
+            if (ke <= ks || ke > (uint32_t)ctx->source_len) {
+                continue;
+            }
+            const char *kp = ctx->source + ks;
+            size_t klen = (size_t)(ke - ks);
+            if (klen >= CBM_QUOTE_PAIR && (kp[0] == '\'' || kp[0] == '"') &&
+                kp[klen - SKIP_ONE] == kp[0]) {
+                kp += CBM_QUOTE_OFFSET;
+                klen -= CBM_QUOTE_PAIR;
+            }
+            static const char method_key[] = "method";
+            if (klen == sizeof(method_key) - SKIP_ONE && memcmp(kp, method_key, klen) == 0) {
+                return js_literal_http_method(ctx, val_n);
+            }
         }
     }
     return NULL;
@@ -2221,6 +3303,26 @@ static void extract_call_args(CBMExtractCtx *ctx, TSNode args, CBMCall *call) {
         CBMCallArg *ca = &call->args[call->arg_count];
         memset(ca, 0, sizeof(*ca));
 
+        if (ctx->language == CBM_LANG_SWIFT && strcmp(ak, "value_argument") == 0) {
+            TSNode first = ts_node_named_child(arg_node, 0);
+            if (!ts_node_is_null(first) &&
+                strcmp(ts_node_type(first), "value_argument_label") == 0) {
+                TSNode label = ts_node_named_child(first, 0);
+                if (ts_node_is_null(label)) {
+                    label = first;
+                }
+                ca->keyword = cbm_node_text(ctx->arena, label, ctx->source);
+                if (ca->keyword) {
+                    size_t n = strlen(ca->keyword);
+                    if (n > 0 && ca->keyword[n - SKIP_ONE] == ':') {
+                        ca->keyword = cbm_arena_strndup(ctx->arena, ca->keyword, n - SKIP_ONE);
+                    }
+                }
+            }
+            arg_node = swift_argument_value(arg_node);
+            ak = ts_node_type(arg_node);
+        }
+
         if (strcmp(ak, "keyword_argument") == 0 || strcmp(ak, "pair") == 0) {
             process_keyword_arg(ctx, arg_node, ca);
             ca->index = positional_idx++;
@@ -2231,6 +3333,14 @@ static void extract_call_args(CBMExtractCtx *ctx, TSNode args, CBMCall *call) {
         } else {
             ca->expr = cbm_node_text(ctx->arena, arg_node, ctx->source);
             ca->index = positional_idx++;
+            /* Python / JS / TS: a URL composed from module constants carries its
+             * folded value, but only when nothing leading stayed unresolved
+             * (#706, #1147); otherwise the long-standing handling below. */
+            fold_call_arg(ctx, arg_node, ca);
+            if (ca->value || is_folded_reference(ctx, ak)) {
+                call->arg_count++;
+                continue;
+            }
             if (is_string_like(ak) && ca->expr) {
                 ca->value = strip_quotes(ctx->arena, ca->expr);
             } else if (strcmp(ak, "template_string") == 0) {
@@ -2242,7 +3352,11 @@ static void extract_call_args(CBMExtractCtx *ctx, TSNode args, CBMCall *call) {
             } else if (strcmp(ak, "object") == 0) {
                 /* Request-config object: its `url` is what the arg-url
                  * heuristic reads for a local fetch wrapper (#2235). */
-                ca->value = js_config_object_url(ctx, arg_node, call->callee_name);
+                ca->value = js_config_object_url(ctx, arg_node, call->callee_name, false);
+                const char *url = js_config_object_url(ctx, arg_node, call->callee_name, true);
+                if (url && (!ca->value || strcmp(url, ca->value) != 0)) {
+                    ca->url_value = url;
+                }
             } else if (strcmp(ak, "call_expression") == 0) {
                 /* URL-builder helper call (issue #1009): resolve
                  * client(buildPath(id)) through the per-file builder map. */
@@ -2263,20 +3377,12 @@ static void extract_call_args(CBMExtractCtx *ctx, TSNode args, CBMCall *call) {
 static bool is_url_or_topic_keyword(const char *key) {
     static const char *url_keywords[] = {"url",        "endpoint", "path", "uri",
                                          "target_url", "base_url", NULL};
-    static const char *topic_keywords[] = {"topic",   "topic_id",   "topic_name",
-                                           "queue",   "queue_name", "queue_id",
-                                           "subject", "channel",    NULL};
     for (int i = 0; url_keywords[i]; i++) {
         if (strcmp(key, url_keywords[i]) == 0) {
             return true;
         }
     }
-    for (int i = 0; topic_keywords[i]; i++) {
-        if (strcmp(key, topic_keywords[i]) == 0) {
-            return true;
-        }
-    }
-    return false;
+    return is_topic_keyword(key);
 }
 
 // Check if a struct-field name identifies a queue/topic target.  Cloud SDKs pass
@@ -2298,8 +3404,13 @@ static bool is_queue_topic_field(const char *key) {
 }
 
 // Extract string value from a node (literal or constant reference).
-static const char *extract_string_value(CBMExtractCtx *ctx, TSNode val_node) {
+static const char *extract_string_value(CBMExtractCtx *ctx, TSNode val_node, bool url_context) {
     const char *vk = ts_node_type(val_node);
+    const char *folded =
+        url_context ? cbm_url_fold_call_url(ctx, val_node) : cbm_url_fold_call_raw(ctx, val_node);
+    if (folded || is_folded_reference(ctx, vk)) {
+        return folded;
+    }
     if (strcmp(vk, "template_string") == 0) {
         return cbm_template_string_text(ctx->arena, val_node, ctx->source);
     }
@@ -2370,7 +3481,7 @@ static const char *extract_composite_queue_field(CBMExtractCtx *ctx, TSNode node
         if (!is_queue_topic_field(key)) {
             continue;
         }
-        const char *resolved = extract_string_value(ctx, val_n);
+        const char *resolved = extract_string_value(ctx, val_n, false);
         if (resolved && resolved[0]) {
             return resolved;
         }
@@ -2385,7 +3496,7 @@ static const char *extract_composite_queue_field(CBMExtractCtx *ctx, TSNode node
 }
 
 // Try to extract URL/topic from a keyword_argument or pair node.
-static const char *extract_keyword_url(CBMExtractCtx *ctx, TSNode arg) {
+static const char *extract_keyword_url(CBMExtractCtx *ctx, TSNode arg, url_context_t *uc) {
     TSNode key_node = ts_node_child_by_field_name(arg, TS_FIELD("name"));
     TSNode val_node = ts_node_child_by_field_name(arg, TS_FIELD("value"));
     if (ts_node_is_null(key_node)) {
@@ -2398,7 +3509,8 @@ static const char *extract_keyword_url(CBMExtractCtx *ctx, TSNode arg) {
     if (!key || !is_url_or_topic_keyword(key)) {
         return NULL;
     }
-    return extract_string_value(ctx, val_node);
+    bool url_context = !is_topic_keyword(key) && url_context_for_fold(ctx, uc);
+    return extract_string_value(ctx, val_node, url_context);
 }
 
 // `prefixVar + "/route"` (Go's idiomatic configurable-base-path pattern):
@@ -2475,12 +3587,43 @@ static TSNode swift_unwrap_url_constructor(CBMExtractCtx *ctx, TSNode arg) {
     return swift_argument_value(ts_node_named_child(inner, 0));
 }
 
-static const char *extract_positional_url(CBMExtractCtx *ctx, TSNode arg, const char *ak) {
+/* `${BASE}/route` -- the JS/TS twin of #1249's `base + "/route"`. A template
+ * that opens with one substitution and continues with a literal path is a
+ * configurable base URL (`${process.env.BACKEND_URL}/wallet`), so the route is
+ * the literal path after it. Anything else (`${a}${b}`, `${BASE}/`, a template
+ * that opens with text) comes back unchanged: no path is fabricated (#2291). */
+static const char *template_path_after_base(TSNode tpl, const char *flat) {
+    if (ts_node_named_child_count(tpl) < PAIR_LEN ||
+        strcmp(ts_node_type(ts_node_named_child(tpl, 0)), "template_substitution") != 0) {
+        return flat;
+    }
+    const char *path = flat + PAIR_LEN; /* past the base's "{}" placeholder */
+    /* `${base}/${tail}` has no literal path to recover: "/{}" is not a route. */
+    return (path[0] == '/' && cbm_url_has_literal_path(path)) ? path : flat;
+}
+
+static const char *extract_positional_url(CBMExtractCtx *ctx, TSNode arg, const char *ak,
+                                          url_context_t *uc) {
+    /* Python / JS / TS: fold a URL composed from module constants (#706,
+     * #1147). A reference that folds to nothing usable stays unresolved; a
+     * template or concatenation falls back to the #1006 / #1249 / #2291
+     * handling below. */
+    const char *folded = url_context_for_fold(ctx, uc) ? cbm_url_fold_call_url(ctx, arg)
+                                                       : cbm_url_fold_call_raw(ctx, arg);
+    if (folded) {
+        return strip_and_validate_string_arg(ctx->arena, (char *)folded);
+    }
+    if (is_folded_reference(ctx, ak)) {
+        return NULL;
+    }
     /* JS/TS template literals: `/things/${id}` normalizes to "/things/{}" so the
      * client URL joins the server route's canonical placeholder (issue #1006). */
     if (strcmp(ak, "template_string") == 0) {
         const char *flat = cbm_template_string_text(ctx->arena, arg, ctx->source);
         if (flat) {
+            if (url_context_get(uc)) {
+                flat = template_path_after_base(arg, flat);
+            }
             return strip_and_validate_string_arg(ctx->arena, (char *)flat);
         }
     }
@@ -2506,9 +3649,43 @@ static const char *extract_positional_url(CBMExtractCtx *ctx, TSNode arg, const 
     return NULL;
 }
 
+/* sarama's NewConsumerGroup / NewConsumerGroupFromClient take a consumer group
+ * ID, never a topic (#2539). True for such a call on a package this file
+ * imports from a sarama module, under whatever name. A project package's
+ * function of the same name is another matter. */
+static bool go_consumer_group_id_call(const CBMExtractCtx *ctx, const char *callee) {
+    static const char *const names[] = {".NewConsumerGroup", ".NewConsumerGroupFromClient"};
+    if (ctx->language != CBM_LANG_GO || !callee) {
+        return false;
+    }
+    const char *dot = strchr(callee, '.');
+    if (!dot || strchr(dot + 1, '.')) {
+        return false;
+    }
+    bool named = false;
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        named = named || strcmp(dot, names[i]) == 0;
+    }
+    if (!named) {
+        return false;
+    }
+    size_t root_len = (size_t)(dot - callee);
+    const CBMImportArray *imports = &ctx->result->imports;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (imp->local_name && imp->module_path && strlen(imp->local_name) == root_len &&
+            strncmp(imp->local_name, callee, root_len) == 0 &&
+            strstr(imp->module_path, "sarama") != NULL) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // Extract URL/topic from keyword or positional args.
 static const char *extract_url_or_topic_arg(CBMExtractCtx *ctx, TSNode args,
                                             const char *callee_name) {
+    url_context_t uc = {callee_name, -1};
     uint32_t nc = ts_node_named_child_count(args);
     for (uint32_t ai = 0; ai < nc; ai++) {
         TSNode arg = ts_node_named_child(args, ai);
@@ -2529,7 +3706,7 @@ static const char *extract_url_or_topic_arg(CBMExtractCtx *ctx, TSNode args,
         const char *ak = ts_node_type(arg);
 
         if (strcmp(ak, "keyword_argument") == 0 || strcmp(ak, "pair") == 0) {
-            const char *val = extract_keyword_url(ctx, arg);
+            const char *val = extract_keyword_url(ctx, arg, &uc);
             if (val) {
                 return val;
             }
@@ -2538,7 +3715,8 @@ static const char *extract_url_or_topic_arg(CBMExtractCtx *ctx, TSNode args,
 
         /* JS/TS request-config object: `axios({url: '/orders'})` (#2235). */
         if (strcmp(ak, "object") == 0) {
-            const char *val = js_config_object_url(ctx, arg, callee_name);
+            const char *val =
+                js_config_object_url(ctx, arg, callee_name, url_context_for_fold(ctx, &uc));
             if (val) {
                 return val;
             }
@@ -2569,7 +3747,9 @@ static const char *extract_url_or_topic_arg(CBMExtractCtx *ctx, TSNode args,
         }
 
         if (ai < MAX_POSITIONAL_SCAN) {
-            const char *val = extract_positional_url(ctx, arg, ak);
+            /* Unknown/aliased callees keep raw text until service resolution.
+             * Relative HTTP candidates remain available in args[].url_value. */
+            const char *val = extract_positional_url(ctx, arg, ak, &uc);
             if (val) {
                 return val;
             }
@@ -2595,6 +3775,167 @@ static const char *normalize_string_handler(CBMArena *a, const char *raw) {
     return unq;
 }
 
+/* True for a PHP class/namespace name: identifier segments joined by '\'. */
+static bool php_is_class_path(const char *s) {
+    if (!s || !s[0]) {
+        return false;
+    }
+    for (; *s; s++) {
+        if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || (*s >= '0' && *s <= '9') ||
+              *s == '_' || *s == '\\')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Qualify a class name the way PHP resolves it: a leading '\' is already
+ * absolute; a first segment that a `use` clause imports (by alias or by last
+ * segment) is replaced by the imported name; anything else is relative to the
+ * file's namespace. Imports and the namespace are extracted before the call
+ * walk, so both are complete here. */
+static const char *php_qualify_class(CBMExtractCtx *ctx, const char *written) {
+    if (written[0] == '\\') {
+        return written + SKIP_ONE;
+    }
+    const char *sep = strchr(written, '\\');
+    size_t first_len = sep ? (size_t)(sep - written) : strlen(written);
+    const CBMImportArray *imps = &ctx->result->imports;
+    for (int i = 0; i < imps->count; i++) {
+        const CBMImport *imp = &imps->items[i];
+        const char *path = imp->module_path;
+        if (!imp->local_name || !path || strlen(imp->local_name) != first_len ||
+            strncmp(imp->local_name, written, first_len) != 0) {
+            continue;
+        }
+        path += path[0] == '\\' ? SKIP_ONE : 0;
+        if (php_is_class_path(path)) {
+            return cbm_arena_sprintf(ctx->arena, "%s%s", path, sep ? sep : "");
+        }
+    }
+    const char *ns = ctx->result->namespace_name;
+    return ns && ns[0] ? cbm_arena_sprintf(ctx->arena, "%s\\%s", ns, written) : written;
+}
+
+/* The fully-qualified class a PHP `X::class` expression names (`use` imports
+ * and the file namespace applied). NULL for any other expression, including
+ * `static::class` and `self::class`. */
+static const char *php_class_literal_fqn(CBMExtractCtx *ctx, TSNode node) {
+    if (strcmp(ts_node_type(node), "class_constant_access_expression") != 0 ||
+        ts_node_named_child_count(node) != PAIR_LEN) {
+        return NULL;
+    }
+    TSNode cls = ts_node_named_child(node, 0);
+    const char *ck = ts_node_type(cls);
+    const char *member =
+        cbm_node_text(ctx->arena, ts_node_named_child(node, SKIP_ONE), ctx->source);
+    if ((strcmp(ck, "name") != 0 && strcmp(ck, "qualified_name") != 0) || !member ||
+        strcmp(member, "class") != 0) {
+        return NULL;
+    }
+    const char *text = cbm_node_text(ctx->arena, cls, ctx->source);
+    return php_is_class_path(text) ? php_qualify_class(ctx, text) : NULL;
+}
+
+/* The value of a PHP array element written without a key; a null node for a
+ * keyed element (`'uses' => ...`) or anything else. */
+static TSNode php_unkeyed_element_value(TSNode elem) {
+    TSNode none = {0};
+    if (strcmp(ts_node_type(elem), "array_element_initializer") != 0 ||
+        ts_node_named_child_count(elem) != SKIP_ONE) {
+        return none;
+    }
+    return ts_node_named_child(elem, 0);
+}
+
+static bool php_is_identifier(const char *s) {
+    if (!s || !((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || *s == '_')) {
+        return false;
+    }
+    for (; *s; s++) {
+        if (!((*s >= 'a' && *s <= 'z') || (*s >= 'A' && *s <= 'Z') || (*s >= '0' && *s <= '9') ||
+              *s == '_')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* Laravel's class-based route handlers (#1146), as "Ns\Class::method":
+ *   [UserController::class, 'show']  -> App\Http\Controllers\UserController::show
+ *   GetCurrentUserController::class   -> App\...\GetCurrentUserController::__invoke
+ * with the class qualified through the file's `use` imports; the route passes
+ * place it on a method QN (cbm_registry_resolve_handler). NULL for any other
+ * expression. */
+static const char *php_class_route_handler(CBMExtractCtx *ctx, TSNode arg) {
+    const char *kind = ts_node_type(arg);
+    if (strcmp(kind, "class_constant_access_expression") == 0) {
+        const char *cls = php_class_literal_fqn(ctx, arg);
+        return cls ? cbm_arena_sprintf(ctx->arena, "%s::__invoke", cls) : NULL;
+    }
+    if (strcmp(kind, "array_creation_expression") != 0 ||
+        ts_node_named_child_count(arg) != PAIR_LEN) {
+        return NULL;
+    }
+    TSNode cls_node = php_unkeyed_element_value(ts_node_named_child(arg, 0));
+    TSNode method_node = php_unkeyed_element_value(ts_node_named_child(arg, SKIP_ONE));
+    if (ts_node_is_null(cls_node) || ts_node_is_null(method_node)) {
+        return NULL;
+    }
+    const char *cls = php_class_literal_fqn(ctx, cls_node);
+    const char *mk = ts_node_type(method_node);
+    if (!cls || (strcmp(mk, "string") != 0 && strcmp(mk, "encapsed_string") != 0)) {
+        return NULL;
+    }
+    const char *method =
+        strip_quotes(ctx->arena, cbm_node_text(ctx->arena, method_node, ctx->source));
+    return php_is_identifier(method) ? cbm_arena_sprintf(ctx->arena, "%s::%s", cls, method) : NULL;
+}
+
+/* axum's method-router constructors (axum::routing::get, ...). */
+static bool rust_is_axum_method_router(const char *name) {
+    static const char *const verbs[] = {"get",  "post",    "put",   "delete",  "patch",
+                                        "head", "options", "trace", "connect", "any"};
+    for (size_t i = 0; name && i < sizeof(verbs) / sizeof(verbs[0]); i++) {
+        if (strcmp(name, verbs[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* #2883: axum registers `.route("/p", get(handler))`, so the handler sits
+ * inside a method-router call. Returns that call's single bare-identifier
+ * argument, or NULL for any other call (a factory, a layer, a chained
+ * `get(a).post(b)`), which keeps those unbound rather than guessed. */
+static const char *rust_axum_route_handler(CBMExtractCtx *ctx, TSNode arg) {
+    if (strcmp(ts_node_type(arg), "call_expression") != 0) {
+        return NULL;
+    }
+    TSNode fn = ts_node_child_by_field_name(arg, TS_FIELD("function"));
+    TSNode inner = ts_node_child_by_field_name(arg, TS_FIELD("arguments"));
+    if (ts_node_is_null(fn) || ts_node_is_null(inner) || ts_node_named_child_count(inner) != 1) {
+        return NULL;
+    }
+    if (strcmp(ts_node_type(fn), "scoped_identifier") == 0) {
+        fn = ts_node_child_by_field_name(fn, TS_FIELD("name"));
+    }
+    if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "identifier") != 0 ||
+        !rust_is_axum_method_router(cbm_node_text(ctx->arena, fn, ctx->source))) {
+        return NULL;
+    }
+    TSNode handler = ts_node_named_child(inner, 0);
+    const char *hk = ts_node_type(handler);
+    return (strcmp(hk, "identifier") == 0 || strcmp(hk, "scoped_identifier") == 0)
+               ? cbm_node_text(ctx->arena, handler, ctx->source)
+               : NULL;
+}
+
+static bool is_comment_arg_kind(const char *kind) {
+    return kind && (strcmp(kind, "comment") == 0 || strcmp(kind, "line_comment") == 0 ||
+                    strcmp(kind, "block_comment") == 0);
+}
+
 static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
     /* The LAST eligible argument wins, and every argument is examined.
      * Express, Fastify, gin and Laravel all put middleware between the route
@@ -2604,13 +3945,45 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
      * middleware was written inline, because an arrow function matches none of
      * the kinds below. Nothing that follows a handler matches them either — an
      * options argument is an object node — so the last match is the handler. */
-    const char *handler = NULL;
     uint32_t nc = ts_node_named_child_count(args);
+    uint32_t non_comment_args = 0;
+    TSNode first_arg = {0};
+    TSNode second_arg = {0};
+    for (uint32_t ai = 0; ai < nc; ai++) {
+        TSNode child = ts_node_named_child(args, ai);
+        if (is_comment_arg_kind(ts_node_type(child))) {
+            continue;
+        }
+        if (non_comment_args == 0) {
+            first_arg = child;
+        } else if (non_comment_args == SKIP_ONE) {
+            second_arg = child;
+        }
+        non_comment_args++;
+    }
+    const char *handler = NULL;
     for (uint32_t ai = HANDLER_START_IDX; ai < nc; ai++) {
         TSNode arg2 = ts_node_named_child(args, ai);
+        if (is_comment_arg_kind(ts_node_type(arg2))) {
+            continue;
+        }
         /* PHP wraps each argument in an `argument` node — unwrap to the value. */
         if (strcmp(ts_node_type(arg2), "argument") == 0 && ts_node_named_child_count(arg2) > 0) {
             arg2 = ts_node_named_child(arg2, 0);
+        }
+        if (ctx->language == CBM_LANG_PHP) {
+            const char *class_handler = php_class_route_handler(ctx, arg2);
+            if (class_handler) {
+                handler = class_handler;
+                continue;
+            }
+        }
+        if (ctx->language == CBM_LANG_RUST) {
+            const char *axum_handler = rust_axum_route_handler(ctx, arg2);
+            if (axum_handler) {
+                handler = axum_handler;
+                continue;
+            }
         }
         const char *ak2 = ts_node_type(arg2);
         /* `name` = PHP bare identifier handler; string = Laravel string handler
@@ -2629,7 +4002,28 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
             }
         }
     }
-    return handler;
+    if (handler) {
+        return handler;
+    }
+    /* Go factory / wrapper fallback (#2883): only when a string-literal route
+     * path sits right after the verb and a single call sits alone in handler
+     * position (`g.GET("/accounts", adminAccountsList(d))`). Requiring the
+     * literal path only here keeps prefix-built plain-handler routes such as
+     * `r.HandleFunc(baseUrl+"/cart", svc.viewCartHandler)` intact while keeping
+     * non-route calls (`cli.Get(b.key+"/waiters", WithPrefix())`) and multi-call
+     * Echo routes (`e.GET("/u", listUsers(d), mw.Logger())`) out. */
+    if (ctx->language == CBM_LANG_GO && non_comment_args == PAIR_LEN &&
+        !ts_node_is_null(first_arg) && is_string_like(ts_node_type(first_arg)) &&
+        !ts_node_is_null(second_arg) && strcmp(ts_node_type(second_arg), "call_expression") == 0) {
+        TSNode fn = ts_node_child_by_field_name(second_arg, TS_FIELD("function"));
+        if (!ts_node_is_null(fn)) {
+            const char *fk = ts_node_type(fn);
+            if (strcmp(fk, "identifier") == 0 || strcmp(fk, "selector_expression") == 0) {
+                return cbm_node_text(ctx->arena, fn, ctx->source);
+            }
+        }
+    }
+    return NULL;
 }
 
 // Extract JSX component refs (uppercase tags) as CALLS edges.
@@ -3237,7 +4631,9 @@ static bool python_receiver_is_exempt(CBMExtractCtx *ctx, TSNode receiver) {
      * number (tens), never the corpus, so this stays O(file), not O(corpus). */
     for (int i = 0; i < ctx->result->imports.count; i++) {
         const char *local_name = ctx->result->imports.items[i].local_name;
-        if (local_name && strcmp(local_name, name) == 0) {
+        /* A def's own import (#2285) binds no root elsewhere in the file. */
+        if (local_name && !ctx->result->imports.items[i].function_scope &&
+            strcmp(local_name, name) == 0) {
             return true;
         }
     }
@@ -3292,7 +4688,7 @@ static const char *resolve_objectscript_callee(CBMExtractCtx *ctx, TSNode node, 
     }
 
     const char *kind = ts_node_type(node);
-    if ((!callee || !callee[0]) && strcmp(kind, "method_call") == 0) {
+    if ((!callee || !callee[0]) && cbm_objectscript_is_instance_call(node)) {
         callee =
             resolve_objectscript_instance_call(ctx->arena, node, ctx->source, &state->os_type_map);
     }
@@ -3357,11 +4753,85 @@ static TSNode objectscript_call_args(TSNode node) {
  * instead. A trailing closure has a call_suffix with no value_arguments, which
  * returns a null node and leaves the call without a string argument, as before. */
 static TSNode swift_call_args(TSNode node) {
+    node = swift_call_base(node);
     TSNode suffix = cbm_find_child_by_kind(node, "call_suffix");
     if (ts_node_is_null(suffix)) {
         return (TSNode){0};
     }
     return cbm_find_child_by_kind(suffix, "value_arguments");
+}
+
+/* Store one bounded trailing-closure label; closure zero is unlabelled. */
+static void swift_store_trailing_label(CBMExtractCtx *ctx, CBMCall *call, uint32_t index,
+                                       const char *label, bool has_label) {
+    if (index == 0) {
+        call->has_trailing_closure = true;
+        return;
+    }
+    if (index >= CBM_MAX_TRAILING_CLOSURES) {
+        call->trailing_closure_truncated = true;
+        return;
+    }
+    if (!call->trailing_closure_labels) {
+        size_t bytes = CBM_MAX_TRAILING_CLOSURES * sizeof(char *);
+        call->trailing_closure_labels = cbm_arena_calloc(ctx->arena, bytes);
+    }
+    if (!call->trailing_closure_labels) {
+        call->trailing_closure_truncated = true;
+        return;
+    }
+    call->trailing_closure_labels[index] = label;
+    if (has_label && !label) {
+        call->trailing_closure_truncated = true;
+    }
+}
+
+/* Swift records trailing closures on the call_suffix: the hidden
+ * _fn_call_lambda_arguments rule inlines to
+ * `lambda_literal (simple_identifier ':')*`, so every closure literal, and the
+ * label that precedes all but the first, sit flat among the suffix's children
+ * (after an optional value_arguments). Each lambda_literal is a trailing
+ * closure; a simple_identifier directly before a closure is that closure's
+ * label. Closure 0 is always unlabelled. More closures than the bounded
+ * storage marks the call truncated so the overload matcher fails closed. */
+static void swift_capture_trailing_closures(CBMExtractCtx *ctx, TSNode call_node, TSNode suffix,
+                                            CBMCall *call) {
+    if (ts_node_has_error(call_node)) {
+        call->trailing_closure_truncated = true;
+    }
+    uint32_t children = ts_node_child_count(suffix) + ts_node_child_count(call_node);
+    uint32_t closures = 0;
+    const char *pending_label = NULL;
+    bool has_pending_label = false;
+    for (uint32_t i = 0; i < children; i++) {
+        uint32_t suffix_children = ts_node_child_count(suffix);
+        TSNode child = i < suffix_children ? ts_node_child(suffix, i)
+                                           : ts_node_child(call_node, i - suffix_children);
+        if (i >= suffix_children && ts_node_start_byte(child) < ts_node_end_byte(suffix)) {
+            continue;
+        }
+        const char *kind = ts_node_type(child);
+        if (ts_node_is_missing(child) || ts_node_has_error(child)) {
+            call->trailing_closure_truncated = true;
+        }
+        if (strcmp(kind, "lambda_literal") == 0) {
+            swift_store_trailing_label(ctx, call, closures, pending_label, has_pending_label);
+            closures++;
+            pending_label = NULL;
+            has_pending_label = false;
+        } else if (strcmp(kind, "simple_identifier") == 0) {
+            if (has_pending_label) {
+                call->trailing_closure_truncated = true;
+            }
+            pending_label = cbm_node_text(ctx->arena, child, ctx->source);
+            has_pending_label = true;
+        }
+    }
+    if (has_pending_label) {
+        call->trailing_closure_truncated = true;
+    }
+    call->trailing_closure_count =
+        (uint8_t)(closures > CBM_MAX_TRAILING_CLOSURES ? CBM_MAX_TRAILING_CLOSURES : closures);
 }
 
 static bool node_has_token(TSNode node, const char *token) {
@@ -3453,43 +4923,48 @@ static TSNode primary_callee_expr(TSNode node) {
 }
 
 static TSNode terminal_callee_leaf(const CBMExtractCtx *ctx, TSNode expr) {
-    if (ts_node_is_null(expr) || is_dynamic_callee_expr(ctx, expr)) {
-        return (TSNode){0};
-    }
-
     static const char *const terminal_fields[] = {"property", "field", "attribute",
                                                   "method",   "name",  NULL};
-    TSNode terminal = first_present_field(expr, terminal_fields);
-    if (!ts_node_is_null(terminal)) {
-        if (is_dynamic_callee_expr(ctx, expr)) {
+    // Each step either returns or moves `expr` to the child the search goes
+    // on in. Recursing for that step cost one stack frame per wrapper level of
+    // the callee — `((((f))))(...)`, or the head of a curried application —
+    // so stack use followed the nesting depth of the indexed file and a deep
+    // enough callee ran the worker thread out of stack. The loop visits the
+    // same nodes in the same order.
+    for (;;) {
+        if (ts_node_is_null(expr) || is_dynamic_callee_expr(ctx, expr)) {
             return (TSNode){0};
         }
-        return terminal_callee_leaf(ctx, terminal);
-    }
 
-    const char *kind = ts_node_type(expr);
-    if (strcmp(kind, "identifier") == 0 || strcmp(kind, "simple_identifier") == 0 ||
-        strcmp(kind, "type_identifier") == 0 || strcmp(kind, "field_identifier") == 0 ||
-        strcmp(kind, "property_identifier") == 0 || strcmp(kind, "name") == 0 ||
-        strcmp(kind, "variable_name") == 0 || strcmp(kind, "attribute") == 0 ||
-        strcmp(kind, "symbol") == 0 || strcmp(kind, "sym_lit") == 0 ||
-        strcmp(kind, "user_symbol") == 0) {
-        return expr;
-    }
+        TSNode terminal = first_present_field(expr, terminal_fields);
+        if (!ts_node_is_null(terminal)) {
+            expr = terminal;
+            continue;
+        }
 
-    // Known wrappers keep their static terminal in one of their named children.
-    // Prefer the last child for qualified/member/navigation forms and the first
-    // for transparent parentheses and generic wrappers whose name field was not
-    // exposed by the grammar.
-    uint32_t count = ts_node_named_child_count(expr);
-    if (count == 0) {
-        return (TSNode){0};
+        const char *kind = ts_node_type(expr);
+        if (strcmp(kind, "identifier") == 0 || strcmp(kind, "simple_identifier") == 0 ||
+            strcmp(kind, "type_identifier") == 0 || strcmp(kind, "field_identifier") == 0 ||
+            strcmp(kind, "property_identifier") == 0 || strcmp(kind, "name") == 0 ||
+            strcmp(kind, "variable_name") == 0 || strcmp(kind, "attribute") == 0 ||
+            strcmp(kind, "symbol") == 0 || strcmp(kind, "sym_lit") == 0 ||
+            strcmp(kind, "user_symbol") == 0) {
+            return expr;
+        }
+
+        // Known wrappers keep their static terminal in one of their named
+        // children. Prefer the last child for qualified/member/navigation forms
+        // and the first for transparent parentheses and generic wrappers whose
+        // name field was not exposed by the grammar.
+        uint32_t count = ts_node_named_child_count(expr);
+        if (count == 0) {
+            return (TSNode){0};
+        }
+        bool terminal_is_last = strstr(kind, "qualified") || strstr(kind, "scoped") ||
+                                strstr(kind, "member") || strstr(kind, "selector") ||
+                                strstr(kind, "navigation") || strstr(kind, "field_expression");
+        expr = ts_node_named_child(expr, terminal_is_last ? count - 1 : 0);
     }
-    bool terminal_is_last = strstr(kind, "qualified") || strstr(kind, "scoped") ||
-                            strstr(kind, "member") || strstr(kind, "selector") ||
-                            strstr(kind, "navigation") || strstr(kind, "field_expression");
-    TSNode child = ts_node_named_child(expr, terminal_is_last ? count - 1 : 0);
-    return terminal_callee_leaf(ctx, child);
 }
 
 typedef struct {
@@ -3554,12 +5029,12 @@ static TSNode objectscript_callee_expr(TSNode node) {
     if (strcmp(kind, "class_method_call") == 0) {
         return cbm_find_child_by_kind(node, "method_name");
     }
-    if (strcmp(kind, "method_call") == 0 || strcmp(kind, "relative_dot_method") == 0) {
+    if (cbm_objectscript_is_instance_call(node) || strcmp(kind, "relative_dot_method") == 0) {
         TSNode oref = cbm_find_child_by_kind(node, "oref_method");
         return ts_node_is_null(oref) ? (TSNode){0} : cbm_find_child_by_kind(oref, "method_name");
     }
     if (strcmp(kind, "extrinsic_function") == 0 || strcmp(kind, "routine_tag_call") == 0) {
-        return cbm_find_child_by_kind(node, "line_ref");
+        return objectscript_routine_callee_container(node);
     }
     return (TSNode){0};
 }
@@ -3580,7 +5055,7 @@ static TSNode objectscript_callee_leaf(TSNode expr) {
     return (TSNode){0};
 }
 
-static TSNode language_specific_callee_expr(CBMLanguage language, TSNode node) {
+static TSNode language_specific_callee_expr(CBMLanguage language, TSNode node, const char *source) {
     const char *kind = ts_node_type(node);
 
     if (is_objectscript_language(language)) {
@@ -3595,10 +5070,7 @@ static TSNode language_specific_callee_expr(CBMLanguage language, TSNode node) {
 
     if (language == CBM_LANG_DART) {
         if (strcmp(kind, "selector") == 0) {
-            TSNode previous = ts_node_prev_named_sibling(node);
-            return !ts_node_is_null(previous) && strcmp(ts_node_type(previous), "identifier") == 0
-                       ? previous
-                       : (TSNode){0};
+            return dart_invoked_identifier(node, source);
         }
         if (strcmp(kind, "new_expression") == 0) {
             return primary_callee_expr(node);
@@ -3740,6 +5212,70 @@ static TSNode language_specific_callee_leaf(CBMLanguage language, TSNode expr,
     return terminal_callee_leaf(ctx, expr);
 }
 
+/* `Base.init` for a `super.init(...)` call: Base is the first entry of the
+ * enclosing class's inheritance clause, where Swift requires the superclass to
+ * stand. The class node is carried by the walk, so no ancestor climb. NULL (no
+ * call) outside a class, without a clause, or when the entry does not read as
+ * a plain type name -- a lower-case or attributed root would pass the
+ * registry's receiver-chain check and bind by short name, which is the false
+ * edge this exists to prevent. */
+static const char *swift_superclass_init_callee(CBMExtractCtx *ctx, const WalkState *state) {
+    TSNode cls = state ? state->enclosing_class_node : (TSNode){0};
+    if (ts_node_is_null(cls) || strcmp(ts_node_type(cls), "class_declaration") != 0) {
+        return NULL;
+    }
+    TSNode spec = cbm_find_child_by_kind(cls, "inheritance_specifier");
+    char *base = ts_node_is_null(spec) ? NULL : cbm_node_text(ctx->arena, spec, ctx->source);
+    if (!base || base[0] < 'A' || base[0] > 'Z') {
+        return NULL;
+    }
+    size_t len = strcspn(base, "<"); /* Base<T> names Base */
+    for (size_t i = 0; i < len; i++) {
+        if (!isalnum((unsigned char)base[i]) && base[i] != '_' && base[i] != '.') {
+            return NULL;
+        }
+    }
+    base[len] = '\0';
+    return cbm_arena_sprintf(ctx->arena, "%s.init", base);
+}
+
+/* True for a Swift initializer callee `T.init` (T non-empty). */
+static bool swift_callee_is_initializer(const char *callee) {
+    static const char suffix[] = ".init";
+    size_t n = callee ? strlen(callee) : 0;
+    return n > sizeof(suffix) - SKIP_ONE &&
+           strcmp(callee + n - (sizeof(suffix) - SKIP_ONE), suffix) == 0;
+}
+
+/* Swift initializer delegation (#2379). `super.init(...)` and `self.init(...)`
+ * name no type, and a lower-case receiver passes the registry's receiver-chain
+ * check, so a short-name match binds them to whichever project `init` is
+ * nearest: a nested type's, a sibling type's, or the caller's own. On
+ * Alamofire all 8 such edges were false.
+ *
+ * `super.init` is rewritten to name the superclass (`Base.init`), so the
+ * qualified strategies place it on the project's Base.init. When Base is not
+ * in the project (UIViewController, NSObject) nothing places it, and the
+ * initializer guard in handle_calls keeps a short-name guess from doing so.
+ *
+ * `self.init` delegates to another initializer of the caller's own type.
+ * Keep #2395's no-edge policy until overload-aware delegation is addressed
+ * separately; the delegated initializer can live outside the project
+ * (`extension Notification { init(...) { self.init(...) } }` calls Foundation's). */
+static const char *resolve_swift_delegating_init(CBMExtractCtx *ctx, const WalkState *state,
+                                                 const char *callee) {
+    if (ctx->language != CBM_LANG_SWIFT || !callee) {
+        return callee;
+    }
+    if (strcmp(callee, "self.init") == 0) {
+        return NULL;
+    }
+    if (strcmp(callee, "super.init") == 0) {
+        return swift_superclass_init_callee(ctx, state);
+    }
+    return callee;
+}
+
 // Produce the textual callee and the AST occurrence from one operation. The
 // generic fallback retains the former field/terminal behavior, while grammars
 // whose extractor uses a sibling, a special field, or a synthetic literal are
@@ -3750,6 +5286,7 @@ static CBMPrimaryCalleeSelection select_primary_callee(CBMExtractCtx *ctx, TSNod
     CBMPrimaryCalleeSelection selection = {0};
     selection.name = extract_callee_name(ctx->arena, node, ctx->source, ctx->language);
     selection.name = resolve_objectscript_callee(ctx, node, state, selection.name);
+    selection.name = resolve_swift_delegating_init(ctx, state, selection.name);
     if (!selection.name || !selection.name[0]) {
         return selection;
     }
@@ -3761,7 +5298,8 @@ static CBMPrimaryCalleeSelection select_primary_callee(CBMExtractCtx *ctx, TSNod
         return selection;
     }
 
-    selection.expr = language_specific_callee_expr(ctx->language, node);
+    TSNode callee_node = ctx->language == CBM_LANG_SWIFT ? swift_call_base(node) : node;
+    selection.expr = language_specific_callee_expr(ctx->language, callee_node, ctx->source);
     selection.expr = unwrap_await_callee(selection.expr);
     if (is_dynamic_callee_expr(ctx, selection.expr)) {
         selection.expr = (TSNode){0};
@@ -3880,22 +5418,64 @@ static CBMInvocationDescriptor describe_emitted_primary_call(
     return descriptor;
 }
 
+/* #1128: the node that roots a JS/TS member receiver (`a` in `a.b.c()`). The
+ * walk is over this one callee's own member chain, so it stays linear in the
+ * file; a chain rooted in a call result stops at that call. */
+static TSNode js_receiver_root(TSNode obj) {
+    while (!ts_node_is_null(obj) && strcmp(ts_node_type(obj), "member_expression") == 0) {
+        obj = ts_node_child_by_field_name(obj, TS_FIELD("object"));
+    }
+    return obj;
+}
+
+const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const char *name,
+                                uint32_t at) {
+    for (int i = state->ns_alias_count - 1; name && i >= 0; i--) {
+        size_t n = strlen(state->ns_alias_names[i]);
+        if (at < state->ns_alias_scope_end[i] && strncmp(name, state->ns_alias_names[i], n) == 0 &&
+            (name[n] == '\0' || (name[n] == ':' && name[n + 1] == ':'))) {
+            return cbm_arena_sprintf(arena, "%s%s", state->ns_alias_targets[i], name + n);
+        }
+    }
+    return name;
+}
+
 CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                      WalkState *state) {
     CBMInvocationDescriptor invocation = {0};
+    if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+        state->ns_alias_count < CBM_NS_ALIAS_MAX &&
+        strcmp(ts_node_type(node), "namespace_alias_definition") == 0 &&
+        ts_node_named_child_count(node) >= 2) {
+        char *alias = cbm_node_text(ctx->arena, ts_node_named_child(node, 0), ctx->source);
+        char *target = cbm_node_text(ctx->arena,
+                                     ts_node_named_child(node, ts_node_named_child_count(node) - 1),
+                                     ctx->source);
+        if (alias && alias[0] && target && target[0]) {
+            TSNode scope = ts_node_parent(node);
+            state->ns_alias_names[state->ns_alias_count] = alias;
+            state->ns_alias_targets[state->ns_alias_count] =
+                cbm_ns_alias_expand(state, ctx->arena, target, ts_node_start_byte(node));
+            state->ns_alias_scope_end[state->ns_alias_count] =
+                ts_node_is_null(scope) ? UINT32_MAX : ts_node_end_byte(scope);
+            state->ns_alias_count++;
+        }
+    }
     bool callable_reference = is_callable_reference_value(ctx->language, node);
     if (callable_reference) {
         invocation = describe_callable_reference(ctx, node);
     }
 
     if (!callable_reference && spec->call_node_types && spec->call_node_types[0] &&
-        cbm_kind_in_set(node, spec->call_node_types)) {
+        cbm_is_call_site(ctx->language, node, spec->call_node_types)) {
         CBMPrimaryCalleeSelection callee = select_primary_callee(ctx, node, state);
         // Keyword-filter callees, but keep builtins we mint a node for (len, str,
         // ...) so the LSP-resolved builtin call still forms a CALLS edge.
         if (primary_callee_name_is_allowed(ctx, &callee)) {
             CBMCall call = {0};
             call.callee_name = callee.name;
+            call.callee_name =
+                cbm_ns_alias_expand(state, ctx->arena, call.callee_name, ts_node_start_byte(node));
             call.enclosing_func_qn = state->enclosing_func_qn;
             call.loop_depth = state->loop_depth;     // enclosing loop nesting at this call
             call.branch_depth = state->branch_depth; // enclosing branch nesting at this call
@@ -3951,9 +5531,39 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                         const char *ok = ts_node_type(obj);
                         if (strcmp(ok, "this") != 0 && strcmp(ok, "super") != 0) {
                             call.is_method = true;
+                            call.receiver_is_amd_dependency =
+                                cbm_walk_amd_dependency_binds(ctx, state, js_receiver_root(obj));
                         }
                     }
                 }
+            }
+            // Go receiver-aware guard (same direction as the TS/JS flag above).
+            // Flag a selector call x.foo(). The Go AST cannot separate a method
+            // call on a value from a package-qualified call — but every selector
+            // call the Go LSP or the import/qualified registry strategies CAN
+            // place never reaches the weak short-name guards, so the flag only
+            // bites on unresolvable receivers (`f.Close()` on an os.File,
+            // `sha256.New()` behind an unindexed import), where a project-wide
+            // short-name match fabricates an edge to an unrelated project
+            // symbol sharing the name. Bare calls (helper()) keep
+            // is_method=false and resolve same-module/import paths as before.
+            if (ctx->language == CBM_LANG_GO &&
+                strcmp(ts_node_type(node), "call_expression") == 0) {
+                TSNode gofn = ts_node_child_by_field_name(node, TS_FIELD("function"));
+                if (!ts_node_is_null(gofn) &&
+                    strcmp(ts_node_type(gofn), "selector_expression") == 0) {
+                    call.is_method = true;
+                }
+            }
+            // Swift initializer guard (#2379; same direction). Flag `T.init(...)`,
+            // as written or as a rewritten super.init. Nearly every type has an
+            // `init`, so a short-name match onto one is a guess: with a project
+            // module imported, `UIViewController.init` bound an unrelated
+            // project initializer. The registry's qualified / same-module /
+            // import strategies still place T.init when T is a project type.
+            // No other Swift call carries the flag.
+            if (ctx->language == CBM_LANG_SWIFT && swift_callee_is_initializer(call.callee_name)) {
+                call.is_method = true;
             }
 
             TSNode args = ts_node_child_by_field_name(node, TS_FIELD("arguments"));
@@ -3981,27 +5591,53 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             if (ts_node_is_null(args) && ctx->language == CBM_LANG_SWIFT) {
                 args = swift_call_args(node);
             }
-            if (!ts_node_is_null(args)) {
-                call.first_string_arg = extract_url_or_topic_arg(ctx, args, call.callee_name);
-                /* #952: routes registered inside Laravel `prefix()->group()`
-                 * closures must carry the composed path — the resolve passes
-                 * only see the flat CBMCall, so the enclosing chain can only
-                 * be read here where the AST still exists. */
-                if (ctx->language == CBM_LANG_PHP && call.first_string_arg &&
-                    call.first_string_arg[0] == '/' && call.callee_name &&
-                    cbm_service_pattern_route_method(call.callee_name) != NULL) {
-                    const char *gp = php_group_prefix_for_call(ctx->arena, node, ctx->source);
-                    if (gp && gp[0]) {
-                        const char *rel = call.first_string_arg;
-                        while (*rel == '/') {
-                            rel++;
-                        }
-                        call.first_string_arg =
-                            rel[0] ? cbm_arena_sprintf(ctx->arena, "%s/%s", gp, rel)
-                                   : cbm_arena_strndup(ctx->arena, gp, strlen(gp));
+            if (ctx->language == CBM_LANG_SWIFT) {
+                TSNode suffix = cbm_find_child_by_kind(node, "call_suffix");
+                if (!ts_node_is_null(suffix)) {
+                    swift_capture_trailing_closures(ctx, node, suffix, &call);
+                }
+                uint32_t value_arg_count = 0;
+                if (!ts_node_is_null(args)) {
+                    uint32_t named_count = ts_node_named_child_count(args);
+                    for (uint32_t ai = 0; ai < named_count; ai++) {
+                        TSNode arg = ts_node_named_child(args, ai);
+                        value_arg_count += strcmp(ts_node_type(arg), "value_argument") == 0;
                     }
                 }
-                if (call.first_string_arg && call.first_string_arg[0] == '/') {
+                if (value_arg_count > CBM_MAX_CALL_ARGS) {
+                    call.args_truncated = true;
+                }
+            }
+            if (!ts_node_is_null(args)) {
+                call.first_string_arg = go_consumer_group_id_call(ctx, call.callee_name)
+                                            ? NULL
+                                            : extract_url_or_topic_arg(ctx, args, call.callee_name);
+                if (call.first_string_arg) {
+                    call.http_method = js_config_object_method(ctx, args, call.callee_name);
+                }
+                /* #1146: a Laravel registration's slashless URI ('users', '')
+                 * becomes '/users' / '/' so it mints and composes below. */
+                const char *laravel_uri = NULL;
+                if (ctx->language == CBM_LANG_PHP && call.callee_name &&
+                    cbm_service_pattern_route_method(call.callee_name) != NULL) {
+                    laravel_uri = php_laravel_route_uri(ctx->arena, node, ctx->source);
+                    if (laravel_uri) {
+                        call.first_string_arg = laravel_uri;
+                    }
+                }
+                /* Laravel prefix()->group() (#952) and Go x.Group("/p") (#686). */
+                call.first_string_arg = route_path_with_group_prefix(ctx, node, call.callee_name,
+                                                                     call.first_string_arg);
+                /* A slashless registration's string action would only be
+                 * guessed at (#1146): mint its Route without a handler. A Go
+                 * ServeMux pattern names its method or host before the slash
+                 * ("POST /v1/x", #2537) and keeps its handler. */
+                if (call.first_string_arg &&
+                    (call.first_string_arg[0] == '/' ||
+                     (ctx->language == CBM_LANG_GO &&
+                      cbm_service_pattern_mux_route_path(call.callee_name, call.first_string_arg) !=
+                          NULL)) &&
+                    !(laravel_uri && php_route_action_is_string(node))) {
                     call.second_arg_name = extract_handler_arg(ctx, args);
                 }
                 if (ctx->language == CBM_LANG_OBJECTSCRIPT_UDL ||

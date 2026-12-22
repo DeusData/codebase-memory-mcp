@@ -38,15 +38,24 @@ run_suite() {
     # excluded suite and the cause it is excluded for).
     #
     # This leg used to force it empty to settle whether the local arm64
-    # exclusions were an aarch64 artifact. It answered that: the five
-    # deep-recursion suites overflow on x86-64 too, `cli` fails for an unrelated
-    # install-path reason, and `incremental` was a shadow-memory RSS artifact
-    # that is now fixed in the test rather than skipped. Keeping the override
-    # would re-red the gate for causes already recorded, so the question is
-    # closed and the venues share one list. scripts/msan.sh still warns loudly
-    # that the lane is partial, which is the honest signal to keep.
+    # exclusions were an aarch64 artifact. They were not: `cli` fails for an
+    # install-path reason, `incremental` was a shadow-memory RSS artifact (now
+    # fixed in the test), and the five suites that "overflowed" on both
+    # architectures were hiding real uninitialized reads whose reports crashed
+    # under the slow unwinder. With fast unwinding (scripts/msan.sh) those reports
+    # print, the reads are fixed, and the five suites are back in the lane.
+    # Only `cli` is still excluded, and scripts/msan.sh warns that the lane is
+    # partial while anything is.
     echo "=== MSan suite (exclusions per scripts/msan.sh) ==="
-    docker run --rm -v "$PWD:/src" -w /src "$IMAGE"
+    env_args=()
+    [ -n "${CBM_SKIP_PERF:-}" ] && env_args+=(-e "CBM_SKIP_PERF=$CBM_SKIP_PERF")
+    [ -n "${CBM_MSAN_JOBS:-}" ] && env_args+=(-e "CBM_MSAN_JOBS=$CBM_MSAN_JOBS")
+    [ -n "${CBM_TEST_SHARD:-}" ] && env_args+=(-e "CBM_TEST_SHARD=$CBM_TEST_SHARD")
+    [ -n "${CBM_TEST_LEG:-}" ] && env_args+=(-e "CBM_TEST_LEG=$CBM_TEST_LEG")
+    [ -n "${CCACHE_MAXSIZE:-}" ] && env_args+=(-e "CCACHE_MAXSIZE=$CCACHE_MAXSIZE")
+    [ -n "${CBM_NO_CCACHE:-}" ] && env_args+=(-e "CBM_NO_CCACHE=$CBM_NO_CCACHE")
+    docker run --rm -v "$PWD:/src" -w /src -e "CCACHE_DIR=/src/.ccache" \
+        "${env_args[@]+"${env_args[@]}"}" "$IMAGE"
 }
 
 case "$MODE" in

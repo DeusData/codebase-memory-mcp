@@ -2,12 +2,16 @@
  * No implementation helpers or command-count assumptions are used. */
 #include "test_framework.h"
 #include "test_helpers.h"
+#include "test_image_probe.h"
 #include <cli/cli.h>
 #include <foundation/arena.h>
+#include <foundation/compat_fs.h>
+#include <foundation/mem_core.h>
 #include <foundation/subprocess.h>
 #include <mcp/test_impact_git.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 enum { GF_PATH = 4096, GF_SMALL = 512 };
@@ -50,32 +54,46 @@ static bool gf_write(const char *path, const void *bytes, size_t length) {
     return ok;
 }
 
-/* Native executable fixture for Git's optional diff/textconv command. Extra
- * arguments added by Git are deliberately ignored. Normal harness entry keeps
- * argv[0] for a private executable copy; neither mode changes the environment. */
-const char *tf_runner_image(int argc, char **argv); /* test_main.c */
-int tf_maybe_run_git_facts_diff_probe(int argc, char **argv);
-int tf_maybe_run_git_facts_diff_probe(int argc, char **argv) {
-    if (argc >= 2 && argv && strcmp(argv[1], "__cbm_git_facts_diff_probe") == 0) {
-        return argc >= 3 && gf_write(argv[2], "invoked\n", 8) ? 0 : 96;
+/* Normal harness entry (test_main.c) keeps the runner image for a private
+ * executable copy. */
+void tf_test_impact_git_set_binary(const char *path);
+void tf_test_impact_git_set_binary(const char *path) {
+    gf_runner_binary = path;
+}
+
+/* Runner role (test_main.c's role table): the native executable fixture for
+ * Git's optional diff/textconv command. Extra arguments added by Git are
+ * deliberately ignored; the environment is left unchanged. */
+int tf_role_git_facts_diff_probe(int argc, char **argv);
+int tf_role_git_facts_diff_probe(int argc, char **argv) {
+    return argc >= 3 && gf_write(argv[2], "invoked\n", 8) ? 0 : 96;
+}
+
+/* Runner role: only this isolated child mutates its environment, before
+ * harness threads start, and returns -1 so main re-enters the existing
+ * exact-diff test; the parent process remains untouched. An inherited
+ * CBM_TEST_ONLY_FILE (a narrowed CI run) is cleared: the runner unions it with
+ * CBM_TEST_ONLY, and one naming this suite would re-run the spawning test,
+ * which spawns again. An inherited CBM_TEST_COVERAGE_DIR (a coverage-map run)
+ * is cleared too: with it the child would start a coverage run of its own,
+ * which refuses the per-test LLVM_PROFILE_FILE it inherits. Without it the
+ * child's profile goes to that file, credited to the spawning test like any
+ * other child process. */
+int tf_role_git_facts_hostile_diff_probe(int argc, char **argv);
+int tf_role_git_facts_hostile_diff_probe(int argc, char **argv) {
+    if (argc != 2) {
+        return -1;
     }
-    if (argc == 2 && argv && strcmp(argv[1], "__cbm_git_facts_hostile_diff_probe") == 0) {
-        /* Only this isolated child mutates its environment, before harness threads start.
-         * Re-enter the existing exact-diff test; the parent process remains untouched.
-         * An inherited CBM_TEST_ONLY_FILE (a narrowed CI run) is cleared: the runner
-         * unions it with CBM_TEST_ONLY, and one naming this suite would re-run the
-         * spawning test, which spawns again. */
-        if (cbm_setenv("GIT_DIFF_OPTS", "--unified=999", 1) != 0 ||
-            cbm_setenv("CBM_TEST_ONLY_FILE", "", 1) != 0 ||
-            cbm_setenv(
-                "CBM_TEST_ONLY",
-                "test_impact_git:test_git_facts_diff_uses_merge_base_zero_context_and_nul_metadata",
-                1) != 0) {
-            return 96;
-        }
-        argv[1] = "test_impact_git";
+    if (cbm_setenv("GIT_DIFF_OPTS", "--unified=999", 1) != 0 ||
+        cbm_setenv("CBM_TEST_ONLY_FILE", "", 1) != 0 ||
+        cbm_unsetenv("CBM_TEST_COVERAGE_DIR") != 0 ||
+        cbm_setenv(
+            "CBM_TEST_ONLY",
+            "test_impact_git:test_git_facts_diff_uses_merge_base_zero_context_and_nul_metadata",
+            1) != 0) {
+        return 96;
     }
-    gf_runner_binary = tf_runner_image(argc, argv);
+    argv[1] = "test_impact_git";
     return -1;
 }
 
@@ -240,18 +258,66 @@ static bool gf_config(gf_fixture_t *fx, const char *key, const char *value) {
     return gf_git(fx, argv, NULL, 0);
 }
 
-/* A--P---M(topic/HEAD)
- *  \   /
- *   Q--+--B(base)
- * merge-base(M,B)=Q, which deliberately differs from first-parent(M)=P.
- * Raw commit objects give fixed timestamps/identities without changing env. */
-static bool gf_fixture_open(gf_fixture_t *fx, bool sha256) {
+/* Cache the immutable base repository (once for SHA-1 and once for SHA-256 per
+ * test-runner process) so every test gets its own fresh, isolated copy in <1ms
+ * instead of spawning 53 git subprocesses ~50 times (~2,600 spawns/run). */
+typedef struct {
+    bool ready;
+    gf_fixture_t base;
+} gf_template_t;
+
+static gf_template_t gf_templates[2];
+static bool gf_atexit_registered;
+
+static void gf_cleanup_templates(void) {
+    for (int i = 0; i < 2; i++) {
+        if (gf_templates[i].base.home[0]) {
+            (void)th_rmtree(gf_templates[i].base.home);
+            gf_templates[i].base.home[0] = '\0';
+        }
+        gf_templates[i].ready = false;
+    }
+}
+
+static bool gf_copy_tree(const char *src, const char *dst, int depth) {
+    if (depth > 16 || th_mkdir_p(dst) != 0) {
+        return false;
+    }
+    cbm_dir_t *dir = cbm_opendir(src);
+    if (!dir) {
+        return false;
+    }
+    char *child_src = cbm_alloc(CBM_MEM_CLASS_OTHER, GF_PATH);
+    char *child_dst = cbm_alloc(CBM_MEM_CLASS_OTHER, GF_PATH);
+    bool ok = child_src != NULL && child_dst != NULL;
+    cbm_dirent_t *ent;
+    while (ok && (ent = cbm_readdir(dir)) != NULL) {
+        if (strcmp(ent->name, ".") == 0 || strcmp(ent->name, "..") == 0) {
+            continue;
+        }
+        ok = gf_path(child_src, src, ent->name) && gf_path(child_dst, dst, ent->name);
+        if (!ok) {
+            break;
+        }
+        if (ent->is_dir) {
+            ok = gf_copy_tree(child_src, child_dst, depth + 1);
+        } else {
+            ok = cbm_clone_or_copy_file(child_src, child_dst) == 0;
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, child_src);
+    cbm_free(CBM_MEM_CLASS_OTHER, child_dst);
+    cbm_closedir(dir);
+    return ok;
+}
+
+static bool gf_fixture_build_raw(gf_fixture_t *fx, bool sha256, const char *prefix) {
     memset(fx, 0, sizeof(*fx));
     const char *resolved = cbm_find_cli("git", cbm_get_home_dir());
     if (!resolved || !gf_absolute(resolved) || strlen(resolved) >= sizeof(fx->git))
         return false;
     memcpy(fx->git, resolved, strlen(resolved) + 1);
-    const char *home = th_mktempdir("cbm-git-facts");
+    const char *home = th_mktempdir(prefix);
     if (!home || strlen(home) >= sizeof(fx->home))
         return false;
     memcpy(fx->home, home, strlen(home) + 1);
@@ -291,6 +357,42 @@ static bool gf_fixture_open(gf_fixture_t *fx, bool sha256) {
         fprintf(stderr, "Git facts fixture setup failed (%s, native Git: %s)\n",
                 sha256 ? "required SHA-256" : "SHA-1", fx->git);
         (void)th_rmtree(fx->home);
+        fx->home[0] = '\0';
+    }
+    return ok;
+}
+
+/* A--P---M(topic/HEAD)
+ *  \   /
+ *   Q--+--B(base)
+ * merge-base(M,B)=Q, which deliberately differs from first-parent(M)=P.
+ * Raw commit objects give fixed timestamps/identities without changing env. */
+static bool gf_fixture_open(gf_fixture_t *fx, bool sha256) {
+    int slot = sha256 ? 1 : 0;
+    if (!gf_templates[slot].ready) {
+        if (!gf_fixture_build_raw(&gf_templates[slot].base, sha256, "cbm-git-facts-tpl")) {
+            return false;
+        }
+        gf_templates[slot].ready = true;
+        if (!gf_atexit_registered) {
+            (void)atexit(gf_cleanup_templates);
+            gf_atexit_registered = true;
+        }
+    }
+    *fx = gf_templates[slot].base;
+    fx->home[0] = '\0';
+    const char *home = th_mktempdir("cbm-git-facts");
+    if (!home || strlen(home) >= sizeof(fx->home))
+        return false;
+    memcpy(fx->home, home, strlen(home) + 1);
+    bool ok = gf_path(fx->repo, fx->home, "repo") && gf_path(fx->capture, fx->home, "stdout.bin") &&
+              gf_path(fx->log, fx->home, "stderr.log") &&
+              gf_path(fx->object_file, fx->home, "object.bin") &&
+              gf_copy_tree(gf_templates[slot].base.repo, fx->repo, 0) &&
+              gf_config(fx, "core.worktree", fx->repo);
+    if (!ok) {
+        (void)th_rmtree(fx->home);
+        fx->home[0] = '\0';
     }
     return ok;
 }
@@ -626,7 +728,7 @@ TEST(test_git_facts_required_sha256_objects_and_identity) {
 TEST(test_git_facts_never_runs_external_diff_or_textconv) {
     gf_fixture_t fx;
     ASSERT_TRUE(gf_fixture_open(&fx, false));
-    char binary[GF_PATH], marker[GF_PATH], command[GF_PATH * 3];
+    char binary[GF_PATH], marker[GF_PATH], command[GF_PATH * 3], probe_src[GF_PATH];
     bool prepared = gf_path(binary, fx.home,
 #ifdef _WIN32
                             "diff-probe.exe"
@@ -634,11 +736,12 @@ TEST(test_git_facts_never_runs_external_diff_or_textconv) {
                             "diff-probe"
 #endif
                             ) &&
-                    gf_path(marker, fx.home, "driver-invoked") && gf_runner_binary;
+                    gf_path(marker, fx.home, "driver-invoked") &&
+                    th_image_probe_path(probe_src, sizeof(probe_src));
     if (prepared) {
         cbm_normalize_path_sep(binary);
         cbm_normalize_path_sep(marker);
-        prepared = cbm_copy_file(gf_runner_binary, binary) == 0;
+        prepared = cbm_clone_or_copy_file(probe_src, binary) == 0;
     }
     if (prepared)
         th_make_executable(binary);
@@ -1698,15 +1801,22 @@ TEST(test_git_ancestor_changes_history_and_external_driver_guards_apply) {
     }
     ASSERT_TRUE(gfa_topology_stays_pinned());
     gf_fixture_t fx;ASSERT_TRUE(gf_fixture_open(&fx,false));
-    char binary[GF_PATH],marker[GF_PATH],command[GF_PATH*3],attributes_path[GF_PATH];
-    bool prepared=gf_path(binary,fx.home,
+    char binary[GF_PATH], marker[GF_PATH], command[GF_PATH * 3], attributes_path[GF_PATH],
+        probe_src[GF_PATH];
+    bool prepared = gf_path(binary, fx.home,
 #ifdef _WIN32
-        "ancestor-diff-probe.exe"
+                            "ancestor-diff-probe.exe"
 #else
-        "ancestor-diff-probe"
+                            "ancestor-diff-probe"
 #endif
-    ) && gf_path(marker,fx.home,"ancestor-driver-invoked") && gf_runner_binary;
-    if(prepared){cbm_normalize_path_sep(binary);cbm_normalize_path_sep(marker);prepared=cbm_copy_file(gf_runner_binary,binary)==0;}
+                            ) &&
+                    gf_path(marker, fx.home, "ancestor-driver-invoked") &&
+                    th_image_probe_path(probe_src, sizeof(probe_src));
+    if (prepared) {
+        cbm_normalize_path_sep(binary);
+        cbm_normalize_path_sep(marker);
+        prepared = cbm_clone_or_copy_file(probe_src, binary) == 0;
+    }
     if(prepared)th_make_executable(binary);
     const char attributes[]="p.txt diff=fixturetrap\n";
     prepared=prepared && gf_path(attributes_path,fx.repo,".gitattributes") && gf_write(attributes_path,attributes,sizeof(attributes)-1) && gf_driver_command(command,sizeof(command),binary,marker);
@@ -2438,6 +2548,11 @@ SUITE(test_impact_git) {
     RUN_TEST(test_git_facts_rejects_local_shallow_state);
     RUN_TEST(test_git_facts_rejects_history_override_added_after_open);
     RUN_TEST(test_git_facts_cancellation_after_open_is_latched);
+}
+
+/* Second half of test_impact_git (ancestor_changes and blob_batch cases),
+ * split so both halves run concurrently across workers and shards. */
+SUITE(test_impact_git_b) {
     RUN_TEST(test_git_ancestor_changes_requires_ancestor_of_actual_merge_base);
     RUN_TEST(test_git_ancestor_changes_preserves_earlier_paths_reversion_and_pinned_head);
     RUN_TEST(test_git_ancestor_changes_equalities_and_empty_reversion_are_distinct);
@@ -2448,6 +2563,12 @@ SUITE(test_impact_git) {
     RUN_TEST(test_git_ancestor_changes_output_and_cumulative_limits_publish_no_prefix);
     RUN_TEST(test_git_ancestor_changes_repeated_calls_share_existing_command_budget);
     RUN_TEST(test_git_ancestor_changes_history_and_external_driver_guards_apply);
+}
+
+/* Third slice of test_impact_git (blob_batch cases), split at the ~50%-runtime
+ * boundary from ancestor_changes so both run concurrently across workers and
+ * macOS/LSan/Windows CI shards. */
+SUITE(test_impact_git_c) {
     RUN_TEST(test_git_blob_batch_native_bytes_and_both_object_formats);
     RUN_TEST(test_git_blob_batch_keeps_request_order_duplicates_and_raw_paths);
     RUN_TEST(test_git_blob_batch_pinned_revisions_and_cache_history_guards);

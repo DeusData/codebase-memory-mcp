@@ -26,6 +26,7 @@
 #include "../src/foundation/compat.h"
 #include "../src/pipeline/lsp_resolve.h"
 #include "lsp/ts_lsp.h"
+#include <limits.h>
 
 /* ── Helpers ───────────────────────────────────────────────────────────────── */
 
@@ -220,6 +221,67 @@ TEST(tslsp_param_simple) {
     PASS();
 }
 
+/* An imported name is the import: a module-local definition of that name is a member or a
+ * nested function, which a module cannot declare at its top level beside the import. */
+TEST(tslsp_scope_import_beats_same_named_member) {
+    CBMFileResult *r = extract_ts(
+        "import { mergeOptions } from './lib';\n"
+        "function useIt(a: object) { return mergeOptions(a, {}); }\n"
+        "export const api = { mergeOptions: (a: object, b: object) => mergeOptions(a, b) };\n");
+    ASSERT_NOT_NULL(r);
+    if (find_resolved(r, "useIt", "main.mergeOptions") >= 0)
+        (void)require_resolved(r, "useIt", "no-such-callee-shows-the-list");
+    ASSERT_LT(find_resolved(r, "useIt", "main.mergeOptions"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A function declared inside a function is a definition of its own: its calls are
+ * attributed to it, and it still sees the outer scope. */
+TEST(tslsp_scope_nested_function_owns_calls) {
+    CBMFileResult *r =
+        extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                   "function outer(o: Opts) {\n"
+                   "  const arrowInner = (n: string) => { return o.parentNode(n); };\n"
+                   "  function fnInner(n: string) { o.parentNode(n); }\n"
+                   "  return [arrowInner, fnInner];\n"
+                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "main.arrowInner", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.fnInner", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An object literal's method or arrow-valued member is a definition of its own too,
+ * inside a function and at the top level. */
+TEST(tslsp_scope_object_literal_methods_own_calls) {
+    CBMFileResult *r =
+        extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                   "function makeBoundary(o: Opts) {\n"
+                   "  const b = { resolveIt() { o.parentNode('r'); } };\n"
+                   "  const p = { runIt: () => o.parentNode('p') };\n"
+                   "  return [b, p];\n"
+                   "}\n"
+                   "export const Impl = { processIt(o: Opts) { o.parentNode('t'); } };\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "main.resolveIt", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.runIt", "Opts.parentNode"), 0);
+    ASSERT_GTE(require_resolved(r, "main.processIt", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Return-type inference must not memoize the receiver as unknown. */
+TEST(tslsp_param_receiver_in_unannotated_return) {
+    CBMFileResult *r = extract_ts("class Opts { parentNode(n: string): string { return n; } }\n"
+                                  "function viaReturn(o: Opts) { return o.parentNode('x'); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "viaReturn", "Opts.parentNode"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(tslsp_param_multi) {
     CBMFileResult *r = extract_ts("class Logger { info(msg: string): void {} }\n"
                                   "class Config { get(key: string): string { return ''; } }\n"
@@ -306,6 +368,21 @@ TEST(tslsp_return_inferred_local) {
                                   "function go() { const c = makeConn(); c.ping(); }\n");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(require_resolved(r, ".go", "ping"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* infer_return_type_from_body visits children last-child first, so of two returns
+ * the one later in the body is tried first. Pinned so that a change to the walk
+ * order (#2091) is a visible decision rather than a side effect. */
+TEST(tslsp_return_walk_order_prefers_later_return) {
+    CBMFileResult *r =
+        extract_ts("class A { a(): void {} }\n"
+                   "class B { b(): void {} }\n"
+                   "function pick(f) { if (f) { return new A(); } return new B(); }\n"
+                   "function go() { const x = pick(true); x.b(); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, ".go", "b"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -716,8 +793,7 @@ TEST(tslsp_nocrash_using_decl) {
 TEST(tslsp_nocrash_megasource) {
     /* 50 KB of `;` should parse and walk without blowing the stack or arena. */
     char *buf = (char *)malloc(50001);
-    if (!buf)
-        PASS();
+    ASSERT_NOT_NULL(buf);
     memset(buf, ';', 50000);
     buf[50000] = '\0';
     CBMFileResult *r = extract_ts(buf);
@@ -1154,6 +1230,125 @@ TEST(tslsp_jsx_component_resolutions_join_exact_tag_sites) {
     ASSERT_EQ(semantic_count, 2);
     ASSERT_TRUE(self_exact);
     ASSERT_TRUE(open_exact);
+    PASS();
+}
+
+TEST(tslsp_jsx_top_level_async_arrow_callers_keep_exact_identity) {
+    const char *source = "function Card(): JSX.Element { return <span/>; }\n"
+                         "const Direct = async () => <Card/>;\n"
+                         "export const Exported = async () => <Card/>;\n"
+                         "function Declared(): JSX.Element { return <Card/>; }\n";
+    const char *const declarations[] = {"const Direct", "export const Exported",
+                                        "function Declared"};
+    const char *const callers[] = {"test.main.Direct", "test.main.Exported", "test.main.Declared"};
+    CBMFileResult *r = extract_tsx(source);
+    const bool result_created = r != NULL;
+    bool exact_carrier[3] = {false};
+    bool exact_resolution[3] = {false};
+    bool resolved_invocation[3] = {false};
+    bool resolved_card_callee[3] = {false};
+    bool resolved_jsx_strategy[3] = {false};
+    int carrier_count[3] = {0};
+    int failed_cases = result_created ? 0 : 1;
+
+    if (!result_created)
+        printf("  JSX caller diagnostic: extraction failed\n");
+    if (r) {
+        for (int i = 0; i < 3; i++) {
+            const char *declaration = strstr(source, declarations[i]);
+            const char *site = declaration ? strstr(declaration, "<Card/>") : NULL;
+            if (!site) {
+                printf("  JSX caller diagnostic: source site missing for %s\n", callers[i]);
+                failed_cases++;
+                continue;
+            }
+            const uint32_t start = (uint32_t)(site - source);
+            const uint32_t end = start + (uint32_t)strlen("<Card/>");
+            const CBMCall *carrier = NULL;
+            for (int j = 0; j < r->calls.count; j++) {
+                const CBMCall *call = &r->calls.items[j];
+                if (call->callee_name && strcmp(call->callee_name, "Card") == 0 &&
+                    call->site_start_byte == start && call->site_end_byte == end) {
+                    carrier = call;
+                    carrier_count[i]++;
+                }
+            }
+
+            const CBMResolvedCall *resolved = carrier ? cbm_pipeline_find_lsp_resolution(
+                                                            &r->resolved_calls, carrier, false)
+                                                      : NULL;
+            exact_carrier[i] = carrier && carrier->enclosing_func_qn &&
+                               strcmp(carrier->enclosing_func_qn, callers[i]) == 0 &&
+                               carrier->site_start_byte == start && carrier->site_end_byte == end &&
+                               carrier->requires_lsp_resolution;
+            exact_resolution[i] = resolved && resolved->caller_qn &&
+                                  strcmp(resolved->caller_qn, callers[i]) == 0 &&
+                                  resolved->site_start_byte == start && resolved->site_end_byte == end;
+            resolved_invocation[i] = resolved && resolved->kind == CBM_RESOLVED_INVOCATION;
+            if (resolved && resolved->callee_qn) {
+                const size_t callee_len = strlen(resolved->callee_qn);
+                resolved_card_callee[i] = callee_len >= strlen(".Card") &&
+                                           strcmp(resolved->callee_qn + callee_len - strlen(".Card"),
+                                                  ".Card") == 0;
+            }
+            resolved_jsx_strategy[i] =
+                resolved && resolved->strategy && strcmp(resolved->strategy, "lsp_ts_jsx") == 0;
+            if (carrier_count[i] != 1 || !exact_carrier[i] || !exact_resolution[i] ||
+                !resolved_invocation[i] || !resolved_card_callee[i] || !resolved_jsx_strategy[i]) {
+                printf("  JSX caller diagnostic: expected=%s span=%u:%u carriers=%d caller=%s "
+                       "requires_lsp=%d resolution=%s resolution_span=%u:%u kind=%d callee=%s "
+                       "strategy=%s\n",
+                       callers[i], start, end, carrier_count[i],
+                       carrier && carrier->enclosing_func_qn ? carrier->enclosing_func_qn : "(null)",
+                       carrier ? carrier->requires_lsp_resolution : 0,
+                       resolved && resolved->caller_qn ? resolved->caller_qn : "(null)",
+                       resolved ? resolved->site_start_byte : 0, resolved ? resolved->site_end_byte : 0,
+                       resolved ? resolved->kind : -1,
+                       resolved && resolved->callee_qn ? resolved->callee_qn : "(null)",
+                       resolved && resolved->strategy ? resolved->strategy : "(null)");
+                failed_cases++;
+            }
+        }
+    }
+
+    cbm_free_result(r);
+    ASSERT_EQ(failed_cases, 0);
+    PASS();
+}
+
+/* An exported arrow const is a module definition, not a lexical local.  Bound
+ * into the module scope, it made the JSX resolver fail closed on `<Badge />`
+ * (the edge was lost: JSX carriers have no other resolver) and the exact
+ * same-module call path skip `formatLabel()`.  Both callers must resolve both
+ * targets exactly, whether the caller is a function or an arrow const. */
+static bool ts_resolved_with_strategy(const CBMFileResult *r, const char *caller,
+                                      const char *callee, const char *strategy) {
+    int idx = require_resolved(r, caller, callee);
+    const char *got = idx >= 0 ? r->resolved_calls.items[idx].strategy : NULL;
+    if (idx >= 0 && (!got || strcmp(got, strategy) != 0)) {
+        printf("  %s -> %s resolved by %s, expected %s\n", caller, callee, got ? got : "(null)",
+               strategy);
+    }
+    return got && strcmp(got, strategy) == 0;
+}
+
+TEST(tslsp_jsx_exported_arrow_component_resolves_in_same_module) {
+    CBMFileResult *r =
+        extract_tsx("export const Badge = () => <span/>;\n"
+                    "export const formatLabel = (s: string) => s.trim();\n"
+                    "export function FnUser() { formatLabel('a'); return <Badge/>; }\n"
+                    "export const ArrowUser = () => { formatLabel('b'); return <Badge/>; };\n");
+    ASSERT_NOT_NULL(r);
+    bool fn_jsx = ts_resolved_with_strategy(r, "main.FnUser", "main.Badge", "lsp_ts_jsx");
+    bool arrow_jsx = ts_resolved_with_strategy(r, "main.ArrowUser", "main.Badge", "lsp_ts_jsx");
+    bool fn_call = ts_resolved_with_strategy(r, "main.FnUser", "main.formatLabel", "lsp_ts_local");
+    bool arrow_call =
+        ts_resolved_with_strategy(r, "main.ArrowUser", "main.formatLabel", "lsp_ts_local");
+    cbm_free_result(r);
+    ASSERT_TRUE(fn_jsx);
+    ASSERT_TRUE(arrow_jsx);
+    ASSERT_TRUE(fn_call);
+    ASSERT_TRUE(arrow_call);
     PASS();
 }
 
@@ -2149,6 +2344,44 @@ TEST(tslsp_crossfile_method_dispatch) {
     PASS();
 }
 
+/* A receiver typed by an imported generic (`r: Repo<string>`): the generic's own name
+ * resolves through the imports like its arguments, and its methods are found by receiver,
+ * since a type registered from another file carries no method list. */
+TEST(tslsp_crossfile_imported_generic_method) {
+    const char *source = "import { Repo } from './repo';\n"
+                         "function go(r: Repo<string>) { r.find(); }\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.go",
+         .short_name = "go",
+         .label = "Function",
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.repo.Repo",
+         .short_name = "Repo",
+         .label = "Class",
+         .def_module_qn = "test.repo"},
+        {.qualified_name = "test.repo.Repo.find",
+         .short_name = "find",
+         .label = "Method",
+         .def_module_qn = "test.repo",
+         .receiver_type = "test.repo.Repo"},
+    };
+    const char *imp_names[] = {"Repo"};
+    const char *imp_qns[] = {"test.repo"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+
+    cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main",
+                         /*js_mode=*/false, /*jsx_mode=*/false, /*dts_mode=*/false, defs, 3,
+                         imp_names, imp_qns, 1, NULL, &out);
+
+    ASSERT_GTE(find_resolved_arr(&out, "test.main.go", "test.repo.Repo.find"), 0);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* Exact resolved-call probe: caller QN, callee QN and strategy all match. */
 static bool has_exact_resolved(const CBMResolvedCallArray *arr, const char *caller_qn,
                                const char *callee_qn, const char *strategy) {
@@ -2246,6 +2479,149 @@ TEST(tslsp_crossfile_new_expression_receiver_issue1354) {
     PASS();
 }
 
+/* `import { Svc } from './svc'; Svc.create()`: a static method of an imported
+ * class. The import binding names the class, not a namespace, so the method
+ * lives under `test.svc.Svc` rather than `test.svc`. The call and the method
+ * called on its declared return type must resolve as they do when the class is
+ * declared in the calling file; a namespace import keeps module semantics. */
+TEST(tslsp_crossfile_imported_class_static_method) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.svc.Svc",
+         .short_name = "Svc",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .method_names_str = "run|create"},
+        {.qualified_name = "test.svc.Svc.run",
+         .short_name = "run",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .receiver_type = "test.svc.Svc",
+         .return_types = "string"},
+        {.qualified_name = "test.svc.Svc.create",
+         .short_name = "create",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .receiver_type = "test.svc.Svc",
+         .return_types = "test.svc.Svc"},
+        {.qualified_name = "test.svc.helper",
+         .short_name = "helper",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc"},
+        {.qualified_name = "test.main.viaLocal",
+         .short_name = "viaLocal",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaChain",
+         .short_name = "viaChain",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaNamespace",
+         .short_name = "viaNamespace",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"Svc", "M"};
+    const char *imp_qns[] = {"test.svc", "test.svc"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    ASSERT_NOT_NULL(reg);
+
+    const char *main_src = "import { Svc } from './svc';\n"
+                           "import * as M from './svc';\n"
+                           "export function viaLocal() { const s = Svc.create(); s.run(); }\n"
+                           "export function viaChain() { Svc.create().run(); }\n"
+                           "export function viaNamespace() { M.helper(); }\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, main_src, (int)strlen(main_src), "test.main", false,
+                                       false, false, reg, defs, NDEFS, imp_names, imp_qns, 2, NULL,
+                                       &out);
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaLocal", "test.svc.Svc.create", "lsp_ts_namespace"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaLocal", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaChain", "test.svc.Svc.create", "lsp_ts_namespace"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaChain", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaNamespace", "test.svc.helper", "lsp_ts_namespace"));
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* The module that exports Svc also exports a free `create`. `Svc.create()`
+ * on the imported class still calls the class's static method, while
+ * `M.create()` through a namespace import calls the free function. */
+TEST(tslsp_crossfile_imported_class_static_before_module_function) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.svc.Svc",
+         .short_name = "Svc",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .method_names_str = "create"},
+        {.qualified_name = "test.svc.Svc.create",
+         .short_name = "create",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .receiver_type = "test.svc.Svc",
+         .return_types = "test.svc.Svc"},
+        {.qualified_name = "test.svc.create",
+         .short_name = "create",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc"},
+        {.qualified_name = "test.main.viaClass",
+         .short_name = "viaClass",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaNamespace",
+         .short_name = "viaNamespace",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"Svc", "M"};
+    const char *imp_qns[] = {"test.svc", "test.svc"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    ASSERT_NOT_NULL(reg);
+
+    const char *main_src = "import { Svc } from './svc';\n"
+                           "import * as M from './svc';\n"
+                           "export function viaClass() { Svc.create(); }\n"
+                           "export function viaNamespace() { M.create(); }\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, main_src, (int)strlen(main_src), "test.main", false,
+                                       false, false, reg, defs, NDEFS, imp_names, imp_qns, 2, NULL,
+                                       &out);
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaClass", "test.svc.Svc.create", "lsp_ts_namespace"));
+    ASSERT_FALSE(
+        has_exact_resolved(&out, "test.main.viaClass", "test.svc.create", "lsp_ts_namespace"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaNamespace", "test.svc.create", "lsp_ts_namespace"));
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* Issue #1354, file named after its class: `Conn.ts` exports `class Conn`, so
  * the imported module QN `test.Conn` already ends in `.Conn`. The spelling was
  * read as an already-qualified symbol QN and the receiver typed as the MODULE,
@@ -2302,6 +2678,160 @@ TEST(tslsp_crossfile_same_name_file_receiver_issue1354) {
         has_exact_resolved(&out, "test.main.viaTyped", "test.Conn.Conn.ping", "lsp_ts_method"));
     ASSERT_TRUE(
         has_exact_resolved(&out, "test.main.viaQualified", "test.conn.Link.open", "lsp_ts_method"));
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* `import * as M from './svc'`: `M.Svc` names test.svc.Svc wherever a class
+ * name can stand, as `Svc` does with `import { Svc }`. A parameter annotated
+ * `M.Svc`, an instance from `new M.Svc()`, and the result of the static
+ * `M.Svc.create()` all call test.svc.Svc.run. A name the module does not
+ * declare, a local `M` that shadows the import, and a member of a named
+ * value import (`import { api }`, `new api.Svc()`) stay unresolved. */
+TEST(tslsp_crossfile_namespace_import_qualified_class) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.svc.Svc",
+         .short_name = "Svc",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .method_names_str = "run|create"},
+        {.qualified_name = "test.svc.Svc.run",
+         .short_name = "run",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .receiver_type = "test.svc.Svc",
+         .return_types = "string"},
+        {.qualified_name = "test.svc.Svc.create",
+         .short_name = "create",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.svc",
+         .receiver_type = "test.svc.Svc",
+         .return_types = "test.svc.Svc"},
+        {.qualified_name = "test.main.viaParam",
+         .short_name = "viaParam",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaNew",
+         .short_name = "viaNew",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaStatic",
+         .short_name = "viaStatic",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaMissing",
+         .short_name = "viaMissing",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaShadow",
+         .short_name = "viaShadow",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaValue",
+         .short_name = "viaValue",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"M", "api"};
+    const char *imp_qns[] = {"test.svc", "test.svc"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    ASSERT_NOT_NULL(reg);
+
+    const char *main_src = "import * as M from './svc';\n"
+                           "import { api } from './svc';\n"
+                           "export function viaParam(s: M.Svc) { s.run(); }\n"
+                           "export function viaNew() { const s = new M.Svc(); s.run(); }\n"
+                           "export function viaStatic() { M.Svc.create().run(); }\n"
+                           "export function viaMissing() { const s = new M.Nope(); s.run(); }\n"
+                           "export function viaShadow() {\n"
+                           "  const M = { Svc: Object };\n"
+                           "  const s = new M.Svc(); s.run();\n"
+                           "}\n"
+                           "export function viaValue() { const s = new api.Svc(); s.run(); }\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, main_src, (int)strlen(main_src), "test.main", false,
+                                       false, false, reg, defs, NDEFS, imp_names, imp_qns, 2, NULL,
+                                       &out);
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaParam", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_TRUE(has_exact_resolved(&out, "test.main.viaNew", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaStatic", "test.svc.Svc.create", "lsp_ts_method"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaStatic", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_FALSE(
+        has_exact_resolved(&out, "test.main.viaMissing", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_FALSE(
+        has_exact_resolved(&out, "test.main.viaShadow", "test.svc.Svc.run", "lsp_ts_method"));
+    ASSERT_FALSE(
+        has_exact_resolved(&out, "test.main.viaValue", "test.svc.Svc.run", "lsp_ts_method"));
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* `import * as Svc from './Svc'` over a module that also exports a class
+ * `Svc`: the namespace binding names the module, so `Svc.Svc` is the class
+ * test.Svc.Svc, not a member of the same-name class. */
+TEST(tslsp_crossfile_namespace_import_same_name_class) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.Svc.Svc",
+         .short_name = "Svc",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.Svc",
+         .method_names_str = "run"},
+        {.qualified_name = "test.Svc.Svc.run",
+         .short_name = "run",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.Svc",
+         .receiver_type = "test.Svc.Svc",
+         .return_types = "string"},
+        {.qualified_name = "test.main.viaNew",
+         .short_name = "viaNew",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaParam",
+         .short_name = "viaParam",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"Svc"};
+    const char *imp_qns[] = {"test.Svc"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    ASSERT_NOT_NULL(reg);
+
+    const char *main_src = "import * as Svc from './Svc';\n"
+                           "export function viaNew() { const s = new Svc.Svc(); s.run(); }\n"
+                           "export function viaParam(s: Svc.Svc) { s.run(); }\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, main_src, (int)strlen(main_src), "test.main", false,
+                                       false, false, reg, defs, NDEFS, imp_names, imp_qns, 1, NULL,
+                                       &out);
+    ASSERT_TRUE(has_exact_resolved(&out, "test.main.viaNew", "test.Svc.Svc.run", "lsp_ts_method"));
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.viaParam", "test.Svc.Svc.run", "lsp_ts_method"));
 
     cbm_arena_destroy(&arena);
     PASS();
@@ -2653,6 +3183,125 @@ TEST(tslsp_crossfile_chain_through_return) {
     PASS();
 }
 
+/* The call target and its return signature must use the same exported name,
+ * even when the module also exports a function named like the local alias. */
+static int ts_renamed_import_return_chain(bool shared_registry) {
+    const char *source = "import { make as alias } from './lib';\n"
+                         "function go() { alias().read(); }\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.go",
+         .short_name = "go",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.lib.Good",
+         .short_name = "Good",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.lib",
+         .method_names_str = "read"},
+        {.qualified_name = "test.lib.Good.read",
+         .short_name = "read",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.lib",
+         .receiver_type = "test.lib.Good"},
+        {.qualified_name = "test.lib.Bad",
+         .short_name = "Bad",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.lib",
+         .method_names_str = "read"},
+        {.qualified_name = "test.lib.Bad.read",
+         .short_name = "read",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.lib",
+         .receiver_type = "test.lib.Bad"},
+        {.qualified_name = "test.lib.make",
+         .short_name = "make",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.lib",
+         .return_types = "test.lib.Good"},
+        {.qualified_name = "test.lib.alias",
+         .short_name = "alias",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.lib",
+         .return_types = "test.lib.Bad"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"alias"};
+    const char *imp_qns[] = {"test.lib"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    if (shared_registry) {
+        CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+        ASSERT_NOT_NULL(reg);
+        cbm_run_ts_lsp_cross_with_registry(&arena, source, (int)strlen(source), "test.main", false,
+                                           false, false, reg, defs, NDEFS, imp_names, imp_qns, 1,
+                                           NULL, &out);
+    } else {
+        cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main", false, false, false,
+                             defs, NDEFS, imp_names, imp_qns, 1, NULL, &out);
+    }
+    bool direct = has_exact_resolved(&out, "test.main.go", "test.lib.make", "lsp_import_alias");
+    bool good = has_exact_resolved(&out, "test.main.go", "test.lib.Good.read", "lsp_ts_method");
+    bool bad = has_exact_resolved(&out, "test.main.go", "test.lib.Bad.read", "lsp_ts_method");
+    cbm_arena_destroy(&arena);
+    ASSERT_TRUE(direct);
+    ASSERT_FALSE(bad);
+    ASSERT_TRUE(good);
+    PASS();
+}
+
+TEST(tslsp_crossfile_renamed_import_return_chain) {
+    return ts_renamed_import_return_chain(false);
+}
+
+TEST(tslsp_crossfile_renamed_import_return_chain_shared) {
+    return ts_renamed_import_return_chain(true);
+}
+
+/* Keep the supplied import map at one entry: this measures the AST alias
+ * collector independently of the older import-map insertion path. */
+static size_t ts_import_alias_arena_bytes(int count) {
+    size_t capacity = (size_t)count * 48 + 64;
+    char *source = malloc(capacity);
+    if (!source)
+        return 0;
+    size_t len = (size_t)snprintf(source, capacity, "import { ");
+    for (int i = 0; i < count; i++) {
+        len += (size_t)snprintf(source + len, capacity - len, "%sf%d as a%d", i ? ", " : "", i, i);
+    }
+    len += (size_t)snprintf(source + len, capacity - len, " } from './lib';\n");
+    const char *imp_names[] = {"a0"};
+    const char *imp_qns[] = {"test.lib"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross(&arena, source, (int)len, "test.main", false, false, false, NULL, 0,
+                         imp_names, imp_qns, 1, NULL, &out);
+    size_t bytes = cbm_arena_total(&arena);
+    cbm_arena_destroy(&arena);
+    free(source);
+    return bytes;
+}
+
+TEST(tslsp_import_alias_arena_growth) {
+    size_t small = ts_import_alias_arena_bytes(1024);
+    size_t large = ts_import_alias_arena_bytes(2048);
+    ASSERT_GT(small, 0);
+    ASSERT_GT(large, small);
+    printf(" aliases arena bytes: 1024=%zu 2048=%zu ", small, large);
+    /* Linear source/AST work plus geometric storage stays below 3x; retaining
+     * two complete arrays at every insertion grows approximately 4x. */
+    ASSERT(large < small * 3);
+    PASS();
+}
+
 TEST(tslsp_crossfile_no_def_match) {
     /* Function that imports a symbol not in the def list — should resolve safely
      * (emit unresolved, no crash). */
@@ -2676,6 +3325,132 @@ TEST(tslsp_crossfile_no_def_match) {
 
     /* Smoke: doesn't crash. count >= 0 (likely 1 unresolved entry for `unknown`). */
     ASSERT(out.count >= 0);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* Issue #2297: `import { foo as fooShared }` bound only the local alias, and
+ * every import lookup spelled `<module>.<alias>`, which names nothing, so a call
+ * through a renamed import produced no CALLS edge. The binding resolves to the
+ * name the module exports, exactly like a plain named import. Driven through
+ * the production Tier-2 path (shared sealed registry + per-file overlay). */
+TEST(tslsp_crossfile_renamed_import_issue2297) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.lib.foo",
+         .short_name = "foo",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.lib",
+         .return_types = "number"},
+        {.qualified_name = "test.conn.Conn",
+         .short_name = "Conn",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.conn",
+         .method_names_str = "ping"},
+        {.qualified_name = "test.conn.Conn.ping",
+         .short_name = "ping",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.conn",
+         .receiver_type = "test.conn.Conn"},
+        {.qualified_name = "test.main.callsRenamed",
+         .short_name = "callsRenamed",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.main.viaRenamedClass",
+         .short_name = "viaRenamedClass",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.main"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"fooShared", "Connection"};
+    const char *imp_qns[] = {"test.lib", "test.conn"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    ASSERT_NOT_NULL(reg);
+
+    const char *src = "import { foo as fooShared } from './lib';\n"
+                      "import { Conn as Connection } from './conn';\n"
+                      "export function callsRenamed() { return fooShared(1); }\n"
+                      "export function viaRenamedClass() { const c = new Connection(); c.ping(); }\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, src, (int)strlen(src), "test.main", false, false,
+                                       false, reg, defs, NDEFS, imp_names, imp_qns, 2, NULL, &out);
+    /* The call site names the alias, so the join reads it from `reason`. */
+    ASSERT_TRUE(
+        has_exact_resolved(&out, "test.main.callsRenamed", "test.lib.foo", "lsp_import_alias"));
+    ASSERT_TRUE(has_exact_resolved(&out, "test.main.viaRenamedClass", "test.conn.Conn.ping",
+                                   "lsp_ts_method"));
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* The export name is looked up exactly. A renamed import of a name the module
+ * does not export must not fall back to the alias: before #2297 the alias `foo`
+ * spelled `test.lib.foo` and bound this call to an unrelated export. */
+TEST(tslsp_crossfile_renamed_import_missing_export_issue2297) {
+    const char *source = "import { missing as foo } from './lib';\n"
+                         "function go() { foo(1); }\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.go",
+         .short_name = "go",
+         .label = "Function",
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.lib.foo",
+         .short_name = "foo",
+         .label = "Function",
+         .def_module_qn = "test.lib"},
+    };
+    const char *imp_names[] = {"foo"};
+    const char *imp_qns[] = {"test.lib"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+
+    cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main", false, false, false,
+                         defs, 2, imp_names, imp_qns, 1, NULL, &out);
+
+    ASSERT_EQ(find_resolved_arr(&out, "go", "test.lib.foo"), -1);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* `import { default as greet }` is a default import: it keeps resolving by its
+ * local name, as `import greet from` does. */
+TEST(tslsp_crossfile_default_as_import_issue2297) {
+    const char *source = "import { default as greet } from './greetings';\n"
+                         "function go() { greet('hi'); }\n";
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.main.go",
+         .short_name = "go",
+         .label = "Function",
+         .def_module_qn = "test.main"},
+        {.qualified_name = "test.greetings.greet",
+         .short_name = "greet",
+         .label = "Function",
+         .def_module_qn = "test.greetings",
+         .return_types = "string"},
+    };
+    const char *imp_names[] = {"greet"};
+    const char *imp_qns[] = {"test.greetings"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+
+    cbm_run_ts_lsp_cross(&arena, source, (int)strlen(source), "test.main", false, false, false,
+                         defs, 2, imp_names, imp_qns, 1, NULL, &out);
+
+    ASSERT_GTE(find_resolved_arr(&out, "go", "test.greetings.greet"), 0);
 
     cbm_arena_destroy(&arena);
     PASS();
@@ -3279,8 +4054,7 @@ TEST(tslsp_stress_many_classes) {
     /* 50 classes, each with one method, plus a dispatcher function calling all. */
     enum { BUF_CAP = 200 * 1024 };
     char *buf = (char *)malloc(BUF_CAP);
-    if (!buf)
-        PASS();
+    ASSERT_NOT_NULL(buf);
     char *p = buf;
     char *end = buf + BUF_CAP;
     for (int i = 0; i < 50; i++) {
@@ -3312,6 +4086,122 @@ TEST(tslsp_stress_many_classes) {
     }
     /* Allow some slop (compile/parse weirdness for huge param lists), require >= 40. */
     ASSERT(resolved >= 40);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tslsp_signature_walk_keeps_first_local_registration) {
+    CBMRegisteredFunc base_funcs[] = {{.qualified_name = "test.base.only"}};
+    CBMTypeRegistry base = {.funcs = base_funcs, .func_count = 1, .read_only = true};
+    CBMRegisteredFunc funcs[] = {
+        {.qualified_name = NULL},
+        {.qualified_name = "test.main.identity"},
+        {.qualified_name = "test.main.identity"},
+        {.qualified_name = "test.main.Box.identity"},
+    };
+    CBMTypeRegistry overlay = {.funcs = funcs, .func_count = 4, .fallback = &base};
+    ASSERT_EQ(cbm_ts_lsp_test_signature_func_index(&overlay, "test.main.identity"), 1);
+    ASSERT_EQ(cbm_ts_lsp_test_signature_func_index(&overlay, "test.main.Box.identity"), 3);
+    ASSERT_EQ(cbm_ts_lsp_test_signature_func_index(&overlay, "test.base.only"), -1);
+    ASSERT_EQ(cbm_ts_lsp_test_signature_func_index(&overlay, "test.missing"), -1);
+    ASSERT_EQ(overlay.func_count, 4);
+    ASSERT_EQ(base.func_count, 1);
+    PASS();
+}
+
+TEST(tslsp_walk_pending_count_rejects_overflow) {
+    ASSERT_EQ(cbm_ts_lsp_test_walk_pending_count(255, 300), 555);
+    ASSERT_EQ(cbm_ts_lsp_test_walk_pending_count(INT_MAX - 1, 1), INT_MAX);
+    ASSERT_EQ(cbm_ts_lsp_test_walk_pending_count(INT_MAX, 1), -1);
+    ASSERT_EQ(cbm_ts_lsp_test_walk_pending_count(1, (uint32_t)INT_MAX), -1);
+    ASSERT_EQ(cbm_ts_lsp_test_walk_pending_count(0, UINT32_MAX), -1);
+    PASS();
+}
+
+/* Count actual registry work, independent of machine speed. Both inputs exceed
+ * the old walk cap, and every declaration exercises rebuild and generic rewrite. */
+TEST(tslsp_signature_walk_lookup_scales_linearly) {
+    unsigned long work[2] = {0};
+    for (int scale = 0; scale < 2; scale++) {
+        const int count = 300 << scale;
+        const size_t capacity = (size_t)count * 160 + 512;
+        char *source = (char *)malloc(capacity);
+        ASSERT_NOT_NULL(source);
+        size_t used = 0;
+        for (int i = 0; i < count; i++) {
+            used += (size_t)snprintf(source + used, capacity - used,
+                                     "export function identity%d<T>(x: T): T { return x; }\n", i);
+        }
+        snprintf(source + used, capacity - used,
+                 "class Box { use(): void {} }\n"
+                 "function go() { const b = identity%d(new Box()); b.use(); }\n",
+                 count - 1);
+        CBMFileResult *r = extract_ts(source);
+        free(source);
+        ASSERT_NOT_NULL(r);
+        work[scale] = cbm_ts_lsp_test_signature_lookup_work();
+        ASSERT_GTE(require_resolved(r, ".go", "use"), 0);
+        cbm_free_result(r);
+    }
+    printf("  signature lookup work: 300=%lu 600=%lu\n", work[0], work[1]);
+    ASSERT_GT(work[0], 0);
+    /* Allow 25% above ideal doubling for hash-bucket distribution. */
+    ASSERT_LT(work[1], work[0] * 5 / 2);
+    PASS();
+}
+
+TEST(tslsp_stress_declarations_past_stack_cap) {
+    /* 300 padding functions, then the generic pair that needs the AST walk.
+     * The walk used to hold 256 nodes at most, so every top-level declaration
+     * after the 256th was dropped without a word and kept whatever signature
+     * the first extraction pass had guessed. */
+    enum { BUF_CAP = 64 * 1024 };
+    char *buf = (char *)malloc(BUF_CAP);
+    ASSERT_NOT_NULL(buf);
+    char *p = buf;
+    char *end = buf + BUF_CAP;
+    for (int i = 0; i < 300; i++) {
+        p += snprintf(p, (size_t)(end - p), "function pad%d(): void {}\n", i);
+    }
+    p += snprintf(p, (size_t)(end - p), "function identity<T>(x: T): T { return x; }\n");
+    p += snprintf(p, (size_t)(end - p), "class Box { use(): void {} }\n");
+    p += snprintf(p, (size_t)(end - p),
+                  "function go() { const b = identity(new Box()); b.use(); }\n");
+    *p = '\0';
+
+    CBMFileResult *r = extract_ts(buf);
+    free(buf);
+    ASSERT_NOT_NULL(r);
+    /* Same claim as tslsp_generic_identity_inference, 300 declarations deeper. */
+    ASSERT_GTE(require_resolved(r, ".go", "use"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tslsp_stress_return_past_stack_cap) {
+    /* infer_return_type_from_body reads the return type out of a body that
+     * carries no written one. The return here sits after 300 statements, more
+     * than the old fixed cap held, so the walk used to stop before reaching it
+     * and answer "unknown return type". */
+    enum { BUF_CAP = 64 * 1024 };
+    char *buf = (char *)malloc(BUF_CAP);
+    ASSERT_NOT_NULL(buf);
+    char *p = buf;
+    char *end = buf + BUF_CAP;
+    p += snprintf(p, (size_t)(end - p), "class Conn { ping(): void {} }\n");
+    p += snprintf(p, (size_t)(end - p), "function makeConn() {\n");
+    for (int i = 0; i < 300; i++) {
+        p += snprintf(p, (size_t)(end - p), "  let a%d = 0;\n", i);
+    }
+    p += snprintf(p, (size_t)(end - p), "  return new Conn();\n}\n");
+    p += snprintf(p, (size_t)(end - p), "function go() { const c = makeConn(); c.ping(); }\n");
+    *p = '\0';
+
+    CBMFileResult *r = extract_ts(buf);
+    free(buf);
+    ASSERT_NOT_NULL(r);
+    /* Same claim as tslsp_return_inferred_local, 300 statements deeper. */
+    ASSERT_GTE(require_resolved(r, ".go", "ping"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -3463,8 +4353,7 @@ TEST(tslsp_stress_5000_lines) {
      * doesn't crash, finishes in reasonable time. */
     enum { BUF_CAP = 800 * 1024 };
     char *buf = (char *)malloc(BUF_CAP);
-    if (!buf)
-        PASS();
+    ASSERT_NOT_NULL(buf);
     char *p = buf;
     char *end = buf + BUF_CAP;
     for (int i = 0; i < 200; i++) {
@@ -3531,8 +4420,7 @@ TEST(tslsp_stress_empty_classes_at_scale) {
     /* 500 empty classes — registry stress. */
     enum { BUF_CAP = 40 * 1024 };
     char *buf = (char *)malloc(BUF_CAP);
-    if (!buf)
-        PASS();
+    ASSERT_NOT_NULL(buf);
     char *p = buf;
     char *end = buf + BUF_CAP;
     for (int i = 0; i < 500; i++) {
@@ -4665,11 +5553,40 @@ TEST(tslsp_eval_memo_bounds_spread_bomb_work) {
 
     /* Same thread ran the eval: the seam reads its final budget state. */
     ASSERT_FALSE(cbm_ts_lsp_test_budget_warned());
-    long budget0 = 1000000 + (long)strlen(src) * 64;
-    long consumed = budget0 - cbm_ts_lsp_test_budget_remaining();
+    int64_t budget0 = 1000000 + (int64_t)strlen(src) * 64;
+    int64_t consumed = budget0 - cbm_ts_lsp_test_budget_remaining();
     ASSERT_LT(consumed, 100000);
 
     cbm_free_result(r);
+    PASS();
+}
+
+/* The type-text budget is 64-bit on every platform. A cross registry build
+ * arms it from the definition count, 1024 units of source per definition and
+ * 64 budget units per unit of source, so from 32,768 definitions on it passes
+ * 2^31. In a 32-bit `long`, as on Windows, that overflowed: a UBSan trap on the
+ * windows-11-arm leg, and on the other Windows builds a budget wrapped negative,
+ * which reads as unlimited, where Linux and macOS kept their bound. Every
+ * definition here is PHP, which the build skips, so none of the budget is
+ * spent and the exact armed value remains. Only a Windows build fails this
+ * without the fix (macOS and Linux have a 64-bit `long`). */
+TEST(tslsp_type_budget_is_64_bit_on_every_platform) {
+    enum { NDEFS = 40000 };
+    CBMLSPDef *defs = (CBMLSPDef *)calloc(NDEFS, sizeof(*defs));
+    ASSERT_NOT_NULL(defs);
+    for (int i = 0; i < NDEFS; i++) {
+        defs[i].lang = CBM_LANG_PHP;
+    }
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    int64_t remaining = cbm_ts_lsp_test_budget_remaining();
+    bool warned = cbm_ts_lsp_test_budget_warned();
+    cbm_arena_destroy(&arena);
+    free(defs);
+    ASSERT_NOT_NULL(reg);
+    ASSERT_FALSE(warned);
+    ASSERT_EQ(remaining, 1000000 + (int64_t)NDEFS * 1024 * 64); /* 2,622,440,000 */
     PASS();
 }
 
@@ -4723,6 +5640,869 @@ TEST(tslsp_tsx_ordinary_same_leaf_calls_join_by_exact_site) {
     PASS();
 }
 
+/* A name destructured from a typed receiver keeps the member method's identity:
+ * shorthand (`{ insert }`), renamed (`{ remove: del }`) and nested in a typed
+ * parameter (`{ o: { insert } }: Internals`). */
+TEST(tslsp_scope_destructured_member_calls_method) {
+    CBMFileResult *r = extract_ts("class Ops { insert(x: number) {} remove(x: number) {} }\n"
+                                  "class Internals { o: Ops; }\n"
+                                  "function run(ops: Ops) {\n"
+                                  "    const { insert, remove: del } = ops;\n"
+                                  "    insert(1);\n"
+                                  "    del(2);\n"
+                                  "}\n"
+                                  "function walk({ o: { insert } }: Internals) {\n"
+                                  "    insert(3);\n"
+                                  "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "run", "Ops.insert"), 0);
+    ASSERT_GTE(require_resolved(r, "run", "Ops.remove"), 0);
+    ASSERT_GTE(require_resolved(r, "walk", "Ops.insert"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tslsp_static_getter_chain_same_file) {
+    static const char source[] = "class LocalService {\n"
+                                 "    private static shared: LocalService = new LocalService();\n"
+                                 "    static get instance(): LocalService { return this.shared; }\n"
+                                 "    static create(): LocalService { return this.shared; }\n"
+                                 "    runLocal(): void {}\n"
+                                 "}\n"
+                                 "export function localViaGetter(): void {\n"
+                                 "    LocalService.instance.runLocal();\n"
+                                 "}\n"
+                                 "export function localViaFactory(): void {\n"
+                                 "    LocalService.create().runLocal();\n"
+                                 "}\n"
+                                 "export function localViaTypedVariable(): void {\n"
+                                 "    const service: LocalService = LocalService.instance;\n"
+                                 "    service.runLocal();\n"
+                                 "}\n"
+                                 "export function localViaUntypedVariable(): void {\n"
+                                 "    const service = LocalService.instance;\n"
+                                 "    service.runLocal();\n"
+                                 "}\n";
+    CBMFileResult *r = extract_ts(source);
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "localViaGetter", "LocalService.runLocal"), 0);
+    ASSERT_GTE(require_resolved(r, "localViaFactory", "LocalService.runLocal"), 0);
+    ASSERT_GTE(require_resolved(r, "localViaTypedVariable", "LocalService.runLocal"), 0);
+    ASSERT_GTE(require_resolved(r, "localViaUntypedVariable", "LocalService.runLocal"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tslsp_static_getter_chain_cross_file) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.other.OtherService",
+         .short_name = "OtherService",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.other"},
+        {.qualified_name = "test.other.OtherService.runShared",
+         .short_name = "runShared",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.other",
+         .receiver_type = "test.other.OtherService",
+         .return_types = "void"},
+        {.qualified_name = "test.service.SharedService",
+         .short_name = "SharedService",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service"},
+        {.qualified_name = "test.service.SharedService.instance",
+         .short_name = "instance",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.SharedService",
+         .return_types = "SharedService",
+         .is_getter = true},
+        {.qualified_name = "test.service.SharedService.runShared",
+         .short_name = "runShared",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.SharedService",
+         .return_types = "void"},
+        {.qualified_name = "test.consumer.crossViaGetter",
+         .short_name = "crossViaGetter",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.crossViaTypedVariable",
+         .short_name = "crossViaTypedVariable",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.crossViaUntypedVariable",
+         .short_name = "crossViaUntypedVariable",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"SharedService"};
+    const char *imp_qns[] = {"test.service"};
+
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+    ASSERT_NOT_NULL(reg);
+
+    static const char consumer_src[] =
+        "import { SharedService } from './service';\n"
+        "export function crossViaGetter(): void {\n"
+        "    SharedService.instance.runShared();\n"
+        "}\n"
+        "export function crossViaTypedVariable(): void {\n"
+        "    const service: SharedService = SharedService.instance;\n"
+        "    service.runShared();\n"
+        "}\n"
+        "export function crossViaUntypedVariable(): void {\n"
+        "    const service = SharedService.instance;\n"
+        "    service.runShared();\n"
+        "}\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_ts_lsp_cross_with_registry(&arena, consumer_src, (int)strlen(consumer_src),
+                                       "test.consumer", false, false, false, reg, defs, NDEFS,
+                                       imp_names, imp_qns, 1, NULL, &out);
+    ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.crossViaGetter",
+                                   "test.service.SharedService.runShared", "lsp_ts_method"));
+    ASSERT_FALSE(has_exact_resolved(&out, "test.consumer.crossViaGetter",
+                                    "test.other.OtherService.runShared", "lsp_ts_method"));
+    ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.crossViaTypedVariable",
+                                   "test.service.SharedService.runShared", "lsp_ts_method"));
+    ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.crossViaUntypedVariable",
+                                   "test.service.SharedService.runShared", "lsp_ts_method"));
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+TEST(tslsp_getter_does_not_unwrap_zero_arg_method_or_func_field_same_file) {
+    static const char source[] = "class OtherClock {\n"
+                                 "    toString(): string { return 'other'; }\n"
+                                 "    restore(): void {}\n"
+                                 "    flush(): void {}\n"
+                                 "    read(): void {}\n"
+                                 "}\n"
+                                 "class Clock {\n"
+                                 "    toString(): string { return 'clock'; }\n"
+                                 "    restore(): void {}\n"
+                                 "    flush(): void {}\n"
+                                 "    read(): void {}\n"
+                                 "}\n"
+                                 "class Svc {\n"
+                                 "    private static shared: Svc = new Svc();\n"
+                                 "    static get instance(): Svc { return this.shared; }\n"
+                                 "    get clock(): Clock { return new Clock(); }\n"
+                                 "    get handler(): () => Clock { return () => new Clock(); }\n"
+                                 "    tick(): Clock { return new Clock(); }\n"
+                                 "    get(): Clock { return new Clock(); }\n"
+                                 "    stamp: () => Clock;\n"
+                                 "    stampInit: () => Clock = () => new Clock();\n"
+                                 "}\n"
+                                 "export function viaChainedGetter(): void {\n"
+                                 "    Svc.instance.clock.read();\n"
+                                 "}\n"
+                                 "export function viaMethodCall(): void {\n"
+                                 "    Svc.instance.tick().read();\n"
+                                 "}\n"
+                                 "export function viaFuncFieldCall(): void {\n"
+                                 "    Svc.instance.stamp().read();\n"
+                                 "}\n"
+                                 "export function viaGetterReturningFuncCall(): void {\n"
+                                 "    Svc.instance.handler().read();\n"
+                                 "}\n"
+                                 "export function viaMethodNamedGetCall(): void {\n"
+                                 "    Svc.instance.get().read();\n"
+                                 "}\n"
+                                 "export function viaMethodToString(): void {\n"
+                                 "    Svc.instance.tick.toString();\n"
+                                 "}\n"
+                                 "export function viaMethodRestore(): void {\n"
+                                 "    Svc.instance.tick.restore();\n"
+                                 "}\n"
+                                 "export function viaFuncFieldFlush(): void {\n"
+                                 "    Svc.instance.stamp.flush();\n"
+                                 "}\n"
+                                 "export function viaFuncFieldInitFlush(): void {\n"
+                                 "    Svc.instance.stampInit.flush();\n"
+                                 "}\n"
+                                 "export function viaGetterReturningFuncFlush(): void {\n"
+                                 "    Svc.instance.handler.flush();\n"
+                                 "}\n"
+                                 "export function viaMethodNamedGetToString(): void {\n"
+                                 "    Svc.instance.get.toString();\n"
+                                 "}\n";
+    CBMFileResult *r = extract_ts(source);
+    ASSERT_NOT_NULL(r);
+    /* Verify extracted getter marks directly. */
+    int saw_instance = 0, saw_clock = 0, saw_tick = 0, saw_get = 0, saw_stamp_init = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (!d->qualified_name)
+            continue;
+        if (strstr(d->qualified_name, ".Svc.instance")) {
+            ASSERT_TRUE(d->is_getter);
+            saw_instance++;
+        } else if (strstr(d->qualified_name, ".Svc.clock")) {
+            ASSERT_TRUE(d->is_getter);
+            saw_clock++;
+        } else if (strstr(d->qualified_name, ".Svc.tick")) {
+            ASSERT_FALSE(d->is_getter);
+            saw_tick++;
+        } else if (strstr(d->qualified_name, ".Svc.get")) {
+            ASSERT_FALSE(d->is_getter);
+            saw_get++;
+        } else if (strstr(d->qualified_name, ".Svc.stampInit")) {
+            ASSERT_FALSE(d->is_getter);
+            saw_stamp_init++;
+        }
+    }
+    ASSERT_EQ(saw_instance, 1);
+    ASSERT_EQ(saw_clock, 1);
+    ASSERT_EQ(saw_tick, 1);
+    ASSERT_EQ(saw_get, 1);
+    ASSERT_EQ(saw_stamp_init, 1);
+
+    /* Positive controls: real getter chain and invoked callables resolve to Clock, not OtherClock.
+     */
+    ASSERT_GTE(require_resolved(r, "viaChainedGetter", "Clock.read"), 0);
+    ASSERT_EQ(find_resolved(r, "viaChainedGetter", "OtherClock.read"), -1);
+    ASSERT_GTE(require_resolved(r, "viaMethodCall", "Clock.read"), 0);
+    ASSERT_GTE(require_resolved(r, "viaFuncFieldCall", "Clock.read"), 0);
+    ASSERT_GTE(require_resolved(r, "viaGetterReturningFuncCall", "Clock.read"), 0);
+    ASSERT_GTE(require_resolved(r, "viaMethodNamedGetCall", "Clock.read"), 0);
+
+    /* Negative checks: uninvoked zero-arg method and function-typed field must NOT unwrap to Clock.
+     */
+    ASSERT_EQ(find_resolved(r, "viaMethodToString", "Clock.toString"), -1);
+    ASSERT_EQ(find_resolved(r, "viaMethodToString", "OtherClock.toString"), -1);
+    ASSERT_EQ(find_resolved(r, "viaMethodRestore", "Clock.restore"), -1);
+    ASSERT_EQ(find_resolved(r, "viaMethodRestore", "OtherClock.restore"), -1);
+    ASSERT_EQ(find_resolved(r, "viaFuncFieldFlush", "Clock.flush"), -1);
+    ASSERT_EQ(find_resolved(r, "viaFuncFieldFlush", "OtherClock.flush"), -1);
+    ASSERT_EQ(find_resolved(r, "viaFuncFieldInitFlush", "Clock.flush"), -1);
+    ASSERT_EQ(find_resolved(r, "viaGetterReturningFuncFlush", "Clock.flush"), -1);
+    ASSERT_EQ(find_resolved(r, "viaMethodNamedGetToString", "Clock.toString"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tslsp_getter_does_not_unwrap_zero_arg_method_or_func_field_cross_file) {
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.other.OtherClock",
+         .short_name = "OtherClock",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.other"},
+        {.qualified_name = "test.other.OtherClock.read",
+         .short_name = "read",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.other",
+         .receiver_type = "test.other.OtherClock",
+         .return_types = "void"},
+        {.qualified_name = "test.service.Clock",
+         .short_name = "Clock",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service"},
+        {.qualified_name = "test.service.Clock.toString",
+         .short_name = "toString",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Clock",
+         .return_types = "string"},
+        {.qualified_name = "test.service.Clock.restore",
+         .short_name = "restore",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Clock",
+         .return_types = "void"},
+        {.qualified_name = "test.service.Clock.flush",
+         .short_name = "flush",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Clock",
+         .return_types = "void"},
+        {.qualified_name = "test.service.Clock.read",
+         .short_name = "read",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Clock",
+         .return_types = "void"},
+        {.qualified_name = "test.service.Svc",
+         .short_name = "Svc",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .field_defs = "stamp:() => Clock",
+         .method_names_str = "instance|clock|handler|tick"},
+        {.qualified_name = "test.service.Svc.instance",
+         .short_name = "instance",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .return_types = "Svc",
+         .is_getter = true},
+        {.qualified_name = "test.service.Svc.clock",
+         .short_name = "clock",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .return_types = "Clock",
+         .is_getter = true},
+        {.qualified_name = "test.service.Svc.handler",
+         .short_name = "handler",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .return_types = "() => Clock",
+         .is_getter = true},
+        {.qualified_name = "test.service.Svc.tick",
+         .short_name = "tick",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .return_types = "Clock",
+         .is_getter = false},
+        {.qualified_name = "test.consumer.viaChainedGetter",
+         .short_name = "viaChainedGetter",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.viaMethodCall",
+         .short_name = "viaMethodCall",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.viaFuncFieldCall",
+         .short_name = "viaFuncFieldCall",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.viaGetterReturningFuncCall",
+         .short_name = "viaGetterReturningFuncCall",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.viaMethodToString",
+         .short_name = "viaMethodToString",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.viaMethodRestore",
+         .short_name = "viaMethodRestore",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.viaFuncFieldFlush",
+         .short_name = "viaFuncFieldFlush",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.viaGetterReturningFuncFlush",
+         .short_name = "viaGetterReturningFuncFlush",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"Svc"};
+    const char *imp_qns[] = {"test.service"};
+
+    static const char consumer_src[] = "import { Svc } from './service';\n"
+                                       "export function viaChainedGetter(): void {\n"
+                                       "    Svc.instance.clock.read();\n"
+                                       "}\n"
+                                       "export function viaMethodCall(): void {\n"
+                                       "    Svc.instance.tick().read();\n"
+                                       "}\n"
+                                       "export function viaFuncFieldCall(): void {\n"
+                                       "    Svc.instance.stamp().read();\n"
+                                       "}\n"
+                                       "export function viaGetterReturningFuncCall(): void {\n"
+                                       "    Svc.instance.handler().read();\n"
+                                       "}\n"
+                                       "export function viaMethodToString(): void {\n"
+                                       "    Svc.instance.tick.toString();\n"
+                                       "}\n"
+                                       "export function viaMethodRestore(): void {\n"
+                                       "    Svc.instance.tick.restore();\n"
+                                       "}\n"
+                                       "export function viaFuncFieldFlush(): void {\n"
+                                       "    Svc.instance.stamp.flush();\n"
+                                       "}\n"
+                                       "export function viaGetterReturningFuncFlush(): void {\n"
+                                       "    Svc.instance.handler.flush();\n"
+                                       "}\n";
+
+    /* Exercise both Tier-2 shared registry and single-file cross-registry paths. */
+    for (int mode = 0; mode < 2; mode++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMResolvedCallArray out = {0};
+        if (mode == 0) {
+            CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+            ASSERT_NOT_NULL(reg);
+            cbm_run_ts_lsp_cross_with_registry(&arena, consumer_src, (int)strlen(consumer_src),
+                                               "test.consumer", false, false, false, reg, defs,
+                                               NDEFS, imp_names, imp_qns, 1, NULL, &out);
+        } else {
+            cbm_run_ts_lsp_cross(&arena, consumer_src, (int)strlen(consumer_src), "test.consumer",
+                                 false, false, false, defs, NDEFS, imp_names, imp_qns, 1, NULL,
+                                 &out);
+        }
+        ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.viaChainedGetter",
+                                       "test.service.Clock.read", "lsp_ts_method"));
+        ASSERT_FALSE(has_exact_resolved(&out, "test.consumer.viaChainedGetter",
+                                        "test.other.OtherClock.read", "lsp_ts_method"));
+        ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.viaMethodCall",
+                                       "test.service.Clock.read", "lsp_ts_method"));
+        ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.viaFuncFieldCall",
+                                       "test.service.Clock.read", "lsp_ts_method"));
+        ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.viaGetterReturningFuncCall",
+                                       "test.service.Clock.read", "lsp_ts_method"));
+        ASSERT_FALSE(has_exact_resolved(&out, "test.consumer.viaMethodToString",
+                                        "test.service.Clock.toString", "lsp_ts_method"));
+        ASSERT_FALSE(has_exact_resolved(&out, "test.consumer.viaMethodRestore",
+                                        "test.service.Clock.restore", "lsp_ts_method"));
+        ASSERT_FALSE(has_exact_resolved(&out, "test.consumer.viaFuncFieldFlush",
+                                        "test.service.Clock.flush", "lsp_ts_method"));
+        ASSERT_FALSE(has_exact_resolved(&out, "test.consumer.viaGetterReturningFuncFlush",
+                                        "test.service.Clock.flush", "lsp_ts_method"));
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
+TEST(tslsp_getter_destructured_binds_value_not_callable) {
+    static const char source[] = "class Clock {\n"
+                                 "    read(): void {}\n"
+                                 "}\n"
+                                 "class Svc {\n"
+                                 "    get clock(): Clock { return new Clock(); }\n"
+                                 "    get handler(): () => Clock { return () => new Clock(); }\n"
+                                 "    tick(): Clock { return new Clock(); }\n"
+                                 "}\n"
+                                 "export function viaDestructuredGetterValue(svc: Svc): void {\n"
+                                 "    const { clock } = svc;\n"
+                                 "    clock.read();\n"
+                                 "}\n"
+                                 "export function viaDestructuredGetterCall(svc: Svc): void {\n"
+                                 "    const { clock } = svc;\n"
+                                 "    clock();\n"
+                                 "}\n"
+                                 "export function viaDestructuredGetterFunc(svc: Svc): void {\n"
+                                 "    const { handler } = svc;\n"
+                                 "    handler().read();\n"
+                                 "}\n"
+                                 "export function viaDestructuredMethodCall(svc: Svc): void {\n"
+                                 "    const { tick } = svc;\n"
+                                 "    tick();\n"
+                                 "}\n";
+    CBMFileResult *r = extract_ts(source);
+    ASSERT_NOT_NULL(r);
+    /* Destructured getter binds its value type (Clock), not a callable pointing at Svc.clock. */
+    ASSERT_GTE(require_resolved(r, "viaDestructuredGetterValue", "Clock.read"), 0);
+    ASSERT_EQ(find_resolved(r, "viaDestructuredGetterCall", "Svc.clock"), -1);
+    /* Destructured getter returning a function calls the returned function, not Svc.handler. */
+    ASSERT_GTE(require_resolved(r, "viaDestructuredGetterFunc", "Clock.read"), 0);
+    ASSERT_EQ(find_resolved(r, "viaDestructuredGetterFunc", "Svc.handler"), -1);
+    /* Positive control: destructuring an ordinary method still binds it as callable. */
+    ASSERT_GTE(require_resolved(r, "viaDestructuredMethodCall", "Svc.tick"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tslsp_getter_value_arg_does_not_emit_bound_method_ref) {
+    /* resolve_value_references_at promotes `receiver.member` arguments only in
+     * cross-file mode; exercise both cross-file entry points and pin the
+     * ordinary-method positive control so the getter negative cannot go vacuous. */
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.service.Clock",
+         .short_name = "Clock",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service"},
+        {.qualified_name = "test.service.Clock.read",
+         .short_name = "read",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Clock",
+         .return_types = "void"},
+        {.qualified_name = "test.service.Svc",
+         .short_name = "Svc",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .method_names_str = "clock|tick"},
+        {.qualified_name = "test.service.Svc.clock",
+         .short_name = "clock",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .return_types = "Clock",
+         .is_getter = true},
+        {.qualified_name = "test.service.Svc.tick",
+         .short_name = "tick",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .return_types = "Clock",
+         .is_getter = false},
+        {.qualified_name = "test.consumer.use",
+         .short_name = "use",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.passGetter",
+         .short_name = "passGetter",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.passMethod",
+         .short_name = "passMethod",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"Svc"};
+    const char *imp_qns[] = {"test.service"};
+
+    static const char consumer_src[] = "import { Svc } from './service';\n"
+                                       "function use(v: unknown): void {}\n"
+                                       "export function passGetter(svc: Svc): void {\n"
+                                       "    use(svc.clock);\n"
+                                       "}\n"
+                                       "export function passMethod(svc: Svc): void {\n"
+                                       "    use(svc.tick);\n"
+                                       "}\n";
+
+    for (int mode = 0; mode < 2; mode++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMResolvedCallArray out = {0};
+        if (mode == 0) {
+            CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+            ASSERT_NOT_NULL(reg);
+            cbm_run_ts_lsp_cross_with_registry(&arena, consumer_src, (int)strlen(consumer_src),
+                                               "test.consumer", false, false, false, reg, defs,
+                                               NDEFS, imp_names, imp_qns, 1, NULL, &out);
+        } else {
+            cbm_run_ts_lsp_cross(&arena, consumer_src, (int)strlen(consumer_src), "test.consumer",
+                                 false, false, false, defs, NDEFS, imp_names, imp_qns, 1, NULL,
+                                 &out);
+        }
+        bool saw_getter_ref = false;
+        bool saw_method_ref = false;
+        for (int i = 0; i < out.count; i++) {
+            const CBMResolvedCall *rc = &out.items[i];
+            if (!rc->caller_qn || !rc->callee_qn) {
+                continue;
+            }
+            if (strcmp(rc->caller_qn, "test.consumer.passGetter") == 0 &&
+                strcmp(rc->callee_qn, "test.service.Svc.clock") == 0) {
+                saw_getter_ref = true;
+            }
+            if (strcmp(rc->caller_qn, "test.consumer.passMethod") == 0 &&
+                strcmp(rc->callee_qn, "test.service.Svc.tick") == 0 &&
+                rc->kind == CBM_RESOLVED_CALL_REFERENCE && rc->strategy &&
+                strcmp(rc->strategy, "lsp_ts_bound_method_value_reference") == 0) {
+                saw_method_ref = true;
+            }
+        }
+        ASSERT_FALSE(saw_getter_ref);
+        ASSERT_TRUE(saw_method_ref);
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
+TEST(tslsp_getter_setter_pair_same_file) {
+    static const char source[] = "class Clock {\n"
+                                 "    read(): void {}\n"
+                                 "}\n"
+                                 "class Svc {\n"
+                                 "    get clock(): Clock { return new Clock(); }\n"
+                                 "    set clock(v: Clock) { v.read(); }\n"
+                                 "    get make(): (x: number) => Clock {\n"
+                                 "        return () => new Clock();\n"
+                                 "    }\n"
+                                 "    set make(v: (x: number) => Clock) {}\n"
+                                 "    set revClock(v: Clock) {}\n"
+                                 "    get revClock(): Clock { return new Clock(); }\n"
+                                 "    set revHandler(v: () => Clock) {}\n"
+                                 "    get revHandler(): () => Clock { return () => new Clock(); }\n"
+                                 "    set writeOnly(v: Clock) {}\n"
+                                 "    set(v: Clock): Clock { return v; }\n"
+                                 "    tick(): Clock { return new Clock(); }\n"
+                                 "}\n"
+                                 "export function viaPairChain(svc: Svc): void {\n"
+                                 "    svc.clock.read();\n"
+                                 "}\n"
+                                 "export function viaRevPairChain(svc: Svc): void {\n"
+                                 "    svc.revClock.read();\n"
+                                 "}\n"
+                                 "export function viaPairCallableOneArg(svc: Svc): void {\n"
+                                 "    svc.make(42).read();\n"
+                                 "}\n"
+                                 "export function viaRevPairHandler(svc: Svc): void {\n"
+                                 "    svc.revHandler().read();\n"
+                                 "}\n"
+                                 "export function viaRevPairDestructureCall(svc: Svc): void {\n"
+                                 "    const { revClock } = svc;\n"
+                                 "    revClock();\n"
+                                 "}\n"
+                                 "export function viaWriteOnlyDestructureCall(svc: Svc): void {\n"
+                                 "    const { writeOnly } = svc;\n"
+                                 "    writeOnly();\n"
+                                 "}\n"
+                                 "export function viaOrdinaryMethodControl(svc: Svc): void {\n"
+                                 "    const { tick } = svc;\n"
+                                 "    tick();\n"
+                                 "}\n"
+                                 "export function viaMethodNamedSet(svc: Svc, c: Clock): void {\n"
+                                 "    svc.set(c).read();\n"
+                                 "}\n";
+    CBMFileResult *r = extract_ts(source);
+    ASSERT_NOT_NULL(r);
+    /* Paired get/set in both orders resolves getter chains and callable getters,
+     * keeps setter bodies walking, and never binds setters as callable methods. */
+    ASSERT_GTE(require_resolved(r, "viaPairChain", "Clock.read"), 0);
+    ASSERT_GTE(require_resolved(r, "viaRevPairChain", "Clock.read"), 0);
+    ASSERT_GTE(require_resolved(r, "viaPairCallableOneArg", "Clock.read"), 0);
+    ASSERT_GTE(require_resolved(r, "viaRevPairHandler", "Clock.read"), 0);
+    ASSERT_GTE(require_resolved(r, "Svc.clock", "Clock.read"), 0);
+    ASSERT_EQ(find_resolved(r, "viaRevPairDestructureCall", "Svc.revClock"), -1);
+    ASSERT_EQ(find_resolved(r, "viaWriteOnlyDestructureCall", "Svc.writeOnly"), -1);
+    ASSERT_GTE(require_resolved(r, "viaOrdinaryMethodControl", "Svc.tick"), 0);
+    ASSERT_GTE(require_resolved(r, "viaMethodNamedSet", "Svc.set"), 0);
+    ASSERT_GTE(require_resolved(r, "viaMethodNamedSet", "Clock.read"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tslsp_getter_setter_pair_cross_file) {
+    /* Standard TS ordering (`get` then `set`, identical QN): the setter must
+     * never shadow the getter or pose as a callable method in either cross-file
+     * entry point (shared cross registry + overlay, or standalone cross run). */
+    CBMLSPDef defs[] = {
+        {.qualified_name = "test.service.Clock",
+         .short_name = "Clock",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service"},
+        {.qualified_name = "test.service.Clock.read",
+         .short_name = "read",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Clock",
+         .return_types = "void"},
+        {.qualified_name = "test.service.Svc",
+         .short_name = "Svc",
+         .label = "Class",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service"},
+        {.qualified_name = "test.service.Svc.clock",
+         .short_name = "clock",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .return_types = "Clock",
+         .is_getter = true},
+        {.qualified_name = "test.service.Svc.clock",
+         .short_name = "clock",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .is_setter = true},
+        {.qualified_name = "test.service.Svc.handler",
+         .short_name = "handler",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .return_types = "() => Clock",
+         .is_getter = true},
+        {.qualified_name = "test.service.Svc.handler",
+         .short_name = "handler",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .is_setter = true},
+        {.qualified_name = "test.service.Svc.make",
+         .short_name = "make",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .return_types = "(x: number) => Clock",
+         .is_getter = true},
+        {.qualified_name = "test.service.Svc.make",
+         .short_name = "make",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .is_setter = true},
+        {.qualified_name = "test.service.Svc.writeOnly",
+         .short_name = "writeOnly",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .is_setter = true},
+        {.qualified_name = "test.service.Svc.tick",
+         .short_name = "tick",
+         .label = "Method",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.service",
+         .receiver_type = "test.service.Svc",
+         .return_types = "Clock"},
+        {.qualified_name = "test.consumer.use",
+         .short_name = "use",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.passGetter",
+         .short_name = "passGetter",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.passWriteOnly",
+         .short_name = "passWriteOnly",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.passMethod",
+         .short_name = "passMethod",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.destructureGetter",
+         .short_name = "destructureGetter",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.destructureMethod",
+         .short_name = "destructureMethod",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.callHandler",
+         .short_name = "callHandler",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+        {.qualified_name = "test.consumer.callMake",
+         .short_name = "callMake",
+         .label = "Function",
+         .lang = CBM_LANG_TYPESCRIPT,
+         .def_module_qn = "test.consumer"},
+    };
+    enum { NDEFS = (int)(sizeof(defs) / sizeof(defs[0])) };
+    const char *imp_names[] = {"Svc"};
+    const char *imp_qns[] = {"test.service"};
+    static const char consumer_src[] = "import { Svc } from './service';\n"
+                                       "function use(v: unknown): void {}\n"
+                                       "export function passGetter(svc: Svc): void {\n"
+                                       "    use(svc.clock);\n"
+                                       "}\n"
+                                       "export function passWriteOnly(svc: Svc): void {\n"
+                                       "    use(svc.writeOnly);\n"
+                                       "}\n"
+                                       "export function passMethod(svc: Svc): void {\n"
+                                       "    use(svc.tick);\n"
+                                       "}\n"
+                                       "export function destructureGetter(svc: Svc): void {\n"
+                                       "    const { clock } = svc;\n"
+                                       "    clock();\n"
+                                       "}\n"
+                                       "export function destructureMethod(svc: Svc): void {\n"
+                                       "    const { tick } = svc;\n"
+                                       "    tick();\n"
+                                       "}\n"
+                                       "export function callHandler(svc: Svc): void {\n"
+                                       "    svc.handler().read();\n"
+                                       "}\n"
+                                       "export function callMake(svc: Svc): void {\n"
+                                       "    svc.make(42).read();\n"
+                                       "}\n";
+    for (int mode = 0; mode < 2; mode++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMResolvedCallArray out = {0};
+        if (mode == 0) {
+            CBMTypeRegistry *reg = cbm_ts_build_cross_registry(&arena, defs, NDEFS);
+            ASSERT_NOT_NULL(reg);
+            cbm_run_ts_lsp_cross_with_registry(&arena, consumer_src, (int)strlen(consumer_src),
+                                               "test.consumer", false, false, false, reg, defs,
+                                               NDEFS, imp_names, imp_qns, 1, NULL, &out);
+        } else {
+            cbm_run_ts_lsp_cross(&arena, consumer_src, (int)strlen(consumer_src), "test.consumer",
+                                 false, false, false, defs, NDEFS, imp_names, imp_qns, 1, NULL,
+                                 &out);
+        }
+        bool saw_getter_ref = false;
+        bool saw_writeonly_ref = false;
+        bool saw_method_ref = false;
+        for (int i = 0; i < out.count; i++) {
+            const CBMResolvedCall *rc = &out.items[i];
+            if (!rc->caller_qn || !rc->callee_qn) {
+                continue;
+            }
+            if (strcmp(rc->caller_qn, "test.consumer.passGetter") == 0 &&
+                strcmp(rc->callee_qn, "test.service.Svc.clock") == 0) {
+                saw_getter_ref = true;
+            }
+            if (strcmp(rc->caller_qn, "test.consumer.passWriteOnly") == 0 &&
+                strcmp(rc->callee_qn, "test.service.Svc.writeOnly") == 0) {
+                saw_writeonly_ref = true;
+            }
+            if (strcmp(rc->caller_qn, "test.consumer.passMethod") == 0 &&
+                strcmp(rc->callee_qn, "test.service.Svc.tick") == 0 &&
+                rc->kind == CBM_RESOLVED_CALL_REFERENCE && rc->strategy &&
+                strcmp(rc->strategy, "lsp_ts_bound_method_value_reference") == 0) {
+                saw_method_ref = true;
+            }
+        }
+        ASSERT_FALSE(saw_getter_ref);
+        ASSERT_FALSE(saw_writeonly_ref);
+        ASSERT_TRUE(saw_method_ref);
+        ASSERT_FALSE(has_exact_resolved(&out, "test.consumer.destructureGetter",
+                                        "test.service.Svc.clock", "lsp_ts_destructured_member"));
+        ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.destructureMethod",
+                                       "test.service.Svc.tick", "lsp_ts_destructured_member"));
+        ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.callHandler", "test.service.Clock.read",
+                                       "lsp_ts_method"));
+        ASSERT_TRUE(has_exact_resolved(&out, "test.consumer.callMake", "test.service.Clock.read",
+                                       "lsp_ts_method"));
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
 /* ── Suite registration ────────────────────────────────────────────────────── */
 
 SUITE(ts_lsp) {
@@ -4735,6 +6515,10 @@ SUITE(ts_lsp) {
 
     /* Category 1: param type inference */
     RUN_TEST(tslsp_param_simple);
+    RUN_TEST(tslsp_scope_import_beats_same_named_member);
+    RUN_TEST(tslsp_scope_nested_function_owns_calls);
+    RUN_TEST(tslsp_scope_object_literal_methods_own_calls);
+    RUN_TEST(tslsp_param_receiver_in_unannotated_return);
     RUN_TEST(tslsp_param_multi);
     RUN_TEST(tslsp_param_arrow);
     RUN_TEST(tslsp_param_optional);
@@ -4745,6 +6529,7 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_return_simple);
     RUN_TEST(tslsp_return_chain);
     RUN_TEST(tslsp_return_inferred_local);
+    RUN_TEST(tslsp_return_walk_order_prefers_later_return);
     RUN_TEST(tslsp_return_async_promise);
     RUN_TEST(tslsp_return_method_no_rttype);
 
@@ -4867,6 +6652,8 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_jsx_component_with_children);
     RUN_TEST(tslsp_jsx_import_requires_registered_component);
     RUN_TEST(tslsp_jsx_component_resolutions_join_exact_tag_sites);
+    RUN_TEST(tslsp_jsx_top_level_async_arrow_callers_keep_exact_identity);
+    RUN_TEST(tslsp_jsx_exported_arrow_component_resolves_in_same_module);
     RUN_TEST(tslsp_jsx_local_tag_shadow_blocks_module_component);
     RUN_TEST(tslsp_jsx_intrinsic_skipped);
     RUN_TEST(tslsp_jsx_nested_component);
@@ -4985,15 +6772,26 @@ SUITE(ts_lsp) {
 
     /* Cross-file resolution */
     RUN_TEST(tslsp_crossfile_method_dispatch);
+    RUN_TEST(tslsp_crossfile_imported_generic_method);
     RUN_TEST(tslsp_crossfile_new_expression_receiver_issue1354);
     RUN_TEST(tslsp_crossfile_same_name_file_receiver_issue1354);
+    RUN_TEST(tslsp_crossfile_imported_class_static_method);
+    RUN_TEST(tslsp_crossfile_imported_class_static_before_module_function);
     RUN_TEST(tslsp_param_property_this_dispatch_issue514);
+    RUN_TEST(tslsp_crossfile_namespace_import_qualified_class);
+    RUN_TEST(tslsp_crossfile_namespace_import_same_name_class);
     RUN_TEST(tslsp_field_new_initializer_issue514);
     RUN_TEST(tslsp_crossfile_param_property_issue514);
     RUN_TEST(tslsp_scale_many_defs_no_crash_issue344);
     RUN_TEST(tslsp_crossfile_function_call);
     RUN_TEST(tslsp_crossfile_chain_through_return);
+    RUN_TEST(tslsp_crossfile_renamed_import_return_chain);
+    RUN_TEST(tslsp_crossfile_renamed_import_return_chain_shared);
+    RUN_TEST(tslsp_import_alias_arena_growth);
     RUN_TEST(tslsp_crossfile_no_def_match);
+    RUN_TEST(tslsp_crossfile_renamed_import_issue2297);
+    RUN_TEST(tslsp_crossfile_renamed_import_missing_export_issue2297);
+    RUN_TEST(tslsp_crossfile_default_as_import_issue2297);
 
     /* More stdlib */
     RUN_TEST(tslsp_stdlib_date_toISOString);
@@ -5072,6 +6870,11 @@ SUITE(ts_lsp) {
 
     /* Stress tests */
     RUN_TEST(tslsp_stress_many_classes);
+    RUN_TEST(tslsp_signature_walk_keeps_first_local_registration);
+    RUN_TEST(tslsp_walk_pending_count_rejects_overflow);
+    RUN_TEST(tslsp_signature_walk_lookup_scales_linearly);
+    RUN_TEST(tslsp_stress_declarations_past_stack_cap);
+    RUN_TEST(tslsp_stress_return_past_stack_cap);
     RUN_TEST(tslsp_stress_deep_inheritance);
     RUN_TEST(tslsp_stress_long_method_chain);
     RUN_TEST(tslsp_stress_megafile_mixed);
@@ -5193,9 +6996,19 @@ SUITE(ts_lsp) {
 
     /* Expression-eval complexity guard. */
     RUN_TEST(tslsp_eval_memo_bounds_spread_bomb_work);
+    RUN_TEST(tslsp_type_budget_is_64_bit_on_every_platform);
 
     /* Ordinary same-leaf occurrence identity (JS / TS / TSX). */
     RUN_TEST(tslsp_js_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(tslsp_ts_ordinary_same_leaf_calls_join_by_exact_site);
     RUN_TEST(tslsp_tsx_ordinary_same_leaf_calls_join_by_exact_site);
+    RUN_TEST(tslsp_scope_destructured_member_calls_method);
+    RUN_TEST(tslsp_static_getter_chain_same_file);
+    RUN_TEST(tslsp_static_getter_chain_cross_file);
+    RUN_TEST(tslsp_getter_does_not_unwrap_zero_arg_method_or_func_field_same_file);
+    RUN_TEST(tslsp_getter_does_not_unwrap_zero_arg_method_or_func_field_cross_file);
+    RUN_TEST(tslsp_getter_destructured_binds_value_not_callable);
+    RUN_TEST(tslsp_getter_value_arg_does_not_emit_bound_method_ref);
+    RUN_TEST(tslsp_getter_setter_pair_same_file);
+    RUN_TEST(tslsp_getter_setter_pair_cross_file);
 }

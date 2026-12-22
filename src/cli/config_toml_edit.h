@@ -52,6 +52,17 @@ int cbm_toml_remove_managed_block_owned(const char *file_path, const char *begin
 int cbm_toml_remove_legacy_table(const char *file_path, const char *table_name,
                                  const char *begin_marker, const char *end_marker);
 
+/* Codex (#2873): as cbm_toml_remove_legacy_table, except that the entry's
+ * tool-approval tables ([<table>.tools.<tool>]) directly below it are part
+ * of it, as an attached table is inside the markers (#2228). Without `wrap`
+ * they are removed with it (uninstall). With `wrap` (install) an owned entry
+ * that has any is not removed: it and they are enclosed in a new marker pair
+ * in the same write, so the managed upsert that follows rewrites that span in
+ * place and keeps them with our entry; one without any is removed as before.
+ * Same return values. */
+int cbm_toml_adopt_legacy_table(const char *file_path, const char *table_name,
+                                const char *begin_marker, const char *end_marker, int wrap);
+
 /* Insert, replace, or remove the array table whose identity assignment equals
  * identity_value. table_name and identity_key must be TOML bare identifiers.
  * table_body excludes the [[table_name]] header. */
@@ -98,12 +109,16 @@ typedef enum {
 /* Returns a stable, content-free diagnostic name for a failure category. */
 const char *cbm_toml_codex_hook_failure_name(cbm_toml_codex_hook_failure_t failure);
 /* `failure` may be NULL. When non-NULL, it is reset to NONE on entry and remains
- * NONE on success; failure categories never contain configuration content. */
+ * NONE on success; failure categories never contain configuration content.
+ * `pretool_written` may be NULL. When non-NULL it is set to 1 after a successful
+ * upsert that wrote the PreToolUse Bash hook, and to 0 when a foreign inline
+ * hooks.PreToolUse made the upsert keep only the lifecycle pair. */
 int cbm_toml_reconcile_codex_hooks_detailed(const char *file_path, const char *begin_marker,
                                             const char *end_marker, const char *command,
                                             const char *command_windows,
                                             cbm_toml_codex_hook_action_t action, int check_only,
-                                            cbm_toml_codex_hook_failure_t *failure);
+                                            cbm_toml_codex_hook_failure_t *failure,
+                                            int *pretool_written);
 int cbm_toml_reconcile_codex_hooks(const char *file_path, const char *begin_marker,
                                    const char *end_marker, const char *command,
                                    const char *command_windows, cbm_toml_codex_hook_action_t action,

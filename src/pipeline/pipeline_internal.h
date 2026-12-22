@@ -18,7 +18,9 @@
 #include "git/git_context.h"
 #include "foundation/hash_table.h"
 #include "spawn_patterns.h"
+#include "service_patterns.h" /* cbm_svc_kind_t */
 #include "cbm.h"
+#include "lsp/php_lsp.h"
 #include "lsp/go_lsp.h" /* CBMLSPDef for cbm_parallel_resolve cross-LSP inputs */
 #include <stdatomic.h>
 #include <string.h>
@@ -246,6 +248,108 @@ bool cbm_pipeline_frozen_manifests_equal(cbm_pipeline_t *p, const cbm_file_hash_
                                          int left_count, const cbm_file_hash_t *right,
                                          int right_count);
 
+/* Freeze Swift declaration/extension ownership after all definitions are registered. */
+void cbm_registry_build_swift_owners(cbm_registry_t *registry, const cbm_gbuf_t *graph,
+                                     const char *repo_path, char **excluded_dirs,
+                                     int excluded_count);
+
+/* For the calls of ONE file, on this thread: the names its imports bind through
+ * a path that starts inside the project. A qualified callee past the registry's
+ * candidate cap may take one as its root (#2924). `names` is borrowed until
+ * cbm_registry_project_names_end. */
+void cbm_registry_project_names_begin(const char *const *names, int count);
+void cbm_registry_project_names_end(void);
+
+/* Internal explicit-language resolution; public raw/lineage APIs stay raw. */
+cbm_resolution_t cbm_registry_resolve_lang(const cbm_registry_t *r, const char *callee_name,
+                                           const char *module_qn, const char **import_map_keys,
+                                           const char **import_map_vals, int import_map_count,
+                                           CBMLanguage lang);
+/* As cbm_registry_resolve_lang, for a base class, interface or trait name:
+ * Field and Method nodes, which can never be one, do not compete for it. A
+ * constructor is a Method named like its class and would otherwise shadow it
+ * (#2874). The caller still checks that the answer is type-like. */
+cbm_resolution_t cbm_registry_resolve_base(const cbm_registry_t *r, const char *base_name,
+                                           const char *module_qn, const char **import_map_keys,
+                                           const char **import_map_vals, int import_map_count,
+                                           CBMLanguage lang);
+/* As cbm_registry_resolve_lang, for a reference made by a definition (USAGE,
+ * READS, WRITES): `caller_test` is that definition's test verdict
+ * (cbm_pipeline_caller_is_test). Test or test-double code may use test code
+ * as freely as real code, so for it no candidate takes the registry's test
+ * penalty; a production reference keeps the full rule. */
+cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *ref_name,
+                                          const char *module_qn, const char **import_map_keys,
+                                          const char **import_map_vals, int import_map_count,
+                                          CBMLanguage lang, bool caller_test);
+/* The CALLS variant: as cbm_registry_resolve_lang, except that a bare C call
+ * (no `.` / `->`) does not consider Field or Method nodes, which it can never
+ * call, and that in a C# file a built-in type keyword root (`int.TryParse`)
+ * names a type for the receiver chain check (#2121). */
+cbm_resolution_t cbm_registry_resolve_call_lang(const cbm_registry_t *r, const char *callee_name,
+                                                const char *module_qn, const char **import_map_keys,
+                                                const char **import_map_vals, int import_map_count,
+                                                CBMLanguage lang);
+/* The registry step of BOTH call resolvers once the LSP has not answered:
+ * for Python, the def or class `callee_name` binds in the nearest def enclosing
+ * `scope_qn` (cbm_registry_resolve_lexical, "lexical_scope"); otherwise, or
+ * when there is no such local, cbm_registry_resolve_call_lang. `caller_test`:
+ * the calling definition's test verdict, as for cbm_registry_resolve_ref. */
+cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const char *callee_name,
+                                                  const char *module_qn,
+                                                  const char **import_map_keys,
+                                                  const char **import_map_vals,
+                                                  int import_map_count, CBMLanguage lang,
+                                                  const char *scope_qn, bool caller_test);
+/* The OCaml step of BOTH call resolvers, before cbm_registry_resolve_call_scoped
+ * (cbm_pipeline_resolve_bound_call): the nearest enclosing module's binding of a
+ * bare callee written before the call (registry.c). `gb` holds the candidates'
+ * lines; NULL binds nothing. */
+cbm_resolution_t cbm_registry_resolve_ocaml_enclosing(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                      const char *callee_name, const char *scope_qn,
+                                                      const char *module_qn, int call_line);
+/* JS/TS lexical ownership check for the plain CALLS fallback in both resolvers. */
+bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const CBMCall *call,
+                                const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
+                                const cbm_resolution_t *res, const char **keys, const char **vals,
+                                int count);
+/* JS/TS #3406: a bare callee a flat `const { m: c } = require('./x')` binds (in
+ * `imports`) is member `m` of `x` or nothing. True when it claims the call, with
+ * the answer in `res` (empty when the member is absent or `c` is shadowed). */
+bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall *call,
+                                         CBMLanguage lang, const CBMImportArray *imports,
+                                         const char **import_map_keys, const char **import_map_vals,
+                                         int import_map_count, cbm_resolution_t *res);
+/* The one binding-precedence choice of BOTH call resolvers, before generic name
+ * resolution: the require-member answer when it claims the call, then for OCaml
+ * the enclosing modules' binding written before the call (`gb` holds the
+ * candidates' lines), otherwise cbm_registry_resolve_call_scoped on the call's
+ * callee and enclosing scope. */
+cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const CBMCall *call, const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang, const CBMImportArray *imports,
+                                                 bool caller_test);
+/* The test verdict of the code making a reference, by the same three rules the
+ * registry ranks candidates with: the extractor's verdict stored on the
+ * caller's node (cbm_node_is_test), the extractor's file rule
+ * (cbm_is_test_file on `rel` and `lang`) and the test-double path rule
+ * (cbm_registry_test_double_path). Both call resolvers and both reference
+ * resolvers ask it, so full and incremental indexes agree. */
+bool cbm_pipeline_caller_is_test(const cbm_gbuf_node_t *source, const char *rel, CBMLanguage lang);
+/* Python: the bare base `base` of the class `class_qn` nested in a class body
+ * binds the sibling class of that body (`<enclosing class>.<base>`) when the
+ * sibling is defined earlier in the same file (Python evaluates the bases in
+ * the class body). Exact lookups only; the registry-owned sibling QN, or NULL
+ * to resolve the base as before. Every base-class resolver asks this first. */
+const char *cbm_registry_resolve_python_class_body_base(const cbm_registry_t *r,
+                                                        const cbm_gbuf_t *gb, const char *class_qn,
+                                                        const char *base, CBMLanguage lang);
+#ifdef CBM_ENABLE_TEST_SEAMS
+void cbm_pxc_test_import_probe_fail_after(int successful_allocations);
+#endif
+
 /* ── Shared pipeline constants ─────────────────────────────────── */
 
 /* Per-file tree-sitter parse budget, in MICROSECONDS of this thread's CPU time
@@ -264,13 +368,54 @@ bool cbm_pipeline_frozen_manifests_equal(cbm_pipeline_t *p, const cbm_file_hash_
  * "no incremental route; continue with a full index" sentinel. */
 #define CBM_PIPELINE_FORCE_FULL_REINDEX (-3)
 
-/* Canonicalize route-path parameter placeholders (":id", "{id}", "<id>",
- * "${...}") to a single "{}" token so that client call sites and server
- * handlers rendezvous on the same Route QN regardless of framework syntax.
- * Parameter names are intentionally discarded ("/u/{id}" and "/u/{slug}" both
- * canonicalize to "/u/{}"). The result never exceeds the input length, so
- * out_sz >= strlen(in) + 1 always suffices. Returns out. */
-const char *cbm_route_canon_path(const char *in, char *out, size_t out_sz);
+/* cbm_route_canon_path: cbm.h (route_path.c). */
+
+/* A definition's decorator route (def->route_path, e.g. an ASP.NET [HttpGet("x")]
+ * action): upsert its Route node and the definition -> Route HANDLES edge. Both
+ * resolvers call it per DEFINITION at node creation (pass_parallel.c,
+ * pass_definitions.c), so overloads sharing one QN -- a GET form action and its
+ * POST submit -- each keep their route; the merged node properties hold only one
+ * of them. Defined in pass_route_nodes.c. */
+void cbm_pipeline_emit_def_route(cbm_gbuf_t *gb, int64_t func_id, const CBMDefinition *def,
+                                 const char *rel);
+
+/* A file and the directory beside it share a stem (`pkg/foo.sh` beside
+ * `pkg/foo/`): the file's Module QN equals the directory's Folder QN, and the
+ * graph buffer keeps only the Folder. One side yields:
+ * - the Folder, spelled `proj.pkg.foo/` (cbm_stem_marks_folder_qn);
+ * - but a Java/Go package directory keeps its plain QN -- it IS their module,
+ *   and their imports resolve to it -- so there the file's Module yields,
+ *   spelled `proj.pkg.foo#sh` (cbm_stem_marks_module_qn).
+ * A stylesheet beside a JS/TS script also takes `#ext`; the script keeps
+ * its plain QN. Symbol QNs never change. The marks are built from discovered
+ * files once per run and read-only during extraction. */
+typedef struct {
+    CBMArena arena;               /* owns the QN keys of the tables */
+    CBMHashTable *module_qns;     /* Module QNs of files outside Java/Go */
+    CBMHashTable *dir_module_qns; /* Module QNs of Java/Go files: their package dirs */
+    CBMHashTable *script_qns;     /* Module QNs of JS/TS files */
+} cbm_stem_marks_t;
+
+static inline bool cbm_stem_is_script(CBMLanguage lang) {
+    return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
+}
+
+static inline bool cbm_stem_is_style(CBMLanguage lang) {
+    return lang == CBM_LANG_CSS || lang == CBM_LANG_SCSS;
+}
+
+void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_file_info_t *files,
+                         int file_count);
+void cbm_stem_marks_free(cbm_stem_marks_t *m);
+/* rel_dir's Folder QN, marked when it must yield, written into buf; NULL
+ * when it does not fit. */
+const char *cbm_stem_marks_folder_qn(const cbm_stem_marks_t *m, const char *project,
+                                     const char *rel_dir, char *buf, size_t buf_size);
+/* The QN a file's Module definition takes: `qn#ext` when it must yield,
+ * written into buf; qn itself otherwise (and when m is NULL). */
+const char *cbm_stem_marks_module_qn(const cbm_stem_marks_t *m, const char *qn,
+                                     const char *rel_path, CBMLanguage lang, char *buf,
+                                     size_t buf_size);
 
 /* True when a graph node is a structural directory container (Folder/Project)
  * rather than a code node. In a directory-based-module language (Java/Go, see
@@ -295,8 +440,13 @@ static inline bool cbm_pipeline_node_is_dir_container(const cbm_gbuf_node_t *nod
 
 /* Per-worker manifest collection entry. */
 typedef struct {
-    char *pkg_name;  /* heap: "@myorg/pkg", "github.com/foo/bar" */
-    char *entry_rel; /* heap: "packages/pkg/src/index" (no extension) */
+    char *pkg_name;     /* heap: "@myorg/pkg", "github.com/foo/bar" */
+    char *entry_rel;    /* heap: "packages/pkg/src/index" (no extension) */
+    char *manifest_rel; /* heap: owning SwiftPM manifest, NULL for other ecosystems */
+    char *source_rel;   /* heap: the manifest file that yielded this entry; NULL if hand-built */
+    int source_seq;     /* position among that manifest's entries, in the parser's order */
+    /* A registry dependency a package.json declares, named by pkg_name; entry_rel is NULL. */
+    bool npm_dependency;
 } cbm_pkg_entry_t;
 
 /* Growable array of package entries (per-worker, no thread contention). */
@@ -309,11 +459,71 @@ typedef struct {
 void cbm_pkg_entries_init(cbm_pkg_entries_t *e);
 void cbm_pkg_entries_free(cbm_pkg_entries_t *e);
 
+/* A file's declared namespace/package clause, as persisted on its File node
+ * (`package` property) by the previous index generation. */
+typedef struct {
+    char *rel_path;       /* heap */
+    char *namespace_name; /* heap, raw (un-normalized) clause */
+} cbm_file_namespace_t;
+
+/* Scala top-level index (pass_pkgmap.c); see cbm_pipeline_import_maps_build. */
+typedef struct cbm_scala_index cbm_scala_index_t;
+
+/* The env join's inputs held by the unchanged files of an incremental
+ * repair (pass_envjoin.c), read from the store before the K8s pass; ids are
+ * the stored rows, i.e. the repair buffer's proxies. */
+typedef struct {
+    int64_t node;      /* a Dockerfile Module */
+    const char *path;  /* its file */
+    const char *props; /* its properties (image_files, image_ignore) */
+} cbm_envjoin_set_row_t;
+
+typedef struct {
+    int64_t owner; /* USAGE {ref:image} source */
+    int64_t image; /* its Image */
+    const char *props;
+} cbm_envjoin_img_row_t;
+
+typedef struct {
+    int64_t reader; /* CONFIGURES {strategy:env_access} source */
+    const char *file;
+    const char *key; /* the global EnvVar's name */
+} cbm_envjoin_reader_row_t;
+
+typedef struct {
+    CBMArena arena; /* owns every string and array */
+    cbm_envjoin_set_row_t *sets;
+    int set_count;
+    cbm_envjoin_img_row_t *imgs;
+    int img_count;
+    cbm_envjoin_reader_row_t *readers;
+    int reader_count;
+} cbm_envjoin_base_t;
+
+/* A Terraform helm_release (pass_terraform.c): the chart it DEPLOYS and its
+ * values -- `values = [...]` coalesced in order, then `set` -- as JSON; NULL
+ * when a part is not a literal (an interpolation, a variable). pass_k8s.c
+ * renders the chart's images with them. */
+typedef struct cbm_tf_release {
+    int64_t src;   /* the resource.helm_release node */
+    int64_t chart; /* the Chart node */
+    char *values;  /* owned (cbm_free); NULL: unknown */
+} cbm_tf_release_t;
+
 /* Shared context passed to each pass function.
  * Derived from cbm_pipeline_t fields during run. */
 typedef struct {
     const char *project_name; /* borrowed from pipeline */
     const char *repo_path;    /* borrowed from pipeline */
+    /* The rel_path of every file of the run's whole discovery (keys borrowed
+     * from its file list), also when a pass is handed only some of them: the
+     * files a C-family #include may resolve to (#2993). NULL: none resolves. */
+    const CBMHashTable *indexed_files;
+    /* An incremental run: the unchanged files whose earlier run declared
+     * image builds (docker build ...), read again by the shell pass, as
+     * those edges are recomputed whole. Borrowed; NULL in a full run. */
+    const char *const *build_decl_files;
+    int build_decl_count;
     cbm_gbuf_t *gbuf;         /* owned by pipeline */
     cbm_registry_t *registry; /* owned by pipeline */
     atomic_int *cancelled;    /* pointer to pipeline's cancelled flag */
@@ -348,6 +558,24 @@ typedef struct {
     /* Directory subtrees excluded during discovery. Borrowed from pipeline.c. */
     char **excluded_dirs;
     int excluded_count;
+
+    /* Package clauses of the files this run does NOT re-extract, read back
+     * from their File nodes by the incremental routes. The import maps
+     * (namespace map, Scala index) are built from the files handed to a pass,
+     * and an incremental pass receives only the changed files; without these
+     * the maps would know only the changed files' packages and an import into
+     * an unchanged package would resolve differently than in a full build.
+     * NULL/0 on a full build. Owned by pipeline_incremental.c. */
+    const cbm_file_namespace_t *stored_namespaces;
+    int stored_namespace_count;
+
+    /* Stem collisions of the discovered files: which Module definitions take
+     * `qn#ext`. Borrowed for the extraction phase; NULL elsewhere. */
+    const cbm_stem_marks_t *stem_marks;
+
+    /* An incremental repair: the env join's inputs held by the unchanged
+     * files (pass_envjoin.c). Borrowed; NULL in a full run. */
+    const cbm_envjoin_base_t *envjoin_base;
 
     /* Sequential cross-LSP registry arena. The lsp_cross pass builds its
      * shared per-language registries here; resolved_calls entries may BORROW
@@ -392,7 +620,48 @@ typedef struct {
      * the incremental and probe routes still hand the cache array to passes
      * that index it directly, so they keep results in memory (follow-up). */
     bool spill_allowed;
+
+    /* Doc-comment references -> MENTIONS (doc_links.h). doc_links is the
+     * run's resolver state while the resolve phase runs (NULL otherwise);
+     * doc_link_base holds the stored scopes of the files an incremental run
+     * does not re-extract (borrowed from the route that loaded them);
+     * doc_links_failed records a failed build so publication can mark it. */
+    struct cbm_doclinks *doc_links;
+    const struct cbm_doclink_scope *doc_link_base;
+    int doc_link_base_count;
+    bool doc_links_failed;
+
+    /* The run's Terraform helm_releases (pass_terraform.c fills them, the K8s
+     * pass reads and frees them right after). */
+    cbm_tf_release_t *tf_releases;
+    int tf_release_n;
+    int tf_release_cap;
+
+    /* The path rule's universe (include_path.h): built from the run's indexed
+     * files with the context, read-only afterwards, freed with it. NULL: no
+     * import is read by the path rule (main's strategies decide). */
+    struct cbm_include_universe *include_universe;
+
+    /* The shared cross-file layer's scope (site_bind.h): built after IMPORTS
+     * on one thread, read only by the resolvers, freed by the route that
+     * built it. NULL: no file of a row language (every site NO_ANSWER). */
+    struct cbm_site_scope *site_scope;
 } cbm_pipeline_ctx_t;
+
+/* The local names of a Rust file's imports whose written path starts in the
+ * project: `crate`, `self`, `super`, a child module or a workspace crate; never
+ * `std`, `core` or a dependency. Writes at most `cap` of them to `out`, borrowed
+ * from `imports`, and returns how many. */
+int cbm_pipeline_rust_project_import_names(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                           const CBMImportArray *imports, const char **out,
+                                           int cap);
+
+/* The set for cbm_pipeline_ctx_t.indexed_files: every rel_path of `files`
+ * (keys borrowed; free with cbm_ht_free). NULL on allocation failure. */
+CBMHashTable *cbm_pipeline_indexed_files_new(const cbm_file_info_t *files, int file_count);
+/* The #include scope of a pass's C-family extraction: the run's repository
+ * root and its indexed files. */
+CBMIncludeScope cbm_pipeline_include_scope(const cbm_pipeline_ctx_t *ctx);
 
 /* Origin-aware LSP returns only success/failure. Never retain partial output
  * when its configured owner proof cannot be applied to current source. */
@@ -513,10 +782,22 @@ static inline bool cbm_pipeline_test_force_def_modules_null(const cbm_pipeline_c
 typedef bool (*cbm_result_want_fn)(const CBMFileResult *header);
 CBMFileResult *cbm_pipeline_result_acquire(const cbm_pipeline_ctx_t *ctx, CBMFileResult **cache,
                                            int i, cbm_result_want_fn want, bool *loaded);
+/* True when a graph-buffer node carries is_test:true in its properties JSON.
+ * The incremental registry seed has only the persisted node, not the
+ * CBMDefinition the definition passes hand to cbm_registry_add, and both must
+ * give the registry the same verdict for the same symbol. */
+bool cbm_node_is_test(const cbm_gbuf_node_t *n);
+
 void cbm_pipeline_result_release(CBMFileResult *r, bool loaded);
 
 /* Log the store counters, close and delete the store, drop the latch. */
 void cbm_pipeline_spill_close(cbm_pipeline_ctx_t *ctx);
+
+/* The File node of `rel` in `gbuf` (NULL when it has none): the one lookup
+ * for "this file as an edge source", by the name cbm_pipeline_fqn_compute
+ * gives every File node. */
+const cbm_gbuf_node_t *cbm_pipeline_file_node(const cbm_gbuf_t *gbuf, const char *project,
+                                              const char *rel);
 
 /* Transcode an ObjectScript Studio Export XML file and compose every generated
  * UDL class into one cacheable result. The returned result owns all child
@@ -524,6 +805,23 @@ void cbm_pipeline_spill_close(cbm_pipeline_ctx_t *ctx);
 CBMFileResult *cbm_pipeline_extract_objectscript_export(
     const char *source, int source_len, const char *project_name, const char *rel_path,
     const CBMMacroTable *macro_table, const CBMReturnTypeTable *return_type_table);
+
+/* Explicit per-class parse deadline for bounded extraction and ownership tests.
+ * Zero disables the parse deadline; production callers use the wrapper above. */
+CBMFileResult *cbm_pipeline_extract_objectscript_export_with_timeout(
+    const char *source, int source_len, const char *project_name, const char *rel_path,
+    const CBMMacroTable *macro_table, const CBMReturnTypeTable *return_type_table,
+    int64_t timeout_micros);
+
+/* Synchronous thread-local extraction seam for verifying timeout forwarding.
+ * NULL restores cbm_extract_file_ex; tests must restore it before asserting. */
+typedef CBMFileResult *(*cbm_objectscript_export_extractor_t)(const char *, int, CBMLanguage,
+                                                              const char *, const char *, int64_t,
+                                                              const char **, const char **,
+                                                              const CBMMacroTable *,
+                                                              const CBMReturnTypeTable *);
+void cbm_pipeline_set_objectscript_export_extractor_for_tests(
+    cbm_objectscript_export_extractor_t extractor);
 
 /* Materialize CONFIGURES edges from one extracted file's env-access carriers.
  * Shared by sequential definition processing and the parallel cache registry. */
@@ -548,9 +846,76 @@ static inline int cbm_pipeline_relpath_is_excluded(const char *rel_path, char *c
     return 0;
 }
 
+/* Diagrams (pass_diagrams.c). The DEFINES edge from a Diagram's or a
+ * DiagramElement's container (the Section a diagram block sits in, the
+ * Diagram of an element) to the definition's node; nothing for other
+ * definitions. */
+void cbm_pipeline_diagram_parent_edge(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def,
+                                      int64_t node_id);
+/* The DIAGRAM_ARROW edges of one file's diagrams. */
+void cbm_pipeline_diagram_arrows(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result);
+
 /* Get the current pipeline's package map (NULL if none). */
 CBMHashTable *cbm_pipeline_get_pkgmap(void);
 void cbm_pipeline_set_pkgmap(CBMHashTable *map);
+
+/* Resolve a route handler reference (the registry's answer for route passes).
+ * A class-qualified "Ns\\Class::method" reference — the extractor's form for
+ * Laravel `[Class::class, 'method']` and invokable `Class::class` handlers
+ * (#1146), with the class already qualified through the file's `use` imports
+ * and namespace — is placed on a method QN only by what places the class file:
+ * the composer.json PSR-4 class file in gbuf (cbm_pipeline_psr4_member_qn).
+ * When a PSR-4 prefix covers the class, that answer is final: a covered class
+ * whose file or member is absent stays unresolved, as its `use` import does
+ * (#1186). Only a class no prefix covers falls back to the one candidate whose
+ * directories end with the class's namespace. Never by short name alone, so a
+ * vendor controller that is not in the repo gets no handler. A reference
+ * without "::" resolves exactly as cbm_registry_resolve_lang does for the
+ * calling file's language. */
+cbm_resolution_t cbm_registry_resolve_handler(const cbm_registry_t *r, const char *handler_ref,
+                                              const char *module_qn, const char **import_map_keys,
+                                              const char **import_map_vals, int import_map_count,
+                                              const cbm_gbuf_t *gbuf, CBMLanguage lang);
+
+/* Shared route-handler node resolver for pass_calls.c and pass_parallel.c:
+ * applies Python lexical resolution, Rust non-project crate abstention, and Go
+ * call-handler project/wrapper rules (#2883). */
+const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
+    const cbm_registry_t *r, const cbm_gbuf_t *gbuf, const char *project_name,
+    const cbm_gbuf_node_t *source_node, const CBMCall *call, const char *handler_ref,
+    const char *module_qn, const CBMFileResult *file_result, const char **import_map_keys,
+    const char **import_map_vals, int import_map_count, CBMLanguage lang);
+
+/* Where composer's PSR-4 autoloader places a PHP class member. Tri-state, so
+ * "no prefix covers the class" (another strategy may answer) is never
+ * confused with "a prefix covers it but places nothing" (final). */
+typedef enum {
+    CBM_PSR4_MEMBER_NOT_COVERED = 0, /* no psr-4 prefix covers the class */
+    CBM_PSR4_MEMBER_RESOLVED,        /* *out_qn is the member's QN */
+    CBM_PSR4_MEMBER_UNRESOLVED,      /* covered, but no class file holds the
+                                      * class with this member: leave it
+                                      * unresolved, never guess elsewhere */
+} cbm_psr4_member_t;
+
+/* Place `member` on the PHP class `class_fqn` ("Ns\\Class", NUL-terminated)
+ * the way composer's PSR-4 autoloader places the class: the class file the
+ * import resolver picks for `use Ns\\Class;` (#1186), the class that file
+ * defines, then that class's member. *out_qn is set only on
+ * CBM_PSR4_MEMBER_RESOLVED (else NULL) and is owned by gbuf. Missing
+ * arguments or no package map give CBM_PSR4_MEMBER_NOT_COVERED. Read-only on
+ * gbuf. */
+cbm_psr4_member_t cbm_pipeline_psr4_member_qn(const cbm_gbuf_t *gbuf, const char *class_fqn,
+                                              const char *member, const char **out_qn);
+
+/* Get the current pipeline's declared-package map (NULL if none): the
+ * namespace/package → File-QN map built by cbm_pipeline_namespace_map_build
+ * from every indexed file's own `package`/`namespace`/`using` declaration.
+ * The import passes build it to resolve namespace imports; it is published
+ * here so the call passes can ask whether a package-path specifier names a
+ * package the tree itself declares (#1355). Set before resolve starts, read
+ * only afterwards — same single-writer contract as the pkgmap above. */
+CBMHashTable *cbm_pipeline_get_nsmap(void);
+void cbm_pipeline_set_nsmap(CBMHashTable *map);
 
 /* Unified module resolver: relative → pkgmap → fqn_module fallback.
  * Handles bare specifiers via pkgmap lookup with prefix matching.
@@ -572,6 +937,69 @@ bool cbm_pipeline_http_client_call_url(const cbm_gbuf_t *gbuf, const char *proje
                                        const CBMFileResult *result, const char **imp_keys,
                                        const char **imp_vals, int imp_count, const CBMCall *call,
                                        char *out, size_t out_sz);
+
+/* Finish a call edge's props: `props` is a CBM_SZ_2K buffer holding `n` bytes
+ * of an unclosed JSON object. Appends the call's ,"args":[...] (and, when
+ * `with_line`, its ,"line":N), then the closing brace. The one formatter
+ * behind both passes' HTTP_CALLS / ASYNC_CALLS props (pass_parallel.c). */
+void cbm_pipeline_close_call_props(char *props, int n, const CBMCall *call, bool with_line);
+
+/* An infra Route node's props into `props` (`n` bytes): {"source":"infra"}
+ * plus the string ref's key path, JSON-escaped, when it has one. */
+void cbm_pipeline_infra_route_props(char *props, int n, const char *key_path);
+
+/* Go 1.22 ServeMux registrations may name a method and a host before the path
+ * ("POST /v1/x", "GET api.example.com/v1/x", #2537). For a Go `Handle` /
+ * `HandleFunc` call, the path inside its first argument; NULL for any other
+ * language or callee (`store.Get("users/123")`), for a URL argument, and for an
+ * argument that is no such pattern (a plain "/v1/x" included). The one reader
+ * of that grammar behind both passes (pass_parallel.c). */
+const char *cbm_pipeline_mux_route_path(const CBMCall *call, CBMLanguage lang);
+
+/* The method of a route registration's Route: the verb its callee names
+ * (`router.GET`), else the method its Go ServeMux pattern names
+ * (`mux.HandleFunc("POST /v1/x", h)`, #2537), else the callee's own answer
+ * (ANY or NULL). `buf` (CBM_SZ_16) holds a pattern method. Shared by both
+ * passes so their Routes stay byte-identical (pass_parallel.c). */
+const char *cbm_pipeline_route_reg_method(const CBMCall *call, CBMLanguage lang, char *buf,
+                                          size_t buf_sz);
+
+/* Per-file index of the names a file's imports bind onto EXTERNAL modules:
+ * local name -> the binding import. Built lazily, on the first call that
+ * asks, from the file's extraction imports and its IMPORTS edges; one hash
+ * lookup per call after that. Zero-initialize, pass to
+ * cbm_pipeline_external_import_service for every call of ONE file, then
+ * release with cbm_pipeline_external_import_index_free. */
+typedef struct {
+    CBMHashTable *by_local;
+    bool built;
+} cbm_external_import_index_t;
+
+void cbm_pipeline_external_import_index_free(cbm_external_import_index_t *index);
+
+/* A call no project symbol resolved, whose callee is bound by an import of an
+ * EXTERNAL library: `send(...)` under `from paho.mqtt import publish as send`,
+ * `navigate(...)` under `import { get as navigate } from 'axios'`. Spells the
+ * callee as its import makes it (paho.mqtt.publish, axios.get), runs the
+ * service patterns on that name, and returns CBM_SVC_HTTP or CBM_SVC_ASYNC
+ * (writing the spelled name to `spelled`) for an HTTP request -- the spelled
+ * name ends in a request verb, so urllib.parse.urljoin is none -- with a URL
+ * argument, or a messaging call with a URL or topic argument; CBM_SVC_NONE
+ * otherwise.
+ *
+ * Only adds what the resolvers had no answer for: a project import (one an
+ * IMPORTS edge materialized, or a relative path), a name bound by two
+ * different imports, a Python callee rebound as a parameter, and every call
+ * the route-suffix and global-fetch fallbacks already own are left alone.
+ * Python, JS/TS and Go's net/http (a URL or a path literal) today; a language
+ * plugs in with its binding rule in pass_calls.c. Both call resolvers call
+ * this, so they cannot diverge. */
+cbm_svc_kind_t cbm_pipeline_external_import_service(cbm_external_import_index_t *index,
+                                                    const cbm_gbuf_t *gbuf, const char *project,
+                                                    const char *rel, CBMLanguage lang,
+                                                    const CBMImportArray *imports,
+                                                    const CBMCall *call, char *spelled,
+                                                    size_t spelled_sz);
 
 /* A spawn site (pass_spawns.c): the API the call names and the program it
  * starts (CBM_SPAWN_DYNAMIC when not a literal). */
@@ -596,25 +1024,87 @@ bool cbm_pipeline_spawn_site(const cbm_gbuf_t *gbuf, CBMLanguage lang, const CBM
 void cbm_pipeline_emit_spawn(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, const CBMCall *call,
                              const cbm_pipeline_spawn_t *spawn);
 
+/* CBM_FIELD_CALL_AS_USAGE: the USAGE edge from `source` to the Field a call
+ * landed on, with the properties the usage pass writes. Shared by
+ * pass_calls.c and pass_parallel.c. */
+void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                        const cbm_gbuf_node_t *field, const CBMCall *call);
+
 /* Resolve an import to its in-graph target node, or NULL if unresolvable.
  *
  * Resolution order (first hit wins):
  *   1. Module-path resolution (relative / pkgmap / fqn_module) → existing node.
  *      This preserves the behavior for Python/TS/Go whose module path maps
  *      directly to a sibling Module/File QN.
- *   2. namespace_map[module_path-prefix] → File node QN (Java/Kotlin/C#/PHP
+ *   2. namespace_map[module_path-prefix] → File/symbol node QN (Java/Kotlin/Scala/C#/PHP
  *      `using`/`import` of a NAMESPACE that the path-based QN cannot express).
  *   3. Symbol-name fallback: the import's last path segment matched against an
  *      in-graph definition node of the same simple name in a different file
  *      (Rust `use crate::util::helper`, Java `import com.example.Util`, ...).
  *
- * `namespace_map` may be NULL (skips step 2).  `source_file_qn` is the importing
- * file's __file__ QN, used to avoid self-imports in step 3. */
+ * `namespace_map` may be NULL (skips step 2).  `scala_index` is the Scala
+ * top-level index from cbm_pipeline_import_maps_build (NULL when no Scala
+ * file is among the importers).  `source_file_qn` is the importing file's
+ * __file__ QN, used to avoid self-imports in step 3. */
 const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
                                                         const char *source_rel,
                                                         const char *source_file_qn,
-                                                        const CBMImport *imp,
-                                                        CBMHashTable *namespace_map);
+                                                        CBMLanguage language, const CBMImport *imp,
+                                                        CBMHashTable *namespace_map,
+                                                        const cbm_scala_index_t *scala_index);
+
+/* The import-resolution maps of one definitions/registry pass, built after
+ * all definition nodes are in the graph buffer:
+ *
+ *   namespace_map: namespace → '\n'-separated File-node QNs of every file
+ *     declaring it (e.g. "App.Utils", "com.example"), for C# `using`, Java/
+ *     Kotlin `import`, PHP `use`. NULL when no file declares a namespace.
+ *   scala_index: "<package>.<Name>" → the node declaring a top-level `Name`
+ *     in a file whose package clause is `<package>`, plus the package's
+ *     wildcard target, so the Scala resolver does every step in O(1). A name
+ *     declared at top level by two files of a split package is recorded as
+ *     ambiguous and never binds. NULL unless a Scala file is among `files`
+ *     (only the Scala resolver reads it).
+ *
+ * `namespaces[i]` is the clause of files[i] or NULL — a caller that spilled
+ * results must still supply it (cbm_result_spill_namespace): a file missing
+ * from the map does not fail to resolve, it resolves through the looser
+ * fallback, so an incomplete map CHANGES the graph instead of shrinking it.
+ * ctx->stored_namespaces complete the maps on an incremental run. Each
+ * declaring file's clause is also recorded as the `package` property of its
+ * File node, which is where a later incremental run reads it from. Frees via
+ * cbm_pipeline_import_maps_free. */
+void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                    int file_count, const char *const *namespaces,
+                                    CBMHashTable **namespace_map, cbm_scala_index_t **scala_index);
+void cbm_pipeline_import_maps_free(CBMHashTable *namespace_map, cbm_scala_index_t *scala_index);
+
+/* PHP binding arrays borrow current result and graph strings. Free before
+ * releasing/reloading the result; never cache this state across files. */
+typedef CBMPHPImportBindings cbm_php_vendor_names_t;
+void cbm_pipeline_php_vendor_names_build(const cbm_gbuf_t *gbuf, const char *project_name,
+                                         const char *rel, const CBMFileResult *result,
+                                         cbm_php_vendor_names_t *out);
+void cbm_pipeline_php_vendor_names_free(cbm_php_vendor_names_t *value);
+bool cbm_pipeline_php_vendor_bound(const cbm_php_vendor_names_t *value, const char *name);
+bool cbm_pipeline_php_vendor_call(const cbm_php_vendor_names_t *value, const CBMFileResult *result,
+                                  const CBMCall *call);
+bool cbm_pipeline_php_vendor_usage(const cbm_php_vendor_names_t *value, const CBMFileResult *result,
+                                   const CBMUsage *usage);
+/* PHP: the project type base `b` of `def` names by its fully qualified name
+ * (pass_pkgmap.c). True when decided (*out NULL: no project file declares
+ * it); false: keep the short-name lookup (not PHP, a global-namespace name,
+ * or no namespace map). */
+bool cbm_pipeline_php_base_type(const cbm_gbuf_t *gbuf, const CBMDefinition *def, int b,
+                                const cbm_gbuf_node_t **out);
+/* An explicit Java type import decides the base even when its owner is
+ * external or ambiguous (*out NULL). Otherwise keep ordinary resolution. */
+bool cbm_pipeline_java_imported_base(const cbm_gbuf_t *gbuf, const char *project,
+                                     const CBMImportArray *imports, const char *name,
+                                     const cbm_gbuf_node_t **out);
+int cbm_pipeline_php_create_import_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
+                                         const char *rel, const char *file_qn,
+                                         const cbm_gbuf_node_t *file, CBMHashTable *namespace_map);
 
 /* Build a namespace → File-node-QN map from a set of extraction results.
  * Each result that declared a namespace/package contributes one entry keyed by
@@ -643,6 +1133,9 @@ CBMHashTable *cbm_pkgmap_build(cbm_pkg_entries_t *worker_entries, int worker_cou
 /* Build pkgmap by reading manifest files from the files array (sequential path). */
 int cbm_pkgmap_scan_repo(const char *repo_path, cbm_pkg_entries_t *entries, char **excluded_dirs,
                          int excluded_count);
+/* Swift target roots plus package boundaries (pkg_name == NULL), using the literal parser. */
+int cbm_pkgmap_scan_swift_targets(const char *repo_path, cbm_pkg_entries_t *entries,
+                                  char **excluded_dirs, int excluded_count);
 CBMHashTable *cbm_pkgmap_build_from_repo(const char *repo_path, const cbm_file_info_t *files,
                                          int file_count, const char *project_name,
                                          char **excluded_dirs, int excluded_count);
@@ -683,6 +1176,34 @@ bool cbm_python_import_path_matches_qn(const char *module_path, const char *name
 bool cbm_python_import_binding_contradicts(const CBMImportArray *imports, const char *callee_name,
                                            const char *resolved_qn, const cbm_gbuf_t *gbuf,
                                            const char *project_name, const char *rel_path);
+
+/* #1128: true when a JS/TS-family member call resolved by `same_module` only
+ * through the lookup that drops its receiver (`resolved_qn` does not end in the
+ * whole callee), while that receiver is bound to an import of the file
+ * (`file_imports`: ES import or CommonJS require), to an AMD dependency
+ * (`receiver_is_amd_dependency`, the extractor's per-call fact), or is a
+ * builtin global of the JS runtime (`console`, `Math`, `JSON`, ...):
+ * `axios.get()` must not bind the `get` this file happens to define. Any other
+ * receiver keeps the edge (`context.push()` onto an object-literal method
+ * stored at module level). The language list is inside the helper, so
+ * pass_calls.c and pass_parallel.c cannot drift. Only the plain-CALLS
+ * fall-through is dropped. Pure; unit-tested in test_registry.c. */
+bool cbm_suppress_same_module_bound_receiver(CBMLanguage lang, bool is_method,
+                                             const char *callee_name, const char *resolved_qn,
+                                             const char *strategy,
+                                             const CBMImportArray *file_imports,
+                                             bool receiver_is_amd_dependency);
+
+/* Base-class twin: true when a Python base spelling (`unittest.TestCase`,
+ * `TestCase` under `from unittest import TestCase`, `ut.TestCase` under
+ * `import unittest as ut`) is bound by an EXTERNAL import whose chain
+ * contradicts `base_qn` -- the INHERITS / embedded-type resolution must then
+ * leave the base unresolved. False for every other language. Shared by
+ * pass_semantic.c, pass_parallel.c and pass_lsp_cross.c. */
+bool cbm_python_external_base_contradicts(CBMLanguage lang, const CBMImportArray *imports,
+                                          const char *base_spelling, const char *base_qn,
+                                          const cbm_gbuf_t *gbuf, const char *project_name,
+                                          const char *rel_path);
 
 /* Check if a file path is worth tracking for git history analysis. */
 bool cbm_is_trackable_file(const char *path);
@@ -733,6 +1254,22 @@ int cbm_compute_change_coupling(const cbm_commit_files_t *commits, int commit_co
  * Finds Interface nodes, matches method sets against Class nodes,
  * creates IMPLEMENTS + OVERRIDE edges. Returns edge count created. */
 int cbm_pipeline_implements_go(cbm_pipeline_ctx_t *ctx);
+
+/* Both semantic passes read the same file facts and write to their own edge buffer. */
+typedef struct {
+    const CBMImportArray *imports;
+    const char *rel;
+    CBMLanguage lang;
+    const char *module_qn;
+    const char **imp_keys;
+    const char **imp_vals;
+    int imp_count;
+    const cbm_php_vendor_names_t *php_vendor;
+} cbm_base_scope_t;
+
+int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
+                            const CBMDefinition *def, const cbm_gbuf_node_t *node,
+                            const cbm_base_scope_t *scope);
 
 /* Edge type for an explicit base-class relation, keyed off the resolved
  * TARGET node's label: Interface → IMPLEMENTS, anything else → INHERITS.
@@ -821,126 +1358,37 @@ int cbm_parse_compile_commands(const char *json_data, const char *repo_path, cha
 /* ── Infrascan helpers (pass_infrascan.c) ─────────────────────────── */
 
 /* File identification helpers */
-bool cbm_is_dockerfile(const char *name);
-bool cbm_is_compose_file(const char *name);
-bool cbm_is_cloudbuild_file(const char *name);
-bool cbm_is_env_file(const char *name);
-bool cbm_is_shell_script(const char *name, const char *ext);
 bool cbm_is_kustomize_file(const char *name);
 bool cbm_is_k8s_manifest(const char *name, const char *content);
+/* A Helm values file name: values.yaml / .yml, values-<x>.yaml / .yml
+ * (pass_k8s.c; beside Chart.yaml it CONFIGURES the chart). */
+bool cbm_helm_values_name(const char *base);
+/* Is `dir` (repository relative) a werf chart: a `.helm` directory without a
+ * Chart.yaml whose parent holds werf.yaml (pass_k8s.c)? */
+bool cbm_werf_helm_dir(const char *repo_path, const char *dir);
 
 /* Secret detection */
 bool cbm_is_secret_binding(const char *key, const char *value);
 bool cbm_is_secret_value(const char *value);
 
-/* Clean JSON array brackets from CMD/ENTRYPOINT values.
- * E.g. ["./app", "--flag"] → ./app --flag
- * Writes result to out (up to out_sz). */
-void cbm_clean_json_brackets(const char *s, char *out, size_t out_sz);
-
-/* Key-value pair for environment variables / config entries */
+/* Helm Chart.yaml parse result: chart name + its dependencies (#338). */
+enum { CBM_HELM_NAME_MAX = 128, CBM_HELM_REPO_MAX = 512 };
 typedef struct {
-    char key[CBM_SZ_128];
-    char value[CBM_SZ_512];
-} cbm_env_kv_t;
-
-/* Dockerfile parsing result */
-typedef struct {
-    char base_image[CBM_SZ_256];
-    char stage_images[CBM_SZ_16][CBM_SZ_256];
-    char stage_names[CBM_SZ_16][CBM_SZ_128];
-    int stage_count;
-    char exposed_ports[CBM_SZ_16][CBM_SZ_32];
-    int port_count;
-    cbm_env_kv_t env_vars[CBM_SZ_64];
-    int env_count;
-    char build_args[CBM_SZ_32][CBM_SZ_128];
-    int build_arg_count;
-    char workdir[CBM_SZ_256];
-    char cmd[CBM_SZ_512];
-    char entrypoint[CBM_SZ_512];
-    char healthcheck[CBM_SZ_512];
-    char user[CBM_SZ_64];
-} cbm_dockerfile_result_t;
-
-/* Dotenv parsing result */
-typedef struct {
-    cbm_env_kv_t env_vars[CBM_SZ_64];
-    int env_count;
-} cbm_dotenv_result_t;
-
-/* Shell script parsing result */
-typedef struct {
-    char shebang[CBM_SZ_256];
-    cbm_env_kv_t env_vars[CBM_SZ_64];
-    int env_count;
-    char sources[CBM_SZ_16][CBM_SZ_256];
-    int source_count;
-    char docker_cmds[CBM_SZ_16][CBM_SZ_256];
-    int docker_cmd_count;
-} cbm_shell_result_t;
-
-/* Terraform variable */
-typedef struct {
-    char name[CBM_SZ_128];
-    char type[CBM_SZ_64];
-    char default_val[CBM_SZ_256];
-    char description[CBM_SZ_256];
-} cbm_tf_variable_t;
-
-/* Terraform resource / data source */
-typedef struct {
-    char type[CBM_SZ_128];
-    char name[CBM_SZ_128];
-} cbm_tf_resource_t;
-
-/* Terraform module */
-typedef struct {
-    char tf_name[CBM_SZ_128];
-    char source[CBM_SZ_256];
-} cbm_tf_module_t;
-
-/* Terraform parsing result */
-typedef struct {
-    cbm_tf_resource_t resources[CBM_SZ_32];
-    int resource_count;
-    cbm_tf_variable_t variables[CBM_SZ_32];
-    int variable_count;
-    char outputs[CBM_SZ_32][CBM_SZ_128];
-    int output_count;
-    char providers[CBM_SZ_16][CBM_SZ_128];
-    int provider_count;
-    cbm_tf_module_t modules[CBM_SZ_16];
-    int module_count;
-    cbm_tf_resource_t data_sources[CBM_SZ_16];
-    int data_source_count;
-    char backend[CBM_SZ_128];
-    bool has_locals;
-} cbm_terraform_result_t;
-
-/* Parse a Dockerfile from source text. Returns 0 if parsed, -1 if empty/invalid. */
-int cbm_parse_dockerfile_source(const char *source, cbm_dockerfile_result_t *out);
-
-/* Parse a .env file from source text. Returns 0 if parsed, -1 if empty. */
-int cbm_parse_dotenv_source(const char *source, cbm_dotenv_result_t *out);
-
-/* Parse a shell script from source text. Returns 0 if parsed, -1 if empty. */
-int cbm_parse_shell_source(const char *source, cbm_shell_result_t *out);
-
-/* Parse a Terraform file from source text. Returns 0 if parsed, -1 if empty. */
-int cbm_parse_terraform_source(const char *source, cbm_terraform_result_t *out);
-
-/* Helm Chart.yaml parse result: chart name + dependency chart names (#338). */
-enum { CBM_HELM_MAX_DEPS = 128, CBM_HELM_NAME_MAX = 128 };
+    char name[CBM_HELM_NAME_MAX];
+    char repository[CBM_HELM_REPO_MAX]; /* "" when the entry names none */
+} cbm_helm_dep_t;
 typedef struct {
     char chart_name[CBM_HELM_NAME_MAX];
-    char deps[CBM_HELM_MAX_DEPS][CBM_HELM_NAME_MAX];
+    cbm_helm_dep_t *deps; /* heap-owned; release with cbm_helm_chart_free */
     int dep_count;
+    int dep_cap;
 } cbm_helm_chart_t;
 
-/* Parse a Helm Chart.yaml: top-level `name:` and `dependencies:` list names.
- * Returns 0 if parsed (name or deps found), -1 otherwise. */
+/* Parse a Helm Chart.yaml: top-level `name:` and every `dependencies:` entry's
+ * name and repository. Returns 0 if parsed (name or deps found), -1 otherwise;
+ * either way the caller releases `out` with cbm_helm_chart_free. */
 int cbm_parse_helm_chart(const char *source, cbm_helm_chart_t *out);
+void cbm_helm_chart_free(cbm_helm_chart_t *hc);
 
 /* Build an infrastructure QN. Caller must free the returned string. */
 char *cbm_infra_qn(const char *project_name, const char *rel_path, const char *infra_type,
@@ -970,6 +1418,14 @@ int cbm_parallel_extract_ex(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
 int cbm_parallel_extract(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count,
                          CBMFileResult **result_cache, _Atomic int64_t *shared_ids,
                          int worker_count);
+
+/* Sync the main buffer's id counter after a parallel extract or resolve.
+ * Merged worker nodes keep their shared ids, and merged edges take fresh ids
+ * from the main counter after the highest of them, so the main counter can
+ * end above the shared one. */
+void cbm_pipeline_sync_next_id(cbm_gbuf_t *gb, _Atomic int64_t *shared_ids);
+/* Test seam: runs on the syncing thread right before each such sync. */
+void cbm_pipeline_set_id_sync_hook_for_tests(void (*hook)(cbm_gbuf_t *, void *), void *ctx);
 
 /* Phase 3B: Serial registry build from cached extraction results.
  * Creates DEFINES, DEFINES_METHOD, and IMPORTS edges in ctx->gbuf.
@@ -1067,6 +1523,223 @@ int cbm_pipeline_pass_decorator_tags(cbm_gbuf_t *gbuf, const char *project);
 /* Pre-dump pass: config ↔ code linking. */
 int cbm_pipeline_pass_configlink(cbm_pipeline_ctx_t *ctx);
 
+/* Go Kubernetes operators (pass_operator.c): controller-runtime controllers
+ * HANDLES the kinds they reconcile, CRDs -> their Go types, //go:embed files.
+ * Runs after USAGE resolution. */
+int cbm_pipeline_pass_operator(cbm_pipeline_ctx_t *ctx);
+
+/* Shell scripts, Make recipes and the commands CI runs (pass_shell.c): a
+ * command that puts manifests, kustomizations or charts on a cluster DEPLOYS
+ * them; one that starts a program by a path, or a script of the repository,
+ * SPAWNS it. Run at the end of the K8s pass, over the same files. */
+void cbm_pipeline_pass_shell(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count);
+
+/* One command line a CI configuration runs (pass_ci.c). */
+typedef struct {
+    const char *ci;         /* "github-actions" | "prow" */
+    const char *job;        /* the job; NULL: none (a composite action's step) */
+    const char *text;       /* shell text; CBM_SZ_16 zero bytes past len */
+    size_t len;             /* bytes of text */
+    int row;                /* 0-based source row of the text's first line */
+    const char *wd;         /* start directory, repo-relative ("" = root); NULL: unknown */
+    const char *action_dir; /* a composite action's directory; NULL: none */
+    const char **env;       /* name, value pairs (a value NULL: unknown) */
+    int nenv;               /* pairs in env */
+    bool exec;              /* an argv exec'd without a shell, quoted into text */
+} cbm_ci_cmd_t;
+
+typedef void (*cbm_ci_cmd_fn)(const cbm_ci_cmd_t *cmd, void *ud);
+
+/* `rel` is a CI configuration by its path: a GitHub workflow
+ * (.github/workflows/<name>.yml|yaml) or a composite action (action.yml|yaml). */
+bool cbm_ci_path(const char *rel);
+
+/* A local `uses:` of a GitHub workflow or composite action (pass_ci.c): a
+ * path from the repository root ("./..."), which is how GitHub reads it
+ * wherever the file lies. A step's names an action's directory (`path`; ""
+ * is the root), a job's names a reusable workflow file. `line` is 1-based. */
+typedef struct {
+    const char *path;
+    bool job;
+    int line;
+} cbm_ci_use_t;
+typedef void (*cbm_ci_use_fn)(const cbm_ci_use_t *use, void *ud);
+
+/* Hand each command line the CI configuration `rel` (YAML text src) runs to
+ * fn: GitHub Actions run: steps for a workflow or composite action, else
+ * Prow job containers. In the same walk, each local `uses:` of a workflow or
+ * composite action goes to use_fn (NULL: not wanted) with use_ud, in
+ * document order. Strings live in arena `a`. */
+void cbm_ci_commands(CBMArena *a, const char *rel, const char *src, size_t len, cbm_ci_cmd_fn fn,
+                     void *ud, cbm_ci_use_fn use_fn, void *use_ud);
+
+/* An image a build configuration builds from a Dockerfile (pass_ci.c). */
+typedef struct {
+    const char *via;        /* "skaffold" / "compose" */
+    const char *image;      /* the reference, variables expanded */
+    const char *dockerfile; /* repository path */
+    const char *build_args; /* compose build.args as a JSON object; NULL: none */
+    int line;
+} cbm_build_site_t;
+typedef void (*cbm_build_site_fn)(const cbm_build_site_t *site, void *ud);
+
+/* A repository file a compose service names (pass_ci.c): a path relative to
+ * the compose file's directory, normalised -- a bind mount's host side
+ * ("volume"), an env_file entry ("env_file"), the file of a config or secret
+ * the service lists ("config" / "secret") -- with the 1-based line where the
+ * service names it. The path may be a directory, or a file the index does
+ * not hold. */
+typedef struct {
+    const char *path;
+    const char *via;
+    int line;
+} cbm_compose_file_t;
+
+/* A compose service (pass_ci.c): its image (a reference, variables
+ * expanded; NULL: none or unknown), the Dockerfile its build names
+ * (repository path; NULL: no build, or unknown), the service names its
+ * depends_on and links list, and the names of the environment variables its
+ * environment sets (map keys / list items' names -- never a value), with
+ * their 1-based lines and the service name each value addresses (a bare
+ * name, `name:port`, a URL's host; NULL: none -- cbm_env_address).
+ * image_default_of: the variables whose inline default (${X:-d}) named the
+ * image; image_override_of: those whose default the project's .env replaced
+ * (JSON arrays, NULL: none), and default_image the image those defaults
+ * name. files: the repository paths it names (cbm_compose_file_t). */
+typedef struct {
+    const char *name;
+    const char *image;
+    const char *image_default_of;
+    const char *image_override_of;
+    const char *default_image;
+    const char *dockerfile;
+    const char **deps;
+    int ndeps;
+    const char **env;
+    const int *env_lines;
+    const char **env_hosts;
+    int nenv;
+    const cbm_compose_file_t *files;
+    int nfiles;
+    int line;
+    int end_line;
+} cbm_compose_service_t;
+typedef void (*cbm_compose_service_fn)(const cbm_compose_service_t *svc, void *ud);
+
+/* Hand fn each service of compose file `rel` (YAML text src; `dotenv` the
+ * project's .env text or NULL). Nothing for a file that is no compose file. */
+void cbm_compose_services(CBMArena *a, const char *rel, const char *src, size_t len,
+                          const char *dotenv, cbm_compose_service_fn fn, void *ud);
+
+/* Whether `rel` names a build configuration: skaffold*.yaml|yml,
+ * [docker-]compose[.x].yaml|yml. */
+bool cbm_build_path(const char *rel);
+
+/* Hand fn each image build configuration `rel` (YAML text src) declares:
+ * skaffold build.artifacts (top level and profiles; the docker builder),
+ * compose services with build and image. `dotenv` (may be NULL): the text of
+ * the compose project's .env, whose variables compose interpolates. */
+void cbm_build_sites(CBMArena *a, const char *rel, const char *src, size_t len, const char *dotenv,
+                     cbm_build_site_fn fn, void *ud);
+
+/* Terraform / OpenTofu / Terragrunt (pass_terraform.c): references, module
+ * calls, tfvars, Terragrunt units; a helm_release DEPLOYS its chart. Run at
+ * the end of the K8s pass, over the same files. */
+void cbm_pipeline_pass_terraform(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                 int file_count);
+
+/* Kubernetes objects Terraform declares (pass_terraform.c): a
+ * kubernetes_<type> resource with a literal name is a Resource of the K8s
+ * identity scheme, ecosystem terraform. Run by the K8s pass before its joins. */
+void cbm_pipeline_tf_k8s_objects(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                 int file_count);
+
+/* A Resource's properties from its identity QN (pass_k8s.c,
+ * k8s_resource_props); `ecosystem` NULL for a manifest's. Caller frees. */
+char *cbm_k8s_resource_props(const char *qn, const char *effective_ns, const char *version,
+                             const char *labels, const char *ecosystem);
+
+/* Ansible (pass_ansible.c): a playbook or task file IMPORTS the playbooks,
+ * task files and roles its directives name; its tasks and handlers are
+ * Functions, a notify CALLS the handlers it names, a kube / k8s task
+ * DEPLOYS the template it applies. Run at the end of the K8s pass, over the
+ * same files. */
+void cbm_pipeline_pass_ansible(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                               int file_count);
+
+/* Does a YAML text's first content line start a sequence item (pass_ansible.c)?
+ * The incremental planner's test for Ansible content. */
+bool cbm_ansible_is_sequence(const char *src);
+
+/* `v` (a path; "./" and "../" allowed) from repository directory `dir`, as a
+ * repository path into out; false past the root or when it does not fit
+ * (pass_terraform.c). */
+bool cbm_repo_rel_join(const char *dir, const char *v, char *out, size_t sz);
+
+/* The Image node of image reference `ref` (its repository as written, tag
+ * and digest dropped; Docker Hub's host spellings as docker.io with library/
+ * for an official image; registry "unknown" when the reference names no
+ * host -- none is invented), made when new; 0 for scratch or no image. */
+int64_t cbm_pipeline_image_node(cbm_pipeline_ctx_t *ctx, const char *ref);
+/* Does `ref` follow the image reference grammar (distribution/reference):
+ * [host[:port]/]path[:tag][@algo:hex], path components lowercase alphanumerics
+ * joined by `.`, `_`, `__` or dashes, a tag of word characters, `.` and `-`
+ * (128 at most)? A value rendered from a template is checked before it names
+ * an Image (pass_docker.c). */
+bool cbm_image_ref_valid(const char *ref);
+
+/* A chart repository URL as an identity (pass_k8s.c): `url` trimmed, its
+ * scheme and host lower-cased, trailing `/` and `.git` dropped. False for no
+ * URL: no scheme or host, a file:// directory, credentials in the authority,
+ * a query or fragment (`?`, `#`: a token may ride there), or a byte no
+ * stated URL holds (whitespace, quote, template, `$`). A
+ * repository URL is never cut: oci://host/x with chart x is oci://host/x/x. */
+bool cbm_chart_repo_url(const char *url, char *out, size_t sz);
+
+/* The repository of chart reference `ref` (a Flux OCIRepository url, a
+ * Terraform `chart = "oci://..."`): all before its last segment, the chart.
+ * False when none is left. */
+bool cbm_chart_ref_repo(const char *ref, char *out, size_t sz);
+
+/* The external Chart node of chart `name` from repository `url` (pass_k8s.c),
+ * made when new and owned by `file`: `__chart__<url>/<name>` {source,
+ * external, repository} -- one QN in every project -- when `url` resolves
+ * (cbm_chart_repo_url), else `<project>.__helm_dep__.<name>`. */
+int64_t cbm_pipeline_external_chart(cbm_pipeline_ctx_t *ctx, const char *name, const char *url,
+                                    const char *file);
+
+/* Is Chart node `node` an external chart (either identity) rather than one
+ * a Chart.yaml of this repository declares? */
+bool cbm_pipeline_chart_is_external(const cbm_gbuf_node_t *node);
+
+/* Environment variable `key` that `owner` sets (pass_docker.c): a K8s or
+ * compose Resource for its container `container`, a Dockerfile Module for
+ * its image (container NULL). Makes the container-scoped EnvVar
+ * `<owner QN>#env/<container | ->/<key>` {env_key, scope, container,
+ * source}, owned by the owner's file at `line`, and owner -CONFIGURES
+ * {strategy:env_set, source}-> it. No edge to the global EnvVar of the key:
+ * the same name read elsewhere is another program's. `source` says where the
+ * value comes from; the value is never stored. 0 when `key` is no variable
+ * name ([A-Za-z_][A-Za-z0-9_.-]*). */
+int64_t cbm_pipeline_env_setter(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *owner,
+                                const char *container, const char *key, const char *source,
+                                int line);
+
+/* Container builds (pass_docker.c): a Dockerfile DEPENDS_ON the Images it
+ * builds on (FROM, COPY --from). Run at the end of the K8s pass. */
+void cbm_pipeline_pass_docker(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                              int file_count);
+
+/* The env join (pass_envjoin.c): a container's EnvVar CONFIGURES {strategy:
+ * env_read} each reader of its name inside the files the container's image
+ * is built from. Recomputes every such edge; after the Docker pass. Returns
+ * how many. */
+int cbm_pipeline_env_join(cbm_pipeline_ctx_t *ctx);
+
+/* Whether a Dockerfile Module's properties (image_files) copy `path` into
+ * the image, ignore patterns aside. */
+bool cbm_envjoin_props_hold(const char *props, const char *path);
+
 /* Pre-dump pass: markdown → file REFERENCES_FILE linking. */
 int cbm_pipeline_pass_doclinks(cbm_pipeline_ctx_t *ctx);
 
@@ -1143,25 +1816,17 @@ extern _Atomic uint64_t g_importance_name_visits;
  * closure-delta route actually took that path instead of passing vacuously. */
 extern _Atomic uint64_t g_importance_store_rows;
 
-/* ── Env URL scanner (pass_envscan.c) ────────────────────────────── */
-
-typedef struct {
-    char key[CBM_SZ_128];
-    char value[CBM_SZ_512];
-    char file_path[CBM_SZ_256];
-} cbm_env_binding_t;
-
-/* Scan a project directory for environment variable assignments with URL values.
- * Walks the filesystem, scans Dockerfiles, shell scripts, .env, YAML, TOML,
- * Terraform, and .properties files. Filters out secrets.
- * Returns number of bindings written to out (up to max_out).
- * NOTE: this walker currently has no production callers — it is exercised
- * only by tests. The _excluded variant honors discovery exclusions for
- * consistency with the pkgmap/path-alias walks (#792); the plain variant
- * scans unexcluded (NULL exclusion list). */
-int cbm_scan_project_env_urls(const char *root_path, cbm_env_binding_t *out, int max_out);
-int cbm_scan_project_env_urls_excluded(const char *root_path, cbm_env_binding_t *out, int max_out,
-                                       char **excluded_dirs, int excluded_count);
+/* Work counters of the infra resolvers, gated by the complexity suite:
+ * candidate objects the K8s pass examines for references, selectors and
+ * CRDs (pass_k8s.c), and candidate Go types / package dirs the operator pass
+ * examines (pass_operator.c). Independent copies must grow them linearly. */
+extern _Atomic uint64_t g_k8s_candidates;
+extern _Atomic uint64_t g_op_candidates;
+extern _Atomic uint64_t g_sh_candidates;
+/* Targets, prerequisites and target-prerequisite pairs the Make dependency
+ * drawing looked at (pass_shell.c sh_make_deps): linear in a rule line's
+ * words plus its distinct pairs, however often a name is repeated. */
+extern _Atomic uint64_t g_sh_make_pairs;
 
 /* ── Incremental pipeline (pipeline_incremental.c) ───────────────── */
 
@@ -1172,6 +1837,13 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
                                  int file_count, const cbm_file_hash_t *baseline_manifest,
                                  int baseline_count, bool force_full_on_mismatch);
 
+/* The exact no-op test cbm_pipeline_run_incremental routes by, read-only on
+ * an already opened generation: true when that generation is current for the
+ * pipeline's mode and records exactly the baseline manifest. */
+bool cbm_pipeline_incremental_generation_exact(cbm_pipeline_t *p, cbm_store_t *store,
+                                               const cbm_file_hash_t *baseline_manifest,
+                                               int baseline_count);
+
 /* Exact semantic inputs for no-op/forced-full routing. The manifest contains
  * every discovered source plus repository controls actually consumed by
  * discovery, package mapping, path aliases, and extension overrides. */
@@ -1179,10 +1851,15 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
 #define CBM_SEMANTIC_INPUT_GIT_CONTEXT CBM_SEMANTIC_INPUT_PREFIX "git-context-v1"
 #define CBM_SEMANTIC_INPUT_GLOBAL_CONFIG CBM_SEMANTIC_INPUT_PREFIX "global-extension-config-v1"
 #define CBM_SEMANTIC_INPUT_PROJECT_CONFIG CBM_SEMANTIC_INPUT_PREFIX "project-extension-config-v1"
+/* The path rule's inventory (include_path.h): the indexed files named like
+ * what a path row's import names; present only when a file of a path-row
+ * language is discovered. A changed set of such names, anywhere, routes the
+ * run to a full index. */
+#define CBM_SEMANTIC_INPUT_INCLUDE_LISTING CBM_SEMANTIC_INPUT_PREFIX "include-listing-v1"
 
-int cbm_pipeline_build_semantic_manifest(const char *project, const char *repo_path,
-                                         const cbm_file_info_t *files, int file_count,
-                                         char **excluded_dirs, int excluded_count,
+int cbm_pipeline_build_semantic_manifest(const cbm_pipeline_t *p, const char *project,
+                                         const char *repo_path, const cbm_file_info_t *files,
+                                         int file_count, char **excluded_dirs, int excluded_count,
                                          const cbm_git_context_t *git_ctx,
                                          const cbm_userconfig_t *userconfig, cbm_file_hash_t **out,
                                          int *out_count);
@@ -1195,8 +1872,179 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
                                                cbm_file_hash_t **out, int *out_count);
 
 /* Compatibility contract persisted in coverage metadata. Increment when a
- * graph/manifest semantic change makes prior exact-input indexes unsafe. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 3 };
+ * graph/manifest semantic change makes prior exact-input indexes unsafe.
+ *   4: C-family node identities changed. A preprocessor macro's QN ends in
+ *      "#macro"; unscoped C/C++/Objective-C enumerators are `<scope>.<NAME>`
+ *      (the enum name is no longer a segment); typedef names, anonymous-enum
+ *      constants and macro-prefixed functions are nodes; a bodyless
+ *      `struct X` is no node. An index written before this holds the old
+ *      QNs for every unchanged file, so it is rebuilt in full once.
+ *   5: doc-comment references became MENTIONS edges and doc_link_unresolved
+ *      rows, and C# LSP surfaces carry the doc-link scope ("dl"); an index
+ *      built before has neither, so it rebuilds once on upgrade.
+ *   6: documents became link sources: Markdown, reStructuredText and AsciiDoc
+ *      sections and PDF pages hold MENTIONS edges into the code, ADR records
+ *      are nodes, and AsciiDoc files, PDFs and a Sphinx project's extra
+ *      source suffixes are indexed. An index built before has none of this
+ *      for its unchanged documents, so it rebuilds once on upgrade.
+ *   7: SEMANTICALLY_RELATED changed: TF-IDF compares vocabulary, string
+ *      properties are read with their escapes, admission is best-first and
+ *      every edge carries "p"; doc_link_candidates holds doc section -> code
+ *      candidates. An index built before has the old pairs and no
+ *      candidates, so it rebuilds once on upgrade. Released together with
+ *      7 (no release in between, so no number of its own): doc comments of
+ *      Go, Java, Kotlin, Rust, Perl, TS/JS, PHP and C hold MENTIONS edges;
+ *      diagrams are Diagram/DiagramElement nodes with DIAGRAM_ARROW edges;
+ *      OpenAPI operations are Routes; a Markdown section's text keeps a
+ *      diagram fence's labels instead of its syntax, and its candidates
+ *      carry the p of its diagrams' kind family; a non-static file-scope
+ *      C/C++/CUDA/ObjC function in a platform file or directory (foo_win.c,
+ *      src/unix/) keeps its path QN and carries a `variant_key` property
+ *      (its platform-neutral QN) that relates its platform variants.
+ *   8: a file and the directory beside it with one stem (`pkg/foo.sh`,
+ *      `pkg/foo/`) no longer share a QN (cbm_stem_marks_t): the Folder is
+ *      spelled `proj.pkg.foo/`, or, where the directory is a Java/Go package,
+ *      the file's Module is `proj.pkg.foo#sh`. The Module the Folder used to
+ *      swallow is a node again. An index built before holds neither, so it
+ *      rebuilds once on upgrade.
+ *   9: a container's variable reaches its program: the EnvVar a container
+ *      sets CONFIGURES {strategy:env_read} the readers of its name inside the
+ *      files the container's image is built from (pass_envjoin.c); a K8s
+ *      image reference says its container (USAGE {ref:image, container}) and
+ *      a Dockerfile's Module its image's files (image_context, image_files,
+ *      image_ignore). A workload or compose service CONNECTS_TO the Service
+ *      its environment addresses (extract_k8s.c, pass_docker.c). A script's
+ *      curl / wget HTTP_CALLS the Route of the URL it states (pass_shell.c).
+ *      A kustomize patch OVERRIDEs the objects of its build it changes, its
+ *      file an IMPORTS of the kustomization; a Resource keeps the version of
+ *      its apiVersion and its labels; a kustomization DEPLOYS the charts it inflates
+ *      (helmCharts); an object a namePrefix / nameSuffix renames has a
+ *      variant Resource {ecosystem:kustomize} with its deployed name, which
+ *      OVERRIDEs {via:namePrefix|nameSuffix} it (extract_k8s.c,
+ *      pass_k8s.c). A Terraform reference
+ *      USAGEs {ref, via:terraform}, from its block, the block of its module
+ *      (directory) declaring it (one in depends_on: DEPENDS_ON), instead of
+ *      the generic name matcher's USAGE / CALLS; a bare block label names
+ *      its block like a quoted one; a module call with a local source
+ *      IMPORTS its directory's Folder (the root: the Project) and module.X.Y
+ *      USAGEs {ref:output} the output there; a .tfvars assignment OVERRIDEs
+ *      {via:tfvars} the variable block of its own directory (or, inferred,
+ *      of the nearest ancestor module declaring its names); a Terragrunt
+ *      unit's include / read_terragrunt_config IMPORTS {via:terragrunt} the
+ *      file it names, a dependency DEPENDS_ON the other unit; a
+ *      kubernetes_* resource with a literal name is a Resource
+ *      {ecosystem:terraform} its block DEPLOYS
+ *      (pass_terraform.c, extract_unified.c, extract_defs.c); an Ansible
+ *      playbook / task file IMPORTS {via:ansible} the playbooks, task files
+ *      and roles its directives name, its tasks and handlers are Functions
+ *      {source:ansible}, a notify CALLS {via:notify} the handlers it names,
+ *      a kube / k8s task DEPLOYS {via:ansible} the template it applies
+ *      (pass_ansible.c). An external Chart is keyed by its publisher URL.
+ *      An index built before holds none of them, so it rebuilds once on
+ *      upgrade.
+ *  10: combine the platform variants, stem disambiguation and infrastructure
+ *      layers above with unresolved-call evidence capture and its candidate
+ *      index. Both upstream version 9 and this branch's earlier version 9
+ *      lack part of these semantics, so unchanged files rebuild once.
+ *  11: Python local defs and classes bind through their enclosing lexical
+ *      scope, including app-factory route handlers. Published version 10
+ *      predates this resolution, so unchanged files rebuild once on upgrade.
+ *  12: repeated ATX and Setext Markdown headings use parent-qualified Section
+ *      names only when distinct parent chains separate them. Unchanged bare names
+ *      are preserved and dotted-name collisions are disambiguated before section
+ *      references resolve. Old indices rebuild once so Section nodes, MENTIONS
+ *      and diagram owners agree.
+ *  13: a Next.js App Router route handler, the HTTP verb Function a route.ts
+ *      / route.js under app/ or src/app/ exports, carries the route_path its
+ *      directories name and HANDLES its Route (extract_nextjs.c). An index
+ *      built before has none of these Routes for its unchanged route files,
+ *      so it rebuilds once on upgrade.
+ *  14: a config file REFERENCES_FILE the files it names: a Dockerfile's COPY
+ *      and ADD sources {via:copy|add}, a compose service's bind mounts,
+ *      env_file, configs and secrets, a Terraform block's file() family, a
+ *      workflow's local actions and reusable workflows {via:uses}, a
+ *      kustomization's generator files and configurations; and a Make rule
+ *      DEPENDS_ON {via:prerequisite} the rules of its makefile that its
+ *      prerequisites name (pass_docker.c, pass_ci.c, pass_terraform.c,
+ *      pass_k8s.c, pass_shell.c). An index built before has none of these
+ *      edges for its unchanged config files, so it rebuilds once on upgrade.
+ *  15: a Scala object with a same-named class, trait or enum beside it is
+ *      <Owner>#object and its members <Owner>#object.<m> (extract_defs.c,
+ *      helpers.c cbm_scala_object_qn). An index built before holds one merged
+ *      node for the type and its companion, so it rebuilds once on upgrade.
+ *  16: a Terragrunt stack (terragrunt.stack.hcl) IMPORTS {via:
+ *      terragrunt-stack} the Folder each unit / stack block's local source
+ *      names and the file each include names, its locals resolving
+ *      local.X; its reads IMPORTS {via: terragrunt} as a unit's
+ *      (pass_terraform.c). An index built before holds none of them, so it
+ *      rebuilds once on upgrade.
+ *  19: Markdown Section ranges include their bodies (extract_defs.c: a
+ *      Section ends before the next heading of equal or higher rank), so
+ *      unchanged Markdown files rebuild once on upgrade.
+ *  20: a proto rpc whose `google.api.http` option names a get / put / post /
+ *      delete / patch path HANDLES that HTTP Route, as a decorator route does
+ *      (extract_defs.c proto_http_route). An index built before holds none of
+ *      them, so it rebuilds once on upgrade.
+ *  21: a Rust request whose URL argument is an allowlisted URL-helper call
+ *      (`make_url` / `build_url` on a literal or `format!` string) HTTP_CALLS
+ *      {via: arg_url} the Route of the path after the helper's unknown base
+ *      (extract_url_fold.c). An index built before has none of these edges
+ *      for its unchanged Rust files, so it rebuilds once on upgrade.
+ *  22: a Java file's on-demand imports (`import a.b.*;`, `import static
+ *      a.B.*;`) are open imports: their IMPORTS edges carry local_name `*`,
+ *      and a file's several on-demand imports with one target are one
+ *      IMPORTS edge (extract_imports.c parse_java_imports). An index built
+ *      before holds the last package or type segment there, one edge per
+ *      import, so it rebuilds once on upgrade.
+ *  23: Rust `generic_function` call nodes (turbofish calls such as
+ *      `parse::<T>()`) now unwrap their `function` child during callee
+ *      extraction (extract_calls.c), so their CALLS edges are present. An
+ *      index built before omitted those call sites, so it rebuilds once on
+ *      upgrade.
+ *  24: Dart: a mixin's members are Methods of the mixin (extract_defs.c,
+ *      extract_unified.c); local names and a member's parameters bind their
+ *      scope (extract_usages.c, extract_unified.c); and a bare call in a
+ *      member's body to the one Method of its name that the enclosing
+ *      class-like declaration declares is proven to that method, strategy
+ *      import_scope (site_bind.c). An index built before holds the name
+ *      chain's edges for those calls and usages of locals as references, so
+ *      it rebuilds once on upgrade.
+ *  25: Scala: a file's calls are bound by Scala's scope rules from per-file
+ *      scope facts (extract_scope.c, scope_closure.c, site_bind.c); a proven
+ *      answer draws the CALLS edge with strategy import_scope, and a Scala
+ *      file's surface row stores its scope facts (lsp_surface.c). An index
+ *      built before holds the name chain's edges for those calls and no
+ *      facts in its rows, so it rebuilds once on upgrade.
+ *  26: Catch2 test macros are test Functions of C++ files (catch2 test
+ *      preset): a TEST_CASE, SCENARIO or TEMPLATE_TEST_CASE body is a
+ *      Function named after the macro and its first string argument, a
+ *      TEST_CASE_METHOD body after its second, the calls inside a body are
+ *      CALLS from that Function, and one unreadable TEST_CASE no longer
+ *      declines the file's other tests (extract_defs.c, extract_unified.c,
+ *      c_lsp.c, test_conventions.c). An index built before holds none of
+ *      these Functions or their CALLS for its unchanged C++ test files, so it
+ *      rebuilds once on upgrade. (The merges of 2026-12-10/11 that changed
+ *      extraction or resolution without an entry of their own, #3295, #3282,
+ *      #3189, #3196, #3257, #3274, #3192 and #3012, landed before version 25,
+ *      whose rebuild already covers them.)
+ *  27: Rust: a name a `use` binds is resolved through the node its IMPORTS
+ *      edge names, not through the path as written (rust_lsp.c); a `use`
+ *      never names a method, and two definitions of the name at one depth
+ *      below the named module are no target (pass_pkgmap.c). An index built
+ *      before holds the old IMPORTS targets and the calls that followed
+ *      them, so it rebuilds once on upgrade.
+ *  28: a Kotlin file's declared types resolve as a Java file's do (the
+ *      Kotlin row of type_scope.c): a call typed by a project class's
+ *      declared return, parameter or supertype type is an engine CALLS edge
+ *      through its identity, read by kotlinc's rules (a class's own name,
+ *      fully qualified names, explicit imports over the own package, no
+ *      equals call for a comparison with null); a supertype of several
+ *      segments keeps every one (`: a.b.Base()` no longer names `a`), and a
+ *      nullable parameter's type is its user type (extract_defs.c). An index
+ *      built before holds the edges and texts of the version before for its
+ *      unchanged Kotlin files, so it rebuilds once on upgrade.
+ * The unresolved-call coverage threshold remains independent. */
+enum { CBM_SEMANTIC_INDEX_VERSION = 28 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -1205,7 +2053,6 @@ typedef struct {
     atomic_int *cancelled;
     const cbm_file_hash_t *manifest;
     int manifest_count;
-    const char *adr_content;
     const cbm_coverage_row_t *coverage;
     int coverage_count;
     cbm_coverage_meta_t coverage_meta;
@@ -1219,6 +2066,23 @@ typedef struct {
      * into the staging store (delta patch); publish then skips the
      * wholesale delete+rewrite. */
     bool surfaces_in_place;
+    /* The generation's doc_link_unresolved rows (complete: an incremental
+     * route passes the merge of carried-forward and fresh rows), and whether
+     * the doc-link layer failed for it (publish then adds the error marker
+     * row that index_status reports as doc_links.status = "error"). */
+    const cbm_doc_link_row_t *doc_link_rows;
+    int doc_link_row_count;
+    bool doc_links_failed;
+    /* Doc -> code candidates of this generation (pass_semantic_edges; may be
+     * NULL: none found, or a mode without the semantic pass), written into
+     * the staging store with the graph. */
+    const cbm_doc_candidate_t *doc_candidates;
+    int doc_candidate_count;
+    /* True when the staging store already holds this generation's
+     * candidates: the delta clone keeps the previous generation's rows (its
+     * proxy buffer has no section text or function tokens to recompute
+     * them); a row whose node is gone resolves to nothing when read. */
+    bool doc_candidates_in_place;
 } cbm_pipeline_generation_t;
 
 /* Serialize and fully populate a sibling staging database, then atomically
@@ -1269,6 +2133,62 @@ int cbm_delta_snapshot_inbound(cbm_store_t *store, const char *project, const ch
 void cbm_delta_free_snapshot(cbm_delta_saved_edge_t *items, int count);
 int cbm_delta_purge(cbm_store_t *store, const char *project, const char *const *paths,
                     int path_count);
+/* Delete the project's `label` nodes no edge of `edge_types` (NULL-terminated)
+ * touches as source or target (a Process whose last spawner was purged, an
+ * Image no Dockerfile or workload names any more); returns how many, or -1
+ * on failure. */
+int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const char *label,
+                                const char *const *edge_types);
+/* Delete the project's `label` nodes that carry no file and that no edge of
+ * any type touches (a Route whose last caller and handler were purged);
+ * returns how many, or -1 on failure. */
+int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char *label);
+/* An Image's build edges (Image -DEPENDS_ON {via:build}-> Dockerfile,
+ * pass_docker.c) belong to the build configuration declaring them, not to
+ * either end: every run recomputes them whole from all build files, the
+ * incremental routes drop the old set first and write the new one even
+ * between pre-existing nodes. */
+#define CBM_BUILD_EDGE_TYPE "DEPENDS_ON"
+#define CBM_BUILD_EDGE_SOURCE "Image"
+/* The env join's edges (EnvVar -CONFIGURES {strategy:env_read}-> reader,
+ * pass_envjoin.c) likewise: no other producer draws CONFIGURES from an
+ * EnvVar, every run recomputes them whole. */
+#define CBM_ENVJOIN_EDGE_TYPE "CONFIGURES"
+#define CBM_ENVJOIN_EDGE_SOURCE "EnvVar"
+
+/* The env join's inputs the store holds (the unchanged files of a closure
+ * repair, read after the purge), into `out` (its arena owns them); 0, or -1
+ * on failure. cbm_envjoin_base_free releases it. */
+int cbm_delta_envjoin_base(cbm_store_t *store, const char *project, cbm_envjoin_base_t *out);
+void cbm_envjoin_base_free(cbm_envjoin_base_t *b);
+/* 1 when a stored image copies one of `paths` (a deletion then changes
+ * which context the Dockerfile's sources resolve in), 0 when none, -1 on
+ * failure. */
+int cbm_delta_image_holds_any(cbm_store_t *store, const char *project, const char *const *paths,
+                              int path_count);
+
+/* The files whose File node the shell pass marked as running a container
+ * build ({"declares_build":true}), into arena `a`; returns how many, or -1
+ * on failure. */
+int cbm_delta_build_decl_files(cbm_store_t *store, const char *project, CBMArena *a,
+                               const char ***out);
+
+/* The QNs of the component Images a split repository gave its components
+ * (pass_docker.c P4.2b: Images with a `component` property), sorted, into
+ * arena `a`; returns how many, or -1 on failure. A closure repair compares
+ * them with the run's own: references in files it does not repair point at
+ * the old ones. */
+int cbm_delta_image_components(cbm_store_t *store, const char *project, CBMArena *a,
+                               const char ***out);
+
+/* Delete the project's `type` edges whose source node has label `label`;
+ * returns how many, or -1 on failure. */
+int cbm_delta_drop_edges_from_label(cbm_store_t *store, const char *project, const char *type,
+                                    const char *label);
+/* The edges that keep a file-less shared node alive. */
+#define SH_PROCESS_EDGES ((const char *const[]){"SPAWNS", NULL})
+/* An Image a release DEPLOYS (pass_k8s.c release images) may have no other edge. */
+#define DK_IMAGE_EDGES ((const char *const[]){"DEPENDS_ON", "USAGE", "DEPLOYS", NULL})
 /* Pre-seed proxy nodes with their REAL database ids and move the gbuf id
  * watermark above MAX(id); returns that max id, or -1 on failure. */
 int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf);
@@ -1281,6 +2201,34 @@ void cbm_pipeline_discard_stage(const char *stage_path);
  * Takes ownership; dump_and_persist_hashes writes them into the staging
  * store and cbm_pipeline_free releases them. Passing NULL/0 clears. */
 void cbm_pipeline_set_lsp_surfaces(cbm_pipeline_t *p, cbm_lsp_surface_row_t *rows, int count);
+/* One entry per call, owned by the current file's resolve pass. Candidate
+ * strings are borrowed from the graph and copied by coverage capture. */
+typedef struct {
+    const char *candidate_qn;
+    bool calls_emitted;
+} CBMCallEvidence;
+void cbm_pipeline_record_unresolved_calls(cbm_pipeline_t *p, const char *rel_path,
+                                          const CBMFileResult *result,
+                                          const CBMCallEvidence *evidence);
+void cbm_pipeline_mark_unresolved_capture_failed(cbm_pipeline_t *p);
+void cbm_pipeline_get_unresolved_calls(cbm_pipeline_t *p, cbm_coverage_row_t **rows, int *count,
+                                       bool *complete);
+
+/* The run's doc_link_unresolved rows and failure flag (doc_links.h), taken
+ * over by the pipeline (set replaces and frees earlier rows; NULL p frees).
+ * A full run publishes them from dump_and_persist_hashes; an incremental
+ * route takes them back for its carry-forward merge. `ran` stays false until
+ * a doc-link phase hands rows over, so a route that never resolved can tell. */
+void cbm_pipeline_set_doc_link_rows(cbm_pipeline_t *p, cbm_doc_link_row_t *rows, int count,
+                                    bool failed);
+void cbm_pipeline_take_doc_link_rows(cbm_pipeline_t *p, cbm_doc_link_row_t **rows, int *count,
+                                     bool *failed, bool *ran);
+
+/* Hand the run's doc -> code candidates (pass_semantic_edges) to the
+ * pipeline. Takes ownership (rows and strings in CBM_MEM_CLASS_STORE, released
+ * with cbm_store_doc_candidates_free); a NULL p frees them. NULL/0 clears. */
+void cbm_pipeline_set_doc_candidates(cbm_pipeline_t *p, cbm_doc_candidate_t *rows, int count);
+const cbm_doc_candidate_t *cbm_pipeline_doc_candidates(const cbm_pipeline_t *p, int *count);
 
 /* Pipeline accessors for incremental use */
 const char *cbm_pipeline_repo_path(const cbm_pipeline_t *p);
@@ -1289,6 +2237,8 @@ const cbm_test_declarations_t *cbm_pipeline_test_declarations(const cbm_pipeline
 bool cbm_pipeline_project_source_matches(const cbm_pipeline_t *p, const cbm_userconfig_t *fresh);
 const cbm_index_resource_policy_t *cbm_pipeline_resource_policy(const cbm_pipeline_t *p);
 cbm_index_resource_violation_t *cbm_pipeline_resource_violation(cbm_pipeline_t *p);
+/* Borrowed checkout identity captured and validated for this pipeline run. */
+const char *cbm_pipeline_indexed_checkout_sha(const cbm_pipeline_t *p);
 atomic_int *cbm_pipeline_cancelled_ptr(cbm_pipeline_t *p);
 /* Record committed graph size (#334 gate axis) from the incremental path,
  * which cannot see the opaque cbm_pipeline struct. Call before the dump. */
@@ -1298,9 +2248,20 @@ void cbm_pipeline_set_committed_counts(cbm_pipeline_t *p, int nodes, int edges);
  * before the cancellation check + atomic replace. Not part of the public API. */
 void cbm_pipeline_set_before_publish_hook_for_tests(
     cbm_pipeline_t *p, void (*hook)(cbm_pipeline_t *, const char *, void *), void *ctx);
+/* Test seam: invoked with the complete graph buffer just before the full
+ * route dumps it (the dump releases the buffer's indexes). */
+void cbm_pipeline_set_before_dump_hook_for_tests(cbm_pipeline_t *p,
+                                                 void (*hook)(const cbm_gbuf_t *, void *),
+                                                 void *ctx);
 void cbm_pipeline_set_rename_hook_for_tests(cbm_pipeline_t *p,
                                             int (*hook)(const char *, const char *, void *),
                                             void *ctx);
+
+/* Test seam: the sequential CALLS pass's args formatter (pass_calls.c), so a
+ * test can hand it an argument longer than its formatting buffer and read the
+ * props it leaves behind. `props` is a NUL-terminated JSON object of `cap`
+ * bytes; the formatter appends its "args" array in place. */
+void cbm_pipeline_calls_append_args_for_tests(char *props, size_t cap, const CBMCall *call);
 
 /* Synchronous thread-local seam for deterministic cross-repo cancellation
  * tests. The callback runs immediately after a CROSS_* edge is committed and
@@ -1329,6 +2290,67 @@ void cbm_pp_bp_nap_cycles_reset(void);
  * coverage; deterministic and independent of wall-clock timing. */
 uint64_t cbm_pp_lsp_linear_fallback_rows(void);
 void cbm_pp_lsp_linear_fallback_rows_reset(void);
+/* Index lookups made by cbm_pipeline_lsp_index_find since the last reset of
+ * the counter above (the same reset clears both). */
+uint64_t cbm_pp_lsp_index_lookups(void);
+/* Rows read by a per-call scan of a file's engine rows since that reset,
+ * counted inside the scan itself (lsp_resolve.h), whoever called it. */
+uint64_t cbm_pp_lsp_scan_rows(void);
+
+/* One file's engine rows (CBMResolvedCall invocations) by caller, leaf and
+ * span, built and searched by the same code on both resolvers
+ * (pass_parallel.c). cbm_pipeline_lsp_index_find returns what the matcher
+ * cbm_pipeline_find_lsp_resolution_in_graph returns, scanning only where the
+ * index may not hold the answer. */
+typedef struct {
+    uint32_t start;
+    uint32_t end;
+    uint32_t origin;
+    int row; /* position in the file's row array */
+} cbm_pipeline_lsp_site_row_t;
+
+typedef struct {
+    CBMHashTable *exact;  /* caller|leaf|start:end|origin */
+    CBMHashTable *legacy; /* caller|leaf|origin, rows without a span */
+    bool exact_complete;
+    bool legacy_complete;
+    /* Every row with a span, sorted by span, origin and array position: the
+     * rows at one occurrence are neighbours, in array order. Only such a row
+     * ranks for a call that needs the engine, so that call is answered from
+     * these alone; the JVM tail phase reads them for its exact rows. */
+    cbm_pipeline_lsp_site_row_t *site_rows;
+    int site_count;
+    bool site_complete;
+    /* JVM callers only: the rows without a span by the Class.method tail of
+     * their caller (tail|leaf|origin), for the tail phase. Built only when
+     * the index was built for tail matching (tail_indexed). */
+    CBMHashTable *tail_legacy;
+    bool tail_legacy_complete;
+    bool tail_indexed;
+    /* PHP's unindexed-receiver rows (cbm_pipeline_php_unindexed_row), which
+     * lie below the confidence floor and so in neither table above: the first
+     * row of each key in array order. */
+    CBMHashTable *php_exact;  /* caller|leaf|start:end|origin */
+    CBMHashTable *php_legacy; /* caller|leaf|origin, rows without a span */
+    int php_rows;             /* such rows in the file */
+    bool php_complete;
+} cbm_pipeline_lsp_index_t;
+
+void cbm_pipeline_lsp_index_build(cbm_pipeline_lsp_index_t *idx, const CBMResolvedCallArray *arr,
+                                  const cbm_gbuf_t *gbuf, const char *project_name,
+                                  bool allow_tail);
+const CBMResolvedCall *cbm_pipeline_lsp_index_find(const cbm_pipeline_lsp_index_t *idx,
+                                                   const CBMResolvedCallArray *arr,
+                                                   const CBMCall *call, bool allow_tail,
+                                                   const cbm_gbuf_t *gbuf,
+                                                   const char *project_name);
+/* cbm_pipeline_php_receiver_type_unindexed's answer, from the index where the
+ * index holds it and from that scan where it may not. */
+bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_t *idx,
+                                                   const CBMResolvedCallArray *arr,
+                                                   const CBMCall *call,
+                                                   const cbm_registry_t *registry);
+void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx);
 
 #if defined(CBM_COVERAGE_MARKER_TEST_API) && CBM_COVERAGE_MARKER_TEST_API
 /* Test-only view of the Studio Export range join, so the ",+<N>" truncation
@@ -1359,7 +2381,6 @@ void cbm_pipeline_incremental_test_force_legacy_partial_once(void);
 void cbm_pipeline_incremental_test_fail_after_stage_dump_once(void);
 void cbm_pipeline_incremental_test_cancel_after_predump_once(void);
 void cbm_pipeline_incremental_test_cancel_after_destination_prepare_once(void);
-void cbm_pipeline_incremental_test_fail_adr_capture_once(void);
 typedef void (*cbm_pipeline_test_hook_fn)(void *userdata);
 void cbm_pipeline_incremental_test_before_final_manifest_once(cbm_pipeline_test_hook_fn hook,
                                                               void *userdata);
@@ -1374,6 +2395,16 @@ void cbm_pipeline_incremental_test_after_stage_created_once(cbm_pipeline_test_ho
                                                             void *userdata);
 cbm_incremental_route_t cbm_pipeline_incremental_test_last_route(void);
 void cbm_pipeline_incremental_test_reset_faults(void);
+/* The last closure plan: an accepted plan's re-parse set size, surface-changed
+ * files and dependents (decline NULL), or a declined plan's reason (counters
+ * -1). All -1 / NULL after a reset and when no plan ran. */
+typedef struct {
+    int files;
+    int surface_changed;
+    int dependents;
+    const char *decline;
+} cbm_incremental_closure_plan_t;
+cbm_incremental_closure_plan_t cbm_pipeline_incremental_test_last_closure_plan(void);
 
 /* Shared persistence-hook plumbing. Tests use the incremental facade above so
  * one reset covers route, extraction, and publication faults. */

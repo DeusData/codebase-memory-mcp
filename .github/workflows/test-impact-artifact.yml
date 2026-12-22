@@ -38,18 +38,33 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          fetch-depth: 2
+          # Full history: `test-impact select/publish` certify the history they
+          # read and refuse a shallow clone.
+          fetch-depth: 0
           persist-credentials: false
 
       - name: Install build deps and LLVM 21 (coverage toolchain)
+        timeout-minutes: 10
         run: |
-          sudo apt-get update && sudo apt-get install -y zlib1g-dev
+          APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev ccache
           wget -qO- https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc
           echo "deb http://apt.llvm.org/noble/ llvm-toolchain-noble-21 main" | sudo tee /etc/apt/sources.list.d/llvm-21.list
-          sudo apt-get update
-          sudo apt-get install -y clang-21 llvm-21 libclang-rt-21-dev
+          sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update
+          sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y clang-21 llvm-21 libclang-rt-21-dev
+
+      - name: Compiler cache (content-verified)
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ github.workspace }}/.ccache
+          key: ccache-impact-ubuntu-24.04-${{ github.ref }}-${{ github.sha }}
+          restore-keys: |
+            ccache-impact-ubuntu-24.04-${{ github.ref }}-
+            ccache-impact-ubuntu-24.04-
 
       - name: Build the production binary and the coverage runner
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 2500M
         run: |
           scripts/build.sh CC=gcc CXX=g++
           make -f Makefile.cbm test-runner-cov COV_LLVM_BIN=/usr/lib/llvm-21/bin -j"$(nproc)"
@@ -76,10 +91,28 @@ jobs:
             --out "$RUNNER_TEMP/bundle" --mode "$mode" --before "$before"
 
       - name: Upload the bundle
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: test-impact-${{ github.sha }}
           path: ${{ runner.temp }}/bundle
           include-hidden-files: true # the graph lives in .codebase-memory/
+          retention-days: 30
+          if-no-files-found: error
+
+      # Publish the main-built selection engine binary alongside its SHA-256
+      # receipt so PR select-tests can fetch a provenance-verified base engine
+      # directly from this main workflow run (no PR cache scope, no ccache).
+      - name: Stage the main selection engine artifact
+        run: |
+          mkdir -p "$RUNNER_TEMP/engine"
+          cp build/c/codebase-memory-mcp "$RUNNER_TEMP/engine/codebase-memory-mcp"
+          digest="$(sha256sum "$RUNNER_TEMP/engine/codebase-memory-mcp" | awk '{print $1}')"
+          printf '{"commit":"%s","sha256":"%s"}\n' "${{ github.sha }}" "$digest" > "$RUNNER_TEMP/engine/engine.json"
+
+      - name: Upload the main selection engine
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: test-impact-engine-${{ github.sha }}
+          path: ${{ runner.temp }}/engine
           retention-days: 30
           if-no-files-found: error

@@ -15,6 +15,7 @@
 #include "../src/foundation/platform.h"
 #include "../src/foundation/compat_fs.h"
 #include "../src/foundation/git_env.h"
+#include "../src/foundation/mem_core.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -25,6 +26,7 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <signal.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -99,7 +101,181 @@ TEST(subprocess_outcome_str) {
     PASS();
 }
 
+TEST(subprocess_tree_rss_sum_saturates_on_overflow) {
+    const uint64_t values[] = {UINT64_MAX - 4, 4, 1};
+    ASSERT_EQ(cbm_subprocess_rss_sum_for_testing(values, 3), UINT64_MAX);
+    PASS();
+}
+
 /* ── Layer 2: real spawn/reap (POSIX) ─────────────────────────────────────── */
+
+extern const char *cbm_test_program_path;
+
+TEST(subprocess_environment_is_child_local) {
+    const char *names[] = {"CBM_ENV_TEST_VALUE", "CBM_ENV_TEST_KEEP", "CBM_ENV_TEST_EMPTY",
+                           "CBM_ENV_TEST_NEW"};
+    char *saved[4] = {0};
+    for (int i = 0; i < 4; i++) {
+        const char *value = getenv(names[i]);
+        saved[i] = value ? cbm_strdup(value) : NULL;
+        if (i == 3) {
+            (void)cbm_unsetenv(names[i]);
+        } else {
+            (void)cbm_setenv(names[i], i == 1 ? "kept" : "parent", 1);
+        }
+    }
+    const char *args[] = {cbm_test_program_path,
+                          "__cbm_env_values",
+                          names[0],
+                          "child",
+                          names[1],
+                          "kept",
+                          names[2],
+                          "",
+                          names[3],
+                          "last=tail",
+                          NULL};
+    const char *overrides[] = {
+#ifdef _WIN32
+        "cbm_env_test_value=child",
+#else
+        "CBM_ENV_TEST_VALUE=child",
+#endif
+        "CBM_ENV_TEST_EMPTY=", "CBM_ENV_TEST_NEW=first", "CBM_ENV_TEST_NEW=last=tail", NULL};
+    cbm_proc_opts_t opts = {.bin = cbm_test_program_path,
+                            .argv = args,
+                            .env_overrides = overrides,
+                            .quiet_timeout_ms = 5000};
+    cbm_proc_result_t result;
+    int rc = cbm_subprocess_run(&opts, &result);
+    bool parent_unchanged = strcmp(getenv(names[0]), "parent") == 0 &&
+                            strcmp(getenv(names[1]), "kept") == 0 &&
+                            strcmp(getenv(names[2]), "parent") == 0 && getenv(names[3]) == NULL;
+    for (int i = 0; i < 4; i++) {
+        if (saved[i]) {
+            (void)cbm_setenv(names[i], saved[i], 1);
+        } else {
+            (void)cbm_unsetenv(names[i]);
+        }
+        free(saved[i]);
+    }
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(result.outcome, CBM_PROC_CLEAN);
+    ASSERT_TRUE(parent_unchanged);
+    PASS();
+}
+
+TEST(subprocess_environment_rejects_invalid_override) {
+    const char *args[] = {cbm_test_program_path, "--version", NULL};
+    const char *invalid[] = {"MISSING_EQUALS", "", "=value"};
+    for (size_t i = 0; i < sizeof(invalid) / sizeof(invalid[0]); i++) {
+        const char *overrides[] = {invalid[i], NULL};
+        cbm_proc_opts_t opts = {.bin = cbm_test_program_path,
+                                .argv = args,
+                                .env_overrides = overrides,
+                                .quiet_timeout_ms = 5000};
+        cbm_proc_result_t result;
+        ASSERT_EQ(cbm_subprocess_run(&opts, &result), -1);
+        ASSERT_EQ(result.outcome, CBM_PROC_SPAWN_FAILED);
+    }
+    PASS();
+}
+
+/* Git scrubbing wins over a repository-local override, while ordinary overrides
+ * remain child-local. The early child probe runs before test-runner scrubbing. */
+TEST(subprocess_environment_overrides_preserve_git_isolation) {
+    const char *names[] = {"GIT_DIR", "GIT_WORK_TREE", "GIT_DIFF_OPTS", "CBM_ENV_GIT_KEEP"};
+    char *saved[4] = {0};
+    bool present[4] = {0};
+    bool setup = true;
+    for (int i = 0; i < 4; i++) {
+        const char *value = getenv(names[i]);
+        present[i] = value != NULL;
+        saved[i] = value ? cbm_strdup(value) : NULL;
+        setup = setup && (!present[i] || saved[i]);
+    }
+    if (setup) {
+        for (int i = 0; i < 4; i++) {
+            setup = cbm_setenv(names[i], "parent", 1) == 0 && setup;
+        }
+    }
+    const char *args[] = {cbm_test_program_path,
+                          "__cbm_env_isolation",
+                          names[3],
+                          "child",
+                          names[0],
+                          names[1],
+                          names[2],
+                          NULL};
+    const char *overrides[] = {
+#ifdef _WIN32
+        "git_dir=/cbm-override-repo",
+#else
+        "GIT_DIR=/cbm-override-repo",
+#endif
+        "GIT_DIFF_OPTS=--unified=999", "CBM_ENV_GIT_KEEP=child", NULL};
+    cbm_proc_opts_t opts = {.bin = cbm_test_program_path,
+                            .argv = args,
+                            .env_overrides = overrides,
+                            .strip_git_repo_env = true,
+                            .quiet_timeout_ms = 5000};
+    cbm_proc_result_t result = {0};
+    int rc = setup ? cbm_subprocess_run(&opts, &result) : -1;
+    bool parent_unchanged = true;
+    for (int i = 0; i < 4; i++) {
+        const char *value = getenv(names[i]);
+        parent_unchanged = parent_unchanged && value && strcmp(value, "parent") == 0;
+        if (saved[i]) {
+            (void)cbm_setenv(names[i], saved[i], 1);
+        } else if (!present[i]) {
+            (void)cbm_unsetenv(names[i]);
+        }
+        free(saved[i]);
+    }
+    ASSERT_TRUE(setup);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(result.exit_code, 0);
+    ASSERT_EQ(result.outcome, CBM_PROC_CLEAN);
+    ASSERT_TRUE(parent_unchanged);
+    PASS();
+}
+
+/* Environment ownership outlives spawn, even if the child already exited.
+ * Count while the handle is retained, then release only after terminal poll.
+ * This also catches a libc/core mismatch on production mimalloc builds. */
+TEST(subprocess_environment_core_ownership) {
+    const char *args[] = {cbm_test_program_path, "__cbm_env_values", "CBM_CORE_ENV_TEST", "child",
+                          NULL};
+    const char *overrides[] = {"CBM_CORE_ENV_TEST=first", "CBM_CORE_ENV_TEST=child", NULL};
+    cbm_proc_opts_t opts = {.bin = cbm_test_program_path,
+                            .argv = args,
+                            .env_overrides = overrides,
+                            .quiet_timeout_ms = 5000};
+    size_t before = cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER);
+    cbm_subprocess_t *process = NULL;
+    int rc = cbm_subprocess_spawn(&opts, &process);
+    bool tracked = cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER) > before;
+    cbm_proc_result_t result = {0};
+    cbm_proc_poll_t poll = CBM_PROC_POLL_ERROR;
+    if (rc == 0) {
+        do {
+            poll = cbm_subprocess_poll(process, &result);
+            if (poll == CBM_PROC_POLL_RUNNING) {
+                cbm_usleep(1000);
+            }
+        } while (poll == CBM_PROC_POLL_RUNNING);
+    }
+    if (poll == CBM_PROC_POLL_TERMINAL) {
+        cbm_subprocess_destroy(process);
+    }
+    size_t after = cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(poll, CBM_PROC_POLL_TERMINAL);
+    ASSERT_EQ(result.outcome, CBM_PROC_CLEAN);
+    ASSERT_TRUE(tracked);
+    ASSERT_EQ(after, before);
+    PASS();
+}
 
 #ifndef _WIN32
 static cbm_proc_result_t run_sh(const char *script, int quiet_timeout_ms) {
@@ -194,6 +370,99 @@ TEST(subprocess_run_resolves_literal_binary_name_from_path) {
 #endif
 }
 
+#ifndef _WIN32
+/* Both the native spawn and ENOEXEC shell fallback must select the caller's
+ * tool, even when the child receives a different PATH with the same tool name. */
+TEST(subprocess_environment_path_preserves_caller_lookup) {
+    char parent_dir[] = "/tmp/cbm-env-parent-XXXXXX";
+    char child_dir[] = "/tmp/cbm-env-child-XXXXXX";
+    ASSERT_NOT_NULL(mkdtemp(parent_dir));
+    if (!mkdtemp(child_dir)) {
+        (void)rmdir(parent_dir);
+        FAIL("could not create child PATH fixture");
+    }
+    char parent_tool[PATH_MAX];
+    char child_tool[PATH_MAX];
+    char path_override[PATH_MAX];
+    snprintf(parent_tool, sizeof(parent_tool), "%s/cbm-env-probe", parent_dir);
+    snprintf(child_tool, sizeof(child_tool), "%s/cbm-env-probe", child_dir);
+    snprintf(path_override, sizeof(path_override), "PATH=%s", child_dir);
+    const char *old_path = getenv("PATH");
+    char *saved_path = old_path ? cbm_strdup(old_path) : NULL;
+    bool had_path = old_path != NULL;
+    bool setup = !had_path || saved_path != NULL;
+    bool parent_unchanged = true;
+    cbm_proc_result_t results[3] = {0};
+    int spawn_rc[3] = {-1, -1, -1};
+    const char *args[] = {"cbm-env-probe", child_dir, NULL};
+    const char *overrides[] = {path_override, NULL};
+    cbm_proc_opts_t opts = {
+        .bin = args[0], .argv = args, .env_overrides = overrides, .quiet_timeout_ms = 5000};
+    for (int i = 0; setup && i < 2; i++) {
+        FILE *parent_file = fopen(parent_tool, "w");
+        FILE *child_file = fopen(child_tool, "w");
+        if (!parent_file || !child_file) {
+            if (parent_file) {
+                fclose(parent_file);
+            }
+            if (child_file) {
+                fclose(child_file);
+            }
+            setup = false;
+            break;
+        }
+        const char *prefix = i == 0 ? "#!/bin/sh\n" : "";
+        setup = fprintf(parent_file, "%stest \"$PATH\" = \"$1\"\n", prefix) >= 0 &&
+                fprintf(child_file, "%sexit 42\n", prefix) >= 0 &&
+                fchmod(fileno(parent_file), 0700) == 0 && fchmod(fileno(child_file), 0700) == 0;
+        if (fclose(parent_file) != 0) {
+            setup = false;
+        }
+        if (fclose(child_file) != 0) {
+            setup = false;
+        }
+        if (!setup || cbm_setenv("PATH", parent_dir, 1) != 0) {
+            setup = false;
+            break;
+        }
+        spawn_rc[i] = cbm_subprocess_run(&opts, &results[i]);
+        parent_unchanged =
+            parent_unchanged && getenv("PATH") && strcmp(getenv("PATH"), parent_dir) == 0;
+    }
+    if (setup) {
+        /* ENOENT must remain a missing caller-side tool, even though an
+         * executable with the same name exists only in the child's PATH. */
+        setup = unlink(parent_tool) == 0;
+        if (setup) {
+            spawn_rc[2] = cbm_subprocess_run(&opts, &results[2]);
+            parent_unchanged =
+                parent_unchanged && getenv("PATH") && strcmp(getenv("PATH"), parent_dir) == 0;
+        }
+    }
+    if (saved_path) {
+        (void)cbm_setenv("PATH", saved_path, 1);
+    } else if (!had_path) {
+        (void)cbm_unsetenv("PATH");
+    }
+    free(saved_path);
+    (void)unlink(parent_tool);
+    (void)unlink(child_tool);
+    (void)rmdir(parent_dir);
+    (void)rmdir(child_dir);
+    ASSERT_TRUE(setup);
+    ASSERT_TRUE(parent_unchanged);
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(spawn_rc[i], 0);
+        ASSERT_EQ(results[i].exit_code, 0);
+        ASSERT_EQ(results[i].outcome, CBM_PROC_CLEAN);
+    }
+    ASSERT_EQ(spawn_rc[2], 0);
+    ASSERT_EQ(results[2].exit_code, 127);
+    ASSERT_EQ(results[2].outcome, CBM_PROC_EXIT_NONZERO);
+    PASS();
+}
+#endif
+
 /* A child that dies of SIGSEGV must classify as CRASH — NOT exit_nonzero and NOT
  * killed. This is the whole point of the primitive: distinguish a crash from a
  * clean failure so the supervisor can quarantine the culprit. */
@@ -275,10 +544,31 @@ TEST(subprocess_spawn_backoff_resumes_after_eintr) {
     cbm_proc_result_t result = run_sh("exit 0", 0);
     uint64_t elapsed_ms = cbm_now_ms() - started_at;
 
+    /* Block SIGALRM before disarming the interval timer so no asynchronous
+     * delivery can race with teardown; then set SIG_IGN (POSIX mandates
+     * discarding any kernel-pending SIGALRM immediately) and unblock SIGALRM
+     * (flushing any TSan user-space pending SIGALRM against SIG_IGN) before
+     * restoring previous_action. Fully deterministic, zero sleep. */
+    sigset_t alrm_mask;
+    sigset_t saved_mask;
+    (void)sigemptyset(&alrm_mask);
+    (void)sigaddset(&alrm_mask, SIGALRM);
+    bool masked = sigprocmask(SIG_BLOCK, &alrm_mask, &saved_mask) == 0;
     struct itimerval disabled = {0};
     (void)setitimer(ITIMER_REAL, &disabled, NULL);
     if (handler_installed) {
+        struct sigaction ignore_action = {0};
+        ignore_action.sa_handler = SIG_IGN;
+        (void)sigemptyset(&ignore_action.sa_mask);
+        (void)sigaction(SIGALRM, &ignore_action, NULL);
+        if (masked) {
+            (void)sigprocmask(SIG_UNBLOCK, &alrm_mask, NULL);
+            (void)sigprocmask(SIG_BLOCK, &alrm_mask, NULL);
+        }
         (void)sigaction(SIGALRM, &previous_action, NULL);
+    }
+    if (masked) {
+        (void)sigprocmask(SIG_SETMASK, &saved_mask, NULL);
     }
 
     ASSERT_TRUE(handler_installed);
@@ -536,6 +826,318 @@ TEST(subprocess_spawn_returns_while_child_is_running) {
     ASSERT_TRUE(result.tree_quiesced);
     PASS();
 #endif
+}
+
+/* ── Process-tree memory probe (every platform) ─────────────────────────────
+ * One tree per sample. The test creates two pipes, "up" (tree -> test) and
+ * "down" (test -> tree); the runner's __cbm_rss_tree_root role connects both
+ * before anything else, then starts ONE __cbm_rss_tree_hold descendant that
+ * alone holds the tree's ends (protocol: tf_rss_tree_hold in test_main.c).
+ * The test takes the idle sample, lets the descendant allocate, and takes the
+ * loaded sample of the SAME processes, each step blocked in a pipe read until
+ * the other side has written. A descendant that dies closes its ends, so the
+ * read waiting on it returns end-of-file: no step has a deadline, a sleep or a
+ * poll interval. Connecting is the one wait end-of-file cannot cover; the
+ * root does it as its first action. */
+
+#ifdef _WIN32
+#define RSS_TREE_FAULT_GONE ERROR_INVALID_PARAMETER /* no process with that id any more */
+#define RSS_TREE_FAULT_LIVE ERROR_ACCESS_DENIED     /* a member we may not open */
+#elif defined(__APPLE__)
+#define RSS_TREE_FAULT_GONE ESRCH
+#define RSS_TREE_FAULT_LIVE EPERM
+#else
+#define RSS_TREE_FAULT_GONE ENOENT
+#define RSS_TREE_FAULT_LIVE EACCES
+#endif
+
+#define RSS_TREE_MIB UINT64_C(1048576)
+
+#ifdef _WIN32
+typedef HANDLE rss_tree_pipe_t;
+#define RSS_TREE_NO_PIPE INVALID_HANDLE_VALUE
+#else
+typedef int rss_tree_pipe_t;
+#define RSS_TREE_NO_PIPE (-1)
+#endif
+
+typedef struct {
+    char up_name[300];   /* the tree writes, the test reads */
+    char down_name[300]; /* the test writes, the tree reads */
+    rss_tree_pipe_t up;
+    rss_tree_pipe_t down;
+} rss_tree_pipes_t;
+
+typedef struct {
+    bool spawned;
+    bool idle_ready; /* the descendant said 'I': started, nothing allocated */
+    cbm_proc_tree_rss_status_t idle_status;
+    uint64_t idle_rss;
+    bool ready; /* the descendant said 'R': every page of the load touched */
+    cbm_proc_tree_rss_status_t status;
+    uint64_t rss;
+    bool quiesced;
+    cbm_proc_tree_rss_status_t final_status;
+    uint64_t final_rss;
+} rss_tree_sample_t;
+
+static void rss_tree_pause(void) {
+    cbm_usleep(10000); /* poll interval only; nothing here is a deadline */
+}
+
+#ifdef _WIN32
+static HANDLE rss_tree_pipe_serve(const char *name, DWORD direction) {
+    wchar_t *wide = cbm_utf8_to_wide(name);
+    HANDLE channel = wide ? CreateNamedPipeW(wide, direction | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                                             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+                                                 PIPE_REJECT_REMOTE_CLIENTS,
+                                             1, 64, 64, 0, NULL)
+                          : INVALID_HANDLE_VALUE;
+    free(wide);
+    return channel;
+}
+
+/* The client may connect before this call (ERROR_PIPE_CONNECTED) or connect
+ * and close again (ERROR_NO_DATA). Both are connected; the next read or write
+ * reports whether the other side is still there. */
+static bool rss_tree_pipe_accept(HANDLE channel) {
+    if (ConnectNamedPipe(channel, NULL)) {
+        return true;
+    }
+    DWORD error = GetLastError();
+    return error == ERROR_PIPE_CONNECTED || error == ERROR_NO_DATA;
+}
+#else
+static int rss_tree_fifo_open(const char *name, int mode) {
+    int channel;
+    do {
+        channel = open(name, mode | O_CLOEXEC);
+    } while (channel < 0 && errno == EINTR);
+    return channel;
+}
+#endif
+
+/* Pipes named after the private temporary directory, so concurrent runners
+ * never meet: FIFOs inside it on POSIX, named pipes after its unique leaf on
+ * Windows, created before the spawn so the root's connect finds them. */
+static bool rss_tree_pipes_create(rss_tree_pipes_t *pipes, const char *dir) {
+    pipes->up = RSS_TREE_NO_PIPE;
+    pipes->down = RSS_TREE_NO_PIPE;
+#ifdef _WIN32
+    const char *leaf = dir;
+    for (const char *cursor = dir; *cursor; cursor++) {
+        if (*cursor == '\\' || *cursor == '/') {
+            leaf = cursor + 1;
+        }
+    }
+    int up_length = snprintf(pipes->up_name, sizeof(pipes->up_name), "\\\\.\\pipe\\%s-up", leaf);
+    int down_length =
+        snprintf(pipes->down_name, sizeof(pipes->down_name), "\\\\.\\pipe\\%s-down", leaf);
+#else
+    int up_length = snprintf(pipes->up_name, sizeof(pipes->up_name), "%s/up", dir);
+    int down_length = snprintf(pipes->down_name, sizeof(pipes->down_name), "%s/down", dir);
+#endif
+    if (up_length <= 0 || (size_t)up_length >= sizeof(pipes->up_name) || down_length <= 0 ||
+        (size_t)down_length >= sizeof(pipes->down_name)) {
+        return false;
+    }
+#ifdef _WIN32
+    pipes->up = rss_tree_pipe_serve(pipes->up_name, PIPE_ACCESS_INBOUND);
+    pipes->down = rss_tree_pipe_serve(pipes->down_name, PIPE_ACCESS_OUTBOUND);
+    return pipes->up != INVALID_HANDLE_VALUE && pipes->down != INVALID_HANDLE_VALUE;
+#else
+    return mkfifo(pipes->up_name, 0600) == 0 && mkfifo(pipes->down_name, 0600) == 0;
+#endif
+}
+
+/* Blocks until the root has connected both ends, in the order it connects
+ * them (up, then down). */
+static bool rss_tree_pipes_connect(rss_tree_pipes_t *pipes) {
+#ifdef _WIN32
+    return rss_tree_pipe_accept(pipes->up) && rss_tree_pipe_accept(pipes->down);
+#else
+    pipes->up = rss_tree_fifo_open(pipes->up_name, O_RDONLY);
+    pipes->down = pipes->up >= 0 ? rss_tree_fifo_open(pipes->down_name, O_WRONLY) : -1;
+    return pipes->up >= 0 && pipes->down >= 0;
+#endif
+}
+
+/* Closing the test's ends is what releases the descendant to exit. */
+static void rss_tree_pipes_close(rss_tree_pipes_t *pipes) {
+    rss_tree_pipe_t *ends[] = {&pipes->up, &pipes->down};
+    for (size_t index = 0; index < sizeof(ends) / sizeof(ends[0]); index++) {
+        if (*ends[index] == RSS_TREE_NO_PIPE) {
+            continue;
+        }
+#ifdef _WIN32
+        (void)CloseHandle(*ends[index]);
+#else
+        (void)close(*ends[index]);
+#endif
+        *ends[index] = RSS_TREE_NO_PIPE;
+    }
+}
+
+/* Blocks until the descendant writes; false on end-of-file (it is gone) or
+ * an unexpected byte. */
+static bool rss_tree_hear(rss_tree_pipe_t channel, char expected) {
+    char byte = 0;
+#ifdef _WIN32
+    DWORD got = 0;
+    bool heard = ReadFile(channel, &byte, 1, &got, NULL) && got == 1;
+#else
+    ssize_t count;
+    do {
+        count = read(channel, &byte, 1);
+    } while (count < 0 && errno == EINTR);
+    bool heard = count == 1;
+#endif
+    return heard && byte == expected;
+}
+
+static bool rss_tree_say(rss_tree_pipe_t channel, char byte) {
+#ifdef _WIN32
+    DWORD written = 0;
+    return WriteFile(channel, &byte, 1, &written, NULL) && written == 1;
+#else
+    /* A descendant that already died leaves no reader: report that instead
+     * of taking SIGPIPE. */
+    struct sigaction ignore = {.sa_handler = SIG_IGN};
+    struct sigaction previous;
+    (void)sigemptyset(&ignore.sa_mask);
+    if (sigaction(SIGPIPE, &ignore, &previous) != 0) {
+        return false;
+    }
+    ssize_t count;
+    do {
+        count = write(channel, &byte, 1);
+    } while (count < 0 && errno == EINTR);
+    bool restored = sigaction(SIGPIPE, &previous, NULL) == 0;
+    return count == 1 && restored;
+#endif
+}
+
+static bool rss_tree_finish(cbm_subprocess_t *process, rss_tree_sample_t *sample) {
+    (void)cbm_subprocess_request_cancel(process);
+    cbm_proc_result_t result;
+    for (;;) {
+        cbm_proc_poll_t state = cbm_subprocess_poll(process, &result);
+        if (state == CBM_PROC_POLL_TERMINAL) {
+            break;
+        }
+        if (state == CBM_PROC_POLL_ERROR) {
+            return false;
+        }
+        rss_tree_pause();
+    }
+    sample->final_status = cbm_subprocess_tree_rss_bytes(process, &sample->final_rss);
+    cbm_subprocess_destroy(process);
+    return result.tree_quiesced;
+}
+
+/* Sample one tree idle, then again once its descendant has touched `mib` MiB.
+ * In the loaded sample every non-root member's measurement fails with
+ * `member_fault` (0 = real calls). */
+static rss_tree_sample_t rss_tree_sample(int mib, int member_fault) {
+    rss_tree_sample_t sample = {.idle_status = CBM_PROC_TREE_RSS_ERROR,
+                                .status = CBM_PROC_TREE_RSS_ERROR,
+                                .final_status = CBM_PROC_TREE_RSS_ERROR,
+                                .final_rss = UINT64_MAX};
+    const char *made = th_mktempdir("cbm_rss_tree");
+    char dir[256];
+    if (!made || snprintf(dir, sizeof(dir), "%s", made) >= (int)sizeof(dir)) {
+        return sample;
+    }
+    rss_tree_pipes_t pipes;
+    if (rss_tree_pipes_create(&pipes, dir)) {
+        char mib_text[16];
+        (void)snprintf(mib_text, sizeof(mib_text), "%d", mib);
+        const char *argv[] = {cbm_test_program_path,
+                              "__cbm_rss_tree_root",
+                              pipes.up_name,
+                              pipes.down_name,
+                              mib_text,
+                              NULL};
+        cbm_proc_opts_t opts = {0};
+        opts.bin = cbm_test_program_path;
+        opts.argv = argv;
+        opts.cancel_grace_ms = 100;
+        cbm_subprocess_t *process = NULL;
+        sample.spawned = cbm_subprocess_spawn(&opts, &process) == 0;
+        if (sample.spawned) {
+            sample.idle_ready = rss_tree_pipes_connect(&pipes) && rss_tree_hear(pipes.up, 'I');
+            if (sample.idle_ready) {
+                sample.idle_status = cbm_subprocess_tree_rss_bytes(process, &sample.idle_rss);
+            }
+            sample.ready =
+                sample.idle_ready && rss_tree_say(pipes.down, 'L') && rss_tree_hear(pipes.up, 'R');
+            if (sample.ready) {
+                cbm_subprocess_tree_rss_fault_members_for_testing(member_fault);
+                sample.status = cbm_subprocess_tree_rss_bytes(process, &sample.rss);
+                cbm_subprocess_tree_rss_fault_members_for_testing(0);
+            }
+            rss_tree_pipes_close(&pipes);
+            sample.quiesced = rss_tree_finish(process, &sample);
+        }
+    }
+    rss_tree_pipes_close(&pipes);
+    th_cleanup(dir);
+    return sample;
+}
+
+/* Only the DESCENDANT allocates, and only between two samples of the SAME
+ * tree while the root sits blocked in its wait, so the growth is memory the
+ * probe can only have counted by measuring past the root. (Two separately
+ * spawned trees need not start from the same footprint, so comparing them
+ * proves nothing.) The floor is half the touched load: a root-only total,
+ * which does not grow, misses it by the full 96 MiB, and a total that counts
+ * the descendant clears it with 96 MiB to spare for page rounding, allocator
+ * bookkeeping, or a working-set trim between the two samples. */
+#define RSS_TREE_LOAD_MIB 192
+#define RSS_TREE_FLOOR_MIB 96
+
+TEST(subprocess_tree_rss_measures_contained_descendants) {
+    rss_tree_sample_t tree = rss_tree_sample(RSS_TREE_LOAD_MIB, 0);
+    if (tree.idle_status == CBM_PROC_TREE_RSS_OK && tree.status == CBM_PROC_TREE_RSS_OK) {
+        printf("    tree rss: idle=%llu MiB loaded=%llu MiB (load %d MiB, floor +%d MiB)\n",
+               (unsigned long long)(tree.idle_rss / RSS_TREE_MIB),
+               (unsigned long long)(tree.rss / RSS_TREE_MIB), RSS_TREE_LOAD_MIB,
+               RSS_TREE_FLOOR_MIB);
+    }
+    ASSERT_TRUE(tree.spawned);
+    ASSERT_TRUE(tree.idle_ready);
+    ASSERT_EQ(tree.idle_status, CBM_PROC_TREE_RSS_OK);
+    ASSERT_TRUE(tree.idle_rss > 0);
+    ASSERT_TRUE(tree.ready);
+    ASSERT_EQ(tree.status, CBM_PROC_TREE_RSS_OK);
+    ASSERT_TRUE(tree.rss >= tree.idle_rss + RSS_TREE_FLOOR_MIB * RSS_TREE_MIB);
+    ASSERT_TRUE(tree.quiesced);
+    ASSERT_EQ(tree.final_status, CBM_PROC_TREE_RSS_EMPTY);
+    ASSERT_EQ(tree.final_rss, 0);
+    PASS();
+}
+
+/* A live member the platform will not let us measure must fail the probe: a
+ * total without it would under-report the tree. */
+TEST(subprocess_tree_rss_fails_when_a_live_member_cannot_be_measured) {
+    rss_tree_sample_t sample = rss_tree_sample(0, RSS_TREE_FAULT_LIVE);
+    ASSERT_TRUE(sample.spawned);
+    ASSERT_TRUE(sample.ready);
+    ASSERT_EQ(sample.status, CBM_PROC_TREE_RSS_ERROR);
+    ASSERT_TRUE(sample.quiesced);
+    PASS();
+}
+
+/* A member that exited between the listing and its measurement holds nothing:
+ * it is skipped and the rest of the tree (here the root) is still measured. */
+TEST(subprocess_tree_rss_skips_a_member_that_exited_mid_probe) {
+    rss_tree_sample_t sample = rss_tree_sample(0, RSS_TREE_FAULT_GONE);
+    ASSERT_TRUE(sample.spawned);
+    ASSERT_TRUE(sample.ready);
+    ASSERT_EQ(sample.status, CBM_PROC_TREE_RSS_OK);
+    ASSERT_TRUE(sample.rss > 0);
+    ASSERT_TRUE(sample.quiesced);
+    PASS();
 }
 
 TEST(subprocess_natural_completion_is_cached_across_polls) {
@@ -1144,6 +1746,20 @@ TEST(subprocess_child_close_fds_uses_one_syscall_not_rlimit_loop) {
 #endif
 }
 
+TEST(subprocess_fd_close_cap_is_bounded_for_fork_children) {
+#ifdef _WIN32
+    SKIP_PLATFORM("POSIX descriptor sweep cap; Windows uses a handle allow-list");
+#else
+    long cap = cbm_posix_fd_close_cap();
+    /* The cap bounds the close() fallback in the fork child. A non-positive
+     * or oversized value would either skip the sweep (leaking inherited
+     * descriptors into the exec'd program) or make the int loop wrap. */
+    ASSERT_TRUE(cap > STDERR_FILENO);
+    ASSERT_TRUE(cap <= 1048576L);
+    PASS();
+#endif
+}
+
 TEST(subprocess_root_exit_drains_surviving_descendant) {
 #ifdef _WIN32
     SKIP_PLATFORM("POSIX process-group descendant probe; native Windows coverage pending");
@@ -1521,18 +2137,23 @@ static void sp_stdout_payload(unsigned char bytes[SP_STDOUT_BYTES]) {
     bytes[SP_STDOUT_BYTES - 1] = 'Z'; /* final byte has no newline */
 }
 
-/* Called before normal harness setup. Normal entry remembers argv[0], whose
- * storage lasts through main; the private exact argv grammar never runs suites. */
+/* Normal entry (test_main.c) remembers the runner image, whose storage lasts
+ * through main. */
+void tf_subprocess_set_binary(const char *path);
+void tf_subprocess_set_binary(const char *path) {
+    sp_stdout_test_binary = path;
+}
+
+/* Runner roles (test_main.c's role table), before normal harness setup; the
+ * private exact argv grammar never runs suites. */
 static int sp_stdin_probe(int argc, char **argv);
-const char *tf_runner_image(int argc, char **argv); /* test_main.c */
-int tf_maybe_run_subprocess_stdout_probe(int argc, char **argv);
-int tf_maybe_run_subprocess_stdout_probe(int argc, char **argv) {
-    if (argc >= 2 && argv && strcmp(argv[1], "__cbm_subprocess_stdin_probe") == 0)
-        return sp_stdin_probe(argc, argv);
-    if (argc < 2 || !argv || strcmp(argv[1], "__cbm_subprocess_stdout_probe") != 0) {
-        sp_stdout_test_binary = tf_runner_image(argc, argv);
-        return -1;
-    }
+int tf_role_subprocess_stdin_probe(int argc, char **argv);
+int tf_role_subprocess_stdin_probe(int argc, char **argv) {
+    return sp_stdin_probe(argc, argv);
+}
+
+int tf_role_subprocess_stdout_probe(int argc, char **argv);
+int tf_role_subprocess_stdout_probe(int argc, char **argv) {
     if (argc != 4 || (strcmp(argv[2], "binary") != 0 && strcmp(argv[2], "text") != 0 &&
                       strcmp(argv[2], "empty") != 0))
         return 91;
@@ -2360,6 +2981,14 @@ SUITE(subprocess) {
     RUN_TEST(subprocess_classify_non_fault_signal_is_killed);
     RUN_TEST(subprocess_classify_timeout_dominates);
     RUN_TEST(subprocess_outcome_str);
+    RUN_TEST(subprocess_environment_is_child_local);
+    RUN_TEST(subprocess_environment_core_ownership);
+    RUN_TEST(subprocess_environment_rejects_invalid_override);
+    RUN_TEST(subprocess_environment_overrides_preserve_git_isolation);
+#ifndef _WIN32
+    RUN_TEST(subprocess_environment_path_preserves_caller_lookup);
+#endif
+    RUN_TEST(subprocess_tree_rss_sum_saturates_on_overflow);
     RUN_TEST(subprocess_run_clean);
     RUN_TEST(subprocess_run_exit_nonzero);
     RUN_TEST(subprocess_run_child_exited_before_group_check);
@@ -2373,6 +3002,9 @@ SUITE(subprocess) {
     RUN_TEST(subprocess_run_spawn_failure);
     RUN_TEST(subprocess_run_null_bin_rejected);
     RUN_TEST(subprocess_spawn_returns_while_child_is_running);
+    RUN_TEST(subprocess_tree_rss_measures_contained_descendants);
+    RUN_TEST(subprocess_tree_rss_fails_when_a_live_member_cannot_be_measured);
+    RUN_TEST(subprocess_tree_rss_skips_a_member_that_exited_mid_probe);
     RUN_TEST(subprocess_natural_completion_is_cached_across_polls);
     RUN_TEST(subprocess_cancel_is_idempotent_and_kills_ignoring_tree);
     RUN_TEST(subprocess_quiet_timeout_kills_ignoring_tree);
@@ -2383,6 +3015,7 @@ SUITE(subprocess) {
     RUN_TEST(subprocess_final_log_drain_error_is_terminal_and_preserves_classification);
     RUN_TEST(subprocess_posix_child_closes_unrelated_descriptors);
     RUN_TEST(subprocess_child_close_fds_uses_one_syscall_not_rlimit_loop);
+    RUN_TEST(subprocess_fd_close_cap_is_bounded_for_fork_children);
     RUN_TEST(subprocess_root_exit_drains_surviving_descendant);
     RUN_TEST(subprocess_strip_git_repo_env_is_per_child);
     RUN_TEST(popen_git_strips_repo_env_and_reports_exit_status);
