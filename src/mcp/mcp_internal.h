@@ -39,6 +39,33 @@ void cbm_mcp_server_set_search_scan_timeout_for_test(cbm_mcp_server_t *srv, uint
  * scratch count cannot see other processes' entries in the shared temp dir.
  * The server borrows dir until it is reset or the server is freed. */
 void cbm_mcp_server_set_search_scratch_dir_for_test(cbm_mcp_server_t *srv, const char *dir);
+/* Remove, from the private cache's logs folder `logs_dir`, command outputs of
+ * earlier processes: regular files named `.mcp-command-` plus the six
+ * characters cbm_mkstemp fills in, older than a day relative to `now_s`
+ * (seconds since the epoch). Nothing is followed, an unknown time (<= 0) keeps
+ * the file, at most `max_removed` go per call, and only names of that shape
+ * count toward the bound on how many are looked at. Returns how many went.
+ * Production runs it once per process, never on TEMP. */
+int cbm_mcp_sweep_stale_command_outputs(const char *logs_dir, int64_t now_s, int max_removed);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* search_scratch_close on a scratch built from these paths (NULL or empty =
+ * absent; scan_path is the in-process scan output). */
+void cbm_mcp_server_scratch_close_for_test(cbm_mcp_server_t *srv, const char *dir,
+                                           const char *pattern_path, const char *filelist_path,
+                                           const char *scan_path);
+/* The next `count` owned deletes of an in-process scan output (scan-XXXXXX)
+ * fail with EACCES, as a reader holding that file makes them fail on Windows. */
+void cbm_mcp_set_scan_delete_failures_for_test(int count);
+/* Nonzero: every search scratch file fails to open with this errno (0 = off). */
+void cbm_mcp_set_scratch_file_errno_for_test(int error);
+/* Scratch folders the server keeps for a retry, and that retry. */
+int cbm_mcp_server_scratch_pending_for_test(cbm_mcp_server_t *srv);
+void cbm_mcp_server_scratch_retry_for_test(cbm_mcp_server_t *srv);
+/* The folder the once-per-process command-output sweep looks at in a test
+ * build (empty = none; test builds never sweep the real cache), and a reset of
+ * its once flag so the next server sweeps again. */
+void cbm_mcp_set_command_sweep_dir_for_test(const char *logs_dir);
+#endif
 /* search_code's in-process scan of `filelist_path` (records separated as the
  * scoped list is written: NUL on POSIX, newline on Windows) into `out_path`.
  * Returns the scan cause in mcp_scan_cause_t order: 0 success, 1 command
