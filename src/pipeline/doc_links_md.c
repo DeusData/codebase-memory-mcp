@@ -37,7 +37,7 @@
  */
 #include "pipeline/doc_links.h"
 
-#include "discover/discover.h" /* cbm_language_for_filename */
+#include "discover/discover.h" /* cbm_language_for_indexed_filename */
 #include "doclink.h"
 #include "foundation/arena.h"
 #include "foundation/compat_fs.h" /* cbm_fopen */
@@ -119,7 +119,7 @@ static const char *mdr_base(const char *path) {
 }
 
 static bool mdr_code_file(const char *path) {
-    CBMLanguage lang = cbm_language_for_filename(mdr_base(path));
+    CBMLanguage lang = cbm_language_for_indexed_filename(mdr_base(path));
     return lang != CBM_LANG_COUNT && lang != CBM_LANG_MARKDOWN && lang != CBM_LANG_RST &&
            lang != CBM_LANG_ASCIIDOC && lang != CBM_LANG_PDF && lang != CBM_LANG_DIAGRAM &&
            lang != CBM_LANG_OPENAPI && lang != CBM_LANG_HTML && lang != CBM_LANG_CSS &&
@@ -671,7 +671,7 @@ static bool mdr_file_writes(const mdr_index_t *x, const char *path, const char *
 
 /* Is `path` of a file type the indexer reads? */
 static bool mdr_indexable(const char *path) {
-    return cbm_language_for_filename(mdr_base(path)) != CBM_LANG_COUNT;
+    return cbm_language_for_indexed_filename(mdr_base(path)) != CBM_LANG_COUNT;
 }
 
 /* ── Qualified names ─────────────────────────────────────────────── */

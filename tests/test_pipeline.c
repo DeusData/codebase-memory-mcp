@@ -3920,7 +3920,11 @@ TEST(pipeline_svelte_markup_usage_reaches_own_names_parallel_issue3125) {
  *   no VB6 lift in this change;
  * - `x = items(1)` reads the module array: a USAGE of the Variable, no CALLS;
  * - two classes with a method named Go: two nodes, and the call inside
- *   Widget.Go to Helper comes from Widget's Go, never Gadget's. */
+ *   Widget.Go to Helper comes from Widget's Go, never Gadget's;
+ * - `Public names$(10)` is names: `y = names$(1)` reads it (a USAGE);
+ * - a .bas names no language, yet only VB6 is indexed from one: Module2.bas
+ *   reads Module1's `total`, while tool.py's `report` (Python, which has no
+ *   `total` of its own) never references it. */
 static const char VB6P_WIDGET[] = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
                                   "Attribute VB_Name = \"Widget\"\nOption Explicit\n\n"
                                   "Private mCount As Long\n\n"
@@ -3932,8 +3936,12 @@ static const char VB6P_GADGET[] = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'T
                                   "Public Sub Go()\nEnd Sub\n";
 static const char VB6P_MODULE[] =
     "Attribute VB_Name = \"Module1\"\nOption Explicit\n\n"
-    "Public items(10) As Long\nPublic total As Long\n\n"
-    "Public Sub Run()\n    Dim x As Long\n    x = items(1)\nEnd Sub\n";
+    "Public items(10) As Long\nPublic total As Long\nPublic names$(10)\n\n"
+    "Public Sub Run()\n    Dim x As Long\n    x = items(1)\n"
+    "    Dim y As String\n    y = names$(1)\nEnd Sub\n";
+static const char VB6P_MODULE2[] = "Attribute VB_Name = \"Module2\"\nOption Explicit\n\n"
+                                   "Public Sub Show()\n    Dim t As Long\n    t = total\nEnd Sub\n";
+static const char VB6P_TOOL_PY[] = "def report():\n    return total\n";
 
 /* `type` edges from a node named `src` in `src_file` to one named `tgt` in
  * `tgt_file`. */
@@ -3976,6 +3984,9 @@ typedef struct {
     int go_nodes;      /* Methods named Go */
     int helper_widget; /* Widget's Go -[CALLS]-> Helper */
     int helper_gadget; /* Gadget's Go -[CALLS]-> Helper */
+    int suffix_usage;  /* Run -[USAGE]-> names (declared `names$`) */
+    int bas_to_bas;    /* Module2's Show -[READS|USAGE]-> Module1's total */
+    int py_to_bas;     /* tool.py's report -[READS|USAGE|WRITES]-> Module1's total */
 } Vb6GraphObservation;
 
 static Vb6GraphObservation run_vb6_graph_case(bool parallel, int pad) {
@@ -3988,8 +3999,11 @@ static Vb6GraphObservation run_vb6_graph_case(bool parallel, int pad) {
     static const struct {
         const char *name;
         const char *body;
-    } files[] = {
-        {"Widget.cls", VB6P_WIDGET}, {"Gadget.cls", VB6P_GADGET}, {"Module1.bas", VB6P_MODULE}};
+    } files[] = {{"Widget.cls", VB6P_WIDGET},
+                 {"Gadget.cls", VB6P_GADGET},
+                 {"Module1.bas", VB6P_MODULE},
+                 {"Module2.bas", VB6P_MODULE2},
+                 {"tool.py", VB6P_TOOL_PY}};
     char path[512];
     bool ok = true;
     for (size_t i = 0; ok && i < sizeof(files) / sizeof(files[0]); i++) {
@@ -4023,6 +4037,17 @@ static Vb6GraphObservation run_vb6_graph_case(bool parallel, int pad) {
                     vb6p_edges(s, project, "CALLS", "Go", "Widget.cls", "Helper", "Widget.cls");
                 o.helper_gadget =
                     vb6p_edges(s, project, "CALLS", "Go", "Gadget.cls", "Helper", "Widget.cls");
+                o.suffix_usage =
+                    vb6p_edges(s, project, "USAGE", "Run", "Module1.bas", "names", "Module1.bas");
+                o.bas_to_bas =
+                    vb6p_edges(s, project, "READS", "Show", "Module2.bas", "total", "Module1.bas") +
+                    vb6p_edges(s, project, "USAGE", "Show", "Module2.bas", "total", "Module1.bas");
+                o.py_to_bas = 0;
+                static const char *const kinds[] = {"READS", "USAGE", "WRITES"};
+                for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+                    o.py_to_bas += vb6p_edges(s, project, kinds[k], "report", "tool.py", "total",
+                                              "Module1.bas");
+                }
                 cbm_node_t *gos = NULL;
                 int gc = 0;
                 o.go_nodes =
@@ -4049,6 +4074,9 @@ static int check_vb6_graph(Vb6GraphObservation o) {
     ASSERT_EQ(o.go_nodes, 2);
     ASSERT_GTE(o.helper_widget, 1);
     ASSERT_EQ(o.helper_gadget, 0);
+    ASSERT_GTE(o.suffix_usage, 1);
+    ASSERT_GTE(o.bas_to_bas, 1);
+    ASSERT_EQ(o.py_to_bas, 0);
     PASS();
 }
 

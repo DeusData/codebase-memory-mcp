@@ -2879,6 +2879,11 @@ static char *extract_callee_name(CBMArena *a, TSNode node, const char *source, C
     // Try common field-based resolution first
     char *name = extract_callee_from_fields(a, node, source, lang);
     if (name) {
+        if (lang == CBM_LANG_VB6) {
+            /* `s = GetText$()` reaches the field path before the VB6 branch:
+             * strip the type character here too, so it calls GetText. */
+            cbm_vb6_strip_type_suffix(name);
+        }
         return name;
     }
 

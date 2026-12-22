@@ -16,6 +16,7 @@
 #include "test_framework.h"
 #include "cbm.h"
 #include "grammar_cases.h"
+#include "helpers.h" /* cbm_vb6_strip_type_suffix */
 #include <string.h>
 
 typedef void *(*grammar_scanner_create_fn)(void);
@@ -683,6 +684,29 @@ TEST(vb6_raiseevent_with_conditional_and_type_suffix) {
     PASS();
 }
 
+/* A variable's or constant's type character is no part of its name either
+ * (`Public names$(10)` is names, read as `names$(1)`), and VBA's LongLong
+ * `^` is one more such character. */
+TEST(vb6_variable_type_suffix) {
+    CBMFileResult *r = extract("Attribute VB_Name = \"Lists\"\nOption Explicit\n\n"
+                               "Public names$(10)\nPublic Const LIMIT% = 5\n\n"
+                               "Public Sub Fill()\n    names$(1) = \"a\"\nEnd Sub\n",
+                               CBM_LANG_VB6, "reg", "Lists.bas");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(reg_has_def_any(r, "names"));
+    ASSERT_FALSE(reg_has_def_any(r, "names$"));
+    ASSERT_TRUE(reg_has_def_any(r, "LIMIT"));
+    ASSERT_FALSE(reg_has_def_any(r, "LIMIT%"));
+    cbm_free_result(r);
+    char big[] = "Big^";
+    cbm_vb6_strip_type_suffix(big);
+    ASSERT_STR_EQ(big, "Big");
+    char lone[] = "^";
+    cbm_vb6_strip_type_suffix(lone);
+    ASSERT_STR_EQ(lone, "^");
+    PASS();
+}
+
 TEST(grammar_objectscript_routine_scanner_empty_deserialize_and_roundtrip) {
     ASSERT_TRUE(grammar_scanner_empty_deserialize_and_roundtrip(
         tree_sitter_objectscript_routine_external_scanner_create,
@@ -709,4 +733,5 @@ void suite_grammar_regression(void) {
     RUN_TEST(vb6_standard_module_not_class);
     RUN_TEST(vb6_designer_bases_and_stem_fallback);
     RUN_TEST(vb6_raiseevent_with_conditional_and_type_suffix);
+    RUN_TEST(vb6_variable_type_suffix);
 }

@@ -1444,11 +1444,6 @@ CBMLanguage cbm_disambiguate_m(const char *path) {
     return lang_m_text(buf);
 }
 
-/* Visual Basic 6 / VBA source exports are recognisable from their header (#721):
- * every module carries `Attribute VB_Name = "..."`, class modules open with
- * `VERSION 1.0 CLASS`, forms/controls with `VERSION 5.00` + `Begin VB.Form` /
- * `Begin VB.UserControl`. None of these occur in Apex or ObjectScript classes
- * or in FORM programs, whose .cls / .frm extensions VB6 happens to share. */
 /* Where a VB6 export's first line starts: past a UTF-8 byte-order mark and
  * any blank lines. Every line-1 rule of the six VB6 names reads from here. A
  * UTF-16 export has a NUL among its first bytes, so its head text ends before
@@ -1472,6 +1467,11 @@ static bool lang_vb6_version_line(const char *buf) {
            isdigit((unsigned char)line[SLEN("VERSION ")]);
 }
 
+/* Visual Basic 6 / VBA source exports are recognisable from their header (#721):
+ * every module carries `Attribute VB_Name = "..."`, class modules open with
+ * `VERSION 1.0 CLASS`, forms/controls with `VERSION 5.00` + `Begin VB.Form` /
+ * `Begin VB.UserControl`. None of these occur in Apex or ObjectScript classes
+ * or in FORM programs, whose .cls / .frm extensions VB6 happens to share. */
 static bool has_vb6_markers(const char *buf) {
     return str_contains(buf, "Attribute VB_Name") || str_contains(buf, "VERSION 1.0 CLASS") ||
            str_contains(buf, "Begin VB.") || str_contains(buf, "\nOption Explicit");
@@ -2049,6 +2049,14 @@ static const char *const VB6_NAMED_EXTS[] = {".bas", ".ctl", ".dsr", ".pag", NUL
 static bool lang_vb6_named(const char *filename) {
     const char *dot = strrchr(filename, '.');
     return dot && lang_name_in(dot, VB6_NAMED_EXTS);
+}
+
+CBMLanguage cbm_language_for_indexed_filename(const char *filename) {
+    CBMLanguage lang = cbm_language_for_filename(filename);
+    /* .bas/.ctl/.dsr/.pag name no language: discovery indexes such a file only
+     * as Visual Basic 6, on the evidence of its head (lang_vb6_named_text). A
+     * graph node that lives in one is therefore VB6. */
+    return lang == CBM_LANG_COUNT && filename && lang_vb6_named(filename) ? CBM_LANG_VB6 : lang;
 }
 
 /* .bas, .ctl, .dsr and .pag are Visual Basic 6 / VBA only on evidence in the

@@ -14807,7 +14807,10 @@ static void extract_var_names(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
             }
             TSNode nm = ts_node_child_by_field_name(decl, TS_FIELD("name"));
             if (!ts_node_is_null(nm)) {
-                push_var_def(ctx, cbm_node_text(a, nm, ctx->source), decl);
+                char *var_name = cbm_node_text(a, nm, ctx->source);
+                /* `Public names$(10)` is names: its reads (`names$(1)`) meet it */
+                cbm_vb6_strip_type_suffix(var_name);
+                push_var_def(ctx, var_name, decl);
             }
         }
         return;

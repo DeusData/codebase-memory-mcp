@@ -3197,12 +3197,13 @@ static bool ext_equals_ci(const char *ext, const char *want) {
 }
 
 /* VB6 type-declaration characters: `GetText$`, `Count%`, `Total&`, `Ratio!`,
- * `Value#`, `Price@` name GetText, Count, ... A definition and its calls meet
- * on the bare name, whichever way each is written. Strips one trailing
- * character after an identifier character, in place. */
+ * `Value#`, `Price@` and VBA's LongLong `Big^` name GetText, Count, ... A
+ * definition and its calls meet on the bare name, whichever way each is
+ * written. Strips one trailing character after an identifier character, in
+ * place. */
 void cbm_vb6_strip_type_suffix(char *name) {
     size_t len = name ? strlen(name) : 0;
-    if (len < 2 || !strchr("$%&!#@", name[len - 1])) {
+    if (len < 2 || !strchr("$%&!#@^", name[len - 1])) {
         return;
     }
     unsigned char prev = (unsigned char)name[len - 2];

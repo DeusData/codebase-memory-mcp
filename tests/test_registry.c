@@ -1828,6 +1828,30 @@ TEST(cross_language_ref_drops_go_vs_c) {
     PASS();
 }
 
+/* #721: a .bas/.ctl/.dsr/.pag names no language by itself, yet discovery
+ * indexes one only as VB6. So another language's reference or suffix_match
+ * call stays out of it, while VB6's own stays in; a Dockerfile.ctl keeps the
+ * language its name gives. Nothing else changes: the check only blocks. */
+TEST(cross_language_ref_keeps_other_languages_out_of_vb6_files) {
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_PYTHON, "src/Module1.bas"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_CSHARP, "ui/Gauge.ctl"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_GO, "ui/Designer.dsr"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_JAVASCRIPT, "ui/Page.pag"));
+    ASSERT_FALSE(cbm_suppress_cross_language_ref(CBM_LANG_VB6, "src/Module1.bas"));
+    ASSERT_FALSE(cbm_suppress_cross_language_ref(CBM_LANG_VB6, "ui/Gauge.ctl"));
+    ASSERT_TRUE(cbm_suppress_cross_language_suffix_match(CBM_LANG_PYTHON, "src/Module1.bas",
+                                                         "suffix_match"));
+    ASSERT_FALSE(
+        cbm_suppress_cross_language_suffix_match(CBM_LANG_VB6, "src/Module1.bas", "suffix_match"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("Module1.bas"), CBM_LANG_VB6);
+    ASSERT_EQ(cbm_language_for_indexed_filename("Dockerfile.ctl"),
+              cbm_language_for_filename("Dockerfile.ctl"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("notes.txt"),
+              cbm_language_for_filename("notes.txt"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("tool.py"), CBM_LANG_PYTHON);
+    PASS();
+}
+
 TEST(go_bare_ref_never_binds_field) {
     /* #1942/#1962: a bare Go identifier can never denote a struct field —
      * field access is always a selector expression. The extractor strips the
@@ -5087,6 +5111,7 @@ SUITE(registry) {
     RUN_TEST(registry_tie_ignores_nesting_depth);
     RUN_TEST(registry_tie_prefers_csharp_implementation_over_ref_stub);
     RUN_TEST(cross_language_ref_drops_go_vs_c);
+    RUN_TEST(cross_language_ref_keeps_other_languages_out_of_vb6_files);
     RUN_TEST(go_bare_ref_never_binds_field);
     RUN_TEST(go_bare_init_never_binds_init_namesake);
     RUN_TEST(go_non_test_never_binds_test_file);
