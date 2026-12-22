@@ -2065,6 +2065,76 @@ TEST(cross_language_ref_drops_go_vs_c) {
     PASS();
 }
 
+/* #721: a .bas/.ctl/.dsr/.pag names no language by itself, yet discovery
+ * indexes one only as VB6. So another language's reference or suffix_match
+ * call stays out of it, while VB6's own stays in; a Dockerfile.ctl keeps the
+ * language its name gives. Nothing else changes: the check only blocks. */
+TEST(cross_language_ref_keeps_other_languages_out_of_vb6_files) {
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_PYTHON, "src/Module1.bas"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_CSHARP, "ui/Gauge.ctl"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_GO, "ui/Designer.dsr"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_JAVASCRIPT, "ui/Page.pag"));
+    ASSERT_FALSE(cbm_suppress_cross_language_ref(CBM_LANG_VB6, "src/Module1.bas"));
+    ASSERT_FALSE(cbm_suppress_cross_language_ref(CBM_LANG_VB6, "ui/Gauge.ctl"));
+    ASSERT_TRUE(cbm_suppress_cross_language_suffix_match(CBM_LANG_PYTHON, "src/Module1.bas",
+                                                         "suffix_match"));
+    ASSERT_FALSE(
+        cbm_suppress_cross_language_suffix_match(CBM_LANG_VB6, "src/Module1.bas", "suffix_match"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("Module1.bas"), CBM_LANG_VB6);
+    ASSERT_EQ(cbm_language_for_indexed_filename("Dockerfile.ctl"),
+              cbm_language_for_filename("Dockerfile.ctl"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("notes.txt"),
+              cbm_language_for_filename("notes.txt"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("tool.py"), CBM_LANG_PYTHON);
+    PASS();
+}
+
+/* VB6: a bare name in a class module is the module's own member first, and
+ * `Me.name` is: Foo's Init binds Foo's LoadCommon, never Bar's (both are
+ * Methods under <module>.<Class>, which the same-module step misses). A name
+ * with another receiver, a standard module's caller (no class in its QN) and a
+ * class without that member go on as before. A reference into the caller's
+ * own file stands although a .cls reads as Apex by its name. */
+TEST(resolve_vb6_own_class_first) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "Foo", "proj.lib.Foo.Foo", "Class", false);
+    cbm_registry_add(r, "Bar", "proj.lib.Bar.Bar", "Class", false);
+    cbm_registry_add(r, "LoadCommon", "proj.lib.Foo.Foo.LoadCommon", "Method", false);
+    cbm_registry_add(r, "LoadCommon", "proj.lib.Bar.Bar.LoadCommon", "Method", false);
+    cbm_registry_add(r, "Other", "proj.lib.Bar.Bar.Other", "Method", false);
+    static const char *const own[] = {"LoadCommon", "Me.LoadCommon", "me.LoadCommon"};
+    for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+        cbm_resolution_t res = cbm_registry_resolve_call_scoped(
+            r, own[i], "proj.lib.Foo", NULL, NULL, 0, CBM_LANG_VB6, "proj.lib.Foo.Foo.Init", false);
+        ASSERT_STR_EQ(res.qualified_name, "proj.lib.Foo.Foo.LoadCommon");
+        ASSERT_STR_EQ(res.strategy, "same_module");
+    }
+    cbm_resolution_t res =
+        cbm_registry_resolve_call_scoped(r, "x.LoadCommon", "proj.lib.Foo", NULL, NULL, 0,
+                                         CBM_LANG_VB6, "proj.lib.Foo.Foo.Init", false);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    res = cbm_registry_resolve_call_scoped(r, "LoadCommon", "proj.lib.Main", NULL, NULL, 0,
+                                           CBM_LANG_VB6, "proj.lib.Main.Go", false);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    res = cbm_registry_resolve_call_scoped(r, "Other", "proj.lib.Foo", NULL, NULL, 0, CBM_LANG_VB6,
+                                           "proj.lib.Foo.Foo.Init", false);
+    ASSERT_TRUE(!res.qualified_name || strcmp(res.qualified_name, "proj.lib.Foo.Foo.Other") != 0);
+    cbm_registry_free(r);
+
+    ASSERT_TRUE(cbm_vb6_same_file_ref(CBM_LANG_VB6, "lib/Foo.cls", "lib/Foo.cls"));
+    ASSERT_FALSE(cbm_vb6_same_file_ref(CBM_LANG_VB6, "lib/Foo.cls", "lib/Bar.cls"));
+    ASSERT_FALSE(cbm_vb6_same_file_ref(CBM_LANG_CSHARP, "lib/Foo.cls", "lib/Foo.cls"));
+    ASSERT_EQ(cbm_call_onto_field_policy_from(CBM_LANG_VB6, "lib/Foo.cls", "mItems", "Variable",
+                                              "lib/Foo.cls", "proj.lib.Foo.Foo.Init",
+                                              "proj.lib.Foo.Foo.mItems"),
+              CBM_FIELD_CALL_AS_USAGE);
+    ASSERT_EQ(cbm_call_onto_field_policy_from(CBM_LANG_VB6, "lib/Foo.cls", "mItems", "Variable",
+                                              "lib/Bar.cls", "proj.lib.Foo.Foo.Init",
+                                              "proj.lib.Bar.Bar.mItems"),
+              CBM_FIELD_CALL_DROP);
+    PASS();
+}
+
 TEST(go_bare_ref_never_binds_field) {
     /* #1942/#1962: a bare Go identifier can never denote a struct field —
      * field access is always a selector expression. The extractor strips the
@@ -5327,6 +5397,8 @@ SUITE(registry) {
     RUN_TEST(registry_tie_ignores_nesting_depth);
     RUN_TEST(registry_tie_prefers_csharp_implementation_over_ref_stub);
     RUN_TEST(cross_language_ref_drops_go_vs_c);
+    RUN_TEST(cross_language_ref_keeps_other_languages_out_of_vb6_files);
+    RUN_TEST(resolve_vb6_own_class_first);
     RUN_TEST(go_bare_ref_never_binds_field);
     RUN_TEST(go_bare_init_never_binds_init_namesake);
     RUN_TEST(go_non_test_never_binds_test_file);
