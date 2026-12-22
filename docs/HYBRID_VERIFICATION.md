@@ -148,21 +148,23 @@ The `scalar.i32.v1` profile accepts a single complete, pure function. Each examp
 |---|---|---|
 | `c` | `int limit(int d, int cap) { if (d > cap) return cap; return d; }` | C11, 32-bit two’s-complement `int`, no preprocessing effects |
 | `go` | `func limit(d int32, cap int32) int32 {if d>cap{return cap};return d}` | Built-in `int32` parameters and result, with no shadowing of the type |
-| `python` | See the MCP example above | Exact built-in integers in the signed 32-bit range |
+| `python` | `def limit(d, cap): return cap if d > cap else d` | Exact built-in integers in the signed 32-bit range |
 | `rust` | `fn limit(d: i32, cap: i32) -> i32 { if d > cap { cap } else { d } }` | Built-in `i32` inputs and result |
 | `typescript` | `function limit(d: number, cap: number): number { if (d > cap) return cap; return d; }` | Finite integral numbers in that range, with both signed zeros treated as equal |
 
 - Use simple ASCII identifiers and decimal literals from −2147483648 through 2147483647. Avoid leading zeros, reserved words and the contract names `result` and `old`.
-- For a simple condition, use one comparison with `==`, `!=`, `<`, `<=`, `>` or `>=`. TypeScript source also accepts `===` and `!==`. Return a parameter, a literal or a parameter plus or minus one unsigned decimal literal up to 2147483647. Early returns and terminating branches are supported. C and TypeScript also accept conditional returns such as `return d > cap ? cap : d;`. Rust can return a final expression. Use space indentation in Python and keep TypeScript return values on the same line as `return`.
+- For a simple condition, use one comparison with `==`, `!=`, `<`, `<=`, `>` or `>=`. TypeScript source also accepts `===` and `!==`. Return a parameter, a literal or a parameter plus or minus one unsigned decimal literal up to 2147483647. Early returns and terminating branches are supported. C and TypeScript also accept conditional returns such as `return d > cap ? cap : d;`. Python accepts a single-line conditional return with one comparison per condition. In `return a if p else b if q else c`, the checker evaluates the `q` branch only when `p` is false. Only the selected return value must fit i32 on that path. Rust can return a final expression. Use space indentation in Python and keep TypeScript return values on the same line as `return`.
 - The recognizer accepts a restricted syntax. Comments, directives, decorators, function calls, general arithmetic and incomplete return paths can make a function unsupported.
 - `requires` defaults to `true`. Otherwise give up to 16 comparisons between parameters or constants joined with `&&`. `ensures` is one comparison involving `result`. In the postcondition `old(d)` denotes the entry value of parameter `d`. All languages share the contract syntax.
 - Limits include eight parameters, 128 blocks, control nesting depth 32, 63-byte names, 4,096 bytes of preconditions and 512 bytes of postcondition. Search and replay have separate work budgets.
 
 ### Go scalar boundary
 
-The experimental Go adapter checks a single function with separately typed `int32` parameters, a single `int32` result, braced comparisons and explicit returns. Return a parameter or a signed 32-bit decimal constant. Use a newline or semicolon between a closed branch and the next statement. Keep `else` on the same line as the preceding brace and keep expressions and signatures on one line. Write `d < -1` with a space so the tokens cannot form the receive operator.
+The experimental Go adapter checks a single function with individual or grouped `int32` parameters such as `func limit(d, cap int32) int32`, a single `int32` result, braced comparisons and explicit returns. Return a parameter or a signed 32-bit decimal constant. Use a newline or semicolon between a closed branch and the next statement. Keep `else` on the same line as the preceding brace and keep expressions and signatures on one line. Write `d < -1` with a space so the tokens cannot form the receive operator.
 
-The profile excludes machine-sized `int`, arithmetic, grouped parameter types, locals, loops, calls, deferred execution, interfaces, pointers, goroutines and schema 1 contract documents. Use the scalar `requires` and `ensures` fields. A result assumes the standalone declaration is valid in its package and the built-in type resolves as declared.
+The profile excludes machine-sized `int`, arithmetic, locals, loops, calls, deferred execution, interfaces, pointers, goroutines and schema 1 contract documents. Use the scalar `requires` and `ensures` fields. A result assumes the standalone declaration is valid in its package and the built-in type resolves as declared.
+
+Each Go name gets its own ordered input slot. Every group must end in the built-in type `int32`. Missing types, mixed integer widths and duplicate parameter names are rejected. The grouped spelling and Python conditional expressions lower to existing signed comparisons and return blocks. The scalar proof format is unchanged. Earlier checkers may decline the new syntax. Changing the spelling changes the source digest and requires fresh evidence.
 
 ### Guide a scalar proof
 

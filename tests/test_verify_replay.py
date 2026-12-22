@@ -161,7 +161,10 @@ def check_discovery(binary, root, expected):
         raise AssertionError(f"{binary.name} has inconsistent scalar proof capabilities")
     if fields["language"]["enum"] != capabilities["languages"] or "go" not in capabilities["languages"]:
         raise AssertionError("MCP language choices disagree with the scalar profiles")
-    if capabilities["go"]["type"] != "int32" or capabilities["go"]["arithmetic"] is not False:
+    if set(capabilities["conditional_return"]) != {"c", "typescript", "python"}:
+        raise AssertionError("incorrect conditional return languages")
+    if (capabilities["go"]["type"] != "int32" or capabilities["go"]["arithmetic"] is not False
+            or capabilities["go"]["grouped_parameters"] is not True):
         raise AssertionError("wrong Go scalar profile")
     if ("hint" not in fields or capabilities.get("proof_hints") != ["split N", "split N,M,..."]
             or capabilities.get("max_hint_splits") != 4):

@@ -25,7 +25,7 @@
 static const char capabilities[] =
     "{\"version\":1,\"languages\":[\"c\",\"python\",\"rust\",\"typescript\",\"go\"],"
     "\"go\":{\"type\":\"int32\",\"operations\":[\"if\",\"comparison\",\"return\"],"
-    "\"arithmetic\":false,\"locals\":false,\"loops\":false},"
+    "\"grouped_parameters\":true,\"arithmetic\":false,\"locals\":false,\"loops\":false},"
 #ifndef CBM_VERIFY_REPLAY_ONLY
     "\"manifest\":{\"max_claims\":64,\"claim_id\":true,\"compare\":true,\"overlay\":true,"
     "\"persistent\":false},"
@@ -49,7 +49,7 @@ static const char capabilities[] =
     "step\","
     "\"loop_disequality\":{\"steps\":[-1,1],\"requires_direction_proof\":true},"
     "\"invariant\":\"up to 8 comparisons on current and input values, checked by induction\","
-    "\"conditional_return\":[\"c\",\"typescript\"],"
+    "\"conditional_return\":[\"c\",\"typescript\",\"python\"],"
     "\"requires\":\"parameter comparisons joined by &&\","
     "\"ensures\":\"one result comparison\","
     "\"protocol\":\"protocol.v1 explicit JSON finite-state model\","

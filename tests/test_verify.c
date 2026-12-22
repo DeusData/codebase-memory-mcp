@@ -303,6 +303,18 @@ TEST(verify_c_nullness_limits) {
     PASS();
 }
 
+TEST(verify_python_conditional_definedness) {
+    const char *safe = "{\"action\":\"check\",\"language\":\"python\",\"symbol\":\"f\","
+                       "\"source\":\"def f(x): return x + 1 if x < 2147483647 else x\","
+                       "\"ensures\":\"result >= x\"}";
+    ASSERT(verdict_is(NULL, safe, "verdict", "PROVEN"));
+    const char *outside = "{\"action\":\"check\",\"language\":\"python\",\"symbol\":\"f\","
+                          "\"source\":\"def f(x): return x + 1 if x <= 2147483647 else x\","
+                          "\"ensures\":\"result >= x\"}";
+    ASSERT(verdict_is(NULL, outside, "status", "definedness_unknown"));
+    PASS();
+}
+
 TEST(verify_go_scalar) {
     const char *valid =
         "{\"action\":\"check\",\"language\":\"go\",\"symbol\":\"f\","
@@ -541,6 +553,7 @@ SUITE(verify) {
     RUN_TEST(verify_split_hint);
     RUN_TEST(verify_c_nullness);
     RUN_TEST(verify_c_nullness_limits);
+    RUN_TEST(verify_python_conditional_definedness);
     RUN_TEST(verify_go_scalar);
     RUN_TEST(verify_four_profiles_replay);
     RUN_TEST(verify_declines_ambiguous_request);

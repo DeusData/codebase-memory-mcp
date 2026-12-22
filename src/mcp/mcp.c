@@ -11735,15 +11735,15 @@ static void trace_emit_omitted_optional_fields_json(yyjson_mut_doc *doc, yyjson_
  * `depth` would drive the shared cbm_store_bfs to an arbitrary hop count. */
 static int clamp_mcp_depth(int depth, const char *tool) {
     int cap = cbm_mcp_max_depth();
-    if (depth > cap) {
+    int bounded = cbm_mcp_bounded_depth(depth, cap);
+    if (bounded != depth) {
         char req_buf[16];
         char cap_buf[16];
         snprintf(req_buf, sizeof(req_buf), "%d", depth);
         snprintf(cap_buf, sizeof(cap_buf), "%d", cap);
         cbm_log_warn("mcp.depth_capped", "tool", tool, "requested", req_buf, "cap", cap_buf);
-        return cap;
     }
-    return depth;
+    return bounded;
 }
 
 typedef struct {

@@ -8,6 +8,8 @@
 
 #include <yyjson/yyjson.h>
 
+int cbm_mcp_bounded_depth(int depth, int cap);
+
 /* White-box fault injection for deterministic cross-platform quarantine
  * safety tests. This header is internal and is not part of the MCP API. */
 typedef bool (*cbm_mcp_quarantine_test_hook_fn)(void *context, const char *step);

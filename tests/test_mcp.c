@@ -22974,6 +22974,38 @@ TEST(detect_changes_scope_tests_answers_test_impact) {
     PASS();
 }
 
+TEST(detect_changes_depth_clamped) {
+    dc_walk_fixture_t fx;
+    if (!dc_walk_fixture_open(&fx)) {
+        dc_walk_fixture_close(&fx);
+        FAIL("fixture setup failed");
+    }
+    const char *old = getenv("CBM_MCP_MAX_DEPTH");
+    mcp_test_env_backup_t backup = {
+        .name = "CBM_MCP_MAX_DEPTH", .present = old != NULL, .value = old ? strdup(old) : NULL};
+    ASSERT_TRUE(!old || backup.value);
+    ASSERT_EQ(cbm_setenv(backup.name, "2", 1), 0);
+    char *large = dc_walk_call(&fx, ",\"format\":\"json\",\"depth\":1000");
+    char *small = dc_walk_call(&fx, ",\"format\":\"json\",\"depth\":1");
+    mcp_test_restore_env(&backup, 1);
+    dc_walk_fixture_close(&fx);
+    ASSERT_NOT_NULL(large);
+    ASSERT_NOT_NULL(small);
+    yyjson_doc *capped = yyjson_read(large, strlen(large), 0);
+    yyjson_doc *within = yyjson_read(small, strlen(small), 0);
+    free(large);
+    free(small);
+    ASSERT_EQ(dc_walk_total(capped), 2);
+    ASSERT_NOT_NULL(dc_walk_row(capped, "mid2"));
+    ASSERT_NULL(dc_walk_row(capped, "mid3"));
+    ASSERT_EQ(dc_walk_total(within), 1);
+    ASSERT_NOT_NULL(dc_walk_row(within, "mid1"));
+    ASSERT_NULL(dc_walk_row(within, "mid2"));
+    yyjson_doc_free(capped);
+    yyjson_doc_free(within);
+    PASS();
+}
+
 TEST(detect_changes_fixpoint_walks_past_depth) {
     dc_walk_fixture_t fx;
     if (!dc_walk_fixture_open(&fx)) {
@@ -32341,6 +32373,7 @@ SUITE(mcp) {
     RUN_TEST(detect_changes_seed_params_reject_misuse);
     RUN_TEST(detect_changes_product_filter_uses_project_config_and_override);
     RUN_TEST(detect_changes_scope_tests_answers_test_impact);
+    RUN_TEST(detect_changes_depth_clamped);
     RUN_TEST(detect_changes_fixpoint_walks_past_depth);
     RUN_TEST(detect_changes_edge_types_reach_references);
     RUN_TEST(detect_changes_via_names_the_parent);

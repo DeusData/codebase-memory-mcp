@@ -63,6 +63,7 @@ TEST(verify_go_line_location) {
 
 TEST(verify_lang_go_i32) {
     const lang_case valid[] = {
+        {"go", "func limit_depth(d, cap int32) int32 {if d>cap{return cap};return d}"},
         {"go",
          "func limit_depth(d int32, cap int32) int32 {\n if d > cap { return cap }\n return d\n}"},
         {"go", "func limit_depth(d int32, cap int32) int32 {if d>cap{return cap};return d}"},
@@ -80,6 +81,12 @@ TEST(verify_lang_go_i32) {
     }
     const char *invalid[] = {
         "func limit_depth(d int32) int32 {return d+1}",
+        "func limit_depth(d, cap) int32 {return d}",
+        "func limit_depth(d, cap uint32) int32 {return d}",
+        "func limit_depth(d, cap int32, n) int32 {return d}",
+        "func limit_depth(d, d int32) int32 {return d}",
+        "func limit_depth(d, int32) int32 {return d}",
+        "func limit_depth(d, cap\nint32) int32 {return d}",
         "func limit_depth(d uint32) int32 {return d}",
         "func limit_depth(d int32) int32 {return\nd}",
         "func limit_depth(d int32) int32 {if d<0{return 0}\nelse{return d}}",
@@ -96,6 +103,36 @@ TEST(verify_lang_go_i32) {
     };
     for (size_t i = 0; i < sizeof(invalid) / sizeof(*invalid); ++i)
         ASSERT(!lower_fixture((lang_case){"go", invalid[i]}, &p, reason));
+    PASS();
+}
+
+TEST(verify_python_conditional) {
+    hv_program p;
+    char reason[128];
+    const char *src = "def limit_depth(d, cap):\n"
+                      "    return 0 if d < 0 else cap if d > cap else d";
+    ASSERT(lower_fixture((lang_case){"python", src}, &p, reason));
+    ASSERT_EQ(p.count, 5);
+    ASSERT_EQ(p.blocks[0].test.op, HV_LT);
+    ASSERT_EQ(p.blocks[0].yes, 1);
+    ASSERT_EQ(p.blocks[0].no, 2);
+    ASSERT_EQ(p.blocks[1].result.var, HV_CONST);
+    ASSERT_EQ(p.blocks[1].result.value, 0);
+    ASSERT_EQ(p.blocks[2].test.op, HV_GT);
+    ASSERT_EQ(p.blocks[2].yes, 3);
+    ASSERT_EQ(p.blocks[2].no, 4);
+    ASSERT_EQ(p.blocks[3].result.var, 1);
+    ASSERT_EQ(p.blocks[4].result.var, 0);
+    const char *bad[] = {
+        "def limit_depth(d): return d if d > 0",
+        "def limit_depth(d): return d if d else 0",
+        "def limit_depth(d): return 1 if 0 < d < 5 else 0",
+        "def limit_depth(d): return 0 if d < 1 else f(d)",
+        "def limit_depth(d): return d if d == 0 else\n 1",
+        "def limit_depth(d): return 0 if d < 0 else d if d > 1",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        ASSERT(!lower_fixture((lang_case){"python", bad[i]}, &p, reason));
     PASS();
 }
 
@@ -433,6 +470,7 @@ SUITE(verify_lang) {
     RUN_TEST(verify_go_line_location);
     RUN_TEST(verify_lang_go_i32);
     RUN_TEST(verify_lang_same_ir);
+    RUN_TEST(verify_python_conditional);
     RUN_TEST(verify_lang_nested_branches);
     RUN_TEST(verify_lang_strict_and_implicit_boundaries);
     RUN_TEST(verify_lang_return_offsets);

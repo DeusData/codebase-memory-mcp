@@ -168,7 +168,9 @@ static bool parameter(reader *r) {
     advance(r);
     switch (r->lang) {
     case GO_LANG:
-        return take(r, "int32");
+        /* A comma extends an identifier list. The final name in every
+         * group must consume int32 before the signature can close. */
+        return at(r, ",") || take(r, "int32");
     case C_LANG:
         return true;
     case PY_LANG:
@@ -344,9 +346,27 @@ static bool returned_expression(reader *r, hv_block *b, int depth) {
             return returned_expression(r, &p->blocks[b->no], depth + 1);
         }
     }
-    b->is_return = true;
     bool paren = take(r, "(");
-    return return_term(r, &b->result) && (!paren || take(r, ")"));
+    hv_term value = {0};
+    if (!return_term(r, &value) || (paren && !take(r, ")")))
+        return false;
+    if (r->lang == PY_LANG && r->line == b->line && take(r, "if")) {
+        /* Python spells the true value first, but evaluates it only on
+         * the true edge. Nesting associates to the right in the else arm. */
+        if (!comparison(r, &b->test, false) || !take(r, "else"))
+            return fail(r, "expected conditional comparison and else");
+        hv_program *p = r->program;
+        if (p->count > HV_BLOCKS - 2)
+            return fail(r, "conditional block limit");
+        b->yes = p->count++;
+        p->blocks[b->yes] = (hv_block){.is_return = true, .result = value, .line = b->line};
+        b->no = p->count++;
+        p->blocks[b->no].line = r->line;
+        return returned_expression(r, &p->blocks[b->no], depth + 1);
+    }
+    b->is_return = true;
+    b->result = value;
+    return true;
 }
 
 static bool return_value(reader *r, hv_block *b, bool *tail, int depth) {

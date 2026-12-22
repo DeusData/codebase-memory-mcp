@@ -36,6 +36,18 @@ A separate loop oracle executes bounded examples in Python for source fixtures i
 
 An abrupt writer exit after SQLite spilled dirty pages left a hot rollback journal. On macOS and Linux ARM64, read-only export refused to repair it. The next publication recovered the five original claims and reused the interrupted run ID. A separate unrelated database and its journal remained byte-identical. This tests process termination only. Larger packages, aggregate memory under concurrent load and power loss still need separate qualification.
 
+### Indexed language and CBM checks
+
+The replay target runs `tests/test_verify_indexed.py` against two temporary projects. It discovers all five `clamp` functions with `search_graph`, then gets each generation-pinned request from `get_code_snippet`. The two claims are `result <= hi` and `result >= lo` under `lo <= hi`. The second explicitly depends on the first to test eligibility. The C fixture uses a conditional expression, Python a conditional return, Go a grouped parameter list, Rust an expression-valued branch and TypeScript early returns.
+
+The test checks 30 independent replays across the original, an equivalent upper comparison and a broken upper return. It rejects 10 stale replay requests before reindexing and 10 stale generation pins afterward. Two-index CLI comparisons must preserve all 10 claims for the equivalent edit. For the broken edit each upper claim must have a witness with `lo <= hi < x == result`. Each lower claim must remain locally proven and blocked by its upper claim. These are controlled regressions. They do not measure the percentage of arbitrary production functions a profile supports.
+
+`tests/test_verify_cbm.py` copies complete CBM source files to a private index. It checks three separate scopes.
+
+* **Sampled depth.** The proof binds the exact function model of `cbm_mcp_bounded_depth` and the digest of `src/mcp/depth.c`. For all signed i32 inputs the result is bounded by both parameters, equals the requested depth up to the cap and equals the cap above it. Nonnegativity needs a nonnegative request and a nonnegative cap. The test uses a positive cap and replays a negative request. An equivalent comparison, an uncapped return and restoration exercise reindexing and stale evidence. Graph witnesses connect both consumers to the decision through `clamp_mcp_depth`. Native MCP tests cover bounded traversal and the separate fixpoint behavior. Configuration sampling, logging, macro effects and consumer semantics remain outside the scalar theorem.
+* **File calls.** Without a represented libc target the graph question stays open. A separate projection includes the Unix interposer from `mem_override_libc.c`, checks that only `cbm_fopen` calls the represented target, and then catches an added bypass. This does not resolve platform preprocessing, Windows wide-character calls or path provenance.
+* **Registry lifetime.** A supplied single-threaded model interleaves two objects through creation, registration, finalization, publication, read-only lookup and destruction. Negative controls check the exact object, state, event and block for early lookup, mutation after publication and use after destruction. Aliasing, worker schedules and the production registry implementation remain open.
+
 ### Runtime sample
 
 Run `python3 -B scripts/measure-verification-runtime.py build/c/codebase-memory-mcp` with Python 3.11 or later on Linux or macOS. Each session starts with an empty private runtime and cache. The first interval includes process launch, initialization and the first result. Warm calls measure one request at a time through the same MCP connection. The script checks every proof and requires identical responses within each session. Timing is informational.

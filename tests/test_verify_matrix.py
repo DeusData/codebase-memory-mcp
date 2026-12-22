@@ -40,23 +40,34 @@ def rows():
 
 
 def call(binary, requests, profile=None):
+    return tools(binary, [("verify", req) for req in requests], profile)
+
+
+def tools(binary, requests, profile=None, cache=None):
     messages = [dict(id=0, method="initialize", params=dict(
         protocolVersion="2025-06-18", capabilities={}, clientInfo=dict(name="matrix", version="1"))),
         dict(method="notifications/initialized")]
-    messages.extend(dict(id=i, method="tools/call", params={"name": "verify", "arguments": req})
-                    for i, req in enumerate(requests, 1))
+    messages.extend(dict(id=i, method="tools/call", params={"name": name, "arguments": req})
+                    for i, (name, req) in enumerate(requests, 1))
     with tempfile.TemporaryDirectory(dir="/tmp" if os.name == "posix" else None) as temp:
         work = Path(temp).resolve()
-        cache = work / "cache"
-        cache.mkdir()
+        cache = cache or work / "cache"
+        cache.mkdir(exist_ok=True)
         env = dict(os.environ, CBM_RUNTIME_DIR=str(work), CBM_CACHE_DIR=str(cache),
                    CBM_TEST_DAEMON_RUNTIME_PARENT=str(work))
         command = [str(binary)] + (["--tool-profile", profile] if profile else [])
         stream = "".join(json.dumps(dict(item, jsonrpc="2.0")) + "\n" for item in messages)
         run = subprocess.run(command, cwd=work, env=env, input=stream, text=True,
                              capture_output=True, timeout=120, check=True)
-    results = {m["id"]: m["result"]["structuredContent"] for m in map(json.loads, run.stdout.splitlines())
-               if m.get("id")}
+    results = {}
+    for message in map(json.loads, run.stdout.splitlines()):
+        number = message.get("id")
+        if number:
+            result = message["result"]
+            if requests[number - 1][0] == "verify" or "structuredContent" in result:
+                results[number] = result["structuredContent"]
+            else:
+                results[number] = json.loads(result["content"][0]["text"])
     return [results[i] for i in range(1, len(requests) + 1)]
 
 
