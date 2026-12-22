@@ -180,6 +180,7 @@ typedef struct {
     cbm_daemon_runtime_connect_result_t result;
     cbm_daemon_runtime_client_t *client;
     atomic_bool completed;
+    uint32_t timeout_ms; /* 0 = RUNTIME_TEST_TIMEOUT_MS */
 } runtime_application_connect_call_t;
 
 static cbm_daemon_build_identity_t runtime_test_identity(const char *version, const char *build) {
@@ -973,8 +974,9 @@ static void runtime_test_restore_environment(const char *name, const char *saved
 
 static void *runtime_application_client_connect_thread(void *opaque) {
     runtime_application_connect_call_t *call = opaque;
-    call->client = cbm_daemon_runtime_client_connect(call->endpoint, &call->identity,
-                                                     RUNTIME_TEST_TIMEOUT_MS, &call->result);
+    uint32_t timeout_ms = call->timeout_ms ? call->timeout_ms : RUNTIME_TEST_TIMEOUT_MS;
+    call->client = cbm_daemon_runtime_client_connect(call->endpoint, &call->identity, timeout_ms,
+                                                     &call->result);
     atomic_store_explicit(&call->completed, true, memory_order_release);
     return NULL;
 }
@@ -3406,6 +3408,130 @@ TEST(daemon_runtime_ephemeral_linger_retires_within_bound) {
     ASSERT_TRUE(started);
     ASSERT_TRUE(peer_accepted);
     ASSERT_TRUE(exited);
+    PASS();
+}
+
+/* Direction 3 (the racer keeps the linger while it opens its session): a racer
+ * that was mid-HELLO when the last committed client left is the peer the linger
+ * waits for, also once it has passed HELLO and is opening its application
+ * session (admitted, not yet committed). A reconcile at that point must keep
+ * the generation RUNNING, and the racer's commit must then admit it. Reading
+ * the admitted racer as drained retired the generation between admission and
+ * commit ("ephemeral_peer_drained") and rejected the racer as "stopping" -- the
+ * idle-eviction recovery red of daemon_frontend on CI (2026-12-19, 2026-12-22).
+ * Every step is a held state: the hello hook holds the racer
+ * before its HELLO, the peer-wait seam keeps its worker waiting for that first
+ * frame, block_second_open holds it admitted, and the reconcile runs
+ * explicitly at that point. The linger window is far longer than the test, so
+ * expiry cannot decide the verdict; the remaining timeouts are hang guards. */
+static atomic_bool runtime_linger_racer_held;
+static atomic_bool runtime_linger_racer_release;
+
+static void runtime_linger_racer_hook(cbm_daemon_runtime_hello_point_t point) {
+    if (point != CBM_DAEMON_RUNTIME_HELLO_POINT_CLIENT_CONNECTED ||
+        atomic_exchange(&runtime_linger_racer_held, true)) {
+        return;
+    }
+    while (!atomic_load(&runtime_linger_racer_release)) {
+        cbm_usleep(1000);
+    }
+}
+
+TEST(daemon_runtime_ephemeral_linger_holds_for_racer_opening_session) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    cbm_daemon_runtime_service_set_ephemeral_linger_timeout_for_testing(600000);
+    cbm_daemon_runtime_hold_peer_waits_for_testing(true);
+    runtime_application_context_t context;
+    runtime_application_context_init(&context, false);
+    atomic_store_explicit(&context.block_second_open, true, memory_order_release);
+    runtime_test_fixture_t fixture;
+    bool started =
+        runtime_test_fixture_start_application(&fixture, "storm-opening", &identity, &context);
+    cbm_daemon_runtime_connect_result_t owner_result = {0};
+    cbm_daemon_runtime_client_t *owner = NULL;
+    if (started) {
+        owner = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                  RUNTIME_TEST_CLEANUP_TIMEOUT_MS, &owner_result);
+    }
+    runtime_application_connect_call_t racer = {
+        .endpoint = fixture.endpoint,
+        .identity = identity,
+        .timeout_ms = RUNTIME_TEST_CLEANUP_TIMEOUT_MS,
+    };
+    atomic_init(&racer.completed, false);
+    atomic_store(&runtime_linger_racer_held, false);
+    atomic_store(&runtime_linger_racer_release, false);
+    cbm_daemon_runtime_set_hello_hook_for_testing(runtime_linger_racer_hook);
+    cbm_thread_t racer_thread;
+    bool racer_started =
+        owner && cbm_thread_create(&racer_thread, 128U * 1024U,
+                                   runtime_application_client_connect_thread, &racer) == 0;
+    /* The racer is accepted by the daemon and held before its HELLO. */
+    bool racer_pre_hello = racer_started &&
+                           runtime_test_wait_atomic_bool(&runtime_linger_racer_held,
+                                                         RUNTIME_TEST_CLEANUP_TIMEOUT_MS) &&
+                           cbm_daemon_runtime_service_wait_for_connections(
+                               fixture.service, 2, RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+    bool owner_left = false;
+    bool lingered = false;
+    bool racer_opening = false;
+    bool held_while_opening = false;
+    if (racer_pre_hello) {
+        bool owner_closed = cbm_daemon_runtime_client_close(owner, RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+        owner = NULL;
+        /* No committed client is left. The linger decision is made in the same
+         * critical section, so it saw the racer before its HELLO. */
+        owner_left = owner_closed && cbm_daemon_runtime_service_wait_for_clients(
+                                         fixture.service, 0, RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+    }
+    if (owner_left) {
+        lingered =
+            cbm_daemon_runtime_service_state(fixture.service) == CBM_DAEMON_RUNTIME_SERVICE_RUNNING;
+    }
+    if (lingered) {
+        atomic_store(&runtime_linger_racer_release, true);
+        racer_opening = runtime_test_wait_atomic_bool(&context.second_open_started,
+                                                      RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+    }
+    if (racer_opening) {
+        /* Admitted, session opening, not committed: the racer is still racing. */
+        cbm_daemon_runtime_service_reconcile_lifetime(fixture.service);
+        held_while_opening =
+            cbm_daemon_runtime_service_state(fixture.service) == CBM_DAEMON_RUNTIME_SERVICE_RUNNING;
+    }
+
+    /* Release on every setup outcome so neither the server worker nor the
+     * helper can retain stack-owned test state during cleanup. */
+    atomic_store(&runtime_linger_racer_release, true);
+    atomic_store_explicit(&context.release_second_open, true, memory_order_release);
+    bool racer_joined = racer_started && cbm_thread_join(&racer_thread) == 0;
+    if (racer_started && !racer_joined) {
+        while (!atomic_load_explicit(&racer.completed, memory_order_acquire)) {
+            cbm_usleep(1000);
+        }
+    }
+    cbm_daemon_runtime_set_hello_hook_for_testing(NULL);
+    bool racer_admitted =
+        racer.client != NULL && racer.result.status == CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED;
+    if (racer.client) {
+        (void)cbm_daemon_runtime_client_close(racer.client, RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+        racer.client = NULL;
+    }
+    if (owner) {
+        (void)cbm_daemon_runtime_client_close(owner, RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+    }
+    cbm_daemon_runtime_hold_peer_waits_for_testing(false);
+    cbm_daemon_runtime_service_set_ephemeral_linger_timeout_for_testing(UINT32_MAX);
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(racer_pre_hello);
+    ASSERT_TRUE(owner_left);
+    ASSERT_TRUE(lingered);
+    ASSERT_TRUE(racer_opening);
+    ASSERT_TRUE(held_while_opening);
+    ASSERT_TRUE(racer_admitted);
     PASS();
 }
 #endif
@@ -6802,6 +6928,7 @@ SUITE(daemon_runtime) {
 #if defined(CBM_ENABLE_TEST_SEAMS)
     RUN_TEST(daemon_runtime_ephemeral_lingers_while_peer_mid_hello);
     RUN_TEST(daemon_runtime_ephemeral_linger_retires_within_bound);
+    RUN_TEST(daemon_runtime_ephemeral_linger_holds_for_racer_opening_session);
 #endif
     RUN_TEST(daemon_runtime_authenticated_idle_connection_outlives_lease_interval);
     RUN_TEST(daemon_runtime_connection_cap_covers_slow_hello_and_stopping_is_terminal);

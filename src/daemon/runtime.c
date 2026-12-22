@@ -1751,6 +1751,29 @@ static bool runtime_has_pending_hello_peer_locked(const cbm_daemon_runtime_servi
     return false;
 }
 
+/* The linger's racer, re-examined at reconcile time. A connection that was
+ * still mid-HELLO when the last committed client left may since have passed
+ * HELLO and be opening its application session (admitted, not yet committed).
+ * Such a peer has not drained: only its commit (which clears the linger) or
+ * its departure (disconnecting) resolves the race. Reading it as
+ * drained retired the generation between its admission and its commit and
+ * rejected it as "stopping" -- the stranding the linger exists to prevent.
+ * The disconnect-time decision keeps runtime_has_pending_hello_peer_locked, so
+ * an already-admitted provisional session there still never arms a linger. It
+ * can hold one armed for another peer, but never past the window: the backstop
+ * in reconcile bounds every peer that never commits.
+ * Caller holds service->mutex. */
+static bool runtime_has_uncommitted_peer_locked(const cbm_daemon_runtime_service_t *service) {
+    for (size_t i = 0; i < service->worker_capacity; i++) {
+        const cbm_daemon_runtime_worker_t *worker = &service->workers[i];
+        if (worker->in_use && worker->connection && !worker->admission_committed &&
+            !atomic_load_explicit(&worker->disconnecting, memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void runtime_worker_disconnect(cbm_daemon_runtime_worker_t *worker) {
     cbm_daemon_runtime_service_t *service = worker->service;
     cbm_daemon_client_id_t client_id = CBM_DAEMON_CLIENT_ID_INVALID;
@@ -3338,7 +3361,7 @@ void cbm_daemon_runtime_service_reconcile_lifetime(cbm_daemon_runtime_service_t 
     cbm_mutex_lock(&service->mutex);
     if (service->state == CBM_DAEMON_RUNTIME_SERVICE_RUNNING && !service->permanent &&
         service->committed_clients == 0 && service->ephemeral_linger_deadline_ms != 0) {
-        bool peers_drained = !runtime_has_pending_hello_peer_locked(service, NULL);
+        bool peers_drained = !runtime_has_uncommitted_peer_locked(service);
         bool window_elapsed = cbm_now_ms() >= service->ephemeral_linger_deadline_ms;
         if (peers_drained || window_elapsed) {
             /* The racing peer drained without committing (retire now), or never
