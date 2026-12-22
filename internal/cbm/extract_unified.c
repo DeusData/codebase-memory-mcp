@@ -1530,6 +1530,19 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
         }
     }
 
+    /* C#: a generic type's QN carries its arity (X`1), as the def walk names
+     * it (extract_defs.c emit_class_def); the two must agree or the type's
+     * calls source to no node. */
+    if (ctx->language == CBM_LANG_CSHARP) {
+        int arity = cbm_csharp_type_arity(node);
+        if (arity > 0) {
+            name = cbm_arena_sprintf(ctx->arena, "%s`%d", name, arity);
+            if (!name) {
+                return NULL;
+            }
+        }
+    }
+
     /* Nested class: prefix with the enclosing class QN (Outer.Inner) so this
      * scope QN matches the def-side class QN (extract_defs.c compute_class_qn /
      * extract_class_def), which the lsp_resolve join requires for nested types.

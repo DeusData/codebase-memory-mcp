@@ -4962,14 +4962,10 @@ static const char *extract_csharp_base_child_text(CBMArena *a, TSNode bc, const 
             text = cbm_node_text(a, inner, source);
         }
     }
-    if (text && text[0]) {
-        char *angle = strchr(text, '<');
-        if (angle) {
-            *angle = '\0';
-        }
-        return text;
-    }
-    return NULL;
+    /* A generic base keeps its arity per path segment (`Box<string>` is Box`1,
+     * `Outer<int>.Inner` is Outer`1.Inner), the form a generic type's QN
+     * carries (emit_class_def), so `: Box<T>` and `: Box` name two types. */
+    return text && text[0] ? cbm_csharp_arity_name(a, text) : NULL;
 }
 
 /* Collect bases from a single base_list node into an arena-allocated array. */
@@ -11692,6 +11688,16 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
      * members overwrite the other's. Members, fields and nested types follow
      * from class_qn; `name` stays Owner. The body is read ahead here, before
      * the walk reaches its nested objects, so each of them is answered in O(1). */
+    /* C#: `class X` and `class X<T>` are distinct types and may share a file
+     * (polly's Policy / Policy<TResult>). A generic type's QN carries its arity
+     * in the .NET metadata form, X`1, so the two are two nodes; members and
+     * nested types follow from class_qn; `name` stays X. */
+    if (ctx->language == CBM_LANG_CSHARP) {
+        int arity = cbm_csharp_type_arity(node);
+        if (arity > 0) {
+            class_qn = cbm_arena_sprintf(a, "%s`%d", class_qn, arity);
+        }
+    }
     if (ctx->language == CBM_LANG_SCALA) {
         TSNode no_scope = {0};
         class_qn = cbm_scala_object_qn(ctx, node, no_scope, class_qn);
@@ -16527,6 +16533,12 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
     }
     if (!ts_node_is_null(name_node)) {
         char *cname = cbm_node_text(ctx->arena, name_node, ctx->source);
+        /* C#: the enclosing scope of a generic type's members and nested
+         * types is X`1, the QN emit_class_def gives the type (#3357). */
+        int arity = ctx->language == CBM_LANG_CSHARP ? cbm_csharp_type_arity(node) : 0;
+        if (cname && cname[0] && arity > 0) {
+            cname = cbm_arena_sprintf(ctx->arena, "%s`%d", cname, arity);
+        }
         if (cname && cname[0]) {
             TSNode no_scope = {0}; /* Scala: a companion is Owner#object (emit_class_def) */
             if (saved_enclosing) {

@@ -34192,6 +34192,423 @@ TEST(pipeline_csharp_modern) {
     PASS();
 }
 
+/* An edge of `type` from `<project>.<src>` to `<project>.<tgt>`. */
+static bool cs_arity_edge(cbm_store_t *s, const char *proj, const char *src, const char *tgt,
+                          const char *type) {
+    char src_qn[512];
+    char tgt_qn[512];
+    snprintf(src_qn, sizeof(src_qn), "%s.%s", proj, src);
+    snprintf(tgt_qn, sizeof(tgt_qn), "%s.%s", proj, tgt);
+    cbm_node_t a = {0};
+    cbm_node_t b = {0};
+    bool found = false;
+    if (cbm_store_find_node_by_qn(s, proj, src_qn, &a) == CBM_STORE_OK &&
+        cbm_store_find_node_by_qn(s, proj, tgt_qn, &b) == CBM_STORE_OK) {
+        cbm_edge_t *edges = NULL;
+        int n = 0;
+        cbm_store_find_edges_by_source_type(s, a.id, type, &edges, &n);
+        for (int i = 0; i < n && !found; i++) {
+            found = edges[i].target_id == b.id;
+        }
+        cbm_store_free_edges(edges, n);
+    }
+    cbm_node_free_fields(&a);
+    cbm_node_free_fields(&b);
+    return found;
+}
+
+/* `class Box` and `class Box<T>` in one file are two types. A generic type's QN
+ * carries its arity (Box`1); its members, its bases, the calls on it and its
+ * own calls follow. */
+TEST(pipeline_csharp_generic_arity_types_are_distinct) {
+    const char *files[] = {"Box.cs", "Derived.cs", "Svc.cs"};
+    const char *contents[] = {"namespace Demo\n"
+                              "{\n"
+                              "    public class Box\n"
+                              "    {\n"
+                              "        public void Put() { }\n"
+                              "        public void Shared() { }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Box<T> : Box\n"
+                              "    {\n"
+                              "        public void Take() { }\n"
+                              "        public new void Shared() { }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Use\n"
+                              "    {\n"
+                              "        public void Run(Box b, Box<int> g)\n"
+                              "        {\n"
+                              "            b.Put();\n"
+                              "            g.Take();\n"
+                              "            g.Shared();\n"
+                              "            b.Shared();\n"
+                              "        }\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class Derived : Box<string>\n"
+                              "    {\n"
+                              "    }\n"
+                              "\n"
+                              "    public class User2\n"
+                              "    {\n"
+                              "        public void Q(Derived d)\n"
+                              "        {\n"
+                              "            d.Take();\n"
+                              "            var made = new Box<int>();\n"
+                              "            made.Take();\n"
+                              "        }\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class Svc<TContext>\n"
+                              "    {\n"
+                              "        public void Mark() { Update(); }\n"
+                              "        private void Update() { }\n"
+                              "    }\n"
+                              "}\n"};
+
+    if (setup_lang_repo(files, contents, 3) != 0)
+        FAIL("tmpdir");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *proj = cbm_pipeline_project_name(p);
+
+    bool generic_inherits = cs_arity_edge(s, proj, "Box.Box`1", "Box.Box", "INHERITS");
+    bool derived_inherits = cs_arity_edge(s, proj, "Derived.Derived", "Box.Box`1", "INHERITS");
+    bool shared_overrides =
+        cs_arity_edge(s, proj, "Box.Box`1.Shared", "Box.Box.Shared", "OVERRIDE");
+    bool take = cs_arity_edge(s, proj, "Box.Use.Run", "Box.Box`1.Take", "CALLS");
+    bool generic_shared = cs_arity_edge(s, proj, "Box.Use.Run", "Box.Box`1.Shared", "CALLS");
+    bool plain_shared = cs_arity_edge(s, proj, "Box.Use.Run", "Box.Box.Shared", "CALLS");
+    bool made_take = cs_arity_edge(s, proj, "Derived.User2.Q", "Box.Box`1.Take", "CALLS");
+    bool self_call = cs_arity_edge(s, proj, "Svc.Svc`1.Mark", "Svc.Svc`1.Update", "CALLS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+
+    ASSERT_TRUE(generic_inherits);
+    ASSERT_TRUE(derived_inherits);
+    ASSERT_TRUE(shared_overrides);
+    ASSERT_TRUE(take);
+    ASSERT_TRUE(generic_shared);
+    ASSERT_TRUE(plain_shared);
+    ASSERT_TRUE(made_take);
+    ASSERT_TRUE(self_call);
+    PASS();
+}
+
+/* A type nested in a generic type carries the outer arity in its QN, and its
+ * own when it is generic itself: `Outer<T>.Inner<U>` is Outer`1.Inner`1 and
+ * `Outer<T>.Plain` is Outer`1.Plain. The definition walk names the nodes, the
+ * scope walk names the callers of the calls made inside them: both must agree,
+ * or those calls source to no node. */
+TEST(pipeline_csharp_generic_arity_nested_types_agree) {
+    const char *files[] = {"Nest.cs"};
+    const char *contents[] = {"namespace Demo\n"
+                              "{\n"
+                              "    public class Outer<T>\n"
+                              "    {\n"
+                              "        public class Inner<U>\n"
+                              "        {\n"
+                              "            public void M() { N(); }\n"
+                              "            private void N() { }\n"
+                              "        }\n"
+                              "\n"
+                              "        public class Plain\n"
+                              "        {\n"
+                              "            public void P() { Q(); }\n"
+                              "            private void Q() { }\n"
+                              "        }\n"
+                              "    }\n"
+                              "}\n"};
+
+    if (setup_lang_repo(files, contents, 1) != 0)
+        FAIL("tmpdir");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *proj = cbm_pipeline_project_name(p);
+
+    char inner_qn[512];
+    snprintf(inner_qn, sizeof(inner_qn), "%s.Nest.Outer`1.Inner`1", proj);
+    cbm_node_t inner = {0};
+    bool inner_node = cbm_store_find_node_by_qn(s, proj, inner_qn, &inner) == CBM_STORE_OK &&
+                      inner.label && strcmp(inner.label, "Class") == 0;
+    cbm_node_free_fields(&inner);
+    bool inner_call =
+        cs_arity_edge(s, proj, "Nest.Outer`1.Inner`1.M", "Nest.Outer`1.Inner`1.N", "CALLS");
+    bool plain_call =
+        cs_arity_edge(s, proj, "Nest.Outer`1.Plain.P", "Nest.Outer`1.Plain.Q", "CALLS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+
+    ASSERT_TRUE(inner_node);
+    ASSERT_TRUE(inner_call);
+    ASSERT_TRUE(plain_call);
+    PASS();
+}
+
+/* Reads one fact set out of an indexed C# fixture into `out`. */
+typedef void (*cs_route_probe_t)(cbm_store_t *s, const char *proj, bool *out);
+
+/* Index `files` on one route and let `probe` read the graph: the sequential
+ * route (one worker), or the parallel one (52 filler files, four workers), which
+ * resolve bases and calls on separate paths. */
+static int cs_index_on_route(const char *const *files, const char *const *contents, int n,
+                             bool parallel, cs_route_probe_t probe, bool *out) {
+    enum { CS_FILLERS = 52, CS_MAX_FILES = 4 };
+    static char names[CS_FILLERS][32];
+    static char bodies[CS_FILLERS][96];
+    const char *all_files[CS_FILLERS + CS_MAX_FILES];
+    const char *all_contents[CS_FILLERS + CS_MAX_FILES];
+    int count = 0;
+    for (int i = 0; i < n && i < CS_MAX_FILES; i++) {
+        all_files[count] = files[i];
+        all_contents[count] = contents[i];
+        count++;
+    }
+    for (int i = 0; parallel && i < CS_FILLERS; i++) {
+        snprintf(names[i], sizeof(names[i]), "Filler%d.cs", i);
+        snprintf(bodies[i], sizeof(bodies[i]),
+                 "namespace Demo\n{\n    public class Filler%d\n    {\n    }\n}\n", i);
+        all_files[count] = names[i];
+        all_contents[count] = bodies[i];
+        count++;
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    int rc = -1;
+    if (setup_lang_repo(all_files, all_contents, count) == 0) {
+        char db[512];
+        snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+        cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+        if (p && cbm_pipeline_run(p) == 0) {
+            cbm_store_t *s = cbm_store_open_path(db);
+            if (s) {
+                probe(s, cbm_pipeline_project_name(p), out);
+                cbm_store_close(s);
+                rc = 0;
+            }
+        }
+        if (p) {
+            cbm_pipeline_free(p);
+        }
+        teardown_lang_repo();
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    return rc;
+}
+
+static void cs_probe_plain_base(cbm_store_t *s, const char *proj, bool *out) {
+    out[0] = cs_arity_edge(s, proj, "Orders.Orders", "Repo.Repo", "INHERITS");
+    out[1] = cs_arity_edge(s, proj, "Orders.Orders.Q", "Repo.Repo.Find", "CALLS");
+}
+
+/* The arity is part of a C# type's identity: `Orders : Repo<int>` with only a
+ * non-generic `class Repo` in the project names no project type, so Orders
+ * INHERITS nothing and no call binds through it, on both routes. */
+static int cs_plain_base_inherits(bool parallel, bool *out) {
+    const char *files[] = {"Repo.cs", "Orders.cs", "Other.cs"};
+    const char *contents[] = {
+        "namespace Demo\n{\n    public class Repo\n    {\n        public void Find() { }\n"
+        "    }\n}\n",
+        "namespace Demo\n{\n    public class Orders : Repo<int>\n    {\n"
+        "        public void Q() { Find(); }\n    }\n}\n",
+        "namespace Demo\n{\n    public class Other\n    {\n        public void Find() { }\n"
+        "    }\n}\n"};
+    return cs_index_on_route(files, contents, 3, parallel, cs_probe_plain_base, out);
+}
+
+TEST(pipeline_csharp_generic_base_never_binds_plain_project_type) {
+    bool seq[2] = {false, false};
+    bool par[2] = {false, false};
+    ASSERT_EQ(cs_plain_base_inherits(false, seq), 0);
+    ASSERT_EQ(cs_plain_base_inherits(true, par), 0);
+    if (seq[0] || seq[1] || par[0] || par[1]) {
+        printf("  C# Repo<int> bound Repo: seq inherits=%d call=%d; par inherits=%d call=%d\n",
+               seq[0], seq[1], par[0], par[1]);
+    }
+    ASSERT_FALSE(seq[0]);
+    ASSERT_FALSE(seq[1]);
+    ASSERT_FALSE(par[0]);
+    ASSERT_FALSE(par[1]);
+    PASS();
+}
+
+static void cs_probe_segment_arity(cbm_store_t *s, const char *proj, bool *out) {
+    out[0] = cs_arity_edge(s, proj, "Users.A", "Shapes.Outer`1.Inner", "INHERITS");
+    out[1] = cs_arity_edge(s, proj, "Users.B", "Shapes.Outer2`2.Inner`1", "INHERITS");
+    out[2] = cs_arity_edge(s, proj, "Users.C", "Shapes.Outer.Inner`1", "INHERITS");
+    out[3] = cs_arity_edge(s, proj, "Users.User.Run", "Shapes.Outer`1.Inner.M", "CALLS");
+    /* Never the generic Inner<T> of the non-generic Outer. */
+    out[4] = cs_arity_edge(s, proj, "Users.A", "Shapes.Outer.Inner`1", "INHERITS");
+    out[5] = cs_arity_edge(s, proj, "Users.User.Run", "Shapes.Outer.Inner`1.M", "CALLS");
+    /* An inherited call in A binds through its base: Outer`1.Inner's M. */
+    out[6] = cs_arity_edge(s, proj, "Users.A.Q", "Shapes.Outer`1.Inner.M", "CALLS");
+    out[7] = cs_arity_edge(s, proj, "Users.A.Q", "Shapes.Outer.Inner`1.M", "CALLS");
+}
+
+/* A type reference carries the arity per path segment: `Outer<int>.Inner` is
+ * Outer`1.Inner, `Outer2<int, string>.Inner<bool>` is Outer2`2.Inner`1, and
+ * `Demo.Outer.Inner<int>` is Outer.Inner`1, as bases and as a typed local, on
+ * both routes. `Outer<int>.Inner` never binds the generic Inner<T> nested in
+ * the non-generic Outer (a whole-name arity named it Outer.Inner`1). */
+TEST(pipeline_csharp_generic_arity_per_path_segment) {
+    const char *files[] = {"Shapes.cs", "Users.cs"};
+    const char *contents[] = {"namespace Demo\n"
+                              "{\n"
+                              "    public class Outer<T>\n"
+                              "    {\n"
+                              "        public class Inner { public void M() { } }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Outer\n"
+                              "    {\n"
+                              "        public class Inner<T> { public void M() { } }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Outer2<T, U>\n"
+                              "    {\n"
+                              "        public class Inner<V> { public void N() { } }\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class A : Outer<int>.Inner\n"
+                              "    {\n"
+                              "        public void Q() { M(); }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class B : Outer2<int, string>.Inner<bool> { }\n"
+                              "\n"
+                              "    public class C : Demo.Outer.Inner<int> { }\n"
+                              "\n"
+                              "    public class User\n"
+                              "    {\n"
+                              "        public void Run()\n"
+                              "        {\n"
+                              "            Outer<int>.Inner x = new Outer<int>.Inner();\n"
+                              "            x.M();\n"
+                              "        }\n"
+                              "    }\n"
+                              "}\n"};
+    bool seq[8] = {false};
+    bool par[8] = {false};
+    ASSERT_EQ(cs_index_on_route(files, contents, 2, false, cs_probe_segment_arity, seq), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, 2, true, cs_probe_segment_arity, par), 0);
+    printf("  C# segment arity: seq %d%d%d%d%d not %d%d%d; par %d%d%d%d%d not %d%d%d\n", seq[0],
+           seq[1], seq[2], seq[3], seq[6], seq[4], seq[5], seq[7], par[0], par[1], par[2], par[3],
+           par[6], par[4], par[5], par[7]);
+    const int want[] = {0, 1, 2, 3, 6};
+    const int never[] = {4, 5, 7};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        ASSERT_TRUE(seq[want[i]]);
+        ASSERT_TRUE(par[want[i]]);
+    }
+    for (size_t i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
+        ASSERT_FALSE(seq[never[i]]);
+        ASSERT_FALSE(par[never[i]]);
+    }
+    PASS();
+}
+
+static void cs_probe_generic_base_calls(cbm_store_t *s, const char *proj, bool *out) {
+    out[0] = cs_arity_edge(s, proj, "Derived.BookService.MergeData",
+                           "Base.MetadataService`2.MergeData", "CALLS");
+    out[1] = cs_arity_edge(s, proj, "Derived.BookService.MergeData",
+                           "Base.MetadataService`2.Refresh", "CALLS");
+    out[2] =
+        cs_arity_edge(s, proj, "Derived.BookService.MergeData", "Other.Other.Refresh", "CALLS");
+}
+
+/* Calls through a generic base declared in another file: `base.MergeData()`
+ * and the inherited `Refresh()` in `BookService : MetadataService<Book, int>`
+ * bind MetadataService`2's methods, on both routes. The type walk resolves a
+ * base with its type arguments, arity first; stripped, it named the plain
+ * MetadataService, which is no type once the QN carries the arity, and both
+ * calls were lost. A second Refresh keeps the name from being unique. */
+TEST(pipeline_csharp_calls_through_generic_base_bind) {
+    const char *files[] = {"Base.cs", "Derived.cs", "Other.cs"};
+    const char *contents[] = {"namespace Demo\n"
+                              "{\n"
+                              "    public abstract class MetadataService<TItem, TId>\n"
+                              "    {\n"
+                              "        protected virtual void MergeData(TItem a, TItem b) { }\n"
+                              "        public void Refresh() { }\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class BookService : MetadataService<Book, int>\n"
+                              "    {\n"
+                              "        protected override void MergeData(Book a, Book b)\n"
+                              "        {\n"
+                              "            base.MergeData(a, b);\n"
+                              "            Refresh();\n"
+                              "        }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Book\n"
+                              "    {\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class Other\n"
+                              "    {\n"
+                              "        public void Refresh() { }\n"
+                              "    }\n"
+                              "}\n"};
+    bool seq[3] = {false, false, false};
+    bool par[3] = {false, false, false};
+    ASSERT_EQ(cs_index_on_route(files, contents, 3, false, cs_probe_generic_base_calls, seq), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, 3, true, cs_probe_generic_base_calls, par), 0);
+    if (!seq[0] || !seq[1] || seq[2] || !par[0] || !par[1] || par[2]) {
+        printf("  C# generic-base calls: seq base=%d inherited=%d wrong=%d; "
+               "par base=%d inherited=%d wrong=%d\n",
+               seq[0], seq[1], seq[2], par[0], par[1], par[2]);
+    }
+    ASSERT_TRUE(seq[0]);
+    ASSERT_TRUE(seq[1]);
+    ASSERT_FALSE(seq[2]);
+    ASSERT_TRUE(par[0]);
+    ASSERT_TRUE(par[1]);
+    ASSERT_FALSE(par[2]);
+    PASS();
+}
+
 /* C# local functions do not have graph nodes yet. Their calls must stay
  * attributed to the enclosing method, whose definition span contains the call
  * site, instead of falling back to the file node (#2964). */
@@ -46399,6 +46816,11 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_kotlin_project);
     RUN_TEST(pipeline_lua_anonymous_functions);
     RUN_TEST(pipeline_csharp_modern);
+    RUN_TEST(pipeline_csharp_generic_arity_types_are_distinct);
+    RUN_TEST(pipeline_csharp_generic_arity_nested_types_agree);
+    RUN_TEST(pipeline_csharp_generic_base_never_binds_plain_project_type);
+    RUN_TEST(pipeline_csharp_generic_arity_per_path_segment);
+    RUN_TEST(pipeline_csharp_calls_through_generic_base_bind);
     RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);
     RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
     RUN_TEST(pipeline_rust_past_cap_import_root_sequential_issue2924);
