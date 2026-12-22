@@ -22425,6 +22425,91 @@ TEST(vb_escaped_callees_and_receivers) {
     PASS();
 }
 
+TEST(vb_receiver_type_from_cast_and_new_initializers) {
+    /* A local declared without As takes the type its initializer writes
+     * out: the target of TryCast / DirectCast / CType, or the type a New
+     * creates (Dim and Using alike), for member reads and calls. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go(o As Object)\n"
+                                           "        Dim m = TryCast(o, MkvMuxer)\n"
+                                           "        Dim t = m.Title\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Title", "MkvMuxer"),
+              0);
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go(o As Object)\n"
+                                           "        Dim b = DirectCast(o, BoolParam)\n"
+                                           "        Dim v = b.Checked\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Checked", "BoolParam"),
+              0);
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go(o As Object)\n"
+                                           "        Dim c = CType(o, Settings)\n"
+                                           "        Dim w = c.Width\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Width", "Settings"),
+              0);
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go()\n"
+                                           "        Using s = New StructPtr(1)\n"
+                                           "            Dim n = s.Size\n"
+                                           "        End Using\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Size", "StructPtr"),
+              0);
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(o As Object)\n"
+                                      "        Dim m = TryCast(o, MkvMuxer)\n"
+                                      "        m.Flush()\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "m.Flush", "MkvMuxer"),
+              0);
+    /* `New T(1)` (read by the grammar as an array creation without braces)
+     * and `Using u = New T()` (read as a comparison) name T as well. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go()\n"
+                                           "        Dim h = New HelperB(1)\n"
+                                           "        Dim k = h.Kind\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Kind", "HelperB"),
+              0);
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go()\n"
+                                           "        Using u = New StructPtr()\n"
+                                           "            Dim l = u.Length\n"
+                                           "        End Using\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Length", "StructPtr"),
+              0);
+    /* A real array creation (braces) is no T. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go()\n"
+                                           "        Dim r = New Integer(4) {}\n"
+                                           "        Dim z = r.Rank\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Rank", "<untyped>"),
+              0);
+    /* An initializer that writes no type leaves the local untyped. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go(h As Host)\n"
+                                           "        Dim ui = h.SimpleUI\n"
+                                           "        Dim x = ui.Caption\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Caption", "<untyped>"),
+              0);
+    PASS();
+}
+
 TEST(vb_receiver_type_chained_call_root_unknown) {
     ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
                                       "    Public Sub Go()\n"
@@ -23157,6 +23242,7 @@ SUITE(extraction) {
     RUN_TEST(vb_receiver_untyped_shadow_marks_read);
     RUN_TEST(vb_escape_brackets_strip_per_segment);
     RUN_TEST(vb_escaped_callees_and_receivers);
+    RUN_TEST(vb_receiver_type_from_cast_and_new_initializers);
     RUN_TEST(vb_receiver_type_chained_call_root_unknown);
     RUN_TEST(vb_receiver_type_self_named_root_resolves_member);
     RUN_TEST(vb_receiver_type_self_named_root_unknown_member_is_empty);

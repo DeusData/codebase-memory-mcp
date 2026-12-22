@@ -16693,6 +16693,69 @@ TEST(pipeline_vb_untyped_local_shadows_module_global_parallel) {
     PASS();
 }
 
+/* A local declared without As: a cast initializer types it (`Dim m =
+ * TryCast(o, MkvMuxer)` reads MkvMuxer's Title, not Other's), and one whose
+ * initializer writes no type keeps the receiver-name lookup main had
+ * (`Dim panel = h.Panel`: panel.Caption is Panel's) while it still never
+ * reaches a module global. */
+static int vb_assert_inferred_local_reads(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_inf_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Types.vb",
+                    "Public Class MkvMuxer\n"
+                    "    Public Title As String\n"
+                    "End Class\n"
+                    "Public Class Panel\n"
+                    "    Public Caption As String\n"
+                    "End Class\n"
+                    "Public Class Other\n"
+                    "    Public Title As String\n"
+                    "    Public Caption As String\n"
+                    "End Class\n"
+                    "Public Class Host\n"
+                    "    Public Panel As Panel\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Cast(o As Object)\n"
+                    "        Dim m = TryCast(o, MkvMuxer)\n"
+                    "        Dim t = m.Title\n"
+                    "    End Sub\n"
+                    "    Public Sub Inferred(h As Host)\n"
+                    "        Dim panel = h.Panel\n"
+                    "        Dim c = panel.Caption\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Cast", ".MkvMuxer.Title"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Cast", ".Other.Title"), 0);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Inferred", ".Panel.Caption"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Inferred", ".Other.Caption"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_inferred_local_reads) {
+    ASSERT_EQ(vb_assert_inferred_local_reads(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_inferred_local_reads_parallel) {
+    ASSERT_EQ(vb_assert_inferred_local_reads(true), 0);
+    PASS();
+}
+
 /* A keyword-escaped enum name is declared and referenced bare:
  * `Errors.FILE_NOT_FOUND` reaches the member of `Enum [Errors]` (review
  * #3402: 47 reads of DDU's Errors enum bound nothing). */
@@ -48396,6 +48459,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_module_global_private_refuses_parallel);
     RUN_TEST(pipeline_vb_untyped_local_shadows_module_global);
     RUN_TEST(pipeline_vb_untyped_local_shadows_module_global_parallel);
+    RUN_TEST(pipeline_vb_inferred_local_reads);
+    RUN_TEST(pipeline_vb_inferred_local_reads_parallel);
     RUN_TEST(pipeline_vb_escaped_enum_binds);
     RUN_TEST(pipeline_vb_escaped_enum_binds_parallel);
     RUN_TEST(pipeline_vb_type_change_declines_repair);

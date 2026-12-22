@@ -1875,19 +1875,36 @@ static char *vb_as_clause_type(CBMArena *a, TSNode as_clause, const char *source
     return ts_node_is_null(ty) ? NULL : vb_strip_type_suffix(cbm_node_text(a, ty, source));
 }
 
-/* The type a variable_declarator binds its name to: its as_clause, else a
- * New-typed initializer (`Dim h = New HelperB()`). */
+/* The type an initializer expression writes out, or NULL: `New HelperB()`,
+ * the casts `TryCast(o, MkvMuxer)` / DirectCast / CType (the receiver path
+ * reads casts the same way), and `New HelperB(1)`, which the grammar reads
+ * as an array creation with bound 1. A real array creation always carries
+ * its braces (`New Integer(4) {}`), so only the brace-less form counts. */
+static char *vb_written_type(CBMArena *a, TSNode init, const char *source) {
+    if (ts_node_is_null(init)) {
+        return NULL;
+    }
+    const char *k = ts_node_type(init);
+    bool ctor_as_array =
+        strcmp(k, "array_creation_expression") == 0 &&
+        ts_node_is_null(ts_node_child_by_field_name(init, TS_FIELD("initializer")));
+    if (!ctor_as_array && strcmp(k, "object_creation_expression") != 0 &&
+        strcmp(k, "cast_expression") != 0) {
+        return NULL;
+    }
+    TSNode ty = ts_node_child_by_field_name(init, TS_FIELD("type"));
+    return ts_node_is_null(ty) ? NULL : vb_strip_type_suffix(cbm_node_text(a, ty, source));
+}
+
+/* The type a variable_declarator binds its name to: its as_clause, else the
+ * type its initializer writes out (`Dim m = TryCast(o, MkvMuxer)`). */
 static char *vb_declarator_type(CBMArena *a, TSNode declarator, const char *source) {
     TSNode as_clause = cbm_find_child_by_kind(declarator, "as_clause");
     if (!ts_node_is_null(as_clause)) {
         return vb_as_clause_type(a, as_clause, source);
     }
-    TSNode init = ts_node_child_by_field_name(declarator, TS_FIELD("initializer"));
-    if (!ts_node_is_null(init) && strcmp(ts_node_type(init), "object_creation_expression") == 0) {
-        TSNode ty = ts_node_child_by_field_name(init, TS_FIELD("type"));
-        return ts_node_is_null(ty) ? NULL : vb_strip_type_suffix(cbm_node_text(a, ty, source));
-    }
-    return NULL;
+    return vb_written_type(a, ts_node_child_by_field_name(declarator, TS_FIELD("initializer")),
+                           source);
 }
 
 /* The first ancestor of `node` whose kind is in `kinds` (a method or class
@@ -2028,6 +2045,17 @@ static void vb_collect_local_bindings(CBMArena *a, TSNode scope, const char *sou
             TSNode nm = ts_node_child_by_field_name(res, TS_FIELD("name"));
             if (!ts_node_is_null(nm)) {
                 char *type = vb_declarator_type(a, res, source);
+                if (type) {
+                    vb_binding_add(a, t, cbm_node_text(a, nm, source), type, false);
+                }
+            }
+        } else if (!ts_node_is_null(res) && strcmp(ts_node_type(res), "binary_expression") == 0) {
+            /* `Using x = New T(...)` without As: the grammar reads the
+             * declaration as the comparison `x = New T(...)`. */
+            TSNode nm = ts_node_child_by_field_name(res, TS_FIELD("left"));
+            if (!ts_node_is_null(nm) && strcmp(ts_node_type(nm), "identifier") == 0) {
+                char *type =
+                    vb_written_type(a, ts_node_child_by_field_name(res, TS_FIELD("right")), source);
                 if (type) {
                     vb_binding_add(a, t, cbm_node_text(a, nm, source), type, false);
                 }

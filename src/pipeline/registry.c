@@ -6911,13 +6911,15 @@ static const char *vb_module_global_type(const cbm_registry_t *r, const char *re
 /* The ownership closure of a receiver extraction left untyped: the
  * receiver-as-type walk first; when the receiver names no type, the
  * module-globals index (`p.SourceFile` with `Public p As New Project` in
- * another file's Module) types it instead (review #3402). Returns the
- * leaf count (0 = nothing known of the receiver). */
+ * another file's Module) types it instead (review #3402), unless the file
+ * declares the receiver without a type (`with_globals` false): that local
+ * shadows any module global of the name, and only the walk answers. Returns
+ * the leaf count (0 = nothing known of the receiver). */
 static int vb_untyped_receiver_closure(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
                                        const char *receiver, const char *caller_class,
-                                       vb_owner_closure_t *c) {
+                                       bool with_globals, vb_owner_closure_t *c) {
     int n = vb_receiver_owner_closure(r, gbuf, receiver, caller_class, c);
-    if (n <= 0 || !receiver) {
+    if (n <= 0 || !receiver || !with_globals) {
         return n;
     }
     /* vb_receiver_owner_closure adds the receiver's own leaf even when
@@ -7310,14 +7312,16 @@ bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *g
         return false;
     }
     vb_owner_closure_t closure;
-    if (receiver_type && receiver_type[0]) {
+    bool declared_untyped = receiver_type && strcmp(receiver_type, VB_UNTYPED_MARK) == 0;
+    if (receiver_type && receiver_type[0] && !declared_untyped) {
         /* Typed receiver evidence decides ownership directly (review #3402):
          * `npu.ChildDevices` with `Dim npu As X` owns X's members, and an
          * unreadable chain or external receiver owns nothing. */
         if (vb_typed_receiver_closure(r, receiver_type, &closure) == 0) {
             return false;
         }
-    } else if (vb_untyped_receiver_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
+    } else if (vb_untyped_receiver_closure(r, gbuf, receiver, caller_class, !declared_untyped,
+                                           &closure) == 0) {
         return false;
     }
     if (closure.truncated) {
@@ -7345,7 +7349,11 @@ cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, con
         return empty_result();
     }
     vb_owner_closure_t closure;
-    if (receiver_type && receiver_type[0]) {
+    /* A receiver the file declares without a type ("<untyped>") is no
+     * typed evidence: it takes the untyped walk, minus the module globals
+     * its declaration shadows. */
+    bool declared_untyped = receiver_type && strcmp(receiver_type, VB_UNTYPED_MARK) == 0;
+    if (receiver_type && receiver_type[0] && !declared_untyped) {
         /* The receiver's declared type decides (review #3402: a Field read
          * through a typed receiver, `npu.ChildDevices` with `Dim npu As X`,
          * is a real edge onto X's member). A typed receiver that names
@@ -7353,7 +7361,8 @@ cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, con
         if (vb_typed_receiver_closure(r, receiver_type, &closure) == 0) {
             return empty_result();
         }
-    } else if (vb_untyped_receiver_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
+    } else if (vb_untyped_receiver_closure(r, gbuf, receiver, caller_class, !declared_untyped,
+                                           &closure) == 0) {
         return empty_result();
     }
     const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(ref_name));
