@@ -187,6 +187,25 @@ TEST(log_text_sanitizes_control_chars) {
     PASS();
 }
 
+TEST(log_records_carry_timestamp) {
+    sink_buf[0] = '\0';
+    cbm_log_set_level(CBM_LOG_DEBUG);
+    cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
+    cbm_log_set_sink_ex(test_log_sink, CBM_LOG_SINK_REPLACE);
+    cbm_log_info("ts.text", "key", "val");
+    bool text_ok = cbm_str_contains_raw(sink_buf, " ts=");
+    sink_buf[0] = '\0';
+    cbm_log_set_format(CBM_LOG_FORMAT_JSON);
+    cbm_log_info("ts.json", "key", "val");
+    bool json_ok = cbm_str_contains_raw(sink_buf, "\"ts\":");
+    cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
+    cbm_log_set_sink(NULL);
+    cbm_log_set_level(CBM_LOG_INFO);
+    ASSERT(text_ok);
+    ASSERT(json_ok);
+    PASS();
+}
+
 TEST(log_sink_tee_keeps_stderr) {
     sink_buf[0] = '\0';
     cbm_log_set_level(CBM_LOG_DEBUG);
@@ -207,7 +226,8 @@ TEST(log_operational_helpers) {
     cbm_log_set_level(CBM_LOG_DEBUG);
     cbm_log_set_format(CBM_LOG_FORMAT_TEXT);
     capture_start();
-    cbm_log_mcp_request("tools/call", "search_graph", false, 1250);
+    cbm_log_mcp_request("tools/call", "search_graph", false, 1250000, 1000000, 250000, false,
+                        false, NULL, NULL);
     cbm_log_http_request("graph_ui", "GET", "/api/layout", 200, 7, 0, 42);
     const char *output = capture_end();
     cbm_log_set_level(CBM_LOG_INFO);
@@ -216,10 +236,27 @@ TEST(log_operational_helpers) {
     ASSERT(cbm_str_contains_raw(output, "protocol=jsonrpc"));
     ASSERT(cbm_str_contains_raw(output, "method=tools/call"));
     ASSERT(cbm_str_contains_raw(output, "tool=search_graph"));
+    ASSERT(cbm_str_contains_raw(output, "handler_duration_ms=1000"));
+    ASSERT(cbm_str_contains_raw(output, "response_serialization_ms=250"));
+    ASSERT(cbm_str_contains_raw(output, "cancelled=false"));
+    ASSERT(cbm_str_contains_raw(output, "timed_out=false"));
     ASSERT(cbm_str_contains_raw(output, "msg=http.request"));
     ASSERT(cbm_str_contains_raw(output, "method=GET"));
     ASSERT(cbm_str_contains_raw(output, "path=/api/layout"));
     ASSERT(cbm_str_contains_raw(output, "status=200"));
+
+    /* A request that hit its deadline reports status=timeout, even though the
+     * tool result itself is an error. */
+    cbm_log_set_level(CBM_LOG_DEBUG);
+    capture_start();
+    cbm_log_mcp_request("tools/call", "search_code", true, 2000000, 2000000, 0, false, true, NULL,
+                        NULL);
+    output = capture_end();
+    cbm_log_set_level(CBM_LOG_INFO);
+
+    ASSERT(cbm_str_contains_raw(output, "msg=mcp.request"));
+    ASSERT(cbm_str_contains_raw(output, "status=timeout"));
+    ASSERT(cbm_str_contains_raw(output, "timed_out=true"));
     PASS();
 }
 
@@ -334,6 +371,7 @@ SUITE(log) {
     RUN_TEST(log_json_output);
     RUN_TEST(log_text_sanitizes_control_chars);
     RUN_TEST(log_sink_tee_keeps_stderr);
+    RUN_TEST(log_records_carry_timestamp);
     RUN_TEST(log_operational_helpers);
     RUN_TEST(log_format_from_env);
     RUN_TEST(log_format_unset_keeps_current);

@@ -602,6 +602,201 @@ TEST(config_toml_legacy_remove_adopts_owned_env_vars_only) {
     PASS();
 }
 
+/* #2873: Codex writes a per-tool approval table under the server table it
+ * rewrote. The plain legacy cleanup (Grok's too) leaves such an entry alone:
+ * a sub-table makes it foreign, wherever it stands. The Codex cleanup counts
+ * the approvals directly below the entry as part of it: they go with it, or
+ * are wrapped with it in a marker pair on install; any other sub-table keeps
+ * the entry foreign and the file untouched. */
+TEST(config_toml_legacy_tool_approval_tables_issue2873) {
+    char dir[CTE_PATH_CAP];
+    char path[CTE_PATH_CAP];
+    char actual[CTE_FILE_CAP];
+    const char *table = "mcp_servers.codebase-memory-mcp";
+    const char *approved = "theme = \"dark\"\n"
+                           "[mcp_servers.codebase-memory-mcp]\n"
+                           "command = 'C:\\cbm\\codebase-memory-mcp.exe'\n"
+                           "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n"
+                           "\n"
+                           "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                           "approval_mode = \"approve\"\n";
+    ASSERT_EQ(cte_fixture(dir, sizeof(dir), path, sizeof(path)), 0);
+
+    ASSERT_EQ(th_write_file(path, approved), 0);
+    ASSERT_EQ(cbm_toml_remove_legacy_table(path, table, CTE_BEGIN, CTE_END), 1);
+    ASSERT_EQ(cte_read(path, actual, sizeof(actual)), 0);
+    ASSERT_STR_EQ(actual, approved);
+
+    ASSERT_EQ(cbm_toml_adopt_legacy_table(path, table, CTE_BEGIN, CTE_END, 0), 0);
+    ASSERT_EQ(cte_read(path, actual, sizeof(actual)), 0);
+    ASSERT_STR_EQ(actual, "theme = \"dark\"\n");
+
+    ASSERT_EQ(th_write_file(path, approved), 0);
+    ASSERT_EQ(cbm_toml_adopt_legacy_table(path, table, CTE_BEGIN, CTE_END, 1), 0);
+    ASSERT_EQ(cte_read(path, actual, sizeof(actual)), 0);
+    ASSERT_STR_EQ(actual, "theme = \"dark\"\n"
+                          "# BEGIN codebase-memory-mcp\n"
+                          "[mcp_servers.codebase-memory-mcp]\n"
+                          "command = 'C:\\cbm\\codebase-memory-mcp.exe'\n"
+                          "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n"
+                          "\n"
+                          "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                          "approval_mode = \"approve\"\n"
+                          "# END codebase-memory-mcp\n");
+
+    /* F1: the approvals first, a foreign sub-table after them. */
+    const char *foreign = "[mcp_servers.codebase-memory-mcp]\n"
+                          "command = 'C:\\cbm\\codebase-memory-mcp.exe'\n"
+                          "env_vars = [\"CBM_CACHE_DIR\"]\n"
+                          "\n"
+                          "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                          "approval_mode = \"approve\"\n"
+                          "\n"
+                          "[mcp_servers.codebase-memory-mcp.env]\n"
+                          "KEEP = \"1\"\n";
+    ASSERT_EQ(th_write_file(path, foreign), 0);
+    ASSERT_EQ(cbm_toml_adopt_legacy_table(path, table, CTE_BEGIN, CTE_END, 1), 1);
+    ASSERT_EQ(cbm_toml_adopt_legacy_table(path, table, CTE_BEGIN, CTE_END, 0), 1);
+    ASSERT_EQ(cte_read(path, actual, sizeof(actual)), 0);
+    ASSERT_STR_EQ(actual, foreign);
+
+    /* A sub-table of the entry further down, behind another table. */
+    const char *later = "[mcp_servers.codebase-memory-mcp]\n"
+                        "command = 'C:\\cbm\\codebase-memory-mcp.exe'\n"
+                        "[mcp_servers.other]\n"
+                        "command = \"other\"\n"
+                        "[mcp_servers.codebase-memory-mcp.env]\n"
+                        "KEEP = \"1\"\n";
+    ASSERT_EQ(th_write_file(path, later), 0);
+    ASSERT_EQ(cbm_toml_remove_legacy_table(path, table, CTE_BEGIN, CTE_END), 1);
+    ASSERT_EQ(cte_read(path, actual, sizeof(actual)), 0);
+    ASSERT_STR_EQ(actual, later);
+
+    /* T1: a table that is no sub-table of the entry ends its run: only the
+     * entry and its approvals are wrapped (the blank line before the next
+     * header is part of the span), the other table stays after the end marker. */
+    ASSERT_EQ(th_write_file(path, "[mcp_servers.codebase-memory-mcp]\n"
+                                  "command = 'C:\\cbm\\codebase-memory-mcp.exe'\n"
+                                  "env_vars = [\"CBM_CACHE_DIR\"]\n"
+                                  "\n"
+                                  "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                                  "approval_mode = \"approve\"\n"
+                                  "\n"
+                                  "[mcp_servers.other]\n"
+                                  "command = \"other\"\n"),
+              0);
+    ASSERT_EQ(cbm_toml_adopt_legacy_table(path, table, CTE_BEGIN, CTE_END, 1), 0);
+    ASSERT_EQ(cte_read(path, actual, sizeof(actual)), 0);
+    ASSERT_STR_EQ(actual, "# BEGIN codebase-memory-mcp\n"
+                          "[mcp_servers.codebase-memory-mcp]\n"
+                          "command = 'C:\\cbm\\codebase-memory-mcp.exe'\n"
+                          "env_vars = [\"CBM_CACHE_DIR\"]\n"
+                          "\n"
+                          "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                          "approval_mode = \"approve\"\n"
+                          "\n"
+                          "# END codebase-memory-mcp\n"
+                          "[mcp_servers.other]\n"
+                          "command = \"other\"\n");
+
+    /* T2: a sub-table written BEFORE the entry makes it foreign too. */
+    const char *before = "[mcp_servers.codebase-memory-mcp.env]\n"
+                         "KEEP = \"1\"\n"
+                         "[mcp_servers.codebase-memory-mcp]\n"
+                         "command = 'C:\\cbm\\codebase-memory-mcp.exe'\n";
+    ASSERT_EQ(th_write_file(path, before), 0);
+    ASSERT_EQ(cbm_toml_adopt_legacy_table(path, table, CTE_BEGIN, CTE_END, 1), 1);
+    ASSERT_EQ(cbm_toml_remove_legacy_table(path, table, CTE_BEGIN, CTE_END), 1);
+    ASSERT_EQ(cte_read(path, actual, sizeof(actual)), 0);
+    ASSERT_STR_EQ(actual, before);
+
+    /* T3: a CRLF file keeps its line endings on both new markers. */
+    ASSERT_EQ(th_write_file(path, "theme = \"dark\"\r\n"
+                                  "[mcp_servers.codebase-memory-mcp]\r\n"
+                                  "command = 'C:\\cbm\\codebase-memory-mcp.exe'\r\n"
+                                  "\r\n"
+                                  "[mcp_servers.codebase-memory-mcp.tools.search_graph]\r\n"
+                                  "approval_mode = \"approve\"\r\n"),
+              0);
+    ASSERT_EQ(cbm_toml_adopt_legacy_table(path, table, CTE_BEGIN, CTE_END, 1), 0);
+    ASSERT_EQ(cte_read(path, actual, sizeof(actual)), 0);
+    ASSERT_STR_EQ(actual, "theme = \"dark\"\r\n"
+                          "# BEGIN codebase-memory-mcp\r\n"
+                          "[mcp_servers.codebase-memory-mcp]\r\n"
+                          "command = 'C:\\cbm\\codebase-memory-mcp.exe'\r\n"
+                          "\r\n"
+                          "[mcp_servers.codebase-memory-mcp.tools.search_graph]\r\n"
+                          "approval_mode = \"approve\"\r\n"
+                          "# END codebase-memory-mcp\r\n");
+
+    /* T4: approvals at the end of a file without a final newline: exactly one
+     * newline goes in before the end marker. */
+    ASSERT_EQ(th_write_file(path, "[mcp_servers.codebase-memory-mcp]\n"
+                                  "command = 'C:\\cbm\\codebase-memory-mcp.exe'\n"
+                                  "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                                  "approval_mode = \"approve\""),
+              0);
+    ASSERT_EQ(cbm_toml_adopt_legacy_table(path, table, CTE_BEGIN, CTE_END, 1), 0);
+    ASSERT_EQ(cte_read(path, actual, sizeof(actual)), 0);
+    ASSERT_STR_EQ(actual, "# BEGIN codebase-memory-mcp\n"
+                          "[mcp_servers.codebase-memory-mcp]\n"
+                          "command = 'C:\\cbm\\codebase-memory-mcp.exe'\n"
+                          "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                          "approval_mode = \"approve\"\n"
+                          "# END codebase-memory-mcp\n");
+
+    /* T5 (#1720 + #2873): Codex dropped our begin marker and left the end
+     * marker below the approvals. The stray line goes, and the pair is made
+     * anew around the entry and its approvals in the same write. */
+    ASSERT_EQ(th_write_file(path, "theme = \"dark\"\n"
+                                  "[mcp_servers.codebase-memory-mcp]\n"
+                                  "command = 'C:\\cbm\\codebase-memory-mcp.exe'\n"
+                                  "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n"
+                                  "\n"
+                                  "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                                  "approval_mode = \"approve\"\n"
+                                  "# END codebase-memory-mcp\n"),
+              0);
+    ASSERT_EQ(cbm_toml_adopt_legacy_table(path, table, CTE_BEGIN, CTE_END, 1), 0);
+    ASSERT_EQ(cte_read(path, actual, sizeof(actual)), 0);
+    ASSERT_STR_EQ(actual, "theme = \"dark\"\n"
+                          "# BEGIN codebase-memory-mcp\n"
+                          "[mcp_servers.codebase-memory-mcp]\n"
+                          "command = 'C:\\cbm\\codebase-memory-mcp.exe'\n"
+                          "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n"
+                          "\n"
+                          "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                          "approval_mode = \"approve\"\n"
+                          "# END codebase-memory-mcp\n");
+    th_cleanup(dir);
+    PASS();
+}
+
+/* #2873 (F3): the managed upsert itself still refuses an approval table of
+ * our entry that stands OUTSIDE the markers; only the legacy adoption moves
+ * such tables inside. The file is left byte-identical. */
+TEST(config_toml_upsert_refuses_tool_approval_outside_markers_issue2873) {
+    char dir[CTE_PATH_CAP];
+    char path[CTE_PATH_CAP];
+    char actual[CTE_FILE_CAP];
+    const char *outside = "[mcp_servers.codebase-memory-mcp.tools.x]\n"
+                          "approval_mode = \"approve\"\n"
+                          "# BEGIN codebase-memory-mcp\n"
+                          "[mcp_servers.codebase-memory-mcp]\n"
+                          "command = \"/old/codebase-memory-mcp\"\n"
+                          "# END codebase-memory-mcp\n";
+    ASSERT_EQ(cte_fixture(dir, sizeof(dir), path, sizeof(path)), 0);
+    ASSERT_EQ(th_write_file(path, outside), 0);
+    ASSERT_EQ(cbm_toml_upsert_managed_block(path, CTE_BEGIN, CTE_END,
+                                            "[mcp_servers.codebase-memory-mcp]\n"
+                                            "command = \"/new/codebase-memory-mcp\"\n"),
+              -1);
+    ASSERT_EQ(cte_read(path, actual, sizeof(actual)), 0);
+    ASSERT_STR_EQ(actual, outside);
+    th_cleanup(dir);
+    PASS();
+}
+
 TEST(config_toml_vibe_non_array_and_dotted_conflicts_fail_closed) {
     char dir[CTE_PATH_CAP];
     char path[CTE_PATH_CAP];
@@ -1993,4 +2188,6 @@ SUITE(config_toml_edit) {
     RUN_TEST(config_toml_codex_preserves_bom_crlf_and_foreign_aot);
     RUN_TEST(config_toml_legacy_remove_reports_foreign_table_without_mutation);
     RUN_TEST(config_toml_legacy_remove_adopts_owned_env_vars_only);
+    RUN_TEST(config_toml_legacy_tool_approval_tables_issue2873);
+    RUN_TEST(config_toml_upsert_refuses_tool_approval_outside_markers_issue2873);
 }

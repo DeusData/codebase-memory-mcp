@@ -620,6 +620,22 @@ TEST(adr_store_and_retrieve) {
     PASS();
 }
 
+TEST(adr_restore_from_graph_if_absent_memory_is_noop) {
+    /* A :memory: store keeps ADRs in the graph DB, so restore-if-absent is a
+     * well-formed no-op (returns OK) and leaves an existing ADR untouched. */
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "test", "/tmp/test"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_adr_store(s, "test", "v1"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_adr_restore_from_graph_if_absent(s), CBM_STORE_OK);
+    cbm_adr_t adr;
+    ASSERT_EQ(cbm_store_adr_get(s, "test", &adr), CBM_STORE_OK);
+    ASSERT_STR_EQ(adr.content, "v1");
+    cbm_store_adr_free(&adr);
+    cbm_store_close(s);
+    PASS();
+}
+
 TEST(adr_upsert) {
     cbm_store_t *s = cbm_store_open_memory();
     ASSERT_NOT_NULL(s);
@@ -1320,6 +1336,70 @@ TEST(adr_splice_is_idempotent) {
     PASS();
 }
 
+/* Populating an empty section must preserve the next heading on retries (#3280). */
+TEST(adr_splice_empty_section_preserves_next_heading) {
+    const char *docs[] = {
+        "Intro.\n\n## STACK\n## ARCHITECTURE\nLayered.\n",
+        "Intro.\r\n\r\n## STACK\r\n## ARCHITECTURE\r\nLayered.\r\n",
+    };
+    const char *expected[] = {
+        "Intro.\n\n## STACK\nPython 3.12\n## ARCHITECTURE\nLayered.\n",
+        "Intro.\r\n\r\n## STACK\r\nPython 3.12\r\n## ARCHITECTURE\r\nLayered.\r\n",
+    };
+    for (size_t i = 0; i < sizeof(docs) / sizeof(docs[0]); i++) {
+        CHECK_SPLICE(docs[i], "STACK", "Python 3.12\n", expected[i]);
+        CHECK_SPLICE(expected[i], "STACK", "Python 3.12\n", expected[i]);
+        CHECK_SPLICE(docs[i], "STACK", "", docs[i]);
+    }
+    CHECK_SPLICE("## STACK\n", "STACK", "Python 3.12", "## STACK\nPython 3.12");
+    PASS();
+}
+
+/* Populating an EOF heading that has no trailing newline must start the body
+ * on a new line rather than fusing it onto the heading line. */
+TEST(adr_splice_eof_heading_without_trailing_newline) {
+    /* LF and CRLF EOF headings without a trailing newline, plus idempotency. */
+    CHECK_SPLICE("## A\n## B", "B", "x", "## A\n## B\nx");
+    CHECK_SPLICE("## A\n## B\nx", "B", "x", "## A\n## B\nx");
+    CHECK_SPLICE("## A\r\n## B", "B", "x\r\n", "## A\r\n## B\r\nx");
+    CHECK_SPLICE("## A\r\n## B\r\nx", "B", "x\r\n", "## A\r\n## B\r\nx");
+
+    /* Single-heading document with no newline at all. */
+    CHECK_SPLICE("## B", "B", "x", "## B\nx");
+    CHECK_SPLICE("## B\nx", "B", "x", "## B\nx");
+
+    /* Trailing spaces on the EOF heading survive untouched and round-trip. */
+    CHECK_SPLICE("## A\n## B   ", "B", "x", "## A\n## B   \nx");
+    CHECK_SPLICE("## A\n## B   \nx", "B", "x", "## A\n## B   \nx");
+
+    /* A bare CR at EOF does not terminate a line for the LF-based scanner,
+     * and completing it in a CRLF document must not emit a doubled CR. */
+    CHECK_SPLICE("## B\r", "B", "x", "## B\r\nx");
+    CHECK_SPLICE("## B\r\nx", "B", "x", "## B\r\nx");
+    CHECK_SPLICE("## A\r\n## B\r", "B", "x", "## A\r\n## B\r\nx");
+    CHECK_SPLICE("## A\r\n## B\r\nx", "B", "x", "## A\r\n## B\r\nx");
+
+    /* Mixed line endings follow dominant EOL (LF on tie). */
+    CHECK_SPLICE("## A\r\nFoo\r\n## B\n## C", "C", "x", "## A\r\nFoo\r\n## B\n## C\r\nx");
+    CHECK_SPLICE("## A\r\n## B\n## C", "C", "x", "## A\r\n## B\n## C\nx");
+
+    /* Empty (or break-only) replacement body must not inject a stray newline. */
+    CHECK_SPLICE("## A\n## B", "B", "", "## A\n## B");
+    CHECK_SPLICE("## A\r\n## B", "B", "", "## A\r\n## B");
+    CHECK_SPLICE("## B", "B", "", "## B");
+    CHECK_SPLICE("## A\n## B", "B", "\n", "## A\n## B");
+
+    /* Controls: EOF heading WITH trailing newline must not double-break. */
+    CHECK_SPLICE("## A\n## B\n", "B", "x", "## A\n## B\nx");
+    CHECK_SPLICE("## A\r\n## B\r\n", "B", "x", "## A\r\n## B\r\nx");
+    CHECK_SPLICE("## A\n## B\n", "B", "", "## A\n## B\n");
+
+    /* Controls: middle empty heading (#3284) remains unchanged. */
+    CHECK_SPLICE("## A\n## B\n## C\n", "B", "x", "## A\n## B\nx\n## C\n");
+    CHECK_SPLICE("## A\n## B", "A", "x", "## A\nx\n## B");
+    PASS();
+}
+
 /* Names match exactly, including case: folding them would silently merge two
  * blocks the author chose to keep apart. */
 TEST(adr_splice_matches_case_exactly) {
@@ -1369,6 +1449,126 @@ TEST(adr_validate_keys_empty) {
     PASS();
 }
 
+/* ── cbm_store_fetch_call_edges / cbm_store_free_call_edges tests ─ */
+
+TEST(fetch_call_edges_basic) {
+    cbm_store_t *s = setup_arch_test_store();
+    ASSERT_NOT_NULL(s);
+
+    int64_t *src = NULL;
+    int64_t *tgt = NULL;
+    int count = 0;
+    bool truncated = true;
+    ASSERT_EQ(cbm_store_fetch_call_edges(s, "test", 100, &src, &tgt, &count, &truncated),
+              CBM_STORE_OK);
+    /* setup_arch_test_store() wires 5 CALLS edges among Function nodes. */
+    ASSERT_EQ(count, 5);
+    ASSERT_FALSE(truncated);
+    ASSERT_NOT_NULL(src);
+    ASSERT_NOT_NULL(tgt);
+
+    cbm_store_free_call_edges(src, tgt);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(fetch_call_edges_truncated) {
+    cbm_store_t *s = setup_arch_test_store();
+    ASSERT_NOT_NULL(s);
+
+    int64_t *src = NULL;
+    int64_t *tgt = NULL;
+    int count = 0;
+    bool truncated = false;
+    /* Only 5 CALLS edges exist; capping at 2 must set truncated. */
+    ASSERT_EQ(cbm_store_fetch_call_edges(s, "test", 2, &src, &tgt, &count, &truncated),
+              CBM_STORE_OK);
+    ASSERT_EQ(count, 2);
+    ASSERT_TRUE(truncated);
+
+    cbm_store_free_call_edges(src, tgt);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(fetch_call_edges_empty_project) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    cbm_store_upsert_project(s, "empty", "/tmp/empty");
+
+    int64_t *src = NULL;
+    int64_t *tgt = NULL;
+    int count = 0;
+    bool truncated = true;
+    ASSERT_EQ(cbm_store_fetch_call_edges(s, "empty", 100, &src, &tgt, &count, &truncated),
+              CBM_STORE_OK);
+    ASSERT_EQ(count, 0);
+    ASSERT_FALSE(truncated);
+
+    /* cbm_store_free_call_edges(NULL, NULL) must not crash. */
+    cbm_store_free_call_edges(src, tgt);
+    cbm_store_close(s);
+    PASS();
+}
+
+/* The two arrays cbm_store_fetch_call_edges hands out are memory-core blocks of
+ * the STORE class, and cbm_store_free_call_edges is what takes them back. Both
+ * halves are measured: the fetch adds exactly the two arrays and the paired free
+ * removes exactly those, so a raw allocation on either side fails. Thirty-six
+ * edges outgrow the initial capacity of 16, so the growth path is covered too. */
+TEST(fetch_call_edges_memory_core_ownership) {
+    enum { FN = 37 };
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    cbm_store_upsert_project(s, "grow", "/tmp/grow");
+    int64_t ids[FN];
+    for (int i = 0; i < FN; i++) {
+        char name[32];
+        char qn[64];
+        snprintf(name, sizeof(name), "f%d", i);
+        snprintf(qn, sizeof(qn), "grow.pkg.f%d", i);
+        cbm_node_t n = {.project = "grow",
+                        .label = "Function",
+                        .name = name,
+                        .qualified_name = qn,
+                        .file_path = "pkg/f.go"};
+        ids[i] = cbm_store_upsert_node(s, &n);
+        ASSERT_TRUE(ids[i] > 0);
+    }
+    for (int i = 0; i + 1 < FN; i++) {
+        cbm_edge_t e = {
+            .project = "grow", .source_id = ids[i], .target_id = ids[i + 1], .type = "CALLS"};
+        ASSERT_TRUE(cbm_store_insert_edge(s, &e) > 0);
+    }
+
+    size_t bytes = cbm_mem_class_live_bytes(CBM_MEM_CLASS_STORE);
+    size_t blocks = cbm_mem_class_live_blocks(CBM_MEM_CLASS_STORE);
+    int64_t *src = NULL;
+    int64_t *tgt = NULL;
+    int count = 0;
+    bool truncated = true;
+    ASSERT_EQ(cbm_store_fetch_call_edges(s, "grow", 100, &src, &tgt, &count, &truncated),
+              CBM_STORE_OK);
+    ASSERT_EQ(count, FN - 1);
+    ASSERT_FALSE(truncated);
+    ASSERT_NOT_NULL(src);
+    ASSERT_NOT_NULL(tgt);
+    /* Ordered by (source_id, target_id): growth kept every pair in place. */
+    ASSERT_EQ(src[0], ids[0]);
+    ASSERT_EQ(tgt[0], ids[1]);
+    ASSERT_EQ(src[FN - 2], ids[FN - 2]);
+    ASSERT_EQ(tgt[FN - 2], ids[FN - 1]);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_STORE), blocks + 2);
+    ASSERT_TRUE(cbm_mem_class_live_bytes(CBM_MEM_CLASS_STORE) >=
+                bytes + 2 * (size_t)count * sizeof(int64_t));
+
+    cbm_store_free_call_edges(src, tgt);
+    ASSERT_EQ(cbm_mem_class_live_bytes(CBM_MEM_CLASS_STORE), bytes);
+    ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_STORE), blocks);
+    cbm_store_close(s);
+    PASS();
+}
+
 /* ── Louvain tests ──────────────────────────────────────────────── */
 
 TEST(louvain_basic) {
@@ -1394,7 +1594,7 @@ TEST(louvain_basic) {
     /* Triangle and pair different */
     ASSERT_TRUE(comm[1] != comm[4]);
 
-    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    cbm_leiden_free(result);
     PASS();
 }
 
@@ -1403,7 +1603,7 @@ TEST(louvain_empty) {
     int count = 0;
     ASSERT_EQ(cbm_louvain(NULL, 0, NULL, 0, &result, &count), CBM_STORE_OK);
     ASSERT_EQ(count, 0);
-    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    cbm_leiden_free(result);
     PASS();
 }
 
@@ -1414,7 +1614,7 @@ TEST(louvain_single_node) {
     ASSERT_EQ(cbm_louvain(nodes, 1, NULL, 0, &result, &count), CBM_STORE_OK);
     ASSERT_EQ(count, 1);
     ASSERT_EQ(result[0].node_id, 42);
-    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    cbm_leiden_free(result);
     PASS();
 }
 
@@ -1477,7 +1677,7 @@ TEST(louvain_converges) {
     }
     ASSERT_TRUE(same_count >= 8);
 
-    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    cbm_leiden_free(result);
     PASS();
 }
 
@@ -1502,7 +1702,8 @@ TEST(leiden_result_memory_core_ownership) {
             ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER), blocks + 1);
             ASSERT_TRUE(cbm_mem_class_live_bytes(CBM_MEM_CLASS_OTHER) >=
                         bytes + 3 * sizeof(*result));
-            cbm_free(CBM_MEM_CLASS_OTHER, result);
+            /* Released through the exported pair, the way an FFI caller must. */
+            cbm_leiden_free(result);
             ASSERT_EQ(cbm_mem_class_live_bytes(CBM_MEM_CLASS_OTHER), bytes);
             ASSERT_EQ(cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER), blocks);
         }
@@ -1649,7 +1850,7 @@ TEST(leiden_multilevel_collapses_noise) {
         }
         ASSERT_TRUE(same >= SZ - 1);
     }
-    cbm_free(CBM_MEM_CLASS_OTHER, result);
+    cbm_leiden_free(result);
     PASS();
 }
 
@@ -1681,8 +1882,8 @@ TEST(leiden_resolution_controls_granularity) {
     ASSERT_TRUE(n_hi > n_lo);
     ASSERT_TRUE(leiden_all_communities_connected(lo, N, edges, ne));
     ASSERT_TRUE(leiden_all_communities_connected(hi, N, edges, ne));
-    cbm_free(CBM_MEM_CLASS_OTHER, lo);
-    cbm_free(CBM_MEM_CLASS_OTHER, hi);
+    cbm_leiden_free(lo);
+    cbm_leiden_free(hi);
     PASS();
 }
 
@@ -1912,6 +2113,7 @@ SUITE(store_arch) {
     /* ADR */
     RUN_TEST(adr_store_and_retrieve);
     RUN_TEST(adr_upsert);
+    RUN_TEST(adr_restore_from_graph_if_absent_memory_is_noop);
     RUN_TEST(adr_delete);
     RUN_TEST(adr_delete_not_found);
     RUN_TEST(doc_candidates_replace_and_get);
@@ -1943,10 +2145,18 @@ SUITE(store_arch) {
     RUN_TEST(adr_splice_matches_headings_across_line_endings);
     RUN_TEST(adr_splice_appends_arbitrary_heading);
     RUN_TEST(adr_splice_is_idempotent);
+    RUN_TEST(adr_splice_empty_section_preserves_next_heading);
+    RUN_TEST(adr_splice_eof_heading_without_trailing_newline);
     RUN_TEST(adr_splice_matches_case_exactly);
     RUN_TEST(adr_splice_ignores_heading_inside_fence);
     RUN_TEST(adr_splice_refuses_unterminated_fence);
     RUN_TEST(adr_validate_keys_empty);
+
+    /* Call-edge fetch / free */
+    RUN_TEST(fetch_call_edges_basic);
+    RUN_TEST(fetch_call_edges_truncated);
+    RUN_TEST(fetch_call_edges_empty_project);
+    RUN_TEST(fetch_call_edges_memory_core_ownership);
 
     /* Louvain */
     RUN_TEST(louvain_basic);

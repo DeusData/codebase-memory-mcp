@@ -10,11 +10,10 @@ enum {
     ART_DIR_PERMS = 0755,
     ART_ZSTD_FAST = 3,
     ART_ZSTD_BEST = 9,
-    ART_RATIO_SCALE = 10,        /* multiply ratio by 10 for integer logging */
-    ART_NUL = 1,                 /* NUL terminator byte */
-    ART_NS_PER_SEC = 1000000000, /* nanoseconds per second (mtime_ns helper) */
-    ART_OID_SHA1_LEN = 40,       /* hex length of a SHA-1 git object id */
-    ART_OID_SHA256_LEN = 64,     /* hex length of a SHA-256 git object id */
+    ART_RATIO_SCALE = 10,    /* multiply ratio by 10 for integer logging */
+    ART_NUL = 1,             /* NUL terminator byte */
+    ART_OID_SHA1_LEN = 40,   /* hex length of a SHA-1 git object id */
+    ART_OID_SHA256_LEN = 64, /* hex length of a SHA-256 git object id */
 };
 #define ART_BYTES_PER_MB ((size_t)1024 * 1024)
 
@@ -45,13 +44,8 @@ enum {
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#ifdef _WIN32
-#include <windows.h>
-#include "foundation/win_utf8.h" /* cbm_path_to_wide */
-#endif
 
 /* ── Helpers ──────────────────────────────────────────────────────── */
 
@@ -314,65 +308,6 @@ static bool is_hex_oid(const char *s) {
     return true;
 }
 
-/* Portable mtime in nanoseconds. MUST stay bit-identical to
- * pipeline_incremental.c's stat_mtime_ns: that is the function the incremental
- * classifier compares a restamped row against, and a differing encoding would
- * make every restamped row look changed. */
-static int64_t art_stat_mtime_ns(const struct stat *st) {
-#ifdef __APPLE__
-    return ((int64_t)st->st_mtimespec.tv_sec * ART_NS_PER_SEC) + (int64_t)st->st_mtimespec.tv_nsec;
-#elif defined(_WIN32)
-    return (int64_t)st->st_mtime * ART_NS_PER_SEC;
-#else
-    return ((int64_t)st->st_mtim.tv_sec * ART_NS_PER_SEC) + (int64_t)st->st_mtim.tv_nsec;
-#endif
-}
-
-/* Stat a path, refusing symlinks. Returns 0 on success, CBM_NOT_FOUND to skip.
- * Mirrors discover.c's safe_stat / pass_pkgmap.c's pkgmap_safe_stat.
- *
- * Symlinks are refused rather than followed because git tracks a symlink's
- * LINK TEXT, not its target's content: "unchanged" from git means the link
- * still points at the same name, which says nothing about the bytes the
- * indexer would actually parse. Following it would stamp the target's mtime
- * into the row and let a changed target read as unchanged. Discovery already
- * skips symlinks (discover.c safe_stat), so in practice no such row exists —
- * this keeps the invariant true even if that ever changes.
- *
- * On Windows the wide stat also keeps non-ASCII repo paths off the ANSI CRT
- * (the cbm_fopen rule applied to stat). */
-static int reconcile_stat_no_symlink(const char *abs_path, struct stat *st) {
-#ifdef _WIN32
-    wchar_t *wpath = cbm_path_to_wide(abs_path);
-    if (!wpath) {
-        return CBM_NOT_FOUND;
-    }
-    DWORD attr = GetFileAttributesW(wpath);
-    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        free(wpath);
-        return CBM_NOT_FOUND; /* junction / symlink — same escape hatch */
-    }
-    struct _stat64 wst;
-    int ret = _wstat64(wpath, &wst);
-    free(wpath);
-    if (ret != 0) {
-        return CBM_NOT_FOUND;
-    }
-    st->st_mode = wst.st_mode;
-    st->st_size = wst.st_size;
-    st->st_mtime = wst.st_mtime;
-    return 0;
-#else
-    if (lstat(abs_path, st) != 0) {
-        return CBM_NOT_FOUND;
-    }
-    if (S_ISLNK(st->st_mode)) {
-        return CBM_NOT_FOUND;
-    }
-    return 0;
-#endif
-}
-
 /* Build `git -C "<repo>" <args> 2><null>` with a shell-validated repo path.
  * repo_path is the only untrusted component; args is a trusted literal or a
  * hex-validated commit string (never arbitrary data). Returns false on
@@ -539,9 +474,9 @@ static bool reconcile_is_synthetic_row(const char *rel_path) {
  * like: same function on both sides, no encoding to keep in sync.
  *
  * cbm_path_info_utf8 reports symlinks/reparse points rather than following
- * them, so the is_symlink/is_regular guard below preserves exactly the
- * refusal reconcile_stat_no_symlink provides (git tracks a symlink's link
- * text, not its target's bytes). */
+ * them, so the is_symlink/is_regular guard below refuses symlinks and
+ * non-regular paths (git tracks a symlink's link text, not its target's
+ * bytes). */
 static bool db_hashes_match_disk(const char *repo_path, const char *db_path, const char *project,
                                  char *detail, size_t detail_sz) {
     snprintf(detail, detail_sz, "store_unreadable");
@@ -884,13 +819,54 @@ static void artifact_snapshot_tmp_close(artifact_snapshot_tmp_t *tmp) {
     tmp->dir[0] = '\0';
 }
 
+/* Make the snapshot's project_summaries carry exactly the current ADR — and
+ * nothing stale. ADRs now live in the "<db>.adr.db" sidecar, but a legacy
+ * pre-sidecar row can still linger in the graph DB and gets copied into the
+ * snapshot by VACUUM INTO; incremental/closure-repair clones keep carrying it.
+ * So ALWAYS clear project_summaries first, then insert only when an ADR is
+ * present (`adr` is NULL when the sidecar has none). Otherwise a no-ADR export
+ * would ship the stale row and a teammate's import would restore a decision
+ * record that was deleted. Best-effort: on any failure the artifact simply
+ * omits the ADR, as before the sidecar existed. */
+static void snapshot_inject_adr(const char *snapshot_path, const cbm_adr_t *adr) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(snapshot_path, &db, SQLITE_OPEN_READWRITE, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return;
+    }
+    sqlite3_exec(db,
+                 "CREATE TABLE IF NOT EXISTS project_summaries ("
+                 "  project TEXT PRIMARY KEY, summary TEXT NOT NULL, source_hash TEXT NOT NULL,"
+                 "  created_at TEXT NOT NULL, updated_at TEXT NOT NULL);",
+                 NULL, NULL, NULL);
+    /* Drop any stale row (a deleted ADR must not resurrect through the export). */
+    sqlite3_exec(db, "DELETE FROM project_summaries;", NULL, NULL, NULL);
+    if (adr && adr->project && adr->content) {
+        sqlite3_stmt *st = NULL;
+        if (sqlite3_prepare_v2(db,
+                               "INSERT INTO project_summaries "
+                               "(project, summary, source_hash, created_at, updated_at) "
+                               "VALUES (?1, ?2, '', ?3, ?4);",
+                               -1, &st, NULL) == SQLITE_OK) {
+            sqlite3_bind_text(st, 1, adr->project, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 2, adr->content, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 3, adr->created_at ? adr->created_at : "", -1, SQLITE_TRANSIENT);
+            sqlite3_bind_text(st, 4, adr->updated_at ? adr->updated_at : "", -1, SQLITE_TRANSIENT);
+            sqlite3_step(st);
+            sqlite3_finalize(st);
+        }
+    }
+    sqlite3_close(db);
+}
+
 /* Prepare a stripped DB copy for best-quality export.
- * VACUUM INTO → (optionally) drop indexes → VACUUM. Returns malloc'd buffer
- * or NULL. VACUUM INTO runs on BOTH quality levels: it is the consistent
- * snapshot — the store runs in WAL mode, so raw main-file bytes miss
- * committed transactions still in the -wal and can be mid-checkpoint torn
- * (#895). Only the index-stripping is BEST-only. */
-static char *prepare_snapshot_db(const char *db_path, size_t *out_size, bool strip_indexes) {
+ * VACUUM INTO → (optionally) drop indexes → VACUUM → (optionally) inject the
+ * ADR. Returns malloc'd buffer or NULL. VACUUM INTO runs on BOTH quality
+ * levels: it is the consistent snapshot — the store runs in WAL mode, so raw
+ * main-file bytes miss committed transactions still in the -wal and can be
+ * mid-checkpoint torn (#895). Only the index-stripping is BEST-only. */
+static char *prepare_snapshot_db(const char *db_path, size_t *out_size, bool strip_indexes,
+                                 const cbm_adr_t *adr) {
     artifact_snapshot_tmp_t tmp;
     if (!artifact_snapshot_tmp_open(&tmp)) {
         artifact_export_fail("prepare_snapshot_dir", cbm_tmpdir(), "private_tmpdir_failed", errno);
@@ -934,6 +910,11 @@ static char *prepare_snapshot_db(const char *db_path, size_t *out_size, bool str
             sqlite3_close(tmp_db);
         }
     }
+
+    /* Carry the ADR (from the sidecar) into the snapshot so the exported
+     * artifact ships the team's decision record. After the strip/VACUUM, so the
+     * row is not dropped. */
+    snapshot_inject_adr(tmp_path, adr);
 
     /* Reopened by path rather than held on a descriptor across VACUUM INTO,
      * because sqlite owns the create. The private directory is what makes that
@@ -980,15 +961,28 @@ int cbm_artifact_export(const char *db_path, const char *repo_path, const char *
     char *db_data = NULL;
     int compression_level = ART_ZSTD_FAST;
 
+    /* Fetch the ADR from the sidecar (read-only; does not create it) so the
+     * snapshot can carry it — the team-shared artifact used to include the ADR
+     * via project_summaries, and the sidecar must not silently break that. */
+    cbm_adr_t adr = {0};
+    bool have_adr = false;
+    cbm_store_t *adr_src = cbm_store_open_path_query(db_path);
+    if (adr_src) {
+        have_adr = cbm_store_adr_get(adr_src, project_name, &adr) == CBM_STORE_OK;
+        cbm_store_close(adr_src);
+    }
+    const cbm_adr_t *adr_arg = have_adr ? &adr : NULL;
+
     if (quality == CBM_ARTIFACT_BEST) {
         compression_level = ART_ZSTD_BEST;
-        db_data = prepare_snapshot_db(db_path, &db_size, true);
+        db_data = prepare_snapshot_db(db_path, &db_size, true, adr_arg);
     } else {
         /* FAST keeps zstd-3 and its indexes, but still snapshots via
          * VACUUM INTO: the raw main-file bytes of a live WAL store are a
          * torn copy (#895). */
-        db_data = prepare_snapshot_db(db_path, &db_size, false);
+        db_data = prepare_snapshot_db(db_path, &db_size, false, adr_arg);
     }
+    cbm_store_adr_free(&adr);
 
     if (!db_data || db_size == 0) {
         free(db_data);
@@ -1070,6 +1064,28 @@ int cbm_artifact_export(const char *db_path, const char *repo_path, const char *
 }
 
 /* ── Import ──────────────────────────────────────────────────────── */
+
+/* Restore the imported ADR (carried in the graph DB's project_summaries) into
+ * the per-project sidecar so it arrives with the shared artifact — even for a
+ * teammate who already indexed the project (a marked sidecar with no ADR),
+ * which the marker-gated migrate-once would skip. INSERT OR IGNORE means a
+ * local ADR is never overwritten. Best-effort: the graph DB is already
+ * installed when this runs, so a failed restore never fails the import, but it
+ * is logged with the store's reason so a team ADR that did not arrive is
+ * diagnosable instead of silently missing. */
+static void artifact_import_restore_adr(const char *cache_db_path) {
+    cbm_store_t *restore = cbm_store_open_path_existing(cache_db_path);
+    if (!restore) {
+        cbm_log_warn("artifact.import", "err", "adr_restore", "detail", "reopen_imported_db",
+                     "path", cache_db_path);
+        return;
+    }
+    if (cbm_store_adr_restore_from_graph_if_absent(restore) != CBM_STORE_OK) {
+        cbm_log_warn("artifact.import", "err", "adr_restore", "detail", cbm_store_error(restore),
+                     "path", cache_db_path);
+    }
+    cbm_store_close(restore);
+}
 
 int cbm_artifact_import(const char *repo_path, const char *cache_db_path) {
     if (!repo_path || !cache_db_path) {
@@ -1197,6 +1213,8 @@ int cbm_artifact_import(const char *repo_path, const char *cache_db_path) {
     snprintf(shm, sizeof(shm), "%s-shm", tmp_path);
     cbm_unlink(wal);
     cbm_unlink(shm);
+
+    artifact_import_restore_adr(cache_db_path);
 
     cbm_log_info("artifact.import", "db", cache_db_path, "size_mb",
                  itoa_buf((int)((size_t)dlen / ART_BYTES_PER_MB)));
@@ -1399,8 +1417,8 @@ static bool reconcile_sets_build(const char *repo_path, const char *commit,
 }
 
 /* Restamp every row that is tracked at the artifact commit and not in the
- * changed set, with local stat() values. Returns the number of rows restamped,
- * or CBM_NOT_FOUND if the store could not be read/written. */
+ * changed set, with local cbm_path_info_utf8() values. Returns the number of
+ * rows restamped, or CBM_NOT_FOUND if the store could not be read/written. */
 static int reconcile_restamp_rows(const char *repo_path, const char *cache_db_path,
                                   const char *project_name, const reconcile_sets_t *sets,
                                   int *out_skipped) {
@@ -1443,10 +1461,10 @@ static int reconcile_restamp_rows(const char *repo_path, const char *cache_db_pa
             skipped++;
             continue;
         }
-        struct stat st;
-        if (reconcile_stat_no_symlink(abs, &st) != 0) {
+        cbm_path_info_t info;
+        if (cbm_path_info_utf8(abs, &info) != 0 || !info.is_regular || info.is_symlink) {
             skipped++;
-            continue; /* missing locally → find_deleted_files purges the row */
+            continue; /* missing or non-regular locally -> leave foreign */
         }
         /* Borrow project from the caller and rel_path/sha256 from the row; all
          * outlive the batch upsert below, which is issued before `stored` is
@@ -1454,17 +1472,12 @@ static int reconcile_restamp_rows(const char *repo_path, const char *cache_db_pa
         batch[batch_n].project = project_name;
         batch[batch_n].rel_path = stored[i].rel_path;
         batch[batch_n].sha256 = stored[i].sha256;
-        /* art_stat_mtime_ns, NOT cbm_path_info_utf8 (which db_hashes_match_disk
-         * uses): the two disagree on Windows and each side must match ITS OWN
-         * consumer. A restamped row exists to be read by the incremental
-         * classifier (pipeline_incremental.c classify_files) and by
-         * check_index_coverage (mcp.c coverage_path_freshness) — both stat()
-         * the file and encode whole seconds on Windows. Stamping a 100-ns
-         * FILETIME value here would make every restamped row read as changed
-         * there and reconcile would buy nothing. Do not unify these two call
-         * sites without changing those consumers first. */
-        batch[batch_n].mtime_ns = art_stat_mtime_ns(&st);
-        batch[batch_n].size = (int64_t)st.st_size;
+        /* Stamp via cbm_path_info_utf8 so restamped rows match every other
+         * file_hashes writer and reader (semantic_manifest_hash_file,
+         * classify_files, coverage_path_freshness_capture, and
+         * db_hashes_match_disk), including 100-ns FILETIME ticks on Windows. */
+        batch[batch_n].mtime_ns = info.mtime_ns;
+        batch[batch_n].size = info.size;
         batch_n++;
     }
 

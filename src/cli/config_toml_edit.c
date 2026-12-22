@@ -3077,15 +3077,34 @@ static int toml_legacy_classify_assignment(const char *data, const toml_assignme
     return TOML_EDIT_OK;
 }
 
+/* Codex writes an approval for each tool as [<entry>.tools.<tool>] directly
+ * under the server table it rewrote (#2873). */
+static int toml_is_tool_approval_table(const toml_header_t *header,
+                                       const toml_key_path_t *desired) {
+    return !header->array && header->path.count == desired->count + 2U &&
+           toml_key_path_has_prefix(&header->path, desired) &&
+           strcmp(toml_key_path_segment(&header->path, desired->count), "tools") == 0;
+}
+
 /* Copy existing into output without the one owned legacy table. Returns
  * TOML_EDIT_OK (output holds the result, unchanged when the table is absent),
- * TOML_EDIT_FOREIGN for a same-name table that is not ours, or TOML_EDIT_ERR. */
+ * TOML_EDIT_FOREIGN for a same-name table that is not ours, or TOML_EDIT_ERR.
+ * Every header of the file is checked before anything is written: a
+ * sub-table of the entry anywhere is foreign, except, with adopt_tools, the
+ * tool-approval tables directly below the entry, which are part of it (the
+ * #2228 attached rule). They go with the table, or, when begin_marker is set,
+ * the table and they are wrapped in a new marker pair instead, so the managed
+ * upsert that follows keeps them with our entry inside it. */
 static int toml_strip_legacy_table(const char *existing, size_t existing_len,
-                                   const toml_key_path_t *desired, toml_buffer_t *output) {
+                                   const toml_key_path_t *desired, int adopt_tools,
+                                   const char *begin_marker, const char *end_marker,
+                                   toml_buffer_t *output) {
     size_t cursor = 0U;
     toml_line_t line;
     int multiline_state = TOML_STRING_NONE;
     int target_active = 0;
+    int run_active = 0;
+    int adopted = 0;
     int target_count = 0;
     int target_foreign = 0;
     int target_array_seen = 0;
@@ -3123,14 +3142,26 @@ static int toml_strip_legacy_table(const char *existing, size_t existing_len,
                         target_count = 1;
                     }
                     target_active = 1;
+                    run_active = 1;
                     memset(&shape, 0, sizeof(shape));
                     edit_start = header.edit_start;
-                } else if (target_active) {
-                    if (descendant || !toml_legacy_schema_is_owned(&shape)) {
+                } else if (run_active) {
+                    if (target_active && !toml_legacy_schema_is_owned(&shape)) {
                         target_foreign = 1;
                     }
-                    edit_end = header.edit_start;
                     target_active = 0;
+                    if (descendant && adopt_tools &&
+                        toml_is_tool_approval_table(&header, desired)) {
+                        adopted = 1; /* the entry runs on through its approvals */
+                    } else {
+                        target_foreign |= descendant;
+                        edit_end = header.edit_start;
+                        run_active = 0;
+                    }
+                } else if (descendant) {
+                    /* A sub-table of the entry anywhere else: judged here, before
+                     * anything is written, not by the upsert after the strip. */
+                    target_foreign = 1;
                 }
             }
             toml_header_dispose(&header);
@@ -3165,15 +3196,27 @@ static int toml_strip_legacy_table(const char *existing, size_t existing_len,
     if (target_count == 0) {
         return toml_buffer_append(output, existing, existing_len);
     }
-    if (toml_buffer_append(output, existing, edit_start) != TOML_EDIT_OK ||
-        toml_buffer_append(output, existing + edit_end, existing_len - edit_end) != TOML_EDIT_OK) {
+    if (toml_buffer_append(output, existing, edit_start) != TOML_EDIT_OK) {
         return TOML_EDIT_ERR;
     }
-    return TOML_EDIT_OK;
+    if (begin_marker && adopted) {
+        const char *newline = toml_newline_style(existing, existing_len);
+        if (toml_buffer_append_cstr(output, begin_marker) != TOML_EDIT_OK ||
+            toml_buffer_append_cstr(output, newline) != TOML_EDIT_OK ||
+            toml_buffer_append(output, existing + edit_start, edit_end - edit_start) !=
+                TOML_EDIT_OK ||
+            (output->data[output->len - 1U] != '\n' &&
+             toml_buffer_append_cstr(output, newline) != TOML_EDIT_OK) ||
+            toml_buffer_append_cstr(output, end_marker) != TOML_EDIT_OK ||
+            toml_buffer_append_cstr(output, newline) != TOML_EDIT_OK) {
+            return TOML_EDIT_ERR;
+        }
+    }
+    return toml_buffer_append(output, existing + edit_end, existing_len - edit_end);
 }
 
-int cbm_toml_remove_legacy_table(const char *file_path, const char *table_name,
-                                 const char *begin_marker, const char *end_marker) {
+static int toml_legacy_edit(const char *file_path, const char *table_name, const char *begin_marker,
+                            const char *end_marker, int adopt_tools, int wrap) {
     if (!toml_valid_path(file_path) || !table_name || !toml_valid_marker(begin_marker) ||
         !toml_valid_marker(end_marker) || strcmp(begin_marker, end_marker) == 0) {
         return TOML_EDIT_ERR;
@@ -3227,7 +3270,8 @@ int cbm_toml_remove_legacy_table(const char *file_path, const char *table_name,
 
     toml_buffer_t output = {0};
     if (result == TOML_EDIT_OK) {
-        result = toml_strip_legacy_table(scan, scan_len, &desired, &output);
+        result = toml_strip_legacy_table(scan, scan_len, &desired, adopt_tools,
+                                         wrap ? begin_marker : NULL, end_marker, &output);
     }
     if (result == TOML_EDIT_OK) {
         result = toml_write_atomic(file_path, existing, existing_len,
@@ -3239,6 +3283,17 @@ int cbm_toml_remove_legacy_table(const char *file_path, const char *table_name,
     free(existing);
     return result;
 }
+
+int cbm_toml_remove_legacy_table(const char *file_path, const char *table_name,
+                                 const char *begin_marker, const char *end_marker) {
+    return toml_legacy_edit(file_path, table_name, begin_marker, end_marker, 0, 0);
+}
+
+int cbm_toml_adopt_legacy_table(const char *file_path, const char *table_name,
+                                const char *begin_marker, const char *end_marker, int wrap) {
+    return toml_legacy_edit(file_path, table_name, begin_marker, end_marker, 1, wrap);
+}
+
 /* A surviving opener is evidence for this table, not permission to adopt a
  * different command or argument shape. User fields do not weaken ownership. */
 static int toml_codex_recovery_body(const char *data, const toml_section_t *section) {
