@@ -217,6 +217,7 @@ typedef enum {
                           // without a grammar (diagram.c)
     CBM_LANG_VISUALBASIC, // VB.NET (.vb — WinForms, class libraries)
     CBM_LANG_ST,          // IEC 61131-3 Structured Text (.st)
+    CBM_LANG_VB6,         // Visual Basic 6 / VBA (.bas/.cls/.frm/.ctl/.dsr/.pag — tree-sitter-vba)
     CBM_LANG_COUNT
 } CBMLanguage;
 
@@ -458,6 +459,18 @@ typedef struct CBMDefTypeFacts {
 #define CBM_PROP_OCAML_REC "rec"
 #define CBM_OCAML_REC_TRUE "true"
 
+/* VB6: what a member can take, read by the call fit check
+ * (cbm_registry_resolve_vb6_call): a Property with no index that holds a
+ * scalar value ("property": `Property Get Left() As Single`), any other
+ * Property ("property_args": an index, or an object or Variant result an
+ * argument list applies to), a scalar variable or a constant ("scalar").
+ * Arrays, Variant and object variables, Functions and Subs carry nothing.
+ * Every definition of one property (Get, Let, Set) carries the same value. */
+#define CBM_PROP_VB6_MEMBER "vb6_member"
+#define CBM_VB6_MEMBER_PROPERTY "property"
+#define CBM_VB6_MEMBER_PROPERTY_ARGS "property_args"
+#define CBM_VB6_MEMBER_SCALAR "scalar"
+
 /* Argument captured from a call expression */
 typedef struct {
     const char *expr;      // raw expression text ("payload.info", "MY_URL", "'hello'")
@@ -583,6 +596,16 @@ typedef struct {
     /* Only the corresponding file-local or import strategy may use this evidence. */
     bool js_local_target : 1;
     bool js_loader : 1;
+    /* VB6 only: the callee was written with a type character (`Left$(s, 3)`,
+     * `Time$`); callee_name holds it without one. Such a call names a String
+     * function, never a Property or a scalar variable (the resolver's fit
+     * check, cbm_registry_resolve_vb6_call). Default false. */
+    bool vb6_type_char : 1;
+    /* VB6 only: `.Member` inside `With obj ... End With` where obj is not Me:
+     * obj's member, so never the caller's own class member (the own-class
+     * step skips it; the name lookup answers as for any bare name). Default
+     * false. */
+    bool vb6_with_member : 1;
     /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
      * class-like declaration around a call inside one of its members' bodies,
      * whatever node the call is later sourced to (a method, a local function
@@ -844,10 +867,14 @@ typedef struct {
      * same pair a usage carries; NULL for other languages and non-member
      * writes. One pointer keeps the record near main's size. */
     const CBMVbMemberRef *vb_member;
-    bool is_write;         // true = write, false = read
-    bool is_member_access; // var_name is the field half of a selector/member LHS
-                           // (`t.err = x` → "err"); the receiver is stripped here,
-                           // so this is the only record of selector shape (#1962)
+    bool is_write;                 // true = write, false = read
+    bool is_member_access;         // var_name is the field half of a selector/member LHS
+                                   // (`t.err = x` → "err"); the receiver is stripped here,
+                                   // so this is the only record of selector shape (#1962)
+    bool local_shadow;             // VB6 only: a local or parameter of the enclosing
+                                   // procedure binds var_name here (`Dim FontName`), so
+                                   // the write names no module member. Default false.
+    uint32_t site_start_byte;      // the written name's start byte; 0 when not recorded
 } CBMReadWrite;
 
 typedef struct {
@@ -2120,5 +2147,28 @@ bool cbm_label_is_registry_symbol(const char *label);
  * A trailing .__init__ is omitted when a nonempty prefix precedes it; raw
  * Module/file identity is unchanged. NULL returns zero. */
 size_t cbm_fqn_symbol_scope_len(const char *module_qn);
+
+/* A file stem that the QNs of the file's definitions leave out while its
+ * module QN keeps it: `index` (index.ts, index.svelte, index.php, ...) and
+ * `__init__`. One rule for both sides: the QN builders (cbm_fqn_compute,
+ * cbm_pipeline_fqn_compute) drop such a last path segment before a name, and
+ * the registry's same-module step looks a file's own definitions up without
+ * it (cbm_fqn_module_symbol_scope_len). Defined in helpers.c. */
+bool cbm_fqn_stem_left_out(const char *stem, size_t len);
+
+/* The stem the QN builders read from `rel_path`: its basename without the
+ * last extension, as they strip it. Returns its length; `*stem` points into
+ * `rel_path`. Defined in helpers.c. */
+size_t cbm_fqn_path_stem(const char *rel_path, const char **stem);
+
+/* Length of the QN prefix the definitions of the file whose module QN is
+ * `module_qn` carry: the module QN without a last segment cbm_fqn_stem_left_out
+ * names, when a nonempty prefix precedes it; `__init__` only for Python, the
+ * one language whose package it marks. A language whose module is its
+ * directory (Java, Go) keeps the whole module QN, whatever the directory is
+ * called. A dotted stem ending in one (`foo.index.ts`) cannot be told from
+ * `foo/index.ts` here: the registry therefore tries the whole module QN first.
+ * NULL returns zero. */
+size_t cbm_fqn_module_symbol_scope_len(const char *module_qn, CBMLanguage lang);
 
 #endif // CBM_H

@@ -3569,6 +3569,38 @@ static const CBMType *c_parse_declaration_type(CLSPContext *ctx, TSNode decl_nod
     return cbm_type_unknown();
 }
 
+/* A local variable, a parameter or a data member. It hides any type of the same
+ * name. */
+static bool c_names_a_value(CLSPContext *ctx, const char *name) {
+    const CBMVarBinding *local = cbm_scope_lookup_binding(ctx->current_scope, name);
+    if (local) {
+        return !local->type || local->type->kind != CBM_TYPE_ALIAS;
+    }
+    return name && ctx->enclosing_class_qn &&
+           c_lookup_field_type(ctx, ctx->enclosing_class_qn, name, 0) != NULL;
+}
+
+/* `Widget w(size);` has the syntax of a prototype, so the grammar reports `size`
+ * as a parameter type. A prototype lists types only: one argument that names a
+ * value settles that this is a variable with constructor arguments. */
+static bool c_declares_constructed_variable(CLSPContext *ctx, TSNode function_declarator) {
+    TSNode name = ts_node_child_by_field_name(function_declarator, "declarator", 10);
+    TSNode params = ts_node_child_by_field_name(function_declarator, "parameters", 10);
+    if (!ctx->cpp_mode || ts_node_is_null(name) || ts_node_is_null(params) ||
+        strcmp(ts_node_type(name), "identifier") != 0) {
+        return false;
+    }
+    uint32_t count = ts_node_named_child_count(params);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode type = ts_node_child_by_field_name(ts_node_named_child(params, i), "type", 4);
+        if (!ts_node_is_null(type) && strcmp(ts_node_type(type), "type_identifier") == 0 &&
+            c_names_a_value(ctx, c_node_text(ctx, type))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 void c_process_statement(CLSPContext *ctx, TSNode node) {
     if (ctx->eval_failure)
         return;
@@ -3842,6 +3874,10 @@ void c_process_statement(CLSPContext *ctx, TSNode node) {
                         cbm_scope_bind(ctx->current_scope, var_name, vt);
                     }
                 }
+            } else if (strcmp(ck, "function_declarator") == 0 &&
+                       c_declares_constructed_variable(ctx, child)) {
+                TSNode name = ts_node_child_by_field_name(child, "declarator", 10);
+                cbm_scope_bind(ctx->current_scope, c_node_text(ctx, name), base_type);
             } else if (strcmp(ck, "function_declarator") == 0) {
                 /* Bare function-pointer declaration: `int (*fp)(void);`.
                  * Ordinary function prototypes have no pointer in the nested
@@ -5225,25 +5261,26 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
                 decl_type = c_parse_type_node(ctx, child);
                 has_type = true;
             }
+            bool constructs = false;
             if (has_type && strcmp(ck, "init_declarator") == 0) {
                 // Check if value is argument_list (constructor with parens)
                 TSNode value = ts_node_child_by_field_name(child, "value", 5);
-                if (!ts_node_is_null(value)) {
-                    const char *vk = ts_node_type(value);
-                    if (strcmp(vk, "argument_list") == 0 || strcmp(vk, "initializer_list") == 0) {
-                        const char *type_qn = type_to_qn(decl_type);
-                        if (type_qn) {
-                            const char *short_name = strrchr(type_qn, '.');
-                            short_name = short_name ? short_name + 1 : type_qn;
-                            const char *last_colon = strrchr(type_qn, ':');
-                            if (last_colon)
-                                short_name = last_colon + 1;
-                            const char *ctor_qn =
-                                cbm_arena_sprintf(ctx->arena, "%s.%s", type_qn, short_name);
-                            c_emit_resolved_call(ctx, ctor_qn, "lsp_constructor", 0.90f);
-                        }
-                    }
+                const char *vk = ts_node_is_null(value) ? "" : ts_node_type(value);
+                constructs =
+                    strcmp(vk, "argument_list") == 0 || strcmp(vk, "initializer_list") == 0;
+            } else if (has_type && strcmp(ck, "function_declarator") == 0) {
+                constructs = c_declares_constructed_variable(ctx, child);
+            }
+            const char *type_qn = constructs ? type_to_qn(decl_type) : NULL;
+            if (type_qn) {
+                const char *short_name = strrchr(type_qn, '.');
+                short_name = short_name ? short_name + 1 : type_qn;
+                const char *last_colon = strrchr(type_qn, ':');
+                if (last_colon) {
+                    short_name = last_colon + 1;
                 }
+                const char *ctor_qn = cbm_arena_sprintf(ctx->arena, "%s.%s", type_qn, short_name);
+                c_emit_resolved_call(ctx, ctor_qn, "lsp_constructor", 0.90f);
             }
         }
     }

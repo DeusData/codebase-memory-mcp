@@ -979,6 +979,45 @@ TEST(doc_links_md_member_written_issue2587) {
 
 /* ── incremental == full ─────────────────────────────────────────── */
 
+/* #2564: a link to a file the indexer does not read stays a local
+ * reference (no row), judged by its name alone. A SQL*Loader control file
+ * `load/emp.ctl` has no VB6 header, so it is not indexed, and the link is no
+ * missing target although its folder is in the graph (the SQL script beside
+ * it is indexed). A link to a VB6 module that IS indexed binds its File. */
+TEST(doc_links_md_unindexed_ctl_stays_local) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_dlmd_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "docs/loading.md"),
+                  "# Loading\n"
+                  "\n"
+                  "The loader reads [the control file](../load/emp.ctl); the module is\n"
+                  "[Module1](../vb/Module1.bas).\n");
+    th_write_file(TH_PATH(tmp, "load/emp.ctl"), "LOAD DATA\n"
+                                                "INFILE 'emp.dat'\n"
+                                                "INTO TABLE emp\n"
+                                                "FIELDS TERMINATED BY ','\n"
+                                                "(empno, ename)\n");
+    th_write_file(TH_PATH(tmp, "load/emp.sql"),
+                  "CREATE TABLE emp (empno INTEGER, ename VARCHAR(20));\n");
+    th_write_file(TH_PATH(tmp, "vb/Module1.bas"), "Attribute VB_Name = \"Module1\"\n"
+                                                  "Option Explicit\n"
+                                                  "\n"
+                                                  "Public Sub Run()\n"
+                                                  "End Sub\n");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/md.db", tmp);
+    ASSERT_EQ(dm_index(tmp, db, NULL), 0);
+    char reason[64];
+    dm_row(db, "docs/loading.md", "../load/emp.ctl", reason, sizeof(reason), NULL, 0);
+    ASSERT_STR_EQ(reason, "");
+    ASSERT_EQ(md_file_edges(db, "Loading", "vb/Module1.bas"), 1);
+    dm_row(db, "docs/loading.md", "../vb/Module1.bas", reason, sizeof(reason), NULL, 0);
+    ASSERT_STR_EQ(reason, "");
+    th_rmtree(tmp);
+    PASS();
+}
+
 TEST(doc_links_md_incremental) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_dlmd_inc_XXXXXX");
@@ -1697,6 +1736,7 @@ SUITE(doc_links_md) {
     RUN_TEST(doc_links_md_resolve);
     RUN_TEST(doc_links_md_member_not_defined_issue2587);
     RUN_TEST(doc_links_md_member_written_issue2587);
+    RUN_TEST(doc_links_md_unindexed_ctl_stays_local);
     RUN_TEST(doc_links_md_incremental);
     RUN_TEST(doc_links_md_member_missing_incremental);
     RUN_TEST(doc_links_md_moved_directory_issue2588);

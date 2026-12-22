@@ -394,6 +394,243 @@ TEST(resolve_same_module) {
     PASS();
 }
 
+/* An index file's definitions leave its stem out (proj.src.routes.limit in
+ * src/routes/index.ts, module proj.src.routes.index): the same-module step
+ * finds them under that scope, for a call and a reference -- but that scope is
+ * the directory, so it takes only what this index file made, in its language
+ * (cbm_registry_note_stem_owner). A sibling file's definition, a `dir.ext`
+ * beside it, a package's __init__.py, a Go package or a same-stem file in
+ * another language is left to the name lookup exactly as before. The whole
+ * module QN is still tried first, so a dotted stem (src/foo.index.ts, whose
+ * definitions keep `index`) binds its own name, never foo.ts's. A Go or Java
+ * module is its directory: a package called `index` keeps its whole QN. A
+ * Python package (__init__) keeps its one unfiltered scope. */
+TEST(resolve_same_module_index_file_scope) {
+    const char *stem = NULL;
+    ASSERT_EQ(cbm_fqn_path_stem("src/routes/index.ts", &stem), strlen("index"));
+    ASSERT_STR_EQ(stem, "index.ts");
+    ASSERT_EQ(cbm_fqn_path_stem("src/foo.index.ts", &stem), strlen("foo.index"));
+    ASSERT_EQ(cbm_fqn_path_stem("src/.index", &stem), strlen(".index"));
+    ASSERT_EQ(cbm_fqn_path_stem("index", &stem), strlen("index"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.src.routes.index", CBM_LANG_TYPESCRIPT),
+              strlen("proj.src.routes"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.pkg.__init__", CBM_LANG_PYTHON),
+              strlen("proj.pkg"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.pkg.__init__", CBM_LANG_JAVASCRIPT),
+              strlen("proj.pkg.__init__"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.pkg.index", CBM_LANG_PYTHON),
+              strlen("proj.pkg"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.pkg.index", CBM_LANG_GO),
+              strlen("proj.pkg.index"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("index", CBM_LANG_JAVASCRIPT), strlen("index"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.src.indexer", CBM_LANG_TYPESCRIPT),
+              strlen("proj.src.indexer"));
+
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "limit", "proj.src.routes.limit", "Variable", false);
+    cbm_registry_note_stem_owner(r, "proj.src.routes.limit", "proj", "src/routes/index.ts",
+                                 CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "limit", "proj.src.routes.alpha.limit", "Variable", false);
+    cbm_registry_add(r, "run", "proj.src.routes.run", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.src.routes.run", "proj", "src/routes/index.svelte",
+                                 CBM_LANG_SVELTE);
+    cbm_registry_add(r, "run", "proj.src.routes.alpha.run", "Function", false);
+    /* src/routes/session/index.ts is a DEEPER index file of the same
+     * language: its load is recorded, under its own scope
+     * (proj.src.routes.session), never under src/routes/index.ts's.
+     * src/routes.ts is no index file: no record. */
+    cbm_registry_add(r, "load", "proj.src.routes.session.load", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.src.routes.session.load", "proj",
+                                 "src/routes/session/index.ts", CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "fmt", "proj.src.routes.fmt", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.src.routes.fmt", "proj", "src/routes.ts",
+                                 CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "fmt", "proj.src.other.fmt", "Function", false);
+    cbm_resolution_t res = cbm_registry_resolve_ref(r, "limit", "proj.src.routes.index", NULL, NULL,
+                                                    0, CBM_LANG_TYPESCRIPT, false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.src.routes.limit");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+    res = cbm_registry_resolve_call_lang(r, "run", "proj.src.routes.index", NULL, NULL, 0,
+                                         CBM_LANG_SVELTE);
+    ASSERT_STR_EQ(res.qualified_name, "proj.src.routes.run");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+    /* index.svelte's run is not index.ts's, nor any file's of another language */
+    res = cbm_registry_resolve_call_lang(r, "run", "proj.src.routes.index", NULL, NULL, 0,
+                                         CBM_LANG_TYPESCRIPT);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    /* a dotted callee must not find a sibling file's member under the
+     * directory, nor a bare name a `dir.ext` beside it */
+    res = cbm_registry_resolve_call_lang(r, "session.load", "proj.src.routes.index", NULL, NULL, 0,
+                                         CBM_LANG_TYPESCRIPT);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    res = cbm_registry_resolve_call_lang(r, "fmt", "proj.src.routes.index", NULL, NULL, 0,
+                                         CBM_LANG_TYPESCRIPT);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+
+    /* pkg/__init__.py made proj.pkg.load: pkg/index.py does not take it as
+     * its own; pkg/__init__.py's own lookup is unchanged */
+    cbm_registry_add(r, "load", "proj.pkg.load", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.pkg.load", "proj", "pkg/__init__.py", CBM_LANG_PYTHON);
+    res =
+        cbm_registry_resolve_call_lang(r, "load", "proj.pkg.index", NULL, NULL, 0, CBM_LANG_PYTHON);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    res = cbm_registry_resolve_call_lang(r, "load", "proj.pkg.__init__", NULL, NULL, 0,
+                                         CBM_LANG_PYTHON);
+    ASSERT_STR_EQ(res.qualified_name, "proj.pkg.load");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+
+    /* index.ts and index.svelte both define helper (one QN): each one's own
+     * lookup stands, whichever registered first */
+    cbm_registry_add(r, "helper", "proj.web.helper", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.web.helper", "proj", "web/index.svelte", CBM_LANG_SVELTE);
+    cbm_registry_note_stem_owner(r, "proj.web.helper", "proj", "web/index.ts", CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "draw", "proj.web.draw", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.web.draw", "proj", "web/index.ts", CBM_LANG_TYPESCRIPT);
+    cbm_registry_note_stem_owner(r, "proj.web.draw", "proj", "web/index.svelte", CBM_LANG_SVELTE);
+    static const char *const both[] = {"helper", "draw"};
+    for (size_t i = 0; i < sizeof(both) / sizeof(both[0]); i++) {
+        res = cbm_registry_resolve_call_lang(r, both[i], "proj.web.index", NULL, NULL, 0,
+                                             CBM_LANG_SVELTE);
+        ASSERT_STR_EQ(res.strategy, "same_module");
+        res = cbm_registry_resolve_call_lang(r, both[i], "proj.web.index", NULL, NULL, 0,
+                                             CBM_LANG_TYPESCRIPT);
+        ASSERT_STR_EQ(res.strategy, "same_module");
+        res = cbm_registry_resolve_call_lang(r, both[i], "proj.web.index", NULL, NULL, 0,
+                                             CBM_LANG_JAVASCRIPT);
+        ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    }
+
+    /* SQL lineage from db/index.sql: db/index.ts's `users` variable is no
+     * relation of the SQL file's own; the table of db/schema.sql stays */
+    cbm_registry_add(r, "users", "proj.db.users", "Variable", false);
+    cbm_registry_note_stem_owner(r, "proj.db.users", "proj", "db/index.ts", CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "users", "proj.db.schema.users", "Table", false);
+    res = cbm_registry_resolve_lineage(r, "users", "proj.db.index", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.db.schema.users");
+
+    cbm_registry_add(r, "fmt", "proj.src.foo.index.fmt", "Function", false);
+    cbm_registry_add(r, "fmt", "proj.src.foo.fmt", "Function", false);
+    res = cbm_registry_resolve_call_lang(r, "fmt", "proj.src.foo.index", NULL, NULL, 0,
+                                         CBM_LANG_TYPESCRIPT);
+    ASSERT_STR_EQ(res.qualified_name, "proj.src.foo.index.fmt");
+
+    cbm_registry_add(r, "Open", "proj.store.index.Open", "Function", false);
+    cbm_registry_add(r, "Open", "proj.store.Open", "Function", false);
+    res = cbm_registry_resolve_call_lang(r, "Open", "proj.store.index", NULL, NULL, 0, CBM_LANG_GO);
+    ASSERT_STR_EQ(res.qualified_name, "proj.store.index.Open");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* Whether the same-module step answers `name` for a caller in `lang` under
+ * proj.web.index's scope. */
+static bool idx_same_module(const cbm_registry_t *r, const char *name, CBMLanguage lang) {
+    cbm_resolution_t res =
+        cbm_registry_resolve_call_lang(r, name, "proj.web.index", NULL, NULL, 0, lang);
+    return res.strategy && strcmp(res.strategy, "same_module") == 0;
+}
+
+/* The index-owner record is a small owned record per QN (no packing into a
+ * pointer-sized value, so it holds on a 32-bit build): three index files of
+ * one directory defining one name, in two registration orders, give the same
+ * answers, and two of the three makers stand. Under an index file's scope only
+ * a bare name looks: a call with a receiver (`canvas.toDataURL`, `this.x`,
+ * `make().render`) is no same-module answer there, while a non-index file
+ * answers it as before. */
+/* An answer under an index file's scope stands only when its node lies in
+ * the calling file (cbm_registry_caller_file_begin).
+ *  - index.svelte and index.ts both define `helper`: one QN, one node, here
+ *    index.svelte's. The svelte file's call keeps the same-module answer; the
+ *    ts file's call and reference get what the chain gives without that step
+ *    (the name lookup still finds the one node), never a same-module answer.
+ *  - index.js's nested `cloneDeep` is named dep.cloneDeep, the QN of
+ *    cloneDeep.js's Module node: no same-module answer for index.js.
+ *  - Without a declared caller the owner record alone decides, as before. */
+TEST(resolve_same_module_index_answer_needs_callers_node) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "helper", "proj.web.helper", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.web.helper", "proj", "web/index.svelte", CBM_LANG_SVELTE);
+    cbm_registry_note_stem_owner(r, "proj.web.helper", "proj", "web/index.ts", CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "cloneDeep", "proj.dep.cloneDeep", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.dep.cloneDeep", "proj", "dep/index.js",
+                                 CBM_LANG_JAVASCRIPT);
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/test");
+    ASSERT_NOT_NULL(gb);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "helper", "proj.web.helper", "web/index.svelte",
+                                   2, 4, "{}"),
+              0);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Module", "dep/cloneDeep.js", "proj.dep.cloneDeep",
+                                   "dep/cloneDeep.js", 1, 6, "{}"),
+              0);
+
+    cbm_registry_caller_file_begin(gb, "web/index.svelte");
+    cbm_resolution_t own = cbm_registry_resolve_call_lang(r, "helper", "proj.web.index", NULL, NULL,
+                                                          0, CBM_LANG_SVELTE);
+    cbm_registry_caller_file_end();
+    cbm_registry_caller_file_begin(gb, "web/index.ts");
+    cbm_resolution_t call = cbm_registry_resolve_call_lang(r, "helper", "proj.web.index", NULL,
+                                                           NULL, 0, CBM_LANG_TYPESCRIPT);
+    cbm_resolution_t ref = cbm_registry_resolve_ref(r, "helper", "proj.web.index", NULL, NULL, 0,
+                                                    CBM_LANG_TYPESCRIPT, false);
+    cbm_registry_caller_file_end();
+    cbm_registry_caller_file_begin(gb, "dep/index.js");
+    cbm_resolution_t clone = cbm_registry_resolve_call_lang(r, "cloneDeep", "proj.dep.index", NULL,
+                                                            NULL, 0, CBM_LANG_JAVASCRIPT);
+    cbm_registry_caller_file_end();
+    cbm_resolution_t undeclared = cbm_registry_resolve_call_lang(
+        r, "helper", "proj.web.index", NULL, NULL, 0, CBM_LANG_TYPESCRIPT);
+
+    ASSERT_STR_EQ(own.qualified_name, "proj.web.helper");
+    ASSERT_STR_EQ(own.strategy, "same_module");
+    ASSERT_STR_EQ(call.qualified_name, "proj.web.helper");
+    ASSERT_TRUE(call.strategy && strcmp(call.strategy, "same_module") != 0);
+    ASSERT_STR_EQ(ref.qualified_name, "proj.web.helper");
+    ASSERT_TRUE(ref.strategy && strcmp(ref.strategy, "same_module") != 0);
+    ASSERT_TRUE(!clone.strategy || strcmp(clone.strategy, "same_module") != 0);
+    ASSERT_STR_EQ(undeclared.strategy, "same_module");
+    cbm_gbuf_free(gb);
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_same_module_index_owner_record) {
+    static const char *const files[] = {"web/index.svelte", "web/index.ts", "web/index.js"};
+    static const CBMLanguage langs[] = {CBM_LANG_SVELTE, CBM_LANG_TYPESCRIPT, CBM_LANG_JAVASCRIPT};
+    cbm_registry_t *fwd = cbm_registry_new();
+    cbm_registry_t *rev = cbm_registry_new();
+    cbm_registry_add(fwd, "mix", "proj.web.mix", "Function", false);
+    cbm_registry_add(rev, "mix", "proj.web.mix", "Function", false);
+    for (int i = 0; i < 3; i++) {
+        cbm_registry_note_stem_owner(fwd, "proj.web.mix", "proj", files[i], langs[i]);
+        cbm_registry_note_stem_owner(rev, "proj.web.mix", "proj", files[2 - i], langs[2 - i]);
+    }
+    int standing = 0;
+    for (int i = 0; i < 3; i++) {
+        bool a = idx_same_module(fwd, "mix", langs[i]);
+        ASSERT_EQ(a, idx_same_module(rev, "mix", langs[i]));
+        standing += a;
+    }
+    ASSERT_EQ(standing, 2);
+    cbm_registry_free(fwd);
+    cbm_registry_free(rev);
+
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "toDataURL", "proj.web.toDataURL", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.web.toDataURL", "proj", "web/index.ts",
+                                 CBM_LANG_TYPESCRIPT);
+    ASSERT_TRUE(idx_same_module(r, "toDataURL", CBM_LANG_TYPESCRIPT));
+    ASSERT_FALSE(idx_same_module(r, "canvas.toDataURL", CBM_LANG_TYPESCRIPT));
+    ASSERT_FALSE(idx_same_module(r, "this.toDataURL", CBM_LANG_TYPESCRIPT));
+    ASSERT_FALSE(idx_same_module(r, "make().toDataURL", CBM_LANG_TYPESCRIPT));
+    cbm_registry_add(r, "toDataURL", "proj.web.app.toDataURL", "Function", false);
+    cbm_resolution_t res = cbm_registry_resolve_call_lang(r, "canvas.toDataURL", "proj.web.app",
+                                                          NULL, NULL, 0, CBM_LANG_TYPESCRIPT);
+    ASSERT_STR_EQ(res.qualified_name, "proj.web.app.toDataURL");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+    cbm_registry_free(r);
+    PASS();
+}
+
 /* #1128: these cases moved from the strategy chain to the call-site guard (the
  * review of 2026-10-19). The chain stays unchanged - it also resolves type
  * references, field types, reads/writes, SQL lineage and the cross-LSP pass for
@@ -1867,6 +2104,76 @@ TEST(cross_language_ref_drops_go_vs_c) {
     ASSERT_FALSE(cbm_suppress_cross_language_ref(CBM_LANG_GO, NULL));
     ASSERT_FALSE(cbm_suppress_cross_language_ref(CBM_LANG_GO, ""));
     ASSERT_FALSE(cbm_suppress_cross_language_ref(CBM_LANG_GO, "Makefile.inc.unknownext"));
+    PASS();
+}
+
+/* #721: a .bas/.ctl/.dsr/.pag names no language by itself, yet discovery
+ * indexes one only as VB6. So another language's reference or suffix_match
+ * call stays out of it, while VB6's own stays in; a Dockerfile.ctl keeps the
+ * language its name gives. Nothing else changes: the check only blocks. */
+TEST(cross_language_ref_keeps_other_languages_out_of_vb6_files) {
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_PYTHON, "src/Module1.bas"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_CSHARP, "ui/Gauge.ctl"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_GO, "ui/Designer.dsr"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_JAVASCRIPT, "ui/Page.pag"));
+    ASSERT_FALSE(cbm_suppress_cross_language_ref(CBM_LANG_VB6, "src/Module1.bas"));
+    ASSERT_FALSE(cbm_suppress_cross_language_ref(CBM_LANG_VB6, "ui/Gauge.ctl"));
+    ASSERT_TRUE(cbm_suppress_cross_language_suffix_match(CBM_LANG_PYTHON, "src/Module1.bas",
+                                                         "suffix_match"));
+    ASSERT_FALSE(
+        cbm_suppress_cross_language_suffix_match(CBM_LANG_VB6, "src/Module1.bas", "suffix_match"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("Module1.bas"), CBM_LANG_VB6);
+    ASSERT_EQ(cbm_language_for_indexed_filename("Dockerfile.ctl"),
+              cbm_language_for_filename("Dockerfile.ctl"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("notes.txt"),
+              cbm_language_for_filename("notes.txt"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("tool.py"), CBM_LANG_PYTHON);
+    PASS();
+}
+
+/* VB6: a bare name in a class module is the module's own member first, and
+ * `Me.name` is: Foo's Init binds Foo's LoadCommon, never Bar's (both are
+ * Methods under <module>.<Class>, which the same-module step misses). A name
+ * with another receiver, a standard module's caller (no class in its QN) and a
+ * class without that member go on as before. A reference into the caller's
+ * own file stands although a .cls reads as Apex by its name. */
+TEST(resolve_vb6_own_class_first) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "Foo", "proj.lib.Foo.Foo", "Class", false);
+    cbm_registry_add(r, "Bar", "proj.lib.Bar.Bar", "Class", false);
+    cbm_registry_add(r, "LoadCommon", "proj.lib.Foo.Foo.LoadCommon", "Method", false);
+    cbm_registry_add(r, "LoadCommon", "proj.lib.Bar.Bar.LoadCommon", "Method", false);
+    cbm_registry_add(r, "Other", "proj.lib.Bar.Bar.Other", "Method", false);
+    static const char *const own[] = {"LoadCommon", "Me.LoadCommon", "me.LoadCommon"};
+    for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+        cbm_resolution_t res = cbm_registry_resolve_call_scoped(
+            r, own[i], "proj.lib.Foo", NULL, NULL, 0, CBM_LANG_VB6, "proj.lib.Foo.Foo.Init", false);
+        ASSERT_STR_EQ(res.qualified_name, "proj.lib.Foo.Foo.LoadCommon");
+        ASSERT_STR_EQ(res.strategy, "same_module");
+    }
+    cbm_resolution_t res =
+        cbm_registry_resolve_call_scoped(r, "x.LoadCommon", "proj.lib.Foo", NULL, NULL, 0,
+                                         CBM_LANG_VB6, "proj.lib.Foo.Foo.Init", false);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    res = cbm_registry_resolve_call_scoped(r, "LoadCommon", "proj.lib.Main", NULL, NULL, 0,
+                                           CBM_LANG_VB6, "proj.lib.Main.Go", false);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    res = cbm_registry_resolve_call_scoped(r, "Other", "proj.lib.Foo", NULL, NULL, 0, CBM_LANG_VB6,
+                                           "proj.lib.Foo.Foo.Init", false);
+    ASSERT_TRUE(!res.qualified_name || strcmp(res.qualified_name, "proj.lib.Foo.Foo.Other") != 0);
+    cbm_registry_free(r);
+
+    ASSERT_TRUE(cbm_vb6_same_file_ref(CBM_LANG_VB6, "lib/Foo.cls", "lib/Foo.cls"));
+    ASSERT_FALSE(cbm_vb6_same_file_ref(CBM_LANG_VB6, "lib/Foo.cls", "lib/Bar.cls"));
+    ASSERT_FALSE(cbm_vb6_same_file_ref(CBM_LANG_CSHARP, "lib/Foo.cls", "lib/Foo.cls"));
+    ASSERT_EQ(cbm_call_onto_field_policy_from(CBM_LANG_VB6, "lib/Foo.cls", "mItems", "Variable",
+                                              "lib/Foo.cls", "proj.lib.Foo.Foo.Init",
+                                              "proj.lib.Foo.Foo.mItems", NULL),
+              CBM_FIELD_CALL_AS_USAGE);
+    ASSERT_EQ(cbm_call_onto_field_policy_from(CBM_LANG_VB6, "lib/Foo.cls", "mItems", "Variable",
+                                              "lib/Bar.cls", "proj.lib.Foo.Foo.Init",
+                                              "proj.lib.Bar.Bar.mItems", NULL),
+              CBM_FIELD_CALL_DROP);
     PASS();
 }
 
@@ -5095,6 +5402,9 @@ SUITE(registry) {
     RUN_TEST(registry_no_duplicates);
     /* Resolution */
     RUN_TEST(resolve_same_module);
+    RUN_TEST(resolve_same_module_index_file_scope);
+    RUN_TEST(resolve_same_module_index_owner_record);
+    RUN_TEST(resolve_same_module_index_answer_needs_callers_node);
     RUN_TEST(resolve_same_module_only_on_self_receiver);
     RUN_TEST(suppress_same_module_bound_receiver_binding_facts);
     RUN_TEST(resolve_qualified_disambiguates_same_name);
@@ -5176,6 +5486,8 @@ SUITE(registry) {
     RUN_TEST(registry_tie_ignores_nesting_depth);
     RUN_TEST(registry_tie_prefers_csharp_implementation_over_ref_stub);
     RUN_TEST(cross_language_ref_drops_go_vs_c);
+    RUN_TEST(cross_language_ref_keeps_other_languages_out_of_vb6_files);
+    RUN_TEST(resolve_vb6_own_class_first);
     RUN_TEST(go_bare_ref_never_binds_field);
     RUN_TEST(go_bare_init_never_binds_init_namesake);
     RUN_TEST(go_non_test_never_binds_test_file);

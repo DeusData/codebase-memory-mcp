@@ -37,12 +37,33 @@
 #include <string.h>
 
 #include "foundation/compat_fs.h"
+#include "foundation/hash_table.h"
 #include "foundation/mem_core.h"
 #include "foundation/log.h"
 #include "sqlite3.h"
 #include "store/store.h"
 
 enum { DELTA_IN_CHUNK = 200 };
+
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+/* A smaller chunk lets a test cross chunk boundaries with a few files. */
+static int g_delta_test_in_chunk = 0;
+
+void cbm_delta_test_set_in_chunk(int paths_per_chunk) {
+    g_delta_test_in_chunk =
+        paths_per_chunk > 0 && paths_per_chunk <= DELTA_IN_CHUNK ? paths_per_chunk : 0;
+}
+#endif
+
+/* Paths bound per statement: DELTA_IN_CHUNK, or the test seam's smaller value. */
+static int delta_in_chunk(void) {
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    if (g_delta_test_in_chunk > 0) {
+        return g_delta_test_in_chunk;
+    }
+#endif
+    return DELTA_IN_CHUNK;
+}
 
 /* Positional bind indices for the snapshot re-link statement. */
 enum {
@@ -100,6 +121,95 @@ static bool delta_edge_type_is_recomputed(const char *type) {
                     strcmp(type, "FILE_CHANGES_WITH") == 0 || strcmp(type, "DATA_FLOWS") == 0);
 }
 
+typedef struct {
+    cbm_delta_saved_edge_t *items;
+    int count;
+    int cap;
+} delta_snapshot_t;
+
+/* Append the current row (source QN, target QN, type, properties); 0 or -1. */
+static int delta_snapshot_add(delta_snapshot_t *snap, sqlite3_stmt *stmt) {
+    if (snap->count >= snap->cap) {
+        int ncap = snap->cap ? snap->cap * 2 : 64;
+        cbm_delta_saved_edge_t *grown = realloc(snap->items, (size_t)ncap * sizeof(*snap->items));
+        if (!grown) {
+            return CBM_NOT_FOUND;
+        }
+        snap->items = grown;
+        snap->cap = ncap;
+    }
+    const char *sq = (const char *)sqlite3_column_text(stmt, 0);
+    const char *tq = (const char *)sqlite3_column_text(stmt, 1);
+    const char *type = (const char *)sqlite3_column_text(stmt, 2);
+    const char *props = (const char *)sqlite3_column_text(stmt, 3);
+    cbm_delta_saved_edge_t *e = &snap->items[snap->count];
+    e->source_qn = strdup(sq ? sq : "");
+    e->target_qn = strdup(tq ? tq : "");
+    e->type = strdup(type ? type : "");
+    e->props = strdup(props ? props : "{}");
+    if (!e->source_qn || !e->target_qn || !e->type || !e->props) {
+        free(e->source_qn);
+        free(e->target_qn);
+        free(e->type);
+        free(e->props);
+        return CBM_NOT_FOUND;
+    }
+    snap->count++;
+    return 0;
+}
+
+/* One chunk of targets: the edges into them whose source file is not in
+ * `repaired` (the WHOLE repaired set, not this chunk); 0 or -1. */
+static int delta_snapshot_chunk(sqlite3 *db, const char *project, const char *const *paths,
+                                int chunk, const CBMHashTable *repaired, delta_snapshot_t *snap) {
+    char ph[2 * DELTA_IN_CHUNK + 1];
+    delta_placeholders(ph, chunk);
+    char sql[CBM_SZ_4K];
+    int n = snprintf(sql, sizeof(sql),
+                     /* CROSS JOIN pins nodes-first: the planner otherwise walks
+                      * EVERY project edge through the url_path index prefix
+                      * (measured 14.6s vs 4ms at kernel scale). */
+                     "SELECT src.qualified_name, tgt.qualified_name, e.type, e.properties,"
+                     " src.file_path"
+                     " FROM nodes tgt"
+                     " CROSS JOIN edges e ON e.target_id = tgt.id"
+                     " CROSS JOIN nodes src ON e.source_id = src.id"
+                     " WHERE tgt.project = ?1 AND tgt.file_path IN (%s)"
+                     " AND src.file_path <> '' AND src.file_path IS NOT NULL",
+                     ph);
+    if (n < 0 || (size_t)n >= sizeof(sql)) {
+        return CBM_NOT_FOUND;
+    }
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    for (int i = 0; i < chunk; i++) {
+        sqlite3_bind_text(stmt, 2 + i, paths[i], CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    }
+    int step_rc;
+    while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *type = (const char *)sqlite3_column_text(stmt, 2);
+        const char *eprops = (const char *)sqlite3_column_text(stmt, 3);
+        const char *src_file = (const char *)sqlite3_column_text(stmt, 4);
+        /* the env join's edges come from file-owned EnvVars, but every
+         * run recomputes them whole (pass_envjoin.c) */
+        bool joined = type && strcmp(type, CBM_ENVJOIN_EDGE_TYPE) == 0 && eprops &&
+                      strstr(eprops, "\"strategy\":\"env_read\"");
+        if (delta_edge_type_is_recomputed(type) || joined || !src_file ||
+            cbm_ht_get(repaired, src_file)) {
+            continue;
+        }
+        if (delta_snapshot_add(snap, stmt) != 0) {
+            sqlite3_finalize(stmt);
+            return CBM_NOT_FOUND;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return step_rc == SQLITE_DONE ? 0 : CBM_NOT_FOUND;
+}
+
 int cbm_delta_snapshot_inbound(cbm_store_t *store, const char *project, const char *const *paths,
                                int path_count, cbm_delta_saved_edge_t **out, int *out_count) {
     *out = NULL;
@@ -111,92 +221,33 @@ int cbm_delta_snapshot_inbound(cbm_store_t *store, const char *project, const ch
     if (!db) {
         return CBM_NOT_FOUND;
     }
-    cbm_delta_saved_edge_t *items = NULL;
-    int count = 0;
-    int cap = 0;
-    for (int off = 0; off < path_count; off += DELTA_IN_CHUNK) {
-        int chunk = path_count - off;
-        if (chunk > DELTA_IN_CHUNK) {
-            chunk = DELTA_IN_CHUNK;
-        }
-        char ph[2 * DELTA_IN_CHUNK + 1];
-        delta_placeholders(ph, chunk);
-        char sql[CBM_SZ_4K];
-        int n = snprintf(sql, sizeof(sql),
-                         /* CROSS JOIN pins nodes-first: the planner otherwise walks
-                          * EVERY project edge through the url_path index prefix
-                          * (measured 14.6s vs 4ms at kernel scale). */
-                         "SELECT src.qualified_name, tgt.qualified_name, e.type, e.properties"
-                         " FROM nodes tgt"
-                         " CROSS JOIN edges e ON e.target_id = tgt.id"
-                         " CROSS JOIN nodes src ON e.source_id = src.id"
-                         " WHERE tgt.project = ?1 AND tgt.file_path IN (%s)"
-                         " AND src.file_path NOT IN (%s)"
-                         " AND src.file_path <> '' AND src.file_path IS NOT NULL",
-                         ph, ph);
-        if (n < 0 || (size_t)n >= sizeof(sql)) {
-            cbm_delta_free_snapshot(items, count);
-            return CBM_NOT_FOUND;
-        }
-        sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-            cbm_delta_free_snapshot(items, count);
-            return CBM_NOT_FOUND;
-        }
-        sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
-        for (int i = 0; i < chunk; i++) {
-            sqlite3_bind_text(stmt, 2 + i, paths[off + i], CBM_NOT_FOUND, SQLITE_TRANSIENT);
-            sqlite3_bind_text(stmt, 2 + chunk + i, paths[off + i], CBM_NOT_FOUND, SQLITE_TRANSIENT);
-        }
-        int step_rc;
-        while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-            const char *type = (const char *)sqlite3_column_text(stmt, 2);
-            const char *eprops = (const char *)sqlite3_column_text(stmt, 3);
-            /* the env join's edges come from file-owned EnvVars, but every
-             * run recomputes them whole (pass_envjoin.c) */
-            bool joined = type && strcmp(type, CBM_ENVJOIN_EDGE_TYPE) == 0 && eprops &&
-                          strstr(eprops, "\"strategy\":\"env_read\"");
-            if (delta_edge_type_is_recomputed(type) || joined) {
-                continue;
-            }
-            if (count >= cap) {
-                int ncap = cap ? cap * 2 : 64;
-                cbm_delta_saved_edge_t *grown = realloc(items, (size_t)ncap * sizeof(*items));
-                if (!grown) {
-                    sqlite3_finalize(stmt);
-                    cbm_delta_free_snapshot(items, count);
-                    return CBM_NOT_FOUND;
-                }
-                items = grown;
-                cap = ncap;
-            }
-            const char *sq = (const char *)sqlite3_column_text(stmt, 0);
-            const char *tq = (const char *)sqlite3_column_text(stmt, 1);
-            const char *props = (const char *)sqlite3_column_text(stmt, 3);
-            cbm_delta_saved_edge_t *e = &items[count];
-            e->source_qn = strdup(sq ? sq : "");
-            e->target_qn = strdup(tq ? tq : "");
-            e->type = strdup(type ? type : "");
-            e->props = strdup(props ? props : "{}");
-            if (!e->source_qn || !e->target_qn || !e->type || !e->props) {
-                free(e->source_qn);
-                free(e->target_qn);
-                free(e->type);
-                free(e->props);
-                sqlite3_finalize(stmt);
-                cbm_delta_free_snapshot(items, count);
-                return CBM_NOT_FOUND;
-            }
-            count++;
-        }
-        sqlite3_finalize(stmt);
-        if (step_rc != SQLITE_DONE) {
-            cbm_delta_free_snapshot(items, count);
-            return CBM_NOT_FOUND;
-        }
+    /* "From outside" means outside the whole repaired set. The targets are
+     * bound one chunk at a time, and a NOT IN over that chunk alone let an
+     * edge from a repaired file of another chunk through: the re-link then
+     * restored an edge the edit had removed (a repair of more than one chunk
+     * of files, e.g. after a large pull). Each row's source file is looked
+     * up in a set of every repaired path instead. */
+    CBMHashTable *repaired = cbm_ht_create((uint32_t)path_count * 2);
+    if (!repaired) {
+        return CBM_NOT_FOUND;
     }
-    *out = items;
-    *out_count = count;
+    for (int i = 0; i < path_count; i++) {
+        cbm_ht_set(repaired, paths[i], (void *)paths[i]);
+    }
+    delta_snapshot_t snap = {0};
+    int rc = 0;
+    int step = delta_in_chunk();
+    for (int off = 0; off < path_count && rc == 0; off += step) {
+        int chunk = path_count - off < step ? path_count - off : step;
+        rc = delta_snapshot_chunk(db, project, paths + off, chunk, repaired, &snap);
+    }
+    cbm_ht_free(repaired);
+    if (rc != 0) {
+        cbm_delta_free_snapshot(snap.items, snap.count);
+        return CBM_NOT_FOUND;
+    }
+    *out = snap.items;
+    *out_count = snap.count;
     return 0;
 }
 
@@ -222,11 +273,11 @@ int cbm_delta_purge(cbm_store_t *store, const char *project, const char *const *
     if (!db) {
         return CBM_NOT_FOUND;
     }
-    for (int off = 0; off < path_count; off += DELTA_IN_CHUNK) {
-        int chunk = path_count - off;
-        if (chunk > DELTA_IN_CHUNK) {
-            chunk = DELTA_IN_CHUNK;
-        }
+    /* Each chunk deletes its own paths: the chunks together delete the whole
+     * set, so this loop needs no set-wide view. */
+    int step = delta_in_chunk();
+    for (int off = 0; off < path_count; off += step) {
+        int chunk = path_count - off < step ? path_count - off : step;
         char ph[2 * DELTA_IN_CHUNK + 1];
         delta_placeholders(ph, chunk);
         char sql[CBM_SZ_1K];

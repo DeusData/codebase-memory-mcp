@@ -383,6 +383,20 @@ bool cbm_node_props_generated(const char *properties_json);
  * MENTIONS edge). */
 void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label);
 
+/* Record that the file `rel_path` of `project`, in `lang`, made the registered
+ * definition `qualified_name`, when that file's stem is `index`
+ * (cbm_fqn_path_stem): its definitions are named under the directory, which
+ * sibling files and deeper index files' members share, so the same-module
+ * lookup under that scope accepts only what an index file with that very
+ * scope (cbm_pipeline_fqn_symbol_prefix_len) made in the caller's language.
+ * Every other file: nothing recorded. Called once per registered definition
+ * by the definitions pass and the parallel registration. The incremental seed
+ * records none: an answer under an index scope stands only on a node in the
+ * calling file (cbm_registry_caller_file_begin), and every file an incremental
+ * run resolves is re-parsed, so its own definitions are recorded here afresh. */
+void cbm_registry_note_stem_owner(cbm_registry_t *r, const char *qualified_name,
+                                  const char *project, const char *rel_path, CBMLanguage lang);
+
 /* True when a definition's extra_props carry CBM_PROP_TYPED_ONLY set to
  * CBM_TYPED_ONLY_TRUE. Pure. */
 bool cbm_def_props_typed_only(const char *const *extra_props);
@@ -471,6 +485,21 @@ void cbm_registry_import_map_cache_end(void);
  * same names ("Get", "Add", "New", etc) appear hundreds of times. */
 void cbm_registry_resolve_cache_begin(int estimated_capacity);
 void cbm_registry_resolve_cache_end(void);
+
+/* The file whose names this thread resolves now (`rel_path`, as the graph's
+ * nodes carry it) and the graph its targets live in. A same-module answer taken
+ * under an index file's directory scope stands only when its node lies in this
+ * very file; one that lands on another file's node (a sibling's Module, the
+ * other same-stem file's definition of the shared QN) is dropped, and the
+ * chain answers as it does without that step. Without a declaration only the
+ * index-owner record decides (cbm_registry_note_stem_owner): the pipeline
+ * declares every file it resolves: calls, usages, throws, reads/writes,
+ * semantic edges, the cross-LSP collection and FastAPI Depends on every
+ * route; direct
+ * registry use need not. Per thread, per file; `_end` clears it. Both
+ * pointers are borrowed until `_end`. */
+void cbm_registry_caller_file_begin(const cbm_gbuf_t *gbuf, const char *rel_path);
+void cbm_registry_caller_file_end(void);
 
 /* Check if a qualified name exists in the registry. */
 bool cbm_registry_exists(const cbm_registry_t *r, const char *qn);
@@ -604,6 +633,12 @@ bool cbm_suppress_cross_language_suffix_match(CBMLanguage caller_lang, const cha
  * (JS/TS family members and the C/C++ header family excepted). Pure;
  * unit-tested in test_registry.c. */
 bool cbm_suppress_cross_language_ref(CBMLanguage caller_lang, const char *target_file_path);
+/* True for a VB6 reference into the caller's own file (`caller_rel` equals
+ * `target_file_path`): never a cross-language one, whatever the file's name
+ * says (a VB6 .cls reads as Apex, a .frm as FORM). Callers keep such a
+ * reference although cbm_suppress_cross_language_ref refuses it. */
+bool cbm_vb6_same_file_ref(CBMLanguage caller_lang, const char *caller_rel,
+                           const char *target_file_path);
 
 /* #1942/#2666: a bare Go or C reference can never denote a struct field —
  * field access is always a selector expression (or, in C, a designator), and
@@ -631,6 +666,13 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
                                                    const char *target_file_path,
                                                    const char *caller_qn, const char *target_qn,
                                                    const char *strategy);
+/* As cbm_call_onto_field_policy, with the calling file's path (`caller_rel`,
+ * NULL when unknown): VB6 data of the caller's own file stands whatever the
+ * file's name says (cbm_vb6_same_file_ref). */
+cbm_field_call_policy_t cbm_call_onto_field_policy_from(
+    CBMLanguage caller_lang, const char *caller_rel, const char *callee_text,
+    const char *target_label, const char *target_file_path, const char *caller_qn,
+    const char *target_qn, const char *strategy);
 
 /* VB.NET member-access reference (`x.Count`, `list.Add(...)` member half)
  * onto a Field: suppressed when the name-only strategy cannot know the

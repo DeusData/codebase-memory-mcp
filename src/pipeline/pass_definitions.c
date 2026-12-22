@@ -542,6 +542,8 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
                            cbm_registry_test_double_path(def_rel);
             cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
                                             def->label, lang, module_prefix_len, is_test);
+            cbm_registry_note_stem_owner(ctx->registry, def->qualified_name, ctx->project_name,
+                                         def_rel, lang);
         }
         if (def->qn_sig_off) {
             cbm_registry_set_swift_signature(ctx->registry, def->qualified_name,
@@ -665,8 +667,12 @@ int cbm_pipeline_create_env_configures_for_file(cbm_pipeline_ctx_t *ctx,
             src = cbm_gbuf_find_by_qn(ctx->gbuf, ea->enclosing_func_qn);
             /* A class-level env access in a directory-module language carries
              * the DIRECTORY module QN, which hits the shared Folder/Project
-             * node — attribute to this file's File node instead (#787, #842). */
-            if (cbm_pipeline_node_is_dir_container(src)) {
+             * node — attribute to this file's File node instead (#787, #842).
+             * An index file's access can carry a sibling's module QN (the
+             * same-stem index.html's, or app.py's for index.html's `app`):
+             * not its source either. */
+            if (cbm_pipeline_node_is_dir_container(src) ||
+                cbm_pipeline_node_is_foreign_module(src, rel)) {
                 src = NULL;
             }
         }
