@@ -5,6 +5,7 @@
 #include "../arena.h"
 #include "lsp_neg_memo.h"
 #include <stdbool.h>
+#include <stdint.h>
 
 // Language-specific function metadata. Added at struct tail so existing
 // callers that memset to zero before populating other fields keep working.
@@ -45,8 +46,22 @@ typedef struct {
     const char **type_param_names; // NULL-terminated, e.g., ["T", "R", NULL] for generics
     int min_params;                // Minimum required params (excluding defaulted). -1 = unknown.
     int flags;                     // CBM_FUNC_FLAG_* bitfield
-    const char **decorator_qns;    // NULL-terminated decorator QNs (Python only); used for
-                                   // user-decorator return-type substitution.
+    /* One slot for two languages' data. A registry never mixes Rust funcs
+     * with Python or Kotlin ones (one cross-file engine per language), and
+     * each member is read and written only by its own languages' LSP
+     * (py_lsp.c, kotlin_lsp.c; rust_lsp.c), so a func carries at most one. */
+    union {
+        /* Python and Kotlin only: NULL-terminated decorator QNs. Python:
+         * user-decorator return-type substitution; Kotlin: the
+         * `lambda_receiver:` QN of a function-type parameter. */
+        const char **decorator_qns;
+        /* Rust only: when impl_trait_qn stays NULL because no registered
+         * trait could be meant (std or a dependency), the last segment of the
+         * trait as the impl wrote it (`AsRawFd` for `impl
+         * std::os::unix::io::AsRawFd for File`), generics dropped. NULL
+         * otherwise. */
+        const char *impl_trait_leaf;
+    };
     /* Rust only: canonical trait QN for a concrete trait-impl method. It may
      * remain NULL when raw cross-file provenance is ambiguous; the Rust trait
      * flag still prevents that method from being mistaken for inherent. */
@@ -59,6 +74,14 @@ typedef struct {
      * to every file (builtins, seeds, the calling file's own overlay). */
     const char *origin_module;
 } CBMRegisteredFunc;
+
+/* Every registry holds one CBMRegisteredFunc per function of every language,
+ * so a field added here is paid by every index. Grow it on purpose only:
+ * share a slot (the union above) or keep language data in a side table. */
+enum { CBM_REGISTERED_FUNC_BYTES_LP64 = 80 };
+_Static_assert(sizeof(void *) != sizeof(uint64_t) ||
+                   sizeof(CBMRegisteredFunc) == CBM_REGISTERED_FUNC_BYTES_LP64,
+               "CBMRegisteredFunc changed size on a 64-bit target");
 
 // Registered type with fields and method names.
 typedef struct {
