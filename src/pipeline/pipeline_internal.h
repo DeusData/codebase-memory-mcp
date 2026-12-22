@@ -2209,8 +2209,24 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      pass_parallel.c, pass_pkgmap.c, doc_links_md.c). An index built before
  *      holds these files under another language or none, so it rebuilds once
  *      on upgrade.
+ *  33: VB.NET: a member call, read or write binds through its receiver's
+ *      declared type (a local, parameter, field or module global, the cast
+ *      or New of an initializer, a chain through the members of that type)
+ *      and the nearest owner up the Inherits chain, the Inherits of all parts
+ *      of a Partial Class joined, never a candidate in a language VB.NET
+ *      cannot call (a VB6 class); an <Extension()> answers a receiver whose
+ *      type evidences it, or by name where the hierarchy leaves the index,
+ *      never for a project type the receiver cannot be; a module global
+ *      counts only when Public or Friend and unambiguous, and a local
+ *      declared without a type shadows it; escape brackets are dropped from
+ *      declared names, callees and receivers (extract_calls.c,
+ *      extract_defs.c, extract_usages.c, extract_semantic.c, helpers.c,
+ *      graph_buffer.c, registry.c, pass_calls.c, pass_usages.c,
+ *      pass_parallel.c, lsp_surface.c). An index built before holds the old
+ *      targets and the bracketed names for its unchanged VB.NET files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 32 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 33 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
