@@ -305,6 +305,10 @@ Such a session opts out of the shared daemon entirely:
   nothing checks that it runs the same build or uses the same `CBM_CACHE_DIR`
   as the daemon, and `update` does not drain it — point it at the cache the
   indexing sessions use, and restart it after updating.
+- **Each session has its own memory budget.** It sizes the budget for itself,
+  as the daemon does once for all its clients, so several such sessions
+  together can use more memory than one daemon would. `CBM_MEM_BUDGET_MB` in
+  the server entry's `env` caps each session.
 - **Read-only.** It serves the `analysis` tool set (or `scout`, if that profile
   was requested), so `index_repository`, `delete_project`, `manage_adr` and
   `ingest_traces` are not offered. It never builds or refreshes an index: do
