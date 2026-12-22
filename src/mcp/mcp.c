@@ -18932,6 +18932,11 @@ static char mcp_command_sweep_dir_for_test[CBM_SZ_1K];
 /* Once per process, at the first server: the private cache's logs folder, if a
  * cache folder resolves. No request is running yet, so no deadline is spent. */
 static void mcp_sweep_command_outputs_once(void) {
+    /* A read-only cache (CBM_IN_PROCESS) is never written, and this process
+     * stages its own outputs under TEMP (mcp_command_output_path). */
+    if (cbm_cache_dir_read_only()) {
+        return;
+    }
     bool expected = false;
     if (!atomic_compare_exchange_strong(&mcp_command_outputs_swept, &expected, true)) {
         return;
