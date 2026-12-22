@@ -19183,8 +19183,10 @@ static char *search_code_scan_error(search_scratch_t *scratch, const char *outpu
                                     bool has_path_filter, cbm_regex_t *path_regex, char *root_path,
                                     char *pattern, char *project, char *file_pattern,
                                     mcp_scan_cause_t cause, const char *message) {
-    if (output_path && output_path[0]) {
-        (void)cbm_unlink(output_path);
+    if (output_path && output_path[0] && cbm_unlink(output_path) != 0 && errno != ENOENT) {
+        /* A file left here stays in the user's cache: say which one. */
+        cbm_log_warn("search_code.output_unlink_fail", "path", output_path, "error",
+                     strerror(errno));
     }
     search_scratch_close(scratch);
     if (has_path_filter) {
