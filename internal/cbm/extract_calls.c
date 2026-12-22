@@ -1672,6 +1672,79 @@ static char *extract_puppet_callee(CBMArena *a, TSNode node, const char *source,
     return NULL;
 }
 
+// VB6/VBA: resolve the callee text of a call-shaped node.
+//   call_statement        `Foo 1` / `Call Foo(1)` / `obj.Bar x`  -> field `callee`
+//   call_expression       `y = Foo(1)` / `obj.Items(1)`          -> field `function`
+//   raise_event_statement `RaiseEvent Changed(x)`                -> field `event`
+// The callee node is an identifier, a qualified_member_expression (`obj.Method`,
+// emitted dotted so the resolver's last-segment match finds `Method`), an
+// implicit_member_expression (`.Method` inside a With block — bare member name),
+// or a nested call_expression (`a(1)(2)` / `obj.Items(1).Name`) that we unwrap.
+// The text is returned as written: extract_vb6_callee strips a type character.
+// `implicit_member` (may be NULL) is set when the callee is a `.Member`.
+static char *vb6_callee_written(CBMArena *a, TSNode node, const char *source, const char *nk,
+                                bool *implicit_member) {
+    enum { VB6_CALLEE_UNWRAP_MAX = 4 };
+    TSNode callee = {0};
+    if (strcmp(nk, "call_statement") == 0) {
+        callee = ts_node_child_by_field_name(node, TS_FIELD("callee"));
+    } else if (strcmp(nk, "call_expression") == 0) {
+        callee = ts_node_child_by_field_name(node, TS_FIELD("function"));
+    } else if (strcmp(nk, "raise_event_statement") == 0) {
+        callee = ts_node_child_by_field_name(node, TS_FIELD("event"));
+    }
+    for (int depth = 0; depth < VB6_CALLEE_UNWRAP_MAX && !ts_node_is_null(callee); depth++) {
+        const char *ck = ts_node_type(callee);
+        char *text = NULL;
+        if (strcmp(ck, "identifier") == 0 || strcmp(ck, "qualified_member_expression") == 0) {
+            text = cbm_node_text(a, callee, source);
+        } else if (strcmp(ck, "implicit_member_expression") == 0) {
+            TSNode m = ts_node_child_by_field_name(callee, TS_FIELD("member"));
+            text = ts_node_is_null(m) ? NULL : cbm_node_text(a, m, source);
+            if (text && implicit_member) {
+                *implicit_member = true;
+            }
+        }
+        if (text) {
+            return text;
+        }
+        if (strcmp(ck, "implicit_member_expression") == 0) {
+            return NULL;
+        }
+        if (strcmp(ck, "call_expression") == 0) {
+            callee = ts_node_child_by_field_name(callee, TS_FIELD("function"));
+            continue;
+        }
+        break;
+    }
+    return NULL;
+}
+
+static char *extract_vb6_callee(CBMArena *a, TSNode node, const char *source, const char *nk) {
+    char *text = vb6_callee_written(a, node, source, nk, NULL);
+    if (text) {
+        cbm_vb6_strip_type_suffix(text); /* `GetText$()` calls GetText */
+    }
+    return text;
+}
+
+/* The facts a VB6 call's written callee gives: a type character (`Left$(s,
+ * 3)`, CBMCall.vb6_type_char) and a `.Member` in a With of another object
+ * than Me (CBMCall.vb6_with_member, from the walk's With frame). */
+static void vb6_callee_facts(CBMArena *a, TSNode node, const char *source, const WalkState *state,
+                             CBMCall *call) {
+    bool implicit_member = false;
+    char *text = vb6_callee_written(a, node, source, ts_node_type(node), &implicit_member);
+    call->vb6_with_member =
+        implicit_member && cbm_walk_vb6_with_member(state, ts_node_start_byte(node));
+    size_t len = text ? strlen(text) : 0;
+    char *stripped = len > 1 ? cbm_arena_strndup(a, text, len) : NULL;
+    if (stripped) {
+        cbm_vb6_strip_type_suffix(stripped);
+        call->vb6_type_char = strlen(stripped) < len;
+    }
+}
+
 /* VB.NET `New A.B.C(...)`: the grammar parses `New A` as a complete
  * object_creation_expression (no argument list, no initializer) and `.B.C` as
  * member accesses on it, so the enclosing invocation or indexing node is the
@@ -2040,6 +2113,12 @@ static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *
             return cbm_arena_sprintf(a, "$$$%s", name_start);
         }
         return NULL;
+    }
+    if (lang == CBM_LANG_VB6) {
+        char *c = extract_vb6_callee(a, node, source, nk);
+        if (c) {
+            return c;
+        }
     }
 
     return extract_scripting_callee(a, node, source, lang, nk);
@@ -2830,6 +2909,11 @@ static char *extract_callee_name(CBMArena *a, TSNode node, const char *source, C
     // Try common field-based resolution first
     char *name = extract_callee_from_fields(a, node, source, lang);
     if (name) {
+        if (lang == CBM_LANG_VB6) {
+            /* `s = GetText$()` reaches the field path before the VB6 branch:
+             * strip the type character here too, so it calls GetText. */
+            cbm_vb6_strip_type_suffix(name);
+        }
         return name;
     }
 
@@ -5440,6 +5524,9 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             call.start_line = (int)ts_node_start_point(node).row + TS_LINE_OFFSET;
             call.site_start_byte = ts_node_start_byte(node);
             call.site_end_byte = ts_node_end_byte(node);
+            if (ctx->language == CBM_LANG_VB6) {
+                vb6_callee_facts(ctx->arena, node, ctx->source, state, &call);
+            }
             // Perl-only: flag arrow/method calls ($obj->m / Class->m). The
             // generic short-name resolver cannot place a method without a known
             // receiver type, so the call-resolution pass suppresses those edges.

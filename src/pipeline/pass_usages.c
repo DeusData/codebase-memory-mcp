@@ -208,7 +208,8 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                 const char *only = cbm_registry_unique_field_qn(ctx->registry, usage->ref_name);
                 const cbm_gbuf_node_t *field = only ? cbm_gbuf_find_by_qn(ctx->gbuf, only) : NULL;
                 if (field && field->id != src->id &&
-                    !cbm_suppress_cross_language_ref(lang, field->file_path)) {
+                    (!cbm_suppress_cross_language_ref(lang, field->file_path) ||
+                     cbm_vb6_same_file_ref(lang, rel, field->file_path))) {
                     cbm_gbuf_insert_edge(ctx->gbuf, src->id, field->id, "USAGE", member_props);
                     resolved++;
                 }
@@ -297,7 +298,8 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
             /* #1928: the registry fallback is a bare-name guess — never let it
              * bind a reference across a language boundary (the LSP-backed
              * semantic branch above is not affected). */
-            if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
+            if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path) &&
+                !cbm_vb6_same_file_ref(lang, rel, tgt->file_path)) {
                 continue;
             }
             /* #1942/#1962/#2666: a bare Go or C reference can never denote
@@ -393,7 +395,8 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
         cbm_pipeline_lsp_field_index_build(&result->resolved_calls, &field_index);
     for (int r = 0; r < result->rw.count; r++) {
         CBMReadWrite *rw = &result->rw.items[r];
-        if (!rw->var_name) {
+        /* a VB6 local or parameter holds the name: no module member is meant */
+        if (!rw->var_name || rw->local_shadow) {
             continue;
         }
 
@@ -424,7 +427,8 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
                 const char *only = cbm_registry_unique_field_qn(ctx->registry, rw->var_name);
                 const cbm_gbuf_node_t *field = only ? cbm_gbuf_find_by_qn(ctx->gbuf, only) : NULL;
                 if (field && field->id != src->id &&
-                    !cbm_suppress_cross_language_ref(lang, field->file_path)) {
+                    (!cbm_suppress_cross_language_ref(lang, field->file_path) ||
+                     cbm_vb6_same_file_ref(lang, rel, field->file_path))) {
                     cbm_gbuf_insert_edge(ctx->gbuf, src->id, field->id, member_edge, "{}");
                     resolved++;
                 }
@@ -446,7 +450,8 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
         }
         /* #1928: every resolution here is a bare-name registry guess — never
          * let it bind a read/write across a language boundary. */
-        if (cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
+        if (cbm_suppress_cross_language_ref(lang, tgt->file_path) &&
+            !cbm_vb6_same_file_ref(lang, rel, tgt->file_path)) {
             continue;
         }
         /* #1942/#1962/#2666: a bare Go or C reference can never denote a

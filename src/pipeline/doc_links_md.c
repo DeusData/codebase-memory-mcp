@@ -37,7 +37,7 @@
  */
 #include "pipeline/doc_links.h"
 
-#include "discover/discover.h" /* cbm_language_for_filename */
+#include "discover/discover.h" /* cbm_language_for_filename, _for_indexed_filename */
 #include "doclink.h"
 #include "foundation/arena.h"
 #include "foundation/compat_fs.h" /* cbm_fopen */
@@ -119,7 +119,7 @@ static const char *mdr_base(const char *path) {
 }
 
 static bool mdr_code_file(const char *path) {
-    CBMLanguage lang = cbm_language_for_filename(mdr_base(path));
+    CBMLanguage lang = cbm_language_for_indexed_filename(mdr_base(path));
     return lang != CBM_LANG_COUNT && lang != CBM_LANG_MARKDOWN && lang != CBM_LANG_RST &&
            lang != CBM_LANG_ASCIIDOC && lang != CBM_LANG_PDF && lang != CBM_LANG_DIAGRAM &&
            lang != CBM_LANG_OPENAPI && lang != CBM_LANG_HTML && lang != CBM_LANG_CSS &&
@@ -669,7 +669,10 @@ static bool mdr_file_writes(const mdr_index_t *x, const char *path, const char *
     return writes;
 }
 
-/* Is `path` of a file type the indexer reads? */
+/* Is `path` of a file type the indexer reads? Judged by the name alone: the
+ * path need not be in the graph, so a .ctl that is no VB6 (a SQL*Loader
+ * control file) must not count as read (cbm_language_for_indexed_filename is
+ * for nodes the graph holds). */
 static bool mdr_indexable(const char *path) {
     return cbm_language_for_filename(mdr_base(path)) != CBM_LANG_COUNT;
 }
