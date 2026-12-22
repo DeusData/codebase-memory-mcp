@@ -313,11 +313,11 @@ upstream author (correctly retained). The table now records the true origin.
 | sql | 15 | **self-maintained fork** of DerekStride/tree-sitter-sql @ `851e9cb257ba` (v0.3.11, the previously vendored pin, VERIFIED-BOTH) + the SQLite-migration patch (#2246); grammar source in `tools/tree-sitter-sql/` | MIT, (c) 2021 Derek Stride — byte-identical to upstream; patch (c) 2026 DeusData, see grammar.js + THIRD_PARTY.md |
 | vba | 15 | **self-maintained fork** of harumiWeb/tree-sitter-vba @ `83c5c3c3c721` (v0.14.5, upstream HEAD), its `vba` dialect, generated here with tree-sitter-cli 0.25.10 (upstream tracks no `parser.c`); no local patch; grammar source in `tools/tree-sitter-vba/` | MIT, (c) 2026 harumiWeb — byte-identical to upstream |
 | assembly | 14 | RubixDev/tree-sitter-assembly (**repo deleted from GitHub** — our retained MIT copy, (c) 2023 RubixDev, is the surviving grant) | MIT |
-| cfml | 15 | cfmleditor/tree-sitter-cfml | MIT, (c) 2014 Gareth Edwards & Gavin Baumanis — byte-identical |
-| cfscript | 15 | cfmleditor/tree-sitter-cfml | MIT, same — byte-identical |
+| cfml | 15 | cfmleditor/tree-sitter-cfml @ `8b2ad1825eab` (its `cfml` grammar; parser.c and scanner.c byte-identical) | MIT, (c) 2014 Gareth Edwards & Gavin Baumanis — byte-identical to upstream's LICENSE at that commit |
+| cfscript | 15 | cfmleditor/tree-sitter-cfml @ `8b2ad1825eab` (its `cfscript` grammar; parser.c and scanner.c byte-identical) | MIT, same — byte-identical to upstream's LICENSE at that commit |
 | dotenv | 15 | pnx/tree-sitter-dotenv @ `bed97e448a70` (upstream HEAD when vendored, 2026-04-14; parser.c and scanner.c byte-identical) | MIT, (c) 2024 Henrik Hautakoski — byte-identical to upstream's LICENSE at that commit (upstream later changed only the year, to 2024-2026, in `b76a31794041`, 2026-12-21) |
 | pine | 14 | kvarenzn/tree-sitter-pine | ISC declared in upstream package.json only (upstream publishes NO license text file); our LICENSE is a provenance notice recording that declaration |
-| qml | 14 | yuja/tree-sitter-qmljs | MIT, (c) 2021 Yuya Nishihara — byte-identical |
+| qml | 14 | yuja/tree-sitter-qmljs @ `606a66b96a13` (parser.c and scanner.c byte-identical) | MIT, (c) 2021 Yuya Nishihara — byte-identical to upstream's LICENSE at that commit |
 
 ## Registry disagreement — RESOLVED (license audit 2026-06-12)
 
@@ -334,6 +334,22 @@ Our resolved repo differs from what the registries list, and the two registries 
 Notes: the previously-resolved `tree-sitter-grammars/tree-sitter-move` and
 `tree-sitter-grammars/tree-sitter-zsh` repos no longer exist on GitHub (404),
 so `move` and `zsh` pin to the surviving registry-listed upstreams.
+
+License pins (2026-12-22): `scripts/audit-license-provenance.py` compares every
+self-maintained fork, cfml, cfscript, dotenv, qml and every grammar in this
+registry-disagreement table at a pinned upstream commit, so an upstream LICENSE
+edit after vendoring can no longer change the verdict (upstream dotenv's year
+bump of 2026-12-21 did). The pin alone decides: only upstream's LICENSE at
+that commit is compared, with no default-branch or HEAD fallback; it must be
+byte-identical to ours, and a wrong pin or a failed fetch fails the gate. Fork,
+cfml, cfscript, dotenv and qml pins are the ones recorded in the self-maintained
+forks table. Pins for this registry-disagreement table: jinja2 `a82ed374f4cb`,
+just `5685543a6e64`, move `640ee15e4a7b`, sshconfig `71d2693deada`, zsh
+`86b37f8d515a` -- each a commit of the decided canonical source whose LICENSE
+is byte-identical to ours. For just and sshconfig our parser.c is
+byte-identical at that commit; for jinja2, move and zsh no commit of the
+canonical source carries our parser.c, so those pins anchor the license grant
+only.
 
 ## License re-audit conclusion (2026-06-12)
 
