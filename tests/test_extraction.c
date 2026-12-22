@@ -5499,8 +5499,8 @@ TEST(fsharp_function) {
 /* F# type members (`member`, `static member`, `override`) were never extracted:
  * no find_class_body shape matched an F# type, so every member was dropped and a
  * call inside one was credited to the module. They are Methods of their type, a
- * call inside one is that Method's, a `let` local to a member body is not a
- * top-level Function, and an object expression's member belongs to no type. */
+ * call inside one is that Method's, a `let` local to a member body is a
+ * Function as before, and an object expression's member belongs to no type. */
 TEST(fsharp_type_members) {
     CBMFileResult *r = extract("module App\n"
                                "let helper x = x + 1\n"
@@ -5523,7 +5523,10 @@ TEST(fsharp_type_members) {
     ASSERT(has_def(r, "Method", "Describe"));
     ASSERT(has_def(r, "Method", "Twice"));
     ASSERT_EQ(count_defs_with_label(r, "Method"), 4); /* UseIt, Describe, ToString, Twice */
-    ASSERT_FALSE(has_def(r, "Function", "local"));
+    /* The member-local helper keeps main's module-level QN (App.local), so no
+     * existing graph renames; a member-scoped QN (App.Ext.UseIt.local) is a
+     * recorded follow-up, not part of this change. */
+    ASSERT(has_def(r, "Function", "local"));
     const CBMCall *c = find_call_by_callee(r, "helper");
     ASSERT_NOT_NULL(c);
     ASSERT_NOT_NULL(c->enclosing_func_qn);
@@ -5550,6 +5553,80 @@ TEST(fsharp_type_many_members) {
     ASSERT_EQ(count_defs_with_label(r, "Method"), MEMBERS);
     ASSERT(has_def(r, "Method", "M0"));
     ASSERT(has_def(r, "Method", "M399"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An auto-property whose initializer calls a module function (`member val Made
+ * = makeThing ()`) is named by its property: `Made`, never the call's
+ * `makeThing` and never `val`. Untyped and typed, instance and static: the
+ * grammar reads these through method_or_prop_defn and through a bare
+ * property_or_ident under the member, and both routes name it alike. */
+TEST(fsharp_auto_property_with_call_initializer_named_by_property) {
+    CBMFileResult *r = extract("module App\n"
+                               "let makeThing () = 1\n"
+                               "type Holder() =\n"
+                               "    member val Made = makeThing ()\n"
+                               "    member val Typed : int = makeThing ()\n"
+                               "    static member val Shared = makeThing ()\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Made"));
+    ASSERT(has_def(r, "Method", "Typed"));
+    ASSERT(has_def(r, "Method", "Shared"));
+    ASSERT_FALSE(has_def(r, "Method", "makeThing"));
+    ASSERT_FALSE(has_def(r, "Method", "val"));
+    ASSERT(has_def(r, "Function", "makeThing"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A `let` helper inside a member is a definition of its own, under the same QN
+ * as before members were extracted (the module's, not the type's). */
+TEST(fsharp_member_local_helper_is_extracted) {
+    CBMFileResult *r = extract("module App\n"
+                               "type Daemon() =\n"
+                               "    member _.Configuration() : string =\n"
+                               "        let jsonString (value: string) : string = value + \"!\"\n"
+                               "        jsonString \"x\"\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Configuration"));
+    ASSERT(has_def(r, "Function", "jsonString"));
+    bool qn_kept = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "jsonString") == 0 && d->qualified_name &&
+            strcmp(d->qualified_name, "t.App.jsonString") == 0) {
+            qn_kept = true;
+        }
+    }
+    ASSERT_TRUE(qn_kept);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `member val Count = 0 with get, set` is an auto-property. The grammar has no
+ * rule for it and reads `val` as the member's name; the member is named by its
+ * property, never `val` (every .fsi `val x : T` line matched those by suffix). */
+TEST(fsharp_auto_property_named_by_property) {
+    /* The `with get` line comes last: the vendored F# grammar drops every member
+     * after a `member val X = v with get` line out of its type (separate finding). */
+    CBMFileResult *r = extract("module App\n"
+                               "type Counter() =\n"
+                               "    member this.Bump() = this.Count + 1\n"
+                               "    member val Label : string = \"c\"\n"
+                               "    member val Count = 0 with get, set\n"
+                               "    static member val Shared = 1 with get\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Bump"));
+    ASSERT(has_def(r, "Method", "Label"));
+    ASSERT(has_def(r, "Method", "Shared"));
+    ASSERT(has_def(r, "Method", "Count"));
+    ASSERT_FALSE(has_def(r, "Method", "val"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 4);
     cbm_free_result(r);
     PASS();
 }
@@ -22197,6 +22274,9 @@ SUITE(extraction) {
     RUN_TEST(fsharp_function);
     RUN_TEST(fsharp_type_members);
     RUN_TEST(fsharp_type_many_members);
+    RUN_TEST(fsharp_auto_property_named_by_property);
+    RUN_TEST(fsharp_member_local_helper_is_extracted);
+    RUN_TEST(fsharp_auto_property_with_call_initializer_named_by_property);
     RUN_TEST(julia_function);
     RUN_TEST(elm_function);
     RUN_TEST(nix_function);

@@ -1261,7 +1261,7 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
 
     /* F#: a member_defn's scope is the Method the member pass emits (Type.Name). */
     if (ctx->language == CBM_LANG_FSHARP && strcmp(ts_node_type(node), "member_defn") == 0) {
-        TSNode id = cbm_fsharp_member_name(node);
+        TSNode id = cbm_fsharp_member_name(node, ctx->source);
         char *mname = ts_node_is_null(id) ? NULL : cbm_node_text(ctx->arena, id, ctx->source);
         char *tname = cbm_fsharp_member_type_name(ctx->arena, node, ctx->source);
         if (mname && mname[0] && tname && tname[0]) {

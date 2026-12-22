@@ -14136,6 +14136,103 @@ static int go_calls_between(cbm_store_t *s, const char *project, const char *cal
     return hits;
 }
 
+/* #3319: an F# member call named like a standard .NET member (`n.ToString()`,
+ * `xs.Add(1)`) binds no project type's member by a short-name guess, on both
+ * resolvers: the predicate sits in pass_calls.c AND pass_parallel.c. A project
+ * member with its own name (`b.Describe()`) still binds the same way, so the
+ * zeros are the predicate's; the auto-property is named by its property. */
+static void write_fsharp_dotnet_member_fixture(const char *tmp, int pad_files) {
+    write_temp_file(tmp, "Types.fs",
+                    "module Types\n\n"
+                    "type Bag() =\n"
+                    "    override this.ToString() = \"Bag\"\n"
+                    "    member this.Add(x: int) = x\n"
+                    "    member this.Describe() = \"bag\"\n"
+                    "    member val Count = 0 with get, set\n");
+    write_temp_file(tmp, "Use.fs",
+                    "module Use\n\n"
+                    "let show (n: int) = n.ToString()\n"
+                    "let push (xs: System.Collections.Generic.List<int>) = xs.Add(1)\n"
+                    "let describe (b: Types.Bag) = b.Describe()\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "pad/Filler%d.fs", i);
+        snprintf(body, sizeof(body), "module Filler%d\n\nlet filler%d () = %d\n", i, i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+static int assert_fsharp_dotnet_member_edges(cbm_store_t *s, const char *project) {
+    /* The targets exist, so a zero below is the predicate's refusal. */
+    static const char *const targets[] = {"ToString", "Add", "Describe", "Count"};
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        cbm_node_t *nodes = NULL;
+        int nc = 0;
+        cbm_store_find_nodes_by_name(s, project, targets[i], &nodes, &nc);
+        cbm_store_free_nodes(nodes, nc);
+        ASSERT_EQ(nc, 1);
+    }
+    cbm_node_t *val_nodes = NULL;
+    int val_count = 0;
+    cbm_store_find_nodes_by_name(s, project, "val", &val_nodes, &val_count);
+    cbm_store_free_nodes(val_nodes, val_count);
+    ASSERT_EQ(val_count, 0);
+    ASSERT_EQ(go_calls_between(s, project, ".Use.show", ".Bag.ToString", NULL), 0);
+    ASSERT_EQ(go_calls_between(s, project, ".Use.push", ".Bag.Add", NULL), 0);
+    /* CONTROL: the same guess binds a member with a project name. */
+    ASSERT_GTE(go_calls_between(s, project, ".Use.describe", ".Bag.Describe", NULL), 1);
+    return 0;
+}
+
+static int run_fsharp_dotnet_member_check(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_fs_dotnet_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_fsharp_dotnet_member_fixture(tmp, pad_files);
+    char *old_workers = pad_files > 0 ? getenv("CBM_WORKERS") : NULL;
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    if (pad_files > 0) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/fs_dotnet.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    int run_rc = cbm_pipeline_run(p);
+    cbm_store_t *s = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    int check_rc =
+        (s != NULL) ? assert_fsharp_dotnet_member_edges(s, cbm_pipeline_project_name(p)) : 1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    if (pad_files > 0) {
+        if (saved) {
+            cbm_setenv("CBM_WORKERS", saved, 1);
+            free(saved);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(check_rc, 0);
+    return 0;
+}
+
+TEST(pipeline_fsharp_dotnet_member_guess_refused) {
+    ASSERT_EQ(run_fsharp_dotnet_member_check(0), 0);
+    PASS();
+}
+
+TEST(pipeline_fsharp_dotnet_member_guess_refused_parallel) {
+    ASSERT_EQ(run_fsharp_dotnet_member_check(52), 0);
+    PASS();
+}
+
 TEST(pipeline_go_method_caller_keeps_lsp_join) {
     /* #1909: receiver-qualifying method QNs moves the def/textual-call QN to
      * package.Type.method — go_lsp's enclosing-function QN must move with it
@@ -29124,6 +29221,87 @@ TEST(pipeline_ocaml_module_path_call_same_on_both_routes) {
     ASSERT_TRUE(par[0]);
     ASSERT_FALSE(par[1]);
     for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(seq[i], par[i]);
+    }
+    PASS();
+}
+
+/* F#: `IO.Flush()` names a type, never a typed receiver: both routes resolve it
+ * alike. A.fs and B.fs each define `type IO` with a static Flush; A.fs's own
+ * call binds A.IO.Flush, and C.fs's (no IO of its own) gets the same answer on
+ * the sequential and the parallel route (the parallel-only field-type hint
+ * matched the type name in B.fs's QN: fantomas, 14 and 14 CALLS). A `let`
+ * helper inside a member keeps its definition, and the member's call to it is
+ * a CALLS edge. */
+static int fsq_edges(bool parallel, bool out[5]) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_fs_route_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    write_temp_file(tmp, "A.fs",
+                    "module A\n\ntype IO() =\n    static member Flush() = ()\n\n"
+                    "let run () = IO.Flush()\n");
+    write_temp_file(tmp, "B.fs", "module B\n\ntype IO() =\n    static member Flush() = ()\n");
+    write_temp_file(tmp, "C.fs", "module C\n\nlet client () = IO.Flush()\n");
+    write_temp_file(tmp, "D.fs",
+                    "module D\n\ntype Daemon() =\n    member _.Configuration() : string =\n"
+                    "        let jsonString (value: string) : string = value + \"!\"\n"
+                    "        jsonString \"x\"\n");
+    for (int i = 0; i < 52; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "Filler%d.fs", i);
+        snprintf(body, sizeof(body), "module Filler%d\n\nlet filler%d () = %d\n", i, i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/fs.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        out[0] = pyn_edge(s, project, "A.run", "A.IO.Flush", "CALLS");
+        out[1] = pyn_edge(s, project, "A.run", "B.IO.Flush", "CALLS");
+        out[2] = pyn_edge(s, project, "C.client", "A.IO.Flush", "CALLS");
+        out[3] = pyn_edge(s, project, "C.client", "B.IO.Flush", "CALLS");
+        out[4] = pyn_edge(s, project, "D.Daemon.Configuration", "D.jsonString", "CALLS");
+        cbm_store_close(s);
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    return s ? 0 : -1;
+}
+
+TEST(pipeline_fsharp_qualified_call_same_on_both_routes) {
+    bool seq[5] = {false, false, false, false, false};
+    bool par[5] = {false, false, false, false, false};
+    ASSERT_EQ(fsq_edges(false, seq), 0);
+    ASSERT_EQ(fsq_edges(true, par), 0);
+    if (memcmp(seq, par, sizeof(seq)) != 0 || !seq[4]) {
+        printf("  F# route diagnostic: seq %d%d%d%d%d par %d%d%d%d%d\n", seq[0], seq[1], seq[2],
+               seq[3], seq[4], par[0], par[1], par[2], par[3], par[4]);
+    }
+    ASSERT_TRUE(seq[0]);
+    ASSERT_FALSE(seq[1]);
+    ASSERT_TRUE(par[0]);
+    ASSERT_FALSE(par[1]);
+    /* The local helper keeps its definition and its caller. */
+    ASSERT_TRUE(seq[4]);
+    ASSERT_TRUE(par[4]);
+    for (int i = 0; i < 5; i++) {
         ASSERT_EQ(seq[i], par[i]);
     }
     PASS();
@@ -44860,6 +45038,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_html_embedded_member_call_stays_unbound);
     RUN_TEST(pipeline_go_method_caller_keeps_lsp_join);
     RUN_TEST(pipeline_go_receiver_suppresses_weak_method_edge);
+    RUN_TEST(pipeline_fsharp_dotnet_member_guess_refused);
+    RUN_TEST(pipeline_fsharp_dotnet_member_guess_refused_parallel);
     RUN_TEST(pipeline_go_receiver_parallel_suppresses_weak_method_edge);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed_parallel);
@@ -45061,6 +45241,7 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_ocaml_bare_call_binds_enclosing_module);
     RUN_TEST(pipeline_ocaml_bare_call_binds_enclosing_module_parallel);
     RUN_TEST(pipeline_ocaml_module_path_call_same_on_both_routes);
+    RUN_TEST(pipeline_fsharp_qualified_call_same_on_both_routes);
     RUN_TEST(pipeline_python_super_follows_c3_mro);
     RUN_TEST(pipeline_python_super_follows_c3_mro_parallel);
     RUN_TEST(pipeline_python_base_reads_binding_at_class_statement);

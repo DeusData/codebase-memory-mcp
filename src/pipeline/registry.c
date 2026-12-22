@@ -777,13 +777,20 @@ bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *st
 }
 
 /* F# has no type-aware member resolution, and every type member is a Method:
- * `x.ToString()` on an int or a string would bind some project type's
- * `override this.ToString()` by name alone. A member call named like a member
- * every .NET value has is not bound by a short-name guess. */
+ * `x.ToString()` on an int would bind some project type's
+ * `override this.ToString()` by name alone, and `xs.Add 1` on a List some
+ * project type's `member this.Add`. A member call named like a member every
+ * .NET value has, or like a standard collection, delegate or writer member
+ * (Add, Remove, GetEnumerator, Invoke, Write: not one right guess among 70 in
+ * F# projects), is not bound by a short-name guess. Contains keeps its guess:
+ * most of those are right. */
 bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name,
                                        const char *strategy) {
-    static const char *const members[] = {"ToString", "Equals",  "GetHashCode", "Dispose",
-                                          "GetType",  "CompareTo", "Finalize", "MemberwiseClone"};
+    static const char *const members[] = {
+        "ToString",      "Equals",   "GetHashCode",     "Dispose", "GetType",
+        "CompareTo",     "Finalize", "MemberwiseClone", "Add",     "Remove",
+        "GetEnumerator", "Invoke",   "Write",
+    };
     const char *dot = enabled && callee_name ? strrchr(callee_name, '.') : NULL;
     if (!dot || !weak_short_name_strategy(strategy)) {
         return false;
@@ -3553,8 +3560,8 @@ static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
     if (gate_chain_any(callee_name, seg_names_ancestry, chosen)) {
         return false;
     }
-    if (!ctor && lang != CBM_LANG_GO && lang != CBM_LANG_OCAML) {
-        /* the hint never runs for Go or OCaml */
+    if (!ctor && lang != CBM_LANG_GO && lang != CBM_LANG_OCAML && lang != CBM_LANG_FSHARP) {
+        /* the hint never runs for Go, OCaml or F# */
         for (int i = 0; i < arr->count; i++) {
             if (arr->items[i] != chosen && seg_is_hint_owner(root, arr->items[i])) {
                 return false;

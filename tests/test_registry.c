@@ -4318,7 +4318,8 @@ TEST(fqn_symbol_prefix_len_matches_fqn_compute) {
 
 /* F# has no type-aware member resolution and every type member is a Method,
  * so a member call named like a member every .NET value has (`x.ToString()`
- * on an int) is not bound to a project override by a short-name guess. Other
+ * on an int), or like a standard collection, delegate or writer member
+ * (`xs.Add 1`), is not bound to a project member by a short-name guess. Other
  * member names, and resolver-backed strategies, are untouched. */
 TEST(registry_fsharp_dotnet_member_guess_suppressed) {
     ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "x.ToString", "suffix_match"));
@@ -4326,12 +4327,24 @@ TEST(registry_fsharp_dotnet_member_guess_suppressed) {
     ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "a.Equals", "unique_name"));
     ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "h.GetHashCode", "suffix_match"));
     ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "conn.Dispose", "suffix_match"));
+    /* The standard collection, delegate and writer members too, on every weak
+     * strategy the predicate knows (F# itself never runs field_type_hint). */
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "xs.Add", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "m.Remove", "field_type_hint"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "s.GetEnumerator", "unique_name"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "handler.Invoke", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "w.Write", "unique_name"));
+    /* Contains keeps its guess; a longer name is not the member it starts with. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "set.Contains", "unique_name"));
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "w.WriteLine", "suffix_match"));
     /* Not a standard member: a project method keeps its guess. */
     ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "ctx.GetLogger", "unique_name"));
     /* A bare call has no receiver: not a member call on a value. */
     ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "ToString", "unique_name"));
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "Add", "unique_name"));
     /* Only a guess is refused. */
     ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "x.ToString", "same_module"));
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "xs.Add", "import_map"));
     /* Other languages are not asked. */
     ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(false, "x.ToString", "suffix_match"));
     PASS();
