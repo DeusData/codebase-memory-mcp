@@ -3958,8 +3958,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             } else {
                 /* Python LEGB fallback first (MUST match pass_calls.c). */
                 res = cbm_pipeline_resolve_bound_call(
-                    rc->registry, call, module_qn, imp_keys, imp_vals, imp_count, lang,
-                    &result->imports, cbm_pipeline_caller_is_test(source_node, rel, lang));
+                    rc->registry, rc->main_gbuf, call, module_qn, imp_keys, imp_vals, imp_count,
+                    lang, &result->imports, cbm_pipeline_caller_is_test(source_node, rel, lang));
             }
         }
         /* `p->open(fd)`: the registry does not split a callee on the arrow.
@@ -3995,8 +3995,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * `...T...Run`), with no type evidence. The sequential resolver has no
          * such step, so for Go it produced parallel-only edges (par/seq CALLS
          * diverged), and the Go selector guard could not see them as the weak
-         * pick they are. SCIP precision of Go field_type_hint: 0.016. */
-        if (lang != CBM_LANG_GO) {
+         * pick they are. SCIP precision of Go field_type_hint: 0.016. Not for
+         * OCaml or F# either: `IO.flush` / `IO.Flush()` names a module or a
+         * type, never a typed receiver, and the hint matched that name in
+         * another file's QN (seq/par diverged on irmin and fantomas). */
+        if (lang != CBM_LANG_GO && lang != CBM_LANG_OCAML && lang != CBM_LANG_FSHARP) {
             try_field_type_hint(rc, &res, call->callee_name, source_node->id);
         }
         /* Cross-language veto — the same predicate as pass_calls.c, applied
@@ -4060,6 +4063,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              !cbm_weak_member_unique_name_exempt(lang == CBM_LANG_PYTHON,
                                                  call->receiver_is_self_attribute,
                                                  call->callee_name, res.strategy)) ||
+            /* F# value receivers and the standard .NET members: MUST match the
+             * other resolver exactly. */
+            cbm_fsharp_suppress_dotnet_member(lang == CBM_LANG_FSHARP, call->callee_name,
+                                              res.strategy) ||
             cbm_suppress_weak_local_binding_call(suppress_weak_local_binding,
                                                  call->callee_is_locally_bound, res.strategy) ||
             cbm_js_binding_contradicts(rc->registry, lang, call, result, rc->main_gbuf, rel, &res,

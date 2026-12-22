@@ -890,6 +890,73 @@ static TSNode resolve_func_name_c_family(TSNode *node_ptr, CBMLanguage lang, con
     return null_node;
 }
 
+/* F# `member val Count = 0 with get, set` is an auto-property. This grammar has
+ * no rule for it: after `member`, `val` lexes as an identifier, and the member
+ * parses as a method named `val` whose first argument pattern is the property
+ * name. Name it by that pattern and never `val`, which every .fsi `val x : T`
+ * line matched by suffix. Null when the pattern holds no identifier: no Method
+ * rather than a wrong one. */
+static TSNode fsharp_auto_property_name(TSNode poi, TSNode id, const char *source) {
+    static const char kw[] = "val";
+    const size_t kw_len = strlen(kw);
+    uint32_t start = ts_node_start_byte(id);
+    if (!source || ts_node_end_byte(id) - start != kw_len ||
+        memcmp(source + start, kw, kw_len) != 0) {
+        return id;
+    }
+    TSNode next = ts_node_next_named_sibling(poi);
+    if (!ts_node_is_null(next) && strcmp(ts_node_type(next), "access_modifier") == 0) {
+        next = ts_node_next_named_sibling(next);
+    }
+    if (ts_node_is_null(next) || strcmp(ts_node_type(next), "identifier") == 0) {
+        return next;
+    }
+    return find_first_descendant_by_kind(next, "identifier", CBM_DESCENDANT_MAX_DEPTH);
+}
+
+TSNode cbm_fsharp_member_name(TSNode member, const char *source) {
+    TSNode none = {0};
+    TSNode poi;
+    TSNode pd = cbm_find_child_by_kind(member, "method_or_prop_defn");
+    if (!ts_node_is_null(pd)) {
+        poi = ts_node_child_by_field_name(pd, TS_FIELD("name"));
+    } else {
+        poi = cbm_find_child_by_kind(member, "property_or_ident"); /* member val */
+    }
+    if (ts_node_is_null(poi)) {
+        TSNode sig = cbm_find_child_by_kind(member, "member_signature"); /* abstract */
+        return ts_node_is_null(sig) ? none : cbm_find_child_by_kind(sig, "identifier");
+    }
+    TSNode m = ts_node_child_by_field_name(poi, TS_FIELD("method"));
+    if (!ts_node_is_null(m)) {
+        return m;
+    }
+    TSNode id = cbm_find_child_by_kind(poi, "identifier");
+    if (!ts_node_is_null(id)) {
+        return fsharp_auto_property_name(poi, id, source);
+    }
+    return ts_node_named_child_count(poi) > 0 ? ts_node_named_child(poi, 0) : none;
+}
+
+char *cbm_fsharp_member_type_name(CBMArena *a, TSNode member, const char *source) {
+    for (TSNode cur = ts_node_parent(member); !ts_node_is_null(cur); cur = ts_node_parent(cur)) {
+        if (strcmp(ts_node_type(cur), "type_definition") != 0) {
+            continue;
+        }
+        /* The same lookup that names the type node (type_name > type_name field or identifier). */
+        TSNode tn = find_first_descendant_by_kind(cur, "type_name", CBM_DESCENDANT_MAX_DEPTH);
+        if (ts_node_is_null(tn)) {
+            return NULL;
+        }
+        TSNode id = ts_node_child_by_field_name(tn, "type_name", 9);
+        if (ts_node_is_null(id)) {
+            id = cbm_find_child_by_kind(tn, "identifier");
+        }
+        return ts_node_is_null(id) ? NULL : cbm_node_text(a, id, source);
+    }
+    return NULL;
+}
+
 // Resolve the name node for a function, handling language-specific quirks.
 // Uses a loop to handle template_declaration unwrapping (avoids recursion).
 TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang) {
@@ -8817,6 +8884,69 @@ static void tf_names_node(tf_names_t *b, TSNode node, const char *source) {
     }
 }
 
+/* A type parameter's name when the grammar gives it no `name` field: its
+ * first type_identifier or identifier child. An unnamed parameter with a
+ * default (`template <class = Foo>`) has none: that child is the default
+ * type, which read as the name made Box<Bar> substitute Bar for Foo. */
+TSNode cbm_type_param_child_name(TSNode param) {
+    if (!ts_node_is_null(ts_node_child_by_field_name(param, TS_FIELD("default_type")))) {
+        return (TSNode){0};
+    }
+    uint32_t n = ts_node_named_child_count(param);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode ch = ts_node_named_child(param, i);
+        const char *k = ts_node_type(ch);
+        if (strcmp(k, "type_identifier") == 0 || strcmp(k, "identifier") == 0) {
+            return ch;
+        }
+    }
+    return (TSNode){0};
+}
+
+/* A template parameter list's names in declaration order, '|'-joined, or NULL.
+ * A parameter of a kind in `param_kinds` is named by its `name` field (or
+ * cbm_type_param_child_name); any other parameter, or an unnamed one, is
+ * `unnamed`, so positions stay aligned with explicit arguments
+ * (`f<3, Foo>()` binds Foo to the second name). */
+static const char *cpp_type_param_list_names(CBMArena *a, TSNode list, const char *source,
+                                             const char **param_kinds, const char *unnamed) {
+    tf_names_t b = {.a = a};
+    uint32_t n = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode param = ts_node_named_child(list, i);
+        if (ts_node_is_extra(param)) {
+            continue;
+        }
+        bool typed = cbm_kind_in_set(param, param_kinds);
+        TSNode name = typed ? ts_node_child_by_field_name(param, TS_FIELD("name")) : (TSNode){0};
+        if (typed && ts_node_is_null(name)) {
+            name = cbm_type_param_child_name(param);
+        }
+        if (!ts_node_is_null(name)) {
+            tf_names_node(&b, name, source);
+        } else if (unnamed) {
+            tf_names_add(&b, unnamed, strlen(unnamed));
+        }
+    }
+    return b.len ? b.buf : NULL;
+}
+
+/* C/C++: the parameter names of the template header directly around a def
+ * (`template <class TARGET> TARGET &Cast()`), "?" for a non-type or unnamed
+ * one; NULL outside a template. */
+static const char *cpp_template_param_names(CBMArena *a, TSNode node, const char *source) {
+    static const char *param_kinds[] = {"type_parameter_declaration",
+                                        "optional_type_parameter_declaration",
+                                        "variadic_type_parameter_declaration", NULL};
+    TSNode decl =
+        strcmp(ts_node_type(node), "template_declaration") == 0 ? node : ts_node_parent(node);
+    if (ts_node_is_null(decl) || strcmp(ts_node_type(decl), "template_declaration") != 0) {
+        return NULL;
+    }
+    TSNode params = ts_node_child_by_field_name(decl, TS_FIELD("parameters"));
+    return cpp_type_param_list_names(a, params, source, param_kinds, "?");
+}
+
 enum { TF_BIND_DEPTH = 64 }; /* statement and pattern nesting the binders follow */
 
 /* Go: `[K comparable, V any]` declares K and V (every `name` of every
@@ -9342,6 +9472,29 @@ static const char **js_constructor_option_props(CBMLanguage lang, TSNode node) {
     return option_props;
 }
 
+/* OCaml: a value_definition written `let rec` gets CBM_PROP_OCAML_REC on its
+ * node (extra_props), so a self-call in its body binds the definition itself.
+ * Only a definition with no other extra property is marked. */
+static void ocaml_mark_rec(CBMArena *a, CBMDefinition *def, TSNode node) {
+    if (def->extra_props || strcmp(ts_node_type(node), "value_definition") != 0) {
+        return;
+    }
+    uint32_t n = ts_node_child_count(node);
+    for (uint32_t i = 0; i < n; i++) {
+        if (strcmp(ts_node_type(ts_node_child(node, i)), "rec") != 0) {
+            continue;
+        }
+        const char **kv = (const char **)cbm_arena_alloc(a, CBM_SZ_3 * sizeof(char *));
+        if (kv) {
+            kv[0] = CBM_PROP_OCAML_REC;
+            kv[SKIP_ONE] = CBM_OCAML_REC_TRUE;
+            kv[PAIR_LEN] = NULL;
+            def->extra_props = kv;
+        }
+        return;
+    }
+}
+
 static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
     CBMArena *a = ctx->arena;
 
@@ -9479,7 +9632,7 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA ||
          ctx->language == CBM_LANG_TYPESCRIPT || ctx->language == CBM_LANG_TSX ||
          ctx->language == CBM_LANG_ARKTS || ctx->language == CBM_LANG_NIX ||
-         ctx->language == CBM_LANG_PYTHON)) {
+         ctx->language == CBM_LANG_PYTHON || ctx->language == CBM_LANG_OCAML)) {
         def.qualified_name = cbm_arena_sprintf(a, "%s.%s", ctx->enclosing_class_qn, qn_name);
     }
     def.label = "Function";
@@ -9650,6 +9803,10 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def_set_type_params(a, &def, java_type_param_names(a, node, ctx->source));
     } else if (ctx->language == CBM_LANG_KOTLIN) {
         def_set_type_params(a, &def, kotlin_type_param_names(a, node, ctx->source));
+    } else if (ctx->language == CBM_LANG_OCAML) {
+        ocaml_mark_rec(a, &def, node);
+    } else if (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) {
+        def_set_type_params(a, &def, cpp_template_param_names(a, node, ctx->source));
     }
 
     // Rust: cfg-gated twins (#[cfg(windows)] fn f / #[cfg(not(windows))] fn f)
@@ -12274,6 +12431,8 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
         def_set_type_params(a, &def, java_type_param_names(a, child, ctx->source));
     } else if (ctx->language == CBM_LANG_KOTLIN) {
         def_set_type_params(a, &def, kotlin_type_param_names(a, child, ctx->source));
+    } else if (ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) {
+        def_set_type_params(a, &def, cpp_template_param_names(a, child, ctx->source));
     }
     const char *client_path = NULL;
     const char *client_method = NULL;
@@ -12484,9 +12643,72 @@ static void extract_csharp_extension_members(CBMExtractCtx *ctx, TSNode ext_node
     member_iter_done(&it);
 }
 
+/* F#: a type's members sit under one of several definition shapes (class body,
+ * `with ... end` on records and unions, interface implementations), none of which
+ * find_class_body knows, so every member was dropped. Walk the type's subtree for
+ * member_defn nodes; a nested type_definition or a member's own body is not entered. */
+#define FSHARP_MEMBER_STACK 64 /* the stack's first size; it grows */
+
+/* Push onto the member walk's stack, growing it in the arena: a large type
+ * must not lose the members past a fixed depth. */
+static bool fsharp_member_push(CBMArena *a, TSNode **stack, int *top, int *cap, TSNode n) {
+    if (*top == *cap) {
+        int nc = *cap ? *cap * 2 : FSHARP_MEMBER_STACK;
+        TSNode *g = (TSNode *)cbm_arena_alloc(a, (size_t)nc * sizeof(*g));
+        if (!g) {
+            return false;
+        }
+        for (int i = 0; i < *top; i++) {
+            g[i] = (*stack)[i];
+        }
+        *stack = g;
+        *cap = nc;
+    }
+    (*stack)[(*top)++] = n;
+    return true;
+}
+
+static void extract_fsharp_members(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
+                                   const CBMLangSpec *spec) {
+    TSNode *stack = NULL;
+    int top = 0;
+    int cap = 0;
+    uint32_t n = ts_node_named_child_count(class_node);
+    for (uint32_t i = n; i-- > 0;) {
+        if (!fsharp_member_push(ctx->arena, &stack, &top, &cap,
+                                ts_node_named_child(class_node, i))) {
+            return;
+        }
+    }
+    while (top > 0) {
+        TSNode cur = stack[--top];
+        const char *k = ts_node_type(cur);
+        if (strcmp(k, "member_defn") == 0) {
+            TSNode nm = cbm_fsharp_member_name(cur, ctx->source);
+            if (!ts_node_is_null(nm)) {
+                push_method_def(ctx, cur, class_node, class_qn, spec, nm);
+            }
+            continue;
+        }
+        if (strcmp(k, "type_definition") == 0 || strcmp(k, "function_or_value_defn") == 0) {
+            continue;
+        }
+        uint32_t c = ts_node_named_child_count(cur);
+        for (uint32_t i = c; i-- > 0;) {
+            if (!fsharp_member_push(ctx->arena, &stack, &top, &cap, ts_node_named_child(cur, i))) {
+                return;
+            }
+        }
+    }
+}
+
 // Extract methods inside a class body
 static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const char *class_qn,
                                   const CBMLangSpec *spec) {
+    if (ctx->language == CBM_LANG_FSHARP) {
+        extract_fsharp_members(ctx, class_node, class_qn, spec);
+        return;
+    }
     TSNode body = find_class_member_body(class_node, ctx->language);
     if (ts_node_is_null(body)) {
         return;
@@ -12532,6 +12754,11 @@ static void extract_class_methods(CBMExtractCtx *ctx, TSNode class_node, const c
                 continue;
             }
             method_node = def;
+        }
+        uint32_t template_parts = ts_node_named_child_count(child);
+        if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+            strcmp(ts_node_type(child), "template_declaration") == 0 && template_parts > 0) {
+            method_node = ts_node_named_child(child, template_parts - 1);
         }
 
         // TS/JS class-field arrow functions: `handleClick = () => {...}` is a
@@ -16295,6 +16522,9 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const char 
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_OBJECTSCRIPT_UDL) {
         name_node = cbm_find_child_by_kind(node, "class_name");
     }
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_ocaml_module_binding_name(ctx->language, node);
+    }
     if (!ts_node_is_null(name_node)) {
         char *cname = cbm_node_text(ctx->arena, name_node, ctx->source);
         if (cname && cname[0]) {
@@ -16888,6 +17118,14 @@ static void recover_kotlin_error_classes(CBMExtractCtx *ctx, TSNode err_node) {
     }
 }
 
+/* F#: a member_defn is a call scope (its Method comes from the member pass),
+ * and the `let` helpers in its body are definitions of their own, as they
+ * were before members were extracted:
+ * `member _.Configuration() = let jsonString v = ...`. */
+static bool fsharp_member_scope(const CBMExtractCtx *ctx, const char *kind) {
+    return ctx->language == CBM_LANG_FSHARP && strcmp(kind, "member_defn") == 0;
+}
+
 static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, int depth_unused) {
     (void)depth_unused;
     wd_stack_t s = {0};
@@ -17024,6 +17262,7 @@ static void walk_defs(CBMExtractCtx *ctx, TSNode root, const CBMLangSpec *spec, 
                 // lambdas (`f = a: b: ...`) resolve no name and mint nothing, so the
                 // extra descent adds defs without adding noise.
                 bool descend_into_func =
+                    fsharp_member_scope(ctx, kind) ||
                     (ctx->language == CBM_LANG_C && cbm_test_definition_qn(ctx, node) != NULL) ||
                     (ctx->language == CBM_LANG_WOLFRAM || ctx->language == CBM_LANG_TYPESCRIPT ||
                      ctx->language == CBM_LANG_JAVASCRIPT || ctx->language == CBM_LANG_TSX ||

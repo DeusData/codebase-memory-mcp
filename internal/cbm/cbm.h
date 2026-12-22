@@ -451,6 +451,13 @@ typedef struct CBMDefTypeFacts {
 #define CBM_PROP_TYPED_ONLY "typed_only"
 #define CBM_TYPED_ONLY_TRUE "true"
 
+/* OCaml: a `let rec` definition (a `rec` token in its value_definition) sees
+ * its own name in its body; set to "true" in its node's properties, absent
+ * otherwise. The registry's enclosing-module step binds a self-call of such a
+ * definition to itself, and a self-call of any other to an outer binding. */
+#define CBM_PROP_OCAML_REC "rec"
+#define CBM_OCAML_REC_TRUE "true"
+
 /* Argument captured from a call expression */
 typedef struct {
     const char *expr;      // raw expression text ("payload.info", "MY_URL", "'hello'")

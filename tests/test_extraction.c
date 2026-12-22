@@ -5122,6 +5122,68 @@ TEST(ocaml_function) {
     PASS();
 }
 
+/* A function inside `module M = struct ... end` is scoped by M: two modules in
+ * one file may each define `create` without the second overwriting the first,
+ * and a call inside M.create is attributed to the M.create node. */
+/* `let rec` lets a binding see itself: its definition carries
+ * CBM_PROP_OCAML_REC (the whole `let rec ... and ...` group is one definition,
+ * named by its first binding); a plain `let` carries no extra property. */
+TEST(ocaml_let_rec_marks_definition) {
+    CBMFileResult *r = extract("let rec fact n = if n = 0 then 1 else n * fact (n - 1)\n"
+                               "let twice x = x + x\n"
+                               "let rec even n = n = 0 || odd (n - 1)\n"
+                               "and odd n = n <> 0 && even (n - 1)\n",
+                               CBM_LANG_OCAML, "t", "m.ml");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *fact = find_def_in_module(r, "fact");
+    const CBMDefinition *twice = find_def_in_module(r, "twice");
+    const CBMDefinition *even = find_def_in_module(r, "even");
+    ASSERT_NOT_NULL(fact);
+    ASSERT_NOT_NULL(twice);
+    ASSERT_NOT_NULL(even);
+    ASSERT_NOT_NULL(fact->extra_props);
+    ASSERT_STR_EQ(fact->extra_props[0], CBM_PROP_OCAML_REC);
+    ASSERT_STR_EQ(fact->extra_props[1], CBM_OCAML_REC_TRUE);
+    ASSERT_NULL(fact->extra_props[2]);
+    ASSERT_NULL(twice->extra_props);
+    ASSERT_NOT_NULL(even->extra_props);
+    ASSERT_STR_EQ(even->extra_props[0], CBM_PROP_OCAML_REC);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(ocaml_module_scope) {
+    CBMFileResult *r = extract("let helper x = x + 1\n"
+                               "module A = struct\n"
+                               "  let create x = helper x\n"
+                               "end\n"
+                               "module B = struct\n"
+                               "  let create x = helper (x * 2)\n"
+                               "  module Inner = struct\n"
+                               "    let create () = 0\n"
+                               "  end\n"
+                               "end\n",
+                               CBM_LANG_OCAML, "t", "types.ml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_NOT_NULL(find_def_in_module(r, "helper"));
+    ASSERT_NOT_NULL(find_def_in_module(r, "A.create"));
+    const CBMDefinition *b = find_def_in_module(r, "B.create");
+    ASSERT_NOT_NULL(b);
+    ASSERT_NOT_NULL(find_def_in_module(r, "B.Inner.create"));
+    int calls_in_b = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->callee_name && strcmp(c->callee_name, "helper") == 0 && c->enclosing_func_qn &&
+            strcmp(c->enclosing_func_qn, b->qualified_name) == 0) {
+            calls_in_b++;
+        }
+    }
+    ASSERT_EQ(calls_in_b, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Erlang --- */
 TEST(erlang_function) {
     CBMFileResult *r = extract(
@@ -5474,6 +5536,141 @@ TEST(fsharp_function) {
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT_GTE(r->defs.count, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* F# type members (`member`, `static member`, `override`) were never extracted:
+ * no find_class_body shape matched an F# type, so every member was dropped and a
+ * call inside one was credited to the module. They are Methods of their type, a
+ * call inside one is that Method's, a `let` local to a member body is a
+ * Function as before, and an object expression's member belongs to no type. */
+TEST(fsharp_type_members) {
+    CBMFileResult *r = extract("module App\n"
+                               "let helper x = x + 1\n"
+                               "type Ext() =\n"
+                               "    static member UseIt(n: int) =\n"
+                               "        let local y = y * 2\n"
+                               "        helper (local n)\n"
+                               "    member this.Describe() = \"ext\"\n"
+                               "    override this.ToString() = \"Ext\"\n"
+                               "type Rec = { A: int }\n"
+                               "    with member this.Twice = this.A * 2\n"
+                               "let make () =\n"
+                               "    { new System.Object() with\n"
+                               "        member this.ToString() = \"anon\" }\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Method", "UseIt"));
+    ASSERT_FALSE(has_def(r, "Function", "UseIt"));
+    ASSERT(has_def(r, "Method", "Describe"));
+    ASSERT(has_def(r, "Method", "Twice"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 4); /* UseIt, Describe, ToString, Twice */
+    /* The member-local helper keeps main's module-level QN (App.local), so no
+     * existing graph renames; a member-scoped QN (App.Ext.UseIt.local) is a
+     * recorded follow-up, not part of this change. */
+    ASSERT(has_def(r, "Function", "local"));
+    const CBMCall *c = find_call_by_callee(r, "helper");
+    ASSERT_NOT_NULL(c);
+    ASSERT_NOT_NULL(c->enclosing_func_qn);
+    ASSERT(strstr(c->enclosing_func_qn, "Ext.UseIt") != NULL);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The member walk's stack grows: a type with more members than its first
+ * size (and more than the old fixed 256) keeps every one of them. */
+TEST(fsharp_type_many_members) {
+    enum { MEMBERS = 400 };
+    size_t cap = (size_t)MEMBERS * 48 + 64;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t used = (size_t)snprintf(src, cap, "module Big\ntype T() =\n");
+    for (int i = 0; i < MEMBERS; i++) {
+        used += (size_t)snprintf(src + used, cap - used, "    member this.M%d() = %d\n", i, i);
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_FSHARP, "t", "Big.fs");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Method"), MEMBERS);
+    ASSERT(has_def(r, "Method", "M0"));
+    ASSERT(has_def(r, "Method", "M399"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An auto-property whose initializer calls a module function (`member val Made
+ * = makeThing ()`) is named by its property: `Made`, never the call's
+ * `makeThing` and never `val`. Untyped and typed, instance and static: the
+ * grammar reads these through method_or_prop_defn and through a bare
+ * property_or_ident under the member, and both routes name it alike. */
+TEST(fsharp_auto_property_with_call_initializer_named_by_property) {
+    CBMFileResult *r = extract("module App\n"
+                               "let makeThing () = 1\n"
+                               "type Holder() =\n"
+                               "    member val Made = makeThing ()\n"
+                               "    member val Typed : int = makeThing ()\n"
+                               "    static member val Shared = makeThing ()\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Made"));
+    ASSERT(has_def(r, "Method", "Typed"));
+    ASSERT(has_def(r, "Method", "Shared"));
+    ASSERT_FALSE(has_def(r, "Method", "makeThing"));
+    ASSERT_FALSE(has_def(r, "Method", "val"));
+    ASSERT(has_def(r, "Function", "makeThing"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A `let` helper inside a member is a definition of its own, under the same QN
+ * as before members were extracted (the module's, not the type's). */
+TEST(fsharp_member_local_helper_is_extracted) {
+    CBMFileResult *r = extract("module App\n"
+                               "type Daemon() =\n"
+                               "    member _.Configuration() : string =\n"
+                               "        let jsonString (value: string) : string = value + \"!\"\n"
+                               "        jsonString \"x\"\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Configuration"));
+    ASSERT(has_def(r, "Function", "jsonString"));
+    bool qn_kept = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "jsonString") == 0 && d->qualified_name &&
+            strcmp(d->qualified_name, "t.App.jsonString") == 0) {
+            qn_kept = true;
+        }
+    }
+    ASSERT_TRUE(qn_kept);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `member val Count = 0 with get, set` is an auto-property. The grammar has no
+ * rule for it and reads `val` as the member's name; the member is named by its
+ * property, never `val` (every .fsi `val x : T` line matched those by suffix). */
+TEST(fsharp_auto_property_named_by_property) {
+    /* The `with get` line comes last: the vendored F# grammar drops every member
+     * after a `member val X = v with get` line out of its type (separate finding). */
+    CBMFileResult *r = extract("module App\n"
+                               "type Counter() =\n"
+                               "    member this.Bump() = this.Count + 1\n"
+                               "    member val Label : string = \"c\"\n"
+                               "    member val Count = 0 with get, set\n"
+                               "    static member val Shared = 1 with get\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Bump"));
+    ASSERT(has_def(r, "Method", "Label"));
+    ASSERT(has_def(r, "Method", "Shared"));
+    ASSERT(has_def(r, "Method", "Count"));
+    ASSERT_FALSE(has_def(r, "Method", "val"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 4);
     cbm_free_result(r);
     PASS();
 }
@@ -22092,6 +22289,8 @@ SUITE(extraction) {
     RUN_TEST(haskell_escaped_char_does_not_swallow_primed_def);
     RUN_TEST(haskell_escaped_char_list_lexes_each_literal);
     RUN_TEST(ocaml_function);
+    RUN_TEST(ocaml_module_scope);
+    RUN_TEST(ocaml_let_rec_marks_definition);
     RUN_TEST(erlang_function);
 
     /* Markup/Config */
@@ -22118,6 +22317,11 @@ SUITE(extraction) {
 
     /* v0.5 expansion */
     RUN_TEST(fsharp_function);
+    RUN_TEST(fsharp_type_members);
+    RUN_TEST(fsharp_type_many_members);
+    RUN_TEST(fsharp_auto_property_named_by_property);
+    RUN_TEST(fsharp_member_local_helper_is_extracted);
+    RUN_TEST(fsharp_auto_property_with_call_initializer_named_by_property);
     RUN_TEST(julia_function);
     RUN_TEST(elm_function);
     RUN_TEST(nix_function);
