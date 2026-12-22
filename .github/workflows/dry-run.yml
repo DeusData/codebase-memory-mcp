@@ -9,9 +9,10 @@
 # for the overall workflow to be green.
 #
 # Candidate VirusTotal scanning and tuple-local selection are part of the
-# reusable build boundary. Smoke and soak therefore start only after all 16
-# stripped/unstripped candidates have completed and the selected exact bytes
-# have been packaged under the canonical artifact names.
+# reusable build boundary. Smoke and soak therefore start only after all 24
+# candidates (each platform's fixed form set, see SECURITY.md) have completed
+# and the selected exact bytes have been packaged under the canonical artifact
+# names.
 #
 # The skips are independent because they answer different questions:
 #   skip_builds      no artifacts at all                 "do lint and tests pass?"

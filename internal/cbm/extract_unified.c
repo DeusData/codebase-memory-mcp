@@ -1360,15 +1360,17 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
     /* C++/CUDA out-of-line method `void Foo::bar() {...}`: the def extractor
      * records this as Method "proj.file.Foo.bar". The call-scope QN must match
      * (be class-qualified) so an in-body call sources to the method, not a bare
-     * "proj.file.bar" that no node carries (#554/#621). The out-of-line def is at
-     * file scope, so enclosing_class_qn is NULL — derive the class from the
-     * qualified declarator instead. */
+     * "proj.file.bar" that no node carries (#554/#621). The class path comes from
+     * the qualified declarator, under the enclosing namespace when the definition
+     * sits in a namespace block. */
     if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
         strcmp(ts_node_type(node), "function_definition") == 0) {
         char *scope_name = cbm_cpp_out_of_line_parent_class(ctx->arena, node, ctx->source);
         if (scope_name && scope_name[0]) {
             const char *class_qn =
-                cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, scope_name);
+                state->enclosing_class_qn
+                    ? cbm_arena_sprintf(ctx->arena, "%s.%s", state->enclosing_class_qn, scope_name)
+                    : cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, scope_name);
             return cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, name);
         }
     }
@@ -1501,6 +1503,9 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
     if (ts_node_is_null(name_node) && ctx->language == CBM_LANG_RUST &&
         strcmp(ts_node_type(node), "impl_item") == 0) {
         name_node = ts_node_child_by_field_name(node, TS_FIELD("type"));
+    }
+    if (ts_node_is_null(name_node)) {
+        name_node = cbm_ocaml_module_binding_name(ctx->language, node);
     }
     if (ts_node_is_null(name_node)) {
         return NULL;
@@ -3160,7 +3165,8 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
                                  WalkState *state, uint32_t depth,
                                  const CBMInvocationDescriptor *invocation) {
     const char *configured_body_qn = NULL;
-    if (ctx->language == CBM_LANG_C && strcmp(ts_node_type(node), "compound_statement") == 0)
+    if ((ctx->language == CBM_LANG_C || ctx->language == CBM_LANG_CPP) &&
+        strcmp(ts_node_type(node), "compound_statement") == 0)
         configured_body_qn = cbm_test_definition_qn(ctx, node);
     if (configured_body_qn) {
         (void)push_function_scope(state, depth, configured_body_qn, node);

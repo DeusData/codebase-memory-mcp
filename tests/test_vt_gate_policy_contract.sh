@@ -33,6 +33,10 @@ grep -Fq 'Policy identifier: `cbm-vt-candidate-selection-v2`' "$ROOT/SECURITY.md
   fail "SECURITY.md must name the versioned candidate-selection policy"
 grep -Fq 'built in two conventional forms' "$ROOT/SECURITY.md" && \
   fail "SECURITY.md still describes the two-candidate policy"
+grep -Fq 'built in three conventional forms' "$ROOT/SECURITY.md" && \
+  fail "SECURITY.md still describes one three-form set for every platform"
+grep -Fq 'There is no unstripped Windows' "$ROOT/SECURITY.md" || \
+  fail "SECURITY.md must state the per-platform form sets the release scripts enforce"
 grep -Fq '**isolated**' "$ROOT/SECURITY.md" || \
   fail "SECURITY.md must define the isolated class the gate enforces"
 

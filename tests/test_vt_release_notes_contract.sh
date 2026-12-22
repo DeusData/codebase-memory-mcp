@@ -21,8 +21,18 @@ targets = (
     "linux-arm64-portable", "darwin-amd64", "darwin-arm64",
     "windows-amd64", "windows-arm64",
 )
-variants = ("unstripped", "debug-stripped", "stripped")
+variants = ("unstripped", "debug-stripped", "locals-stripped", "stripped")
 field_key = {v: v.replace("-", "_") for v in variants}
+# Candidate forms per platform (policy cbm-vt-candidate-selection-v2).
+forms = {
+    "linux": ("unstripped", "debug-stripped", "stripped"),
+    "darwin": ("unstripped", "debug-stripped", "locals-stripped", "stripped"),
+    "windows": ("debug-stripped", "stripped"),
+}
+
+
+def target_variants(target):
+    return forms[target.split("-", 1)[0]]
 candidate_fields = (
     "target", "variant", "relative_path", "source_sha256", "pre_sign_sha256",
     "sha256", "size", "format", "architecture", "linkage", "transform",
@@ -43,6 +53,9 @@ selection_fields = (
     "debug_stripped_sha256", "debug_stripped_scan_path",
     "debug_stripped_classification", "debug_stripped_analysis_id",
     "debug_stripped_virustotal_url",
+    "locals_stripped_sha256", "locals_stripped_scan_path",
+    "locals_stripped_classification", "locals_stripped_analysis_id",
+    "locals_stripped_virustotal_url",
     "stripped_sha256", "stripped_scan_path",
     "stripped_classification", "stripped_analysis_id", "stripped_virustotal_url",
 )
@@ -62,22 +75,22 @@ def write(path, marker, metadata, fields, rows):
         writer.writerows(rows)
 
 
-classes = {(target, variant): "clean" for target in targets for variant in variants}
+classes = {(target, variant): "clean" for target in targets for variant in target_variants(target)}
 classes["linux-amd64", "stripped"] = "microsoft-ml"
 classes["darwin-arm64", "stripped"] = "microsoft-ml"
 classes["darwin-arm64", "unstripped"] = "microsoft-ml"
-# windows-amd64 draws the tolerated verdict on ALL THREE candidates, so the
+# windows-amd64 draws the tolerated verdict on BOTH of its candidates, so the
 # SHIPPED binary carries it and the notes must disclose exactly that one. The
 # two targets above keep a clean sibling, so their flagged candidates are
 # rejected and must NOT appear in the notes at all.
-for _variant in variants:
+for _variant in target_variants("windows-amd64"):
     classes["windows-amd64", _variant] = "microsoft-ml"
 candidates = []
 results = []
 by_pair = {}
 for target in targets:
     source_sha = digest(f"{target}:linker-output")
-    for variant in variants:
+    for variant in target_variants(target):
         sha = digest(f"{target}:{variant}")
         name = "codebase-memory-mcp.exe" if target.startswith("windows-") else "codebase-memory-mcp"
         row = {
@@ -86,7 +99,8 @@ for target in targets:
             "size": "1234", "format": "pe" if target.startswith("windows-") else "macho" if target.startswith("darwin-") else "elf",
             "architecture": target.split("-")[1],
             "linkage": "portable" if target.endswith("-portable") else "dynamic" if target.startswith("linux-") else "native",
-            "transform": {"unstripped": "copy", "debug-stripped": "strip-debug", "stripped": "strip"}[variant],
+            "transform": {"unstripped": "copy", "debug-stripped": "strip-debug",
+                          "locals-stripped": "strip-locals", "stripped": "strip"}[variant],
             "signature": "adhoc-verified" if target.startswith("darwin-") else "not-applicable",
             "strip_tool": "strip", "strip_version": "contract",
             "pair_verification": "same-linker-output-v1", "scan_path": f"objects/{sha}",
@@ -112,7 +126,8 @@ for target in targets:
 result_by_pair = {(row["target"], row["variant"]): result for row, result in zip(candidates, results)}
 selections = []
 for target in targets:
-    order = ("stripped", "debug-stripped", "unstripped")
+    order = tuple(v for v in ("stripped", "locals-stripped", "debug-stripped", "unstripped")
+                  if v in target_variants(target))
     clean = [v for v in order if classes[target, v] == "clean"]
     chosen = clean[0] if clean else "stripped"
     selected = by_pair[target, chosen]
@@ -130,6 +145,11 @@ for target in targets:
         "decision": decision,
     }
     for variant in variants:
+        if variant not in target_variants(target):
+            # A form this product does not have carries empty cells.
+            row.update({f"{field_key[variant]}_{suffix}": "" for suffix in (
+                "sha256", "scan_path", "classification", "analysis_id", "virustotal_url")})
+            continue
         candidate = by_pair[target, variant]
         result = result_by_pair[target, variant]
         row.update({
@@ -141,12 +161,13 @@ for target in targets:
         })
     selections.append(row)
 
+assert len(candidates) == 24, "per-platform form sets keep 24 candidates"
 write(root / "release-candidates.tsv", "cbm-release-candidates-v1",
       {"targets": 8, "candidates": 24}, candidate_fields, candidates)
 write(root / "virustotal-candidate-results.tsv", "cbm-virustotal-results-v3",
       {"scan_objects": 24, "associations": 24, "min_engines_policy": 50,
        "min_completed_engines": 61, "max_completed_engines": 61}, result_fields, results)
-write(root / "release-selection.tsv", "cbm-release-selection-v1",
+write(root / "release-selection.tsv", "cbm-release-selection-v2",
       {"policy": "virustotal-v3", "targets": 8, "candidates": 24},
       selection_fields, selections)
 PY
@@ -217,6 +238,11 @@ grep -q 'archive containers were not redundantly submitted' "$FIX/first.md" || f
 for asset in release-candidates.tsv virustotal-candidate-results.tsv release-selection.tsv; do
   grep -q "releases/download/v1.0.0/$asset" "$FIX/first.md" || fail "evidence link missing: $asset"
 done
+# darwin-arm64 drew the tolerated verdict on stripped and unstripped, so its
+# macOS-only locals-stripped form ships: the row links THOSE bytes' verdict.
+sha_locals="$(python3 -c 'import hashlib;print(hashlib.sha256(b"darwin-arm64:locals-stripped").hexdigest())')"
+grep -F '| `darwin-arm64` |' "$FIX/first.md" | grep -Fq "$sha_locals" || \
+  fail "the shipped macOS locals-stripped binary's verdict is not linked"
 
 run_notes "$FIX/first.md" "$FIX/second.md"
 python3 -c 'import sys;sys.exit(open(sys.argv[1],"rb").read()!=open(sys.argv[2],"rb").read())' \
@@ -232,6 +258,33 @@ PY
 if run_notes "$FIX/current.md" "$FIX/tampered.md"; then
   fail "selection hash/size mismatch must fail closed"
 fi
+mv "$FIX/evidence/release-selection.clean.tsv" "$FIX/evidence/release-selection.tsv"
+
+# Per-platform form sets: evidence for a form the product does not have (a
+# Windows unstripped verdict) fails closed.
+cp "$FIX/evidence/release-selection.tsv" "$FIX/evidence/release-selection.clean.tsv"
+python3 - "$FIX/evidence/release-selection.tsv" <<'PY'
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+lines = p.read_text().splitlines(keepends=True)
+header = next(i for i, line in enumerate(lines) if line.startswith("target\t"))
+fields = lines[header].rstrip("\n").split("\t")
+column = fields.index("unstripped_classification")
+hits = 0
+for i in range(header + 1, len(lines)):
+    cells = lines[i].rstrip("\n").split("\t")
+    if cells[0] == "windows-arm64":
+        assert cells[column] == "", cells
+        cells[column] = "clean"
+        lines[i] = "\t".join(cells) + "\n"
+        hits += 1
+assert hits == 1, "fixture row for windows-arm64 not found"
+p.write_text("".join(lines))
+PY
+if run_notes "$FIX/current.md" "$FIX/absent-form.md" 2>"$FIX/absent-form.err"; then
+  fail "evidence for a form the product does not have must fail closed"
+fi
+grep -q 'does not have' "$FIX/absent-form.err" || fail "absent-form evidence rejected for the wrong reason"
 mv "$FIX/evidence/release-selection.clean.tsv" "$FIX/evidence/release-selection.tsv"
 
 # How many engines answered is VirusTotal fleet availability, not a verdict:
