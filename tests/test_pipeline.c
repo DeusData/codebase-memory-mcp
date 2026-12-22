@@ -44310,6 +44310,42 @@ TEST(pipeline_cpp_constructor_arguments_same_on_both_routes) {
     PASS();
 }
 
+/* Issue #3477: `Widget w(size);` constructs a Widget from a variable, so
+ * `w.draw()` is Widget::draw. */
+TEST(pipeline_cpp_constructed_from_variable_issue3477) {
+    static const CppFixtureFile files[] = {
+        {"shapes.h", CPP_SHAPES_H},
+        {"shapes.cpp", CPP_SHAPES_CPP},
+        {"use.cpp", "#include \"shapes.h\"\n\n"
+                    "void literal() {\n"
+                    "    Widget w(3);\n"
+                    "    w.draw();\n"
+                    "}\n\n"
+                    "void variable(int size) {\n"
+                    "    Widget w(size);\n"
+                    "    w.draw();\n"
+                    "}\n"},
+    };
+    static const char *const required[] = {"use.literal", "use.variable", "shapes.Widget.draw",
+                                           "shapes.Panel.draw"};
+    for (int mode = 0; mode < 2; mode++) {
+        bool parallel = mode == 1;
+        CppRecvRun r;
+        ASSERT_TRUE(cpp_fixture_open(&r, parallel, files, sizeof(files) / sizeof(files[0]),
+                                     required, sizeof(required) / sizeof(required[0])));
+        int literal = cpp_recv_edge_kind(&r, parallel, "use.literal", "shapes.Widget.draw");
+        int variable = cpp_recv_edge_kind(&r, parallel, "use.variable", "shapes.Widget.draw");
+        char *wrong = cpp_recv_calls(&r, "use.variable", "shapes.Panel.draw");
+        cpp_recv_close(&r);
+        bool no_wrong = wrong == NULL;
+        free(wrong);
+        ASSERT_EQ(literal, 1);  /* control: a literal argument already worked */
+        ASSERT_EQ(variable, 1); /* the reported call */
+        ASSERT_TRUE(no_wrong);  /* never the same-named Panel method */
+    }
+    PASS();
+}
+
 /* GoogleTest bodies: the CALLS edges of a call written in a TEST or TEST_F
  * body start at the test's own node (TEST_Suite_Case, #1266), not at the File
  * node. local_helper is bound by the C/C++ engine in the file's own pass, so
@@ -47333,6 +47369,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_cpp_static_factory_shared_ptr_receiver_issue1153);
     RUN_TEST(pipeline_cpp_unresolvable_receiver_stays_unbound_issue1153);
     RUN_TEST(pipeline_cpp_constructor_arguments_same_on_both_routes);
+    RUN_TEST(pipeline_cpp_constructed_from_variable_issue3477);
     RUN_TEST(pipeline_cpp_gtest_body_calls_start_at_test_node);
     RUN_TEST(pipeline_cpp_gtest_caller_incremental_matches_full);
     RUN_TEST(pipeline_cpp_auto_from_member_template_is_typed_across_files);
