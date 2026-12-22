@@ -4570,12 +4570,13 @@ int cbm_remove_instructions(const char *path) {
 #define CODEX_MCP_BEGIN "# >>> codebase-memory-mcp MCP >>>"
 #define CODEX_MCP_END "# <<< codebase-memory-mcp MCP <<<"
 
-/* Remove the unmarked section emitted by releases before managed TOML blocks.
- * Managed configurations are left to config_toml_edit so marker validation
- * remains fail-closed. */
+/* Remove the unmarked section emitted by releases before managed TOML blocks,
+ * with the tool-approval tables Codex wrote below it (#2873). Managed
+ * configurations are left to config_toml_edit so marker validation remains
+ * fail-closed. */
 static int cbm_remove_codex_legacy_mcp(const char *config_path) {
-    return cbm_toml_remove_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN,
-                                        CODEX_MCP_END);
+    return cbm_toml_adopt_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN, CODEX_MCP_END,
+                                       0);
 }
 
 int cbm_upsert_codex_mcp(const char *binary_path, const char *config_path) {
@@ -4611,7 +4612,8 @@ int cbm_upsert_codex_mcp(const char *binary_path, const char *config_path) {
                                              "\"CBM_RUNTIME_DIR\"]\n",
                            escaped);
     if (written < 0 || (size_t)written >= sizeof(block) ||
-        cbm_remove_codex_legacy_mcp(config_path) != 0) {
+        cbm_toml_adopt_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN, CODEX_MCP_END,
+                                    1) != 0) {
         return CLI_ERR;
     }
     return cbm_toml_upsert_managed_block(config_path, CODEX_MCP_BEGIN, CODEX_MCP_END, block) == 0
@@ -12587,6 +12589,11 @@ typedef struct {
     const char *bin_target;
     const char *config_binary;
     const char *bin_dir;
+    /* #3337: the resolved forms of bin_dir and bin_target. Only directory
+     * creation and the activation transaction use them; every config, the
+     * PATH line and every message keep the logical path above. */
+    const char *stage_dir;
+    const char *stage_target;
     const char *home;
     const char *shell_rc;
     const char *prepared_candidate;
@@ -12607,8 +12614,8 @@ typedef struct {
 
 static int cli_install_activate(void *opaque) {
     cli_install_activation_t *activation = opaque;
-    if (!activation || !activation->bin_target || !activation->bin_dir || !activation->home ||
-        !activation->shell_rc) {
+    if (!activation || !activation->bin_target || !activation->bin_dir || !activation->stage_dir ||
+        !activation->stage_target || !activation->home || !activation->shell_rc) {
         return CLI_TRUE;
     }
     const char *config_binary =
@@ -12622,13 +12629,13 @@ static int cli_install_activate(void *opaque) {
         }
     }
     if (!activation->dry_run && !activation->binary_transaction && activation->prepared_candidate) {
-        if (!cbm_mkdir_p(activation->bin_dir, CLI_OCTAL_PERM)) {
+        if (!cbm_mkdir_p(activation->stage_dir, CLI_OCTAL_PERM)) {
             (void)fprintf(stderr, "error: cannot create install directory %s\n",
                           activation->bin_dir);
             return CLI_TRUE;
         }
         cbm_activation_transaction_status_t stage_status = cbm_activation_transaction_stage_file(
-            activation->bin_target, activation->prepared_candidate,
+            activation->stage_target, activation->prepared_candidate,
             &activation->binary_transaction);
         cli_binary_validator_t restaged_validator = {{0}};
         if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !activation->binary_transaction ||
@@ -12735,6 +12742,70 @@ static int cli_install_activate(void *opaque) {
     return CLI_OK;
 }
 
+/* #3337: resolve a home-rooted install dir before the activation transaction
+ * sees it. The transaction deliberately refuses symlink components in its
+ * O_NOFOLLOW walk, but ~/.local -> another volume is a user-owned arrangement,
+ * not an attack. Resolve the deepest existing ancestor and re-attach the rest
+ * so a first install (leaf not created yet) works too. Leaves the caller's
+ * path untouched when nothing resolves or the result would not fit.
+ * Windows reparse points follow a different policy and are out of scope here. */
+#ifndef _WIN32
+static bool cli_canonical_install_dir(const char *path, char *out, size_t out_sz) {
+    char work[4096];
+    char suffix[512] = "";
+    if (!path || !path[0] || !out || out_sz == 0 ||
+        snprintf(work, sizeof(work), "%s", path) >= (int)sizeof(work)) {
+        return false;
+    }
+    for (;;) {
+        char canonical[4096];
+        if (cbm_canonical_path(work, canonical, sizeof(canonical))) {
+            int written = snprintf(out, out_sz, "%s%s", canonical, suffix);
+            return written > 0 && (size_t)written < out_sz;
+        }
+        char *slash = strrchr(work, '/');
+        if (!slash || slash == work) {
+            return false;
+        }
+        size_t component_length = strlen(slash + 1);
+        size_t suffix_length = strlen(suffix);
+        if (component_length == 0 || component_length + suffix_length + 2 > sizeof(suffix)) {
+            return false;
+        }
+        memmove(suffix + component_length + 1, suffix, suffix_length + 1);
+        suffix[0] = '/';
+        memcpy(suffix + 1, slash + 1, component_length);
+        *slash = '\0';
+    }
+}
+#endif
+
+/* #3337: the directory the activation transaction stages through. Only the
+ * transaction and the directory creation see the resolved form. The agent
+ * configs, the PATH line and every message keep the path the user named, so
+ * uninstall (which matches owned config entries by that path) finds what
+ * install wrote, and moving the volume behind the link breaks nothing. Falls
+ * back to the logical path when nothing resolves or the result does not fit. */
+static void cli_install_stage_dir(const char *bin_dir, char *out, size_t out_sz) {
+    (void)snprintf(out, out_sz, "%s", bin_dir);
+#ifndef _WIN32
+    char canonical[4096];
+    if (cli_canonical_install_dir(bin_dir, canonical, sizeof(canonical)) &&
+        strlen(canonical) < out_sz) {
+        (void)snprintf(out, out_sz, "%s", canonical);
+    }
+#endif
+}
+
+static bool cli_install_target_path(const char *dir, char *out, size_t out_sz) {
+#ifdef _WIN32
+    int written = snprintf(out, out_sz, "%s/codebase-memory-mcp.exe", dir);
+#else
+    int written = snprintf(out, out_sz, "%s/codebase-memory-mcp", dir);
+#endif
+    return written > 0 && (size_t)written < out_sz;
+}
+
 int cbm_cmd_install(int argc, char **argv) {
     parse_auto_answer(argc, argv);
     g_client_selection = NULL;
@@ -12824,14 +12895,12 @@ int cbm_cmd_install(int argc, char **argv) {
         return CLI_TRUE;
     }
     cbm_normalize_path_sep(bin_dir);
+    char stage_dir[CLI_BUF_1K];
+    cli_install_stage_dir(bin_dir, stage_dir, sizeof(stage_dir));
     char bin_target[CLI_BUF_1K];
-#ifdef _WIN32
-    int target_length =
-        snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp.exe", bin_dir);
-#else
-    int target_length = snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp", bin_dir);
-#endif
-    if (target_length <= 0 || (size_t)target_length >= sizeof(bin_target)) {
+    char stage_target_path[CLI_BUF_1K];
+    if (!cli_install_target_path(bin_dir, bin_target, sizeof(bin_target)) ||
+        !cli_install_target_path(stage_dir, stage_target_path, sizeof(stage_target_path))) {
         (void)fprintf(stderr, "error: install target path is too long\n");
         return CLI_TRUE;
     }
@@ -12944,12 +13013,12 @@ int cbm_cmd_install(int argc, char **argv) {
     char prepared_candidate[CLI_BUF_1K] = {0};
     if (!dry_run && prepare_binary) {
 #ifdef __APPLE__
-        const char *candidate = do_copy ? self_path : bin_target;
+        const char *candidate = do_copy ? self_path : stage_target_path;
 #else
         /* Non-macOS activation reaches this block only for a real copy. */
         const char *candidate = self_path;
 #endif
-        bool target_parent_exists = cbm_is_dir(bin_dir);
+        bool target_parent_exists = cbm_is_dir(stage_dir);
         bool prepare_out_of_line = !target_parent_exists;
 #ifdef __APPLE__
         /* codesign may replace the file's inode. Sign a private published copy
@@ -12957,7 +13026,7 @@ int cbm_cmd_install(int argc, char **argv) {
          * mutating a transaction-owned stage invalidates its identity snapshot. */
         prepare_out_of_line = prepare_out_of_line || sign_binary;
 #endif
-        const char *stage_target = bin_target;
+        const char *stage_target = stage_target_path;
         if (prepare_out_of_line) {
             int dir_length =
                 snprintf(prepared_dir, sizeof(prepared_dir), "%s/cbm-install-XXXXXX", cbm_tmpdir());
@@ -13044,8 +13113,8 @@ int cbm_cmd_install(int argc, char **argv) {
                 return CLI_TRUE;
             }
             if (target_parent_exists) {
-                stage_status = cbm_activation_transaction_stage_file(bin_target, prepared_candidate,
-                                                                     &binary_transaction);
+                stage_status = cbm_activation_transaction_stage_file(
+                    stage_target_path, prepared_candidate, &binary_transaction);
                 cli_binary_validator_t final_validator = {{0}};
                 if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !binary_transaction ||
                     !cli_activation_transaction_expected_build(binary_transaction,
@@ -13086,6 +13155,8 @@ int cbm_cmd_install(int argc, char **argv) {
         .bin_target = bin_target,
         .config_binary = config_binary,
         .bin_dir = bin_dir,
+        .stage_dir = stage_dir,
+        .stage_target = stage_target_path,
         .home = home,
         .shell_rc = shell_rc,
         .prepared_candidate = prepared_candidate[0] ? prepared_candidate : NULL,
@@ -14549,6 +14620,30 @@ static bool uninstall_decide_index_deletion(const char *home, bool requested, bo
     return true;
 }
 
+/* #3337: the path the removal transaction walks. Install staged through the
+ * resolved directory, and the transaction refuses a symlinked ~/.local the
+ * same way here. bin_path itself stays logical: it is what install wrote into
+ * every agent config, and the owned-entry matchers compare against it. Only
+ * the directory is resolved, never the leaf, so a symlinked binary is removed
+ * as the link and not as the file it points at. */
+static void cli_uninstall_stage_path(const char *bin_path, char *out, size_t out_sz) {
+    (void)snprintf(out, out_sz, "%s", bin_path);
+    const char *slash = strrchr(bin_path, '/');
+    if (!slash || slash == bin_path || (size_t)(slash - bin_path) >= CLI_BUF_1K) {
+        return;
+    }
+    char dir[CLI_BUF_1K];
+    char stage_dir[CLI_BUF_1K];
+    char staged[CLI_BUF_2K];
+    memcpy(dir, bin_path, (size_t)(slash - bin_path));
+    dir[slash - bin_path] = '\0';
+    cli_install_stage_dir(dir, stage_dir, sizeof(stage_dir));
+    int written = snprintf(staged, sizeof(staged), "%s%s", stage_dir, slash);
+    if (written > 0 && (size_t)written < out_sz) {
+        (void)snprintf(out, out_sz, "%s", staged);
+    }
+}
+
 int cbm_cmd_uninstall(int argc, char **argv) {
     /* `uninstall --help` used to UNINSTALL.
      *
@@ -14646,12 +14741,14 @@ int cbm_cmd_uninstall(int argc, char **argv) {
         return CLI_TRUE;
     }
     cbm_normalize_path_sep(bin_path_storage);
+    char removal_path[CLI_BUF_1K];
+    cli_uninstall_stage_path(bin_path, removal_path, sizeof(removal_path));
     cbm_path_info_t binary_status;
     bool binary_exists = cbm_path_info_utf8(bin_path, &binary_status) == 0;
     cbm_activation_transaction_t *binary_transaction = NULL;
     if (!dry_run && binary_exists) {
         cbm_activation_transaction_status_t stage_status =
-            cbm_activation_transaction_stage_removal(bin_path, &binary_transaction);
+            cbm_activation_transaction_stage_removal(removal_path, &binary_transaction);
         if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !binary_transaction) {
             (void)fprintf(stderr, "error: failed to stage uninstall transaction: %s\n",
                           cbm_activation_transaction_status_message(stage_status));

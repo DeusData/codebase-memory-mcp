@@ -300,6 +300,16 @@ static char *extract_callee_from_fields(CBMArena *a, TSNode node, const char *so
         if (strcmp(fk, "selector_expression") == 0) {
             return resolve_chained_selector(a, func_node, source);
         }
+        TSNode member = strcmp(fk, "field_expression") == 0
+                            ? ts_node_child_by_field_name(func_node, TS_FIELD("field"))
+                            : (TSNode){0};
+        if (!ts_node_is_null(member) && strcmp(ts_node_type(member), "template_method") == 0) {
+            TSNode mname = ts_node_child_by_field_name(member, TS_FIELD("name"));
+            if (!ts_node_is_null(mname)) {
+                uint32_t start = ts_node_start_byte(func_node);
+                return cbm_arena_strndup(a, source + start, ts_node_end_byte(mname) - start);
+            }
+        }
         if (strcmp(fk, "identifier") == 0 || strcmp(fk, "simple_identifier") == 0 ||
             strcmp(fk, "attribute") == 0 || strcmp(fk, "member_expression") == 0 ||
             strcmp(fk, "field_expression") == 0 || strcmp(fk, "dot") == 0 ||
