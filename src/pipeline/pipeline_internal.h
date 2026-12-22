@@ -2129,8 +2129,19 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      whether a C, C++ or CUDA file needs the cross-file run
  *      (pass_parallel.c). An index built before holds the old edges for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  31: a name an index file (index.ts, index.svelte, index.php, index.py,
+ *      ...) uses without a receiver binds that file's own definition: the
+ *      same-module lookup also searches the scope those definitions are
+ *      named under (the directory) and takes only what that index file made,
+ *      in the caller's language, on a node in that very file; a reference in
+ *      an index file is never sourced from another file's Module node whose
+ *      QN one of its definitions shares (helpers.c, fqn.c, registry.c,
+ *      pass_calls.c, pass_usages.c, pass_semantic.c, pass_parallel.c,
+ *      pass_definitions.c, pass_lsp_cross.c, pipeline_incremental.c). An
+ *      index built before holds the old targets and sources for its
+ *      unchanged index files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 30 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 31 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
