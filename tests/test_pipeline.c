@@ -3749,6 +3749,1035 @@ TEST(pipeline_js_route_not_bound_to_python_builtin_incremental) {
     PASS();
 }
 
+/* An index file's own names: a definition in src/routes/index.ts is named
+ * src.routes.limit, while the file's module QN keeps the stem
+ * (src.routes.index). The resolver's same-module step looked under the module
+ * QN, found nothing, and the name fell to ranking, where a same-named sibling
+ * in the directory ties on proximity and the smaller QN
+ * (src.routes.alpha.limit) wins. The TS LSP never resolves a reference and
+ * never sees a Svelte script; .js behaves as .ts; index.php and index.py the
+ * same. The same on both routes and after an incremental run, whether the
+ * index file itself changed (resolved again) or only a file it imports. */
+static const char *const IDX_FILES[][2] = {
+    {"src/routes/index.ts", "import { other } from './alpha';\nexport const limit = 5;\n"
+                            "export function run(): number {\n    return limit + other;\n}\n"},
+    {"src/routes/alpha.ts", "export const limit = 1;\nexport const other = 2;\n"},
+    {"web/index.js", "const quota = 5;\nfunction check() {\n    return quota;\n}\n"
+                     "module.exports = { check };\n"},
+    {"web/alpha.js", "const quota = 1;\nmodule.exports = { quota };\n"},
+    {"src/lib/index.svelte", "<script>\n  function helper() { return 1; }\n"
+                             "  function render() { return helper(); }\n</script>\n"},
+    {"src/lib/alpha.ts", "export function helper() { return 2; }\n"},
+    {"site/index.php", "<?php\nfunction helper() { return 1; }\n"
+                       "function run() { return helper(); }\n"},
+    {"site/alpha.php", "<?php\nfunction helper() { return 2; }\n"},
+    {"tools/index.py", "def helper():\n    return 1\n\n\ndef run():\n    return helper()\n"},
+    {"tools/alpha.py", "def helper():\n    return 2\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int route;     /* the second run's route (incremental case only) */
+    int ts_own;    /* index.ts -[READS|USAGE]-> its own limit */
+    int ts_other;  /* index.ts -[READS|USAGE]-> alpha.ts's limit */
+    int js_own;    /* index.js -[READS|USAGE]-> its own quota */
+    int js_other;  /* index.js -[READS|USAGE]-> alpha.js's quota */
+    int sv_own;    /* index.svelte -[CALLS]-> its own helper */
+    int sv_other;  /* index.svelte -[CALLS]-> alpha.ts's helper */
+    int php_own;   /* index.php -[CALLS]-> its own helper */
+    int php_other; /* index.php -[CALLS]-> alpha.php's helper */
+    int py_own;    /* index.py -[CALLS]-> its own helper */
+    int py_other;  /* index.py -[CALLS]-> alpha.py's helper */
+} IndexScopeObservation;
+
+/* `type` edges into nodes named `name` in `tgt_file` from nodes of
+ * `src_file`, only those whose properties contain `needle` when given. */
+static int idx_edges_with(cbm_store_t *s, const char *project, const char *type,
+                          const char *src_file, const char *name, const char *tgt_file,
+                          const char *needle) {
+    cbm_node_t *tgts = NULL;
+    int tc = 0;
+    if (cbm_store_find_nodes_by_name(s, project, name, &tgts, &tc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < tc; i++) {
+        if (!tgts[i].file_path || strcmp(tgts[i].file_path, tgt_file) != 0) {
+            continue;
+        }
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_target_type(s, tgts[i].id, type, &edges, &ec) != CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            cbm_node_t src = {0};
+            if (cbm_store_find_node_by_id(s, edges[j].source_id, &src) == CBM_STORE_OK) {
+                count += src.file_path && strcmp(src.file_path, src_file) == 0 &&
+                         (!needle ||
+                          (edges[j].properties_json && strstr(edges[j].properties_json, needle)));
+                cbm_node_free_fields(&src);
+            }
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(tgts, tc);
+    return count;
+}
+
+static int idx_edges(cbm_store_t *s, const char *project, const char *type, const char *src_file,
+                     const char *name, const char *tgt_file) {
+    return idx_edges_with(s, project, type, src_file, name, tgt_file, NULL);
+}
+
+static int idx_refs(cbm_store_t *s, const char *project, const char *src_file, const char *name,
+                    const char *tgt_file) {
+    return idx_edges(s, project, "READS", src_file, name, tgt_file) +
+           idx_edges(s, project, "USAGE", src_file, name, tgt_file);
+}
+
+static void idx_observe(const char *db_path, const char *project, IndexScopeObservation *o) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return;
+    }
+    o->ts_own = idx_refs(s, project, "src/routes/index.ts", "limit", "src/routes/index.ts");
+    o->ts_other = idx_refs(s, project, "src/routes/index.ts", "limit", "src/routes/alpha.ts");
+    o->js_own = idx_refs(s, project, "web/index.js", "quota", "web/index.js");
+    o->js_other = idx_refs(s, project, "web/index.js", "quota", "web/alpha.js");
+    o->sv_own =
+        idx_edges(s, project, "CALLS", "src/lib/index.svelte", "helper", "src/lib/index.svelte");
+    o->sv_other =
+        idx_edges(s, project, "CALLS", "src/lib/index.svelte", "helper", "src/lib/alpha.ts");
+    o->php_own = idx_edges(s, project, "CALLS", "site/index.php", "helper", "site/index.php");
+    o->php_other = idx_edges(s, project, "CALLS", "site/index.php", "helper", "site/alpha.php");
+    o->py_own = idx_edges(s, project, "CALLS", "tools/index.py", "helper", "tools/index.py");
+    o->py_other = idx_edges(s, project, "CALLS", "tools/index.py", "helper", "tools/alpha.py");
+    cbm_store_close(s);
+}
+
+/* `touch`: index, append to that one file, index again (incremental). */
+static IndexScopeObservation run_index_scope_case(bool parallel, int pad, const char *touch) {
+    IndexScopeObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxscope_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDX_FILES) / sizeof(IDX_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDX_FILES[i][0]);
+        ok = th_write_file(path, IDX_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/idx_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function idxPad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxscope.db", tmp);
+        char project[256] = "";
+        for (int run = 0; ok && run < (touch ? 2 : 1); run++) {
+            if (run == 1) {
+                snprintf(path, sizeof(path), "%s/%s", tmp, touch);
+                ok = th_append_file(path, "// edited\n") == 0;
+            }
+            cbm_pipeline_t *pipeline = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+            o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+            ok = o.run_rc == 0;
+            if (ok && cbm_pipeline_project_name(pipeline)) {
+                snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(pipeline));
+            }
+            if (run == 1) {
+                o.route = (int)cbm_pipeline_incremental_test_last_route();
+            }
+            cbm_pipeline_free(pipeline);
+        }
+        if (ok && project[0]) {
+            idx_observe(db_path, project, &o);
+        }
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_index_scope(IndexScopeObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.ts_own, 1);
+    ASSERT_EQ(o.ts_other, 0);
+    ASSERT_GTE(o.js_own, 1);
+    ASSERT_EQ(o.js_other, 0);
+    ASSERT_GTE(o.sv_own, 1);
+    ASSERT_EQ(o.sv_other, 0);
+    ASSERT_GTE(o.php_own, 1);
+    ASSERT_EQ(o.php_other, 0);
+    ASSERT_GTE(o.py_own, 1);
+    ASSERT_EQ(o.py_other, 0);
+    PASS();
+}
+
+TEST(pipeline_index_file_binds_own_names_sequential) {
+    return check_index_scope(run_index_scope_case(false, 0, NULL));
+}
+
+TEST(pipeline_index_file_binds_own_names_parallel) {
+    return check_index_scope(run_index_scope_case(true, 60, NULL));
+}
+
+TEST(pipeline_index_file_binds_own_names_incremental) {
+    IndexScopeObservation o = run_index_scope_case(false, 0, "src/routes/index.ts");
+    ASSERT_EQ(o.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    return check_index_scope(o);
+}
+
+/* Only alpha.ts changes (a body change, so no dependent is pulled in): the
+ * index file's own edges survive the closure repair. */
+TEST(pipeline_index_file_keeps_own_names_when_a_sibling_changes) {
+    IndexScopeObservation o = run_index_scope_case(false, 0, "src/routes/alpha.ts");
+    ASSERT_EQ(o.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    return check_index_scope(o);
+}
+
+/* The index scope is the directory: only what the index file made stands
+ * there. Every other candidate goes to the name lookup and its guards
+ * exactly as before the index scope existed:
+ *  - a dotted callee must not find a sibling file's member: `session.load()`
+ *    on a parameter, on an imported package, on `this.session`;
+ *  - a bare name must not find pkg/__init__.py's definition from
+ *    pkg/index.py (`from yaml import load`), nor utils.ts's from
+ *    utils/index.ts (an external import shadows it);
+ *  - a global the name lookup found right (web2/app.js's render) must not be
+ *    lost to a Go package's func of the same name in that directory;
+ *  - an index barrel's named import wins over a same-named definition of the
+ *    directory's `dir.ts`;
+ *  - same-stem files share the module QN: web3/index.html's inline script
+ *    calling setData() of the index.js beside it is not the HTML file's own
+ *    definition, so it is never a same_module answer (the name lookup may
+ *    still bind it, as before);
+ *  - a DEEPER index file's member is not this one's: src/nestN/index.ts
+ *    calling session.load() (parameter, imported package, this.session)
+ *    never binds src/nestN/session/index.ts's load as same_module;
+ *  - SQL lineage from db/index.sql keeps db/schema.sql's table: db/index.ts's
+ *    `users` variable is no definition of the SQL file;
+ *  - two index files of one directory defining one name (web5/index.svelte
+ *    and index.ts, one QN): the Svelte file's own call stands, whichever file
+ *    registered last. */
+static const char *const IDXO_FILES[][2] = {
+    {"src/api/index.ts", "export function run(session: any) {\n    return session.load();\n}\n"},
+    {"src/api/session.ts", "export function load() {\n    return 1;\n}\n"},
+    {"src/auth/index.ts", "import session from 'express-session';\n"
+                          "export function start() {\n    return session.load();\n}\n"},
+    {"src/auth/session.ts", "export function load() {\n    return 2;\n}\n"},
+    {"src/svc/index.ts", "export class Svc {\n    session: any;\n"
+                         "    go() {\n        return this.session.load();\n    }\n}\n"},
+    {"src/svc/session.ts", "export function load() {\n    return 3;\n}\n"},
+    {"pkg/__init__.py", "def load(x):\n    return x\n"},
+    {"pkg/index.py", "from yaml import load\n\n\ndef read(f):\n    return load(f)\n"},
+    {"src/utils.ts", "export function fmt() {\n    return 1;\n}\n"},
+    {"src/utils/index.ts", "import { fmt } from 'external-fmt';\n"
+                           "export function show() {\n    return fmt();\n}\n"},
+    {"web2/index.js", "function main() {\n    return render();\n}\nmodule.exports = { main };\n"},
+    {"web2/app.js", "function render() {\n    return 1;\n}\n"},
+    {"web2/web.go", "package web2\n\nfunc render() int {\n\treturn 1\n}\n"},
+    {"src/lib.ts", "export function boot() {\n    return 0;\n}\n"
+                   "export function load() {\n    return 2;\n}\n"},
+    {"src/lib/index.ts", "import { load } from './loader';\n"
+                         "export function start() {\n    return load();\n}\n"},
+    {"src/lib/loader.ts", "export function load() {\n    return 1;\n}\n"},
+    {"web3/index.html", "<!DOCTYPE html>\n<html><body>\n<script>\nsetData(1);\n</script>\n"
+                        "</body></html>\n"},
+    {"web3/index.js", "function setData(x) {\n    return x;\n}\n"},
+    {"src/nest1/index.ts", "export function run(session: any) {\n    return session.load();\n}\n"},
+    {"src/nest1/session/index.ts", "export function load() {\n    return 1;\n}\n"},
+    {"src/nest2/index.ts", "import session from 'express-session';\n"
+                           "export function start() {\n    return session.load();\n}\n"},
+    {"src/nest2/session/index.ts", "export function load() {\n    return 2;\n}\n"},
+    {"src/nest3/index.ts", "export class Svc {\n    session: any;\n"
+                           "    go() {\n        return this.session.load();\n    }\n}\n"},
+    {"src/nest3/session/index.ts", "export function load() {\n    return 3;\n}\n"},
+    {"db/index.sql", "SELECT * FROM users;\n"},
+    {"db/schema.sql", "CREATE TABLE users (id INT);\n"},
+    {"db/index.ts", "export const users = 1;\n"},
+    {"web5/index.svelte", "<script>\n  function helper() { return 1; }\n"
+                          "  function paint() { return helper(); }\n</script>\n"},
+    {"web5/index.ts", "export function helper() {\n    return 2;\n}\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int param_load;    /* src/api/index.ts -[CALLS]-> src/api/session.ts's load */
+    int import_load;   /* src/auth/index.ts -[CALLS]-> src/auth/session.ts's load */
+    int this_load;     /* src/svc/index.ts -[CALLS]-> src/svc/session.ts's load */
+    int py_init_load;  /* pkg/index.py -[CALLS]-> pkg/__init__.py's load */
+    int utils_fmt;     /* src/utils/index.ts -[CALLS]-> src/utils.ts's fmt */
+    int js_render;     /* web2/index.js -[CALLS]-> web2/app.js's render */
+    int go_render;     /* web2/index.js -[CALLS]-> web2/web.go's render */
+    int barrel_import; /* src/lib/index.ts -[CALLS]-> src/lib/loader.ts's load */
+    int barrel_dir;    /* src/lib/index.ts -[CALLS]-> src/lib.ts's load */
+    int stem_same;     /* web3/index.html -[CALLS same_module]-> web3/index.js's setData */
+    int stem_any;      /* the same, any strategy (reported, not asserted) */
+    int nest_same;     /* src/nestN/index.ts -[CALLS same_module]-> src/nestN/session/index.ts */
+    int nest_any;      /* the same, any strategy */
+    int sql_table;     /* db/index.sql -[READS|USAGE]-> db/schema.sql's users */
+    int sql_ts;        /* db/index.sql -[READS|USAGE]-> db/index.ts's users */
+    int twin_same;     /* web5/index.svelte -[CALLS same_module]-> helper in web5 */
+} IndexOwnerObservation;
+
+static IndexOwnerObservation run_index_owner_case(bool parallel, int pad) {
+    IndexOwnerObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxowner_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDXO_FILES) / sizeof(IDXO_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDXO_FILES[i][0]);
+        ok = th_write_file(path, IDXO_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/idxo_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function idxoPad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxowner.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+        cbm_store_t *s = o.run_rc == 0 && project ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            o.param_load =
+                idx_edges(s, project, "CALLS", "src/api/index.ts", "load", "src/api/session.ts");
+            o.import_load =
+                idx_edges(s, project, "CALLS", "src/auth/index.ts", "load", "src/auth/session.ts");
+            o.this_load =
+                idx_edges(s, project, "CALLS", "src/svc/index.ts", "load", "src/svc/session.ts");
+            o.py_init_load =
+                idx_edges(s, project, "CALLS", "pkg/index.py", "load", "pkg/__init__.py");
+            o.utils_fmt =
+                idx_edges(s, project, "CALLS", "src/utils/index.ts", "fmt", "src/utils.ts");
+            o.js_render = idx_edges(s, project, "CALLS", "web2/index.js", "render", "web2/app.js");
+            o.go_render = idx_edges(s, project, "CALLS", "web2/index.js", "render", "web2/web.go");
+            o.barrel_import =
+                idx_edges(s, project, "CALLS", "src/lib/index.ts", "load", "src/lib/loader.ts");
+            o.barrel_dir = idx_edges(s, project, "CALLS", "src/lib/index.ts", "load", "src/lib.ts");
+            o.stem_same = idx_edges_with(s, project, "CALLS", "web3/index.html", "setData",
+                                         "web3/index.js", "\"strategy\":\"same_module\"");
+            o.stem_any =
+                idx_edges(s, project, "CALLS", "web3/index.html", "setData", "web3/index.js");
+            o.nest_same = 0;
+            o.nest_any = 0;
+            static const char *const nests[] = {"src/nest1", "src/nest2", "src/nest3"};
+            for (size_t n = 0; n < sizeof(nests) / sizeof(nests[0]); n++) {
+                char from[64];
+                char to[64];
+                snprintf(from, sizeof(from), "%s/index.ts", nests[n]);
+                snprintf(to, sizeof(to), "%s/session/index.ts", nests[n]);
+                o.nest_same += idx_edges_with(s, project, "CALLS", from, "load", to,
+                                              "\"strategy\":\"same_module\"");
+                o.nest_any += idx_edges(s, project, "CALLS", from, "load", to);
+            }
+            o.sql_table = idx_refs(s, project, "db/index.sql", "users", "db/schema.sql");
+            o.sql_ts = idx_refs(s, project, "db/index.sql", "users", "db/index.ts");
+            o.twin_same = idx_edges_with(s, project, "CALLS", "web5/index.svelte", "helper",
+                                         "web5/index.svelte", "\"strategy\":\"same_module\"") +
+                          idx_edges_with(s, project, "CALLS", "web5/index.svelte", "helper",
+                                         "web5/index.ts", "\"strategy\":\"same_module\"");
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(pipeline);
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_index_owner(IndexOwnerObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_EQ(o.param_load, 0);
+    ASSERT_EQ(o.import_load, 0);
+    ASSERT_EQ(o.this_load, 0);
+    ASSERT_EQ(o.py_init_load, 0);
+    ASSERT_EQ(o.utils_fmt, 0);
+    ASSERT_GTE(o.js_render, 1);
+    ASSERT_EQ(o.go_render, 0);
+    ASSERT_GTE(o.barrel_import, 1);
+    ASSERT_EQ(o.barrel_dir, 0);
+    ASSERT_EQ(o.stem_same, 0);
+    ASSERT_EQ(o.nest_same, 0);
+    ASSERT_GTE(o.sql_table, 1);
+    ASSERT_EQ(o.sql_ts, 0);
+    ASSERT_GTE(o.twin_same, 1);
+    PASS();
+}
+
+TEST(pipeline_index_scope_takes_only_own_definitions_sequential) {
+    return check_index_owner(run_index_owner_case(false, 0));
+}
+
+TEST(pipeline_index_scope_takes_only_own_definitions_parallel) {
+    return check_index_owner(run_index_owner_case(true, 60));
+}
+
+/* The incremental route answers as the full build: web4/index.html calls
+ * helper() of the index.htm beside it -- two files of ONE language with one
+ * stem, which the owner record cannot tell apart. The node lies in index.htm,
+ * not in the calling file, so the call gets the name lookup's answer: an edge
+ * by name, never a same-module one. When only index.html changes, the
+ * incremental registry holds no owner record of the unchanged index.htm
+ * (registry_visitor), and the answer must not change. */
+typedef struct {
+    int run_rc;
+    int route;
+    int full;        /* index.html -[CALLS]-> index.htm's helper, full build */
+    int full_same;   /* ... of them same_module */
+    int incremental; /* the edges after an incremental run that edited index.html only */
+} IndexSeedObservation;
+
+static int idx_seed_count(const char *db_path, const char *project, const char *needle) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return -1;
+    }
+    int n =
+        idx_edges_with(s, project, "CALLS", "web4/index.html", "helper", "web4/index.htm", needle);
+    cbm_store_close(s);
+    return n;
+}
+
+static IndexSeedObservation run_index_seed_case(void) {
+    IndexSeedObservation o = {-1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxseed_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/web4/index.htm", tmp);
+    bool ok = th_write_file(path, "<html><body>\n<script>\nfunction helper() {\n    return 1;\n}\n"
+                                  "</script>\n</body></html>\n") == 0;
+    snprintf(path, sizeof(path), "%s/web4/index.html", tmp);
+    ok = ok && th_write_file(path, "<html><body>\n<script>\nfunction main() {\n    return "
+                                   "helper();\n}\n</script>\n</body></html>\n") == 0;
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(false);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxseed.db", tmp);
+        char project[256] = "";
+        for (int run = 0; ok && run < 2; run++) {
+            if (run == 1) {
+                ok = th_append_file(path, "<!-- edited -->\n") == 0;
+            }
+            cbm_pipeline_t *pipeline = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+            o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+            ok = o.run_rc == 0;
+            if (ok && cbm_pipeline_project_name(pipeline)) {
+                snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(pipeline));
+            }
+            if (run == 1) {
+                o.route = (int)cbm_pipeline_incremental_test_last_route();
+            }
+            cbm_pipeline_free(pipeline);
+            if (ok && project[0]) {
+                int n = idx_seed_count(db_path, project, NULL);
+                if (run == 0) {
+                    o.full = n;
+                    o.full_same = idx_seed_count(db_path, project, "\"strategy\":\"same_module\"");
+                } else {
+                    o.incremental = n;
+                }
+            }
+        }
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+TEST(pipeline_index_scope_incremental_answers_as_full_build) {
+    IndexSeedObservation o = run_index_seed_case();
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_EQ(o.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_GTE(o.full, 1);
+    ASSERT_EQ(o.full_same, 0);
+    ASSERT_EQ(o.incremental, o.full);
+    PASS();
+}
+
+/* Bare names and own sources under an index file's scope, on both routes:
+ *  - only a bare name looks under an index file's scope: `ws.close()`,
+ *    `watcher.close()`, `this.listen()` and `canvas.toDataURL()` name some
+ *    object's member and go on exactly as before (ws.close keeps ws.ts's close
+ *    by its qualified suffix), while the bare `listen()` and `render()` bind
+ *    the file's own; a non-index file (srv/plain.ts) answers as before;
+ *  - index.html and index.js beside it both call and define text(): the
+ *    shared QN gives them one node, index.html's, so each file's call has its
+ *    edge to it; index.js's is the name lookup's answer, not a same-module one
+ *    (pipeline_index_scope_answer_needs_callers_node_*), sourced from
+ *    index.js's own File node;
+ *  - index.html's `const app = () => login()` is named site.app, the module QN
+ *    of site/app.py: the call is index.html's, never app.py's Module's. */
+static const char *const IDXR_FILES[][2] = {
+    {"srv/index.ts", "function close() {\n    return 0;\n}\nfunction listen() {\n    return 1;\n}\n"
+                     "export function closeServer(ws: any, watcher: any) {\n    ws.close();\n"
+                     "    watcher.close();\n    return listen();\n}\n"
+                     "export class Srv {\n    go() {\n        return this.listen();\n    }\n}\n"},
+    {"srv/ws.ts", "export function close() {\n    return 1;\n}\n"},
+    {"srv/plain.ts", "function close() {\n    return 0;\n}\n"
+                     "export function stop(watcher: any) {\n    return watcher.close();\n}\n"},
+    {"rend/index.ts", "function render(x: any) {\n    return x;\n}\nfunction toDataURL() {\n"
+                      "    return '';\n}\nexport function paint(canvas: any) {\n"
+                      "    canvas.toDataURL();\n    return render(2);\n}\n"},
+    {"env/index.html", "<!DOCTYPE html>\n<html><body>\n<script type=\"module\">\n"
+                       "text('.base', 1);\nfunction text(el, t) {\n    return el + t;\n}\n"
+                       "</script>\n</body></html>\n"},
+    {"env/index.js", "text('.url', 2);\n\nfunction text(el, t) {\n    return t;\n}\n"},
+    {"site/app.py", "\"\"\"Example::\n\n    login()\n\"\"\"\n\n\ndef check():\n    return 1\n"},
+    {"site/index.html", "<!DOCTYPE html>\n<html><body>\n<script>\nconst app = () => {\n"
+                        "    return login();\n};\nfunction login() {\n    return 1;\n}\n"
+                        "</script>\n</body></html>\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int close_same;  /* srv/index.ts -[CALLS same_module]-> its own close (receivers) */
+    int ws_close;    /* srv/index.ts -[CALLS]-> srv/ws.ts's close */
+    int listen_same; /* srv/index.ts -[CALLS same_module]-> its own listen */
+    int plain_same;  /* srv/plain.ts -[CALLS same_module]-> its own close */
+    int todata_same; /* rend/index.ts -[CALLS same_module]-> its own toDataURL */
+    int render_same; /* rend/index.ts -[CALLS same_module]-> its own render */
+    int html_text;   /* env/index.html -[CALLS]-> text */
+    int js_text;     /* env/index.js -[CALLS]-> text */
+    int app_login;   /* site/app.py -[CALLS]-> index.html's login */
+    int html_login;  /* site/index.html -[CALLS]-> its own login */
+} IndexBareNameObservation;
+
+static IndexBareNameObservation run_index_bare_name_case(bool parallel, int pad) {
+    IndexBareNameObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxr_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDXR_FILES) / sizeof(IDXR_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDXR_FILES[i][0]);
+        ok = th_write_file(path, IDXR_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/idxr_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function idxrPad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxr.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+        cbm_store_t *s = o.run_rc == 0 && project ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            static const char same[] = "\"strategy\":\"same_module\"";
+            o.close_same =
+                idx_edges_with(s, project, "CALLS", "srv/index.ts", "close", "srv/index.ts", same);
+            o.ws_close = idx_edges(s, project, "CALLS", "srv/index.ts", "close", "srv/ws.ts");
+            o.listen_same =
+                idx_edges_with(s, project, "CALLS", "srv/index.ts", "listen", "srv/index.ts", same);
+            o.plain_same =
+                idx_edges_with(s, project, "CALLS", "srv/plain.ts", "close", "srv/plain.ts", same);
+            o.todata_same = idx_edges_with(s, project, "CALLS", "rend/index.ts", "toDataURL",
+                                           "rend/index.ts", same);
+            o.render_same = idx_edges_with(s, project, "CALLS", "rend/index.ts", "render",
+                                           "rend/index.ts", same);
+            o.html_text =
+                idx_edges(s, project, "CALLS", "env/index.html", "text", "env/index.html");
+            o.js_text = idx_edges(s, project, "CALLS", "env/index.js", "text", "env/index.html");
+            o.app_login = idx_edges(s, project, "CALLS", "site/app.py", "login", "site/index.html");
+            o.html_login =
+                idx_edges(s, project, "CALLS", "site/index.html", "login", "site/index.html");
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(pipeline);
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_index_bare_name(IndexBareNameObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_EQ(o.close_same, 0);
+    ASSERT_GTE(o.ws_close, 1);
+    ASSERT_EQ(o.listen_same, 1);
+    ASSERT_GTE(o.plain_same, 1);
+    ASSERT_EQ(o.todata_same, 0);
+    ASSERT_GTE(o.render_same, 1);
+    ASSERT_GTE(o.html_text, 1);
+    ASSERT_GTE(o.js_text, 1);
+    ASSERT_EQ(o.app_login, 0);
+    ASSERT_GTE(o.html_login, 1);
+    PASS();
+}
+
+TEST(pipeline_index_scope_bare_names_and_own_sources_sequential) {
+    return check_index_bare_name(run_index_bare_name_case(false, 0));
+}
+
+TEST(pipeline_index_scope_bare_names_and_own_sources_parallel) {
+    return check_index_bare_name(run_index_bare_name_case(true, 60));
+}
+
+/* An answer under an index file's scope stands only when its node lies in
+ * the calling file; otherwise the call gets what the resolver gives without
+ * that step (the name lookup and the later strategies), on every route.
+ *  - env/index.html and env/index.js both define `text`: one QN, one node
+ *    (index.html's). The page's call keeps its same-module edge; index.js's
+ *    call gets the name lookup's answer, the same node, from index.js's own
+ *    File node (a Module source would be the page's: the two share it).
+ *  - dep/index.js's nested `cloneDeep` and dep2/index.js's `cloneDeep` are
+ *    named like the sibling cloneDeep.js's Module node: no same-module edge to
+ *    that Module.
+ *  - idx/index.ts and idx/index.svelte both define `helper` (the node is
+ *    index.svelte's): the svelte call keeps same_module, the ts call keeps
+ *    its edge to that node, found by name.
+ *  - site/index.html's `app()` is named like site/app.py's Module: no
+ *    same-module edge to it.
+ *  - An env access whose enclosing QN is another file's Module (index.js at
+ *    module level, index.html's `app`, dep2's `cloneDeep`) is sourced from
+ *    the accessing file. */
+static const char *const IDXC_FILES[][2] = {
+    {"env/index.html", "<!DOCTYPE html>\n<html><body>\n<script type=\"module\">\n"
+                       "text('.base', 1);\nfunction text(el, t) {\n    return el + t;\n}\n"
+                       "</script>\n<script type=\"module\" src=\"./index.js\"></script>\n"
+                       "</body></html>\n"},
+    {"env/index.js", "text('.url', 2);\n\nfunction text(el, t) {\n    return t;\n}\n"
+                     "const port = process.env.PORT;\n"},
+    {"dep/cloneDeep.js", "'use strict'\n\nfunction cloneDeep(value) {\n    return value;\n}\n"
+                         "module.exports = cloneDeep;\n"},
+    {"dep/index.js", ";(function () {\n  function cloneDeep(value) {\n    const out = {};\n"
+                     "    for (const key in value) {\n      out[key] = cloneDeep(value[key]);\n"
+                     "    }\n    return out;\n  }\n  module.exports = { cloneDeep };\n})();\n"},
+    {"dep2/cloneDeep.js", "function cloneDeep(value) {\n    return value;\n}\n"
+                          "module.exports = cloneDeep;\n"},
+    {"dep2/index.js", "function cloneDeep(value) {\n    const mode = process.env.DEP_MODE;\n"
+                      "    return value || mode;\n}\nexport function useIt(v) {\n"
+                      "    return cloneDeep(v);\n}\n"},
+    {"idx/index.ts", "export function helper() {\n    return 1;\n}\nexport function useTs() {\n"
+                     "    return helper();\n}\n"},
+    {"idx/index.svelte", "<script>\n  function helper() {\n    return 2;\n  }\n"
+                         "  const v = helper();\n</script>\n\n<p>{v}</p>\n"},
+    {"site/app.py", "def check():\n    return 1\n\n\ndef other():\n    return check()\n"},
+    {"site/index.html",
+     "<!DOCTYPE html>\n<html><body>\n<script>\nconst app = () => {\n"
+     "    const key = process.env.SITE_KEY;\n    return login(key);\n};\n"
+     "function login() {\n    return 1;\n}\napp();\n</script>\n</body></html>\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int route;           /* the incremental route of the second run, -1 when none */
+    int js_text;         /* env/index.js -[CALLS]-> text (index.html's node) */
+    int js_text_same;    /* ... with same_module */
+    int html_text_same;  /* env/index.html -[CALLS same_module]-> its own text */
+    int dep_clone_same;  /* dep/index.js -[CALLS same_module]-> dep/cloneDeep.js's Module */
+    int dep2_clone_same; /* dep2/index.js -[CALLS same_module]-> dep2/cloneDeep.js's Module */
+    int ts_helper;       /* idx/index.ts -[CALLS]-> helper (index.svelte's node) */
+    int ts_helper_same;  /* ... with same_module */
+    int sv_helper_same;  /* idx/index.svelte -[CALLS same_module]-> its own helper */
+    int site_app_same;   /* site/index.html -[CALLS same_module]-> site/app.py's Module */
+    int port_js;         /* CONFIGURES PORT from env/index.js */
+    int port_html;       /* CONFIGURES PORT from env/index.html */
+    int key_html;        /* CONFIGURES SITE_KEY from site/index.html */
+    int key_app;         /* CONFIGURES SITE_KEY from site/app.py */
+    int mode_js;         /* CONFIGURES DEP_MODE from dep2/index.js */
+    int mode_clone;      /* CONFIGURES DEP_MODE from dep2/cloneDeep.js */
+} IndexCallerNodeObservation;
+
+/* CONFIGURES edges into the EnvVar `key` from nodes of `src_file`. */
+static int idxc_env_from(cbm_store_t *s, const char *project, const char *key,
+                         const char *src_file) {
+    cbm_node_t *vars = NULL;
+    int vc = 0;
+    if (cbm_store_find_nodes_by_name(s, project, key, &vars, &vc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < vc; i++) {
+        if (!vars[i].label || strcmp(vars[i].label, "EnvVar") != 0) {
+            continue;
+        }
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_target_type(s, vars[i].id, "CONFIGURES", &edges, &ec) !=
+            CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            cbm_node_t src = {0};
+            if (cbm_store_find_node_by_id(s, edges[j].source_id, &src) == CBM_STORE_OK) {
+                count += src.file_path && strcmp(src.file_path, src_file) == 0;
+                cbm_node_free_fields(&src);
+            }
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(vars, vc);
+    return count;
+}
+
+static void idxc_observe(const char *db_path, const char *project, IndexCallerNodeObservation *o) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return;
+    }
+    static const char same[] = "\"strategy\":\"same_module\"";
+    o->js_text = idx_edges(s, project, "CALLS", "env/index.js", "text", "env/index.html");
+    o->js_text_same =
+        idx_edges_with(s, project, "CALLS", "env/index.js", "text", "env/index.html", same);
+    o->html_text_same =
+        idx_edges_with(s, project, "CALLS", "env/index.html", "text", "env/index.html", same);
+    o->dep_clone_same = idx_edges_with(s, project, "CALLS", "dep/index.js", "dep/cloneDeep.js",
+                                       "dep/cloneDeep.js", same);
+    o->dep2_clone_same = idx_edges_with(s, project, "CALLS", "dep2/index.js", "dep2/cloneDeep.js",
+                                        "dep2/cloneDeep.js", same);
+    o->ts_helper = idx_edges(s, project, "CALLS", "idx/index.ts", "helper", "idx/index.svelte");
+    o->ts_helper_same =
+        idx_edges_with(s, project, "CALLS", "idx/index.ts", "helper", "idx/index.svelte", same);
+    o->sv_helper_same =
+        idx_edges_with(s, project, "CALLS", "idx/index.svelte", "helper", "idx/index.svelte", same);
+    o->site_app_same =
+        idx_edges_with(s, project, "CALLS", "site/index.html", "site/app.py", "site/app.py", same);
+    o->port_js = idxc_env_from(s, project, "PORT", "env/index.js");
+    o->port_html = idxc_env_from(s, project, "PORT", "env/index.html");
+    o->key_html = idxc_env_from(s, project, "SITE_KEY", "site/index.html");
+    o->key_app = idxc_env_from(s, project, "SITE_KEY", "site/app.py");
+    o->mode_js = idxc_env_from(s, project, "DEP_MODE", "dep2/index.js");
+    o->mode_clone = idxc_env_from(s, project, "DEP_MODE", "dep2/cloneDeep.js");
+    cbm_store_close(s);
+}
+
+/* `touch`: index, append to that one file, index again (incremental). */
+static IndexCallerNodeObservation run_index_caller_node_case(bool parallel, int pad,
+                                                             const char *touch) {
+    IndexCallerNodeObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1,
+                                    -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDXC_FILES) / sizeof(IDXC_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDXC_FILES[i][0]);
+        ok = th_write_file(path, IDXC_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/idxc_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function idxcPad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxc.db", tmp);
+        char project[256] = "";
+        for (int run = 0; ok && run < (touch ? 2 : 1); run++) {
+            if (run == 1) {
+                snprintf(path, sizeof(path), "%s/%s", tmp, touch);
+                ok = th_append_file(path, "// edited\n") == 0;
+            }
+            cbm_pipeline_t *pipeline = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+            o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+            ok = o.run_rc == 0;
+            if (ok && cbm_pipeline_project_name(pipeline)) {
+                snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(pipeline));
+            }
+            if (run == 1) {
+                o.route = (int)cbm_pipeline_incremental_test_last_route();
+            }
+            cbm_pipeline_free(pipeline);
+        }
+        if (ok && project[0]) {
+            idxc_observe(db_path, project, &o);
+        }
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_index_caller_node(IndexCallerNodeObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.js_text, 1);
+    ASSERT_EQ(o.js_text_same, 0);
+    ASSERT_GTE(o.html_text_same, 1);
+    ASSERT_EQ(o.dep_clone_same, 0);
+    ASSERT_EQ(o.dep2_clone_same, 0);
+    ASSERT_GTE(o.ts_helper, 1);
+    ASSERT_EQ(o.ts_helper_same, 0);
+    ASSERT_GTE(o.sv_helper_same, 1);
+    ASSERT_EQ(o.site_app_same, 0);
+    ASSERT_GTE(o.port_js, 1);
+    ASSERT_EQ(o.port_html, 0);
+    ASSERT_GTE(o.key_html, 1);
+    ASSERT_EQ(o.key_app, 0);
+    ASSERT_GTE(o.mode_js, 1);
+    ASSERT_EQ(o.mode_clone, 0);
+    PASS();
+}
+
+TEST(pipeline_index_scope_answer_needs_callers_node_sequential) {
+    return check_index_caller_node(run_index_caller_node_case(false, 0, NULL));
+}
+
+TEST(pipeline_index_scope_answer_needs_callers_node_parallel) {
+    return check_index_caller_node(run_index_caller_node_case(true, 60, NULL));
+}
+
+TEST(pipeline_index_scope_answer_needs_callers_node_incremental) {
+    IndexCallerNodeObservation o = run_index_caller_node_case(false, 0, "env/index.js");
+    ASSERT_EQ(o.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    return check_index_caller_node(o);
+}
+
+/* The index-scope rule needs no owner record of a file the incremental run
+ * leaves alone: whichever file of the fixture is edited, the incremental graph
+ * equals a full build of the edited tree. Two kinds of edit: a comment, whose
+ * edges must all survive, and, for one file of each language, a body that drops
+ * one call and makes another to a name the fixture already defines (a new name
+ * would send the run to a full rebuild). There the old edge must go and the new
+ * one appear, so a repair that kept stale edges fails. Compared: every edge of
+ * the project, as type, source and target QN and file, and strategy. */
+static const char *const IDXC_EDITS[][2] = {
+    {"env/index.html", "<!DOCTYPE html>\n<html><body>\n<script type=\"module\">\nlogin();\n"
+                       "function text(el, t) {\n    return el + t;\n}\n</script>\n"
+                       "<script type=\"module\" src=\"./index.js\"></script>\n</body></html>\n"},
+    {"env/index.js", "useIt(2);\n\nfunction text(el, t) {\n    return t;\n}\n"
+                     "const port = process.env.PORT;\n"},
+    {"idx/index.ts",
+     "export function helper() {\n    return useTs();\n}\nexport function useTs() {\n"
+     "    return 1;\n}\n"},
+    {"idx/index.svelte", "<script>\n  function helper() {\n    return 2;\n  }\n"
+                         "  const v = useTs();\n</script>\n\n<p>{v}</p>\n"},
+    {"site/app.py", "def check():\n    return other()\n\n\ndef other():\n    return 1\n"},
+};
+
+/* Every edge of `project`, one line each; NULL when a query fails or the
+ * graph has no edge at all (two failed listings never compare equal). */
+static char *idxc_edge_listing(const char *db_path, const char *project) {
+    static const char sql[] =
+        "SELECT e.type||'|'||s.qualified_name||'|'||s.file_path||'|'||t.qualified_name||'|'||"
+        "coalesce(t.file_path,'')||'|'||coalesce(json_extract(e.properties,'$.strategy'),'') "
+        "FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.project=?1 ORDER BY 1";
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    char *buf = NULL;
+    size_t len = 0;
+    bool ok = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+              sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 1, project, -1, SQLITE_STATIC) == SQLITE_OK;
+    int rc = SQLITE_DONE;
+    while (ok && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *row = (const char *)sqlite3_column_text(stmt, 0);
+        size_t n = row ? strlen(row) : 0;
+        char *grown = realloc(buf, len + n + 2);
+        if (!grown) {
+            ok = false;
+            break;
+        }
+        buf = grown;
+        memcpy(buf + len, row ? row : "", n);
+        buf[len + n] = '\n';
+        len += n + 1;
+        buf[len] = '\0';
+    }
+    ok = ok && rc == SQLITE_DONE && len > 0;
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    if (!ok) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+static const char *idxc_comment_text(const char *rel) {
+    const char *dot = strrchr(rel, '.');
+    if (dot && strcmp(dot, ".py") == 0) {
+        return "# edited\n";
+    }
+    if (dot && (strcmp(dot, ".html") == 0 || strcmp(dot, ".svelte") == 0)) {
+        return "<!-- edited -->\n";
+    }
+    return "// edited\n";
+}
+
+typedef struct {
+    int route;    /* the incremental route taken */
+    bool same;    /* incremental graph == full build of the edited tree */
+    bool changed; /* the edit changed the graph (base listing != edited full listing) */
+    bool listed;  /* all three listings were read */
+} IdxcEditResult;
+
+/* Full build, then edit `rel`: append a comment (`content` NULL) or replace the
+ * file with `content`; incremental run; then a full build of the edited tree
+ * into its own database. */
+static IdxcEditResult idxc_edit_and_compare(const char *rel, const char *content) {
+    IdxcEditResult r = {-1, false, false, false};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxe_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return r;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDXC_FILES) / sizeof(IDXC_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDXC_FILES[i][0]);
+        ok = th_write_file(path, IDXC_FILES[i][1]) == 0;
+    }
+    XlangEnvSave save = xlang_env_select(false);
+    char inc_db[512], full_db[512], project[256] = "";
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    cbm_pipeline_t *base = ok ? cbm_pipeline_new(tmp, inc_db, CBM_MODE_FULL) : NULL;
+    ok = base && cbm_pipeline_run(base) == 0;
+    if (ok && cbm_pipeline_project_name(base)) {
+        snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(base));
+    }
+    cbm_pipeline_free(base);
+    char *before = ok && project[0] ? idxc_edge_listing(inc_db, project) : NULL;
+    snprintf(path, sizeof(path), "%s/%s", tmp, rel);
+    ok = ok && (content ? th_write_file(path, content)
+                        : th_append_file(path, idxc_comment_text(rel))) == 0;
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *inc = ok ? cbm_pipeline_new(tmp, inc_db, CBM_MODE_FULL) : NULL;
+    ok = inc && cbm_pipeline_run(inc) == 0;
+    r.route = (int)cbm_pipeline_incremental_test_last_route();
+    cbm_pipeline_free(inc);
+    cbm_pipeline_t *full = ok ? cbm_pipeline_new(tmp, full_db, CBM_MODE_FULL) : NULL;
+    ok = full && cbm_pipeline_run(full) == 0;
+    cbm_pipeline_free(full);
+    xlang_env_restore(&save);
+    char *a = ok && project[0] ? idxc_edge_listing(inc_db, project) : NULL;
+    char *b = ok && project[0] ? idxc_edge_listing(full_db, project) : NULL;
+    r.listed = before && a && b;
+    r.same = r.listed && strcmp(a, b) == 0;
+    r.changed = r.listed && strcmp(before, b) != 0;
+    if (r.listed && !r.same) {
+        printf("  edit %s: incremental\n%s  full\n%s", rel, a, b);
+    }
+    free(before);
+    free(a);
+    free(b);
+    th_rmtree(tmp);
+    return r;
+}
+
+TEST(pipeline_index_scope_incremental_matches_full_for_every_edit) {
+    for (size_t e = 0; e < sizeof(IDXC_FILES) / sizeof(IDXC_FILES[0]); e++) {
+        IdxcEditResult r = idxc_edit_and_compare(IDXC_FILES[e][0], NULL);
+        if (!r.listed || !r.same || r.route != (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR) {
+            printf("  comment in %s: route %d, listed %d, same %d\n", IDXC_FILES[e][0], r.route,
+                   (int)r.listed, (int)r.same);
+        }
+        ASSERT_TRUE(r.listed);
+        ASSERT_EQ(r.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        ASSERT_TRUE(r.same);
+    }
+    for (size_t e = 0; e < sizeof(IDXC_EDITS) / sizeof(IDXC_EDITS[0]); e++) {
+        IdxcEditResult r = idxc_edit_and_compare(IDXC_EDITS[e][0], IDXC_EDITS[e][1]);
+        if (!r.listed || !r.same || !r.changed ||
+            r.route != (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR) {
+            printf("  new body of %s: route %d, listed %d, changed %d, same %d\n", IDXC_EDITS[e][0],
+                   r.route, (int)r.listed, (int)r.changed, (int)r.same);
+        }
+        ASSERT_TRUE(r.listed);
+        ASSERT_EQ(r.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        ASSERT_TRUE(r.changed);
+        ASSERT_TRUE(r.same);
+    }
+    PASS();
+}
+
+/* FastAPI Depends answers an index file's names under the same rule as calls:
+ * app/index.py's own `get_db` is named app.get_db, the module QN of
+ * app/get_db.py, whose Module node holds that QN. The route's dependency never
+ * binds that Module; it gets the resolver's answer without the index step. */
+static const char *const IDXF_FILES[][2] = {
+    {"app/index.py", "from fastapi import Depends, FastAPI\n\napp = FastAPI()\n\n\n"
+                     "def get_db():\n    return 1\n\n\n@app.get(\"/\")\n"
+                     "def read(db=Depends(get_db)):\n    return db\n"},
+    {"app/get_db.py", "def other():\n    return 2\n"},
+    {"app/alpha.py", "def get_db():\n    return 3\n"},
+};
+
+/* app/index.py -[CALLS fastapi_depends]-> app/get_db.py's Module; -1 when the
+ * run fails. */
+static int run_index_fastapi_case(bool parallel, int pad) {
+    int dep_module = -1;
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxf_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return dep_module;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDXF_FILES) / sizeof(IDXF_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDXF_FILES[i][0]);
+        ok = th_write_file(path, IDXF_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/idxf_pad_%02d.py", tmp, i);
+        snprintf(source, sizeof(source), "def idxf_pad_%02d():\n    return %d\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxf.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        int rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+        cbm_store_t *s = rc == 0 && project ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            dep_module = idx_edges_with(s, project, "CALLS", "app/index.py", "app/get_db.py",
+                                        "app/get_db.py", "\"strategy\":\"fastapi_depends\"");
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(pipeline);
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return dep_module;
+}
+
+TEST(pipeline_index_scope_fastapi_depends_needs_callers_node_sequential) {
+    ASSERT_EQ(run_index_fastapi_case(false, 0), 0);
+    PASS();
+}
+
+TEST(pipeline_index_scope_fastapi_depends_needs_callers_node_parallel) {
+    ASSERT_EQ(run_index_fastapi_case(true, 60), 0);
+    PASS();
+}
+
 /* #3125: a Svelte component's markup reaches only what its own <script>
  * declares or imports. Card's `{stray}` names nothing Card has, so it must not
  * bind Other.svelte's `stray` by name; `{model}` (a `$props()` destructuring)
@@ -31761,6 +32790,95 @@ TEST(pipeline_python_old_codec_surface_not_reused) {
     PASS();
 }
 
+/* The delta repair saves the edges INTO the files it re-parses that come from
+ * files OUTSIDE them, and re-links them after the repair. "Outside" means
+ * outside the whole repaired set: the targets are bound a chunk of paths at a
+ * time, and an exclusion per chunk let an edge from a repaired file of another
+ * chunk through, so an edge the edit had removed came back. One path per chunk
+ * (the test seam) puts a.py and b.py into different chunks. The edit removes
+ * a.f -> b.g (its target in the other chunk) and b.h -> a.f (the other
+ * direction); c.k -> b.g comes from an unchanged file and must stay. The
+ * repair must equal a fresh full index of the edited tree, edge for edge. */
+static int dsi_index(const char *repo, const char *db) {
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return -1;
+    }
+    (void)cbm_pipeline_set_project_name(p, "dsinc");
+    cbm_pipeline_set_persistence(p, false);
+    int rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    return rc;
+}
+
+static bool dsi_has(const char *sig, const char *line) {
+    return sig && strstr(sig, line) != NULL;
+}
+
+#define DSI_A_TO_B "CALLS dsinc.app.a.f -> dsinc.app.b.g "
+#define DSI_B_TO_A "CALLS dsinc.app.b.h -> dsinc.app.a.f "
+#define DSI_C_TO_B "CALLS dsinc.app.c.k -> dsinc.app.b.g "
+
+TEST(incremental_repair_restores_no_edge_between_repaired_chunks) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_dsinc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char repo[512];
+    char inc_db[512];
+    char full_db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    write_temp_file(repo, "app/__init__.py", "");
+    write_temp_file(repo, "app/a.py", "from app.b import g\n\n\ndef f():\n    return g()\n");
+    write_temp_file(repo, "app/b.py",
+                    "from app.a import f\n\n\ndef g():\n    return 2\n\n\n"
+                    "def h():\n    return f()\n");
+    write_temp_file(repo, "app/c.py", "from app.b import g\n\n\ndef k():\n    return g()\n");
+
+    int rc_base = dsi_index(repo, inc_db);
+    char *base_sig = rc_base == 0 ? pyb_signature(inc_db, "dsinc") : NULL;
+    /* Both edits keep the modules' names (the imports stay), so the repair
+     * runs and re-parses exactly a.py and b.py. */
+    write_temp_file(repo, "app/a.py", "from app.b import g\n\n\ndef f():\n    return 1\n");
+    write_temp_file(repo, "app/b.py",
+                    "from app.a import f\n\n\ndef g():\n    return 2\n\n\n"
+                    "def h():\n    return 3\n");
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_delta_test_set_in_chunk(1);
+    int rc_repair = dsi_index(repo, inc_db);
+    cbm_delta_test_set_in_chunk(0);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    char *repair_sig = rc_repair == 0 ? pyb_signature(inc_db, "dsinc") : NULL;
+    int rc_full = dsi_index(repo, full_db);
+    char *full_sig = rc_full == 0 ? pyb_signature(full_db, "dsinc") : NULL;
+    bool same = repair_sig && full_sig && strcmp(repair_sig, full_sig) == 0;
+    if (!same) {
+        printf("  repair:\n%s  full:\n%s", repair_sig ? repair_sig : "(none)\n",
+               full_sig ? full_sig : "(none)\n");
+    }
+    bool base_ok = dsi_has(base_sig, DSI_A_TO_B) && dsi_has(base_sig, DSI_B_TO_A) &&
+                   dsi_has(base_sig, DSI_C_TO_B);
+    bool removed = !dsi_has(repair_sig, DSI_A_TO_B) && !dsi_has(repair_sig, DSI_B_TO_A);
+    bool kept = dsi_has(repair_sig, DSI_C_TO_B);
+    free(base_sig);
+    free(repair_sig);
+    free(full_sig);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(rc_base, 0);
+    ASSERT_TRUE(base_ok); /* the three edges exist before the edit, or nothing is tested */
+    ASSERT_EQ(rc_repair, 0);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_TRUE(removed);
+    ASSERT_TRUE(kept);
+    ASSERT_TRUE(same);
+    PASS();
+}
+
 /* The partner: the imported base is a library the index does not hold
  * (`from libext import Transform`), above the module's own later Transform.
  * The import map has no answer, so the base must stay unknown -- never the
@@ -39939,6 +41057,206 @@ TEST(pipeline_fastapi_depends_edges) {
     PASS();
 }
 
+/* Depends() edges across an edit. The incremental repair re-parses the edited
+ * files (and the consumers of a changed surface) after purging every edge out
+ * of them, so it must emit their Depends edges again: each case indexes a small
+ * FastAPI project, applies one edit, indexes again (the repair), and compares
+ * every CALLS and INHERITS edge with a fresh full index of the edited tree. The
+ * databases live outside the repository, so the repair sees only the edit. */
+static const char FDI_DATABASE_PY[] = "def get_db():\n    yield None\n";
+static const char FDI_DEPS_PY[] = "def other():\n    return 1\n";
+static const char FDI_ITEMS_PY[] = "from fastapi import APIRouter, Depends\n"
+                                   "from app.database import get_db\n\n"
+                                   "router = APIRouter()\n\n\n"
+                                   "@router.get('/items')\n"
+                                   "def list_items(db=Depends(get_db)):\n"
+                                   "    return []\n";
+
+typedef struct {
+    const char *rel;
+    const char *content;
+} fdi_edit_t;
+
+static int fdi_index(const char *repo, const char *db) {
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return -1;
+    }
+    (void)cbm_pipeline_set_project_name(p, "fdinc");
+    cbm_pipeline_set_persistence(p, false);
+    int rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    return rc;
+}
+
+/* Whether `sig` (pyb_signature) holds the endpoint's Depends edge onto get_db. */
+static bool fdi_has_depends(const char *sig) {
+    for (const char *line = sig; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
+        if (strncmp(buf, "CALLS ", 6) == 0 && strstr(buf, ".list_items -> ") &&
+            strstr(buf, ".get_db fastapi_depends")) {
+            return true;
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+/* 0 when the second index took `want_route` and equals the fresh full index
+ * edge for edge, and the Depends edge is present after the edit exactly when
+ * `want_depends` is 1 (absent when 0; -1 leaves it to the comparison). Any
+ * other value names the first check that failed. */
+static int fdi_run(const char *name, const fdi_edit_t *edits, int n_edits,
+                   cbm_incremental_route_t want_route, int want_depends) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_fdinc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return 1;
+    }
+    char repo[512];
+    char inc_db[512];
+    char full_db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    write_temp_file(repo, "app/__init__.py", "");
+    write_temp_file(repo, "app/database.py", FDI_DATABASE_PY);
+    write_temp_file(repo, "app/deps.py", FDI_DEPS_PY);
+    write_temp_file(repo, "app/routers/__init__.py", "");
+    write_temp_file(repo, "app/routers/items.py", FDI_ITEMS_PY);
+
+    int rc_base = fdi_index(repo, inc_db);
+    char *base_sig = rc_base == 0 ? pyb_signature(inc_db, "fdinc") : NULL;
+    for (int i = 0; i < n_edits; i++) {
+        write_temp_file(repo, edits[i].rel, edits[i].content);
+    }
+    cbm_pipeline_incremental_test_reset_faults(); /* no route left from an earlier run */
+    int rc_repair = fdi_index(repo, inc_db);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+    char *repair_sig = rc_repair == 0 ? pyb_signature(inc_db, "fdinc") : NULL;
+    int rc_full = fdi_index(repo, full_db);
+    char *full_sig = rc_full == 0 ? pyb_signature(full_db, "fdinc") : NULL;
+
+    int verdict = 0;
+    if (!base_sig || !repair_sig || !full_sig) {
+        verdict = 2;
+    } else if (!fdi_has_depends(base_sig)) {
+        verdict = 3; /* the base index must hold the edge, or nothing is tested */
+    } else if (route != want_route) {
+        verdict = 4;
+    } else if (strcmp(repair_sig, full_sig) != 0) {
+        verdict = 5;
+    } else if (want_depends >= 0 && fdi_has_depends(repair_sig) != (want_depends == 1)) {
+        verdict = 6;
+    }
+    if (verdict != 0) {
+        printf("  %s: verdict %d (route %d, plan files %d dependents %d decline %s)\n"
+               "  repair:\n%s  full:\n%s",
+               name, verdict, (int)route, plan.files, plan.dependents,
+               plan.decline ? plan.decline : "-", repair_sig ? repair_sig : "(none)\n",
+               full_sig ? full_sig : "(none)\n");
+    }
+    free(base_sig);
+    free(repair_sig);
+    free(full_sig);
+    th_rmtree(tmp);
+    return verdict;
+}
+
+/* An edit of the endpoint's body: the router file is re-parsed, and its
+ * Depends edge must come back with it. */
+TEST(incremental_fastapi_depends_router_body_edit) {
+    static const char items[] = "from fastapi import APIRouter, Depends\n"
+                                "from app.database import get_db\n\n"
+                                "router = APIRouter()\n\n\n"
+                                "@router.get('/items')\n"
+                                "def list_items(db=Depends(get_db)):\n"
+                                "    return [1]\n";
+    const fdi_edit_t edits[] = {{"app/routers/items.py", items}};
+    ASSERT_EQ(fdi_run("router body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 1), 0);
+    PASS();
+}
+
+/* An edit of the dependency's body: database.py is re-parsed, the router is
+ * not. The router's Depends edge into the re-created get_db comes back with
+ * the inbound snapshot, once: the repair emits Depends edges only out of the
+ * files it re-parsed. */
+TEST(incremental_fastapi_depends_dependency_body_edit) {
+    const fdi_edit_t edits[] = {
+        {"app/database.py", "def get_db():\n    db = None\n    yield db\n"}};
+    ASSERT_EQ(fdi_run("dependency body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 1),
+              0);
+    PASS();
+}
+
+/* The router and its dependency are edited together: the repair re-parses
+ * both, so the Depends edge comes from the re-emitted router alone (the
+ * snapshot saves no edge whose source is repaired), once. */
+TEST(incremental_fastapi_depends_router_and_dependency_edited) {
+    static const char items[] = "from fastapi import APIRouter, Depends\n"
+                                "from app.database import get_db\n\n"
+                                "router = APIRouter()\n\n\n"
+                                "@router.get('/items')\n"
+                                "def list_items(db=Depends(get_db)):\n"
+                                "    return [2]\n";
+    const fdi_edit_t edits[] = {
+        {"app/routers/items.py", items},
+        {"app/database.py", "def get_db():\n    db = None\n    yield db\n"}};
+    ASSERT_EQ(
+        fdi_run("router and dependency edited", edits, 2, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 1),
+        0);
+    PASS();
+}
+
+/* The edit removes the Depends and keeps the module's names (both imports
+ * stay), so the repair runs: it must not keep the old edge. */
+TEST(incremental_fastapi_depends_removed) {
+    static const char items[] = "from fastapi import APIRouter, Depends\n"
+                                "from app.database import get_db\n\n"
+                                "router = APIRouter()\n\n\n"
+                                "@router.get('/items')\n"
+                                "def list_items(db=None):\n"
+                                "    return []\n";
+    const fdi_edit_t edits[] = {{"app/routers/items.py", items}};
+    ASSERT_EQ(fdi_run("depends removed", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 0), 0);
+    PASS();
+}
+
+/* Edits that change a Python module's names or signatures decline the repair
+ * (python_namespace_changed) and rebuild in full today. The three cases below
+ * pin that route and the result: should the planner ever admit such an edit,
+ * the route check fails first, and the case must then be re-checked on the
+ * repair (the dependency's file re-parsed, the unchanged router's Depends
+ * either re-linked from the snapshot or re-emitted with the router). */
+TEST(incremental_fastapi_depends_dependency_signature_change) {
+    const fdi_edit_t edits[] = {{"app/database.py", "def get_db(limit=None):\n    yield None\n"}};
+    ASSERT_EQ(
+        fdi_run("dependency signature change", edits, 1, CBM_INCREMENTAL_ROUTE_FORCED_FULL, 1), 0);
+    PASS();
+}
+
+/* The router is NOT edited, its dependency is renamed: whatever the unchanged
+ * Depends(get_db) resolves to now, the result equals a full index. */
+TEST(incremental_fastapi_depends_dependency_renamed_endpoint_unchanged) {
+    const fdi_edit_t edits[] = {{"app/database.py", "def get_session():\n    yield None\n"}};
+    ASSERT_EQ(fdi_run("dependency renamed", edits, 1, CBM_INCREMENTAL_ROUTE_FORCED_FULL, -1), 0);
+    PASS();
+}
+
+/* The dependency moves to another existing module while the router still
+ * imports it from the old one. */
+TEST(incremental_fastapi_depends_dependency_moved_endpoint_unchanged) {
+    const fdi_edit_t edits[] = {
+        {"app/database.py", "def get_session():\n    yield None\n"},
+        {"app/deps.py", "def other():\n    return 1\n\n\ndef get_db():\n    yield None\n"}};
+    ASSERT_EQ(fdi_run("dependency moved", edits, 2, CBM_INCREMENTAL_ROUTE_FORCED_FULL, -1), 0);
+    PASS();
+}
+
 /* DLL resolve test removed after the associated builds received a Windows
  * Defender Wacatac.B!ml verdict. The opaque verdict did not attribute the
  * result to this feature; see issue #89 for the historical observation. */
@@ -44861,6 +46179,145 @@ TEST(pipeline_cpp_unresolvable_receiver_stays_unbound_issue1153) {
     PASS();
 }
 
+typedef struct {
+    const char *name;
+    const char *text;
+} CppFixtureFile;
+
+/* Index `files` on the sequential route, or with 52 padding files and four
+ * workers on the parallel one. False (after cleanup) when the run fails or a
+ * `required` node (QN below the project) is missing. */
+static bool cpp_fixture_open(CppRecvRun *r, bool parallel, const CppFixtureFile *files,
+                             size_t file_count, const char *const *required,
+                             size_t required_count) {
+    memset(r, 0, sizeof(*r));
+    snprintf(r->tmp, sizeof(r->tmp), "/tmp/cbm_cpp_fixture_XXXXXX");
+    if (!cbm_mkdtemp(r->tmp)) {
+        r->tmp[0] = '\0';
+        return false;
+    }
+    for (size_t i = 0; i < file_count; i++) {
+        cpp_recv_write(r->tmp, files[i].name, files[i].text);
+    }
+    for (int i = 0; parallel && i < 52; i++) {
+        char name[64];
+        char pad[128];
+        snprintf(name, sizeof(name), "pad/cpp_pad_%02d.cpp", i);
+        snprintf(pad, sizeof(pad), "int cpp_pad_%02d() { return %d; }\n", i, i);
+        write_temp_file(r->tmp, name, pad);
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    r->saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    snprintf(r->db, sizeof(r->db), "%s/cpp_fixture.db", r->tmp);
+    r->p = cbm_pipeline_new(r->tmp, r->db, CBM_MODE_FULL);
+    if (!r->p || cbm_pipeline_run(r->p) != 0) {
+        cpp_recv_close(r);
+        return false;
+    }
+    r->s = cbm_store_open_path(r->db);
+    r->project = cbm_pipeline_project_name(r->p);
+    bool all = r->s && r->project;
+    for (size_t i = 0; all && i < required_count; i++) {
+        char qn[512];
+        snprintf(qn, sizeof(qn), "%s.%s", r->project, required[i]);
+        cbm_node_t n;
+        memset(&n, 0, sizeof(n));
+        if (cbm_store_find_node_by_qn(r->s, r->project, qn, &n) != CBM_STORE_OK) {
+            printf("  fixture node missing: %s\n", qn);
+            all = false;
+        }
+        cbm_node_free_fields(&n);
+    }
+    if (!all) {
+        cpp_recv_close(r);
+    }
+    return all;
+}
+
+/* Widget is declared in a header and defined in another file; Panel::draw
+ * shares the method name. */
+static const char CPP_SHAPES_H[] = "struct Widget {\n"
+                                   "    explicit Widget(int size);\n"
+                                   "    void draw();\n"
+                                   "};\n\n"
+                                   "struct Panel {\n"
+                                   "    void draw();\n"
+                                   "};\n";
+static const char CPP_SHAPES_CPP[] = "#include \"shapes.h\"\n\n"
+                                     "Widget::Widget(int size) {}\n"
+                                     "void Widget::draw() {}\n"
+                                     "void Panel::draw() {}\n";
+
+/* `Widget w(3);` names its constructor although it is a declaration, not a
+ * call. In a file whose only call is `w.draw()` that row must not count as the
+ * call's resolution: then the parallel route would skip the cross-file run and
+ * leave `w.draw()` without an edge, while the sequential route binds it. Keep
+ * use.cpp this small: one more unresolved call would hide the difference. */
+TEST(pipeline_cpp_constructor_arguments_same_on_both_routes) {
+    static const CppFixtureFile files[] = {
+        {"shapes.h", CPP_SHAPES_H},
+        {"shapes.cpp", CPP_SHAPES_CPP},
+        {"use.cpp", "#include \"shapes.h\"\n\n"
+                    "void literal() {\n"
+                    "    Widget w(3);\n"
+                    "    w.draw();\n"
+                    "}\n"},
+    };
+    static const char *const required[] = {"use.literal", "shapes.Widget.draw",
+                                           "shapes.Panel.draw"};
+    for (int mode = 0; mode < 2; mode++) {
+        bool parallel = mode == 1;
+        CppRecvRun r;
+        ASSERT_TRUE(cpp_fixture_open(&r, parallel, files, sizeof(files) / sizeof(files[0]),
+                                     required, sizeof(required) / sizeof(required[0])));
+        int draw = cpp_recv_edge_kind(&r, parallel, "use.literal", "shapes.Widget.draw");
+        char *wrong = cpp_recv_calls(&r, "use.literal", "shapes.Panel.draw");
+        cpp_recv_close(&r);
+        bool no_wrong = wrong == NULL;
+        free(wrong);
+        ASSERT_EQ(draw, 1);    /* RED on the parallel route: no edge */
+        ASSERT_TRUE(no_wrong); /* never the same-named Panel method */
+    }
+    PASS();
+}
+
+/* Issue #3477: `Widget w(size);` constructs a Widget from a variable, so
+ * `w.draw()` is Widget::draw. */
+TEST(pipeline_cpp_constructed_from_variable_issue3477) {
+    static const CppFixtureFile files[] = {
+        {"shapes.h", CPP_SHAPES_H},
+        {"shapes.cpp", CPP_SHAPES_CPP},
+        {"use.cpp", "#include \"shapes.h\"\n\n"
+                    "void literal() {\n"
+                    "    Widget w(3);\n"
+                    "    w.draw();\n"
+                    "}\n\n"
+                    "void variable(int size) {\n"
+                    "    Widget w(size);\n"
+                    "    w.draw();\n"
+                    "}\n"},
+    };
+    static const char *const required[] = {"use.literal", "use.variable", "shapes.Widget.draw",
+                                           "shapes.Panel.draw"};
+    for (int mode = 0; mode < 2; mode++) {
+        bool parallel = mode == 1;
+        CppRecvRun r;
+        ASSERT_TRUE(cpp_fixture_open(&r, parallel, files, sizeof(files) / sizeof(files[0]),
+                                     required, sizeof(required) / sizeof(required[0])));
+        int literal = cpp_recv_edge_kind(&r, parallel, "use.literal", "shapes.Widget.draw");
+        int variable = cpp_recv_edge_kind(&r, parallel, "use.variable", "shapes.Widget.draw");
+        char *wrong = cpp_recv_calls(&r, "use.variable", "shapes.Panel.draw");
+        cpp_recv_close(&r);
+        bool no_wrong = wrong == NULL;
+        free(wrong);
+        ASSERT_EQ(literal, 1);  /* control: a literal argument already worked */
+        ASSERT_EQ(variable, 1); /* the reported call */
+        ASSERT_TRUE(no_wrong);  /* never the same-named Panel method */
+    }
+    PASS();
+}
+
 /* GoogleTest bodies: the CALLS edges of a call written in a TEST or TEST_F
  * body start at the test's own node (TEST_Suite_Case, #1266), not at the File
  * node. local_helper is bound by the C/C++ engine in the file's own pass, so
@@ -47306,6 +48763,21 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_js_route_not_bound_to_python_builtin_sequential);
     RUN_TEST(pipeline_js_route_not_bound_to_python_builtin_parallel);
     RUN_TEST(pipeline_js_route_not_bound_to_python_builtin_incremental);
+    RUN_TEST(pipeline_index_file_binds_own_names_sequential);
+    RUN_TEST(pipeline_index_file_binds_own_names_parallel);
+    RUN_TEST(pipeline_index_file_binds_own_names_incremental);
+    RUN_TEST(pipeline_index_file_keeps_own_names_when_a_sibling_changes);
+    RUN_TEST(pipeline_index_scope_takes_only_own_definitions_sequential);
+    RUN_TEST(pipeline_index_scope_takes_only_own_definitions_parallel);
+    RUN_TEST(pipeline_index_scope_incremental_answers_as_full_build);
+    RUN_TEST(pipeline_index_scope_bare_names_and_own_sources_sequential);
+    RUN_TEST(pipeline_index_scope_bare_names_and_own_sources_parallel);
+    RUN_TEST(pipeline_index_scope_answer_needs_callers_node_sequential);
+    RUN_TEST(pipeline_index_scope_answer_needs_callers_node_parallel);
+    RUN_TEST(pipeline_index_scope_answer_needs_callers_node_incremental);
+    RUN_TEST(pipeline_index_scope_incremental_matches_full_for_every_edit);
+    RUN_TEST(pipeline_index_scope_fastapi_depends_needs_callers_node_sequential);
+    RUN_TEST(pipeline_index_scope_fastapi_depends_needs_callers_node_parallel);
     RUN_TEST(pipeline_svelte_markup_usage_reaches_own_names_sequential_issue3125);
     RUN_TEST(pipeline_svelte_markup_usage_reaches_own_names_parallel_issue3125);
     RUN_TEST(pipeline_vb6_refs_and_calls_sequential);
@@ -47608,6 +49080,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing_parallel);
     RUN_TEST(pipeline_python_annotated_fields_base_work_is_linear);
     RUN_TEST(pipeline_python_old_codec_surface_not_reused);
+    RUN_TEST(incremental_repair_restores_no_edge_between_repaired_chunks);
     RUN_TEST(pipeline_python_base_import_not_in_index);
     RUN_TEST(pipeline_python_base_import_not_in_index_parallel);
     RUN_TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit);
@@ -47787,6 +49260,13 @@ SUITE(pipeline_c) {
     /* Incremental reindex */
     /* FastAPI Depends edge tracking (PR #66 port) */
     RUN_TEST(pipeline_fastapi_depends_edges);
+    RUN_TEST(incremental_fastapi_depends_router_body_edit);
+    RUN_TEST(incremental_fastapi_depends_dependency_body_edit);
+    RUN_TEST(incremental_fastapi_depends_router_and_dependency_edited);
+    RUN_TEST(incremental_fastapi_depends_removed);
+    RUN_TEST(incremental_fastapi_depends_dependency_signature_change);
+    RUN_TEST(incremental_fastapi_depends_dependency_renamed_endpoint_unchanged);
+    RUN_TEST(incremental_fastapi_depends_dependency_moved_endpoint_unchanged);
     /* Incremental */
     RUN_TEST(incremental_full_then_noop);
     RUN_TEST(incremental_detects_changed_file);
@@ -47889,6 +49369,8 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_cpp_static_factory_unique_ptr_receiver_issue1153);
     RUN_TEST(pipeline_cpp_static_factory_shared_ptr_receiver_issue1153);
     RUN_TEST(pipeline_cpp_unresolvable_receiver_stays_unbound_issue1153);
+    RUN_TEST(pipeline_cpp_constructor_arguments_same_on_both_routes);
+    RUN_TEST(pipeline_cpp_constructed_from_variable_issue3477);
     RUN_TEST(pipeline_cpp_gtest_body_calls_start_at_test_node);
     RUN_TEST(pipeline_cpp_gtest_caller_incremental_matches_full);
     RUN_TEST(pipeline_cpp_auto_from_member_template_is_typed_across_files);

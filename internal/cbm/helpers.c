@@ -2479,18 +2479,28 @@ static size_t strip_ext_len(const char *s, size_t len) {
     return len;
 }
 
+size_t cbm_fqn_path_stem(const char *rel_path, const char **stem) {
+    *stem = rel_path ? rel_path : "";
+    if (!rel_path) {
+        return 0;
+    }
+    size_t plen = strip_ext_len(rel_path, strlen(rel_path));
+    size_t start = plen;
+    while (start > 0 && rel_path[start - SKIP_ONE] != '/') {
+        start--;
+    }
+    *stem = rel_path + start;
+    return plen - start;
+}
+
+bool cbm_fqn_stem_left_out(const char *stem, size_t len) {
+    return stem && ((len == INIT_FILE_LEN && memcmp(stem, "__init__", INIT_FILE_LEN) == 0) ||
+                    (len == INDEX_FILE_LEN && memcmp(stem, "index", INDEX_FILE_LEN) == 0));
+}
+
 // Check if a path part should be skipped (Python __init__, JS/TS index).
 static bool should_skip_fqn_part(const char *part, size_t part_len, bool is_last, bool has_name) {
-    if (!is_last || !has_name) {
-        return false;
-    }
-    if (part_len == INIT_FILE_LEN && memcmp(part, "__init__", INIT_FILE_LEN) == 0) {
-        return true;
-    }
-    if (part_len == INDEX_FILE_LEN && memcmp(part, "index", INDEX_FILE_LEN) == 0) {
-        return true;
-    }
-    return false;
+    return is_last && has_name && cbm_fqn_stem_left_out(part, part_len);
 }
 
 // Append dotted path segments from rel_path (extension-stripped) to output buffer.
@@ -2602,6 +2612,26 @@ char *cbm_fqn_module(CBMArena *a, const char *project, const char *rel_path) {
 // belongs to module `proj.myapp.db`, not `proj.myapp.db.conn`.
 static bool cbm_lang_module_is_dir(CBMLanguage lang) {
     return lang == CBM_LANG_JAVA || lang == CBM_LANG_GO;
+}
+
+size_t cbm_fqn_module_symbol_scope_len(const char *module_qn, CBMLanguage lang) {
+    if (!module_qn) {
+        return 0;
+    }
+    size_t len = strlen(module_qn);
+    const char *dot = strrchr(module_qn, '.');
+    if (cbm_lang_module_is_dir(lang) || !dot || dot == module_qn) {
+        return len;
+    }
+    const char *stem = dot + SKIP_ONE;
+    size_t stem_len = len - (size_t)(stem - module_qn);
+    if (!cbm_fqn_stem_left_out(stem, stem_len)) {
+        return len;
+    }
+    /* `__init__` marks a Python package only: other languages keep the whole
+     * module QN there (registry_python_package_scope_is_explicit). */
+    bool init = stem_len == INIT_FILE_LEN;
+    return init && lang != CBM_LANG_PYTHON ? len : (size_t)(dot - module_qn);
 }
 
 char *cbm_fqn_module_source_lang(CBMArena *a, const char *project, const char *rel_path,

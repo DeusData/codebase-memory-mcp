@@ -916,8 +916,10 @@ static const cbm_gbuf_node_t *calls_find_source(cbm_pipeline_ctx_t *ctx, const c
         src = cbm_gbuf_find_by_qn(ctx->gbuf, enclosing_qn);
         /* A class-level call in a directory-module language carries the
          * DIRECTORY module QN, which hits the shared Folder/Project node —
-         * attribute to this file's File node instead (#787). */
-        if (cbm_pipeline_node_is_dir_container(src)) {
+         * attribute to this file's File node instead (#787). An index
+         * file's definition can carry a sibling's module QN: not its source. */
+        if (cbm_pipeline_node_is_dir_container(src) ||
+            cbm_pipeline_node_is_foreign_module(src, rel)) {
             src = NULL;
         }
     }
@@ -1770,6 +1772,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             cbm_registry_project_names_begin(project_names, project_name_count);
         }
         cbm_external_import_index_t ext_imports = {0};
+        cbm_registry_caller_file_begin(ctx->gbuf, rel);
         cbm_spawn_file_begin(result->imports.items, result->imports.count);
         cbm_site_file_t site;
         cbm_pipeline_site_bind_begin(&site, ctx, ctx->gbuf, rel, files[i].language, result,
@@ -1792,6 +1795,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         }
         cbm_pipeline_site_bind_end(&site, ctx->gbuf);
         cbm_spawn_file_end();
+        cbm_registry_caller_file_end();
         cbm_registry_project_names_end();
         cbm_pipeline_external_import_index_free(&ext_imports);
         cbm_pipeline_lsp_index_free(&lsp_index);
@@ -1950,6 +1954,7 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
         build_import_map(ctx, files[i].rel_path, files[i].language, result, &imp_keys, &imp_vals,
                          &imp_count);
 
+        cbm_registry_caller_file_begin(ctx->gbuf, files[i].rel_path);
         for (int d = 0; d < result->defs.count; d++) {
             CBMDefinition *def = &result->defs.items[d];
             if (!is_callable_def(def)) {
@@ -1965,6 +1970,7 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
                                               imp_vals, imp_count);
             free(sig);
         }
+        cbm_registry_caller_file_end();
 
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);

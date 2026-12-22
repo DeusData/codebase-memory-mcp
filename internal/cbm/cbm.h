@@ -2060,4 +2060,27 @@ bool cbm_label_is_registry_symbol(const char *label);
  * Module/file identity is unchanged. NULL returns zero. */
 size_t cbm_fqn_symbol_scope_len(const char *module_qn);
 
+/* A file stem that the QNs of the file's definitions leave out while its
+ * module QN keeps it: `index` (index.ts, index.svelte, index.php, ...) and
+ * `__init__`. One rule for both sides: the QN builders (cbm_fqn_compute,
+ * cbm_pipeline_fqn_compute) drop such a last path segment before a name, and
+ * the registry's same-module step looks a file's own definitions up without
+ * it (cbm_fqn_module_symbol_scope_len). Defined in helpers.c. */
+bool cbm_fqn_stem_left_out(const char *stem, size_t len);
+
+/* The stem the QN builders read from `rel_path`: its basename without the
+ * last extension, as they strip it. Returns its length; `*stem` points into
+ * `rel_path`. Defined in helpers.c. */
+size_t cbm_fqn_path_stem(const char *rel_path, const char **stem);
+
+/* Length of the QN prefix the definitions of the file whose module QN is
+ * `module_qn` carry: the module QN without a last segment cbm_fqn_stem_left_out
+ * names, when a nonempty prefix precedes it; `__init__` only for Python, the
+ * one language whose package it marks. A language whose module is its
+ * directory (Java, Go) keeps the whole module QN, whatever the directory is
+ * called. A dotted stem ending in one (`foo.index.ts`) cannot be told from
+ * `foo/index.ts` here: the registry therefore tries the whole module QN first.
+ * NULL returns zero. */
+size_t cbm_fqn_module_symbol_scope_len(const char *module_qn, CBMLanguage lang);
+
 #endif // CBM_H
