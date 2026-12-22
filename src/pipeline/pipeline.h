@@ -494,8 +494,8 @@ void cbm_registry_resolve_cache_end(void);
  * chain answers as it does without that step. Without a declaration only the
  * index-owner record decides (cbm_registry_note_stem_owner): the pipeline
  * declares every file it resolves: calls, usages, throws, reads/writes,
- * semantic edges and the cross-LSP collection on every route, and FastAPI
- * Depends where it runs (the full sequential and parallel builds); direct
+ * semantic edges, the cross-LSP collection and FastAPI Depends on every
+ * route; direct
  * registry use need not. Per thread, per file; `_end` clears it. Both
  * pointers are borrowed until `_end`. */
 void cbm_registry_caller_file_begin(const cbm_gbuf_t *gbuf, const char *rel_path);
