@@ -3377,7 +3377,11 @@ static char *extract_callee_name(CBMArena *a, TSNode node, const char *source, C
      * its misparsed `New System` prefix, and the first-identifier fallback
      * would turn indexing into calls of anything. NULL means "not a call". */
     if (lang == CBM_LANG_VISUALBASIC) {
-        return vb_callee(a, node, source, ts_node_type(node));
+        /* `[Stop]()`, `Me.[Option]()`, `a.[Next]()`: the escape brackets
+         * are lexical, and the definitions are stored with the bare word. */
+        char *callee = vb_callee(a, node, source, ts_node_type(node));
+        cbm_vb_strip_escape_brackets(callee);
+        return callee;
     }
 
     // Helm / Go templates: resolve `include "x"` / `template "x"` to the

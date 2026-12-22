@@ -16407,6 +16407,147 @@ TEST(pipeline_vb_extension_unreadable_hierarchy_binds_parallel) {
     PASS();
 }
 
+/* Where the name match may stand in for the receiver type, and where not:
+ * a fully readable project class without the member never reaches an
+ * extension stated for another type; a framework-typed instance and a module
+ * global of a framework type reach an extension stated for a framework type
+ * (the closure cannot tell), but never one stated for a project type: no
+ * framework type derives from a project type. */
+static int vb_assert_extension_relaxation_bounds(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_erb_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module ShapeExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Write(r As RegistryKey, m As String)\n"
+                    "    End Sub\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Frob(p As Plain)\n"
+                    "    End Sub\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Glow(c As Control)\n"
+                    "    End Sub\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Types.vb",
+                    "Public Class Plain\n"
+                    "End Class\n"
+                    "Public Module Globals\n"
+                    "    Public G As Regex\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub GoPlain()\n"
+                    "        Dim p As New Plain()\n"
+                    "        p.Write(\"x\")\n"
+                    "    End Sub\n"
+                    "    Public Sub GoFramework()\n"
+                    "        Dim rx As New Regex(\"a\")\n"
+                    "        rx.Frob()\n"
+                    "        rx.Glow()\n"
+                    "    End Sub\n"
+                    "    Public Sub GoGlobal()\n"
+                    "        G.Frob()\n"
+                    "        G.Glow()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* Plain's hierarchy is readable and complete: the RegistryKey extension
+     * must not answer `p.Write`. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoPlain", ".ShapeExtensions.Write", NULL), 0);
+    /* Regex is a framework type, as an instance and as a module global: the
+     * Control extension answers by name, the Plain one never. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoFramework", ".ShapeExtensions.Glow", NULL),
+              1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoFramework", ".ShapeExtensions.Frob", NULL),
+              0);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoGlobal", ".ShapeExtensions.Glow", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoGlobal", ".ShapeExtensions.Frob", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_extension_relaxation_bounds) {
+    ASSERT_EQ(vb_assert_extension_relaxation_bounds(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_relaxation_bounds_parallel) {
+    ASSERT_EQ(vb_assert_extension_relaxation_bounds(true), 0);
+    PASS();
+}
+
+/* A call written with brackets binds the definition stored under the bare
+ * word: bare, through Me, and through a typed member. Other declares the
+ * same names, so a name-only guess would show. */
+static int vb_assert_escaped_calls_bind(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_escc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Worker.vb",
+                    "Public Class Worker\n"
+                    "    Public Sub [Stop]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Option]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Next]()\n"
+                    "    End Sub\n"
+                    "    Public Sub Go(a As Worker)\n"
+                    "        [Stop]()\n"
+                    "        Me.[Option]()\n"
+                    "        a.[Next]()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Other.vb",
+                    "Public Class Other\n"
+                    "    Public Sub [Stop]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Option]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Next]()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Worker.Stop", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Worker.Option", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Worker.Next", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Other.Stop", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Other.Option", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Other.Next", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_escaped_calls_bind) {
+    ASSERT_EQ(vb_assert_escaped_calls_bind(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_escaped_calls_bind_parallel) {
+    ASSERT_EQ(vb_assert_escaped_calls_bind(true), 0);
+    PASS();
+}
+
 /* Two Modules declaring the same global with different types: the answer
  * must not depend on build order — the receiver refuses both (review
  * #3402). */
@@ -48245,6 +48386,10 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_unknown_instance_binds_no_extension_parallel);
     RUN_TEST(pipeline_vb_extension_unreadable_hierarchy_binds);
     RUN_TEST(pipeline_vb_extension_unreadable_hierarchy_binds_parallel);
+    RUN_TEST(pipeline_vb_extension_relaxation_bounds);
+    RUN_TEST(pipeline_vb_extension_relaxation_bounds_parallel);
+    RUN_TEST(pipeline_vb_escaped_calls_bind);
+    RUN_TEST(pipeline_vb_escaped_calls_bind_parallel);
     RUN_TEST(pipeline_vb_module_global_conflict_refuses);
     RUN_TEST(pipeline_vb_module_global_conflict_refuses_parallel);
     RUN_TEST(pipeline_vb_module_global_private_refuses);

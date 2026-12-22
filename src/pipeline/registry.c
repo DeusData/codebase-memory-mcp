@@ -7111,10 +7111,17 @@ static cbm_resolution_t vb_resolve_extension(const cbm_registry_t *r, const qn_a
             if (!receiver_known && !name_match_ok) {
                 continue;
             }
-        } else if (!name_match_ok && closure && !closure->truncated) {
+        } else if (closure && !closure->truncated) {
             const char *rleaf = strrchr(recv, '.');
             rleaf = rleaf ? rleaf + SKIP_ONE : recv;
-            if (!vb_closure_names_leaf(closure, rleaf)) {
+            /* Readable hierarchy: the stated receiver must be in it. Relaxed
+             * (the declared type or a stated base is outside the index): a
+             * stated receiver that is a PROJECT type must still be in the
+             * closure (no framework type derives from a project type, and
+             * the closure holds every project type of the chain), so only a
+             * framework receiver type answers by name alone. */
+            if ((!name_match_ok || vb_type_known(r, rleaf)) &&
+                !vb_closure_names_leaf(closure, rleaf)) {
                 continue;
             }
         }

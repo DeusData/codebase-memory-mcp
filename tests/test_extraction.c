@@ -22334,6 +22334,97 @@ TEST(vb_receiver_untyped_shadow_marks_read) {
     PASS();
 }
 
+/* One case of cbm_vb_strip_escape_brackets: `in` becomes `want`. */
+static int vb_assert_escape_strip(const char *in, const char *want) {
+    char text[CBM_SZ_64];
+    snprintf(text, sizeof(text), "%s", in);
+    cbm_vb_strip_escape_brackets(text);
+    ASSERT_STR_EQ(text, want);
+    return 0;
+}
+
+TEST(vb_escape_brackets_strip_per_segment) {
+    /* Every dotted segment loses its escape brackets. */
+    ASSERT_EQ(vb_assert_escape_strip("[Errors]", "Errors"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("Me.[Errors].X", "Me.Errors.X"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("a.[Next]", "a.Next"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("[A].[B]", "A.B"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("plain.name", "plain.name"), 0);
+    /* `[]` is no name. */
+    ASSERT_EQ(vb_assert_escape_strip("[]", "[]"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("x.[]", "x.[]"), 0);
+    /* A word the keyword filters drop keeps its brackets everywhere, so its
+     * declaration and its references still meet. */
+    ASSERT_EQ(vb_assert_escape_strip("[default]", "[default]"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("[Default]", "Default"), 0);
+    /* A dot inside parentheses separates nothing. */
+    ASSERT_EQ(vb_assert_escape_strip("f(a.[b]).[c]", "f(a.[b]).c"), 0);
+    PASS();
+}
+
+TEST(vb_escaped_callees_and_receivers) {
+    /* A call written with brackets (bare, through Me, through a member) names
+     * the bare word its definition is stored under; so does a receiver
+     * chain with a bracketed segment. */
+    CBMFileResult *r = extract("Public Class Worker\n"
+                               "    Public Sub [Stop]()\n"
+                               "    End Sub\n"
+                               "    Public Sub [Option]()\n"
+                               "    End Sub\n"
+                               "    Public Sub [Next]()\n"
+                               "    End Sub\n"
+                               "    Public Sub [new]()\n"
+                               "    End Sub\n"
+                               "    Public Property [Errors] As Worker\n"
+                               "    Public Property Count As Integer\n"
+                               "    Public Sub Go(a As Worker)\n"
+                               "        [Stop]()\n"
+                               "        Me.[Option]()\n"
+                               "        a.[Next]()\n"
+                               "        [new]()\n"
+                               "        Dim n = Me.[Errors].Count\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "Worker.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int stop = 0, option = 0, next = 0, kw_call = 0, bracketed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *c = r->calls.items[i].callee_name;
+        if (!c) {
+            continue;
+        }
+        stop += strcmp(c, "Stop") == 0;
+        option += strcmp(c, "Option") == 0;
+        next += strcmp(c, "a.Next") == 0;
+        kw_call += strcmp(c, "[new]") == 0;
+        bracketed += strchr(c, '[') != NULL && strcmp(c, "[new]") != 0;
+    }
+    ASSERT_EQ(stop, 1);
+    ASSERT_EQ(option, 1);
+    ASSERT_EQ(next, 1);
+    ASSERT_EQ(bracketed, 0);
+    /* `[new]` keeps its brackets at the call and at the definition. */
+    ASSERT_EQ(kw_call, 1);
+    int kw_def = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        kw_def += r->defs.items[i].name && strcmp(r->defs.items[i].name, "[new]") == 0;
+    }
+    ASSERT_EQ(kw_def, 1);
+    const char *recv = NULL;
+    for (int i = 0; i < r->usages.count; i++) {
+        const CBMUsage *u = &r->usages.items[i];
+        if (u->ref_name && strcmp(u->ref_name, "Count") == 0 && u->vb_member) {
+            recv = u->vb_member->receiver;
+            break;
+        }
+    }
+    ASSERT_NOT_NULL(recv);
+    ASSERT_STR_EQ(recv, "Me.Errors");
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(vb_receiver_type_chained_call_root_unknown) {
     ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
                                       "    Public Sub Go()\n"
@@ -23064,6 +23155,8 @@ SUITE(extraction) {
     RUN_TEST(vb_escaped_names_strip_brackets);
     RUN_TEST(vb_escaped_binding_types_reference);
     RUN_TEST(vb_receiver_untyped_shadow_marks_read);
+    RUN_TEST(vb_escape_brackets_strip_per_segment);
+    RUN_TEST(vb_escaped_callees_and_receivers);
     RUN_TEST(vb_receiver_type_chained_call_root_unknown);
     RUN_TEST(vb_receiver_type_self_named_root_resolves_member);
     RUN_TEST(vb_receiver_type_self_named_root_unknown_member_is_empty);
