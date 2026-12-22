@@ -148,6 +148,9 @@ typedef struct {
      * ordinary methods (including `get()`/`set()`) and every other language. */
     bool is_getter;
     bool is_setter;
+    /* C/C++/CUDA: the parameter names of the template header around the def,
+     * '|'-joined ("?" for a non-type or unnamed one); NULL otherwise. */
+    const char *type_params;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

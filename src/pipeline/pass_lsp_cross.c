@@ -1828,6 +1828,9 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
     dst->alias_target = (lang == CBM_LANG_GO && src->alias_target)
                             ? cbm_arena_strdup(arena, src->alias_target)
                             : NULL;
+    bool cpp_family = lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA;
+    const char *tparams = cpp_family && facts ? facts->type_params : NULL;
+    dst->type_params = tparams ? cbm_arena_strdup(arena, tparams) : NULL;
     dst->decorators = NULL;
     if (src->decorators) {
         int n = 0;
