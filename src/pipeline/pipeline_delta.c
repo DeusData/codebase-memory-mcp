@@ -715,11 +715,13 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * the full build ranks last.
      *
      * And the VB.NET receiver evidence (review #3402): a Field/Variable's
-     * return_type and an <Extension()> method's extension + extension_recv —
-     * the one-time vb_member_types / vb_extensions indexes
+     * return_type and vb_module mark and an <Extension()> method's
+     * extension + extension_recv — the one-time vb_member_types /
+     * vb_extensions / vb_module_globals indexes
      * (cbm_registry_build_vb_base_closures) read exactly these from the
-     * seeded proxies, so a re-resolved VB chain or extension call binds on
-     * the delta route as in a full build. The extension branch keys on
+     * seeded proxies, so a re-resolved VB chain, module-global or extension
+     * call binds on the delta route as in a full build. The extension
+     * branch keys on
      * extension_recv: the bare "extension" key is also every File node's
      * file extension. return_type is scoped to .vb rows, so the proxies of
      * other languages stay byte-identical to before. */
@@ -750,7 +752,8 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " THEN json_object('base_classes', json_extract(properties, '$.base_classes'))"
             " WHEN label IN ('Field','Variable','Property') AND file_path LIKE '%.vb'"
             " AND instr(properties, '\"return_type\"') > 0"
-            " THEN json_object('return_type', json_extract(properties, '$.return_type')) END,"
+            " THEN json_object('return_type', json_extract(properties, '$.return_type'),"
+            " 'vb_module', json_extract(properties, '$.vb_module')) END,"
             " start_line, end_line,"
             " CASE WHEN label IN ('Method','Variable')"
             " AND instr(properties, '\"parent_class\"') > 0"

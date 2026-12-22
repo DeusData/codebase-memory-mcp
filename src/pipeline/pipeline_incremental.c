@@ -3243,6 +3243,20 @@ static const char *closure_python_namespace_decline(const char *stored_json,
     return change > 0 ? "python_namespace_changed" : NULL;
 }
 
+/* A changed VB.NET file whose declared-type payload changed (a Field's or
+ * Property's declared type, an <Extension()> method's receiver type —
+ * review #3402): callers in other files bound through those types are not
+ * the file's dependents in the edge sense, so the repair cannot re-resolve
+ * them. Decline to a full rebuild; the honest signal beats a stale graph. */
+static bool closure_vb_types_decline(const char *rel_path, const char *stored_json,
+                                     const char *fresh_json) {
+    size_t n = strlen(rel_path);
+    if (n < 3 || strcasecmp(rel_path + n - 3, ".vb") != 0) {
+        return false;
+    }
+    return cbm_lsp_surface_vb_types_changed(stored_json, fresh_json) != 0;
+}
+
 static bool closure_is_swift_manifest(const char *path) {
     const char *slash = strrchr(path, '/');
     return strcmp(slash ? slash + SKIP_ONE : path, "Package.swift") == 0;
@@ -3891,6 +3905,9 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         } else if (!doc_scope_repairable(stored_row->defs_json, fresh_row->defs_json,
                                          removed_names)) {
             why = "doc_scope_changed";
+        } else if (closure_vb_types_decline(changed_paths[i], stored_row->defs_json,
+                                            fresh_row->defs_json)) {
+            why = "vb_declared_type_changed";
         } else {
             n_surface_changed++;
             dep_targets[dep_target_count++] = changed_paths[i];

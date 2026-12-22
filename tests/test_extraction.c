@@ -21940,30 +21940,6 @@ TEST(vb_partial_class_marks_partial_prop) {
     PASS();
 }
 
-TEST(cs_partial_class_marks_partial_prop) {
-    CBMFileResult *r = extract("partial class Form1 {}\n"
-                               "class Plain {}\n",
-                               CBM_LANG_CSHARP, "t", "Form1.cs");
-    ASSERT_NOT_NULL(r);
-    ASSERT_FALSE(r->has_error);
-    int partial = 0, plain = 0;
-    for (int i = 0; i < r->defs.count; i++) {
-        const CBMDefinition *def = &r->defs.items[i];
-        if (strcmp(def->name, "Form1") == 0) {
-            partial++;
-            ASSERT_TRUE(vb_def_has_prop(def, "partial", "true"));
-        }
-        if (strcmp(def->name, "Plain") == 0) {
-            plain++;
-            ASSERT_FALSE(vb_def_has_prop(def, "partial", "true"));
-        }
-    }
-    ASSERT_EQ(partial, 1);
-    ASSERT_EQ(plain, 1);
-    cbm_free_result(r);
-    PASS();
-}
-
 TEST(vb_constructor_extracted_as_new) {
     CBMFileResult *r = extract("Class Customer\n"
                                "    Public Sub New(name As String)\n"
@@ -22113,13 +22089,78 @@ TEST(vb_receiver_type_me_chain_unknown_member_is_empty) {
 }
 
 TEST(vb_receiver_type_uppercase_root_is_type) {
+    /* A bare upper-case root nothing binds names a type — marked so the
+     * resolve phase knows no <Extension()> candidate may answer it, and a
+     * module global of the name may claim it instead (review #3402). */
     ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
                                       "    Public Sub Go()\n"
                                       "        Dim s As String = String.Format(\"x\")\n"
                                       "    End Sub\n"
                                       "End Class\n",
-                                      "String.Format", "String"),
+                                      "String.Format", "<type>String"),
               0);
+    PASS();
+}
+
+TEST(vb_receiver_type_for_each_loop_var) {
+    /* `For Each d As Device In ...` types the loop variable (review #3402:
+     * the grammar's field is `variable`, not `name`). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(devices As List(Of Device))\n"
+                                      "        For Each d As Device In devices\n"
+                                      "            d.Save()\n"
+                                      "        Next\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "d.Save", "Device"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_using_resource) {
+    /* `Using dlg As New FolderBrowserDialog` types the resource variable
+     * (review #3402). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Using dlg As New FolderBrowserDialog\n"
+                                      "            dlg.ShowDialog()\n"
+                                      "        End Using\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "dlg.ShowDialog", "FolderBrowserDialog"),
+              0);
+    PASS();
+}
+
+TEST(vb_module_global_field_marked) {
+    /* A Module's typed field carries the vb_module mark so the resolve
+     * passes can type a bare cross-file receiver through it; a class field
+     * does not (review #3402). */
+    CBMFileResult *r = extract("Public Module Misc\n"
+                               "    Public p As New Project\n"
+                               "End Module\n"
+                               "Public Class C\n"
+                               "    Public q As New Project\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "Misc.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int mod = 0, cls = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->name, "p") == 0 && strcmp(def->label, "Field") == 0) {
+            mod++;
+            ASSERT_TRUE(vb_def_has_prop(def, "vb_module", "true"));
+            ASSERT_STR_EQ(def->return_type, "Project");
+        }
+        if (strcmp(def->name, "q") == 0 && strcmp(def->label, "Field") == 0) {
+            cls++;
+            ASSERT_FALSE(vb_def_has_prop(def, "vb_module", "true"));
+        }
+    }
+    ASSERT_EQ(mod, 1);
+    ASSERT_EQ(cls, 1);
+    cbm_free_result(r);
     PASS();
 }
 
@@ -22836,7 +22877,6 @@ SUITE(extraction) {
     RUN_TEST(vb_inherits_implements_next_line);
     RUN_TEST(vb_qualified_base_dotted_name);
     RUN_TEST(vb_partial_class_marks_partial_prop);
-    RUN_TEST(cs_partial_class_marks_partial_prop);
     RUN_TEST(vb_constructor_extracted_as_new);
     RUN_TEST(vb_calls_bare_member_and_new);
     RUN_TEST(vb_receiver_type_from_dim_as);
@@ -22847,6 +22887,9 @@ SUITE(extraction) {
     RUN_TEST(vb_receiver_type_from_me_property);
     RUN_TEST(vb_receiver_type_me_chain_unknown_member_is_empty);
     RUN_TEST(vb_receiver_type_uppercase_root_is_type);
+    RUN_TEST(vb_receiver_type_for_each_loop_var);
+    RUN_TEST(vb_receiver_type_using_resource);
+    RUN_TEST(vb_module_global_field_marked);
     RUN_TEST(vb_receiver_type_chained_call_root_unknown);
     RUN_TEST(vb_receiver_type_self_named_root_resolves_member);
     RUN_TEST(vb_receiver_type_self_named_root_unknown_member_is_empty);

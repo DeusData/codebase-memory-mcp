@@ -605,14 +605,18 @@ typedef struct {
  * initializer, a parameter, a class field or property, a
  * DirectCast/CType/TryCast receiver, or an unbound upper-case root
  * (String.Format, where the root IS the type). The simple type name is
- * recorded (List(Of T) -> List); the dotted form is not kept. Three markers
+ * recorded (List(Of T) -> List); the dotted form is not kept. Four markers
  * extend the plain type name: an EMPTY string marks a self-rooted chain
  * (Me.F.M(...)) whose member F the class does not declare; "<chain>T.M"
  * marks a receiver reached through one member hop of a typed root
  * (`o.Items.Add` with `Dim o As OrderColl`, `Application.Log.Add` with a
  * project class Application) — the resolver reads member M's declared type
- * from the graph; "<external>" marks a chain of two or more unread hops
- * (System.IO.File.Exists). All three refuse the weak name-only pick.
+ * from the graph; "<type>T" marks a bare upper-case root nothing in the
+ * file binds (`Regex.Matches`) — a static call when T names a type, so no
+ * <Extension()> candidate may answer, and when T is no project type but a
+ * module global declared in another file, the global's declared type
+ * answers instead; "<external>" marks a chain of two or more unread hops
+ * (System.IO.File.Exists). All four refuse the weak name-only pick.
  *
  * Kept out of CBMCall so the record keeps main's packing (review #3402): a
  * sparse side array on the file result, one entry per call that carries the

@@ -1828,6 +1828,12 @@ static bool vb_name_eq(const char *a, const char *b) {
  * stays VB_RECEIVER_EXTERNAL: the intermediate member's type is unread. */
 #define VB_RECEIVER_CHAIN "<chain>"
 
+/* Marker prefix for a receiver that is a bare upper-case name nothing in
+ * the file binds (`Regex.Matches`, `RMHomeConst.ADD`): either a type name
+ * (a static call — never an extension target) or a module global declared
+ * in another file. The resolve phase decides which (review #3402). */
+#define VB_RECEIVER_TYPE_NAME "<type>"
+
 /* The member_access_expression of a VB call node (invocation `F(x)` reads
  * its callee in `function`, array_access `F(x)` in `array` — VB writes calls
  * and indexing alike), or NULL for a bare call / constructor. */
@@ -1983,12 +1989,31 @@ static void vb_collect_local_bindings(CBMArena *a, TSNode scope, const char *sou
     }
     if (strcmp(nk, "for_each_statement") == 0 || strcmp(nk, "for_statement") == 0) {
         TSNode as_clause = cbm_find_child_by_kind(scope, "as_clause");
-        TSNode nm = ts_node_child_by_field_name(scope, TS_FIELD("name"));
+        /* The loop variable is the "variable" field in this grammar ("name"
+         * is the field of declarators and parameters). */
+        TSNode nm = ts_node_child_by_field_name(scope, TS_FIELD("variable"));
+        if (ts_node_is_null(nm)) {
+            nm = ts_node_child_by_field_name(scope, TS_FIELD("name"));
+        }
         /* Only a typed loop variable binds: an untyped one matched the name
          * without answering it, and the search moved on. */
         if (!ts_node_is_null(nm) && !ts_node_is_null(as_clause)) {
             vb_binding_add(a, t, cbm_node_text(a, nm, source),
                            vb_as_clause_type(a, as_clause, source), false);
+        }
+    }
+    if (strcmp(nk, "using_statement") == 0) {
+        /* `Using x As New T` / `Using x = New T`: the resource is a
+         * variable_declarator whose type the declarator rules state. */
+        TSNode res = ts_node_child_by_field_name(scope, TS_FIELD("resource"));
+        if (!ts_node_is_null(res) && strcmp(ts_node_type(res), "variable_declarator") == 0) {
+            TSNode nm = ts_node_child_by_field_name(res, TS_FIELD("name"));
+            if (!ts_node_is_null(nm)) {
+                char *type = vb_declarator_type(a, res, source);
+                if (type) {
+                    vb_binding_add(a, t, cbm_node_text(a, nm, source), type, false);
+                }
+            }
         }
     }
     uint32_t n = ts_node_named_child_count(scope);
@@ -2275,7 +2300,13 @@ char *cbm_vb_access_receiver_type(CBMExtractCtx *ctx, TSNode access) {
             return NULL;
         }
         if (ts_node_is_null(above)) {
-            return name; /* Root.Member(...) — a call on the type itself */
+            /* Root.Member(...) — a call on the type itself. The marker
+             * tells the resolve phase the receiver is a bare type name, so
+             * no <Extension()> candidate may answer (extensions are
+             * instance-only in VB) — and, when the name is no project type
+             * but a module global declared in another file, that the
+             * global's declared type answers instead (review #3402). */
+            return cbm_arena_sprintf(ctx->arena, "%s%s", VB_RECEIVER_TYPE_NAME, name);
         }
         /* A deeper chain (Root.X.Member(...)) goes through an intermediate
          * member, not the type. Generated code spells the enclosing class

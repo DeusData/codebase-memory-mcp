@@ -89,8 +89,13 @@
  * ('|'-joined, "?" for an unnamed or non-type one). A version-10 surface has
  * none: a dependent re-resolved against it would lose the type a full index
  * gives a call with explicit template arguments (`op->Cast<LogicalGet>()`);
- * it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 11 };
+ * it must be re-extracted.
+ * 12: a VB.NET row carries "vb" — the Field/Property declared types and the
+ * <Extension()> receiver types the cross-file receiver resolution reads
+ * (review #3402). A version-11 surface has none: a change to either was
+ * invisible to the early-cutoff hash and left stale edges in the files that
+ * bound through the member's declared type; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 12 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -442,6 +447,22 @@ static bool surface_rows_equal_without_identities(yyjson_val *a, yyjson_val *b) 
             }
         }
     }
+}
+
+int cbm_lsp_surface_vb_types_changed(const char *old_json, const char *new_json) {
+    yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
+    yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
+    if (!old_doc || !new_doc) {
+        yyjson_doc_free(old_doc);
+        yyjson_doc_free(new_doc);
+        return -1;
+    }
+    yyjson_val *ov = yyjson_obj_get(yyjson_doc_get_root(old_doc), "vb");
+    yyjson_val *nv = yyjson_obj_get(yyjson_doc_get_root(new_doc), "vb");
+    int changed = (ov == NULL || nv == NULL) ? (ov != nv) : !yyjson_equals(ov, nv);
+    yyjson_doc_free(old_doc);
+    yyjson_doc_free(new_doc);
+    return changed;
 }
 
 int cbm_lsp_surface_python_change(const char *old_json, const char *new_json) {
@@ -968,6 +989,55 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         }
     }
     yyjson_mut_obj_add_val(doc, root, "reg", reg);
+
+    /* VB.NET declared types the cross-file receiver resolution reads
+     * (review #3402): Field/Property return types and <Extension()>
+     * receiver types. A change in either must change the surface, or
+     * callers that bound through the member's declared type keep stale
+     * edges — the closure planner declines the repair when these differ
+     * (cbm_lsp_surface_vb_types_changed). Written only for .vb files with
+     * such defs: every other file's surface bytes — and so its sha — stay
+     * exactly what they were. The decoder ignores this key; it feeds the
+     * early-cutoff hash and the comparison only. */
+    if (language == CBM_LANG_VISUALBASIC) {
+        yyjson_mut_val *vb = NULL;
+        for (int i = 0; result && i < result->defs.count; i++) {
+            const CBMDefinition *d = &result->defs.items[i];
+            if (!d->label || !d->qualified_name) {
+                continue;
+            }
+            bool member = (strcmp(d->label, "Field") == 0 || strcmp(d->label, "Property") == 0) &&
+                          d->return_type && d->return_type[0];
+            bool ext = false;
+            const char *recv = NULL;
+            if (!member && (strcmp(d->label, "Method") == 0 || strcmp(d->label, "Function") == 0)) {
+                for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+                    if (strcmp(kv[0], "extension") == 0 && strcmp(kv[1], "true") == 0) {
+                        ext = true;
+                    } else if (strcmp(kv[0], "extension_recv") == 0) {
+                        recv = kv[1];
+                    }
+                }
+            }
+            if (!member && !ext) {
+                continue;
+            }
+            if (!vb) {
+                vb = yyjson_mut_arr(doc);
+            }
+            yyjson_mut_val *o = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, o, "q", d->qualified_name);
+            if (member) {
+                yyjson_mut_obj_add_str(doc, o, "t", d->return_type);
+            } else {
+                yyjson_mut_obj_add_str(doc, o, "e", recv ? recv : "");
+            }
+            yyjson_mut_arr_add_val(vb, o);
+        }
+        if (vb) {
+            yyjson_mut_obj_add_val(doc, root, "vb", vb);
+        }
+    }
 
     yyjson_mut_val *swift = NULL;
     for (int i = 0; result && i < result->defs.count; i++) {

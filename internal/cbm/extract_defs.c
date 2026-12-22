@@ -4679,16 +4679,16 @@ static bool node_text_is_ci(TSNode n, const char *source, const char *word) {
     return true;
 }
 
-/* The declaration carries the partial-type modifier: VB `Partial Class`
- * (member_modifier children, any case) or C# `partial class` (modifier
- * children). Extraction records it as the "partial" extra prop so the graph
- * buffer unions base_classes only across parts of one partial type. */
-static bool class_is_partial(TSNode decl, const char *source, CBMLanguage lang) {
-    const char *modifier_kind = lang == CBM_LANG_CSHARP ? "modifier" : "member_modifier";
+/* The declaration carries the VB `Partial Class` modifier (member_modifier
+ * children, any case). Extraction records it as the "partial" extra prop so
+ * the graph buffer unions base_classes only across parts of one partial
+ * type. */
+static bool class_is_partial(TSNode decl, const char *source) {
     uint32_t n = ts_node_child_count(decl);
     for (uint32_t i = 0; i < n; i++) {
         TSNode m = ts_node_child(decl, i);
-        if (strcmp(ts_node_type(m), modifier_kind) == 0 && node_text_is_ci(m, source, "partial")) {
+        if (strcmp(ts_node_type(m), "member_modifier") == 0 &&
+            node_text_is_ci(m, source, "partial")) {
             return true;
         }
     }
@@ -11842,8 +11842,7 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
         }
     }
     def.base_classes = class_base_names(a, node, ctx->source, ctx->language);
-    if ((ctx->language == CBM_LANG_VISUALBASIC || ctx->language == CBM_LANG_CSHARP) &&
-        class_is_partial(node, ctx->source, ctx->language)) {
+    if (ctx->language == CBM_LANG_VISUALBASIC && class_is_partial(node, ctx->source)) {
         const char **props = cbm_arena_alloc(a, (PAIR_LEN + SKIP_ONE) * sizeof(*props));
         if (props) {
             props[0] = "partial";
@@ -15669,7 +15668,7 @@ static void vb_set_extension_props(CBMArena *a, TSNode decl, const char *source,
 /* One VB.NET Field def: `name_node` names it, `decl` is the declaration that
  * holds it (its line span), `type` the As-clause type or NULL. */
 static void vb_push_field(CBMExtractCtx *ctx, TSNode decl, TSNode name_node, const char *type,
-                          const char *class_qn) {
+                          const char *class_qn, bool in_module) {
     CBMArena *a = ctx->arena;
     if (ts_node_is_null(name_node)) {
         return;
@@ -15686,6 +15685,18 @@ static void vb_push_field(CBMExtractCtx *ctx, TSNode decl, TSNode name_node, con
     def.file_path = ctx->rel_path;
     def.parent_class = class_qn;
     def.return_type = type;
+    /* A Module's members are implicitly Shared and visible unqualified
+     * project-wide: mark them so the resolve passes can type a bare
+     * `p.SourceFile` receiver through the module global's declared type. */
+    if (in_module) {
+        const char **props = cbm_arena_alloc(a, (PAIR_LEN + SKIP_ONE) * sizeof(*props));
+        if (props) {
+            props[0] = "vb_module";
+            props[1] = "true";
+            props[2] = NULL;
+            def.extra_props = props;
+        }
+    }
     def.start_line = ts_node_start_point(decl).row + TS_LINE_OFFSET;
     def.end_line = ts_node_end_point(decl).row + TS_LINE_OFFSET;
     def.is_exported = cbm_is_exported(name, ctx->language);
@@ -15700,13 +15711,14 @@ enum { VB_PENDING_DECLARATORS = 16 };
  * type, so untyped names wait (up to VB_PENDING_DECLARATORS) for the next
  * clause; a declarator with an initializer and no clause ends the group.
  * WithEvents controls in a WinForms .Designer.vb are fields of this shape. */
-static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const char *class_qn) {
+static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const char *class_qn,
+                                     bool in_module) {
     CBMArena *a = ctx->arena;
     if (strcmp(ts_node_type(child), "property_declaration") == 0) {
         TSNode asc = cbm_find_child_by_kind(child, "as_clause");
         vb_push_field(ctx, child, ts_node_child_by_field_name(child, TS_FIELD("name")),
                       ts_node_is_null(asc) ? NULL : vb_as_clause_type(a, asc, ctx->source),
-                      class_qn);
+                      class_qn, in_module);
         return;
     }
     TSNode pending[VB_PENDING_DECLARATORS];
@@ -15729,14 +15741,14 @@ static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const cha
         }
         char *type = ts_node_is_null(asc) ? NULL : vb_as_clause_type(a, asc, ctx->source);
         for (int i = 0; i < npending; i++) {
-            vb_push_field(ctx, child, pending[i], type, class_qn);
+            vb_push_field(ctx, child, pending[i], type, class_qn, in_module);
         }
         npending = 0;
-        vb_push_field(ctx, child, name_node, type, class_qn);
+        vb_push_field(ctx, child, name_node, type, class_qn, in_module);
     }
     ts_tree_cursor_delete(&cur);
     for (int i = 0; i < npending; i++) {
-        vb_push_field(ctx, child, pending[i], NULL, class_qn);
+        vb_push_field(ctx, child, pending[i], NULL, class_qn, in_module);
     }
 }
 
@@ -16011,9 +16023,11 @@ static void extract_class_fields(CBMExtractCtx *ctx, TSNode class_node, const ch
 
         /* VB.NET: the declared type lives inside an `As` clause, not in a
          * "type" field on the declaration, so the generic paths below never
-         * match (extract_vb_member_fields). */
+         * match (extract_vb_member_fields). A Module's members are Shared:
+         * the flag lets the resolve passes type bare cross-file globals. */
         if (ctx->language == CBM_LANG_VISUALBASIC) {
-            extract_vb_member_fields(ctx, child, class_qn);
+            extract_vb_member_fields(ctx, child, class_qn,
+                                     strcmp(ts_node_type(class_node), "module_declaration") == 0);
             continue;
         }
 

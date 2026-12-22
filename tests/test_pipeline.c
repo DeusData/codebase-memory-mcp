@@ -15343,6 +15343,10 @@ TEST(pipeline_go_parallel_field_hint_requires_owner_segment) {
 static int count_calls_with(cbm_store_t *s, const char *project, const char *caller_suffix,
                             const char *callee_suffix, const char *fragment);
 
+/* Edges of any type whose endpoints' QNs end with the given suffixes. */
+static int count_edges_qn(cbm_store_t *s, const char *project, const char *edge_type,
+                          const char *src_suffix, const char *tgt_suffix);
+
 TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
     /* #1927, non-Go twin. Go no longer runs try_field_type_hint (e554a2ab),
      * but every other language on the parallel path still does, and C# is the
@@ -16165,6 +16169,235 @@ TEST(pipeline_vb_extension_binds) {
 
 TEST(pipeline_vb_extension_binds_parallel) {
     ASSERT_EQ(vb_assert_extension_binds(true), 0);
+    PASS();
+}
+
+/* A bare receiver nothing in the caller's file binds may name a module
+ * global declared in another file (review #3402: staxrip's Misc.vb holds
+ * `Public p As New Project`; the `p.SourceFile`-shaped reads were the
+ * largest lost group). The global's declared type carries the read to the
+ * Field its type owns — never the same-named Field of another class. */
+static int vb_assert_module_global_binds(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mg_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n"
+                    "Public Class Unrelated\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Public p As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim s = p.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Unrelated.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Incremental phase (review #3402): the module-globals index reads the
+     * vb_module mark the seeded proxies carry, so the bind must survive a
+     * touch-and-reindex of the caller on the delta route. */
+    char caller_path[512];
+    snprintf(caller_path, sizeof(caller_path), "%s/Caller.vb", tmp);
+    ASSERT_EQ(th_append_file(caller_path, "\n' incremental marker\n"), 0);
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_edges_qn(s2, project2, "USAGE", ".Caller.Go", ".Project.SourceFile"), 1);
+    ASSERT_EQ(count_edges_qn(s2, project2, "USAGE", ".Caller.Go", ".Unrelated.SourceFile"), 0);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_module_global_binds) {
+    ASSERT_EQ(vb_assert_module_global_binds(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_module_global_binds_parallel) {
+    ASSERT_EQ(vb_assert_module_global_binds(true), 0);
+    PASS();
+}
+
+/* A bare type-name call is static: no <Extension()> candidate may answer
+ * (review #3402: `String.Join` bound the project's Join extension by
+ * name). */
+static int vb_assert_bare_type_binds_no_extension(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_bt_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module StringExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Function Join(value As String, sep As String) As String\n"
+                    "        Return value\n"
+                    "    End Function\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim s = String.Join(\",\", \"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".StringExtensions.Join", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_bare_type_binds_no_extension) {
+    ASSERT_EQ(vb_assert_bare_type_binds_no_extension(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_bare_type_binds_no_extension_parallel) {
+    ASSERT_EQ(vb_assert_bare_type_binds_no_extension(true), 0);
+    PASS();
+}
+
+/* An unknown instance with no type evidence binds no extension by name
+ * (review #3402: `Log.Write(...)` landed on RegistryKeyExtensions.Write;
+ * no edge is better than a guess). */
+static int vb_assert_unknown_instance_binds_no_extension(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_ui_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module RegistryKeyExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Write(r As RegistryKey, m As String)\n"
+                    "    End Sub\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Log.Write(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".RegistryKeyExtensions.Write", NULL),
+              0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_unknown_instance_binds_no_extension) {
+    ASSERT_EQ(vb_assert_unknown_instance_binds_no_extension(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_unknown_instance_binds_no_extension_parallel) {
+    ASSERT_EQ(vb_assert_unknown_instance_binds_no_extension(true), 0);
+    PASS();
+}
+
+/* Changing a VB member's declared type declines the closure repair: the
+ * callers that bound through the old type are not the file's edge
+ * dependents, so only a full rebuild re-resolves them (review #3402: DDU's
+ * `Property Log As AppLog` -> `As LogEntry` kept 223 stale calls). */
+TEST(pipeline_vb_type_change_declines_repair) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tcd_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Application.Log.AddException(Nothing)\n"
+                    "    End Sub\nEnd Class\n");
+    write_temp_file(tmp, "AppLog.vb",
+                    "Public Class AppLog\n"
+                    "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class LogEntry\n"
+                    "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class Application\n"
+                    "    Public Shared ReadOnly Property Log As AppLog\n"
+                    "End Class\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/vb.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".AppLog.AddException", NULL), 1);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Change the property's declared type: the repair route cannot
+     * re-resolve the caller (no edge into AppLog.vb names it), so the plan
+     * must decline and the full rebuild must move the edge. */
+    char applog_path[512];
+    snprintf(applog_path, sizeof(applog_path), "%s/AppLog.vb", tmp);
+    ASSERT_EQ(th_write_file(applog_path,
+                            "Public Class AppLog\n"
+                            "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                            "End Class\n"
+                            "Public Class LogEntry\n"
+                            "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                            "End Class\n"
+                            "Public Class Application\n"
+                            "    Public Shared ReadOnly Property Log As LogEntry\n"
+                            "End Class\n"),
+              0);
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+    ASSERT_NOT_NULL(plan.decline);
+    ASSERT_STR_EQ(plan.decline, "vb_declared_type_changed");
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".LogEntry.AddException", NULL), 1);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".AppLog.AddException", NULL), 0);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
     PASS();
 }
 
@@ -27871,6 +28104,34 @@ static int count_calls_with(cbm_store_t *s, const char *project, const char *cal
                 strcmp(tgt.qualified_name + tl - ts, callee_suffix) == 0 &&
                 (!fragment ||
                  (edges[i].properties_json && strstr(edges[i].properties_json, fragment)))) {
+                hits++;
+            }
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (edges)
+        cbm_store_free_edges(edges, edge_count);
+    return hits;
+}
+
+static int count_edges_qn(cbm_store_t *s, const char *project, const char *edge_type,
+                          const char *src_suffix, const char *tgt_suffix) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    cbm_store_find_edges_by_type(s, project, edge_type, &edges, &edge_count);
+    int hits = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK) {
+            size_t sl = strlen(src.qualified_name);
+            size_t tl = strlen(tgt.qualified_name);
+            size_t cs = strlen(src_suffix);
+            size_t ts = strlen(tgt_suffix);
+            if (sl >= cs && tl >= ts && strcmp(src.qualified_name + sl - cs, src_suffix) == 0 &&
+                strcmp(tgt.qualified_name + tl - ts, tgt_suffix) == 0) {
                 hits++;
             }
         }
@@ -47708,6 +47969,13 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_class_root_chain_binds_parallel);
     RUN_TEST(pipeline_vb_extension_binds);
     RUN_TEST(pipeline_vb_extension_binds_parallel);
+    RUN_TEST(pipeline_vb_module_global_binds);
+    RUN_TEST(pipeline_vb_module_global_binds_parallel);
+    RUN_TEST(pipeline_vb_bare_type_binds_no_extension);
+    RUN_TEST(pipeline_vb_bare_type_binds_no_extension_parallel);
+    RUN_TEST(pipeline_vb_unknown_instance_binds_no_extension);
+    RUN_TEST(pipeline_vb_unknown_instance_binds_no_extension_parallel);
+    RUN_TEST(pipeline_vb_type_change_declines_repair);
     RUN_TEST(pipeline_vb_external_chain_binds_no_extension);
     RUN_TEST(pipeline_vb_external_chain_binds_no_extension_parallel);
     RUN_TEST(pipeline_vb_extension_param_mismatch_refused);

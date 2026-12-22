@@ -197,6 +197,13 @@ struct cbm_registry {
      * instance member answers may still name an <Extension()> candidate
      * (review #3402). NULL until cbm_registry_build_vb_base_closures runs. */
     CBMHashTable *vb_extensions;
+    /* VB.NET: folded module-global name -> its declared type (key and value
+     * owned). A Module's members are implicitly Shared and visible
+     * unqualified project-wide, so a bare receiver the file does not bind
+     * (`p.SourceFile` with `Public p As New Project` in another file's
+     * Module) types through this index (review #3402). NULL until
+     * cbm_registry_build_vb_base_closures runs. */
+    CBMHashTable *vb_module_globals;
 };
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
@@ -2058,6 +2065,10 @@ void cbm_registry_free(cbm_registry_t *r) {
     if (r->vb_extensions) {
         cbm_ht_foreach(r->vb_extensions, free_vb_folded, NULL);
         cbm_ht_free(r->vb_extensions);
+    }
+    if (r->vb_module_globals) {
+        cbm_ht_foreach(r->vb_module_globals, free_vb_folded, NULL);
+        cbm_ht_free(r->vb_module_globals);
     }
     cbm_ht_foreach(r->exact, free_label, NULL);
     cbm_ht_free(r->exact);
@@ -6675,6 +6686,21 @@ static void vb_mt_build_bucket(const char *name, void *value, void *ud) {
                 cbm_free(CBM_MEM_CLASS_OTHER, v);
             }
         }
+        /* A Module's field is visible unqualified project-wide: the folded
+         * bare name maps to its declared type (vb_module_globals). */
+        char vbm[CBM_SZ_8];
+        if (b->r->vb_module_globals &&
+            vb_props_str(node->properties_json, "vb_module", vbm, sizeof(vbm)) &&
+            strcmp(vbm, "true") == 0 && !cbm_ht_get(b->r->vb_module_globals, mfold)) {
+            char *k = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, mfold);
+            char *v = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, type);
+            if (k && v) {
+                cbm_ht_set(b->r->vb_module_globals, k, v);
+            } else {
+                cbm_free(CBM_MEM_CLASS_OTHER, k);
+                cbm_free(CBM_MEM_CLASS_OTHER, v);
+            }
+        }
     }
 }
 
@@ -6693,7 +6719,8 @@ void cbm_registry_build_vb_base_closures(cbm_registry_t *r, const cbm_gbuf_t *gb
      * both are read only through a receiver-typed VB resolve. */
     r->vb_member_types = cbm_ht_create(CBM_SZ_1K);
     r->vb_extensions = cbm_ht_create(CBM_SZ_256);
-    if (r->vb_member_types && r->vb_extensions) {
+    r->vb_module_globals = cbm_ht_create(CBM_SZ_256);
+    if (r->vb_member_types && r->vb_extensions && r->vb_module_globals) {
         cbm_ht_foreach(r->by_name, vb_mt_build_bucket, &b);
     }
 }
@@ -6813,6 +6840,68 @@ static void vb_declared_type_closure(const cbm_registry_t *r, const char *type_l
  * CBMVbCallReceiver comment documents the contract). MUST match. */
 #define VB_CHAIN_MARK "<chain>"
 #define VB_EXTERNAL_MARK "<external>"
+#define VB_TYPE_MARK "<type>"
+
+/* The declared type a bare receiver names through a module global declared
+ * in another file (`p.SourceFile` with `Public p As New Project` in a
+ * Module elsewhere): the folded receiver leaf in vb_module_globals. NULL
+ * when no module global of that name carries a type (review #3402). */
+static const char *vb_module_global_type(const cbm_registry_t *r, const char *receiver) {
+    if (!r->vb_module_globals || !receiver || !receiver[0] || strchr(receiver, '(') != NULL) {
+        return NULL;
+    }
+    const char *leaf = strrchr(receiver, '.');
+    leaf = leaf ? leaf + SKIP_ONE : receiver;
+    char fold[CBM_SZ_512];
+    if (!vb_fold(leaf, strlen(leaf), fold, sizeof(fold))) {
+        return NULL;
+    }
+    const char *type = cbm_ht_get(r->vb_module_globals, fold);
+    return type && type[0] ? type : NULL;
+}
+
+/* The ownership closure of a receiver extraction left untyped: the
+ * receiver-as-type walk first; when the receiver names no type, the
+ * module-globals index (`p.SourceFile` with `Public p As New Project` in
+ * another file's Module) types it instead (review #3402). Returns the
+ * leaf count (0 = nothing known of the receiver). */
+static int vb_untyped_receiver_closure(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                       const char *receiver, const char *caller_class,
+                                       vb_owner_closure_t *c) {
+    int n = vb_receiver_owner_closure(r, gbuf, receiver, caller_class, c);
+    if (n <= 0 || !receiver) {
+        return n;
+    }
+    /* vb_receiver_owner_closure adds the receiver's own leaf even when
+     * nothing knows it; the walk found a real owner only when the receiver
+     * is self-rooted or its leaf names a Class/Module/Interface. */
+    static const char *const self_roots[] = {"me", "myclass", "mybase"};
+    for (size_t i = 0; i < sizeof(self_roots) / sizeof(self_roots[0]); i++) {
+        if (vb_receiver_rooted_at(receiver, self_roots[i])) {
+            return n;
+        }
+    }
+    const char *leaf = strrchr(receiver, '.');
+    leaf = leaf ? leaf + SKIP_ONE : receiver;
+    const qn_array_t *arr = cbm_ht_get(r->by_name, leaf);
+    if (arr) {
+        for (int k = 0; k < arr->count; k++) {
+            const char *label = cbm_registry_label_of(r, arr->items[k]);
+            if (label && (strcmp(label, "Class") == 0 || strcmp(label, "Module") == 0 ||
+                          strcmp(label, "Interface") == 0)) {
+                return n;
+            }
+        }
+    }
+    const char *gtype = vb_module_global_type(r, receiver);
+    if (!gtype) {
+        return n;
+    }
+    const char *gleaf = strrchr(gtype, '.');
+    vb_declared_type_closure(r, gleaf ? gleaf + SKIP_ONE : gtype, c);
+    c->gbuf = gbuf; /* the no-cache walk (tests) reads it */
+    return c->leaf_count;
+}
 
 /* The declared type the chain receiver "<chain>T.M" names: the declared type
  * of member M of T (or of the nearest base declaring it), read from the
@@ -6871,7 +6960,7 @@ static const char *vb_chain_member_type(const cbm_registry_t *r, const char *cha
 
 /* The receiver's leaf names a project type: only then does the extension
  * parameter check have something to test against — a framework hierarchy
- * (TextBox : Control) is unread here, so its receiver fails open. */
+ * (TextBox : Control) is unread here, so its receiver fails the check. */
 static bool vb_type_known(const cbm_registry_t *r, const char *leaf) {
     const qn_array_t *arr = cbm_ht_get(r->by_name, leaf);
     if (!arr) {
@@ -6883,6 +6972,35 @@ static bool vb_type_known(const cbm_registry_t *r, const char *leaf) {
         }
     }
     return false;
+}
+
+/* The effective receiver of a "<type>T" text (a bare `Root.Member` root
+ * nothing in the file binds, extract_calls.c): T itself when it names a
+ * project type — a static call then, so *is_bare_type stays true and no
+ * <Extension()> candidate may answer — else the declared type of a module
+ * global named T in another file (`G.ProjectPath` with
+ * `Public G As New GlobalClass` in a Module elsewhere; the global IS an
+ * instance, so the bare mark clears), else T unchanged, an unknown
+ * framework type (review #3402). */
+static const char *vb_bare_type_text(const cbm_registry_t *r, const char *receiver_type,
+                                     bool *is_bare_type) {
+    *is_bare_type = false;
+    if (strncmp(receiver_type, VB_TYPE_MARK, sizeof(VB_TYPE_MARK) - 1) != 0) {
+        return receiver_type;
+    }
+    const char *t = receiver_type + sizeof(VB_TYPE_MARK) - 1;
+    const char *leaf = strrchr(t, '.');
+    leaf = leaf ? leaf + SKIP_ONE : t;
+    if (vb_type_known(r, leaf)) {
+        *is_bare_type = true;
+        return t;
+    }
+    const char *g = vb_module_global_type(r, leaf);
+    if (g) {
+        return g;
+    }
+    *is_bare_type = true;
+    return t;
 }
 
 static bool vb_closure_names_leaf(const vb_owner_closure_t *c, const char *leaf) {
@@ -6899,9 +7017,14 @@ static bool vb_closure_names_leaf(const vb_owner_closure_t *c, const char *leaf)
 /* A receiver-typed VB call no instance member answered may still name a
  * project <Extension()> method (review #3402: staxrip's *Extensions modules
  * — `value.RightLast`, `tbProfileName.SendMessageCue`). The extension's
- * first parameter type must sit in the receiver's ownership closure when the
- * receiver names a project type; a receiver outside the index, an unread
- * chain and an unstated parameter type fail open to the name match. */
+ * stated first parameter type must be evidenced by the receiver: it sits in
+ * the receiver's ownership closure — for a framework type the index does
+ * not hold, the closure is the declared type's own leaf, so
+ * `Dim value As String` still reaches `RightLast(value As String)`. An
+ * unstated parameter type answers only a receiver that names a project
+ * type. Without any evidence — an unreadable chain, a bare type name (the
+ * caller refuses those outright: a static call is never an extension
+ * target), an unknown instance — no edge is better than a guess. */
 static cbm_resolution_t vb_resolve_extension(const cbm_registry_t *r, const qn_array_t *arr,
                                              const vb_owner_closure_t *closure, bool receiver_known,
                                              const char *module_qn, bool caller_test) {
@@ -6923,7 +7046,13 @@ static cbm_resolution_t vb_resolve_extension(const cbm_registry_t *r, const qn_a
         if (!recv) {
             continue;
         }
-        if (recv[0] && receiver_known && closure && !closure->truncated) {
+        if (!recv[0]) {
+            /* The extension states no receiver type: only a receiver that
+             * names a project type gives the name match any evidence. */
+            if (!receiver_known) {
+                continue;
+            }
+        } else if (closure && !closure->truncated) {
             const char *rleaf = strrchr(recv, '.');
             rleaf = rleaf ? rleaf + SKIP_ONE : recv;
             if (!vb_closure_names_leaf(closure, rleaf)) {
@@ -6972,17 +7101,26 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
     /* A chain receiver (<chain>T.M, extract_calls.c): the call goes through
      * member M of T, so the receiver's type is M's declared type, read from
      * the graph (Application.Log -> AppLog). An unreadable chain leaves the
-     * receiver unknown: no instance bind, but an <Extension()> candidate may
-     * still answer; the weak name pick stays refused (review #3402). */
+     * receiver unknown: no instance bind and no extension guess — nothing
+     * evidences the receiver's type (review #3402). */
     if (strncmp(receiver_type, VB_CHAIN_MARK, sizeof(VB_CHAIN_MARK) - 1) == 0) {
         const char *mt = vb_chain_member_type(r, receiver_type);
         if (!mt) {
-            return vb_resolve_extension(r, arr, NULL, false, module_qn, caller_test);
+            return empty_result();
         }
         receiver_type = mt;
         leaf = strrchr(receiver_type, '.');
         leaf = leaf ? leaf + SKIP_ONE : receiver_type;
     }
+    /* A bare type-name receiver (<type>T, extract_calls.c): T names a
+     * project type — a static call, which no <Extension()> may answer — or
+     * T is no project type but a module global of that name declared in
+     * another file, and the global's declared type carries the call
+     * (review #3402). */
+    bool bare_type = false;
+    receiver_type = vb_bare_type_text(r, receiver_type, &bare_type);
+    leaf = strrchr(receiver_type, '.');
+    leaf = leaf ? leaf + SKIP_ONE : receiver_type;
     vb_owner_closure_t closure;
     vb_declared_type_closure(r, leaf, &closure);
     char *matches[REG_MAX_CANDIDATES];
@@ -7022,8 +7160,12 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
     }
     if (n == 0) {
         /* No instance member of the receiver's type answers: VB then
-         * considers extension methods (review #3402). The weak name-only
-         * pick stays refused either way. */
+         * considers extension methods — but a bare type name is a static
+         * call, never an extension target (review #3402). The weak
+         * name-only pick stays refused either way. */
+        if (bare_type) {
+            return empty_result();
+        }
         return vb_resolve_extension(r, arr, &closure, vb_type_known(r, leaf), module_qn,
                                     caller_test);
     }
@@ -7069,6 +7211,12 @@ static int vb_typed_receiver_closure(const cbm_registry_t *r, const char *receiv
     if (strcmp(t, VB_EXTERNAL_MARK) == 0 || strchr(t, '(') != NULL) {
         return 0;
     }
+    /* A bare type-name receiver (<type>T): T itself, or the declared type
+     * of a module global named T in another file (review #3402). A member
+     * READ resolves the same through either, so the mark is not kept. */
+    bool bare_type = false;
+    t = vb_bare_type_text(r, t, &bare_type);
+    (void)bare_type;
     const char *leaf = strrchr(t, '.');
     leaf = leaf ? leaf + SKIP_ONE : t;
     vb_declared_type_closure(r, leaf, c);
@@ -7089,7 +7237,7 @@ bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *g
         if (vb_typed_receiver_closure(r, receiver_type, &closure) == 0) {
             return false;
         }
-    } else if (vb_receiver_owner_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
+    } else if (vb_untyped_receiver_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
         return false;
     }
     if (closure.truncated) {
@@ -7125,7 +7273,7 @@ cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, con
         if (vb_typed_receiver_closure(r, receiver_type, &closure) == 0) {
             return empty_result();
         }
-    } else if (vb_receiver_owner_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
+    } else if (vb_untyped_receiver_closure(r, gbuf, receiver, caller_class, &closure) == 0) {
         return empty_result();
     }
     const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(ref_name));
