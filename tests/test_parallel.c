@@ -4743,6 +4743,472 @@ TEST(parallel_rust_external_target_contract) {
     PASS();
 }
 
+/* Contract for cbm_pipeline_rust_external_call_path: only a Rust call whose raw
+ * path root is a std crate is external; crate/self/super and project roots keep
+ * the #1085 registry fallback. */
+TEST(parallel_rust_external_call_path_contract) {
+    ASSERT_TRUE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "std::path::absolute", NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::fmt::write", NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "alloc::string::String::from",
+                                                     NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "proc_macro::x::y", NULL, 0));
+    ASSERT_FALSE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "crate::helper::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "self::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "super::absolute", NULL, 0));
+    ASSERT_FALSE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "myproj::helper::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "stdx::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::absolute", NULL, 0));
+    /* One leading `::` means "external crate" (Rust 2018+); more is garbage. */
+    ASSERT_TRUE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::std::path::absolute", NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::core::fmt::write", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::::std::x", NULL, 0));
+    ASSERT_FALSE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::crate::helper::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_GO, "std::path::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, NULL, NULL, 0));
+    /* #3404: a head the file's use map binds to a project node (`use
+     * crate::core;`) is that binding, not the std crate. Another key leaves the
+     * std reading alone, and a leading `::` still names the crate. */
+    const char *core_bound[] = {"helper", "core"};
+    const char *other_bound[] = {"helper"};
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::run", core_bound, 2));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::run", other_bound, 1));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::core::run", core_bound, 2));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::run", core_bound, 1));
+    PASS();
+}
+
+/* End-to-end proof that cbm_pipeline_rust_external_call_path is wired into BOTH
+ * registry resolvers (pass_calls.c sequential, pass_parallel.c parallel): a
+ * `std::path::absolute(p)` call must not bind to a project function that only
+ * shares the last path segment, while the real bare `absolute(p)` caller keeps
+ * its single CALLS edge. */
+TEST(parallel_rust_std_path_call_never_binds_same_named_local_fn) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_std_path_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char helper_path[512];
+    char other_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(helper_path, sizeof(helper_path), "%s/src/helper.rs", tmpdir);
+    snprintf(other_path, sizeof(other_path), "%s/src/other.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod helper;\npub mod other;\n") != 0 ||
+        th_write_file(helper_path, "use std::path::Path;\n\n"
+                                   "pub(crate) fn absolute(path: &Path) -> String {\n"
+                                   "    path.display().to_string()\n}\n\n"
+                                   "pub fn one_real_caller(path: &Path) -> String {\n"
+                                   "    absolute(path)\n}\n") != 0 ||
+        th_write_file(
+            other_path,
+            "use std::path::{Path, PathBuf};\n\n"
+            "pub fn not_a_caller(path: &Path) -> PathBuf {\n"
+            "    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())\n}\n\n"
+            "pub fn also_not_a_caller(path: &Path) -> PathBuf {\n"
+            "    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[3] = {0};
+    files[0].path = lib_path;
+    files[0].rel_path = (char *)"src/lib.rs";
+    files[0].language = CBM_LANG_RUST;
+    files[1].path = helper_path;
+    files[1].rel_path = (char *)"src/helper.rs";
+    files[1].language = CBM_LANG_RUST;
+    files[2].path = other_path;
+    files[2].rel_path = (char *)"src/other.rs";
+    files[2].language = CBM_LANG_RUST;
+
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cbm_rust_std_path", tmpdir, files, 3, NULL, NULL,
+                                                  true),
+        run_parallel_with_extract_opts_and_mutator("cbm_rust_std_path", tmpdir, files, 3, 2, NULL,
+                                                   NULL, NULL, true),
+    };
+    int incoming[2] = {-1, -1};
+    bool from_real_caller[2] = {false, false};
+    for (int route = 0; route < 2; route++) {
+        if (!graphs[route]) {
+            continue;
+        }
+        incoming[route] = count_calls_edges_to_tail(graphs[route], "helper.absolute");
+        const cbm_gbuf_node_t *target =
+            find_unique_callable_node_by_tail(graphs[route], "helper.absolute");
+        from_real_caller[route] = has_edge_from_callable_to_node(
+            graphs[route], "helper.one_real_caller", target, "CALLS");
+    }
+    if (incoming[0] != 1 || incoming[1] != 1 || !from_real_caller[0] || !from_real_caller[1]) {
+        printf("  Rust std-path diagnostic: incoming seq=%d par=%d real_caller seq=%d par=%d\n",
+               incoming[0], incoming[1], from_real_caller[0], from_real_caller[1]);
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(from_real_caller[0]);
+    ASSERT_TRUE(from_real_caller[1]);
+    PASS();
+}
+
+/* #3404: run a Rust fixture through both resolvers (sequential, parallel) and
+ * report per route whether `source_tail` CALLS `target_tail`, how many CALLS
+ * edges reach the target, whether the `wrong_tail` node exists (a negative on a
+ * missing node proves nothing), and whether `source_tail` CALLS it. */
+static void rust_fixture_calls_both_routes(const char *project, const char *dir,
+                                           cbm_file_info_t *files, int file_count,
+                                           const char *source_tail, const char *target_tail,
+                                           const char *wrong_tail, bool hit[2], int incoming[2],
+                                           bool wrong_node[2], bool wrong[2]) {
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator(project, dir, files, file_count, NULL, NULL,
+                                                  true),
+        run_parallel_with_extract_opts_and_mutator(project, dir, files, file_count, 2, NULL, NULL,
+                                                   NULL, true),
+    };
+    for (int route = 0; route < 2; route++) {
+        hit[route] = false;
+        incoming[route] = -1;
+        wrong_node[route] = false;
+        wrong[route] = false;
+        if (!graphs[route]) {
+            continue;
+        }
+        const cbm_gbuf_node_t *target =
+            find_unique_callable_node_by_tail(graphs[route], target_tail);
+        hit[route] = has_edge_from_callable_to_node(graphs[route], source_tail, target, "CALLS");
+        incoming[route] = count_calls_edges_to_tail(graphs[route], target_tail);
+        const cbm_gbuf_node_t *other = find_unique_callable_node_by_tail(graphs[route], wrong_tail);
+        wrong_node[route] = other != NULL;
+        wrong[route] = has_edge_from_callable_to_node(graphs[route], source_tail, other, "CALLS");
+        cbm_gbuf_free(graphs[route]);
+    }
+}
+
+/* #3404 (cargo's src/bin/cargo/commands/package.rs): `use cargo::ops;` binds
+ * `ops` to the package's own library, which cargo's root manifest also
+ * declares as `cargo = { path = "" }`. Neither makes the path external, so
+ * `ops::package(n)` keeps the unique free-function fallback in both routes
+ * and never lands on the same-named method. */
+TEST(parallel_rust_own_crate_path_keeps_short_name_fallback) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_own_crate_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char bin_dir[512];
+    char lib_path[512];
+    char ops_path[512];
+    char types_path[512];
+    char run_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(bin_dir, sizeof(bin_dir), "%s/src/bin/app", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(ops_path, sizeof(ops_path), "%s/src/ops.rs", tmpdir);
+    snprintf(types_path, sizeof(types_path), "%s/src/types.rs", tmpdir);
+    snprintf(run_path, sizeof(run_path), "%s/src/bin/app/run.rs", tmpdir);
+    (void)th_mkdir_p(bin_dir);
+    if (th_write_file(cargo_path, "[workspace.dependencies]\napp = { path = \"\" }\n\n"
+                                  "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod ops;\npub mod types;\n") != 0 ||
+        th_write_file(ops_path, "pub fn package(n: u32) -> u32 {\n    n + 1\n}\n") != 0 ||
+        th_write_file(types_path,
+                      "pub struct Workspace;\n\nimpl Workspace {\n"
+                      "    pub fn package(&self) -> u32 {\n        0\n    }\n}\n") != 0 ||
+        th_write_file(run_path, "use app::ops;\n\npub fn exec(n: u32) -> u32 {\n"
+                                "    ops::package(n)\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[4] = {0};
+    const char *paths[4] = {lib_path, ops_path, types_path, run_path};
+    const char *rels[4] = {"src/lib.rs", "src/ops.rs", "src/types.rs", "src/bin/app/run.rs"};
+    for (int i = 0; i < 4; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    bool hit[2];
+    int incoming[2];
+    bool wrong_node[2];
+    bool wrong[2];
+    rust_fixture_calls_both_routes("cbm_rust_own_crate", tmpdir, files, 4, "run.exec",
+                                   "ops.package", "Workspace.package", hit, incoming, wrong_node,
+                                   wrong);
+    if (!hit[0] || !hit[1] || incoming[0] != 1 || incoming[1] != 1 || !wrong_node[0] ||
+        !wrong_node[1] || wrong[0] || wrong[1]) {
+        printf("  Rust own-crate diagnostic: hit seq=%d par=%d incoming seq=%d par=%d "
+               "wrong node seq=%d par=%d wrong seq=%d par=%d\n",
+               hit[0], hit[1], incoming[0], incoming[1], wrong_node[0], wrong_node[1], wrong[0],
+               wrong[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(hit[0]);
+    ASSERT_TRUE(hit[1]);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(wrong_node[0]);
+    ASSERT_TRUE(wrong_node[1]);
+    ASSERT_FALSE(wrong[0]);
+    ASSERT_FALSE(wrong[1]);
+    PASS();
+}
+
+/* #3404 (tokio's src/fs/file.rs): `std::os::unix::io::AsRawFd::as_raw_fd(self)`
+ * names a std trait, but `self` is the project's `File`, so the call reaches
+ * `impl AsRawFd for File` in both routes, never another type's impl of the
+ * same trait. */
+TEST(parallel_rust_std_trait_ufcs_binds_receiver_impl) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_std_ufcs_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char file_path[512];
+    char socket_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(file_path, sizeof(file_path), "%s/src/file.rs", tmpdir);
+    snprintf(socket_path, sizeof(socket_path), "%s/src/socket.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod file;\npub mod socket;\n") != 0 ||
+        th_write_file(file_path, "pub struct File {\n    fd: i32,\n}\n\n"
+                                 "impl std::os::unix::io::AsRawFd for File {\n"
+                                 "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                 "        self.fd\n    }\n}\n\n"
+                                 "impl std::os::unix::io::AsFd for File {\n"
+                                 "    fn as_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {\n"
+                                 "        unsafe {\n"
+                                 "            std::os::unix::io::BorrowedFd::borrow_raw("
+                                 "std::os::unix::io::AsRawFd::as_raw_fd(self))\n"
+                                 "        }\n    }\n}\n") != 0 ||
+        th_write_file(socket_path, "pub struct Socket;\n\n"
+                                   "impl std::os::unix::io::AsRawFd for Socket {\n"
+                                   "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                   "        0\n    }\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[3] = {0};
+    const char *paths[3] = {lib_path, file_path, socket_path};
+    const char *rels[3] = {"src/lib.rs", "src/file.rs", "src/socket.rs"};
+    for (int i = 0; i < 3; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    bool hit[2];
+    int incoming[2];
+    bool wrong_node[2];
+    bool wrong[2];
+    rust_fixture_calls_both_routes("cbm_rust_std_ufcs", tmpdir, files, 3, "File.as_fd",
+                                   "File.as_raw_fd", "Socket.as_raw_fd", hit, incoming, wrong_node,
+                                   wrong);
+    if (!hit[0] || !hit[1] || incoming[0] != 1 || incoming[1] != 1 || !wrong_node[0] ||
+        !wrong_node[1] || wrong[0] || wrong[1]) {
+        printf("  Rust std-trait UFCS diagnostic: hit seq=%d par=%d incoming seq=%d par=%d "
+               "wrong node seq=%d par=%d wrong seq=%d par=%d\n",
+               hit[0], hit[1], incoming[0], incoming[1], wrong_node[0], wrong_node[1], wrong[0],
+               wrong[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(hit[0]);
+    ASSERT_TRUE(hit[1]);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(wrong_node[0]);
+    ASSERT_TRUE(wrong_node[1]);
+    ASSERT_FALSE(wrong[0]);
+    ASSERT_FALSE(wrong[1]);
+    PASS();
+}
+
+/* #3404: the same std-trait UFCS from ANOTHER file. `fd.rs` sees `File` only
+ * through the cross-file registry, so the impl's trait leaf must be kept
+ * there too: `AsRawFd::as_raw_fd(f)` on a `&File` reaches `impl AsRawFd for
+ * File` in both routes, never Socket's impl of the same trait. */
+TEST(parallel_rust_std_trait_ufcs_cross_file_binds_receiver_impl) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_std_ufcs_xf_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char file_path[512];
+    char socket_path[512];
+    char fd_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(file_path, sizeof(file_path), "%s/src/file.rs", tmpdir);
+    snprintf(socket_path, sizeof(socket_path), "%s/src/socket.rs", tmpdir);
+    snprintf(fd_path, sizeof(fd_path), "%s/src/fd.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod fd;\npub mod file;\npub mod socket;\n") != 0 ||
+        th_write_file(file_path, "pub struct File {\n    fd: i32,\n}\n\n"
+                                 "impl std::os::unix::io::AsRawFd for File {\n"
+                                 "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                 "        self.fd\n    }\n}\n") != 0 ||
+        th_write_file(socket_path, "pub struct Socket;\n\n"
+                                   "impl std::os::unix::io::AsRawFd for Socket {\n"
+                                   "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                   "        0\n    }\n}\n") != 0 ||
+        th_write_file(fd_path, "use crate::file::File;\n\n"
+                               "pub fn fd_of(f: &File) -> std::os::unix::io::RawFd {\n"
+                               "    std::os::unix::io::AsRawFd::as_raw_fd(f)\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[4] = {0};
+    const char *paths[4] = {lib_path, fd_path, file_path, socket_path};
+    const char *rels[4] = {"src/lib.rs", "src/fd.rs", "src/file.rs", "src/socket.rs"};
+    for (int i = 0; i < 4; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    bool hit[2];
+    int incoming[2];
+    bool wrong_node[2];
+    bool wrong[2];
+    rust_fixture_calls_both_routes("cbm_rust_std_ufcs_xf", tmpdir, files, 4, "fd.fd_of",
+                                   "File.as_raw_fd", "Socket.as_raw_fd", hit, incoming, wrong_node,
+                                   wrong);
+    if (!hit[0] || !hit[1] || incoming[0] != 1 || incoming[1] != 1 || !wrong_node[0] ||
+        !wrong_node[1] || wrong[0] || wrong[1]) {
+        printf("  Rust cross-file std-trait UFCS diagnostic: hit seq=%d par=%d incoming seq=%d "
+               "par=%d wrong node seq=%d par=%d wrong seq=%d par=%d\n",
+               hit[0], hit[1], incoming[0], incoming[1], wrong_node[0], wrong_node[1], wrong[0],
+               wrong[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(hit[0]);
+    ASSERT_TRUE(hit[1]);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(wrong_node[0]);
+    ASSERT_TRUE(wrong_node[1]);
+    ASSERT_FALSE(wrong[0]);
+    ASSERT_FALSE(wrong[1]);
+    PASS();
+}
+
+/* #3404: `impl Encode for X` cannot be canonicalized when the project declares
+ * `Encode` in two modules (a.rs, b.rs). That is ambiguity, not an
+ * unregistered trait, so the impl keeps no trait leaf and the dependency's
+ * `parity_scale_codec::Encode::encode(x)` never reaches X's impl of one of the
+ * project's own traits through the external-trait UFCS route (lsp_trait_ufcs),
+ * in either route. The textual registry still adds a suffix_match edge
+ * d.pack -> X.encode (confidence 0.55, 3 candidates) on both routes: that
+ * fallback for a dependency path predates #3404 and is not asserted here. */
+TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_amb_trait_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char a_path[512];
+    char b_path[512];
+    char c_path[512];
+    char d_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(a_path, sizeof(a_path), "%s/src/a.rs", tmpdir);
+    snprintf(b_path, sizeof(b_path), "%s/src/b.rs", tmpdir);
+    snprintf(c_path, sizeof(c_path), "%s/src/c.rs", tmpdir);
+    snprintf(d_path, sizeof(d_path), "%s/src/d.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    const char *trait_src = "pub trait Encode {\n    fn encode(&self) -> u32;\n}\n";
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n"
+                                  "parity_scale_codec = \"3\"\n") != 0 ||
+        th_write_file(lib_path, "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n") != 0 ||
+        th_write_file(a_path, trait_src) != 0 || th_write_file(b_path, trait_src) != 0 ||
+        th_write_file(c_path, "use crate::a::Encode;\n\npub struct X;\n\n"
+                              "impl Encode for X {\n"
+                              "    fn encode(&self) -> u32 {\n        0\n    }\n}\n") != 0 ||
+        th_write_file(d_path, "use crate::c::X;\n\npub fn pack(x: &X) -> u32 {\n"
+                              "    parity_scale_codec::Encode::encode(x)\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[5] = {0};
+    const char *paths[5] = {lib_path, a_path, b_path, c_path, d_path};
+    const char *rels[5] = {"src/lib.rs", "src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"};
+    for (int i = 0; i < 5; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cbm_rust_amb_trait", tmpdir, files, 5, NULL,
+                                                  NULL, true),
+        run_parallel_with_extract_opts_and_mutator("cbm_rust_amb_trait", tmpdir, files, 5, 2, NULL,
+                                                   NULL, NULL, true),
+    };
+    bool node[2] = {false, false};
+    bool ufcs[2] = {false, false};
+    for (int route = 0; route < 2; route++) {
+        if (!graphs[route]) {
+            continue;
+        }
+        node[route] = find_unique_callable_node_by_tail(graphs[route], "X.encode") != NULL;
+        const cbm_gbuf_edge_t *edge = find_calls_edge_by_tails(graphs[route], "d.pack", "X.encode");
+        ufcs[route] = edge && edge->properties_json &&
+                      strstr(edge->properties_json, "\"strategy\":\"lsp_trait_ufcs\"") != NULL;
+        cbm_gbuf_free(graphs[route]);
+    }
+    if (!node[0] || !node[1] || ufcs[0] || ufcs[1]) {
+        printf("  Rust ambiguous-trait diagnostic: node seq=%d par=%d lsp_trait_ufcs seq=%d "
+               "par=%d\n",
+               node[0], node[1], ufcs[0], ufcs[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(node[0]);
+    ASSERT_TRUE(node[1]);
+    ASSERT_FALSE(ufcs[0]);
+    ASSERT_FALSE(ufcs[1]);
+    PASS();
+}
+
 /* Contract for cbm_pipeline_java_external_target: only a Java row the
  * resolver marked lsp_external, naming a qualified member, is external. The
  * end-to-end probes live in test_java_typed_calls.c. */
@@ -7246,6 +7712,12 @@ SUITE(parallel) {
     RUN_TEST(parallel_java_nested_interface_import);
     RUN_TEST(parallel_java_kotlin_lsp_override_cross_file_emits_lsp_strategy_edges);
     RUN_TEST(parallel_rust_external_target_contract);
+    RUN_TEST(parallel_rust_external_call_path_contract);
+    RUN_TEST(parallel_rust_std_path_call_never_binds_same_named_local_fn);
+    RUN_TEST(parallel_rust_own_crate_path_keeps_short_name_fallback);
+    RUN_TEST(parallel_rust_std_trait_ufcs_binds_receiver_impl);
+    RUN_TEST(parallel_rust_std_trait_ufcs_cross_file_binds_receiver_impl);
+    RUN_TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf);
     RUN_TEST(parallel_java_external_target_contract);
     RUN_TEST(parallel_lsp_tail_match_fallbacks_gated_to_jvm);
     RUN_TEST(parallel_calls_parity);
