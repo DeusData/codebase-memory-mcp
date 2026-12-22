@@ -51,6 +51,10 @@ const char *cbm_graph_tier_slug(cbm_graph_tier_t tier);
 const char *cbm_graph_tier_display_name(cbm_graph_tier_t tier);
 bool cbm_graph_dialect_direct_capable(cbm_graph_profile_dialect_t dialect);
 
+/* Exact pre-checker direct rendering, for owned-document migration only. */
+char *cbm_render_pre_verify_profile(cbm_graph_profile_dialect_t dialect, cbm_graph_tier_t tier,
+                                    const char *binary_path);
+
 /* Returns malloc-owned profile content, or NULL for invalid/unsafe combinations.
  * binary_path is required for direct Kiro and Codex profiles and ignored otherwise. */
 char *cbm_render_graph_profile(cbm_graph_profile_dialect_t dialect, cbm_graph_tier_t tier,

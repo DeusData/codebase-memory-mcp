@@ -14,6 +14,7 @@ import {
 } from './architecture-history';
 import { useArchitectureHistory } from './use-architecture-history';
 import './architecture.css';
+import VerificationEvidence from './VerificationEvidence';
 import { scenePaletteStyle } from './scene-palette';
 import type { RepositoryMapProps } from './RepositoryMap';
 import SpatialArchitecture from './SpatialArchitecture';
@@ -199,7 +200,9 @@ function ArchitectureWorkspace({ projectName, overview, loading = false, error, 
         <div className="atlas-arch-tabrow">
             <nav className="atlas-arch-tabs" aria-label={text.navigation}>{ARCHITECTURE_VIEWS.map(view =>
                 <button className="atlas-arch-tab" key={view} aria-pressed={place.view === view || (view === 'overview' && ['dependencies', 'entryPoints'].includes(place.view))} data-view={view}
-                    onClick={() => { if (view !== place.view) onSelectionEvidence?.(undefined); setView(view); }}>{text.views[view]}</button>)}</nav>
+                    onClick={() => { if (view !== place.view) onSelectionEvidence?.(undefined); setView(view); }}>{text.views[view]}</button>)}
+                <VerificationEvidence project={projectName} generation={graphGeneration} onNavigate={onNavigate} />
+            </nav>
         </div>
         {systemView && projectName ? <Suspense fallback={<div role="status"><Empty>Preparing system analysis…</Empty></div>}><SystemArchitecture
             project={projectName} generation={graphGeneration} view={systemView} filter={filter} active={active}

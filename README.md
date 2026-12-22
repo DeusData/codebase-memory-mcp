@@ -4,7 +4,7 @@
 [![License](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/DeusData/codebase-memory-mcp/release.yml?branch=main&label=main%20CI)](https://github.com/DeusData/codebase-memory-mcp/actions/workflows/release.yml)
 [![Native and frontend tests](https://img.shields.io/badge/tests-native_%2B_frontend-blue)](#tests)
-[![MCP tools](https://img.shields.io/badge/MCP_tools-17-blue)](#mcp-tools)
+[![MCP tools](https://img.shields.io/badge/MCP_tools-18-blue)](#mcp-tools)
 [![Languages](https://img.shields.io/badge/languages-165-orange)](https://github.com/DeusData/codebase-memory-mcp)
 [![Hybrid LSP](https://img.shields.io/badge/Hybrid_LSP-type_resolution-blue)](#hybrid-lsp)
 [![Agents](https://img.shields.io/badge/agent_surfaces-48-purple)](https://github.com/DeusData/codebase-memory-mcp)
@@ -20,7 +20,7 @@
 
 Give your coding agent structural context through [Model Context Protocol](https://modelcontextprotocol.io/) (MCP), or query the graph directly from the CLI. **The MCP server is the core of the project.** Its optional visual companion, **CBM Lens, is in open beta (v0.0.1)**, with a source reader, architecture maps, the Galaxy graph, coverage diagnostics, architecture decisions, and local code chat.
 
-The native C backend exposes **17 MCP tools**, parses [languages and file formats](#language-support) with vendored grammars, and adds [Hybrid LSP](#hybrid-lsp) type resolution for supported languages. The installer supports **48 automatic or conditional client integrations**, including client configuration, skills, agent profiles, and applicable hooks. Indexing and graph queries need no hosted service or API key. Focused graph queries can reduce repeated file reads and token use; see the [measured results](#performance).
+The native C backend exposes **18 MCP tools**, parses [languages and file formats](#language-support) with vendored grammars, and adds [Hybrid LSP](#hybrid-lsp) type resolution for supported languages. The installer supports **48 automatic or conditional client integrations**, including client configuration, skills, agent profiles, and applicable hooks. Indexing and graph queries need no hosted service or API key. Focused graph queries can reduce repeated file reads and token use; see the [measured results](#performance).
 
 [Quick start](#quick-start) · [Capabilities](#features) · [Documentation](#documentation-connected-to-code) · [Infrastructure](#infrastructure-and-deployment) · [Smart CI](#smart-ci-and-test-impact) · [Explore CBM Lens](#cbm-lens-beta-code-visualization-and-source-navigation) · [Agent setup](#agent-setup-skills-profiles-and-hooks) · [MCP tools](#mcp-tools)
 
@@ -717,7 +717,7 @@ Add to `~/.claude.json` (user scope) or project `.mcp.json`:
 }
 ```
 
-Restart your agent. Verify with `/mcp`; you should see `codebase-memory-mcp` with 17 tools.
+Restart your agent. Verify with `/mcp`; you should see `codebase-memory-mcp` with 18 tools.
 
 </details>
 
@@ -1001,6 +1001,7 @@ mode. `index_status` keeps describing the published graph and its freshness.
 |------|-------------|
 | `search_graph` | Structural, BM25, and semantic search. Page structural rows with `offset`/`limit` and ranked semantic rows independently with `semantic_offset`/`semantic_limit`. |
 | `trace_path` | Trace callers, callees, data flow, or cross-service paths (alias: `trace_call_path`). Depth 1 to 15; tests are excluded by default. `mode`: `calls` (default), `data_flow`, `cross_service`, `topology` (Kubernetes objects, routes, controllers and what they deploy; start at a Resource or Route), `deploy` (what a CI job, script or Make rule runs and deploys; outbound from the job, inbound from a chart), `run` (what a Service or workload runs: workload → `Image` → Dockerfile → the program its container starts, with the environment each container is given; outbound from a Service, workload or compose service). |
+| `verify` | Check and replay [native proofs](docs/HYBRID_VERIFICATION.md) of graph rules, finite-state models and scalar contracts for C, Python, Rust, TypeScript and experimental Go. |
 | `detect_changes` | Map git diff to affected symbols + blast radius with risk classification. |
 | `query_graph` | Execute Cypher-like graph queries (read-only). |
 | `get_graph_schema` | Node/edge counts, relationship patterns, property definitions per label. Run this first. |
@@ -1156,6 +1157,18 @@ Windows users: see [Windows troubleshooting](docs/WINDOWS_TROUBLESHOOTING.md) fo
 | UI not loading | Ensure you ran `--ui=true`. Check `http://localhost:9749`. |
 | CBM Lens shows "server unreachable" or "Architecture is not available yet." | Check that `?project=` names an indexed project exactly; pick it from the project menu, or see `list_projects`. Then look at **System**, tab **Logs**, or `${CBM_CACHE_DIR}/logs/ui.log`. |
 
+## Hybrid Verification
+
+Run the native checker on demand. To prepare a request, use [verification suggestions](docs/HYBRID_VERIFICATION.md#prepare-a-check-during-exploration) with JSON snippets, traces or changed symbols. The experimental `--tool-profile core` exposes eleven read-only tools. Go support covers a restricted `int32` subset. A check returns a proof, a replayed counterexample, or an explanation of what remains unknown. Each verdict identifies its scope. Graph claims cover the indexed edges. For C, Python, Rust and TypeScript, the checker supports restricted integer contracts and can prove termination of [counter loops](docs/HYBRID_VERIFICATION.md#prove-a-counter-loop-terminates). It can also follow [local assignments through branches](docs/HYBRID_VERIFICATION.md#follow-local-values-through-branches), check fixed-width C and Rust arithmetic, and verify [groups of graph endpoints](docs/HYBRID_VERIFICATION.md#select-groups-of-endpoints). No solver installation or execution of the project is required.
+
+~~~sh
+codebase-memory-mcp cli verify --action check --language c --symbol limit \
+  --source 'int limit(int d, int cap) { if (d > cap) return cap; return d; }' \
+  --ensures 'result <= cap'
+~~~
+
+Use a [versioned contract](docs/HYBRID_VERIFICATION.md#use-a-versioned-contract) for Boolean conditions and stable claim IDs. [Compare replacement contracts](docs/HYBRID_VERIFICATION.md#check-a-replacement-contract) to catch stricter input requirements and weaker guarantees. The [verification guide](docs/HYBRID_VERIFICATION.md) also covers replay, model assumptions, indexed functions and the local ledger.
+
 ## Hybrid LSP
 
 **Semantic type resolution beyond tree-sitter.**
@@ -1205,7 +1218,8 @@ Also supported (not yet benchmarked): Ada, Agda, Apex, ArkTS, Assembly (NASM), A
 src/
   main.c              Entry point (MCP stdio server + CLI + install/update/config)
   daemon/             Per-account session coordination, IPC, lifecycle, shared jobs/watchers
-  mcp/                MCP server (17 tools, JSON-RPC 2.0, session detection, auto-index)
+  verify/             On-demand contract, graph and protocol proofs with native replay
+  mcp/                MCP server (18 tools, JSON-RPC 2.0, session detection, auto-index)
   cli/                Install/uninstall/update/config (48 client surfaces, hooks, instructions)
   store/              SQLite graph storage (nodes, edges, traversal, search, Louvain)
   pipeline/           Multi-pass indexing (structure → definitions → calls → HTTP links → config → tests)

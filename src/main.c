@@ -10,7 +10,7 @@
  *   cli --verbose   Include informational logs for one-shot commands
  *   --ui=true/false Enable/disable HTTP UI server (persisted)
  *   --port=N        Set HTTP UI port (persisted, default 9749)
- *   --tool-profile=analysis|scout  Expose a restricted agent tool surface
+ *   --tool-profile=analysis|scout|core  Expose a restricted agent tool surface
  *
  * Long-lived MCP and hook frontends are thin clients of one mandatory
  * per-account daemon. One-shot CLI tool calls run in an isolated local server
@@ -34,6 +34,7 @@
 #include "daemon/project_lock.h"
 #include "daemon/version_cohort.h"
 #include "mcp/mcp.h"
+#include "verify/api.h"
 #include "mcp/index_supervisor.h"
 #include "mcp/test_impact_engine.h"
 #include "cli/cli.h"
@@ -939,6 +940,11 @@ static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_lo
         }
     }
 
+    /* A ledger requires a local, explicit CLI path. It is never a tool argument. */
+    if (!index_worker && strcmp(tool_name, "verify") == 0 && rem_argc > 0 &&
+        (strcmp(rem_argv[0], "--ledger") == 0 || strcmp(rem_argv[0], "--base-project") == 0))
+        return cbm_verify_batch_cli(rem_argc, rem_argv);
+
     /* Resolve the JSON arguments. Precedence: --args-file, then raw JSON
      * (back-compat), then --flags, then piped stdin, then empty {}. */
     char *heap_args = NULL; /* freed before return when set */
@@ -1107,6 +1113,8 @@ static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_lo
          * the same verdict whether or not the caller asked for --json. */
         if (tool_name && strcmp(tool_name, "index_repository") == 0) {
             exit_code = cbm_cli_index_exit_status(result, exit_code);
+        } else if (tool_name && strcmp(tool_name, "verify") == 0) {
+            exit_code = cbm_verify_exit_status(result);
         }
         exit_code = cbm_cli_exit_status_after_maintenance(exit_code, maintenance_cancelled);
         if (cbm_index_worker_active()) {
@@ -1166,7 +1174,7 @@ static void print_help(void) {
     printf("  --ui=true    Enable HTTP graph visualization (persisted)\n");
     printf("  --ui=false   Disable HTTP graph visualization (persisted)\n");
     printf("  --port=N     Set UI port (default 9749, persisted)\n");
-    printf("  --tool-profile=analysis|scout  Expose a restricted inspection surface\n");
+    printf("  --tool-profile=analysis|scout|core  Expose a restricted inspection surface\n");
     printf("\nSupported automatic/conditional client surfaces (48):\n");
     printf("  Claude Code, Codex CLI, Gemini CLI, Zed, OpenCode,\n");
     printf("  Antigravity, Aider, KiloCode, VS Code, Cursor, Windsurf,\n");
@@ -3109,7 +3117,7 @@ int main(int argc, char **argv) {
     if (role == CBM_DAEMON_PROCESS_MCP_CLIENT &&
         cbm_mcp_parse_tool_profile_args(argc, (const char *const *)argv, &tool_profile) != 0) {
         (void)fprintf(stderr, "codebase-memory-mcp: --tool-profile requires the supported value "
-                              "'analysis' or 'scout'\n");
+                              "'analysis', 'scout' or 'core'\n");
         return 2;
     }
     const char *hook_event = NULL;

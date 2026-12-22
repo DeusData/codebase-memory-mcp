@@ -487,8 +487,16 @@ STORE_SRCS = src/store/store.c src/store/graph_mem.c src/store/architecture_proj
 # Cypher module (new)
 CYPHER_SRCS = src/cypher/cypher.c
 
+# On-demand native verification. No solver process or separate runtime.
+VERIFY_SRCS = src/verify/service.c src/verify/document.c src/verify/refine.c src/verify/source.c src/verify/contract.c src/verify/slice.c \
+    src/verify/bounds.c src/verify/protocol.c src/verify/compose.c \
+    src/verify/batch.c src/verify/ledger.c \
+    src/verify/kernel.c src/verify/prove.c src/verify/loop.c src/verify/lang.c src/verify/ssa.c \
+    src/verify/word.c src/verify/word_lang.c src/verify/word_prove.c \
+    src/verify/graph.c src/verify/graph_kernel.c src/verify/graph_prove.c
+
 # MCP server module (new)
-MCP_SRCS = src/mcp/mcp.c src/mcp/index_supervisor.c src/mcp/compact_out.c src/mcp/architecture_jobs.c \
+MCP_SRCS = src/mcp/mcp.c src/mcp/depth.c src/mcp/index_supervisor.c src/mcp/compact_out.c src/mcp/architecture_jobs.c \
 	src/mcp/test_impact.c src/mcp/test_impact_diff.c src/mcp/test_impact_classify.c src/mcp/test_impact_source.c src/mcp/test_impact_seed.c src/mcp/test_impact_engine.c src/mcp/test_impact_engine_snapshot.c src/mcp/test_impact_engine_reach.c src/mcp/test_impact_engine_artifact.c src/mcp/test_impact_cli.c src/mcp/test_impact_artifact.c src/mcp/test_impact_changes.c src/mcp/test_impact_origins.c src/mcp/test_impact_coverage.c src/mcp/test_impact_config.c src/mcp/test_impact_select.c src/mcp/test_impact_policy.c src/mcp/test_impact_git.c src/mcp/test_impact_inventory.c src/mcp/test_impact_inventory_input.c src/mcp/test_impact_tree.c src/mcp/test_impact_tree_audit.c src/mcp/test_impact_tree_read.c src/mcp/test_impact_tree_batch.c src/mcp/test_impact_tree_digest.c src/mcp/test_impact_tree_names.c src/mcp/test_impact_tree_plan.c src/mcp/test_impact_tree_posix.c src/mcp/test_impact_tree_posix_acl.c src/mcp/test_impact_tree_posix_io.c src/mcp/test_impact_tree_util.c src/mcp/test_impact_tree_windows.c src/mcp/test_impact_tree_windows_acl.c src/mcp/test_impact_tree_windows_io.c \
 	src/mcp/test_impact_result.c src/mcp/test_impact_result_json.c src/mcp/test_impact_result_project.c src/mcp/test_impact_result_receipt.c src/mcp/test_impact_result_rows.c src/mcp/test_impact_result_util.c src/mcp/test_impact_result_validate.c src/mcp/test_impact_result_wire.c
 
@@ -762,7 +770,7 @@ TRE_CFLAGS = -std=c11 -g -O1 -w -Ivendored/tre
 YYJSON_SRC = vendored/yyjson/yyjson.c
 
 # All production sources
-PROD_SRCS = $(MEMWASTE_SRCS) $(FOUNDATION_SRCS) $(STORE_SRCS) $(CYPHER_SRCS) $(MCP_SRCS) $(DAEMON_SRCS) $(DISCOVER_SRCS) $(GRAPH_BUFFER_SRCS) $(PIPELINE_SRCS) $(SIMHASH_SRCS) $(SEMANTIC_SRCS) $(TRACES_SRCS) $(WATCHER_SRCS) $(GIT_SRCS) $(CLI_SRCS) $(UI_SRCS) $(YYJSON_SRC)
+PROD_SRCS = $(MEMWASTE_SRCS) $(FOUNDATION_SRCS) $(STORE_SRCS) $(CYPHER_SRCS) $(MCP_SRCS) $(VERIFY_SRCS) $(DAEMON_SRCS) $(DISCOVER_SRCS) $(GRAPH_BUFFER_SRCS) $(PIPELINE_SRCS) $(SIMHASH_SRCS) $(SEMANTIC_SRCS) $(TRACES_SRCS) $(WATCHER_SRCS) $(GIT_SRCS) $(CLI_SRCS) $(UI_SRCS) $(YYJSON_SRC)
 EXISTING_C_SRCS = $(EXTRACTION_SRCS) $(LSP_SRCS) $(TS_RUNTIME_SRC) \
                   $(GRAMMAR_SRCS) $(AC_LZ4_SRCS) $(ZSTD_SRCS) $(SQLITE_WRITER_SRC)
 
@@ -833,6 +841,11 @@ TEST_CYPHER_SRCS = \
     tests/test_cypher.c
 
 TEST_MCP_SRCS = \
+    tests/test_verify_document.c tests/test_verify_formula.c tests/test_verify_formula_lang.c \
+    tests/test_verify_word.c tests/test_verify_word_lang.c tests/test_verify_ssa.c \
+    tests/test_verify_induction.c tests/test_verify_scale.c tests/test_verify_bounds.c tests/test_verify_protocol.c \
+    tests/test_verify_ledger.c tests/test_verify_slice.c tests/test_verify_compose.c \
+    tests/test_verify.c tests/test_verify_kernel.c tests/test_verify_graph.c tests/test_verify_lang.c \
     tests/test_mcp.c \
     tests/test_test_impact.c \
     tests/test_test_impact_profiles.c \
@@ -1534,6 +1547,36 @@ $(BUILD_DIR)/codebase-memory-mcp: $(PROD_BIN_OBJS) $(OBJS_VENDORED_PROD) $(BUILD
 cbm: $(BUILD_DIR)/codebase-memory-mcp
 	@echo "Built: $(BUILD_DIR)/codebase-memory-mcp"
 
+# Keep the replay-only capability list and all producer call sites in
+# separate objects. A new search dependency fails at link time.
+REPLAY_UNITS = src/mcp/mcp $(addprefix src/verify/,service graph protocol compose refine)
+REPLAY_DROP = $(addprefix $(BUILD_DIR)/p/,$(addsuffix .o,$(REPLAY_UNITS) src/verify/prove src/verify/word_prove src/verify/graph_prove))
+REPLAY_OBJS = $(addprefix $(BUILD_DIR)/replay/,$(addsuffix .o,$(REPLAY_UNITS)))
+REPLAY_BIN_OBJS = $(filter-out $(REPLAY_DROP),$(PROD_BIN_OBJS)) $(REPLAY_OBJS)
+
+.PHONY: cbm-replay test-verify-replay
+test-verify-replay: cbm cbm-replay
+	python3 tests/test_verify_replay.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_matrix.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_stdlib.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_typed.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_indexed.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_cbm.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_graph_growth.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_incremental.py $(BUILD_DIR)/codebase-memory-mcp
+	python3 -B tests/test_verify_word_oracle.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_loop_oracle.py $(BUILD_DIR)/codebase-memory-mcp $(BUILD_DIR)/codebase-memory-mcp-replay
+	python3 -B tests/test_verify_sessions.py
+
+cbm-replay: $(BUILD_DIR)/codebase-memory-mcp-replay
+	@echo "Built: $(BUILD_DIR)/codebase-memory-mcp-replay"
+
+$(BUILD_DIR)/codebase-memory-mcp-replay: $(REPLAY_BIN_OBJS) $(OBJS_VENDORED_PROD) $(BUILD_DIR)/.build-config $(PROJECT_HDRS) | $(BUILD_DIR)
+	$(CC) -O2 $(TEST_COVERAGE_FLAGS) -o $@ \
+		$(REPLAY_BIN_OBJS) \
+		$(OBJS_VENDORED_PROD) \
+		$(LDFLAGS)
+
 # ── Build with embedded UI (requires Node.js) ───────────────────
 
 # Swap embedded_stub.c for the generated embedded_assets.c
@@ -1582,7 +1625,7 @@ SYSROOT = $(shell xcrun --show-sdk-path 2>/dev/null)
 SYSROOT_FLAG = $(if $(SYSROOT),-isysroot $(SYSROOT),)
 
 # Our source files (excluding vendored, grammars, tree-sitter runtime)
-LINT_SRCS = $(FOUNDATION_SRCS) $(STORE_SRCS) $(CYPHER_SRCS) $(MCP_SRCS) $(DAEMON_SRCS) \
+LINT_SRCS = $(FOUNDATION_SRCS) $(STORE_SRCS) $(CYPHER_SRCS) $(MCP_SRCS) $(VERIFY_SRCS) $(DAEMON_SRCS) \
             $(DISCOVER_SRCS) $(GRAPH_BUFFER_SRCS) $(PIPELINE_SRCS) $(SIMHASH_SRCS) $(SEMANTIC_SRCS) \
             $(TRACES_SRCS) $(WATCHER_SRCS) $(CLI_SRCS) $(EXTRACTION_SRCS) $(AC_LZ4_SRCS) \
             $(ZSTD_SRCS) $(SQLITE_WRITER_SRC) $(MAIN_SRC)
@@ -1891,7 +1934,7 @@ security: cbm
 ALL_FIRST_PARTY_OBJS = $(sort $(TEST_RUNNER_OBJS) $(TEST_FOUNDATION_OBJS) \
                        $(TEST_REPRO_OBJS) $(FUZZ_OBJ) \
                        $(IMAGE_PROBE_TEST_OBJS) $(IMAGE_PROBE_TSAN_OBJS) \
-                       $(TSAN_RUNNER_OBJS) $(PROD_BIN_OBJS) $(PROD_UI_BIN_OBJS))
+                       $(TSAN_RUNNER_OBJS) $(PROD_BIN_OBJS) $(PROD_UI_BIN_OBJS) $(REPLAY_OBJS))
 OBJ_SUBDIRS = $(patsubst %/,%,$(sort $(dir $(ALL_FIRST_PARTY_OBJS))))
 
 $(OBJ_SUBDIRS):
@@ -1918,6 +1961,9 @@ $(BUILD_DIR)/s/tests/%.o: tests/%.c $(BUILD_DIR)/.tsan-build-config | $$(@D)
 
 $(BUILD_DIR)/s/%.o: %.c $(BUILD_DIR)/.tsan-build-config | $$(@D)
 	$(CC) $(CFLAGS_TSAN) -Itests -Itests/repro -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
+
+$(BUILD_DIR)/replay/%.o: %.c $(BUILD_DIR)/.build-config | $$(@D)
+	$(CC) $(CFLAGS_PROD) -DCBM_VERIFY_REPLAY_ONLY=1 -MMD -MP -MF $(@:.o=.d) -c -o $@ $<
 
 $(BUILD_DIR)/p/%.o: %.c $(BUILD_DIR)/.build-config | $$(@D)
 	$(CC) $(CFLAGS_PROD) -MMD -MP -MF $(@:.o=.d) -c -o $@ $<

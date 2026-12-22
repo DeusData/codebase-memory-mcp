@@ -283,6 +283,15 @@ jobs:
           CCACHE_DIR: ${{ github.workspace }}/.ccache
           CCACHE_MAXSIZE: 2500M
 
+      # Reuse the producer built by the watchdog tests. Cross-process replay
+      # and the independent oracles need only one copy per matrix.
+      - name: Check native verification and replay
+        if: matrix.os == 'ubuntu-latest' && (matrix.shard == null || startsWith(matrix.shard, '1/'))
+        run: scripts/ci/test-verification.sh
+        env:
+          CCACHE_DIR: ${{ github.workspace }}/.ccache
+          CCACHE_MAXSIZE: 2500M
+
       # Every shard of a leg builds the identical runner, so one shard's
       # cache carries the complete object set: shard 1 (or the unsharded
       # job) saves, the rest only restore — same save volume as before

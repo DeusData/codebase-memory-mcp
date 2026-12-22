@@ -254,3 +254,20 @@
 .repo-map-resolution { font-size: 10px; margin-top: 8px; }
 .repo-map-resolution summary { cursor: pointer; }
 .repo-map-resolution[open] { text-align: left; padding: 6px; border: 1px solid var(--atlas-line); }
+
+.atlas-verification {
+    color: var(--atlas-fg); background: var(--atlas-bg); border: 1px solid var(--atlas-line);
+    border-radius: 12px; width: min(620px, 94vw); max-height: 88vh; overflow-wrap: anywhere;
+}
+.atlas-verification::backdrop { background: rgb(0 0 0 / 55%); }
+.atlas-verification :is(button, select, textarea) {
+    background: var(--atlas-bg); color: inherit; border: 1px solid var(--atlas-line);
+    border-radius: 6px; padding: 6px 10px; margin: 4px 4px 4px 0; max-width: 100%;
+}
+.atlas-verification button:hover { border-color: var(--atlas-cyan); }
+.atlas-verification .close { float: right; }
+.atlas-verification textarea { width: 100%; }
+.atlas-verification :is(article, h3, dl) { margin-top: 12px; }
+.atlas-verification dt { color: var(--atlas-dim); }
+.atlas-verification dd { margin: 0 0 8px; }
+.atlas-verification pre { white-space: pre-wrap; }

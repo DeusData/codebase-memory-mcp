@@ -3217,6 +3217,23 @@ static bool rpc_manage_adr_is_read(yyjson_val *params) {
     return true;
 }
 
+/* Lens can explicitly review evidence or compare two supplied inputs. The
+ * native service still validates every field and caps both inputs. Do not
+ * grant an open-ended allowlist entry for future verification actions. */
+static bool rpc_verify_is_review(yyjson_val *params) {
+    yyjson_val *args = json_unique_member(params, "arguments");
+    if (!yyjson_is_obj(args) || yyjson_obj_get(args, "ledger"))
+        return false;
+    yyjson_val *action = json_unique_member(args, "action");
+    if (yyjson_equals_str(action, "replay")) {
+        yyjson_val *cert = json_unique_member(args, "certificate");
+        return yyjson_is_str(cert) && yyjson_get_len(cert) > 0;
+    }
+    return yyjson_equals_str(action, "compare") &&
+           (yyjson_is_str(json_unique_member(args, "base_source")) ||
+            yyjson_is_str(json_unique_member(args, "base_manifest")));
+}
+
 static bool rpc_is_allowed_for_ui(const char *body, size_t body_len) {
     yyjson_doc *document = yyjson_read(body, body_len, 0);
     if (!document)
@@ -3231,6 +3248,8 @@ static bool rpc_is_allowed_for_ui(const char *body, size_t body_len) {
     if (method_text && strcmp(method_text, "tools/call") == 0 && name_text) {
         if (rpc_tool_is_read_only(name_text))
             allowed = true;
+        else if (strcmp(name_text, "verify") == 0)
+            allowed = rpc_verify_is_review(params);
         else if (strcmp(name_text, "manage_adr") == 0)
             allowed = rpc_manage_adr_is_read(params);
     }

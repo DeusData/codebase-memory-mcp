@@ -88,6 +88,8 @@ enum {
 
 #define SLEN(s) (sizeof(s) - 1)
 #include "store/store.h"
+#include "store/compare_pins.h"
+#include "store/immutable_uri.h"
 #include "store/graph_mem.h"
 
 #include <stdatomic.h>
@@ -1143,7 +1145,7 @@ const char *cbm_store_db_path(const cbm_store_t *s) {
  * Windows backslashes are normalized to '/', and a leading '/' is inserted
  * for drive-letter paths so the drive is not parsed as a URI authority.
  * Returns false if the output buffer is too small. */
-static bool build_immutable_uri(const char *path, char *out, size_t out_sz) {
+bool cbm_store_build_immutable_uri(const char *path, char *out, size_t out_sz) {
     static const char PREFIX[] = "file://";
     static const char SUFFIX[] = "?immutable=1";
     static const char HEX[] = "0123456789ABCDEF";
@@ -1235,7 +1237,7 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
             return false;
         }
         char uri[ST_QUERY_URI_MAX];
-        if (!build_immutable_uri(db_path, uri, sizeof(uri))) {
+        if (!cbm_store_build_immutable_uri(db_path, uri, sizeof(uri))) {
             return false;
         }
         rc = sqlite3_open_v2(uri, &s->db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
@@ -2245,6 +2247,19 @@ int cbm_store_compare_graphs(cbm_store_t *base_store, const char *base_project,
                              uint64_t scan_limit, cbm_graph_compare_cancel_fn cancel,
                              cbm_graph_compare_node_fn on_node, cbm_graph_compare_edge_fn on_edge,
                              void *context, cbm_graph_compare_result_t *out) {
+    return cbm_store_compare_graphs_pinned(base_store, base_project, target_store, target_project,
+                                           scan_limit, cancel, on_node, on_edge, context, out,
+                                           NULL);
+}
+
+int cbm_store_compare_graphs_pinned(cbm_store_t *base_store, const char *base_project,
+                                    cbm_store_t *target_store, const char *target_project,
+                                    uint64_t scan_limit, cbm_graph_compare_cancel_fn cancel,
+                                    cbm_graph_compare_node_fn on_node,
+                                    cbm_graph_compare_edge_fn on_edge, void *context,
+                                    cbm_graph_compare_result_t *out, cbm_compare_pins_t *pins) {
+    if (pins)
+        memset(pins, 0, sizeof(*pins));
     if (!base_store || !target_store || base_store == target_store || !base_project ||
         !base_project[0] || !target_project || !target_project[0] || scan_limit == 0 || !out) {
         return CBM_STORE_ERR;
@@ -2281,6 +2296,11 @@ int cbm_store_compare_graphs(cbm_store_t *base_store, const char *base_project,
     if (rc == CBM_STORE_OK) {
         rc = graph_capture_project(target_store, target_project, &out->target);
     }
+    if (rc == CBM_STORE_OK && pins) {
+        rc = cbm_store_generation(base_store, pins->base, sizeof(pins->base));
+        if (rc == CBM_STORE_OK)
+            rc = cbm_store_generation(target_store, pins->target, sizeof(pins->target));
+    }
     if (rc == CBM_STORE_OK &&
         (graph_scan_limit_exceeded(out->base.node_count, out->target.node_count, scan_limit) ||
          graph_scan_limit_exceeded(out->base.edge_count, out->target.edge_count, scan_limit))) {
@@ -2315,6 +2335,8 @@ int cbm_store_compare_graphs(cbm_store_t *base_store, const char *base_project,
     }
     if (rc != CBM_STORE_OK) {
         memset(out, 0, sizeof(*out));
+        if (pins)
+            memset(pins, 0, sizeof(*pins));
     }
     return rc;
 }
