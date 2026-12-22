@@ -707,6 +707,23 @@ static char *delta_typed_only_props(const char *props) {
     return delta_props_with(props, "\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"");
 }
 
+/* Whether `kind` is one of the VB6 member kinds (cbm.h CBM_PROP_VB6_MEMBER). */
+static bool delta_vb6_member_kind(const char *kind) {
+    return kind && (strcmp(kind, CBM_VB6_MEMBER_PROPERTY) == 0 ||
+                    strcmp(kind, CBM_VB6_MEMBER_PROPERTY_ARGS) == 0 ||
+                    strcmp(kind, CBM_VB6_MEMBER_SCALAR) == 0);
+}
+
+/* `props` with a VB6 member's kind, which the VB6 call check reads back
+ * (vb6_call_fits): a re-resolved `Left$(s, 3)` must not bind an unchanged
+ * file's `Property Get Left()` that a full build refuses. Same ownership as
+ * delta_test_props; the caller passes a known kind only. */
+static char *delta_vb6_member_props(const char *props, const char *kind) {
+    char member[CBM_SZ_64];
+    snprintf(member, sizeof(member), "\"%s\":\"%s\"", CBM_PROP_VB6_MEMBER, kind);
+    return delta_props_with(props, member);
+}
+
 int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf) {
     sqlite3 *db = cbm_store_get_db(store);
     if (!db) {
@@ -775,7 +792,12 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * branch keys on
      * extension_recv: the bare "extension" key is also every File node's
      * file extension. return_type is scoped to .vb rows, so the proxies of
-     * other languages stay byte-identical to before. */
+     * other languages stay byte-identical to before.
+     *
+     * And a VB6 member's kind (CBM_PROP_VB6_MEMBER, #2564): the VB6 call
+     * check (vb6_call_fits) reads it to refuse `Left$(s, 3)` an unchanged
+     * file's `Property Get Left()`, as a full build does; only VB6 rows carry
+     * the key, so no other proxy changes. */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
@@ -813,7 +835,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " AND instr(properties, '\"" CBM_PROP_GENERATED "\"') > 0"
             " THEN json_extract(properties, '$." CBM_PROP_GENERATED "') END,"
             " instr(properties, '\"is_test\":true') > 0,"
-            " instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"') > 0"
+            " instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"') > 0,"
+            " CASE WHEN instr(properties, '\"" CBM_PROP_VB6_MEMBER "\"') > 0"
+            " THEN json_extract(properties, '$." CBM_PROP_VB6_MEMBER "') END"
             " FROM nodes"
             " WHERE project = ?1 AND label NOT IN"
             " ('Macro','Comment','Section','Branch','Commit','Tag')"
@@ -840,6 +864,8 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         const char *generated = (const char *)sqlite3_column_text(stmt, 9);
         bool is_test = sqlite3_column_int(stmt, 10) != 0;
         bool typed_only = sqlite3_column_int(stmt, 11) != 0;
+        const char *vb6_kind = (const char *)sqlite3_column_text(stmt, 12);
+        bool vb6_member = delta_vb6_member_kind(vb6_kind);
         char *owner_props =
             parent ? delta_owner_props(project, name, qn, parent, client_props) : NULL;
         const char *props = owner_props ? owner_props : (client_props ? client_props : "{}");
@@ -848,10 +874,15 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         char *typed_props = typed_only ? delta_typed_only_props(marked_props) : NULL;
         const char *seed_props = typed_props ? typed_props : marked_props;
         char *test_props = is_test ? delta_test_props(seed_props) : NULL;
-        if ((is_test && !test_props) || (typed_only && !typed_props)) {
+        const char *verdict_props = test_props ? test_props : seed_props;
+        char *vb6_props = vb6_member ? delta_vb6_member_props(verdict_props, vb6_kind) : NULL;
+        if ((is_test && !test_props) || (typed_only && !typed_props) ||
+            (vb6_member && !vb6_props)) {
             /* A proxy without its verdict would rank as production code, one
-             * without its exclusion would join the name strategies; the run
-             * cannot be trusted, as with an id mismatch below. */
+             * without its exclusion would join the name strategies, a VB6
+             * member without its kind would take any call; the run cannot be
+             * trusted, as with an id mismatch below. */
+            cbm_free(CBM_MEM_CLASS_OTHER, vb6_props);
             cbm_free(CBM_MEM_CLASS_OTHER, test_props);
             cbm_free(CBM_MEM_CLASS_OTHER, typed_props);
             cbm_free(CBM_MEM_CLASS_OTHER, generated_props);
@@ -863,7 +894,8 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         /* Pin the gbuf id to the database id: proxies ARE their rows. */
         cbm_gbuf_set_next_id(gbuf, id);
         int64_t got = cbm_gbuf_upsert_node(gbuf, label, name, qn, fp ? fp : "", start_line,
-                                           end_line, test_props ? test_props : seed_props);
+                                           end_line, vb6_props ? vb6_props : verdict_props);
+        cbm_free(CBM_MEM_CLASS_OTHER, vb6_props);
         cbm_free(CBM_MEM_CLASS_OTHER, test_props);
         cbm_free(CBM_MEM_CLASS_OTHER, typed_props);
         cbm_free(CBM_MEM_CLASS_OTHER, generated_props);

@@ -5595,6 +5595,57 @@ TEST(pipeline_vb6_builtins_locals_and_with_parallel) {
     return check_vb6_builtin(run_vb6_builtin_case(true, 60));
 }
 
+/* An incremental update re-resolves the changed file against the unchanged
+ * files as the index holds them: `Left$(s, 3)` in Caller.bas must not bind
+ * Lib.cls's `Property Get Left()` there either, which the full build refuses
+ * (a built-in written with a type character never names a Property). */
+TEST(pipeline_vb6_builtin_refusal_survives_incremental) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb6inc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/Lib.cls", tmp);
+    ASSERT_EQ(th_write_file(path, VB6B_CLS_HEAD "Attribute VB_Name = \"Lib\"\nOption Explicit\n\n"
+                                                "Public Property Get Left() As Single\n"
+                                                "    Left = 1\n"
+                                                "End Property\n"),
+              0);
+    snprintf(path, sizeof(path), "%s/Caller.bas", tmp);
+    ASSERT_EQ(th_write_file(path, "Attribute VB_Name = \"Caller\"\nOption Explicit\n\n"
+                                  "Public Function Cut(s As String) As String\n"
+                                  "    Cut = Left$(s, 3)\n"
+                                  "End Function\n"),
+              0);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/vb6inc.db", tmp);
+    int edges[2] = {-1, -1};
+    int route = -1;
+    for (int run = 0; run < 2; run++) {
+        if (run == 1) {
+            ASSERT_EQ(th_append_file(path, "' edited\n"), 0);
+        }
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(pipeline);
+        ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+        if (run == 1) {
+            route = (int)cbm_pipeline_incremental_test_last_route();
+        }
+        cbm_store_t *s = cbm_store_open_path(db_path);
+        ASSERT_NOT_NULL(s);
+        edges[run] = vb6p_edges(s, cbm_pipeline_project_name(pipeline), "CALLS", "Cut",
+                                "Caller.bas", "Left", "Lib.cls");
+        cbm_store_close(s);
+        cbm_pipeline_free(pipeline);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(edges[0], 0); /* the full build refuses it */
+    ASSERT_EQ(route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(edges[1], 0); /* and so does the incremental update */
+    PASS();
+}
+
 /* FD1: a method defined in another file than its type must get its
  * DEFINES_METHOD edge on every venue. The sequential definitions pass linked
  * the edge while it was still registering files, so a method whose type lived
@@ -50655,6 +50706,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_vb6_own_class_and_nearest_parallel);
     RUN_TEST(pipeline_vb6_builtins_locals_and_with_sequential);
     RUN_TEST(pipeline_vb6_builtins_locals_and_with_parallel);
+    RUN_TEST(pipeline_vb6_builtin_refusal_survives_incremental);
     RUN_TEST(pipeline_sequential_lsp_lookup_work_grows_linearly);
     RUN_TEST(pipeline_jvm_tail_lookup_work_grows_linearly);
     RUN_TEST(pipeline_needs_engine_lookup_work_grows_linearly);
