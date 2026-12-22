@@ -3852,6 +3852,9 @@ static int posix_published_socket_refresh(cbm_daemon_ipc_listener_t *listener,
     if (!posix_socket_identity_from_stat(&refreshed, &updated.identity)) {
         return -1;
     }
+    /* The touch above changed the socket's stat: the listener follows it
+     * whether or not the marker below is published. */
+    listener->socket_identity = updated.identity;
     dev_t marker_device = 0;
     ino_t marker_inode = 0;
     if (!posix_socket_record_publish(&view, listener->socket_identity_name,
@@ -3860,7 +3863,6 @@ static int posix_published_socket_refresh(cbm_daemon_ipc_listener_t *listener,
         /* The pending record stays: the next start completes it. */
         return -1;
     }
-    listener->socket_identity = updated.identity;
     listener->identity_device = marker_device;
     listener->identity_inode = marker_inode;
     if (!posix_path_unlink_regular_if_matches(listener->dir_fd, listener->socket_pending_name,
