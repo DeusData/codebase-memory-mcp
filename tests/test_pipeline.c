@@ -18439,6 +18439,163 @@ TEST(pipeline_vb_inferred_local_reads_parallel) {
     PASS();
 }
 
+/* A project holding a VB.NET and a VB6 class of one name: a VB.NET receiver
+ * typed Widget never reaches the VB6 Widget.cls (another language), neither
+ * for a call nor for a member read or write, when the VB.NET Widget lacks the
+ * member; the VB6 caller still reaches its own Widget. Other.vb also declares
+ * Caption, so the name pick lands on a VB.NET member and the receiver step,
+ * not the file-name language guard, decides the read and the write. */
+static int vb_assert_vb6_class_not_a_vbnet_target(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mix_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/net", tmp);
+    cbm_mkdir_p(path, 0755);
+    snprintf(path, sizeof(path), "%s/legacy", tmp);
+    cbm_mkdir_p(path, 0755);
+    write_temp_file(tmp, "net/Widget.vb",
+                    "Public Class Widget\n"
+                    "    Public Sub Draw()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Other.vb",
+                    "Public Class Other\n"
+                    "    Public Caption As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Go()\n"
+                    "        Dim w As New Widget()\n"
+                    "        w.Refresh()\n"
+                    "        Dim c = w.Caption\n"
+                    "        w.Caption = \"x\"\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "legacy/Widget.cls",
+                    "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+                    "Attribute VB_Name = \"Widget\"\nOption Explicit\n\n"
+                    "Public Caption As String\n\n"
+                    "Public Sub Refresh()\nEnd Sub\n");
+    write_temp_file(tmp, "legacy/Main.bas",
+                    "Attribute VB_Name = \"Main\"\nOption Explicit\n\n"
+                    "Public Sub Show()\n"
+                    "    Dim w As New Widget\n"
+                    "    w.Refresh\n"
+                    "End Sub\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(
+        vb6p_edges(s, project, "CALLS", "Go", "net/Caller.vb", "Refresh", "legacy/Widget.cls"), 0);
+    int reads =
+        vb6p_edges(s, project, "READS", "Go", "net/Caller.vb", "Caption", "legacy/Widget.cls") +
+        vb6p_edges(s, project, "USAGE", "Go", "net/Caller.vb", "Caption", "legacy/Widget.cls");
+    ASSERT_EQ(reads, 0);
+    ASSERT_EQ(
+        vb6p_edges(s, project, "WRITES", "Go", "net/Caller.vb", "Caption", "legacy/Widget.cls"), 0);
+    /* The VB6 side is untouched. */
+    ASSERT_EQ(
+        vb6p_edges(s, project, "CALLS", "Show", "legacy/Main.bas", "Refresh", "legacy/Widget.cls"),
+        1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_vb6_class_not_a_vbnet_target) {
+    ASSERT_EQ(vb_assert_vb6_class_not_a_vbnet_target(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_vb6_class_not_a_vbnet_target_parallel) {
+    ASSERT_EQ(vb_assert_vb6_class_not_a_vbnet_target(true), 0);
+    PASS();
+}
+
+/* The same rule for any language VB.NET cannot call: a Java class of the
+ * name is no VB.NET target either, while the Java caller keeps its own. */
+static int vb_assert_java_class_not_a_vbnet_target(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mixj_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/net", tmp);
+    cbm_mkdir_p(path, 0755);
+    snprintf(path, sizeof(path), "%s/legacy", tmp);
+    cbm_mkdir_p(path, 0755);
+    write_temp_file(tmp, "net/Widget.vb",
+                    "Public Class Widget\n"
+                    "    Public Sub Draw()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Other.vb",
+                    "Public Class Other\n"
+                    "    Public Caption As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Go()\n"
+                    "        Dim w As New Widget()\n"
+                    "        w.Refresh()\n"
+                    "        Dim c = w.Caption\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "legacy/Widget.java",
+                    "package legacy;\n\n"
+                    "public class Widget {\n"
+                    "    public String Caption;\n"
+                    "    public void Refresh() {}\n"
+                    "}\n");
+    write_temp_file(tmp, "legacy/Main.java",
+                    "package legacy;\n\n"
+                    "public class Main {\n"
+                    "    void show() {\n"
+                    "        Widget w = new Widget();\n"
+                    "        w.Refresh();\n"
+                    "    }\n"
+                    "}\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(
+        vb6p_edges(s, project, "CALLS", "Go", "net/Caller.vb", "Refresh", "legacy/Widget.java"), 0);
+    int reads =
+        vb6p_edges(s, project, "READS", "Go", "net/Caller.vb", "Caption", "legacy/Widget.java") +
+        vb6p_edges(s, project, "USAGE", "Go", "net/Caller.vb", "Caption", "legacy/Widget.java");
+    ASSERT_EQ(reads, 0);
+    ASSERT_EQ(vb6p_edges(s, project, "CALLS", "show", "legacy/Main.java", "Refresh",
+                         "legacy/Widget.java"),
+              1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_java_class_not_a_vbnet_target) {
+    ASSERT_EQ(vb_assert_java_class_not_a_vbnet_target(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_java_class_not_a_vbnet_target_parallel) {
+    ASSERT_EQ(vb_assert_java_class_not_a_vbnet_target(true), 0);
+    PASS();
+}
+
 /* A keyword-escaped enum name is declared and referenced bare:
  * `Errors.FILE_NOT_FOUND` reaches the member of `Enum [Errors]` (review
  * #3402: 47 reads of DDU's Errors enum bound nothing). */
@@ -50593,6 +50750,10 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_untyped_local_shadows_module_global_parallel);
     RUN_TEST(pipeline_vb_inferred_local_reads);
     RUN_TEST(pipeline_vb_inferred_local_reads_parallel);
+    RUN_TEST(pipeline_vb_vb6_class_not_a_vbnet_target);
+    RUN_TEST(pipeline_vb_vb6_class_not_a_vbnet_target_parallel);
+    RUN_TEST(pipeline_vb_java_class_not_a_vbnet_target);
+    RUN_TEST(pipeline_vb_java_class_not_a_vbnet_target_parallel);
     RUN_TEST(pipeline_vb_escaped_enum_binds);
     RUN_TEST(pipeline_vb_escaped_enum_binds_parallel);
     RUN_TEST(pipeline_vb_type_change_declines_repair);

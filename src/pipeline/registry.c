@@ -7281,6 +7281,15 @@ static bool vb_closure_names_leaf(const vb_owner_closure_t *c, const char *leaf)
     return false;
 }
 
+/* Whether candidate `i` of a name bucket is in a language a VB.NET caller can
+ * call. The bucket holds every language: a VB6 Widget.cls is no VB.NET type,
+ * while C# and F# share the .NET family. The same rule as the cross-language
+ * veto (cbm_lang_resolution_compatible), which the typed VB.NET steps run
+ * after, so they apply it to their own candidates. */
+static bool vb_candidate_language_ok(const uint8_t *langs, int i) {
+    return !langs || cbm_lang_resolution_compatible(CBM_LANG_VISUALBASIC, (CBMLanguage)langs[i]);
+}
+
 #define CONF_VB_EXTENSION 0.55
 
 /* A receiver-typed VB call no instance member answered may still name a
@@ -7322,7 +7331,7 @@ static cbm_resolution_t vb_resolve_extension(const cbm_registry_t *r, const qn_a
             continue;
         }
         const char *recv = cbm_ht_get(r->vb_extensions, arr->items[i]);
-        if (!recv) {
+        if (!recv || !vb_candidate_language_ok(langs, i)) {
             continue;
         }
         if (!recv[0]) {
@@ -7428,6 +7437,9 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
         if (label && strcmp(label, "Method") != 0 && strcmp(label, "Function") != 0) {
             continue;
         }
+        if (!vb_candidate_language_ok(langs, i)) {
+            continue;
+        }
         /* The owner is the NEAREST type in the receiver's Inherits chain
          * declaring the member: a nearer Shadows/Overrides member hides
          * every same-named member further up (verified on a 3E-style
@@ -7530,6 +7542,12 @@ bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *g
     if (!candidate_qn || !candidate_qn[0]) {
         return false;
     }
+    /* A candidate in a language VB.NET cannot call (a VB6 module's
+     * variable) is owned by no VB.NET receiver. */
+    if (!cbm_lang_resolution_compatible(CBM_LANG_VISUALBASIC,
+                                        registry_entry_language(r, candidate_qn))) {
+        return false;
+    }
     vb_owner_closure_t closure;
     bool declared_untyped = receiver_type && strcmp(receiver_type, VB_UNTYPED_MARK) == 0;
     if (receiver_type && receiver_type[0] && !declared_untyped) {
@@ -7598,7 +7616,8 @@ cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, con
     int min_depth = -1;
     for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
         const char *label = cbm_registry_label_of(r, arr->items[i]);
-        if (!label || (strcmp(label, "Field") != 0 && strcmp(label, "Variable") != 0)) {
+        if (!label || (strcmp(label, "Field") != 0 && strcmp(label, "Variable") != 0) ||
+            !vb_candidate_language_ok(langs, i)) {
             continue;
         }
         /* The nearest owner wins, as for calls (a nearer Shadows member

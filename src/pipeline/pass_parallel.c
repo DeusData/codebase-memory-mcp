@@ -3979,9 +3979,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * result's vb_call_receivers side array, extract_calls.c): bind the
          * declared owner, or refuse the weak name-only pick — a same-named
          * method of an unrelated class or test double must not answer. MUST
-         * match pass_calls.c. The cross-language veto below leaves the
-         * receiver-aware "vb_receiver_type" strategy standing: its candidate
-         * filter is the VB-owned name bucket, the same shape as same_module. */
+         * match pass_calls.c. The cross-language veto leaves the
+         * receiver-aware "vb_receiver_type" strategy standing: the name bucket
+         * holds every language, so the resolver keeps only candidates a
+         * VB.NET caller can call (cbm_lang_resolution_compatible, the veto's
+         * rule: a VB6 Widget.cls never answers `w.Refresh()`). */
         if (lang == CBM_LANG_VISUALBASIC && vb_receiver_type) {
             if (vb_receiver_type[0]) {
                 cbm_resolution_t typed = cbm_registry_resolve_vb_receiver(
