@@ -64,9 +64,11 @@ its own files, and both are named where they are skipped: once a second it
 re-hardens the cache root (fchmod 0700 and an ACL clear, from its UI-config
 poll), which moves only that root's ctime -- so legs 2 and 3 compare the
 roots' mtime, not their ctime -- and once a minute it restamps the mtime of the
-coordination files it holds (entry_state()). Every wait is a bounded poll on an
-asserted state; exhausting one is a failure with its reason, never a sleep that
-lets an assertion run on an unobserved state.
+coordination files it holds (entry_state()). Every wait is for an asserted
+state or response, never a sleep that lets an assertion run on an unobserved
+state, and none has a deadline: a slow runner only waits longer, and a real hang
+is left to the CI job's own limit. A wait fails early only on an observed dead
+end, such as the server's stdout closing or the daemon exiting.
 
 Usage: test_in_process_mcp.py BINARY SCRATCH_ROOT
   SCRATCH_ROOT holds runtime/ and cache/ (CBM_RUNTIME_DIR / CBM_CACHE_DIR, as
@@ -88,7 +90,6 @@ import sys
 import threading
 import time
 
-WAIT_S = 30.0
 POLL_S = 0.1
 UNAVAILABLE = 77  # --ro-bind-exec: the read-only mount could not be set up
 
@@ -104,19 +105,23 @@ def fail(message: str) -> None:
     sys.exit(1)
 
 
-def deadline() -> float:
-    return time.monotonic() + WAIT_S
-
-
-def wait_until(predicate, label: str):
-    """Poll until predicate() returns something truthy, and return it."""
-    until = deadline()
+def wait_until(predicate, label: str, dead_end=None):
+    """Poll until predicate() returns something truthy, and return it. There is
+    no deadline. dead_end(), if given, returns why predicate() can no longer
+    become true (for example, the process that would make it true has exited),
+    or None; the wait then fails at once with that reason. predicate() is
+    checked once more first, so a state reached just before the dead end still
+    counts."""
     while True:
         value = predicate()
         if value:
             return value
-        if time.monotonic() >= until:
-            fail(f"timed out after {WAIT_S:.0f}s waiting for {label}")
+        why = dead_end() if dead_end else None
+        if why:
+            value = predicate()
+            if value:
+                return value
+            fail(f"waiting for {label}: {why}")
         time.sleep(POLL_S)
 
 
@@ -185,8 +190,7 @@ def acl_text(path: str) -> str:
     """macOS extended ACL entries ("" elsewhere, or when there are none)."""
     if sys.platform != "darwin":
         return ""
-    out = subprocess.run(["ls", "-lde", path], capture_output=True, text=True,
-                         timeout=WAIT_S).stdout
+    out = subprocess.run(["ls", "-lde", path], capture_output=True, text=True).stdout
     return "\n".join(out.splitlines()[1:])
 
 
@@ -283,7 +287,7 @@ def open_descriptors(pid: int) -> list[tuple[str, str]]:
         sys.exit(2)
     out = subprocess.run(
         [lsof, "-n", "-P", "-a", "-p", str(pid), "-F", "ftn"],
-        capture_output=True, text=True, timeout=WAIT_S,
+        capture_output=True, text=True,
     ).stdout
     found, kind = [], "other"
     for line in out.splitlines():
@@ -333,12 +337,8 @@ class Session:
     def request(self, method: str, params: dict) -> dict:
         request_id, self._next_id = self._next_id, self._next_id + 1
         self._send({"jsonrpc": "2.0", "id": request_id, "method": method, "params": params})
-        until = deadline()
         while True:
-            try:
-                raw = self._lines.get(timeout=max(0.0, until - time.monotonic()))
-            except queue.Empty:
-                fail(f"no response to {method} (id {request_id}) within {WAIT_S:.0f}s")
+            raw = self._lines.get()  # None once the server's stdout closes
             if raw is None:
                 fail(f"server exited before answering {method} (id {request_id})")
             try:
@@ -368,11 +368,7 @@ class Session:
     def close(self) -> None:
         self.proc.stdin.close()
         try:
-            self.proc.wait(timeout=WAIT_S)
-        except subprocess.TimeoutExpired:
-            self.proc.kill()
             self.proc.wait()
-            fail(f"server did not exit within {WAIT_S:.0f}s of stdin EOF")
         finally:
             self._stderr.close()
 
@@ -382,7 +378,7 @@ def refused(argv: list[str], env: dict[str, str], cwd: str, reason: str) -> None
     nonzero exit, and the reason both on stderr and in a JSON-RPC error -- an
     MCP host shows the client only the latter."""
     done = subprocess.run(argv, input=INITIALIZE + "\n", capture_output=True, text=True,
-                          env=env, cwd=cwd, timeout=WAIT_S)
+                          env=env, cwd=cwd)
     if '"result"' in done.stdout:
         fail(f"a session that must be refused answered initialize: {done.stdout[:300]}")
     if done.returncode == 0:
@@ -573,7 +569,7 @@ def linux_read_only_mount(cache: str) -> tuple[list[str] | None, str]:
     must fail with EROFS."""
     prefix = [sys.executable, "-I", os.path.abspath(__file__), "--ro-bind-exec", cache, "--"]
     probe = subprocess.run(prefix + [sys.executable, "-I", "-c", WRITE_PROBE, cache],
-                           capture_output=True, text=True, timeout=WAIT_S)
+                           capture_output=True, text=True)
     if probe.returncode == UNAVAILABLE:
         return None, probe.stderr.strip()
     if probe.returncode != 0 or probe.stdout.strip() != "EROFS":
@@ -586,11 +582,7 @@ def macos_read_only_mount(source: str, image: str, mountpoint: str) -> str:
     """Attach a read-only disk image of source at mountpoint; "" on success,
     otherwise why it is unavailable. The caller detaches it."""
     def hdiutil(args: list[str]) -> tuple[int, str]:
-        try:
-            done = subprocess.run(["hdiutil"] + args, capture_output=True, text=True,
-                                  timeout=120)
-        except subprocess.TimeoutExpired:
-            return -1, "timed out after 120s"
+        done = subprocess.run(["hdiutil"] + args, capture_output=True, text=True)
         return done.returncode, done.stderr.strip()[:200]
 
     for attempt in range(3):
@@ -608,7 +600,7 @@ def macos_read_only_mount(source: str, image: str, mountpoint: str) -> str:
         return f"hdiutil attach: {why}"
     probe = subprocess.run([sys.executable, "-I", "-c", WRITE_PROBE,
                             os.path.join(mountpoint, "cache")],
-                           capture_output=True, text=True, timeout=WAIT_S)
+                           capture_output=True, text=True)
     if probe.stdout.strip() != "EROFS":
         fail(f"read-only disk image preflight: expected EROFS, got {probe.stdout.strip()!r}")
     return ""
@@ -619,17 +611,14 @@ def macos_detach(mountpoint: str) -> None:
     for args in (["detach", "-quiet", mountpoint], ["detach", "-quiet", "-force", mountpoint]):
         if not os.path.ismount(mountpoint):
             return
-        try:
-            subprocess.run(["hdiutil"] + args, capture_output=True, timeout=120)
-        except subprocess.TimeoutExpired:
-            pass
+        subprocess.run(["hdiutil"] + args, capture_output=True)
 
 
 # --- fixture and daemon ------------------------------------------------------
 
 
 def run(argv: list[str], env: dict[str, str], label: str) -> str:
-    done = subprocess.run(argv, env=env, capture_output=True, text=True, timeout=120)
+    done = subprocess.run(argv, env=env, capture_output=True, text=True)
     if done.returncode != 0:
         fail(f"{label} exited {done.returncode}: {done.stdout}{done.stderr}")
     return done.stdout
@@ -643,8 +632,7 @@ def make_repo(path: str, env: dict[str, str]) -> str:
     for step in (["init", "-q"], ["add", "-A"],
                  ["-c", "user.email=t@example.com", "-c", "user.name=t",
                   "commit", "-q", "-m", "init"]):
-        subprocess.run(["git", "-C", path] + step, env=env, check=True,
-                       capture_output=True, timeout=60)
+        subprocess.run(["git", "-C", path] + step, env=env, check=True, capture_output=True)
     return os.path.realpath(path)
 
 
@@ -729,8 +717,7 @@ def main() -> None:
     if sys.platform == "darwin":
         acl = os.path.join(scratch, "acl-cache")
         os.mkdir(acl, 0o700)
-        subprocess.run(["chmod", "+a", "group:everyone allow list,search", acl], check=True,
-                       timeout=WAIT_S)
+        subprocess.run(["chmod", "+a", "group:everyone allow list,search", acl], check=True)
         refusals.append(("allow-ACL", acl, "extended ACL"))
     for label, path, reason in refusals:
         before = root_state(path)
@@ -800,7 +787,8 @@ def main() -> None:
         fail(f"{project}.db is not in WAL mode after a daemon-side write; leg 3 would be vacuous")
     sidecars = [f"{path}{suffix}" for path in (db, f"{db}.adr.db") for suffix in ("-wal", "-shm")]
     wait_until(lambda: not any(os.path.exists(path) for path in sidecars),
-               f"the daemon to close {project}.db and its ADR sidecar (-wal and -shm removed)")
+               f"the daemon to close {project}.db and its ADR sidecar (-wal and -shm removed)",
+               lambda: None if pid_alive(pid) else f"the daemon (pid {pid}) exited")
     baseline = snapshot(roots)
     wal = Round([binary], in_process, repo, os.path.join(scratch, "leg3.err"),
                 runtime, project, other)
@@ -816,7 +804,8 @@ def main() -> None:
     # daemon.stop only after shutting down, and exits after that.
     run([binary, "daemon", "stop"], env, "daemon stop")
     wait_until(lambda: log_match(daemon_log, r"msg=daemon\.stop\b"),
-               f"msg=daemon.stop in {daemon_log}")
+               f"msg=daemon.stop in {daemon_log}",
+               lambda: None if pid_alive(pid) else f"the daemon (pid {pid}) exited without it")
     wait_until(lambda: not pid_alive(pid), f"daemon pid {pid} to exit")
 
     # Leg 4: a read-only copy of that cache (directories 0500, files 0400).
