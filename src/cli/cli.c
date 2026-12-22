@@ -2943,10 +2943,32 @@ static char *cbm_json_mcp_render_command_value(const char *binary_path,
     return json;
 }
 
-static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config_path,
-                                     const char *const *object_path, size_t path_len,
-                                     cbm_json_mcp_schema_t schema, const char *entry_name,
-                                     const char *argument) {
+/* What a path chooser decided for one snapshot. */
+typedef enum {
+    /* Upsert on the (possibly redirected) path as usual. */
+    CBM_JSON_MCP_PATH_WRITE = 0,
+    /* As usual, but an exact entry already naming this binary stays exactly
+     * as written there instead of being rewritten in our canonical form. */
+    CBM_JSON_MCP_PATH_KEEP_CURRENT,
+    /* Another entry is the one the client uses: where the upsert would refuse
+     * a foreign entry, write nothing and succeed. */
+    CBM_JSON_MCP_PATH_YIELD,
+} cbm_json_mcp_path_choice_t;
+
+/* For a client whose MCP envelope depends on what the config already holds:
+ * called once with the snapshot the upsert reads (never for a missing file),
+ * it may redirect the entry to another object path. The upsert then runs on
+ * that same snapshot, so the choice and the write see one document. */
+typedef cbm_json_mcp_path_choice_t (*cbm_json_mcp_path_chooser_t)(
+    const char *document, size_t document_length, const char *binary_path,
+    const char *const **object_path_io, size_t *path_len_io, void *context);
+
+static int cbm_upsert_json_named_mcp_chosen(const char *binary_path, const char *config_path,
+                                            const char *const *object_path, size_t path_len,
+                                            cbm_json_mcp_schema_t schema, const char *entry_name,
+                                            const char *argument,
+                                            cbm_json_mcp_path_chooser_t choose_path,
+                                            void *choose_context) {
     if (!binary_path || !config_path || !object_path || !entry_name || !entry_name[0]) {
         return CLI_ERR;
     }
@@ -2956,11 +2978,21 @@ static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config
     if (read_result < 0) {
         return CLI_ERR;
     }
+    cbm_json_mcp_path_choice_t path_choice = CBM_JSON_MCP_PATH_WRITE;
+    if (read_result == 0 && choose_path) {
+        path_choice = choose_path(document, document_length, binary_path, &object_path, &path_len,
+                                  choose_context);
+    }
     if (read_result == 0) {
         char *command = NULL;
         int ownership = cbm_json_mcp_snapshot_ownership(
             document, document_length, object_path, path_len, schema, entry_name, argument,
             binary_path, g_previous_managed_mcp_command, &command);
+        bool current_exact = path_choice == CBM_JSON_MCP_PATH_KEEP_CURRENT &&
+                             ownership == CBM_JSON_LIKE_OBJECT_MATCH && command &&
+                             cbm_json_mcp_paths_equal(command, binary_path);
+        bool yield =
+            path_choice == CBM_JSON_MCP_PATH_YIELD && ownership == CBM_JSON_LIKE_OBJECT_MISMATCH;
         /* An entry that already says what we would say, but carries extra keys
          * the client added, is ALREADY SATISFIED. Return success without
          * touching the file.
@@ -2976,14 +3008,17 @@ static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config
          * UI hit `op=mcp_install` failure. Confirmed on Linux and Windows with
          * two independent configs. Merging our fields into an annotated entry
          * while preserving the rest is the fuller fix and is tracked there;
-         * this makes the common case work without risking anyone's config. */
-        if (ownership == CBM_JSON_LIKE_OBJECT_MATCH_WITH_EXTRAS) {
+         * this makes the common case work without risking anyone's config.
+         * An exact entry already naming this binary is satisfied the same way
+         * when the chooser asked to keep it as written (its layout, comments),
+         * and so is a foreign entry when the chooser yielded to another one. */
+        if (ownership == CBM_JSON_LIKE_OBJECT_MATCH_WITH_EXTRAS || current_exact || yield) {
             /* Owned via the PREVIOUS managed binary during a relocating
              * update: the annotated entry still names the old location, and a
              * wholesale rewrite would drop the client's keys — repair only the
              * command member (#1630's deferred field-merge). An entry already
              * naming the current binary needs nothing. */
-            bool via_previous = command && g_previous_managed_mcp_command &&
+            bool via_previous = !yield && command && g_previous_managed_mcp_command &&
                                 strcmp(command, g_previous_managed_mcp_command) == 0 &&
                                 strcmp(command, binary_path) != 0;
             if (!via_previous) {
@@ -3047,6 +3082,14 @@ static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config
     return edit_result == 0 ? CLI_OK : CLI_ERR;
 }
 
+static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config_path,
+                                     const char *const *object_path, size_t path_len,
+                                     cbm_json_mcp_schema_t schema, const char *entry_name,
+                                     const char *argument) {
+    return cbm_upsert_json_named_mcp_chosen(binary_path, config_path, object_path, path_len, schema,
+                                            entry_name, argument, NULL, NULL);
+}
+
 static int cbm_upsert_json_mcp(const char *binary_path, const char *config_path,
                                const char *const *object_path, size_t path_len,
                                cbm_json_mcp_schema_t schema) {
@@ -3054,10 +3097,13 @@ static int cbm_upsert_json_mcp(const char *binary_path, const char *config_path,
                                      CBM_DEFAULT_MCP_SERVER_NAME, NULL);
 }
 
-static int cbm_remove_json_named_mcp(const char *config_path, const char *const *object_path,
-                                     size_t path_len, cbm_json_mcp_schema_t schema,
-                                     const char *entry_name, const char *argument,
-                                     const char *expected_binary) {
+/* include_stale also removes our exact shape whose command is a conclusively
+ * missing Windows path (CBM_JSON_MCP_OWNERSHIP_STALE): the entry upsert would
+ * repair in place. Only a caller whose live copy sits elsewhere asks for it. */
+static int cbm_remove_json_named_mcp_ex(const char *config_path, const char *const *object_path,
+                                        size_t path_len, cbm_json_mcp_schema_t schema,
+                                        const char *entry_name, const char *argument,
+                                        const char *expected_binary, bool include_stale) {
     if (!config_path || !object_path || !entry_name || !entry_name[0]) {
         return CLI_ERR;
     }
@@ -3075,12 +3121,13 @@ static int cbm_remove_json_named_mcp(const char *config_path, const char *const 
     int ownership =
         cbm_json_mcp_snapshot_ownership(document, document_length, object_path, path_len, schema,
                                         entry_name, argument, expected_binary, NULL, NULL);
+    bool remove_stale = include_stale && ownership == CBM_JSON_MCP_OWNERSHIP_STALE;
     if (ownership == CBM_JSON_LIKE_OBJECT_MISSING || ownership == CBM_JSON_LIKE_OBJECT_MISMATCH ||
-        ownership == CBM_JSON_MCP_OWNERSHIP_STALE) {
+        (ownership == CBM_JSON_MCP_OWNERSHIP_STALE && !remove_stale)) {
         free(document);
         return CLI_OK;
     }
-    if (ownership != CBM_JSON_LIKE_OBJECT_MATCH) {
+    if (ownership != CBM_JSON_LIKE_OBJECT_MATCH && !remove_stale) {
         free(document);
         return CLI_ERR;
     }
@@ -3088,6 +3135,14 @@ static int cbm_remove_json_named_mcp(const char *config_path, const char *const 
         config_path, object_path, path_len, entry_name, document, document_length);
     free(document);
     return edit_result == 0 ? CLI_OK : CLI_ERR;
+}
+
+static int cbm_remove_json_named_mcp(const char *config_path, const char *const *object_path,
+                                     size_t path_len, cbm_json_mcp_schema_t schema,
+                                     const char *entry_name, const char *argument,
+                                     const char *expected_binary) {
+    return cbm_remove_json_named_mcp_ex(config_path, object_path, path_len, schema, entry_name,
+                                        argument, expected_binary, false);
 }
 
 static int cbm_remove_json_mcp(const char *config_path, const char *const *object_path,
@@ -4791,19 +4846,135 @@ int cbm_remove_codex_hooks(const char *config_path) {
 
 /* ── OpenCode MCP config (JSON with "mcp" key) ───────────────── */
 
+/* OpenCode reads a server from the top-level `mcp.<name>` every release
+ * understands and from `mcp.servers.<name>`, which newer releases prefer and
+ * which wins when both name the same server. Releases before 1.18.24 reject a
+ * whole config that contains `mcp.servers`, so we never introduce it. An entry
+ * of ours already under `mcp.servers` (the stale entry #3307 reports) is the
+ * one we manage there; the user's own entry there is the live one, so a
+ * top-level entry we would refuse is left alone; in every other case install
+ * is the plain top-level upsert. */
+static const char *const cbm_opencode_mcp_top_path[] = {"mcp"};
+static const char *const cbm_opencode_mcp_servers_path[] = {"mcp", "servers"};
+static const char *const cbm_opencode_mcp_servers_entry_path[] = {"mcp", "servers",
+                                                                  CBM_DEFAULT_MCP_SERVER_NAME};
+
+typedef struct {
+    bool servers;           /* our entry was found, and handled, under mcp.servers */
+    bool kept_user_servers; /* the user's own mcp.servers entry is the live one */
+} cbm_opencode_mcp_choice_t;
+
+static bool cbm_opencode_mcp_owned(int ownership) {
+    return ownership == CBM_JSON_LIKE_OBJECT_MATCH ||
+           ownership == CBM_JSON_LIKE_OBJECT_MATCH_WITH_EXTRAS ||
+           ownership == CBM_JSON_MCP_OWNERSHIP_STALE ||
+           ownership == CBM_JSON_MCP_OWNERSHIP_EXTRAS_STALE;
+}
+
+static cbm_json_mcp_path_choice_t cbm_opencode_mcp_choose_path(const char *document,
+                                                               size_t document_length,
+                                                               const char *binary_path,
+                                                               const char *const **object_path_io,
+                                                               size_t *path_len_io, void *context) {
+    cbm_opencode_mcp_choice_t *choice = context;
+    /* Ours: exact (this binary, the bare name, or the binary an update
+     * replaces), annotated, or command-stale by the #1630 classification. */
+    int in_servers = cbm_json_mcp_snapshot_ownership(
+        document, document_length, cbm_opencode_mcp_servers_path, 2U, CBM_JSON_MCP_LOCAL_ARRAY,
+        CBM_DEFAULT_MCP_SERVER_NAME, NULL, binary_path, g_previous_managed_mcp_command, NULL);
+    if (cbm_opencode_mcp_owned(in_servers)) {
+        *object_path_io = cbm_opencode_mcp_servers_path;
+        *path_len_io = 2U;
+        choice->servers = true;
+        return CBM_JSON_MCP_PATH_KEEP_CURRENT;
+    }
+    /* Any other object under our name in mcp.servers is the user's own entry
+     * (a wrapper script, for example), and it is the one OpenCode runs, so the
+     * top level has no effect: a top-level entry the upsert would refuse is
+     * left alone instead of failing the install. No entry under our name, or
+     * a `servers` or `mcp` that is not an object, keeps the plain top-level
+     * upsert, refusals included. */
+    if (cbm_json_like_object_at_path(document, document_length, cbm_opencode_mcp_servers_entry_path,
+                                     3U) != CBM_JSON_LIKE_OBJECT_MATCH) {
+        return CBM_JSON_MCP_PATH_WRITE;
+    }
+    choice->kept_user_servers = true;
+    int top = cbm_json_mcp_snapshot_ownership(
+        document, document_length, cbm_opencode_mcp_top_path, 1U, CBM_JSON_MCP_LOCAL_ARRAY,
+        CBM_DEFAULT_MCP_SERVER_NAME, NULL, binary_path, g_previous_managed_mcp_command, NULL);
+    return top == CBM_JSON_LIKE_OBJECT_MISMATCH ? CBM_JSON_MCP_PATH_YIELD : CBM_JSON_MCP_PATH_WRITE;
+}
+
 int cbm_upsert_opencode_mcp(const char *binary_path, const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_upsert_json_mcp(binary_path, config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY);
+    cbm_opencode_mcp_choice_t choice = {.servers = false, .kept_user_servers = false};
+    int result = cbm_upsert_json_named_mcp_chosen(
+        binary_path, config_path, cbm_opencode_mcp_top_path, 1U, CBM_JSON_MCP_LOCAL_ARRAY,
+        CBM_DEFAULT_MCP_SERVER_NAME, NULL, cbm_opencode_mcp_choose_path, &choice);
+    if (result == CLI_OK && choice.kept_user_servers) {
+        /* It may also be a stale entry whose old path we cannot recognise as
+         * ours, so success must not be silent about which entry is live. */
+        (void)fprintf(stderr, "  note: OpenCode uses the mcp.servers entry for codebase-memory-mcp "
+                              "that is already in this config. It was left as it is; check its "
+                              "command if the server does not start.\n");
+    }
+    if (result != CLI_OK || !choice.servers) {
+        return result;
+    }
+    /* The live entry is the one under mcp.servers, so our own top-level copy
+     * is a shadowed duplicate. Remove it only while it is an exact copy (this
+     * binary, the bare name, the binary an update replaces, or that shape
+     * naming a dead Windows path); a foreign, annotated or disabled entry is
+     * never touched, and a failed removal never fails the activation. */
+    (void)cbm_remove_json_named_mcp_ex(config_path, cbm_opencode_mcp_top_path, 1U,
+                                       CBM_JSON_MCP_LOCAL_ARRAY, CBM_DEFAULT_MCP_SERVER_NAME, NULL,
+                                       binary_path, true);
+    if (g_previous_managed_mcp_command && g_previous_managed_mcp_command[0] &&
+        strcmp(g_previous_managed_mcp_command, binary_path) != 0) {
+        (void)cbm_remove_json_named_mcp_ex(config_path, cbm_opencode_mcp_top_path, 1U,
+                                           CBM_JSON_MCP_LOCAL_ARRAY, CBM_DEFAULT_MCP_SERVER_NAME,
+                                           NULL, g_previous_managed_mcp_command, true);
+    }
+    return CLI_OK;
+}
+
+#ifdef CBM_CLI_ENABLE_TEST_API
+int cbm_upsert_opencode_mcp_with_previous_for_testing(const char *binary_path,
+                                                      const char *previous_binary_path,
+                                                      const char *config_path) {
+    const char *saved = g_previous_managed_mcp_command;
+    g_previous_managed_mcp_command = previous_binary_path;
+    int result = cbm_upsert_opencode_mcp(binary_path, config_path);
+    g_previous_managed_mcp_command = saved;
+    return result;
+}
+
+/* The top-level-only upsert, exactly as cbm_upsert_opencode_mcp was before
+ * #3307: the oracle the envelope tests compare byte for byte against. */
+int cbm_upsert_opencode_mcp_top_level_only_for_testing(const char *binary_path,
+                                                       const char *config_path) {
+    return cbm_upsert_json_mcp(binary_path, config_path, cbm_opencode_mcp_top_path, 1U,
+                               CBM_JSON_MCP_LOCAL_ARRAY);
+}
+#endif
+
+/* Uninstall removes our exact copy from both places. An annotated entry of
+ * ours is kept and reported (CLI_ERR) wherever it sits: under mcp.servers too,
+ * where nothing used to be removed and the result was 0, by the same rule the
+ * top-level entry has always followed. */
+static int cbm_remove_opencode_mcp_both(const char *config_path, const char *binary_path) {
+    int servers = cbm_remove_json_mcp(config_path, cbm_opencode_mcp_servers_path, 2U,
+                                      CBM_JSON_MCP_LOCAL_ARRAY, binary_path);
+    int top = cbm_remove_json_mcp(config_path, cbm_opencode_mcp_top_path, 1U,
+                                  CBM_JSON_MCP_LOCAL_ARRAY, binary_path);
+    return servers == CLI_OK && top == CLI_OK ? CLI_OK : CLI_ERR;
 }
 
 int cbm_remove_opencode_mcp(const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_remove_json_mcp(config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY, NULL);
+    return cbm_remove_opencode_mcp_both(config_path, NULL);
 }
 
 int cbm_remove_opencode_mcp_owned(const char *binary_path, const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_remove_json_mcp(config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY, binary_path);
+    return cbm_remove_opencode_mcp_both(config_path, binary_path);
 }
 
 static int cbm_upsert_kilo_mcp(const char *binary_path, const char *config_path) {
@@ -8209,14 +8380,18 @@ cbm_config_t *cbm_config_open(const char *cache_dir) {
         return NULL;
     }
 
-    char dbpath[CLI_BUF_1K];
-    snprintf(dbpath, sizeof(dbpath), "%s/" CBM_CONFIG_DB_FILENAME, cache_dir);
+    char dbpath[4096];
+    int dbpath_length = snprintf(dbpath, sizeof(dbpath), "%s/" CBM_CONFIG_DB_FILENAME, cache_dir);
+    if (dbpath_length < 0 || (size_t)dbpath_length >= sizeof(dbpath)) {
+        return NULL;
+    }
 
     /* Ensure directory exists */
     mkdirp(cache_dir, DIR_PERMS);
 
     sqlite3 *db = NULL;
-    if (sqlite3_open(dbpath, &db) != SQLITE_OK) {
+    if (cbm_runtime_settings_open_db(dbpath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) !=
+        SQLITE_OK) {
         if (db) {
             sqlite3_close(db);
         }
