@@ -5206,7 +5206,7 @@ typedef struct {
     int designer;    /* Cool.ctl's Module -[USAGE]-> class Cool (`Begin ... Cool`) */
     int near_ax;     /* ax Cool -[INHERITS]-> ax/Builds/ISubclass.cls */
     int near_std;    /* std Cool -[INHERITS]-> std/Builds/ISubclass.cls */
-    int far;         /* either Cool -[INHERITS]-> the other tree's ISubclass */
+    int other_tree;  /* either Cool -[INHERITS]-> the other tree's ISubclass */
     int import_std;  /* std Cool.ctl -[IMPORTS]-> std/Builds/ISubclass.cls */
     int import_proc; /* std Cool.ctl -[IMPORTS]-> Helper.cls's ISubclass procedure */
     int field_hint;  /* Main.Go's CALLS with strategy field_type_hint */
@@ -5282,10 +5282,10 @@ static Vb6OwnObservation run_vb6_own_case(bool parallel, int pad) {
                                    "ISubclass", "ax/Builds/ISubclass.cls");
             o.near_std = vb6p_edges(s, project, "INHERITS", "Cool", "std/Builds/Cool/Cool.ctl",
                                     "ISubclass", "std/Builds/ISubclass.cls");
-            o.far = vb6p_edges(s, project, "INHERITS", "Cool", "ax/Builds/Cool/Cool.ctl",
-                               "ISubclass", "std/Builds/ISubclass.cls") +
-                    vb6p_edges(s, project, "INHERITS", "Cool", "std/Builds/Cool/Cool.ctl",
-                               "ISubclass", "ax/Builds/ISubclass.cls");
+            o.other_tree = vb6p_edges(s, project, "INHERITS", "Cool", "ax/Builds/Cool/Cool.ctl",
+                                      "ISubclass", "std/Builds/ISubclass.cls") +
+                           vb6p_edges(s, project, "INHERITS", "Cool", "std/Builds/Cool/Cool.ctl",
+                                      "ISubclass", "ax/Builds/ISubclass.cls");
             o.import_std = vb6p_edges(s, project, "IMPORTS", "Cool.ctl", "std/Builds/Cool/Cool.ctl",
                                       "ISubclass", "std/Builds/ISubclass.cls");
             o.import_proc =
@@ -5314,7 +5314,7 @@ static int check_vb6_own(Vb6OwnObservation o) {
     ASSERT_EQ(o.designer, 0);
     ASSERT_GTE(o.near_ax, 1);
     ASSERT_GTE(o.near_std, 1);
-    ASSERT_EQ(o.far, 0);
+    ASSERT_EQ(o.other_tree, 0);
     ASSERT_GTE(o.import_std, 1);
     ASSERT_EQ(o.import_proc, 0);
     ASSERT_EQ(o.field_hint, 0);
