@@ -2571,6 +2571,11 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
             def_modules[fi]) {
             bs.py_ix = &py_ix;
         }
+        /* Bases, fields and declared types below resolve names of this file
+         * (cbm_registry_caller_file_begin); the probe path has no context. */
+        if (ctx) {
+            cbm_registry_caller_file_begin(ctx->gbuf, files[fi].rel_path);
+        }
         for (int di = 0; di < fr->defs.count; di++) {
             const CBMDefinition *src = &fr->defs.items[di];
             if (pxc_build_lsp_def(arena, src, def_modules[fi], namespace_name, files[fi].language,
@@ -2621,6 +2626,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
             cbm_type_scope_file_end(ts_file);
             cbm_arena_destroy(&scope_scratch);
         }
+        cbm_registry_caller_file_end();
         /* JVM defs take the namespace form their registries key (the fold
          * and the attach above read their graph QNs), and their identities
          * with them. */

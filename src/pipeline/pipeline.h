@@ -383,6 +383,20 @@ bool cbm_node_props_generated(const char *properties_json);
  * MENTIONS edge). */
 void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label);
 
+/* Record that the file `rel_path` of `project`, in `lang`, made the registered
+ * definition `qualified_name`, when that file's stem is `index`
+ * (cbm_fqn_path_stem): its definitions are named under the directory, which
+ * sibling files and deeper index files' members share, so the same-module
+ * lookup under that scope accepts only what an index file with that very
+ * scope (cbm_pipeline_fqn_symbol_prefix_len) made in the caller's language.
+ * Every other file: nothing recorded. Called once per registered definition
+ * by the definitions pass and the parallel registration. The incremental seed
+ * records none: an answer under an index scope stands only on a node in the
+ * calling file (cbm_registry_caller_file_begin), and every file an incremental
+ * run resolves is re-parsed, so its own definitions are recorded here afresh. */
+void cbm_registry_note_stem_owner(cbm_registry_t *r, const char *qualified_name,
+                                  const char *project, const char *rel_path, CBMLanguage lang);
+
 /* True when a definition's extra_props carry CBM_PROP_TYPED_ONLY set to
  * CBM_TYPED_ONLY_TRUE. Pure. */
 bool cbm_def_props_typed_only(const char *const *extra_props);
@@ -471,6 +485,21 @@ void cbm_registry_import_map_cache_end(void);
  * same names ("Get", "Add", "New", etc) appear hundreds of times. */
 void cbm_registry_resolve_cache_begin(int estimated_capacity);
 void cbm_registry_resolve_cache_end(void);
+
+/* The file whose names this thread resolves now (`rel_path`, as the graph's
+ * nodes carry it) and the graph its targets live in. A same-module answer taken
+ * under an index file's directory scope stands only when its node lies in this
+ * very file; one that lands on another file's node (a sibling's Module, the
+ * other same-stem file's definition of the shared QN) is dropped, and the
+ * chain answers as it does without that step. Without a declaration only the
+ * index-owner record decides (cbm_registry_note_stem_owner): the pipeline
+ * declares every file it resolves: calls, usages, throws, reads/writes,
+ * semantic edges and the cross-LSP collection on every route, and FastAPI
+ * Depends where it runs (the full sequential and parallel builds); direct
+ * registry use need not. Per thread, per file; `_end` clears it. Both
+ * pointers are borrowed until `_end`. */
+void cbm_registry_caller_file_begin(const cbm_gbuf_t *gbuf, const char *rel_path);
+void cbm_registry_caller_file_end(void);
 
 /* Check if a qualified name exists in the registry. */
 bool cbm_registry_exists(const cbm_registry_t *r, const char *qn);

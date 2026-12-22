@@ -430,6 +430,24 @@ static inline bool cbm_pipeline_node_is_dir_container(const cbm_gbuf_node_t *nod
            (strcmp(node->label, "Folder") == 0 || strcmp(node->label, "Project") == 0);
 }
 
+/* True when the node an enclosing QN found for a reference in the index file
+ * `rel` is ANOTHER file's Module node. An index file's definitions are named
+ * under its directory (index.html's `const app = () => ...` is `dir.app`), so
+ * one can carry the module QN of a sibling file (app.py's `dir.app`), and the
+ * lookup lands on that file's Module. Source-node finders treat such a hit as
+ * a miss and fall back to the caller's own File node. Other files are not
+ * judged (their answer stays as before). */
+static inline bool cbm_pipeline_node_is_foreign_module(const cbm_gbuf_node_t *node,
+                                                       const char *rel) {
+    if (!node || !node->label || strcmp(node->label, "Module") != 0 || !node->file_path || !rel ||
+        strcmp(node->file_path, rel) == 0) {
+        return false;
+    }
+    const char *stem = NULL;
+    size_t len = cbm_fqn_path_stem(rel, &stem);
+    return cbm_fqn_stem_left_out(stem, len) && stem[0] != '_'; /* index, not __init__ */
+}
+
 /* Time unit conversions */
 #define CBM_NS_PER_SEC 1000000000LL
 #define CBM_US_PER_SEC 1000000LL
@@ -2111,8 +2129,19 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      whether a C, C++ or CUDA file needs the cross-file run
  *      (pass_parallel.c). An index built before holds the old edges for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  31: a name an index file (index.ts, index.svelte, index.php, index.py,
+ *      ...) uses without a receiver binds that file's own definition: the
+ *      same-module lookup also searches the scope those definitions are
+ *      named under (the directory) and takes only what that index file made,
+ *      in the caller's language, on a node in that very file; a reference in
+ *      an index file is never sourced from another file's Module node whose
+ *      QN one of its definitions shares (helpers.c, fqn.c, registry.c,
+ *      pass_calls.c, pass_usages.c, pass_semantic.c, pass_parallel.c,
+ *      pass_definitions.c, pass_lsp_cross.c, pipeline_incremental.c). An
+ *      index built before holds the old targets and sources for its
+ *      unchanged index files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 30 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 31 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -1416,7 +1416,10 @@ static bool incr_label_is_registry_symbol(const char *label) {
  * incremental re-resolve picks the same nodes a full reindex would -- including
  * a Python function's locals, which cbm_registry_add_lang keeps out of the
  * short-name index there too (nodes load ORDER BY id and a file's defs are
- * inserted parent first, so the enclosing function is seeded before its locals). */
+ * inserted parent first, so the enclosing function is seeded before its locals).
+ * One exception: no index-owner record (cbm_registry_note_stem_owner). Only
+ * the calling file's own definitions can stand under an index scope, and the
+ * incremental run re-parses every file it resolves. */
 /* Each symbol is seeded with its file's DETECTED language, exactly what the
  * full index recorded (pass_definitions.c / pass_parallel.c), so the cross-
  * language veto judges an incremental re-resolve the same way. Stored nodes carry no
