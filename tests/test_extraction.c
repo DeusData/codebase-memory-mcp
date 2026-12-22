@@ -5078,6 +5078,68 @@ TEST(ocaml_function) {
     PASS();
 }
 
+/* A function inside `module M = struct ... end` is scoped by M: two modules in
+ * one file may each define `create` without the second overwriting the first,
+ * and a call inside M.create is attributed to the M.create node. */
+/* `let rec` lets a binding see itself: its definition carries
+ * CBM_PROP_OCAML_REC (the whole `let rec ... and ...` group is one definition,
+ * named by its first binding); a plain `let` carries no extra property. */
+TEST(ocaml_let_rec_marks_definition) {
+    CBMFileResult *r = extract("let rec fact n = if n = 0 then 1 else n * fact (n - 1)\n"
+                               "let twice x = x + x\n"
+                               "let rec even n = n = 0 || odd (n - 1)\n"
+                               "and odd n = n <> 0 && even (n - 1)\n",
+                               CBM_LANG_OCAML, "t", "m.ml");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *fact = find_def_in_module(r, "fact");
+    const CBMDefinition *twice = find_def_in_module(r, "twice");
+    const CBMDefinition *even = find_def_in_module(r, "even");
+    ASSERT_NOT_NULL(fact);
+    ASSERT_NOT_NULL(twice);
+    ASSERT_NOT_NULL(even);
+    ASSERT_NOT_NULL(fact->extra_props);
+    ASSERT_STR_EQ(fact->extra_props[0], CBM_PROP_OCAML_REC);
+    ASSERT_STR_EQ(fact->extra_props[1], CBM_OCAML_REC_TRUE);
+    ASSERT_NULL(fact->extra_props[2]);
+    ASSERT_NULL(twice->extra_props);
+    ASSERT_NOT_NULL(even->extra_props);
+    ASSERT_STR_EQ(even->extra_props[0], CBM_PROP_OCAML_REC);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(ocaml_module_scope) {
+    CBMFileResult *r = extract("let helper x = x + 1\n"
+                               "module A = struct\n"
+                               "  let create x = helper x\n"
+                               "end\n"
+                               "module B = struct\n"
+                               "  let create x = helper (x * 2)\n"
+                               "  module Inner = struct\n"
+                               "    let create () = 0\n"
+                               "  end\n"
+                               "end\n",
+                               CBM_LANG_OCAML, "t", "types.ml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_NOT_NULL(find_def_in_module(r, "helper"));
+    ASSERT_NOT_NULL(find_def_in_module(r, "A.create"));
+    const CBMDefinition *b = find_def_in_module(r, "B.create");
+    ASSERT_NOT_NULL(b);
+    ASSERT_NOT_NULL(find_def_in_module(r, "B.Inner.create"));
+    int calls_in_b = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->callee_name && strcmp(c->callee_name, "helper") == 0 && c->enclosing_func_qn &&
+            strcmp(c->enclosing_func_qn, b->qualified_name) == 0) {
+            calls_in_b++;
+        }
+    }
+    ASSERT_EQ(calls_in_b, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Erlang --- */
 TEST(erlang_function) {
     CBMFileResult *r = extract(
@@ -22047,6 +22109,8 @@ SUITE(extraction) {
     RUN_TEST(haskell_escaped_char_does_not_swallow_primed_def);
     RUN_TEST(haskell_escaped_char_list_lexes_each_literal);
     RUN_TEST(ocaml_function);
+    RUN_TEST(ocaml_module_scope);
+    RUN_TEST(ocaml_let_rec_marks_definition);
     RUN_TEST(erlang_function);
 
     /* Markup/Config */

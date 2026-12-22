@@ -3533,7 +3533,8 @@ static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
     if (gate_chain_any(callee_name, seg_names_ancestry, chosen)) {
         return false;
     }
-    if (!ctor && lang != CBM_LANG_GO) { /* the hint never runs for Go */
+    if (!ctor && lang != CBM_LANG_GO && lang != CBM_LANG_OCAML) {
+        /* the hint never runs for Go or OCaml */
         for (int i = 0; i < arr->count; i++) {
             if (arr->items[i] != chosen && seg_is_hint_owner(root, arr->items[i])) {
                 return false;
@@ -6733,6 +6734,101 @@ cbm_resolution_t cbm_registry_resolve_lexical(const cbm_registry_t *r, const cha
             break;
         }
         *dot = '\0';
+    }
+    return empty_result();
+}
+
+/* The earliest line a definition of one QN starts on in the caller's file:
+ * every same-QN definition the graph buffer folded into the node counts (its
+ * spans), not only the surviving one, which keeps the LATEST (`module M =
+ * struct let f () = 1  let g () = f ()  let f () = 2 end`: g's f is the
+ * first). `file` NULL: any file. */
+typedef struct {
+    const char *file;
+    int earliest;
+} ocaml_def_line_t;
+
+static void ocaml_earliest_span(const char *file, int start, int end, void *ud) {
+    (void)end;
+    ocaml_def_line_t *seen = ud;
+    if (start > 0 && (!seen->file || (file && strcmp(file, seen->file) == 0)) &&
+        (seen->earliest == 0 || start < seen->earliest)) {
+        seen->earliest = start;
+    }
+}
+
+/* OCaml binds a name from the line its `let` is written on: inside
+ * `module DB = struct let get () = create () ... let create () = 1 end` the
+ * bare `create` in get names an outer create, never DB.create below it. A
+ * `let rec f ... and g ...` group is one definition (a value_definition named
+ * by its first binding), so the group around a call is the caller itself. A
+ * candidate is visible when its earliest definition in the caller's file
+ * starts on the call's line or before it (a one-line `module M = struct let f
+ * x = x let g x = f x end` keeps f); with no graph node or no line, none is: a
+ * missing position never binds. */
+static bool ocaml_binding_precedes(const cbm_gbuf_t *gb, const char *qn, const char *caller_file,
+                                   int call_line) {
+    const cbm_gbuf_node_t *def = gb && call_line > 0 ? cbm_gbuf_find_by_qn(gb, qn) : NULL;
+    if (!def) {
+        return false;
+    }
+    ocaml_def_line_t seen = {caller_file, 0};
+    cbm_gbuf_foreach_span(gb, def, ocaml_earliest_span, &seen);
+    return seen.earliest > 0 && seen.earliest <= call_line;
+}
+
+/* A caller written `let rec` (CBM_PROP_OCAML_REC on its node) sees itself. */
+static bool ocaml_caller_is_rec(const cbm_gbuf_node_t *caller) {
+    return caller && caller->properties_json &&
+           strstr(caller->properties_json,
+                  "\"" CBM_PROP_OCAML_REC "\":\"" CBM_OCAML_REC_TRUE "\"") != NULL;
+}
+
+/* OCaml looks a bare name up in the module that holds the caller, then in
+ * each module around it, and only then at the top of the file: inside
+ * `module B = struct module Inner = struct ... end end`, a bare `g` in
+ * file.B.Inner.create names file.B.Inner.g, else file.B.g, before file.g
+ * (which the same-module step finds) shadowed by them. Walks scope_qn outward
+ * and stops above the file's module; the caller itself is skipped unless it
+ * is written `let rec`, and a binding written after the call is passed over
+ * for the next module out. Empty unless such a def exists. Known limit: a
+ * local `open M` or `include M` in the caller's module (or `let open M in`)
+ * brings M's names in ahead of the outer modules; no import or call row says
+ * so here, so a bare call M shadows still binds by this walk. */
+cbm_resolution_t cbm_registry_resolve_ocaml_enclosing(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                      const char *callee_name, const char *scope_qn,
+                                                      const char *module_qn, int call_line) {
+    char scope[CBM_SZ_512];
+    char candidate[CBM_SZ_512];
+    size_t len = scope_qn ? strlen(scope_qn) : 0;
+    size_t floor = module_qn ? strlen(module_qn) : 0;
+    if (!r || !callee_name || !callee_name[0] || strchr(callee_name, '.') || len == 0 ||
+        len >= sizeof(scope) || floor == 0 || len <= floor ||
+        strncmp(scope_qn, module_qn, floor) != 0 || scope_qn[floor] != '.') {
+        return empty_result();
+    }
+    memcpy(scope, scope_qn, len + SKIP_ONE);
+    const cbm_gbuf_node_t *caller = gb ? cbm_gbuf_find_by_qn(gb, scope_qn) : NULL;
+    const char *caller_file = caller ? caller->file_path : NULL;
+    const bool sees_itself = ocaml_caller_is_rec(caller);
+    /* The caller itself is no module of its own: start at its parent. */
+    char *dot = strrchr(scope, '.');
+    while (dot && (size_t)(dot - scope) > floor) {
+        *dot = '\0';
+        int n = snprintf(candidate, sizeof(candidate), "%s.%s", scope, callee_name);
+        const char *stored_key =
+            n > 0 && (size_t)n < sizeof(candidate) ? cbm_ht_get_key(r->exact, candidate) : NULL;
+        const char *label = stored_key ? cbm_ht_get(r->exact, stored_key) : NULL;
+        /* `let f x = ... f ...` without `rec` names an outer f, not itself
+         * (`let resize t = ... resize t ...` in module Bytes is the file's);
+         * `let rec f x = ... f ...` names itself. */
+        if (stored_key && label && registry_label_is_callable(label) &&
+            (sees_itself || strcmp(stored_key, scope_qn) != 0) &&
+            ocaml_binding_precedes(gb, stored_key, caller_file, call_line)) {
+            return (cbm_resolution_t){stored_key, "lexical_scope", CONF_LEXICAL_SCOPE,
+                                      REG_RESOLVED};
+        }
+        dot = strrchr(scope, '.');
     }
     return empty_result();
 }

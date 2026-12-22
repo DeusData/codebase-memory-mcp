@@ -301,6 +301,13 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test);
+/* The OCaml step of BOTH call resolvers, before cbm_registry_resolve_call_scoped
+ * (cbm_pipeline_resolve_bound_call): the nearest enclosing module's binding of a
+ * bare callee written before the call (registry.c). `gb` holds the candidates'
+ * lines; NULL binds nothing. */
+cbm_resolution_t cbm_registry_resolve_ocaml_enclosing(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                      const char *callee_name, const char *scope_qn,
+                                                      const char *module_qn, int call_line);
 /* JS/TS lexical ownership check for the plain CALLS fallback in both resolvers. */
 bool cbm_js_binding_contradicts(const cbm_registry_t *r, CBMLanguage lang, const CBMCall *call,
                                 const CBMFileResult *file, const cbm_gbuf_t *graph, const char *rel,
@@ -314,10 +321,12 @@ bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall 
                                          const char **import_map_keys, const char **import_map_vals,
                                          int import_map_count, cbm_resolution_t *res);
 /* The one binding-precedence choice of BOTH call resolvers, before generic name
- * resolution: the require-member answer when it claims the call, otherwise
- * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope. */
-cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const CBMCall *call,
-                                                 const char *module_qn,
+ * resolution: the require-member answer when it claims the call, then for OCaml
+ * the enclosing modules' binding written before the call (`gb` holds the
+ * candidates' lines), otherwise cbm_registry_resolve_call_scoped on the call's
+ * callee and enclosing scope. */
+cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
                                                  const char **import_map_vals, int import_map_count,
                                                  CBMLanguage lang, const CBMImportArray *imports,
