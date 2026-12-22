@@ -9468,6 +9468,114 @@ static const char **js_constructor_option_props(CBMLanguage lang, TSNode node) {
     return option_props;
 }
 
+/* VB6: mark `def` with what it can take (CBM_PROP_VB6_MEMBER). */
+static void vb6_mark_member(CBMArena *a, CBMDefinition *def, const char *kind) {
+    if (def->extra_props) {
+        return;
+    }
+    const char **kv = (const char **)cbm_arena_alloc(a, CBM_SZ_3 * sizeof(char *));
+    if (kv) {
+        kv[0] = CBM_PROP_VB6_MEMBER;
+        kv[SKIP_ONE] = kind;
+        kv[PAIR_LEN] = NULL;
+        def->extra_props = kv;
+    }
+}
+
+/* VB6: whether the declared name or its `As` clause (`type`, an
+ * as_type_clause, may be null) says an intrinsic scalar: a type character
+ * (`x$`, `n&`) or Byte, Boolean, Integer, Long, LongLong, LongPtr, Single,
+ * Double, Currency, Decimal, Date or String (also `String * 32`). Nothing can
+ * be indexed on such a value. Variant (no clause), Object, a class and an
+ * array type can be (`Tabs(1)` on `Property Get Tabs() As TbsTabs` calls Tabs,
+ * then the collection's default member), so they are no scalar. */
+static bool vb6_declares_scalar(CBMArena *a, const char *name, TSNode type, const char *source) {
+    size_t nl = name ? strlen(name) : 0;
+    if (nl > 1 && strchr("$%&!#@^", name[nl - SKIP_ONE])) {
+        return true;
+    }
+    if (ts_node_is_null(type)) {
+        return false;
+    }
+    /* `As Byte()` is an array: the `()` sits beside the inner type node */
+    char *clause = cbm_node_text(a, type, source);
+    if (!clause || strchr(clause, '(')) {
+        return false;
+    }
+    TSNode inner = ts_node_child_by_field_name(type, TS_FIELD("type"));
+    char *text = ts_node_is_null(inner) ? clause : cbm_node_text(a, inner, source);
+    if (!text) {
+        return false;
+    }
+    static const char as_kw[] = "As ";
+    const size_t as_len = sizeof(as_kw) - SKIP_ONE;
+    if (strncasecmp(text, as_kw, as_len) == 0) {
+        text += as_len;
+    }
+    while (*text == ' ' || *text == '\t') {
+        text++;
+    }
+    /* `As VBA.String` names the same intrinsic type */
+    static const char vba_ns[] = "VBA.";
+    const size_t vba_len = sizeof(vba_ns) - SKIP_ONE;
+    if (strncasecmp(text, vba_ns, vba_len) == 0) {
+        text += vba_len;
+    }
+    static const char *const scalars[] = {"Byte",    "Boolean", "Integer", "Long",     "LongLong",
+                                          "LongPtr", "Single",  "Double",  "Currency", "Decimal",
+                                          "Date",    "String",  NULL};
+    for (const char *const *s = scalars; *s; s++) {
+        size_t sl = strlen(*s);
+        if (strncasecmp(text, *s, sl) == 0 &&
+            (text[sl] == '\0' || text[sl] == ' ' || text[sl] == '\t' || text[sl] == '*')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* VB6: a Property Get, Let or Set takes no arguments when it has no index and
+ * holds a scalar value: a Get's return type, a Let's value parameter (VB6
+ * requires it to be the Get's type), never a Set's object. Every definition
+ * of one property is marked alike; any other Property may take arguments
+ * (an index, or one its object or array result applies). Any other
+ * definition: none. */
+static void vb6_mark_property(CBMArena *a, CBMDefinition *def, TSNode node, const char *source) {
+    const char *nk = ts_node_type(node);
+    bool get = strcmp(nk, "property_get_declaration") == 0;
+    bool let = strcmp(nk, "property_let_declaration") == 0;
+    if (!get && !let && strcmp(nk, "property_set_declaration") != 0) {
+        return;
+    }
+    TSNode params = ts_node_child_by_field_name(node, TS_FIELD("parameters"));
+    uint32_t n = ts_node_is_null(params) ? 0 : ts_node_named_child_count(params);
+    int count = 0;
+    TSNode last = {0};
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode p = ts_node_named_child(params, i);
+        if (strcmp(ts_node_type(p), "parameter") == 0) {
+            count++;
+            last = p;
+        }
+    }
+    int indexes = get ? count : count - SKIP_ONE;
+    bool scalar = false;
+    if (get) {
+        /* the name as written: def->name has lost its type character */
+        TSNode gn = ts_node_child_by_field_name(node, TS_FIELD("name"));
+        char *gname = ts_node_is_null(gn) ? NULL : cbm_node_text(a, gn, source);
+        scalar = vb6_declares_scalar(a, gname, ts_node_child_by_field_name(node, TS_FIELD("type")),
+                                     source);
+    } else if (let && !ts_node_is_null(last)) {
+        TSNode pn = ts_node_child_by_field_name(last, TS_FIELD("name"));
+        char *pname = ts_node_is_null(pn) ? NULL : cbm_node_text(a, pn, source);
+        scalar = vb6_declares_scalar(a, pname, ts_node_child_by_field_name(last, TS_FIELD("type")),
+                                     source);
+    }
+    vb6_mark_member(
+        a, def, indexes == 0 && scalar ? CBM_VB6_MEMBER_PROPERTY : CBM_VB6_MEMBER_PROPERTY_ARGS);
+}
+
 /* OCaml: a value_definition written `let rec` gets CBM_PROP_OCAML_REC on its
  * node (extra_props), so a self-call in its body binds the definition itself.
  * Only a definition with no other extra property is marked. */
@@ -9799,6 +9907,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def.label = "Method";
         def.parent_class = ctx->enclosing_class_qn;
         def.qualified_name = cbm_arena_sprintf(a, "%s.%s", ctx->enclosing_class_qn, name);
+    }
+    if (ctx->language == CBM_LANG_VB6) {
+        vb6_mark_property(a, &def, node, ctx->source);
     }
 
     // Decorators + route extraction from decorator AST
@@ -14808,9 +14919,23 @@ static void extract_var_names(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec
             TSNode nm = ts_node_child_by_field_name(decl, TS_FIELD("name"));
             if (!ts_node_is_null(nm)) {
                 char *var_name = cbm_node_text(a, nm, ctx->source);
+                /* a Const, or a variable without `bounds` (`(10)`, `()`) of a
+                 * scalar type (`As Long`, `n&`): it takes no index. Variant,
+                 * object and array-typed variables may (vb6_declares_scalar) */
+                bool scalar =
+                    strcmp(dk, "const_declarator") == 0 ||
+                    (ts_node_is_null(ts_node_child_by_field_name(decl, TS_FIELD("bounds"))) &&
+                     vb6_declares_scalar(a, var_name,
+                                         ts_node_child_by_field_name(decl, TS_FIELD("type")),
+                                         ctx->source));
                 /* `Public names$(10)` is names: its reads (`names$(1)`) meet it */
                 cbm_vb6_strip_type_suffix(var_name);
+                int before = ctx->result->defs.count;
                 push_var_def(ctx, var_name, decl);
+                if (scalar && ctx->result->defs.count > before) {
+                    vb6_mark_member(a, &ctx->result->defs.items[ctx->result->defs.count - 1],
+                                    CBM_VB6_MEMBER_SCALAR);
+                }
             }
         }
         return;

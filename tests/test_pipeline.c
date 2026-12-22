@@ -3983,6 +3983,7 @@ static int vb6p_edges(cbm_store_t *s, const char *project, const char *type, con
 
 typedef struct {
     int run_rc;
+    int own_refs;      /* Widget.Go -[READS|WRITES|USAGE]-> Widget.cls mCount (same file) */
     int cross_writes;  /* Widget.Go -[WRITES]-> Module1's total */
     int array_usage;   /* Run -[USAGE]-> items */
     int array_calls;   /* Run -[CALLS]-> items */
@@ -4034,6 +4035,12 @@ static Vb6GraphObservation run_vb6_graph_case(bool parallel, int pad) {
             const char *project = cbm_pipeline_project_name(pipeline);
             cbm_store_t *s = cbm_store_open_path(db_path);
             if (s && project) {
+                o.own_refs = 0;
+                static const char *const own_kinds[] = {"READS", "WRITES", "USAGE"};
+                for (size_t k = 0; k < sizeof(own_kinds) / sizeof(own_kinds[0]); k++) {
+                    o.own_refs += vb6p_edges(s, project, own_kinds[k], "Go", "Widget.cls", "mCount",
+                                             "Widget.cls");
+                }
                 o.cross_writes =
                     vb6p_edges(s, project, "WRITES", "Go", "Widget.cls", "total", "Module1.bas");
                 o.array_usage =
@@ -4081,6 +4088,7 @@ static Vb6GraphObservation run_vb6_graph_case(bool parallel, int pad) {
 static int check_vb6_graph(Vb6GraphObservation o) {
     ASSERT_EQ(o.run_rc, 0);
     ASSERT_GTE(o.cross_writes, 1);
+    ASSERT_GTE(o.own_refs, 1); /* a reference into the caller's own .cls stands */
     ASSERT_GTE(o.array_usage, 1);
     ASSERT_EQ(o.array_calls, 0);
     ASSERT_EQ(o.go_nodes, 2);
@@ -4100,6 +4108,462 @@ TEST(pipeline_vb6_refs_and_calls_sequential) {
 
 TEST(pipeline_vb6_refs_and_calls_parallel) {
     return check_vb6_graph(run_vb6_graph_case(true, 60));
+}
+
+/* #2564, on both routes:
+ *  - a bare name in a class module calls the module's own procedure first,
+ *    and `Me.name` always does: Foo's Init calls Foo's LoadCommon and Refresh,
+ *    never Bar's, and `mItems(1)` reads Foo's own array;
+ *  - a reference into the caller's own .cls stands (the name reads as Apex);
+ *  - a Const, an Enum member and a designer line declare their name, which is
+ *    no reference to itself; a real use in an Enum initialiser stays;
+ *  - `Implements ISubclass` takes the nearest ISubclass.cls (two build trees
+ *    hold one each), and only a class: a nearer procedure of that name in
+ *    std's Cool/Helper.cls is no import target, so INHERITS follows on both
+ *    routes;
+ *  - no field_type_hint guess for a VB6 receiver call (`foo.Run`, with Foo
+ *    and Bar both defining Run). */
+#define VB6E_CLS_HEAD "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+#define VB6E_CTL_HEAD "VERSION 5.00\nBegin VB.UserControl Cool\nEnd\n"
+static const char *const VB6E_FILES[][2] = {
+    {"lib/Foo.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"Foo\"\nOption Explicit\n\n"
+                                  "Private mItems(10) As Long\n\n"
+                                  "Private Sub LoadCommon()\nEnd Sub\n\n"
+                                  "Public Sub Refresh()\nEnd Sub\n\n"
+                                  "Public Sub Run()\nEnd Sub\n\n"
+                                  "Public Sub Init()\n    LoadCommon\n    Me.Refresh\n"
+                                  "    Dim n As Long\n    n = mItems(1)\nEnd Sub\n"},
+    {"lib/Bar.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"Bar\"\nOption Explicit\n\n"
+                                  "Public Sub LoadCommon()\nEnd Sub\n\n"
+                                  "Public Sub Refresh()\nEnd Sub\n\n"
+                                  "Public Sub Run()\nEnd Sub\n"},
+    {"lib/Main.bas", "Attribute VB_Name = \"Main\"\nOption Explicit\n\n"
+                     "Public Sub Go(ByVal foo As Object)\n    foo.Run\nEnd Sub\n"},
+    {"lib/Consts.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"Consts\"\nOption Explicit\n\n"
+                                     "Private Const MAX_ITEMS As Long = 10\n\n"
+                                     "Public Enum Shade\n    Light = 1\n    Dark = Light + 1\n"
+                                     "End Enum\n#If False Then\nPrivate Light, Dark\n#End If\n\n"
+                                     "Public Function Cap() As Long\n    Cap = MAX_ITEMS\n"
+                                     "End Function\n"},
+    {"ax/Builds/ISubclass.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"ISubclass\"\n"
+                                              "Option Explicit\n\n"
+                                              "Public Function Message() As Long\nEnd Function\n"},
+    {"ax/Builds/Cool/Cool.ctl", VB6E_CTL_HEAD "Attribute VB_Name = \"Cool\"\nOption Explicit\n"
+                                              "Implements ISubclass\n\n"
+                                              "Private Function ISubclass_Message() As Long\n"
+                                              "End Function\n"},
+    {"std/Builds/ISubclass.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"ISubclass\"\n"
+                                               "Option Explicit\n\n"
+                                               "Public Function Message() As Long\nEnd Function\n"},
+    {"std/Builds/Cool/Cool.ctl", VB6E_CTL_HEAD "Attribute VB_Name = \"Cool\"\nOption Explicit\n"
+                                               "Implements ISubclass\n\n"
+                                               "Private Function ISubclass_Message() As Long\n"
+                                               "End Function\n"},
+    {"std/Builds/Cool/Helper.cls",
+     VB6E_CLS_HEAD "Attribute VB_Name = \"Helper\"\n"
+                   "Option Explicit\n\n"
+                   "Public Function ISubclass() As Long\nEnd Function\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int own_call;    /* Foo.Init -[CALLS]-> Foo's LoadCommon */
+    int other_call;  /* Foo.Init -[CALLS]-> Bar's LoadCommon or Refresh */
+    int me_call;     /* Foo.Init -[CALLS]-> Foo's Refresh (`Me.Refresh`) */
+    int own_data;    /* Foo.Init -[USAGE]-> Foo's mItems (`mItems(1)`) */
+    int own_ref;     /* Consts.Cap -[USAGE]-> MAX_ITEMS of the same .cls */
+    int decl_refs;   /* Consts' Module -[USAGE]-> MAX_ITEMS / Dark (declarations) */
+    int enum_use;    /* Consts' Module -[USAGE]-> Light (`Dark = Light + 1`) */
+    int designer;    /* Cool.ctl's Module -[USAGE]-> class Cool (`Begin ... Cool`) */
+    int near_ax;     /* ax Cool -[INHERITS]-> ax/Builds/ISubclass.cls */
+    int near_std;    /* std Cool -[INHERITS]-> std/Builds/ISubclass.cls */
+    int far;         /* either Cool -[INHERITS]-> the other tree's ISubclass */
+    int import_std;  /* std Cool.ctl -[IMPORTS]-> std/Builds/ISubclass.cls */
+    int import_proc; /* std Cool.ctl -[IMPORTS]-> Helper.cls's ISubclass procedure */
+    int field_hint;  /* Main.Go's CALLS with strategy field_type_hint */
+} Vb6OwnObservation;
+
+static int vb6e_props_edges(cbm_store_t *s, const char *project, const char *src_file,
+                            const char *needle) {
+    cbm_node_t *nodes = NULL;
+    int nc = 0;
+    if (cbm_store_find_nodes_by_file(s, project, src_file, &nodes, &nc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < nc; i++) {
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_source_type(s, nodes[i].id, "CALLS", &edges, &ec) !=
+            CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            count += edges[j].properties_json && strstr(edges[j].properties_json, needle) != NULL;
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(nodes, nc);
+    return count;
+}
+
+static Vb6OwnObservation run_vb6_own_case(bool parallel, int pad) {
+    Vb6OwnObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb6e_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(VB6E_FILES) / sizeof(VB6E_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, VB6E_FILES[i][0]);
+        ok = th_write_file(path, VB6E_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/vb6e_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function vb6ePad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/vb6e.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+        cbm_store_t *s = o.run_rc == 0 && project ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            const char *foo = "lib/Foo.cls";
+            const char *bar = "lib/Bar.cls";
+            const char *consts = "lib/Consts.cls";
+            o.own_call = vb6p_edges(s, project, "CALLS", "Init", foo, "LoadCommon", foo);
+            o.other_call = vb6p_edges(s, project, "CALLS", "Init", foo, "LoadCommon", bar) +
+                           vb6p_edges(s, project, "CALLS", "Init", foo, "Refresh", bar);
+            o.me_call = vb6p_edges(s, project, "CALLS", "Init", foo, "Refresh", foo);
+            o.own_data = vb6p_edges(s, project, "USAGE", "Init", foo, "mItems", foo);
+            o.own_ref = vb6p_edges(s, project, "USAGE", "Cap", consts, "MAX_ITEMS", consts);
+            o.decl_refs = vb6p_edges(s, project, "USAGE", consts, consts, "MAX_ITEMS", consts) +
+                          vb6p_edges(s, project, "USAGE", consts, consts, "Dark", consts);
+            o.enum_use = vb6p_edges(s, project, "USAGE", consts, consts, "Light", consts);
+            o.designer = vb6p_edges(s, project, "USAGE", "ax/Builds/Cool/Cool.ctl",
+                                    "ax/Builds/Cool/Cool.ctl", "Cool", "ax/Builds/Cool/Cool.ctl");
+            o.near_ax = vb6p_edges(s, project, "INHERITS", "Cool", "ax/Builds/Cool/Cool.ctl",
+                                   "ISubclass", "ax/Builds/ISubclass.cls");
+            o.near_std = vb6p_edges(s, project, "INHERITS", "Cool", "std/Builds/Cool/Cool.ctl",
+                                    "ISubclass", "std/Builds/ISubclass.cls");
+            o.far = vb6p_edges(s, project, "INHERITS", "Cool", "ax/Builds/Cool/Cool.ctl",
+                               "ISubclass", "std/Builds/ISubclass.cls") +
+                    vb6p_edges(s, project, "INHERITS", "Cool", "std/Builds/Cool/Cool.ctl",
+                               "ISubclass", "ax/Builds/ISubclass.cls");
+            o.import_std = vb6p_edges(s, project, "IMPORTS", "Cool.ctl", "std/Builds/Cool/Cool.ctl",
+                                      "ISubclass", "std/Builds/ISubclass.cls");
+            o.import_proc =
+                vb6p_edges(s, project, "IMPORTS", "Cool.ctl", "std/Builds/Cool/Cool.ctl",
+                           "ISubclass", "std/Builds/Cool/Helper.cls");
+            o.field_hint =
+                vb6e_props_edges(s, project, "lib/Main.bas", "\"strategy\":\"field_type_hint\"");
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(pipeline);
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_vb6_own(Vb6OwnObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.own_call, 1);
+    ASSERT_EQ(o.other_call, 0);
+    ASSERT_GTE(o.me_call, 1);
+    ASSERT_GTE(o.own_data, 1);
+    ASSERT_GTE(o.own_ref, 1);
+    ASSERT_EQ(o.decl_refs, 0);
+    ASSERT_GTE(o.enum_use, 1);
+    ASSERT_EQ(o.designer, 0);
+    ASSERT_GTE(o.near_ax, 1);
+    ASSERT_GTE(o.near_std, 1);
+    ASSERT_EQ(o.far, 0);
+    ASSERT_GTE(o.import_std, 1);
+    ASSERT_EQ(o.import_proc, 0);
+    ASSERT_EQ(o.field_hint, 0);
+    PASS();
+}
+
+TEST(pipeline_vb6_own_class_and_nearest_sequential) {
+    return check_vb6_own(run_vb6_own_case(false, 0));
+}
+
+TEST(pipeline_vb6_own_class_and_nearest_parallel) {
+    return check_vb6_own(run_vb6_own_case(true, 60));
+}
+
+/* #2564, on both routes:
+ *  - a built-in written with a type character (`Mid$(s, 2)`) calls the
+ *    built-in, never an own Property, even one that takes an index;
+ *  - a plain built-in name called with arguments (`Left(s, 2)`) does not bind
+ *    an own `Property Get Left()` that takes none, nor Other.cls's by name;
+ *  - an own Function named like a built-in (`Trim`) still wins, and so does
+ *    an own Property returning an object (`Tabs(1)` calls Tabs, then the
+ *    collection's default member) or an array (`Bytes(1)`, `As Byte()`);
+ *  - a local array (`Dim DayState() As Long`, `DayState(1)`) is no call;
+ *  - a write to a local (`Dim FontName`) or to a parameter (`Caption`) writes
+ *    no member of that name;
+ *  - `.Add` inside `With mCol` never takes the own-class step onto the own
+ *    Add; inside `With Me` it does. The With cases below check that step (the
+ *    same_module edge) only: a call on another object keeps the ordinary
+ *    name-based answer, which on two large VB6 libraries never landed in the
+ *    caller's own file and was right in every sampled case;
+ *  - `Begin Project1.Ctl Ctl1` in a form keeps its reference to Ctl;
+ *  - a `Static` local and a local `Const` shadow the module's member; a `Dim`
+ *    inside a With block holds after it (a block opens no scope); a local
+ *    shadows whatever its case (`Dim fontSize`, `FontSize = 3`);
+ *  - in nested Withs `.Item(1)` in the inner With's object belongs to the
+ *    outer `With mCol`, `.Go` to the inner object, and `.Add` under a nested
+ *    `With Me` is the own Add; under an outer `With Me`, `.Item(2)` as the
+ *    inner With's object is the own Item while `.Go` stays the inner object's;
+ *  - `As VBA.String` is the scalar `As String`: a plain built-in called with
+ *    arguments (`Right(s, 2)`) does not bind an own
+ *    `Property Get Right() As VBA.String`, which takes none. */
+#define VB6B_CTL_HEAD "VERSION 5.00\nBegin VB.UserControl Ctl\nEnd\n"
+#define VB6B_CLS_HEAD "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+static const char *const VB6B_FILES[][2] = {
+    {"lib/Ctl.ctl", VB6B_CTL_HEAD
+     "Attribute VB_Name = \"Ctl\"\nOption Explicit\n\nPrivate mCol As Collection\n\n"
+     "Public Property Get Left() As Single\nEnd Property\n\n"
+     "Public Property Get Right() As VBA.String\nEnd Property\n\n"
+     "Public Property Get Mid(ByVal Index As Long) As String\nEnd Property\n\n"
+     "Public Property Get DayState(ByVal Index As Long) As Long\nEnd Property\n\n"
+     "Public Property Get FontName() As String\nEnd Property\n"
+     "Public Property Let FontName(ByVal Value As String)\nEnd Property\n\n"
+     "Public Property Get Caption() As String\nEnd Property\n"
+     "Public Property Let Caption(ByVal Value As String)\nEnd Property\n\n"
+     "Public Function Trim(ByVal s As String) As String\nEnd Function\n\n"
+     "Public Property Get Tabs() As Collection\nEnd Property\n\n"
+     "Public Property Get Bytes() As Byte()\nEnd Property\n\n"
+     "Public Sub Add(ByVal x As Long)\nEnd Sub\n\n"
+     "Private Const LIMIT As Long = 9\n\n"
+     "Public Property Get Cnt() As Long\nEnd Property\n"
+     "Public Property Let Cnt(ByVal Value As Long)\nEnd Property\n\n"
+     "Public Property Get Tally() As Long\nEnd Property\n"
+     "Public Property Let Tally(ByVal Value As Long)\nEnd Property\n\n"
+     "Public Property Get FontSize() As Long\nEnd Property\n"
+     "Public Property Let FontSize(ByVal Value As Long)\nEnd Property\n\n"
+     "Public Property Get Item(ByVal Index As Long) As Object\nEnd Property\n\n"
+     "Public Sub Go()\nEnd Sub\n\n"
+     "Public Sub WorkTyped(ByVal Buffer As String)\n    Dim s As String\n"
+     "    s = Mid$(Buffer, 2)\nEnd Sub\n\n"
+     "Public Sub WorkPlain(ByVal Buffer As String)\n    Dim s As String\n"
+     "    s = Left(Buffer, 2)\n    s = Trim(Buffer)\nEnd Sub\n\n"
+     "Public Sub WorkVba(ByVal Buffer As String)\n    Dim s As String\n"
+     "    s = Right(Buffer, 2)\nEnd Sub\n\n"
+     "Public Sub WorkLocals(ByVal Caption As String)\n    Dim n As Long\n"
+     "    Dim DayState() As Long\n    ReDim DayState(5)\n    n = DayState(1)\n"
+     "    Dim FontName As String\n    FontName = \"z\"\n    Caption = \"c\"\nEnd Sub\n\n"
+     "Public Sub UseCol()\n    With mCol\n        .Add 1\n    End With\nEnd Sub\n\n"
+     "Public Sub UseMe()\n    With Me\n        .Add 2\n    End With\nEnd Sub\n\n"
+     "Public Sub UseTabs()\n    Dim t As Variant\n    t = Tabs(1)\n"
+     "    Dim b As Byte\n    b = Bytes(1)\nEnd Sub\n\n"
+     "Public Sub UseStatic()\n    Static Cnt As Long\n    Cnt = Cnt + 1\nEnd Sub\n\n"
+     "Public Sub UseLocalConst()\n    Const LIMIT As Long = 3\n    Dim n As Long\n"
+     "    n = LIMIT\nEnd Sub\n\n"
+     "Public Sub UseNested()\n    With mCol\n        With .Item(1)\n            .Go\n"
+     "        End With\n        With Me\n            .Add 3\n        End With\n"
+     "    End With\nEnd Sub\n\n"
+     "Public Sub UseNestedMe()\n    With Me\n        With .Item(2)\n            .Go\n"
+     "        End With\n    End With\nEnd Sub\n\n"
+     "Public Sub UseBlocks()\n    With mCol\n        Dim Tally As Long\n    End With\n"
+     "    Tally = 5\n    Dim fontSize As Long\n    FontSize = 3\nEnd Sub\n"},
+    {"lib/Other.cls", VB6B_CLS_HEAD "Attribute VB_Name = \"Other\"\nOption Explicit\n\n"
+                                    "Public Property Get Left() As Long\nEnd Property\n\n"
+                                    "Public Sub Add(ByVal x As Long)\nEnd Sub\n"},
+    {"lib/Host.frm", "VERSION 5.00\nBegin VB.Form Host\n   Begin Project1.Ctl Ctl1\n   End\nEnd\n"
+                     "Attribute VB_Name = \"Host\"\nOption Explicit\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int typed_mid;       /* WorkTyped -[CALLS]-> Ctl's Mid (`Mid$(Buffer, 2)`) */
+    int plain_left;      /* WorkPlain -[CALLS]-> any Left (Ctl's or Other's) */
+    int vba_scalar;      /* WorkVba -[CALLS]-> Ctl's Right (`As VBA.String`) */
+    int own_trim;        /* WorkPlain -[CALLS]-> Ctl's Function Trim */
+    int object_prop;     /* UseTabs -[CALLS]-> Ctl's Property Tabs (`Tabs(1)`) */
+    int array_prop;      /* UseTabs -[CALLS]-> Ctl's Property Bytes (`Bytes(1)`) */
+    int static_write;    /* UseStatic -[WRITES]-> Ctl's Cnt (`Static Cnt`) */
+    int const_use;       /* UseLocalConst -[USAGE|READS]-> Ctl's LIMIT (a local Const) */
+    int nested_other;    /* UseNested -[CALLS same_module]-> Ctl's Item or Go */
+    int nested_me;       /* UseNested -[CALLS same_module]-> Ctl's Add (`With Me` inside) */
+    int nested_value_me; /* UseNestedMe -[CALLS same_module]-> Ctl's Item (`With .Item(2)`) */
+    int nested_value_go; /* UseNestedMe -[CALLS same_module]-> Ctl's Go (the inner object's) */
+    int block_dim;       /* UseBlocks -[WRITES]-> Ctl's Tally (Dim in a With block) */
+    int case_local;      /* UseBlocks -[WRITES]-> Ctl's FontSize (`Dim fontSize`) */
+    int local_array;     /* WorkLocals -[CALLS]-> Ctl's DayState */
+    int local_write;     /* WorkLocals -[WRITES]-> Ctl's FontName */
+    int param_write;     /* WorkLocals -[WRITES]-> Ctl's Caption */
+    int with_col;        /* UseCol -[CALLS same_module]-> Ctl's Add */
+    int with_me;         /* UseMe -[CALLS same_module]-> Ctl's Add */
+    int designer;        /* Host.frm -[USAGE]-> class Ctl (`Begin Project1.Ctl Ctl1`) */
+} Vb6BuiltinObservation;
+
+/* CALLS with strategy same_module from `src` in `file` to the node named
+ * `tgt` in the same file. */
+static int vb6b_same_module(cbm_store_t *s, const char *project, const char *src, const char *file,
+                            const char *tgt) {
+    cbm_node_t *tgts = NULL;
+    int tc = 0;
+    if (cbm_store_find_nodes_by_name(s, project, tgt, &tgts, &tc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < tc; i++) {
+        if (!tgts[i].file_path || strcmp(tgts[i].file_path, file) != 0) {
+            continue;
+        }
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_target_type(s, tgts[i].id, "CALLS", &edges, &ec) !=
+            CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            cbm_node_t n = {0};
+            if (cbm_store_find_node_by_id(s, edges[j].source_id, &n) == CBM_STORE_OK) {
+                count += n.name && strcmp(n.name, src) == 0 && edges[j].properties_json &&
+                         strstr(edges[j].properties_json, "\"strategy\":\"same_module\"") != NULL;
+                cbm_node_free_fields(&n);
+            }
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(tgts, tc);
+    return count;
+}
+
+static Vb6BuiltinObservation run_vb6_builtin_case(bool parallel, int pad) {
+    Vb6BuiltinObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                               -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb6b_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(VB6B_FILES) / sizeof(VB6B_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, VB6B_FILES[i][0]);
+        ok = th_write_file(path, VB6B_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/vb6b_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function vb6bPad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/vb6b.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+        cbm_store_t *s = o.run_rc == 0 && project ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            const char *ctl = "lib/Ctl.ctl";
+            o.typed_mid = vb6p_edges(s, project, "CALLS", "WorkTyped", ctl, "Mid", ctl);
+            o.plain_left =
+                vb6p_edges(s, project, "CALLS", "WorkPlain", ctl, "Left", ctl) +
+                vb6p_edges(s, project, "CALLS", "WorkPlain", ctl, "Left", "lib/Other.cls");
+            o.vba_scalar = vb6p_edges(s, project, "CALLS", "WorkVba", ctl, "Right", ctl);
+            o.own_trim = vb6p_edges(s, project, "CALLS", "WorkPlain", ctl, "Trim", ctl);
+            o.object_prop = vb6p_edges(s, project, "CALLS", "UseTabs", ctl, "Tabs", ctl);
+            o.array_prop = vb6p_edges(s, project, "CALLS", "UseTabs", ctl, "Bytes", ctl);
+            o.static_write = vb6p_edges(s, project, "WRITES", "UseStatic", ctl, "Cnt", ctl);
+            o.const_use = vb6p_edges(s, project, "USAGE", "UseLocalConst", ctl, "LIMIT", ctl) +
+                          vb6p_edges(s, project, "READS", "UseLocalConst", ctl, "LIMIT", ctl);
+            o.nested_other = vb6b_same_module(s, project, "UseNested", ctl, "Item") +
+                             vb6b_same_module(s, project, "UseNested", ctl, "Go");
+            o.nested_me = vb6b_same_module(s, project, "UseNested", ctl, "Add");
+            o.nested_value_me = vb6b_same_module(s, project, "UseNestedMe", ctl, "Item");
+            o.nested_value_go = vb6b_same_module(s, project, "UseNestedMe", ctl, "Go");
+            o.block_dim = vb6p_edges(s, project, "WRITES", "UseBlocks", ctl, "Tally", ctl);
+            o.case_local = vb6p_edges(s, project, "WRITES", "UseBlocks", ctl, "FontSize", ctl);
+            o.local_array = vb6p_edges(s, project, "CALLS", "WorkLocals", ctl, "DayState", ctl);
+            o.local_write = vb6p_edges(s, project, "WRITES", "WorkLocals", ctl, "FontName", ctl);
+            o.param_write = vb6p_edges(s, project, "WRITES", "WorkLocals", ctl, "Caption", ctl);
+            o.with_col = 0;
+            cbm_node_t *adds = NULL;
+            int ac = 0;
+            if (cbm_store_find_nodes_by_name(s, project, "Add", &adds, &ac) == CBM_STORE_OK) {
+                for (int i = 0; i < ac; i++) {
+                    if (!adds[i].file_path || strcmp(adds[i].file_path, ctl) != 0) {
+                        continue;
+                    }
+                    cbm_edge_t *edges = NULL;
+                    int ec = 0;
+                    if (cbm_store_find_edges_by_target_type(s, adds[i].id, "CALLS", &edges, &ec) !=
+                        CBM_STORE_OK) {
+                        continue;
+                    }
+                    for (int j = 0; j < ec; j++) {
+                        cbm_node_t src = {0};
+                        if (cbm_store_find_node_by_id(s, edges[j].source_id, &src) ==
+                            CBM_STORE_OK) {
+                            o.with_col += src.name && strcmp(src.name, "UseCol") == 0 &&
+                                          edges[j].properties_json &&
+                                          strstr(edges[j].properties_json,
+                                                 "\"strategy\":\"same_module\"") != NULL;
+                            cbm_node_free_fields(&src);
+                        }
+                    }
+                    cbm_store_free_edges(edges, ec);
+                }
+                cbm_store_free_nodes(adds, ac);
+            }
+            o.with_me = vb6b_same_module(s, project, "UseMe", ctl, "Add");
+            o.designer =
+                vb6p_edges(s, project, "USAGE", "lib/Host.frm", "lib/Host.frm", "Ctl", ctl);
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(pipeline);
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_vb6_builtin(Vb6BuiltinObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_EQ(o.typed_mid, 0);
+    ASSERT_EQ(o.plain_left, 0);
+    ASSERT_EQ(o.vba_scalar, 0);
+    ASSERT_GTE(o.own_trim, 1);
+    ASSERT_GTE(o.object_prop, 1);
+    ASSERT_GTE(o.array_prop, 1);
+    ASSERT_EQ(o.static_write, 0);
+    ASSERT_EQ(o.const_use, 0);
+    ASSERT_EQ(o.nested_other, 0);
+    ASSERT_GTE(o.nested_me, 1);
+    ASSERT_GTE(o.nested_value_me, 1);
+    ASSERT_EQ(o.nested_value_go, 0);
+    ASSERT_EQ(o.block_dim, 0);
+    ASSERT_EQ(o.case_local, 0);
+    ASSERT_EQ(o.local_array, 0);
+    ASSERT_EQ(o.local_write, 0);
+    ASSERT_EQ(o.param_write, 0);
+    ASSERT_EQ(o.with_col, 0);
+    ASSERT_GTE(o.with_me, 1);
+    ASSERT_GTE(o.designer, 1);
+    PASS();
+}
+
+TEST(pipeline_vb6_builtins_locals_and_with_sequential) {
+    return check_vb6_builtin(run_vb6_builtin_case(false, 0));
+}
+
+TEST(pipeline_vb6_builtins_locals_and_with_parallel) {
+    return check_vb6_builtin(run_vb6_builtin_case(true, 60));
 }
 
 /* FD1: a method defined in another file than its type must get its
@@ -46846,6 +47310,10 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_svelte_markup_usage_reaches_own_names_parallel_issue3125);
     RUN_TEST(pipeline_vb6_refs_and_calls_sequential);
     RUN_TEST(pipeline_vb6_refs_and_calls_parallel);
+    RUN_TEST(pipeline_vb6_own_class_and_nearest_sequential);
+    RUN_TEST(pipeline_vb6_own_class_and_nearest_parallel);
+    RUN_TEST(pipeline_vb6_builtins_locals_and_with_sequential);
+    RUN_TEST(pipeline_vb6_builtins_locals_and_with_parallel);
     RUN_TEST(pipeline_sequential_lsp_lookup_work_grows_linearly);
     RUN_TEST(pipeline_jvm_tail_lookup_work_grows_linearly);
     RUN_TEST(pipeline_needs_engine_lookup_work_grows_linearly);

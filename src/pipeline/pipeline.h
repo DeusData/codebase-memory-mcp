@@ -604,6 +604,12 @@ bool cbm_suppress_cross_language_suffix_match(CBMLanguage caller_lang, const cha
  * (JS/TS family members and the C/C++ header family excepted). Pure;
  * unit-tested in test_registry.c. */
 bool cbm_suppress_cross_language_ref(CBMLanguage caller_lang, const char *target_file_path);
+/* True for a VB6 reference into the caller's own file (`caller_rel` equals
+ * `target_file_path`): never a cross-language one, whatever the file's name
+ * says (a VB6 .cls reads as Apex, a .frm as FORM). Callers keep such a
+ * reference although cbm_suppress_cross_language_ref refuses it. */
+bool cbm_vb6_same_file_ref(CBMLanguage caller_lang, const char *caller_rel,
+                           const char *target_file_path);
 
 /* #1942/#2666: a bare Go or C reference can never denote a struct field —
  * field access is always a selector expression (or, in C, a designator), and
@@ -626,6 +632,13 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
                                                    const char *target_label,
                                                    const char *target_file_path,
                                                    const char *caller_qn, const char *target_qn);
+/* As cbm_call_onto_field_policy, with the calling file's path (`caller_rel`,
+ * NULL when unknown): VB6 data of the caller's own file stands whatever the
+ * file's name says (cbm_vb6_same_file_ref). */
+cbm_field_call_policy_t cbm_call_onto_field_policy_from(
+    CBMLanguage caller_lang, const char *caller_rel, const char *callee_text,
+    const char *target_label, const char *target_file_path, const char *caller_qn,
+    const char *target_qn);
 
 /* True for a C/C++ call spelled through an arrow (`p->open(fd)`). The
  * short-name registry splits a callee on `.` and `::` only, so such a call

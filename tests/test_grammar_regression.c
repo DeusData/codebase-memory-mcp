@@ -707,6 +707,35 @@ TEST(vb6_variable_type_suffix) {
     PASS();
 }
 
+static int vb6_usage_count(const CBMFileResult *r, const char *name) {
+    int n = 0;
+    for (int i = 0; i < r->usages.count; i++) {
+        n += r->usages.items[i].ref_name && strcmp(r->usages.items[i].ref_name, name) == 0;
+    }
+    return n;
+}
+
+/* A Const, an Enum member and the designer's lines declare the name they
+ * carry; none is a usage of itself. An Enum initialiser and a procedure body
+ * still read (#2564). */
+TEST(vb6_declarations_are_no_usages) {
+    CBMFileResult *r =
+        extract("VERSION 5.00\nBegin VB.UserControl Gauge\n   BackColor = 0\nEnd\n"
+                "Attribute VB_Name = \"Gauge\"\nOption Explicit\n\n"
+                "Private Const MAX_ITEMS As Long = 10\n\n"
+                "Public Enum Shade\n    Light = 1\n    Dark = Light + 1\nEnd Enum\n\n"
+                "Public Function Cap() As Long\n    Cap = MAX_ITEMS\nEnd Function\n",
+                CBM_LANG_VB6, "reg", "Gauge.ctl");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(vb6_usage_count(r, "MAX_ITEMS"), 1); /* Cap's read, not the Const */
+    ASSERT_EQ(vb6_usage_count(r, "Light"), 1);     /* the initialiser of Dark */
+    ASSERT_EQ(vb6_usage_count(r, "Dark"), 0);
+    ASSERT_EQ(vb6_usage_count(r, "Gauge"), 0);
+    ASSERT_EQ(vb6_usage_count(r, "BackColor"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* Reads and writes meet the definition on the bare name too: `gPath$ = x`
  * writes gPath, `x = tmp$` reads tmp, for a module variable and for a local
  * (`Dim tmp$`) alike (#2564). */
@@ -768,4 +797,5 @@ void suite_grammar_regression(void) {
     RUN_TEST(vb6_raiseevent_with_conditional_and_type_suffix);
     RUN_TEST(vb6_variable_type_suffix);
     RUN_TEST(vb6_type_suffix_reads_writes_locals);
+    RUN_TEST(vb6_declarations_are_no_usages);
 }

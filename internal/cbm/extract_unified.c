@@ -499,6 +499,9 @@ static bool push_scope(WalkState *state, uint8_t kind, uint32_t depth, const cha
     f->prev_dart_in_member_body = state->dart_in_member_body;
     f->prev_loop_depth = state->loop_depth;
     f->prev_branch_depth = state->branch_depth;
+    f->prev_vb6_with_other = state->vb6_with_other;
+    f->prev_vb6_with_outer = state->vb6_with_outer;
+    f->prev_vb6_with_value_end = state->vb6_with_value_end;
     switch (kind) {
     case SCOPE_FUNC:
         state->enclosing_func_qn = qn;
@@ -640,6 +643,9 @@ static void pop_expired_scopes(WalkState *state, uint32_t cur_depth) {
         state->dart_in_member_body = f->prev_dart_in_member_body;
         state->loop_depth = f->prev_loop_depth;
         state->branch_depth = f->prev_branch_depth;
+        state->vb6_with_other = f->prev_vb6_with_other;
+        state->vb6_with_outer = f->prev_vb6_with_outer;
+        state->vb6_with_value_end = f->prev_vb6_with_value_end;
         py_param_unwind_to(state, f->prev_py_param_stack_count);
     }
 }
@@ -2917,6 +2923,33 @@ static bool lexical_boundary_kind(TSNode node, CBMLexicalScopeKind *out_kind) {
     return false;
 }
 
+/* VB6 `With obj ... End With`: a frame that records whether obj is another
+ * object than Me, for the `.Member` calls inside (cbm_walk_vb6_with_member).
+ * The frame starts at the with_statement, whose `value` (obj) is walked
+ * inside it: a `.x` there belongs to the With around this one, so the frame
+ * keeps that one's answer as well, until obj's last byte. */
+static void vb6_enter_with(CBMExtractCtx *ctx, TSNode node, WalkState *state, uint32_t depth) {
+    if (ctx->language != CBM_LANG_VB6 || strcmp(ts_node_type(node), "with_statement") != 0) {
+        return;
+    }
+    bool outer = state->vb6_with_other;
+    if (!push_scope(state, SCOPE_VB6_WITH, depth, NULL)) {
+        return;
+    }
+    TSNode value = ts_node_child_by_field_name(node, TS_FIELD("value"));
+    char *obj = ts_node_is_null(value) ? NULL : cbm_node_text(ctx->arena, value, ctx->source);
+    state->vb6_with_outer = outer;
+    state->vb6_with_other = obj && obj[0] && strcasecmp(obj, "Me") != 0;
+    state->vb6_with_value_end = ts_node_is_null(value) ? 0 : ts_node_end_byte(value);
+}
+
+bool cbm_walk_vb6_with_member(const WalkState *state, uint32_t position) {
+    if (!state) {
+        return false;
+    }
+    return position < state->vb6_with_value_end ? state->vb6_with_outer : state->vb6_with_other;
+}
+
 static bool node_already_has_lexical_scope(const WalkState *state, TSNode node) {
     uint32_t start = ts_node_start_byte(node);
     uint32_t end = ts_node_end_byte(node);
@@ -2932,7 +2965,10 @@ static bool node_already_has_lexical_scope(const WalkState *state, TSNode node) 
 
 static void push_lexical_boundary(TSNode node, WalkState *state, uint32_t depth) {
     CBMLexicalScopeKind kind;
-    if (!node_already_has_lexical_scope(state, node) && lexical_boundary_kind(node, &kind)) {
+    /* VB6: a local (`Dim`, `Static`, `Const`) holds for the whole procedure,
+     * so a block (a With, For, Do, Select Case or If body) opens no scope. */
+    if (!node_already_has_lexical_scope(state, node) && lexical_boundary_kind(node, &kind) &&
+        !(state->language == CBM_LANG_VB6 && kind == CBM_LEXICAL_SCOPE_BLOCK)) {
         (void)push_lexical_scope(state, SCOPE_LEXICAL, depth, NULL, node, kind);
     }
 }
@@ -3422,6 +3458,7 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
     } else if (spec->branching_node_types && cbm_kind_in_set(node, spec->branching_node_types)) {
         push_scope(state, SCOPE_BRANCH, depth, NULL);
     }
+    vb6_enter_with(ctx, node, state, depth);
 }
 
 /* ST: the body of a FUNCTION_BLOCK or PROGRAM is the code that runs when the

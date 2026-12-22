@@ -3996,8 +3996,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * pick they are. SCIP precision of Go field_type_hint: 0.016. Not for
          * OCaml or F# either: `IO.flush` / `IO.Flush()` names a module or a
          * type, never a typed receiver, and the hint matched that name in
-         * another file's QN (seq/par diverged on irmin and fantomas). */
-        if (lang != CBM_LANG_GO && lang != CBM_LANG_OCAML && lang != CBM_LANG_FSHARP) {
+         * another file's QN (seq/par diverged on irmin and fantomas). Not for
+         * VB6: the same guess from a receiver variable's name, parallel-only
+         * edges again (#2564). */
+        if (lang != CBM_LANG_GO && lang != CBM_LANG_OCAML && lang != CBM_LANG_FSHARP &&
+            lang != CBM_LANG_VB6) {
             try_field_type_hint(rc, &res, call->callee_name, source_node->id);
         }
         /* Cross-language veto — the same predicate as pass_calls.c, applied
@@ -4247,8 +4250,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * and for a bare C call; a C/C++ member call takes the Field its
          * object's type names. Mirrors the sequential twin (pass_calls.c). */
         if (target_node && source_node->id != target_node->id) {
-            cbm_field_call_policy_t field_policy = cbm_call_onto_field_policy(
-                lang, call->callee_name, target_node->label, target_node->file_path,
+            cbm_field_call_policy_t field_policy = cbm_call_onto_field_policy_from(
+                lang, rel, call->callee_name, target_node->label, target_node->file_path,
                 source_node->qualified_name, target_node->qualified_name);
             if (field_policy == CBM_FIELD_CALL_DROP) {
                 continue;
@@ -4401,7 +4404,8 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                 const cbm_gbuf_node_t *field =
                     only ? cbm_gbuf_find_by_qn(rc->main_gbuf, only) : NULL;
                 if (field && field->id != src->id &&
-                    !cbm_suppress_cross_language_ref(lang, field->file_path)) {
+                    (!cbm_suppress_cross_language_ref(lang, field->file_path) ||
+                     cbm_vb6_same_file_ref(lang, rel, field->file_path))) {
                     cbm_gbuf_insert_edge(ws->local_edge_buf, src->id, field->id, "USAGE",
                                          member_props);
                     ws->usages_resolved++;
@@ -4484,7 +4488,8 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             /* #1928: the registry fallback is a bare-name guess — never let it
              * bind a reference across a language boundary. Mirrors the
              * sequential twin (pass_usages.c). */
-            if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
+            if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path) &&
+                !cbm_vb6_same_file_ref(lang, rel, tgt->file_path)) {
                 continue;
             }
             /* #1942/#1962/#2666: a bare Go or C reference can never denote
@@ -4578,7 +4583,9 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
         cbm_pipeline_lsp_field_index_build(&result->resolved_calls, &field_index);
     for (int r = 0; r < result->rw.count; r++) {
         CBMReadWrite *rw = &result->rw.items[r];
-        if (!rw->var_name) {
+        /* a VB6 local or parameter holds the name: no module member is meant
+         * (the sequential twin, pass_usages.c) */
+        if (!rw->var_name || rw->local_shadow) {
             continue;
         }
         const cbm_gbuf_node_t *src =
@@ -4609,7 +4616,8 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
                 const cbm_gbuf_node_t *field =
                     only ? cbm_gbuf_find_by_qn(rc->main_gbuf, only) : NULL;
                 if (field && field->id != src->id &&
-                    !cbm_suppress_cross_language_ref(lang, field->file_path)) {
+                    (!cbm_suppress_cross_language_ref(lang, field->file_path) ||
+                     cbm_vb6_same_file_ref(lang, rel, field->file_path))) {
                     cbm_gbuf_insert_edge(ws->local_edge_buf, src->id, field->id, member_edge, "{}");
                 }
             }
@@ -4629,7 +4637,8 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
         /* #1928: every resolution here is a bare-name registry guess — never
          * let it bind a read/write across a language boundary. Mirrors the
          * sequential twin (pass_usages.c). */
-        if (cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
+        if (cbm_suppress_cross_language_ref(lang, tgt->file_path) &&
+            !cbm_vb6_same_file_ref(lang, rel, tgt->file_path)) {
             continue;
         }
         /* #1942/#1962/#2666: a bare Go or C reference can never denote a

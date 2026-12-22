@@ -291,16 +291,28 @@ cbm_resolution_t cbm_registry_resolve_call_lang(const cbm_registry_t *r, const c
                                                 const char **import_map_vals, int import_map_count,
                                                 CBMLanguage lang);
 /* The registry step of BOTH call resolvers once the LSP has not answered:
- * for Python, the def or class `callee_name` binds in the nearest def enclosing
- * `scope_qn` (cbm_registry_resolve_lexical, "lexical_scope"); otherwise, or
- * when there is no such local, cbm_registry_resolve_call_lang. `caller_test`:
- * the calling definition's test verdict, as for cbm_registry_resolve_ref. */
+ * for VB6, the member of the caller's own class first (`scope_qn` names the
+ * class); for Python, the def or class `callee_name` binds in the nearest def
+ * enclosing `scope_qn` (cbm_registry_resolve_lexical, "lexical_scope");
+ * otherwise, or when there is no such member or local,
+ * cbm_registry_resolve_call_lang. `caller_test`: the calling definition's test
+ * verdict, as for cbm_registry_resolve_ref. */
 cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const char *callee_name,
                                                   const char *module_qn,
                                                   const char **import_map_keys,
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test);
+/* The VB6 call step of BOTH call resolvers: no answer for a callee a local or
+ * parameter binds (CBMCall.callee_is_locally_bound); the caller's own class
+ * member first, then cbm_registry_resolve_call_lang; and an answer whose
+ * definition cannot take the call (CBM_PROP_VB6_MEMBER on its node in `gb`:
+ * `Left$(s, 3)` is the String function, not a `Property Get Left()`) is none. */
+cbm_resolution_t cbm_registry_resolve_vb6_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                               const CBMCall *call, const char *module_qn,
+                                               const char **import_map_keys,
+                                               const char **import_map_vals, int import_map_count,
+                                               bool caller_test);
 /* The OCaml step of BOTH call resolvers, before cbm_registry_resolve_call_scoped
  * (cbm_pipeline_resolve_bound_call): the nearest enclosing module's binding of a
  * bare callee written before the call (registry.c). `gb` holds the candidates'

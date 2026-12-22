@@ -1709,6 +1709,17 @@ bool cbm_suppress_cross_language_ref(CBMLanguage caller_lang, const char *target
     return true;
 }
 
+bool cbm_vb6_same_file_ref(CBMLanguage caller_lang, const char *caller_rel,
+                           const char *target_file_path) {
+    /* A VB6 reference into the caller's own file: that file is VB6 (it is the
+     * caller's), whatever its name says to cbm_suppress_cross_language_ref (a
+     * .cls reads as Apex, a .frm as FORM), so the reference crosses no
+     * language boundary. Only the same file: a reference into another .cls
+     * or .frm is still judged by its name (#2564). */
+    return caller_lang == CBM_LANG_VB6 && caller_rel && target_file_path &&
+           strcmp(caller_rel, target_file_path) == 0;
+}
+
 bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access,
                                  const char *target_label) {
     /* #1942/#1962: a bare Go identifier can never denote a struct field —
@@ -1741,6 +1752,14 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
                                                    const char *target_label,
                                                    const char *target_file_path,
                                                    const char *caller_qn, const char *target_qn) {
+    return cbm_call_onto_field_policy_from(caller_lang, NULL, callee_text, target_label,
+                                           target_file_path, caller_qn, target_qn);
+}
+
+cbm_field_call_policy_t cbm_call_onto_field_policy_from(
+    CBMLanguage caller_lang, const char *caller_rel, const char *callee_text,
+    const char *target_label, const char *target_file_path, const char *caller_qn,
+    const char *target_qn) {
     /* The short-name registry holds Field nodes, so a call spelled like some
      * struct member can resolve onto that Field. Three shapes are decided here:
      *   - a caller in another language: nothing but the spelling connects a
@@ -1762,10 +1781,13 @@ cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, cons
      * call never names data: a parenthesised name that lands on a module
      * Variable (an array, or an enum member) or on a Type's Field reads it.
      * It calls nothing and references the data, as VB.NET's Field case below.
-     * VB6 module variables are Variables, not Fields, so both labels count. */
+     * VB6 module variables are Variables, not Fields, so both labels count.
+     * Data of the caller's own file is VB6 whatever the file's name says
+     * (cbm_vb6_same_file_ref). */
     if (caller_lang == CBM_LANG_VB6 && target_label &&
         (strcmp(target_label, "Variable") == 0 || strcmp(target_label, "Field") == 0)) {
-        return cbm_suppress_cross_language_ref(caller_lang, target_file_path)
+        return cbm_suppress_cross_language_ref(caller_lang, target_file_path) &&
+                       !cbm_vb6_same_file_ref(caller_lang, caller_rel, target_file_path)
                    ? CBM_FIELD_CALL_DROP
                    : CBM_FIELD_CALL_AS_USAGE;
     }
@@ -7111,9 +7133,115 @@ cbm_resolution_t cbm_registry_resolve_ocaml_enclosing(const cbm_registry_t *r, c
     return empty_result();
 }
 
+/* VB6's own object, `Me.` (any case: VB6 names are case-insensitive). */
+static const char VB6_ME_PREFIX[] = "Me.";
+enum { VB6_ME_PREFIX_LEN = sizeof(VB6_ME_PREFIX) - SKIP_ONE };
+
+/* VB6: a bare name in a class module (.cls, .frm, .ctl, .dsr, .pag) means
+ * the module's own procedure or member first, as VB6 binds it, and `Me.name`
+ * always does. The module's members live in its one class
+ * (<module>.<Class>.<name>), which the caller's QN names
+ * (<module>.<Class>.<Proc>): the same-module step looks under <module> and
+ * misses them, so the class is tried before anything by name. A standard
+ * module's (.bas) procedures are <module>.<name>, which the same-module step
+ * finds. Empty when the class has no such member. */
+static cbm_resolution_t vb6_resolve_own_class(const cbm_registry_t *r, const char *callee_name,
+                                              const char *scope_qn, const char *module_qn) {
+    const char *name = callee_name;
+    if (name && strncasecmp(name, VB6_ME_PREFIX, VB6_ME_PREFIX_LEN) == 0) {
+        name += VB6_ME_PREFIX_LEN;
+    }
+    size_t mlen = module_qn ? strlen(module_qn) : 0;
+    if (!r || !name || !name[0] || strchr(name, '.') || strstr(name, "::") || !scope_qn ||
+        mlen == 0 || strncmp(scope_qn, module_qn, mlen) != 0 || scope_qn[mlen] != '.') {
+        return empty_result();
+    }
+    const char *cls = scope_qn + mlen + SKIP_ONE;
+    const char *dot = strchr(cls, '.');
+    char candidate[CBM_SZ_512];
+    int n = dot ? snprintf(candidate, sizeof(candidate), "%.*s.%s", (int)(dot - scope_qn), scope_qn,
+                           name)
+                : -1;
+    if (n <= 0 || n >= (int)sizeof(candidate)) {
+        return empty_result();
+    }
+    candidate[dot - scope_qn] = '\0';
+    if (!cbm_label_is_type_like(cbm_registry_label_of(r, candidate))) {
+        return empty_result();
+    }
+    candidate[dot - scope_qn] = '.';
+    const char *hit = cbm_ht_get_key(r->exact, candidate);
+    const char *label = hit ? cbm_registry_label_of(r, hit) : NULL;
+    if (!hit || registry_is_typed_only(r, hit) || !label ||
+        !(registry_label_is_callable(label) || strcmp(label, "Variable") == 0 ||
+          strcmp(label, "Field") == 0)) {
+        return empty_result();
+    }
+    return (cbm_resolution_t){hit, "same_module", CONF_SAME_MODULE, REG_RESOLVED};
+}
+
+/* VB6: whether the member `qn` can take a call with `nargs` arguments, written
+ * with a type character or not (`typed`), by what its definition says
+ * (CBM_PROP_VB6_MEMBER on its node): `Left$(s, 3)` and `Left(s, 2)` call the
+ * String function Left, never a `Property Get Left() As Single` (no index, a
+ * scalar value), nor a scalar variable, and a typed call (`Time$`) never
+ * names a Property or a scalar. A Function, a Sub, an array (`mItems(1)`), a
+ * Property taking an index (`Item(i)`) or returning an object (`Tabs(1)`:
+ * the collection's default member) fit an untyped call, so an own Function
+ * named like a built-in still wins. A member without the mark fits. */
+static bool vb6_call_fits(const cbm_gbuf_t *gb, const char *qn, int nargs, bool typed) {
+    const cbm_gbuf_node_t *node = gb && qn ? cbm_gbuf_find_by_qn(gb, qn) : NULL;
+    const char *props = node ? node->properties_json : NULL;
+    if (!props) {
+        return true;
+    }
+    static const char property[] = "\"" CBM_PROP_VB6_MEMBER "\":\"" CBM_VB6_MEMBER_PROPERTY "\"";
+    static const char property_args[] =
+        "\"" CBM_PROP_VB6_MEMBER "\":\"" CBM_VB6_MEMBER_PROPERTY_ARGS "\"";
+    static const char scalar[] = "\"" CBM_PROP_VB6_MEMBER "\":\"" CBM_VB6_MEMBER_SCALAR "\"";
+    bool takes_none = strstr(props, property) || strstr(props, scalar);
+    if (typed && (takes_none || strstr(props, property_args))) {
+        return false;
+    }
+    return nargs <= 0 || !takes_none;
+}
+
+cbm_resolution_t cbm_registry_resolve_vb6_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                               const CBMCall *call, const char *module_qn,
+                                               const char **import_map_keys,
+                                               const char **import_map_vals, int import_map_count,
+                                               bool caller_test) {
+    /* `Dim DayState() As Long` ... `DayState(1)`: the local, no call */
+    if (!r || !call || !call->callee_name || call->callee_is_locally_bound) {
+        return empty_result();
+    }
+    int nargs = call->arg_count;
+    bool typed = call->vb6_type_char;
+    /* `.Add x` in `With mCol`: mCol's Add, never the own one */
+    cbm_resolution_t own =
+        call->vb6_with_member
+            ? empty_result()
+            : vb6_resolve_own_class(r, call->callee_name, call->enclosing_func_qn, module_qn);
+    if (own.qualified_name && own.qualified_name[0] &&
+        vb6_call_fits(gb, own.qualified_name, nargs, typed)) {
+        return own;
+    }
+    cbm_resolution_t res =
+        resolve_call_lang(r, call->callee_name, module_qn, import_map_keys, import_map_vals,
+                          import_map_count, CBM_LANG_VB6, caller_test);
+    /* A built-in such as Left$ does not go on to another file's property of
+     * that name either. */
+    if (res.qualified_name && res.qualified_name[0] &&
+        !vb6_call_fits(gb, res.qualified_name, nargs, typed)) {
+        return empty_result();
+    }
+    return res;
+}
+
 /* The registry step both call resolvers (pass_calls.c, pass_parallel.c) run
- * once the LSP has not answered: a Python bare name bound in an enclosing def
- * first (the LSP binds those locals itself; this covers the sites it did not
+ * once the LSP has not answered: a VB6 class module's own member first
+ * (vb6_resolve_own_class), a Python bare name bound in an enclosing def first
+ * (the LSP binds those locals itself; this covers the sites it did not
  * resolve), then the language-aware chain. One entry point, so the two
  * resolvers cannot diverge on the rule. */
 cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const char *callee_name,
@@ -7122,6 +7250,12 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test) {
+    if (lang == CBM_LANG_VB6) {
+        cbm_resolution_t own = vb6_resolve_own_class(r, callee_name, scope_qn, module_qn);
+        if (own.qualified_name && own.qualified_name[0]) {
+            return own;
+        }
+    }
     if (lang == CBM_LANG_PYTHON) {
         cbm_resolution_t lexical =
             cbm_registry_resolve_lexical(r, callee_name, scope_qn, module_qn);
