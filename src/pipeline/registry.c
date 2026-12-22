@@ -3578,6 +3578,42 @@ static cbm_resolution_t scala_local_first(const cbm_registry_t *r, const qn_arra
     return (cbm_resolution_t){local, "suffix_match", conf, arr->count};
 }
 
+/* Whether a C-family unique candidate is a Function defined in the caller's
+ * own file: its name continues the caller's module QN with either its final
+ * name (file scope) or a scope some definition declared inside a file
+ * (scope_names). A header and its same-stem source share the module QN, and
+ * that pairing is intended. A file in a subdirectory named like the caller's
+ * file stem (src/util/strings.cc beside src/util.cc) continues the prefix with
+ * a path segment instead, so it is not the caller's file. */
+static bool c_family_own_file_function(const cbm_registry_t *r, const char *qn,
+                                       const char *module_qn, CBMLanguage lang) {
+    if (lang != CBM_LANG_C && lang != CBM_LANG_CPP && lang != CBM_LANG_CUDA) {
+        return false;
+    }
+    size_t mlen = module_qn ? strlen(module_qn) : 0;
+    if (mlen == 0 || strncmp(qn, module_qn, mlen) != 0 || qn[mlen] != '.') {
+        return false;
+    }
+    const char *label = cbm_registry_label_of(r, qn);
+    if (!label || strcmp(label, "Function") != 0) {
+        return false;
+    }
+    const char *seg = qn + mlen + SKIP_ONE;
+    const char *end = strchr(seg, '.');
+    if (!end) {
+        return true; /* defined at the top of the caller's file */
+    }
+    const char *args = memchr(seg, '<', (size_t)(end - seg));
+    size_t len = (size_t)((args ? args : end) - seg);
+    char scope[CBM_SZ_256];
+    if (!r->scope_names || len == 0 || len >= sizeof(scope)) {
+        return false;
+    }
+    memcpy(scope, seg, len);
+    scope[len] = '\0';
+    return cbm_ht_get(r->scope_names, scope) != NULL;
+}
+
 /* Strategies 3.5, 3 and 4 over one same-name candidate set. `lang` reaches
  * receiver_chain_admits and value_receiver_blind only (see there): it is the
  * calling file's language on the CALLS path and CBM_LANG_COUNT on every other
@@ -3600,11 +3636,7 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
     /* Strategy 3: unique name, judged by the receiver gate only where it is
      * whole (gate_scope). */
     if (arr->count == SKIP_ONE) {
-        size_t mlen = module_qn ? strlen(module_qn) : 0;
-        const char *only_label = cbm_registry_label_of(r, arr->items[0]);
-        bool own_file_function = only_label && strcmp(only_label, "Function") == 0 && mlen > 0 &&
-                                 strncmp(arr->items[0], module_qn, mlen) == 0 &&
-                                 arr->items[0][mlen] == '.';
+        bool own_file_function = c_family_own_file_function(r, arr->items[0], module_qn, lang);
         if (!receiver_chain_admits(r, callee_name, arr->items[0], lang, false, own_file_function) ||
             (gate == GATE_FULL &&
              value_receiver_blind(r, arr, callee_name, arr->items[0], module_qn, import_vals,

@@ -33382,6 +33382,112 @@ TEST(registry_cpp_same_file_single_candidate_keeps_a_scope_its_name_lost) {
     PASS();
 }
 
+/* The same-file trust holds for one candidate in the caller's own file only.
+ * A second candidate elsewhere keeps the lower-case scope judged, and so does
+ * a file in a subdirectory named like the caller's file stem (its QN continues
+ * the caller's module QN with a path segment). The caller's stem-paired header
+ * shares the module QN and stays trusted. */
+TEST(registry_cpp_same_file_trust_needs_one_candidate_in_the_callers_own_file) {
+    cbm_registry_t *reg = cbm_registry_new();
+    const struct {
+        const char *name;
+        const char *qn;
+        const char *module;
+    } defs[] = {
+        {"Known", "proj.base.port.testing.internal.Known", "proj.base.port"},
+        {"BindTwice", "proj.gmock.gmock.testing.BindTwice", "proj.gmock.gmock"},
+        {"BindTwice", "proj.other.lib.testing.BindTwice", "proj.other.lib"},
+        {"Join", "proj.src.util.strings.text.Join", "proj.src.util.strings"},
+        {"Split", "proj.src.util.text.Split", "proj.src.util"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(reg, defs[i].name, defs[i].qn, "Function", CBM_LANG_CPP,
+                                        strlen(defs[i].module), false);
+    }
+    const struct {
+        const char *callee;
+        const char *module;
+        const char *expected;
+    } calls[] = {
+        {"internal::BindTwice", "proj.gmock.gmock", NULL},
+        {"internal::Join", "proj.src.util", NULL},
+        {"internal::Split", "proj.src.util", "proj.src.util.text.Split"},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, calls[i].module,
+                                                            NULL, NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+    cbm_registry_free(reg);
+    PASS();
+}
+
+/* The same-file trust on both routes: Use calls internal::MatcherBindSecond,
+ * defined above it in the same file inside a namespace that a macro from a
+ * header opens, so the stored name lacks the written scope (a macro defined in
+ * the same file would be expanded), and `internal` is a namespace the project
+ * declares in another file. Indexed sequentially (three files) and in parallel
+ * (52 fillers, four workers). */
+static NamedEdgeObservation cpp_macro_inner_scope_edge(int fillers) {
+    NamedEdgeObservation seen = {.run_rc = -1, .edge_count = -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_macro_inner_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return seen;
+    }
+    bool written =
+        th_write_file(TH_PATH(tmp, "gm_port.h"), "#define GM_BEGIN_INTERNAL namespace internal {\n"
+                                                 "#define GM_END_INTERNAL }\n") == 0 &&
+        th_write_file(TH_PATH(tmp, "gm.cc"),
+                      "#include \"gm_port.h\"\n"
+                      "namespace testing {\n"
+                      "GM_BEGIN_INTERNAL\n"
+                      "int MatcherBindSecond(int x) { return x; }\n"
+                      "GM_END_INTERNAL\n"
+                      "int Use(int x) { return internal::MatcherBindSecond(x); }\n"
+                      "}\n") == 0 &&
+        th_write_file(TH_PATH(tmp, "port.cc"), "namespace testing {\n"
+                                               "namespace internal {\n"
+                                               "int Known() { return 0; }\n"
+                                               "}\n"
+                                               "}\n") == 0;
+    for (int i = 0; written && i < fillers; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "filler%d.cc", i);
+        snprintf(body, sizeof(body), "int filler%d() { return %d; }\n", i, i);
+        written = th_write_file(TH_PATH(tmp, name), body) == 0;
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", fillers > 0 ? "4" : "1", 1);
+    if (written) {
+        seen = observe_named_edge(tmp, "macro-inner.db", "CALLS", "Use", "MatcherBindSecond");
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    return seen;
+}
+
+TEST(pipeline_cpp_same_file_trust_keeps_the_edge_on_both_routes) {
+    NamedEdgeObservation seq = cpp_macro_inner_scope_edge(0);
+    NamedEdgeObservation par = cpp_macro_inner_scope_edge(52);
+    ASSERT_EQ(seq.run_rc, 0);
+    ASSERT_EQ(par.run_rc, 0);
+    ASSERT_EQ(seq.edge_count, 1);
+    ASSERT_EQ(par.edge_count, 1);
+    PASS();
+}
+
 TEST(registry_receiver_chain_admits_std_inline_namespaces_and_namespaced_objects) {
     cbm_registry_t *reg = cbm_registry_new();
     const struct {
@@ -41878,6 +41984,8 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_cpp_macro_hidden_namespace_call_keeps_its_edge);
     RUN_TEST(registry_receiver_chain_admits_std_inline_namespaces_and_namespaced_objects);
     RUN_TEST(registry_cpp_same_file_single_candidate_keeps_a_scope_its_name_lost);
+    RUN_TEST(registry_cpp_same_file_trust_needs_one_candidate_in_the_callers_own_file);
+    RUN_TEST(pipeline_cpp_same_file_trust_keeps_the_edge_on_both_routes);
     RUN_TEST(pipeline_cpp_std_inline_namespace_and_namespaced_object_calls_keep_their_edges);
     RUN_TEST(registry_receiver_chain_keeps_cpp_member_chains_and_template_parameters);
     RUN_TEST(registry_receiver_chain_checks_std_scope_on_every_path);
