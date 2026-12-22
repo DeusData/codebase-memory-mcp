@@ -4570,12 +4570,13 @@ int cbm_remove_instructions(const char *path) {
 #define CODEX_MCP_BEGIN "# >>> codebase-memory-mcp MCP >>>"
 #define CODEX_MCP_END "# <<< codebase-memory-mcp MCP <<<"
 
-/* Remove the unmarked section emitted by releases before managed TOML blocks.
- * Managed configurations are left to config_toml_edit so marker validation
- * remains fail-closed. */
+/* Remove the unmarked section emitted by releases before managed TOML blocks,
+ * with the tool-approval tables Codex wrote below it (#2873). Managed
+ * configurations are left to config_toml_edit so marker validation remains
+ * fail-closed. */
 static int cbm_remove_codex_legacy_mcp(const char *config_path) {
-    return cbm_toml_remove_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN,
-                                        CODEX_MCP_END);
+    return cbm_toml_adopt_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN, CODEX_MCP_END,
+                                       0);
 }
 
 int cbm_upsert_codex_mcp(const char *binary_path, const char *config_path) {
@@ -4611,7 +4612,8 @@ int cbm_upsert_codex_mcp(const char *binary_path, const char *config_path) {
                                              "\"CBM_RUNTIME_DIR\"]\n",
                            escaped);
     if (written < 0 || (size_t)written >= sizeof(block) ||
-        cbm_remove_codex_legacy_mcp(config_path) != 0) {
+        cbm_toml_adopt_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN, CODEX_MCP_END,
+                                    1) != 0) {
         return CLI_ERR;
     }
     return cbm_toml_upsert_managed_block(config_path, CODEX_MCP_BEGIN, CODEX_MCP_END, block) == 0
