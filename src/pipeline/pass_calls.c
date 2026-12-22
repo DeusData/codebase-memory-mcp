@@ -916,8 +916,10 @@ static const cbm_gbuf_node_t *calls_find_source(cbm_pipeline_ctx_t *ctx, const c
         src = cbm_gbuf_find_by_qn(ctx->gbuf, enclosing_qn);
         /* A class-level call in a directory-module language carries the
          * DIRECTORY module QN, which hits the shared Folder/Project node —
-         * attribute to this file's File node instead (#787). */
-        if (cbm_pipeline_node_is_dir_container(src)) {
+         * attribute to this file's File node instead (#787). An index
+         * file's definition can carry a sibling's module QN: not its source. */
+        if (cbm_pipeline_node_is_dir_container(src) ||
+            cbm_pipeline_node_is_foreign_module(src, rel)) {
             src = NULL;
         }
     }
@@ -1023,9 +1025,9 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
                                                  const cbm_gbuf_node_t *source_node,
                                                  const cbm_gbuf_node_t *target_node,
                                                  bool arrow_bound, cbm_resolution_t *res) {
-    switch (cbm_call_onto_field_policy(lang, call->callee_name, target_node->label,
-                                       target_node->file_path, source_node->qualified_name,
-                                       target_node->qualified_name)) {
+    switch (cbm_call_onto_field_policy_from(lang, rel, call->callee_name, target_node->label,
+                                            target_node->file_path, source_node->qualified_name,
+                                            target_node->qualified_name)) {
     case CBM_FIELD_CALL_DROP:
         return NULL;
     case CBM_FIELD_CALL_AS_USAGE:
@@ -1099,9 +1101,11 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
 
 /* The one binding-precedence choice of both call resolvers (MUST match
  * pass_parallel.c): a flat `require` member binding (#3406) before generic name
- * resolution, else cbm_registry_resolve_call_scoped. */
-cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const CBMCall *call,
-                                                 const char *module_qn,
+ * resolution, then the VB6 step (cbm_registry_resolve_vb6_call), then OCaml's
+ * enclosing modules' binding written before the call, else
+ * cbm_registry_resolve_call_scoped. */
+cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
                                                  const char **import_map_vals, int import_map_count,
                                                  CBMLanguage lang, const CBMImportArray *imports,
@@ -1110,6 +1114,17 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
     if (cbm_registry_resolve_require_member(r, call, lang, imports, import_map_keys,
                                             import_map_vals, import_map_count, &member)) {
         return member;
+    }
+    if (lang == CBM_LANG_VB6) {
+        return cbm_registry_resolve_vb6_call(r, gb, call, module_qn, import_map_keys,
+                                             import_map_vals, import_map_count, caller_test);
+    }
+    if (lang == CBM_LANG_OCAML) {
+        cbm_resolution_t enclosing = cbm_registry_resolve_ocaml_enclosing(
+            r, gb, call->callee_name, call->enclosing_func_qn, module_qn, call->start_line);
+        if (enclosing.qualified_name && enclosing.qualified_name[0]) {
+            return enclosing;
+        }
     }
     return cbm_registry_resolve_call_scoped(r, call->callee_name, module_qn, import_map_keys,
                                             import_map_vals, import_map_count, lang,
@@ -1135,8 +1150,8 @@ static cbm_resolution_t calls_registry_resolution(cbm_pipeline_ctx_t *ctx, const
             return scoped->res;
         }
         /* Python LEGB fallback first (MUST match pass_parallel.c). */
-        res = cbm_pipeline_resolve_bound_call(ctx->registry, call, module_qn, imp_keys, imp_vals,
-                                              imp_count, lang, imports, caller_test);
+        res = cbm_pipeline_resolve_bound_call(ctx->registry, ctx->gbuf, call, module_qn, imp_keys,
+                                              imp_vals, imp_count, lang, imports, caller_test);
         /* Cross-language veto: a name-only guess never binds another
          * language's symbol (a JS app.get must not become Python's
          * builtins.dict.get). The vetoed answer becomes EMPTY here, before
@@ -1262,8 +1277,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * the registry below, so the route-verb fallback would otherwise mint a
      * route registration for `GuzzleClient::get('/x')` or `client.get("/x")`.
      * An LSP row with a graph target returned above. MUST match pass_parallel.c. */
-    bool rust_external = lsp && cbm_pipeline_rust_external_target(
-                                    lang, lsp->strategy, lsp->callee_qn, ctx->project_name);
+    bool rust_external = cbm_pipeline_rust_call_external(lang, lsp, ctx->project_name,
+                                                         call->callee_name, imp_keys, imp_count);
     cbm_svc_kind_t csvc;
     const char *svc_name = cbm_pipeline_service_name(call, lsp, rust_external, &csvc);
     cbm_resolution_t svc_res = {.qualified_name = svc_name,
@@ -1451,6 +1466,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
          !cbm_weak_member_unique_name_exempt(lang == CBM_LANG_PYTHON,
                                              call->receiver_is_self_attribute, call->callee_name,
                                              res.strategy)) ||
+        /* F# value receivers and the standard .NET members: MUST match the
+         * other resolver exactly. */
+        cbm_fsharp_suppress_dotnet_member(lang == CBM_LANG_FSHARP, call->callee_name,
+                                          res.strategy) ||
         cbm_suppress_weak_local_binding_call(suppress_weak_local_binding,
                                              call->callee_is_locally_bound, res.strategy) ||
         cbm_js_binding_contradicts(ctx->registry, lang, call, result, ctx->gbuf, rel, &res,
@@ -1753,6 +1772,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             cbm_registry_project_names_begin(project_names, project_name_count);
         }
         cbm_external_import_index_t ext_imports = {0};
+        cbm_registry_caller_file_begin(ctx->gbuf, rel);
         cbm_spawn_file_begin(result->imports.items, result->imports.count);
         cbm_site_file_t site;
         cbm_pipeline_site_bind_begin(&site, ctx, ctx->gbuf, rel, files[i].language, result,
@@ -1775,6 +1795,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         }
         cbm_pipeline_site_bind_end(&site, ctx->gbuf);
         cbm_spawn_file_end();
+        cbm_registry_caller_file_end();
         cbm_registry_project_names_end();
         cbm_pipeline_external_import_index_free(&ext_imports);
         cbm_pipeline_lsp_index_free(&lsp_index);
@@ -1933,6 +1954,7 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
         build_import_map(ctx, files[i].rel_path, files[i].language, result, &imp_keys, &imp_vals,
                          &imp_count);
 
+        cbm_registry_caller_file_begin(ctx->gbuf, files[i].rel_path);
         for (int d = 0; d < result->defs.count; d++) {
             CBMDefinition *def = &result->defs.items[d];
             if (!is_callable_def(def)) {
@@ -1948,6 +1970,7 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
                                               imp_vals, imp_count);
             free(sig);
         }
+        cbm_registry_caller_file_end();
 
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);

@@ -100,7 +100,10 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
 
         for (int i = 0; i < result->imports.count; i++) {
             const CBMImport *imp = &result->imports.items[i];
-            if (!imp->local_name || !imp->local_name[0] || !imp->module_path) {
+            /* A def's own import (#2285) binds no file-wide name: the parallel
+             * driver's map (cbm_import_binds_runtime_name) skips it as well. */
+            if (!imp->local_name || !imp->local_name[0] || !imp->module_path ||
+                imp->function_scope) {
                 continue;
             }
             char *target_qn = cbm_pipeline_fqn_module(ctx->project_name, imp->module_path);
@@ -122,7 +125,8 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
         return 0;
     }
 
-    /* Slow path: scan graph buffer IMPORTS edges + parse JSON properties */
+    /* Slow path: scan graph buffer IMPORTS edges + parse JSON properties. Only a
+     * file with no extracted import reaches it, so no def's own import does. */
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel_path, "__file__");
     const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
     free(file_qn);
@@ -815,6 +819,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
                                                       ps_module_is_dir(files[i].language));
 
         /* ── INHERITS + DECORATES from definitions ──────────────── */
+        cbm_registry_caller_file_begin(ctx->gbuf, rel);
         const cbm_base_scope_t scope = {
             &result->imports, rel,      files[i].language, module_qn,
             imp_keys,         imp_vals, imp_count,         &php_vendor,
@@ -827,6 +832,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         /* ── IMPLEMENTS from impl_traits (Rust) ─────────────────── */
         implements_count +=
             resolve_impl_traits(ctx, result, module_qn, imp_keys, imp_vals, imp_count);
+        cbm_registry_caller_file_end();
 
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);
