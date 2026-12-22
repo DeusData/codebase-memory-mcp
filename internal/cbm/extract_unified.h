@@ -13,11 +13,13 @@
 #define SCOPE_BRANCH 6
 #define SCOPE_LEXICAL 7
 #define SCOPE_NAMESPACE 8
+#define SCOPE_VB6_WITH 9
 
 #define MAX_SCOPES 64
 #define INLINE_LEXICAL_SCOPES 64
 #define INLINE_LEXICAL_BINDINGS 64
 #define INLINE_PYTHON_DIRECTIVES 16
+#define CBM_NS_ALIAS_MAX 16
 #define INLINE_PY_PARAM_SLOTS 64
 #define INLINE_PY_PARAM_STACK 64
 #define FLAT_LOOKBACK_LEVELS 4
@@ -94,6 +96,9 @@ typedef struct {
     bool prev_dart_in_member_body;
     int prev_loop_depth;
     int prev_branch_depth;
+    bool prev_vb6_with_other;
+    bool prev_vb6_with_outer;
+    uint32_t prev_vb6_with_value_end;
     /* #1912: py_param_stack height on entry. Pop unwinds back to it, so a
      * frame unbinds exactly the parameters it bound and nothing else. */
     int prev_py_param_stack_count;
@@ -197,7 +202,7 @@ typedef struct {
 // Replaces parent-chain walks for enclosing_func_qn, import context, etc.
 typedef struct {
     const char *enclosing_func_qn;      // current function QN (module_qn at top level)
-    const char *enclosing_class_qn;     // current class QN (NULL outside class)
+    const char *enclosing_class_qn;     // current class QN; NULL outside class (VB6: file class)
     TSNode enclosing_class_node;        // that class scope's node (null when not known)
     const TSTreeCursor *current_cursor; // unified walk cursor at the current node
     TSTreeCursor *occurrence_cursor;    // reusable parent-preserving classifier cursor
@@ -216,6 +221,14 @@ typedef struct {
      * modelled; class-level code (a field initialiser, a constructor's
      * initialiser list, a parameter's default) is not. Saved per frame. */
     bool dart_in_member_body;
+    /* VB6: the innermost `With obj` around the walk names an object other than
+     * Me (a `.Member` call there is obj's, never the module's own), and the
+     * same for the With around that one, which a `.x` inside this With's own
+     * object expression (before vb6_with_value_end) belongs to. Saved per
+     * frame (SCOPE_VB6_WITH), so a call reads it in constant time. */
+    bool vb6_with_other;
+    bool vb6_with_outer;
+    uint32_t vb6_with_value_end;
 
     CBMArena *arena;
     CBMWalkScope *scopes;
@@ -265,6 +278,10 @@ typedef struct {
     CBMPythonDirective inline_python_directives[INLINE_PYTHON_DIRECTIVES];
     int python_directive_capacity;
     int python_directive_count;
+    const char *ns_alias_names[CBM_NS_ALIAS_MAX];
+    const char *ns_alias_targets[CBM_NS_ALIAS_MAX];
+    uint32_t ns_alias_scope_end[CBM_NS_ALIAS_MAX];
+    int ns_alias_count;
     /* #1912 -- Python bare-call shadowing. A name bound as a parameter by ANY
      * enclosing function or lambda shadows every project function, so a bare
      * `run()` under `def outer(run)` cannot honestly resolve by short name.
@@ -305,6 +322,9 @@ typedef struct {
     os_type_map_t os_type_map; // ObjectScript variable → type mapping
 } WalkState;
 
+const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const char *name,
+                                uint32_t at);
+
 /* #1912: is `name` bound as a parameter by a Python function or lambda scope
  * currently open on the walk stack? O(1). Answers false on any failure, so a
  * caller can only ever lose a suppression, never a true edge. */
@@ -335,5 +355,10 @@ void handle_type_assigns(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spe
 // functions for calls/usages/throws/readwrites/type_refs/env_accesses/type_assigns.
 // Definitions and imports stay as separate passes (different recursion patterns).
 void cbm_extract_unified(CBMExtractCtx *ctx);
+
+/* VB6: whether a `.Member` call at `position` sits in a `With obj` whose obj
+ * is not Me (the obj's member, never the module's own; CBMCall.vb6_with_member).
+ * Constant time: the walk keeps the answer per With frame. */
+bool cbm_walk_vb6_with_member(const WalkState *state, uint32_t position);
 
 #endif // CBM_EXTRACT_UNIFIED_H

@@ -6198,6 +6198,111 @@ TEST(clsp_call_gap_constructor_from_parens) {
     PASS();
 }
 
+/* `Widget w(size);` has the syntax of a prototype; the argument decides. */
+TEST(clsp_call_gap_constructor_from_variables) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "struct Widget {\n"
+                                   "    explicit Widget(int size) {}\n"
+                                   "    void draw() {}\n"
+                                   "};\n"
+                                   "struct Panel {\n"
+                                   "    int width;\n"
+                                   "    void from_member();\n"
+                                   "};\n"
+                                   "\n"
+                                   "void from_parameter(int size) {\n"
+                                   "    Widget w(size);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "void from_local() {\n"
+                                   "    int a = 1, b = 2;\n"
+                                   "    Widget w(a * b);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "void Panel::from_member() {\n"
+                                   "    Widget w(width);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "from_parameter", "Widget.Widget"), 0);
+    ASSERT_GTE(find_resolved(r, "from_parameter", "Widget.draw"), 0);
+    ASSERT_GTE(find_resolved(r, "from_local", "Widget.draw"), 0);
+    ASSERT_GTE(find_resolved(r, "from_member", "Widget.draw"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A prototype in a function body names types only: nothing is constructed. */
+TEST(clsp_call_gap_local_prototype_is_not_a_variable) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "struct Size {};\n"
+                                   "struct Widget {\n"
+                                   "    explicit Widget(Size size) {}\n"
+                                   "    void draw() {}\n"
+                                   "};\n"
+                                   "\n"
+                                   "void test(int count) {\n"
+                                   "    using Length = int;\n"
+                                   "    Widget known(Size);\n"
+                                   "    Widget aliased(Length);\n"
+                                   "    Widget unseen(Handle);\n"
+                                   "    Widget named(Size count);\n"
+                                   "}\n"
+                                   "");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "test", "Widget"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* In a template the argument is a parameter of the template's own type: still
+ * a value, so `w` is a variable. */
+TEST(clsp_call_gap_constructor_from_template_parameter) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "struct Widget {\n"
+                                   "    explicit Widget(int size) {}\n"
+                                   "    void draw() {}\n"
+                                   "};\n"
+                                   "\n"
+                                   "template <class T> void from_template(T a) {\n"
+                                   "    Widget w(a);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "from_template", "Widget.draw"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The same text in C is a prototype: the rule is C++ only. In C++ `w` is a
+ * variable and `w.size` reads Widget's field; in C nothing is bound. */
+static const char *const CLSP_CONSTRUCTED_C_AND_CPP = "\n"
+                                                      "typedef struct Widget {\n"
+                                                      "    int size;\n"
+                                                      "} Widget;\n"
+                                                      "\n"
+                                                      "int read_size(int size) {\n"
+                                                      "    Widget w(size);\n"
+                                                      "    return w.size;\n"
+                                                      "}\n"
+                                                      "";
+
+TEST(clsp_call_gap_constructed_variable_is_cpp_only) {
+    CBMFileResult *cpp = extract_cpp(CLSP_CONSTRUCTED_C_AND_CPP);
+    ASSERT_NOT_NULL(cpp);
+    int in_cpp = find_resolved(cpp, "read_size", "Widget.size");
+    cbm_free_result(cpp);
+    CBMFileResult *c = extract_c(CLSP_CONSTRUCTED_C_AND_CPP);
+    ASSERT_NOT_NULL(c);
+    int in_c = count_resolved(c, "read_size", "Widget.size");
+    cbm_free_result(c);
+    ASSERT_GTE(in_cpp, 0); /* the C++ control: the field read is typed */
+    ASSERT_EQ(in_c, 0);
+    PASS();
+}
+
 TEST(clsp_call_gap_copy_constructor_emission) {
     CBMFileResult *r = extract_cpp("\n"
                                    "struct Widget {\n"
@@ -17725,6 +17830,10 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_call_gap_delete_destructor_emission);
     RUN_TEST(clsp_call_gap_constructor_from_init_list);
     RUN_TEST(clsp_call_gap_constructor_from_parens);
+    RUN_TEST(clsp_call_gap_constructor_from_variables);
+    RUN_TEST(clsp_call_gap_local_prototype_is_not_a_variable);
+    RUN_TEST(clsp_call_gap_constructor_from_template_parameter);
+    RUN_TEST(clsp_call_gap_constructed_variable_is_cpp_only);
     RUN_TEST(clsp_call_gap_copy_constructor_emission);
     RUN_TEST(clsp_call_gap_conversion_operator_in_if);
     RUN_TEST(clsp_call_gap_functor_call_emission);

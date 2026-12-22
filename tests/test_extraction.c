@@ -359,6 +359,24 @@ TEST(extract_cpp_inc_linkage_and_callback) {
     PASS();
 }
 
+TEST(extract_cpp_namespace_alias_call_is_named_by_its_target) {
+    CBMFileResult *r = extract("namespace outer { namespace inner { int deep(int x); } }\n"
+                               "namespace al = outer::inner;\n"
+                               "namespace chained = al;\n"
+                               "int aliased() { return al::deep(1); }\n"
+                               "int through_chain() { return chained::deep(2); }\n"
+                               "int scoped() { namespace local = outer; return local::inner::deep(3); }\n"
+                               "int after_scope() { return local::inner::deep(4); }\n"
+                               "int other() { return elsewhere::deep(5); }\n",
+                               CBM_LANG_CPP, "proj", "src/alias.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_calls_named(r, "outer::inner::deep"), 3);
+    ASSERT_EQ(count_calls_named(r, "local::inner::deep"), 1);
+    ASSERT_EQ(count_calls_named(r, "elsewhere::deep"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(extract_cpp_macros_issue375) {
     CBMFileResult *r = extract("#define MAX(a, b) ((a) > (b) ? (a) : (b))\n"
                                "#define PI 3.14159\n"
@@ -3801,6 +3819,50 @@ TEST(python_type_checking_rebound_in_else_unrecorded_issue1277) {
     PASS();
 }
 
+/* #2285: an import inside a def, at any depth of its body, is recorded flagged
+ * function_scope; a module-level import is not. A def's import of a name the
+ * module binds as well stays unrecorded (the module-level one remains), and a
+ * module-level compound statement's import stays unrecorded as before. */
+TEST(python_function_local_imports_flagged_issue2285) {
+    const char *src = "from pkg.other import Other\n"
+                      "def use_local():\n"
+                      "    from pkg.store import Store\n"
+                      "    return Store().load_local(1)\n"
+                      "class Holder:\n"
+                      "    def method(self):\n"
+                      "        try:\n"
+                      "            import pkg.sub.lib as lib\n"
+                      "        except ImportError:\n"
+                      "            return None\n"
+                      "        def inner():\n"
+                      "            from pkg.deep import Deep\n"
+                      "        return lib\n"
+                      "def shadowed():\n"
+                      "    from pkg.store import Store as Other\n"
+                      "if FLAG:\n"
+                      "    from pkg.flag import Conditional\n";
+    CBMFileResult *r = extract(src, CBM_LANG_PYTHON, "t", "use.py");
+    ASSERT_NOT_NULL(r);
+    const CBMImport *other = py_find_import(r, "Other");
+    const CBMImport *store = py_find_import(r, "Store");
+    const CBMImport *lib = py_find_import(r, "lib");
+    const CBMImport *deep = py_find_import(r, "Deep");
+    ASSERT_NOT_NULL(other);
+    ASSERT_FALSE(other->function_scope);
+    ASSERT_STR_EQ(other->module_path, "pkg.other.Other"); /* the def's alias is unrecorded */
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(store->function_scope);
+    ASSERT_FALSE(cbm_import_binds_runtime_name(store));
+    ASSERT_NOT_NULL(lib);
+    ASSERT_TRUE(lib->function_scope);
+    ASSERT_NOT_NULL(deep);
+    ASSERT_TRUE(deep->function_scope);
+    ASSERT_NULL(py_find_import(r, "Conditional"));
+    ASSERT_EQ(r->imports.count, 4);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(python_function) {
     CBMFileResult *r = extract(
         "def greet(name):\n    return f\"Hello {name}\"\n\ndef main():\n    greet(\"World\")\n",
@@ -5078,6 +5140,68 @@ TEST(ocaml_function) {
     PASS();
 }
 
+/* A function inside `module M = struct ... end` is scoped by M: two modules in
+ * one file may each define `create` without the second overwriting the first,
+ * and a call inside M.create is attributed to the M.create node. */
+/* `let rec` lets a binding see itself: its definition carries
+ * CBM_PROP_OCAML_REC (the whole `let rec ... and ...` group is one definition,
+ * named by its first binding); a plain `let` carries no extra property. */
+TEST(ocaml_let_rec_marks_definition) {
+    CBMFileResult *r = extract("let rec fact n = if n = 0 then 1 else n * fact (n - 1)\n"
+                               "let twice x = x + x\n"
+                               "let rec even n = n = 0 || odd (n - 1)\n"
+                               "and odd n = n <> 0 && even (n - 1)\n",
+                               CBM_LANG_OCAML, "t", "m.ml");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *fact = find_def_in_module(r, "fact");
+    const CBMDefinition *twice = find_def_in_module(r, "twice");
+    const CBMDefinition *even = find_def_in_module(r, "even");
+    ASSERT_NOT_NULL(fact);
+    ASSERT_NOT_NULL(twice);
+    ASSERT_NOT_NULL(even);
+    ASSERT_NOT_NULL(fact->extra_props);
+    ASSERT_STR_EQ(fact->extra_props[0], CBM_PROP_OCAML_REC);
+    ASSERT_STR_EQ(fact->extra_props[1], CBM_OCAML_REC_TRUE);
+    ASSERT_NULL(fact->extra_props[2]);
+    ASSERT_NULL(twice->extra_props);
+    ASSERT_NOT_NULL(even->extra_props);
+    ASSERT_STR_EQ(even->extra_props[0], CBM_PROP_OCAML_REC);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(ocaml_module_scope) {
+    CBMFileResult *r = extract("let helper x = x + 1\n"
+                               "module A = struct\n"
+                               "  let create x = helper x\n"
+                               "end\n"
+                               "module B = struct\n"
+                               "  let create x = helper (x * 2)\n"
+                               "  module Inner = struct\n"
+                               "    let create () = 0\n"
+                               "  end\n"
+                               "end\n",
+                               CBM_LANG_OCAML, "t", "types.ml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_NOT_NULL(find_def_in_module(r, "helper"));
+    ASSERT_NOT_NULL(find_def_in_module(r, "A.create"));
+    const CBMDefinition *b = find_def_in_module(r, "B.create");
+    ASSERT_NOT_NULL(b);
+    ASSERT_NOT_NULL(find_def_in_module(r, "B.Inner.create"));
+    int calls_in_b = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->callee_name && strcmp(c->callee_name, "helper") == 0 && c->enclosing_func_qn &&
+            strcmp(c->enclosing_func_qn, b->qualified_name) == 0) {
+            calls_in_b++;
+        }
+    }
+    ASSERT_EQ(calls_in_b, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Erlang --- */
 TEST(erlang_function) {
     CBMFileResult *r = extract(
@@ -5394,6 +5518,115 @@ TEST(chialisp_dialect_sigil_is_not_a_file_import) {
     PASS();
 }
 
+/* --- Visual Basic 6 / VBA ---
+ *
+ * harumiWeb/tree-sitter-vba. Every procedure kind carries a `name` field, so
+ * the generic def extractor covers Sub/Function/Property/Declare; the
+ * VB6-specific branches pinned here are `Type` members (no body node, `As`
+ * clause unwrapped), `Dim`/`Const` declarator lists (one Variable per name,
+ * module level only), and the call_statement / call_expression callee fields
+ * (`Helper 2`, `Call Helper(3)` and `v = Helper(1)` are all calls). */
+TEST(vb6_module_defs_calls_and_fields) {
+    const char *src = "Attribute VB_Name = \"ModA\"\n"
+                      "Option Explicit\n"
+                      "\n"
+                      "Private Declare Sub Sleep Lib \"kernel32\" (ByVal ms As Long)\n"
+                      "\n"
+                      "Public Type Point\n"
+                      "    X As Long\n"
+                      "    Y As Double\n"
+                      "End Type\n"
+                      "\n"
+                      "Public Enum Color\n"
+                      "    Red = 1\n"
+                      "    Green\n"
+                      "End Enum\n"
+                      "\n"
+                      "Public gCount As Long\n"
+                      "Private Const MAX_ITEMS As Long = 10\n"
+                      "Dim a As Long, b As String\n"
+                      "\n"
+                      "Public Property Get Count() As Long\n"
+                      "    Count = gCount\n"
+                      "End Property\n"
+                      "\n"
+                      "Private Function Helper(ByVal x As Long) As Long\n"
+                      "    Helper = x + 1\n"
+                      "End Function\n"
+                      "\n"
+                      "Public Sub Run()\n"
+                      "    Dim v As Long\n"
+                      "    v = Helper(1)\n"
+                      "    Helper 2\n"
+                      "    Call Helper(3)\n"
+                      "    Sleep 10\n"
+                      "End Sub\n";
+    CBMFileResult *r = extract(src, CBM_LANG_VB6, "t", "src/ModA.bas");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Module"), 1);
+    /* Procedures: Sub, Function, Property Get and a Declare (DLL entry point). */
+    ASSERT(has_def(r, "Function", "Run"));
+    ASSERT(has_def(r, "Function", "Helper"));
+    ASSERT(has_def(r, "Function", "Count"));
+    ASSERT(has_def(r, "Function", "Sleep"));
+    /* Type -> Class with typed Fields (the `As` clause is unwrapped). */
+    ASSERT(has_def(r, "Class", "Point"));
+    ASSERT(has_def(r, "Field", "X"));
+    ASSERT(has_def(r, "Field", "Y"));
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Field") == 0 && strcmp(d->name, "Y") == 0) {
+            ASSERT_NOT_NULL(d->return_type);
+            ASSERT_STR_EQ(d->return_type, "Double");
+        }
+    }
+    /* Enum -> Enum with its members. */
+    ASSERT(has_def(r, "Enum", "Color"));
+    ASSERT(has_def(r, "Variable", "Red"));
+    ASSERT(has_def(r, "Variable", "Green"));
+    /* Module-level Public/Const/Dim (one Variable per declarator)... */
+    ASSERT(has_def(r, "Variable", "gCount"));
+    ASSERT(has_def(r, "Variable", "MAX_ITEMS"));
+    ASSERT(has_def(r, "Variable", "a"));
+    ASSERT(has_def(r, "Variable", "b"));
+    /* ...but a procedure-local Dim is not a module Variable. */
+    ASSERT(!has_def(r, "Variable", "v"));
+    /* Calls: implicit statement call, `Call` keyword, and expression call. */
+    ASSERT_EQ(count_calls_named(r, "Helper"), 3);
+    ASSERT(has_call(r, "Sleep"));
+    ASSERT(!has_call(r, "Dim"));
+    ASSERT(!has_call(r, "Call"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `Implements IFoo` is VB6's only cross-module reference syntax; a class
+ * module's header block must parse cleanly around it. */
+TEST(vb6_implements_is_an_import) {
+    const char *src = "VERSION 1.0 CLASS\n"
+                      "BEGIN\n"
+                      "  MultiUse = -1  'True\n"
+                      "END\n"
+                      "Attribute VB_Name = \"Widget\"\n"
+                      "Option Explicit\n"
+                      "\n"
+                      "Implements IShape\n"
+                      "\n"
+                      "Public Sub Go()\n"
+                      "End Sub\n";
+    CBMFileResult *r = extract(src, CBM_LANG_VB6, "t", "Widget.cls");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_import(r, "IShape"));
+    /* A .cls IS a class: its procedures are Methods of the synthesised
+     * Class (see cbm_extract_definitions), never free Functions. */
+    ASSERT(has_def(r, "Method", "Go"));
+    ASSERT(!has_def(r, "Function", "Go"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Wolfram --- */
 TEST(wolfram_function) {
     CBMFileResult *r =
@@ -5430,6 +5663,141 @@ TEST(fsharp_function) {
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT_GTE(r->defs.count, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* F# type members (`member`, `static member`, `override`) were never extracted:
+ * no find_class_body shape matched an F# type, so every member was dropped and a
+ * call inside one was credited to the module. They are Methods of their type, a
+ * call inside one is that Method's, a `let` local to a member body is a
+ * Function as before, and an object expression's member belongs to no type. */
+TEST(fsharp_type_members) {
+    CBMFileResult *r = extract("module App\n"
+                               "let helper x = x + 1\n"
+                               "type Ext() =\n"
+                               "    static member UseIt(n: int) =\n"
+                               "        let local y = y * 2\n"
+                               "        helper (local n)\n"
+                               "    member this.Describe() = \"ext\"\n"
+                               "    override this.ToString() = \"Ext\"\n"
+                               "type Rec = { A: int }\n"
+                               "    with member this.Twice = this.A * 2\n"
+                               "let make () =\n"
+                               "    { new System.Object() with\n"
+                               "        member this.ToString() = \"anon\" }\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Method", "UseIt"));
+    ASSERT_FALSE(has_def(r, "Function", "UseIt"));
+    ASSERT(has_def(r, "Method", "Describe"));
+    ASSERT(has_def(r, "Method", "Twice"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 4); /* UseIt, Describe, ToString, Twice */
+    /* The member-local helper keeps main's module-level QN (App.local), so no
+     * existing graph renames; a member-scoped QN (App.Ext.UseIt.local) is a
+     * recorded follow-up, not part of this change. */
+    ASSERT(has_def(r, "Function", "local"));
+    const CBMCall *c = find_call_by_callee(r, "helper");
+    ASSERT_NOT_NULL(c);
+    ASSERT_NOT_NULL(c->enclosing_func_qn);
+    ASSERT(strstr(c->enclosing_func_qn, "Ext.UseIt") != NULL);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The member walk's stack grows: a type with more members than its first
+ * size (and more than the old fixed 256) keeps every one of them. */
+TEST(fsharp_type_many_members) {
+    enum { MEMBERS = 400 };
+    size_t cap = (size_t)MEMBERS * 48 + 64;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t used = (size_t)snprintf(src, cap, "module Big\ntype T() =\n");
+    for (int i = 0; i < MEMBERS; i++) {
+        used += (size_t)snprintf(src + used, cap - used, "    member this.M%d() = %d\n", i, i);
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_FSHARP, "t", "Big.fs");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Method"), MEMBERS);
+    ASSERT(has_def(r, "Method", "M0"));
+    ASSERT(has_def(r, "Method", "M399"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An auto-property whose initializer calls a module function (`member val Made
+ * = makeThing ()`) is named by its property: `Made`, never the call's
+ * `makeThing` and never `val`. Untyped and typed, instance and static: the
+ * grammar reads these through method_or_prop_defn and through a bare
+ * property_or_ident under the member, and both routes name it alike. */
+TEST(fsharp_auto_property_with_call_initializer_named_by_property) {
+    CBMFileResult *r = extract("module App\n"
+                               "let makeThing () = 1\n"
+                               "type Holder() =\n"
+                               "    member val Made = makeThing ()\n"
+                               "    member val Typed : int = makeThing ()\n"
+                               "    static member val Shared = makeThing ()\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Made"));
+    ASSERT(has_def(r, "Method", "Typed"));
+    ASSERT(has_def(r, "Method", "Shared"));
+    ASSERT_FALSE(has_def(r, "Method", "makeThing"));
+    ASSERT_FALSE(has_def(r, "Method", "val"));
+    ASSERT(has_def(r, "Function", "makeThing"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A `let` helper inside a member is a definition of its own, under the same QN
+ * as before members were extracted (the module's, not the type's). */
+TEST(fsharp_member_local_helper_is_extracted) {
+    CBMFileResult *r = extract("module App\n"
+                               "type Daemon() =\n"
+                               "    member _.Configuration() : string =\n"
+                               "        let jsonString (value: string) : string = value + \"!\"\n"
+                               "        jsonString \"x\"\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Configuration"));
+    ASSERT(has_def(r, "Function", "jsonString"));
+    bool qn_kept = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "jsonString") == 0 && d->qualified_name &&
+            strcmp(d->qualified_name, "t.App.jsonString") == 0) {
+            qn_kept = true;
+        }
+    }
+    ASSERT_TRUE(qn_kept);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `member val Count = 0 with get, set` is an auto-property. The grammar has no
+ * rule for it and reads `val` as the member's name; the member is named by its
+ * property, never `val` (every .fsi `val x : T` line matched those by suffix). */
+TEST(fsharp_auto_property_named_by_property) {
+    /* The `with get` line comes last: the vendored F# grammar drops every member
+     * after a `member val X = v with get` line out of its type (separate finding). */
+    CBMFileResult *r = extract("module App\n"
+                               "type Counter() =\n"
+                               "    member this.Bump() = this.Count + 1\n"
+                               "    member val Label : string = \"c\"\n"
+                               "    member val Count = 0 with get, set\n"
+                               "    static member val Shared = 1 with get\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Bump"));
+    ASSERT(has_def(r, "Method", "Label"));
+    ASSERT(has_def(r, "Method", "Shared"));
+    ASSERT(has_def(r, "Method", "Count"));
+    ASSERT_FALSE(has_def(r, "Method", "val"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 4);
     cbm_free_result(r);
     PASS();
 }
@@ -9820,7 +10188,8 @@ TEST(svelte_embedded_structure_both_blocks_issue1807) {
         ASSERT_EQ(count_defs_named(r, "Function", "fromModule"), 1);
         ASSERT_EQ(count_defs_named(r, "Function", "fromInstance"), 1);
         ASSERT_EQ(count_calls_named(r, "shared"), 2);
-        ASSERT_EQ(count_calls_named(r, "fromModule"), 1);
+        /* the call in fromInstance, and the `{fromModule()}` of the markup (#3125) */
+        ASSERT_EQ(count_calls_named(r, "fromModule"), 2);
         ASSERT_EQ(r->imports.count, 1);
         ASSERT(has_import(r, "shared"));
         for (int d = 0; d < r->defs.count; d++) {
@@ -9833,6 +10202,168 @@ TEST(svelte_embedded_structure_both_blocks_issue1807) {
         }
         cbm_free_result(r);
     }
+    PASS();
+}
+
+/* #3125: a call written only in a Svelte component's markup (an event
+ * attribute, a `{...}` tag, an {#if} condition, an {#each} collection) is a
+ * call of the component, as one in its <script> is. Names a block binds are no
+ * calls, and the <style> body is not scanned. */
+TEST(svelte_markup_calls_are_extracted_issue3125) {
+    CBMFileResult *r = extract("<script lang=\"ts\">\n"
+                               "  import { exportRows, cond, items, each, onTap } from './export';\n"
+                               "</script>\n"
+                               "<button onclick={() => exportRows(rows)}>Export</button>\n"
+                               "<p>{tag(rows)}</p>\n"
+                               "{#if cond(x)}<b on:click={onTap}>a</b>{/if}\n"
+                               "{#each items(y) as it}<i class:a={each(it)}>{it}</i>{/each}\n"
+                               "<style>.a { color: red; }</style>\n",
+                               CBM_LANG_SVELTE, "t", "InMarkup.svelte");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_calls_named(r, "exportRows"), 1);
+    ASSERT_EQ(count_calls_named(r, "tag"), 1);
+    ASSERT_EQ(count_calls_named(r, "cond"), 1);
+    ASSERT_EQ(count_calls_named(r, "items"), 1);
+    ASSERT_EQ(count_calls_named(r, "each"), 1);
+    /* `{it}`, the handler reference and the loop variable call nothing. */
+    ASSERT_EQ(count_calls_named(r, "it"), 0);
+    ASSERT_EQ(count_calls_named(r, "onTap"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3125: names a Svelte block binds are free identifiers to a per-expression
+ * parse, and must not be recorded as a USAGE or CALL that binds to an
+ * unrelated definition of the same name. Names no block binds still are. */
+TEST(svelte_markup_block_bound_names_are_not_usages_issue3125) {
+    CBMFileResult *r = extract("<script lang=\"ts\">\n"
+                               "  import { used, outer, helper, sel, it } from './x';\n"
+                               "</script>\n"
+                               "{#each rows as it, idx (it.id)}\n"
+                               "  <p class:sel={idx === sel}>{it}{fmt(it)}{outer}</p>\n"
+                               "{/each}\n"
+                               "{#each pairs as { left, right }}<b>{left}{right.go()}</b>{/each}\n"
+                               "{#await load() then value}<i>{value}{show(value)}</i>"
+                               "{:catch err}<u>{err}</u>{/await}\n"
+                               "{#snippet row(cell)}<td>{cell}{paint(cell)}</td>{/snippet}\n"
+                               "{@const total = used}<s>{total}{echo(total)}</s>\n"
+                               "<Comp let:item let:slot={alias}>{item}{alias}{pick(item)}</Comp>\n"
+                               "<em>{it}{helper}</em>\n",
+                               CBM_LANG_SVELTE, "t", "Bound.svelte");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const bound[] = {"it",   "idx",   "left", "right", "value", "err",
+                                        "cell", "total", "item", "alias", "right.go"};
+    for (size_t i = 0; i < sizeof(bound) / sizeof(bound[0]); i++) {
+        /* `it` outside any each stays a free name: asserted below */
+        if (strcmp(bound[i], "it") != 0) {
+            ASSERT_EQ(count_usages_named(r, bound[i]), 0);
+            ASSERT_EQ(count_calls_named(r, bound[i]), 0);
+        }
+    }
+    /* Calls on bound names are dropped, calls of everything else are kept. */
+    ASSERT_EQ(count_calls_named(r, "fmt"), 1);
+    ASSERT_EQ(count_calls_named(r, "show"), 1);
+    ASSERT_EQ(count_calls_named(r, "paint"), 1);
+    ASSERT_EQ(count_calls_named(r, "echo"), 1);
+    ASSERT_EQ(count_calls_named(r, "pick"), 1);
+    /* Names the component has stay: imports no block binds, and the imported
+     * `it` after the loop (a markup name the component lacks is dropped:
+     * svelte_markup_usages_reach_only_component_names_issue3125). */
+    ASSERT_EQ(count_usages_named(r, "outer"), 1);
+    ASSERT_EQ(count_usages_named(r, "helper"), 1);
+    ASSERT_EQ(count_usages_named(r, "sel"), 1);
+    ASSERT_EQ(count_usages_named(r, "it"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3125: a component's script locals and props are visible to its own markup
+ * only. A markup usage of a name the component declares at the top level of
+ * its <script> (`export let`, `$props()` destructuring, a function) or imports
+ * stays; a name it declares only inside a function, or not at all, is no
+ * reference its markup can make, so no usage is recorded and nothing binds a
+ * same-named local of another component. Calls and the <script> itself keep
+ * every name. */
+TEST(svelte_markup_usages_reach_only_component_names_issue3125) {
+    CBMFileResult *r =
+        extract("<script lang=\"ts\">\n"
+                "  import { title } from './labels';\n"
+                "  import * as fmt from './fmt';\n"
+                "  import './theme';\n"
+                "  export let color = 'red';\n"
+                "  let { model, label: caption } = $props();\n"
+                "  function helper() { const hidden = 1; return 0; }\n"
+                "  const seen = stray;\n"
+                "</script>\n"
+                "<h1 class:on={color}>{title}{fmt.upper(caption)}</h1>\n"
+                "<p>{model}{hidden}{stray}{stray.deep}{theme}{helper()}{other(model)}</p>\n",
+                CBM_LANG_SVELTE, "t", "Own.svelte");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    /* declared or imported: kept */
+    ASSERT_GTE(count_usages_named(r, "color"), 1);
+    ASSERT_GTE(count_usages_named(r, "title"), 1);
+    ASSERT_GTE(count_usages_named(r, "caption"), 1);
+    ASSERT_GTE(count_usages_named(r, "model"), 1);
+    /* declared inside a function, or nowhere: no markup usage. `{stray.deep}`
+     * arrives as `stray` and `deep`, one identifier each. */
+    ASSERT_EQ(count_usages_named(r, "hidden"), 0);
+    ASSERT_EQ(count_usages_named(r, "deep"), 0);
+    /* `import './theme'` binds no name: `theme` is only the synthesized local
+     * name of a side-effect import */
+    ASSERT_EQ(count_usages_named(r, "theme"), 0);
+    /* the one `stray` left is the <script>'s own `const seen = stray` */
+    ASSERT_EQ(count_usages_named(r, "stray"), 1);
+    /* calls are not narrowed by the rule */
+    ASSERT_EQ(count_calls_named(r, "helper"), 1);
+    ASSERT_EQ(count_calls_named(r, "other"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3125: a component's own names are found whatever its file is called. A
+ * definition in `routes/index.svelte` is named without the `index` segment
+ * (t.src.routes.color) while its module keeps it (t.src.routes.index), so the
+ * table is keyed by the definitions' scope; a SvelteKit `+page`, a dotted stem
+ * and a folder's `index` behave like any other component. */
+TEST(svelte_markup_own_names_found_in_any_file_name_issue3125) {
+    static const char *const files[] = {"src/routes/index.svelte", "src/lib/Button/index.svelte",
+                                        "src/routes/+page.svelte", "src/lib/Foo.test.svelte",
+                                        "src/lib/Plain.svelte"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        CBMFileResult *r = extract("<script>\n  export let color = 'red';\n</script>\n"
+                                   "<p>{color}{stray}</p>\n",
+                                   CBM_LANG_SVELTE, "t", files[i]);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_EQ(count_usages_named(r, "color"), 1);
+        ASSERT_EQ(count_usages_named(r, "stray"), 0);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+/* #3125: the markup rules are Svelte's own. Vue and Astro share the
+ * embedded-script walker with Svelte; their markup stays as it was (a Vue
+ * interpolation and an Astro expression add no call and no usage) and their
+ * script usages keep every name, declared or not. */
+TEST(markup_rules_stay_svelte_only_issue3125) {
+    CBMFileResult *v = extract("<template><p>{{ fmt(stray) }}</p></template>\n"
+                               "<script>\nconst seen = stray;\nexport default { name: 'App' };\n"
+                               "</script>\n",
+                               CBM_LANG_VUE, "t", "App.vue");
+    ASSERT_NOT_NULL(v);
+    ASSERT_EQ(count_calls_named(v, "fmt"), 0);
+    ASSERT_EQ(count_usages_named(v, "stray"), 1);
+    cbm_free_result(v);
+    CBMFileResult *a = extract("---\nconst seen = stray;\n---\n<p>{fmt(stray)}</p>\n",
+                               CBM_LANG_ASTRO, "t", "Page.astro");
+    ASSERT_NOT_NULL(a);
+    ASSERT_EQ(count_calls_named(a, "fmt"), 0);
+    ASSERT_EQ(count_usages_named(a, "stray"), 1);
+    cbm_free_result(a);
     PASS();
 }
 
@@ -21906,6 +22437,7 @@ SUITE(extraction) {
     RUN_TEST(extract_c_macro_hidden_call_survives_preprocessed_pass_issue2010);
     RUN_TEST(extract_c_macros_issue375);
     RUN_TEST(extract_cpp_inc_linkage_and_callback);
+    RUN_TEST(extract_cpp_namespace_alias_call_is_named_by_its_target);
     RUN_TEST(extract_cpp_macros_issue375);
     RUN_TEST(extract_cpp_functionlike_macro_type_arg_no_false_parse_partial_issue1071);
     RUN_TEST(extract_cpp_real_in_body_error_still_flagged_issue1071);
@@ -22013,6 +22545,7 @@ SUITE(extraction) {
     RUN_TEST(python_annotated_instance_fields_exported_issue1277);
     RUN_TEST(python_type_checking_imports_flagged_issue1277);
     RUN_TEST(python_type_checking_rebound_in_else_unrecorded_issue1277);
+    RUN_TEST(python_function_local_imports_flagged_issue2285);
     RUN_TEST(js_function);
     RUN_TEST(js_class);
     RUN_TEST(ts_function);
@@ -22047,6 +22580,8 @@ SUITE(extraction) {
     RUN_TEST(haskell_escaped_char_does_not_swallow_primed_def);
     RUN_TEST(haskell_escaped_char_list_lexes_each_literal);
     RUN_TEST(ocaml_function);
+    RUN_TEST(ocaml_module_scope);
+    RUN_TEST(ocaml_let_rec_marks_definition);
     RUN_TEST(erlang_function);
 
     /* Markup/Config */
@@ -22068,11 +22603,18 @@ SUITE(extraction) {
     RUN_TEST(chialisp_export_names_do_not_duplicate_defs);
     RUN_TEST(chialisp_comment_before_def_head_keeps_the_name);
     RUN_TEST(chialisp_dialect_sigil_is_not_a_file_import);
+    RUN_TEST(vb6_module_defs_calls_and_fields);
+    RUN_TEST(vb6_implements_is_an_import);
     RUN_TEST(wolfram_function);
     RUN_TEST(magma_function);
 
     /* v0.5 expansion */
     RUN_TEST(fsharp_function);
+    RUN_TEST(fsharp_type_members);
+    RUN_TEST(fsharp_type_many_members);
+    RUN_TEST(fsharp_auto_property_named_by_property);
+    RUN_TEST(fsharp_member_local_helper_is_extracted);
+    RUN_TEST(fsharp_auto_property_with_call_initializer_named_by_property);
     RUN_TEST(julia_function);
     RUN_TEST(elm_function);
     RUN_TEST(nix_function);
@@ -22254,6 +22796,11 @@ SUITE(extraction) {
     RUN_TEST(embedded_structure_sibling_hosts_issue1807);
     RUN_TEST(embedded_structure_inert_blocks_issue1807);
     RUN_TEST(svelte_embedded_structure_both_blocks_issue1807);
+    RUN_TEST(svelte_markup_calls_are_extracted_issue3125);
+    RUN_TEST(svelte_markup_block_bound_names_are_not_usages_issue3125);
+    RUN_TEST(svelte_markup_usages_reach_only_component_names_issue3125);
+    RUN_TEST(svelte_markup_own_names_found_in_any_file_name_issue3125);
+    RUN_TEST(markup_rules_stay_svelte_only_issue3125);
     RUN_TEST(html_embedded_structure_issue1807);
     RUN_TEST(html_embedded_scripts_past_wide_page_issue2388);
     RUN_TEST(html_embedded_scripts_past_block_cap_issue2388);

@@ -596,6 +596,9 @@ bool cbm_mkdir_p_ex(const char *path, int mode, unsigned int policy) {
 int cbm_unlink(const char *path) {
     wchar_t *wpath = cbm_path_to_wide(path);
     if (!wpath) {
+        /* A failed path conversion must not leave a stale errno behind: a
+         * caller that treats ENOENT as done would read it as success. */
+        errno = EINVAL;
         return CBM_NOT_FOUND;
     }
     int ret = _wunlink(wpath);
@@ -606,6 +609,9 @@ int cbm_unlink(const char *path) {
 int cbm_rmdir(const char *path) {
     wchar_t *wpath = cbm_path_to_wide(path);
     if (!wpath) {
+        /* A failed path conversion must not leave a stale errno behind: a
+         * caller that treats ENOENT as done would read it as success. */
+        errno = EINVAL;
         return CBM_NOT_FOUND;
     }
     int ret = _wrmdir(wpath);

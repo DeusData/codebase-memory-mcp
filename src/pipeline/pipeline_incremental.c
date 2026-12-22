@@ -1416,7 +1416,10 @@ static bool incr_label_is_registry_symbol(const char *label) {
  * incremental re-resolve picks the same nodes a full reindex would -- including
  * a Python function's locals, which cbm_registry_add_lang keeps out of the
  * short-name index there too (nodes load ORDER BY id and a file's defs are
- * inserted parent first, so the enclosing function is seeded before its locals). */
+ * inserted parent first, so the enclosing function is seeded before its locals).
+ * One exception: no index-owner record (cbm_registry_note_stem_owner). Only
+ * the calling file's own definitions can stand under an index scope, and the
+ * incremental run re-parses every file it resolves. */
 /* Each symbol is seeded with its file's DETECTED language, exactly what the
  * full index recorded (pass_definitions.c / pass_parallel.c), so the cross-
  * language veto judges an incremental re-resolve the same way. Stored nodes carry no
@@ -1452,9 +1455,7 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
         }
     }
     /* Same per-file bound as the full index (pass_definitions.c). */
-    size_t prefix_len = lang == CBM_LANG_PYTHON
-                            ? cbm_pipeline_fqn_symbol_prefix_len(seed->project, node->file_path)
-                            : 0;
+    size_t prefix_len = cbm_pipeline_fqn_symbol_prefix_len(seed->project, node->file_path);
     /* The full index's verdict (pass_definitions.c): the extractor's (stored
      * as is_test) OR its file rule on the node's file and the language the
      * full index extracted it with OR the test-double path rule. */
@@ -2095,8 +2096,12 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 closure->def_modules = def_modules;
                 closure->def_module_count = def_modules ? ci : 0;
                 def_modules = NULL;
-                atomic_store(&ctx->test_declarations_failed, 1);
-                rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+                if (fresh_count == CBM_PXC_DEFS_OVER_BUDGET) {
+                    rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
+                } else {
+                    atomic_store(&ctx->test_declarations_failed, 1);
+                    rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+                }
                 goto cross_resolve_cleanup;
             }
             if ((fresh_defs || fresh_count == 0) && def_starts &&
@@ -2166,8 +2171,12 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                     def_modules, &all_def_count, NULL, &cross_registries.packages);
             }
             if (!all_defs || all_def_count <= 0) {
-                atomic_store(&ctx->test_declarations_failed, 1);
-                rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+                if (all_def_count == CBM_PXC_DEFS_OVER_BUDGET) {
+                    rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
+                } else {
+                    atomic_store(&ctx->test_declarations_failed, 1);
+                    rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
+                }
                 goto cross_resolve_cleanup;
             }
             module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
@@ -2191,6 +2200,20 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
         cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
+        /* FastAPI Depends() edges of the re-parsed files, as both full builds
+         * emit them after resolve (pass_calls.c, pipeline.c). The repair
+         * purged every edge out of these files, so without this step an edit
+         * dropped their Depends edges until the next full build. Edges out of
+         * the other files are not touched, and those into the re-parsed files
+         * come back with the inbound snapshot (sources outside the repaired
+         * set only), so no edge is doubled; a Depends the edit removed is
+         * simply not emitted again. Non-Python files cost one language check. */
+        if (rc == 0) {
+            CBMFileResult **prior_cache = ctx->result_cache;
+            ctx->result_cache = cache;
+            cbm_pipeline_pass_fastapi_depends(ctx, changed_files, ci);
+            ctx->result_cache = prior_cache;
+        }
         free_incremental_result_cache(cache, ci);
         if (legacy_cross_arena_live) {
             free(all_defs); /* array returned by the existing collect helper */
@@ -2500,10 +2523,12 @@ static int closure_probe_surfaces(cbm_pipeline_t *p, const char *project,
             /* Extract left pipeline NULL so file errors are not recorded twice.
              * Surface rows only borrow it for the background worker policy. */
             probe_ctx.pipeline = p;
-            rc = def_count < 0 ? CBM_PIPELINE_ABORT_PRESERVE_DB
-                               : cbm_lsp_surface_build_rows(&probe_ctx, project, cache, probe_files,
-                                                            probe_count, defs, def_starts, out_rows,
-                                                            out_count);
+            rc = def_count < 0
+                     ? (def_count == CBM_PXC_DEFS_OVER_BUDGET ? CBM_PIPELINE_ABORT_OVER_BUDGET
+                                                              : CBM_PIPELINE_ABORT_PRESERVE_DB)
+                     : cbm_lsp_surface_build_rows(&probe_ctx, project, cache, probe_files,
+                                                  probe_count, defs, def_starts, out_rows,
+                                                  out_count);
             probe_ctx.pipeline = NULL;
         } else {
             rc = -1;

@@ -1405,6 +1405,77 @@ TEST(subprocess_windows_job_object_cancellation_quiesces_descendant_tree) {
 #endif
 }
 
+/* The owner must be able to delete a contained child's log, and the log's
+ * folder, while a child still holds its inherited handle. That is the state a
+ * killed descendant is in for a moment after the Job stops counting it (the
+ * count drops before its handle table is closed), and the owner's cleanup
+ * runs right then: search_code's output delete, delete_log_on_exit. Without
+ * delete sharing on the log, the unlink fails with a sharing violation and the
+ * file stays behind. The held state is pinned by construction here: the child
+ * loops until cancelled and is still RUNNING after both deletes. */
+TEST(subprocess_windows_inherited_log_is_deletable_while_a_child_holds_it) {
+#ifndef _WIN32
+    SKIP_PLATFORM("native Windows inherited-handle share mode");
+#else
+    char *made = th_mktempdir("cbm_sublog");
+    ASSERT_NOT_NULL(made);
+    char folder[MAX_PATH];
+    char log_path[MAX_PATH];
+    ASSERT_TRUE(snprintf(folder, sizeof(folder), "%s", made) > 0);
+    ASSERT_TRUE(snprintf(log_path, sizeof(log_path), "%s\\child.log", folder) > 0);
+
+    char system_directory[MAX_PATH];
+    UINT system_length = GetSystemDirectoryA(system_directory, (UINT)sizeof(system_directory));
+    ASSERT_TRUE(system_length > 0 && system_length < sizeof(system_directory));
+    char powershell_path[MAX_PATH];
+    ASSERT_TRUE(snprintf(powershell_path, sizeof(powershell_path),
+                         "%s\\WindowsPowerShell\\v1.0\\powershell.exe", system_directory) > 0);
+    const char *argv[] = {powershell_path, "-NoProfile", "-Command",
+                          "while ($true) { Start-Sleep -Milliseconds 100 }", NULL};
+
+    cbm_proc_opts_t opts = {0};
+    opts.bin = powershell_path;
+    opts.argv = argv;
+    opts.log_file = log_path;
+    opts.cancel_grace_ms = 100;
+    cbm_subprocess_t *process = NULL;
+    ASSERT_EQ(cbm_subprocess_spawn(&opts, &process), 0);
+    ASSERT_NOT_NULL(process);
+
+    /* The child holds the log from its creation on: the handle is inherited
+     * by CreateProcessW, before the child runs a single instruction. */
+    bool unlinked = cbm_unlink(log_path) == 0;
+    bool folder_removed = unlinked && cbm_rmdir(folder) == 0;
+    cbm_proc_result_t result = {0};
+    bool held = cbm_subprocess_poll(process, &result) == CBM_PROC_POLL_RUNNING;
+
+    (void)cbm_subprocess_request_cancel(process);
+    bool terminal = false;
+    uint64_t terminal_deadline = cbm_now_ms() + 60000U; /* hang guard only */
+    while (cbm_now_ms() < terminal_deadline) {
+        cbm_proc_poll_t state = cbm_subprocess_poll(process, &result);
+        if (state == CBM_PROC_POLL_TERMINAL) {
+            terminal = true;
+            break;
+        }
+        if (state == CBM_PROC_POLL_ERROR) {
+            break;
+        }
+        Sleep(10);
+    }
+    if (terminal) {
+        cbm_subprocess_destroy(process);
+    }
+    (void)th_rmtree(folder);
+
+    ASSERT_TRUE(held);
+    ASSERT_TRUE(unlinked);
+    ASSERT_TRUE(folder_removed);
+    ASSERT_TRUE(terminal);
+    PASS();
+#endif
+}
+
 TEST(subprocess_windows_job_object_enforces_memory_limit) {
 #ifndef _WIN32
     SKIP_PLATFORM("native Windows Job Object memory-limit probe");
@@ -3009,6 +3080,7 @@ SUITE(subprocess) {
     RUN_TEST(subprocess_cancel_is_idempotent_and_kills_ignoring_tree);
     RUN_TEST(subprocess_quiet_timeout_kills_ignoring_tree);
     RUN_TEST(subprocess_windows_job_object_cancellation_quiesces_descendant_tree);
+    RUN_TEST(subprocess_windows_inherited_log_is_deletable_while_a_child_holds_it);
     RUN_TEST(subprocess_windows_job_object_enforces_memory_limit);
     RUN_TEST(subprocess_cancel_grace_is_hard_capped);
     RUN_TEST(subprocess_poll_log_delivery_is_bounded_and_terminal_is_lossless);
