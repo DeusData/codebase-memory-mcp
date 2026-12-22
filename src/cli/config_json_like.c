@@ -3052,6 +3052,39 @@ int cbm_json_like_match_object_entry(const char *document, size_t document_lengt
     return CBM_JSON_LIKE_OBJECT_MATCH;
 }
 
+int cbm_json_like_object_at_path(const char *document, size_t document_length,
+                                 const char *const *object_path, size_t path_len) {
+    if (!document || document_length > JL_MAX_FILE_BYTES || !object_path || path_len == 0U) {
+        return -1;
+    }
+    for (size_t i = 0U; i < path_len; ++i) {
+        if (!object_path[i] || object_path[i][0] == '\0') {
+            return -1;
+        }
+    }
+    if (document_length == 0U) {
+        return CBM_JSON_LIKE_OBJECT_MISSING;
+    }
+    size_t object_start = 0U;
+    if (jl_validate_document(document, document_length, &object_start) != 0) {
+        return -1;
+    }
+    for (size_t i = 0U; i < path_len; ++i) {
+        jl_object_t parent;
+        if (jl_scan_object(document, document_length, object_start, object_path[i], &parent) != 0) {
+            return -1;
+        }
+        if (parent.match_count == 0U) {
+            return CBM_JSON_LIKE_OBJECT_MISSING;
+        }
+        if (parent.match_count != 1U || document[parent.match.value_start] != '{') {
+            return CBM_JSON_LIKE_OBJECT_MISMATCH;
+        }
+        object_start = parent.match.value_start;
+    }
+    return CBM_JSON_LIKE_OBJECT_MATCH;
+}
+
 int cbm_json_like_get_string_at_path(const char *file_path, const char *const *object_path,
                                      size_t path_len, const char *string_key, char **value_out) {
     if (!value_out) {
