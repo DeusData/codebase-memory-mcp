@@ -1443,11 +1443,14 @@ TEST(lrp_ts_barrel_alias_binds_member_not_alias) {
     PASS();
 }
 
-/* A chain of 12 `export *` hops, longer than the old depth cap of 8. The walk
- * is bounded only by its (file, name) visited set, so the call still binds to
+/* A chain of 12 re-export hops, longer than the old depth cap of 8, each
+ * renaming what the previous one exports (deepFn -> hop1 -> ... -> hop11 ->
+ * deepFn). The TypeScript resolver follows a plain `export *` chain by
+ * itself, but no rename, so only the barrel walk binds this; the walk is
+ * bounded by its (file, name) visited set alone, so the call still reaches
  * the defining file. A decoy defines the same name, so a name guess cannot
  * pass this test. */
-TEST(lrp_ts_barrel_long_star_chain_binds_definition) {
+TEST(lrp_ts_barrel_long_rename_chain_binds_definition) {
     enum { HOPS = 12 };
     LRP_File f[HOPS + 3];
     char names[HOPS + 3][64];
@@ -1459,8 +1462,21 @@ TEST(lrp_ts_barrel_long_star_chain_binds_definition) {
     f[n].content = bodies[n];
     n++;
     for (int i = 1; i <= HOPS; i++) {
+        char from[32];
+        char to[32];
+        if (i == 1) {
+            snprintf(from, sizeof(from), "deepFn");
+        } else {
+            snprintf(from, sizeof(from), "hop%d", i - 1);
+        }
+        if (i == HOPS) {
+            snprintf(to, sizeof(to), "deepFn");
+        } else {
+            snprintf(to, sizeof(to), "hop%d", i);
+        }
         snprintf(names[n], sizeof(names[n]), "src/chain/b%d.ts", i);
-        snprintf(bodies[n], sizeof(bodies[n]), "export * from './b%d';\n", i - 1);
+        snprintf(bodies[n], sizeof(bodies[n]), "export { %s as %s } from './b%d';\n", from, to,
+                 i - 1);
         f[n].name = names[n];
         f[n].content = bodies[n];
         n++;
@@ -1480,7 +1496,7 @@ TEST(lrp_ts_barrel_long_star_chain_binds_definition) {
     ASSERT_NOT_NULL(store);
     int def = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "b0.deepFn");
     int decoy = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "decoy.deepFn");
-    printf("  [ts/barrel-chain-12] def=%d decoy=%d\n", def, decoy);
+    printf("  [ts/barrel-rename-chain-12] def=%d decoy=%d\n", def, decoy);
     lrp_cleanup(&lp, store);
     ASSERT_EQ(def, 1);
     ASSERT_EQ(decoy, 0);
@@ -2359,7 +2375,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_reexport_member_calls);
     RUN_TEST(lrp_ts_barrel_star_and_renamed_same_module);
     RUN_TEST(lrp_ts_barrel_alias_binds_member_not_alias);
-    RUN_TEST(lrp_ts_barrel_long_star_chain_binds_definition);
+    RUN_TEST(lrp_ts_barrel_long_rename_chain_binds_definition);
     RUN_TEST(lrp_ts_reexport_binds_no_local_name);
     RUN_TEST(lrp_ts_barrel_parallel_resolver);
 
