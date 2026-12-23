@@ -2347,8 +2347,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      it equals the Route the .proto declares (pass_parallel.c). An index
  *      built before holds the old keys for its unchanged files, so it
  *      rebuilds once on upgrade.
+ *  41: Rust: a call through a field typed by a wrapper (`Arc<T>`, `Box<T>`,
+ *      `&T`) binds the method of the inner type, read through the declaring
+ *      imports; a type the module declares shadows a prelude name, and
+ *      RefCell and Cell do not dereference (extract_defs.c, rust_lsp.c,
+ *      pass_lsp_cross.c). SQL: CREATE PROCEDURE is a Function definition and
+ *      the scope of the calls in its body (extract_defs.c). An index built
+ *      before holds the old targets and definitions for its unchanged files,
+ *      so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 40 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 41 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
