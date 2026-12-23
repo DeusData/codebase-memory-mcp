@@ -334,7 +334,7 @@ static TSNode sql_last_identifier(TSNode node, TSNode best, bool *found) {
     return best;
 }
 
-// SQL: resolve create_function / create_table / create_view name. The name sits
+// SQL: resolve create_function / create_procedure / create_table / create_view name. The name sits
 // on an object_reference; for a schema-qualified name (schema.table) take the
 // last identifier (the table), not the first (the schema).
 static TSNode resolve_sql_func_name(TSNode node) {
@@ -384,7 +384,8 @@ static TSNode resolve_func_name_scripting(TSNode node, CBMLanguage lang, const c
     if (lang == CBM_LANG_OCAML && strcmp(kind, "value_definition") == 0) {
         return resolve_ocaml_func_name(node);
     }
-    if (lang == CBM_LANG_SQL && strcmp(kind, "create_function") == 0) {
+    if (lang == CBM_LANG_SQL &&
+        (strcmp(kind, "create_function") == 0 || strcmp(kind, "create_procedure") == 0)) {
         return resolve_sql_func_name(node);
     }
     if (lang == CBM_LANG_ZIG && strcmp(kind, "test_declaration") == 0) {
@@ -1326,9 +1327,10 @@ TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang) {
             }
         }
 
-        /* SQL: create_function has no `name` field; the function name is nested as
-         * object_reference > `name` field (an identifier). */
-        if (lang == CBM_LANG_SQL && strcmp(kind, "create_function") == 0) {
+        /* SQL: create_function and create_procedure have no `name` field; the
+         * routine name is nested as object_reference > `name` field (an identifier). */
+        if (lang == CBM_LANG_SQL &&
+            (strcmp(kind, "create_function") == 0 || strcmp(kind, "create_procedure") == 0)) {
             TSNode oref = cbm_find_child_by_kind(node, "object_reference");
             if (!ts_node_is_null(oref)) {
                 TSNode nm = ts_node_child_by_field_name(oref, TS_FIELD("name"));
@@ -12078,6 +12080,11 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     }
     if (ctx->language == CBM_LANG_KOTLIN) {
         def_set_type_params(a, &def, kotlin_type_param_names(a, node, ctx->source));
+    }
+    if (ctx->language == CBM_LANG_RUST) {
+        /* A struct's own generic parameters are never paths its fields
+         * import (pxc_rust_field_type). */
+        def_set_type_params(a, &def, rust_declared_type_params(a, node, ctx->source));
     }
     if (ctx->language == CBM_LANG_GO) {
         def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));

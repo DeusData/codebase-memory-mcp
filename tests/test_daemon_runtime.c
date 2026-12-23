@@ -2143,7 +2143,7 @@ static int runtime_test_failed_host_child(const char *parent, const char *key) {
  * always contained watcher.start even though no daemon could serve a client. */
 TEST(daemon_host_failed_listener_reservation_starts_no_background_work) {
     char parent[RUNTIME_TEST_PATH_CAP];
-    int written = snprintf(parent, sizeof(parent), "%s/cbm-host-order-XXXXXX", cbm_tmpdir());
+    int written = snprintf(parent, sizeof(parent), "%s/cbm-host-order-XXXXXX", cbm_shared_tmpdir());
     bool parent_created =
         written > 0 && written < (int)sizeof(parent) && cbm_mkdtemp(parent) != NULL;
     char key[CBM_DAEMON_KEY_SIZE] = {0};
@@ -2211,7 +2211,7 @@ TEST(daemon_host_persistent_cleanup_release_failure_is_process_bounded) {
     char parent[RUNTIME_TEST_PATH_CAP];
     char log_path[RUNTIME_TEST_PATH_CAP];
     int parent_written =
-        snprintf(parent, sizeof(parent), "%s/cbm-host-cleanup-XXXXXX", cbm_tmpdir());
+        snprintf(parent, sizeof(parent), "%s/cbm-host-cleanup-XXXXXX", cbm_shared_tmpdir());
     bool parent_created =
         parent_written > 0 && parent_written < (int)sizeof(parent) && cbm_mkdtemp(parent) != NULL;
     int log_written = parent_created ? snprintf(log_path, sizeof(log_path),
@@ -2261,7 +2261,7 @@ TEST(daemon_host_persistent_cleanup_release_failure_is_process_bounded) {
 TEST(daemon_host_forced_shutdown_is_logged_flushed_and_process_bounded) {
     char parent[RUNTIME_TEST_PATH_CAP];
     char log_path[RUNTIME_TEST_PATH_CAP];
-    int parent_written = snprintf(parent, sizeof(parent), "%s/cbm-host-force-XXXXXX", cbm_tmpdir());
+    int parent_written = snprintf(parent, sizeof(parent), "%s/cbm-host-force-XXXXXX", cbm_shared_tmpdir());
     bool parent_created =
         parent_written > 0 && parent_written < (int)sizeof(parent) && cbm_mkdtemp(parent) != NULL;
     int log_written = parent_created ? snprintf(log_path, sizeof(log_path),

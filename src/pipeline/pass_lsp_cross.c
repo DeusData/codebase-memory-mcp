@@ -4539,8 +4539,8 @@ static bool pxc_engine_folds(const pxc_engine_t *e, CBMLanguage lang) {
     return listed;
 }
 
-static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *scope,
-                                       const char *module_qn, const char *type) {
+static const char *pxc_rust_field_type_name(CBMArena *arena, const pxc_base_scope_t *scope,
+                                            const char *module_qn, const char *type) {
     if (!scope->pipeline || strcspn(type, "<&*[() \t\r\n") != strlen(type)) {
         return type;
     }
@@ -4601,11 +4601,196 @@ static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *
     return found ? found : type;
 }
 
+/* Words a Rust type text may hold that never name a type to resolve:
+ * keywords that occur in types, and the primitives. */
+static bool pxc_rust_type_word_skipped(const char *word, size_t len) {
+    static const char *const words[] = {
+        "dyn",   "mut", "impl", "const", "fn",    "for",   "unsafe", "extern",
+        "where", "as",  "Self", "self",  "super", "crate", "str",    "bool",
+        "char",  "u8",  "u16",  "u32",   "u64",   "u128",  "usize",  "i8",
+        "i16",   "i32", "i64",  "i128",  "isize", "f32",   "f64",    NULL};
+    for (int i = 0; words[i]; i++) {
+        if (strlen(words[i]) == len && strncmp(words[i], word, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The std types a field type may name, by the path a file imports or writes
+ * them with, and the QN the Rust std model knows them by. */
+typedef struct {
+    const char *path;
+    const char *qn;
+} pxc_rust_std_type_t;
+
+static const pxc_rust_std_type_t PXC_RUST_STD_TYPES[] = {
+    {"std::boxed::Box", "alloc.boxed.Box"},
+    {"alloc::boxed::Box", "alloc.boxed.Box"},
+    {"std::rc::Rc", "alloc.rc.Rc"},
+    {"alloc::rc::Rc", "alloc.rc.Rc"},
+    {"std::sync::Arc", "alloc.sync.Arc"},
+    {"alloc::sync::Arc", "alloc.sync.Arc"},
+    {"std::cell::RefCell", "core.cell.RefCell"},
+    {"core::cell::RefCell", "core.cell.RefCell"},
+    {"std::cell::Cell", "core.cell.Cell"},
+    {"core::cell::Cell", "core.cell.Cell"},
+    {"std::pin::Pin", "core.pin.Pin"},
+    {"core::pin::Pin", "core.pin.Pin"},
+    {"std::option::Option", "core.option.Option"},
+    {"core::option::Option", "core.option.Option"},
+    {"std::result::Result", "core.result.Result"},
+    {"core::result::Result", "core.result.Result"},
+    {"std::vec::Vec", "alloc.vec.Vec"},
+    {"alloc::vec::Vec", "alloc.vec.Vec"},
+    {"std::string::String", "alloc.string.String"},
+    {"alloc::string::String", "alloc.string.String"},
+    {"std::collections::HashMap", "alloc.collections.HashMap"},
+    {"std::collections::BTreeMap", "alloc.collections.BTreeMap"},
+    {"std::collections::HashSet", "alloc.collections.HashSet"},
+    {"std::collections::BTreeSet", "alloc.collections.BTreeSet"},
+    {"std::collections::VecDeque", "alloc.collections.VecDeque"},
+    {NULL, NULL}};
+
+/* Rust's prelude: the types every module names without a `use`. */
+static const pxc_rust_std_type_t PXC_RUST_PRELUDE_TYPES[] = {
+    {"Box", "alloc.boxed.Box"}, {"Option", "core.option.Option"},  {"Result", "core.result.Result"},
+    {"Vec", "alloc.vec.Vec"},   {"String", "alloc.string.String"}, {NULL, NULL}};
+
+/* A Rust path written as a dotted QN (`parking_lot::Mutex` ->
+ * `parking_lot.Mutex`). */
+static const char *pxc_rust_dotted(CBMArena *arena, const char *path) {
+    size_t n = strlen(path);
+    char *out = cbm_arena_alloc(arena, n + 1);
+    if (!out) {
+        return NULL;
+    }
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (path[i] == ':' && path[i + 1] == ':') {
+            out[w++] = '.';
+            i++;
+        } else {
+            out[w++] = path[i];
+        }
+    }
+    out[w] = '\0';
+    return out;
+}
+
+static const char *pxc_rust_std_qn(CBMArena *arena, const char *path) {
+    for (int i = 0; PXC_RUST_STD_TYPES[i].path; i++) {
+        if (strcmp(PXC_RUST_STD_TYPES[i].path, path) == 0) {
+            return PXC_RUST_STD_TYPES[i].qn;
+        }
+    }
+    return pxc_rust_dotted(arena, path);
+}
+
+/* What one path inside a wrapped field type stands for, as a QN to write in
+ * its place, or NULL to leave it as written:
+ *   - a project type it resolves to (pxc_rust_field_type_name);
+ *   - a path written out: the std model's QN when the std table names it,
+ *     its dotted form otherwise (an unresolved `crate::a::B` reads
+ *     `crate.a.B`, which names no node, the same as the path as written);
+ *   - a bare name: none if the module declares it (the project's own `Box`);
+ *     the import that binds it, by the same rule; else the std type of
+ *     Rust's prelude (`Box`, `Option`, `Vec`). */
+static const char *pxc_rust_wrapped_path(CBMArena *arena, const pxc_base_scope_t *scope,
+                                         const char *module_qn, const char *path) {
+    const char *resolved = pxc_rust_field_type_name(arena, scope, module_qn, path);
+    if (resolved != path && strcmp(resolved, path) != 0) {
+        return resolved;
+    }
+    if (strstr(path, "::")) {
+        return pxc_rust_std_qn(arena, path);
+    }
+    const char *local = module_qn ? cbm_arena_sprintf(arena, "%s.%s", module_qn, path) : NULL;
+    if (local && pxc_type_node(cbm_gbuf_find_by_qn(scope->pipeline->gbuf, local))) {
+        return NULL;
+    }
+    const char *imported =
+        scope->imports ? pxc_rust_import_head(scope->imports, path, strlen(path)) : NULL;
+    if (imported) {
+        return strcmp(imported, "_") == 0 ? NULL : pxc_rust_std_qn(arena, imported);
+    }
+    /* A project type a glob brings in resolved above (pxc_rust_field_type_name). */
+    for (int i = 0; PXC_RUST_PRELUDE_TYPES[i].path; i++) {
+        if (strcmp(PXC_RUST_PRELUDE_TYPES[i].path, path) == 0) {
+            return PXC_RUST_PRELUDE_TYPES[i].qn;
+        }
+    }
+    return NULL;
+}
+
+/* A Rust field type. A plain name resolves through the declaring file's
+ * imports (pxc_rust_field_type_name). A type written through a wrapper
+ * (`Arc<Session>`, `&'a Config`, `Option<Box<Node>>`) has every path in it
+ * replaced by the QN it stands for (pxc_rust_wrapped_path), so the LSP's
+ * smart-pointer and reference peel reaches the inner type and a std wrapper
+ * is known as std. The owner's own generic parameters (`params`, the
+ * '|'-joined list of CBMLSPDef.type_params), keywords, primitives and
+ * lifetimes are never paths. `memo` keeps one answer per path of the file. */
+static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *scope,
+                                       const char *module_qn, const char *type, const char *params,
+                                       CBMHashTable *memo) {
+    if (!scope->pipeline || strcspn(type, "<&*[() \t\r\n") == strlen(type)) {
+        if (params && pxc_rust_type_param(params, type, strlen(type))) {
+            return type;
+        }
+        return pxc_rust_field_type_name(arena, scope, module_qn, type);
+    }
+    const char *out = NULL;
+    size_t copied = 0;
+    char path[CBM_SZ_512];
+    for (size_t i = 0; type[i];) {
+        char prev = i ? type[i - 1] : ' ';
+        bool head = (isalpha((unsigned char)type[i]) || type[i] == '_') &&
+                    !pxc_rust_ident_char(prev) && prev != ':' && prev != '\'';
+        if (!head) {
+            i++;
+            continue;
+        }
+        size_t len = 0;
+        while (pxc_rust_ident_char(type[i + len]) ||
+               (type[i + len] == ':' && type[i + len + 1] == ':' &&
+                (isalpha((unsigned char)type[i + len + 2]) || type[i + len + 2] == '_'))) {
+            len += type[i + len] == ':' ? 2 : 1;
+        }
+        if (len < sizeof(path) && !pxc_rust_type_word_skipped(type + i, len) &&
+            !(params && pxc_rust_type_param(params, type + i, len))) {
+            memcpy(path, type + i, len);
+            path[len] = '\0';
+            const char *qn = memo ? (const char *)cbm_ht_get(memo, path) : NULL;
+            if (!qn) {
+                qn = pxc_rust_wrapped_path(arena, scope, module_qn, path);
+                char *key = memo ? cbm_arena_strdup(arena, path) : NULL;
+                if (key) {
+                    cbm_ht_set(memo, key, (void *)(qn ? qn : key));
+                }
+            } else if (strcmp(qn, path) == 0) {
+                qn = NULL; /* remembered: stays as written */
+            }
+            if (qn) {
+                out = cbm_arena_sprintf(arena, "%s%.*s%s", out ? out : "", (int)(i - copied),
+                                        type + copied, qn);
+                if (!out) {
+                    return type;
+                }
+                copied = i + len;
+            }
+        }
+        i += len;
+    }
+    return out ? cbm_arena_sprintf(arena, "%s%s", out, type + copied) : type;
+}
+
 /* The fields of one file, whose owner is one of the file's owner definitions,
  * in source order; their count. */
 static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_engine_t *e,
-                           const CBMHashTable *owners, const pxc_base_scope_t *bs,
-                           const char *module_qn, pxc_field_item_t *items) {
+                           const CBMHashTable *owners, const CBMLSPDef *defs,
+                           const pxc_base_scope_t *bs, const char *module_qn,
+                           pxc_field_item_t *items) {
     int n = 0;
     if (e->field_source == PXC_FIELDS_DEFS) {
         /* Rust: one resolution per distinct type text of the file. Each one
@@ -4614,6 +4799,7 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
          * Keys and values are borrowed (the file's definitions, the arena or
          * graph-buffer QNs), all alive past this call. */
         CBMHashTable *rust_types = NULL;
+        CBMHashTable *rust_paths = NULL;
         for (int di = 0; di < fr->defs.count; di++) {
             const CBMDefinition *fd = &fr->defs.items[di];
             if (!fd->label || !fd->parent_class || !fd->name || !fd->name[0] || !fd->return_type ||
@@ -4628,14 +4814,24 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
                 }
                 if (!rust_types) {
                     rust_types = cbm_ht_create(CBM_SZ_16);
+                    rust_paths = cbm_ht_create(CBM_SZ_16);
                 }
-                const char *known = rust_types ? (const char *)cbm_ht_get(rust_types, type) : NULL;
+                /* The owner's generic parameters are no paths; the memo key
+                 * carries them, as the same text reads differently under
+                 * another owner's parameters. */
+                intptr_t owner = (intptr_t)cbm_ht_get(owners, fd->parent_class);
+                const char *params = owner > 0 && defs ? defs[owner - 1].type_params : NULL;
+                const char *key =
+                    params ? cbm_arena_sprintf(arena, "%s\x1f%s", params, type) : type;
+                const char *known =
+                    rust_types && key ? (const char *)cbm_ht_get(rust_types, key) : NULL;
                 if (known) {
                     type = known;
                 } else {
-                    const char *resolved = pxc_rust_field_type(arena, bs, module_qn, type);
-                    if (rust_types) {
-                        cbm_ht_set(rust_types, type, (void *)resolved);
+                    const char *resolved =
+                        pxc_rust_field_type(arena, bs, module_qn, type, params, rust_paths);
+                    if (rust_types && key) {
+                        cbm_ht_set(rust_types, key, (void *)resolved);
                     }
                     type = resolved;
                 }
@@ -4643,6 +4839,7 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
             items[n++] = (pxc_field_item_t){fd->parent_class, fd->name, type, 0};
         }
         cbm_ht_free(rust_types);
+        cbm_ht_free(rust_paths);
         return n;
     }
     for (int f = 0; f < fr->field_types.count; f++) {
@@ -4692,7 +4889,7 @@ static void pxc_fold_fields(CBMArena *arena, const CBMFileResult *fr, CBMLSPDef 
             cbm_ht_set(owners, defs[si].qualified_name, (void *)(intptr_t)(si + 1));
         }
     }
-    int n = pxc_field_items(arena, fr, e, owners, bs, module_qn, items);
+    int n = pxc_field_items(arena, fr, e, owners, defs, bs, module_qn, items);
     /* Chain each owner's fields in source order (prepend, walking back). */
     for (int i = n - 1; i >= 0; i--) {
         items[i].next =

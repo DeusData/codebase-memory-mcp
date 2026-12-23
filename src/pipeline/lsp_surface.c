@@ -110,8 +110,13 @@
  * imports (pxc_rust_resolve_signature). A version-13 row has neither: a call
  * in an edited file inferring the payload of `map_value(&records, key)` from
  * an unchanged file's definition would lose the dispatch a full index gives;
- * it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 14 };
+ * it must be re-extracted.
+ * 15: a Rust field typed through a wrapper (`Arc<Session>`, `&'a Config`,
+ * `Option<Box<Node>>`) carries in "fd" the paths inside it resolved through
+ * the declaring file's imports (pxc_rust_field_type). A version-14 row
+ * holds them as written: a call through such a field in an edited file
+ * would miss the dispatch a full index gives; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 15 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
