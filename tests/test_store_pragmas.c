@@ -8,6 +8,8 @@
  * mapping return SQLITE_IOERR instead of crashing the process with SIGBUS.
  */
 #include "../src/foundation/compat.h"
+#include "../src/foundation/compat_fs.h"
+#include "../src/foundation/log.h"
 #include "test_framework.h"
 #include "test_helpers.h"
 #include <store/store.h>
@@ -359,8 +361,11 @@ static char *read_batch_name(cbm_store_t *s) {
 }
 
 static bool read_batch_rename(cbm_store_t *writer, const char *name) {
-    cbm_node_t node = {
-        .project = "p", .label = "Function", .name = name, .qualified_name = "p.a", .file_path = "a.c"};
+    cbm_node_t node = {.project = "p",
+                       .label = "Function",
+                       .name = name,
+                       .qualified_name = "p.a",
+                       .file_path = "a.c"};
     return cbm_store_upsert_node(writer, &node) > 0;
 }
 
@@ -412,6 +417,176 @@ TEST(store_read_batch_snapshot_renews) {
     PASS();
 }
 
+/* #3464: SQLITE_BUSY / SQLITE_LOCKED during query-only open probe must fail
+ * closed instead of bypassing WAL and locking via immutable=1, while damaged
+ * files still open so read tools' integrity check reports corruption. */
+TEST(query_open_busy_does_not_fallback_to_immutable_issue3464) {
+    /* 1. Deterministic classification check (no clock / sleep races). */
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_BUSY, true));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_BUSY_SNAPSHOT, true));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_LOCKED, true));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_PROTOCOL, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_CANTOPEN, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_READONLY, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_PERM, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_CORRUPT, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_NOTADB, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_IOERR, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_IOERR_LOCK, true));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_CORRUPT, false));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_NOTADB, false));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_IOERR, false));
+
+    char *td = th_mktempdir("cbm_query_busy_3464");
+    ASSERT_NOT_NULL(td);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/busy.db", td);
+
+    /* Create and seal a DELETE-mode DB (same shape as published indexes). */
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", td), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_seal_for_atomic_publish(s), CBM_STORE_OK);
+    cbm_store_close(s);
+
+    /* 2. Deterministic sustained exclusive lock: must fail closed (NULL) rather
+     *    than opening with immutable=1; once committed, normal query open sees
+     *    the new row. */
+    sqlite3 *writer = NULL;
+    ASSERT_EQ(sqlite3_open(db_path, &writer), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(writer, "BEGIN EXCLUSIVE;", NULL, NULL, NULL), SQLITE_OK);
+    ASSERT_EQ(sqlite3_exec(writer,
+                           "INSERT INTO projects(name, root_path, indexed_at) "
+                           "VALUES('p2', '/tmp/p2', '2026-12-23T00:00:00Z');",
+                           NULL, NULL, NULL),
+              SQLITE_OK);
+    cbm_store_t *blocked = cbm_store_open_path_query(db_path);
+    ASSERT_NULL(blocked);
+    ASSERT_EQ(sqlite3_exec(writer, "COMMIT;", NULL, NULL, NULL), SQLITE_OK);
+    sqlite3_close(writer);
+
+    cbm_store_t *q = cbm_store_open_path_query(db_path);
+    ASSERT_NOT_NULL(q);
+    cbm_project_t p2 = {0};
+    ASSERT_EQ(cbm_store_get_project(q, "p2", &p2), CBM_STORE_OK);
+    cbm_project_free_fields(&p2);
+    cbm_store_close(q);
+
+    /* 3. Damaged / non-database file: must still open so read tools' integrity
+     *    check reports corruption rather than pretending the project is absent. */
+    char bad_path[512];
+    snprintf(bad_path, sizeof(bad_path), "%s/garbage.db", td);
+    FILE *bf = fopen(bad_path, "wb");
+    ASSERT_NOT_NULL(bf);
+    (void)fputs("not a sqlite database file at all", bf);
+    (void)fclose(bf);
+    cbm_store_t *corrupt_q = cbm_store_open_path_query(bad_path);
+    ASSERT_NOT_NULL(corrupt_q);
+    ASSERT_EQ(cbm_store_check_integrity_verdict(corrupt_q), CBM_INTEGRITY_CORRUPT);
+    ASSERT_FALSE(cbm_store_check_integrity(corrupt_q));
+    cbm_store_close(corrupt_q);
+
+    th_rmtree(td);
+    PASS();
+}
+
+static bool g_immutable_wal_warn_seen;
+static void capture_immutable_wal_warn(const char *line) {
+    if (line && strstr(line, "store.query.immutable_wal_skipped") != NULL) {
+        g_immutable_wal_warn_seen = true;
+    }
+}
+
+/* #3464: when read-only / cantopen forces the immutable=1 fallback on a DB
+ * with a non-empty -wal file (>32-byte header), log a visible warning. */
+TEST(query_open_immutable_fallback_warns_on_nonempty_wal_issue3464) {
+#ifdef _WIN32
+    SKIP_PLATFORM("read-only directory WAL probe test requires POSIX chmod semantics");
+#else
+    if (geteuid() == 0) {
+        SKIP_PLATFORM("running as root bypasses read-only directory permissions");
+    }
+    char *td = th_mktempdir("cbm_query_wal_warn_3464");
+    ASSERT_NOT_NULL(td);
+    char db_path[512];
+    char wal_path[520];
+    char shm_path[520];
+    char wal_copy[520];
+    snprintf(db_path, sizeof(db_path), "%s/wal.db", td);
+    snprintf(wal_path, sizeof(wal_path), "%s-wal", db_path);
+    snprintf(shm_path, sizeof(shm_path), "%s-shm", db_path);
+    snprintf(wal_copy, sizeof(wal_copy), "%s/wal.bak", td);
+
+    /* Create a WAL-mode DB with real uncheckpointed frames in -wal, snapshot
+     * the -wal before closing cleanly, then restore the DB header WAL flags. */
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    sqlite3 *raw = cbm_store_get_db(s);
+    ASSERT_NOT_NULL(raw);
+    ASSERT_EQ(sqlite3_exec(raw, "PRAGMA wal_autocheckpoint=0;", NULL, NULL, NULL), SQLITE_OK);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", td), CBM_STORE_OK);
+
+    /* Copy the live non-empty -wal before close checkpoints it away. */
+    FILE *wsrc = fopen(wal_path, "rb");
+    ASSERT_NOT_NULL(wsrc);
+    FILE *wdst = fopen(wal_copy, "wb");
+    ASSERT_NOT_NULL(wdst);
+    unsigned char buf[4096];
+    size_t nread;
+    size_t wal_total = 0;
+    while ((nread = fread(buf, 1, sizeof(buf), wsrc)) > 0) {
+        ASSERT_EQ(fwrite(buf, 1, nread, wdst), nread);
+        wal_total += nread;
+    }
+    (void)fclose(wsrc);
+    (void)fclose(wdst);
+    ASSERT_GT((long long)wal_total, 32LL);
+    cbm_store_close(s);
+
+    /* Ensure the DB header marks WAL mode (bytes 18..19 = 2, 2). */
+    FILE *dbf = fopen(db_path, "rb+");
+    ASSERT_NOT_NULL(dbf);
+    unsigned char wal_flags[2] = {2, 2};
+    ASSERT_EQ(fseek(dbf, 18, SEEK_SET), 0);
+    ASSERT_EQ(fwrite(wal_flags, 1, 2, dbf), 2U);
+    (void)fclose(dbf);
+    (void)cbm_unlink(shm_path);
+    (void)cbm_unlink(wal_path);
+
+    /* Case A: read-only directory, no -wal sidecar -> immutable fallback opens
+     * cleanly with NO warning. */
+    ASSERT_EQ(chmod(td, 0555), 0);
+    g_immutable_wal_warn_seen = false;
+    CBMLogLevel prev_level = cbm_log_get_level();
+    cbm_log_set_level(CBM_LOG_WARN);
+    cbm_log_set_sink(capture_immutable_wal_warn);
+
+    cbm_store_t *q_clean = cbm_store_open_path_query(db_path);
+    ASSERT_NOT_NULL(q_clean);
+    ASSERT_FALSE(g_immutable_wal_warn_seen);
+    cbm_store_close(q_clean);
+
+    /* Case B: read-only directory with non-empty -wal (>32 bytes) -> SQLite
+     * fails the plain probe with SQLITE_CANTOPEN, falls back to immutable=1,
+     * and logs store.query.immutable_wal_skipped. */
+    ASSERT_EQ(chmod(td, 0700), 0);
+    ASSERT_EQ(rename(wal_copy, wal_path), 0);
+    ASSERT_EQ(chmod(td, 0555), 0);
+
+    g_immutable_wal_warn_seen = false;
+    cbm_store_t *q_stale = cbm_store_open_path_query(db_path);
+    ASSERT_EQ(chmod(td, 0700), 0);
+    ASSERT_NOT_NULL(q_stale);
+    ASSERT_TRUE(g_immutable_wal_warn_seen);
+    cbm_store_close(q_stale);
+
+    cbm_log_set_sink(NULL);
+    cbm_log_set_level(prev_level);
+    th_rmtree(td);
+    PASS();
+#endif
+}
+
 SUITE(store_pragmas) {
     RUN_TEST(store_read_batch_snapshot_renews);
     RUN_TEST(journal_size_limit_bounds_wal_issue1083);
@@ -426,4 +601,6 @@ SUITE(store_pragmas) {
     RUN_TEST(mmap_size_garbage_falls_back_to_default);
     RUN_TEST(mmap_size_partial_garbage_falls_back_to_default);
     RUN_TEST(store_open_with_mmap_disabled);
+    RUN_TEST(query_open_busy_does_not_fallback_to_immutable_issue3464);
+    RUN_TEST(query_open_immutable_fallback_warns_on_nonempty_wal_issue3464);
 }

@@ -421,6 +421,7 @@ cbm_store_t *cbm_store_open_path_query(const char *db_path);
  * section (after the first read, the process-wide lock still held) until the
  * hook is cleared with NULL. Test builds only. */
 void cbm_store_query_first_access_hook_for_testing(void (*hook)(void *ctx), void *ctx);
+bool cbm_store_probe_allows_immutable_for_testing(int rc, bool allow_damaged);
 #endif
 
 /* Validate and seal an existing DB for atomic replacement without creating or
