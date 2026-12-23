@@ -2336,8 +2336,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      through the declaring file's imports (extract_defs.c, rust_lsp.c,
  *      pass_lsp_cross.c, pass_pkgmap.c). An index built before holds the old
  *      targets for its unchanged files, so it rebuilds once on upgrade.
+ *  39: Rust with one worker: a call through a receiver variable binds the
+ *      type the variable's name points to, as with many workers
+ *      (pass_calls.c, pass_parallel.c). VB.NET: in `Dim a, b, ... As T`
+ *      every name gets the type, however long the list (extract_defs.c). An
+ *      index built before holds the old targets and types for its unchanged
+ *      files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 38 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 39 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
