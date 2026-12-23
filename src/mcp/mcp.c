@@ -9131,7 +9131,6 @@ cbm_index_attempt_read_status_t cbm_mcp_index_attempt_add_status(yyjson_mut_doc 
     return CBM_INDEX_ATTEMPT_AVAILABLE;
 }
 
-<<<<<<< 49fd66183a15995d7f04d0c48dc26d139d7e3488
 /* Describe why the recorded attempt left the caller on an older graph. The
  * violation detail is optional: an attempt can fail before any resource is
  * attributed, and the warning still has to say something useful. */
@@ -9207,8 +9206,6 @@ static bool index_attempt_failure_notice(const char *project, char *out, size_t 
     return out[0] != '\0';
 }
 
-=======
->>>>>>> refs/prq/1727-final
 /* Remove the project's record and its lock file. Creates nothing: with no
  * record there is no lock to take, and an absent lock file stays absent. The
  * lock file can go because the caller (delete_project) holds the project's
