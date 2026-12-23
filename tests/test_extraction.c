@@ -8257,6 +8257,61 @@ TEST(sql_procedure_issue3403) {
     PASS();
 }
 
+/* CREATE OR REPLACE PROCEDURE is the same create_procedure node (#3403). */
+TEST(sql_procedure_or_replace_issue3403) {
+    CBMFileResult *r = extract("CREATE OR REPLACE PROCEDURE refresh_totals()\n"
+                               "LANGUAGE plpgsql\n"
+                               "AS $$\n"
+                               "BEGIN\n"
+                               "  DELETE FROM totals;\n"
+                               "END;\n"
+                               "$$;\n",
+                               CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "refresh_totals"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A call inside a procedure body is scoped to the procedure, not to the file
+ * (#3403): the call scope resolves the routine name through
+ * cbm_resolve_func_name. Both bodies are parsed as statements by the grammar:
+ * PL/pgSQL `AS $$ BEGIN ... END; $$` and T-SQL `AS BEGIN ... END`. */
+TEST(sql_procedure_call_scope_issue3403) {
+    static const struct {
+        const char *source;
+        const char *qn;
+    } cases[] = {
+        {"CREATE PROCEDURE archive_orders()\n"
+         "LANGUAGE plpgsql\n"
+         "AS $$\n"
+         "BEGIN\n"
+         "  SELECT audit_log('archive');\n"
+         "END;\n"
+         "$$;\n",
+         "t.procs.archive_orders"},
+        {"CREATE PROCEDURE purge_sessions\n"
+         "AS\n"
+         "BEGIN\n"
+         "  SELECT audit_log('purge')\n"
+         "END\n",
+         "t.procs.purge_sessions"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_SQL, "t", "procs.sql");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        const CBMCall *c = find_call_by_callee(r, "audit_log");
+        ASSERT_NOT_NULL(c);
+        ASSERT_NOT_NULL(c->enclosing_func_qn);
+        ASSERT_STR_EQ(c->enclosing_func_qn, cases[i].qn);
+        ASSERT(has_def_qn(r, cases[i].qn));
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* --- SQL function (CREATE FUNCTION) --- */
 TEST(sql_function) {
     CBMFileResult *r = extract("CREATE FUNCTION get_user_count() RETURNS INTEGER AS $$ SELECT "
@@ -23705,6 +23760,8 @@ SUITE(extraction) {
     /* Config/Markup */
     RUN_TEST(html_elements);
     RUN_TEST(sql_procedure_issue3403);
+    RUN_TEST(sql_procedure_or_replace_issue3403);
+    RUN_TEST(sql_procedure_call_scope_issue3403);
     RUN_TEST(sql_function);
     RUN_TEST(sql_ddl_node_labels);
     RUN_TEST(sql_view_lineage_usages);
