@@ -276,24 +276,27 @@ static void try_emit_assignment_write(CBMExtractCtx *ctx, TSNode node, const cha
         rw.site_start_byte = ts_node_start_byte(left);
         /* VB.NET member-access LHS: keep the receiver text for the Field
          * guard (see CBMVbMemberRef.receiver), and its declared type when the file
-         * states it (review #3402). */
-        rw.vb_member = NULL;
+         * states it (review #3402). The pair lands in the vb_rw_members side
+         * array, so CBMReadWrite keeps main's packing. */
+        const char *vb_receiver = NULL;
+        const char *vb_receiver_type = NULL;
         if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
-            CBMVbMemberRef *vb = cbm_arena_alloc(ctx->arena, sizeof(*vb));
-            if (vb) {
-                vb->receiver = NULL;
-                vb->receiver_type = NULL;
-                TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
-                if (!ts_node_is_null(object)) {
-                    char *recv = cbm_node_text(ctx->arena, object, ctx->source);
-                    cbm_vb_strip_escape_brackets(recv);
-                    vb->receiver = recv;
-                }
-                vb->receiver_type = cbm_vb_access_receiver_type(ctx, left, true);
-                rw.vb_member = vb;
+            TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
+            if (!ts_node_is_null(object)) {
+                char *recv = cbm_node_text(ctx->arena, object, ctx->source);
+                cbm_vb_strip_escape_brackets(recv);
+                vb_receiver = recv;
             }
+            vb_receiver_type = cbm_vb_access_receiver_type(ctx, left, true);
         }
+        /* The record first, then its side entry: a failed rw push (OOM) must
+         * not leave the member evidence to the NEXT record. */
+        int vb_rw_before = ctx->result->rw.count;
         cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
+        if (ctx->result->rw.count > vb_rw_before) {
+            cbm_vb_rw_member_push(&ctx->result->vb_rw_members, ctx->arena, (uint32_t)vb_rw_before,
+                                  vb_receiver, vb_receiver_type);
+        }
     }
 }
 
@@ -379,24 +382,27 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                 rw.site_start_byte = ts_node_start_byte(left);
                 /* VB.NET member-access LHS: keep the receiver text for the
                  * Field guard (see CBMVbMemberRef.receiver), and its declared type
-                 * when the file states it (review #3402). */
-                rw.vb_member = NULL;
+                 * when the file states it (review #3402). The pair lands in the
+                 * vb_rw_members side array, so CBMReadWrite keeps main's packing. */
+                const char *vb_receiver = NULL;
+                const char *vb_receiver_type = NULL;
                 if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
-                    CBMVbMemberRef *vb = cbm_arena_alloc(ctx->arena, sizeof(*vb));
-                    if (vb) {
-                        vb->receiver = NULL;
-                        vb->receiver_type = NULL;
-                        TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
-                        if (!ts_node_is_null(object)) {
-                            char *recv = cbm_node_text(ctx->arena, object, ctx->source);
-                            cbm_vb_strip_escape_brackets(recv);
-                            vb->receiver = recv;
-                        }
-                        vb->receiver_type = cbm_vb_access_receiver_type(ctx, left, true);
-                        rw.vb_member = vb;
+                    TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
+                    if (!ts_node_is_null(object)) {
+                        char *recv = cbm_node_text(ctx->arena, object, ctx->source);
+                        cbm_vb_strip_escape_brackets(recv);
+                        vb_receiver = recv;
                     }
+                    vb_receiver_type = cbm_vb_access_receiver_type(ctx, left, true);
                 }
+                /* The record first, then its side entry: a failed rw push
+                 * (OOM) must not leave the member evidence to the NEXT record. */
+                int vb_rw_before = ctx->result->rw.count;
                 cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
+                if (ctx->result->rw.count > vb_rw_before) {
+                    cbm_vb_rw_member_push(&ctx->result->vb_rw_members, ctx->arena,
+                                          (uint32_t)vb_rw_before, vb_receiver, vb_receiver_type);
+                }
             }
         }
     }

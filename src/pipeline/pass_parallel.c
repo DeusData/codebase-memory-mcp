@@ -4416,8 +4416,9 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                                  NULL);
     for (int u = 0; u < result->usages.count; u++) {
         CBMUsage *usage = &result->usages.items[u];
-        const char *vb_receiver = usage->vb_member ? usage->vb_member->receiver : NULL;
-        const char *vb_receiver_type = usage->vb_member ? usage->vb_member->receiver_type : NULL;
+        const CBMVbUsageMember *vb = cbm_vb_usage_member(result, u);
+        const char *vb_receiver = vb ? vb->ref.receiver : NULL;
+        const char *vb_receiver_type = vb ? vb->ref.receiver_type : NULL;
         if (!usage->ref_name) {
             continue;
         }
@@ -4739,8 +4740,9 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
         }
         /* VB member-access write/read: as the USAGE path (TZ
          * member-access-resolution R1/A2). MUST match pass_usages.c. */
-        const char *rw_receiver = rw->vb_member ? rw->vb_member->receiver : NULL;
-        const char *rw_receiver_type = rw->vb_member ? rw->vb_member->receiver_type : NULL;
+        const CBMVbRwMember *vb_rw = cbm_vb_rw_member(result, r);
+        const char *rw_receiver = vb_rw ? vb_rw->ref.receiver : NULL;
+        const char *rw_receiver_type = vb_rw ? vb_rw->ref.receiver_type : NULL;
         if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw_receiver) {
             char caller_class[CBM_SZ_256];
             cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));

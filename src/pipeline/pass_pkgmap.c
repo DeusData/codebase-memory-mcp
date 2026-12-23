@@ -3691,6 +3691,19 @@ static const cbm_gbuf_node_t *rust_use_resolve(const cbm_pipeline_ctx_t *ctx,
     return NULL;
 }
 
+const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_ctx_t *ctx,
+                                                             const char *source_rel,
+                                                             const char *path) {
+    rust_use_t use;
+    if (rust_use_scope(ctx, source_rel, path, &use) != RUST_USE_SCOPED || !use.has_leaf ||
+        use.ncands == 0) {
+        return NULL;
+    }
+    /* Field types require the named item in its exact module. */
+    rust_pick_t pick = rust_use_pick(ctx, NULL, &use, &use.cands[0], true);
+    return pick.extra == 0 && !pick.tied ? pick.node : NULL;
+}
+
 /* Match a local HTML stylesheet URL by its full path relative to the page.
  * A URL starting with one slash can also name a file at the repository root. */
 static bool html_stylesheet_decides(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
