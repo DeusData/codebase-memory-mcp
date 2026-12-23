@@ -19,6 +19,7 @@
 #include <stdint.h>
 #include <stdatomic.h>
 
+#include "cbm.h"                   /* CBMCall for overload selection */
 #include "discover/discover.h"     /* cbm_ignored_file_t (#963) */
 #include "foundation/constants.h"  /* CBM_SZ_512 */
 #include "foundation/hash_table.h" /* CBMHashTable (#1355 pkgmap lookup) */
@@ -56,6 +57,17 @@ void cbm_pipeline_set_persistence(cbm_pipeline_t *p, bool enabled);
 
 /* Apply a validated discovery resource policy. The value is copied. */
 void cbm_pipeline_set_resource_policy(cbm_pipeline_t *p, const cbm_index_resource_policy_t *policy);
+
+/* Publication gate. cbm_pipeline_run calls it once, after the last
+ * pre-publication check and immediately before the serving database is
+ * touched (never for a live no-op, which replaces nothing). Returning false
+ * aborts the run with CBM_PIPELINE_ABORT_PRESERVE_DB and the previous
+ * generation stays exactly as it was. A supervised index worker uses it to
+ * claim publication from its supervisor (see the publication fence in
+ * mcp/index_supervisor.h). NULL removes the gate. */
+typedef bool (*cbm_pipeline_publish_gate_fn)(void *context);
+void cbm_pipeline_set_publish_gate(cbm_pipeline_t *p, cbm_pipeline_publish_gate_fn gate,
+                                   void *context);
 
 /* Doc -> code candidates (the doc_candidates setting). Never set, the index
  * mode decides: on for full, off for moderate and fast. The setter makes an
@@ -95,6 +107,21 @@ int cbm_pipeline_worker_count_test_last(void);
  * of the generic pipeline-error hint. Valid until the next cbm_pipeline_run or
  * cbm_pipeline_free(). Returns "" for NULL p. */
 const char *cbm_pipeline_export_error(const cbm_pipeline_t *p);
+
+typedef enum {
+    CBM_PIPELINE_STORAGE_PREFLIGHT = 0,
+    CBM_PIPELINE_STORAGE_GROWTH,
+    CBM_PIPELINE_STORAGE_PREPUBLISH,
+} cbm_pipeline_storage_checkpoint_t;
+#ifdef CBM_ENABLE_TEST_SEAMS
+typedef bool (*cbm_pipeline_storage_probe_fn)(cbm_pipeline_storage_checkpoint_t checkpoint,
+                                              const char *final_db_path,
+                                              const char *staging_db_path,
+                                              cbm_index_storage_sample_t *sample,
+                                              cbm_index_resource_t *failed_resource, void *context);
+void cbm_pipeline_set_storage_probe_for_testing(cbm_pipeline_t *p,
+                                                cbm_pipeline_storage_probe_fn probe, void *context);
+#endif
 
 /* Free a pipeline and all its internal state. NULL-safe. */
 void cbm_pipeline_free(cbm_pipeline_t *p);
@@ -271,17 +298,50 @@ cbm_registry_t *cbm_registry_new(void);
 void cbm_registry_free(cbm_registry_t *r);
 
 /* Register a function/method/class. All strings are copied. The entry's
- * language is unknown, so name-based resolution never filters it out. */
+ * language is unknown, so name-based resolution never filters it out.
+ * `is_test` is the caller's test verdict for this symbol: the seeders pass the
+ * extractor's (CBMDefinition.is_test: a definition's own test attributes, and
+ * for functions, methods and the module the file's test-ness) OR the
+ * extractor's file rule (cbm_is_test_file) OR cbm_registry_test_double_path.
+ * The registry stores it and scores with it; it does not derive test-ness
+ * from the QN. */
 void cbm_registry_add(cbm_registry_t *r, const char *name, const char *qualified_name,
-                      const char *label);
+                      const char *label, bool is_test);
 
+/* The test-double path rule, for the registry's ranking only: true when the
+ * repo-relative path of a symbol's defining file has a directory segment named
+ * exactly `fake`, `mock`, `mocks`, `testing` or `testutil`, or its file name
+ * matches `mock_*.go` or `fake_*.go`. Go projects keep generated fake
+ * clientsets and mock packages in ordinary files the extractor rightly does
+ * not call tests; a call should still prefer real code over them. The three
+ * registry seeders (pass_definitions.c, pass_parallel.c,
+ * pipeline_incremental.c) pass the extractor's verdict OR its file rule
+ * (cbm_is_test_file, so every definition in a test file ranks as test, not
+ * only its callables) OR this, so full and incremental indexes rank alike.
+ * Neither path rule decides what a node is: the stored
+ * is_test property, TESTS edges and importance stay with cbm_is_test_path. */
+bool cbm_registry_test_double_path(const char *rel_path);
+
+/* Swift-only metadata and label-compatible overload selection. The returned
+ * QNs are borrowed from the registry and all belong to one base callable.
+ * -1 means this name has Swift definitions but no compatible overload. */
+void cbm_registry_set_swift_signature(cbm_registry_t *r, const char *qualified_name,
+                                      uint64_t default_mask, uint8_t param_count,
+                                      const char *selector);
+int cbm_registry_swift_candidates(const cbm_registry_t *r, const CBMCall *call,
+                                  const char *module_qn, const char **import_vals, int import_count,
+                                  const char **out, int out_cap);
+int cbm_registry_swift_candidates_in_file(const cbm_registry_t *r, const CBMCall *call,
+                                          const CBMFileResult *file, const cbm_gbuf_t *graph,
+                                          const char *module_qn, const char **import_vals,
+                                          int import_count, const char **out, int out_cap);
 /* As cbm_registry_add, recording `lang`: the DETECTED language of the file
  * that defines the symbol (CBM_LANG_COUNT = unknown), which the cross-language
  * veto (cbm_registry_name_guess_vetoed) checks against the caller. Detects no
  * function-local symbols: that needs the defining file's module QN, see
  * cbm_registry_add_lang_in_module. */
 void cbm_registry_add_lang(cbm_registry_t *r, const char *name, const char *qualified_name,
-                           const char *label, CBMLanguage lang);
+                           const char *label, CBMLanguage lang, bool is_test);
 
 /* As cbm_registry_add_lang. A Python symbol declared inside a function body of
  * its own file (cbm_registry_qn_is_function_local, bounded by
@@ -293,7 +353,7 @@ void cbm_registry_add_lang(cbm_registry_t *r, const char *name, const char *qual
  * indexes agree. 0 = no local detection. */
 void cbm_registry_add_lang_in_module(cbm_registry_t *r, const char *name,
                                      const char *qualified_name, const char *label,
-                                     CBMLanguage lang, size_t module_prefix_len);
+                                     CBMLanguage lang, size_t module_prefix_len, bool is_test);
 
 /* Register a symbol for exact (qualified-name) lookups only: it is never
  * offered to the short-name strategies (unique_name, suffix_match,
@@ -312,6 +372,52 @@ bool cbm_def_props_generated(const char *const *extra_props);
  * registry seed: true when a node's properties JSON carries that key as a
  * string property. Pure; unit-tested in test_registry.c. */
 bool cbm_node_props_generated(const char *properties_json);
+
+/* Name-strategy exclusion: register a definition only typed rules reach
+ * (cbm_def_props_typed_only, cbm.h CBM_PROP_TYPED_ONLY). It is held for exact
+ * lookups by the typed resolvers; no name strategy answers with it, neither
+ * the short-name ones nor the textual exact ones (import map, same module), in
+ * any language. The registration sites route such a definition here before
+ * every other check.
+ *
+ * Against cbm_registry_add_qn_only (a `generated` member): both keep the
+ * definition out of the short-name strategies. A generated member is a member
+ * the compiler writes for something the source declares (a Java record's
+ * accessor for its component), so every other lookup by name still reaches
+ * it: the import map and same-module lookups, and every lookup by name
+ * outside the registry (cbm_gbuf_find_by_name: documentation references such
+ * as Markdown's `geo/Point.java::x`, the package and shell resolvers). A
+ * typed-only definition exists for typed rules alone, so it is reached by
+ * none of these either: an import map or same-module lookup that lands on it
+ * is a miss inside the strategy, whose own fallback (import_map_suffix, the
+ * suffix retry) then answers as it does without the node, and the graph
+ * buffer never lists it by name (cbm_gbuf_node_name_lookup). The name
+ * strategies' answers are then exactly those of a graph without the node. The
+ * two stay apart because the stronger rule would take correct edges to
+ * generated members away (a record accessor named in a document loses its
+ * MENTIONS edge). */
+void cbm_registry_add_typed_only(cbm_registry_t *r, const char *qualified_name, const char *label);
+
+/* Record that the file `rel_path` of `project`, in `lang`, made the registered
+ * definition `qualified_name`, when that file's stem is `index`
+ * (cbm_fqn_path_stem): its definitions are named under the directory, which
+ * sibling files and deeper index files' members share, so the same-module
+ * lookup under that scope accepts only what an index file with that very
+ * scope (cbm_pipeline_fqn_symbol_prefix_len) made in the caller's language.
+ * Every other file: nothing recorded. Called once per registered definition
+ * by the definitions pass and the parallel registration. The incremental seed
+ * records none: an answer under an index scope stands only on a node in the
+ * calling file (cbm_registry_caller_file_begin), and every file an incremental
+ * run resolves is re-parsed, so its own definitions are recorded here afresh. */
+void cbm_registry_note_stem_owner(cbm_registry_t *r, const char *qualified_name,
+                                  const char *project, const char *rel_path, CBMLanguage lang);
+
+/* True when a definition's extra_props carry CBM_PROP_TYPED_ONLY set to
+ * CBM_TYPED_ONLY_TRUE. Pure. */
+bool cbm_def_props_typed_only(const char *const *extra_props);
+
+/* The stored-node twin, for the incremental registry seeds. Pure. */
+bool cbm_node_props_typed_only(const char *properties_json);
 
 /* True when code in `caller` can call a symbol defined in `target` by bare
  * name: same language, same interop family (JS/TS + script hosts, C/C++/CUDA/
@@ -395,6 +501,21 @@ void cbm_registry_import_map_cache_end(void);
 void cbm_registry_resolve_cache_begin(int estimated_capacity);
 void cbm_registry_resolve_cache_end(void);
 
+/* The file whose names this thread resolves now (`rel_path`, as the graph's
+ * nodes carry it) and the graph its targets live in. A same-module answer taken
+ * under an index file's directory scope stands only when its node lies in this
+ * very file; one that lands on another file's node (a sibling's Module, the
+ * other same-stem file's definition of the shared QN) is dropped, and the
+ * chain answers as it does without that step. Without a declaration only the
+ * index-owner record decides (cbm_registry_note_stem_owner): the pipeline
+ * declares every file it resolves: calls, usages, throws, reads/writes,
+ * semantic edges, the cross-LSP collection and FastAPI Depends on every
+ * route; direct
+ * registry use need not. Per thread, per file; `_end` clears it. Both
+ * pointers are borrowed until `_end`. */
+void cbm_registry_caller_file_begin(const cbm_gbuf_t *gbuf, const char *rel_path);
+void cbm_registry_caller_file_end(void);
+
 /* Check if a qualified name exists in the registry. */
 bool cbm_registry_exists(const cbm_registry_t *r, const char *qn);
 
@@ -421,6 +542,7 @@ bool cbm_perl_suppress_generic_match(bool is_perl, bool is_method, const char *c
  * must be identical in both, or the sequential and parallel resolvers diverge.
  * Pure; unit-tested in test_registry.c. */
 bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *strategy);
+bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name, const char *strategy);
 
 /* True if `name` is a method of a Python builtin type (str/bytes/list/dict/set/
  * file) or a builtin function seen as an attribute call. A language fact, kept
@@ -441,12 +563,17 @@ bool cbm_weak_member_unique_name_exempt(bool is_python, bool receiver_is_self_at
  * from a weak short-name strategy — so the edge is fabricated by construction
  * (`def f(run): run()` must not bind an unrelated `SatoriLive.run`). Shares the
  * member guard's drop-list, so lsp_* / import / same-module matches are kept.
- * Deliberately keyed on the SCOPE FACT, not on the callee's spelling. The
- * language set lives at the call sites (pass_calls.c / pass_parallel.c) and must
- * be identical in both, or the sequential and parallel resolvers diverge.
- * Pure; unit-tested in test_registry.c. */
+ * Deliberately keyed on the SCOPE FACT, not on the callee's spelling. Both
+ * call sites (pass_calls.c / pass_parallel.c) take `enabled` from
+ * cbm_weak_local_binding_guard_lang, so the sequential and parallel resolvers
+ * cannot diverge. Pure; unit-tested in test_registry.c. */
 bool cbm_suppress_weak_local_binding_call(bool enabled, bool callee_is_locally_bound,
                                           const char *strategy);
+/* The languages whose CBMCall.callee_is_locally_bound the guard reads: Python
+ * (a parameter) and JS/TS/TSX/ArkTS (a parameter, or a local that names no
+ * definition). Dart sets the flag for its site hook only. Pure; unit-tested in
+ * test_registry.c. */
+bool cbm_weak_local_binding_guard_lang(CBMLanguage lang);
 /* #1355: drop a project-wide same-name guess (suffix_match / unique_name /
  * field_type_hint / fuzzy) for a BARE call whose name the calling file binds to
  * a NON-RELATIVE (package) import that resolved to nothing in the graph —
@@ -486,6 +613,16 @@ bool cbm_go_suppress_weak_method_match(bool is_go, bool is_method, const char *s
 bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name,
                                     const char *strategy, const char *target_label);
 
+/* #2037: Go's go/build model compiles *_test.go files only into the package's
+ * test binary, so a non-*_test.go file can never reference any definition
+ * declared in a *_test.go file (same package or cross-package). True when
+ * lang is Go, target_file ends with "_test.go", caller_file does not, and
+ * strategy is not an lsp_* strategy (keeping seq/parallel parity and leaving
+ * sole-mock lsp_interface_resolve intact). Pure; unit-tested in
+ * test_registry.c; wired in pass_calls.c and pass_parallel.c. */
+bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
+                                      const char *target_file, const char *strategy);
+
 /* Import-binding counterpart (#2127). True when the callee's root identifier
  * is bound by an import of this file whose module chain contradicts the
  * resolved target (`from unittest.mock import patch; patch()` must not bind a
@@ -511,6 +648,12 @@ bool cbm_suppress_cross_language_suffix_match(CBMLanguage caller_lang, const cha
  * (JS/TS family members and the C/C++ header family excepted). Pure;
  * unit-tested in test_registry.c. */
 bool cbm_suppress_cross_language_ref(CBMLanguage caller_lang, const char *target_file_path);
+/* True for a VB6 reference into the caller's own file (`caller_rel` equals
+ * `target_file_path`): never a cross-language one, whatever the file's name
+ * says (a VB6 .cls reads as Apex, a .frm as FORM). Callers keep such a
+ * reference although cbm_suppress_cross_language_ref refuses it. */
+bool cbm_vb6_same_file_ref(CBMLanguage caller_lang, const char *caller_rel,
+                           const char *target_file_path);
 
 /* #1942/#2666: a bare Go or C reference can never denote a struct field —
  * field access is always a selector expression (or, in C, a designator), and
@@ -527,10 +670,34 @@ typedef enum {
     CBM_FIELD_CALL_KEEP = 0, /* not a Field target, or a language this rule leaves alone */
     CBM_FIELD_CALL_DROP,     /* a Field can never be this call's target */
     CBM_FIELD_CALL_BY_OWNER, /* C/C++ member call: the object's type names the Field */
+    CBM_FIELD_CALL_AS_USAGE, /* VB.NET indexing written like a call: a USAGE of the Field */
 } cbm_field_call_policy_t;
+/* `strategy`: the resolution strategy that produced the Field target — a
+ * VB.NET member-access call keeps a USAGE only for receiver/module-aware
+ * strategies (R2: `Me.Cache(key)` bound same-module); a weak name-only pick
+ * is dropped (R1). */
 cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, const char *callee_text,
                                                    const char *target_label,
-                                                   const char *target_file_path);
+                                                   const char *target_file_path,
+                                                   const char *caller_qn, const char *target_qn,
+                                                   const char *strategy);
+/* As cbm_call_onto_field_policy, with the calling file's path (`caller_rel`,
+ * NULL when unknown): VB6 data of the caller's own file stands whatever the
+ * file's name says (cbm_vb6_same_file_ref). */
+cbm_field_call_policy_t cbm_call_onto_field_policy_from(
+    CBMLanguage caller_lang, const char *caller_rel, const char *callee_text,
+    const char *target_label, const char *target_file_path, const char *caller_qn,
+    const char *target_qn, const char *strategy);
+
+/* VB.NET member-access reference (`x.Count`, `list.Add(...)` member half)
+ * onto a Field: suppressed when the name-only strategy cannot know the
+ * receiver's type and the receiver text does not name the candidate's owner.
+ * The pipeline passes the owner verdict (receiver_owns_candidate, computed
+ * with the graph's INHERITS chain); a self receiver (Me/MyClass/MyBase) keeps
+ * only receiver/module-aware strategies. Pure; unit-tested in
+ * test_registry.c. */
+bool cbm_vb_suppress_member_field_ref(bool is_member_access, const char *target_label,
+                                      const char *strategy, bool receiver_owns_candidate);
 
 /* True for a C/C++ call spelled through an arrow (`p->open(fd)`). The
  * short-name registry splits a callee on `.` and `::` only, so such a call
@@ -564,8 +731,16 @@ const char *cbm_registry_unique_field_qn(const cbm_registry_t *r, const char *me
  * test_registry.c. */
 bool cbm_java_suppress_call_to_data_member(bool is_java, const char *target_label);
 
+/* The `is_java` gate of cbm_java_suppress_call_to_data_member for a caller
+ * language: Java, and VB.NET, whose Variables are enum members. One gate for
+ * pass_calls.c and pass_parallel.c, so the two resolvers cannot diverge.
+ * Pure; unit-tested in test_registry.c. */
+bool cbm_call_never_names_data(CBMLanguage lang);
+
 /* Get the label of a qualified name, or NULL if not found. */
 const char *cbm_registry_label_of(const cbm_registry_t *r, const char *qn);
+bool cbm_registry_scope_judgeable(const cbm_registry_t *r, const char *scope, size_t len,
+                                  const char *candidate_qn);
 
 /* A read, a write or a plain value reference never denotes a call: when `qn`
  * is a Method whose class body also declares a same-named field (the extractor
@@ -622,5 +797,13 @@ typedef struct {
  * end_line) entries — end_line is the last new-side line the hunk touches.
  * Returns count written to out (capped at max_out). */
 int cbm_parse_hunks(const char *output, cbm_changed_hunk_t *out, int max_out);
+
+/* ── Test-path classifier (pass_tests.c) ──────────────────────────
+ * Public (unlike the rest of pipeline_internal.h) because trace_path
+ * (src/mcp/mcp.c) hides and marks test nodes with the same rule that TESTS
+ * edges and importance use. */
+
+/* Check if a file path looks like a test file (language-agnostic). */
+bool cbm_is_test_path(const char *path);
 
 #endif /* CBM_PIPELINE_H */

@@ -113,6 +113,19 @@ class BinarySelectionTests(unittest.TestCase):
         self.assertNotIn("install.sh", output)
 
 
+class CandidateVerifyBoundTests(unittest.TestCase):
+    def test_candidate_verification_waits_minutes(self):
+        # A slow host can need far more than 15 s to run a fresh binary's
+        # --version (#2877); a candidate that never answers must still release
+        # the start. Same bound as the Go wrapper and the npm wrapper.
+        self.assertGreaterEqual(_cli._CANDIDATE_TIMEOUT_SECONDS, 120)
+
+    def test_verify_candidate_passes_the_bound(self):
+        with mock.patch.object(_cli.subprocess, "run") as run:
+            _cli._verify_candidate(Path("candidate"))
+        self.assertEqual(run.call_args.kwargs["timeout"], _cli._CANDIDATE_TIMEOUT_SECONDS)
+
+
 class ProcessLivenessTests(unittest.TestCase):
     def test_windows_probe_never_calls_os_kill(self):
         with mock.patch.object(_cli.os, "name", "nt"), mock.patch.object(
@@ -1069,6 +1082,44 @@ def _loopback_server(routes):
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+class ReleaseVersionTests(unittest.TestCase):
+    """The installed metadata version must name the GitHub release it came from.
+
+    The release pipeline stamps pyproject.toml with the tag's version, and a
+    release candidate's tag is semver (v0.12.2-rc.1). Packaging normalizes that
+    to PEP 440 (0.12.2rc1) in the installed metadata, so a wrapper that used the
+    metadata verbatim would download from a v0.12.2rc1 release that never
+    exists. The wrapper maps it back to the tag form it was built from.
+    """
+
+    TAG_BASE = "https://github.com/DeusData/codebase-memory-mcp/releases/download/v"
+
+    def _installed_as(self, metadata_version):
+        return mock.patch("importlib.metadata.version", return_value=metadata_version)
+
+    def test_release_candidate_metadata_names_the_semver_rc_tag(self):
+        for metadata_version, tag_version in (
+            ("0.12.2rc1", "0.12.2-rc.1"),
+            ("1.0.0rc12", "1.0.0-rc.12"),
+        ):
+            with self.subTest(metadata_version=metadata_version), self._installed_as(
+                metadata_version
+            ):
+                self.assertEqual(_cli._version(), tag_version)
+                self.assertEqual(
+                    _cli._download_base(_cli._version(), {}),
+                    (self.TAG_BASE + tag_version, False),
+                )
+
+    def test_stable_metadata_is_the_tag_version_unchanged(self):
+        with self._installed_as("0.12.1"):
+            self.assertEqual(_cli._version(), "0.12.1")
+            self.assertEqual(
+                _cli._download_base(_cli._version(), {}),
+                (self.TAG_BASE + "0.12.1", False),
+            )
 
 
 class DownloadBaseTests(unittest.TestCase):

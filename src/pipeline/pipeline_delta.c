@@ -37,12 +37,33 @@
 #include <string.h>
 
 #include "foundation/compat_fs.h"
+#include "foundation/hash_table.h"
 #include "foundation/mem_core.h"
 #include "foundation/log.h"
 #include "sqlite3.h"
 #include "store/store.h"
 
 enum { DELTA_IN_CHUNK = 200 };
+
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+/* A smaller chunk lets a test cross chunk boundaries with a few files. */
+static int g_delta_test_in_chunk = 0;
+
+void cbm_delta_test_set_in_chunk(int paths_per_chunk) {
+    g_delta_test_in_chunk =
+        paths_per_chunk > 0 && paths_per_chunk <= DELTA_IN_CHUNK ? paths_per_chunk : 0;
+}
+#endif
+
+/* Paths bound per statement: DELTA_IN_CHUNK, or the test seam's smaller value. */
+static int delta_in_chunk(void) {
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    if (g_delta_test_in_chunk > 0) {
+        return g_delta_test_in_chunk;
+    }
+#endif
+    return DELTA_IN_CHUNK;
+}
 
 /* Positional bind indices for the snapshot re-link statement. */
 enum {
@@ -100,6 +121,95 @@ static bool delta_edge_type_is_recomputed(const char *type) {
                     strcmp(type, "FILE_CHANGES_WITH") == 0 || strcmp(type, "DATA_FLOWS") == 0);
 }
 
+typedef struct {
+    cbm_delta_saved_edge_t *items;
+    int count;
+    int cap;
+} delta_snapshot_t;
+
+/* Append the current row (source QN, target QN, type, properties); 0 or -1. */
+static int delta_snapshot_add(delta_snapshot_t *snap, sqlite3_stmt *stmt) {
+    if (snap->count >= snap->cap) {
+        int ncap = snap->cap ? snap->cap * 2 : 64;
+        cbm_delta_saved_edge_t *grown = realloc(snap->items, (size_t)ncap * sizeof(*snap->items));
+        if (!grown) {
+            return CBM_NOT_FOUND;
+        }
+        snap->items = grown;
+        snap->cap = ncap;
+    }
+    const char *sq = (const char *)sqlite3_column_text(stmt, 0);
+    const char *tq = (const char *)sqlite3_column_text(stmt, 1);
+    const char *type = (const char *)sqlite3_column_text(stmt, 2);
+    const char *props = (const char *)sqlite3_column_text(stmt, 3);
+    cbm_delta_saved_edge_t *e = &snap->items[snap->count];
+    e->source_qn = strdup(sq ? sq : "");
+    e->target_qn = strdup(tq ? tq : "");
+    e->type = strdup(type ? type : "");
+    e->props = strdup(props ? props : "{}");
+    if (!e->source_qn || !e->target_qn || !e->type || !e->props) {
+        free(e->source_qn);
+        free(e->target_qn);
+        free(e->type);
+        free(e->props);
+        return CBM_NOT_FOUND;
+    }
+    snap->count++;
+    return 0;
+}
+
+/* One chunk of targets: the edges into them whose source file is not in
+ * `repaired` (the WHOLE repaired set, not this chunk); 0 or -1. */
+static int delta_snapshot_chunk(sqlite3 *db, const char *project, const char *const *paths,
+                                int chunk, const CBMHashTable *repaired, delta_snapshot_t *snap) {
+    char ph[2 * DELTA_IN_CHUNK + 1];
+    delta_placeholders(ph, chunk);
+    char sql[CBM_SZ_4K];
+    int n = snprintf(sql, sizeof(sql),
+                     /* CROSS JOIN pins nodes-first: the planner otherwise walks
+                      * EVERY project edge through the url_path index prefix
+                      * (measured 14.6s vs 4ms at kernel scale). */
+                     "SELECT src.qualified_name, tgt.qualified_name, e.type, e.properties,"
+                     " src.file_path"
+                     " FROM nodes tgt"
+                     " CROSS JOIN edges e ON e.target_id = tgt.id"
+                     " CROSS JOIN nodes src ON e.source_id = src.id"
+                     " WHERE tgt.project = ?1 AND tgt.file_path IN (%s)"
+                     " AND src.file_path <> '' AND src.file_path IS NOT NULL",
+                     ph);
+    if (n < 0 || (size_t)n >= sizeof(sql)) {
+        return CBM_NOT_FOUND;
+    }
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    for (int i = 0; i < chunk; i++) {
+        sqlite3_bind_text(stmt, 2 + i, paths[i], CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    }
+    int step_rc;
+    while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *type = (const char *)sqlite3_column_text(stmt, 2);
+        const char *eprops = (const char *)sqlite3_column_text(stmt, 3);
+        const char *src_file = (const char *)sqlite3_column_text(stmt, 4);
+        /* the env join's edges come from file-owned EnvVars, but every
+         * run recomputes them whole (pass_envjoin.c) */
+        bool joined = type && strcmp(type, CBM_ENVJOIN_EDGE_TYPE) == 0 && eprops &&
+                      strstr(eprops, "\"strategy\":\"env_read\"");
+        if (delta_edge_type_is_recomputed(type) || joined || !src_file ||
+            cbm_ht_get(repaired, src_file)) {
+            continue;
+        }
+        if (delta_snapshot_add(snap, stmt) != 0) {
+            sqlite3_finalize(stmt);
+            return CBM_NOT_FOUND;
+        }
+    }
+    sqlite3_finalize(stmt);
+    return step_rc == SQLITE_DONE ? 0 : CBM_NOT_FOUND;
+}
+
 int cbm_delta_snapshot_inbound(cbm_store_t *store, const char *project, const char *const *paths,
                                int path_count, cbm_delta_saved_edge_t **out, int *out_count) {
     *out = NULL;
@@ -111,92 +221,33 @@ int cbm_delta_snapshot_inbound(cbm_store_t *store, const char *project, const ch
     if (!db) {
         return CBM_NOT_FOUND;
     }
-    cbm_delta_saved_edge_t *items = NULL;
-    int count = 0;
-    int cap = 0;
-    for (int off = 0; off < path_count; off += DELTA_IN_CHUNK) {
-        int chunk = path_count - off;
-        if (chunk > DELTA_IN_CHUNK) {
-            chunk = DELTA_IN_CHUNK;
-        }
-        char ph[2 * DELTA_IN_CHUNK + 1];
-        delta_placeholders(ph, chunk);
-        char sql[CBM_SZ_4K];
-        int n = snprintf(sql, sizeof(sql),
-                         /* CROSS JOIN pins nodes-first: the planner otherwise walks
-                          * EVERY project edge through the url_path index prefix
-                          * (measured 14.6s vs 4ms at kernel scale). */
-                         "SELECT src.qualified_name, tgt.qualified_name, e.type, e.properties"
-                         " FROM nodes tgt"
-                         " CROSS JOIN edges e ON e.target_id = tgt.id"
-                         " CROSS JOIN nodes src ON e.source_id = src.id"
-                         " WHERE tgt.project = ?1 AND tgt.file_path IN (%s)"
-                         " AND src.file_path NOT IN (%s)"
-                         " AND src.file_path <> '' AND src.file_path IS NOT NULL",
-                         ph, ph);
-        if (n < 0 || (size_t)n >= sizeof(sql)) {
-            cbm_delta_free_snapshot(items, count);
-            return CBM_NOT_FOUND;
-        }
-        sqlite3_stmt *stmt = NULL;
-        if (sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
-            cbm_delta_free_snapshot(items, count);
-            return CBM_NOT_FOUND;
-        }
-        sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
-        for (int i = 0; i < chunk; i++) {
-            sqlite3_bind_text(stmt, 2 + i, paths[off + i], CBM_NOT_FOUND, SQLITE_TRANSIENT);
-            sqlite3_bind_text(stmt, 2 + chunk + i, paths[off + i], CBM_NOT_FOUND, SQLITE_TRANSIENT);
-        }
-        int step_rc;
-        while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
-            const char *type = (const char *)sqlite3_column_text(stmt, 2);
-            const char *eprops = (const char *)sqlite3_column_text(stmt, 3);
-            /* the env join's edges come from file-owned EnvVars, but every
-             * run recomputes them whole (pass_envjoin.c) */
-            bool joined = type && strcmp(type, CBM_ENVJOIN_EDGE_TYPE) == 0 && eprops &&
-                          strstr(eprops, "\"strategy\":\"env_read\"");
-            if (delta_edge_type_is_recomputed(type) || joined) {
-                continue;
-            }
-            if (count >= cap) {
-                int ncap = cap ? cap * 2 : 64;
-                cbm_delta_saved_edge_t *grown = realloc(items, (size_t)ncap * sizeof(*items));
-                if (!grown) {
-                    sqlite3_finalize(stmt);
-                    cbm_delta_free_snapshot(items, count);
-                    return CBM_NOT_FOUND;
-                }
-                items = grown;
-                cap = ncap;
-            }
-            const char *sq = (const char *)sqlite3_column_text(stmt, 0);
-            const char *tq = (const char *)sqlite3_column_text(stmt, 1);
-            const char *props = (const char *)sqlite3_column_text(stmt, 3);
-            cbm_delta_saved_edge_t *e = &items[count];
-            e->source_qn = strdup(sq ? sq : "");
-            e->target_qn = strdup(tq ? tq : "");
-            e->type = strdup(type ? type : "");
-            e->props = strdup(props ? props : "{}");
-            if (!e->source_qn || !e->target_qn || !e->type || !e->props) {
-                free(e->source_qn);
-                free(e->target_qn);
-                free(e->type);
-                free(e->props);
-                sqlite3_finalize(stmt);
-                cbm_delta_free_snapshot(items, count);
-                return CBM_NOT_FOUND;
-            }
-            count++;
-        }
-        sqlite3_finalize(stmt);
-        if (step_rc != SQLITE_DONE) {
-            cbm_delta_free_snapshot(items, count);
-            return CBM_NOT_FOUND;
-        }
+    /* "From outside" means outside the whole repaired set. The targets are
+     * bound one chunk at a time, and a NOT IN over that chunk alone let an
+     * edge from a repaired file of another chunk through: the re-link then
+     * restored an edge the edit had removed (a repair of more than one chunk
+     * of files, e.g. after a large pull). Each row's source file is looked
+     * up in a set of every repaired path instead. */
+    CBMHashTable *repaired = cbm_ht_create((uint32_t)path_count * 2);
+    if (!repaired) {
+        return CBM_NOT_FOUND;
     }
-    *out = items;
-    *out_count = count;
+    for (int i = 0; i < path_count; i++) {
+        cbm_ht_set(repaired, paths[i], (void *)paths[i]);
+    }
+    delta_snapshot_t snap = {0};
+    int rc = 0;
+    int step = delta_in_chunk();
+    for (int off = 0; off < path_count && rc == 0; off += step) {
+        int chunk = path_count - off < step ? path_count - off : step;
+        rc = delta_snapshot_chunk(db, project, paths + off, chunk, repaired, &snap);
+    }
+    cbm_ht_free(repaired);
+    if (rc != 0) {
+        cbm_delta_free_snapshot(snap.items, snap.count);
+        return CBM_NOT_FOUND;
+    }
+    *out = snap.items;
+    *out_count = snap.count;
     return 0;
 }
 
@@ -222,11 +273,11 @@ int cbm_delta_purge(cbm_store_t *store, const char *project, const char *const *
     if (!db) {
         return CBM_NOT_FOUND;
     }
-    for (int off = 0; off < path_count; off += DELTA_IN_CHUNK) {
-        int chunk = path_count - off;
-        if (chunk > DELTA_IN_CHUNK) {
-            chunk = DELTA_IN_CHUNK;
-        }
+    /* Each chunk deletes its own paths: the chunks together delete the whole
+     * set, so this loop needs no set-wide view. */
+    int step = delta_in_chunk();
+    for (int off = 0; off < path_count; off += step) {
+        int chunk = path_count - off < step ? path_count - off : step;
         char ph[2 * DELTA_IN_CHUNK + 1];
         delta_placeholders(ph, chunk);
         char sql[CBM_SZ_1K];
@@ -623,6 +674,56 @@ static char *delta_generated_props(const char *props, const char *generated) {
     return out;
 }
 
+/* `props` (a JSON object) with the extractor's test verdict added as
+ * `"is_test":true` (CBM_MEM_CLASS_OTHER; the caller frees), NULL on allocation
+ * failure. The incremental registry seed reads the verdict back
+ * (cbm_node_is_test) so a re-resolved caller ranks a test definition below
+ * real code exactly as the full build does; an absent key reads as false. */
+static char *delta_props_with(const char *props, const char *member) {
+    size_t pl = props ? strlen(props) : 0;
+    bool has_members = pl > PAIR_LEN && props[0] == '{' && props[pl - SKIP_ONE] == '}';
+    size_t cap = pl + strlen(member) + CBM_SZ_4;
+    char *out = (char *)cbm_alloc(CBM_MEM_CLASS_OTHER, cap);
+    if (!out) {
+        return NULL;
+    }
+    if (has_members) {
+        snprintf(out, cap, "%.*s,%s}", (int)(pl - SKIP_ONE), props, member);
+    } else {
+        snprintf(out, cap, "{%s}", member);
+    }
+    return out;
+}
+
+static char *delta_test_props(const char *props) {
+    return delta_props_with(props, "\"is_test\":true");
+}
+
+/* `props` with the name-strategy exclusion (cbm.h CBM_PROP_TYPED_ONLY), which
+ * the registry seed reads back (cbm_node_props_typed_only) so the proxy stays
+ * out of the name strategies as its definition does in a full build. Same
+ * ownership as delta_test_props. */
+static char *delta_typed_only_props(const char *props) {
+    return delta_props_with(props, "\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"");
+}
+
+/* Whether `kind` is one of the VB6 member kinds (cbm.h CBM_PROP_VB6_MEMBER). */
+static bool delta_vb6_member_kind(const char *kind) {
+    return kind && (strcmp(kind, CBM_VB6_MEMBER_PROPERTY) == 0 ||
+                    strcmp(kind, CBM_VB6_MEMBER_PROPERTY_ARGS) == 0 ||
+                    strcmp(kind, CBM_VB6_MEMBER_SCALAR) == 0);
+}
+
+/* `props` with a VB6 member's kind, which the VB6 call check reads back
+ * (vb6_call_fits): a re-resolved `Left$(s, 3)` must not bind an unchanged
+ * file's `Property Get Left()` that a full build refuses. Same ownership as
+ * delta_test_props; the caller passes a known kind only. */
+static char *delta_vb6_member_props(const char *props, const char *kind) {
+    char member[CBM_SZ_64];
+    snprintf(member, sizeof(member), "\"%s\":\"%s\"", CBM_PROP_VB6_MEMBER, kind);
+    return delta_props_with(props, member);
+}
+
 int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf) {
     sqlite3 *db = cbm_store_get_db(store);
     if (!db) {
@@ -656,12 +757,13 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * UNIQUE violation the pre-remap patch would have raised. A resolver that
      * only LOOKS UP still needs its target resident, which is why the list
      * mirrors the registry's own membership rule instead of guessing. */
-    /* The one property a resolver READS off a proxy: an axios instance
-     * binding's client + baseURL (#1916). A caller re-resolved alone must
+    /* Preserve the resolver-visible HTTP and Swift signature properties on
+     * proxies: an axios instance binding's client + baseURL (#1916).
+     * A caller re-resolved alone must
      * compose `api.get('/p')` against its unchanged wrapper exactly as a full
      * build does. Only the two keys, only on the rare Module/Variable rows
-     * that carry them; every other proxy stays "{}". Proxies are never
-     * written back (cbm_delta_patch skips id <= max_db_id).
+     * that carry them; Swift callables retain defaults and parameter counts.
+     * Proxies are never written back (cbm_delta_patch skips id <= max_db_id).
      *
      * The other: a node's parent_class where it changes the name the node
      * goes by -- a Go method's QN has no receiver, a class-body variable's QN
@@ -672,7 +774,30 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * And a generated member's mark (a Java record's implicit accessor, a
      * Method node): the registry seed reads it to register the member by
      * qualified name only, as the full build does (cbm_node_props_generated);
-     * without it the proxy came back into the short-name index. */
+     * without it the proxy came back into the short-name index.
+     *
+     * And the extractor's test verdict: the registry seed reads it back
+     * (cbm_node_is_test) to rank a test definition below real code, as the
+     * full build does with CBMDefinition.is_test; without it every proxy
+     * scored as production and a re-resolved caller could bind a test helper
+     * the full build ranks last.
+     *
+     * And the VB.NET receiver evidence (review #3402): a Field/Variable's
+     * return_type and vb_module mark and an <Extension()> method's
+     * extension + extension_recv — the one-time vb_member_types /
+     * vb_extensions / vb_module_globals indexes
+     * (cbm_registry_build_vb_base_closures) read exactly these from the
+     * seeded proxies, so a re-resolved VB chain, module-global or extension
+     * call binds on the delta route as in a full build. The extension
+     * branch keys on
+     * extension_recv: the bare "extension" key is also every File node's
+     * file extension. return_type is scoped to .vb rows, so the proxies of
+     * other languages stay byte-identical to before.
+     *
+     * And a VB6 member's kind (CBM_PROP_VB6_MEMBER, #2564): the VB6 call
+     * check (vb6_call_fits) reads it to refuse `Left$(s, 3)` an unchanged
+     * file's `Property Get Left()`, as a full build does; only VB6 rows carry
+     * the key, so no other proxy changes. */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
@@ -680,14 +805,39 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " CASE WHEN label IN ('Module','Variable')"
             " AND instr(properties, '\"http_client\"') > 0"
             " THEN json_object('http_client', json_extract(properties, '$.http_client'),"
-            " 'http_base_url', json_extract(properties, '$.http_base_url')) END,"
+            " 'http_base_url', json_extract(properties, '$.http_base_url'))"
+            " WHEN instr(properties, '\"param_default_mask\"') > 0"
+            " THEN json_object('param_default_mask', json_extract(properties, "
+            "'$.param_default_mask'),"
+            " 'selector_param_count', json_extract(properties, '$.selector_param_count'),"
+            " 'call_selector', json_extract(properties, '$.call_selector'),"
+            " 'return_type', json_extract(properties, '$.return_type'))"
+            " WHEN instr(properties, '\"swift_type_path\"') > 0"
+            " OR instr(properties, '\"swift_extension\"') > 0"
+            " THEN json_object('base_classes', json_extract(properties, '$.base_classes'),"
+            " 'swift_type_path', json_extract(properties, '$.swift_type_path'),"
+            " 'swift_extension', json_extract(properties, '$.swift_extension'),"
+            " 'swift_imports', json_extract(properties, '$.swift_imports'))"
+            " WHEN instr(properties, '\"extension_recv\"') > 0"
+            " THEN json_object('extension', json_extract(properties, '$.extension'),"
+            " 'extension_recv', json_extract(properties, '$.extension_recv'))"
+            " WHEN instr(properties, '\"base_classes\"') > 0"
+            " THEN json_object('base_classes', json_extract(properties, '$.base_classes'))"
+            " WHEN label IN ('Field','Variable','Property') AND file_path LIKE '%.vb'"
+            " AND instr(properties, '\"return_type\"') > 0"
+            " THEN json_object('return_type', json_extract(properties, '$.return_type'),"
+            " 'vb_module', json_extract(properties, '$.vb_module')) END,"
             " start_line, end_line,"
             " CASE WHEN label IN ('Method','Variable')"
             " AND instr(properties, '\"parent_class\"') > 0"
             " THEN json_extract(properties, '$.parent_class') END,"
             " CASE WHEN label = 'Method'"
             " AND instr(properties, '\"" CBM_PROP_GENERATED "\"') > 0"
-            " THEN json_extract(properties, '$." CBM_PROP_GENERATED "') END"
+            " THEN json_extract(properties, '$." CBM_PROP_GENERATED "') END,"
+            " instr(properties, '\"is_test\":true') > 0,"
+            " instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"') > 0,"
+            " CASE WHEN instr(properties, '\"" CBM_PROP_VB6_MEMBER "\"') > 0"
+            " THEN json_extract(properties, '$." CBM_PROP_VB6_MEMBER "') END"
             " FROM nodes"
             " WHERE project = ?1 AND label NOT IN"
             " ('Macro','Comment','Section','Branch','Commit','Tag')"
@@ -712,14 +862,42 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         int end_line = sqlite3_column_int(stmt, 7);
         const char *parent = (const char *)sqlite3_column_text(stmt, 8);
         const char *generated = (const char *)sqlite3_column_text(stmt, 9);
+        bool is_test = sqlite3_column_int(stmt, 10) != 0;
+        bool typed_only = sqlite3_column_int(stmt, 11) != 0;
+        const char *vb6_kind = (const char *)sqlite3_column_text(stmt, 12);
+        bool vb6_member = delta_vb6_member_kind(vb6_kind);
         char *owner_props =
             parent ? delta_owner_props(project, name, qn, parent, client_props) : NULL;
         const char *props = owner_props ? owner_props : (client_props ? client_props : "{}");
         char *generated_props = delta_generated_props(props, generated);
+        const char *marked_props = generated_props ? generated_props : props;
+        char *typed_props = typed_only ? delta_typed_only_props(marked_props) : NULL;
+        const char *seed_props = typed_props ? typed_props : marked_props;
+        char *test_props = is_test ? delta_test_props(seed_props) : NULL;
+        const char *verdict_props = test_props ? test_props : seed_props;
+        char *vb6_props = vb6_member ? delta_vb6_member_props(verdict_props, vb6_kind) : NULL;
+        if ((is_test && !test_props) || (typed_only && !typed_props) ||
+            (vb6_member && !vb6_props)) {
+            /* A proxy without its verdict would rank as production code, one
+             * without its exclusion would join the name strategies, a VB6
+             * member without its kind would take any call; the run cannot be
+             * trusted, as with an id mismatch below. */
+            cbm_free(CBM_MEM_CLASS_OTHER, vb6_props);
+            cbm_free(CBM_MEM_CLASS_OTHER, test_props);
+            cbm_free(CBM_MEM_CLASS_OTHER, typed_props);
+            cbm_free(CBM_MEM_CLASS_OTHER, generated_props);
+            cbm_free(CBM_MEM_CLASS_OTHER, owner_props);
+            sqlite3_finalize(stmt);
+            cbm_log_error("delta.preseed_verdict_alloc_failed", "qn", qn ? qn : "");
+            return -1;
+        }
         /* Pin the gbuf id to the database id: proxies ARE their rows. */
         cbm_gbuf_set_next_id(gbuf, id);
         int64_t got = cbm_gbuf_upsert_node(gbuf, label, name, qn, fp ? fp : "", start_line,
-                                           end_line, generated_props ? generated_props : props);
+                                           end_line, vb6_props ? vb6_props : verdict_props);
+        cbm_free(CBM_MEM_CLASS_OTHER, vb6_props);
+        cbm_free(CBM_MEM_CLASS_OTHER, test_props);
+        cbm_free(CBM_MEM_CLASS_OTHER, typed_props);
         cbm_free(CBM_MEM_CLASS_OTHER, generated_props);
         cbm_free(CBM_MEM_CLASS_OTHER, owner_props);
         if (got != id) {

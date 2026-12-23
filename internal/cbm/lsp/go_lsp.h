@@ -1,6 +1,7 @@
 #ifndef CBM_LSP_GO_LSP_H
 #define CBM_LSP_GO_LSP_H
 
+#include "lsp_name_rows.h"
 #include "type_rep.h"
 #include "scope.h"
 #include "type_registry.h"
@@ -18,9 +19,13 @@ typedef struct {
     const char** import_local_names;   // NULL-terminated
     const char** import_package_qns;   // NULL-terminated
     int import_count;
+    CBMNameRows import_rows; // import_local_names by name, rows in table order
 
     // Current function context
     const char* enclosing_func_qn;
+    // Walking a function body: a type declaration met there shadows the
+    // package's type of its name in the current block (go_shadow_add).
+    bool in_function;
     const char* package_qn;  // module QN for this file
     const char* rel_path;    // repo-relative file path: init() QN suffix (#1910); NULL = flat
 
@@ -89,6 +94,9 @@ typedef struct {
     const char* method_names_str; // "|"-separated method names for interfaces (e.g. "Get|Put|Delete")
     const char **signature_param_types; // borrowed ordered parameter type texts; "?" means unknown
     int signature_param_count;          // number of positional entries above
+    /* Kotlin: borrowed marks, one per entry above ('p' plain, 'd' default,
+     * 'v' vararg; CBMDefinition.signature_param_marks); NULL: all plain. */
+    const char *signature_param_marks;
     bool is_interface;
     CBMLanguage lang;           // language of the file that defined this — used by Tier 2 per-language registry build to filter all_defs
     const char* namespace_name; // declared namespace/package for source-root-independent JVM filtering
@@ -109,6 +117,40 @@ typedef struct {
      * by the registrar against def_module_qn like return_types. NULL = not an
      * identity alias. */
     const char *alias_target;
+    /* Ruby only: singleton-side method (`def self.m`, `class << self`), and a
+     * class/module's mixin macros as "|"-separated "<k>:<Const>" pairs (k = i,
+     * p or e). See CBMDefinition. */
+    bool is_singleton;
+    /* Kotlin only: a function declared `override` (CBMDefinition.is_override).
+     * In is_singleton's padding: the record does not grow. */
+    bool is_override;
+    const char *mixin_refs;
+    /* Identities of the type names this def's declared types write, resolved
+     * once in the scope of the file that wrote them (src/pipeline/type_scope.h):
+     * "spelling=QN|spelling=QN". Read with cbm_type_scope_find (type_rep.h).
+     * NULL = no name needs one; the engine then qualifies as before. */
+    const char *type_scope;
+    /* Member lookup (member_walk.h): one kind letter per embedded_types entry
+     * ('e' extends, 'i' implements, 't' trait use), plus a trailing '+' when
+     * the extractor left bases unrecorded; NULL = the entries' kinds are
+     * unknown. PHP today (embedded_types then lists the bases, then the
+     * traits). */
+    const char *supertype_kinds;
+    /* The rules the type's mixin uses apply to their members, as
+     * CBMDefTypeFacts.member_rules (PHP `insteadof` / `as`). NULL = none. */
+    const char *member_rules;
+    /* JVM: the type's declaration meets a region its file did not parse
+     * (CBMFileResult.error_ranges), so its member types are not all listed
+     * (CBM_MEMBERS_TYPES_UNREAD). Kotlin today. */
+    bool members_unread;
+    /* JS/TS/TSX only: a `get prop(): T` or `set prop(v: T)` accessor
+     * (`method_definition` with an unnamed `get` or `set` keyword). False for
+     * ordinary methods (including `get()`/`set()`) and every other language. */
+    bool is_getter;
+    bool is_setter;
+    /* C/C++/CUDA: the parameter names of the template header around the def,
+     * '|'-joined ("?" for a non-type or unnamed one); NULL otherwise. */
+    const char *type_params;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

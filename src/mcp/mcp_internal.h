@@ -39,6 +39,33 @@ void cbm_mcp_server_set_search_scan_timeout_for_test(cbm_mcp_server_t *srv, uint
  * scratch count cannot see other processes' entries in the shared temp dir.
  * The server borrows dir until it is reset or the server is freed. */
 void cbm_mcp_server_set_search_scratch_dir_for_test(cbm_mcp_server_t *srv, const char *dir);
+/* Remove, from the private cache's logs folder `logs_dir`, command outputs of
+ * earlier processes: regular files named `.mcp-command-` plus the six
+ * characters cbm_mkstemp fills in, older than a day relative to `now_s`
+ * (seconds since the epoch). Nothing is followed, an unknown time (<= 0) keeps
+ * the file, at most `max_removed` go per call, and only names of that shape
+ * count toward the bound on how many are looked at. Returns how many went.
+ * Production runs it once per process, never on TEMP. */
+int cbm_mcp_sweep_stale_command_outputs(const char *logs_dir, int64_t now_s, int max_removed);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* search_scratch_close on a scratch built from these paths (NULL or empty =
+ * absent; scan_path is the in-process scan output). */
+void cbm_mcp_server_scratch_close_for_test(cbm_mcp_server_t *srv, const char *dir,
+                                           const char *pattern_path, const char *filelist_path,
+                                           const char *scan_path);
+/* The next `count` owned deletes of an in-process scan output (scan-XXXXXX)
+ * fail with EACCES, as a reader holding that file makes them fail on Windows. */
+void cbm_mcp_set_scan_delete_failures_for_test(int count);
+/* Nonzero: every search scratch file fails to open with this errno (0 = off). */
+void cbm_mcp_set_scratch_file_errno_for_test(int error);
+/* Scratch folders the server keeps for a retry, and that retry. */
+int cbm_mcp_server_scratch_pending_for_test(cbm_mcp_server_t *srv);
+void cbm_mcp_server_scratch_retry_for_test(cbm_mcp_server_t *srv);
+/* The folder the once-per-process command-output sweep looks at in a test
+ * build (empty = none; test builds never sweep the real cache), and a reset of
+ * its once flag so the next server sweeps again. */
+void cbm_mcp_set_command_sweep_dir_for_test(const char *logs_dir);
+#endif
 /* search_code's in-process scan of `filelist_path` (records separated as the
  * scoped list is written: NUL on POSIX, newline on Windows) into `out_path`.
  * Returns the scan cause in mcp_scan_cause_t order: 0 success, 1 command
@@ -60,6 +87,30 @@ bool cbm_mcp_jsonrpc_response_prepend_notice(char **response_io, const char *not
  * must remove any untrusted field with the same name before invoking this. */
 bool cbm_mcp_index_policy_add_to_args(yyjson_mut_doc *doc, yyjson_mut_val *root,
                                       const cbm_index_resource_policy_t *policy);
+bool cbm_mcp_index_policy_from_internal_args(const char *args, cbm_index_resource_policy_t *policy,
+                                             char *error, size_t error_size);
+bool cbm_mcp_index_task_db_path(const char *args, char *path_out, size_t path_size);
+
+/* Request-scoped facts a worker resource failure is reported against. One
+ * supervised request can run several worker attempts (crash/hang recovery), and
+ * serving_index_preserved describes the request, not only its last attempt:
+ * it is true only when a servable index served the project when the request
+ * began AND no attempt of the request committed to replacing it (the
+ * publication fence, index_supervisor.h) AND that index is still servable. */
+typedef struct {
+    bool serving_index_existed;
+    bool publication_committed;
+} cbm_mcp_index_request_facts_t;
+
+/* Capture the facts at the start of a request, before its first worker. */
+void cbm_mcp_index_request_facts_begin(const char *args, cbm_mcp_index_request_facts_t *facts);
+/* Fold one finished attempt into the request facts. */
+void cbm_mcp_index_request_facts_record(cbm_mcp_index_request_facts_t *facts,
+                                        const cbm_index_worker_result_t *worker_result);
+/* NULL facts claim nothing: serving_index_preserved is then false. */
+char *cbm_mcp_index_worker_resource_response(const char *args,
+                                             const cbm_index_worker_result_t *worker_result,
+                                             const cbm_mcp_index_request_facts_t *facts);
 
 /* Encode a doc_candidates setting the user set to a boolean on an internal
  * worker request (the worker reads no config). Unset or unparseable adds no
@@ -76,7 +127,9 @@ enum { CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50000 };
 /* Map an internal resolver strategy (as recorded on a CALLS edge by
  * pass_calls.c) to the CLOSED public class published by trace_path's
  * include_evidence output: "lsp" | "language_rule" | "heuristic" |
- * "unresolved". NULL only for a NULL/empty strategy.
+ * "unresolved". "language_rule" is an engine that resolves by its own
+ * language's rules (PHP, Perl, Ruby, C#) or a proven answer of the shared scope
+ * layer. NULL only for a NULL/empty strategy.
  *
  * Exposed so tests/test_mcp.c can pin every strategy production can emit to a
  * known class — a new resolver KIND must fail there rather than leaking an
@@ -131,6 +184,13 @@ typedef void (*cbm_mcp_snippet_capture_test_hook_fn)(void *context, const char *
 void cbm_mcp_server_set_snippet_capture_test_hook(cbm_mcp_server_t *srv,
                                                   cbm_mcp_snippet_capture_test_hook_fn hook,
                                                   void *context);
+
+/* Runs before a cache-directory scan opens each project database, so a test
+ * can cancel the request at an exact point of the scan (#2796). */
+typedef void (*cbm_mcp_project_scan_test_hook_fn)(void *context, const char *db_file);
+void cbm_mcp_server_set_project_scan_test_hook(cbm_mcp_server_t *srv,
+                                               cbm_mcp_project_scan_test_hook_fn hook,
+                                               void *context);
 
 /* Filesystem PATH_MAX prevents a portable end-to-end fixture for multi-KiB
  * stored paths. This seam drives the normal search result ownership,

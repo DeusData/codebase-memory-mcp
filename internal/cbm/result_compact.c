@@ -265,9 +265,11 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
     cr_list(c, &d->param_names);
     cr_list(c, &d->param_types);
     cr_counted_list(c, &d->signature_param_types, d->signature_param_count);
+    cr_str(c, &d->signature_param_marks);
     cr_list(c, &d->return_types);
     cr_str(c, &d->route_path);
     cr_str(c, &d->route_method);
+    cr_str(c, &d->client_route_path);
     cr_blob(c, (const void **)&d->fingerprint,
             d->fingerprint_k > 0 ? (size_t)d->fingerprint_k * sizeof(uint32_t) : 0);
     cr_str(c, &d->structural_profile);
@@ -276,16 +278,35 @@ static void cr_walk_def(cr_ctx_t *c, CBMDefinition *d) {
     cr_str(c, &d->http_client);
     cr_str(c, &d->http_base_url);
     cr_str(c, &d->variants);
+    cr_str(c, &d->call_selector);
     cr_list(c, &d->extra_props);
     cr_str(c, &d->decl_namespace);
+    cr_str(c, &d->decl_owner);
     cr_str(c, &d->variant_key);
     cr_str(c, &d->alias_target);
+    cr_str(c, &d->mixin_refs);
+    /* The type-facts record: one record, then its strings. */
+    cr_array(c, (void **)&d->type_facts, d->type_facts ? 1 : 0, sizeof(CBMDefTypeFacts));
+    CBMDefTypeFacts *facts = (CBMDefTypeFacts *)d->type_facts;
+    if (facts) {
+        cr_str(c, &facts->type_params);
+        cr_str(c, &facts->value_type);
+        cr_str(c, &facts->go_embedded);
+        cr_str(c, &facts->class_bindings);
+        cr_str(c, &facts->global_names);
+        cr_str(c, &facts->base_kinds);
+        cr_list(c, &facts->base_fqns);
+        cr_list(c, &facts->mixins);
+        cr_str(c, &facts->mixin_kinds);
+        cr_str(c, &facts->member_rules);
+    }
 }
 
 static void cr_walk_call(cr_ctx_t *c, CBMCall *call) {
     cr_str(c, &call->callee_name);
     cr_str(c, &call->enclosing_func_qn);
     cr_str(c, &call->first_string_arg);
+    cr_str(c, &call->http_method);
     cr_str(c, &call->second_arg_name);
     int argc = call->arg_count;
     if (argc > CBM_MAX_CALL_ARGS) {
@@ -303,6 +324,12 @@ static void cr_walk_call(cr_ctx_t *c, CBMCall *call) {
         call->args = NULL;
         call->arg_count = 0;
     }
+    /* Swift trailing-closure labels are a bounded counted string list. */
+    int labels = call->trailing_closure_count;
+    if (labels > CBM_MAX_TRAILING_CLOSURES) {
+        labels = CBM_MAX_TRAILING_CLOSURES;
+    }
+    cr_counted_list(c, &call->trailing_closure_labels, labels);
 }
 
 /* Facts have counted lists, not sentinel arrays. Bail before touching a failed
@@ -362,16 +389,40 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     for (int i = 0; i < r->calls.count && r->calls.items; i++) {
         cr_walk_call(c, &r->calls.items[i]);
     }
+    /* The VB call side array (strings sit in the arena like any other). */
+    cr_array(c, (void **)&r->vb_call_receivers.items, r->vb_call_receivers.count,
+             sizeof(CBMVbCallReceiver));
+    for (int i = 0; i < r->vb_call_receivers.count && r->vb_call_receivers.items; i++) {
+        cr_str(c, &r->vb_call_receivers.items[i].receiver_type);
+    }
     cr_array(c, (void **)&r->imports.items, r->imports.count, sizeof(CBMImport));
     for (int i = 0; i < r->imports.count && r->imports.items; i++) {
         cr_str(c, &r->imports.items[i].local_name);
         cr_str(c, &r->imports.items[i].module_path);
         cr_str(c, &r->imports.items[i].member);
+        CBMImport *imp = &r->imports.items[i];
+        cr_array(c, (void **)&imp->hidden, imp->hidden_count, sizeof(*imp->hidden));
+        for (int k = 0; k < imp->hidden_count && imp->hidden; k++) {
+            cr_str(c, &imp->hidden[k]);
+        }
+    }
+    cr_array(c, (void **)&r->scope.items, r->scope.count, sizeof(CBMScopeEvent));
+    for (int i = 0; i < r->scope.count && r->scope.items; i++) {
+        cr_str(c, &r->scope.items[i].name);
+        cr_str(c, &r->scope.items[i].qual);
     }
     cr_array(c, (void **)&r->usages.items, r->usages.count, sizeof(CBMUsage));
     for (int i = 0; i < r->usages.count && r->usages.items; i++) {
         cr_str(c, &r->usages.items[i].ref_name);
         cr_str(c, &r->usages.items[i].enclosing_func_qn);
+        /* VB member-access evidence: one arena pair, then its strings. */
+        cr_array(c, (void **)&r->usages.items[i].vb_member, r->usages.items[i].vb_member ? 1 : 0,
+                 sizeof(CBMVbMemberRef));
+        CBMVbMemberRef *vb = (CBMVbMemberRef *)r->usages.items[i].vb_member;
+        if (vb) {
+            cr_str(c, &vb->receiver);
+            cr_str(c, &vb->receiver_type);
+        }
     }
     cr_array(c, (void **)&r->throws.items, r->throws.count, sizeof(CBMThrow));
     for (int i = 0; i < r->throws.count && r->throws.items; i++) {
@@ -382,6 +433,13 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     for (int i = 0; i < r->rw.count && r->rw.items; i++) {
         cr_str(c, &r->rw.items[i].var_name);
         cr_str(c, &r->rw.items[i].enclosing_func_qn);
+        cr_array(c, (void **)&r->rw.items[i].vb_member, r->rw.items[i].vb_member ? 1 : 0,
+                 sizeof(CBMVbMemberRef));
+        CBMVbMemberRef *vb = (CBMVbMemberRef *)r->rw.items[i].vb_member;
+        if (vb) {
+            cr_str(c, &vb->receiver);
+            cr_str(c, &vb->receiver_type);
+        }
     }
     cr_array(c, (void **)&r->type_refs.items, r->type_refs.count, sizeof(CBMTypeRef));
     for (int i = 0; i < r->type_refs.count && r->type_refs.items; i++) {
@@ -453,6 +511,7 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     cr_list(c, &r->constants);
     cr_list(c, &r->global_vars);
     cr_list(c, &r->macros);
+    cr_list(c, &r->included_files);
     cr_str(c, &r->error_msg);
     cr_str(c, &r->error_ranges);
     cr_str(c, &r->module_doc);
@@ -615,6 +674,7 @@ void cbm_result_compact(CBMFileResult *result) {
     tmp.diagram_arrows.cap = tmp.diagram_arrows.count;
     tmp.field_types.cap = tmp.field_types.count;
     tmp.doc_links.cap = tmp.doc_links.count;
+    tmp.scope.cap = tmp.scope.count;
 
     /* A composite kept its per-unit results only so shallow-copied strings
      * stayed valid; every string is now a copy of its own. */

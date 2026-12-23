@@ -15,8 +15,9 @@
  *   Service B: create_order() → HANDLES → Route("POST /api/orders")
  */
 #include "foundation/constants.h"
-#include "foundation/str_util.h" // cbm_json_escape
-#include <yyjson/yyjson.h>       // validate assembled DATA_FLOWS props
+#include "foundation/hash_table.h" // the post-resolve file scope
+#include "foundation/str_util.h"   // cbm_json_escape
+#include <yyjson/yyjson.h>         // validate assembled DATA_FLOWS props
 
 enum {
     RN_MAX_SCHEME = 12,
@@ -397,9 +398,42 @@ static void match_infra_routes(cbm_gbuf_t *gb) {
     }
 }
 
+/* A client interface method's declared request (Retrofit): an HTTP_CALLS edge
+ * to the Route, with the url_path/method properties a call site's edge carries,
+ * so the endpoint is matched to its server like any other outbound call. */
+static void emit_client_route_call(cbm_gbuf_t *gb, int64_t func_id, const char *path,
+                                   const char *method) {
+    const char *rm = method ? method : "ANY";
+    char route_qn[CBM_ROUTE_QN_SIZE];
+    char cpath[CBM_SZ_256];
+    snprintf(route_qn, sizeof(route_qn), "__route__%s__%s", rm,
+             cbm_route_canon_path(path, cpath, sizeof(cpath)));
+    char esc_m[CBM_SZ_128];
+    cbm_json_escape(esc_m, sizeof(esc_m), rm);
+    char rprops[CBM_SZ_256];
+    (void)snprintf(rprops, sizeof(rprops), "{\"method\":\"%s\"}", esc_m);
+    int64_t route_id = cbm_gbuf_upsert_node(gb, "Route", path, route_qn, "", 0, 0, rprops);
+    char esc_p[CBM_SZ_512];
+    cbm_json_escape(esc_p, sizeof(esc_p), path);
+    char eprops[CBM_SZ_1K];
+    (void)snprintf(eprops, sizeof(eprops),
+                   "{\"callee\":\"%s\",\"url_path\":\"%s\",\"method\":\"%s\"}", esc_m, esc_p,
+                   esc_m);
+    cbm_gbuf_insert_edge(gb, func_id, route_id, "HTTP_CALLS", eprops);
+}
+
 void cbm_pipeline_emit_def_route(cbm_gbuf_t *gb, int64_t func_id, const CBMDefinition *def,
                                  const char *rel) {
+    if (def->client_route_path && def->client_route_path[0]) {
+        emit_client_route_call(gb, func_id, def->client_route_path, def->route_method);
+        return;
+    }
     if (!def->route_path || def->route_path[0] == '\0') {
+        return;
+    }
+    /* A Route shares its QN with the Routes of unmarked handlers: a definition
+     * only typed rules reach adds none, as in ensure_one_decorator_route. */
+    if (cbm_def_props_typed_only(def->extra_props)) {
         return;
     }
     const char *rm = def->route_method ? def->route_method : "ANY";
@@ -443,6 +477,11 @@ static bool extract_json_prop(yyjson_val *root, const char *key, char *buf, size
 static int ensure_one_decorator_route(cbm_gbuf_t *gb, const cbm_gbuf_node_t *func) {
     /* Most nodes carry no route: skip them before parsing their properties. */
     if (!func->properties_json || !strstr(func->properties_json, "\"route_path\"")) {
+        return 0;
+    }
+    /* A Route shares its QN with the Routes of unmarked handlers: a node only
+     * typed rules reach adds none (cbm.h CBM_PROP_TYPED_ONLY). */
+    if (!cbm_gbuf_node_name_lookup(func)) {
         return 0;
     }
 
@@ -554,6 +593,9 @@ static int bridge_funcs_to_prefix(cbm_gbuf_t *gb, const cbm_gbuf_node_t *prefix_
         }
         if (prefix_segs && prefix_segs[0] && !file_has_segments(func->file_path, prefix_segs)) {
             continue;
+        }
+        if (!cbm_gbuf_node_name_lookup(func)) {
+            continue; /* never a node only typed rules reach */
         }
         cbm_gbuf_insert_edge(gb, func->id, prefix_route->id, "HANDLES",
                              "{\"source\":\"prefix_decorator_bridge\"}");
@@ -906,12 +948,29 @@ static const cbm_gbuf_node_t *find_enclosing_service(const cbm_gbuf_node_t *fn,
     return NULL;
 }
 
-/* Phase 4: Create __grpc__ Route nodes from protobuf service definitions. */
-static void create_grpc_routes(cbm_gbuf_t *gb) {
+/* The files one post-resolve run covers (cbm_pipeline_post_resolve_routes). A
+ * NULL scope is every file in the buffer, as the full build runs it. */
+typedef struct {
+    CBMHashTable *paths; /* rel_path -> non-NULL; keys borrowed from the file list */
+    bool has_proto;      /* some path in scope is a .proto file */
+    bool has_sveltekit;  /* some path in scope is a SvelteKit server file */
+} route_scope_t;
+
+static bool route_scope_has(const route_scope_t *scope, const char *file_path) {
+    return !scope || (file_path && cbm_ht_has(scope->paths, file_path));
+}
+
+/* Phase 4: Create __grpc__ Route nodes from protobuf service definitions,
+ * of the .proto files in scope. 0, or CBM_NOT_FOUND when memory ran out
+ * (the full build ignores it, as it always did; a repair fails over). */
+static int create_grpc_routes(cbm_gbuf_t *gb, const route_scope_t *scope) {
+    if (scope && !scope->has_proto) {
+        return 0;
+    }
     const cbm_gbuf_node_t **classes = NULL;
     int class_count = 0;
     if (cbm_gbuf_find_by_label(gb, "Class", &classes, &class_count) != 0 || class_count == 0) {
-        return;
+        return 0;
     }
 
     /* EVERY proto service, not a fixed-size prefix of them.
@@ -926,21 +985,23 @@ static void create_grpc_routes(cbm_gbuf_t *gb) {
      * and a repository with more than 64 services is not unusual. */
     int svc_total = 0;
     for (int i = 0; i < class_count; i++) {
-        if (classes[i]->file_path && strstr(classes[i]->file_path, ".proto")) {
+        if (classes[i]->file_path && strstr(classes[i]->file_path, ".proto") &&
+            route_scope_has(scope, classes[i]->file_path)) {
             svc_total++;
         }
     }
     if (svc_total == 0) {
-        return;
+        return 0;
     }
     const cbm_gbuf_node_t **services =
         cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)svc_total * sizeof(*services));
     if (!services) {
-        return; /* the borrowed `classes` array belongs to the graph buffer */
+        return CBM_NOT_FOUND; /* the borrowed `classes` array belongs to the graph buffer */
     }
     int svc_count = 0;
     for (int i = 0; i < class_count && svc_count < svc_total; i++) {
-        if (classes[i]->file_path && strstr(classes[i]->file_path, ".proto")) {
+        if (classes[i]->file_path && strstr(classes[i]->file_path, ".proto") &&
+            route_scope_has(scope, classes[i]->file_path)) {
             services[svc_count++] = classes[i];
         }
     }
@@ -949,13 +1010,14 @@ static void create_grpc_routes(cbm_gbuf_t *gb) {
     int func_count = 0;
     if (cbm_gbuf_find_by_label(gb, "Function", &funcs, &func_count) != 0 || func_count == 0) {
         cbm_free(CBM_MEM_CLASS_OTHER, services);
-        return;
+        return 0;
     }
 
     int grpc_routes = 0;
     for (int f = 0; f < func_count; f++) {
         const cbm_gbuf_node_t *fn = funcs[f];
-        if (!fn->file_path || !strstr(fn->file_path, ".proto") || !fn->name) {
+        if (!fn->file_path || !strstr(fn->file_path, ".proto") || !fn->name ||
+            !cbm_gbuf_node_name_lookup(fn) || !route_scope_has(scope, fn->file_path)) {
             continue;
         }
         const cbm_gbuf_node_t *svc = find_enclosing_service(fn, services, svc_count);
@@ -981,6 +1043,7 @@ static void create_grpc_routes(cbm_gbuf_t *gb) {
         snprintf(svc_buf, sizeof(svc_buf), "%d", svc_count);
         cbm_log_info("pass.route_nodes.grpc", "routes", buf, "services", svc_buf);
     }
+    return 0;
 }
 
 /* Phase 3: Create DATA_FLOWS edges by linking callers through Route to handlers. */
@@ -1251,7 +1314,10 @@ static void sveltekit_file_visitor(const cbm_gbuf_node_t *node, void *userdata) 
                 method = "LOAD";
             }
         }
-        if (!method) {
+        /* The handler is the file's definition of that name: never a node
+         * only typed rules reach (cbm.h CBM_PROP_TYPED_ONLY), such as a
+         * function local to a method body. */
+        if (!method || !cbm_gbuf_node_name_lookup(child)) {
             continue;
         }
 
@@ -1277,14 +1343,29 @@ static void sveltekit_file_visitor(const cbm_gbuf_node_t *node, void *userdata) 
     }
 }
 
-/* Public entry point: scan all File nodes for SvelteKit server modules
- * and synthesise Route + HANDLES nodes from the filesystem convention. */
-static void create_sveltekit_routes(cbm_gbuf_t *gb) {
-    if (!gb) {
+/* Scan the File nodes in scope for SvelteKit server modules and synthesise
+ * Route + HANDLES nodes from the filesystem convention. */
+static void create_sveltekit_routes(cbm_gbuf_t *gb, const route_scope_t *scope) {
+    if (!gb || (scope && !scope->has_sveltekit)) {
         return;
     }
     sveltekit_ctx_t ctx = {.gb = gb, .routes_created = 0, .handles_created = 0, .files_seen = 0};
-    cbm_gbuf_foreach_node(gb, sveltekit_file_visitor, &ctx);
+    if (!scope) {
+        cbm_gbuf_foreach_node(gb, sveltekit_file_visitor, &ctx);
+    } else {
+        /* Only the scoped files' File nodes: an unchanged file's proxy in a
+         * repair buffer carries no DEFINES edges, so visiting it would only
+         * cost time. */
+        const cbm_gbuf_node_t **file_nodes = NULL;
+        int file_count = 0;
+        if (cbm_gbuf_find_by_label(gb, "File", &file_nodes, &file_count) == 0) {
+            for (int i = 0; i < file_count; i++) {
+                if (route_scope_has(scope, file_nodes[i]->file_path)) {
+                    sveltekit_file_visitor(file_nodes[i], &ctx);
+                }
+            }
+        }
+    }
     if (ctx.files_seen > 0) {
         char b1[CBM_SZ_16];
         char b2[CBM_SZ_16];
@@ -1294,6 +1375,57 @@ static void create_sveltekit_routes(cbm_gbuf_t *gb) {
         snprintf(b3, sizeof(b3), "%d", ctx.handles_created);
         cbm_log_info("pass.sveltekit_routes", "files", b1, "routes", b2, "handles", b3);
     }
+}
+
+void cbm_pipeline_post_resolve_routes_all(cbm_gbuf_t *gb) {
+    if (!gb) {
+        return;
+    }
+    /* Phase 4: gRPC Route nodes from protobuf service definitions: Class nodes
+     * from .proto files, their rpc methods by line range, one
+     * __grpc__ServiceName/MethodName Route each.
+     * Phase 5: filesystem-based SvelteKit routes (+server / +page.server /
+     * +layout.server) -- no call-site equivalent for pass_calls.c to pick up,
+     * so the File nodes are walked directly. */
+    (void)create_grpc_routes(gb, NULL);
+    create_sveltekit_routes(gb, NULL);
+}
+
+int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *files, int file_count) {
+    if (!gb || !files || file_count <= 0) {
+        return 0; /* no files: nothing to rebuild (an update that only deletes) */
+    }
+    route_scope_t scope = {0};
+    for (int i = 0; i < file_count; i++) {
+        const char *rel = files[i].rel_path;
+        if (!rel) {
+            continue;
+        }
+        if (strstr(rel, ".proto")) {
+            scope.has_proto = true;
+        }
+        if (sveltekit_file_kind(rel) != 0) {
+            scope.has_sveltekit = true;
+        }
+    }
+    if (!scope.has_proto && !scope.has_sveltekit) {
+        return 0; /* no file of either kind: nothing to rebuild */
+    }
+    scope.paths = cbm_ht_create((uint32_t)file_count);
+    if (!scope.paths) {
+        return CBM_NOT_FOUND; /* fail over to a full rebuild, never drop routes */
+    }
+    for (int i = 0; i < file_count; i++) {
+        if (files[i].rel_path) {
+            cbm_ht_set(scope.paths, files[i].rel_path, (void *)files[i].rel_path);
+        }
+    }
+    int rc = create_grpc_routes(gb, &scope);
+    if (rc == 0) {
+        create_sveltekit_routes(gb, &scope);
+    }
+    cbm_ht_free(scope.paths);
+    return rc;
 }
 
 void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb) {
@@ -1325,13 +1457,9 @@ void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb) {
     /* Phase 3: create DATA_FLOWS edges through Routes */
     create_data_flows(gb);
 
-    /* Phase 4: create gRPC Route nodes from protobuf service definitions.
-     * Scans Class nodes from .proto files, follows DEFINES_METHOD edges
-     * to find rpc methods, creates __grpc__ServiceName/MethodName Route nodes. */
-    create_grpc_routes(gb);
-
-    /* Phase 5: filesystem-based SvelteKit routes (+server / +page.server /
-     * +layout.server) — no call-site equivalent for pass_calls.c to pick
-     * up, so we walk File nodes directly here. */
-    create_sveltekit_routes(gb);
+    /* Phases 4 and 5, gRPC and SvelteKit Routes, are the post-resolve step's
+     * routes slot: decided by each file alone, so the incremental repair runs
+     * the same code for the files it re-parsed. They stay after phase 3, which
+     * never pairs callers with them in a full build. */
+    cbm_pipeline_post_resolve_routes_all(gb);
 }

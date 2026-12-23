@@ -8,6 +8,11 @@
  * subsystems. Saved environment values are immutable for this process; they
  * never enter the inherited process environment. */
 bool cbm_runtime_settings_init(const char *cache_dir);
+/* The same for a cache this process may only read: the directory is never
+ * created and never hardened, only verified owner-only
+ * (cbm_daemon_ipc_private_directory_verify), and a hot _config.db journal is
+ * refused rather than rolled back. */
+bool cbm_runtime_settings_init_read_only(const char *cache_dir);
 bool cbm_runtime_settings_initialized(void);
 
 /* JSON API. Returned strings use CBM_MEM_CLASS_OTHER; the caller releases them
@@ -29,6 +34,8 @@ void cbm_runtime_settings_note_http_port(int port);
  * failing on its lock. Logs config_db.busy_wait once per busy wait. */
 struct sqlite3;
 void cbm_runtime_settings_wait_for_writers(struct sqlite3 *db);
+/* Open the configuration database with a Windows long-path capable VFS. */
+int cbm_runtime_settings_open_db(const char *path, struct sqlite3 **db, int flags);
 
 #ifdef CBM_ENABLE_TEST_SEAMS
 /* Single-threaded test teardown only; never exposed in production builds. */

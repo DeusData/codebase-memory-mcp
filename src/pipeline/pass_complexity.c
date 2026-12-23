@@ -99,7 +99,8 @@ static void append_complexity_props(cbm_gbuf_node_t *node, int tld, bool recursi
         cbm_free(CBM_MEM_CLASS_OTHER, neu);
         return;
     }
-    (void)cbm_gbuf_node_set_properties_json(node, neu);
+    /* A number and a bool key appended: the typed-only mark is unchanged. */
+    (void)cbm_gbuf_node_set_properties_json_mark_unchanged(node, neu);
     cbm_free(CBM_MEM_CLASS_OTHER, neu);
 }
 

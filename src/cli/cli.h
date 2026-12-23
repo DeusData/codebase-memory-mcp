@@ -296,6 +296,9 @@ bool cbm_cli_clients_apply_selection_for_testing(const char *spec, cbm_detected_
 size_t cbm_cli_clients_count_for_testing(void);
 const char *cbm_cli_clients_token_for_testing(size_t index);
 void cbm_cli_set_client_selection_for_testing(const char *spec);
+/* True when the current --clients selection includes the registry client id
+ * (registry-backed path of the same selector). */
+bool cbm_cli_selects_registry_client_for_testing(const char *stable_id);
 #endif
 
 #ifdef CBM_CLI_ENABLE_TEST_API
@@ -322,6 +325,8 @@ bool cbm_optional_hook_supported_for_testing(const char *agent_name, bool window
 void cbm_hook_sanitize_metadata_for_testing(const char *input, char *output, size_t output_size);
 char *cbm_hook_augment_format_context_for_testing(const char *envelope, const char *token,
                                                   bool *is_error);
+char *cbm_hook_augment_query_context_for_testing(cbm_mcp_server_t *srv, const char *project,
+                                                 const char *token);
 int cbm_upsert_qwen_lifecycle_hooks_for_testing(const char *settings_path, const char *binary_path,
                                                 bool windows);
 int cbm_upsert_qoder_context_hooks_for_testing(const char *settings_path, const char *binary_path);
@@ -353,6 +358,11 @@ int cbm_install_editor_mcp_with_previous_for_testing(const char *binary_path,
 int cbm_upsert_junie_mcp_with_previous_for_testing(const char *binary_path,
                                                    const char *previous_binary_path,
                                                    const char *config_path);
+int cbm_upsert_opencode_mcp_with_previous_for_testing(const char *binary_path,
+                                                      const char *previous_binary_path,
+                                                      const char *config_path);
+int cbm_upsert_opencode_mcp_top_level_only_for_testing(const char *binary_path,
+                                                       const char *config_path);
 #endif
 
 /* ── Agent MCP config upsert (per agent) ──────────────────────── */
@@ -477,6 +487,10 @@ unsigned char *cbm_extract_binary_from_targz(const unsigned char *data, int data
  * Returns NULL on error. Caller must free. */
 unsigned char *cbm_extract_binary_from_zip(const unsigned char *data, int data_len, int *out_len);
 
+/* Lower the limit a tar.gz archive may decompress to, so a test can pin the
+ * refusal with a small archive. 0 restores the 500 MiB limit. */
+void cbm_cli_set_decompress_max_for_test(size_t max_bytes);
+
 #endif /* CBM_CLI_ENABLE_TEST_API */
 
 /* ── Index management ─────────────────────────────────────────── */
@@ -532,6 +546,7 @@ bool cbm_config_load_index_policy(cbm_config_t *cfg, cbm_index_resource_policy_t
 #define CBM_CONFIG_AUTO_WATCH "auto_watch"
 #define CBM_CONFIG_IGNORE_WORKTREES "ignore_worktrees"
 #define CBM_CONFIG_DOC_CANDIDATES "doc_candidates"
+#define CBM_CONFIG_INSTALL_HOOKS "install_hooks"
 #define CBM_CONFIG_UI_LANG "ui-lang"
 #define CBM_CONFIG_WATCHER_ENABLED "watcher_enabled"
 #define CBM_CONFIG_WATCH_NON_GIT "watch_non_git"
@@ -668,7 +683,10 @@ void cbm_hook_augment_prefetch_stdin(char *owned);
  * invisible in-session and reads as silent skips). */
 typedef enum {
     CBM_HOOK_ADMISSION_DAEMON_ABSENT = 0, /* no daemon running: `daemon start` heals it */
-    CBM_HOOK_ADMISSION_BUILD_CONFLICT     /* daemon runs another build: needs `daemon stop` */
+    CBM_HOOK_ADMISSION_BUILD_CONFLICT,    /* daemon runs another build: needs `daemon stop` */
+    /* #2683: a daemon runs but did not admit this hook, usually because it
+     * could not prove the hook's image within the connect budget. */
+    CBM_HOOK_ADMISSION_DAEMON_UNADMITTED
 } cbm_hook_admission_t;
 
 /* The JSON systemMessage a hook client must print on stdout for `reason`, or

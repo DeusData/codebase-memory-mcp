@@ -131,6 +131,10 @@ struct cbm_daemon_application_session {
     cbm_mcp_tool_profile_t tool_profile;
     char *hook_event;
     char *hook_dialect;
+    /* #2534: FNV-1a hash of the refused root already logged (0 = none), so
+     * repeated watch refreshes, retries, and background discovery on the same
+     * root do not repeat the skip line without needing a lock or allocation. */
+    _Atomic uint64_t refused_root_hash;
     bool session_cancelled;
     bool request_active;
     cbm_daemon_runtime_application_token_t active_request_token;
@@ -176,6 +180,11 @@ struct cbm_daemon_application_job {
     bool async_owned;
     bool worker_started;
     application_index_watch_owner_t *watch_owners;
+    uint64_t request_started_ms;
+    /* What a worker resource failure of this job is reported against; set
+     * before the first attempt, folded over every attempt (mcp_internal.h). */
+    bool request_facts_begun;
+    cbm_mcp_index_request_facts_t request_facts;
     cbm_daemon_application_job_t *next;
 };
 
@@ -256,7 +265,7 @@ static bool application_unique_recovery_file(char out[APPLICATION_PATH_CAP], con
 static bool application_update_reap(cbm_daemon_application_t *application, bool wait,
                                     uint32_t timeout_ms);
 static void *application_job_thread(void *opaque);
-static char *application_auto_index_args(cbm_daemon_application_t *application,
+static char *application_auto_index_args(cbm_daemon_application_t *application, bool mutex_held,
                                          const char *root_path);
 static cbm_daemon_application_job_t *application_job_subscribe_locked(
     cbm_daemon_application_t *application, const char *project_key, const char *root_path,
@@ -378,8 +387,20 @@ static void application_worker_diagnostic(const char *line, void *context) {
 static int application_worker_start_default(void *context, const char *args_json,
                                             size_t memory_budget_bytes, const char *marker_file,
                                             const char *quarantine_file,
+                                            uint64_t duration_origin_ms,
                                             cbm_daemon_application_worker_t *worker_out) {
     (void)context;
+    cbm_index_resource_policy_t resource_policy;
+    char error[CBM_SZ_256] = {0};
+    char task_db_path[CBM_SZ_1K];
+    if (!cbm_mcp_index_policy_from_internal_args(args_json, &resource_policy, error,
+                                                 sizeof(error)) ||
+        !cbm_mcp_index_task_db_path(args_json, task_db_path, sizeof(task_db_path))) {
+        cbm_log_error("daemon.index.worker_policy", "error",
+                      error[0] ? error : "could not resolve worker index path");
+        *worker_out = NULL;
+        return -1;
+    }
     application_default_worker_t *worker = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*worker));
     if (!worker) {
         return -1;
@@ -389,9 +410,10 @@ static int application_worker_start_default(void *context, const char *args_json
     const char *root = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(args_doc), "repo_path"));
     worker->project = application_index_project_key(root, args_json);
     yyjson_doc_free(args_doc);
-    int result = cbm_index_worker_start_with_log(args_json, memory_budget_bytes, false, marker_file,
-                                                 quarantine_file, application_worker_diagnostic,
-                                                 worker, &worker->handle);
+    int result = cbm_index_worker_start_with_storage_policy(
+        args_json, memory_budget_bytes, &resource_policy, task_db_path, false, marker_file,
+        quarantine_file, application_worker_diagnostic, worker, duration_origin_ms,
+        &worker->handle);
     if (result != 0) {
         application_worker_destroy_default(NULL, worker);
         *worker_out = NULL;
@@ -599,7 +621,18 @@ static void application_release_session_watch_locked(cbm_daemon_application_sess
     }
 }
 
-static bool application_session_workspace_allowed(const cbm_daemon_application_session_t *session,
+static uint64_t application_refused_root_hash(const char *root) {
+    uint64_t hash = 14695981039346656037ULL;
+    if (root) {
+        for (const unsigned char *p = (const unsigned char *)root; *p; p++) {
+            hash ^= *p;
+            hash *= 1099511628211ULL;
+        }
+    }
+    return hash ? hash : 1ULL;
+}
+
+static bool application_session_workspace_allowed(cbm_daemon_application_session_t *session,
                                                   const char *operation) {
     const char *root = session ? cbm_mcp_server_session_root(session->mcp) : NULL;
     char boundary_error[CBM_SZ_1K];
@@ -608,11 +641,19 @@ static bool application_session_workspace_allowed(const cbm_daemon_application_s
         cbm_workspace_root_allowed(root, cbm_workspace_home_dir(), cbm_workspace_cache_dir(),
                                    cbm_mcp_server_allowed_root(session->mcp), boundary_error,
                                    sizeof(boundary_error));
-    if (!allowed) {
-        cbm_log_warn("daemon.workspace.skipped", "operation", operation, "detail",
+    if (allowed) {
+        if (session) {
+            atomic_store_explicit(&session->refused_root_hash, 0, memory_order_relaxed);
+        }
+        return true;
+    }
+    uint64_t hash = application_refused_root_hash(root && root[0] ? root : "");
+    if (!session ||
+        atomic_exchange_explicit(&session->refused_root_hash, hash, memory_order_relaxed) != hash) {
+        cbm_log_info("daemon.workspace.skipped", "operation", operation, "detail",
                      root && root[0] ? boundary_error : "session root is unavailable");
     }
-    return allowed;
+    return false;
 }
 
 /* Caller holds application->mutex. */
@@ -1539,6 +1580,17 @@ static void application_cancelled_result(cbm_index_worker_result_t *result) {
     result->tree_quiesced = true;
 }
 
+/* Only an enabled worker limit can end a job in a worker resource failure, the
+ * one response the request facts feed; without one nothing is read. */
+static void application_job_request_facts_begin(cbm_daemon_application_job_t *job) {
+    cbm_index_resource_policy_t policy;
+    char error[CBM_SZ_256] = {0};
+    if (cbm_mcp_index_policy_from_internal_args(job->args_json, &policy, error, sizeof(error)) &&
+        (cbm_index_policy_worker_enabled(&policy) || policy.max_task_temp_bytes.enabled)) {
+        cbm_mcp_index_request_facts_begin(job->args_json, &job->request_facts);
+    }
+}
+
 static application_attempt_status_t application_job_run_attempt(cbm_daemon_application_job_t *job,
                                                                 const char *marker_path,
                                                                 const char *quarantine_path,
@@ -1572,10 +1624,17 @@ static application_attempt_status_t application_job_run_attempt(cbm_daemon_appli
     }
 
     cbm_daemon_application_worker_t worker = NULL;
+    if (job->request_started_ms == 0) {
+        job->request_started_ms = cbm_index_worker_now_ms();
+    }
+    if (!job->request_facts_begun) {
+        job->request_facts_begun = true;
+        application_job_request_facts_begin(job);
+    }
     application_tmp_lock();
-    int start_result =
-        application->worker_ops.start(application->worker_ops.context, job->args_json,
-                                      memory_budget_bytes, marker_path, quarantine_path, &worker);
+    int start_result = application->worker_ops.start(
+        application->worker_ops.context, job->args_json, memory_budget_bytes, marker_path,
+        quarantine_path, job->request_started_ms, &worker);
     application_tmp_unlock();
     if (start_result != 0 || !worker) {
         return application_job_cancel_requested(job) ? APPLICATION_ATTEMPT_CANCELLED
@@ -1763,12 +1822,19 @@ static application_attempt_decision_t application_consume_attempt(
         application_attempt_disposition(job, attempt);
     application_record_attempt(attempt, &execution->last_result, &execution->have_last_result,
                                execution->last_log);
+    cbm_mcp_index_request_facts_record(&job->request_facts, &attempt->result);
     if (disposition == CBM_MCP_SUPERVISED_RESULT_SUCCESS) {
         execution->response = attempt->result.response;
         attempt->result.response = NULL;
         execution->successful = application_index_response_succeeded(execution->response);
         application_attempt_free(attempt);
         return APPLICATION_ATTEMPT_DECISION_SUCCESS;
+    }
+    if (disposition == CBM_MCP_SUPERVISED_RESULT_RESOURCE_FAILURE) {
+        execution->response = cbm_mcp_index_worker_resource_response(
+            job->args_json, &attempt->result, &job->request_facts);
+        application_attempt_free(attempt);
+        return APPLICATION_ATTEMPT_DECISION_STOP;
     }
     if (disposition == CBM_MCP_SUPERVISED_RESULT_UNSAFE_TERMINAL) {
         execution->unsafe_terminal = true;
@@ -1954,7 +2020,7 @@ static void application_auto_index_retry_pending_locked(cbm_daemon_application_t
             application_refresh_watch_locked(session);
             continue;
         }
-        char *args = application_auto_index_args(application, root_path);
+        char *args = application_auto_index_args(application, true, root_path);
         if (!args) {
             continue;
         }
@@ -2544,7 +2610,8 @@ static bool application_update_reap(cbm_daemon_application_t *application, bool 
 }
 
 static bool application_index_args_add_policy(cbm_daemon_application_t *application,
-                                              yyjson_mut_doc *document, yyjson_mut_val *root) {
+                                              bool mutex_held, yyjson_mut_doc *document,
+                                              yyjson_mut_val *root) {
     cbm_config_t *owned_config = NULL;
     cbm_config_t *config = application ? application->config : NULL;
     if (!config) {
@@ -2563,10 +2630,41 @@ static bool application_index_args_add_policy(cbm_daemon_application_t *applicat
         cbm_log_error("daemon.index.policy", "error", error);
         return false;
     }
+    cbm_system_info_t system = cbm_system_info();
+    /* Strict measures itself against the per-worker slice, which is what the
+     * daemon budgets for one index today. */
+    uint64_t soft_budget = 0;
+    if (application) {
+        soft_budget =
+            (uint64_t)(mutex_held ? application_worker_memory_slice_locked(application, NULL)
+                                  : cbm_daemon_application_worker_memory_budget_bytes(application));
+    }
+    cbm_index_policy_finalize(&policy, (uint64_t)system.total_ram, soft_budget);
     return doc_candidates_encoded && cbm_mcp_index_policy_add_to_args(document, root, &policy);
 }
 
-static char *application_auto_index_args(cbm_daemon_application_t *application,
+static char *application_index_args_replace_policy(cbm_daemon_application_t *application,
+                                                   const char *args_json) {
+    yyjson_doc *source = args_json ? yyjson_read(args_json, strlen(args_json), 0) : NULL;
+    yyjson_mut_doc *document = source ? yyjson_doc_mut_copy(source, NULL) : NULL;
+    yyjson_doc_free(source);
+    yyjson_mut_val *root = document ? yyjson_mut_doc_get_root(document) : NULL;
+    if (!root || !yyjson_mut_is_obj(root)) {
+        yyjson_mut_doc_free(document);
+        return NULL;
+    }
+    while (yyjson_mut_obj_get(root, "_cbm_index_policy")) {
+        (void)yyjson_mut_obj_remove_key(root, "_cbm_index_policy");
+    }
+    char *rewritten =
+        application_index_args_add_policy(application, false, document, root)
+            ? yyjson_mut_write_opts(document, 0, cbm_json_writer_allocator(), NULL, NULL)
+            : NULL;
+    yyjson_mut_doc_free(document);
+    return rewritten;
+}
+
+static char *application_auto_index_args(cbm_daemon_application_t *application, bool mutex_held,
                                          const char *root_path) {
     yyjson_mut_doc *document = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = document ? yyjson_mut_obj(document) : NULL;
@@ -2576,7 +2674,7 @@ static char *application_auto_index_args(cbm_daemon_application_t *application,
     }
     yyjson_mut_doc_set_root(document, root);
     bool encoded = yyjson_mut_obj_add_strcpy(document, root, "repo_path", root_path) &&
-                   application_index_args_add_policy(application, document, root) &&
+                   application_index_args_add_policy(application, mutex_held, document, root) &&
                    yyjson_mut_obj_add_bool(document, root, "_cbm_background", true);
     char *args = encoded ? yyjson_mut_write(document, 0, NULL) : NULL;
     yyjson_mut_doc_free(document);
@@ -2630,7 +2728,7 @@ static void application_background_initialize_impl(cbm_daemon_application_sessio
                      files, "limit", limit);
     }
     bool args_required = auto_index_candidate && within_auto_index_limit;
-    char *args = args_required ? application_auto_index_args(application, root_path) : NULL;
+    char *args = args_required ? application_auto_index_args(application, false, root_path) : NULL;
     application_jobs_reap_completed(application);
     cbm_mutex_lock(&application->mutex);
     if (application->stopping || application_request_cancelled_locked(session)) {
@@ -3078,8 +3176,14 @@ static char *application_index_execute(void *context, const char *root_path, con
     if (!session || !root_path || !args_json) {
         return NULL;
     }
-    return async ? application_index_start_async(session, root_path, args_json)
-                 : application_index_run_sync(session, root_path, args_json);
+    char *trusted_args = application_index_args_replace_policy(session->application, args_json);
+    if (!trusted_args) {
+        return cbm_mcp_text_result("failed to resolve daemon index resource policy", true);
+    }
+    char *result = async ? application_index_start_async(session, root_path, trusted_args)
+                         : application_index_run_sync(session, root_path, trusted_args);
+    cbm_free(CBM_MEM_CLASS_OTHER, trusted_args);
+    return result;
 }
 
 static void application_status_add_record(yyjson_mut_doc *doc, yyjson_mut_val *root,
@@ -3171,6 +3275,7 @@ static cbm_daemon_runtime_application_session_t *application_session_open(
     if (!session) {
         return NULL;
     }
+    atomic_init(&session->refused_root_hash, 0);
     session->mcp = cbm_mcp_server_new(NULL);
     if (!session->mcp || !cbm_mcp_server_release_pristine_memory_store(session->mcp)) {
         cbm_mcp_server_free(session->mcp);
@@ -4026,7 +4131,7 @@ cbm_daemon_runtime_application_callbacks_t cbm_daemon_application_runtime_callba
 static cbm_daemon_runtime_application_status_t application_client_exchange_tagged(
     cbm_daemon_runtime_client_t *client, cbm_daemon_runtime_application_token_t request_token,
     uint8_t *request, uint32_t request_length, uint8_t **response_out,
-    uint32_t *response_length_out, uint32_t timeout_ms) {
+    uint32_t *response_length_out, bool *request_sent_out, uint32_t timeout_ms) {
     uint8_t *response = NULL;
     uint32_t response_length = 0;
     if (response_out) {
@@ -4035,13 +4140,16 @@ static cbm_daemon_runtime_application_status_t application_client_exchange_tagge
     if (response_length_out) {
         *response_length_out = 0;
     }
+    if (request_sent_out) {
+        *request_sent_out = false;
+    }
     cbm_daemon_runtime_application_status_t status =
         request_token == CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID
             ? cbm_daemon_runtime_client_application_request(client, request, request_length,
                                                             &response, &response_length, timeout_ms)
-            : cbm_daemon_runtime_client_application_request_tagged(client, request_token, request,
-                                                                   request_length, &response,
-                                                                   &response_length, timeout_ms);
+            : cbm_daemon_runtime_client_application_request_tagged(
+                  client, request_token, request, request_length, &response, &response_length,
+                  request_sent_out, timeout_ms);
     free(request);
     if (status != CBM_DAEMON_RUNTIME_APPLICATION_OK) {
         free(response);
@@ -4072,7 +4180,7 @@ static cbm_daemon_runtime_application_status_t application_client_exchange(
     uint8_t **response_out, uint32_t *response_length_out, uint32_t timeout_ms) {
     return application_client_exchange_tagged(client, CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID,
                                               request, request_length, response_out,
-                                              response_length_out, timeout_ms);
+                                              response_length_out, NULL, timeout_ms);
 }
 
 cbm_daemon_runtime_application_status_t cbm_daemon_application_client_set_context(
@@ -4200,7 +4308,7 @@ cbm_daemon_runtime_application_status_t cbm_daemon_application_client_ui_readine
 static cbm_daemon_runtime_application_status_t application_client_text_request_tagged(
     cbm_daemon_runtime_client_t *client, cbm_daemon_runtime_application_token_t request_token,
     cbm_daemon_application_request_kind_t kind, const char *text, uint8_t **response_out,
-    uint32_t *response_length_out, uint32_t timeout_ms) {
+    uint32_t *response_length_out, bool *request_sent_out, uint32_t timeout_ms) {
     if (!client || !text || !text[0]) {
         return CBM_DAEMON_RUNTIME_APPLICATION_REJECTED;
     }
@@ -4216,7 +4324,7 @@ static cbm_daemon_runtime_application_status_t application_client_text_request_t
     memcpy(request + 1, text, text_length);
     return application_client_exchange_tagged(client, request_token, request,
                                               (uint32_t)text_length + 1U, response_out,
-                                              response_length_out, timeout_ms);
+                                              response_length_out, request_sent_out, timeout_ms);
 }
 
 static cbm_daemon_runtime_application_status_t application_client_text_request(
@@ -4224,7 +4332,7 @@ static cbm_daemon_runtime_application_status_t application_client_text_request(
     const char *text, uint8_t **response_out, uint32_t *response_length_out, uint32_t timeout_ms) {
     return application_client_text_request_tagged(
         client, CBM_DAEMON_RUNTIME_APPLICATION_TOKEN_INVALID, kind, text, response_out,
-        response_length_out, timeout_ms);
+        response_length_out, NULL, timeout_ms);
 }
 
 cbm_daemon_runtime_application_status_t cbm_daemon_application_client_mcp(
@@ -4237,10 +4345,10 @@ cbm_daemon_runtime_application_status_t cbm_daemon_application_client_mcp(
 cbm_daemon_runtime_application_status_t cbm_daemon_application_client_mcp_tagged(
     cbm_daemon_runtime_client_t *client, cbm_daemon_runtime_application_token_t request_token,
     const char *message, uint8_t **response_out, uint32_t *response_length_out,
-    uint32_t timeout_ms) {
-    return application_client_text_request_tagged(client, request_token,
-                                                  CBM_DAEMON_APPLICATION_REQUEST_MCP, message,
-                                                  response_out, response_length_out, timeout_ms);
+    bool *request_sent_out, uint32_t timeout_ms) {
+    return application_client_text_request_tagged(
+        client, request_token, CBM_DAEMON_APPLICATION_REQUEST_MCP, message, response_out,
+        response_length_out, request_sent_out, timeout_ms);
 }
 
 cbm_daemon_runtime_application_status_t cbm_daemon_application_client_tool(
@@ -4444,7 +4552,7 @@ static int application_background_index(cbm_daemon_application_t *application,
     }
     yyjson_mut_doc_set_root(document, root);
     bool encoded = yyjson_mut_obj_add_strcpy(document, root, "repo_path", canonical_root) &&
-                   application_index_args_add_policy(application, document, root) &&
+                   application_index_args_add_policy(application, false, document, root) &&
                    yyjson_mut_obj_add_bool(document, root, "_cbm_background", true);
     char *default_project = cbm_project_name_from_path(canonical_root);
     bool custom_project =
