@@ -71,6 +71,48 @@ def check_order(producer, verifier, lang):
     print(lang, len(originals), "replayed and rejected edits,", len(tests)-len(originals), "open")
 
 
+def check_shifted(producer, verifier):
+    limits = (-2147483648, 2147483647)
+    cases = []
+    for lang, name, delta, swap in itertools.product(
+            ("python", "typescript"), ("min", "max"), (-1, 1), (False, True)):
+        args = ["x - 1" if delta < 0 else "x + 1", "0"]
+        if swap:
+            args.reverse()
+        expr = f"{name}({', '.join(args)})"
+        source = (f"def f(x): return {expr}" if lang == "python" else
+                  f"function f(x:number):number {{return Math.{expr};}}")
+        for x in (*limits, -2, -1, 0, 1, 2):
+            value = (min if name == "min" else max)(x + delta, 0)
+            valid = limits[0] <= value <= limits[1]
+            for op in ("==", "!="):
+                req = dict(claim(lang), source=source, requires=f"x == {x}",
+                           ensures=f"result {op} {value if valid else 0}")
+                cases.append((req, x, value, valid, op))
+    replay, originals = [], []
+    results = call(producer, [row[0] for row in cases])
+    for (req, x, value, valid, op), out in zip(cases, results, strict=True):
+        if not valid:
+            refused(out, "definedness_unknown")
+            continue
+        if out["verdict"] != ("PROVEN" if op == "==" else "DISPROVEN"):
+            raise AssertionError(("shifted result", req, out))
+        if op == "!=" and (out["witness"]["inputs"] != {"x": x}
+                          or out["witness"]["result"] != value):
+            raise AssertionError(("shifted witness", req, out))
+        proof = dict(req, action="replay", certificate=out["certificate"])
+        replay.extend((proof, dict(proof, source=req["source"].replace(" 1", " 0"))))
+        originals.append(out)
+    results = call(verifier, replay)
+    for out, proof, edited in zip(originals, results[::2], results[1::2], strict=True):
+        if not proof.get("replay") or any(proof.get(k) != out.get(k) for k in
+                ("binding", "verdict", "assumption", "assume_stdlib", "witness")):
+            raise AssertionError(("shifted replay", out, proof))
+        refused(edited, "stale")
+    print(len(originals), "shifted selections replayed,", len(cases) - len(originals),
+          "selected out-of-range results refused")
+
+
 def check_binding(root, producer, verifier):
     for lang in CASES:
         req = claim(lang)
@@ -206,6 +248,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="std-", dir="/tmp" if os.name == "posix" else None) as d:
         check_binding(Path(d).resolve(), p, v)
         check_indexed(Path(d).resolve(), p, v)
+    check_shifted(p, v)
     check_examples(p, v)
     check_policy(p)
     print("Explicit assumptions, legacy replay and policy drift checked")

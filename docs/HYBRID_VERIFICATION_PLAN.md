@@ -46,11 +46,31 @@ The replay target runs `tests/test_verify_indexed.py` against two temporary proj
 
 The test repeats the complete workflow on a second set of declarations. This set uses static inline C, a Python conditional in parentheses, multiline Go parameter groups, a crate-visible Rust constant function and an exported TypeScript conditional. The original cases remain in the test. Each set checks 30 independent replays across the original, an equivalent upper comparison and a broken upper return. It rejects 10 stale replay requests before reindexing and 10 stale generation pins afterward. Two-index CLI comparisons must preserve all 10 claims for the equivalent edit. For the broken edit each upper claim must have a witness with `lo <= hi < x == result`. Each lower claim must remain locally proven and blocked by its upper claim. These are controlled regressions. They do not measure the percentage of arbitrary production functions a profile supports.
 
-`tests/test_verify_cbm.py` copies complete CBM source files to a private index. It checks three separate scopes.
+`tests/test_verify_cbm.py` copies complete CBM source files to a private index. It checks four separate scopes.
 
 * **Sampled depth.** The proof binds the exact function model of `cbm_mcp_bounded_depth` and the digest of `src/mcp/depth.c`. For all signed i32 inputs the result is bounded by both parameters, equals the requested depth up to the cap and equals the cap above it. Nonnegativity needs a nonnegative request and a nonnegative cap. The test uses a positive cap and replays a negative request. An equivalent comparison, an uncapped return and restoration exercise reindexing and stale evidence. Graph witnesses connect both consumers to the decision through `clamp_mcp_depth`. Native MCP tests cover bounded traversal and the separate fixpoint behavior. Configuration sampling, logging, macro effects and consumer semantics remain outside the scalar theorem.
 * **File calls.** Without a represented libc target the graph question stays open. A separate projection includes the Unix interposer from `mem_override_libc.c`, checks that only `cbm_fopen` calls the represented target, and then catches an added bypass. This does not resolve platform preprocessing, Windows wide-character calls or path provenance.
 * **Registry lifetime.** A supplied single-threaded model interleaves two objects through creation, registration, finalization, publication, read-only lookup and destruction. Negative controls check the exact object, state, event and block for early lookup, mutation after publication and use after destruction. Aliasing, worker schedules and the production registry implementation remain open.
+* **Application bounds and positions.** Search and snippet suggestions bind four real functions to a private generation. Check both directions of the editor and graph line conversion, including the zero floor. Mutate the subtraction in a private copy and require stale evidence before reindexing, a stale generation after reindexing and a replayable counterexample at graph line 1. For the C request bound and TypeScript tooltip clamp, file coverage can include unrelated macro gaps or unresolved calls. In that case the indexed request must remain `UNKNOWN` without a certificate. A separate check on the exact snippet has subject `source` and makes no file-level claim.
+
+### Pinned upstream declarations
+
+Run the offline corpus check with LF checkouts in the following subdirectories of `$CORPUS`. Each declaration is pinned by path, line range and SHA-256. A missing file or changed range fails the run. The ordinary replay target does not need external repositories.
+
+| Subdirectory | Upstream | Revision |
+|---|---|---|
+| c | redis/redis | `4f20cb48934463db5970bd476461b2d57af3f38d` |
+| django | django/django | `fb1137658ff597ffac758c3246a9bf8f0e90c753` |
+| go | kubernetes/kubernetes | `8c078bc32e90f0ea72f57169846b533e20b1ca71` |
+| rust | meilisearch/meilisearch | `979167f13b5f53c8a4e0bd3b3a0edddf37a2e137` |
+| typescript | microsoft/TypeScript | `b465fdbfe175304d9b977da137b2c178ae1091d3` |
+
+```sh
+make -f Makefile.cbm cbm cbm-replay
+python3 -B tests/test_verify_real.py "$CORPUS" build/c/codebase-memory-mcp build/c/codebase-memory-mcp-replay
+```
+
+The test reads source as data without importing, executing or indexing upstream code. It checks case conversion, a conditional cache response, identity, maximum selection, a Boolean default and a position predicate. For each declaration it changes one expression, requires an exact counterexample to the first property and replays both versions with stale-source and altered-certificate controls. A second cache helper can return integer zero and must stay open under the Boolean profile. These examples were selected to exercise supported operations. They measure correctness on those contracts only. Each proof assumes the model's input types and environment, even if a real caller can also supply other values.
 
 ### Runtime sample
 

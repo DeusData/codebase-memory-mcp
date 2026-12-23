@@ -25,6 +25,45 @@ CASES = {
 }
 
 
+# The guard has higher precedence for AND than OR. Both nested branches
+# and the final return reuse the short-circuit parser's scratch space.
+GUARDS = {
+    "pred_c.c": "_Bool f(int x,int lo,int hi){if(x<lo || x>hi && x!=0){"
+                "if(!(x==0 || lo>hi))return x<lo && x<0;return 0==1;}"
+                "return x>=lo && x<=hi || x==0;}",
+    "pred_py.py": 'def f(x,lo,hi) -> bool:\n    """Review the interval.\n    No calls."""\n'
+                  "    if x<lo or x>hi and x!=0: # grouped by precedence\n"
+                  "        if not (x==0 or lo>hi): return x<lo and x<0\n"
+                  "        return False\n    return lo<=x<=hi or x==0",
+    "pred_rs.rs": "fn f(x:i32,lo:i32,hi:i32)->bool {if x<lo || x>hi && x!=0 {"
+                  "if !(x==0 || lo>hi) {return x<lo && x<0;} return false;}"
+                  "x>=lo && x<=hi || x==0}",
+    "pred_ts.ts": "function f(x:number,lo:number,hi:number):boolean{if(x<lo || x>hi && x!==0){"
+                  "if(!(x===0 || lo>hi))return x<lo && x<0;return false;}"
+                  "return x>=lo && x<=hi || x===0;}",
+    "pred_go.go": "func f(x,lo,hi int32) bool {if x<lo || x>hi && x!=0 {"
+                  "if !(x==0 || lo>hi) {return x<lo && x<0};return false};"
+                  "return x>=lo && x<=hi || x==0}",
+}
+GUARDS["pred_int.go"] = GUARDS["pred_go.go"].replace("f(", "inside(").replace("int32", "int")
+
+
+def guard_rows():
+    for file, source in GUARDS.items():
+        # Five representatives cover all weak orders of x, lo and hi
+        # relative to zero except three distinct values on the same side.
+        for x, lo, hi in itertools.product((-2147483648, -1, 0, 1, 2147483647), repeat=3):
+            if x < lo or (x > hi and x != 0):
+                value = x != 0 and lo <= hi and x < lo and x < 0
+            else:
+                value = lo <= x <= hi or x == 0
+            inputs = dict(x=x, lo=lo, hi=hi)
+            for op, want in (("==", "PROVEN"), ("!=", "DISPROVEN")):
+                req = dict(model(file), source=source, requires=f"x=={x} && lo=={lo} && hi=={hi}",
+                           ensures=f"result {op} {json.dumps(value)}")
+                yield file, req, want, inputs, value
+
+
 def model(file):
     lang, symbol, source = CASES[file]
     numeric = symbol == "maximum"
@@ -67,8 +106,22 @@ def rows():
                 yield file, req, want, dict(zip(names, inputs)), value
 
 
-def matrix(producer, verifier):
-    cases = list(rows())
+def python_negation_rows():
+    values = (-2147483648, -1, 0, 1, 2, 2147483647)
+    for x, y in itertools.product(values, repeat=2):
+        for body, value in (
+            ("return not x or x > y", not x or x > y),
+            ("return not 0 < x <= y or x == 2", not 0 < x <= y or x == 2),
+            ("if not x and y >= 0: return True\n    return not x > y", (not x and y >= 0) or not x > y),
+        ):
+            for op, want in (("==", "PROVEN"), ("!=", "DISPROVEN")):
+                req = dict(model("pred_py.py"), source="def f(x,y):\n    " + body,
+                           requires=f"x=={x} && y=={y}", ensures=f"result {op} {json.dumps(value)}")
+                yield "pred_py.py", req, want, dict(x=x, y=y), value
+
+
+def matrix(producer, verifier, samples=rows):
+    cases = list(samples())
     requests = [item[1] for item in cases]
     results = call(producer, requests)
     if results != call(producer, requests[::-1], "core")[::-1]:
@@ -163,6 +216,30 @@ def check_comment_lines(root, producer, verifier):
             refused(stale, "stale")
 
 
+def check_documentation(producer, verifier):
+    body = ("def f(x: int) -> bool: # only exact integers\r\n"
+            "    '''First line.\r\n    return False # documentation\r\n    '''\r\n"
+            "    # Preserve the source line.\r\n    return x > 0 # predicate")
+    req = dict(action="check", language="python", symbol="f", source=body, ensures="result==true")
+    out, = call(producer, [req])
+    if out["verdict"] != "DISPROVEN" or out["witness"]["line"] != 6:
+        raise AssertionError(("documented function witness", out))
+    replay = dict(req, action="replay", certificate=out["certificate"])
+    valid, doc, comment = call(verifier, [replay,
+        dict(replay, source=body.replace("First", "Other")),
+        dict(replay, source=body.replace("predicate", "condition"))])
+    if not valid.get("replay") or valid["witness"] != out["witness"]:
+        raise AssertionError(("documented function replay", valid))
+    refused(doc, "stale")
+    refused(comment, "stale")
+    guard = " or ".join(["x==0"] * 33)
+    over = dict(req, source=f"def f(x):\n    if {guard}: return True\n    return False")
+    refused(call(producer, [over])[0], "budget_exhausted")
+    long_chain = "<=".join(["x"] * 34)
+    refused(call(producer, [dict(req, source=f"def f(x): return {long_chain}")])[0],
+            "budget_exhausted")
+
+
 def check_branch_offsets(producer, verifier):
     # Both arms have a compound return. Their successors must be rebased
     # independently, including the short-circuit exits of a negated group.
@@ -208,10 +285,14 @@ def drift(producer, verifier):
     print("Go int and int32 drift in both directions for Boolean and numeric results")
 
 
-def indexed(root, producer, verifier):
-    repo, cache = root / "models", root / "db"
+def indexed(root, producer, verifier, guards=False):
+    repo, cache = (root / "guards", root / "guard-db") if guards else (root / "models", root / "db")
     repo.mkdir()
-    for file, (lang, _, source) in CASES.items():
+    files = GUARDS if guards else CASES
+    for file in files:
+        lang, _, source = CASES[file]
+        if guards:
+            source = GUARDS[file]
         prefix = "package sample\n" if lang == "go" else ""
         (repo / file).write_text(prefix + source + "\n", encoding="utf-8")
     invoke(producer, root / "p", cache, dict(repo_path=str(repo), name=repo.name,
@@ -221,7 +302,7 @@ def indexed(root, producer, verifier):
                                     ("index_status", query)], cache=cache)
     symbols = [(g["file"], g["qn_prefix"] + "." + row[0])
                for g in page["groups"] for row in g["rows"] if row[0] in ("f", "inside", "maximum")]
-    if sorted(file for file, _ in symbols) != sorted(CASES):
+    if sorted(file for file, _ in symbols) != sorted(files):
         raise AssertionError(("missing indexed functions", symbols))
     snippets = tools(producer, [("get_code_snippet", dict(query, qualified_name=qn))
                                 for _, qn in symbols], cache=cache)
@@ -243,7 +324,7 @@ def indexed(root, producer, verifier):
     for out, proof in zip(results, tools(verifier, replay, cache=cache)):
         if not proof.get("replay") or proof["binding"] != out["binding"] or proof["verdict"] != "PROVEN":
             raise AssertionError(("indexed replay", proof))
-    for file in CASES:
+    for file in files:
         path = repo / file
         path.write_text(path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
     for result in tools(verifier, replay, cache=cache):
@@ -254,9 +335,13 @@ def indexed(root, producer, verifier):
 if __name__ == "__main__":
     p, v = (Path(arg).resolve() for arg in sys.argv[1:])
     matrix(p, v)
+    matrix(p, v, guard_rows)
+    matrix(p, v, python_negation_rows)
+    check_documentation(p, v)
     check_branch_offsets(p, v)
     drift(p, v)
     with tempfile.TemporaryDirectory(prefix="types-", dir="/tmp" if os.name == "posix" else None) as d:
         inspect_profiles(Path(d).resolve(), p, v)
         indexed(Path(d).resolve(), p, v)
+        indexed(Path(d).resolve(), p, v, guards=True)
         check_comment_lines(Path(d).resolve(), p, v)

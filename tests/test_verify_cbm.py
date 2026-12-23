@@ -152,6 +152,121 @@ def exercise(root, producer, verifier):
     print("Two registries, early lookup, mutation after publication and use after destruction")
 
 
+def application_contracts(root, producer, verifier):
+    """Use complete production files, keeping all edits inside the private index."""
+    repo, cache = root / "application", root / "application-db"
+    repo.mkdir()
+    ui = SRC.parent / "graph-ui/src"
+    files = [SRC / "store/architecture_projection.c", ui / "core/positions.ts",
+             ui / "ui/tooltip/tooltip-model.ts"]
+    for path in files:
+        (repo / path.name).write_bytes(path.read_bytes())
+
+    def discover():
+        invoke(producer, root / "app-run", cache, dict(
+            name=repo.name, repo_path=str(repo), mode="full"), command="index_repository")
+        query = dict(project=repo.name, format="json", suggest_verify=True)
+        page, status = tools(producer, [
+            ("search_graph", dict(query, name_pattern="^(ap_bound|toEditorLine|toGraphLine|clamp)$")),
+            ("index_status", query)], cache=cache)
+        symbols = [(group["file"], group["qn_prefix"] + "." + row[0])
+                   for group in page["groups"] for row in group["rows"]]
+        if len(symbols) != 4 or page.get("has_more"):
+            raise AssertionError(("review production symbol selection", symbols))
+        snippets = tools(producer, [("get_code_snippet", dict(query, qualified_name=qn))
+                                    for _, qn in symbols], cache=cache)
+        coverage, = tools(producer, [("check_index_coverage", dict(
+            project=repo.name, paths=[path.name for path in files], format="json"))], cache=cache)
+        gaps = {row["path"]: row["status"] != "no_recorded_issue" for row in coverage["paths"]}
+        requests = {}
+        for (file, qn), snippet in zip(symbols, snippets, strict=True):
+            req = snippet["verification"]["request"]
+            if (req["file"] != file or req["qualified_name"] != qn or "assume_stdlib" in req
+                    or req["expected_generation"] != status["store_generation"]):
+                raise AssertionError(("wrong suggested binding", file))
+            if not snippet["content_verified"] or (file == "positions.ts" and gaps[file]):
+                raise AssertionError(("missing application coverage", file))
+            requests[req["symbol"]] = (req, snippet["source"] if gaps[file] else None)
+        return requests
+
+    def check(binary, requests):
+        return tools(binary, [("verify", q) for q in requests], cache=cache)
+
+    subjects = discover()
+    cases = [
+        ("ap_bound", "fallback<=ceiling", "result<=ceiling"),
+        ("ap_bound", "requested<=0", "result==fallback"),
+        ("ap_bound", "requested>0 && requested<=ceiling", "result==requested"),
+        ("toGraphLine", "editorLine>=0 && editorLine<2147483647", "result>editorLine"),
+        ("clamp", "low<=high", "result<=high"),
+        ("clamp", "low<=high", "result>=low"),
+        ("toEditorLine", "true", "result>=0"),
+        ("toEditorLine", "graphLine<=1", "result==0"),
+        ("toEditorLine", "graphLine>1", "result<graphLine"),
+        ("toEditorLine", "graphLine==1", "result==0"),
+    ]
+    requests, blocked = [], []
+    for symbol, pre, post in cases:
+        model, standalone = subjects[symbol]
+        req = dict(model, requires=pre, ensures=post)
+        if symbol in ("toEditorLine", "clamp"):
+            req["assume_stdlib"] = "minmax.v1"
+        if standalone is not None:
+            # Unrelated macro parse gaps or unresolved calls block the file.
+            # Check its exact snippet independently, without a model binding.
+            blocked.append(req)
+            req = {key: req[key] for key in ("action", "symbol", "language", "requires",
+                                               "ensures", "assume_stdlib") if key in req}
+            req["source"] = standalone
+        requests.append(req)
+    if blocked:
+        for out in check(producer, blocked):
+            if out["verdict"] != "UNKNOWN" or out["status"] != "unavailable" or "certificate" in out:
+                raise AssertionError("accepted incomplete file coverage")
+    originals = check(producer, requests)
+    replay = []
+    for req, result in zip(requests, originals, strict=True):
+        indexed = "file" in req
+        digest = hashlib.sha256((repo / req["file"]).read_bytes()).hexdigest() if indexed else None
+        if (result.get("verdict") != "PROVEN" or result.get("file_digest") != digest
+                or result["subject"] != ("model" if indexed else "source")):
+            raise AssertionError((req["symbol"], result.get("reason")))
+        replay.append(dict(req, action="replay", certificate=result["certificate"]))
+    for out, proof in zip(originals, check(verifier, replay), strict=True):
+        if not proof.get("replay") or proof["binding"] != out["binding"] or proof["verdict"] != "PROVEN":
+            raise AssertionError("application proof did not replay")
+
+    plain = requests[-1].copy()
+    del plain["assume_stdlib"]
+    refused, = check(producer, [plain])
+    if refused["verdict"] != "UNKNOWN" or "certificate" in refused:
+        raise AssertionError("implicit Math binding")
+    path = repo / "positions.ts"
+    data = path.read_bytes()
+    if data.count(b"graphLine - 1") != 1:
+        raise AssertionError("review line conversion edit")
+    path.write_bytes(data.replace(b"graphLine - 1", b"graphLine - 0"))
+    stale, = check(verifier, [replay[-1]])
+    if stale["status"] != "stale" or "certificate" in stale:
+        raise AssertionError("edited conversion replayed with original evidence")
+    current, _ = discover()["toEditorLine"]
+    old, = check(producer, [requests[-1]])
+    if old["status"] != "stale" or "certificate" in old:
+        raise AssertionError("accepted outdated generation")
+    changed = dict(requests[-1], **current)
+    broken, = check(producer, [changed])
+    if (broken["verdict"] != "DISPROVEN" or broken["witness"]["inputs"] != {"graphLine": 1}
+            or broken["witness"]["result"] != 1):
+        raise AssertionError("missed off-by-one conversion")
+    proof, = check(verifier, [dict(changed, action="replay", certificate=broken["certificate"])])
+    if not proof.get("replay") or proof["witness"] != broken["witness"]:
+        raise AssertionError("conversion regression did not replay")
+    print("10 production contracts,", len(blocked), "separate source checks after coverage refusal,",
+          "11 replays, stale file and generation, off-by-one edit")
+
+
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="cbmc-", dir="/tmp" if os.name == "posix" else None) as d:
-        exercise(Path(d).resolve(), *(Path(arg).resolve() for arg in sys.argv[1:]))
+        producer, verifier = (Path(arg).resolve() for arg in sys.argv[1:])
+        exercise(Path(d).resolve(), producer, verifier)
+        application_contracts(Path(d).resolve(), producer, verifier)

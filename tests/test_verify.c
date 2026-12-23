@@ -339,6 +339,31 @@ TEST(verify_stdlib_minmax) {
     PASS();
 }
 
+TEST(verify_stdlib_shifted_selection) {
+    const char *line = "export function f(x:number):number {return Math.max(0, x - 1);}";
+    ASSERT(stdlib_result("typescript", line, "true", "result>=0", "verdict", "PROVEN"));
+    ASSERT(stdlib_result("typescript", line, "x==1", "result==0", "verdict", "PROVEN"));
+    ASSERT(stdlib_result("typescript", line, "x>1", "result<x", "verdict", "PROVEN"));
+    ASSERT(stdlib_result("typescript", line, "x==2", "result==0", "verdict", "DISPROVEN"));
+    ASSERT(stdlib_result("typescript", line, "x==-2147483648", "result==0", "verdict", "PROVEN"));
+    const char *cap = "def f(x): return min(x + 2, 5)";
+    ASSERT(stdlib_result("python", cap, "x<=2", "result>x", "verdict", "PROVEN"));
+    ASSERT(stdlib_result("python", cap, "x>=3", "result==5", "verdict", "PROVEN"));
+    ASSERT(stdlib_result("python", cap, "x==2147483647", "result==5", "verdict", "PROVEN"));
+    ASSERT(stdlib_result("python", "def f(x): return max(x+1, 0)", "true", "result>=0", "status",
+                         "definedness_unknown"));
+    const char *bad[] = {
+        "def f(x,y): return max(x-1,y)",        "def f(x,y): return min(x,y+1)",
+        "def f(x): return min(x-1,2147483647)", "def f(x): return max(-2147483648,x+1)",
+        "def f(x): return max(x+1,min(x,2))",   "def f(x): return min(max(x,2),x-1)",
+        "def f(x): return max(x+0,min(x,2))",   "def f(x): return min(max(x,2),x-0)",
+        "def f(x): return max(x-1-2,0)",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        ASSERT(stdlib_result("python", bad[i], "true", "result>=0", "status", "unsupported"));
+    PASS();
+}
+
 TEST(verify_stdlib_clamp) {
     const char *rs = "fn f(x:i32,lo:i32,hi:i32)->i32 { x.clamp(lo,hi) }";
     ASSERT(stdlib_result("rust", rs, "lo<=hi", "result<=hi", "verdict", "PROVEN"));
@@ -482,6 +507,68 @@ TEST(verify_typescript_comment_lines) {
     PASS();
 }
 
+TEST(verify_python_documented_body) {
+    const char *body = "def f(x: int) -> bool: # only exact integers\\r\\n"
+                       "    '''First line.\\r\\n"
+                       "    return False # documentation\\r\\n"
+                       "    '''\\r\\n"
+                       "    # Preserve the source line.\\r\\n"
+                       "    return x > 0 # predicate";
+    ASSERT(scalar_case("python", body, "x>0", "result==true", "PROVEN"));
+    ASSERT(scalar_case("python", body, "true", "result==true", "DISPROVEN"));
+    ASSERT(scalar_case("python", "def f(x):\\n    '''Identity.'''\\n    n=x\\n    return n", "true",
+                       "result==x", "PROVEN"));
+    ASSERT(scalar_case("python", "def f(x):\\n    # clamp\\n    return 0 if x<0 else x", "true",
+                       "result>=0", "PROVEN"));
+    ASSERT(stdlib_result("python", "def f(x):\\n    '''Floor.'''\\n    return max(0,x)", "true",
+                         "result>=0", "verdict", "PROVEN"));
+    const char *bad[] = {
+        "def f(x):\\n    f'''{side_effect()}'''\\n    return True",
+        "def f(x):\\n    '''doc'''; side_effect()\\n    return True",
+        "def f(x):\\n    '''doc''' f'''{side_effect()}'''\\n    return True",
+        "def f(x):\\n    '''doc'''\\n  return True",
+        "def f(x):\\n    '''doc'''\\n        return True",
+        "def f(x):\\n    '''doc'''\\n    side_effect()\\n    return True",
+        "def f(x):\\n    '''doc\\n    return True",
+        "def f(x):\\n    '''doc\\\\'''\\n    return True",
+        "def f(x):\\n    return # split\\n    True",
+        "def f(x):\\n    # comment\\r    return False\\n    return True",
+        "def f(x):\\n    # comment\\nreturn True",
+        "def f(x):\\n    if x>0: return True\\n    '''extra'''\\n    return False",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        ASSERT(scalar_case("python", bad[i], "true", "result==true", "UNKNOWN"));
+    PASS();
+}
+
+TEST(verify_predicate_conditions) {
+    const char *models[][2] = {
+        {"c", "_Bool f(int x,int y){if(x>0 && x<y)return y>0;return x==y;}"},
+        {"python", "def f(x,y):\\n    if x>0 and x<y: return y>0\\n    return x==y"},
+        {"typescript",
+         "function f(x:number,y:number):boolean{if(x>0 && x<y)return y>0;return x===y;}"},
+        {"rust", "fn f(x:i32,y:i32)->bool {if x>0 && x<y { y>0 } else { x==y }}"},
+        {"go", "func f(x,y int32) bool {if x>0 && x<y{return y>0};return x==y}"},
+        {"go", "func f(x,y int) bool {if x>0 && x<y{return y>0};return x==y}"},
+    };
+    for (size_t i = 0; i < sizeof(models) / sizeof(*models); ++i) {
+        ASSERT(scalar_case(models[i][0], models[i][1], "x>0 && x<y", "result==true", "PROVEN"));
+        ASSERT(scalar_case(models[i][0], models[i][1], "x==y", "result==true", "PROVEN"));
+        ASSERT(scalar_case(models[i][0], models[i][1], "x>y", "result==false", "PROVEN"));
+        ASSERT(scalar_case(models[i][0], models[i][1], "true", "result==true", "DISPROVEN"));
+    }
+    const char *bad[][2] = {
+        {"c", "_Bool f(int x){if(x<1 || g())return true;return false;}"},
+        {"python", "def f(x):\\n    if x>0 and x: return True\\n    return False"},
+        {"typescript", "function f(x:number){if(x<1 || x>0) return\\n true;return false;}"},
+        {"rust", "fn f(x:i32)->bool{if x>0 || x<1 { true } false}"},
+        {"go", "func f(x,y int) bool {if x>0 && x-y>0{return true};return false}"},
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        ASSERT(scalar_case(bad[i][0], bad[i][1], "true", "result==true", "UNKNOWN"));
+    PASS();
+}
+
 TEST(verify_boolean_returns) {
     const char *models[][2] = {
         {"c", "_Bool f(int x,int y){return x>=0 && x<y;}"},
@@ -522,11 +609,72 @@ TEST(verify_go_int_domain) {
     PASS();
 }
 
+TEST(verify_python_integer_negation) {
+    const char *either = "def f(x,y): return not x or x > y";
+    ASSERT(scalar_case("python", either, "x==0 && y>0", "result==true", "PROVEN"));
+    ASSERT(scalar_case("python", either, "x>y", "result==true", "PROVEN"));
+    ASSERT(scalar_case("python", either, "x!=0 && x<=y", "result==false", "PROVEN"));
+    ASSERT(scalar_case("python", either, "true", "result==true", "DISPROVEN"));
+    const char *guard = "def f(x):\\n    if not x: return True\\n    return False";
+    ASSERT(scalar_case("python", guard, "x==0", "result==true", "PROVEN"));
+    ASSERT(scalar_case("python", guard, "x!=0", "result==false", "PROVEN"));
+    /* Comparisons bind tighter than not. Negate the whole chain before or. */
+    const char *chain = "def f(x,y): return not 0 < x <= y or x == 2";
+    ASSERT(scalar_case("python", chain, "x==1 && y==1", "result==false", "PROVEN"));
+    ASSERT(scalar_case("python", chain, "x==2 && y==2", "result==true", "PROVEN"));
+    ASSERT(scalar_case("python", chain, "x>y", "result==true", "PROVEN"));
+    ASSERT(scalar_case("python", chain, "x<=0", "result==true", "PROVEN"));
+    const char *bad[] = {
+        "def f(x,y): return x and x<=y",
+        "def f(x): return not x or x",
+        "def f(x): return not other",
+        "def f(x): return not x()",
+        "def f(x): return not x+1",
+        "def f(x): return not x is None",
+        "def f(x): return not x\\n    or x>0",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        ASSERT(scalar_case("python", bad[i], "true", "result==true", "UNKNOWN"));
+    ASSERT(scalar_case("rust", "fn f(x:i32)->bool{!x}", "true", "result==true", "UNKNOWN"));
+    PASS();
+}
+
+TEST(verify_python_comparison_chains) {
+    const char *between = "def f(x): return 0 < x < 5";
+    ASSERT(scalar_case("python", between, "true", "result==true", "DISPROVEN"));
+    ASSERT(scalar_case("python", between, "x>0 && x<5", "result==true", "PROVEN"));
+    ASSERT(scalar_case("python", between, "x==0", "result==false", "PROVEN"));
+    ASSERT(scalar_case("python", between, "x==5", "result==false", "PROVEN"));
+    const char *either = "def f(x): return 0 < x < 5 or -5 < x < 0";
+    ASSERT(scalar_case("python", either, "x==-3", "result==true", "PROVEN"));
+    ASSERT(scalar_case("python", either, "x==7", "result==false", "PROVEN"));
+    const char *mixed = "def f(x,y): return not (0 <= x != y == 1) or x < y < 0";
+    ASSERT(scalar_case("python", mixed, "x==2 && y==1", "result==false", "PROVEN"));
+    ASSERT(scalar_case("python", mixed, "x==1 && y==1", "result==true", "PROVEN"));
+    ASSERT(scalar_case("python", mixed, "x==2 && y==2", "result==true", "PROVEN"));
+    const char *numeric = "def f(x):\\n    y=0\\n    if 0<x<=10:\\n        y=x\\n    return y";
+    ASSERT(scalar_case("python", numeric, "true", "result<=10", "PROVEN"));
+    ASSERT(scalar_case("python", numeric, "x>0 && x<=10", "result==x", "PROVEN"));
+    const char *bad[] = {
+        "def f(x): return (0 < x) < 5",
+        "def f(x): return 0 < (x < 5)",
+        "def f(x): return 0 < next_value() < 5",
+        "def f(x): return 0 < x < 5 < side_effect()",
+        "def f(x): return 0 < x <",
+        "def f(x): return 0 < x\\n    < 5",
+    };
+    for (size_t i = 0; i < sizeof(bad) / sizeof(*bad); ++i)
+        ASSERT(scalar_case("python", bad[i], "true", "result==true", "UNKNOWN"));
+    ASSERT(scalar_case("c", "_Bool f(int x){return 0<x<5;}", "true", "result==true", "UNKNOWN"));
+    ASSERT(scalar_case("typescript", "function f(x:number){return 0<x<5;}", "true", "result==true",
+                       "UNKNOWN"));
+    PASS();
+}
+
 TEST(verify_boolean_rejections) {
     const char *bad[][2] = {
         {"python", "def f(x): return x"},
         {"python", "def f(x): return x and True"},
-        {"python", "def f(x): return 0 < x < 5"},
         {"python", "def f(x): return\\n True"},
         {"python", "def f(x)->int: return False"},
         {"python", "def f(x): return x < 5 or other()"},
@@ -786,6 +934,7 @@ SUITE(verify) {
     RUN_TEST(verify_c_nullness_limits);
     RUN_TEST(verify_python_conditional_definedness);
     RUN_TEST(verify_stdlib_minmax);
+    RUN_TEST(verify_stdlib_shifted_selection);
     RUN_TEST(verify_stdlib_clamp);
     RUN_TEST(verify_stdlib_rejections);
     RUN_TEST(verify_c_character_range);
@@ -794,8 +943,12 @@ SUITE(verify) {
     RUN_TEST(verify_c_character_assumption_change);
     RUN_TEST(verify_rust_const_call_rejected);
     RUN_TEST(verify_typescript_comment_lines);
+    RUN_TEST(verify_python_documented_body);
+    RUN_TEST(verify_predicate_conditions);
     RUN_TEST(verify_boolean_returns);
     RUN_TEST(verify_go_int_domain);
+    RUN_TEST(verify_python_integer_negation);
+    RUN_TEST(verify_python_comparison_chains);
     RUN_TEST(verify_boolean_rejections);
     RUN_TEST(verify_go_scalar);
     RUN_TEST(verify_four_profiles_replay);

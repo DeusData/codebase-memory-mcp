@@ -81,14 +81,18 @@ static size_t token_width(const reader *r) {
     return n;
 }
 
-/* Skip only a whole TypeScript comment line after a line break. Leave its
- * terminator for advance() so return-line checks and witness lines survive.
- * A bare CR, U+2028 or U+2029 could end the comment before hidden code. */
-static bool ts_comment_line(reader *r) {
-    if (r->lang != TS_LANG || r->line == r->last_line || r->end - r->token < 2 ||
-        r->token[0] != '/' || r->token[1] != '/')
+/* Leave the terminator for advance() so return-line checks and witness
+ * lines survive. Python comments may follow code, but never skip a
+ * leading encoding declaration. TypeScript accepts whole lines only. */
+static bool line_comment(reader *r) {
+    const char *s = r->token;
+    if (r->lang == PY_LANG && r->width && *s == '#')
+        ++s;
+    else if (r->lang == TS_LANG && r->line != r->last_line && r->end - s >= 2 && s[0] == '/' &&
+             s[1] == '/')
+        s += 2;
+    else
         return false;
-    const char *s = r->token + 2;
     while (s < r->end && *s != '\n' && *s != '\r') {
         if (*s != '\t' && ((unsigned char)*s < ' ' || (unsigned char)*s > '~'))
             return false;
@@ -115,7 +119,7 @@ static void advance(reader *r) {
             }
             r->line++;
             r->column = 0;
-        } else if (c == '/' && ts_comment_line(r)) {
+        } else if ((c == '/' || c == '#') && line_comment(r)) {
             continue;
         } else {
             break;
@@ -135,6 +139,34 @@ static bool take(reader *r, const char *text) {
     }
     advance(r);
     return true;
+}
+
+/* At most one plain triple-quoted statement, first in a Python function.
+ * No prefixes, escape processing or concatenation. Keep the original bytes
+ * for binding and require the next statement at exactly the same indent. */
+static bool python_docstring(reader *r, int header) {
+    if (!at(r, "'") && !at(r, "\""))
+        return true;
+    const char *start = r->token;
+    if (r->line <= header || !r->column || r->end - start < 6 || start[1] != start[0] ||
+        start[2] != start[0])
+        return false;
+    int indent = r->column;
+    for (const char *s = start + 3; r->end - s >= 3; ++s) {
+        if (memcmp(s, start, 3) == 0) {
+            r->token = s;
+            r->width = 3;
+            advance(r);
+            return r->width && r->line > r->last_line && r->column == indent;
+        }
+        if (*s == '\r' && s[1] == '\n')
+            continue;
+        if (*s == '\n')
+            ++r->line;
+        else if (*s == '\\' || (*s != '\t' && ((unsigned char)*s < ' ' || (unsigned char)*s > '~')))
+            return false;
+    }
+    return false;
 }
 
 /* The common identifier subset excludes the contract language's names too.
@@ -322,9 +354,7 @@ static bool term(reader *r, hv_term *out) {
 /* Only returns may add an offset. Consume one operator and one unsigned
  * decimal token, so a decrement or a second sign cannot become subtraction.
  * Check the magnitude before negating it. The kernel checks the sum. */
-static bool return_term(reader *r, hv_term *out) {
-    if (!term(r, out) || (r->nullness && out->var == 0))
-        return false;
+static bool return_offset(reader *r, hv_term *out) {
     if (r->lang == GO_LANG)
         return true;
     bool subtract = at(r, "-");
@@ -344,12 +374,26 @@ static bool return_term(reader *r, hv_term *out) {
     return true;
 }
 
-static bool comparison(reader *r, hv_pred *pred, bool statement) {
+static bool return_term(reader *r, hv_term *out) {
+    return term(r, out) && !(r->nullness && out->var == 0) && return_offset(r, out);
+}
+
+static bool comparison_op(reader *r, hv_op *op) {
     static const struct {
         const char *text;
         hv_op op;
     } ops[] = {{"==", HV_EQ}, {"!=", HV_NE}, {"<", HV_LT},   {"<=", HV_LE},
                {">", HV_GT},  {">=", HV_GE}, {"===", HV_EQ}, {"!==", HV_NE}};
+    for (size_t i = 0; i < sizeof(ops) / sizeof(*ops); i++) {
+        if (take(r, ops[i].text)) {
+            *op = ops[i].op;
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool comparison(reader *r, hv_pred *pred, bool statement) {
     bool paren = take(r, "(");
     if (statement && !paren && (r->lang == C_LANG || r->lang == TS_LANG))
         return false;
@@ -363,13 +407,9 @@ static bool comparison(reader *r, hv_pred *pred, bool statement) {
     }
     if (negate)
         return false;
-    for (size_t i = 0; i < sizeof(ops) / sizeof(*ops); i++) {
-        if (take(r, ops[i].text)) {
-            pred->op = ops[i].op;
-            return term(r, &pred->right) && (!paren || take(r, ")"));
-        }
-    }
-    return fail(r, "expected scalar comparison");
+    if (!comparison_op(r, &pred->op))
+        return fail(r, "expected scalar comparison");
+    return term(r, &pred->right) && (!paren || take(r, ")"));
 }
 
 /* A suite consumes a terminating sequence. The tail flag distinguishes a Rust
@@ -466,7 +506,7 @@ static bool suite(reader *r, int line, int column, int depth, bool *tail) {
             return fail(r, "expected a single-line header followed by a suite");
         }
         if (r->line != line) {
-            if (r->column <= column || at(r, "elif")) {
+            if (r->column <= column || (!depth && !python_docstring(r, line)) || at(r, "elif")) {
                 return fail(r, "expected an indented suite");
             }
             return sequence(r, depth, false, tail);
@@ -509,6 +549,9 @@ static bool alternative(reader *r, int column, int depth, bool needs_else, bool 
     return ok;
 }
 
+static bool predicate_blocks(reader *r, int depth, bool statement);
+static void predicate_exits(hv_program *p, int begin, int end, int yes, int no);
+
 static bool sequence(reader *r, int depth, bool needs_else, bool *tail) {
     hv_program *p = r->program;
     if (depth > HV_NESTING || p->count >= HV_BLOCKS) {
@@ -520,15 +563,24 @@ static bool sequence(reader *r, int depth, bool needs_else, bool *tail) {
     if (!take(r, "if") && !(r->lang == PY_LANG && take(r, "elif"))) {
         return return_value(r, b, tail, depth);
     }
-    if (!comparison(r, &b->test, true)) {
+    int first = p->count - 1;
+    if (r->types.boolean) {
+        if (!predicate_blocks(r, depth, true))
+            return fail(r, "expected a predicate condition");
+    } else if (!comparison(r, &b->test, true)) {
         return fail(r, "expected a single scalar comparison");
     }
-    b->yes = p->count;
-    if (!suite(r, b->line, column, depth + 1, tail)) {
+    int yes = p->count;
+    int nested = depth + (yes - first);
+    if (!suite(r, b->line, column, nested, tail))
         return fail(r, "unsupported true branch");
+    if (r->types.boolean)
+        predicate_exits(p, first, yes, yes, p->count);
+    else {
+        b->yes = yes;
+        b->no = p->count;
     }
-    b->no = p->count;
-    return alternative(r, column, depth + 1, needs_else, tail);
+    return alternative(r, column, nested, needs_else, tail);
 }
 
 static bool select_profile(reader *r, const char *language) {
@@ -596,9 +648,9 @@ bool hv_lower_call(const char *language, const char *source, const char *symbol,
     bool py = r.lang == PY_LANG;
     if (!signature(&r, symbol, NULL) || !take(&r, py ? ":" : "{"))
         return false;
-    int indent = r.column, first = r.line;
-    if (py && (r.last_line != line || first <= line || indent == 0))
+    if (py && (r.last_line != line || r.line <= line || !r.column || !python_docstring(&r, line)))
         return false;
+    int indent = r.column, first = r.line;
     if (!bind_result(&r, callee, bind, actuals))
         return false;
     if (py ? r.last_line != first || r.line <= first || r.column != indent : !take(&r, ";"))
@@ -651,16 +703,19 @@ static bool read_selection(reader *r, hv_pred *first, hv_pred *outer, bool *nest
         if (!selection_pair(r, first) || !take(r, ",") || !term(r, &outer->right))
             return false;
     } else {
-        if (!term(r, &outer->right) || !take(r, ","))
+        if (!term(r, &outer->right))
+            return false;
+        bool plain = at(r, ",");
+        if (!return_offset(r, &outer->right) || !take(r, ","))
             return false;
         if (selection_start(r)) {
-            if (!selection_pair(r, first))
+            if (!plain || !selection_pair(r, first))
                 return false;
         } else {
             first->op = outer->op;
             first->left = outer->right;
             *nested = false;
-            if (!term(r, &first->right))
+            if (!return_term(r, &first->right))
                 return false;
         }
     }
@@ -671,6 +726,29 @@ static bool shadows_selection(profile lang, const char *name) {
     if (lang == PY_LANG)
         return !strcmp(name, "min") || !strcmp(name, "max");
     return lang == TS_LANG && !strcmp(name, "Math");
+}
+
+/* The proof language permits offsets only on returns. For a single
+ * Python or TypeScript selection compare x + d with k by comparing x
+ * with k - d. These sums are exact for both languages even when the
+ * discarded value falls outside i32. Keep the actual return terms so
+ * the kernel still checks the full range of every selected result. */
+static bool selection_threshold(hv_pred *test) {
+    hv_term *input = &test->left, *limit = &test->right;
+    if (input->var == HV_CONST) {
+        input = &test->right;
+        limit = &test->left;
+    }
+    if (limit->var != HV_CONST)
+        return !input->value && !limit->value;
+    if (input->var == HV_CONST || !input->value)
+        return true;
+    int64_t threshold = (int64_t)limit->value - input->value;
+    if (threshold < INT32_MIN || threshold > INT32_MAX)
+        return false;
+    limit->value = (int32_t)threshold;
+    input->value = 0;
+    return true;
 }
 
 static void selection_leaves(hv_program *p, int index, hv_pred test, int line) {
@@ -700,7 +778,8 @@ bool hv_lower_stdlib(const char *language, const char *source, const char *symbo
         if (shadows_selection(r.lang, p->names[i]))
             return false;
     if (r.lang == PY_LANG) {
-        if (r.line != header || !take(&r, ":") || (r.line != header && !r.column))
+        if (r.line != header || !take(&r, ":") || (r.line != header && !r.column) ||
+            !python_docstring(&r, header))
             return false;
     } else if (!take(&r, "{"))
         return false;
@@ -722,6 +801,8 @@ bool hv_lower_stdlib(const char *language, const char *source, const char *symbo
 
     p->count = 1;
     selection_leaves(p, 0, first, line);
+    if (!nested && !selection_threshold(&p->blocks[0].test))
+        return false;
     if (nested) {
         outer.left = first.left;
         selection_leaves(p, 1, outer, line);
@@ -792,7 +873,8 @@ static bool loop_header(reader *r, const char *symbol, hv_loop *loop, int *inden
         r->program->params >= HV_PARAMS)
         return fail(r, "expected one to seven scalar parameters");
     if (r->lang == PY_LANG) {
-        if (!take(r, ":") || r->last_line != line || r->line == line || !r->column)
+        if (!take(r, ":") || r->last_line != line || r->line == line || !r->column ||
+            !python_docstring(r, line))
             return fail(r, "expected indented loop");
     } else if (!take(r, "{")) {
         return fail(r, "expected braced function");
@@ -1071,6 +1153,29 @@ static void connect_guard(hv_ssa *ir, int begin, int end, int yes, int no) {
 
 static bool guard_expression(reader *r, int depth);
 
+/* Python a < b <= c evaluates b once and evaluates c only on success.
+ * Reuse the already parsed right operand, never re-read an expression.
+ * Only side-effect-free names and decimal constants are terms here. */
+static bool python_chain(reader *r, hv_step *previous) {
+    hv_ssa *ir = r->ir;
+    hv_op op;
+    while (comparison_op(r, &op)) {
+        if (ir->count >= HV_BLOCKS)
+            return fail(r, "guard budget exceeded");
+        previous->yes = ir->count;
+        hv_step *next = &ir->steps[ir->count++];
+        *next = (hv_step){.line = r->line,
+                          .kind = HV_BRANCH,
+                          .yes = ON_TRUE,
+                          .no = ON_FALSE,
+                          .guard = {.left = previous->guard.right, .op = op}};
+        if (!term(r, &next->guard.right))
+            return fail(r, "expected a signed integer or name in comparison chain");
+        previous = next;
+    }
+    return true;
+}
+
 static bool guard_atom(reader *r, int depth) {
     hv_ssa *ir = r->ir;
     int start = ir->count;
@@ -1084,13 +1189,27 @@ static bool guard_atom(reader *r, int depth) {
             connect_guard(ir, start, ir->count, ON_FALSE, ON_TRUE);
         return true;
     }
-    if (negated)
+    if (negated && !(r->lang == PY_LANG && r->types.boolean))
         return fail(r, "negation requires a grouped condition");
     hv_step *s = &ir->steps[ir->count++];
     *s = (hv_step){.line = r->line, .kind = HV_BRANCH, .yes = ON_TRUE, .no = ON_FALSE};
     reader look = *r;
     if (comparison(&look, &s->guard, false)) {
         *r = look;
+        if (r->lang == PY_LANG && !python_chain(r, s))
+            return false;
+        /* In Python, not binds below comparison chains and above and/or. */
+        if (negated)
+            connect_guard(ir, start, ir->count, ON_FALSE, ON_TRUE);
+        return true;
+    }
+    if (negated) {
+        /* Only an exact integer parameter has this zero test. A bare
+         * operand of and/or can instead return an integer, even zero. */
+        hv_term input;
+        if (!term(r, &input) || input.var == HV_CONST)
+            return fail(r, "expected integer parameter or comparison after not");
+        s->guard = (hv_pred){.left = input, .op = HV_EQ, .right = {HV_CONST, 0}};
         return true;
     }
     if (r->types.boolean)
@@ -1125,9 +1244,39 @@ static bool guard_expression(reader *r, int depth) {
     return true;
 }
 
-/* Reuse the short-circuit guard grammar. Every leaf is a constant Boolean,
- * and every branch target is relative to this return's first block. The
- * scratch steps never escape this parse or enter the SSA proof profile. */
+/* The true suite may itself parse conditions or Boolean returns and reuse
+ * the scratch IR. Copy the guard first, rebasing only internal targets.
+ * Resolve both exits once the start of the false suite is known. */
+static bool predicate_blocks(reader *r, int depth, bool statement) {
+    hv_ssa *ir = r->ir;
+    ir->count = 0;
+    bool outer = statement && (r->lang == C_LANG || r->lang == TS_LANG);
+    if ((outer && !take(r, "(")) || !guard_expression(r, depth) || (outer && !take(r, ")")))
+        return false;
+    hv_program *p = r->program;
+    int first = p->count - 1;
+    if (ir->count + depth > HV_NESTING || first + ir->count + 2 > HV_BLOCKS)
+        return fail(r, "predicate budget exceeded");
+    int line = p->blocks[first].line;
+    for (int i = 0; i < ir->count; i++) {
+        const hv_step *s = &ir->steps[i];
+        p->blocks[first + i] = (hv_block){.line = statement && !i ? line : s->line,
+                                          .test = s->guard,
+                                          .yes = s->yes < 0 ? s->yes : first + s->yes,
+                                          .no = s->no < 0 ? s->no : first + s->no};
+    }
+    p->count = first + ir->count;
+    return true;
+}
+
+static void predicate_exits(hv_program *p, int begin, int end, int yes, int no) {
+    for (int i = begin; i < end; i++) {
+        hv_block *b = &p->blocks[i];
+        b->yes = destination(b->yes, yes, no);
+        b->no = destination(b->no, yes, no);
+    }
+}
+
 static bool boolean_return(reader *r, hv_block *b, int depth) {
     bool py = r->lang == PY_LANG;
     bool value = take(r, py ? "True" : "true");
@@ -1136,22 +1285,12 @@ static bool boolean_return(reader *r, hv_block *b, int depth) {
         b->result = (hv_term){HV_CONST, value};
         return true;
     }
-    hv_ssa *ir = r->ir;
-    ir->count = 0;
-    if (!guard_expression(r, depth))
-        return false;
     hv_program *p = r->program;
     int start = p->count - 1;
-    if (ir->count + depth > HV_NESTING || start + ir->count + 2 > HV_BLOCKS)
-        return fail(r, "predicate budget exceeded");
-    connect_guard(ir, 0, ir->count, ir->count, ir->count + 1);
     int line = b->line;
-    for (int i = 0; i < ir->count; i++) {
-        const hv_step *s = &ir->steps[i];
-        p->blocks[start + i] = (hv_block){
-            .line = s->line, .test = s->guard, .yes = start + s->yes, .no = start + s->no};
-    }
-    p->count = start + ir->count;
+    if (!predicate_blocks(r, depth, false))
+        return false;
+    predicate_exits(p, start, p->count, p->count, p->count + 1);
     p->blocks[p->count++] = (hv_block){.line = line, .is_return = true, .result = {HV_CONST, 1}};
     p->blocks[p->count++] = (hv_block){.line = line, .is_return = true, .result = {HV_CONST, 0}};
     return true;
@@ -1208,7 +1347,8 @@ static bool local_body(reader *r, int depth, int line, int column) {
         return fail(r, "local nesting budget exceeded");
     int first = r->ir->count;
     if (r->lang == PY_LANG) {
-        if (!take(r, ":") || r->last_line != line || r->line <= line || r->column <= column)
+        if (!take(r, ":") || r->last_line != line || r->line <= line || r->column <= column ||
+            (!depth && !python_docstring(r, line)))
             return false;
         int indent = r->column;
         while (r->width && r->column == indent)

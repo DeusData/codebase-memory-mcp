@@ -158,7 +158,8 @@ The `scalar.i32.v1` profile accepts a single complete, pure function. Each examp
 - Use simple ASCII identifiers and decimal literals from −2147483648 through 2147483647. Avoid leading zeros, reserved words and the contract names `result` and `old`.
 - For a simple condition, use one comparison with `==`, `!=`, `<`, `<=`, `>` or `>=`. TypeScript source also accepts `===` and `!==`. Return a parameter, a literal or a parameter plus or minus one unsigned decimal literal up to 2147483647. Early returns and terminating branches are supported. C and TypeScript also accept conditional returns such as `return d > cap ? cap : d;`. Python accepts a single-line conditional return with one comparison per condition. In `return a if p else b if q else c`, the checker evaluates the `q` branch only when `p` is false. Only the selected return value must fit i32 on that path. Rust can return a final expression. Use space indentation in Python and keep TypeScript return values on the same line as `return`.
 - C accepts `static inline int` functions. Rust accepts `pub(crate)` and supports `const fn` in the call-free scalar reader. Constant functions that call `clamp` stay unsupported. A final parameter comma is allowed in Python, Rust, TypeScript and Go. C, TypeScript and Python accept parentheses around a conditional return expression. Grouping and nested conditionals share the nesting limit.
-- The recognizer accepts a restricted syntax. Comments, directives, decorators, function calls, general arithmetic and incomplete return paths can make a function unsupported.
+- Python accepts printable ASCII `#` comments after the declaration starts. A multiline function may begin with one plain triple-quoted docstring using either quote style. Use printable ASCII, tabs and LF or CRLF inside it. The next statement must have the same indentation as the opening quotes. Prefixes, backslash escapes, joined literals and code on the closing line are unsupported. Comments and documentation remain part of the evidence binding, and witness lines count the original lines.
+- The recognizer accepts a restricted syntax. Other comments, directives, decorators, function calls, general arithmetic and incomplete return paths can make a function unsupported.
 - `requires` defaults to `true`. Otherwise give up to 16 comparisons between parameters or constants joined with `&&`. `ensures` is one comparison involving `result`. In the postcondition `old(d)` denotes the entry value of parameter `d`. All languages share the contract syntax.
 - Limits include eight parameters, 128 blocks, control nesting depth 32, 63-byte names, 4,096 bytes of preconditions and 512 bytes of postcondition. Search and replay have separate work budgets.
 
@@ -206,7 +207,24 @@ Write the postcondition as `result == true`, `result == false`, `result != true`
 
 TypeScript accepts standalone `//` comment lines after a line break. Use printable ASCII or tabs with LF or CRLF endings. Comments preserve witness line numbers and remain part of the source binding, so editing one requires fresh evidence. A line break after `return` still prevents a proof. Block comments and trailing comments are outside this syntax.
 
-Return a Boolean literal or comparisons of parameters and decimal i32 constants. Comparisons support grouping, short-circuit conjunction and disjunction, and negation of a parenthesized group. Simple comparison branches may contain early returns. Write Python `True`, `False`, `and`, `or` and `not` in the source. C assumes two’s-complement 32-bit int and the standard Boolean definitions. The other scalar input assumptions still apply. The limit of 32 includes the enclosing branch depth and the number of comparisons in a return expression. Implicit truthiness, arithmetic, comparison chains, calls, locals, loops, schema 1 and composition are outside this profile.
+Return a Boolean literal or comparisons of parameters and decimal i32 constants. Comparisons support grouping, short-circuit conjunction and disjunction, and negation of a parenthesized group. The same conditions can guard branches with early returns. Conjunction binds more tightly than disjunction. Write Python `True`, `False`, `and`, `or` and `not` in the source. C assumes two’s-complement 32-bit int and the standard Boolean definitions. The other scalar input assumptions still apply. The limit of 32 counts comparisons along nested predicate conditions and a return expression. Implicit truthiness, arithmetic, calls, locals, loops, schema 1 and composition are outside this profile.
+
+Python Boolean functions also accept `not x` for an exact integer parameter. This tests `x == 0`. In `not x or x > y`, both operands produce Booleans. A bare integer operand such as `x` in `x and x <= y` remains unsupported because the result can be the integer zero. Comparisons bind more tightly than `not`, so `not lo <= x < hi` negates the entire chain.
+
+Python also accepts chained comparisons such as `lo <= x < hi` in Boolean returns, Boolean branch guards and the local-variable reader's conditions. Each link compares adjacent operands and stops on a false result. Operands must be integer parameters, supported local names or decimal constants. Calls, comparisons of Boolean subexpressions and comparison chains in other languages remain unsupported. Write the contract with separate comparisons joined by `&&`.
+
+~~~json
+{
+  "action": "check",
+  "language": "python",
+  "symbol": "inside",
+  "source": "def inside(x, lo, hi) -> bool:\n    \"\"\"Half-open interval.\"\"\"\n    if x < lo or x >= hi: return False\n    return lo <= x < hi",
+  "requires": "lo <= x && x < hi",
+  "ensures": "result == true"
+}
+~~~
+
+This proves membership for the stated inputs. At `x == hi` the function returns false, including when both bounds are equal.
 
 ### Go scalar boundary
 
@@ -255,6 +273,8 @@ The example is `PROVEN` under the stated assumptions. Removing the precondition 
 | Rust | `x.clamp(lo, hi)` | A named i32 parameter calls standard `Ord::clamp`. Reversed bounds can panic. |
 
 Use one return expression on a single line. Python and TypeScript accept one binary call or two with one nested on either side. Rust accepts one clamp. Use parameters or signed i32 decimal literals as leaves. Shadowing the relevant built-in names with function or parameter names, additional statements and arbitrary calls are unsupported. For Rust, use identical bounds, ordered constants or a direct ordering premise such as `lo <= hi`, `hi > lo` or `lo == hi`. Without that evidence even a possible counterexample stays `UNKNOWN` with `definedness_unknown`.
+
+For a single Python or TypeScript call, one parameter may have a constant offset when the other argument is a literal. For example, the graph UI uses `Math.max(0, graphLine - 1)` to convert a one-based graph line to a nonnegative editor line. The comparison threshold and every selected result must fit signed i32. A discarded intermediate may lie outside that range because these additions and subtractions remain exact. Nested calls require plain leaves.
 
 The result reports profile `stdlib.i32.v1`, the opt-in and its assumption. Replay and explanation require the same opt-in. Changing it between manifests causes policy drift and blocks dependent claims. Use this option only on scalar requests, separately from schema 1 contracts and loop invariants.
 
