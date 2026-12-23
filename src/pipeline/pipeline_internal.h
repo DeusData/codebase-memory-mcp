@@ -333,6 +333,10 @@ cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, con
 /* The caller's own class from its enclosing QN (see
  * cbm_vb_receiver_owns_candidate). Writes it into `out` (empty when none). */
 void cbm_vb_caller_class(const char *enclosing_func_qn, char *out, size_t cap);
+/* The member of the caller's own class a self-rooted VB.NET call (`Me.X()`,
+ * `MyClass.X()`) names, or NULL. Shared by both call resolvers. */
+const cbm_gbuf_node_t *cbm_vb_self_member(const cbm_gbuf_t *gb, const char *module_qn,
+                                          const char *enclosing_func_qn, const char *callee_name);
 /* The registry step of BOTH call resolvers once the LSP has not answered:
  * for VB6, the member of the caller's own class first (`scope_qn` names the
  * class); for Python, the def or class `callee_name` binds in the nearest def
@@ -346,6 +350,13 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test);
+/* Whether `chosen_qn` may answer a call whose callee names its class in its
+ * receiver chain (CBMCall.python_iris_class_call): the file's imports reach
+ * it, or the chain names its class, the receiver-chain check the registry's
+ * name-only exits make. */
+bool cbm_registry_named_class_admits(const cbm_registry_t *r, const char *callee_name,
+                                     const char *chosen_qn, const char **import_map_vals,
+                                     int import_map_count, CBMLanguage lang);
 /* The VB6 call step of BOTH call resolvers: no answer for a callee a local or
  * parameter binds (CBMCall.callee_is_locally_bound); the caller's own class
  * member first, then cbm_registry_resolve_call_lang; and an answer whose
@@ -375,17 +386,33 @@ bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall 
                                          CBMLanguage lang, const CBMImportArray *imports,
                                          const char **import_map_keys, const char **import_map_vals,
                                          int import_map_count, cbm_resolution_t *res);
+/* JS/TS #3446: a bare callee a whole-module import (`const c = require('./x')`)
+ * binds is x's CBM_CJS_EXPORTS_NAME Function when x defines one. True, with the
+ * answer in `res`, only then; false for a callee a parameter shadows. */
+bool cbm_registry_resolve_require_exports(const cbm_registry_t *r, const CBMCall *call,
+                                          CBMLanguage lang, const CBMImportArray *imports,
+                                          const char **import_map_keys,
+                                          const char **import_map_vals, int import_map_count,
+                                          cbm_resolution_t *res);
 /* The one binding-precedence choice of BOTH call resolvers, before generic name
- * resolution: the require-member answer when it claims the call, then for OCaml
- * the enclosing modules' binding written before the call (`gb` holds the
- * candidates' lines), otherwise cbm_registry_resolve_call_scoped on the call's
- * callee and enclosing scope. */
+ * resolution: the require-member answer when it claims the call, then the
+ * require-exports one, then for OCaml the enclosing modules' binding written
+ * before the call (`gb` holds the candidates' lines), otherwise
+ * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope. */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
                                                  const char **import_map_vals, int import_map_count,
                                                  CBMLanguage lang, const CBMImportArray *imports,
                                                  bool caller_test);
+/* The field-type hint of both call resolvers: a member call `obj.m()` left with
+ * several candidates re-picks the one whose owner segment is `obj` capitalized
+ * (C# `_`/`m_` stripped) or its `I` interface, never the caller itself
+ * (`source_id`). pass_parallel.c runs it for most languages, pass_calls.c for
+ * Rust (#3006), so both routes make the same pick. */
+void cbm_pipeline_field_type_hint(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                  cbm_resolution_t *res, const char *callee_name,
+                                  int64_t source_id);
 /* The test verdict of the code making a reference, by the same three rules the
  * registry ranks candidates with: the extractor's verdict stored on the
  * caller's node (cbm_node_is_test), the extractor's file rule
@@ -1134,6 +1161,9 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                                                         CBMLanguage language, const CBMImport *imp,
                                                         CBMHashTable *namespace_map,
                                                         const cbm_scala_index_t *scala_index);
+const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_ctx_t *ctx,
+                                                             const char *source_rel,
+                                                             const char *path);
 
 /* The import-resolution maps of one definitions/registry pass, built after
  * all definition nodes are in the graph buffer:
@@ -1582,6 +1612,19 @@ void cbm_pipeline_post_resolve_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_inf
                                      int file_count);
 void cbm_pipeline_post_resolve_routes_all(cbm_gbuf_t *gb);
 int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *files, int file_count);
+
+/* DATA_FLOWS after an incremental update: the route pass's phase 3 for the
+ * pairs with an end in one of `files` (the re-parsed files), through every
+ * Route such an end calls or handles, directly or behind an INFRA_MAPS hop.
+ * The repair purged those pairs' flows, and nothing else re-makes them; a
+ * pair with both ends elsewhere keeps the flow on disk. A full build pairs
+ * before the gRPC, SvelteKit and ensemble Routes and HANDLES exist, so this
+ * skips them. `gb` must hold each such Route with its callers, handlers,
+ * INFRA_MAPS hops and the CALLS between them: the legacy partial route's
+ * whole graph, or the closure route's cbm_delta_data_flows load. Returns the
+ * flows made, or CBM_NOT_FOUND when memory runs out. */
+int cbm_pipeline_route_data_flows_scoped(cbm_gbuf_t *gb, const cbm_file_info_t *files,
+                                         int file_count);
 
 /* ── Pass function prototypes ────────────────────────────────────── */
 
@@ -2272,8 +2315,43 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      global scope, a C type and a name only a `using` brings in stay as
  *      written (c_lsp.c). An index built before holds the old targets for
  *      its unchanged C++ files, so it rebuilds once on upgrade.
+ *  35: JavaScript and TypeScript: a function or arrow assigned anonymously to
+ *      `module.exports` at the top of a file is a Function named
+ *      <module_exports> in that file, which owns the calls in its body, and a
+ *      bare call through a whole-module `require` (or default import) of that
+ *      file binds it (extract_defs.c, helpers.c, cbm.c, registry.c,
+ *      pass_calls.c). An index built before holds no such node and credits
+ *      those calls to the Module for its unchanged files, so it rebuilds once
+ *      on upgrade.
+ *  36: Python: the parallel route resolves calls with the sequential
+ *      route's import reach; a bare call never binds a method by a name
+ *      guess; a local imported twice binds its runtime import on both
+ *      routes; an IRIS class call binds only a method of the class it
+ *      names. The definitions of an index file (index.py, index.cls,
+ *      index.vb) bind their own class members (pass_lsp_cross.c,
+ *      pass_parallel.c, pass_calls.c, registry.c, py_lsp.c). An index built
+ *      before holds the old targets for its unchanged files, so it rebuilds
+ *      once on upgrade.
+ *  37: VB.NET: a call on a well-known framework type (List, Dictionary,
+ *      HashSet, Queue, Stack) that names one of that type's own members no
+ *      longer binds a project extension of the same name (registry.c). An
+ *      index built before holds the old targets for its unchanged files, so
+ *      it rebuilds once on upgrade.
+ *  38: Rust: a struct field's type is resolved through the imports of the
+ *      file that declares it, so a call through the field binds the method
+ *      of that type in another module or crate; a generic function's return
+ *      type is inferred from the call's arguments, its signature read
+ *      through the declaring file's imports (extract_defs.c, rust_lsp.c,
+ *      pass_lsp_cross.c, pass_pkgmap.c). An index built before holds the old
+ *      targets for its unchanged files, so it rebuilds once on upgrade.
+ *  39: Rust with one worker: a call through a receiver variable binds the
+ *      type the variable's name points to, as with many workers
+ *      (pass_calls.c, pass_parallel.c). VB.NET: in `Dim a, b, ... As T`
+ *      every name gets the type, however long the list (extract_defs.c). An
+ *      index built before holds the old targets and types for its unchanged
+ *      files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 34 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 39 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2375,6 +2453,15 @@ int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const c
  * any type touches (a Route whose last caller and handler were purged);
  * returns how many, or -1 on failure. */
 int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char *label);
+/* The DATA_FLOWS of the Routes an update touched, on the patched staging
+ * graph (the closure route's proxy buffer holds no edges of the unchanged
+ * files): the Routes a node of one of `files` calls or handles, and those
+ * mapping onto them through INFRA_MAPS, are loaded with their callers,
+ * handlers, hops and the CALLS between them into a scratch buffer under their
+ * database ids, cbm_pipeline_route_data_flows_scoped pairs them, and the new
+ * flows are written. Returns how many, or -1 on failure. */
+int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *repo_path,
+                         const cbm_file_info_t *files, int file_count);
 /* An Image's build edges (Image -DEPENDS_ON {via:build}-> Dockerfile,
  * pass_docker.c) belong to the build configuration declaring them, not to
  * either end: every run recomputes them whole from all build files, the

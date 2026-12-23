@@ -857,6 +857,9 @@ typedef struct {
     int handles_count;
     const cbm_gbuf_edge_t **infra;
     int infra_count;
+    /* The files of a scoped run (cbm_pipeline_route_data_flows_scoped): only
+     * pairs with an end in one of them. NULL in a full build: every pair. */
+    CBMHashTable *scope;
     int flows;
     int skipped;
     int test_scoped;
@@ -868,8 +871,32 @@ typedef struct {
     int test_scoped; /* the pair crosses the test-file boundary (R1 + R2) */
 } data_flow_stats_t;
 
+/* A node of one of a scoped run's files. */
+static bool flow_node_in_scope(const cbm_gbuf_t *gb, CBMHashTable *scope, int64_t id) {
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_id(gb, id);
+    return n && n->file_path && n->file_path[0] && cbm_ht_has(scope, n->file_path);
+}
+
+/* Whether phase 3 of a full build meets this HANDLES edge. The gRPC and
+ * SvelteKit phases run after it (cbm_pipeline_post_resolve_routes_all), so
+ * a full build never pairs their HANDLES; a scoped run finds them in the
+ * buffer and skips them to give the same flows. */
+static bool handles_seen_by_phase3(const cbm_gbuf_edge_t *handles) {
+    char buf[CBM_SZ_32];
+    const char *framework = json_extract(handles->properties_json, "framework", buf, sizeof(buf));
+    if (framework && strcmp(framework, "sveltekit") == 0) {
+        return false;
+    }
+    const char *via = json_extract(handles->properties_json, "via", buf, sizeof(buf));
+    return !via || strcmp(via, "proto_rpc") != 0;
+}
+
 static void route_flow_add(route_flows_t *rf, const cbm_gbuf_edge_t *caller, int64_t handler_id,
                            const char *edge_type, bool via_infra) {
+    if (rf->scope && !flow_node_in_scope(rf->gb, rf->scope, caller->source_id) &&
+        !flow_node_in_scope(rf->gb, rf->scope, handler_id)) {
+        return; /* neither end changed: the flow a full build makes is on disk */
+    }
     int rc = try_create_data_flow(rf->gb, caller->source_id, handler_id, rf->route, edge_type,
                                   caller->properties_json, via_infra);
     if (rc > 0) {
@@ -885,6 +912,9 @@ static void route_flow_add(route_flows_t *rf, const cbm_gbuf_edge_t *caller, int
 static void caller_data_flows(route_flows_t *rf, const cbm_gbuf_edge_t *caller,
                               const char *edge_type) {
     for (int hi = 0; hi < rf->handles_count; hi++) {
+        if (rf->scope && !handles_seen_by_phase3(rf->handles[hi])) {
+            continue;
+        }
         route_flow_add(rf, caller, rf->handles[hi]->source_id, edge_type, false);
     }
     for (int ie = 0; ie < rf->infra_count; ie++) {
@@ -893,6 +923,9 @@ static void caller_data_flows(route_flows_t *rf, const cbm_gbuf_edge_t *caller,
         cbm_gbuf_find_edges_by_target_type(rf->gb, rf->infra[ie]->target_id, "HANDLES", &ep_handles,
                                            &ep_hcount);
         for (int eh = 0; eh < ep_hcount; eh++) {
+            if (rf->scope && !handles_seen_by_phase3(ep_handles[eh])) {
+                continue;
+            }
             route_flow_add(rf, caller, ep_handles[eh]->source_id, edge_type, true);
         }
     }
@@ -909,8 +942,8 @@ static void caller_data_flows(route_flows_t *rf, const cbm_gbuf_edge_t *caller,
  * routes, or directly and via infra -- keeps the order-free property winner of
  * cbm_gbuf_insert_edge. */
 static void create_route_data_flows(cbm_gbuf_t *gb, const cbm_gbuf_node_t *route,
-                                    data_flow_stats_t *st) {
-    route_flows_t rf = {.gb = gb, .route = route};
+                                    data_flow_stats_t *st, CBMHashTable *scope) {
+    route_flows_t rf = {.gb = gb, .route = route, .scope = scope};
     cbm_gbuf_find_edges_by_target_type(gb, route->id, "HANDLES", &rf.handles, &rf.handles_count);
     cbm_gbuf_find_edges_by_source_type(gb, route->id, "INFRA_MAPS", &rf.infra, &rf.infra_count);
 
@@ -1046,6 +1079,18 @@ static int create_grpc_routes(cbm_gbuf_t *gb, const route_scope_t *scope) {
     return 0;
 }
 
+static void log_data_flow_stats(const char *event, const data_flow_stats_t *st) {
+    if (st->flows > 0 || st->skipped > 0 || st->test_scoped > 0) {
+        char buf1[CBM_SZ_16];
+        char buf2[CBM_SZ_16];
+        char buf3[CBM_SZ_16];
+        snprintf(buf1, sizeof(buf1), "%d", st->flows);
+        snprintf(buf2, sizeof(buf2), "%d", st->skipped);
+        snprintf(buf3, sizeof(buf3), "%d", st->test_scoped);
+        cbm_log_info(event, "created", buf1, "skipped_has_call", buf2, "skipped_test_scope", buf3);
+    }
+}
+
 /* Phase 3: Create DATA_FLOWS edges by linking callers through Route to handlers. */
 static void create_data_flows(cbm_gbuf_t *gb) {
     const cbm_gbuf_node_t **routes = NULL;
@@ -1057,19 +1102,78 @@ static void create_data_flows(cbm_gbuf_t *gb) {
     data_flow_stats_t st = {0};
 
     for (int ri = 0; ri < route_count; ri++) {
-        create_route_data_flows(gb, routes[ri], &st);
+        create_route_data_flows(gb, routes[ri], &st, NULL);
     }
+    log_data_flow_stats("pass.data_flows", &st);
+}
 
-    if (st.flows > 0 || st.skipped > 0 || st.test_scoped > 0) {
-        char buf1[CBM_SZ_16];
-        char buf2[CBM_SZ_16];
-        char buf3[CBM_SZ_16];
-        snprintf(buf1, sizeof(buf1), "%d", st.flows);
-        snprintf(buf2, sizeof(buf2), "%d", st.skipped);
-        snprintf(buf3, sizeof(buf3), "%d", st.test_scoped);
-        cbm_log_info("pass.data_flows", "created", buf1, "skipped_has_call", buf2,
-                     "skipped_test_scope", buf3);
+/* Routes a full build makes only after phase 3, so it never pairs through
+ * them: gRPC rpc Routes (phase 4) and ObjectScript ensemble Routes (the
+ * ensemble pass). SvelteKit Routes share the call sites' QNs; only their
+ * HANDLES are later (handles_seen_by_phase3). */
+static bool route_made_after_phase3(const cbm_gbuf_node_t *route) {
+    const char *qn = route->qualified_name ? route->qualified_name : "";
+    return strncmp(qn, "__grpc__", SLEN("__grpc__")) == 0 ||
+           strncmp(qn, "__route__ensemble__", SLEN("__route__ensemble__")) == 0;
+}
+
+/* Whether a caller or handler of `route` is in the scope, directly or behind
+ * an INFRA_MAPS hop: only then can one of its pairs have an end there. */
+static bool route_touched(const cbm_gbuf_t *gb, const cbm_gbuf_node_t *route, CBMHashTable *scope) {
+    static const char *const in_types[] = {"HTTP_CALLS", "ASYNC_CALLS", "HANDLES"};
+    for (size_t t = 0; t < sizeof(in_types) / sizeof(in_types[0]); t++) {
+        const cbm_gbuf_edge_t **edges = NULL;
+        int count = 0;
+        cbm_gbuf_find_edges_by_target_type(gb, route->id, in_types[t], &edges, &count);
+        for (int i = 0; i < count; i++) {
+            if (flow_node_in_scope(gb, scope, edges[i]->source_id)) {
+                return true;
+            }
+        }
     }
+    const cbm_gbuf_edge_t **infra = NULL;
+    int infra_count = 0;
+    cbm_gbuf_find_edges_by_source_type(gb, route->id, "INFRA_MAPS", &infra, &infra_count);
+    for (int i = 0; i < infra_count; i++) {
+        const cbm_gbuf_edge_t **handles = NULL;
+        int count = 0;
+        cbm_gbuf_find_edges_by_target_type(gb, infra[i]->target_id, "HANDLES", &handles, &count);
+        for (int k = 0; k < count; k++) {
+            if (flow_node_in_scope(gb, scope, handles[k]->source_id)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+int cbm_pipeline_route_data_flows_scoped(cbm_gbuf_t *gb, const cbm_file_info_t *files,
+                                         int file_count) {
+    if (!gb || !files || file_count <= 0) {
+        return 0; /* no re-parsed file: no pair can have an end in one */
+    }
+    CBMHashTable *scope = cbm_ht_create((uint32_t)file_count);
+    if (!scope) {
+        return CBM_NOT_FOUND;
+    }
+    for (int i = 0; i < file_count; i++) {
+        if (files[i].rel_path) {
+            cbm_ht_set(scope, files[i].rel_path, (void *)files[i].rel_path);
+        }
+    }
+    data_flow_stats_t st = {0};
+    const cbm_gbuf_node_t **routes = NULL;
+    int route_count = 0;
+    if (cbm_gbuf_find_by_label(gb, "Route", &routes, &route_count) == 0) {
+        for (int ri = 0; ri < route_count; ri++) {
+            if (!route_made_after_phase3(routes[ri]) && route_touched(gb, routes[ri], scope)) {
+                create_route_data_flows(gb, routes[ri], &st, scope);
+            }
+        }
+    }
+    cbm_ht_free(scope);
+    log_data_flow_stats("pass.data_flows_scoped", &st);
+    return st.flows;
 }
 
 /* ── SvelteKit filesystem-based route extractor ──────────────────────

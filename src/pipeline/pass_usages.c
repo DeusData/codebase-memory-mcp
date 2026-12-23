@@ -169,8 +169,9 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
     cbm_pipeline_site_bind_begin(&site, ctx, ctx->gbuf, rel, lang, result, site_memo, NULL);
     for (int u = 0; u < result->usages.count; u++) {
         CBMUsage *usage = &result->usages.items[u];
-        const char *vb_receiver = usage->vb_member ? usage->vb_member->receiver : NULL;
-        const char *vb_receiver_type = usage->vb_member ? usage->vb_member->receiver_type : NULL;
+        const CBMVbUsageMember *vb = cbm_vb_usage_member(result, u);
+        const char *vb_receiver = vb ? vb->ref.receiver : NULL;
+        const char *vb_receiver_type = vb ? vb->ref.receiver_type : NULL;
         if (!usage->ref_name) {
             continue;
         }
@@ -503,8 +504,9 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
         /* VB member-access write/read (`x.Count = …`): as for the USAGE path
          * above (TZ member-access-resolution R1/A2). MUST match
          * pass_parallel.c. */
-        const char *rw_receiver = rw->vb_member ? rw->vb_member->receiver : NULL;
-        const char *rw_receiver_type = rw->vb_member ? rw->vb_member->receiver_type : NULL;
+        const CBMVbRwMember *vb_rw = cbm_vb_rw_member(result, r);
+        const char *rw_receiver = vb_rw ? vb_rw->ref.receiver : NULL;
+        const char *rw_receiver_type = vb_rw ? vb_rw->ref.receiver_type : NULL;
         if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw_receiver) {
             char caller_class[CBM_SZ_256];
             cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));

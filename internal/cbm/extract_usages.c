@@ -4074,7 +4074,10 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
          * and self receivers while refusing the weak short-name Field bind
          * (TZ member-access-resolution R1/R2). The receiver's declared type
          * goes along when the file states it (review #3402: `npu.ChildDevices`
-         * with `Dim npu As X` binds X's field). */
+         * with `Dim npu As X` binds X's field). The pair lands in the
+         * vb_usage_members side array, so CBMUsage keeps main's packing. */
+        const char *vb_receiver = NULL;
+        const char *vb_receiver_type = NULL;
         if (ctx->language == CBM_LANG_VISUALBASIC && !usage.is_member_access) {
             TSNode parent = ts_node_parent(node);
             if (!ts_node_is_null(parent) &&
@@ -4082,25 +4085,24 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
                 TSNode member = ts_node_child_by_field_name(parent, TS_FIELD("member"));
                 if (!ts_node_is_null(member) && ts_node_eq(member, node)) {
                     usage.is_member_access = true;
-                    /* One arena pair per member access keeps CBMUsage at
-                     * main's packing (review #3402). */
-                    CBMVbMemberRef *vb = cbm_arena_alloc(ctx->arena, sizeof(*vb));
-                    if (vb) {
-                        vb->receiver = NULL;
-                        vb->receiver_type = NULL;
-                        TSNode object = ts_node_child_by_field_name(parent, TS_FIELD("object"));
-                        if (!ts_node_is_null(object)) {
-                            char *recv = cbm_node_text(ctx->arena, object, ctx->source);
-                            cbm_vb_strip_escape_brackets(recv);
-                            vb->receiver = recv;
-                        }
-                        vb->receiver_type = cbm_vb_access_receiver_type(ctx, parent, true);
-                        usage.vb_member = vb;
+                    TSNode object = ts_node_child_by_field_name(parent, TS_FIELD("object"));
+                    if (!ts_node_is_null(object)) {
+                        char *recv = cbm_node_text(ctx->arena, object, ctx->source);
+                        cbm_vb_strip_escape_brackets(recv);
+                        vb_receiver = recv;
                     }
+                    vb_receiver_type = cbm_vb_access_receiver_type(ctx, parent, true);
                 }
             }
         }
         stamp_usage_site(ctx, &usage, node, name, state);
+        /* The usage first, then its side entry: a failed usages push (OOM)
+         * must not leave the member evidence to the NEXT usage. */
+        int vb_usages_before = ctx->result->usages.count;
         cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
+        if (ctx->result->usages.count > vb_usages_before) {
+            cbm_vb_usage_member_push(&ctx->result->vb_usage_members, ctx->arena,
+                                     (uint32_t)vb_usages_before, vb_receiver, vb_receiver_type);
+        }
     }
 }

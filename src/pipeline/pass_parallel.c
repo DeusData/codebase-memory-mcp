@@ -42,8 +42,6 @@ enum {
 #define PP_HALF_CONF 0.5
 static const double PP_SWIFT_SINGLE_CONF = 0.90;
 static const double PP_SWIFT_AMBIGUOUS_CONF = 0.55;
-#define PP_FIELD_HINT_CONF 0.85
-enum { PP_CSHARP_M_PREFIX_LEN = 2 };
 
 /* Absolute source-retention ceilings for the parallel extract pipeline.
  *
@@ -2232,7 +2230,7 @@ typedef struct {
      * doesn't pinpoint. */
     _Atomic uint64_t time_ns_rc_lsp_lookup; /* lsp_idx + fallback scan */
     _Atomic uint64_t time_ns_rc_resolve;    /* lsp_target_node OR registry_resolve */
-    _Atomic uint64_t time_ns_rc_hint;       /* try_field_type_hint */
+    _Atomic uint64_t time_ns_rc_hint;       /* cbm_pipeline_field_type_hint */
     _Atomic uint64_t time_ns_rc_target;     /* gbuf_find_by_qn for target */
     _Atomic uint64_t time_ns_rc_emit;       /* emit_service_edge */
     _Atomic uint64_t time_ns_rc_source;     /* find_source_node */
@@ -3082,84 +3080,6 @@ static const cbm_gbuf_node_t *find_source_node(const cbm_gbuf_t *gbuf, const cha
         src = file_node_for(gbuf, project, rel);
     }
     return src;
-}
-
-/* Field type hint resolution for obj.Method() with multiple candidates.
- * Strips C# field prefixes (_ / m_), capitalizes to get type name, and
- * checks if TypeName.Method or ITypeName.Method exists among candidates. */
-/* #1927: the hint may only bind a candidate whose OWNING dot-segment — the
- * segment immediately before the method name — EQUALS the hinted type. The
- * previous raw strstr() accepted the hinted name anywhere in the QN, so a
- * single-letter receiver (`f.Close()` → hint "F") matched nearly every
- * candidate ("F" ⊂ "…FileStore.Close", the method name included) and rebound
- * a call whose resolution had already failed to an arbitrary project symbol
- * at PP_FIELD_HINT_CONF. Segment equality keeps the intended
- * variable-named-after-its-type case (`repo.Find()` → `Repo.Find`,
- * lrp_go_s8_field_type_hint) and picks the candidate whose owner actually
- * carries the name instead of whichever QN contains the letters. */
-static bool fth_owner_segment_is(const char *candidate_qn, const char *type_name) {
-    const char *last_dot = strrchr(candidate_qn, '.');
-    if (!last_dot || last_dot == candidate_qn) {
-        return false;
-    }
-    const char *seg_start = last_dot;
-    while (seg_start > candidate_qn && seg_start[-1] != '.') {
-        seg_start--;
-    }
-    size_t seg_len = (size_t)(last_dot - seg_start);
-    return seg_len > 0 && strncmp(seg_start, type_name, seg_len) == 0 && type_name[seg_len] == '\0';
-}
-
-static void try_field_type_hint(resolve_ctx_t *rc, cbm_resolution_t *res, const char *callee_name,
-                                int64_t source_id) {
-    if (!res->qualified_name || res->candidate_count <= SKIP_ONE) {
-        return;
-    }
-    const char *dot = strchr(callee_name, '.');
-    if (!dot) {
-        return;
-    }
-    size_t plen = (size_t)(dot - callee_name);
-    char obj_name[CBM_SZ_256];
-    if (plen >= sizeof(obj_name)) {
-        return;
-    }
-    memcpy(obj_name, callee_name, plen);
-    obj_name[plen] = '\0';
-
-    const char *type_hint = obj_name;
-    if (type_hint[0] == '_') {
-        type_hint++;
-    }
-    if (type_hint[0] == 'm' && type_hint[SKIP_ONE] == '_') {
-        type_hint += PP_CSHARP_M_PREFIX_LEN;
-    }
-
-    char type_name[CBM_SZ_256];
-    snprintf(type_name, sizeof(type_name), "%s", type_hint);
-    if (type_name[0] >= 'a' && type_name[0] <= 'z') {
-        type_name[0] -= ('a' - 'A');
-    }
-
-    char iface_name[CBM_SZ_256];
-    snprintf(iface_name, sizeof(iface_name), "I%s", type_name);
-
-    const char *method = dot + SKIP_ONE;
-    const char **cands = NULL;
-    int cand_count = 0;
-    cbm_registry_find_by_name(rc->registry, method, &cands, &cand_count);
-    for (int ci = 0; ci < cand_count; ci++) {
-        if (fth_owner_segment_is(cands[ci], type_name) ||
-            fth_owner_segment_is(cands[ci], iface_name)) {
-            const cbm_gbuf_node_t *better = cbm_gbuf_find_by_qn(rc->main_gbuf, cands[ci]);
-            if (better && better->id != source_id) {
-                res->qualified_name = cands[ci];
-                res->confidence = PP_FIELD_HINT_CONF;
-                res->strategy = "field_type_hint";
-                return;
-            }
-        }
-    }
 }
 
 /* Free a key stored in a per-file lsp_idx hash table. Keys are allocated
@@ -4027,19 +3947,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                  * class when it declares one (R2); a weak short-name pick
                  * onto anything else is refused. MUST match pass_calls.c. */
                 bool self_bound = false;
-                char caller_class[CBM_SZ_256];
-                cbm_vb_caller_class(call->enclosing_func_qn, caller_class, sizeof(caller_class));
-                if (caller_class[0] && module_qn) {
-                    const char *leaf = strrchr(call->callee_name, '.');
-                    leaf = leaf ? leaf + SKIP_ONE : call->callee_name;
-                    char self_qn[CBM_SZ_512];
-                    snprintf(self_qn, sizeof(self_qn), "%s.%s.%s", module_qn, caller_class, leaf);
-                    const cbm_gbuf_node_t *self_node = cbm_gbuf_find_by_qn(rc->main_gbuf, self_qn);
-                    if (self_node) {
-                        res = (cbm_resolution_t){self_node->qualified_name, "vb_self_member", 0.90,
-                                                 1};
-                        self_bound = true;
-                    }
+                const cbm_gbuf_node_t *self_node = cbm_vb_self_member(
+                    rc->main_gbuf, module_qn, call->enclosing_func_qn, call->callee_name);
+                if (self_node) {
+                    res = (cbm_resolution_t){self_node->qualified_name, "vb_self_member", 0.90, 1};
+                    self_bound = true;
                 }
                 if (!self_bound && cbm_suppress_weak_member_match(true, true, res.strategy)) {
                     res = (cbm_resolution_t){0};
@@ -4087,7 +3999,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * edges again (#2564). */
         if (lang != CBM_LANG_GO && lang != CBM_LANG_OCAML && lang != CBM_LANG_FSHARP &&
             lang != CBM_LANG_VB6) {
-            try_field_type_hint(rc, &res, call->callee_name, source_node->id);
+            cbm_pipeline_field_type_hint(rc->registry, rc->main_gbuf, &res, call->callee_name,
+                                         source_node->id);
         }
         /* Cross-language veto — the same predicate as pass_calls.c, applied
          * AFTER the field-type hint so the hint may still re-pick a compatible
@@ -4320,7 +4233,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             continue;
         }
         /* Reuse lsp_target as target_node when LSP resolved — avoids a
-         * second cbm_gbuf_find_by_qn lookup. try_field_type_hint may have
+         * second cbm_gbuf_find_by_qn lookup. cbm_pipeline_field_type_hint may have
          * upgraded res.qualified_name to a different candidate, in which
          * case we must re-resolve. */
         _rc_t0 = extract_now_ns();
@@ -4450,8 +4363,9 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                                  NULL);
     for (int u = 0; u < result->usages.count; u++) {
         CBMUsage *usage = &result->usages.items[u];
-        const char *vb_receiver = usage->vb_member ? usage->vb_member->receiver : NULL;
-        const char *vb_receiver_type = usage->vb_member ? usage->vb_member->receiver_type : NULL;
+        const CBMVbUsageMember *vb = cbm_vb_usage_member(result, u);
+        const char *vb_receiver = vb ? vb->ref.receiver : NULL;
+        const char *vb_receiver_type = vb ? vb->ref.receiver_type : NULL;
         if (!usage->ref_name) {
             continue;
         }
@@ -4773,8 +4687,9 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
         }
         /* VB member-access write/read: as the USAGE path (TZ
          * member-access-resolution R1/A2). MUST match pass_usages.c. */
-        const char *rw_receiver = rw->vb_member ? rw->vb_member->receiver : NULL;
-        const char *rw_receiver_type = rw->vb_member ? rw->vb_member->receiver_type : NULL;
+        const CBMVbRwMember *vb_rw = cbm_vb_rw_member(result, r);
+        const char *rw_receiver = vb_rw ? vb_rw->ref.receiver : NULL;
+        const char *rw_receiver_type = vb_rw ? vb_rw->ref.receiver_type : NULL;
         if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw_receiver) {
             char caller_class[CBM_SZ_256];
             cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));
@@ -5095,7 +5010,22 @@ static bool pp_has_unowned_c_member(const CBMFileResult *result, CBMLanguage lan
     return unowned;
 }
 
-enum { RESOLVE_PROGRESS_EVERY = 500 };
+enum { RESOLVE_PROGRESS_EVERY = 500, RESOLVE_CACHE_SLACK = 64 };
+
+/* The per-file registry caches (import reach, import-map prefix, resolve
+ * results) memoize answers for ONE import map. A file whose CALLS resolve
+ * through their own map (cbm_pxc_build_calls_import_map) closes them
+ * and opens them again for the next map, so no answer crosses maps. */
+static void pp_registry_caches_restart(const CBMFileResult *result, const char **keys,
+                                       const char **vals, int count) {
+    cbm_registry_reach_cache_end();
+    cbm_registry_import_map_cache_end();
+    cbm_registry_resolve_cache_end();
+    int expected = result->calls.count + result->usages.count + RESOLVE_CACHE_SLACK;
+    cbm_registry_reach_cache_begin(expected);
+    cbm_registry_import_map_cache_begin(keys, vals, count);
+    cbm_registry_resolve_cache_begin(expected);
+}
 
 static void resolve_worker(int worker_id, void *ctx_ptr) {
     resolve_ctx_t *rc = ctx_ptr;
@@ -5220,6 +5150,19 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         uint64_t _imp_t0 = extract_now_ns();
         cbm_pxc_build_import_map(rc->main_gbuf, rc->project_name, rel, lang, result, &imp_keys,
                                  &imp_vals, &imp_count);
+        /* A Python file's CALLS resolve through the reach of the
+         * sequential route's CALLS map (cbm_pxc_build_calls_import_map: a
+         * re-exported `from pkg import X` reaches the package); the cross-LSP
+         * and the other resolve passes keep imp_keys, as they do on the
+         * sequential route. */
+        const char **call_keys = imp_keys;
+        const char **call_vals = imp_vals;
+        int call_count = imp_count;
+        bool own_calls_map = lang == CBM_LANG_PYTHON;
+        if (own_calls_map) {
+            cbm_pxc_build_calls_import_map(rc->main_gbuf, rc->project_name, rel, lang, result,
+                                           &call_keys, &call_vals, &call_count);
+        }
         atomic_fetch_add_explicit(&rc->time_ns_import_map, extract_now_ns() - _imp_t0,
                                   memory_order_relaxed);
         cbm_php_vendor_names_t php_vendor;
@@ -5381,8 +5324,14 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         evidence = resolve_evidence_new(rc, result);
         /* ── CALLS resolution ──────────────────────────────────── */
         _ph_t0 = extract_now_ns();
-        resolve_file_calls(rc, ws, result, rel, module_qn, imp_keys, imp_vals, imp_count, lang,
+        if (own_calls_map) {
+            pp_registry_caches_restart(result, call_keys, call_vals, call_count);
+        }
+        resolve_file_calls(rc, ws, result, rel, module_qn, call_keys, call_vals, call_count, lang,
                            &php_vendor, evidence);
+        if (own_calls_map) {
+            pp_registry_caches_restart(result, imp_keys, imp_vals, imp_count);
+        }
         atomic_fetch_add_explicit(&rc->time_ns_calls, extract_now_ns() - _ph_t0,
                                   memory_order_relaxed);
 
@@ -5431,6 +5380,9 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
 
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);
+        if (own_calls_map) {
+            cbm_pxc_free_import_map(call_keys, call_vals, call_count);
+        }
         cbm_pxc_free_import_map(imp_keys, imp_vals, imp_count);
 
         atomic_fetch_add_explicit(&rc->time_ns_total_loop, extract_now_ns() - _loop_t0,

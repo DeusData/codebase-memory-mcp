@@ -20234,12 +20234,12 @@ TEST(extract_compact_keeps_every_field_and_shrinks_the_arena) {
         ASSERT_EQ(r->usages.items[i].kind, ref->usages.items[i].kind);
         ASSERT_EQ(r->usages.items[i].site_start_byte, ref->usages.items[i].site_start_byte);
         ASSERT_EQ(r->usages.items[i].is_member_access, ref->usages.items[i].is_member_access);
-        const CBMVbMemberRef *vm_a = r->usages.items[i].vb_member;
-        const CBMVbMemberRef *vm_b = ref->usages.items[i].vb_member;
+        const CBMVbUsageMember *vm_a = cbm_vb_usage_member(r, i);
+        const CBMVbUsageMember *vm_b = cbm_vb_usage_member(ref, i);
         ASSERT_EQ(vm_a != NULL, vm_b != NULL);
         if (vm_a && vm_b) {
-            ASSERT(cmp_str_eq(vm_a->receiver, vm_b->receiver));
-            ASSERT(cmp_str_eq(vm_a->receiver_type, vm_b->receiver_type));
+            ASSERT(cmp_str_eq(vm_a->ref.receiver, vm_b->ref.receiver));
+            ASSERT(cmp_str_eq(vm_a->ref.receiver_type, vm_b->ref.receiver_type));
         }
     }
     ASSERT_EQ(r->imports.count, ref->imports.count);
@@ -20248,6 +20248,15 @@ TEST(extract_compact_keeps_every_field_and_shrinks_the_arena) {
         ASSERT(cmp_str_eq(r->imports.items[i].module_path, ref->imports.items[i].module_path));
     }
     ASSERT_EQ(r->rw.count, ref->rw.count);
+    for (int i = 0; i < r->rw.count; i++) {
+        const CBMVbRwMember *vm_a = cbm_vb_rw_member(r, i);
+        const CBMVbRwMember *vm_b = cbm_vb_rw_member(ref, i);
+        ASSERT_EQ(vm_a != NULL, vm_b != NULL);
+        if (vm_a && vm_b) {
+            ASSERT(cmp_str_eq(vm_a->ref.receiver, vm_b->ref.receiver));
+            ASSERT(cmp_str_eq(vm_a->ref.receiver_type, vm_b->ref.receiver_type));
+        }
+    }
     ASSERT_EQ(r->type_refs.count, ref->type_refs.count);
     ASSERT(cmp_str_eq(r->module_qn, ref->module_qn));
     ASSERT(cmp_list_eq(r->exports, ref->exports));
@@ -20431,7 +20440,7 @@ TEST(extract_js_factory_origin_survives_spill) {
     ASSERT_LTE(CBM_MAX_CALL_ARGS, INT16_MAX);
     if (sizeof(void *) == 8) {
         ASSERT_LTE(sizeof(CBMCall), 88);
-        ASSERT_LTE(sizeof(CBMUsage), 40);
+        ASSERT_LTE(sizeof(CBMUsage), 32);
     }
     CBMFileResult *r =
         extract("export function Outer() {\n"
@@ -22361,8 +22370,8 @@ TEST(vb_escaped_binding_types_reference) {
     PASS();
 }
 
-/* The VB.NET receiver-type evidence of a member READ (the vb_member pair on
- * the usage of the member half): the declared type, or a marker. */
+/* The VB.NET receiver-type evidence of a member READ (the vb_usage_members
+ * side entry of the member half's usage): the declared type, or a marker. */
 static int vb_assert_read_receiver_type(const char *src, const char *member, const char *want) {
     CBMFileResult *r = extract(src, CBM_LANG_VISUALBASIC, "t", "Caller.vb");
     ASSERT_NOT_NULL(r);
@@ -22371,8 +22380,9 @@ static int vb_assert_read_receiver_type(const char *src, const char *member, con
     bool found = false;
     for (int i = 0; i < r->usages.count; i++) {
         const CBMUsage *u = &r->usages.items[i];
-        if (u->ref_name && strcmp(u->ref_name, member) == 0 && u->vb_member) {
-            got = u->vb_member->receiver_type;
+        const CBMVbUsageMember *vb = cbm_vb_usage_member(r, i);
+        if (u->ref_name && strcmp(u->ref_name, member) == 0 && vb) {
+            got = vb->ref.receiver_type;
             found = true;
             break;
         }
@@ -22523,8 +22533,9 @@ TEST(vb_escaped_callees_and_receivers) {
     const char *recv = NULL;
     for (int i = 0; i < r->usages.count; i++) {
         const CBMUsage *u = &r->usages.items[i];
-        if (u->ref_name && strcmp(u->ref_name, "Count") == 0 && u->vb_member) {
-            recv = u->vb_member->receiver;
+        const CBMVbUsageMember *vb = cbm_vb_usage_member(r, i);
+        if (u->ref_name && strcmp(u->ref_name, "Count") == 0 && vb) {
+            recv = vb->ref.receiver;
             break;
         }
     }
@@ -22876,13 +22887,13 @@ TEST(vb_receiver_type_mybase_without_inherits_absent) {
 /* The member half of a VB member-access reference carries the selector shape
  * (is_member_access) and the receiver text: the name alone must never bind a
  * Field by short name (TZ member-access-resolution R1). */
-static const CBMUsage *vb_find_usage(CBMFileResult *r, const char *name) {
+static int vb_find_usage(CBMFileResult *r, const char *name) {
     for (int i = 0; i < r->usages.count; i++) {
         if (r->usages.items[i].ref_name && strcmp(r->usages.items[i].ref_name, name) == 0) {
-            return &r->usages.items[i];
+            return i;
         }
     }
-    return NULL;
+    return -1;
 }
 
 TEST(vb_member_access_usage_marks_member_and_receiver) {
@@ -22895,16 +22906,19 @@ TEST(vb_member_access_usage_marks_member_and_receiver) {
                                CBM_LANG_VISUALBASIC, "t", "C.vb");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
-    const CBMUsage *u = vb_find_usage(r, "Count");
-    ASSERT_NOT_NULL(u);
+    int ui = vb_find_usage(r, "Count");
+    ASSERT(ui >= 0);
+    const CBMUsage *u = &r->usages.items[ui];
     ASSERT_TRUE(u->is_member_access);
-    ASSERT_NOT_NULL(u->vb_member);
-    ASSERT_STR_EQ(u->vb_member->receiver, "list");
+    const CBMVbUsageMember *vb = cbm_vb_usage_member(r, ui);
+    ASSERT_NOT_NULL(vb);
+    ASSERT_STR_EQ(vb->ref.receiver, "list");
     /* A bare identifier is not a member half and carries no receiver. */
-    u = vb_find_usage(r, "Total");
-    ASSERT_NOT_NULL(u);
+    ui = vb_find_usage(r, "Total");
+    ASSERT(ui >= 0);
+    u = &r->usages.items[ui];
     ASSERT_FALSE(u->is_member_access);
-    ASSERT_NULL(u->vb_member);
+    ASSERT_NULL(cbm_vb_usage_member(r, ui));
     cbm_free_result(r);
     PASS();
 }
@@ -22922,15 +22936,18 @@ TEST(vb_member_access_usage_carries_receiver_type) {
                                CBM_LANG_VISUALBASIC, "t", "C.vb");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
-    const CBMUsage *u = vb_find_usage(r, "ChildDevices");
-    ASSERT_NOT_NULL(u);
+    int ui = vb_find_usage(r, "ChildDevices");
+    ASSERT(ui >= 0);
+    const CBMUsage *u = &r->usages.items[ui];
     ASSERT_TRUE(u->is_member_access);
-    ASSERT_NOT_NULL(u->vb_member);
-    ASSERT_STR_EQ(u->vb_member->receiver_type, "DeviceSet");
-    u = vb_find_usage(r, "Checked");
-    ASSERT_NOT_NULL(u);
-    ASSERT_NOT_NULL(u->vb_member);
-    ASSERT_STR_EQ(u->vb_member->receiver_type, "DeviceSet");
+    const CBMVbUsageMember *vb = cbm_vb_usage_member(r, ui);
+    ASSERT_NOT_NULL(vb);
+    ASSERT_STR_EQ(vb->ref.receiver_type, "DeviceSet");
+    ui = vb_find_usage(r, "Checked");
+    ASSERT(ui >= 0);
+    vb = cbm_vb_usage_member(r, ui);
+    ASSERT_NOT_NULL(vb);
+    ASSERT_STR_EQ(vb->ref.receiver_type, "DeviceSet");
     cbm_free_result(r);
     PASS();
 }
@@ -22950,8 +22967,9 @@ TEST(vb_member_access_write_marks_member_and_receiver) {
             found = 1;
             ASSERT_TRUE(r->rw.items[i].is_write);
             ASSERT_TRUE(r->rw.items[i].is_member_access);
-            ASSERT_NOT_NULL(r->rw.items[i].vb_member);
-            ASSERT_STR_EQ(r->rw.items[i].vb_member->receiver, "x");
+            const CBMVbRwMember *vb = cbm_vb_rw_member(r, i);
+            ASSERT_NOT_NULL(vb);
+            ASSERT_STR_EQ(vb->ref.receiver, "x");
         }
     }
     ASSERT_TRUE(found);
@@ -23139,6 +23157,87 @@ TEST(vb_field_types_from_as_clauses) {
     }
     ASSERT_EQ(typed, 3);
     cbm_free_result(r);
+    PASS();
+}
+
+/* #2388: the untyped names waiting for an As clause sat in a 16-slot array, so
+ * the 17th untyped name of `Dim a0, ..., aN As Integer` flushed the waiting
+ * names with no type. Every name must take the clause's type however long the
+ * group is, and a group with no As clause at all must stay untyped. */
+static const CBMDefinition *vb_find_field(const CBMFileResult *r, const char *qn) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Field") == 0 && strcmp(d->qualified_name, qn) == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+static bool vb_check_dim_group(int n, const char *clause, const char *want_type, const char *eol) {
+    size_t cap = (size_t)n * 12 + 256;
+    char *src = malloc(cap);
+    if (!src) {
+        return false;
+    }
+    size_t pos = (size_t)snprintf(src, cap, "Class Holder%s    Dim ", eol);
+    for (int i = 0; i < n; i++) {
+        int w = snprintf(src + pos, cap - pos, "%sa%d", i ? ", " : "", i);
+        if (w < 0 || pos + (size_t)w >= cap) {
+            free(src);
+            return false;
+        }
+        pos += (size_t)w;
+    }
+    int w = snprintf(src + pos, cap - pos,
+                     "%s%s    Dim d0, d1 As String%sEnd Class%s"
+                     "Class Decoy%s    Dim a0 As Date%sEnd Class%s",
+                     clause, eol, eol, eol, eol, eol, eol);
+    if (w < 0 || pos + (size_t)w >= cap) {
+        free(src);
+        return false;
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_VISUALBASIC, "t", "Holder.vb");
+    free(src);
+    if (!r) {
+        return false;
+    }
+    bool ok = !r->has_error;
+    for (int i = 0; ok && i < n; i++) {
+        char qn[32];
+        snprintf(qn, sizeof(qn), "t.Holder.Holder.a%d", i);
+        const CBMDefinition *d = vb_find_field(r, qn);
+        ok = d && (want_type ? (d->return_type && strcmp(d->return_type, want_type) == 0)
+                             : d->return_type == NULL);
+    }
+    const CBMDefinition *d0 = vb_find_field(r, "t.Holder.Holder.d0");
+    const CBMDefinition *d1 = vb_find_field(r, "t.Holder.Holder.d1");
+    const CBMDefinition *decoy = vb_find_field(r, "t.Holder.Decoy.a0");
+    ok = ok && d0 && d0->return_type && strcmp(d0->return_type, "String") == 0 && d1 &&
+         d1->return_type && strcmp(d1->return_type, "String") == 0 && decoy && decoy->return_type &&
+         strcmp(decoy->return_type, "Date") == 0;
+    int fields = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        fields += strcmp(r->defs.items[i].label, "Field") == 0;
+    }
+    ok = ok && fields == n + 3;
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(vb_field_group_past_16_names_keeps_as_clause_type) {
+    /* 17 names is the last group the old array held: 16 waiting, the 17th
+     * carries the clause. 18 is the first to lose types on the old code. */
+    ASSERT_TRUE(vb_check_dim_group(17, " As Integer", "Integer", "\n"));
+    ASSERT_TRUE(vb_check_dim_group(18, " As Integer", "Integer", "\n"));
+    ASSERT_TRUE(vb_check_dim_group(40, " As Integer", "Integer", "\n"));
+    ASSERT_TRUE(vb_check_dim_group(600, " As Integer", "Integer", "\n"));
+    /* No As clause anywhere in the group: every name stays untyped. */
+    ASSERT_TRUE(vb_check_dim_group(17, "", NULL, "\n"));
+    ASSERT_TRUE(vb_check_dim_group(600, "", NULL, "\n"));
+    /* CRLF line endings. */
+    ASSERT_TRUE(vb_check_dim_group(18, " As Integer", "Integer", "\r\n"));
+    ASSERT_TRUE(vb_check_dim_group(18, "", NULL, "\r\n"));
     PASS();
 }
 
@@ -23381,6 +23480,7 @@ SUITE(extraction) {
     RUN_TEST(vb_new_dotted_type_is_one_constructor_call);
     RUN_TEST(vb_calls_with_arguments_and_any_case_receiver);
     RUN_TEST(vb_field_types_from_as_clauses);
+    RUN_TEST(vb_field_group_past_16_names_keeps_as_clause_type);
     RUN_TEST(vb_imports_alias_and_path);
     RUN_TEST(vb_interface_abstract_and_nested_members);
     RUN_TEST(vb_test_file_names);

@@ -211,6 +211,36 @@ Both cases preserve the old serving database. Staging files created by a
 terminated supervised worker are tagged with a private task token and removed
 after its process tree is quiescent; cleanup cannot match another attempt.
 
+## Attempt visibility
+
+The latest physical attempt for each project is atomically stored in an
+owner-private file below `${CBM_CACHE_DIR}/status/`. It records the
+`explicit`, `auto`, or `watcher` origin; `queued`, `running`, `completed`,
+`failed`, or `cancelled` state; effective profile source; timestamps; and
+stable resource failure details when applicable. Daemon startup changes
+abandoned `queued` or `running` records to `failed` with
+`failure_code=worker_lost`.
+
+After a record exists, `index_status` returns `last_index_attempt` and does
+not add a `freshness` string. A dirty tree is never treated as evidence of
+freshness or staleness. Projects with no attempt record retain the previous
+response shape.
+
+A background rebuild that fails reaches only the logs and `index_status`, which
+leaves a caller querying an older graph with nothing to warn it. Once a record
+is in a `failed` or `cancelled` state, the next answer served from that
+project's graph says the last attempt failed and that the published graph may
+be missing later changes. That is not a claim the graph is stale: a failed
+rebuild can still match the tree, and a dirty tree is never evidence either
+way. The notice is attached to `search_graph`, `query_graph`, `trace_path`,
+`trace_call_path`, `get_architecture`, `get_code_snippet`, and `search_code`;
+`index_status` and `check_index_coverage` already describe the index, and
+`index_repository` is the remedy. A JSON payload receives a
+`last_index_attempt_failed` field so a structured reader cannot miss it, and a
+text or tree payload receives a trailing content block; the answer itself keeps
+its position and content. A queued or running rebuild is not yet a failure and
+produces no notice, and a completed rebuild clears it.
+
 ## Trust and compatibility
 
 Limits are read from the CLI-managed `_config.db`; they are not MCP request

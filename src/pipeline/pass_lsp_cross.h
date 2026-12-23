@@ -174,6 +174,19 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
                                 const char *rel_path, CBMLanguage lang, const CBMFileResult *result,
                                 bool include_type_only, const char ***out_keys,
                                 const char ***out_vals, int *out_count);
+/* The map the parallel route resolves a Python file's CALLS through,
+ * with the reach of the sequential route's CALLS map (pass_calls.c
+ * build_import_map). A value is the node the import resolver named, the
+ * IMPORTS edge's target: for `from pkg import X` re-exported by pkg/__init__.py
+ * that is the package pkg, so every candidate under it is import-reachable,
+ * where cbm_pxc_build_import_map spells pkg.X for the cross-LSP. A local
+ * without an edge reads its definition, else its module, from the extraction
+ * metadata; one the project does not hold gets no entry. Other languages: as
+ * cbm_pxc_build_import_map. Release with cbm_pxc_free_import_map(). */
+int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const char *project_name,
+                                   const char *rel_path, CBMLanguage lang,
+                                   const CBMFileResult *result, const char ***out_keys,
+                                   const char ***out_vals, int *out_count);
 /* True when the file records an annotation-only import (the LSP map then
  * differs from the CALLS map and must be built separately). */
 bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result);

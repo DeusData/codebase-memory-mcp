@@ -869,6 +869,44 @@ static TSNode resolve_toplevel_arrow_name(TSNode node, const char *kind) {
     return null_node;
 }
 
+/* #3446: an anonymous function written directly as the value of a top-level
+ * `module.exports = ...` statement is named by the assignment's left side.
+ * cbm_func_name_node_text spells it CBM_CJS_EXPORTS_NAME (`<module_exports>`),
+ * for the definition and the call scope alike. The lengths keep every other
+ * `a.b = function` unnamed here, as before; the text check is in
+ * cbm_func_name_node_text. */
+static TSNode resolve_cjs_module_exports_name(TSNode node, const char *kind) {
+    TSNode null_node = {0};
+    if (strcmp(kind, "arrow_function") != 0 && strcmp(kind, "function_expression") != 0) {
+        return null_node;
+    }
+    TSNode assign = ts_node_parent(node);
+    if (ts_node_is_null(assign) || strcmp(ts_node_type(assign), "assignment_expression") != 0 ||
+        !ts_node_eq(ts_node_child_by_field_name(assign, TS_FIELD("right")), node)) {
+        return null_node;
+    }
+    TSNode stmt = ts_node_parent(assign);
+    TSNode prog = ts_node_is_null(stmt) ? stmt : ts_node_parent(stmt);
+    if (ts_node_is_null(prog) || strcmp(ts_node_type(stmt), "expression_statement") != 0 ||
+        strcmp(ts_node_type(prog), "program") != 0) {
+        return null_node;
+    }
+    TSNode left = ts_node_child_by_field_name(assign, TS_FIELD("left"));
+    if (ts_node_is_null(left) || strcmp(ts_node_type(left), "member_expression") != 0) {
+        return null_node;
+    }
+    TSNode obj = ts_node_child_by_field_name(left, TS_FIELD("object"));
+    TSNode prop = ts_node_child_by_field_name(left, TS_FIELD("property"));
+    if (ts_node_is_null(obj) || ts_node_is_null(prop) ||
+        strcmp(ts_node_type(obj), "identifier") != 0 ||
+        strcmp(ts_node_type(prop), "property_identifier") != 0 ||
+        ts_node_end_byte(obj) - ts_node_start_byte(obj) != strlen("module") ||
+        ts_node_end_byte(prop) - ts_node_start_byte(prop) != strlen("exports")) {
+        return null_node;
+    }
+    return left;
+}
+
 // Try C/C++/CUDA/GLSL function_definition declarator name or template unwrap.
 static TSNode resolve_func_name_c_family(TSNode *node_ptr, CBMLanguage lang, const char *kind) {
     if ((lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
@@ -1480,6 +1518,10 @@ TSNode cbm_resolve_func_name(TSNode node, CBMLanguage lang) {
 
         {
             TSNode r = resolve_toplevel_arrow_name(node, kind);
+            if (!ts_node_is_null(r)) {
+                return r;
+            }
+            r = resolve_cjs_module_exports_name(node, kind);
             if (!ts_node_is_null(r)) {
                 return r;
             }
@@ -9000,6 +9042,25 @@ static void go_type_param_list(tf_names_t *b, TSNode list, const char *source) {
     }
 }
 
+/* Rust: a generic function's parameter list in the C++ form of
+ * CBMLSPDef.type_params, type parameters by name and a const parameter as
+ * "?". A lifetime is no type and is not listed. */
+static const char *rust_declared_type_params(CBMArena *a, TSNode node, const char *source) {
+    tf_names_t b = {.a = a};
+    TSNode list = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+    uint32_t count = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode param = ts_node_named_child(list, i);
+        const char *kind = ts_node_type(param);
+        if (strcmp(kind, "type_parameter") == 0) {
+            tf_names_node(&b, ts_node_child_by_field_name(param, TS_FIELD("name")), source);
+        } else if (strcmp(kind, "const_parameter") == 0) {
+            tf_names_add(&b, "?", 1);
+        }
+    }
+    return b.len ? b.buf : NULL;
+}
+
 /* Go: a generic receiver `(s *Set[K, V])` declares K and V. */
 static void go_receiver_type_params(tf_names_t *b, TSNode node, bool in_args, int depth,
                                     const char *source) {
@@ -9974,6 +10035,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
     // source node (calls are scoped to the plain QN).
     if (ctx->language == CBM_LANG_RUST) {
         def.is_test = rust_def_is_test(def.decorators);
+        if (strcmp(def.label, "Function") == 0) {
+            def_set_type_params(a, &def, rust_declared_type_params(a, node, ctx->source));
+        }
     }
 
     if (ctx->language == CBM_LANG_SWIFT) {
@@ -15924,13 +15988,14 @@ static void vb_push_field(CBMExtractCtx *ctx, TSNode decl, TSNode name_node, con
     cbm_defs_push(&ctx->result->defs, a, def);
 }
 
-enum { VB_PENDING_DECLARATORS = 16 };
+enum { VB_PENDING_INLINE = 16 };
 
 /* VB.NET member fields. A property_declaration carries its name and As clause
  * itself. A field_declaration holds variable_declarators, and in
  * `Dim a, b As Integer` every name before an As clause takes that clause's
- * type, so untyped names wait (up to VB_PENDING_DECLARATORS) for the next
- * clause; a declarator with an initializer and no clause ends the group.
+ * type, so untyped names wait for the next clause on a stack that grows past
+ * VB_PENDING_INLINE (#2388); a declarator with an initializer and no clause
+ * ends the group.
  * WithEvents controls in a WinForms .Designer.vb are fields of this shape. */
 static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const char *class_qn,
                                      bool in_module) {
@@ -15942,8 +16007,11 @@ static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const cha
                       class_qn, in_module);
         return;
     }
-    TSNode pending[VB_PENDING_DECLARATORS];
+    TSNode inline_pending[VB_PENDING_INLINE] = {0};
+    TSNode *pending = inline_pending;
+    int cap = VB_PENDING_INLINE;
     int npending = 0;
+    bool alloc_failed = false;
     TSTreeCursor cur = ts_tree_cursor_new(child);
     bool more = ts_tree_cursor_goto_first_child(&cur);
     while (more) {
@@ -15956,7 +16024,12 @@ static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const cha
         TSNode asc = cbm_find_child_by_kind(part, "as_clause");
         bool initialized =
             !ts_node_is_null(ts_node_child_by_field_name(part, TS_FIELD("initializer")));
-        if (ts_node_is_null(asc) && !initialized && npending < VB_PENDING_DECLARATORS) {
+        if (ts_node_is_null(asc) && !initialized) {
+            if (!cbm_walk_stack_reserve((void **)&pending, &cap, npending + 1, sizeof(TSNode),
+                                        inline_pending, "extract_vb_member_fields")) {
+                alloc_failed = true;
+                break;
+            }
             pending[npending++] = name_node;
             continue;
         }
@@ -15968,8 +16041,13 @@ static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const cha
         vb_push_field(ctx, child, name_node, type, class_qn, in_module);
     }
     ts_tree_cursor_delete(&cur);
-    for (int i = 0; i < npending; i++) {
+    for (int i = 0; i < npending && !alloc_failed; i++) {
         vb_push_field(ctx, child, pending[i], NULL, class_qn, in_module);
+    }
+    cbm_walk_stack_release(pending, inline_pending);
+    if (alloc_failed) {
+        ctx->result->has_error = true;
+        ctx->result->error_msg = "vb field walk: stack allocation failed";
     }
 }
 
