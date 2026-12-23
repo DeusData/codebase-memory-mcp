@@ -10406,6 +10406,51 @@ TEST(index_attempt_remove_takes_lock_file_and_creates_nothing) {
     PASS();
 }
 
+/* A read-only cache (CBM_IN_PROCESS) is never written by the attempt record:
+ * a begin is refused without creating anything, while a record an indexing
+ * session wrote earlier still reads back. */
+TEST(index_attempt_record_never_writes_a_read_only_cache) {
+    char *cache = th_mktempdir("cbm_attempt_read_only");
+    ASSERT_NOT_NULL(cache);
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_copy = saved_cache ? strdup(saved_cache) : NULL;
+    ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", cache, 1), 0);
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    char written_id[33];
+    bool written = cbm_mcp_index_attempt_begin("ReadOnlyWritten", cache, "explicit", &policy, false,
+                                               written_id) &&
+                   cbm_mcp_index_attempt_transition("ReadOnlyWritten", cache, written_id, "failed",
+                                                    "index_failed", NULL, false);
+    char lock_path[1024];
+    char record_path[1024];
+    (void)snprintf(lock_path, sizeof(lock_path), "%s/status/ReadOnlyRefused.lock", cache);
+    (void)snprintf(record_path, sizeof(record_path), "%s/status/ReadOnlyRefused.json", cache);
+
+    cbm_set_cache_dir_read_only(true);
+    char refused_id[33];
+    bool refused = !cbm_mcp_index_attempt_begin("ReadOnlyRefused", cache, "explicit", &policy,
+                                                false, refused_id);
+    char *status = attempt_status_json("ReadOnlyWritten");
+    bool still_read = status && strstr(status, "\"state\":\"failed\"");
+    free(status);
+    cbm_set_cache_dir_read_only(false);
+    cbm_path_info_t info;
+    bool nothing_created = cbm_path_info_utf8(lock_path, &info) == CBM_PATH_INFO_ABSENT &&
+                           cbm_path_info_utf8(record_path, &info) == CBM_PATH_INFO_ABSENT;
+
+    ASSERT_TRUE(cbm_mcp_index_attempt_remove("ReadOnlyWritten"));
+    restore_cache_dir(saved_copy);
+    free(saved_copy);
+    th_cleanup(cache);
+    ASSERT_TRUE(written);
+    ASSERT_TRUE(refused);
+    ASSERT_TRUE(still_read);
+    ASSERT_TRUE(nothing_created);
+    PASS();
+}
+
 TEST(index_attempt_status_omits_freshness_string) {
     char *cache_created = th_mktempdir("cbm_attempt_fresh_cache");
     char *cache = cache_created ? strdup(cache_created) : NULL;
@@ -33443,6 +33488,7 @@ SUITE(mcp) {
     RUN_TEST(index_attempt_record_only_known_words_reach_answers);
     RUN_TEST(index_attempt_unknown_failure_code_is_stored_as_index_failed);
     RUN_TEST(index_attempt_remove_takes_lock_file_and_creates_nothing);
+    RUN_TEST(index_attempt_record_never_writes_a_read_only_cache);
     RUN_TEST(index_attempt_status_omits_freshness_string);
     RUN_TEST(index_attempt_only_project_can_be_deleted);
 

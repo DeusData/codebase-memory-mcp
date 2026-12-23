@@ -8122,6 +8122,12 @@ static bool index_attempt_paths(const char *project, bool create_directory, char
         record_size == 0) {
         return false;
     }
+    /* A read-only cache (CBM_IN_PROCESS) is never written: nothing that would
+     * create the status directory, a lock file or a record gets a path. Reads
+     * still do, so such a session shows what the indexing sessions recorded. */
+    if (create_directory && cbm_cache_dir_read_only()) {
+        return false;
+    }
     int directory_length =
         snprintf(directory, directory_size, "%s/status", cbm_resolve_cache_dir());
     if (directory_length <= 0 || (size_t)directory_length >= directory_size ||
