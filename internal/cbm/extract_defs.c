@@ -15988,13 +15988,14 @@ static void vb_push_field(CBMExtractCtx *ctx, TSNode decl, TSNode name_node, con
     cbm_defs_push(&ctx->result->defs, a, def);
 }
 
-enum { VB_PENDING_DECLARATORS = 16 };
+enum { VB_PENDING_INLINE = 16 };
 
 /* VB.NET member fields. A property_declaration carries its name and As clause
  * itself. A field_declaration holds variable_declarators, and in
  * `Dim a, b As Integer` every name before an As clause takes that clause's
- * type, so untyped names wait (up to VB_PENDING_DECLARATORS) for the next
- * clause; a declarator with an initializer and no clause ends the group.
+ * type, so untyped names wait for the next clause on a stack that grows past
+ * VB_PENDING_INLINE (#2388); a declarator with an initializer and no clause
+ * ends the group.
  * WithEvents controls in a WinForms .Designer.vb are fields of this shape. */
 static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const char *class_qn,
                                      bool in_module) {
@@ -16006,8 +16007,11 @@ static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const cha
                       class_qn, in_module);
         return;
     }
-    TSNode pending[VB_PENDING_DECLARATORS];
+    TSNode inline_pending[VB_PENDING_INLINE] = {0};
+    TSNode *pending = inline_pending;
+    int cap = VB_PENDING_INLINE;
     int npending = 0;
+    bool alloc_failed = false;
     TSTreeCursor cur = ts_tree_cursor_new(child);
     bool more = ts_tree_cursor_goto_first_child(&cur);
     while (more) {
@@ -16020,7 +16024,12 @@ static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const cha
         TSNode asc = cbm_find_child_by_kind(part, "as_clause");
         bool initialized =
             !ts_node_is_null(ts_node_child_by_field_name(part, TS_FIELD("initializer")));
-        if (ts_node_is_null(asc) && !initialized && npending < VB_PENDING_DECLARATORS) {
+        if (ts_node_is_null(asc) && !initialized) {
+            if (!cbm_walk_stack_reserve((void **)&pending, &cap, npending + 1, sizeof(TSNode),
+                                        inline_pending, "extract_vb_member_fields")) {
+                alloc_failed = true;
+                break;
+            }
             pending[npending++] = name_node;
             continue;
         }
@@ -16032,8 +16041,13 @@ static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const cha
         vb_push_field(ctx, child, name_node, type, class_qn, in_module);
     }
     ts_tree_cursor_delete(&cur);
-    for (int i = 0; i < npending; i++) {
+    for (int i = 0; i < npending && !alloc_failed; i++) {
         vb_push_field(ctx, child, pending[i], NULL, class_qn, in_module);
+    }
+    cbm_walk_stack_release(pending, inline_pending);
+    if (alloc_failed) {
+        ctx->result->has_error = true;
+        ctx->result->error_msg = "vb field walk: stack allocation failed";
     }
 }
 

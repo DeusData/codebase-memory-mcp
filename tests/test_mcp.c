@@ -8690,6 +8690,101 @@ TEST(tool_check_index_coverage_reports_truncation_marker_issue963) {
     PASS();
 }
 
+/* #3472: unresolved_calls detail lists every call site; the default reply must
+ * summarize it, and only full diagnostics may return it raw. */
+TEST(tool_check_index_coverage_summarizes_unresolved_calls_issue3472) {
+    enum { WIDE_SITES = 300, SITE_BYTES = 24 };
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(st);
+    const char *project = "coverage-unresolved";
+    ASSERT_EQ(cbm_store_upsert_project(st, project, "/tmp/coverage-unresolved"), CBM_STORE_OK);
+    cbm_mcp_server_set_project(srv, project);
+
+    /* Every other line, so no two merge and the range cap is exceeded. */
+    char wide[WIDE_SITES * SITE_BYTES];
+    size_t off = 0;
+    for (int i = 0; i < WIDE_SITES; i++) {
+        off += (size_t)snprintf(wide + off, sizeof(wide) - off, "%s{\"line\":%d}", i ? "," : "[",
+                                i * 2 + 1);
+    }
+    (void)snprintf(wide + off, sizeof(wide) - off, "]");
+
+    cbm_coverage_row_t rows[] = {
+        {.rel_path = "src/calls.c",
+         .kind = "unresolved_calls",
+         .detail = "[{\"leaf\":\"zz\",\"line\":12},{\"line\":5},{\"line\":3},{\"line\":4},"
+                   "{\"line\":5},{\"leaf\":\"noline\"},{\"truncated\":true}]"},
+        {.rel_path = "src/wide.c", .kind = "unresolved_calls", .detail = wide},
+        {.rel_path = "src/bad.c", .kind = "unresolved_calls", .detail = "not json"},
+        {.rel_path = "src/skip.c", .kind = "oversized", .detail = "file exceeds cap"},
+        {.rel_path = "src/gen", .kind = "not_indexed_dir", .detail = "excluded subtree"},
+    };
+    cbm_project_t proj = {0};
+    ASSERT_EQ(cbm_store_get_project(st, project, &proj), CBM_STORE_OK);
+    ASSERT_NOT_NULL(proj.indexed_at);
+    cbm_coverage_meta_t meta = {.generation = proj.indexed_at,
+                                .index_mode = "full",
+                                .recorded_at = "2026-12-23T00:00:00Z",
+                                .recording_status = "complete",
+                                .coverage_version = CBM_UNRESOLVED_CALL_COVERAGE_VERSION,
+                                .unresolved_calls_complete = true,
+                                .hash_records_complete = true};
+    for (size_t i = 0; i < 5; i++) {
+        ASSERT_EQ(cbm_store_upsert_file_hash(st, project, rows[i].rel_path, "fixture", 1, 1),
+                  CBM_STORE_OK);
+    }
+    ASSERT_EQ(cbm_store_coverage_replace_ex(st, project, rows, 5, &meta), CBM_STORE_OK);
+    cbm_project_free_fields(&proj);
+
+    char *resp = cbm_mcp_handle_tool(
+        srv, "check_index_coverage",
+        "{\"project\":\"coverage-unresolved\",\"paths\":[\"src/calls.c\"],\"format\":\"json\"}");
+    ASSERT_NOT_NULL(resp);
+    char *inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NULL(strstr(inner, "\"detail\""));
+    ASSERT_NOT_NULL(strstr(inner, "\"unresolved_count\":6"));
+    ASSERT_NOT_NULL(
+        strstr(inner, "\"ranges\":[{\"start\":3,\"end\":5},{\"start\":12,\"end\":12}]"));
+    ASSERT_NOT_NULL(strstr(inner, "\"unresolved_truncated\":true"));
+    ASSERT_NULL(strstr(inner, "\"ranges_truncated\""));
+    free(inner);
+    free(resp);
+
+    /* Scope entries go through the same writer. */
+    resp = cbm_mcp_handle_tool(
+        srv, "check_index_coverage",
+        "{\"project\":\"coverage-unresolved\",\"scopes\":[\"src\"],\"format\":\"json\"}");
+    ASSERT_NOT_NULL(resp);
+    inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"unresolved_count\":300"));
+    ASSERT_NOT_NULL(strstr(inner, "\"start\":511,\"end\":511}],\"ranges_truncated\":true"));
+    ASSERT_NULL(strstr(inner, "\"start\":513"));
+    ASSERT_NULL(strstr(inner, "noline"));
+    ASSERT_NOT_NULL(strstr(inner, "\"detail\":\"not json\""));
+    ASSERT_NOT_NULL(strstr(inner, "\"detail\":\"file exceeds cap\""));
+    ASSERT_NOT_NULL(strstr(inner, "\"detail\":\"excluded subtree\""));
+    free(inner);
+    free(resp);
+
+    resp = cbm_mcp_handle_tool(srv, "check_index_coverage",
+                               "{\"project\":\"coverage-unresolved\",\"paths\":[\"src/calls.c\"],"
+                               "\"diagnostics\":\"full\",\"format\":\"json\"}");
+    ASSERT_NOT_NULL(resp);
+    inner = extract_text_content(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "\"detail\":\"[{\\\"leaf\\\":\\\"zz\\\",\\\"line\\\":12}"));
+    ASSERT_NULL(strstr(inner, "\"unresolved_count\""));
+    free(inner);
+    free(resp);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(tool_check_index_coverage_reports_paths_scopes_and_ranges) {
     char tmp[256];
     cbm_mcp_server_t *srv = setup_snippet_server(tmp, sizeof(tmp));
@@ -33568,6 +33663,7 @@ SUITE(mcp) {
     RUN_TEST(tool_ingest_traces_stores_observed_calls);
     RUN_TEST(tool_check_index_coverage_finds_path_beyond_status_cap);
     RUN_TEST(tool_check_index_coverage_reports_truncation_marker_issue963);
+    RUN_TEST(tool_check_index_coverage_summarizes_unresolved_calls_issue3472);
     RUN_TEST(tool_check_index_coverage_reports_paths_scopes_and_ranges);
     RUN_TEST(tool_check_index_coverage_pages_exact_paths_and_restores_raw_diagnostics);
     RUN_TEST(tool_check_index_coverage_preserves_multiple_scope_labels);
