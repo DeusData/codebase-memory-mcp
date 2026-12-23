@@ -1800,6 +1800,25 @@ TEST(json_plus_signed_exponent_parses_issue3235) {
     PASS();
 }
 
+/* #3237: an attribute before a tuple element other than the first, Bevy's
+ * add_systems shape, was an ERROR node. */
+TEST(rust_attribute_on_tuple_element_parses_issue3237) {
+    static const char *const defs[] = {"build", "pair", NULL};
+    const char *src = "fn build(app: &mut App) {\n"
+                      "    app.add_systems(Update, (\n"
+                      "        draw,\n"
+                      "        #[cfg(feature = \"dev\")]\n"
+                      "        debug_overlay,\n"
+                      "        draw_status,\n"
+                      "    ));\n"
+                      "}\n"
+                      "fn pair() -> (u8, u8) {\n"
+                      "    (1, #[allow(unused)] 2)\n"
+                      "}\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_RUST, "src/app.rs", src, defs), 0);
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -3197,6 +3216,7 @@ SUITE(parse_coverage) {
     RUN_TEST(ts_import_type_array_in_type_argument_parses_issue2576);
     RUN_TEST(ts_import_type_array_broken_still_parse_partial_issue2576);
     RUN_TEST(json_plus_signed_exponent_parses_issue3235);
+    RUN_TEST(rust_attribute_on_tuple_element_parses_issue3237);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);

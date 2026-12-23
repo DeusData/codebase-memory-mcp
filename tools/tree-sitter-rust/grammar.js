@@ -1161,12 +1161,15 @@ module.exports = grammar({
       ')',
     ),
 
+    // cbm (#3237, as Kiborgik proposed in #3263): an outer attribute may
+    // stand before every element, not only the first, as in Bevy's
+    // `(draw, #[cfg(feature = "dev")] debug_overlay, draw_status)`.
     tuple_expression: $ => seq(
       '(',
       repeat($.attribute_item),
       seq($._expression, ','),
-      repeat(seq($._expression, ',')),
-      optional($._expression),
+      repeat(seq(repeat($.attribute_item), $._expression, ',')),
+      optional(seq(repeat($.attribute_item), $._expression)),
       ')',
     ),
 

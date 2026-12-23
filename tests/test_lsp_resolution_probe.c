@@ -2025,6 +2025,47 @@ TEST(lrp_ts_import_type_array_keeps_call_issue2576) {
  * reports as parse_partial_count; the edges and nodes are the ones the parse
  * gap lost or could have doubled. */
 
+/* Edges of `type` from a node named `source_name` to a node named
+ * `target_name`; -1 when the store fails. */
+static int lrp_edges_named(cbm_store_t *store, const char *project, const char *type,
+                           const char *source_name, const char *target_name) {
+    cbm_node_t *sources = NULL;
+    cbm_node_t *targets = NULL;
+    int source_count = 0;
+    int target_count = 0;
+    if (!store ||
+        cbm_store_find_nodes_by_name(store, project, source_name, &sources, &source_count) !=
+            CBM_STORE_OK ||
+        cbm_store_find_nodes_by_name(store, project, target_name, &targets, &target_count) !=
+            CBM_STORE_OK) {
+        cbm_store_free_nodes(sources, source_count);
+        cbm_store_free_nodes(targets, target_count);
+        return -1;
+    }
+    int matches = 0;
+    for (int s = 0; s < source_count && matches >= 0; s++) {
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source(store, sources[s].id, &edges, &edge_count) !=
+            CBM_STORE_OK) {
+            matches = -1;
+            break;
+        }
+        for (int e = 0; e < edge_count; e++) {
+            if (!edges[e].type || strcmp(edges[e].type, type) != 0) {
+                continue;
+            }
+            for (int t = 0; t < target_count; t++) {
+                matches += edges[e].target_id == targets[t].id;
+            }
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    cbm_store_free_nodes(sources, source_count);
+    cbm_store_free_nodes(targets, target_count);
+    return matches;
+}
+
 /* #3235: a JSON config with a plus-signed exponent is no longer parse_partial. */
 TEST(lrp_json_plus_signed_exponent_not_partial_issue3235) {
     const LRP_File f[] = {
@@ -2037,6 +2078,47 @@ TEST(lrp_json_plus_signed_exponent_not_partial_issue3235) {
     printf("  [json/3235] parse_partial=%d\n", partial);
     lrp_cleanup(&lp, store);
     ASSERT_EQ(partial, 0);
+    PASS();
+}
+
+/* #3237: Bevy's add_systems tuple with a `#[cfg]` element. Error recovery kept
+ * the names, so build's USAGE edges survived; the file was parse_partial. */
+TEST(lrp_rust_tuple_element_attribute_keeps_references_issue3237) {
+    const LRP_File f[] = {
+        {"src/main.rs", "pub struct App;\n"
+                        "pub struct Update;\n"
+                        "impl App {\n"
+                        "    pub fn add_systems<T>(&mut self, _s: Update, _t: T) -> &mut Self {\n"
+                        "        self\n"
+                        "    }\n"
+                        "}\n"
+                        "fn draw() {}\n"
+                        "fn debug_overlay() {}\n"
+                        "fn draw_status() {}\n"
+                        "fn build(app: &mut App) {\n"
+                        "    app.add_systems(Update, (\n"
+                        "        draw,\n"
+                        "        #[cfg(feature = \"dev\")]\n"
+                        "        debug_overlay,\n"
+                        "        draw_status,\n"
+                        "    ));\n"
+                        "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    int draw = lrp_edges_named(store, lp.project, "USAGE", "build", "draw");
+    int overlay = lrp_edges_named(store, lp.project, "USAGE", "build", "debug_overlay");
+    int status = lrp_edges_named(store, lp.project, "USAGE", "build", "draw_status");
+    printf("  [rust/3237] parse_partial=%d build->draw=%d build->debug_overlay=%d "
+           "build->draw_status=%d\n",
+           partial, draw, overlay, status);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    ASSERT_GTE(draw, 1);
+    ASSERT_GTE(overlay, 1);
+    ASSERT_GTE(status, 1);
     PASS();
 }
 
@@ -2309,6 +2391,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_typeof_import_type_argument_keeps_call_issue3248);
     RUN_TEST(lrp_ts_import_type_array_keeps_call_issue2576);
     RUN_TEST(lrp_json_plus_signed_exponent_not_partial_issue3235);
+    RUN_TEST(lrp_rust_tuple_element_attribute_keeps_references_issue3237);
     RUN_TEST(lrp_tsx_usage_import_type_with_decoy);
     RUN_TEST(lrp_python_usage_instantiation);
     RUN_TEST(lrp_python_subclass_constructor_own_init_only);
