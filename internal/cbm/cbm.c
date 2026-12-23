@@ -2641,6 +2641,137 @@ static void cbm_requalify_result(CBMArena *a, CBMFileResult *r, cbm_requalify_ru
     }
 }
 
+/* Line-scoped body requalify for a superseded raw Function copy of a rescued
+ * class Method (#3498). Unlike cbm_requalify_result, this never renames
+ * definitions (so the rescued class itself or a real same-named free overload
+ * such as `swap(a, b)` keeps its QN) and never rewrites resolved_calls
+ * callee_qn. Positioned records move only inside the rescued method's own line
+ * / byte span; unpositioned records move only when no kept definition still
+ * carries `from`. */
+typedef struct {
+    const char *from;
+    const char *to;
+    uint32_t start_line;
+    uint32_t end_line;
+} cbm_body_move_t;
+
+static void cbm_body_move_push(cbm_body_move_t **moves, int *n, int cap, const char *from,
+                               const char *to, uint32_t start_line, uint32_t end_line) {
+    if (!from || !to || strcmp(from, to) == 0 || *n >= cap || start_line == 0 ||
+        end_line < start_line) {
+        return;
+    }
+    if (!*moves) {
+        *moves = (cbm_body_move_t *)cbm_calloc(CBM_MEM_CLASS_EXTRACT,
+                                               (size_t)cap * sizeof(cbm_body_move_t));
+        if (!*moves) {
+            return;
+        }
+    }
+    (*moves)[(*n)++] = (cbm_body_move_t){from, to, start_line, end_line};
+}
+
+static void cbm_requalify_method_bodies(CBMFileResult *r, const cbm_body_move_t *moves, int n,
+                                        const char *source, int source_len) {
+    if (!r || !moves || n <= 0) {
+        return;
+    }
+    uint32_t nlines = 0;
+    uint32_t *offs = cbm_line_offsets(source, source_len, &nlines);
+    uint32_t src_bytes = source_len > 0 ? (uint32_t)source_len : 0;
+
+    for (int m = 0; m < n; m++) {
+        const cbm_body_move_t *mv = &moves[m];
+        bool from_kept = false;
+        for (int k = 0; k < r->defs.count; k++) {
+            const char *q = r->defs.items[k].qualified_name;
+            if (q && strcmp(q, mv->from) == 0) {
+                from_kept = true;
+                break;
+            }
+        }
+        uint32_t byte_lo = 0;
+        uint32_t byte_hi = 0;
+        bool has_bytes = false;
+        if (offs && mv->start_line >= 1 && mv->start_line <= nlines) {
+            byte_lo = offs[mv->start_line - 1];
+            byte_hi = mv->end_line < nlines ? offs[mv->end_line] : src_bytes;
+            has_bytes = byte_hi > byte_lo;
+        }
+
+        for (int i = 0; i < r->calls.count; i++) {
+            CBMCall *c = &r->calls.items[i];
+            if (c->enclosing_func_qn && strcmp(c->enclosing_func_qn, mv->from) == 0 &&
+                (uint32_t)c->start_line >= mv->start_line &&
+                (uint32_t)c->start_line <= mv->end_line) {
+                c->enclosing_func_qn = mv->to;
+            }
+        }
+        if (has_bytes) {
+            for (int i = 0; i < r->usages.count; i++) {
+                CBMUsage *u = &r->usages.items[i];
+                if (u->enclosing_func_qn && strcmp(u->enclosing_func_qn, mv->from) == 0 &&
+                    u->site_start_byte >= byte_lo && u->site_start_byte < byte_hi) {
+                    u->enclosing_func_qn = mv->to;
+                }
+            }
+            for (int i = 0; i < r->rw.count; i++) {
+                CBMReadWrite *w = &r->rw.items[i];
+                if (w->enclosing_func_qn && strcmp(w->enclosing_func_qn, mv->from) == 0 &&
+                    w->site_start_byte >= byte_lo && w->site_start_byte < byte_hi) {
+                    w->enclosing_func_qn = mv->to;
+                }
+            }
+            for (int i = 0; i < r->resolved_calls.count; i++) {
+                CBMResolvedCall *c = &r->resolved_calls.items[i];
+                if (c->caller_qn && strcmp(c->caller_qn, mv->from) == 0 &&
+                    c->site_start_byte >= byte_lo && c->site_start_byte < byte_hi) {
+                    c->caller_qn = mv->to;
+                }
+            }
+        }
+        if (!from_kept) {
+            for (int i = 0; i < r->throws.count; i++) {
+                CBMThrow *t = &r->throws.items[i];
+                if (t->enclosing_func_qn && strcmp(t->enclosing_func_qn, mv->from) == 0) {
+                    t->enclosing_func_qn = mv->to;
+                }
+            }
+            for (int i = 0; i < r->type_refs.count; i++) {
+                CBMTypeRef *t = &r->type_refs.items[i];
+                if (t->enclosing_func_qn && strcmp(t->enclosing_func_qn, mv->from) == 0) {
+                    t->enclosing_func_qn = mv->to;
+                }
+            }
+            for (int i = 0; i < r->env_accesses.count; i++) {
+                CBMEnvAccess *e = &r->env_accesses.items[i];
+                if (e->enclosing_func_qn && strcmp(e->enclosing_func_qn, mv->from) == 0) {
+                    e->enclosing_func_qn = mv->to;
+                }
+            }
+            for (int i = 0; i < r->type_assigns.count; i++) {
+                CBMTypeAssign *t = &r->type_assigns.items[i];
+                if (t->enclosing_func_qn && strcmp(t->enclosing_func_qn, mv->from) == 0) {
+                    t->enclosing_func_qn = mv->to;
+                }
+            }
+            for (int i = 0; i < r->string_refs.count; i++) {
+                CBMStringRef *s = &r->string_refs.items[i];
+                if (s->enclosing_func_qn && strcmp(s->enclosing_func_qn, mv->from) == 0) {
+                    s->enclosing_func_qn = mv->to;
+                }
+            }
+            for (int i = 0; i < r->channels.count; i++) {
+                CBMChannel *c = &r->channels.items[i];
+                if (c->enclosing_func_qn && strcmp(c->enclosing_func_qn, mv->from) == 0) {
+                    c->enclosing_func_qn = mv->to;
+                }
+            }
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_EXTRACT, offs);
+}
+
 static void cbm_subtract_recovered_regions(cbm_error_regions_t *regs, const CBMDefArray *defs,
                                            const char *src, int src_len) {
     if (regs->count <= 0) {
@@ -4638,17 +4769,23 @@ static CBMFileResult *extract_file_ex_body(
                      * the broken function_definition shape; the expanded tree
                      * yields a proper type def). Superseded raw defs are
                      * dropped so the corrected definition is not shadowed by
-                     * the qualified-name dedup. With no candidates the block
-                     * reduces to the original #961 behavior. */
+                     * the qualified-name dedup. For C++/CUDA files, superseded
+                     * tracking and nested method rescue also run without
+                     * export-macro candidates so a class broken by an `#if`
+                     * macro recovers its Class and Methods (#3498). Plain C
+                     * files with no export-macro candidates keep the original
+                     * #961 behavior. */
                     if (ts_node_has_error(root) || export_cand_count > 0) {
                         cbm_error_regions_t raw_regs = {{0}, {0}, 0, 0};
                         cbm_collect_error_regions(root, &raw_regs, source, source_len);
                         if (raw_regs.count > 0 || export_cand_count > 0) {
+                            bool cpp_class_rescue =
+                                (language == CBM_LANG_CPP || language == CBM_LANG_CUDA);
                             int defs_before = result->defs.count;
                             cbm_extract_definitions(&pp_ctx);
                             int w = defs_before;
                             char *superseded = NULL;
-                            if (defs_before > 0) {
+                            if ((export_cand_count > 0 || cpp_class_rescue) && defs_before > 0) {
                                 superseded =
                                     (char *)cbm_calloc(CBM_MEM_CLASS_EXTRACT, (size_t)defs_before);
                             }
@@ -4675,6 +4812,8 @@ static CBMFileResult *extract_file_ex_body(
                              * most (cbm_requalify_push allocates on use). */
                             cbm_requalify_rule_t *requalify = NULL;
                             int requalify_count = 0;
+                            cbm_body_move_t *body_moves = NULL;
+                            int body_move_count = 0;
                             /* #1989: spans of defs already adopted from the
                              * expanded tree. A def nested inside one of these
                              * (an inline method of a rescued class) was dropped
@@ -4746,13 +4885,13 @@ static CBMFileResult *extract_file_ex_body(
                                         }
                                     }
                                     /* Nested rescue (#1989/#3498): a def nested inside
-                                     * an already-adopted def's span — an inline method
+                                     * an already-adopted def's span -- an inline method
                                      * of a rescued class, dropped or misparsed as a
                                      * free function when the raw pass lost the class.
-                                     * Runs even without export-macro candidates so
-                                     * error-region class rescues recover their methods
-                                     * too. Validation gates still run below. */
-                                    if (!adopt && rescued_count > 0) {
+                                     * Runs for export-macro rescues and C++/CUDA class
+                                     * rescues; plain C without candidates keeps #961. */
+                                    if (!adopt && (export_cand_count > 0 || cpp_class_rescue) &&
+                                        rescued_count > 0) {
                                         for (int k = 0; k < rescued_count && !adopt; k++) {
                                             if (d->start_line >= rescued_spans[k].start &&
                                                 d->end_line <= rescued_spans[k].end) {
@@ -4772,8 +4911,7 @@ static CBMFileResult *extract_file_ex_body(
                                                                   d->end_line, d->name)))) {
                                     adopt = false;
                                 }
-                                int qn_supersede_j = -1;
-                                int method_supersede_j = -1;
+                                bool qn_supersede_any = false;
                                 bool inside_rescued_type = false;
                                 uint32_t rescued_type_start = 0;
                                 if (adopt && d->label && strcmp(d->label, "Method") == 0) {
@@ -4796,10 +4934,10 @@ static CBMFileResult *extract_file_ex_body(
                                     if (q && d->qualified_name &&
                                         strcmp(q, d->qualified_name) == 0) {
                                         /* #1989/#3498: a raw def holding the same QN is
-                                         * usually a reject — unless it is a non-type raw
+                                         * usually a reject -- unless it is a non-type raw
                                          * artifact inside this rescued type's lines (e.g.
                                          * `class MOD_API FCalc` parsed as Function FCalc,
-                                         * or a constructor emitted as a free Function when
+                                         * or constructors emitted as free Functions when
                                          * an `#if` macro broke the enclosing class). */
                                         if (d->label && cbm_def_label_is_type(d->label) &&
                                             r->label && r->name && d->name &&
@@ -4807,24 +4945,10 @@ static CBMFileResult *extract_file_ex_body(
                                             !cbm_def_label_is_type(r->label) &&
                                             r->start_line >= d->start_line &&
                                             r->end_line <= d->end_line && superseded) {
-                                            qn_supersede_j = j;
+                                            qn_supersede_any = true;
                                             continue;
                                         }
                                         adopt = false;
-                                    }
-                                    /* #3498: a method inside a rescued class whose raw
-                                     * copy fell out as a free Function ending on the
-                                     * same line inside the class (its start line may
-                                     * have swallowed the broken class's template head). */
-                                    if (adopt && inside_rescued_type && method_supersede_j < 0 &&
-                                        superseded && r->label &&
-                                        strcmp(r->label, "Function") == 0 && r->name && d->name &&
-                                        strcmp(r->name, d->name) == 0 &&
-                                        r->start_line >= rescued_type_start &&
-                                        r->start_line <= d->start_line &&
-                                        r->end_line == d->end_line) {
-                                        method_supersede_j = j;
-                                        continue;
                                     }
                                     /* Same site, different QN: one definition the
                                      * two parses scoped differently. The raw copy
@@ -4850,17 +4974,47 @@ static CBMFileResult *extract_file_ex_body(
                                         superseded) {
                                         superseded[supersede_j] = 1;
                                     }
-                                    if (qn_supersede_j >= 0 && qn_supersede_j < defs_before &&
-                                        superseded) {
-                                        superseded[qn_supersede_j] = 1;
+                                    /* Mark every same-QN raw non-type artifact inside the
+                                     * rescued type's span (e.g. multiple misparsed ctors). */
+                                    if (qn_supersede_any && superseded) {
+                                        for (int j = 0; j < defs_before; j++) {
+                                            CBMDefinition *r = &result->defs.items[j];
+                                            if (r->qualified_name && d->qualified_name &&
+                                                strcmp(r->qualified_name, d->qualified_name) == 0 &&
+                                                r->label && r->name && d->name &&
+                                                strcmp(r->name, d->name) == 0 &&
+                                                !cbm_def_label_is_type(r->label) &&
+                                                r->start_line >= d->start_line &&
+                                                r->end_line <= d->end_line) {
+                                                superseded[j] = 1;
+                                            }
+                                        }
                                     }
-                                    if (method_supersede_j >= 0 &&
-                                        method_supersede_j < defs_before && superseded) {
-                                        superseded[method_supersede_j] = 1;
-                                        cbm_requalify_push(
-                                            &requalify, &requalify_count, pp_count,
-                                            result->defs.items[method_supersede_j].qualified_name,
-                                            d->qualified_name, false);
+                                    /* #3498: supersede any raw free Function copy of a
+                                     * rescued Method ending on the same line inside the
+                                     * rescued class, and move only items inside this
+                                     * method's own line/byte span (never renaming the
+                                     * class or a same-named free overload). */
+                                    if (inside_rescued_type && superseded && d->name) {
+                                        const char *moved_from = NULL;
+                                        for (int j = 0; j < defs_before; j++) {
+                                            CBMDefinition *r = &result->defs.items[j];
+                                            if (r->label && strcmp(r->label, "Function") == 0 &&
+                                                r->name && strcmp(r->name, d->name) == 0 &&
+                                                r->start_line >= rescued_type_start &&
+                                                r->start_line <= d->start_line &&
+                                                r->end_line == d->end_line) {
+                                                superseded[j] = 1;
+                                                if (!moved_from && r->qualified_name) {
+                                                    moved_from = r->qualified_name;
+                                                }
+                                            }
+                                        }
+                                        if (moved_from) {
+                                            cbm_body_move_push(
+                                                &body_moves, &body_move_count, pp_count, moved_from,
+                                                d->qualified_name, d->start_line, d->end_line);
+                                        }
                                     }
                                     /* The flat copy replaces its mis-nested raw
                                      * twin; what sat under the twin's QN moves
@@ -4934,8 +5088,13 @@ static CBMFileResult *extract_file_ex_body(
                             if (requalify_count > 0) {
                                 cbm_requalify_result(a, result, requalify, requalify_count);
                             }
+                            if (body_move_count > 0) {
+                                cbm_requalify_method_bodies(result, body_moves, body_move_count,
+                                                            source, source_len);
+                            }
                             cbm_free(CBM_MEM_CLASS_EXTRACT, misnested);
                             cbm_free(CBM_MEM_CLASS_EXTRACT, requalify);
+                            cbm_free(CBM_MEM_CLASS_EXTRACT, body_moves);
                             cbm_free(CBM_MEM_CLASS_EXTRACT, pp_state);
                         }
                     }
