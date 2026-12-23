@@ -10091,7 +10091,6 @@ TEST(index_attempt_record_rejects_stale_transition_and_recovers_abandoned_job) {
     PASS();
 }
 
-<<<<<<< 49fd66183a15995d7f04d0c48dc26d139d7e3488
 /* A rebuild that dies on a resource limit leaves the previously published
  * graph in service. The next graph answer says that attempt failed. It does
  * not claim the graph is stale: a failed rebuild may still match the tree. */
@@ -10202,8 +10201,6 @@ TEST(last_index_attempt_failed_reaches_graph_answers) {
     PASS();
 }
 
-=======
->>>>>>> refs/prq/1727-final
 /* Read the attempt record of `project` as index_status shows it; caller frees. */
 static char *attempt_status_json(const char *project) {
     yyjson_mut_doc *document = yyjson_mut_doc_new(NULL);
@@ -33596,10 +33593,7 @@ SUITE(mcp) {
     RUN_TEST(tool_index_status_freshness_status_unavailable_non_git);
     RUN_TEST(tool_index_status_freshness_sample_cap_truncates);
     RUN_TEST(index_attempt_record_rejects_stale_transition_and_recovers_abandoned_job);
-<<<<<<< 49fd66183a15995d7f04d0c48dc26d139d7e3488
     RUN_TEST(last_index_attempt_failed_reaches_graph_answers);
-=======
->>>>>>> refs/prq/1727-final
     RUN_TEST(index_attempt_watcher_mark_on_finished_attempt_carries_forward);
     RUN_TEST(index_attempt_record_reads_back_under_non_ascii_cache_path);
     RUN_TEST(index_attempt_record_only_known_words_reach_answers);
