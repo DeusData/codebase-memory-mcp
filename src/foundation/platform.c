@@ -730,6 +730,45 @@ const char *cbm_resolve_cache_dir(void) {
     return buf;
 }
 
+const char *cbm_tmpdir(void) {
+    static CBM_TLS char buf[CBM_SZ_4K];
+    static const char missing[] = "\x1f"
+                                  "CBM_TMPDIR_MISSING"
+                                  "\x1f";
+#ifdef _WIN32
+    const char *configured = cbm_safe_getenv("TEMP", buf, sizeof(buf), missing);
+    if (configured && strcmp(configured, missing) != 0 && configured[0] != '\0') {
+        return buf;
+    }
+    configured = cbm_safe_getenv("TMP", buf, sizeof(buf), missing);
+    if (configured && strcmp(configured, missing) != 0 && configured[0] != '\0') {
+        return buf;
+    }
+    return ".";
+#else
+    const char *configured = cbm_safe_getenv("TMPDIR", buf, sizeof(buf), missing);
+    if (!configured || strcmp(configured, missing) == 0 || configured[0] != '/') {
+        return "/tmp";
+    }
+    size_t len = strlen(buf);
+    while (len > 1 && buf[len - 1] == '/') {
+        buf[--len] = '\0';
+    }
+    if (!cbm_is_dir(buf)) {
+        return "/tmp";
+    }
+    return buf;
+#endif
+}
+
+const char *cbm_shared_tmpdir(void) {
+#ifdef _WIN32
+    return cbm_tmpdir();
+#else
+    return "/tmp";
+#endif
+}
+
 static bool g_cache_dir_read_only = false;
 
 void cbm_set_cache_dir_read_only(bool read_only) {

@@ -1576,7 +1576,7 @@ cbm_store_t *cbm_store_open(const char *project) {
     }
     const char *cdir = cbm_resolve_cache_dir();
     if (!cdir) {
-        cdir = cbm_tmpdir();
+        cdir = cbm_shared_tmpdir();
     }
     char path[CBM_SZ_1K];
     snprintf(path, sizeof(path), "%s/%s.db", cdir, project);
