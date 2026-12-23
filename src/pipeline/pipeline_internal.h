@@ -333,6 +333,10 @@ cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, con
 /* The caller's own class from its enclosing QN (see
  * cbm_vb_receiver_owns_candidate). Writes it into `out` (empty when none). */
 void cbm_vb_caller_class(const char *enclosing_func_qn, char *out, size_t cap);
+/* The member of the caller's own class a self-rooted VB.NET call (`Me.X()`,
+ * `MyClass.X()`) names, or NULL. Shared by both call resolvers. */
+const cbm_gbuf_node_t *cbm_vb_self_member(const cbm_gbuf_t *gb, const char *module_qn,
+                                          const char *enclosing_func_qn, const char *callee_name);
 /* The registry step of BOTH call resolvers once the LSP has not answered:
  * for VB6, the member of the caller's own class first (`scope_qn` names the
  * class); for Python, the def or class `callee_name` binds in the nearest def

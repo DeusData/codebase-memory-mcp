@@ -7766,6 +7766,31 @@ void cbm_vb_caller_class(const char *enclosing_func_qn, char *out, size_t cap) {
     out[len] = '\0';
 }
 
+/* <module>.<Class>.<member> for a self-rooted VB.NET call. An index.vb names
+ * its classes and members without the `index` stem its module QN keeps
+ * (lang_scope_len): the whole module QN is tried first, as the same-module
+ * step does, then that scope. */
+const cbm_gbuf_node_t *cbm_vb_self_member(const cbm_gbuf_t *gb, const char *module_qn,
+                                          const char *enclosing_func_qn, const char *callee_name) {
+    char caller_class[CBM_SZ_256];
+    cbm_vb_caller_class(enclosing_func_qn, caller_class, sizeof(caller_class));
+    if (!gb || !module_qn || !callee_name || !caller_class[0]) {
+        return NULL;
+    }
+    const char *leaf = strrchr(callee_name, '.');
+    leaf = leaf ? leaf + SKIP_ONE : callee_name;
+    size_t whole = strlen(module_qn);
+    size_t scope = lang_scope_len(module_qn, CBM_LANG_VISUALBASIC);
+    char self_qn[CBM_SZ_512];
+    snprintf(self_qn, sizeof(self_qn), "%s.%s.%s", module_qn, caller_class, leaf);
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, self_qn);
+    if (!node && scope > 0 && scope < whole) {
+        snprintf(self_qn, sizeof(self_qn), "%.*s.%s.%s", (int)scope, module_qn, caller_class, leaf);
+        node = cbm_gbuf_find_by_qn(gb, self_qn);
+    }
+    return node;
+}
+
 /* ── Class-qualified route handlers (PHP, #1146) ─────────────────── */
 
 /* Method QNs are path-based: <project>.<dirs>.<file stem>.<Class>.<method>.

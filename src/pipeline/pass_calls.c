@@ -1216,19 +1216,11 @@ static cbm_resolution_t calls_registry_resolution(
                  * class when it declares one (R2); a weak short-name pick
                  * onto anything else (an unrelated Field/Const) is refused. */
                 bool self_bound = false;
-                char caller_class[CBM_SZ_256];
-                cbm_vb_caller_class(call->enclosing_func_qn, caller_class, sizeof(caller_class));
-                if (caller_class[0] && module_qn) {
-                    const char *leaf = strrchr(call->callee_name, '.');
-                    leaf = leaf ? leaf + SKIP_ONE : call->callee_name;
-                    char self_qn[CBM_SZ_512];
-                    snprintf(self_qn, sizeof(self_qn), "%s.%s.%s", module_qn, caller_class, leaf);
-                    const cbm_gbuf_node_t *self_node = cbm_gbuf_find_by_qn(ctx->gbuf, self_qn);
-                    if (self_node) {
-                        res = (cbm_resolution_t){self_node->qualified_name, "vb_self_member", 0.90,
-                                                 1};
-                        self_bound = true;
-                    }
+                const cbm_gbuf_node_t *self_node = cbm_vb_self_member(
+                    ctx->gbuf, module_qn, call->enclosing_func_qn, call->callee_name);
+                if (self_node) {
+                    res = (cbm_resolution_t){self_node->qualified_name, "vb_self_member", 0.90, 1};
+                    self_bound = true;
                 }
                 if (!self_bound && cbm_suppress_weak_member_match(true, true, res.strategy)) {
                     res = (cbm_resolution_t){0};

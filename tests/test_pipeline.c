@@ -17572,6 +17572,52 @@ TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel) {
     PASS();
 }
 
+/* `Me.Ping()` in an index.vb: the file's class and members are named without
+ * the `index` stem its module QN keeps (app.Index.Ping under the module
+ * app.index), so the own-class step looked under the module, missed them, and
+ * the weak name-only pick it then refuses left the call without an edge.
+ * Controls: the same call in a plain file, and its class's namesake Ping,
+ * which the index file's call never reaches. */
+static int vb_assert_index_self_member(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_ixself_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "app/index.vb",
+                    "Public Class Index\n    Public Sub Ping()\n    End Sub\n"
+                    "    Public Sub Go()\n        Me.Ping()\n    End Sub\nEnd Class\n");
+    write_temp_file(tmp, "app/Peer.vb",
+                    "Public Class Peer\n    Public Sub Ping()\n    End Sub\n"
+                    "    Public Sub Pong()\n        Me.Ping()\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    int own = count_calls_with(s, project, ".app.Index.Go", ".app.Index.Ping", "vb_self_member");
+    int other = count_calls_with(s, project, ".app.Index.Go", ".Peer.Ping", NULL);
+    int peer = count_calls_with(s, project, ".Peer.Pong", ".Peer.Ping", "vb_self_member");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(own, 1);   /* the index file's own class */
+    ASSERT_EQ(other, 0); /* never the other class's Ping */
+    ASSERT_EQ(peer, 1);  /* control: a plain file */
+    return 0;
+}
+
+TEST(pipeline_vb_index_file_self_call_binds_own_member) {
+    ASSERT_EQ(vb_assert_index_self_member(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_index_file_self_call_binds_own_member_parallel) {
+    ASSERT_EQ(vb_assert_index_self_member(true), 0);
+    PASS();
+}
+
 
 static int vb_assert_me_chain_refuses_name_guess(bool parallel) {
     char tmp[256];
@@ -52553,6 +52599,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner);
     RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member);
     RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel);
+    RUN_TEST(pipeline_vb_index_file_self_call_binds_own_member);
+    RUN_TEST(pipeline_vb_index_file_self_call_binds_own_member_parallel);
     RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner);
     RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner_parallel);
     RUN_TEST(pipeline_vb_external_receiver_refuses_weak_pick);
