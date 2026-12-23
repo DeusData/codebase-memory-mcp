@@ -6335,6 +6335,12 @@ TEST(pipeline_cpp_out_of_line_method_outside_header_folder_filter_issue3476) {
     defs[3].receiver_type = "proj.parser.parser.db.Lexer";
     defs[3].def_module_qn = "proj.parser.parser";
 
+    CBMArena prep_arena;
+    cbm_arena_init(&prep_arena);
+    cbm_pxc_prepare_subset_defs(&prep_arena, defs, 4);
+    ASSERT_STR_EQ(defs[2].cpp_decl_owner_qn, "proj.include.db.parser.db.Parser");
+    ASSERT_STR_EQ(defs[3].cpp_decl_owner_qn, "proj.include.db.parser.db.Lexer");
+
     CBMModuleDefIndex *idx = cbm_pxc_build_module_def_index(defs, 4);
     ASSERT_NOT_NULL(idx);
     const char *imps[] = {"proj.include.db.parser"};
@@ -6374,9 +6380,241 @@ TEST(pipeline_cpp_out_of_line_method_outside_header_folder_filter_issue3476) {
     cbm_arena_destroy(&arena);
     cbm_free(CBM_MEM_CLASS_EXTRACT, filtered);
     cbm_pxc_free_module_def_index(idx);
+    cbm_arena_destroy(&prep_arena);
 
     ASSERT_TRUE(hit_parser);
     ASSERT_FALSE(hit_lexer);
+
+    /* Guardrails (#3476 review):
+     *  - two defining modules for the same class/method get no alias;
+     *  - a namespace name (`util::Log`) is not aliased onto `class util`;
+     *  - an inline header overload (`Box::size`) is not shadowed by an
+     *    out-of-line overload alias. */
+    CBMLSPDef guard_defs[9];
+    memset(guard_defs, 0, sizeof(guard_defs));
+    guard_defs[0] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Class",
+                                .short_name = "Socket",
+                                .qualified_name = "p.inc.net.socket.net.Socket",
+                                .def_module_qn = "p.inc.net.socket"};
+    guard_defs[1] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Method",
+                                .short_name = "Open",
+                                .qualified_name = "p.src.posix.socket_posix.net.Socket.Open",
+                                .receiver_type = "p.src.posix.socket_posix.net.Socket",
+                                .def_module_qn = "p.src.posix.socket_posix"};
+    guard_defs[2] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Method",
+                                .short_name = "Open",
+                                .qualified_name = "p.src.win.socket_win.net.Socket.Open",
+                                .receiver_type = "p.src.win.socket_win.net.Socket",
+                                .def_module_qn = "p.src.win.socket_win"};
+    guard_defs[3] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Function",
+                                .short_name = "Helper",
+                                .qualified_name = "p.ns.util.Helper",
+                                .def_module_qn = "p.ns"};
+    guard_defs[4] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Class",
+                                .short_name = "util",
+                                .qualified_name = "p.other.util",
+                                .def_module_qn = "p.other"};
+    guard_defs[5] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Method",
+                                .short_name = "Log",
+                                .qualified_name = "p.log.util.Log",
+                                .receiver_type = "p.log.util",
+                                .def_module_qn = "p.log"};
+    guard_defs[6] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Class",
+                                .short_name = "Box",
+                                .qualified_name = "p.inc.box.Box",
+                                .def_module_qn = "p.inc.box"};
+    guard_defs[7] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Method",
+                                .short_name = "size",
+                                .qualified_name = "p.inc.box.Box.size",
+                                .receiver_type = "p.inc.box.Box",
+                                .def_module_qn = "p.inc.box"};
+    guard_defs[8] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Method",
+                                .short_name = "size",
+                                .qualified_name = "p.src.box.Box.size",
+                                .receiver_type = "p.src.box.Box",
+                                .def_module_qn = "p.src.box"};
+
+    cbm_c_resolve_out_of_line_methods(guard_defs, 9);
+    ASSERT_NULL(guard_defs[1].cpp_decl_owner_qn);
+    ASSERT_NULL(guard_defs[2].cpp_decl_owner_qn);
+    ASSERT_NULL(guard_defs[5].cpp_decl_owner_qn);
+    ASSERT_STR_EQ(guard_defs[8].cpp_decl_owner_qn, "p.inc.box.Box");
+
+    CBMArena reg_arena;
+    cbm_arena_init(&reg_arena);
+    CBMTypeRegistry *reg = cbm_c_build_cross_registry(&reg_arena, guard_defs, 9);
+    ASSERT_NOT_NULL(reg);
+    const CBMRegisteredFunc *sz = cbm_registry_lookup_method(reg, "p.inc.box.Box", "size");
+    ASSERT_NOT_NULL(sz);
+    ASSERT_STR_EQ(sz->qualified_name, "p.inc.box.Box.size");
+    cbm_arena_destroy(&reg_arena);
+    PASS();
+}
+
+/* Same-named classes in two folders and single-file incremental caller updates
+ * must agree with a full index (#3476 review):
+ *  - `tools/a/main.cpp` and `tools/b/main.cpp` each define `Config::Load()`;
+ *    editing `tools/a/main.cpp` (per-file incremental route) must keep
+ *    `c.Load()` bound to `tools/a`, never `tools/b`.
+ *  - Editing only `main/verify.cpp` (per-file incremental route) must keep
+ *    `parser.ParseQuery()` bound to `Parser::ParseQuery`, never `Lexer`. */
+TEST(pipeline_cpp_out_of_line_incremental_and_same_named_class_parity_issue3476) {
+    char tmp_a[256];
+    char tmp_b[256];
+    char db_tmp[256];
+    snprintf(tmp_a, sizeof(tmp_a), "%s/cbm_cpp_3476_tools_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp_a)) {
+        FAIL("tmpdir a");
+    }
+    snprintf(tmp_b, sizeof(tmp_b), "%s/cbm_cpp_3476_incr_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp_b)) {
+        th_rmtree(tmp_a);
+        FAIL("tmpdir b");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_cpp_3476_idb_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp_a);
+        th_rmtree(tmp_b);
+        FAIL("db tmpdir");
+    }
+
+    write_temp_file(tmp_a, "tools/a/main.cpp",
+                    "class Config { public: int Load() { return 1; } };\n"
+                    "int main() { Config c; return c.Load(); }\n");
+    write_temp_file(tmp_a, "tools/b/main.cpp",
+                    "class Config { public: int Load() { return 2; } };\n"
+                    "int main() { Config c; return c.Load(); }\n");
+    char db_a[512];
+    snprintf(db_a, sizeof(db_a), "%s/tools.db", db_tmp);
+    char tool_a_path[512];
+    snprintf(tool_a_path, sizeof(tool_a_path), "%s/tools/a/main.cpp", tmp_a);
+
+    bool a_full_hits_a = false;
+    bool a_full_hits_b = false;
+    bool a_incr_hits_a = false;
+    bool a_incr_hits_b = false;
+    int a_route = -1;
+
+    for (int run = 0; run < 2; run++) {
+        if (run == 1) {
+            ASSERT_EQ(th_append_file(tool_a_path, "// edit\n"), 0);
+        }
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp_a, db_a, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+        if (run == 1) {
+            a_route = (int)cbm_pipeline_incremental_test_last_route();
+        }
+#endif
+        cbm_pipeline_free(p);
+        cbm_store_t *st = cbm_store_open_path(db_a);
+        ASSERT_NOT_NULL(st);
+        char *proj = cbm_project_name_from_path(tmp_a);
+        cbm_node_t *ns = NULL;
+        int nc = 0;
+        if (cbm_store_find_nodes_by_name(st, proj, "main", &ns, &nc) == CBM_STORE_OK) {
+            for (int i = 0; i < nc; i++) {
+                if (!ns[i].file_path || !strstr(ns[i].file_path, "tools/a/main.cpp")) {
+                    continue;
+                }
+                cbm_edge_t *es = NULL;
+                int ec = 0;
+                if (cbm_store_find_edges_by_source_type(st, ns[i].id, "CALLS", &es, &ec) ==
+                    CBM_STORE_OK) {
+                    for (int k = 0; k < ec; k++) {
+                        cbm_node_t tgt;
+                        if (cbm_store_find_node_by_id(st, es[k].target_id, &tgt) == CBM_STORE_OK) {
+                            if (tgt.qualified_name) {
+                                if (strstr(tgt.qualified_name, "tools.a.main.Config.Load")) {
+                                    if (run == 0) {
+                                        a_full_hits_a = true;
+                                    } else {
+                                        a_incr_hits_a = true;
+                                    }
+                                }
+                                if (strstr(tgt.qualified_name, "tools.b.main.Config.Load")) {
+                                    if (run == 0) {
+                                        a_full_hits_b = true;
+                                    } else {
+                                        a_incr_hits_b = true;
+                                    }
+                                }
+                            }
+                            cbm_node_free_fields(&tgt);
+                        }
+                    }
+                    cbm_store_free_edges(es, ec);
+                }
+            }
+            cbm_store_free_nodes(ns, nc);
+        }
+        free(proj);
+        cbm_store_close(st);
+    }
+
+    write_temp_file(tmp_b, "include/db/parser.hpp",
+                    "namespace db {\n"
+                    "struct Parser { Parser(int a, int b) {} void ParseQuery(); };\n"
+                    "struct Lexer { void ParseQuery(); };\n"
+                    "}\n");
+    write_temp_file(tmp_b, "parser/parser.cpp",
+                    "#include \"../include/db/parser.hpp\"\n"
+                    "namespace db {\n"
+                    "void Parser::ParseQuery() {}\n"
+                    "void Lexer::ParseQuery() {}\n"
+                    "}\n");
+    write_temp_file(tmp_b, "include/db/verify.hpp",
+                    "namespace db { struct Verifier { void Run(); }; }\n");
+    write_temp_file(tmp_b, "main/verify.cpp",
+                    "#include \"../include/db/parser.hpp\"\n"
+                    "#include \"../include/db/verify.hpp\"\n"
+                    "namespace db {\n"
+                    "void Verifier::Run() { Parser parser(1, 2); parser.ParseQuery(); }\n"
+                    "}\n");
+    char db_b[512];
+    snprintf(db_b, sizeof(db_b), "%s/verify.db", db_tmp);
+    char verify_path[512];
+    snprintf(verify_path, sizeof(verify_path), "%s/main/verify.cpp", tmp_b);
+
+    CppOutOfLineObservation full_obs = observe_cpp_out_of_line(tmp_b, db_b);
+    ASSERT_EQ(th_append_file(verify_path, "// edit\n"), 0);
+    CppOutOfLineObservation incr_obs = observe_cpp_out_of_line(tmp_b, db_b);
+    int b_route = -1;
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    b_route = (int)cbm_pipeline_incremental_test_last_route();
+#endif
+
+    th_rmtree(tmp_a);
+    th_rmtree(tmp_b);
+    th_rmtree(db_tmp);
+
+    ASSERT_TRUE(a_full_hits_a);
+    ASSERT_FALSE(a_full_hits_b);
+    ASSERT_TRUE(a_incr_hits_a);
+    ASSERT_FALSE(a_incr_hits_b);
+    ASSERT_EQ(full_obs.run_rc, 0);
+    ASSERT_TRUE(full_obs.run_calls_parser);
+    ASSERT_FALSE(full_obs.run_calls_lexer);
+    ASSERT_EQ(incr_obs.run_rc, 0);
+    ASSERT_TRUE(incr_obs.run_calls_parser);
+    ASSERT_FALSE(incr_obs.run_calls_lexer);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    ASSERT_EQ(a_route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(b_route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+#else
+    (void)a_route;
+    (void)b_route;
+#endif
     PASS();
 }
 
@@ -53385,6 +53623,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_env_access_configures_sequential_parallel_parity);
     RUN_TEST(pipeline_cpp_out_of_line_method_outside_header_folder_filter_issue3476);
     RUN_TEST(pipeline_cpp_out_of_line_method_outside_header_folder_seq_par_issue3476);
+    RUN_TEST(pipeline_cpp_out_of_line_incremental_and_same_named_class_parity_issue3476);
     RUN_TEST(pipeline_call_reference_sequential_parallel_edge_set_parity);
     RUN_TEST(pipeline_complexity_props_independent_of_worker_order);
     RUN_TEST(pipeline_incremental_cross_file_call_reference_matches_fresh_full);
