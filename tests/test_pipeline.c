@@ -6288,7 +6288,7 @@ static CppOutOfLineObservation observe_cpp_out_of_line(const char *repo_dir, con
         return obs;
     }
     obs.store_opened = true;
-    const char *proj = cbm_project_name_from_path(repo_dir);
+    char *proj = cbm_project_name_from_path(repo_dir);
     obs.run_calls_parser = store_caller_hits_qn_substr(st, proj, "Run", "db.Parser.ParseQuery");
     obs.run_calls_lexer = store_caller_hits_qn_substr(st, proj, "Run", "db.Lexer.ParseQuery");
     obs.field_calls_parser =
@@ -6297,6 +6297,7 @@ static CppOutOfLineObservation observe_cpp_out_of_line(const char *repo_dir, con
         store_caller_hits_qn_substr(st, proj, "RunDerived", "db.Parser.ParseQuery");
     obs.self_calls_parser =
         store_caller_hits_qn_substr(st, proj, "RunSelf", "db.Parser.ParseQuery");
+    free(proj);
     cbm_store_close(st);
     return obs;
 }
