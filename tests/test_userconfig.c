@@ -55,6 +55,66 @@ TEST(userconfig_project_basic) {
     PASS();
 }
 
+/* `vb` and `visualbasic` name VB.NET (VB6 keeps its own name), as do the
+ * language's own spellings; names match regardless of case. */
+TEST(userconfig_visualbasic_aliases) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s/uctest_vb_aliases", cbm_tmpdir());
+    cbm_mkdir_p(dir, 0755);
+
+    char proj[512];
+    snprintf(proj, sizeof(proj), "%s/.codebase-memory.json", dir);
+    ASSERT_EQ(write_json(proj, "{\"extra_extensions\":{\".vbx1\":\"vb\",\".vbx2\":\"visualbasic\","
+                               "\".vbx3\":\"VB.NET\",\".vbx4\":\"vbnet\"}}"),
+              0);
+
+    cbm_userconfig_t *cfg = cbm_userconfig_load(dir);
+    ASSERT_NOT_NULL(cfg);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx1"), CBM_LANG_VISUALBASIC);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx2"), CBM_LANG_VISUALBASIC);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx3"), CBM_LANG_VISUALBASIC);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx4"), CBM_LANG_VISUALBASIC);
+
+    cbm_userconfig_free(cfg);
+    remove(proj);
+    PASS();
+}
+
+/* `vb6` and `vba` name Visual Basic 6 / VBA. An extension a user maps to it,
+ * .bas included, keeps it without the header markers the built-in
+ * .bas/.ctl/.dsr/.pag names need: the mapping is the evidence. */
+TEST(userconfig_vb6_aliases) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s/uctest_vb6_aliases", cbm_tmpdir());
+    cbm_mkdir_p(dir, 0755);
+
+    char proj[512];
+    snprintf(proj, sizeof(proj), "%s/.codebase-memory.json", dir);
+    ASSERT_EQ(write_json(proj, "{\"extra_extensions\":{\".v6a\":\"vb6\",\".v6b\":\"VBA\","
+                               "\".bas\":\"vba\"}}"),
+              0);
+
+    cbm_userconfig_t *cfg = cbm_userconfig_load(dir);
+    ASSERT_NOT_NULL(cfg);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".v6a"), CBM_LANG_VB6);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".v6b"), CBM_LANG_VB6);
+    static const char body[] = "Public Sub Go()\nEnd Sub\n";
+    ASSERT_EQ(cbm_language_classify_with(cfg, "Tools.v6a", (const unsigned char *)body,
+                                         sizeof(body) - 1, false, true),
+              CBM_LANG_VB6);
+    ASSERT_EQ(cbm_language_classify_with(cfg, "Plain.bas", (const unsigned char *)body,
+                                         sizeof(body) - 1, false, true),
+              CBM_LANG_VB6);
+    /* without the mapping the same file names no VB6 evidence */
+    ASSERT_EQ(cbm_language_classify_with(NULL, "Plain.bas", (const unsigned char *)body,
+                                         sizeof(body) - 1, false, true),
+              CBM_LANG_COUNT);
+
+    cbm_userconfig_free(cfg);
+    remove(proj);
+    PASS();
+}
+
 /* ── Tests: global config ────────────────────────────────────────── */
 
 TEST(userconfig_global_via_env) {
@@ -406,6 +466,8 @@ SUITE(userconfig) {
     RUN_TEST(userconfig_source_unavailable_clears_views);
 
     RUN_TEST(userconfig_project_basic);
+    RUN_TEST(userconfig_visualbasic_aliases);
+    RUN_TEST(userconfig_vb6_aliases);
     RUN_TEST(userconfig_global_via_env);
     RUN_TEST(userconfig_project_wins_over_global);
     RUN_TEST(userconfig_unknown_lang_skipped);

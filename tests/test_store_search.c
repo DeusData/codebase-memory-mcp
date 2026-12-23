@@ -100,6 +100,498 @@ TEST(store_search_by_name_pattern) {
     PASS();
 }
 
+/* #3062: the editor hook shows only five rows, so it asks search_graph to rank
+ * the page in the store (prefer_definitions). That order is a store contract,
+ * not a hook detail: callables and types first, routes next, then other
+ * labels, with stable name order within each tier. Without the flag the
+ * historical name order must not move. */
+TEST(store_search_prefer_definitions_ranks_definitions) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(CBM_STORE_OK, cbm_store_upsert_project(s, "p", "/tmp/p"));
+
+    static const struct {
+        const char *label;
+        const char *name;
+        const char *file;
+    } rows[] = {
+        {"Variable", "cfgAlpha", "app/cfg.py"},        {"Module", "cfgModule", "app/cfg.py"},
+        {"Variable", "cfgTestVar", "app/test_cfg.py"}, {"Class", "cfgTestClass", "app/test_cfg.py"},
+        {"Function", "cfgLoad", "app/cfg.py"},         {"Route", "/api/cfg", "app/routes.py"},
+        {"Method", "cfgTest", "app/test_cfg.py"},      {"Struct", "cfgStruct", "app/cfg.py"},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char qn[128];
+        snprintf(qn, sizeof(qn), "p.mod%zu.%s", i, rows[i].name);
+        cbm_node_t n = {.project = "p",
+                        .label = rows[i].label,
+                        .name = rows[i].name,
+                        .qualified_name = qn,
+                        .file_path = rows[i].file,
+                        .start_line = 1,
+                        .end_line = 4};
+        ASSERT_GT(cbm_store_upsert_node(s, &n), 0);
+    }
+
+    /* Default: the stable (name, id) order every existing caller relies on. */
+    cbm_search_params_t plain = {
+        .project = "p", .name_pattern = "cfg", .min_degree = -1, .max_degree = -1, .limit = 5};
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &plain, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 8);
+    ASSERT_EQ(out.count, 5);
+    static const char *const by_name[] = {"/api/cfg", "cfgAlpha", "cfgLoad", "cfgModule",
+                                          "cfgStruct"};
+    for (int i = 0; i < 5; i++) {
+        ASSERT_STR_EQ(out.results[i].node.name, by_name[i]);
+    }
+    cbm_store_search_free(&out);
+
+    /* Opt-in: the label tier comes first, then the stable name order. The
+     * five-row page now carries the function/route/struct a reader can jump to
+     * instead of the alphabetically first variables. */
+    cbm_search_params_t ranked = plain;
+    ranked.prefer_definitions = true;
+    ASSERT_EQ(cbm_store_search(s, &ranked, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 8);
+    ASSERT_EQ(out.count, 5);
+    static const char *const by_tier[] = {"cfgLoad", "cfgStruct", "cfgTest", "cfgTestClass",
+                                          "/api/cfg"};
+    for (int i = 0; i < 5; i++) {
+        ASSERT_STR_EQ(out.results[i].node.name, by_tier[i]);
+    }
+    cbm_store_search_free(&out);
+
+    cbm_store_close(s);
+    PASS();
+}
+
+/* The ranked order is a total order, so paging through it with OFFSET returns
+ * the next tier rows instead of restarting or repeating a page. */
+TEST(store_search_prefer_definitions_offset_is_stable) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(CBM_STORE_OK, cbm_store_upsert_project(s, "p", "/tmp/p"));
+    static const struct {
+        const char *label;
+        const char *name;
+    } rows[] = {
+        {"Variable", "cfgAlpha"}, {"Variable", "cfgBeta"}, {"Variable", "cfgGamma"},
+        {"Function", "cfgLoad"},  {"Route", "cfgRoute"},   {"Struct", "cfgStruct"},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char qn[96];
+        snprintf(qn, sizeof(qn), "p.mod%zu.%s", i, rows[i].name);
+        cbm_node_t n = {.project = "p",
+                        .label = rows[i].label,
+                        .name = rows[i].name,
+                        .qualified_name = qn,
+                        .file_path = "app/cfg.py",
+                        .start_line = 1,
+                        .end_line = 4};
+        ASSERT_GT(cbm_store_upsert_node(s, &n), 0);
+    }
+
+    cbm_search_params_t p = {.project = "p",
+                             .name_pattern = "cfg",
+                             .min_degree = -1,
+                             .max_degree = -1,
+                             .limit = 2,
+                             .offset = 2,
+                             .prefer_definitions = true};
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 6);
+    ASSERT_EQ(out.count, 2);
+    /* First page is cfgLoad, cfgStruct; the second starts at cfgRoute. */
+    ASSERT_STR_EQ(out.results[0].node.name, "cfgRoute");
+    ASSERT_STR_EQ(out.results[1].node.name, "cfgAlpha");
+    cbm_store_search_free(&out);
+
+    cbm_store_close(s);
+    PASS();
+}
+
+/* With three pages of matches, the first page must actually take the tiered
+ * early-exit path. Ties in the outer tiers straddle page boundaries. */
+enum { RANKED_PAGE_LIMIT = 3, RANKED_PAGE_TOTAL = 9 };
+
+static int seed_ranked_pages(cbm_store_t *s, bool mixed, int64_t *expected) {
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", "/tmp/p"), CBM_STORE_OK);
+    const struct {
+        const char *label;
+        const char *name;
+    } rows[] = {
+        {"Variable", "rankA"},
+        {"Function", "rankB"},
+        {"Variable", "rankA"},
+        {"Class", "rankB"},
+        {"Route", "rankB"},
+        {"Variable", "rankB"},
+        {mixed ? "Variable" : "Function", "rankB"},
+        {"Module", "rankC"},
+        {"Variable", "rankZ"},
+    };
+    int64_t ids[RANKED_PAGE_TOTAL];
+    for (int i = 0; i < RANKED_PAGE_TOTAL; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "p.m%d.%s", i, rows[i].name);
+        cbm_node_t n = {
+            .project = "p", .label = rows[i].label, .name = rows[i].name, .qualified_name = qn};
+        ids[i] = cbm_store_upsert_node(s, &n);
+        ASSERT_GT(ids[i], 0);
+    }
+    cbm_node_t unrelated = {
+        .project = "p", .label = "Function", .name = "other", .qualified_name = "p.other"};
+    ASSERT_GT(cbm_store_upsert_node(s, &unrelated), 0);
+    static const int full_order[] = {1, 3, 6, 4, 0, 2, 5, 7, 8};
+    static const int mixed_order[] = {1, 3, 4, 0, 2, 5, 6, 7, 8};
+    const int *order = mixed ? mixed_order : full_order;
+    for (int i = 0; i < RANKED_PAGE_TOTAL; i++) {
+        expected[i] = ids[order[i]];
+    }
+    PASS();
+}
+
+static int tier_page_trace(unsigned type, void *ctx, void *stmt, void *sql) {
+    (void)stmt;
+    if (type == SQLITE_TRACE_STMT && sql &&
+        strstr((const char *)sql, "WITH preferred AS MATERIALIZED")) {
+        (*(int *)ctx)++;
+    }
+    return 0;
+}
+
+static int check_ranked_pages(cbm_store_t *s, const char *pattern, const int64_t *expected,
+                              bool expect_tier_page) {
+    cbm_search_params_t p = {.project = "p",
+                             .name_pattern = pattern,
+                             .min_degree = -1,
+                             .max_degree = -1,
+                             .limit = RANKED_PAGE_LIMIT,
+                             .prefer_definitions = true};
+    int tier_pages = 0;
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_trace_v2(db, SQLITE_TRACE_STMT, tier_page_trace, &tier_pages);
+    for (int offset = 0; offset < RANKED_PAGE_TOTAL; offset += RANKED_PAGE_LIMIT) {
+        p.offset = offset;
+        cbm_search_output_t out = {0};
+        int rc = cbm_store_search(s, &p, &out);
+        ASSERT_EQ(rc, CBM_STORE_OK);
+        ASSERT_EQ(out.total, RANKED_PAGE_TOTAL);
+        ASSERT_EQ(out.count, RANKED_PAGE_LIMIT);
+        for (int i = 0; i < out.count; i++) {
+            ASSERT_EQ(out.results[i].node.id, expected[offset + i]);
+        }
+        cbm_store_search_free(&out);
+        ASSERT_EQ(tier_pages, expect_tier_page ? 1 : 0);
+    }
+    sqlite3_trace_v2(db, 0, NULL, NULL);
+    PASS();
+}
+
+TEST(store_search_ranked_tier_first_page) {
+    for (int mixed = 0; mixed <= 1; mixed++) {
+        cbm_store_t *s = cbm_store_open_memory();
+        ASSERT_NOT_NULL(s);
+        int64_t expected[RANKED_PAGE_TOTAL];
+        ASSERT_EQ(seed_ranked_pages(s, mixed != 0, expected), 0);
+        ASSERT_EQ(check_ranked_pages(s, "rank", expected, true), 0);
+        cbm_store_close(s);
+    }
+    PASS();
+}
+
+/* INDEXED BY is an optimization, not a prerequisite for a ranked search.
+ * Exercise both new SQL shapes after the index is explicitly removed. */
+TEST(store_search_ranked_tier_without_name_index) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    int64_t expected[RANKED_PAGE_TOTAL];
+    ASSERT_EQ(seed_ranked_pages(s, true, expected), 0);
+    ASSERT_EQ(cbm_store_drop_indexes(s), CBM_STORE_OK);
+    ASSERT_EQ(check_ranked_pages(s, "rank", expected, false), 0);
+    cbm_store_close(s);
+    PASS();
+}
+
+TEST(store_search_ranked_range_without_name_index) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    int64_t expected[RANKED_PAGE_TOTAL];
+    ASSERT_EQ(seed_ranked_pages(s, true, expected), 0);
+    ASSERT_EQ(cbm_store_drop_indexes(s), CBM_STORE_OK);
+    ASSERT_EQ(check_ranked_pages(s, "^rank", expected, false), 0);
+    cbm_store_close(s);
+    PASS();
+}
+
+typedef struct {
+    int prefix;
+    int tier;
+} rank_prefix_trace_t;
+
+static int rank_prefix_trace(unsigned type, void *ctx, void *stmt, void *sql) {
+    (void)stmt;
+    if (type == SQLITE_TRACE_STMT && sql) {
+        rank_prefix_trace_t *trace = ctx;
+        if (strstr((const char *)sql, "WITH prefix AS MATERIALIZED")) {
+            trace->prefix++;
+        } else if (strstr((const char *)sql, "WITH preferred AS MATERIALIZED")) {
+            trace->tier++;
+        }
+    }
+    return 0;
+}
+
+/* The sparse prefix contains every match, including mixed-tier rows. Also pin
+ * the empty-result row and the fallback when the name index is absent. */
+TEST(store_search_rank_prefix_sparse) {
+    enum { LIMIT = 4 };
+    for (int indexed = 0; indexed <= 1; indexed++) {
+        cbm_store_t *s = cbm_store_open_memory();
+        ASSERT_NOT_NULL(s);
+        int64_t expected[RANKED_PAGE_TOTAL];
+        ASSERT_EQ(seed_ranked_pages(s, true, expected), 0);
+        if (!indexed) {
+            ASSERT_EQ(cbm_store_drop_indexes(s), CBM_STORE_OK);
+        }
+        rank_prefix_trace_t trace = {0};
+        sqlite3 *db = cbm_store_get_db(s);
+        sqlite3_trace_v2(db, SQLITE_TRACE_STMT, rank_prefix_trace, &trace);
+        cbm_search_params_t p = {.project = "p",
+                                 .name_pattern = ".*rank.*",
+                                 .min_degree = -1,
+                                 .max_degree = -1,
+                                 .limit = LIMIT,
+                                 .prefer_definitions = true};
+        for (int offset = 0; offset < RANKED_PAGE_TOTAL; offset += LIMIT) {
+            p.offset = offset;
+            cbm_search_output_t out = {0};
+            ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+            ASSERT_EQ(out.total, RANKED_PAGE_TOTAL);
+            int remaining = RANKED_PAGE_TOTAL - offset;
+            ASSERT_EQ(out.count, remaining < LIMIT ? remaining : LIMIT);
+            for (int j = 0; j < out.count; j++) {
+                ASSERT_EQ(out.results[j].node.id, expected[offset + j]);
+            }
+            cbm_store_search_free(&out);
+            ASSERT_EQ(trace.prefix, indexed);
+            ASSERT_EQ(trace.tier, 0);
+        }
+        p.offset = 0;
+        p.name_pattern = ".*absent.*";
+        cbm_search_output_t out = {0};
+        ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+        ASSERT_EQ(out.count, 0);
+        ASSERT_EQ(out.total, 0);
+        cbm_store_search_free(&out);
+        ASSERT_EQ(trace.prefix, 2 * indexed);
+
+        /* When the prefix is exactly full and the two suffix counts are zero,
+         * the mixed page is still complete. */
+        p.name_pattern = ".*rank.*";
+        p.limit = RANKED_PAGE_LIMIT;
+        ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+        ASSERT_EQ(out.total, RANKED_PAGE_TOTAL);
+        ASSERT_EQ(out.count, RANKED_PAGE_LIMIT);
+        for (int j = 0; j < out.count; j++) {
+            ASSERT_EQ(out.results[j].node.id, expected[j]);
+        }
+        cbm_store_search_free(&out);
+        ASSERT_EQ(trace.prefix, 3 * indexed);
+        ASSERT_EQ(trace.tier, 0);
+        sqlite3_trace_v2(db, 0, NULL, NULL);
+        cbm_store_close(s);
+    }
+    PASS();
+}
+
+/* The ninth sample row ties by name with three more rows in the suffix,
+ * followed by a distinct name. Count both suffix arms; prove that an
+ * insufficient prefix falls back to the full ranked page, while a sufficient
+ * one does not. The next pages must contain every remaining id exactly once. */
+TEST(store_search_rank_prefix_tail) {
+    enum { MATCHES = 13 };
+    for (int enough = 0; enough <= 1; enough++) {
+        cbm_store_t *s = cbm_store_open_memory();
+        ASSERT_NOT_NULL(s);
+        ASSERT_EQ(cbm_store_upsert_project(s, "p", "/tmp/p"), CBM_STORE_OK);
+        ASSERT_EQ(cbm_store_upsert_project(s, "other", "/tmp/other"), CBM_STORE_OK);
+        int64_t expected[MATCHES], rest[MATCHES];
+        int definitions = 0;
+        int variables = 0;
+        for (int i = 0; i < MATCHES; i++) {
+            bool def = i < 9 ? enough && i % 3 == 0 : i != 10;
+            char qn[64];
+            snprintf(qn, sizeof(qn), "p.rank%d", i);
+            cbm_node_t n = {.project = "p",
+                            .label = def ? "Function" : "Variable",
+                            .name = i < MATCHES - 1 ? "rankA" : "rankB",
+                            .qualified_name = qn};
+            int64_t id = cbm_store_upsert_node(s, &n);
+            ASSERT_GT(id, 0);
+            if (def) {
+                expected[definitions++] = id;
+            } else {
+                rest[variables++] = id;
+            }
+        }
+        memcpy(expected + definitions, rest, (size_t)variables * sizeof(int64_t));
+        cbm_node_t outside = {.project = "other",
+                              .label = "Function",
+                              .name = "rankA",
+                              .qualified_name = "other.rank"};
+        ASSERT_GT(cbm_store_upsert_node(s, &outside), 0);
+        outside.project = "p";
+        outside.name = "unrelated";
+        outside.qualified_name = "p.unrelated";
+        ASSERT_GT(cbm_store_upsert_node(s, &outside), 0);
+        rank_prefix_trace_t trace = {0};
+        sqlite3 *db = cbm_store_get_db(s);
+        sqlite3_trace_v2(db, SQLITE_TRACE_STMT, rank_prefix_trace, &trace);
+        cbm_search_params_t p = {.project = "p",
+                                 .name_pattern = ".*rank.*",
+                                 .min_degree = -1,
+                                 .max_degree = -1,
+                                 .limit = RANKED_PAGE_LIMIT,
+                                 .prefer_definitions = true};
+        for (int offset = 0; offset < MATCHES; offset += RANKED_PAGE_LIMIT) {
+            p.offset = offset;
+            cbm_search_output_t out = {0};
+            ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+            ASSERT_EQ(out.total, MATCHES);
+            int remaining = MATCHES - offset;
+            ASSERT_EQ(out.count, remaining < RANKED_PAGE_LIMIT ? remaining : RANKED_PAGE_LIMIT);
+            for (int j = 0; j < out.count; j++) {
+                ASSERT_EQ(out.results[j].node.id, expected[offset + j]);
+            }
+            cbm_store_search_free(&out);
+            ASSERT_EQ(trace.prefix, 1);
+            ASSERT_EQ(trace.tier, !enough);
+        }
+        sqlite3_trace_v2(db, 0, NULL, NULL);
+        cbm_store_close(s);
+    }
+    PASS();
+}
+
+/* More than three pages of slash-prefixed routes sort before the real
+ * definitions. A prefix full of routes must fall through to the tiered query. */
+TEST(store_search_rank_prefix_routes_before_definitions_by_name) {
+    enum { ROUTES = 16, PAGE = 5, MATCHES = ROUTES + 3 };
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(cbm_store_upsert_project(s, "p", "/tmp/p"), CBM_STORE_OK);
+    int64_t expected[MATCHES];
+    for (int i = 0; i < ROUTES; i++) {
+        char name[32], qn[64];
+        snprintf(name, sizeof(name), "/api/config/%02d", i);
+        snprintf(qn, sizeof(qn), "p.routes.%s", name);
+        cbm_node_t n = {.project = "p", .label = "Route", .name = name, .qualified_name = qn};
+        expected[i + 2] = cbm_store_upsert_node(s, &n);
+        ASSERT_GT(expected[i + 2], 0);
+    }
+    const cbm_node_t other[] = {
+        {.project = "p", .label = "Function", .name = "load_config", .qualified_name = "p.load"},
+        {.project = "p", .label = "Struct", .name = "z_config", .qualified_name = "p.config"},
+        {.project = "p", .label = "Variable", .name = "!config", .qualified_name = "p.var"},
+    };
+    expected[0] = cbm_store_upsert_node(s, &other[0]);
+    expected[1] = cbm_store_upsert_node(s, &other[1]);
+    expected[MATCHES - 1] = cbm_store_upsert_node(s, &other[2]);
+    ASSERT_GT(expected[0], 0);
+    ASSERT_GT(expected[1], 0);
+    ASSERT_GT(expected[MATCHES - 1], 0);
+
+    cbm_search_params_t p = {.project = "p",
+                             .name_pattern = ".*config.*",
+                             .min_degree = -1,
+                             .max_degree = -1,
+                             .limit = PAGE,
+                             .prefer_definitions = true};
+    rank_prefix_trace_t trace = {0};
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_trace_v2(db, SQLITE_TRACE_STMT, rank_prefix_trace, &trace);
+    cbm_search_output_t out = {0};
+    for (int offset = 0; offset < MATCHES; offset += PAGE) {
+        p.offset = offset;
+        ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+        ASSERT_EQ(out.total, MATCHES);
+        ASSERT_EQ(out.count, MATCHES - offset < PAGE ? MATCHES - offset : PAGE);
+        for (int i = 0; i < out.count; i++) {
+            ASSERT_EQ(out.results[i].node.id, expected[offset + i]);
+        }
+        cbm_store_search_free(&out);
+    }
+    ASSERT_EQ(trace.prefix, 1);
+    ASSERT_EQ(trace.tier, 1);
+    sqlite3_trace_v2(db, 0, NULL, NULL);
+
+    p.offset = 0;
+    p.prefer_definitions = false;
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, MATCHES);
+    ASSERT_EQ(out.count, PAGE);
+    ASSERT_EQ(out.results[0].node.id, expected[MATCHES - 1]);
+    ASSERT_EQ(out.results[1].node.id, expected[2]);
+    cbm_store_search_free(&out);
+    cbm_store_close(s);
+    PASS();
+}
+
+/* A degree filter wraps the query in a subselect; prefer_definitions must still
+ * put definitions first there (the inline ORDER BY fallback path). */
+TEST(store_search_prefer_definitions_with_degree_filter) {
+    cbm_store_t *s = cbm_store_open_memory();
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(CBM_STORE_OK, cbm_store_upsert_project(s, "p", "/tmp/p"));
+    static const struct {
+        const char *label;
+        const char *name;
+    } rows[] = {
+        {"Variable", "degAVar"},
+        {"Class", "degClass"},
+        {"Function", "degFn"},
+        {"Route", "/api/deg"},
+    };
+    int64_t ids[4];
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        char qn[96];
+        snprintf(qn, sizeof(qn), "p.mod%zu.%s", i, rows[i].name);
+        cbm_node_t n = {.project = "p",
+                        .label = rows[i].label,
+                        .name = rows[i].name,
+                        .qualified_name = qn,
+                        .file_path = "app/mod.py",
+                        .start_line = 1,
+                        .end_line = 4};
+        ids[i] = cbm_store_upsert_node(s, &n);
+        ASSERT_GT(ids[i], 0);
+    }
+    cbm_edge_t e = {.project = "p", .source_id = ids[2], .target_id = ids[0], .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(s, &e), 0);
+
+    cbm_search_params_t p = {.project = "p",
+                             .name_pattern = "deg",
+                             .min_degree = 0,
+                             .max_degree = -1,
+                             .limit = 5,
+                             .prefer_definitions = true};
+    cbm_search_output_t out = {0};
+    ASSERT_EQ(cbm_store_search(s, &p, &out), CBM_STORE_OK);
+    ASSERT_EQ(out.total, 4);
+    ASSERT_EQ(out.count, 4);
+    ASSERT_STR_EQ(out.results[0].node.name, "degClass");
+    ASSERT_STR_EQ(out.results[1].node.name, "degFn");
+    ASSERT_STR_EQ(out.results[2].node.name, "/api/deg");
+    ASSERT_STR_EQ(out.results[3].node.name, "degAVar");
+    cbm_store_search_free(&out);
+
+    cbm_store_close(s);
+    PASS();
+}
+
 /* ── Empty-string label is ignored (issue #481) ────────────────── */
 
 /* An empty-string label must behave like an omitted label (no filter), not be
@@ -969,8 +1461,8 @@ static int anchored_trace_cb(unsigned type, void *ctx, void *stmt, void *sql) {
 }
 
 /* "name#label;" per row plus the total, for comparing two searches. */
-static void anchored_search_rows(cbm_store_t *s, const cbm_search_params_t *p, int *rc,
-                                 char *buf, size_t buf_sz) {
+static void anchored_search_rows(cbm_store_t *s, const cbm_search_params_t *p, int *rc, char *buf,
+                                 size_t buf_sz) {
     cbm_search_output_t out = {0};
     *rc = cbm_store_search(s, p, &out);
     int len = snprintf(buf, buf_sz, "total=%d:", out.total);
@@ -990,16 +1482,18 @@ TEST(store_search_anchored_name_matches_plain_scan) {
     cbm_store_t *s = cbm_store_open_memory();
     ASSERT_NOT_NULL(s);
     cbm_store_upsert_project(s, "p", "/tmp/p");
-    static const char *const names[] = {
-        "schedule",  "Schedule", "SCHEDULE", "sCHEDULE", "scheduler", "schedule_work",
-        "reschedule", "sched",   "Sched_x",  "get_name", "Get_Name",  "getname",
-        "o'neil",    "ScHeDuLe", "schedule", "zabc"};
+    static const char *const names[] = {"schedule",  "Schedule",      "SCHEDULE",   "sCHEDULE",
+                                        "scheduler", "schedule_work", "reschedule", "sched",
+                                        "Sched_x",   "get_name",      "Get_Name",   "getname",
+                                        "o'neil",    "ScHeDuLe",      "schedule",   "zabc"};
     enum { NAME_COUNT = 16 };
     for (int i = 0; i < NAME_COUNT; i++) {
         char qn[64];
         snprintf(qn, sizeof(qn), "p.m%d.%s", i, names[i]);
         cbm_node_t n = {.project = "p",
-                        .label = (i % 3 == 1) ? "Class" : "Function",
+                        .label = (i == 0 || i == 2) ? "Variable"
+                                 : (i % 3 == 1)     ? "Class"
+                                                    : "Function",
                         .name = names[i],
                         .qualified_name = qn,
                         .file_path = "m.c"};
@@ -1016,12 +1510,12 @@ TEST(store_search_anchored_name_matches_plain_scan) {
         int offset;
         int want_total;
     } cases[] = {
-        {"^schedule$", NULL, false, 0, 0, 6},  {"^sched", NULL, false, 0, 0, 10},
-        {"^sched", "Function", false, 0, 0, 6}, {"^SCHED", NULL, true, 0, 0, 1},
-        {"^Sched", NULL, true, 0, 0, 2},       {"^sche+dule$", NULL, false, 0, 0, 6},
-        {"^s.hedule$", NULL, false, 0, 0, 6},  {"^get_", NULL, false, 0, 0, 2},
-        {"^o'n", NULL, false, 0, 0, 1},        {"^zzz", NULL, false, 0, 0, 0},
-        {"^sched", NULL, false, 3, 2, 10},     {"^sched", NULL, false, 4, 8, 10},
+        {"^schedule$", NULL, false, 0, 0, 6},   {"^sched", NULL, false, 0, 0, 10},
+        {"^sched", "Function", false, 0, 0, 4}, {"^SCHED", NULL, true, 0, 0, 1},
+        {"^Sched", NULL, true, 0, 0, 2},        {"^sche+dule$", NULL, false, 0, 0, 6},
+        {"^s.hedule$", NULL, false, 0, 0, 6},   {"^get_", NULL, false, 0, 0, 2},
+        {"^o'n", NULL, false, 0, 0, 1},         {"^zzz", NULL, false, 0, 0, 0},
+        {"^sched", NULL, false, 3, 2, 10},      {"^sched", NULL, false, 4, 8, 10},
     };
     char fast[4096];
     char plain[4096];
@@ -1035,22 +1529,26 @@ TEST(store_search_anchored_name_matches_plain_scan) {
                                  .offset = cases[c].offset,
                                  .min_degree = -1,
                                  .max_degree = -1};
-        int rc_fast = 0;
-        int rc_plain = 0;
-        int before = ranged;
-        anchored_search_rows(s, &p, &rc_fast, fast, sizeof(fast));
-        ASSERT_EQ(ranged - before, 2); /* count + page both took the range path */
-        snprintf(twin, sizeof(twin), "(%s)", cases[c].pattern);
-        p.name_pattern = twin;
-        before = ranged;
-        anchored_search_rows(s, &p, &rc_plain, plain, sizeof(plain));
-        ASSERT_EQ(ranged - before, 0);
-        ASSERT_EQ(rc_fast, CBM_STORE_OK);
-        ASSERT_EQ(rc_plain, CBM_STORE_OK);
-        ASSERT_STR_EQ(fast, plain);
-        char want_total[32];
-        snprintf(want_total, sizeof(want_total), "total=%d:", cases[c].want_total);
-        ASSERT_EQ(strncmp(fast, want_total, strlen(want_total)), 0);
+        for (int ranked = 0; ranked <= 1; ranked++) {
+            p.prefer_definitions = ranked != 0;
+            p.name_pattern = cases[c].pattern;
+            int rc_fast = 0;
+            int rc_plain = 0;
+            int before = ranged;
+            anchored_search_rows(s, &p, &rc_fast, fast, sizeof(fast));
+            ASSERT_EQ(ranged - before, 2); /* count + page both took the range path */
+            snprintf(twin, sizeof(twin), "(%s)", cases[c].pattern);
+            p.name_pattern = twin;
+            before = ranged;
+            anchored_search_rows(s, &p, &rc_plain, plain, sizeof(plain));
+            ASSERT_EQ(ranged - before, 0);
+            ASSERT_EQ(rc_fast, CBM_STORE_OK);
+            ASSERT_EQ(rc_plain, CBM_STORE_OK);
+            ASSERT_STR_EQ(fast, plain);
+            char want_total[32];
+            snprintf(want_total, sizeof(want_total), "total=%d:", cases[c].want_total);
+            ASSERT_EQ(strncmp(fast, want_total, strlen(want_total)), 0);
+        }
     }
     sqlite3_trace_v2(cbm_store_get_db(s), 0, NULL, NULL);
     cbm_store_close(s);
@@ -2078,6 +2576,15 @@ TEST(store_fts_macro_qn_fence_adds_no_token_c1) {
 SUITE(store_search) {
     RUN_TEST(store_search_by_label);
     RUN_TEST(store_search_by_name_pattern);
+    RUN_TEST(store_search_prefer_definitions_ranks_definitions);
+    RUN_TEST(store_search_prefer_definitions_offset_is_stable);
+    RUN_TEST(store_search_ranked_tier_first_page);
+    RUN_TEST(store_search_ranked_tier_without_name_index);
+    RUN_TEST(store_search_ranked_range_without_name_index);
+    RUN_TEST(store_search_rank_prefix_sparse);
+    RUN_TEST(store_search_rank_prefix_tail);
+    RUN_TEST(store_search_rank_prefix_routes_before_definitions_by_name);
+    RUN_TEST(store_search_prefer_definitions_with_degree_filter);
     RUN_TEST(store_search_empty_label_ignored);
     RUN_TEST(store_search_by_file_pattern);
     RUN_TEST(store_search_file_pattern_substring_issue200);

@@ -1992,6 +1992,7 @@ void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_fil
     cbm_arena_init(&m->arena);
     m->module_qns = cbm_ht_create(CBM_SZ_256);
     m->dir_module_qns = cbm_ht_create(CBM_SZ_64);
+    m->script_qns = cbm_ht_create(CBM_SZ_64);
     for (int i = 0; i < file_count; i++) {
         if (!files[i].rel_path) {
             continue;
@@ -2001,6 +2002,9 @@ void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_fil
         if (qn) {
             cbm_ht_set(stem_module_is_dir(files[i].language) ? m->dir_module_qns : m->module_qns,
                        qn, qn);
+            if (cbm_stem_is_script(files[i].language)) {
+                cbm_ht_set(m->script_qns, qn, qn);
+            }
         }
     }
 }
@@ -2008,6 +2012,7 @@ void cbm_stem_marks_init(cbm_stem_marks_t *m, const char *project, const cbm_fil
 void cbm_stem_marks_free(cbm_stem_marks_t *m) {
     cbm_ht_free(m->module_qns);
     cbm_ht_free(m->dir_module_qns);
+    cbm_ht_free(m->script_qns);
     cbm_arena_destroy(&m->arena);
 }
 
@@ -2023,7 +2028,11 @@ static const char *stem_mark_suffix(const char *rel_path) {
 const char *cbm_stem_marks_module_qn(const cbm_stem_marks_t *m, const char *qn,
                                      const char *rel_path, CBMLanguage lang, char *buf,
                                      size_t buf_size) {
-    if (!m || !qn || !rel_path || stem_module_is_dir(lang) || !cbm_ht_get(m->dir_module_qns, qn)) {
+    if (!m || !qn || !rel_path || stem_module_is_dir(lang)) {
+        return qn;
+    }
+    if (!cbm_ht_has(m->dir_module_qns, qn) &&
+        !(cbm_stem_is_style(lang) && cbm_ht_has(m->script_qns, qn))) {
         return qn;
     }
     int n = snprintf(buf, buf_size, "%s#%s", qn, stem_mark_suffix(rel_path));
@@ -2123,9 +2132,13 @@ static int pass_structure(cbm_pipeline_t *p, const cbm_stem_marks_t *marks,
         const char *slash = strrchr(rel, '/');
         const char *basename = slash ? slash + SKIP_ONE : rel;
 
-        char props[CBM_SZ_256];
+        /* The extension is repository text: a POSIX file name may hold `"` or
+         * `\` after its last dot, so escape it before it goes into JSON. */
+        char ext_esc[CBM_SZ_128];
         const char *ext = strrchr(basename, '.');
-        snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext ? ext : "");
+        cbm_json_escape(ext_esc, (int)sizeof(ext_esc), ext ? ext : "");
+        char props[CBM_SZ_256];
+        snprintf(props, sizeof(props), "{\"extension\":\"%s\"}", ext_esc);
 
         const char *qualified_name = file_qn;
         const char *file_path = rel;
@@ -2396,6 +2409,19 @@ static bool is_exposed_endpoint_key(const char *key_path) {
     return false;
 }
 
+/* An infra Route's properties. The key path is repository text and keeps a
+ * quoted YAML key's quotes as written (`"notify".webhook`), so it is escaped
+ * before it goes into JSON. */
+void cbm_pipeline_infra_route_props(char *props, int n, const char *key_path) {
+    if (!key_path) {
+        snprintf(props, (size_t)n, "{\"source\":\"infra\"}");
+        return;
+    }
+    char key_esc[CBM_SZ_256];
+    cbm_json_escape(key_esc, (int)sizeof(key_esc), key_path);
+    snprintf(props, (size_t)n, "{\"source\":\"infra\",\"key_path\":\"%s\"}", key_esc);
+}
+
 /* Try to create an infra Route node from one string_ref. */
 static void try_upsert_infra_route(cbm_gbuf_t *gbuf, const CBMStringRef *sr, const char *fp) {
     if (sr->kind != CBM_STRREF_URL || !sr->value || !strstr(sr->value, "://")) {
@@ -2410,12 +2436,7 @@ static void try_upsert_infra_route(cbm_gbuf_t *gbuf, const CBMStringRef *sr, con
     char route_qn[CBM_ROUTE_QN_SIZE];
     snprintf(route_qn, sizeof(route_qn), "__route__infra__%s", url);
     char route_props[CBM_SZ_512];
-    if (sr->key_path) {
-        snprintf(route_props, sizeof(route_props), "{\"source\":\"infra\",\"key_path\":\"%s\"}",
-                 sr->key_path);
-    } else {
-        snprintf(route_props, sizeof(route_props), "{\"source\":\"infra\"}");
-    }
+    cbm_pipeline_infra_route_props(route_props, (int)sizeof(route_props), sr->key_path);
     cbm_gbuf_upsert_node(gbuf, "Route", url, route_qn, fp, 0, 0, route_props);
 }
 
@@ -2641,12 +2662,14 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
             for (int k = 0; k < def->signature_param_count; k++) {
                 str_def_lists += census_len(def->signature_param_types[k]) + sizeof(char *);
             }
+            str_def_lists += census_len(def->signature_param_marks);
             str_def_fp += def->fingerprint ? (size_t)def->fingerprint_k * sizeof(uint32_t) : 0;
             str_def_misc += census_len(def->route_path) + census_len(def->route_method) +
                             census_len(def->client_route_path) + census_len(def->impl_trait) +
                             census_len(def->http_base_url) + census_list(def->extra_props) +
-                            census_len(def->decl_namespace) + census_len(def->variant_key) +
-                            census_len(def->alias_target) + census_len(def->mixin_refs);
+                            census_len(def->decl_namespace) + census_len(def->decl_owner) +
+                            census_len(def->variant_key) + census_len(def->alias_target) +
+                            census_len(def->mixin_refs);
             if (def->type_facts) {
                 str_def_misc +=
                     sizeof(*def->type_facts) + census_len(def->type_facts->type_params) +
@@ -2654,7 +2677,8 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
                     census_len(def->type_facts->go_embedded) +
                     census_len(def->type_facts->class_bindings) +
                     census_len(def->type_facts->global_names) +
-                    census_len(def->type_facts->base_kinds) + census_list(def->type_facts->mixins) +
+                    census_len(def->type_facts->base_kinds) +
+                    census_list(def->type_facts->base_fqns) + census_list(def->type_facts->mixins) +
                     census_len(def->type_facts->mixin_kinds) +
                     census_len(def->type_facts->member_rules);
             }
@@ -2662,7 +2686,7 @@ static void log_result_census(const char *tag, CBMFileResult **cache, int file_c
         for (int c = 0; c < r->calls.count; c++) {
             const CBMCall *call = &r->calls.items[c];
             str_call_names += census_len(call->callee_name) + census_len(call->first_string_arg) +
-                              census_len(call->second_arg_name);
+                              census_len(call->http_method) + census_len(call->second_arg_name);
             str_call_enclosing += census_len(call->enclosing_func_qn);
             for (int a = 0; a < call->arg_count && a < CBM_MAX_CALL_ARGS; a++) {
                 str_call_args += census_len(call->args[a].expr) + census_len(call->args[a].value) +
@@ -2945,7 +2969,10 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     for (int si = 0; si < PL_SEQ_PASSES && rc == 0; si++) {
         cbm_clock_gettime(CLOCK_MONOTONIC, t);
         int pr = seq_passes[si].fn(ctx, files, file_count);
-        if (pr == CBM_PIPELINE_ABORT_PRESERVE_DB || atomic_load(&ctx->test_declarations_failed)) {
+        if (pr == CBM_PIPELINE_ABORT_OVER_BUDGET) {
+            rc = pr;
+        } else if (pr == CBM_PIPELINE_ABORT_PRESERVE_DB ||
+                   atomic_load(&ctx->test_declarations_failed)) {
             rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
         } else if (pr != 0 && !seq_passes[si].ignore_err) {
             rc = pr;
@@ -3116,18 +3143,25 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     int def_count = 0;
     CBMLSPDef *all_defs = NULL;
     int *def_starts = NULL;
+    CBMModuleDefIndex *module_def_index = NULL;
     /* The collected defs own their strings in this arena (results may be on
      * disk by now); the per-language cross registries share it. */
     CBMArena cross_lsp_arena;
     cbm_arena_init(&cross_lsp_arena);
+    const cbm_pxc_packages_t *packages = NULL; /* the run's package table, in the same arena */
     CBM_PROF_START(t_collect_defs);
     if (run_cross_lsp) {
         def_modules = (char **)calloc((size_t)file_count, sizeof(char *));
         def_starts = (int *)calloc((size_t)file_count + 1, sizeof(int));
-        all_defs = def_modules ? cbm_pxc_collect_all_defs(ctx, &cross_lsp_arena, cache, files,
-                                                          file_count, ctx->project_name,
-                                                          def_modules, &def_count, def_starts)
-                               : NULL;
+        all_defs = def_modules
+                       ? cbm_pxc_collect_all_defs_ex(ctx, &cross_lsp_arena, cache, files,
+                                                     file_count, ctx->project_name, def_modules,
+                                                     &def_count, def_starts, &packages)
+                       : NULL;
+    }
+    if (def_count == CBM_PXC_DEFS_OVER_BUDGET) {
+        rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
+        goto cross_lsp_cleanup;
     }
     if (def_count < 0) {
         atomic_store(&ctx->test_declarations_failed, 1);
@@ -3150,7 +3184,6 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         }
     }
     CBM_PROF_END_N("lsp_cross_prepare", "2_surface_rows", t_surfaces, file_count);
-    free(def_starts);
     /* Build inverted index: module_qn → defs. The fused resolve_worker
      * uses this to filter the global all_defs[] down to just the defs
      * each file actually needs (own_module + imported modules) — the
@@ -3158,20 +3191,21 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * cost from O(all_defs) to O(relevant_defs), typically 50-100×
      * smaller per file. */
     CBM_PROF_START(t_module_index);
-    CBMModuleDefIndex *module_def_index =
-        all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
+    module_def_index = all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
     CBM_PROF_END_N("lsp_cross_prepare", "3_module_def_index", t_module_index, def_count);
     /* Tier 2 full: pre-build each engine's shared cross-LSP registry (the
      * engine table, pass_lsp_cross.c). Built ONCE here; shared READ-ONLY
      * across all files of that engine's languages during resolve. Per-file
      * work is then: parse + AST walk + O(1) lookups — no registry build, no
-     * Phase 1b mutations. Engines without one (Kotlin, PHP) take the per-file
+     * Phase 1b mutations. An engine without one (Kotlin in a run without
+     * Kotlin definitions, whose builder returns none) takes the per-file
      * path. Rust's is lazy: built on the first NULL-filter rust file (the
      * amplifier files) inside cbm_parallel_resolve — repos whose rust files
      * all filter to subsets never pay the build/RSS. */
     CBMCrossLspRegistries cross_registries;
     memset(&cross_registries, 0, sizeof(cross_registries));
     cross_registries.ctx = ctx;
+    cross_registries.packages = packages;
     if (all_defs) {
         /* Per-builder split of lsp_cross_prepare — attributes a slow prepare to
          * ONE engine instead of re-diagnosing the whole pass (the cs builder
@@ -3199,12 +3233,19 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     rc = cbm_parallel_resolve(ctx, files, file_count, cache, &shared_ids, worker_count, all_defs,
                               def_count, def_modules, module_def_index, &cross_registries);
     cbm_doclinks_end(ctx);
-    cbm_pipeline_site_scope_free(ctx->site_scope);
-    ctx->site_scope = NULL;
     cbm_log_info("pass.timing", "pass", "parallel_resolve", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
     pipeline_phase_mark("parallel_resolve");
     log_result_arenas("post_resolve", cache, file_count);
+cross_lsp_cleanup:
+    /* Freed here, not after the resolve: the over-budget jump above skips the
+     * resolve, and the scope is built before that jump. */
+    cbm_pipeline_site_scope_free(ctx->site_scope);
+    ctx->site_scope = NULL;
+    if (rc == CBM_PIPELINE_ABORT_OVER_BUDGET) {
+        cbm_log_error("mem.budget.exceeded", "phase", "lsp_cross_prepare", "action", "fail_whole");
+    }
+    free(def_starts);
     cbm_pxc_free_module_def_index(module_def_index);
     cbm_arena_destroy(&cross_lsp_arena); /* releases all per-lang registries */
     free(all_defs);
@@ -3215,8 +3256,14 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         free(def_modules);
     }
     cbm_pipeline_sync_next_id(p->gbuf, &shared_ids);
-    cbm_pipeline_extract_infra_routes(ctx, p->gbuf, files, cache, file_count);
-    cbm_pipeline_process_infra_bindings(ctx, p->gbuf, files, cache, file_count);
+    if (rc == 0) {
+        /* Issue #2945 fix: run FastAPI Depends() pass on the parallel pipeline path too */
+        ctx->result_cache = cache;
+        cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
+        ctx->result_cache = NULL;
+        cbm_pipeline_extract_infra_routes(ctx, p->gbuf, files, cache, file_count);
+        cbm_pipeline_process_infra_bindings(ctx, p->gbuf, files, cache, file_count);
+    }
     for (int i = 0; i < file_count; i++) {
         if (cache[i]) {
             cbm_free_result(cache[i]);

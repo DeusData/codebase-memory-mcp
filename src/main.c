@@ -27,6 +27,8 @@
 #include "daemon/application.h"
 #include "daemon/bootstrap.h"
 #include "daemon/frontend.h"
+#include "daemon/runtime.h"
+#include "daemon/service.h"
 #include "daemon/host.h"
 #include "daemon/ipc.h"
 #include "daemon/project_lock.h"
@@ -1167,16 +1169,16 @@ static void print_help(void) {
     printf("  --ui=false   Disable HTTP graph visualization (persisted)\n");
     printf("  --port=N     Set UI port (default 9749, persisted)\n");
     printf("  --tool-profile=analysis|scout  Expose a restricted inspection surface\n");
-    printf("\nSupported automatic/conditional client surfaces (46):\n");
+    printf("\nSupported automatic/conditional client surfaces (48):\n");
     printf("  Claude Code, Codex CLI, Gemini CLI, Zed, OpenCode,\n");
     printf("  Antigravity, Aider, KiloCode, VS Code, Cursor, Windsurf,\n");
     printf("  Augment / Auggie, OpenClaw, Kiro, Junie, Hermes, OpenHands,\n");
     printf("  Cline, Warp, Qwen Code, GitHub Copilot CLI, Factory Droid, Crush,\n");
     printf("  Goose, Mistral Vibe, Grok Build, Qoder CLI, Kimi Code CLI, GitLab Duo CLI,\n");
-    printf("  Rovo Dev CLI, Amp, Devin CLI / Local, Tabnine, Continue / cn,\n");
+    printf("  Rovo CLI, Rovo Dev CLI, Amp, Devin CLI / Local, Tabnine, Continue / cn,\n");
     printf("  Visual Studio, TRAE, Roo Code, Amazon Q Developer IDE,\n");
     printf("  CodeBuddy Code CLI, IBM Bob IDE, IBM Bob Shell, Pochi, Pi,\n");
-    printf("  Sourcegraph Cody, Oh My Pi (omp), agentty\n");
+    printf("  Sourcegraph Cody, Oh My Pi (omp), agentty, MiniMax Code\n");
     printf("  Conditional/explicit targets are changed only when their documented\n");
     printf("  platform, marker, or explicit existing config path is present.\n");
     printf("  Manual/UI MCP boundaries: Qodo, Warp, JetBrains AI/ACP, Replit,\n");
@@ -1471,16 +1473,23 @@ static const char *main_build_identity_status_name(main_build_identity_status_t 
     return "identity-unknown";
 }
 
-static main_build_identity_status_t main_build_identity(cbm_daemon_build_identity_t *identity) {
+/* capture_image false (hook clients, #2683) leaves build_fingerprint NULL:
+ * the caller adopts the active cohort's build and the daemon proves the
+ * image, so the process never hashes its own executable. */
+static main_build_identity_status_t main_build_identity_ex(cbm_daemon_build_identity_t *identity,
+                                                           bool capture_image) {
     if (!identity) {
         return MAIN_BUILD_IDENTITY_INVALID_OUTPUT;
     }
-    if (!cbm_index_supervisor_capture_build_fingerprint()) {
-        return MAIN_BUILD_IDENTITY_PROCESS_FINGERPRINT;
-    }
-    const char *fingerprint = cbm_index_supervisor_build_fingerprint();
-    if (!fingerprint) {
-        return MAIN_BUILD_IDENTITY_PROCESS_FINGERPRINT;
+    const char *fingerprint = NULL;
+    if (capture_image) {
+        if (!cbm_index_supervisor_capture_build_fingerprint()) {
+            return MAIN_BUILD_IDENTITY_PROCESS_FINGERPRINT;
+        }
+        fingerprint = cbm_index_supervisor_build_fingerprint();
+        if (!fingerprint) {
+            return MAIN_BUILD_IDENTITY_PROCESS_FINGERPRINT;
+        }
     }
     const char *cache = cbm_resolve_cache_dir();
     char canonical_cache[MAIN_PATH_CAP];
@@ -1529,6 +1538,10 @@ static main_build_identity_status_t main_build_identity(cbm_daemon_build_identit
         .feature_abi = 1,
     };
     return MAIN_BUILD_IDENTITY_OK;
+}
+
+static main_build_identity_status_t main_build_identity(cbm_daemon_build_identity_t *identity) {
+    return main_build_identity_ex(identity, true);
 }
 
 static uint64_t main_deadline_after(uint32_t timeout_ms) {
@@ -1846,6 +1859,124 @@ static void main_conflict_remedy_probe(const cbm_daemon_ipc_endpoint_t *endpoint
     }
 }
 
+static bool main_cache_path_matches(const char *path, const char *expected_fingerprint) {
+    if (!path || !path[0] || !expected_fingerprint) {
+        return false;
+    }
+    char fingerprint[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
+    cbm_sha256_hex(path, strlen(path), fingerprint);
+    return strcmp(fingerprint, expected_fingerprint) == 0;
+}
+
+/* Stream the quoted path: two maximum-length roots must not pass through
+ * the frozen 512-byte rendezvous message or a truncating concatenation. */
+static void main_print_cache_path(const char *path) {
+    enum { ASCII_SPACE = 0x20, ASCII_DELETE = 0x7f };
+    (void)fputc('"', stderr);
+    for (const unsigned char *p = (const unsigned char *)path; *p; p++) {
+        switch (*p) {
+        case '"':
+        case '\\':
+            (void)fputc('\\', stderr);
+            (void)fputc(*p, stderr);
+            break;
+        case '\n':
+            (void)fputs("\\n", stderr);
+            break;
+        case '\r':
+            (void)fputs("\\r", stderr);
+            break;
+        case '\t':
+            (void)fputs("\\t", stderr);
+            break;
+        case '\b':
+            (void)fputs("\\b", stderr);
+            break;
+        case '\f':
+            (void)fputs("\\f", stderr);
+            break;
+        default:
+            if (*p < ASCII_SPACE || *p == ASCII_DELETE) {
+                (void)fprintf(stderr, "\\u%04x", (unsigned)*p);
+            } else {
+                (void)fputc(*p, stderr);
+            }
+        }
+    }
+    (void)fputc('"', stderr);
+}
+
+/* Client-only diagnostics: cohort records and durable logs retain hashes.
+ * A daemon may have turned over since rejection; prove the returned path
+ * belongs to the rejected cache/build before attributing it to that conflict. */
+static bool main_report_cache_conflict(const cbm_daemon_ipc_endpoint_t *endpoint,
+                                       const cbm_daemon_build_identity_t *identity,
+                                       const cbm_daemon_conflict_t *conflict) {
+    if (conflict->status != CBM_DAEMON_HELLO_CACHE_CONFLICT) {
+        return false;
+    }
+    char requested[MAIN_PATH_CAP] = "";
+    const char *cache = cbm_resolve_cache_dir();
+    if (cache) {
+        (void)snprintf(requested, sizeof(requested), "%s", cache);
+    }
+    cbm_daemon_runtime_status_details_t details;
+    bool known = cbm_daemon_runtime_request_status_details(
+        endpoint, identity, MAIN_CONFLICT_STATUS_PROBE_TIMEOUT_MS, &details);
+    bool paths_known =
+        known &&
+        strcmp(details.status.build_fingerprint, conflict->active_build_fingerprint) == 0 &&
+        main_cache_path_matches(details.cache_directory, conflict->active_cache_fingerprint) &&
+        main_cache_path_matches(requested, conflict->requested_cache_fingerprint);
+    if (paths_known) {
+        (void)fputs("codebase-memory-mcp: CBM could not start because the active account daemon "
+                    "uses a different cache directory.\n  requested cache: ",
+                    stderr);
+        main_print_cache_path(requested);
+        (void)fputs("\n  daemon cache: ", stderr);
+        main_print_cache_path(details.cache_directory);
+        (void)fputs("\nClose all CBM sessions and commands, then retry with one consistent "
+                    "CBM_CACHE_DIR.",
+                    stderr);
+    } else {
+        char message[CBM_DAEMON_CONFLICT_MESSAGE_SIZE];
+        if (!cbm_daemon_conflict_format(conflict, message, sizeof(message))) {
+            return false;
+        }
+        (void)fprintf(stderr, "codebase-memory-mcp: %s Cache paths unavailable or unverified.",
+                      message);
+    }
+    char remedy[CBM_DAEMON_CONFLICT_REMEDY_SIZE];
+    if (cbm_daemon_conflict_remedy_format(known ? &details.status : NULL, remedy, sizeof(remedy))) {
+        (void)fprintf(stderr, " %s", remedy);
+    }
+    (void)fputc('\n', stderr);
+    return true;
+}
+
+static void main_report_cohort_failure(const cbm_daemon_ipc_endpoint_t *endpoint,
+                                       const cbm_daemon_build_identity_t *identity,
+                                       cbm_version_cohort_status_t status,
+                                       const cbm_daemon_conflict_t *conflict, const char *fallback,
+                                       bool probe) {
+    char message[CBM_DAEMON_CONFLICT_MESSAGE_SIZE];
+    bool formatted = status == CBM_VERSION_COHORT_CONFLICT &&
+                     cbm_daemon_conflict_format(conflict, message, sizeof(message));
+    char remedy[CBM_DAEMON_CONFLICT_REMEDY_SIZE] = "";
+    if (status == CBM_VERSION_COHORT_CONFLICT) {
+        (void)cbm_version_cohort_log_conflict(conflict);
+        /* Hooks fail open on a tight budget; they skip both probes. */
+        if (probe) {
+            if (main_report_cache_conflict(endpoint, identity, conflict)) {
+                return;
+            }
+            main_conflict_remedy_probe(endpoint, identity, NULL, remedy, sizeof(remedy));
+        }
+    }
+    (void)fprintf(stderr, "codebase-memory-mcp: %s%s%s\n", formatted ? message : fallback,
+                  remedy[0] ? " " : "", remedy);
+}
+
 /* Client bootstrap with the upgrade policy: a CONFLICT against a PERMANENT
  * daemon of a strictly OLDER release is resolved by draining that daemon
  * (the same authenticated path install/update use) and retrying once. A
@@ -1921,55 +2052,69 @@ static char *main_local_cli_daemon_execute(const char *tool_name, const char *ar
         .connect_timeout_ms = MAIN_CONNECT_TIMEOUT_MS,
         .startup_timeout_ms = main_startup_timeout_ms(),
     };
-    cbm_daemon_bootstrap_result_t bootstrap;
-    cbm_daemon_bootstrap_status_t status =
-        main_client_bootstrap_with_upgrade(&config, &bootstrap, !quiet_requested);
-    cbm_daemon_ipc_endpoint_free(endpoint);
-    if (status != CBM_DAEMON_BOOTSTRAP_CONNECTED || !bootstrap.client) {
-        (void)fprintf(stderr, "error: %s\n",
-                      bootstrap.message[0] ? bootstrap.message
-                                           : "no CBM daemon connection for CLI execution");
-        if (bootstrap.remedy[0]) {
-            (void)fprintf(stderr, "hint: %s\n", bootstrap.remedy);
-        }
-        return NULL;
-    }
-    if (bootstrap.daemon_spawned && cbm_log_get_level() <= CBM_LOG_INFO) {
-        /* Routine cold-start advice is informational. Default one-shot CLI
-         * output stays pipe-clean; `cli --verbose ...` (or CBM_LOG_LEVEL=info)
-         * opts into this detail. It is advice for a person, so it is a plain
-         * stderr line rather than a structured record whose value escaping
-         * would turn `daemon start` into `daemon_start`. */
-        (void)fprintf(stderr, "hint: this command started a temporary CBM daemon. "
-                              "`codebase-memory-mcp daemon start` keeps one warm and removes this "
-                              "startup cost from every CLI command.\n");
-    }
-    char session_root[MAIN_PATH_CAP];
-    char allowed_root[MAIN_PATH_CAP];
-    const char *allowed_root_ptr = NULL;
     char *result = NULL;
-    uint8_t *response = NULL;
-    uint32_t response_length = 0;
-    bool context_ok =
-        main_session_context(NULL, session_root, allowed_root, &allowed_root_ptr) &&
-        main_set_client_context(bootstrap.client, session_root, CBM_MCP_TOOL_PROFILE_ALL, NULL,
-                                NULL, MAIN_CONNECT_TIMEOUT_MS);
-    if (context_ok &&
-        cbm_daemon_application_client_tool(bootstrap.client, tool_name, args_json, &response,
-                                           &response_length, MAIN_REQUEST_TIMEOUT_MS) ==
-            CBM_DAEMON_RUNTIME_APPLICATION_OK &&
-        response && response_length > 0) {
-        result = malloc((size_t)response_length + 1U);
-        if (result) {
-            memcpy(result, response, response_length);
-            result[response_length] = '\0';
+    for (int attempt = 0; attempt < 2; attempt++) {
+        cbm_daemon_bootstrap_result_t bootstrap;
+        cbm_daemon_bootstrap_status_t status =
+            main_client_bootstrap_with_upgrade(&config, &bootstrap, !quiet_requested);
+        if (status != CBM_DAEMON_BOOTSTRAP_CONNECTED || !bootstrap.client) {
+            (void)fprintf(stderr, "error: %s\n",
+                          bootstrap.message[0] ? bootstrap.message
+                                               : "no CBM daemon connection for CLI execution");
+            if (bootstrap.remedy[0]) {
+                (void)fprintf(stderr, "hint: %s\n", bootstrap.remedy);
+            }
+            cbm_daemon_ipc_endpoint_free(endpoint);
+            return NULL;
+        }
+        if (bootstrap.daemon_spawned && cbm_log_get_level() <= CBM_LOG_INFO) {
+            /* Routine cold-start advice is informational. Default one-shot CLI
+             * output stays pipe-clean; `cli --verbose ...` (or CBM_LOG_LEVEL=info)
+             * opts into this detail. It is advice for a person, so it is a plain
+             * stderr line rather than a structured record whose value escaping
+             * would turn `daemon start` into `daemon_start`. */
+            (void)fprintf(stderr,
+                          "hint: this command started a temporary CBM daemon. "
+                          "`codebase-memory-mcp daemon start` keeps one warm and removes this "
+                          "startup cost from every CLI command.\n");
+        }
+
+        char session_root[MAIN_PATH_CAP];
+        char allowed_root[MAIN_PATH_CAP];
+        const char *allowed_root_ptr = NULL;
+        uint8_t *response = NULL;
+        uint32_t response_length = 0;
+        cbm_daemon_runtime_application_status_t request_status =
+            CBM_DAEMON_RUNTIME_APPLICATION_REJECTED;
+        if (main_session_context(NULL, session_root, allowed_root, &allowed_root_ptr)) {
+            request_status = cbm_daemon_application_client_set_context(
+                bootstrap.client, session_root, allowed_root_ptr, CBM_MCP_TOOL_PROFILE_ALL, NULL,
+                NULL, MAIN_CONNECT_TIMEOUT_MS);
+        }
+        if (request_status == CBM_DAEMON_RUNTIME_APPLICATION_OK) {
+            request_status = cbm_daemon_application_client_tool(
+                bootstrap.client, tool_name, args_json, &response, &response_length,
+                MAIN_REQUEST_TIMEOUT_MS);
+        }
+        if (request_status == CBM_DAEMON_RUNTIME_APPLICATION_OK && response &&
+            response_length > 0) {
+            result = malloc((size_t)response_length + 1U);
+            if (result) {
+                memcpy(result, response, response_length);
+                result[response_length] = '\0';
+            }
+        }
+        free(response);
+        (void)cbm_daemon_runtime_client_close(bootstrap.client, MAIN_CLOSE_TIMEOUT_MS);
+        /* Retry after a confirmed eviction before dispatch. */
+        if (request_status != CBM_DAEMON_RUNTIME_APPLICATION_EVICTED) {
+            break;
         }
     }
-    free(response);
     if (!result) {
         (void)fprintf(stderr, "error: daemon-backed CLI execution failed\n");
     }
-    (void)cbm_daemon_runtime_client_close(bootstrap.client, MAIN_CLOSE_TIMEOUT_MS);
+    cbm_daemon_ipc_endpoint_free(endpoint);
     return result;
 }
 
@@ -2031,6 +2176,48 @@ static bool main_hook_absent_notice_due(void) {
     return true;
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* #2683 test seam: at exit a hook client writes how many executable-image
+ * bytes it hashed and whether a daemon admitted it, so a process-level test
+ * asserts the work count instead of timing the hook. */
+static bool main_hook_admitted_seam;
+static void main_hook_report_image_work(void) {
+    char path[MAIN_PATH_CAP] = {0};
+    if (!cbm_safe_getenv("CBM_TEST_HOOK_IMAGE_WORK_FILE", path, sizeof(path), NULL) || !path[0]) {
+        return;
+    }
+    FILE *report = cbm_fopen(path, "wb");
+    if (report) {
+        (void)fprintf(report, "bytes=%llu admitted=%d\n",
+                      (unsigned long long)cbm_daemon_image_bytes_hashed_for_testing(),
+                      main_hook_admitted_seam ? 1 : 0);
+        (void)fclose(report);
+    }
+}
+
+/* #2683 test seam: a process test makes this daemon answer a hook's
+ * HELLO_UNPROVEN as if the image were unverifiable, different, or slow to
+ * prove, so the hook's fallback and notices run against a real daemon. */
+static void main_daemon_apply_unproven_seam(void) {
+    char mode[32] = {0};
+    const char *value =
+        cbm_safe_getenv("CBM_TEST_DAEMON_UNPROVEN_PEER_IMAGE", mode, sizeof(mode), NULL);
+    if (!value) {
+        return;
+    }
+    if (strcmp(value, "unverifiable") == 0) {
+        cbm_daemon_runtime_force_unproven_peer_image_for_testing(
+            CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_UNVERIFIABLE);
+    } else if (strcmp(value, "mismatch") == 0) {
+        cbm_daemon_runtime_force_unproven_peer_image_for_testing(
+            CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_MISMATCH);
+    } else if (strcmp(value, "slow") == 0) {
+        cbm_daemon_runtime_force_unproven_peer_image_for_testing(
+            CBM_DAEMON_RUNTIME_UNPROVEN_SEAM_SLOW);
+    }
+}
+#endif
+
 static void main_hook_report_absent_daemon(const char *hook_dialect) {
     if (!main_hook_absent_notice_due()) {
         return;
@@ -2039,6 +2226,34 @@ static void main_hook_report_absent_daemon(const char *hook_dialect) {
                           "augmentation is skipped. Start an MCP session or run "
                           "`codebase-memory-mcp daemon start` to enable it.\n");
     const char *notice = cbm_hook_admission_notice(CBM_HOOK_ADMISSION_DAEMON_ABSENT, hook_dialect);
+    if (notice) {
+        (void)fputs(notice, stdout);
+        (void)fflush(stdout);
+    }
+}
+
+/* #2683: a daemon that answered the HELLO, or holds the endpoint and went
+ * quiet, is running, so "no CBM daemon is running" would send the user after
+ * the wrong fix. The usual cause is a hook image the daemon could not prove
+ * within the connect budget: a file other than the daemon's own image (a
+ * second install path or copy) is hashed in full on first contact. */
+static void main_hook_report_unadmitted_daemon(const char *hook_dialect,
+                                               const cbm_daemon_runtime_connect_result_t *connect) {
+    if (connect->muted_endpoint_holder_pid != 0) {
+        (void)fprintf(stderr,
+                      "codebase-memory-mcp: the CBM daemon (pid %llu) did not admit this hook "
+                      "within %u ms\n",
+                      (unsigned long long)connect->muted_endpoint_holder_pid,
+                      (unsigned)MAIN_HOOK_CONNECT_TIMEOUT_MS);
+    } else {
+        (void)fprintf(stderr, "codebase-memory-mcp: the CBM daemon did not admit this hook: %s\n",
+                      connect->message[0] ? connect->message : "no reason given");
+    }
+    if (!main_hook_absent_notice_due()) {
+        return;
+    }
+    const char *notice =
+        cbm_hook_admission_notice(CBM_HOOK_ADMISSION_DAEMON_UNADMITTED, hook_dialect);
     if (notice) {
         (void)fputs(notice, stdout);
         (void)fflush(stdout);
@@ -2869,7 +3084,10 @@ int main(int argc, char **argv) {
         configure_stateless) {
         const char *settings_cache = cbm_resolve_cache_dir();
         if (settings_cache && !cbm_runtime_settings_init(settings_cache)) {
-            (void)fprintf(stderr, "codebase-memory-mcp: could not load saved runtime settings\n");
+            const char *why = cbm_daemon_ipc_validation_detail();
+            (void)fprintf(stderr,
+                          "codebase-memory-mcp: could not load saved runtime settings%s%s\n",
+                          (why && why[0]) ? ": " : "", (why && why[0]) ? why : "");
             return EXIT_FAILURE;
         }
     }
@@ -2908,19 +3126,22 @@ int main(int argc, char **argv) {
      * spawn cannot fit the fail-open budget and livelocks against the
      * last-client-exit teardown), it recycles whichever daemon an MCP
      * session or `daemon start` already brought up. Arm the deadline before
-     * hashing and IPC. */
+     * any cohort or daemon IPC. */
     if (role == CBM_DAEMON_PROCESS_HOOK_CLIENT) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+        (void)atexit(main_hook_report_image_work);
+#endif
 #ifndef _WIN32
         cbm_hook_augment_arm_deadline();
 #endif
-        /* Read stdin now and bail before executable-identity hashing when the
+        /* Read stdin now and bail before any cohort or daemon work when the
          * event can never produce output (an un-forced PreToolUse Bash call,
          * or Copilot's forced PostToolUse after a shell call, that is not a
-         * search). The identity hash costs ~1.1 s of user CPU
-         * per invocation, and with Bash in the installed matcher nearly every
-         * agent command would pay it for nothing. A no-op touches no shared
-         * state, so it needs no identity. Anything else is handed back via
-         * the prefetch so downstream readers see stdin exactly once. */
+         * search). With Bash in the installed matcher nearly every agent
+         * command would otherwise pay for a cohort join and a daemon round
+         * trip for nothing. A no-op touches no shared state, so it needs no
+         * identity. Anything else is handed back via the prefetch so
+         * downstream readers see stdin exactly once. */
         if (!hook_event || strcmp(hook_event, "PostToolUse") == 0) {
             char *hook_input = cbm_hook_augment_read_stdin();
             if (!hook_input) {
@@ -3011,20 +3232,11 @@ int main(int argc, char **argv) {
                                                    main_deadline_after(MAIN_STARTUP_TIMEOUT_MS),
                                                    &cohort_lease, &cohort_conflict);
         if (cohort_status != CBM_VERSION_COHORT_OK) {
-            char message[CBM_DAEMON_CONFLICT_MESSAGE_SIZE];
-            bool formatted = cohort_status == CBM_VERSION_COHORT_CONFLICT &&
-                             cbm_daemon_conflict_format(&cohort_conflict, message, sizeof(message));
-            char remedy[CBM_DAEMON_CONFLICT_REMEDY_SIZE] = "";
-            if (cohort_status == CBM_VERSION_COHORT_CONFLICT) {
-                (void)cbm_version_cohort_log_conflict(&cohort_conflict);
-                main_conflict_remedy_probe(local_endpoint, &local_identity, NULL, remedy,
-                                           sizeof(remedy));
-            }
-            (void)fprintf(stderr, "codebase-memory-mcp: %s%s%s\n",
-                          formatted ? message
-                                    : "CLI exact-build admission could not be verified; retry "
-                                      "after active CBM operations exit",
-                          remedy[0] ? " " : "", remedy);
+            main_report_cohort_failure(local_endpoint, &local_identity, cohort_status,
+                                       &cohort_conflict,
+                                       "CLI exact-build admission could not be verified; retry "
+                                       "after active CBM operations exit",
+                                       true);
             goto local_cli_cleanup;
         }
         main_local_maintenance_context_init(&maintenance_context);
@@ -3124,7 +3336,8 @@ int main(int argc, char **argv) {
                       "(executable-path)\n");
         return role == CBM_DAEMON_PROCESS_HOOK_CLIENT ? EXIT_SUCCESS : EXIT_FAILURE;
     }
-    main_build_identity_status_t identity_status = main_build_identity(&identity);
+    main_build_identity_status_t identity_status =
+        main_build_identity_ex(&identity, role != CBM_DAEMON_PROCESS_HOOK_CLIENT);
     if (identity_status != MAIN_BUILD_IDENTITY_OK) {
         const char *validation_detail = cbm_daemon_ipc_validation_detail();
         (void)fprintf(stderr,
@@ -3305,6 +3518,9 @@ int main(int argc, char **argv) {
 
     if (role == CBM_DAEMON_PROCESS_DAEMON) {
         setup_signal_handlers();
+#ifdef CBM_ENABLE_TEST_SEAMS
+        main_daemon_apply_unproven_seam();
+#endif
         cbm_daemon_host_config_t host_config = {
             .endpoint = endpoint,
             .identity = identity,
@@ -3331,33 +3547,43 @@ int main(int argc, char **argv) {
     }
 #endif
 
+    /* #2683: a hook without a self-computed build joins the active cohort,
+     * adopts its build as an unproven claim, and leaves the proof to the
+     * daemon (HELLO_UNPROVEN). It never claims a cohort by itself. */
+    static char hook_adopted_build[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
+    bool hook_build_unproven =
+        role == CBM_DAEMON_PROCESS_HOOK_CLIENT && identity.build_fingerprint == NULL;
     cbm_version_cohort_manager_t *client_cohort_manager = cbm_version_cohort_manager_new(endpoint);
     cbm_version_cohort_lease_t *client_cohort_lease = NULL;
     cbm_daemon_conflict_t client_cohort_conflict;
-    cbm_version_cohort_status_t client_cohort_status =
-        client_cohort_manager
-            ? cbm_version_cohort_acquire(client_cohort_manager, &identity,
-                                         main_deadline_after(role == CBM_DAEMON_PROCESS_HOOK_CLIENT
-                                                                 ? MAIN_HOOK_REQUEST_TIMEOUT_MS
-                                                                 : main_startup_timeout_ms()),
-                                         &client_cohort_lease, &client_cohort_conflict)
-            : CBM_VERSION_COHORT_IO;
-    if (client_cohort_status != CBM_VERSION_COHORT_OK) {
-        char message[CBM_DAEMON_CONFLICT_MESSAGE_SIZE];
-        bool formatted =
-            client_cohort_status == CBM_VERSION_COHORT_CONFLICT &&
-            cbm_daemon_conflict_format(&client_cohort_conflict, message, sizeof(message));
-        char remedy[CBM_DAEMON_CONFLICT_REMEDY_SIZE] = "";
-        if (client_cohort_status == CBM_VERSION_COHORT_CONFLICT) {
-            (void)cbm_version_cohort_log_conflict(&client_cohort_conflict);
-            /* Hooks fail open on a tight budget; they skip the extra probe. */
-            if (role != CBM_DAEMON_PROCESS_HOOK_CLIENT) {
-                main_conflict_remedy_probe(endpoint, &identity, NULL, remedy, sizeof(remedy));
-            }
+    uint64_t client_cohort_deadline =
+        main_deadline_after(role == CBM_DAEMON_PROCESS_HOOK_CLIENT ? MAIN_HOOK_REQUEST_TIMEOUT_MS
+                                                                   : main_startup_timeout_ms());
+    cbm_version_cohort_status_t client_cohort_status = CBM_VERSION_COHORT_IO;
+    if (client_cohort_manager && hook_build_unproven) {
+        client_cohort_status = cbm_version_cohort_join_active(
+            client_cohort_manager, &identity, client_cohort_deadline, &client_cohort_lease,
+            &client_cohort_conflict, hook_adopted_build);
+        if (client_cohort_status == CBM_VERSION_COHORT_OK) {
+            identity.build_fingerprint = hook_adopted_build;
         }
-        (void)fprintf(stderr, "codebase-memory-mcp: %s%s%s\n",
-                      formatted ? message : "client exact-build admission failed",
-                      remedy[0] ? " " : "", remedy);
+    } else if (client_cohort_manager) {
+        client_cohort_status =
+            cbm_version_cohort_acquire(client_cohort_manager, &identity, client_cohort_deadline,
+                                       &client_cohort_lease, &client_cohort_conflict);
+    }
+    if (client_cohort_status == CBM_VERSION_COHORT_ABSENT) {
+        /* Nothing holds the cohort, so no daemon is serving: same as a
+         * connect that finds no daemon. */
+        main_hook_report_absent_daemon(hook_dialect);
+        (void)main_version_cohort_close(&client_cohort_lease, &client_cohort_manager);
+        cbm_daemon_ipc_endpoint_free(endpoint);
+        return EXIT_SUCCESS;
+    }
+    if (client_cohort_status != CBM_VERSION_COHORT_OK) {
+        main_report_cohort_failure(endpoint, &identity, client_cohort_status,
+                                   &client_cohort_conflict, "client exact-build admission failed",
+                                   role != CBM_DAEMON_PROCESS_HOOK_CLIENT);
         if (role == CBM_DAEMON_PROCESS_HOOK_CLIENT &&
             client_cohort_status == CBM_VERSION_COHORT_CONFLICT) {
             main_hook_report_conflicted_daemon(hook_dialect);
@@ -3370,9 +3596,26 @@ int main(int argc, char **argv) {
     if (role == CBM_DAEMON_PROCESS_HOOK_CLIENT) {
         /* Connect-only: recycle an active daemon or fail open fast. */
         cbm_daemon_runtime_connect_result_t hook_connect;
-        cbm_daemon_runtime_client_t *hook_client = cbm_daemon_runtime_client_connect(
-            endpoint, &identity, MAIN_HOOK_CONNECT_TIMEOUT_MS, &hook_connect);
+        cbm_daemon_runtime_client_t *hook_client =
+            hook_build_unproven
+                ? cbm_daemon_runtime_client_connect_unproven(
+                      endpoint, &identity, MAIN_HOOK_CONNECT_TIMEOUT_MS, &hook_connect)
+                : cbm_daemon_runtime_client_connect(endpoint, &identity,
+                                                    MAIN_HOOK_CONNECT_TIMEOUT_MS, &hook_connect);
+        if (!hook_client && hook_build_unproven &&
+            hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED &&
+            cbm_index_supervisor_capture_build_fingerprint()) {
+            /* The daemon could not examine this image (sandbox, ptrace
+             * policy, ephemeral path): prove the build the old way. A
+             * different build then meets the normal conflict below. */
+            identity.build_fingerprint = cbm_index_supervisor_build_fingerprint();
+            hook_client = cbm_daemon_runtime_client_connect(
+                endpoint, &identity, MAIN_HOOK_CONNECT_TIMEOUT_MS, &hook_connect);
+        }
         cbm_daemon_ipc_endpoint_free(endpoint);
+#ifdef CBM_ENABLE_TEST_SEAMS
+        main_hook_admitted_seam = hook_client != NULL;
+#endif
         if (!hook_client) {
             if (hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_CONFLICT) {
                 char conflict_detail[CBM_DAEMON_CONFLICT_MESSAGE_SIZE];
@@ -3381,6 +3624,10 @@ int main(int argc, char **argv) {
                     (void)fprintf(stderr, "codebase-memory-mcp: %s\n", conflict_detail);
                 }
                 main_hook_report_conflicted_daemon(hook_dialect);
+            } else if (hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED ||
+                       hook_connect.status == CBM_DAEMON_RUNTIME_CONNECT_PROOF_REQUIRED ||
+                       hook_connect.muted_endpoint_holder_pid != 0) {
+                main_hook_report_unadmitted_daemon(hook_dialect, &hook_connect);
             } else {
                 main_hook_report_absent_daemon(hook_dialect);
             }
