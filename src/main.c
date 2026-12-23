@@ -2142,9 +2142,12 @@ static char *main_local_cli_daemon_execute(const char *tool_name, const char *ar
                 return result;
             }
             /* EVICTED never populates result (*result_out stays NULL). */
-        } else if (unproven_connect.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED) {
+        } else if (unproven_connect.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED &&
+                   strstr(unproven_connect.message, "fingerprint_mismatch") != NULL) {
             /* The daemon examined our image and proved its bytes differ from
-             * the active daemon: fail closed instead of bypassing mismatch. */
+             * the active daemon: fail closed instead of bypassing mismatch.
+             * Transient rejections (daemon stopping or at capacity) fall
+             * through to bootstrap below. */
             (void)fprintf(stderr, "error: %s\n",
                           unproven_connect.message[0]
                               ? unproven_connect.message
