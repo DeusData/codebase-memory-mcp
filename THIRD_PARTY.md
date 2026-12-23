@@ -77,9 +77,9 @@ License summary:
   smart-coin language, written for this project because no usable public
   grammar exists; its source and corpus tests live in
   `tools/tree-sitter-chialisp/`.
-- Seventeen further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `dotenv`,
-  `haskell`, `java`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `typescript`,
-  `vba`, `vbnet`) are
+- Nineteen further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `cpp`,
+  `dotenv`, `haskell`, `java`, `javascript`, `pascal`, `pine`, `qml`, `rust`, `sql`, `tsx`,
+  `typescript`, `vba`, `vbnet`) are
   self-maintained forks that retain their original upstream authors' licenses —
   see the manifest for per-grammar provenance. `arkts` is a first-party derivative of
   [tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)
@@ -109,7 +109,16 @@ License summary:
   DavidHLP, Kiborgik and lorenzozanee, the third follows pradipk1978's
   upstream proposal, and the reports came from dazaiio, Kiborgik and
   infodao-sys; the `typescript` grammar file lives in
-  `tools/tree-sitter-typescript/`. `pascal`
+  `tools/tree-sitter-typescript/`. `rust`
+  ([tree-sitter/tree-sitter-rust](https://github.com/tree-sitter/tree-sitter-rust),
+  MIT, (c) 2017 Maxim Sokolov) is the upstream grammar with one (c) 2026 DeusData
+  rule that accepts an attribute before any tuple element; `cpp`
+  ([tree-sitter/tree-sitter-cpp](https://github.com/tree-sitter/tree-sitter-cpp),
+  MIT, (c) 2014 Max Brunsfeld, on tree-sitter-c's grammar) is the upstream grammar
+  with one (c) 2026 DeusData rule for the explicit instantiation of a class
+  template. Both rules were contributed by Kiborgik;
+  their grammar sources live in `tools/tree-sitter-rust/` and `tools/tree-sitter-cpp/`.
+  `pascal`
   ([Isopod/tree-sitter-pascal](https://github.com/Isopod/tree-sitter-pascal),
   MIT, (c) 2018 Benjamin Gray) is the upstream grammar with one (c) 2026
   DeusData patch that accepts non-ASCII letters in identifiers; its grammar

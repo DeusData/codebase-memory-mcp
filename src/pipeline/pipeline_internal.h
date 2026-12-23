@@ -2351,8 +2351,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (typescript/parser.c, tsx/parser.c). An index built before holds
  *      these files as partial parses that miss the call at the error, so
  *      it rebuilds once on upgrade.
+ *  41: JSON, Rust and C++: json is upstream's newer parser, where an
+ *      exponent may carry a plus sign (3.4e+38); rust accepts an attribute
+ *      before any tuple element ((a, #[cfg(x)] b)); cpp accepts the explicit
+ *      instantiation of a class template (template struct Bar<&f>;)
+ *      (json/parser.c, rust/parser.c, cpp/parser.c). An index built before
+ *      holds these files as partial parses that miss what the error took,
+ *      so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 40 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 41 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
