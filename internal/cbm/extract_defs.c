@@ -9042,15 +9042,20 @@ static void go_type_param_list(tf_names_t *b, TSNode list, const char *source) {
     }
 }
 
-/* Rust lifetimes and const parameters are not type variables. */
+/* Rust: a generic function's parameter list in the C++ form of
+ * CBMLSPDef.type_params, type parameters by name and a const parameter as
+ * "?". A lifetime is no type and is not listed. */
 static const char *rust_declared_type_params(CBMArena *a, TSNode node, const char *source) {
     tf_names_t b = {.a = a};
     TSNode list = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
     uint32_t count = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
     for (uint32_t i = 0; i < count; i++) {
         TSNode param = ts_node_named_child(list, i);
-        if (strcmp(ts_node_type(param), "type_parameter") == 0) {
+        const char *kind = ts_node_type(param);
+        if (strcmp(kind, "type_parameter") == 0) {
             tf_names_node(&b, ts_node_child_by_field_name(param, TS_FIELD("name")), source);
+        } else if (strcmp(kind, "const_parameter") == 0) {
+            tf_names_add(&b, "?", 1);
         }
     }
     return b.len ? b.buf : NULL;

@@ -1049,7 +1049,6 @@ const CBMType *rust_parse_type_node(RustLSPContext *ctx, TSNode node) {
 typedef struct {
     const char *module_qn;
     const char **type_params;
-    const CBMImportArray *imports;
 } RustSignatureParamParserContext;
 
 static const char **rust_split_type_params(CBMArena *arena, const char *params) {
@@ -1065,38 +1064,33 @@ static const char **rust_split_type_params(CBMArena *arena, const char *params) 
     if (!names || !buf) {
         return NULL;
     }
+    /* The list is the shared CBMLSPDef.type_params: a const parameter is
+     * listed as "?" and names no type. */
     size_t n = 0;
-    names[n++] = buf;
-    for (char *p = buf; (p = strchr(p, '|')) != NULL; p++) {
-        *p = '\0';
-        names[n++] = p + 1;
+    for (char *name = buf; name;) {
+        char *bar = strchr(name, '|');
+        if (bar) {
+            *bar = '\0';
+        }
+        if (name[0] && strcmp(name, "?") != 0) {
+            names[n++] = name;
+        }
+        name = bar ? bar + 1 : NULL;
     }
     names[n] = NULL;
-    return names;
+    return n ? names : NULL;
 }
 
-/* Resolve constructor names in the signature's file. Its imports can use a
- * different spelling for the same type, or bind the same spelling differently. */
+/* A path in a generic function's signature. Its head was already resolved
+ * through the declaring file's imports when the definitions were collected
+ * (pxc_rust_signature_text); `_` stands for a head those imports leave
+ * undecided, which names no type. */
 static const char *rust_signature_path(CBMArena *arena, const char *path,
                                        const RustSignatureParamParserContext *ctx) {
-    const char *tail = strstr(path, "::");
-    size_t head_len = tail ? (size_t)(tail - path) : strlen(path);
-    const char *imported = NULL;
-    for (int i = 0; ctx->imports && i < ctx->imports->count; i++) {
-        const CBMImport *use = &ctx->imports->items[i];
-        if (!use->module_path || !use->local_name || strlen(use->local_name) != head_len ||
-            strncmp(use->local_name, path, head_len) != 0) {
-            continue;
-        }
-        if (imported && strcmp(imported, use->module_path) != 0) {
-            return NULL;
-        }
-        imported = use->module_path;
+    if (path[0] == '_' && (path[1] == '\0' || strncmp(path + 1, "::", 2) == 0)) {
+        return NULL;
     }
-    if (imported) {
-        path = tail ? cbm_arena_sprintf(arena, "%s%s", imported, tail) : imported;
-    }
-    if (path && strchr(path, '.') && !strstr(path, "::")) {
+    if (strchr(path, '.') && !strstr(path, "::")) {
         return path;
     }
     RustLSPContext scope = {.arena = arena, .module_qn = ctx->module_qn};
@@ -6980,8 +6974,7 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
                 rf.type_param_names = rust_split_type_params(arena, d->type_params);
             }
             RustSignatureParamParserContext parser_ctx = {.module_qn = def_mod,
-                                                          .type_params = rf.type_param_names,
-                                                          .imports = d->signature_imports};
+                                                          .type_params = rf.type_param_names};
             /* Build sig from return_types text. */
             const CBMType **ret_types = NULL;
             if (d->return_types && d->return_types[0]) {
@@ -7158,8 +7151,7 @@ CBMTypeRegistry *cbm_rust_build_cross_registry(CBMArena *arena, CBMLSPDef *defs,
             rdefs[n].method_names_str = defs[i].method_names_str;
             rdefs[n].signature_param_types = defs[i].signature_param_types;
             rdefs[n].signature_param_count = defs[i].signature_param_count;
-            rdefs[n].type_params = defs[i].rust_type_params;
-            rdefs[n].signature_imports = defs[i].rust_signature_imports;
+            rdefs[n].type_params = defs[i].type_params;
             rdefs[n].trait_qn = defs[i].trait_qn;
             rdefs[n].is_interface = defs[i].is_interface;
             rdefs[n].is_rust_impl_relation = defs[i].is_rust_impl_relation;

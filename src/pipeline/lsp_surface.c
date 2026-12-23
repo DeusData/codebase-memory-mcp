@@ -104,8 +104,14 @@
  * the declaring file's imports (pxc_rust_field_type). A version-12 surface
  * has none for Rust: a field receiver re-resolved against it in an unchanged
  * file loses the method dispatch a full index gives (`a.field.method()`
- * through a field typed by another crate); it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 13 };
+ * through a field typed by another crate); it must be re-extracted.
+ * 14: a generic Rust free function carries its type parameters in "tp" and
+ * its signature texts ("ret", "spt") resolved through the declaring file's
+ * imports (pxc_rust_resolve_signature). A version-13 row has neither: a call
+ * in an edited file inferring the payload of `map_value(&records, key)` from
+ * an unchanged file's definition would lose the dispatch a full index gives;
+ * it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 14 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still

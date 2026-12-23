@@ -149,11 +149,10 @@ typedef struct {
     bool is_getter;
     bool is_setter;
     /* C/C++/CUDA: the parameter names of the template header around the def,
-     * '|'-joined ("?" for a non-type or unnamed one); NULL otherwise. */
+     * '|'-joined ("?" for a non-type or unnamed one). Rust: the same for a
+     * generic free function's parameter list, a const parameter as "?" and
+     * lifetimes not listed. NULL otherwise. */
     const char *type_params;
-    /* Rust generic free-function signatures use declaration-site names. */
-    const char *rust_type_params; /* '|'-separated type parameter names */
-    const CBMImportArray *rust_signature_imports;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

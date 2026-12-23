@@ -373,8 +373,9 @@ typedef struct {
 typedef struct CBMDefTypeFacts {
     /* The names its type parameter lists declare, '|'-joined: Python PEP 695
      * (`def f[T, *Ts, **P]`, `class C[T]`), Go (`func F[K, V any]`, a generic
-     * receiver `(s *Set[T])`, `type Box[T any]`). They never name a type of
-     * the project. */
+     * receiver `(s *Set[T])`, `type Box[T any]`), a Rust free function
+     * (`fn f<'a, K, const N: usize>` gives "K|?": a const parameter is "?",
+     * a lifetime is not listed). They never name a type of the project. */
     const char *type_params;
     /* Go: the type a package-level `var`/`const` declares, or the type its
      * single initializer spells (`T{}` is T, `&T{}` and `new(T)` are *T, a

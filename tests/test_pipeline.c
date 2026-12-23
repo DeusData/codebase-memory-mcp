@@ -20499,44 +20499,73 @@ static int rust_calls_by_strategy_count(cbm_store_t *s, const char *project, con
     return count;
 }
 
-TEST(pipeline_rust_generic_call_infers_option_payload) {
-    char tmp[CBM_SZ_512] = "/tmp/cbm_rust_generic_XXXXXX";
-    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+/* A generic free function in a sibling module spells its map type through
+ * an alias import of its own file (`HashMap as Table`). The call binds the
+ * Option payload, so `session.flush()` dispatches to Session::flush, never
+ * to the decoy's; the caller names its map through a nested use list alias
+ * (`use std::{collections::{HashMap as Records}, ...}`). A repeated type
+ * variable with a conflicting argument, or another map constructor, supplies
+ * no payload. pick.rs imports `Table` twice, under cfg, with different paths:
+ * the type is undecided there, so `pick_value` supplies no payload either. */
+static const char RUST_GENERIC_LOOKUP[] =
+    "use std::collections::HashMap as Table;\n"
+    "use std::hash::Hash;\n"
+    "pub(super) fn map_value<Key: Eq + Hash, Value: Copy>(map: &Table<Key, Value>, "
+    "key: Key) -> Option<Value> {\n"
+    "    map.get(&key).copied()\n"
+    "}\n";
+static const char RUST_GENERIC_PICK[] =
+    "#[cfg(unix)]\n"
+    "use std::collections::HashMap as Table;\n"
+    "#[cfg(not(unix))]\n"
+    "use std::collections::BTreeMap as Table;\n"
+    "pub(super) fn pick_value<Key: Ord, Value: Copy>(map: &Table<Key, Value>, key: Key) "
+    "-> Option<Value> {\n"
+    "    map.get(&key).copied()\n"
+    "}\n";
+static const char RUST_GENERIC_APP[] =
+    "use std::{collections::{HashMap as Records}, marker::PhantomData};\n"
+    "use super::lookup;\n"
+    "use super::pick;\n"
+    "#[derive(Clone, Copy)]\n"
+    "pub struct Session;\n"
+    "impl Session { fn flush(&mut self) {} }\n"
+    "pub fn handle_session(records: Records<u64, Session>, key: u64) {\n"
+    "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
+    "    session.flush();\n"
+    "}\n"
+    "pub fn handle_pick(records: Records<u64, Session>, key: u64) {\n"
+    "    let Some(mut session) = pick::pick_value(&records, key) else { return };\n"
+    "    session.flush();\n"
+    "}\n"
+    "#[cfg(any())]\n"
+    "fn conflicting_key(records: Records<u64, Session>, key: bool) {\n"
+    "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
+    "    session.flush();\n"
+    "}\n"
+    "#[cfg(any())]\n"
+    "fn mismatched_map(records: std::collections::BTreeMap<u64, Session>, key: u64) {\n"
+    "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
+    "    session.flush();\n"
+    "}\n";
+
+static void rust_generic_fixture(const char *tmp) {
     write_temp_file(tmp, "Cargo.toml",
                     "[package]\nname = \"generic\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
-    write_temp_file(tmp, "src/lib.rs", "pub mod app;\nmod lookup;\nmod decoy;\n");
-    write_temp_file(tmp, "src/lookup.rs",
-                    "use std::collections::HashMap as Table;\n"
-                    "use std::hash::Hash;\n"
-                    "pub(super) fn map_value<Key: Eq + Hash, Value: Copy>(map: &Table<Key, Value>, "
-                    "key: Key) -> Option<Value> {\n"
-                    "    map.get(&key).copied()\n"
-                    "}\n");
-    write_temp_file(
-        tmp, "src/app.rs",
-        "use std::{collections::{HashMap as Records}, marker::PhantomData};\n"
-        "use super::lookup;\n"
-        "#[derive(Clone, Copy)]\n"
-        "pub struct Session;\n"
-        "impl Session { fn flush(&mut self) {} }\n"
-        "pub fn handle_session(records: Records<u64, Session>, key: u64) {\n"
-        "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
-        "    session.flush();\n"
-        "}\n"
-        "#[cfg(any())]\n"
-        "fn conflicting_key(records: Records<u64, Session>, key: bool) {\n"
-        "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
-        "    session.flush();\n"
-        "}\n"
-        "#[cfg(any())]\n"
-        "fn mismatched_map(records: std::collections::BTreeMap<u64, Session>, key: u64) {\n"
-        "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
-        "    session.flush();\n"
-        "}\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod app;\nmod lookup;\nmod pick;\nmod decoy;\n");
+    write_temp_file(tmp, "src/lookup.rs", RUST_GENERIC_LOOKUP);
+    write_temp_file(tmp, "src/pick.rs", RUST_GENERIC_PICK);
+    write_temp_file(tmp, "src/app.rs", RUST_GENERIC_APP);
     write_temp_file(tmp, "src/decoy.rs",
                     "pub struct Other;\nimpl Other { pub fn flush(&self) {} }\n");
+}
+
+static int rust_generic_case(int pad_files) {
+    char tmp[CBM_SZ_512] = "/tmp/cbm_rust_generic_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    rust_generic_fixture(tmp);
     cbm_pipeline_t *p = NULL;
-    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_generic.db", &p);
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_generic.db", &p);
     ASSERT_NOT_NULL(s);
     const char *project = cbm_pipeline_project_name(p);
     ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "handle_session", "map_value",
@@ -20560,9 +20589,68 @@ TEST(pipeline_rust_generic_call_infers_option_payload) {
     ASSERT_EQ(
         rust_calls_by_strategy_count(s, project, "mismatched_map", "flush", "lsp_method_dispatch"),
         0);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALLS", "handle_pick", "pick_value", "src/pick.rs"),
+        1);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "handle_pick", "flush", "lsp_method_dispatch"), 0);
     cbm_store_close(s);
     cbm_pipeline_free(p);
     th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_generic_call_infers_option_payload) {
+    return rust_generic_case(0);
+}
+
+TEST(pipeline_rust_generic_call_infers_option_payload_parallel) {
+    return rust_generic_case(52);
+}
+
+/* An edit of the caller re-extracts only app.rs; map_value's definition,
+ * its signature resolved through lookup.rs's imports and its type
+ * parameters, comes from the surface cache (surface codec 14). The call
+ * must bind the payload as a fresh full index of the edited tree binds it. */
+TEST(pipeline_rust_generic_call_incremental_matches_full) {
+    char tmp[CBM_SZ_512] = "/tmp/cbm_rust_generic_inc_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    rust_generic_fixture(tmp);
+    int typed[3];
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_generic_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    typed[0] = rust_calls_by_strategy_count(s, cbm_pipeline_project_name(p), "handle_session",
+                                            "flush", "lsp_method_dispatch");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Only the caller changes (its size too, so the file is re-extracted). */
+    char edited[sizeof(RUST_GENERIC_APP) + 32];
+    snprintf(edited, sizeof(edited), "%s// caller-only edit\n", RUST_GENERIC_APP);
+    write_temp_file(tmp, "src/app.rs", edited);
+    cbm_pipeline_incremental_test_reset_faults();
+    s = rust_fixture_run(tmp, 0, "rust_generic_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    typed[1] = rust_calls_by_strategy_count(s, cbm_pipeline_project_name(p), "handle_session",
+                                            "flush", "lsp_method_dispatch");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    s = rust_fixture_run(tmp, 0, "rust_generic_full.db", &p);
+    ASSERT_NOT_NULL(s);
+    typed[2] = rust_calls_by_strategy_count(s, cbm_pipeline_project_name(p), "handle_session",
+                                            "flush", "lsp_method_dispatch");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    if (typed[0] != 1 || typed[1] != typed[2]) {
+        printf("  rust generic incremental: base=%d inc=%d full=%d\n", typed[0], typed[1],
+               typed[2]);
+    }
+    ASSERT_EQ(typed[0], 1);
+    ASSERT_EQ(typed[2], 1);
+    ASSERT_EQ(typed[1], typed[2]);
     PASS();
 }
 
@@ -47242,7 +47330,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":13,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":14,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -47373,24 +47461,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":13,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":13,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":13,\"v\":13,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":14,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":14,\"v\":14,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -47410,7 +47498,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":13,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -47438,7 +47526,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":13,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":14,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -47531,7 +47619,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":13") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":14") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -53110,6 +53198,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_field_receiver_shapes);
     RUN_TEST(pipeline_rust_field_receiver_shapes_parallel);
     RUN_TEST(pipeline_rust_generic_call_infers_option_payload);
+    RUN_TEST(pipeline_rust_generic_call_infers_option_payload_parallel);
+    RUN_TEST(pipeline_rust_generic_call_incremental_matches_full);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field_parallel);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);
