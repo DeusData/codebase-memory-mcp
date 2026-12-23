@@ -15985,7 +15985,7 @@ static void extract_vb_member_fields(CBMExtractCtx *ctx, TSNode child, const cha
                       class_qn, in_module);
         return;
     }
-    TSNode inline_pending[VB_PENDING_INLINE];
+    TSNode inline_pending[VB_PENDING_INLINE] = {0};
     TSNode *pending = inline_pending;
     int cap = VB_PENDING_INLINE;
     int npending = 0;
