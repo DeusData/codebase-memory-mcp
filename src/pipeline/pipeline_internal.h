@@ -2355,8 +2355,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      the scope of the calls in its body (extract_defs.c). An index built
  *      before holds the old targets and definitions for its unchanged files,
  *      so it rebuilds once on upgrade.
+ *  42: C++: a class whose body holds a macro between #if and #endif keeps
+ *      its class and method definitions instead of free functions (cbm.c). A
+ *      method defined outside the folder of the header that declares its
+ *      class is found through the class the caller knows, decided once over
+ *      the whole project (c_lsp.c, pass_lsp_cross.c). An index built before
+ *      holds the old definitions and targets for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 41 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 42 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
