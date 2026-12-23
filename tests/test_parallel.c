@@ -5987,6 +5987,42 @@ TEST(grpc_no_phantom_route_from_plain_var_issue294) {
     PASS();
 }
 
+/* issue #953: a resolved QN carries the project and package path in front of
+ * the client type. The service is the client type alone, however long the path
+ * is, or the Route never equals the one the .proto declares. */
+TEST(grpc_service_name_drops_qualified_path_issue953) {
+    char svc[256];
+    char meth[256];
+
+    ASSERT_TRUE(
+        extract_grpc_service_method("shop-web.gen.cartpb.cart_grpc.CartServiceClient.GetCart", svc,
+                                    sizeof(svc), meth, sizeof(meth)));
+    ASSERT_STR_EQ(svc, "CartService");
+    ASSERT_STR_EQ(meth, "GetCart");
+
+    /* A callee keeps whatever import alias the file chose, not only `pb`. */
+    ASSERT_TRUE(extract_grpc_service_method("cartpb.NewCartServiceClient.GetCart", svc, sizeof(svc),
+                                            meth, sizeof(meth)));
+    ASSERT_STR_EQ(svc, "CartService");
+
+    /* Only the constructor prefix goes, not the start of the service name. */
+    ASSERT_TRUE(extract_grpc_service_method("shop-web.gen.news_grpc.NewsServiceClient.List", svc,
+                                            sizeof(svc), meth, sizeof(meth)));
+    ASSERT_STR_EQ(svc, "NewsService");
+
+    /* A path longer than the name buffers does not cut the service off. */
+    char deep[600];
+    memset(deep, 'd', sizeof(deep));
+    snprintf(deep + 400, sizeof(deep) - 400, ".CartServiceClient.GetCart");
+    ASSERT_TRUE(extract_grpc_service_method(deep, svc, sizeof(svc), meth, sizeof(meth)));
+    ASSERT_STR_EQ(svc, "CartService");
+
+    /* A stub suffix elsewhere in the path is not a stub receiver. */
+    ASSERT_FALSE(extract_grpc_service_method("shop-web.CartServiceClient.helper.GetCart", svc,
+                                             sizeof(svc), meth, sizeof(meth)));
+    PASS();
+}
+
 /* ── Shared "::" normalization in cbm_pipeline_find_lsp_resolution (QA F3) ─
  *
  * The last-"::"-segment normalization in lsp_resolve.h widens matching for
@@ -7660,6 +7696,7 @@ SUITE(parallel) {
     RUN_TEST(lsp_target_node_supports_long_prefixed_qualified_name);
     RUN_TEST(grpc_service_name_preserves_service_suffix_issue294);
     RUN_TEST(grpc_no_phantom_route_from_plain_var_issue294);
+    RUN_TEST(grpc_service_name_drops_qualified_path_issue953);
     /* Graph buffer merge/shared-ID tests */
     RUN_TEST(gbuf_shared_ids_unique);
     RUN_TEST(gbuf_merge_nodes);

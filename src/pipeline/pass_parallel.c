@@ -2724,20 +2724,16 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
     }
     snprintf(method, meth_sz, "%s", last_dot + SKIP_ONE);
 
-    /* Extract service name: everything before the last dot, stripped of prefixes/suffixes */
-    size_t prefix_len = (size_t)(last_dot - callee);
-    char raw[CBM_SZ_256];
-    if (prefix_len >= sizeof(raw)) {
-        prefix_len = sizeof(raw) - SKIP_ONE;
+    /* The service is the segment right before the method: a resolved QN carries
+     * the project and package path in front of it (#953), a callee its import
+     * alias. */
+    const char *s = last_dot;
+    while (s > callee && s[-SKIP_ONE] != '.') {
+        s--;
     }
-    memcpy(raw, callee, prefix_len);
-    raw[prefix_len] = '\0';
-
-    /* Strip common prefixes: pb.New, New, pb. */
-    const char *s = raw;
-    if (strncmp(s, "pb.New", CBM_SZ_6) == 0) {
-        s += CBM_SZ_6;
-    } else if (strncmp(s, "pb.", CBM_SZ_3) == 0 || strncmp(s, "New", CBM_SZ_3) == 0) {
+    /* Strip the Go constructor prefix, but keep a name that starts with it
+     * (NewCartServiceClient, not NewsServiceClient). */
+    if (strncmp(s, "New", CBM_SZ_3) == 0 && s[CBM_SZ_3] >= 'A' && s[CBM_SZ_3] <= 'Z') {
         s += CBM_SZ_3;
     }
 
@@ -2754,7 +2750,7 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
      * fallback turned ordinary receiver vars (`_provider.GetGroup`,
      * `_builder.AddSomeService`) into phantom `__grpc__provider/...` Routes
      * that correspond to no .proto anywhere (#294). */
-    snprintf(service, srv_sz, "%s", s);
+    snprintf(service, srv_sz, "%.*s", (int)(last_dot - s), s);
     size_t slen = strlen(service);
     static const char *const suffixes[] = {"BlockingStub", "FutureStub", "AsyncStub",
                                            "AsyncClient",  "Servicer",   "Client",
