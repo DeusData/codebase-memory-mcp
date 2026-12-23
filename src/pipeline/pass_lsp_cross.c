@@ -2850,6 +2850,59 @@ static const cbm_gbuf_node_t *pxc_python_import_reach_node(const cbm_gbuf_t *gbu
     return NULL;
 }
 
+/* Whether the map already holds the local spelled by the span start[0..n). */
+static bool pxc_import_map_has_span(const char *const *keys, int count, const char *start,
+                                    size_t n) {
+    for (int i = 0; keys && i < count; i++) {
+        if (keys[i] && strlen(keys[i]) == n && strncmp(keys[i], start, n) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Whether a Python IMPORTS row (`local` -> `target`) names `target` through
+ * the import whose dotted path ends target's QN, or ends it once its member
+ * is left out (a re-export names the package). */
+static bool pxc_import_names_target(const CBMImport *imp, const char *target_qn) {
+    const char *path = imp->module_path;
+    while (*path == '.')
+        path++;
+    size_t pl = strlen(path);
+    size_t ql = strlen(target_qn);
+    if (pl > 0 && ql > pl && target_qn[ql - pl - 1] == '.' &&
+        strcmp(target_qn + ql - pl, path) == 0)
+        return true;
+    const char *dot = strrchr(path, '.');
+    size_t ml = dot ? (size_t)(dot - path) : 0;
+    return ml > 0 && ql > ml && target_qn[ql - ml - 1] == '.' &&
+           strncmp(target_qn + ql - ml, path, ml) == 0;
+}
+
+/* Whether a Python IMPORTS row binds its local at runtime, decided per
+ * row as the sequential route's CALLS map decides per import: a row that only
+ * an annotation-only import (`if TYPE_CHECKING:`) names binds nothing, though
+ * the same local has a runtime import elsewhere in the file. A row no import
+ * of the local names is judged by the name, as before. */
+static bool pxc_python_row_binds_runtime(const CBMFileResult *result, const char *local,
+                                         const cbm_gbuf_node_t *target) {
+    const CBMImportArray *imports = result ? &result->imports : NULL;
+    bool runtime_names = false;
+    bool type_only_names = false;
+    for (int i = 0; imports && i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (!imp->local_name || !imp->module_path || strcmp(imp->local_name, local) != 0 ||
+            !pxc_import_names_target(imp, target->qualified_name))
+            continue;
+        if (cbm_import_binds_runtime_name(imp))
+            runtime_names = true;
+        else
+            type_only_names = true;
+    }
+    if (type_only_names && !runtime_names)
+        return false;
+    return cbm_imports_local_binds_runtime_name(imports, local);
+}
+
 static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project_name,
                                      const char *rel_path, CBMLanguage lang,
                                      const CBMFileResult *result, bool include_type_only,
@@ -2935,10 +2988,14 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project
         return 0;
     }
     int count = 0;
+    /* calls_reach: one entry per local, the last runtime import of it
+     * (a later Python import rebinds the name), as the sequential route's
+     * CALLS map holds it: the rows are read from the last, and a local that
+     * already has its entry is skipped. */
     for (int i = 0; i < edge_count; i++) {
-        const cbm_gbuf_edge_t *e = edges[i];
+        const cbm_gbuf_edge_t *e = edges[calls_reach ? edge_count - 1 - i : i];
         const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(gbuf, e->target_id);
-        if (!target || !e->properties_json)
+        if (!target || !target->qualified_name || !e->properties_json)
             continue;
         const char *start = strstr(e->properties_json, "\"local_name\":\"");
         if (!start)
@@ -2948,14 +3005,18 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project
         if (!end || end <= start)
             continue;
         size_t n = (size_t)(end - start);
+        if (calls_reach && pxc_import_map_has_span(keys, count, start, n))
+            continue;
         char *local = (char *)malloc(n + 1);
         if (!local)
             continue;
         memcpy(local, start, n);
         local[n] = '\0';
         /* An annotation-only import (#1277) binds no CALLS name: it gets no value. */
+        const CBMImportArray *imports = result ? &result->imports : NULL;
         bool binds = include_type_only ||
-                     cbm_imports_local_binds_runtime_name(result ? &result->imports : NULL, local);
+                     (calls_reach ? pxc_python_row_binds_runtime(result, local, target)
+                                  : cbm_imports_local_binds_runtime_name(imports, local));
         char *value = binds ? pxc_import_value_qn(lang, result, local, target, calls_reach) : NULL;
         if (!value) {
             free(local);

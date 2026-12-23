@@ -52149,6 +52149,61 @@ TEST(pipeline_python_class_body_call_keeps_sibling_method) {
     PASS();
 }
 
+/* One Python local, two imports. A later import rebinds the name, so
+ * `from fast.impl import Engine` then `from slow.impl import Engine` calls
+ * slow's (the sequential route took the first row, the parallel one the
+ * last); an `if TYPE_CHECKING:` re-import binds nothing at runtime, so
+ * geometry's Shape, imported first, stays the name's value (the parallel route
+ * admitted both rows by the name and took the last). Both routes give the
+ * runtime binding. */
+static const char PY_ENGINE_FAST[] = "class Engine:\n    def start(self):\n        return 1\n";
+static const char PY_ENGINE_SLOW[] = "class Engine:\n    def start(self):\n        return 2\n";
+static const char PY_ENGINE_USER[] = "from fast.impl import Engine\nfrom slow.impl import Engine\n\n\n"
+                                     "def go():\n    return Engine.start(Engine())\n";
+static const char *const PY_REBIND_FILES[] = {"fast/__init__.py", "fast/impl.py",
+                                              "slow/__init__.py", "slow/impl.py", "user.py"};
+static const char *const PY_REBIND_CONTENTS[] = {"", PY_ENGINE_FAST, "", PY_ENGINE_SLOW,
+                                                 PY_ENGINE_USER};
+static const char PY_SHAPE_ONE[] = "class Shape:\n    def area(self):\n        return 1\n";
+static const char PY_SHAPE_TWO[] = "class Shape:\n    def area(self):\n        return 2\n";
+static const char PY_SHAPE_USER[] =
+    "from typing import TYPE_CHECKING\n\nfrom geometry.ops import Shape\n\nif TYPE_CHECKING:\n"
+    "    from shapes.ops import Shape\n\n\ndef go():\n    return Shape.area(Shape())\n";
+static const char *const PY_TYPE_ONLY_FILES[] = {"geometry/__init__.py", "geometry/ops.py",
+                                                 "shapes/__init__.py", "shapes/ops.py", "user.py"};
+static const char *const PY_TYPE_ONLY_CONTENTS[] = {"", PY_SHAPE_ONE, "", PY_SHAPE_TWO,
+                                                    PY_SHAPE_USER};
+
+TEST(pipeline_python_import_rebinding_same_on_both_routes) {
+    char seq[256];
+    char par[256];
+    const char **f = (const char **)PY_REBIND_FILES;
+    const char **c = (const char **)PY_REBIND_CONTENTS;
+    ASSERT_EQ(py_fixture_call_target(false, f, c, 5, "user.go", "start", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_fixture_call_target(true, f, c, 5, "user.go", "start", par, sizeof(par)), 0);
+    if (strcmp(seq, ".slow.impl.Engine.start") != 0 || strcmp(par, seq) != 0) {
+        printf("  python rebinding: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, ".slow.impl.Engine.start");
+    ASSERT_STR_EQ(par, seq);
+    PASS();
+}
+
+TEST(pipeline_python_type_only_reimport_same_on_both_routes) {
+    char seq[256];
+    char par[256];
+    const char **f = (const char **)PY_TYPE_ONLY_FILES;
+    const char **c = (const char **)PY_TYPE_ONLY_CONTENTS;
+    ASSERT_EQ(py_fixture_call_target(false, f, c, 5, "user.go", "area", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_fixture_call_target(true, f, c, 5, "user.go", "area", par, sizeof(par)), 0);
+    if (strcmp(seq, ".geometry.ops.Shape.area") != 0 || strcmp(par, seq) != 0) {
+        printf("  python type-only re-import: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, ".geometry.ops.Shape.area");
+    ASSERT_STR_EQ(par, seq);
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
@@ -52161,6 +52216,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_calls_import_reach_on_both_routes);
     RUN_TEST(pipeline_python_bare_call_skips_method_guess);
     RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
+    RUN_TEST(pipeline_python_import_rebinding_same_on_both_routes);
+    RUN_TEST(pipeline_python_type_only_reimport_same_on_both_routes);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
     RUN_TEST(pipeline_python_class_body_calls_sequential);

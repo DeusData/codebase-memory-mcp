@@ -162,6 +162,18 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
             if (!target) {
                 continue;
             }
+            /* In Python a later import of the same name rebinds it
+             * (`from fast import E` then `from slow import E`): the last one
+             * is the name's value, as cbm_pxc_build_calls_import_map keeps it
+             * on the parallel route. */
+            int rebound = -1;
+            for (int k = 0; language == CBM_LANG_PYTHON && k < count && rebound < 0; k++) {
+                rebound = strcmp(keys[k], imp->local_name) == 0 ? k : -1;
+            }
+            if (rebound >= 0) {
+                vals[rebound] = target->qualified_name;
+                continue;
+            }
             keys[count] = strdup(imp->local_name);
             vals[count] = target->qualified_name; /* borrowed from gbuf */
             count++;
