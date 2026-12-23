@@ -544,10 +544,31 @@ TEST(subprocess_spawn_backoff_resumes_after_eintr) {
     cbm_proc_result_t result = run_sh("exit 0", 0);
     uint64_t elapsed_ms = cbm_now_ms() - started_at;
 
+    /* Block SIGALRM before disarming the interval timer so no asynchronous
+     * delivery can race with teardown; then set SIG_IGN (POSIX mandates
+     * discarding any kernel-pending SIGALRM immediately) and unblock SIGALRM
+     * (flushing any TSan user-space pending SIGALRM against SIG_IGN) before
+     * restoring previous_action. Fully deterministic, zero sleep. */
+    sigset_t alrm_mask;
+    sigset_t saved_mask;
+    (void)sigemptyset(&alrm_mask);
+    (void)sigaddset(&alrm_mask, SIGALRM);
+    bool masked = sigprocmask(SIG_BLOCK, &alrm_mask, &saved_mask) == 0;
     struct itimerval disabled = {0};
     (void)setitimer(ITIMER_REAL, &disabled, NULL);
     if (handler_installed) {
+        struct sigaction ignore_action = {0};
+        ignore_action.sa_handler = SIG_IGN;
+        (void)sigemptyset(&ignore_action.sa_mask);
+        (void)sigaction(SIGALRM, &ignore_action, NULL);
+        if (masked) {
+            (void)sigprocmask(SIG_UNBLOCK, &alrm_mask, NULL);
+            (void)sigprocmask(SIG_BLOCK, &alrm_mask, NULL);
+        }
         (void)sigaction(SIGALRM, &previous_action, NULL);
+    }
+    if (masked) {
+        (void)sigprocmask(SIG_SETMASK, &saved_mask, NULL);
     }
 
     ASSERT_TRUE(handler_installed);
@@ -1384,6 +1405,77 @@ TEST(subprocess_windows_job_object_cancellation_quiesces_descendant_tree) {
 #endif
 }
 
+/* The owner must be able to delete a contained child's log, and the log's
+ * folder, while a child still holds its inherited handle. That is the state a
+ * killed descendant is in for a moment after the Job stops counting it (the
+ * count drops before its handle table is closed), and the owner's cleanup
+ * runs right then: search_code's output delete, delete_log_on_exit. Without
+ * delete sharing on the log, the unlink fails with a sharing violation and the
+ * file stays behind. The held state is pinned by construction here: the child
+ * loops until cancelled and is still RUNNING after both deletes. */
+TEST(subprocess_windows_inherited_log_is_deletable_while_a_child_holds_it) {
+#ifndef _WIN32
+    SKIP_PLATFORM("native Windows inherited-handle share mode");
+#else
+    char *made = th_mktempdir("cbm_sublog");
+    ASSERT_NOT_NULL(made);
+    char folder[MAX_PATH];
+    char log_path[MAX_PATH];
+    ASSERT_TRUE(snprintf(folder, sizeof(folder), "%s", made) > 0);
+    ASSERT_TRUE(snprintf(log_path, sizeof(log_path), "%s\\child.log", folder) > 0);
+
+    char system_directory[MAX_PATH];
+    UINT system_length = GetSystemDirectoryA(system_directory, (UINT)sizeof(system_directory));
+    ASSERT_TRUE(system_length > 0 && system_length < sizeof(system_directory));
+    char powershell_path[MAX_PATH];
+    ASSERT_TRUE(snprintf(powershell_path, sizeof(powershell_path),
+                         "%s\\WindowsPowerShell\\v1.0\\powershell.exe", system_directory) > 0);
+    const char *argv[] = {powershell_path, "-NoProfile", "-Command",
+                          "while ($true) { Start-Sleep -Milliseconds 100 }", NULL};
+
+    cbm_proc_opts_t opts = {0};
+    opts.bin = powershell_path;
+    opts.argv = argv;
+    opts.log_file = log_path;
+    opts.cancel_grace_ms = 100;
+    cbm_subprocess_t *process = NULL;
+    ASSERT_EQ(cbm_subprocess_spawn(&opts, &process), 0);
+    ASSERT_NOT_NULL(process);
+
+    /* The child holds the log from its creation on: the handle is inherited
+     * by CreateProcessW, before the child runs a single instruction. */
+    bool unlinked = cbm_unlink(log_path) == 0;
+    bool folder_removed = unlinked && cbm_rmdir(folder) == 0;
+    cbm_proc_result_t result = {0};
+    bool held = cbm_subprocess_poll(process, &result) == CBM_PROC_POLL_RUNNING;
+
+    (void)cbm_subprocess_request_cancel(process);
+    bool terminal = false;
+    uint64_t terminal_deadline = cbm_now_ms() + 60000U; /* hang guard only */
+    while (cbm_now_ms() < terminal_deadline) {
+        cbm_proc_poll_t state = cbm_subprocess_poll(process, &result);
+        if (state == CBM_PROC_POLL_TERMINAL) {
+            terminal = true;
+            break;
+        }
+        if (state == CBM_PROC_POLL_ERROR) {
+            break;
+        }
+        Sleep(10);
+    }
+    if (terminal) {
+        cbm_subprocess_destroy(process);
+    }
+    (void)th_rmtree(folder);
+
+    ASSERT_TRUE(held);
+    ASSERT_TRUE(unlinked);
+    ASSERT_TRUE(folder_removed);
+    ASSERT_TRUE(terminal);
+    PASS();
+#endif
+}
+
 TEST(subprocess_windows_job_object_enforces_memory_limit) {
 #ifndef _WIN32
     SKIP_PLATFORM("native Windows Job Object memory-limit probe");
@@ -1721,6 +1813,20 @@ TEST(subprocess_child_close_fds_uses_one_syscall_not_rlimit_loop) {
         }
         ASSERT_EQ((int)used, (int)expected);
     }
+    PASS();
+#endif
+}
+
+TEST(subprocess_fd_close_cap_is_bounded_for_fork_children) {
+#ifdef _WIN32
+    SKIP_PLATFORM("POSIX descriptor sweep cap; Windows uses a handle allow-list");
+#else
+    long cap = cbm_posix_fd_close_cap();
+    /* The cap bounds the close() fallback in the fork child. A non-positive
+     * or oversized value would either skip the sweep (leaking inherited
+     * descriptors into the exec'd program) or make the int loop wrap. */
+    ASSERT_TRUE(cap > STDERR_FILENO);
+    ASSERT_TRUE(cap <= 1048576L);
     PASS();
 #endif
 }
@@ -2974,12 +3080,14 @@ SUITE(subprocess) {
     RUN_TEST(subprocess_cancel_is_idempotent_and_kills_ignoring_tree);
     RUN_TEST(subprocess_quiet_timeout_kills_ignoring_tree);
     RUN_TEST(subprocess_windows_job_object_cancellation_quiesces_descendant_tree);
+    RUN_TEST(subprocess_windows_inherited_log_is_deletable_while_a_child_holds_it);
     RUN_TEST(subprocess_windows_job_object_enforces_memory_limit);
     RUN_TEST(subprocess_cancel_grace_is_hard_capped);
     RUN_TEST(subprocess_poll_log_delivery_is_bounded_and_terminal_is_lossless);
     RUN_TEST(subprocess_final_log_drain_error_is_terminal_and_preserves_classification);
     RUN_TEST(subprocess_posix_child_closes_unrelated_descriptors);
     RUN_TEST(subprocess_child_close_fds_uses_one_syscall_not_rlimit_loop);
+    RUN_TEST(subprocess_fd_close_cap_is_bounded_for_fork_children);
     RUN_TEST(subprocess_root_exit_drains_surviving_descendant);
     RUN_TEST(subprocess_strip_git_repo_env_is_per_child);
     RUN_TEST(popen_git_strips_repo_env_and_reports_exit_status);

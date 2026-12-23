@@ -144,6 +144,7 @@ static const LabelGolden LABEL_GOLDENS[] = {
     {"rescript", "Function:2,Module:1"},
     {"scheme", "Function:2,Module:1"},
     {"chialisp", "Constant:1,Function:1,Macro:1,Module:2"},
+    {"st", "Class:1,Function:1,Method:1,Module:1"},
     {"slang", "Function:2,Module:1"},
     {"squirrel", "Function:2,Module:1"},
     {"starlark", "Function:2,Module:1"},
@@ -245,6 +246,7 @@ static const LabelGolden LABEL_GOLDENS[] = {
     {"templ", "Class:1,Module:1"},
     {"typst", "Module:1"},
     {"mermaid", "Diagram:1,DiagramElement:2,Module:1"}, /* the fixture's flowchart */
+    {"vb6", "Function:2,Module:1"},
     {NULL, NULL},
 };
 

@@ -331,7 +331,7 @@ void cbm_mem_init_with_cap(double ram_fraction, size_t hard_cap_bytes) {
                             "init: arena creation and purging are disabled, memory would "
                             "never be returned to the OS");
         }
-        cbm_log_warn("mem.allocator.preloading_completed", "still_preloading", "false", "detail",
+        cbm_log_info("mem.allocator.preloading_completed", "still_preloading", "false", "detail",
                      "allocator was still preloading, so arena creation and purging were "
                      "disabled; process init completed explicitly");
     } else {
@@ -647,6 +647,14 @@ bool cbm_mem_over_budget(void) {
     size_t charged = cbm_mem_charged();
     check_pressure(charged);
     return charged > g_budget;
+}
+
+bool cbm_mem_would_exceed_budget(size_t additional_bytes) {
+    if (g_budget == 0) {
+        return false;
+    }
+    size_t charged = cbm_mem_charged();
+    return charged > g_budget || additional_bytes > g_budget - charged;
 }
 
 /* "Give memory back now" — true when our own budget is exceeded OR the MACHINE

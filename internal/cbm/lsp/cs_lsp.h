@@ -87,6 +87,10 @@ typedef struct {
     CBMCSUsing *usings;
     int using_count;
     int using_cap;
+    /* Set while a generic alias target resolves (`using X = Y<int>;`): an
+     * alias never names another alias, so a target spelling its own alias
+     * cannot recurse. */
+    bool in_alias_target;
 
     /* Enclosing class / struct / record / interface — the "type" body
      * we're currently inside. NULL outside type body. */

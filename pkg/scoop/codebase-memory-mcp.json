@@ -1,17 +1,17 @@
 {
-  "version": "0.12.1",
+  "version": "0.13.0",
   "description": "Code intelligence knowledge graph MCP server for AI coding agents",
   "homepage": "https://deusdata.github.io/codebase-memory-mcp/",
   "license": "MIT",
   "notes": "To register this MCP server with your clients, run `codebase-memory-mcp install` after install.",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/codebase-memory-mcp-windows-amd64.zip",
-      "hash": "4e4e0f16b45233af5c757a1fcbe3c3b16e9056375b1fbe2ce020b6de75dedcc0"
+      "url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.13.0/codebase-memory-mcp-windows-amd64.zip",
+      "hash": "8b73424bf60e94f74ab8a87476d69f999c6285400ef9e3e42cf391e7ad5f5f1e"
     },
     "arm64": {
-      "url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.12.1/codebase-memory-mcp-windows-arm64.zip",
-      "hash": "934ab6bd67a76c6ebd9e110d87b7090ffd629919bedaeddabe5a19175038b063"
+      "url": "https://github.com/DeusData/codebase-memory-mcp/releases/download/v0.13.0/codebase-memory-mcp-windows-arm64.zip",
+      "hash": "5408391ec265530c1bd7c6f50a7f913ab9db9aafdc69ad8a2968c65d20377a27"
     }
   },
   "bin": "codebase-memory-mcp.exe",

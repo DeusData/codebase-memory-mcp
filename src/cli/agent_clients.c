@@ -79,6 +79,12 @@ static const cbm_agent_client_profile_t agent_profiles[CBM_AGENT_CLIENT_COUNT] =
     {CBM_AGENT_CLIENT_AGENTTY, "agentty", "agentty", CBM_AGENT_STABLE,
      CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_SKILL, "agentty", agent_install_callback,
      agent_remove_callback},
+    {CBM_AGENT_CLIENT_MINIMAX_CODE, "minimax-code", "MiniMax Code", CBM_AGENT_STABLE,
+     CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_INSTRUCTIONS | CBM_AGENT_CAP_SKILL, "mcode",
+     agent_install_callback, agent_remove_callback},
+    {CBM_AGENT_CLIENT_ROVO, "rovo", "Rovo CLI", CBM_AGENT_STABLE,
+     CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_INSTRUCTIONS | CBM_AGENT_CAP_SKILL | CBM_AGENT_CAP_AGENT,
+     "rovo", agent_install_callback, agent_remove_callback},
 };
 
 size_t cbm_agent_client_count(void) {
@@ -235,15 +241,18 @@ static bool agent_path_prefix_equal(const char *candidate, const char *root, siz
     return true;
 }
 
-static int agent_rovo_safe_override(const char *configured_path, const char *home_dir, bool windows,
-                                    char *path_out, size_t path_out_size) {
+/* root_suffix names the product's user directory under home_dir: Rovo Dev CLI
+ * uses ~/.rovodev and Rovo CLI uses ~/.rovo. The override must stay inside it. */
+static int agent_rovo_safe_override(const char *configured_path, const char *home_dir,
+                                    const char *root_suffix, bool windows, char *path_out,
+                                    size_t path_out_size) {
     size_t home_length = strlen(home_dir);
     size_t configured_length = strlen(configured_path);
-    static const char root_suffix[] = ".rovodev";
-    if (home_length > SIZE_MAX - sizeof(root_suffix) - 1U) {
+    size_t root_suffix_size = strlen(root_suffix) + 1U;
+    if (home_length > SIZE_MAX - root_suffix_size - 1U) {
         return -1;
     }
-    size_t root_capacity = home_length + sizeof(root_suffix) + 1U;
+    size_t root_capacity = home_length + root_suffix_size + 1U;
     char *root = (char *)malloc(root_capacity);
     if (!root || agent_join_path(root, root_capacity, home_dir, root_suffix) != 0) {
         free(root);
@@ -332,8 +341,9 @@ static char *agent_trim_copy(const char *start, size_t length) {
 
 /* Reads only the documented `mcp.mcpConfigPath` scalar. Unsupported aliases,
  * block scalars, duplicates, or malformed indentation fail closed. */
-static int agent_rovo_override(const char *config_path, const char *home_dir, bool windows,
-                               char *path_out, size_t path_out_size) {
+static int agent_rovo_override(const char *config_path, const char *home_dir,
+                               const char *root_suffix, bool windows, char *path_out,
+                               size_t path_out_size) {
     FILE *file = cbm_fopen(config_path, "rb");
     if (!file) {
         return 1;
@@ -411,7 +421,8 @@ static int agent_rovo_override(const char *config_path, const char *home_dir, bo
     if (!found) {
         return 1;
     }
-    int result = agent_rovo_safe_override(found, home_dir, windows, path_out, path_out_size);
+    int result =
+        agent_rovo_safe_override(found, home_dir, root_suffix, windows, path_out, path_out_size);
     free(found);
     return result;
 }
@@ -455,7 +466,7 @@ int cbm_agent_client_resolve_path(cbm_agent_client_id_t id,
             return -1;
         }
         if (agent_path_exists(options, config_path)) {
-            int override_result = agent_rovo_override(config_path, options->home_dir,
+            int override_result = agent_rovo_override(config_path, options->home_dir, ".rovodev",
                                                       options->is_windows, path_out, path_out_size);
             if (override_result <= 0) {
                 return override_result;
@@ -478,6 +489,23 @@ int cbm_agent_client_resolve_path(cbm_agent_client_id_t id,
                 : (agent_path_exists(options, reference_path) ? reference_path : dedicated_path);
         int written = snprintf(path_out, path_out_size, "%s", selected);
         return written >= 0 && (size_t)written < path_out_size ? 0 : -1;
+    }
+    case CBM_AGENT_CLIENT_ROVO: {
+        /* Rovo CLI, which replaces Rovo Dev CLI, keeps its config.yml and
+         * mcp.json in ~/.rovo and does not read ~/.rovodev. */
+        char config_path[1024];
+        if (agent_join_path(config_path, sizeof(config_path), options->home_dir,
+                            ".rovo/config.yml") != 0) {
+            return -1;
+        }
+        if (agent_path_exists(options, config_path)) {
+            int override_result = agent_rovo_override(config_path, options->home_dir, ".rovo",
+                                                      options->is_windows, path_out, path_out_size);
+            if (override_result <= 0) {
+                return override_result;
+            }
+        }
+        return agent_join_path(path_out, path_out_size, options->home_dir, ".rovo/mcp.json");
     }
     case CBM_AGENT_CLIENT_AMP:
         /* Amp documents literal $HOME/.config locations and does not
@@ -612,6 +640,13 @@ int cbm_agent_client_resolve_path(cbm_agent_client_id_t id,
             return written >= 0 && (size_t)written < path_out_size ? 0 : -1;
         }
         return agent_join_path(path_out, path_out_size, options->home_dir, ".agentty/mcp.json");
+    case CBM_AGENT_CLIENT_MINIMAX_CODE:
+        return agent_join_path(
+            path_out, path_out_size,
+            options->minimax_data_dir && options->minimax_data_dir[0] ? options->minimax_data_dir
+                                                                      : options->home_dir,
+            options->minimax_data_dir && options->minimax_data_dir[0] ? "mcp.json"
+                                                                      : ".minimax/mcp.json");
     default:
         return -1;
     }
@@ -647,6 +682,8 @@ static int agent_client_marker_path(cbm_agent_client_id_t id,
         return agent_join_path(path_out, path_out_size, options->home_dir, ".gitlab/duo");
     case CBM_AGENT_CLIENT_ROVO_DEV:
         return agent_join_path(path_out, path_out_size, options->home_dir, ".rovodev");
+    case CBM_AGENT_CLIENT_ROVO:
+        return agent_join_path(path_out, path_out_size, options->home_dir, ".rovo");
     case CBM_AGENT_CLIENT_AMP:
         return agent_join_path(path_out, path_out_size, options->home_dir, ".config/amp");
     case CBM_AGENT_CLIENT_DEVIN:
@@ -676,6 +713,12 @@ static int agent_client_marker_path(cbm_agent_client_id_t id,
         return agent_join_path(path_out, path_out_size, options->home_dir, ".pi/agent");
     case CBM_AGENT_CLIENT_AGENTTY:
         return agent_join_path(path_out, path_out_size, options->home_dir, ".agentty");
+    case CBM_AGENT_CLIENT_MINIMAX_CODE:
+        if (options->minimax_data_dir && options->minimax_data_dir[0]) {
+            int written = snprintf(path_out, path_out_size, "%s", options->minimax_data_dir);
+            return written >= 0 && (size_t)written < path_out_size ? 0 : -1;
+        }
+        return agent_join_path(path_out, path_out_size, options->home_dir, ".minimax");
     default:
         return 1;
     }
@@ -1095,7 +1138,7 @@ static char *agent_json_canonical(cbm_agent_client_id_t id, const char *binary_p
     if (id == CBM_AGENT_CLIENT_GITLAB_DUO || id == CBM_AGENT_CLIENT_VISUAL_STUDIO ||
         id == CBM_AGENT_CLIENT_OMP) {
         extra = ", \"type\": \"stdio\"";
-    } else if (id == CBM_AGENT_CLIENT_ROVO_DEV) {
+    } else if (id == CBM_AGENT_CLIENT_ROVO_DEV || id == CBM_AGENT_CLIENT_ROVO) {
         extra = ", \"transport\": \"stdio\"";
     }
     size_t needed = strlen(escaped) + strlen(extra) + 64U;
@@ -1315,9 +1358,13 @@ static char *agent_splice(const char *document, size_t length, size_t start, siz
 static int agent_continue_edit(const char *config_path, const char *binary_path, bool remove) {
     char *document = NULL;
     size_t length = 0U;
-    if (cbm_json_like_read_document(config_path, &document, &length) != 0 || !document) {
+    int read_result = cbm_json_like_read_document(config_path, &document, &length);
+    if (read_result != 0 || !document) {
         free(document);
-        return CBM_AGENT_EDIT_NOT_APPLICABLE;
+        /* A missing document holds no entry of ours. One that exists but cannot
+         * be read (refused, or not a regular file) is an error: reporting it as
+         * "nothing to do" would hide a config that may still name this binary. */
+        return read_result < 0 ? CBM_AGENT_EDIT_ERROR : CBM_AGENT_EDIT_NOT_APPLICABLE;
     }
     char *quoted = NULL;
     if (cbm_yaml_encode_double_quoted_scalar(binary_path, &quoted) != 0) {
@@ -1480,6 +1527,8 @@ static bool agent_json_client(cbm_agent_client_id_t id) {
     case CBM_AGENT_CLIENT_POCHI:
     case CBM_AGENT_CLIENT_SOURCEGRAPH_CODY:
     case CBM_AGENT_CLIENT_AGENTTY:
+    case CBM_AGENT_CLIENT_MINIMAX_CODE:
+    case CBM_AGENT_CLIENT_ROVO:
         return true;
     case CBM_AGENT_CLIENT_CONTINUE:
     case CBM_AGENT_CLIENT_PI:

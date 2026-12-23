@@ -28,6 +28,7 @@
 #define CBM_PIPELINE_PASS_LSP_CROSS_H
 
 #include "cbm.h"
+#include "foundation/mem_core.h"
 /* CBMLSPDef historically lives in lsp/go_lsp.h (not lsp/type_rep.h)
  * — type_rep.h covers the type-representation primitives while
  * go_lsp.h was where the project-wide def descriptor landed first. */
@@ -66,17 +67,54 @@ bool cbm_pxc_has_cross_lsp(CBMLanguage lang);
  * row) and the per-file def selection follows them. */
 bool cbm_pxc_wants_identities(CBMLanguage lang);
 
+/* The run's package table: which modules declare each package (namespace),
+ * one entry per (package, module) pair over every file of the run that
+ * declares one, the module being the one its language gives the file (the
+ * directory for Java and Go, the file for the others). Built once per run by
+ * the collector in its arena, read-only afterwards; lookups are binary
+ * searches. */
+typedef struct cbm_pxc_packages cbm_pxc_packages_t;
+
+/* The modules of `package` (len bytes): their count, *out_first the first of
+ * them (a sorted array of `count`). 0 for an unknown package or a NULL table. */
+int cbm_pxc_package_modules(const cbm_pxc_packages_t *t, const char *package, size_t len,
+                            const char *const **out_first);
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+/* Build a table from parallel arrays (packages[i] declared by modules[i]) in
+ * `arena`, for the growth tests; and the work counter: one per comparison of
+ * the build's sorts and of every lookup. */
+const cbm_pxc_packages_t *cbm_pxc_packages_from_pairs(CBMArena *arena, const char *const *packages,
+                                                      const char *const *modules, int count);
+/* The same, with the type index read from `types` (graph QNs of project types,
+ * each in one of the modules). */
+const cbm_pxc_packages_t *cbm_pxc_packages_from_pairs_types(CBMArena *arena,
+                                                            const char *const *packages,
+                                                            const char *const *modules, int count,
+                                                            const char *const *types,
+                                                            int type_count);
+uint64_t cbm_pxc_packages_test_work(void);
+#endif
+
 /* One file's declared-type scope, exactly as the collector builds it to
  * attach the file's identities (the project registry, the file's module and
- * LSP import map, and for a lexical row the file's definitions and module
- * facts): a walk reads the calling file's own identity table from it
- * (cbm_type_scope_file_imports). NULL without a pipeline context or for an
- * engine that reads no identities; else end it with cbm_type_scope_file_end
- * once the walk is done. */
+ * LSP import map -- or, for an engine row with scope_imports_from_rows, the
+ * map built from the file's own import rows over the run's package table --
+ * and for a lexical row the file's definitions and module facts): a walk
+ * reads the calling file's own identity table from it
+ * (cbm_type_scope_file_imports). Temporaries live in `scratch`, which must
+ * outlive the scope. NULL without a pipeline context or for an engine that
+ * reads no identities; else end it with cbm_type_scope_file_end once the walk
+ * is done. */
 cbm_type_scope_file_t *cbm_pxc_file_scope(const cbm_pipeline_ctx_t *ctx, CBMLanguage lang,
                                           const CBMFileResult *result, const char *module_qn,
                                           const char **imp_keys, const char **imp_vals,
-                                          int imp_count);
+                                          int imp_count, const cbm_pxc_packages_t *packages,
+                                          CBMArena *scratch);
+
+/* Collector failure distinct from missing configured test-owner definitions.
+ * Every driver must fail the attempt, preserving the serving generation. */
+#define CBM_PXC_DEFS_OVER_BUDGET (-2)
 
 /* Collect a project-wide CBMLSPDef[] from every cached file result.
  * def_modules[i] receives the module QN for files[i] (malloc'd; the
@@ -84,7 +122,8 @@ cbm_type_scope_file_t *cbm_pxc_file_scope(const cbm_pipeline_ctx_t *ctx, CBMLang
  * returned CBMLSPDef[] are borrowed from cache[i]->arena and from
  * def_modules[i] — caller must keep both alive while the array is in
  * use. Returns the malloc'd array (free() it) and writes the entry
- * count to *out_count. Returns NULL on alloc failure or when no defs
+ * count to *out_count. A budget refusal returns NULL with
+ * *out_count = CBM_PXC_DEFS_OVER_BUDGET. Returns NULL on alloc failure or when no defs
  * exist. out_def_starts (optional, file_count + 1 entries, caller-owned)
  * receives per-file prefix offsets: file i's defs occupy
  * [out_def_starts[i], out_def_starts[i+1]) — the LSP-surface serializer
@@ -102,6 +141,15 @@ CBMLSPDef *cbm_pxc_collect_all_defs(const cbm_pipeline_ctx_t *ctx, CBMArena *are
                                     CBMFileResult **cache, const cbm_file_info_t *files,
                                     int file_count, const char *project_name, char **def_modules,
                                     int *out_count, int *out_def_starts);
+/* As cbm_pxc_collect_all_defs, and *out_packages (nullable) receives the run's
+ * package table the collector built in `arena` (NULL when no engine row reads
+ * import rows over it, or without a pipeline context): a driver hands it to
+ * the walks in CBMCrossLspRegistries.packages. */
+CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *arena,
+                                       CBMFileResult **cache, const cbm_file_info_t *files,
+                                       int file_count, const char *project_name, char **def_modules,
+                                       int *out_count, int *out_def_starts,
+                                       const cbm_pxc_packages_t **out_packages);
 
 /* Detect TS dialect flags from a relative path. */
 void cbm_pxc_ts_modes(CBMLanguage lang, const char *rel_path, bool *out_js, bool *out_jsx,
@@ -154,16 +202,17 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
 
 void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx);
 
-/* Return a malloc'd CBMLSPDef[] containing all defs whose
- * def_module_qn matches own_module OR any of imp_qns. For Java/Kotlin
+/* Return a CBM_MEM_CLASS_EXTRACT-allocated CBMLSPDef[] containing all defs
+ * whose def_module_qn matches own_module OR any of imp_qns. For Java/Kotlin
  * callers, also include defs from the same declared package/namespace:
  * JVM same-package references often cross `src/main/java` and
  * `src/main/kotlin` roots without import statements. String fields inside
  * each entry are borrowed from the original all_defs[] arena (caller keeps
- * it alive). Caller frees the returned array with free(). Writes the entry
- * count to *out_count and sets *out_success on every valid selection. A valid
- * empty selection returns NULL with *out_count = 0 and *out_success = true;
- * NULL with *out_success = false means invalid input or allocation failure. */
+ * it alive). Caller frees the returned array with
+ * cbm_free(CBM_MEM_CLASS_EXTRACT, ...). Writes the entry count to *out_count
+ * and sets *out_success on every valid selection. A valid empty selection
+ * returns NULL with *out_count = 0 and *out_success = true; NULL with
+ * *out_success = false means invalid input or allocation failure. */
 CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef *all_defs,
                                         CBMLanguage caller_lang, const char *caller_namespace,
                                         const char *own_module, const char *const *imp_qns,
@@ -173,6 +222,14 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
 /* Work counter for the growth tests: module-entry defs walked and identities
  * followed by the per-file selection's worklist. Test builds only. */
 uint64_t cbm_pxc_test_reach_work(void);
+/* Intervals the Kotlin reach lists keep, summed over runs. Test builds only. */
+uint64_t cbm_pxc_test_kt_intervals(void);
+/* Whether a Kotlin chain's head `name` counts as a top-level property of
+ * `package` (NULL: the default package) for the index: when the package
+ * declares one, and for every name when the set could not be built whole.
+ * Test builds only. */
+bool cbm_pxc_test_kt_package_value(const CBMModuleDefIndex *idx, const char *package,
+                                   const char *name);
 #endif
 
 /* ── Tier 2 full: pre-built per-engine cross-LSP registries ─────
@@ -189,10 +246,15 @@ typedef struct {
      * calling file's own identities: cbm_pxc_file_scope). Every driver sets
      * it, also when it builds no registry; NULL in a harness without one. */
     const cbm_pipeline_ctx_t *ctx;
+    /* The run's package table (cbm_pxc_collect_all_defs_ex), sealed: the
+     * walks build a calling file's import map over it. NULL: none. */
+    const cbm_pxc_packages_t *packages;
 } CBMCrossLspRegistries;
 
 /* Build one row's shared registry over all defs into out->by_engine[engine].
- * False (slot untouched) for a row without an eagerly built registry. */
+ * False (slot untouched) for a row without an eagerly built registry, and
+ * false (slot NULL) when the row builds none for these defs (Kotlin, for a
+ * run without Kotlin definitions). */
 bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs, int def_count,
                                    CBMCrossLspRegistries *out);
 /* Every row's, in row order. */

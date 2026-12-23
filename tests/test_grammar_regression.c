@@ -16,6 +16,7 @@
 #include "test_framework.h"
 #include "cbm.h"
 #include "grammar_cases.h"
+#include "helpers.h" /* cbm_vb6_strip_type_suffix */
 #include <string.h>
 
 typedef void *(*grammar_scanner_create_fn)(void);
@@ -215,6 +216,13 @@ const GrammarCase CBM_GRAMMAR_CASES[] = {
     {"ada", CBM_LANG_ADA, "a.adb", "procedure Foo is\nbegin\n   null;\nend Foo;\n", 1, {NULL}},
     {"agda", CBM_LANG_AGDA, "a.agda", "module M where\nfoo : Set\nfoo = Set\n", 0, {NULL}},
     {"apex", CBM_LANG_APEX, "A.cls", "public class A {\n  void foo() {}\n}\n", 1, {NULL}},
+    {"vb6",
+     CBM_LANG_VB6,
+     "a.bas",
+     "Attribute VB_Name = \"ModA\"\nOption Explicit\n\nPublic Sub Foo()\n    Bar 1\nEnd Sub\n\n"
+     "Private Function Bar(x As Long) As Long\n    Bar = x + 1\nEnd Function\n",
+     2,
+     {"Foo", "Bar", NULL}},
     {"awk",
      CBM_LANG_AWK,
      "a.awk",
@@ -273,6 +281,26 @@ const GrammarCase CBM_GRAMMAR_CASES[] = {
      ")\n",
      3,
      {"square", "TWO", "twice", NULL}},
+    /* Structured Text: a FUNCTION_BLOCK is class-like and owns its METHOD. */
+    {"st",
+     CBM_LANG_ST,
+     "a.st",
+     "FUNCTION_BLOCK FB_Pump\n"
+     "VAR\n"
+     "  on : BOOL;\n"
+     "END_VAR\n"
+     "METHOD Start : BOOL\n"
+     "Start := TRUE;\n"
+     "END_METHOD\n"
+     "END_FUNCTION_BLOCK\n"
+     "FUNCTION Twice : INT\n"
+     "VAR_INPUT\n"
+     "  n : INT;\n"
+     "END_VAR\n"
+     "Twice := n * 2;\n"
+     "END_FUNCTION\n",
+     3,
+     {"FB_Pump", "Start", "Twice", NULL}},
     {"slang", CBM_LANG_SLANG, "a.slang", "void foo() {}\nvoid bar() {}\n", 1, {NULL}},
     {"squirrel", CBM_LANG_SQUIRREL, "a.nut", "function foo() {}\nfunction bar() {}\n", 1, {NULL}},
     {"starlark",
@@ -488,6 +516,259 @@ TEST(grammar_regression_all) {
     PASS();
 }
 
+/* VB6 class module: the file itself is the class. The extractor must
+ * synthesise a Class def named from `Attribute VB_Name`, carry `Implements`
+ * as a base, emit the file's procedures as Methods of that class, and the
+ * call-scope walker must attribute in-body calls to those Methods. */
+TEST(vb6_class_module_synthesised) {
+    const char *src = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+                      "Attribute VB_Name = \"Widget\"\nOption Explicit\n\n"
+                      "Implements IShape\n\nPrivate mCount As Long\n\n"
+                      "Public Sub Go()\n    Helper\nEnd Sub\n\n"
+                      "Private Function Helper() As Long\n    Helper = mCount\nEnd Function\n";
+    CBMFileResult *r = extract(src, CBM_LANG_VB6, "reg", "Widget.cls");
+    ASSERT_NOT_NULL(r);
+    int classes = 0;
+    int methods = 0;
+    int functions = 0;
+    const char *class_qn = NULL;
+    bool has_ishape_base = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->label && strcmp(d->label, "Class") == 0) {
+            classes++;
+            ASSERT_STR_EQ(d->name, "Widget");
+            class_qn = d->qualified_name;
+            for (int b = 0; d->base_classes && d->base_classes[b]; b++) {
+                if (strcmp(d->base_classes[b], "IShape") == 0) {
+                    has_ishape_base = true;
+                }
+            }
+        } else if (d->label && strcmp(d->label, "Method") == 0) {
+            methods++;
+            ASSERT_NOT_NULL(d->parent_class);
+        } else if (d->label && strcmp(d->label, "Function") == 0) {
+            functions++;
+        }
+    }
+    ASSERT_EQ(classes, 1);
+    ASSERT_EQ(methods, 2);
+    ASSERT_EQ(functions, 0);
+    ASSERT_TRUE(has_ishape_base);
+    ASSERT_NOT_NULL(class_qn);
+    /* Methods are QN-nested under the class so the call-scope QN matches. */
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->label && strcmp(d->label, "Method") == 0) {
+            ASSERT_STR_EQ(d->parent_class, class_qn);
+            ASSERT_TRUE(strncmp(d->qualified_name, class_qn, strlen(class_qn)) == 0);
+        }
+    }
+    /* The call inside Go must source to the Method (class.Go), never to the
+     * Module: the unified walker seeds enclosing_class_qn with the class QN. */
+    char go_qn[256];
+    snprintf(go_qn, sizeof(go_qn), "%s.Go", class_qn);
+    int saw_helper_call = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->callee_name && strcmp(c->callee_name, "Helper") == 0) {
+            saw_helper_call = 1;
+            ASSERT_NOT_NULL(c->enclosing_func_qn);
+            ASSERT_STR_EQ(c->enclosing_func_qn, go_qn);
+        }
+    }
+    ASSERT_TRUE(saw_helper_call);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A .bas standard module is NOT a class: no synthesised Class, plain Functions. */
+TEST(vb6_standard_module_not_class) {
+    const char *src = "Attribute VB_Name = \"ModA\"\nOption Explicit\n\n"
+                      "Public Sub Foo()\nEnd Sub\n";
+    CBMFileResult *r = extract(src, CBM_LANG_VB6, "reg", "ModA.bas");
+    ASSERT_NOT_NULL(r);
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        ASSERT_TRUE(!d->label || strcmp(d->label, "Class") != 0);
+        ASSERT_TRUE(!d->label || strcmp(d->label, "Method") != 0);
+    }
+    ASSERT_TRUE(reg_has_def_any(r, "Foo"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The class a class module is: its designer block's type is a base (a form is
+ * a VB.Form, a user control a VB.UserControl), and without `Attribute VB_Name`
+ * the file stem names it. */
+static const CBMDefinition *vb6_class_def(CBMFileResult *r) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->label && strcmp(d->label, "Class") == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+static bool vb6_has_base(const CBMDefinition *d, const char *base) {
+    for (int b = 0; d && d->base_classes && d->base_classes[b]; b++) {
+        if (strcmp(d->base_classes[b], base) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+TEST(vb6_designer_bases_and_stem_fallback) {
+    CBMFileResult *form = extract("VERSION 5.00\nBegin VB.Form MainWindow\n"
+                                  "   Caption         =   \"Main\"\nEnd\n"
+                                  "Attribute VB_Name = \"MainWindow\"\nOption Explicit\n\n"
+                                  "Private Sub Form_Load()\nEnd Sub\n",
+                                  CBM_LANG_VB6, "reg", "forms/MainWindow.frm");
+    ASSERT_NOT_NULL(form);
+    const CBMDefinition *fc = vb6_class_def(form);
+    ASSERT_NOT_NULL(fc);
+    ASSERT_STR_EQ(fc->name, "MainWindow");
+    ASSERT_TRUE(vb6_has_base(fc, "VB.Form"));
+    cbm_free_result(form);
+
+    CBMFileResult *ctl = extract("VERSION 5.00\nBegin VB.UserControl Gauge\n"
+                                 "   ClientHeight    =   3600\nEnd\n\n"
+                                 "Public Sub Redraw()\nEnd Sub\n",
+                                 CBM_LANG_VB6, "reg", "controls/Gauge.ctl");
+    ASSERT_NOT_NULL(ctl);
+    const CBMDefinition *cc = vb6_class_def(ctl);
+    ASSERT_NOT_NULL(cc);
+    ASSERT_STR_EQ(cc->name, "Gauge"); /* no VB_Name: the file stem */
+    ASSERT_TRUE(vb6_has_base(cc, "VB.UserControl"));
+    cbm_free_result(ctl);
+    PASS();
+}
+
+static int vb6_calls_named(CBMFileResult *r, const char *callee) {
+    int n = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        n += r->calls.items[i].callee_name && strcmp(r->calls.items[i].callee_name, callee) == 0;
+    }
+    return n;
+}
+
+/* RaiseEvent raises an event: a call of it. `.Refresh` inside `With w` calls
+ * the member Refresh. Procedures under `#If ... #End If` are definitions. A
+ * type-declaration character (`GetText$`) is no part of the name: the
+ * definition and its calls meet on GetText. */
+TEST(vb6_raiseevent_with_conditional_and_type_suffix) {
+    CBMFileResult *r = extract("VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+                               "Attribute VB_Name = \"Feed\"\nOption Explicit\n\n"
+                               "Public Event Changed(ByVal n As Long)\n\n"
+                               "#If Win64 Then\n"
+                               "Private Function GetText$()\n    GetText$ = \"64\"\nEnd Function\n"
+                               "#Else\n"
+                               "Private Function GetText$()\n    GetText$ = \"32\"\nEnd Function\n"
+                               "#End If\n\n"
+                               "Public Sub Go(w As Widget)\n"
+                               "    RaiseEvent Changed(1)\n"
+                               "    With w\n        .Refresh\n    End With\n"
+                               "    Dim s As String\n    s = GetText$()\nEnd Sub\n",
+                               CBM_LANG_VB6, "reg", "Feed.cls");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(reg_has_def_any(r, "GetText"));
+    ASSERT_FALSE(reg_has_def_any(r, "GetText$"));
+    ASSERT_TRUE(reg_has_def_any(r, "Go"));
+    ASSERT_GTE(vb6_calls_named(r, "Changed"), 1);
+    ASSERT_GTE(vb6_calls_named(r, "Refresh"), 1);
+    ASSERT_GTE(vb6_calls_named(r, "GetText"), 1);
+    ASSERT_EQ(vb6_calls_named(r, "GetText$"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A variable's or constant's type character is no part of its name either
+ * (`Public names$(10)` is names, read as `names$(1)`), and VBA's LongLong
+ * `^` is one more such character. */
+TEST(vb6_variable_type_suffix) {
+    CBMFileResult *r = extract("Attribute VB_Name = \"Lists\"\nOption Explicit\n\n"
+                               "Public names$(10)\nPublic Const LIMIT% = 5\n\n"
+                               "Public Sub Fill()\n    names$(1) = \"a\"\nEnd Sub\n",
+                               CBM_LANG_VB6, "reg", "Lists.bas");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(reg_has_def_any(r, "names"));
+    ASSERT_FALSE(reg_has_def_any(r, "names$"));
+    ASSERT_TRUE(reg_has_def_any(r, "LIMIT"));
+    ASSERT_FALSE(reg_has_def_any(r, "LIMIT%"));
+    cbm_free_result(r);
+    char big[] = "Big^";
+    cbm_vb6_strip_type_suffix(big);
+    ASSERT_STR_EQ(big, "Big");
+    char lone[] = "^";
+    cbm_vb6_strip_type_suffix(lone);
+    ASSERT_STR_EQ(lone, "^");
+    PASS();
+}
+
+static int vb6_usage_count(const CBMFileResult *r, const char *name) {
+    int n = 0;
+    for (int i = 0; i < r->usages.count; i++) {
+        n += r->usages.items[i].ref_name && strcmp(r->usages.items[i].ref_name, name) == 0;
+    }
+    return n;
+}
+
+/* A Const, an Enum member and the designer's lines declare the name they
+ * carry; none is a usage of itself. An Enum initialiser and a procedure body
+ * still read (#2564). */
+TEST(vb6_declarations_are_no_usages) {
+    CBMFileResult *r =
+        extract("VERSION 5.00\nBegin VB.UserControl Gauge\n   BackColor = 0\nEnd\n"
+                "Attribute VB_Name = \"Gauge\"\nOption Explicit\n\n"
+                "Private Const MAX_ITEMS As Long = 10\n\n"
+                "Public Enum Shade\n    Light = 1\n    Dark = Light + 1\nEnd Enum\n\n"
+                "Public Function Cap() As Long\n    Cap = MAX_ITEMS\nEnd Function\n",
+                CBM_LANG_VB6, "reg", "Gauge.ctl");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(vb6_usage_count(r, "MAX_ITEMS"), 1); /* Cap's read, not the Const */
+    ASSERT_EQ(vb6_usage_count(r, "Light"), 1);     /* the initialiser of Dark */
+    ASSERT_EQ(vb6_usage_count(r, "Dark"), 0);
+    ASSERT_EQ(vb6_usage_count(r, "Gauge"), 0);
+    ASSERT_EQ(vb6_usage_count(r, "BackColor"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Reads and writes meet the definition on the bare name too: `gPath$ = x`
+ * writes gPath, `x = tmp$` reads tmp, for a module variable and for a local
+ * (`Dim tmp$`) alike (#2564). */
+TEST(vb6_type_suffix_reads_writes_locals) {
+    CBMFileResult *r = extract("Attribute VB_Name = \"Paths\"\nOption Explicit\n\n"
+                               "Public gPath$\n\n"
+                               "Public Sub Save()\n    Dim tmp$\n    tmp$ = \"x\"\n"
+                               "    gPath$ = tmp$\nEnd Sub\n",
+                               CBM_LANG_VB6, "reg", "Paths.bas");
+    ASSERT_NOT_NULL(r);
+    int writes_gpath = 0;
+    int writes_tmp = 0;
+    int suffixed = 0;
+    for (int i = 0; i < r->rw.count; i++) {
+        const char *n = r->rw.items[i].var_name;
+        writes_gpath += r->rw.items[i].is_write && n && strcmp(n, "gPath") == 0;
+        writes_tmp += r->rw.items[i].is_write && n && strcmp(n, "tmp") == 0;
+        suffixed += n && strchr(n, '$') != NULL;
+    }
+    int reads_tmp = 0;
+    for (int i = 0; i < r->usages.count; i++) {
+        const char *n = r->usages.items[i].ref_name;
+        reads_tmp += n && strcmp(n, "tmp") == 0;
+        suffixed += n && strchr(n, '$') != NULL;
+    }
+    ASSERT_GTE(writes_gpath, 1);
+    ASSERT_GTE(writes_tmp, 1);
+    ASSERT_GTE(reads_tmp, 1);
+    ASSERT_EQ(suffixed, 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(grammar_objectscript_routine_scanner_empty_deserialize_and_roundtrip) {
     ASSERT_TRUE(grammar_scanner_empty_deserialize_and_roundtrip(
         tree_sitter_objectscript_routine_external_scanner_create,
@@ -510,4 +791,11 @@ void suite_grammar_regression(void) {
     RUN_TEST(grammar_objectscript_routine_scanner_empty_deserialize_and_roundtrip);
     RUN_TEST(grammar_objectscript_udl_scanner_empty_deserialize_and_roundtrip);
     RUN_TEST(grammar_regression_all);
+    RUN_TEST(vb6_class_module_synthesised);
+    RUN_TEST(vb6_standard_module_not_class);
+    RUN_TEST(vb6_designer_bases_and_stem_fallback);
+    RUN_TEST(vb6_raiseevent_with_conditional_and_type_suffix);
+    RUN_TEST(vb6_variable_type_suffix);
+    RUN_TEST(vb6_type_suffix_reads_writes_locals);
+    RUN_TEST(vb6_declarations_are_no_usages);
 }

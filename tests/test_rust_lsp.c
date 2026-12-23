@@ -18,6 +18,7 @@
  * `suite_rust_lsp` at the bottom; test_main.c registers it via RUN_SUITE.
  */
 #include "test_framework.h"
+#include "foundation/arena.h"
 #include "cbm.h"
 #include "lsp/rust_lsp.h"
 #include "pipeline/lsp_resolve.h"
@@ -454,6 +455,23 @@ TEST(rustlsp_vec_macro_with_inner_call) {
     PASS();
 }
 
+/* A call inside vec![..] resolves, in the list form and in the repeat form
+ * (`vec![x; n]`, which does not parse as a tuple). */
+TEST(rustlsp_vec_macro_list_and_repeat_resolve) {
+    CBMFileResult *r = extract_rust("fn make(n: i32) -> i32 { n }\n"
+                                    "fn in_list() {\n"
+                                    "    let v = vec![make(1), make(2)];\n"
+                                    "}\n"
+                                    "fn in_repeat() {\n"
+                                    "    let v = vec![make(3); 4];\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "in_list", "make"), 0);
+    ASSERT_GTE(require_resolved(r, "in_repeat", "make"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(rustlsp_format_returns_string) {
     CBMFileResult *r = extract_rust(
         "fn shout() -> String {\n"
@@ -730,6 +748,88 @@ TEST(rustlsp_crossfile_field_receiver_resolves_inherent_method) {
     PASS();
 }
 
+/* A file's `use crate::...` is collected as written, and a written path names
+ * no project definition ("crate.build.make" is nobody's QN). The pipeline also
+ * hands over the verified target of each import (the node its IMPORTS edge
+ * names). These tests give both, as the pipeline does: the same local names in
+ * the source text and in the import list.
+ *
+ * The registry for all of them: a module `build` with a type and its
+ * constructor, a free function `make`, and two free functions named `new` in
+ * two modules, so no call here can be answered by a unique short name. */
+static int rustlsp_use_defs(CBMRustLSPDef *defs) {
+    int n = 0;
+    defs[n].qualified_name = "proj.src.build.Builder";
+    defs[n].short_name = "Builder";
+    defs[n].label = "Type";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.build.Builder.new";
+    defs[n].short_name = "new";
+    defs[n].label = "Method";
+    defs[n].receiver_type = "proj.src.build.Builder";
+    defs[n].return_types = "Builder";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.build.Builder.widget";
+    defs[n].short_name = "widget";
+    defs[n].label = "Method";
+    defs[n].receiver_type = "proj.src.build.Builder";
+    defs[n].return_types = "u32";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.build.make";
+    defs[n].short_name = "make";
+    defs[n].label = "Function";
+    defs[n].return_types = "Builder";
+    defs[n++].def_module_qn = "proj.src.build";
+
+    defs[n].qualified_name = "proj.src.a.new";
+    defs[n].short_name = "new";
+    defs[n].label = "Function";
+    defs[n++].def_module_qn = "proj.src.a";
+
+    defs[n].qualified_name = "proj.src.b.new";
+    defs[n].short_name = "new";
+    defs[n].label = "Function";
+    defs[n++].def_module_qn = "proj.src.b";
+    return n;
+}
+
+static void rustlsp_use_run(CBMArena *a, const char *caller, const char **names, const char **qns,
+                            int count, CBMResolvedCallArray *out) {
+    CBMRustLSPDef defs[8];
+    memset(defs, 0, sizeof(defs));
+    int n = rustlsp_use_defs(defs);
+    memset(out, 0, sizeof(*out));
+    cbm_run_rust_lsp_cross(a, caller, (int)strlen(caller), "proj.src.app", defs, n, names, qns,
+                           count, NULL, out);
+}
+
+TEST(rustlsp_verified_import_replaces_written_crate_path) {
+    const char *caller = "use crate::build::{make, Builder};\n"
+                         "pub fn run() -> u32 {\n"
+                         "    let m = make();\n"
+                         "    let b = Builder::new();\n"
+                         "    m.widget();\n"
+                         "    b.widget()\n"
+                         "}\n";
+    const char *names[] = {"make", "Builder"};
+    const char *qns[] = {"proj.src.build.make", "proj.src.build.Builder"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 2, &out);
+    /* The imported function and the imported type's constructor by their
+     * verified names, not by a unique short name; and the locals they type. */
+    ASSERT_GTE(find_confident(&out, "run", "build.make"), 0);
+    ASSERT_EQ(count_confident_strategy(&out, "lsp_short_name_unique"), 0);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.new"), 0);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.widget"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
 /* Tier-2: the pipeline's parallel path builds this shared, read-only registry
  * ONCE from every Rust def (rust_populate_cross_registry). The folded
  * field_defs must be materialized here too, or the same mis-bind returns on
@@ -770,6 +870,24 @@ TEST(rustlsp_shared_registry_types_cross_file_field) {
     PASS();
 }
 
+TEST(rustlsp_verified_import_replaces_written_path_of_an_alias) {
+    const char *caller = "use crate::build::Builder as B;\n"
+                         "pub fn run() -> u32 {\n"
+                         "    let b = B::new();\n"
+                         "    b.widget()\n"
+                         "}\n";
+    const char *names[] = {"B"};
+    const char *qns[] = {"proj.src.build.Builder"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 1, &out);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.new"), 0);
+    ASSERT_GTE(find_confident(&out, "run", "Builder.widget"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
 /* Control: with no field_defs the receiver is untypable again. The test pins
  * that the fix comes from the typed field and not from some weaker fallback
  * that would make the assertion above vacuous. */
@@ -788,6 +906,45 @@ TEST(rustlsp_field_receiver_without_field_defs_stays_untyped) {
     ASSERT_NOT_NULL(entry);
     ASSERT_TRUE(entry->field_names == NULL);
 
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+TEST(rustlsp_verified_module_import_binds_the_module) {
+    const char *caller = "use crate::a;\n"
+                         "pub fn run() {\n"
+                         "    a::new();\n"
+                         "}\n";
+    const char *names[] = {"a"};
+    const char *qns[] = {"proj.src.a"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 1, &out);
+    ASSERT_GTE(find_confident(&out, "run", "src.a.new"), 0);
+    ASSERT_LT(find_confident(&out, "run", "src.b.new"), 0);
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* The negative partner: the IMPORTS edge of `use crate::a::Thing` fell back to
+ * the module `a` because no node `Thing` exists. Binding the local `Thing` to
+ * that module would turn `Thing::new()` into the free function `a.new`. The
+ * edge ends in another name than the written path, so it is left out and the
+ * call gets no engine answer. */
+TEST(rustlsp_import_edge_that_fell_back_to_the_module_is_not_bound) {
+    const char *caller = "use crate::a::Thing;\n"
+                         "pub fn run() {\n"
+                         "    Thing::new();\n"
+                         "}\n";
+    const char *names[] = {"Thing"};
+    const char *qns[] = {"proj.src.a"};
+    CBMArena a;
+    cbm_arena_init(&a);
+    CBMResolvedCallArray out;
+    rustlsp_use_run(&a, caller, names, qns, 1, &out);
+    ASSERT_LT(find_confident(&out, "run", "src.a.new"), 0);
+    ASSERT_LT(find_confident(&out, "run", "src.b.new"), 0);
     cbm_arena_destroy(&a);
     PASS();
 }
@@ -2374,6 +2531,90 @@ TEST(rustlsp_strict_short_name_unique_fallback) {
         "}\n");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(require_resolved(r, "run", "process"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_short_name_not_bound_for_std_path) {
+    /* `std::path::absolute` shares only its last segment with the local
+     * `fn absolute`; the short-name fallback must not bind it. */
+    CBMFileResult *r = extract_rust("use std::path::Path;\n"
+                                    "fn absolute(path: &Path) -> String { String::new() }\n"
+                                    "fn one_real_caller(path: &Path) -> String {\n"
+                                    "    absolute(path)\n"
+                                    "}\n"
+                                    "fn std_caller(path: &Path) {\n"
+                                    "    let _ = std::path::absolute(path);\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "one_real_caller", "absolute"), 0);
+    /* The std caller may resolve to the external `std.path.absolute`, but
+     * never to the local definition (its QN carries the module path). */
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (rc->caller_qn && strstr(rc->caller_qn, "std_caller") && rc->callee_qn) {
+            ASSERT(strstr(rc->callee_qn, "main.absolute") == NULL);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_external_trait_ufcs_binds_receiver_impl) {
+    /* #3404 (tokio's fs/file.rs): UFCS through an unregistered std trait
+     * dispatches on the first argument, so `AsRawFd::as_raw_fd(self)` reaches
+     * the receiver type's own impl. `io::Error::from(e)` names a std type, not
+     * a trait: it never binds to the argument type's own `From` impl. The
+     * arity filter of the external-trait route is pinned by
+     * rustlsp_external_trait_ufcs_skips_associated_fn. */
+    CBMFileResult *r = extract_rust("pub struct File { fd: i32 }\n"
+                                    "impl std::os::unix::io::AsRawFd for File {\n"
+                                    "    fn as_raw_fd(&self) -> i32 { self.fd }\n"
+                                    "}\n"
+                                    "impl std::os::unix::io::AsFd for File {\n"
+                                    "    fn as_fd(&self) -> i32 {\n"
+                                    "        std::os::unix::io::AsRawFd::as_raw_fd(self)\n"
+                                    "    }\n"
+                                    "}\n"
+                                    "pub struct MyErr;\n"
+                                    "impl From<std::io::Error> for MyErr {\n"
+                                    "    fn from(e: std::io::Error) -> Self { MyErr }\n"
+                                    "}\n"
+                                    "fn wrap(e: MyErr) -> std::io::Error {\n"
+                                    "    std::io::Error::from(e)\n"
+                                    "}\n");
+    ASSERT_NOT_NULL(r);
+    int idx = require_resolved(r, "File.as_fd", "File.as_raw_fd");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_trait_ufcs");
+    ASSERT_EQ(count_resolved(r, "wrap", "MyErr.from"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(rustlsp_external_trait_ufcs_skips_associated_fn) {
+    /* #3404: `FromIterator::from_iter(b)` passes `b` as the iterator, not as
+     * a receiver: the result is a `Vec<u32>`, never a `Bag`. Bag's own
+     * `from_iter` comes from an impl of the same std trait, so only the arity
+     * check (declared parameters, self excluded, equal the arguments minus the
+     * receiver) keeps the external-trait UFCS route off it. */
+    CBMFileResult *r =
+        extract_rust("pub struct Bag(Vec<u32>);\n"
+                     "impl IntoIterator for Bag {\n"
+                     "    type Item = u32;\n"
+                     "    type IntoIter = std::vec::IntoIter<u32>;\n"
+                     "    fn into_iter(self) -> Self::IntoIter { self.0.into_iter() }\n"
+                     "}\n"
+                     "impl std::iter::FromIterator<u32> for Bag {\n"
+                     "    fn from_iter<I: IntoIterator<Item = u32>>(iter: I) -> Self {\n"
+                     "        Bag(iter.into_iter().collect())\n"
+                     "    }\n"
+                     "}\n"
+                     "fn to_vec(b: Bag) -> Vec<u32> {\n"
+                     "    std::iter::FromIterator::from_iter(b)\n"
+                     "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "to_vec", "Bag.from_iter"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -6460,6 +6701,455 @@ TEST(rustlsp_partial_registry_hash_lookup_correctness) {
     cbm_free_result(r); PASS();
 }
 
+TEST(rustlsp_stdlib_register_defers_finalize) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &arena);
+
+    cbm_rust_stdlib_register(&reg, &arena);
+    ASSERT_GT(reg.type_count, 0);
+    ASSERT_GT(reg.func_count, 0);
+
+    /* Stdlib seeding must not prematurely build hash tables into reg->arena;
+     * callers finalize into their own arena after adding local/project defs. */
+    ASSERT_NULL(reg.func_qn_buckets);
+    ASSERT_NULL(reg.type_qn_buckets);
+    ASSERT_NULL(reg.method_buckets);
+    ASSERT_NULL(reg.type_embed_buckets);
+    ASSERT_NULL(reg.type_short_buckets);
+    ASSERT_NULL(reg.ffunc_short_buckets);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+TEST(rustlsp_per_file_work_arena_and_shared_stdlib) {
+    const char *src = "struct S { v: std::vec::Vec<i32> }\n"
+                      "impl S {\n"
+                      "    fn make() -> S { S { v: Vec::new() } }\n"
+                      "    fn count(&self) -> usize { self.v.len() }\n"
+                      "}\n"
+                      "fn run() {\n"
+                      "    let s = S::make();\n"
+                      "    let _ = s.count();\n"
+                      "}\n";
+
+    CBMFileResult *r = extract_rust(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(r->cached_tree);
+    TSNode root = ts_tree_root_node(r->cached_tree);
+
+    /* Measure standalone stdlib registration and hash-table footprint. */
+    CBMArena std_arena;
+    CBMArena std_idx_arena;
+    cbm_arena_init(&std_arena);
+    cbm_arena_init(&std_idx_arena);
+    CBMTypeRegistry std_reg;
+    cbm_registry_init(&std_reg, &std_arena);
+    cbm_rust_stdlib_register(&std_reg, &std_arena);
+    size_t std_bytes = cbm_arena_total(&std_arena);
+    cbm_registry_finalize_into(&std_reg, &std_idx_arena);
+    size_t std_idx_bytes = cbm_arena_total(&std_idx_arena);
+    ASSERT_GT(std_bytes, (size_t)0);
+    ASSERT_GT(std_idx_bytes, (size_t)0);
+
+    /* Local registry must chain to the process-shared sealed stdlib instead of
+     * copying stdlib types/funcs or retaining build-time scratch structures. */
+    CBMArena build_arena;
+    cbm_arena_init(&build_arena);
+    CBMTypeRegistry reg;
+    cbm_rust_build_local_registry(&build_arena, &reg, r, r->module_qn, root, src);
+    size_t build_bytes = cbm_arena_total(&build_arena);
+    ASSERT_NOT_NULL(reg.fallback);
+    ASSERT_TRUE(reg.fallback->read_only);
+    ASSERT_LT(reg.type_count, std_reg.type_count);
+    ASSERT_LT(reg.func_count, std_reg.func_count);
+    ASSERT_LT(build_bytes, std_bytes);
+    ASSERT_NULL(reg.func_qn_buckets);
+    ASSERT_NULL(reg.type_qn_buckets);
+    ASSERT_NULL(reg.tail_arena);
+
+    /* Per-file Rust LSP runs registry build, finalize, and AST walk inside a
+     * per-call work arena; only emitted calls are copied into run_arena. */
+    CBMArena run_arena;
+    cbm_arena_init(&run_arena);
+    memset(&r->resolved_calls, 0, sizeof(r->resolved_calls));
+    cbm_run_rust_lsp(&run_arena, r, src, (int)strlen(src), root);
+    size_t run_bytes = cbm_arena_total(&run_arena);
+
+    ASSERT_GTE(require_resolved(r, "run", "S.make"), 0);
+    ASSERT_GTE(require_resolved(r, "run", "S.count"), 0);
+    ASSERT_GTE(require_resolved(r, "make", "Vec.new"), 0);
+    ASSERT_GTE(require_resolved(r, "count", "Vec.len"), 0);
+    ASSERT_LT(run_bytes, build_bytes);
+    ASSERT_LT(run_bytes, std_idx_bytes);
+
+    cbm_free_result(r);
+    cbm_arena_destroy(&run_arena);
+    cbm_arena_destroy(&build_arena);
+    cbm_arena_destroy(&std_idx_arena);
+    cbm_arena_destroy(&std_arena);
+    PASS();
+}
+
+TEST(rustlsp_shared_stdlib_cow_isolates_foreign_trait_impls) {
+    /* Attaching a project trait impl to a stdlib type with existing metadata
+     * (`std.path.PathBuf` carries `DerefTarget:std.path.Path`) must copy-on-write
+     * into the head registry, preserve the stdlib DerefTarget, and leave the
+     * shared sealed fallback completely untouched for subsequent builds. */
+    CBMLSPDef defs[] = {
+        {
+            .qualified_name = "test.a.CustomExt",
+            .short_name = "CustomExt",
+            .label = "Trait",
+            .def_module_qn = "test.a",
+            .lang = CBM_LANG_RUST,
+            .is_interface = true,
+        },
+        {
+            .qualified_name = "test.a.CustomExt.tag",
+            .short_name = "tag",
+            .label = "Method",
+            .receiver_type = "test.a.CustomExt",
+            .def_module_qn = "test.a",
+            .return_types = "usize",
+            .lang = CBM_LANG_RUST,
+            .is_abstract = true,
+        },
+        {
+            .qualified_name = "std.path.PathBuf.tag",
+            .short_name = "tag",
+            .label = "Method",
+            .receiver_type = "std.path.PathBuf",
+            .def_module_qn = "test.a",
+            .return_types = "usize",
+            .trait_qn = "test.a.CustomExt",
+            .lang = CBM_LANG_RUST,
+        },
+        {
+            .receiver_type = "std.path.PathBuf",
+            .def_module_qn = "test.a",
+            .trait_qn = "test.a.CustomExt",
+            .lang = CBM_LANG_RUST,
+            .is_rust_impl_relation = true,
+        },
+    };
+
+    CBMArena arena_a;
+    cbm_arena_init(&arena_a);
+    CBMTypeRegistry *reg_a =
+        cbm_rust_build_cross_registry(&arena_a, defs, (int)(sizeof(defs) / sizeof(defs[0])));
+    ASSERT_NOT_NULL(reg_a);
+    ASSERT_NOT_NULL(reg_a->fallback);
+    ASSERT_TRUE(reg_a->fallback->read_only);
+
+    const CBMRegisteredType *pb_head = cbm_registry_lookup_type(reg_a, "std.path.PathBuf");
+    const CBMRegisteredType *pb_base =
+        cbm_registry_lookup_type(reg_a->fallback, "std.path.PathBuf");
+    ASSERT_NOT_NULL(pb_head);
+    ASSERT_NOT_NULL(pb_base);
+    ASSERT_NEQ(pb_head, pb_base);
+
+    bool head_has_deref = false;
+    bool head_has_custom = false;
+    for (int i = 0; pb_head->embedded_types && pb_head->embedded_types[i]; i++) {
+        if (strcmp(pb_head->embedded_types[i], "DerefTarget:std.path.Path") == 0) {
+            head_has_deref = true;
+        }
+        if (strcmp(pb_head->embedded_types[i], "test.a.CustomExt") == 0) {
+            head_has_custom = true;
+        }
+    }
+    ASSERT_TRUE(head_has_deref);
+    ASSERT_TRUE(head_has_custom);
+
+    bool base_has_custom = false;
+    for (int i = 0; pb_base->embedded_types && pb_base->embedded_types[i]; i++) {
+        if (strcmp(pb_base->embedded_types[i], "test.a.CustomExt") == 0) {
+            base_has_custom = true;
+        }
+    }
+    ASSERT_FALSE(base_has_custom);
+
+    /* Both the local trait method and Deref-promoted std.path.Path method resolve. */
+    const char *src_a = "fn run(p: std::path::PathBuf) {\n"
+                        "    let _ = p.tag();\n"
+                        "    let _ = p.file_name();\n"
+                        "}\n";
+    CBMResolvedCallArray out_a = {0};
+    cbm_run_rust_lsp_cross_with_registry(&arena_a, src_a, (int)strlen(src_a), "test.a", reg_a, NULL,
+                                         NULL, 0, NULL, NULL, &out_a, NULL);
+    bool resolved_tag = false;
+    bool resolved_file_name = false;
+    for (int i = 0; i < out_a.count; i++) {
+        if (out_a.items[i].callee_qn &&
+            strcmp(out_a.items[i].callee_qn, "std.path.PathBuf.tag") == 0) {
+            resolved_tag = true;
+        }
+        if (out_a.items[i].callee_qn &&
+            strcmp(out_a.items[i].callee_qn, "std.path.Path.file_name") == 0) {
+            resolved_file_name = true;
+        }
+    }
+    ASSERT_TRUE(resolved_tag);
+    ASSERT_TRUE(resolved_file_name);
+
+    /* A second independent registry must see the unmutated stdlib PathBuf. */
+    CBMArena arena_b;
+    cbm_arena_init(&arena_b);
+    CBMTypeRegistry *reg_b = cbm_rust_build_cross_registry(&arena_b, NULL, 0);
+    ASSERT_NOT_NULL(reg_b);
+    ASSERT_EQ(reg_b->fallback, reg_a->fallback);
+    const CBMRegisteredType *pb_b = cbm_registry_lookup_type(reg_b, "std.path.PathBuf");
+    ASSERT_EQ(pb_b, pb_base);
+
+    cbm_arena_destroy(&arena_b);
+    cbm_arena_destroy(&arena_a);
+    PASS();
+}
+
+TEST(rustlsp_per_file_work_arena_preserves_synthetic_calls) {
+    /* Macro-hidden calls inject synthetic CBMCalls into result->calls while
+     * resolved calls are copied into result->resolved_calls. Every string and
+     * entry in both arrays must live in the caller's arena after work_arena
+     * is destroyed inside cbm_run_rust_lsp. */
+    const char *src = "struct Counter;\n"
+                      "impl Counter {\n"
+                      "    fn value(&self) -> usize { 42 }\n"
+                      "}\n"
+                      "fn report(c: &Counter) -> String {\n"
+                      "    format!(\"{}\", c.value())\n"
+                      "}\n";
+
+    CBMFileResult *r = extract_rust(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(r->cached_tree);
+    TSNode root = ts_tree_root_node(r->cached_tree);
+
+    CBMArena run_arena;
+    cbm_arena_init(&run_arena);
+    memset(&r->calls, 0, sizeof(r->calls));
+    memset(&r->resolved_calls, 0, sizeof(r->resolved_calls));
+
+    cbm_run_rust_lsp(&run_arena, r, src, (int)strlen(src), root);
+
+    ASSERT_GTE(require_resolved(r, "report", "Counter.value"), 0);
+    bool found_syn_value = false;
+    for (int i = 0; i < r->calls.count; i++) {
+        ASSERT_NOT_NULL(r->calls.items[i].callee_name);
+        ASSERT_NOT_NULL(r->calls.items[i].enclosing_func_qn);
+        if (strcmp(r->calls.items[i].callee_name, "value") == 0 &&
+            strstr(r->calls.items[i].enclosing_func_qn, "report") != NULL) {
+            found_syn_value = true;
+        }
+    }
+    ASSERT_TRUE(found_syn_value);
+
+    /* Touch every copied string field of every resolved call to verify no
+     * pointers dangle into the destroyed work_arena under ASan. */
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        ASSERT_NOT_NULL(rc->caller_qn);
+        ASSERT_NOT_NULL(rc->callee_qn);
+        ASSERT_NOT_NULL(rc->strategy);
+        ASSERT_GT(strlen(rc->caller_qn), (size_t)0);
+        ASSERT_GT(strlen(rc->callee_qn), (size_t)0);
+        ASSERT_GT(strlen(rc->strategy), (size_t)0);
+        if (rc->reason) {
+            ASSERT_GT(strlen(rc->reason), (size_t)0);
+        }
+    }
+
+    cbm_free_result(r);
+    cbm_arena_destroy(&run_arena);
+    PASS();
+}
+
+TEST(rustlsp_shared_stdlib_builds_once_across_files) {
+    /* Contract: once the shared sealed Rust stdlib is published on first use,
+     * subsequent files trigger zero additional stdlib builds, and each per-file
+     * registry holds only that file's own types and functions. */
+    struct {
+        const char *src;
+        int expected_types;
+        int expected_funcs;
+        const char *caller;
+        const char *callee;
+    } files[5] = {
+        {
+            "struct A;\n"
+            "impl A { fn step(&self) {} }\n"
+            "fn f0(a: &A) { a.step(); }\n",
+            1,
+            2,
+            "f0",
+            "A.step",
+        },
+        {
+            "struct B; struct B2;\n"
+            "impl B { fn make() -> B { B } fn use_b(&self) {} }\n"
+            "fn f1() { let b = B::make(); b.use_b(); }\n",
+            2,
+            3,
+            "f1",
+            "B.use_b",
+        },
+        {
+            "trait T { fn ping(&self); }\n"
+            "struct C;\n"
+            "impl T for C { fn ping(&self) {} }\n"
+            "fn f2(c: &C) { c.ping(); }\n",
+            2,
+            3,
+            "f2",
+            "C.ping",
+        },
+        {
+            "fn helper() -> usize { 1 }\n"
+            "fn f3() { let _ = helper(); }\n",
+            0,
+            2,
+            "f3",
+            "helper",
+        },
+        {
+            "struct D { v: std::vec::Vec<i32> }\n"
+            "impl D {\n"
+            "    fn new() -> D { D { v: Vec::new() } }\n"
+            "    fn len(&self) -> usize { self.v.len() }\n"
+            "}\n"
+            "fn f4() { let d = D::new(); let _ = d.len(); }\n",
+            1,
+            3,
+            "f4",
+            "D.len",
+        },
+    };
+
+    const CBMTypeRegistry *first_fallback = NULL;
+    uint64_t builds_after_first = 0;
+
+    for (int i = 0; i < 5; i++) {
+        CBMFileResult *r = extract_rust(files[i].src);
+        ASSERT_NOT_NULL(r);
+        ASSERT_NOT_NULL(r->cached_tree);
+        TSNode root = ts_tree_root_node(r->cached_tree);
+
+        CBMArena build_arena;
+        cbm_arena_init(&build_arena);
+        CBMTypeRegistry reg;
+        cbm_rust_build_local_registry(&build_arena, &reg, r, r->module_qn, root, files[i].src);
+
+        ASSERT_NOT_NULL(reg.fallback);
+        ASSERT_TRUE(reg.fallback->read_only);
+        if (i == 0) {
+            first_fallback = reg.fallback;
+        } else {
+            ASSERT_EQ(reg.fallback, first_fallback);
+        }
+
+        /* Per-file registry must contain only this file's own definitions. */
+        ASSERT_EQ(reg.type_count, files[i].expected_types);
+        ASSERT_EQ(reg.func_count, files[i].expected_funcs);
+        ASSERT_EQ(reg.type_count + reg.func_count,
+                  files[i].expected_types + files[i].expected_funcs);
+
+        CBMArena run_arena;
+        cbm_arena_init(&run_arena);
+        memset(&r->resolved_calls, 0, sizeof(r->resolved_calls));
+        cbm_run_rust_lsp(&run_arena, r, files[i].src, (int)strlen(files[i].src), root);
+        ASSERT_GTE(require_resolved(r, files[i].caller, files[i].callee), 0);
+
+        if (i == 0) {
+            builds_after_first = cbm_rust_stdlib_test_build_count();
+            ASSERT_GTE(builds_after_first, (uint64_t)1);
+        } else {
+            ASSERT_EQ(cbm_rust_stdlib_test_build_count() - builds_after_first, (uint64_t)0);
+        }
+
+        cbm_free_result(r);
+        cbm_arena_destroy(&run_arena);
+        cbm_arena_destroy(&build_arena);
+    }
+    PASS();
+}
+
+TEST(rustlsp_copy_resolved_calls_dedups_caller_and_preserves_arena_reason) {
+    /* Copying resolved calls out of work_arena must:
+     *  - duplicate caller_qn once per function (shared pointer across calls);
+     *  - keep static literal strategy pointers zero-copy;
+     *  - duplicate scratch-arena-owned reasons (callable alias / value ref)
+     *    so no pointers dangle after work_arena is destroyed. */
+    const char *src = "fn h1() {}\n"
+                      "fn h2() {}\n"
+                      "fn apply(_f: fn()) {}\n"
+                      "fn driver() {\n"
+                      "    h1();\n"
+                      "    h2();\n"
+                      "    let alias_fn = h1;\n"
+                      "    alias_fn();\n"
+                      "    apply(h2);\n"
+                      "}\n";
+
+    CBMFileResult *r = extract_rust(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(r->cached_tree);
+    TSNode root = ts_tree_root_node(r->cached_tree);
+
+    CBMArena run_arena;
+    cbm_arena_init(&run_arena);
+    memset(&r->resolved_calls, 0, sizeof(r->resolved_calls));
+    cbm_run_rust_lsp(&run_arena, r, src, (int)strlen(src), root);
+
+    const char *driver_caller_ptr = NULL;
+    const char *direct_strategy_ptr = NULL;
+    int driver_calls = 0;
+    int direct_calls = 0;
+    bool saw_alias_reason = false;
+    bool saw_ref_reason = false;
+
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        ASSERT_NOT_NULL(rc->caller_qn);
+        ASSERT_NOT_NULL(rc->callee_qn);
+        ASSERT_NOT_NULL(rc->strategy);
+        if (strstr(rc->caller_qn, "driver")) {
+            driver_calls++;
+            if (!driver_caller_ptr) {
+                driver_caller_ptr = rc->caller_qn;
+            } else {
+                ASSERT_EQ(rc->caller_qn, driver_caller_ptr);
+            }
+        }
+        if (strcmp(rc->strategy, "lsp_direct") == 0) {
+            direct_calls++;
+            if (!direct_strategy_ptr) {
+                direct_strategy_ptr = rc->strategy;
+            } else {
+                ASSERT_EQ(rc->strategy, direct_strategy_ptr);
+            }
+        }
+        if (strcmp(rc->strategy, "lsp_callable_alias") == 0 && rc->reason &&
+            strcmp(rc->reason, "alias_fn") == 0) {
+            saw_alias_reason = true;
+        }
+        if (strcmp(rc->strategy, "lsp_callable_value_reference") == 0 && rc->reason &&
+            strcmp(rc->reason, "h2") == 0) {
+            saw_ref_reason = true;
+        }
+    }
+
+    ASSERT_GTE(driver_calls, 5);
+    ASSERT_GTE(direct_calls, 3);
+    ASSERT_TRUE(saw_alias_reason);
+    ASSERT_TRUE(saw_ref_reason);
+
+    cbm_free_result(r);
+    cbm_arena_destroy(&run_arena);
+    PASS();
+}
+
 /* GAT lifetime stripping. */
 TEST(rustlsp_partial_gat_lifetime_stripped) {
     /* Without stripping, the type-text parser produced `Self.Item<'a>`
@@ -6508,6 +7198,82 @@ TEST(rustlsp_partial_cargo_parses_simple) {
     ASSERT_EQ(true, cbm_cargo_is_known_dep(&m, "tokio"));
     ASSERT_EQ(true, cbm_cargo_is_known_dep(&m, "local"));
     ASSERT_EQ(false, cbm_cargo_is_known_dep(&m, "unknown_crate"));
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
+TEST(rustlsp_cargo_qn_root_is_external) {
+    CBMArena a;
+    cbm_arena_init(&a);
+    const char *toml = "[package]\n"
+                       "name = \"myproj\"\n"
+                       "\n"
+                       "[dependencies]\n"
+                       "serde = \"1.0\"\n";
+    CBMCargoManifest m;
+    cbm_cargo_parse(&a, toml, (int)strlen(toml), &m);
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "std.path.absolute"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "core.fmt.write"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "alloc.string.String.from"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, "serde.de.Deserialize"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "myproj.helper.absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "stdx.helper.absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "absolute"));
+    /* `::std::path::x` canonicalises to `.std.path.x`; exactly one leading dot is skipped. */
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, ".std.path.absolute"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&m, ".core.fmt.write"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, ".absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "."));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "..std.x"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, ".myproj.helper.absolute"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, "std"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(NULL, "std.x"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(NULL, "serde.x"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, NULL));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&m, ""));
+    /* #3404: cargo's root manifest declares itself as `cargo = { path = "" }`
+     * and its binary reaches the library as `use cargo::ops;`. A path
+     * dependency and the package's own crate name (`-` read as `_`) are the
+     * project's code; a registry dependency stays external. */
+    const char *self_toml = "[workspace.dependencies]\n"
+                            "cargo = { path = \"\" }\n"
+                            "anyhow = \"1.0\"\n"
+                            "\n"
+                            "[package]\n"
+                            "name = \"cargo-cli\"\n";
+    CBMCargoManifest self_m;
+    cbm_cargo_parse(&a, self_toml, (int)strlen(self_toml), &self_m);
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&self_m, "cargo.ops.package"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&self_m, "cargo_cli.ops.package"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&self_m, "anyhow.Error.msg"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&self_m, "std.path.absolute"));
+    /* A path dependency is the project's code only inside the indexed tree
+     * (the manifest is the root Cargo.toml): `..` that climbs out, with `/` or
+     * `\`, or an absolute path stays external, and a dependency named like a
+     * workspace member (`engine`, member `crates/engine`) is decided by its own
+     * path just the same. */
+    const char *path_toml = "[workspace]\nmembers = [\"crates/engine\"]\n\n"
+                            "[workspace.dependencies]\n"
+                            "inner = { path = \"crates/inner\" }\n"
+                            "dotted = { path = \"./crates/../crates/dotted/\" }\n"
+                            "other = { path = \"../other\" }\n"
+                            "climb = { path = \"crates/../../x\" }\n"
+                            "win = { path = \"..\\\\other\\\\win\" }\n"
+                            "abs = { path = \"/opt/src/abs\" }\n"
+                            "drive = { path = \"C:\\\\src\\\\drive\" }\n"
+                            "engine = { path = \"../engine\" }\n"
+                            "member = { path = \"crates/engine\" }\n";
+    CBMCargoManifest path_m;
+    cbm_cargo_parse(&a, path_toml, (int)strlen(path_toml), &path_m);
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&path_m, "inner.run"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&path_m, "dotted.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "other.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "climb.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "win.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "abs.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "drive.run"));
+    ASSERT_EQ(true, cbm_cargo_qn_root_is_external(&path_m, "engine.run"));
+    ASSERT_EQ(false, cbm_cargo_qn_root_is_external(&path_m, "member.run"));
     cbm_arena_destroy(&a);
     PASS();
 }
@@ -6700,6 +7466,136 @@ TEST(rustlsp_extra_cargo_wires_external_dep) {
     cbm_free_result(r);
     cbm_arena_destroy(&scratch);
     cbm_arena_destroy(&a);
+    PASS();
+}
+
+/* Extract `src` as src/main.rs and re-run the Rust LSP with the manifest
+ * parsed from `toml`, as the cross-file pass does with the root Cargo.toml.
+ * `a` holds the manifest and `scratch` the re-run's rows: destroy both after
+ * the result. */
+static CBMFileResult *extract_rust_with_manifest(const char *src, const char *toml, CBMArena *a,
+                                                 CBMArena *scratch, CBMCargoManifest *m) {
+    cbm_arena_init(a);
+    cbm_arena_init(scratch);
+    memset(m, 0, sizeof(*m));
+    cbm_cargo_parse(a, toml, (int)strlen(toml), m);
+    CBMFileResult *r = cbm_extract_file(src, (int)strlen(src), CBM_LANG_RUST, "test", "src/main.rs",
+                                        0, NULL, NULL);
+    if (!r) {
+        return NULL;
+    }
+    memset(&r->resolved_calls, 0, sizeof(r->resolved_calls));
+    cbm_run_rust_lsp_with_manifest(scratch, r, src, (int)strlen(src),
+                                   r->cached_tree ? ts_tree_root_node(r->cached_tree) : (TSNode){0},
+                                   m);
+    return r;
+}
+
+/* #3404: UFCS through a trait the registry does not hold binds the receiver
+ * type's impl only when that impl names the same trait. Its trait is
+ * unregistered, so the impl's own trait leaf stands in for the identity: a
+ * path whose head is a module (`toml::ser`, `hex::codec`) or an external type
+ * (`ext::Value`) never reaches an impl of a different trait, while the impl's
+ * own trait (`fallible_iterator::FallibleIterator`) still does. The bare
+ * forms `toml::to_string`, `hex::encode` and `futures::StreamExt::next` are
+ * pinned too; today they stop before this route (a one-segment crate head is
+ * not read as external here, and futures' StreamExt is a seeded trait). */
+TEST(rustlsp_external_trait_ufcs_requires_trait_leaf) {
+    const char *toml = "[package]\nname = \"app\"\n[dependencies]\ntoml = \"0.8\"\n"
+                       "hex = \"0.4\"\nfutures = \"0.3\"\next = \"1\"\n"
+                       "fallible_iterator = \"0.3\"\n";
+    const char *src = "use parity_scale_codec::Encode;\n"
+                      "use fallible_iterator::FallibleIterator;\n"
+                      "pub struct Config { name: String }\n"
+                      "impl ToString for Config {\n"
+                      "    fn to_string(&self) -> String { self.name.clone() }\n"
+                      "}\n"
+                      "pub struct Id(u64);\n"
+                      "impl Encode for Id {\n"
+                      "    fn encode(&self) -> Vec<u8> { Vec::new() }\n"
+                      "}\n"
+                      "pub struct S { n: u32 }\n"
+                      "impl FallibleIterator for S {\n"
+                      "    type Item = u32;\n"
+                      "    type Error = ();\n"
+                      "    fn next(&mut self) -> Result<Option<u32>, ()> { Ok(None) }\n"
+                      "}\n"
+                      "pub struct Point { x: i32 }\n"
+                      "impl codec::Pack for Point {\n"
+                      "    fn pack(&self) -> u32 { 0 }\n"
+                      "}\n"
+                      "fn save_plain(cfg: Config) -> String {\n"
+                      "    toml::to_string(&cfg)\n"
+                      "}\n"
+                      "fn save_ser(cfg: Config) -> String {\n"
+                      "    toml::ser::to_string(&cfg)\n"
+                      "}\n"
+                      "fn show_plain(id: Id) -> String {\n"
+                      "    hex::encode(&id)\n"
+                      "}\n"
+                      "fn show_codec(id: Id) -> String {\n"
+                      "    hex::codec::encode(&id)\n"
+                      "}\n"
+                      "fn pull_stream(s: &mut S) {\n"
+                      "    let _ = futures::StreamExt::next(s);\n"
+                      "}\n"
+                      "fn pull_fallible(s: &mut S) {\n"
+                      "    let _ = fallible_iterator::FallibleIterator::next(s);\n"
+                      "}\n"
+                      "fn draw(p: Point) -> u32 {\n"
+                      "    ext::Value::pack(&p)\n"
+                      "}\n";
+    CBMArena a;
+    CBMArena scratch;
+    CBMCargoManifest m;
+    CBMFileResult *r = extract_rust_with_manifest(src, toml, &a, &scratch, &m);
+    ASSERT_NOT_NULL(r);
+    int wrong[6] = {
+        count_resolved(r, "save_plain", "Config.to_string"),
+        count_resolved(r, "save_ser", "Config.to_string"),
+        count_resolved(r, "show_plain", "Id.encode"),
+        count_resolved(r, "show_codec", "Id.encode"),
+        count_resolved(r, "pull_stream", "S.next"),
+        count_resolved(r, "draw", "Point.pack"),
+    };
+    /* The same trait, written the same way, still binds. */
+    int same = count_resolved(r, "pull_fallible", "S.next");
+    if (wrong[0] || wrong[1] || wrong[2] || wrong[3] || wrong[4] || wrong[5] || same != 1) {
+        printf("  external-trait leaf diagnostic: save_plain=%d save_ser=%d show_plain=%d "
+               "show_codec=%d pull_stream=%d draw=%d pull_fallible=%d\n",
+               wrong[0], wrong[1], wrong[2], wrong[3], wrong[4], wrong[5], same);
+    }
+    cbm_free_result(r);
+    cbm_arena_destroy(&scratch);
+    cbm_arena_destroy(&a);
+    for (int i = 0; i < 6; i++) {
+        ASSERT_EQ(wrong[i], 0);
+    }
+    ASSERT_EQ(same, 1);
+    PASS();
+}
+
+/* #3404: a path dependency counts as the project's code only when its source
+ * lies inside the indexed tree. `other = { path = "../other" }` is outside, so
+ * `other::absolute()` stays external and the short-name fallback never binds
+ * it to the local `fn absolute`. */
+TEST(rustlsp_out_of_tree_path_dep_stays_external) {
+    const char *toml = "[package]\nname = \"app\"\n[dependencies]\n"
+                       "other = { path = \"../other\" }\n";
+    const char *src = "fn absolute() -> u32 { 0 }\n"
+                      "fn run() -> u32 {\n"
+                      "    other::absolute()\n"
+                      "}\n";
+    CBMArena a;
+    CBMArena scratch;
+    CBMCargoManifest m;
+    CBMFileResult *r = extract_rust_with_manifest(src, toml, &a, &scratch, &m);
+    ASSERT_NOT_NULL(r);
+    int bound = count_resolved(r, "run", "main.absolute");
+    cbm_free_result(r);
+    cbm_arena_destroy(&scratch);
+    cbm_arena_destroy(&a);
+    ASSERT_EQ(bound, 0);
     PASS();
 }
 
@@ -6981,6 +7877,7 @@ void suite_rust_lsp(void) {
     /* Macros */
     RUN_TEST(rustlsp_println_macro);
     RUN_TEST(rustlsp_vec_macro_with_inner_call);
+    RUN_TEST(rustlsp_vec_macro_list_and_repeat_resolve);
     RUN_TEST(rustlsp_format_returns_string);
 
     /* Stdlib semantics */
@@ -6998,6 +7895,10 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_crossfile_field_receiver_resolves_inherent_method);
     RUN_TEST(rustlsp_shared_registry_types_cross_file_field);
     RUN_TEST(rustlsp_field_receiver_without_field_defs_stays_untyped);
+    RUN_TEST(rustlsp_verified_import_replaces_written_crate_path);
+    RUN_TEST(rustlsp_verified_import_replaces_written_path_of_an_alias);
+    RUN_TEST(rustlsp_verified_module_import_binds_the_module);
+    RUN_TEST(rustlsp_import_edge_that_fell_back_to_the_module_is_not_bound);
     RUN_TEST(rustlsp_relative_type_requires_declared_module);
     RUN_TEST(rustlsp_relative_type_ambiguous_graph_paths_fail_closed);
     RUN_TEST(rustlsp_shared_registry_macro_hidden_call_has_carrier);
@@ -7075,6 +7976,9 @@ void suite_rust_lsp(void) {
     RUN_TEST(rustlsp_strict_string_chars_count);
     RUN_TEST(rustlsp_strict_str_split);
     RUN_TEST(rustlsp_strict_short_name_unique_fallback);
+    RUN_TEST(rustlsp_short_name_not_bound_for_std_path);
+    RUN_TEST(rustlsp_external_trait_ufcs_binds_receiver_impl);
+    RUN_TEST(rustlsp_external_trait_ufcs_skips_associated_fn);
     RUN_TEST(rustlsp_strict_io_read_to_string);
     RUN_TEST(rustlsp_strict_env_var);
     RUN_TEST(rustlsp_strict_collect_into_vec);
@@ -7540,6 +8444,8 @@ void suite_rust_lsp(void) {
     /* EXTRA: Cargo manifest wiring, proc-macro attrs, rustdoc JSON */
     RUN_TEST(rustlsp_extra_cargo_wires_workspace_member);
     RUN_TEST(rustlsp_extra_cargo_wires_external_dep);
+    RUN_TEST(rustlsp_external_trait_ufcs_requires_trait_leaf);
+    RUN_TEST(rustlsp_out_of_tree_path_dep_stays_external);
     RUN_TEST(rustlsp_extra_proc_macro_tokio_main);
     RUN_TEST(rustlsp_extra_proc_macro_tokio_test);
     RUN_TEST(rustlsp_extra_proc_macro_tracing_instrument);
@@ -7551,9 +8457,16 @@ void suite_rust_lsp(void) {
 
     /* PARTIAL: registry hash, GAT, HRTB, Cargo.toml, Chalk-lite, HM */
     RUN_TEST(rustlsp_partial_registry_hash_lookup_correctness);
+    RUN_TEST(rustlsp_stdlib_register_defers_finalize);
+    RUN_TEST(rustlsp_per_file_work_arena_and_shared_stdlib);
+    RUN_TEST(rustlsp_shared_stdlib_cow_isolates_foreign_trait_impls);
+    RUN_TEST(rustlsp_per_file_work_arena_preserves_synthetic_calls);
+    RUN_TEST(rustlsp_shared_stdlib_builds_once_across_files);
+    RUN_TEST(rustlsp_copy_resolved_calls_dedups_caller_and_preserves_arena_reason);
     RUN_TEST(rustlsp_partial_gat_lifetime_stripped);
     RUN_TEST(rustlsp_partial_hrtb_stripped);
     RUN_TEST(rustlsp_partial_cargo_parses_simple);
+    RUN_TEST(rustlsp_cargo_qn_root_is_external);
     RUN_TEST(rustlsp_partial_cargo_parses_workspace);
     RUN_TEST(rustlsp_partial_cargo_handles_comments_and_quirks);
     RUN_TEST(rustlsp_partial_chalk_lite_clone_bound);
