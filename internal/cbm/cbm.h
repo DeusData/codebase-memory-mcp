@@ -812,35 +812,59 @@ typedef enum {
     CBM_USAGE_CALL_REFERENCE,
 } CBMUsageKind;
 
-/* VB.NET member-access evidence of a usage record (review #3402): the
- * receiver's source text (`x` in `x.Count`, `RMHomeConst` in `RMHomeConst.ADD`)
- * and its declared type when the file states it (the same evidence the call
- * side array carries: cbm_vb_access_receiver_type). Recorded because a member
- * name alone must never bind a Field by short name — only a receiver that
- * names the candidate's owner may — and a typed receiver lets the resolve
- * passes bind the Field the receiver's type owns (`npu.ChildDevices` with
- * `Dim npu As X`). Kept out of CBMUsage so the record keeps main's packing:
- * one arena-allocated pair, set only for VB member accesses. */
+/* VB.NET member-access evidence of a usage or read/write record (review
+ * #3402): the receiver's source text (`x` in `x.Count`, `RMHomeConst` in
+ * `RMHomeConst.ADD`) and its declared type when the file states it (the same
+ * evidence the call side array carries: cbm_vb_access_receiver_type).
+ * Recorded because a member name alone must never bind a Field by short name
+ * — only a receiver that names the candidate's owner may — and a typed
+ * receiver lets the resolve passes bind the Field the receiver's type owns
+ * (`npu.ChildDevices` with `Dim npu As X`). */
 typedef struct {
     const char *receiver;      // receiver source text; NULL when not a member half
     const char *receiver_type; // receiver's declared type or a marker ("<chain>T.M",
                                // "<external>", "<type>T", "<untyped>"); NULL when unknown
 } CBMVbMemberRef;
 
+/* Sparse per-file side arrays hold the member evidence, one entry per
+ * usage/read-write record that carries it, in increasing record-index order
+ * (the same shape as CBMVbCallReceiver for calls): CBMUsage and CBMReadWrite
+ * keep main's packing, and languages other than VB.NET pay nothing. Read by
+ * the resolve passes through cbm_vb_usage_member() / cbm_vb_rw_member(). */
+typedef struct {
+    uint32_t usage_index; // index into the file result's usages
+    CBMVbMemberRef ref;
+} CBMVbUsageMember;
+
+typedef struct {
+    CBMVbUsageMember *items;
+    int count;
+    int cap;
+} CBMVbUsageMemberArray;
+
+typedef struct {
+    uint32_t rw_index; // index into the file result's rw
+    CBMVbMemberRef ref;
+} CBMVbRwMember;
+
+typedef struct {
+    CBMVbRwMember *items;
+    int count;
+    int cap;
+} CBMVbRwMemberArray;
+
 typedef struct {
     const char *ref_name;          // referenced identifier
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
-    /* VB.NET member-access evidence, NULL for other languages and for
-     * non-member references. One pointer keeps the record at 40 bytes. */
-    const CBMVbMemberRef *vb_member;
     /* Fixed-width fields grouped so the record packs tight (the Go corpus
-     * holds 4.68M of these). Field meanings unchanged. */
+     * holds 4.68M of these; VB member evidence lives in the file result's
+     * vb_usage_members side array). Field meanings unchanged. */
     uint32_t lexical_scope_id; // extraction-local scope instance; never graph identity
     uint32_t site_start_byte;  // exact reference-token span; end > start when present
     uint32_t site_end_byte;    // exclusive byte offset in the source file
     /* The bit-fields are all declared unsigned so they share one allocation
      * unit: a type change (enum, bool) starts a new unit under the Windows
-     * ABI and grows the record past its 40-byte pin (test_extraction.c
+     * ABI and grows the record past its 32-byte pin (test_extraction.c
      * asserts the packing). kind holds CBMUsageKind, source_origin holds
      * CBMSourceOrigin. */
     unsigned kind : 8;          // CBMUsageKind: ordinary USAGE or explicit callable reference
@@ -863,18 +887,14 @@ typedef struct {
 typedef struct {
     const char *var_name;          // variable name
     const char *enclosing_func_qn; // QN of enclosing function
-    /* VB.NET member-access LHS evidence (`x.Count = 5` → receiver "x"), the
-     * same pair a usage carries; NULL for other languages and non-member
-     * writes. One pointer keeps the record near main's size. */
-    const CBMVbMemberRef *vb_member;
-    bool is_write;            // true = write, false = read
-    bool is_member_access;    // var_name is the field half of a selector/member LHS
-                              // (`t.err = x` → "err"); the receiver is stripped here,
-                              // so this is the only record of selector shape (#1962)
-    bool local_shadow;        // VB6 only: a local or parameter of the enclosing
-                              // procedure binds var_name here (`Dim FontName`), so
-                              // the write names no module member. Default false.
-    uint32_t site_start_byte; // the written name's start byte; 0 when not recorded
+    bool is_write;                 // true = write, false = read
+    bool is_member_access;         // var_name is the field half of a selector/member LHS
+                                   // (`t.err = x` → "err"); the receiver is stripped here,
+                                   // so this is the only record of selector shape (#1962)
+    bool local_shadow;             // VB6 only: a local or parameter of the enclosing
+                                   // procedure binds var_name here (`Dim FontName`), so
+                                   // the write names no module member. Default false.
+    uint32_t site_start_byte;      // the written name's start byte; 0 when not recorded
 } CBMReadWrite;
 
 typedef struct {
@@ -1325,6 +1345,8 @@ typedef struct CBMFileResult {
     CBMDefArray defs;
     CBMCallArray calls;
     CBMVbCallReceiverArray vb_call_receivers; // VB.NET only; keyed by calls index
+    CBMVbUsageMemberArray vb_usage_members;   // VB.NET only; keyed by usages index
+    CBMVbRwMemberArray vb_rw_members;         // VB.NET only; keyed by rw index
     CBMImportArray imports;
     CBMPyNamespaceFacts py_namespace;
     CBMUsageArray usages;
@@ -1995,6 +2017,17 @@ void cbm_calls_push(CBMCallArray *arr, CBMArena *a, CBMCall call);
 void cbm_vb_call_receiver_push(CBMVbCallReceiverArray *arr, CBMArena *a, uint32_t call_index,
                                const char *receiver_type);
 const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_index);
+/* VB.NET member-evidence side arrays (CBMVbUsageMember / CBMVbRwMember):
+ * record the receiver pair for the usage/rw record about to occupy the given
+ * index, and read it back. Entries are pushed in increasing record-index
+ * order, so the reads are binary searches. A push with both fields NULL
+ * records nothing; the reads return NULL when the record carries none. */
+void cbm_vb_usage_member_push(CBMVbUsageMemberArray *arr, CBMArena *a, uint32_t usage_index,
+                              const char *receiver, const char *receiver_type);
+const CBMVbUsageMember *cbm_vb_usage_member(const CBMFileResult *result, int usage_index);
+void cbm_vb_rw_member_push(CBMVbRwMemberArray *arr, CBMArena *a, uint32_t rw_index,
+                           const char *receiver, const char *receiver_type);
+const CBMVbRwMember *cbm_vb_rw_member(const CBMFileResult *result, int rw_index);
 void cbm_imports_push(CBMImportArray *arr, CBMArena *a, CBMImport imp);
 void cbm_scope_events_push(CBMScopeEventArray *arr, CBMArena *a, CBMScopeEvent ev);
 /* True unless every import of `imports` that binds `local_name` is
