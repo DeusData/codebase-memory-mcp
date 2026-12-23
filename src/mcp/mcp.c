@@ -7550,6 +7550,72 @@ static bool coverage_add_ranges(yyjson_mut_doc *doc, yyjson_mut_val *row, const 
     return emitted > 0;
 }
 
+static int coverage_line_cmp(const void *a, const void *b) {
+    int lhs = *(const int *)a;
+    int rhs = *(const int *)b;
+    return (lhs > rhs) - (lhs < rhs);
+}
+
+/* Summarize an unresolved_calls detail array (#3472): raw per-call records can
+ * run to ~100 KB for one file, so the default reply carries only the call count
+ * and the merged line ranges. The producer's {"truncated":true} marker is not a
+ * call; it is reported as "unresolved_truncated". Returns false, adding nothing,
+ * when the detail cannot be summarized so the caller keeps it verbatim. */
+static bool coverage_add_unresolved_summary(yyjson_mut_doc *doc, yyjson_mut_val *row,
+                                            const char *detail) {
+    yyjson_doc *parsed = detail ? yyjson_read(detail, strlen(detail), 0) : NULL;
+    yyjson_val *sites = parsed ? yyjson_doc_get_root(parsed) : NULL;
+    int *lines =
+        yyjson_is_arr(sites) ? malloc((yyjson_arr_size(sites) + 1) * sizeof(*lines)) : NULL;
+    if (!lines) {
+        yyjson_doc_free(parsed);
+        return false;
+    }
+    int64_t call_count = 0;
+    size_t line_count = 0;
+    bool sites_truncated = false;
+    size_t idx;
+    size_t max;
+    yyjson_val *site;
+    yyjson_arr_foreach(sites, idx, max, site) {
+        if (yyjson_get_bool(yyjson_obj_get(site, "truncated"))) {
+            sites_truncated = true;
+            continue;
+        }
+        call_count++;
+        int line = yyjson_get_int(yyjson_obj_get(site, "line"));
+        if (line > 0) {
+            lines[line_count++] = line;
+        }
+    }
+    qsort(lines, line_count, sizeof(*lines), coverage_line_cmp);
+
+    yyjson_mut_val *ranges = yyjson_mut_arr(doc);
+    size_t next = 0;
+    for (int emitted = 0; next < line_count && emitted < COVERAGE_RANGE_MAX; emitted++) {
+        int start = lines[next];
+        int end = start;
+        while (next < line_count && lines[next] - end <= 1) {
+            end = lines[next++];
+        }
+        yyjson_mut_val *range = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_int(doc, range, "start", start);
+        yyjson_mut_obj_add_int(doc, range, "end", end);
+        yyjson_mut_arr_add_val(ranges, range);
+    }
+    yyjson_mut_obj_add_int(doc, row, "unresolved_count", call_count);
+    yyjson_mut_obj_add_val(doc, row, "lines", ranges);
+    if (next < line_count) {
+        yyjson_mut_obj_add_bool(doc, row, "ranges_truncated", true);
+    }
+    if (sites_truncated) {
+        yyjson_mut_obj_add_bool(doc, row, "unresolved_truncated", true);
+    }
+    free(lines);
+    yyjson_doc_free(parsed);
+    return true;
+}
+
 static void coverage_add_row_json(yyjson_mut_doc *doc, yyjson_mut_val *array,
                                   const cbm_coverage_row_t *row, const char *requested_path,
                                   bool diagnostics_full) {
@@ -7561,16 +7627,18 @@ static void coverage_add_row_json(yyjson_mut_doc *doc, yyjson_mut_val *array,
             doc, item, "match",
             row->rel_path && strcmp(row->rel_path, requested_path) == 0 ? "exact" : "ancestor");
     }
-    bool ranges_added = false;
+    bool detail_summarized = false;
     if (row->kind &&
         (strcmp(row->kind, "parse_partial") == 0 || strcmp(row->kind, "parse_unusable") == 0)) {
-        ranges_added = coverage_add_ranges(doc, item, row->detail);
+        detail_summarized = coverage_add_ranges(doc, item, row->detail);
+    } else if (!diagnostics_full && row->kind && strcmp(row->kind, "unresolved_calls") == 0) {
+        detail_summarized = coverage_add_unresolved_summary(doc, item, row->detail);
     }
     /* A parse_partial detail such as "3-4,9" is byte-for-byte redundant once
      * represented as typed ranges. Preserve raw storage diagnostics on request,
      * and preserve every non-range detail by default because it may explain why
      * a file was skipped or excluded. */
-    if (diagnostics_full || !ranges_added) {
+    if (diagnostics_full || !detail_summarized) {
         yyjson_mut_obj_add_strcpy(doc, item, "detail", row->detail ? row->detail : "");
     }
     yyjson_mut_arr_add_val(array, item);
