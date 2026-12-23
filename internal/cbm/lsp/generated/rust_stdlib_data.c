@@ -89,6 +89,7 @@ void cbm_rust_stdlib_register(CBMTypeRegistry* reg, CBMArena* arena) {
     ADD_TYPE("alloc.sync.Arc", "Arc", false);
     ADD_TYPE("core.cell.RefCell", "RefCell", false);
     ADD_TYPE("core.cell.Cell", "Cell", false);
+    ADD_TYPE("core.pin.Pin", "Pin", false);
     ADD_TYPE("core.iter.Iterator", "Iterator", true);
     ADD_TYPE("core.iter.IntoIterator", "IntoIterator", true);
     ADD_TYPE("core.future.Future", "Future", true);
@@ -326,18 +327,39 @@ void cbm_rust_stdlib_register(CBMTypeRegistry* reg, CBMArena* arena) {
         ADD_FUNC("alloc.boxed.Box", "new",         "alloc.boxed.Box.new",         cbm_type_unknown());
         ADD_FUNC("alloc.boxed.Box", "as_ref",      "alloc.boxed.Box.as_ref",      cbm_type_unknown());
         ADD_FUNC("alloc.boxed.Box", "into_inner",  "alloc.boxed.Box.into_inner",  cbm_type_unknown());
+        ADD_FUNC("alloc.boxed.Box", "as_mut",      "alloc.boxed.Box.as_mut",      cbm_type_unknown());
 
         ADD_FUNC("alloc.rc.Rc",     "new",         "alloc.rc.Rc.new",             cbm_type_unknown());
         ADD_FUNC("alloc.rc.Rc",     "clone",       "alloc.rc.Rc.clone",           cbm_type_unknown());
         ADD_FUNC("alloc.rc.Rc",     "strong_count","alloc.rc.Rc.strong_count",    t_usize);
+        ADD_FUNC("alloc.rc.Rc",     "as_ref",      "alloc.rc.Rc.as_ref",          cbm_type_unknown());
 
         ADD_FUNC("alloc.sync.Arc",  "new",         "alloc.sync.Arc.new",          cbm_type_unknown());
         ADD_FUNC("alloc.sync.Arc",  "clone",       "alloc.sync.Arc.clone",        cbm_type_unknown());
         ADD_FUNC("alloc.sync.Arc",  "strong_count","alloc.sync.Arc.strong_count", t_usize);
+        ADD_FUNC("alloc.sync.Arc",  "as_ref",      "alloc.sync.Arc.as_ref",       cbm_type_unknown());
 
         ADD_FUNC("core.cell.RefCell","new",        "core.cell.RefCell.new",       cbm_type_unknown());
         ADD_FUNC("core.cell.RefCell","borrow",     "core.cell.RefCell.borrow",    cbm_type_unknown());
         ADD_FUNC("core.cell.RefCell","borrow_mut", "core.cell.RefCell.borrow_mut",cbm_type_unknown());
+        ADD_FUNC("core.cell.RefCell","get_mut",    "core.cell.RefCell.get_mut",   cbm_type_unknown());
+        ADD_FUNC("core.cell.RefCell","replace",    "core.cell.RefCell.replace",   cbm_type_unknown());
+        ADD_FUNC("core.cell.RefCell","take",       "core.cell.RefCell.take",      cbm_type_unknown());
+        ADD_FUNC("core.cell.RefCell","into_inner", "core.cell.RefCell.into_inner",cbm_type_unknown());
+
+        ADD_FUNC("core.cell.Cell",  "new",         "core.cell.Cell.new",          cbm_type_unknown());
+        ADD_FUNC("core.cell.Cell",  "get",         "core.cell.Cell.get",          cbm_type_unknown());
+        ADD_FUNC("core.cell.Cell",  "set",         "core.cell.Cell.set",          t_unit);
+        ADD_FUNC("core.cell.Cell",  "get_mut",     "core.cell.Cell.get_mut",      cbm_type_unknown());
+        ADD_FUNC("core.cell.Cell",  "replace",     "core.cell.Cell.replace",      cbm_type_unknown());
+        ADD_FUNC("core.cell.Cell",  "take",        "core.cell.Cell.take",         cbm_type_unknown());
+
+        ADD_FUNC("core.pin.Pin",    "new",         "core.pin.Pin.new",            cbm_type_unknown());
+        ADD_FUNC("core.pin.Pin",    "set",         "core.pin.Pin.set",            t_unit);
+        ADD_FUNC("core.pin.Pin",    "get_mut",     "core.pin.Pin.get_mut",        cbm_type_unknown());
+        ADD_FUNC("core.pin.Pin",    "get_ref",     "core.pin.Pin.get_ref",        cbm_type_unknown());
+        ADD_FUNC("core.pin.Pin",    "as_mut",      "core.pin.Pin.as_mut",         cbm_type_unknown());
+        ADD_FUNC("core.pin.Pin",    "as_ref",      "core.pin.Pin.as_ref",         cbm_type_unknown());
     }
 
     /* ── Trait method signatures (default impls go on the trait QN) ── */

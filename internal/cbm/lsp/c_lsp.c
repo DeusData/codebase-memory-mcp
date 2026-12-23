@@ -7690,6 +7690,217 @@ void cbm_c_resolve_def_bases(CBMArena *arena, CBMLSPDef *defs, int def_count) {
     cbm_arena_destroy(&tmp);
 }
 
+/* Where `qn` carries its scoped symbol name after `mod` (whole module QN first,
+ * then cbm_fqn_module_symbol_scope_len). NULL when `mod` is not a prefix. */
+static const char *c_scoped_after_module(const char *qn, const char *mod, CBMLanguage lang) {
+    size_t len = mod ? strlen(mod) : 0;
+    if (!qn || len == 0) {
+        return NULL;
+    }
+    if (strncmp(qn, mod, len) != 0 || qn[len] != '.' || qn[len + 1] == '\0') {
+        len = cbm_fqn_module_symbol_scope_len(mod, lang);
+        if (len == 0 || strncmp(qn, mod, len) != 0 || qn[len] != '.' || qn[len + 1] == '\0') {
+            return NULL;
+        }
+    }
+    return qn + len + 1;
+}
+
+/* Decide project-wide declaring-class aliases for C++/CUDA out-of-line methods
+ * (#3476), storing the result on CBMLSPDef.cpp_decl_owner_qn so both the shared
+ * registry (cbm_c_build_cross_registry) and the per-file incremental subset
+ * route (cbm_pxc_prepare_subset_defs) make the exact same decision.
+ *
+ * A Method `d` receives `d->cpp_decl_owner_qn = class_qn` only when:
+ *   1. Its own receiver_type is not already a C++ type in `d`'s module.
+ *   2. Its scoped owner name after def_module_qn does not name a namespace
+ *      seen anywhere in the C++/CUDA defs (avoids aliasing `void util::Log()`
+ *      onto an unrelated `class util`).
+ *   3. That scoped owner name uniquely identifies one C++/CUDA type across all
+ *      defs, with no unplaced type sharing its short name (matching #3490).
+ *   4. Only one defining module defines that method name on that class (avoids
+ *      order-dependent aliasing across platform/test-double implementations). */
+void cbm_c_resolve_out_of_line_methods(CBMLSPDef *defs, int def_count) {
+    if (!defs || def_count <= 0) {
+        return;
+    }
+    bool has_type = false;
+    bool has_method = false;
+    for (int i = 0; i < def_count; i++) {
+        if ((defs[i].lang == CBM_LANG_CPP || defs[i].lang == CBM_LANG_CUDA) && defs[i].label &&
+            strcmp(defs[i].label, "Method") == 0) {
+            defs[i].cpp_decl_owner_qn = NULL;
+            if (defs[i].receiver_type && defs[i].def_module_qn && defs[i].short_name) {
+                has_method = true;
+            }
+        } else if (!has_type && c_base_def_is_cpp_type(&defs[i])) {
+            has_type = true;
+        }
+    }
+    if (!has_type || !has_method) {
+        return;
+    }
+
+    c_base_index_t ix = {cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0),
+                         cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0),
+                         cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0)};
+    CBMHashTable *ns_names = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
+    CBMHashTable *method_claims = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0);
+    CBMArena tmp;
+    cbm_arena_init(&tmp);
+    bool ok = ix.types && ix.scoped && ix.unplaced && ns_names && method_claims;
+
+    for (int i = 0; ok && i < def_count; i++) {
+        ok = c_base_index_add(&ix, &tmp, &defs[i]);
+    }
+
+    /* Record every non-type enclosing scope prefix across C++/CUDA defs as a
+     * namespace name (e.g. `db` from `proj.a.db.Parser`, `util` from
+     * `proj.a.util.Helper`), so an out-of-line namespace function stored as
+     * Method (`void util::Log() {}`) is never aliased onto a class named
+     * `util`. */
+    for (int i = 0; ok && i < def_count; i++) {
+        const CBMLSPDef *d = &defs[i];
+        if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->qualified_name ||
+            !d->def_module_qn || !d->label) {
+            continue;
+        }
+        bool is_type_or_func = c_base_def_is_cpp_type(d) || strcmp(d->label, "Function") == 0;
+        if (!is_type_or_func) {
+            continue;
+        }
+        const char *scoped = c_scoped_after_module(d->qualified_name, d->def_module_qn, d->lang);
+        if (!scoped) {
+            continue;
+        }
+        const char *mod_end = scoped - 1; /* points to '.' right after module */
+        size_t mod_prefix_len = (size_t)(mod_end - d->qualified_name);
+        for (const char *dot = strchr(scoped, '.'); dot; dot = strchr(dot + 1, '.')) {
+            size_t pref_len = (size_t)(dot - scoped);
+            size_t full_len = mod_prefix_len + 1 + pref_len;
+            char *full = cbm_arena_strndup(&tmp, d->qualified_name, full_len);
+            if (!full) {
+                ok = false;
+                break;
+            }
+            if (!cbm_ht_get(ix.types, full)) {
+                char *ns_key = cbm_arena_strndup(&tmp, scoped, pref_len);
+                if (!ns_key) {
+                    ok = false;
+                    break;
+                }
+                cbm_ht_set(ns_names, ns_key, ns_key);
+            }
+        }
+    }
+
+    /* Sentinel indicating >1 defining module claimed (class_qn, method_name). */
+    static const char k_method_claim_conflict = 1;
+    const void *conflict_val = &k_method_claim_conflict;
+
+    /* Pass 1: track defining-module claims per (declaring_class_qn, short_name). */
+    for (int i = 0; ok && i < def_count; i++) {
+        const CBMLSPDef *d = &defs[i];
+        if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->label ||
+            strcmp(d->label, "Method") != 0 || !d->receiver_type || !d->def_module_qn ||
+            !d->short_name) {
+            continue;
+        }
+        if (cbm_ht_get(ix.types, d->receiver_type)) {
+            continue;
+        }
+        const char *scoped = c_scoped_after_module(d->receiver_type, d->def_module_qn, d->lang);
+        if (!scoped || cbm_ht_get(ns_names, scoped)) {
+            continue;
+        }
+        const c_base_slot_t *slot = (const c_base_slot_t *)cbm_ht_get(ix.scoped, scoped);
+        if (!slot || !slot->qn || slot->other || slot->more ||
+            strcmp(slot->qn, d->receiver_type) == 0) {
+            continue;
+        }
+        const char *short_cls = strrchr(scoped, '.');
+        short_cls = short_cls ? short_cls + 1 : scoped;
+        if (cbm_ht_get(ix.unplaced, short_cls)) {
+            continue;
+        }
+        char *key = cbm_arena_sprintf(&tmp, "%s\x1f%s", slot->qn, d->short_name);
+        if (!key) {
+            ok = false;
+            break;
+        }
+        const void *prev = cbm_ht_get(method_claims, key);
+        if (!prev) {
+            cbm_ht_set(method_claims, key, (void *)d->def_module_qn);
+        } else if (prev != conflict_val && strcmp((const char *)prev, d->def_module_qn) != 0) {
+            cbm_ht_set(method_claims, key, (void *)conflict_val);
+        }
+    }
+
+    /* Pass 2: assign cpp_decl_owner_qn only to unambiguous single-module claims. */
+    for (int i = 0; ok && i < def_count; i++) {
+        CBMLSPDef *d = &defs[i];
+        if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->label ||
+            strcmp(d->label, "Method") != 0 || !d->receiver_type || !d->def_module_qn ||
+            !d->short_name) {
+            continue;
+        }
+        if (cbm_ht_get(ix.types, d->receiver_type)) {
+            continue;
+        }
+        const char *scoped = c_scoped_after_module(d->receiver_type, d->def_module_qn, d->lang);
+        if (!scoped || cbm_ht_get(ns_names, scoped)) {
+            continue;
+        }
+        const c_base_slot_t *slot = (const c_base_slot_t *)cbm_ht_get(ix.scoped, scoped);
+        if (!slot || !slot->qn || slot->other || slot->more ||
+            strcmp(slot->qn, d->receiver_type) == 0) {
+            continue;
+        }
+        const char *short_cls = strrchr(scoped, '.');
+        short_cls = short_cls ? short_cls + 1 : scoped;
+        if (cbm_ht_get(ix.unplaced, short_cls)) {
+            continue;
+        }
+        char *key = cbm_arena_sprintf(&tmp, "%s\x1f%s", slot->qn, d->short_name);
+        if (!key) {
+            break;
+        }
+        const void *claim = cbm_ht_get(method_claims, key);
+        if (claim && claim != conflict_val) {
+            d->cpp_decl_owner_qn = slot->qn;
+        }
+    }
+
+    cbm_ht_free(ix.types);
+    cbm_ht_free(ix.scoped);
+    cbm_ht_free(ix.unplaced);
+    cbm_ht_free(ns_names);
+    cbm_ht_free(method_claims);
+    cbm_arena_destroy(&tmp);
+}
+
+/* Register pre-resolved out-of-line method aliases BEFORE regular defs so that
+ * any inline overload declared in the header itself (registered later, and
+ * thus found first by type_registry.c) is never shadowed. */
+static void c_register_out_of_line_method_aliases(CBMArena *arena, CBMTypeRegistry *reg,
+                                                  const CBMLSPDef *defs, int def_count) {
+    if (!arena || !reg || !defs || def_count <= 0) {
+        return;
+    }
+    for (int i = 0; i < def_count; i++) {
+        const CBMLSPDef *d = &defs[i];
+        if (!d->cpp_decl_owner_qn) {
+            continue;
+        }
+        if (d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) {
+            continue;
+        }
+        CBMLSPDef alias = *d;
+        alias.receiver_type = d->cpp_decl_owner_qn;
+        c_register_lsp_defs(arena, reg, "", &alias, 1);
+    }
+}
+
 /* Tier 2: build a project-wide C/C++/CUDA registry ONCE from all defs.
  * Registers both C and C++ stdlibs (C is a subset; harmless overlap)
  * and all C-family defs. Shared READ-ONLY across resolve workers.
@@ -7707,6 +7918,8 @@ CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, in
     /* Bases resolved project-wide before any type is registered, so every
      * index finalize builds sees the result. */
     cbm_c_resolve_def_bases(arena, defs, def_count);
+    cbm_c_resolve_out_of_line_methods(defs, def_count);
+    c_register_out_of_line_method_aliases(arena, reg, defs, def_count);
     for (int i = 0; i < def_count; i++) {
         CBMLSPDef *d = &defs[i];
         if (d->lang != CBM_LANG_C && d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) {
@@ -7848,6 +8061,10 @@ static bool c_lsp_cross_run(CBMArena *arena, const char *source, int source_len,
     if (cpp_mode)
         cbm_cpp_stdlib_register(&reg, arena);
 
+    // Register pre-resolved out-of-line method aliases first so inline header
+    // methods registered below always win plain name lookup.
+    if (cpp_mode)
+        c_register_out_of_line_method_aliases(arena, &reg, defs, def_count);
     // Register all defs (shared helper — def-driven)
     c_register_lsp_defs(arena, &reg, module_qn, defs, def_count);
 

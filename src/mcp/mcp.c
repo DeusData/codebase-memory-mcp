@@ -2361,7 +2361,7 @@ void cbm_mcp_server_set_project_scan_test_hook(cbm_mcp_server_t *srv,
 static const char *cache_dir(char *buf, size_t bufsz) {
     const char *dir = cbm_resolve_cache_dir();
     if (!dir) {
-        dir = cbm_tmpdir();
+        dir = cbm_shared_tmpdir();
     }
     snprintf(buf, bufsz, "%s", dir);
     return buf;
@@ -7550,6 +7550,73 @@ static bool coverage_add_ranges(yyjson_mut_doc *doc, yyjson_mut_val *row, const 
     return emitted > 0;
 }
 
+static int coverage_line_cmp(const void *a, const void *b) {
+    int lhs = *(const int *)a;
+    int rhs = *(const int *)b;
+    return (lhs > rhs) - (lhs < rhs);
+}
+
+/* Summarize an unresolved_calls detail array (#3472): raw per-call records can
+ * run to ~100 KB for one file, so the default reply carries only the call count
+ * and the merged line ranges. The producer's {"truncated":true} marker is not a
+ * call; it is reported as "unresolved_truncated". Returns false, adding nothing,
+ * when the detail cannot be summarized so the caller keeps it verbatim. */
+static bool coverage_add_unresolved_summary(yyjson_mut_doc *doc, yyjson_mut_val *row,
+                                            const char *detail) {
+    yyjson_doc *parsed = detail ? yyjson_read(detail, strlen(detail), 0) : NULL;
+    yyjson_val *sites = parsed ? yyjson_doc_get_root(parsed) : NULL;
+    int *lines = yyjson_is_arr(sites)
+                     ? cbm_alloc(CBM_MEM_CLASS_OTHER, (yyjson_arr_size(sites) + 1) * sizeof(*lines))
+                     : NULL;
+    if (!lines) {
+        yyjson_doc_free(parsed);
+        return false;
+    }
+    int64_t call_count = 0;
+    size_t line_count = 0;
+    bool sites_truncated = false;
+    size_t idx;
+    size_t max;
+    yyjson_val *site;
+    yyjson_arr_foreach(sites, idx, max, site) {
+        if (yyjson_get_bool(yyjson_obj_get(site, "truncated"))) {
+            sites_truncated = true;
+            continue;
+        }
+        call_count++;
+        int line = yyjson_get_int(yyjson_obj_get(site, "line"));
+        if (line > 0) {
+            lines[line_count++] = line;
+        }
+    }
+    qsort(lines, line_count, sizeof(*lines), coverage_line_cmp);
+
+    yyjson_mut_val *ranges = yyjson_mut_arr(doc);
+    size_t next = 0;
+    for (int emitted = 0; next < line_count && emitted < COVERAGE_RANGE_MAX; emitted++) {
+        int start = lines[next];
+        int end = start;
+        while (next < line_count && lines[next] - end <= 1) {
+            end = lines[next++];
+        }
+        yyjson_mut_val *range = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_int(doc, range, "start", start);
+        yyjson_mut_obj_add_int(doc, range, "end", end);
+        yyjson_mut_arr_add_val(ranges, range);
+    }
+    yyjson_mut_obj_add_int(doc, row, "unresolved_count", call_count);
+    yyjson_mut_obj_add_val(doc, row, "ranges", ranges);
+    if (next < line_count) {
+        yyjson_mut_obj_add_bool(doc, row, "ranges_truncated", true);
+    }
+    if (sites_truncated) {
+        yyjson_mut_obj_add_bool(doc, row, "unresolved_truncated", true);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, lines);
+    yyjson_doc_free(parsed);
+    return true;
+}
+
 static void coverage_add_row_json(yyjson_mut_doc *doc, yyjson_mut_val *array,
                                   const cbm_coverage_row_t *row, const char *requested_path,
                                   bool diagnostics_full) {
@@ -7561,16 +7628,18 @@ static void coverage_add_row_json(yyjson_mut_doc *doc, yyjson_mut_val *array,
             doc, item, "match",
             row->rel_path && strcmp(row->rel_path, requested_path) == 0 ? "exact" : "ancestor");
     }
-    bool ranges_added = false;
+    bool detail_summarized = false;
     if (row->kind &&
         (strcmp(row->kind, "parse_partial") == 0 || strcmp(row->kind, "parse_unusable") == 0)) {
-        ranges_added = coverage_add_ranges(doc, item, row->detail);
+        detail_summarized = coverage_add_ranges(doc, item, row->detail);
+    } else if (!diagnostics_full && row->kind && strcmp(row->kind, "unresolved_calls") == 0) {
+        detail_summarized = coverage_add_unresolved_summary(doc, item, row->detail);
     }
     /* A parse_partial detail such as "3-4,9" is byte-for-byte redundant once
      * represented as typed ranges. Preserve raw storage diagnostics on request,
      * and preserve every non-range detail by default because it may explain why
      * a file was skipped or excluded. */
-    if (diagnostics_full || !ranges_added) {
+    if (diagnostics_full || !detail_summarized) {
         yyjson_mut_obj_add_strcpy(doc, item, "detail", row->detail ? row->detail : "");
     }
     yyjson_mut_arr_add_val(array, item);
@@ -23322,17 +23391,19 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     bool changed_path_oom = false;
     bool changed_path_malformed = false;
 
+    /* Committed tree-to-tree diff only: worktree changes vs the index are
+     * collected immediately below via `git --no-optional-locks status`, which
+     * avoids `git diff --` calling refresh_index_quietly() and rewriting
+     * `.git/index` on stat-dirty files (#3466). */
     char diff_cmd[CBM_SZ_2K];
 #ifdef _WIN32
     snprintf(diff_cmd, sizeof(diff_cmd),
-             "git -c core.quotePath=false -C \"%s\" diff --name-only -z \"%s\" \"%s\" -- 2>NUL "
-             "&& git -c core.quotePath=false -C \"%s\" diff --name-only -z -- 2>NUL",
-             root_path, merge_base, head_oid, root_path);
+             "git -c core.quotePath=false -C \"%s\" diff --name-only -z \"%s\" \"%s\" -- 2>NUL",
+             root_path, merge_base, head_oid);
 #else
     snprintf(diff_cmd, sizeof(diff_cmd),
-             "git -c core.quotePath=false -C '%s' diff --name-only -z '%s' '%s' -- 2>/dev/null "
-             "&& git -c core.quotePath=false -C '%s' diff --name-only -z -- 2>/dev/null",
-             root_path, merge_base, head_oid, root_path);
+             "git -c core.quotePath=false -C '%s' diff --name-only -z '%s' '%s' -- 2>/dev/null",
+             root_path, merge_base, head_oid);
 #endif
     char diff_output_path[CBM_SZ_2K] = {0};
     cbm_proc_result_t diff_result = {0};
@@ -23588,13 +23659,17 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     if (!seed_rows.failed && (want_symbols || seed_req.list)) {
         char hunk_cmd[CBM_SZ_2K];
         int hunk_len;
+        /* Disable autoRefreshIndex on the worktree hunk diff so git compares
+         * file content without rewriting `.git/index` when stat metadata is
+         * stale (#3466). */
 #ifdef _WIN32
         hunk_len =
             snprintf(hunk_cmd, sizeof(hunk_cmd),
                      "git -C \"%s\" " CBM_TEST_IMPACT_GIT_PINS
                      " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " \"%s\" \"%s\" -- 2>NUL && "
                      "git -C \"%s\" " CBM_TEST_IMPACT_GIT_PINS
-                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " -- 2>NUL",
+                     " -c diff.autoRefreshIndex=false diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS
+                     " -- 2>NUL",
                      root_path, merge_base, head_oid, root_path);
 #else
         hunk_len =
@@ -23602,7 +23677,8 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
                      "git -C '%s' " CBM_TEST_IMPACT_GIT_PINS
                      " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " '%s' '%s' -- 2>/dev/null && "
                      "git -C '%s' " CBM_TEST_IMPACT_GIT_PINS
-                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " -- 2>/dev/null",
+                     " -c diff.autoRefreshIndex=false diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS
+                     " -- 2>/dev/null",
                      root_path, merge_base, head_oid, root_path);
 #endif
         /* A root path long enough to truncate the command would run a cut-off

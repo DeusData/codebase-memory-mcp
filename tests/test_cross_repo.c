@@ -1578,8 +1578,131 @@ TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611) {
     PASS();
 }
 
+/* Write a Go repo that calls CartService/GetCart and WishlistService/GetCart
+ * through generated clients. The fillers take it past MIN_FILES_FOR_PARALLEL
+ * (50): only the parallel route emits GRPC_CALLS. */
+static bool cross_repo_write_grpc_client(const char *dir) {
+    static const char *const services[] = {"Cart", "Wishlist"};
+    for (int i = 0; i < 2; i++) {
+        char rel[64];
+        char body[1024];
+        snprintf(rel, sizeof(rel), "gen/shoppb/%s_grpc.pb.go", services[i]);
+        snprintf(body, sizeof(body),
+                 "package shoppb\n\n"
+                 "import \"context\"\n\n"
+                 "type %sServiceClient interface {\n"
+                 "\tGetCart(ctx context.Context, id string) (string, error)\n"
+                 "}\n\n"
+                 "func New%sServiceClient(cc any) %sServiceClient { return nil }\n",
+                 services[i], services[i], services[i]);
+        if (th_write_file(TH_PATH(dir, rel), body) != 0) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 60; i++) {
+        char rel[64];
+        char body[64];
+        snprintf(rel, sizeof(rel), "pad/pad%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc Pad%02d() {}\n", i);
+        if (th_write_file(TH_PATH(dir, rel), body) != 0) {
+            return false;
+        }
+    }
+    return th_write_file(TH_PATH(dir, "go.mod"), "module example.com/web\n\ngo 1.22\n") == 0 &&
+           th_write_file(TH_PATH(dir, "web/page.go"),
+                         "package web\n\n"
+                         "import (\n\t\"context\"\n\n"
+                         "\t\"example.com/web/gen/shoppb\"\n)\n\n"
+                         "func ShowCart(ctx context.Context, conn any) {\n"
+                         "\tclient := shoppb.NewCartServiceClient(conn)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func ShowWishlist(ctx context.Context, conn any) {\n"
+                         "\tclient := shoppb.NewWishlistServiceClient(conn)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n") == 0;
+}
+
+/* Index dir into the fixture's cache and report the project name it got. */
+static bool cross_repo_index(const char *dir, char *project, size_t project_size) {
+    cbm_pipeline_t *p = cbm_pipeline_new(dir, NULL, CBM_MODE_FULL);
+    bool ok = p && cbm_pipeline_run(p) == 0;
+    if (ok) {
+        snprintf(project, project_size, "%s", cbm_pipeline_project_name(p));
+    }
+    cbm_pipeline_free(p);
+    return ok;
+}
+
+/* issue #953: the client's Route was keyed by the resolved QN of the generated
+ * client (project and package path included), so it never equalled the Route the
+ * .proto declares and no CROSS_GRPC_CALLS edge could exist. The same method
+ * name on a service the target does not declare must stay unlinked. */
+TEST(cross_repo_grpc_client_matches_proto_service_issue953) {
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+
+    char client_dir[256] = "/tmp/cbm_cr953_cli_XXXXXX";
+    char server_dir[256] = "/tmp/cbm_cr953_srv_XXXXXX";
+    char client[256] = {0};
+    char server[256] = {0};
+    bool have_client = cbm_mkdtemp(client_dir) != NULL;
+    bool have_server = cbm_mkdtemp(server_dir) != NULL;
+    bool indexed = have_client && have_server && cross_repo_write_grpc_client(client_dir) &&
+                   th_write_file(TH_PATH(server_dir, "proto/cart.proto"),
+                                 "syntax = \"proto3\";\npackage shop.v1;\n\n"
+                                 "message GetCartRequest { string id = 1; }\n"
+                                 "message GetCartResponse { string id = 1; }\n\n"
+                                 "service CartService {\n"
+                                 "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+                                 "}\n") == 0 &&
+                   cross_repo_index(client_dir, client, sizeof(client)) &&
+                   cross_repo_index(server_dir, server, sizeof(server));
+
+    const char *target = server;
+    cbm_cross_repo_result_t result = {0};
+    int local_calls = -1;
+    int from_cart = -1;
+    int cross_total = -1;
+    if (indexed) {
+        result = cbm_cross_repo_match(client, &target, 1);
+        local_calls = cross_repo_count_edges(&fixture, client, "GRPC_CALLS");
+        cross_total = cross_repo_count_edges(&fixture, client, "CROSS_GRPC_CALLS");
+        from_cart = cross_repo_count_props_equal(&fixture, server, "CROSS_GRPC_CALLS",
+                                                 "$.target_function", "ShowCart");
+    }
+
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    if (have_client) {
+        th_rmtree(client_dir);
+    }
+    if (have_server) {
+        th_rmtree(server_dir);
+    }
+    cross_repo_fixture_end(&fixture);
+    bool failed = result.failed;
+    int grpc_edges = result.grpc_edges;
+    cbm_cross_repo_result_free(&result);
+
+    ASSERT_TRUE(indexed);
+    ASSERT_FALSE(failed);
+    ASSERT_EQ(local_calls, 2); /* both calls are seen; only one has a server */
+    ASSERT_EQ(grpc_edges, 1);
+    ASSERT_EQ(cross_total, 1);
+    ASSERT_EQ(from_cart, 1);
+    PASS();
+}
+
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
+    RUN_TEST(cross_repo_grpc_client_matches_proto_service_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
     RUN_TEST(cross_repo_escapes_handler_and_caller_names_issue3266);
     RUN_TEST(cross_repo_long_channel_name_props_issue3266);
