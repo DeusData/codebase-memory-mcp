@@ -6,6 +6,7 @@
 #include "foundation/compat_fs.h"
 #include "foundation/constants.h"
 #include "foundation/str_util.h"
+#include "callable_sig.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -425,7 +426,14 @@ static void collect_prod_defs(cbm_pipeline_ctx_t *ctx, ens_prod_def_t ***defs_ou
         char class_qn[CBM_SZ_256];
         class_qn[0] = '\0';
         if (xd->qualified_name) {
-            const char *dot = strrchr(xd->qualified_name, '.');
+            /* Owner = base QN minus its leaf (#2061 suffixes hold no '.'). */
+            const char *dot = NULL;
+            size_t base_len = cbm_qn_callable_base_len_named(xd->qualified_name, xd->name);
+            for (size_t i = 0; i < base_len; i++) {
+                if (xd->qualified_name[i] == '.') {
+                    dot = xd->qualified_name + i;
+                }
+            }
             if (dot) {
                 int len = (int)(dot - xd->qualified_name);
                 if (len > 0 && len < CBM_SZ_256) {
@@ -576,7 +584,10 @@ void cbm_pipeline_pass_ensemble_routing(cbm_pipeline_ctx_t *ctx) {
             const cbm_gbuf_node_t *m = method_nodes[mi];
             if (!m->properties_json || !m->file_path)
                 continue;
-            if (!method_belongs_to_production(m, def))
+            /* The production class is matched by name: a method only typed
+             * rules reach (cbm.h CBM_PROP_TYPED_ONLY) is as if absent. Asked
+             * after the cheaper filter. */
+            if (!method_belongs_to_production(m, def) || !cbm_gbuf_node_name_lookup(m))
                 continue;
 
             char meth_full_path[CBM_SZ_1K];

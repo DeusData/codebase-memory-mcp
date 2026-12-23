@@ -14,15 +14,20 @@
 #include "cli/config_toml_edit.h"
 #include "ui/config.h"
 #include "cli/config_yaml_edit.h"
+#include "cli/runtime_settings.h"
 #include "daemon/bootstrap.h"
 #include "daemon/ipc.h"
 #include "daemon/runtime.h"
 #include "daemon/version_cohort.h"
 #include "foundation/compat.h"
+#include "foundation/compat_fs.h"
 #include "foundation/platform.h"
 #include "foundation/constants.h"
+#include "foundation/json_writer.h"
 #include "foundation/log.h"
+#include "foundation/mem_core.h"
 #include "foundation/sha256.h"
+#include "foundation/str_util.h"
 #include "cli/client_adapter.h"
 #include "mcp/mcp.h" // cbm_mcp_tool_input_schema — CLI flag parser + per-tool --help
 #include "mcp/index_supervisor.h"
@@ -62,7 +67,6 @@ enum {
     SQL_PARAM_1 = 1,   /* sqlite3_bind parameter index 1 */
     SQL_PARAM_2 = 2,
     SEMVER_PARTS = 3, /* major.minor.patch */
-    DB_EXT_LEN = 3,   /* strlen(".db") */
     MIN_ARGC_CMD = 3,
     /* minimum argc for subcommand with arg */ /* sqlite3_bind parameter index 2 */ /* 10 MB cap
                                                                                        factor */
@@ -158,6 +162,74 @@ int cbm_cli_exit_status_after_maintenance(int exit_status, bool maintenance_canc
     return maintenance_cancelled && exit_status == EXIT_SUCCESS ? EXIT_FAILURE : exit_status;
 }
 
+/* One override, parsed strictly: a typo must not silently disable a gate, so
+ * anything that is not a whole number falls back to the documented default.
+ * cbm_env_long is the project's strict reader for exactly this case: it
+ * refuses empty text, blanks, trailing junk and values too large for a long
+ * (strtol would clamp those to LONG_MAX, a ceiling no run can exceed), and it
+ * reads the Windows environment the same way every other setting does. */
+static long cli_gate_threshold(const char *name, long fallback) {
+    long value = 0;
+    return cbm_env_long(name, &value) ? value : fallback;
+}
+
+/* The contract is opt-in. Unset, empty, or "0" leaves the historical 0/1
+ * status untouched, so no existing caller sees a new code until it asks. */
+static bool cli_gate_enabled(void) {
+    const char *raw = getenv("CBM_GATE");
+    return raw && raw[0] && strcmp(raw, "0") != 0;
+}
+
+int cbm_cli_index_exit_status(const char *result, int base_status) {
+    if (!result || !cli_gate_enabled()) {
+        return base_status;
+    }
+    yyjson_doc *envelope = yyjson_read(result, strlen(result), 0);
+    if (!envelope) {
+        return base_status;
+    }
+    yyjson_val *root = yyjson_doc_get_root(envelope);
+    yyjson_val *content = yyjson_is_obj(root) ? yyjson_obj_get(root, "content") : NULL;
+    yyjson_val *first = yyjson_is_arr(content) ? yyjson_arr_get_first(content) : NULL;
+    const char *text = first ? yyjson_get_str(yyjson_obj_get(first, "text")) : NULL;
+
+    int status = base_status;
+    yyjson_doc *payload = text ? yyjson_read(text, strlen(text), 0) : NULL;
+    yyjson_val *proot = payload ? yyjson_doc_get_root(payload) : NULL;
+    if (yyjson_is_obj(proot)) {
+        const char *state = yyjson_get_str(yyjson_obj_get(proot, "status"));
+        const char *reason = yyjson_get_str(yyjson_obj_get(proot, "reason"));
+        if (state && strcmp(state, "error") == 0) {
+            status = (reason && strcmp(reason, "target_unavailable") == 0)
+                         ? CBM_CLI_EXIT_TARGET
+                         : (base_status != CBM_CLI_EXIT_OK ? base_status : CBM_CLI_EXIT_FAILURE);
+        } else if (base_status == CBM_CLI_EXIT_OK) {
+            long unusable = (long)yyjson_get_int(yyjson_obj_get(proot, "parse_unusable_count"));
+            long partial = (long)yyjson_get_int(yyjson_obj_get(proot, "parse_partial_count"));
+            long files = (long)yyjson_get_int(yyjson_obj_get(proot, "files_indexed"));
+            long max_unusable = cli_gate_threshold("CBM_GATE_MAX_UNUSABLE", 0);
+            long max_partial_pct = cli_gate_threshold("CBM_GATE_MAX_PARTIAL_PCT", 10);
+            /* "degraded" is the pipeline's own verdict that the graph came out
+             * far smaller than the run expected — a quality failure by any
+             * reading, so it joins the two parse thresholds. */
+            bool degraded = strcmp(state ? state : "", "degraded") == 0;
+            bool too_many_unusable = max_unusable >= 0 && unusable > max_unusable;
+            /* Integer arithmetic on purpose: a percentage compared through a
+             * double would make the threshold depend on rounding. */
+            bool too_many_partial =
+                max_partial_pct >= 0 && files > 0 && partial * 100 > max_partial_pct * files;
+            if (degraded || too_many_unusable || too_many_partial) {
+                status = CBM_CLI_EXIT_QUALITY;
+            }
+        }
+    }
+    if (payload) {
+        yyjson_doc_free(payload);
+    }
+    yyjson_doc_free(envelope);
+    return status;
+}
+
 /* #1537. Two very different failures reached this one message: the cohort was
  * BUSY (real sessions are running — the reader can close them), or the
  * reservation failed outright (lock I/O, stale coordination state, permissions
@@ -226,6 +298,7 @@ typedef struct {
 static cbm_cli_activation_ops_t g_cli_activation_test_ops;
 static bool g_cli_activation_test_ops_set = false;
 static const char *g_cli_activation_runtime_parent_for_test = NULL;
+static bool g_cli_activation_scope_cache_unreadable_for_test = false;
 
 static void cli_activation_diagnostic(const cbm_cli_activation_ops_t *ops, const char *message) {
     const char *diagnostic = message ? message : CLI_ACTIVATION_REFUSED_MESSAGE;
@@ -333,6 +406,10 @@ void cbm_cli_set_activation_runtime_parent_for_test(const char *runtime_parent) 
 
 const char *cbm_cli_activation_runtime_parent_for_test(void) {
     return g_cli_activation_runtime_parent_for_test;
+}
+
+void cbm_cli_set_activation_scope_cache_unreadable_for_test(bool unreadable) {
+    g_cli_activation_scope_cache_unreadable_for_test = unreadable;
 }
 
 static const char *cli_activation_action_text(cbm_daemon_runtime_activation_action_t action) {
@@ -541,6 +618,7 @@ typedef enum {
     CLI_ACTIVATION_SCOPE_ACTIVE = 0,
     CLI_ACTIVATION_SCOPE_NOTHING_TO_REPLACE,
     CLI_ACTIVATION_SCOPE_FOREIGN_COHORT,
+    CLI_ACTIVATION_SCOPE_UNCONFIRMED,
     CLI_ACTIVATION_SCOPE_ERROR,
 } cli_activation_scope_t;
 
@@ -566,9 +644,43 @@ static void cli_activation_log_guard_decision(const cli_activation_production_co
  * anything at all (a --skip-binary install without an index reset publishes
  * nothing), and whose cohort is active. Admission with an immediate deadline
  * is the cheapest authoritative read of the active lifetime record: OK means
- * the cohort is ours or empty, CONFLICT names the active identity (its cache
- * fingerprint is filled for every conflict kind), BUSY means another
- * activation holds maintenance and the barrier waits for it as before. */
+ * the cohort shares this exact identity (cache included) or is empty,
+ * CONFLICT names the active identity (its cache fingerprint is filled for
+ * every conflict kind), BUSY means another activation or a session start held
+ * the group, so the active identity was never read.
+ *
+ * Only a POSITIVE match may drain (user decision 2026-09-28, "unknown =
+ * foreign, keep it"): the daemon's activation-shutdown handler verifies the
+ * requester's build, never its cache, so this decision is the only thing
+ * that keeps another HOME's install/update from stopping the account's live
+ * daemon. A busy group or an unreadable active cache used to fall through to
+ * "ours" and stop every session behind that daemon. */
+static cli_activation_scope_t cli_activation_scope_unconfirmed(
+    cli_activation_production_context_t *context, const char *scope, const char *reason) {
+    const char *action = cli_activation_action_text(context->action);
+    (void)snprintf(context->scope_detail, sizeof(context->scope_detail),
+                   "active cohort ownership unconfirmed (%s); scope=%s; nothing stopped", reason,
+                   scope);
+    cli_activation_log_guard_decision(context, "unconfirmed_cohort", NULL);
+    /* Name the daemon being left: a read-only status probe (no cohort, no
+     * HELLO, no admission) that works across build skew. */
+    cbm_daemon_runtime_status_t daemon;
+    if (cbm_daemon_runtime_request_status(context->endpoint, &context->identity,
+                                          CLI_ACTIVATION_CONTROL_TIMEOUT_MS, &daemon)) {
+        printf("Leaving the running CBM daemon untouched (pid %lu, version %s): this %s could "
+               "not confirm that it serves the cache this %s targets (%s).\n",
+               (unsigned long)daemon.daemon_pid, daemon.semantic_version, action, action, reason);
+    } else {
+        printf("Leaving active CBM sessions untouched: this %s could not confirm that they "
+               "serve the cache it targets (%s).\n",
+               action, reason);
+    }
+    printf("If it is yours, close its CBM sessions and run `codebase-memory-mcp daemon stop` "
+           "to stop it yourself.\n");
+    (void)fflush(stdout);
+    return CLI_ACTIVATION_SCOPE_UNCONFIRMED;
+}
+
 static cli_activation_scope_t cli_activation_resolve_scope(
     cli_activation_production_context_t *context) {
     const char *runtime_dir = cbm_daemon_ipc_endpoint_runtime_dir(context->endpoint);
@@ -594,20 +706,27 @@ static cli_activation_scope_t cli_activation_resolve_scope(
     if (lease) {
         return CLI_ACTIVATION_SCOPE_ERROR;
     }
+    if (g_cli_activation_scope_cache_unreadable_for_test) {
+        conflict.active_cache_fingerprint[0] = '\0';
+    }
     switch (status) {
     case CBM_VERSION_COHORT_OK:
-    case CBM_VERSION_COHORT_BUSY:
         return CLI_ACTIVATION_SCOPE_ACTIVE;
+    case CBM_VERSION_COHORT_BUSY:
+        return cli_activation_scope_unconfirmed(
+            context, scope, "the session group was busy, so its cache identity could not be read");
     case CBM_VERSION_COHORT_CONFLICT:
         break;
     default:
         return CLI_ACTIVATION_SCOPE_ERROR;
     }
-    if (!conflict.active_cache_fingerprint[0] ||
-        strcmp(conflict.active_cache_fingerprint, context->cache_fingerprint) == 0) {
-        /* Same cache namespace, another build or version: that IS the daemon
-         * this activation replaces. An unreadable active cache stays in scope
-         * rather than silently exempting a same-namespace daemon. */
+    if (!conflict.active_cache_fingerprint[0]) {
+        return cli_activation_scope_unconfirmed(context, scope,
+                                                "its cache identity could not be read");
+    }
+    if (strcmp(conflict.active_cache_fingerprint, context->cache_fingerprint) == 0) {
+        /* Positively confirmed: same cache namespace, another build or
+         * version. That IS the daemon this activation replaces. */
         return CLI_ACTIVATION_SCOPE_ACTIVE;
     }
     (void)snprintf(context->scope_detail, sizeof(context->scope_detail),
@@ -636,9 +755,10 @@ static int cli_activation_production_reserve(void *opaque, cbm_cli_activation_lo
     }
     if (scope != CLI_ACTIVATION_SCOPE_ACTIVE) {
         /* Nothing in the target namespace is being replaced, or the only
-         * active cohort serves another namespace: hold no maintenance,
-         * admission, lifetime or startup lock (each wakes or blocks the other
-         * namespace's sessions) and send no drain request. */
+         * active cohort serves another namespace, or its ownership could not
+         * be confirmed: hold no maintenance, admission, lifetime or startup
+         * lock (each wakes or blocks the other namespace's sessions) and
+         * send no drain request. */
         if (!cli_activation_log_event(context, "quiesce_skipped", context->scope_detail)) {
             return CLI_ERR;
         }
@@ -759,7 +879,9 @@ static bool cli_activation_production_context_init(cli_activation_production_con
     context->cleanup_ok = true;
     context->deadline_ms = cli_activation_deadline_after(CLI_ACTIVATION_DRAIN_TIMEOUT_MS);
     context->control_deadline_ms = cli_activation_deadline_after(CLI_ACTIVATION_CONTROL_TIMEOUT_MS);
-    const char *original_cache_environment = getenv("CBM_CACHE_DIR");
+    char original_cache_buffer[CLI_BUF_4K];
+    const char *original_cache_environment = cbm_safe_getenv("CBM_CACHE_DIR", original_cache_buffer,
+                                                             sizeof(original_cache_buffer), NULL);
     context->original_cache_environment_present = original_cache_environment != NULL;
     if (context->original_cache_environment_present) {
         context->original_cache_environment = strdup(original_cache_environment);
@@ -1076,40 +1198,54 @@ static bool is_executable(const char *path) {
 #endif
 }
 
+/* Windows ships CLIs as extension-bearing shims -- .cmd from npm, .ps1 from
+ * mise, .exe from scoop -- so a bare-name probe never matches there. One
+ * definition serves both the PATH scan and the fallback-directory probe (#221). */
+#ifdef _WIN32
+static const char *const WIN_EXEC_EXTS[] = {".exe", ".cmd", ".bat", ".ps1", NULL};
+#endif
+
 /* Search for an executable named `name` in the PATH environment variable.
- * Returns the full path in `out` (max out_sz) if found, else empty string. */
+ * Returns the full path in `out` (max out_sz) if found, else empty string.
+ *
+ * The PATH copy is sized to the REAL value, not to a fixed 4 KB stack buffer.
+ * That buffer was the first root cause of #221: a Windows dev machine's PATH
+ * routinely runs past 4096 characters, and cbm_safe_getenv() REFUSES a value it
+ * cannot fit rather than truncating it -- so find_in_path() returned false
+ * before looking at a single directory, and opencode (installed through
+ * mise/npm/scoop and present on PATH) read as "not installed". The same 4 KB
+ * cap hid entries on macOS/Linux too; the fix is not Windows-specific. */
 static bool find_in_path(const char *name, char *out, size_t out_sz) {
-    char path_copy[CLI_BUF_4K];
-    if (!cbm_safe_getenv("PATH", path_copy, sizeof(path_copy), NULL)) {
+    char *path_copy = cbm_env_dup("PATH");
+    if (!path_copy) {
         return false;
     }
-    char *saveptr;
+
+    /* One exit. PATH is a full live copy of the environment, the scan has
+     * several ways to stop, and the previous shape returned straight out of the
+     * loop -- which is exactly what leaked a PATH-sized allocation per call. */
+    bool found = false;
+    char *saveptr = NULL;
     char *dir = strtok_r(path_copy, PATH_DELIM, &saveptr);
-    while (dir) {
+    while (dir != NULL && !found) {
         snprintf(out, out_sz, "%s/%s", dir, name);
-        if (is_executable(out)) {
-            return true;
-        }
+        found = is_executable(out);
 #ifdef _WIN32
-        /* On Windows executables carry an extension (PATHEXT). A CLI like
-         * opencode is often installed as a .cmd / .ps1 / .exe shim (e.g. via
-         * mise or npm), so the bare-name probe above misses it (#221). Try the
-         * common executable extensions before moving to the next PATH entry. */
-        static const char *const win_exts[] = {".exe", ".cmd", ".bat", ".ps1", NULL};
-        for (int i = 0; win_exts[i]; i++) {
-            snprintf(out, out_sz, "%s/%s%s", dir, name, win_exts[i]);
-            if (is_executable(out)) {
-                return true;
-            }
+        /* PATHEXT variants for THIS entry, before moving to the next one. */
+        for (int i = 0; !found && WIN_EXEC_EXTS[i] != NULL; i++) {
+            snprintf(out, out_sz, "%s/%s%s", dir, name, WIN_EXEC_EXTS[i]);
+            found = is_executable(out);
         }
 #endif
         dir = strtok_r(NULL, PATH_DELIM, &saveptr);
     }
-    return false;
+
+    cbm_free(CBM_MEM_CLASS_OTHER, path_copy);
+    return found;
 }
 
 const char *cbm_find_cli(const char *name, const char *home_dir) {
-    static char buf[CLI_BUF_512];
+    static CBM_TLS char buf[CLI_BUF_512];
     if (!name || !name[0]) {
         return "";
     }
@@ -1119,22 +1255,66 @@ const char *cbm_find_cli(const char *name, const char *home_dir) {
     if (!home_dir || !home_dir[0]) {
         return "";
     }
+    /* PATH-independent fallbacks, tried in order. Every home-derived entry is
+     * built from the `home_dir` ARGUMENT and not from cbm_get_home_dir(): a
+     * dry-run scan or a test passes a synthetic home and must not be shown the
+     * host's agents. `/` separators are fine on Windows -- the wide-safe file
+     * layer accepts them, and the rest of this file already composes paths so. */
     enum { NUM_PATHS = 5 };
     char paths[NUM_PATHS][CLI_BUF_512];
-    snprintf(paths[0], sizeof(paths[0]), "/usr/local/bin/%s", name);
-    snprintf(paths[1], sizeof(paths[1]), "%s/.npm/bin/%s", home_dir, name);
-    snprintf(paths[2], sizeof(paths[2]), "%s/.local/bin/%s", home_dir, name);
-    snprintf(paths[3], sizeof(paths[3]), "%s/.cargo/bin/%s", home_dir, name);
-#ifdef __APPLE__
-    snprintf(paths[4], sizeof(paths[4]), "/opt/homebrew/bin/%s", name);
+    memset(paths, 0, sizeof(paths));
+    int n = 0;
+#ifdef _WIN32
+    /* Locations that were already probed on Windows before #221 and are real
+     * there: pipx installs into ~/.local/bin and cargo into ~/.cargo/bin, so
+     * replacing the list rather than extending it would make pipx- and
+     * cargo-installed agents disappear. */
+    snprintf(paths[n++], sizeof(paths[0]), "%s/.local/bin/%s", home_dir, name);
+    snprintf(paths[n++], sizeof(paths[0]), "%s/.cargo/bin/%s", home_dir, name);
+    /* Windows-shaped locations (issue #221, second root cause): npm puts its
+     * global bin under %APPDATA%\npm, and mise and scoop expose shims under
+     * %LOCALAPPDATA%\mise\shims and %USERPROFILE%\scoop\shims. Each is read
+     * through its own environment seam, so the list stays testable. */
+    const char *appdata = cbm_app_config_dir();
+    if (appdata) {
+        snprintf(paths[n++], sizeof(paths[0]), "%s/npm/%s", appdata, name);
+    }
+    const char *localapp = cbm_app_local_dir();
+    if (localapp) {
+        snprintf(paths[n++], sizeof(paths[0]), "%s/mise/shims/%s", localapp, name);
+    }
+    snprintf(paths[n++], sizeof(paths[0]), "%s/scoop/shims/%s", home_dir, name);
 #else
-    paths[4][0] = '\0';
+    snprintf(paths[n++], sizeof(paths[0]), "/usr/local/bin/%s", name);
+    snprintf(paths[n++], sizeof(paths[0]), "%s/.npm/bin/%s", home_dir, name);
+    snprintf(paths[n++], sizeof(paths[0]), "%s/.local/bin/%s", home_dir, name);
+    snprintf(paths[n++], sizeof(paths[0]), "%s/.cargo/bin/%s", home_dir, name);
+#ifdef __APPLE__
+    snprintf(paths[n++], sizeof(paths[0]), "/opt/homebrew/bin/%s", name);
 #endif
-    for (int i = 0; i < NUM_RETRIES; i++) {
-        if (paths[i][0] && is_executable(paths[i])) {
+#endif
+    /* NUM_PATHS, not NUM_RETRIES: both are 5 today, so the old bound only
+     * looked right by coincidence -- what the loop means is the list length. */
+    for (int i = 0; i < NUM_PATHS; i++) {
+        if (!paths[i][0]) {
+            continue;
+        }
+        if (is_executable(paths[i])) {
             snprintf(buf, sizeof(buf), "%s", paths[i]);
             return buf;
         }
+#ifdef _WIN32
+        /* The npm/mise/scoop shims carry an extension, so every fallback
+         * directory needs the same PATHEXT probe the PATH scan got. */
+        for (int e = 0; WIN_EXEC_EXTS[e] != NULL; e++) {
+            char extpath[CLI_BUF_512];
+            snprintf(extpath, sizeof(extpath), "%s%s", paths[i], WIN_EXEC_EXTS[e]);
+            if (is_executable(extpath)) {
+                snprintf(buf, sizeof(buf), "%s", extpath);
+                return buf;
+            }
+        }
+#endif
     }
     return "";
 }
@@ -1421,7 +1601,233 @@ int cbm_replace_binary(const char *path, const unsigned char *data, int len, int
 /* Consolidated from 4 separate skills into 1 with progressive disclosure.
  * This embedded version is the single source of truth for the CLI installer.
  * Based on PR #81 by @gdilla — factual corrections applied. */
-static const char skill_content[] =
+static const char released_skill_content_v0_6_0[] =
+    "---\n"
+    "name: codebase-memory\n"
+    "description: Use the codebase knowledge graph for structural code queries. "
+    "Triggers on: explore the codebase, understand the architecture, what functions exist, "
+    "show me the structure, who calls this function, what does X call, trace the call chain, "
+    "find callers of, show dependencies, impact analysis, dead code, unused functions, "
+    "high fan-out, refactor candidates, code quality audit, graph query syntax, "
+    "Cypher query examples, edge types, how to use search_graph.\n"
+    "---\n"
+    "\n"
+    "# Codebase Memory — Knowledge Graph Tools\n"
+    "\n"
+    "Graph tools return precise structural results in ~500 tokens vs ~80K for grep.\n"
+    "\n"
+    "## Quick Decision Matrix\n"
+    "\n"
+    "| Question | Tool call |\n"
+    "|----------|----------|\n"
+    "| Who calls X? | `trace_path(direction=\"inbound\")` |\n"
+    "| What does X call? | `trace_path(direction=\"outbound\")` |\n"
+    "| Full call context | `trace_path(direction=\"both\")` |\n"
+    "| Find by name pattern | `search_graph(name_pattern=\"...\")` |\n"
+    "| Dead code | `search_graph(max_degree=0, exclude_entry_points=true)` |\n"
+    "| Cross-service edges | `query_graph` with Cypher |\n"
+    "| Impact of local changes | `detect_changes()` |\n"
+    "| Risk-classified trace | `trace_path(risk_labels=true)` |\n"
+    "| Text search | `search_code` or Grep |\n"
+    "\n"
+    "## Exploration Workflow\n"
+    "1. `list_projects` — check if project is indexed\n"
+    "2. `get_graph_schema` — understand node/edge types\n"
+    "3. `search_graph(label=\"Function\", name_pattern=\".*Pattern.*\")` — find code\n"
+    "4. `get_code_snippet(qualified_name=\"project.path.FuncName\")` — read source\n"
+    "\n"
+    "## Tracing Workflow\n"
+    "1. `search_graph(name_pattern=\".*FuncName.*\")` — discover exact name\n"
+    "2. `trace_path(function_name=\"FuncName\", direction=\"both\", depth=3)` — trace\n"
+    "3. `detect_changes()` — map git diff to affected symbols\n"
+    "\n"
+    "## Quality Analysis\n"
+    "- Dead code: `search_graph(max_degree=0, exclude_entry_points=true)`\n"
+    "- High fan-out: `search_graph(min_degree=10, relationship=\"CALLS\", "
+    "direction=\"outbound\")`\n"
+    "- High fan-in: `search_graph(min_degree=10, relationship=\"CALLS\", "
+    "direction=\"inbound\")`\n"
+    "\n"
+    "## 14 MCP Tools\n"
+    "`index_repository`, `index_status`, `list_projects`, `delete_project`,\n"
+    "`search_graph`, `search_code`, `trace_path`, `detect_changes`,\n"
+    "`query_graph`, `get_graph_schema`, `get_code_snippet`, `get_architecture`,\n"
+    "`manage_adr`, `ingest_traces`\n"
+    "\n"
+    "## Edge Types\n"
+    "CALLS, HTTP_CALLS, ASYNC_CALLS, IMPORTS, DEFINES, DEFINES_METHOD,\n"
+    "HANDLES, IMPLEMENTS, OVERRIDE, USAGE, FILE_CHANGES_WITH,\n"
+    "CONTAINS_FILE, CONTAINS_FOLDER, CONTAINS_PACKAGE\n"
+    "\n"
+    "## Cypher Examples (for query_graph)\n"
+    "```\n"
+    "MATCH (a)-[r:HTTP_CALLS]->(b) RETURN a.name, b.name, r.url_path, "
+    "r.confidence LIMIT 20\n"
+    "MATCH (f:Function) WHERE f.name =~ '.*Handler.*' RETURN f.name, f.file_path\n"
+    "MATCH (a)-[r:CALLS]->(b) WHERE a.name = 'main' RETURN b.name\n"
+    "```\n"
+    "\n"
+    "## Gotchas\n"
+    "1. `search_graph(relationship=\"HTTP_CALLS\")` filters nodes by degree — "
+    "use `query_graph` with Cypher to see actual edges.\n"
+    "2. `query_graph` has a 200-row cap — use `search_graph` with degree filters "
+    "for counting.\n"
+    "3. `trace_path` needs exact names — use `search_graph(name_pattern=...)` first.\n"
+    "4. `direction=\"outbound\"` misses cross-service callers — use "
+    "`direction=\"both\"`.\n"
+    "5. Results default to 10 per page — check `has_more` and use `offset`.\n";
+
+#define CBM_RELEASED_SKILL_HEADER_UNQUOTED                                                     \
+    "---\n"                                                                                    \
+    "name: codebase-memory\n"                                                                  \
+    "description: Use the codebase knowledge graph for structural code queries. "              \
+    "Triggers on: explore the codebase, understand the architecture, what functions exist, "   \
+    "show me the structure, who calls this function, what does X call, trace the call chain, " \
+    "find callers of, show dependencies, impact analysis, dead code, unused functions, "       \
+    "high fan-out, refactor candidates, code quality audit, graph query syntax, "              \
+    "Cypher query examples, edge types, how to use search_graph.\n"                            \
+    "---\n"
+
+#define CBM_RELEASED_SKILL_HEADER_QUOTED                                                       \
+    "---\n"                                                                                    \
+    "name: codebase-memory\n"                                                                  \
+    "description: \"Use the codebase knowledge graph for structural code queries. "            \
+    "Triggers on: explore the codebase, understand the architecture, what functions exist, "   \
+    "show me the structure, who calls this function, what does X call, trace the call chain, " \
+    "find callers of, show dependencies, impact analysis, dead code, unused functions, "       \
+    "high fan-out, refactor candidates, code quality audit, graph query syntax, "              \
+    "Cypher query examples, edge types, how to use search_graph.\"\n"                          \
+    "---\n"
+
+#define CBM_RELEASED_SKILL_BODY_BEFORE_EDGE_TYPES                                                  \
+    "\n"                                                                                           \
+    "# Codebase Memory — Knowledge Graph Tools\n"                                                  \
+    "\n"                                                                                           \
+    "Graph tools return precise structural results in ~500 tokens vs ~80K for grep.\n"             \
+    "\n"                                                                                           \
+    "## Quick Decision Matrix\n"                                                                   \
+    "\n"                                                                                           \
+    "| Question | Tool call |\n"                                                                   \
+    "|----------|----------|\n"                                                                    \
+    "| Who calls X? | `trace_path(direction=\"inbound\")` |\n"                                     \
+    "| What does X call? | `trace_path(direction=\"outbound\")` |\n"                               \
+    "| Full call context | `trace_path(direction=\"both\")` |\n"                                   \
+    "| Find by name pattern | `search_graph(name_pattern=\"...\")` |\n"                            \
+    "| Dead code | `search_graph(max_degree=0, exclude_entry_points=true)` |\n"                    \
+    "| Cross-service edges | `query_graph` with Cypher |\n"                                        \
+    "| Impact of local changes | `detect_changes()` |\n"                                           \
+    "| Risk-classified trace | `trace_path(risk_labels=true)` |\n"                                 \
+    "| Text search | `search_code` or Grep |\n"                                                    \
+    "\n"                                                                                           \
+    "## Exploration Workflow\n"                                                                    \
+    "1. `list_projects` — check if project is indexed\n"                                           \
+    "2. `get_graph_schema` — understand node/edge types\n"                                         \
+    "3. `search_graph(label=\"Function\", name_pattern=\".*Pattern.*\")` — find code\n"            \
+    "4. `get_code_snippet(qualified_name=\"project.path.FuncName\")` — read source\n"              \
+    "\n"                                                                                           \
+    "## Tracing Workflow\n"                                                                        \
+    "1. `search_graph(name_pattern=\".*FuncName.*\")` — discover exact name\n"                     \
+    "2. `trace_path(function_name=\"FuncName\", direction=\"both\", depth=3)` — trace\n"           \
+    "3. `detect_changes()` — map git diff to affected symbols\n"                                   \
+    "\n"                                                                                           \
+    "## Evidence Tiers\n"                                                                          \
+    "- **Scout (Tier 1):** fast positive lookup with few graph calls and targeted source checks. " \
+    "Treat results as provisional; never make absence, exhaustive, dead-code, or complete-impact " \
+    "claims.\n"                                                                                    \
+    "- **Verify (Tier 2, default):** task-directed searches, relevant trace directions, exact "    \
+    "snippets for material claims, and all relevant result pages.\n"                               \
+    "- **Auditor (Tier 3):** bounded-scope full verification with a current graph generation, "    \
+    "complete relevant pagination, both call directions and broader relationships when material, " \
+    "plus explicit unresolved limitations.\n"                                                      \
+    "- **Every tier:** after candidate paths are known, call `check_index_coverage` once with "    \
+    "every "                                                                                       \
+    "evidence path. For negative or exhaustive claims also include the relevant scopes. A clean "  \
+    "result means no recorded gap, not proof of completeness. For partial, skipped, excluded, "    \
+    "stale, pending, or unknown coverage, read/grep the reported ranges or scope before relying "  \
+    "on "                                                                                          \
+    "the graph.\n"                                                                                 \
+    "\n"                                                                                           \
+    "## Sessions and Subagents\n"                                                                  \
+    "- At session start or after compaction, call `list_projects`/`index_status` before "          \
+    "structural exploration, then choose Scout, Verify, or Auditor for the task.\n"                \
+    "- Before delegating, query the graph and coverage in the parent. Pass the tier, exact "       \
+    "project, "                                                                                    \
+    "generation/freshness, bounded scope, queries and pagination state, qualified symbols, "       \
+    "paths, "                                                                                      \
+    "call-chain findings, coverage ranges/reasons, source fallback already performed, and "        \
+    "unresolved "                                                                                  \
+    "questions to the child.\n"                                                                    \
+    "- Runtimes such as Hermes isolate child context: put those graph findings in the "            \
+    "`context` argument to `delegate_task`; do not assume the child inherits MCP access or "       \
+    "the parent's conversation.\n"                                                                 \
+    "- A child without MCP tools must not call or claim MCP access. It should work from the "      \
+    "supplied "                                                                                    \
+    "evidence and use read/grep on exact source, especially every reported missed-coverage "       \
+    "range.\n"                                                                                     \
+    "\n"                                                                                           \
+    "## Quality Analysis\n"                                                                        \
+    "- Dead code: `search_graph(max_degree=0, exclude_entry_points=true)`\n"                       \
+    "- High fan-out: `search_graph(min_degree=10, relationship=\"CALLS\", "                        \
+    "direction=\"outbound\")`\n"                                                                   \
+    "- High fan-in: `search_graph(min_degree=10, relationship=\"CALLS\", "                         \
+    "direction=\"inbound\")`\n"                                                                    \
+    "\n"                                                                                           \
+    "## 15 MCP Tools\n"                                                                            \
+    "`index_repository`, `index_status`, `list_projects`, `delete_project`,\n"                     \
+    "`search_graph`, `search_code`, `trace_path`, `detect_changes`,\n"                             \
+    "`query_graph`, `get_graph_schema`, `get_code_snippet`, `get_architecture`,\n"                 \
+    "`check_index_coverage`, `manage_adr`, `ingest_traces`\n"                                      \
+    "\n"                                                                                           \
+    "## Edge Types\n"                                                                              \
+    "CALLS, HTTP_CALLS, ASYNC_CALLS, DATA_FLOWS, IMPORTS, DEFINES, DEFINES_METHOD,\n"
+
+#define CBM_RELEASED_SKILL_EDGE_TYPES_PRE_V0_10 \
+    "HANDLES, IMPLEMENTS, OVERRIDE, USAGE, CONFIGURES, FILE_CHANGES_WITH,\n"
+
+#define CBM_RELEASED_SKILL_EDGE_TYPES_V0_10 \
+    "HANDLES, IMPLEMENTS, OVERRIDE, USAGE, CALL_REFERENCE, CONFIGURES, FILE_CHANGES_WITH,\n"
+
+#define CBM_RELEASED_SKILL_BODY_AFTER_EDGE_TYPES                                        \
+    "SIMILAR_TO, SEMANTICALLY_RELATED, CONTAINS_FILE, CONTAINS_FOLDER,\n"               \
+    "CONTAINS_PACKAGE\n"                                                                \
+    "\n"                                                                                \
+    "## Cypher Examples (for query_graph)\n"                                            \
+    "```\n"                                                                             \
+    "MATCH (a)-[r:HTTP_CALLS]->(b) RETURN a.name, b.name, r.url_path, "                 \
+    "r.confidence LIMIT 20\n"                                                           \
+    "MATCH (f:Function) WHERE f.name =~ '.*Handler.*' RETURN f.name, f.file_path\n"     \
+    "MATCH (a)-[r:CALLS]->(b) WHERE a.name = 'main' RETURN b.name\n"                    \
+    "```\n"                                                                             \
+    "\n"                                                                                \
+    "## Gotchas\n"                                                                      \
+    "1. `search_graph(relationship=\"HTTP_CALLS\")` filters nodes by degree — "         \
+    "use `query_graph` with Cypher to see actual edges.\n"                              \
+    "2. `query_graph` has a 100k row ceiling — add a Cypher `LIMIT` for broad queries " \
+    "or use `search_graph` pagination.\n"                                               \
+    "3. `trace_path` needs exact names — use `search_graph(name_pattern=...)` first.\n" \
+    "4. `direction=\"outbound\"` misses cross-service callers — use "                   \
+    "`direction=\"both\"`.\n"                                                           \
+    "5. `search_graph` results default to 50 per page — check `has_more` and use `offset`.\n"
+
+/* Exact payload generations shipped before the current skill text. */
+static const char released_skill_content_v0_9_1[] =
+    CBM_RELEASED_SKILL_HEADER_UNQUOTED CBM_RELEASED_SKILL_BODY_BEFORE_EDGE_TYPES
+        CBM_RELEASED_SKILL_EDGE_TYPES_PRE_V0_10 CBM_RELEASED_SKILL_BODY_AFTER_EDGE_TYPES;
+static const char released_skill_content_v0_10_0[] =
+    CBM_RELEASED_SKILL_HEADER_UNQUOTED CBM_RELEASED_SKILL_BODY_BEFORE_EDGE_TYPES
+        CBM_RELEASED_SKILL_EDGE_TYPES_V0_10 CBM_RELEASED_SKILL_BODY_AFTER_EDGE_TYPES;
+static const char released_skill_content_v0_10_3[] =
+    CBM_RELEASED_SKILL_HEADER_QUOTED CBM_RELEASED_SKILL_BODY_BEFORE_EDGE_TYPES
+        CBM_RELEASED_SKILL_EDGE_TYPES_V0_10 CBM_RELEASED_SKILL_BODY_AFTER_EDGE_TYPES;
+
+#undef CBM_RELEASED_SKILL_BODY_AFTER_EDGE_TYPES
+#undef CBM_RELEASED_SKILL_EDGE_TYPES_V0_10
+#undef CBM_RELEASED_SKILL_EDGE_TYPES_PRE_V0_10
+#undef CBM_RELEASED_SKILL_BODY_BEFORE_EDGE_TYPES
+#undef CBM_RELEASED_SKILL_HEADER_QUOTED
+#undef CBM_RELEASED_SKILL_HEADER_UNQUOTED
+
+static const char released_skill_content_v0_12_1[] =
     "---\n"
     "name: codebase-memory\n"
     /* #1554: the value contains "Triggers on: " — a colon-space, which YAML
@@ -1456,7 +1862,11 @@ static const char skill_content[] =
     "| Text search | `search_code` or Grep |\n"
     "\n"
     "## Exploration Workflow\n"
-    "1. `list_projects` — check if project is indexed\n"
+    /* #1690: a guessed repo or folder name misses the project whenever the
+     * checkout directory differs from it; the root_path is what identifies it. */
+    "1. `list_projects` — pick the project whose `root_path` contains your working directory; "
+    "pass its `name` (or the absolute directory itself) as `project`, never a repo or folder "
+    "name\n"
     "2. `get_graph_schema` — understand node/edge types\n"
     "3. `search_graph(label=\"Function\", name_pattern=\".*Pattern.*\")` — find code\n"
     "4. `get_code_snippet(qualified_name=\"project.path.FuncName\")` — read source\n"
@@ -1512,10 +1922,14 @@ static const char skill_content[] =
     "`check_index_coverage`, `manage_adr`, `ingest_traces`\n"
     "\n"
     "## Edge Types\n"
-    "CALLS, HTTP_CALLS, ASYNC_CALLS, DATA_FLOWS, IMPORTS, DEFINES, DEFINES_METHOD,\n"
+    "CALLS, HTTP_CALLS, ASYNC_CALLS, SPAWNS, DATA_FLOWS, IMPORTS, DEFINES, DEFINES_METHOD,\n"
     "HANDLES, IMPLEMENTS, OVERRIDE, USAGE, CALL_REFERENCE, CONFIGURES, REFERENCES_FILE,\n"
-    "FILE_CHANGES_WITH, SIMILAR_TO, SEMANTICALLY_RELATED, CONTAINS_FILE, CONTAINS_FOLDER,\n"
-    "CONTAINS_PACKAGE\n"
+    "MENTIONS (doc comment -> referenced code), FILE_CHANGES_WITH, SIMILAR_TO,\n"
+    "SEMANTICALLY_RELATED, CONTAINS_FILE, CONTAINS_FOLDER,\n"
+    "INFRA_MAPS (K8s Service -> selected workloads),\n"
+    "DEPENDS_ON (chart / manifest -> dependency, Make rule -> the rules it needs first),\n"
+    "DEPLOYS (what puts manifests / charts on a cluster -> what it puts there),\n"
+    "CONNECTS_TO (workload / compose service -> the Service its environment addresses)\n"
     "\n"
     "## Cypher Examples (for query_graph)\n"
     "```\n"
@@ -1534,6 +1948,308 @@ static const char skill_content[] =
     "4. `direction=\"outbound\"` misses cross-service callers — use "
     "`direction=\"both\"`.\n"
     "5. `search_graph` results default to 50 per page — check `has_more` and use `offset`.\n";
+
+static const char skill_content[] =
+    "---\n"
+    "name: codebase-memory\n"
+    /* #1554: the value contains "Triggers on: " — a colon-space, which YAML
+     * reads as a nested-mapping indicator inside an unquoted scalar. Strict
+     * parsers (js-yaml's load, the frontmatter reader in `npx skills`) reject
+     * the whole file, so the skill silently fails to load rather than loading
+     * wrongly. Quoting the scalar is the fix; the text itself is unchanged. */
+    "description: \"Use the codebase knowledge graph for structural code queries. "
+    "Triggers on: explore the codebase, understand the architecture, what functions exist, "
+    "show me the structure, who calls this function, what does X call, trace the call chain, "
+    "find callers of, show dependencies, impact analysis, dead code, unused functions, "
+    "high fan-out, refactor candidates, code quality audit, graph query syntax, "
+    "Cypher query examples, edge types, how to use search_graph.\"\n"
+    "---\n"
+    "\n"
+    "# Codebase Memory — Knowledge Graph Tools\n"
+    "\n"
+    "Graph tools return precise structural results in ~500 tokens vs ~80K for grep.\n"
+    "\n"
+    "## Calling Tools\n"
+    "\n"
+    "`tool(param=...)` in this file is shorthand for a tool name plus its parameters, not "
+    "literal syntax. Native MCP call: tool `search_graph` with arguments "
+    "`{\"project\": \"<name from list_projects>\", \"name_pattern\": \".*OrderHandler.*\"}`. "
+    "Code-execution harness: e.g. `tools[\"codebase-memory-mcp\"].search_graph({ project: "
+    "\"<name from list_projects>\", name_pattern: \".*OrderHandler.*\" })`. "
+    "List the server's tools before assuming one is missing.\n"
+    "\n"
+    "## Quick Decision Matrix\n"
+    "\n"
+    "| Question | Tool call |\n"
+    "|----------|----------|\n"
+    "| Who calls X? | `trace_path(direction=\"inbound\")` |\n"
+    "| What does X call? | `trace_path(direction=\"outbound\")` |\n"
+    "| Full call context | `trace_path(direction=\"both\")` |\n"
+    "| Find by name pattern | `search_graph(name_pattern=\"...\")` |\n"
+    "| Dead-code candidates | `query_graph` with inbound `NOT EXISTS` (see below) |\n"
+    "| Cross-service edges | `query_graph` with Cypher |\n"
+    "| Impact of local changes | `detect_changes()` |\n"
+    "| Risk-classified trace | `trace_path(risk_labels=true)` |\n"
+    "| Text search | `search_code` or Grep |\n"
+    "\n"
+    "## Exploration Workflow\n"
+    /* #1690: a guessed repo or folder name misses the project whenever the
+     * checkout directory differs from it; the root_path is what identifies it. */
+    "1. `list_projects` — pick the project whose `root_path` contains your working directory; "
+    "pass its `name` (or the absolute directory itself) as `project`, never a repo or folder "
+    "name\n"
+    "2. `get_graph_schema` — understand node/edge types\n"
+    "3. `search_graph(label=\"Function\", name_pattern=\".*Pattern.*\")` — find code\n"
+    "4. `get_code_snippet(qualified_name=\"project.path.FuncName\")` — read source\n"
+    "\n"
+    "## Tracing Workflow\n"
+    "1. `search_graph(name_pattern=\".*FuncName.*\")` — discover exact name\n"
+    "2. `trace_path(function_name=\"FuncName\", direction=\"both\", depth=3)` — trace\n"
+    "3. `detect_changes()` — map git diff to affected symbols\n"
+    "\n"
+    "## Evidence Tiers\n"
+    "- **Scout (Tier 1):** fast positive lookup with few graph calls and targeted source checks. "
+    "Treat results as provisional; never make absence, exhaustive, dead-code, or complete-impact "
+    "claims.\n"
+    "- **Verify (Tier 2, default):** task-directed searches, relevant trace directions, exact "
+    "snippets for material claims, and all relevant result pages.\n"
+    "- **Auditor (Tier 3):** bounded-scope full verification with a current graph generation, "
+    "complete relevant pagination, both call directions and broader relationships when material, "
+    "plus explicit unresolved limitations.\n"
+    "- **Every tier:** after candidate paths are known, call `check_index_coverage` once with "
+    "every "
+    "evidence path. For negative or exhaustive claims also include the relevant scopes. A clean "
+    "result means no recorded gap, not proof of completeness. For partial, skipped, excluded, "
+    "stale, pending, or unknown coverage, read/grep the reported ranges or scope before relying on "
+    "the graph.\n"
+    "\n"
+    "## Sessions and Subagents\n"
+    "- At session start or after compaction, call `list_projects`/`index_status` before "
+    "structural exploration, then choose Scout, Verify, or Auditor for the task.\n"
+    "- Before delegating, query the graph and coverage in the parent. Pass the tier, exact "
+    "project, "
+    "generation/freshness, bounded scope, queries and pagination state, qualified symbols, paths, "
+    "call-chain findings, coverage ranges/reasons, source fallback already performed, and "
+    "unresolved "
+    "questions to the child.\n"
+    "- Runtimes such as Hermes isolate child context: put those graph findings in the "
+    "`context` argument to `delegate_task`; do not assume the child inherits MCP access or "
+    "the parent's conversation.\n"
+    "- A child without MCP tools must not call or claim MCP access. It should work from the "
+    "supplied "
+    "evidence and use read/grep on exact source, especially every reported missed-coverage range.\n"
+    "\n"
+    "## Quality Analysis\n"
+    "- No indexed callers: use `query_graph` with:\n"
+    "  `MATCH (f:Function) WHERE NOT EXISTS { (f)<-[:CALLS]-() } AND NOT EXISTS { "
+    "(f)<-[:CALL_REFERENCE]-() } RETURN f.name, f.file_path`\n"
+    "  (one edge type per EXISTS; a callback passed by reference has a CALL_REFERENCE). "
+    "Repeat for `Method` as needed. These are candidates: verify coverage, entry points, "
+    "callbacks and dynamic dispatch before removing code.\n"
+    "- `search_graph(max_degree=0, exclude_entry_points=true)` finds isolated symbols: "
+    "degree is incoming plus outgoing CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS. "
+    "An uncalled function that calls another function is not isolated.\n"
+    "- High fan-out: `search_graph(min_degree=10, relationship=\"CALLS\", "
+    "direction=\"outbound\")`\n"
+    "- High fan-in: `search_graph(min_degree=10, relationship=\"CALLS\", "
+    "direction=\"inbound\")`\n"
+    "\n"
+    "## 17 MCP Tools\n"
+    "`index_repository`, `index_status`, `list_projects`, `delete_project`,\n"
+    "`search_graph`, `search_code`, `trace_path`, `detect_changes`,\n"
+    "`query_graph`, `get_graph_schema`, `get_code_snippet`, `get_file_outline`,\n"
+    "`get_architecture`, `compare_graphs`, `check_index_coverage`, `manage_adr`,\n"
+    "`ingest_traces`\n"
+    "\n"
+    "## Semantic Queries\n"
+    "`search_graph(semantic_query=[\"handle\",\"scan\"])` takes individual keywords, "
+    "not natural-language sentences. Each array element is looked up as one token, "
+    "and the score is the minimum cosine across elements. Unknown tokens use "
+    "deterministic sparse-random vectors, so they can suppress useful matches. "
+    "Use `query` for BM25 text search. A non-empty `semantic_query` cannot be combined with "
+    "`query`; an empty array is ignored.\n"
+    "\n"
+    "## Edge Types\n"
+    "CALLS, HTTP_CALLS, ASYNC_CALLS, SPAWNS, DATA_FLOWS, IMPORTS, DEFINES, DEFINES_METHOD,\n"
+    "HANDLES, IMPLEMENTS, OVERRIDE, USAGE, CALL_REFERENCE, CONFIGURES, REFERENCES_FILE,\n"
+    "MENTIONS (doc comment -> referenced code), FILE_CHANGES_WITH, SIMILAR_TO,\n"
+    "SEMANTICALLY_RELATED, CONTAINS_FILE, CONTAINS_FOLDER,\n"
+    "INFRA_MAPS (K8s Service -> selected workloads), DEPENDS_ON (chart / manifest -> dependency),\n"
+    "DEPLOYS (what puts manifests / charts on a cluster -> what it puts there),\n"
+    "CONNECTS_TO (workload / compose service -> the Service its environment addresses)\n"
+    "\n"
+    "## Cypher Examples (for query_graph)\n"
+    "```\n"
+    "MATCH (a)-[r:HTTP_CALLS]->(b) RETURN a.name, b.name, r.url_path, "
+    "r.confidence LIMIT 20\n"
+    "MATCH (f:Function) WHERE f.name =~ '.*Handler.*' RETURN f.name, f.file_path\n"
+    "MATCH (a)-[r:CALLS]->(b) WHERE a.name = 'main' RETURN b.name\n"
+    "```\n"
+    "\n"
+    "## Gotchas\n"
+    "1. `search_graph(relationship=\"HTTP_CALLS\")` filters nodes by degree — "
+    "use `query_graph` with Cypher to see actual edges.\n"
+    "2. `query_graph` has a 100k row ceiling — add a Cypher `LIMIT` for broad queries "
+    "or use `search_graph` pagination.\n"
+    "3. `trace_path` needs exact names — use `search_graph(name_pattern=...)` first.\n"
+    "4. `direction=\"outbound\"` misses cross-service callers — use "
+    "`direction=\"both\"`.\n"
+    "5. `search_graph` results default to 50 per page — check `has_more` and use `offset`.\n";
+
+static const char released_skill_content_v0_12_2_rc1[] =
+    "---\n"
+    "name: codebase-memory\n"
+    /* #1554: the value contains "Triggers on: " — a colon-space, which YAML
+     * reads as a nested-mapping indicator inside an unquoted scalar. Strict
+     * parsers (js-yaml's load, the frontmatter reader in `npx skills`) reject
+     * the whole file, so the skill silently fails to load rather than loading
+     * wrongly. Quoting the scalar is the fix; the text itself is unchanged. */
+    "description: \"Use the codebase knowledge graph for structural code queries. "
+    "Triggers on: explore the codebase, understand the architecture, what functions exist, "
+    "show me the structure, who calls this function, what does X call, trace the call chain, "
+    "find callers of, show dependencies, impact analysis, dead code, unused functions, "
+    "high fan-out, refactor candidates, code quality audit, graph query syntax, "
+    "Cypher query examples, edge types, how to use search_graph.\"\n"
+    "---\n"
+    "\n"
+    "# Codebase Memory — Knowledge Graph Tools\n"
+    "\n"
+    "Graph tools return precise structural results in ~500 tokens vs ~80K for grep.\n"
+    "\n"
+    "## Quick Decision Matrix\n"
+    "\n"
+    "| Question | Tool call |\n"
+    "|----------|----------|\n"
+    "| Who calls X? | `trace_path(direction=\"inbound\")` |\n"
+    "| What does X call? | `trace_path(direction=\"outbound\")` |\n"
+    "| Full call context | `trace_path(direction=\"both\")` |\n"
+    "| Find by name pattern | `search_graph(name_pattern=\"...\")` |\n"
+    "| Dead-code candidates | `query_graph` with inbound `NOT EXISTS` (see below) |\n"
+    "| Cross-service edges | `query_graph` with Cypher |\n"
+    "| Impact of local changes | `detect_changes()` |\n"
+    "| Risk-classified trace | `trace_path(risk_labels=true)` |\n"
+    "| Text search | `search_code` or Grep |\n"
+    "\n"
+    "## Exploration Workflow\n"
+    /* #1690: a guessed repo or folder name misses the project whenever the
+     * checkout directory differs from it; the root_path is what identifies it. */
+    "1. `list_projects` — pick the project whose `root_path` contains your working directory; "
+    "pass its `name` (or the absolute directory itself) as `project`, never a repo or folder "
+    "name\n"
+    "2. `get_graph_schema` — understand node/edge types\n"
+    "3. `search_graph(label=\"Function\", name_pattern=\".*Pattern.*\")` — find code\n"
+    "4. `get_code_snippet(qualified_name=\"project.path.FuncName\")` — read source\n"
+    "\n"
+    "## Tracing Workflow\n"
+    "1. `search_graph(name_pattern=\".*FuncName.*\")` — discover exact name\n"
+    "2. `trace_path(function_name=\"FuncName\", direction=\"both\", depth=3)` — trace\n"
+    "3. `detect_changes()` — map git diff to affected symbols\n"
+    "\n"
+    "## Evidence Tiers\n"
+    "- **Scout (Tier 1):** fast positive lookup with few graph calls and targeted source checks. "
+    "Treat results as provisional; never make absence, exhaustive, dead-code, or complete-impact "
+    "claims.\n"
+    "- **Verify (Tier 2, default):** task-directed searches, relevant trace directions, exact "
+    "snippets for material claims, and all relevant result pages.\n"
+    "- **Auditor (Tier 3):** bounded-scope full verification with a current graph generation, "
+    "complete relevant pagination, both call directions and broader relationships when material, "
+    "plus explicit unresolved limitations.\n"
+    "- **Every tier:** after candidate paths are known, call `check_index_coverage` once with "
+    "every "
+    "evidence path. For negative or exhaustive claims also include the relevant scopes. A clean "
+    "result means no recorded gap, not proof of completeness. For partial, skipped, excluded, "
+    "stale, pending, or unknown coverage, read/grep the reported ranges or scope before relying on "
+    "the graph.\n"
+    "\n"
+    "## Sessions and Subagents\n"
+    "- At session start or after compaction, call `list_projects`/`index_status` before "
+    "structural exploration, then choose Scout, Verify, or Auditor for the task.\n"
+    "- Before delegating, query the graph and coverage in the parent. Pass the tier, exact "
+    "project, "
+    "generation/freshness, bounded scope, queries and pagination state, qualified symbols, paths, "
+    "call-chain findings, coverage ranges/reasons, source fallback already performed, and "
+    "unresolved "
+    "questions to the child.\n"
+    "- Runtimes such as Hermes isolate child context: put those graph findings in the "
+    "`context` argument to `delegate_task`; do not assume the child inherits MCP access or "
+    "the parent's conversation.\n"
+    "- A child without MCP tools must not call or claim MCP access. It should work from the "
+    "supplied "
+    "evidence and use read/grep on exact source, especially every reported missed-coverage range.\n"
+    "\n"
+    "## Quality Analysis\n"
+    "- No indexed callers: use `query_graph` with:\n"
+    "  `MATCH (f:Function) WHERE NOT EXISTS { (f)<-[:CALLS]-() } AND NOT EXISTS { "
+    "(f)<-[:CALL_REFERENCE]-() } RETURN f.name, f.file_path`\n"
+    "  (one edge type per EXISTS; a callback passed by reference has a CALL_REFERENCE). "
+    "Repeat for `Method` as needed. These are candidates: verify coverage, entry points, "
+    "callbacks and dynamic dispatch before removing code.\n"
+    "- `search_graph(max_degree=0, exclude_entry_points=true)` finds isolated symbols: "
+    "degree is incoming plus outgoing CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS. "
+    "An uncalled function that calls another function is not isolated.\n"
+    "- High fan-out: `search_graph(min_degree=10, relationship=\"CALLS\", "
+    "direction=\"outbound\")`\n"
+    "- High fan-in: `search_graph(min_degree=10, relationship=\"CALLS\", "
+    "direction=\"inbound\")`\n"
+    "\n"
+    "## 17 MCP Tools\n"
+    "`index_repository`, `index_status`, `list_projects`, `delete_project`,\n"
+    "`search_graph`, `search_code`, `trace_path`, `detect_changes`,\n"
+    "`query_graph`, `get_graph_schema`, `get_code_snippet`, `get_file_outline`,\n"
+    "`get_architecture`, `compare_graphs`, `check_index_coverage`, `manage_adr`,\n"
+    "`ingest_traces`\n"
+    "\n"
+    "## Semantic Queries\n"
+    "`search_graph(semantic_query=[\"handle\",\"scan\"])` takes individual keywords, "
+    "not natural-language sentences. Each array element is looked up as one token, "
+    "and the score is the minimum cosine across elements. Unknown tokens use "
+    "deterministic sparse-random vectors, so they can suppress useful matches. "
+    "Use `query` for BM25 text search. A non-empty `semantic_query` cannot be combined with "
+    "`query`; an empty array is ignored.\n"
+    "\n"
+    "## Edge Types\n"
+    "CALLS, HTTP_CALLS, ASYNC_CALLS, SPAWNS, DATA_FLOWS, IMPORTS, DEFINES, DEFINES_METHOD,\n"
+    "HANDLES, IMPLEMENTS, OVERRIDE, USAGE, CALL_REFERENCE, CONFIGURES, REFERENCES_FILE,\n"
+    "MENTIONS (doc comment -> referenced code), FILE_CHANGES_WITH, SIMILAR_TO,\n"
+    "SEMANTICALLY_RELATED, CONTAINS_FILE, CONTAINS_FOLDER,\n"
+    "INFRA_MAPS (K8s Service -> selected workloads), DEPENDS_ON (chart / manifest -> dependency),\n"
+    "DEPLOYS (what puts manifests / charts on a cluster -> what it puts there),\n"
+    "CONNECTS_TO (workload / compose service -> the Service its environment addresses)\n"
+    "\n"
+    "## Cypher Examples (for query_graph)\n"
+    "```\n"
+    "MATCH (a)-[r:HTTP_CALLS]->(b) RETURN a.name, b.name, r.url_path, "
+    "r.confidence LIMIT 20\n"
+    "MATCH (f:Function) WHERE f.name =~ '.*Handler.*' RETURN f.name, f.file_path\n"
+    "MATCH (a)-[r:CALLS]->(b) WHERE a.name = 'main' RETURN b.name\n"
+    "```\n"
+    "\n"
+    "## Gotchas\n"
+    "1. `search_graph(relationship=\"HTTP_CALLS\")` filters nodes by degree — "
+    "use `query_graph` with Cypher to see actual edges.\n"
+    "2. `query_graph` has a 100k row ceiling — add a Cypher `LIMIT` for broad queries "
+    "or use `search_graph` pagination.\n"
+    "3. `trace_path` needs exact names — use `search_graph(name_pattern=...)` first.\n"
+    "4. `direction=\"outbound\"` misses cross-service callers — use "
+    "`direction=\"both\"`.\n"
+    "5. `search_graph` results default to 50 per page — check `has_more` and use `offset`.\n";
+
+/* Byte-exact consolidated skill payloads shipped by each release range. */
+static const char *const released_skill_contents[] = {
+    /* 0.6.0 through v0.9.0 */
+    released_skill_content_v0_6_0,
+    /* v0.9.1-rc.1 */
+    released_skill_content_v0_9_1,
+    /* v0.10.0 through v0.10.2 */
+    released_skill_content_v0_10_0,
+    /* v0.10.3 through v0.10.8 */
+    released_skill_content_v0_10_3,
+    /* v0.12.1 / main before the query-guidance correction */
+    released_skill_content_v0_12_1,
+    /* v0.12.2-rc.1 */
+    released_skill_content_v0_12_2_rc1,
+};
+enum { RELEASED_SKILL_CONTENT_COUNT = 6 };
 
 static const char codex_instructions_content[] =
     "For structural codebase exploration, use the installed `codebase-memory` skill.\n";
@@ -1554,6 +2270,16 @@ static const cbm_skill_t skills[CBM_SKILL_COUNT] = {
 const cbm_skill_t *cbm_get_skills(void) {
     return skills;
 }
+
+#ifdef CBM_CLI_ENABLE_TEST_API
+size_t cbm_cli_released_skill_content_count(void) {
+    return RELEASED_SKILL_CONTENT_COUNT;
+}
+
+const char *cbm_cli_released_skill_content_at(size_t index) {
+    return index < RELEASED_SKILL_CONTENT_COUNT ? released_skill_contents[index] : NULL;
+}
+#endif
 
 const char *cbm_get_codex_instructions(void) {
     return codex_instructions_content;
@@ -1635,7 +2361,14 @@ int cbm_install_skills(const char *skills_dir, bool force, bool dry_run) {
         if (!force) {
             struct stat st;
             if (stat(file_path, &st) == 0) {
-                continue;
+                /* Only an exact released copy of the main skill is ours to refresh. */
+                if (skills[i].content != skill_content ||
+                    cbm_text_owned_document_status(file_path, skill_content, NULL, 0U) == CLI_OK ||
+                    cbm_text_owned_document_status(file_path, skill_content,
+                                                   released_skill_contents,
+                                                   RELEASED_SKILL_CONTENT_COUNT) != CLI_OK) {
+                    continue;
+                }
             }
         }
 
@@ -2210,10 +2943,32 @@ static char *cbm_json_mcp_render_command_value(const char *binary_path,
     return json;
 }
 
-static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config_path,
-                                     const char *const *object_path, size_t path_len,
-                                     cbm_json_mcp_schema_t schema, const char *entry_name,
-                                     const char *argument) {
+/* What a path chooser decided for one snapshot. */
+typedef enum {
+    /* Upsert on the (possibly redirected) path as usual. */
+    CBM_JSON_MCP_PATH_WRITE = 0,
+    /* As usual, but an exact entry already naming this binary stays exactly
+     * as written there instead of being rewritten in our canonical form. */
+    CBM_JSON_MCP_PATH_KEEP_CURRENT,
+    /* Another entry is the one the client uses: where the upsert would refuse
+     * a foreign entry, write nothing and succeed. */
+    CBM_JSON_MCP_PATH_YIELD,
+} cbm_json_mcp_path_choice_t;
+
+/* For a client whose MCP envelope depends on what the config already holds:
+ * called once with the snapshot the upsert reads (never for a missing file),
+ * it may redirect the entry to another object path. The upsert then runs on
+ * that same snapshot, so the choice and the write see one document. */
+typedef cbm_json_mcp_path_choice_t (*cbm_json_mcp_path_chooser_t)(
+    const char *document, size_t document_length, const char *binary_path,
+    const char *const **object_path_io, size_t *path_len_io, void *context);
+
+static int cbm_upsert_json_named_mcp_chosen(const char *binary_path, const char *config_path,
+                                            const char *const *object_path, size_t path_len,
+                                            cbm_json_mcp_schema_t schema, const char *entry_name,
+                                            const char *argument,
+                                            cbm_json_mcp_path_chooser_t choose_path,
+                                            void *choose_context) {
     if (!binary_path || !config_path || !object_path || !entry_name || !entry_name[0]) {
         return CLI_ERR;
     }
@@ -2223,11 +2978,21 @@ static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config
     if (read_result < 0) {
         return CLI_ERR;
     }
+    cbm_json_mcp_path_choice_t path_choice = CBM_JSON_MCP_PATH_WRITE;
+    if (read_result == 0 && choose_path) {
+        path_choice = choose_path(document, document_length, binary_path, &object_path, &path_len,
+                                  choose_context);
+    }
     if (read_result == 0) {
         char *command = NULL;
         int ownership = cbm_json_mcp_snapshot_ownership(
             document, document_length, object_path, path_len, schema, entry_name, argument,
             binary_path, g_previous_managed_mcp_command, &command);
+        bool current_exact = path_choice == CBM_JSON_MCP_PATH_KEEP_CURRENT &&
+                             ownership == CBM_JSON_LIKE_OBJECT_MATCH && command &&
+                             cbm_json_mcp_paths_equal(command, binary_path);
+        bool yield =
+            path_choice == CBM_JSON_MCP_PATH_YIELD && ownership == CBM_JSON_LIKE_OBJECT_MISMATCH;
         /* An entry that already says what we would say, but carries extra keys
          * the client added, is ALREADY SATISFIED. Return success without
          * touching the file.
@@ -2243,14 +3008,17 @@ static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config
          * UI hit `op=mcp_install` failure. Confirmed on Linux and Windows with
          * two independent configs. Merging our fields into an annotated entry
          * while preserving the rest is the fuller fix and is tracked there;
-         * this makes the common case work without risking anyone's config. */
-        if (ownership == CBM_JSON_LIKE_OBJECT_MATCH_WITH_EXTRAS) {
+         * this makes the common case work without risking anyone's config.
+         * An exact entry already naming this binary is satisfied the same way
+         * when the chooser asked to keep it as written (its layout, comments),
+         * and so is a foreign entry when the chooser yielded to another one. */
+        if (ownership == CBM_JSON_LIKE_OBJECT_MATCH_WITH_EXTRAS || current_exact || yield) {
             /* Owned via the PREVIOUS managed binary during a relocating
              * update: the annotated entry still names the old location, and a
              * wholesale rewrite would drop the client's keys — repair only the
              * command member (#1630's deferred field-merge). An entry already
              * naming the current binary needs nothing. */
-            bool via_previous = command && g_previous_managed_mcp_command &&
+            bool via_previous = !yield && command && g_previous_managed_mcp_command &&
                                 strcmp(command, g_previous_managed_mcp_command) == 0 &&
                                 strcmp(command, binary_path) != 0;
             if (!via_previous) {
@@ -2314,6 +3082,14 @@ static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config
     return edit_result == 0 ? CLI_OK : CLI_ERR;
 }
 
+static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config_path,
+                                     const char *const *object_path, size_t path_len,
+                                     cbm_json_mcp_schema_t schema, const char *entry_name,
+                                     const char *argument) {
+    return cbm_upsert_json_named_mcp_chosen(binary_path, config_path, object_path, path_len, schema,
+                                            entry_name, argument, NULL, NULL);
+}
+
 static int cbm_upsert_json_mcp(const char *binary_path, const char *config_path,
                                const char *const *object_path, size_t path_len,
                                cbm_json_mcp_schema_t schema) {
@@ -2321,10 +3097,13 @@ static int cbm_upsert_json_mcp(const char *binary_path, const char *config_path,
                                      CBM_DEFAULT_MCP_SERVER_NAME, NULL);
 }
 
-static int cbm_remove_json_named_mcp(const char *config_path, const char *const *object_path,
-                                     size_t path_len, cbm_json_mcp_schema_t schema,
-                                     const char *entry_name, const char *argument,
-                                     const char *expected_binary) {
+/* include_stale also removes our exact shape whose command is a conclusively
+ * missing Windows path (CBM_JSON_MCP_OWNERSHIP_STALE): the entry upsert would
+ * repair in place. Only a caller whose live copy sits elsewhere asks for it. */
+static int cbm_remove_json_named_mcp_ex(const char *config_path, const char *const *object_path,
+                                        size_t path_len, cbm_json_mcp_schema_t schema,
+                                        const char *entry_name, const char *argument,
+                                        const char *expected_binary, bool include_stale) {
     if (!config_path || !object_path || !entry_name || !entry_name[0]) {
         return CLI_ERR;
     }
@@ -2342,12 +3121,13 @@ static int cbm_remove_json_named_mcp(const char *config_path, const char *const 
     int ownership =
         cbm_json_mcp_snapshot_ownership(document, document_length, object_path, path_len, schema,
                                         entry_name, argument, expected_binary, NULL, NULL);
+    bool remove_stale = include_stale && ownership == CBM_JSON_MCP_OWNERSHIP_STALE;
     if (ownership == CBM_JSON_LIKE_OBJECT_MISSING || ownership == CBM_JSON_LIKE_OBJECT_MISMATCH ||
-        ownership == CBM_JSON_MCP_OWNERSHIP_STALE) {
+        (ownership == CBM_JSON_MCP_OWNERSHIP_STALE && !remove_stale)) {
         free(document);
         return CLI_OK;
     }
-    if (ownership != CBM_JSON_LIKE_OBJECT_MATCH) {
+    if (ownership != CBM_JSON_LIKE_OBJECT_MATCH && !remove_stale) {
         free(document);
         return CLI_ERR;
     }
@@ -2355,6 +3135,14 @@ static int cbm_remove_json_named_mcp(const char *config_path, const char *const 
         config_path, object_path, path_len, entry_name, document, document_length);
     free(document);
     return edit_result == 0 ? CLI_OK : CLI_ERR;
+}
+
+static int cbm_remove_json_named_mcp(const char *config_path, const char *const *object_path,
+                                     size_t path_len, cbm_json_mcp_schema_t schema,
+                                     const char *entry_name, const char *argument,
+                                     const char *expected_binary) {
+    return cbm_remove_json_named_mcp_ex(config_path, object_path, path_len, schema, entry_name,
+                                        argument, expected_binary, false);
 }
 
 static int cbm_remove_json_mcp(const char *config_path, const char *const *object_path,
@@ -2600,12 +3388,27 @@ int cbm_remove_zed_mcp_owned(const char *binary_path, const char *config_path) {
 /* ── Agent detection ──────────────────────────────────────────── */
 
 static bool dir_exists(const char *path) {
-    struct stat st;
+    cbm_path_info_t info = {0};
+    if (cbm_path_info_utf8(path, &info) != CBM_PATH_INFO_OK) {
+        return false;
+    }
+    if (info.is_directory) {
+        return true;
+    }
 #ifndef _WIN32
-    return lstat(path, &st) == 0 && S_ISDIR(st.st_mode);
-#else
-    return stat(path, &st) == 0 && S_ISDIR(st.st_mode);
+    if (info.is_symlink) {
+        uid_t self = geteuid();
+        struct stat link_state;
+        if (lstat(path, &link_state) != 0 || !S_ISLNK(link_state.st_mode) ||
+            link_state.st_uid != self) {
+            return false;
+        }
+        struct stat target_state;
+        return stat(path, &target_state) == 0 && S_ISDIR(target_state.st_mode) &&
+               target_state.st_uid == self;
+    }
 #endif
+    return false;
 }
 
 /* Resolve the Claude Code config dir.
@@ -2726,9 +3529,40 @@ static void cbm_kiro_home_dir(const char *home_dir, char *out, size_t out_sz) {
     cbm_env_home_dir("KIRO_HOME", home_dir, ".kiro", out, out_sz);
 }
 
-static void cbm_hermes_home_dir(const char *home_dir, char *out, size_t out_sz) {
-    cbm_env_home_dir("HERMES_HOME", home_dir, ".hermes", out, out_sz);
+/* #1180: native Windows Hermes -- the install.ps1 CLI, the MSIX package and
+ * the Desktop app -- defaults HERMES_HOME to %LOCALAPPDATA%\hermes and keeps a
+ * legacy ~/.hermes only while the new directory is absent (hermes-agent
+ * website/docs/user-guide/windows-native.md "Data layout";
+ * apps/desktop/electron/data-paths.mjs resolveDesktopHermesHome). Probing
+ * only ~/.hermes missed those installs and aimed config.yaml at a home Hermes
+ * never reads. Other platforms use ~/.hermes. */
+static void cbm_hermes_home_dir_for(const char *home_dir, bool windows, char *out, size_t out_sz) {
+    const char *fallback = ".hermes";
+    if (windows) {
+        char native[CLI_BUF_1K];
+        char legacy[CLI_BUF_1K];
+        snprintf(native, sizeof(native), "%s/AppData/Local/hermes", home_dir);
+        snprintf(legacy, sizeof(legacy), "%s/.hermes", home_dir);
+        if (dir_exists(native) || !dir_exists(legacy)) {
+            fallback = "AppData/Local/hermes";
+        }
+    }
+    cbm_env_home_dir("HERMES_HOME", home_dir, fallback, out, out_sz);
 }
+
+static void cbm_hermes_home_dir(const char *home_dir, char *out, size_t out_sz) {
+#ifdef _WIN32
+    cbm_hermes_home_dir_for(home_dir, true, out, out_sz);
+#else
+    cbm_hermes_home_dir_for(home_dir, false, out, out_sz);
+#endif
+}
+
+#ifdef CBM_CLI_ENABLE_TEST_API
+void cbm_hermes_home_dir_for_testing(const char *home_dir, bool windows, char *out, size_t out_sz) {
+    cbm_hermes_home_dir_for(home_dir, windows, out, out_sz);
+}
+#endif
 
 static void cbm_qwen_home_dir(const char *home_dir, char *out, size_t out_sz) {
     cbm_env_home_dir("QWEN_HOME", home_dir, ".qwen", out, out_sz);
@@ -3031,6 +3865,53 @@ static int cbm_resolve_released_hook_command(const char *script_name, char *out,
     return written > 0 && (size_t)written < out_sz ? CLI_OK : CLI_ERR;
 }
 
+/* #1180: a bare ~/.claude directory is not a Claude Code install -- other
+ * tools create it -- and treating it as one wrote hooks, skills and MCP
+ * entries for a client the user never installed. Claude Code itself leaves
+ * its user config .claude.json (under CLAUDE_CONFIG_DIR when set), its
+ * settings.json, or the claude CLI. */
+static bool cbm_claude_code_detected(const char *home_dir) {
+    char dir[CLI_BUF_1K];
+    char path[CLI_BUF_1K];
+    cbm_claude_config_dir(home_dir, dir, sizeof(dir));
+    int written = snprintf(path, sizeof(path), "%s/settings.json", dir);
+    if (dir[0] && written > 0 && (size_t)written < sizeof(path) && cbm_file_exists(path)) {
+        return true;
+    }
+    cbm_claude_user_root(home_dir, dir, sizeof(dir));
+    written = snprintf(path, sizeof(path), "%s/.claude.json", dir);
+    if (dir[0] && written > 0 && (size_t)written < sizeof(path) && cbm_file_exists(path)) {
+        return true;
+    }
+    return cbm_agent_cli_exists("claude", home_dir);
+}
+
+/* OpenCode keeps its data (auth, logs, sessions; the global config itself on
+ * older installs) in ~/.local/share/opencode on every OS --
+ * %USERPROFILE%\.local\share\opencode on Windows (opencode.ai/docs/
+ * troubleshooting, "Storage"). The CLI and the Desktop app's bundled
+ * opencode-cli server both create it, so it identifies an install that has
+ * no config file, no ~/.config/opencode and no `opencode` on PATH
+ * (#1167, #1180). */
+static bool cbm_opencode_detected(const char *home_dir) {
+    char path[CLI_BUF_1K];
+    cbm_opencode_config_path(home_dir, path, sizeof(path));
+    if (cbm_file_exists(path) || cbm_agent_cli_exists("opencode", home_dir)) {
+        return true;
+    }
+    snprintf(path, sizeof(path), "%s/.config/opencode", home_dir);
+    if (dir_exists(path)) {
+        return true;
+    }
+    char env_buf[CLI_BUF_1K];
+    const char *config_dir = cbm_safe_getenv("OPENCODE_CONFIG_DIR", env_buf, sizeof(env_buf), NULL);
+    if (config_dir && config_dir[0] && dir_exists(config_dir)) {
+        return true;
+    }
+    snprintf(path, sizeof(path), "%s/.local/share/opencode", home_dir);
+    return dir_exists(path);
+}
+
 cbm_detected_agents_t cbm_detect_agents(const char *home_dir) {
     cbm_detected_agents_t agents;
     memset(&agents, 0, sizeof(agents));
@@ -3040,8 +3921,7 @@ cbm_detected_agents_t cbm_detect_agents(const char *home_dir) {
 
     char path[CLI_BUF_1K];
 
-    cbm_claude_config_dir(home_dir, path, sizeof(path));
-    agents.claude_code = path[0] != '\0' && dir_exists(path);
+    agents.claude_code = cbm_claude_code_detected(home_dir);
 
     cbm_codex_config_dir(home_dir, path, sizeof(path));
     agents.codex = path[0] != '\0' && dir_exists(path);
@@ -3055,18 +3935,7 @@ cbm_detected_agents_t cbm_detect_agents(const char *home_dir) {
     cbm_zed_config_dir(home_dir, path, sizeof(path));
     agents.zed = dir_exists(path);
 
-    cbm_opencode_config_path(home_dir, path, sizeof(path));
-    agents.opencode = cbm_file_exists(path) || cbm_agent_cli_exists("opencode", home_dir);
-    if (!agents.opencode) {
-        snprintf(path, sizeof(path), "%s/.config/opencode", home_dir);
-        agents.opencode = dir_exists(path);
-    }
-    if (!agents.opencode) {
-        char env_buf[CLI_BUF_1K];
-        const char *config_dir =
-            cbm_safe_getenv("OPENCODE_CONFIG_DIR", env_buf, sizeof(env_buf), NULL);
-        agents.opencode = config_dir && config_dir[0] && dir_exists(config_dir);
-    }
+    agents.opencode = cbm_opencode_detected(home_dir);
 
     agents.aider = cbm_agent_cli_exists("aider", home_dir);
 
@@ -3218,7 +4087,15 @@ static const char agent_instructions_content[] =
     "- Searching non-code files (Dockerfiles, shell scripts, configs)\n"
     "- When MCP tools return insufficient results\n"
     "\n"
-    "### Examples\n"
+    "### Calling tools\n"
+    "`tool(param=...)` here is shorthand for a tool name plus its parameters, not literal "
+    "syntax. Native MCP call: tool `search_graph` with arguments "
+    "`{\"project\": \"<name from list_projects>\", \"name_pattern\": \".*OrderHandler.*\"}`. "
+    "Code-execution harness: e.g. `tools[\"codebase-memory-mcp\"].search_graph({ project: "
+    "\"<name from list_projects>\", name_pattern: \".*OrderHandler.*\" })`. "
+    "List the server's tools before assuming one is missing.\n"
+    "\n"
+    "### Examples (shorthand)\n"
     "- Find a handler: `search_graph(name_pattern=\".*OrderHandler.*\")`\n"
     "- Who calls it: `trace_path(function_name=\"OrderHandler\", direction=\"inbound\")`\n"
     "- Read source: `get_code_snippet(qualified_name=\"pkg/orders.OrderHandler\")`\n"
@@ -3226,6 +4103,9 @@ static const char agent_instructions_content[] =
     "### Session resets and subagents\n"
     "- At session start or after compaction, confirm the nearest graph project and generation with "
     "`list_projects` or `index_status`, then choose Scout, Verify, or Auditor.\n"
+    "- The graph project is the `list_projects` entry whose `root_path` contains your working "
+    "directory; pass its `name` (or the absolute directory itself) as `project`, never a repo or "
+    "folder name.\n"
     "- Before spawning a subagent, query the graph and coverage in the parent. Pass the tier, "
     "project, generation/freshness, bounded scope, queries and pagination state, qualified "
     "symbols, "
@@ -3631,6 +4511,8 @@ static const char aider_instructions_content[] =
     "First use in a repo: codebase-memory-mcp cli index_repository '{\"repo_path\":\"<abs "
     "path>\"}'\n"
     "List indexed projects (for <name>): codebase-memory-mcp cli list_projects '{}'\n"
+    "<name> is the entry whose root_path contains your working directory; pass it (or the "
+    "absolute directory itself), never a repo or folder name.\n"
     "\n"
     "## When to fall back to grep/glob\n"
     "- Searching for string literals, error messages, config values\n"
@@ -3743,12 +4625,13 @@ int cbm_remove_instructions(const char *path) {
 #define CODEX_MCP_BEGIN "# >>> codebase-memory-mcp MCP >>>"
 #define CODEX_MCP_END "# <<< codebase-memory-mcp MCP <<<"
 
-/* Remove the unmarked section emitted by releases before managed TOML blocks.
- * Managed configurations are left to config_toml_edit so marker validation
- * remains fail-closed. */
+/* Remove the unmarked section emitted by releases before managed TOML blocks,
+ * with the tool-approval tables Codex wrote below it (#2873). Managed
+ * configurations are left to config_toml_edit so marker validation remains
+ * fail-closed. */
 static int cbm_remove_codex_legacy_mcp(const char *config_path) {
-    return cbm_toml_remove_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN,
-                                        CODEX_MCP_END);
+    return cbm_toml_adopt_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN, CODEX_MCP_END,
+                                       0);
 }
 
 int cbm_upsert_codex_mcp(const char *binary_path, const char *config_path) {
@@ -3784,7 +4667,8 @@ int cbm_upsert_codex_mcp(const char *binary_path, const char *config_path) {
                                              "\"CBM_RUNTIME_DIR\"]\n",
                            escaped);
     if (written < 0 || (size_t)written >= sizeof(block) ||
-        cbm_remove_codex_legacy_mcp(config_path) != 0) {
+        cbm_toml_adopt_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN, CODEX_MCP_END,
+                                    1) != 0) {
         return CLI_ERR;
     }
     return cbm_toml_upsert_managed_block(config_path, CODEX_MCP_BEGIN, CODEX_MCP_END, block) == 0
@@ -3793,8 +4677,11 @@ int cbm_upsert_codex_mcp(const char *binary_path, const char *config_path) {
 }
 
 int cbm_remove_codex_mcp(const char *config_path) {
+    /* #2228: only our table goes; foreign tables found between the markers
+     * (Codex Desktop appends below a block that ends the file) stay. */
     if (!config_path ||
-        cbm_toml_remove_managed_block(config_path, CODEX_MCP_BEGIN, CODEX_MCP_END) != 0) {
+        cbm_toml_remove_managed_block_owned(config_path, CODEX_MCP_BEGIN, CODEX_MCP_END,
+                                            CODEX_CMM_SECTION "\n") != 0) {
         return CLI_ERR;
     }
     return cbm_remove_codex_legacy_mcp(config_path) >= 0 ? CLI_OK : CLI_ERR;
@@ -3923,13 +4810,14 @@ static int cbm_reconcile_codex_hooks_command_detailed(const char *config_path, c
                                                       const char *command_windows,
                                                       cbm_toml_codex_hook_action_t action,
                                                       bool check_only,
-                                                      cbm_toml_codex_hook_failure_t *failure) {
+                                                      cbm_toml_codex_hook_failure_t *failure,
+                                                      int *pretool_written) {
     if (!config_path || !command || !command_windows) {
         return CLI_ERR;
     }
-    return cbm_toml_reconcile_codex_hooks_detailed(config_path, CODEX_HOOK_BEGIN, CODEX_HOOK_END,
-                                                   command, command_windows, action,
-                                                   check_only ? 1 : 0, failure) == 0
+    return cbm_toml_reconcile_codex_hooks_detailed(
+               config_path, CODEX_HOOK_BEGIN, CODEX_HOOK_END, command, command_windows, action,
+               check_only ? 1 : 0, failure, pretool_written) == 0
                ? CLI_OK
                : CLI_ERR;
 }
@@ -3937,7 +4825,7 @@ static int cbm_reconcile_codex_hooks_command(const char *config_path, const char
                                              const char *command_windows,
                                              cbm_toml_codex_hook_action_t action, bool check_only) {
     return cbm_reconcile_codex_hooks_command_detailed(config_path, command, command_windows, action,
-                                                      check_only, NULL);
+                                                      check_only, NULL, NULL);
 }
 static int cbm_upsert_codex_hooks_command(const char *config_path, const char *command,
                                           const char *command_windows) {
@@ -3958,19 +4846,135 @@ int cbm_remove_codex_hooks(const char *config_path) {
 
 /* ── OpenCode MCP config (JSON with "mcp" key) ───────────────── */
 
+/* OpenCode reads a server from the top-level `mcp.<name>` every release
+ * understands and from `mcp.servers.<name>`, which newer releases prefer and
+ * which wins when both name the same server. Releases before 1.18.24 reject a
+ * whole config that contains `mcp.servers`, so we never introduce it. An entry
+ * of ours already under `mcp.servers` (the stale entry #3307 reports) is the
+ * one we manage there; the user's own entry there is the live one, so a
+ * top-level entry we would refuse is left alone; in every other case install
+ * is the plain top-level upsert. */
+static const char *const cbm_opencode_mcp_top_path[] = {"mcp"};
+static const char *const cbm_opencode_mcp_servers_path[] = {"mcp", "servers"};
+static const char *const cbm_opencode_mcp_servers_entry_path[] = {"mcp", "servers",
+                                                                  CBM_DEFAULT_MCP_SERVER_NAME};
+
+typedef struct {
+    bool servers;           /* our entry was found, and handled, under mcp.servers */
+    bool kept_user_servers; /* the user's own mcp.servers entry is the live one */
+} cbm_opencode_mcp_choice_t;
+
+static bool cbm_opencode_mcp_owned(int ownership) {
+    return ownership == CBM_JSON_LIKE_OBJECT_MATCH ||
+           ownership == CBM_JSON_LIKE_OBJECT_MATCH_WITH_EXTRAS ||
+           ownership == CBM_JSON_MCP_OWNERSHIP_STALE ||
+           ownership == CBM_JSON_MCP_OWNERSHIP_EXTRAS_STALE;
+}
+
+static cbm_json_mcp_path_choice_t cbm_opencode_mcp_choose_path(const char *document,
+                                                               size_t document_length,
+                                                               const char *binary_path,
+                                                               const char *const **object_path_io,
+                                                               size_t *path_len_io, void *context) {
+    cbm_opencode_mcp_choice_t *choice = context;
+    /* Ours: exact (this binary, the bare name, or the binary an update
+     * replaces), annotated, or command-stale by the #1630 classification. */
+    int in_servers = cbm_json_mcp_snapshot_ownership(
+        document, document_length, cbm_opencode_mcp_servers_path, 2U, CBM_JSON_MCP_LOCAL_ARRAY,
+        CBM_DEFAULT_MCP_SERVER_NAME, NULL, binary_path, g_previous_managed_mcp_command, NULL);
+    if (cbm_opencode_mcp_owned(in_servers)) {
+        *object_path_io = cbm_opencode_mcp_servers_path;
+        *path_len_io = 2U;
+        choice->servers = true;
+        return CBM_JSON_MCP_PATH_KEEP_CURRENT;
+    }
+    /* Any other object under our name in mcp.servers is the user's own entry
+     * (a wrapper script, for example), and it is the one OpenCode runs, so the
+     * top level has no effect: a top-level entry the upsert would refuse is
+     * left alone instead of failing the install. No entry under our name, or
+     * a `servers` or `mcp` that is not an object, keeps the plain top-level
+     * upsert, refusals included. */
+    if (cbm_json_like_object_at_path(document, document_length, cbm_opencode_mcp_servers_entry_path,
+                                     3U) != CBM_JSON_LIKE_OBJECT_MATCH) {
+        return CBM_JSON_MCP_PATH_WRITE;
+    }
+    choice->kept_user_servers = true;
+    int top = cbm_json_mcp_snapshot_ownership(
+        document, document_length, cbm_opencode_mcp_top_path, 1U, CBM_JSON_MCP_LOCAL_ARRAY,
+        CBM_DEFAULT_MCP_SERVER_NAME, NULL, binary_path, g_previous_managed_mcp_command, NULL);
+    return top == CBM_JSON_LIKE_OBJECT_MISMATCH ? CBM_JSON_MCP_PATH_YIELD : CBM_JSON_MCP_PATH_WRITE;
+}
+
 int cbm_upsert_opencode_mcp(const char *binary_path, const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_upsert_json_mcp(binary_path, config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY);
+    cbm_opencode_mcp_choice_t choice = {.servers = false, .kept_user_servers = false};
+    int result = cbm_upsert_json_named_mcp_chosen(
+        binary_path, config_path, cbm_opencode_mcp_top_path, 1U, CBM_JSON_MCP_LOCAL_ARRAY,
+        CBM_DEFAULT_MCP_SERVER_NAME, NULL, cbm_opencode_mcp_choose_path, &choice);
+    if (result == CLI_OK && choice.kept_user_servers) {
+        /* It may also be a stale entry whose old path we cannot recognise as
+         * ours, so success must not be silent about which entry is live. */
+        (void)fprintf(stderr, "  note: OpenCode uses the mcp.servers entry for codebase-memory-mcp "
+                              "that is already in this config. It was left as it is; check its "
+                              "command if the server does not start.\n");
+    }
+    if (result != CLI_OK || !choice.servers) {
+        return result;
+    }
+    /* The live entry is the one under mcp.servers, so our own top-level copy
+     * is a shadowed duplicate. Remove it only while it is an exact copy (this
+     * binary, the bare name, the binary an update replaces, or that shape
+     * naming a dead Windows path); a foreign, annotated or disabled entry is
+     * never touched, and a failed removal never fails the activation. */
+    (void)cbm_remove_json_named_mcp_ex(config_path, cbm_opencode_mcp_top_path, 1U,
+                                       CBM_JSON_MCP_LOCAL_ARRAY, CBM_DEFAULT_MCP_SERVER_NAME, NULL,
+                                       binary_path, true);
+    if (g_previous_managed_mcp_command && g_previous_managed_mcp_command[0] &&
+        strcmp(g_previous_managed_mcp_command, binary_path) != 0) {
+        (void)cbm_remove_json_named_mcp_ex(config_path, cbm_opencode_mcp_top_path, 1U,
+                                           CBM_JSON_MCP_LOCAL_ARRAY, CBM_DEFAULT_MCP_SERVER_NAME,
+                                           NULL, g_previous_managed_mcp_command, true);
+    }
+    return CLI_OK;
+}
+
+#ifdef CBM_CLI_ENABLE_TEST_API
+int cbm_upsert_opencode_mcp_with_previous_for_testing(const char *binary_path,
+                                                      const char *previous_binary_path,
+                                                      const char *config_path) {
+    const char *saved = g_previous_managed_mcp_command;
+    g_previous_managed_mcp_command = previous_binary_path;
+    int result = cbm_upsert_opencode_mcp(binary_path, config_path);
+    g_previous_managed_mcp_command = saved;
+    return result;
+}
+
+/* The top-level-only upsert, exactly as cbm_upsert_opencode_mcp was before
+ * #3307: the oracle the envelope tests compare byte for byte against. */
+int cbm_upsert_opencode_mcp_top_level_only_for_testing(const char *binary_path,
+                                                       const char *config_path) {
+    return cbm_upsert_json_mcp(binary_path, config_path, cbm_opencode_mcp_top_path, 1U,
+                               CBM_JSON_MCP_LOCAL_ARRAY);
+}
+#endif
+
+/* Uninstall removes our exact copy from both places. An annotated entry of
+ * ours is kept and reported (CLI_ERR) wherever it sits: under mcp.servers too,
+ * where nothing used to be removed and the result was 0, by the same rule the
+ * top-level entry has always followed. */
+static int cbm_remove_opencode_mcp_both(const char *config_path, const char *binary_path) {
+    int servers = cbm_remove_json_mcp(config_path, cbm_opencode_mcp_servers_path, 2U,
+                                      CBM_JSON_MCP_LOCAL_ARRAY, binary_path);
+    int top = cbm_remove_json_mcp(config_path, cbm_opencode_mcp_top_path, 1U,
+                                  CBM_JSON_MCP_LOCAL_ARRAY, binary_path);
+    return servers == CLI_OK && top == CLI_OK ? CLI_OK : CLI_ERR;
 }
 
 int cbm_remove_opencode_mcp(const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_remove_json_mcp(config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY, NULL);
+    return cbm_remove_opencode_mcp_both(config_path, NULL);
 }
 
 int cbm_remove_opencode_mcp_owned(const char *binary_path, const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_remove_json_mcp(config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY, binary_path);
+    return cbm_remove_opencode_mcp_both(config_path, binary_path);
 }
 
 static int cbm_upsert_kilo_mcp(const char *binary_path, const char *config_path) {
@@ -4008,7 +5012,8 @@ enum { COPILOT_HOOK_TIMEOUT_SEC = 5 };
 static int cbm_build_copilot_hook_command(const char *binary_path, const char *event,
                                           bool powershell, char *out, size_t out_size) {
     if (!binary_path || !event || !out ||
-        (strcmp(event, "SessionStart") != 0 && strcmp(event, "SubagentStart") != 0)) {
+        (strcmp(event, "SessionStart") != 0 && strcmp(event, "SubagentStart") != 0 &&
+         strcmp(event, "PostToolUse") != 0)) {
         return CLI_ERR;
     }
     char quoted[CLI_BUF_8K];
@@ -4025,11 +5030,12 @@ static int cbm_build_copilot_hook_command(const char *binary_path, const char *e
 }
 
 static bool cbm_copilot_add_hook_event(yyjson_mut_doc *doc, yyjson_mut_val *hooks,
-                                       const char *event_key, const char *bash_command,
-                                       const char *powershell_command) {
+                                       const char *event_key, const char *matcher,
+                                       const char *bash_command, const char *powershell_command) {
     yyjson_mut_val *entries = yyjson_mut_arr(doc);
     yyjson_mut_val *entry = yyjson_mut_obj(doc);
     if (!entries || !entry || !yyjson_mut_obj_add_str(doc, entry, "type", "command") ||
+        (matcher && !yyjson_mut_obj_add_str(doc, entry, "matcher", matcher)) ||
         !yyjson_mut_obj_add_str(doc, entry, "bash", bash_command) ||
         !yyjson_mut_obj_add_str(doc, entry, "powershell", powershell_command) ||
         !yyjson_mut_obj_add_int(doc, entry, "timeoutSec", COPILOT_HOOK_TIMEOUT_SEC) ||
@@ -4040,11 +5046,25 @@ static bool cbm_copilot_add_hook_event(yyjson_mut_doc *doc, yyjson_mut_val *hook
     return true;
 }
 
-static char *cbm_build_copilot_hook_manifest(const char *binary_path) {
+/* Copilot CLI's preToolUse cannot add model context (its output is only a
+ * permission decision) and fails closed on hook errors, so searches are
+ * augmented after they run: postToolUse additionalContext is appended to the
+ * tool result the model sees. The PascalCase event name selects the
+ * Claude-format payload (tool_name Bash/Grep/Glob, tool_input), and the matcher
+ * names the Claude and the runtime tool names so either matcher reading fires. */
+#define COPILOT_SEARCH_MATCHER "Bash|Grep|Glob|bash|powershell|grep|rg|glob"
+
+/* include_posttool renders the current manifest; without it the function
+ * renders the previous lifecycle-only manifest, which installs up to v0.12 wrote
+ * and which upgrades and uninstalls must still recognize as owned. The result is
+ * released with cbm_free(CBM_MEM_CLASS_OTHER, ...). */
+static char *cbm_build_copilot_hook_manifest(const char *binary_path, bool include_posttool) {
     char session_bash[CLI_BUF_8K];
     char session_powershell[CLI_BUF_8K];
     char subagent_bash[CLI_BUF_8K];
     char subagent_powershell[CLI_BUF_8K];
+    char post_bash[CLI_BUF_8K];
+    char post_powershell[CLI_BUF_8K];
     if (cbm_build_copilot_hook_command(binary_path, "SessionStart", false, session_bash,
                                        sizeof(session_bash)) != CLI_OK ||
         cbm_build_copilot_hook_command(binary_path, "SessionStart", true, session_powershell,
@@ -4052,7 +5072,11 @@ static char *cbm_build_copilot_hook_manifest(const char *binary_path) {
         cbm_build_copilot_hook_command(binary_path, "SubagentStart", false, subagent_bash,
                                        sizeof(subagent_bash)) != CLI_OK ||
         cbm_build_copilot_hook_command(binary_path, "SubagentStart", true, subagent_powershell,
-                                       sizeof(subagent_powershell)) != CLI_OK) {
+                                       sizeof(subagent_powershell)) != CLI_OK ||
+        cbm_build_copilot_hook_command(binary_path, "PostToolUse", false, post_bash,
+                                       sizeof(post_bash)) != CLI_OK ||
+        cbm_build_copilot_hook_command(binary_path, "PostToolUse", true, post_powershell,
+                                       sizeof(post_powershell)) != CLI_OK) {
         return NULL;
     }
 
@@ -4066,39 +5090,59 @@ static char *cbm_build_copilot_hook_manifest(const char *binary_path) {
         return NULL;
     }
     yyjson_mut_doc_set_root(doc, root);
-    bool ok =
-        yyjson_mut_obj_add_int(doc, root, "version", 1) &&
-        cbm_copilot_add_hook_event(doc, hooks, "sessionStart", session_bash, session_powershell) &&
-        cbm_copilot_add_hook_event(doc, hooks, "subagentStart", subagent_bash,
-                                   subagent_powershell) &&
-        yyjson_mut_obj_add_val(doc, root, "hooks", hooks);
-    char *manifest = ok ? yyjson_mut_write(doc, YYJSON_WRITE_PRETTY, NULL) : NULL;
+    bool ok = yyjson_mut_obj_add_int(doc, root, "version", 1) &&
+              cbm_copilot_add_hook_event(doc, hooks, "sessionStart", NULL, session_bash,
+                                         session_powershell) &&
+              cbm_copilot_add_hook_event(doc, hooks, "subagentStart", NULL, subagent_bash,
+                                         subagent_powershell) &&
+              (!include_posttool ||
+               cbm_copilot_add_hook_event(doc, hooks, "PostToolUse", COPILOT_SEARCH_MATCHER,
+                                          post_bash, post_powershell)) &&
+              yyjson_mut_obj_add_val(doc, root, "hooks", hooks);
+    char *manifest = ok ? yyjson_mut_write_opts(doc, YYJSON_WRITE_PRETTY,
+                                                cbm_json_writer_allocator(), NULL, NULL)
+                        : NULL;
     yyjson_mut_doc_free(doc);
     return manifest;
 }
 
+#ifdef CBM_CLI_ENABLE_TEST_API
+char *cbm_build_copilot_hook_manifest_for_testing(const char *binary_path, bool include_posttool) {
+    return cbm_build_copilot_hook_manifest(binary_path, include_posttool);
+}
+#endif
+
 /* Copilot loads every manifest in $COPILOT_HOME/hooks. Treat our dedicated
- * filename as an exact-owned document: a foreign collision fails closed, and
- * uninstall accepts only the complete generated lifecycle schema. */
+ * filename as an exact-owned document: a foreign collision fails closed. The
+ * current manifest or the exact previous one is ours, so install upgrades the
+ * previous one in place and uninstall removes either. */
 static int cbm_upsert_copilot_hooks(const char *binary_path, const char *manifest_path) {
-    char *manifest = cbm_build_copilot_hook_manifest(binary_path);
-    if (!manifest || !manifest_path) {
-        free(manifest);
+    char *manifest = cbm_build_copilot_hook_manifest(binary_path, true);
+    char *previous = cbm_build_copilot_hook_manifest(binary_path, false);
+    if (!manifest || !previous || !manifest_path) {
+        cbm_free(CBM_MEM_CLASS_OTHER, manifest);
+        cbm_free(CBM_MEM_CLASS_OTHER, previous);
         return CLI_ERR;
     }
-    int rc = cbm_text_ensure_owned_document(manifest_path, manifest);
-    free(manifest);
+    const char *const released[] = {previous};
+    int rc = cbm_text_migrate_owned_document(manifest_path, manifest, released, 1U);
+    cbm_free(CBM_MEM_CLASS_OTHER, manifest);
+    cbm_free(CBM_MEM_CLASS_OTHER, previous);
     return rc == 0 ? CLI_OK : CLI_ERR;
 }
 
 static int cbm_remove_copilot_hooks(const char *manifest_path, const char *binary_path) {
-    char *manifest = cbm_build_copilot_hook_manifest(binary_path);
-    if (!manifest || !manifest_path) {
-        free(manifest);
+    char *manifest = cbm_build_copilot_hook_manifest(binary_path, true);
+    char *previous = cbm_build_copilot_hook_manifest(binary_path, false);
+    if (!manifest || !previous || !manifest_path) {
+        cbm_free(CBM_MEM_CLASS_OTHER, manifest);
+        cbm_free(CBM_MEM_CLASS_OTHER, previous);
         return CLI_ERR;
     }
-    int rc = cbm_text_remove_owned_document(manifest_path, manifest);
-    free(manifest);
+    const char *const released[] = {previous};
+    int rc = cbm_text_remove_owned_document_any(manifest_path, manifest, released, 1U);
+    cbm_free(CBM_MEM_CLASS_OTHER, manifest);
+    cbm_free(CBM_MEM_CLASS_OTHER, previous);
     return rc >= 0 ? CLI_OK : CLI_ERR;
 }
 
@@ -4418,7 +5462,8 @@ static int cbm_upsert_grok_mcp(const char *binary_path, const char *config_path)
 static int cbm_remove_grok_mcp_owned(const char *binary_path, const char *config_path) {
     (void)binary_path;
     if (!config_path ||
-        cbm_toml_remove_managed_block(config_path, GROK_MCP_BEGIN, GROK_MCP_END) != 0) {
+        cbm_toml_remove_managed_block_owned(config_path, GROK_MCP_BEGIN, GROK_MCP_END,
+                                            GROK_CMM_SECTION "\n") != 0) {
         return CLI_ERR;
     }
     return cbm_remove_grok_legacy_mcp(config_path) >= 0 ? CLI_OK : CLI_ERR;
@@ -4429,7 +5474,10 @@ static int cbm_remove_grok_mcp_owned(const char *binary_path, const char *config
 /* Search augmentation runs before Grep/Glob/Bash; exact coverage context runs after
  * Read. Both adapters are context-only and fail open. */
 #define CMM_HOOK_SEARCH_MATCHER "Grep|Glob|Bash"
-#define CMM_HOOK_READ_MATCHER "Read"
+/* The PostToolUse entry also matches the graph tools (mcp__<server>__<tool>,
+ * or mcp__plugin_<plugin>_<server>__<tool>), whose calls reset the drift
+ * reminder's search count (#509). */
+#define CMM_HOOK_READ_MATCHER "Read|mcp__.*codebase-memory-mcp__.*"
 /* Basename only; the full command path is resolved at install time via
  * cbm_resolve_hook_command so $CLAUDE_CONFIG_DIR is honored. */
 #ifdef _WIN32
@@ -4450,6 +5498,11 @@ static const char *const cmm_claude_exec_args[] = {"hook-augment"};
 /* Old matcher values from previous versions — recognized during upgrade so
  * upsert/remove can clean them up before inserting the current matcher.
  * Per-agent lists (no shared global): each caller passes its own. */
+/* Installs up to v0.12 matched only Read in PostToolUse. */
+static const char *const cmm_claude_old_read_matchers[] = {
+    "Read",
+    NULL,
+};
 static const char *const cmm_claude_old_matchers[] = {
     "Grep|Glob|Read|Search",
     "Grep|Glob|Read",
@@ -4984,7 +6037,8 @@ static int cbm_upsert_kimi_context_hook(const char *config_path, const char *bin
 }
 
 static int cbm_remove_kimi_context_hook(const char *config_path) {
-    return cbm_toml_remove_managed_block(config_path, KIMI_HOOK_BEGIN, KIMI_HOOK_END) == 0
+    return cbm_toml_remove_managed_block_owned(config_path, KIMI_HOOK_BEGIN, KIMI_HOOK_END,
+                                               "[[hooks]]\n") == 0
                ? CLI_OK
                : CLI_ERR;
 }
@@ -5226,7 +6280,7 @@ static int cbm_upsert_claude_hooks_with_binary(const char *settings_path, const 
     if (cbm_remove_previous_claude_exec_hook(settings_path, "PreToolUse", CMM_HOOK_SEARCH_MATCHER,
                                              cmm_claude_old_matchers, binary_path) != CLI_OK ||
         cbm_remove_previous_claude_exec_hook(settings_path, "PostToolUse", CMM_HOOK_READ_MATCHER,
-                                             NULL, binary_path) != CLI_OK) {
+                                             cmm_claude_old_read_matchers, binary_path) != CLI_OK) {
         return CLI_ERR;
     }
     int search_result = upsert_hooks_json((hooks_upsert_args_t){
@@ -5245,6 +6299,7 @@ static int cbm_upsert_claude_hooks_with_binary(const char *settings_path, const 
         .settings_path = settings_path,
         .hook_event = "PostToolUse",
         .matcher_str = CMM_HOOK_READ_MATCHER,
+        .old_matchers = cmm_claude_old_read_matchers,
         .command_str = command,
         .command_args = command_args,
         .command_arg_count = command_arg_count,
@@ -5299,6 +6354,7 @@ static int cbm_remove_claude_hooks_with_binary(const char *settings_path, const 
         .settings_path = settings_path,
         .hook_event = "PostToolUse",
         .matcher_str = CMM_HOOK_READ_MATCHER,
+        .old_matchers = cmm_claude_old_read_matchers,
         .old_commands = old_commands,
         .match_command_exact = command,
         .match_args = command_args,
@@ -6377,6 +7433,35 @@ static int cbm_remove_paired_lifecycle_hooks_json(const char *settings_path,
     return session_result == CLI_OK && subagent_result == CLI_OK ? CLI_OK : CLI_ERR;
 }
 
+/* Codex names its shell tool Bash and passes {"command": "..."} as tool_input,
+ * the payload hook-augment already augments for Claude Code. Only the entry whose
+ * command is exactly ours is touched; the user's own PreToolUse hooks stay. */
+static int cbm_upsert_codex_pretool_hooks_json(const char *settings_path, const char *command,
+                                               const char *command_windows) {
+    return upsert_hooks_json((hooks_upsert_args_t){
+        .settings_path = settings_path,
+        .hook_event = "PreToolUse",
+        .matcher_str = "Bash",
+        .command_str = command,
+        .command_windows = command_windows,
+        .timeout_value = CMM_HOOK_TIMEOUT_SEC,
+        .match_command_exact = command,
+    });
+}
+
+static int cbm_remove_codex_pretool_hooks_json(const char *settings_path,
+                                               const char *canonical_command) {
+    if (!canonical_command) {
+        return CLI_ERR;
+    }
+    return remove_hooks_json((hooks_remove_args_t){
+        .settings_path = settings_path,
+        .hook_event = "PreToolUse",
+        .matcher_str = "Bash",
+        .match_command_exact = canonical_command,
+    });
+}
+
 static int cbm_remove_qwen_lifecycle_hooks(const char *settings_path, const char *binary_path,
                                            bool windows) {
     char command[CLI_BUF_8K];
@@ -6911,6 +7996,14 @@ int cbm_cli_remove_windows_user_path_for_test(const char *bin_dir, bool dry_run)
  */
 #ifdef CBM_CLI_ENABLE_TEST_API
 
+/* The most an archive may decompress to. A test lowers it to pin the refusal
+ * without building an archive of hundreds of megabytes. */
+static size_t g_cli_decompress_max = DECOMPRESS_MAX_BYTES;
+
+void cbm_cli_set_decompress_max_for_test(size_t max_bytes) {
+    g_cli_decompress_max = max_bytes ? max_bytes : DECOMPRESS_MAX_BYTES;
+}
+
 /* Decompress gzip data into a malloc'd buffer. Returns NULL on failure.
  * *out_total receives the decompressed size. Caller must free the result. */
 static unsigned char *gzip_decompress(const unsigned char *data, int data_len, size_t *out_total) {
@@ -6928,8 +8021,8 @@ static unsigned char *gzip_decompress(const unsigned char *data, int data_len, s
     if (buf_cap < CLI_BUF_4K) {
         buf_cap = CLI_BUF_4K;
     }
-    if (buf_cap > DECOMPRESS_MAX_BYTES) {
-        buf_cap = DECOMPRESS_MAX_BYTES;
+    if (buf_cap > g_cli_decompress_max) {
+        buf_cap = g_cli_decompress_max;
     }
     unsigned char *decompressed = malloc(buf_cap);
     if (!decompressed) {
@@ -6942,7 +8035,7 @@ static unsigned char *gzip_decompress(const unsigned char *data, int data_len, s
     do {
         if (total >= buf_cap) {
             size_t new_cap = buf_cap * GROWTH_FACTOR;
-            if (new_cap > DECOMPRESS_MAX_BYTES) {
+            if (new_cap > g_cli_decompress_max) {
                 free(decompressed);
                 inflateEnd(&strm);
                 return NULL;
@@ -7193,6 +8286,13 @@ static const char *get_cache_dir(const char *home_dir) {
     return cbm_resolve_cache_dir();
 }
 
+/* A per-project ADR sidecar ("<db>.adr.db") sits in the cache beside its index
+ * but is not itself an index — exclude it from listing/counting. */
+static bool cli_is_adr_sidecar(const char *name, size_t len) {
+    const size_t ext = sizeof(".adr.db") - 1;
+    return len >= ext && strcmp(name + len - ext, ".adr.db") == 0;
+}
+
 int cbm_list_indexes(const char *home_dir) {
     const char *cache_dir = get_cache_dir(home_dir);
     if (!cache_dir) {
@@ -7207,8 +8307,8 @@ int cbm_list_indexes(const char *home_dir) {
     int count = 0;
     cbm_dirent_t *ent;
     while ((ent = cbm_readdir(d)) != NULL) {
-        size_t len = strlen(ent->name);
-        if (len > DB_EXT_LEN && strcmp(ent->name + len - DB_EXT_LEN, ".db") == 0) {
+        /* cbm_is_project_index_db already excludes the ".adr.db" sidecar. */
+        if (cbm_is_project_index_db(ent->name)) {
             printf("  %s/%s\n", cache_dir, ent->name);
             count++;
         }
@@ -7231,10 +8331,18 @@ int cbm_remove_indexes(const char *home_dir) {
     int count = 0;
     cbm_dirent_t *ent;
     while ((ent = cbm_readdir(d)) != NULL) {
-        size_t len = strlen(ent->name);
-        if (len > DB_EXT_LEN && strcmp(ent->name + len - DB_EXT_LEN, ".db") == 0) {
-            char path[CLI_BUF_1K];
-            snprintf(path, sizeof(path), "%s/%s", cache_dir, ent->name);
+        bool is_index = cbm_is_project_index_db(ent->name);
+        /* A "<db>.adr.db" ADR sidecar is excluded from cbm_is_project_index_db,
+         * but a full index wipe must still remove it (and any orphan whose index
+         * is already gone) — otherwise the next re-index of that name inherits a
+         * stale ADR. It appears as its own dirent, so remove it directly. */
+        bool is_adr = cli_is_adr_sidecar(ent->name, strlen(ent->name));
+        if (!is_index && !is_adr) {
+            continue;
+        }
+        char path[CLI_BUF_1K];
+        snprintf(path, sizeof(path), "%s/%s", cache_dir, ent->name);
+        if (is_index) {
             /* Also remove .db.tmp if present */
             char tmp_path[CLI_FIELD_1040];
             snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", path);
@@ -7248,6 +8356,11 @@ int cbm_remove_indexes(const char *home_dir) {
              * its .db. Sidecars are not indexes, so count is unchanged. */
             cbm_remove_db_sidecars(path);
             cbm_remove_db_sidecars(tmp_path);
+        } else {
+            /* ADR sidecar: remove it and its own -wal/-shm/-journal; not an
+             * index, so count is unchanged. */
+            cbm_unlink(path);
+            cbm_remove_db_sidecars(path);
         }
     }
     cbm_closedir(d);
@@ -7267,19 +8380,26 @@ cbm_config_t *cbm_config_open(const char *cache_dir) {
         return NULL;
     }
 
-    char dbpath[CLI_BUF_1K];
-    snprintf(dbpath, sizeof(dbpath), "%s/_config.db", cache_dir);
+    char dbpath[4096];
+    int dbpath_length = snprintf(dbpath, sizeof(dbpath), "%s/" CBM_CONFIG_DB_FILENAME, cache_dir);
+    if (dbpath_length < 0 || (size_t)dbpath_length >= sizeof(dbpath)) {
+        return NULL;
+    }
 
     /* Ensure directory exists */
     mkdirp(cache_dir, DIR_PERMS);
 
     sqlite3 *db = NULL;
-    if (sqlite3_open(dbpath, &db) != SQLITE_OK) {
+    if (cbm_runtime_settings_open_db(dbpath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) !=
+        SQLITE_OK) {
         if (db) {
             sqlite3_close(db);
         }
         return NULL;
     }
+    /* Another process mid-commit is waited out; failing here failed every
+     * settings write behind it, the daemon's UI save included. */
+    cbm_runtime_settings_wait_for_writers(db);
 
     /* Create table if not exists */
     const char *sql = "CREATE TABLE IF NOT EXISTS config (key TEXT PRIMARY KEY, value TEXT)";
@@ -7334,18 +8454,29 @@ const char *cbm_config_get(cbm_config_t *cfg, const char *key, const char *defau
     return result;
 }
 
-bool cbm_config_get_bool(cbm_config_t *cfg, const char *key, bool default_val) {
+bool cbm_config_get_bool_set(cbm_config_t *cfg, const char *key, bool *value) {
     const char *val = cbm_config_get(cfg, key, NULL);
     if (!val) {
-        return default_val;
-    }
-    if (strcmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcmp(val, "on") == 0) {
-        return true;
-    }
-    if (strcmp(val, "false") == 0 || strcmp(val, "0") == 0 || strcmp(val, "off") == 0) {
         return false;
     }
-    return default_val;
+    bool parsed;
+    if (strcmp(val, "true") == 0 || strcmp(val, "1") == 0 || strcmp(val, "on") == 0) {
+        parsed = true;
+    } else if (strcmp(val, "false") == 0 || strcmp(val, "0") == 0 || strcmp(val, "off") == 0) {
+        parsed = false;
+    } else {
+        return false;
+    }
+    if (value) {
+        *value = parsed;
+    }
+    return true;
+}
+
+bool cbm_config_get_bool(cbm_config_t *cfg, const char *key, bool default_val) {
+    bool value = default_val;
+    (void)cbm_config_get_bool_set(cfg, key, &value);
+    return value;
 }
 
 int cbm_config_get_int(cbm_config_t *cfg, const char *key, int default_val) {
@@ -7404,6 +8535,11 @@ bool cbm_config_watcher_enabled(cbm_config_t *cfg) {
     return cbm_config_get_bool(cfg, CBM_CONFIG_WATCHER_ENABLED, true);
 }
 
+/* Opt-in tree polling of non-git roots (#1948); see cli.h. */
+bool cbm_config_watch_non_git(cbm_config_t *cfg) {
+    return cbm_config_get_bool(cfg, CBM_CONFIG_WATCH_NON_GIT, false);
+}
+
 bool cbm_config_load_index_policy(cbm_config_t *cfg, cbm_index_resource_policy_t *policy,
                                   char *error, size_t error_size) {
     if (!cfg || !policy) {
@@ -7442,13 +8578,23 @@ static const config_key_def_t CONFIG_KEYS[] = {
     {CBM_CONFIG_AUTO_INDEX, "false", "Enable auto-indexing on MCP session start"},
     {CBM_CONFIG_AUTO_INDEX_LIMIT, "50000", "Max files for auto-indexing new projects"},
     {CBM_CONFIG_AUTO_WATCH, "true", "Register background git watcher on session connect"},
+    {CBM_CONFIG_IGNORE_WORKTREES, "false", "Skip linked git worktrees when indexing automatically"},
+    /* Unset: the index mode decides (cbm_pipeline_doc_candidates_enabled). */
+    {CBM_CONFIG_DOC_CANDIDATES, "auto",
+     "Doc-code candidates: auto = on for full, off for moderate/fast; true/false forces"},
     {CBM_CONFIG_WATCHER_ENABLED, "true",
      "Run the background watcher thread (auto-reindex); false to disable"},
+    {CBM_CONFIG_WATCH_NON_GIT, "false",
+     "Also poll non-git project roots for changes (file-tree scan); off by default"},
+    {CBM_CONFIG_INSTALL_HOOKS, "true", "Install managed client hooks"},
     {CBM_CONFIG_UI_LANG, "auto", "Pin graph UI language: en, zh, or auto"},
     {CBM_CONFIG_UI_ENABLED, "false", "Serve the graph UI on a loopback HTTP port"},
     {CBM_CONFIG_UI_PORT, "9749", "Port for the graph UI listener when enabled"},
     {CBM_INDEX_CONFIG_MAX_FILES, "off", "Max accepted source files per index, or off"},
     {CBM_INDEX_CONFIG_MAX_SOURCE_MB, "off", "Max accepted source MiB per index, or off"},
+    {CBM_INDEX_CONFIG_MAX_RSS_MB, "off", "Max worker process-tree charged memory MiB, or off"},
+    {CBM_INDEX_CONFIG_MAX_DURATION_SECONDS, "off",
+     "Max wall-clock seconds for the whole index request, or off"},
 };
 
 /* #1558: ui_enabled and ui_port were reachable ONLY by hand-editing
@@ -7475,8 +8621,12 @@ static bool config_key_is_ui(const char *key) {
 }
 
 static bool config_key_is_index_policy(const char *key) {
-    return key && (strcmp(key, CBM_INDEX_CONFIG_MAX_FILES) == 0 ||
-                   strcmp(key, CBM_INDEX_CONFIG_MAX_SOURCE_MB) == 0);
+    for (size_t index = 0; key && index < cbm_index_policy_key_count(); index++) {
+        if (strcmp(key, cbm_index_policy_key_at(index)) == 0) {
+            return true;
+        }
+    }
+    return false;
 }
 
 static int config_index_policy_write(cbm_config_t *config, const char *key, const char *value) {
@@ -8164,7 +9314,7 @@ static void print_detected_agents(const cbm_detected_agents_t *a, const char *ho
  * behavior (it is the same code path with mutations disabled). */
 typedef struct {
     char agent[CLI_BUF_32];
-    char kind[CLI_BUF_32]; /* mcp_config | instructions | skills | hook */
+    char kind[CLI_BUF_32]; /* mcp_config | instructions | skill | cleanup_skill | hook */
     char path[CLI_BUF_1K];
 } cbm_plan_entry_t;
 
@@ -8177,6 +9327,11 @@ typedef struct {
 static cbm_install_plan_t *g_install_plan = NULL;
 static int g_agent_install_errors = 0;
 static int g_agent_uninstall_errors = 0;
+static bool g_install_hooks = true;
+
+static void print_hooks_skipped(void) {
+    printf("  hooks: skipped (install --hooks to enable)\n");
+}
 
 /* Every agent configuration uninstall could not clean, kept for the closing
  * summary. A cleanup failure no longer stops executable and index removal
@@ -8264,6 +9419,9 @@ static void agent_uninstall_failures_report(bool dry_run) {
 
 static void plan_record(const char *agent, const char *kind, const char *path) {
     if (!g_install_plan || !path || !path[0]) {
+        return;
+    }
+    if (!g_install_hooks && strcmp(kind, "hook") == 0) {
         return;
     }
     cbm_install_plan_t *pl = g_install_plan;
@@ -8393,6 +9551,122 @@ static void uninstall_tiered_profile_prompts(const char *label, const char *veri
                                              cbm_graph_profile_dialect_t dialect,
                                              const char *legacy_verify_content, bool dry_run);
 
+static int remove_claude_owned_hook_scripts(const char *config_dir, const char *binary_path,
+                                            bool uninstall) {
+    char current_gate[CLI_BUF_8K];
+    char current_session[CLI_BUF_8K];
+    char current_subagent[CLI_BUF_8K];
+    char released_gate[CLI_BUF_8K];
+    const char *const gate_legacy[] = {released_gate};
+    const char *const session_legacy[] = {cmm_released_session_script};
+    const char *const subagent_legacy[] = {cmm_released_subagent_script};
+    size_t gate_legacy_count =
+        cbm_build_released_gate_script(binary_path, released_gate, sizeof(released_gate)) == CLI_OK
+            ? 1U
+            : 0U;
+    static const struct {
+        const char *name;
+        const char *legacy_name;
+        const char *prefix;
+    } hook_types[] = {
+        {CMM_HOOK_GATE_SCRIPT, CMM_HOOK_GATE_SCRIPT_LEGACY, cmm_gate_script_prefix},
+        {CMM_SESSION_REMINDER_SCRIPT, CMM_SESSION_REMINDER_SCRIPT_LEGACY,
+         cmm_session_script_prefix},
+        {CMM_SUBAGENT_REMINDER_SCRIPT, CMM_SUBAGENT_REMINDER_SCRIPT_LEGACY,
+         cmm_subagent_script_prefix},
+    };
+    struct {
+        const char *name;
+        const char *legacy_name;
+        const char *current;
+        const char *const *legacy;
+        size_t legacy_count;
+        bool current_valid;
+    } owned_scripts[] = {
+        {hook_types[0].name, hook_types[0].legacy_name, current_gate, gate_legacy,
+         gate_legacy_count,
+         cbm_build_current_hook_script(hook_types[0].prefix, binary_path, current_gate,
+                                       sizeof(current_gate)) == CLI_OK},
+        {hook_types[1].name, hook_types[1].legacy_name, current_session, session_legacy, 1U,
+         cbm_build_current_hook_script(hook_types[1].prefix, binary_path, current_session,
+                                       sizeof(current_session)) == CLI_OK},
+        {hook_types[2].name, hook_types[2].legacy_name, current_subagent, subagent_legacy, 1U,
+         cbm_build_current_hook_script(hook_types[2].prefix, binary_path, current_subagent,
+                                       sizeof(current_subagent)) == CLI_OK},
+    };
+    char hooks_dir[CLI_BUF_1K];
+    int hooks_written = snprintf(hooks_dir, sizeof(hooks_dir), "%s/hooks", config_dir);
+    bool hooks_dir_valid = hooks_written > 0 && (size_t)hooks_written < sizeof(hooks_dir);
+    int rc = CLI_OK;
+    const char *op = uninstall ? "hook_script_uninstall" : "hook_script_disable";
+    for (size_t i = 0; i < sizeof(owned_scripts) / sizeof(owned_scripts[0]); i++) {
+        char script_path[CLI_BUF_1K];
+        int script_written = hooks_dir_valid ? snprintf(script_path, sizeof(script_path), "%s/%s",
+                                                        hooks_dir, owned_scripts[i].name)
+                                             : CLI_ERR;
+        bool script_path_valid = script_written > 0 && (size_t)script_written < sizeof(script_path);
+        if (!owned_scripts[i].current_valid) {
+            record_agent_config_error(uninstall, "Claude Code", op, owned_scripts[i].name);
+            rc = CLI_ERR;
+            continue;
+        }
+        if (!script_path_valid ||
+            cbm_remove_owned_hook_script(script_path, owned_scripts[i].current,
+                                         owned_scripts[i].legacy,
+                                         owned_scripts[i].legacy_count) < CLI_OK) {
+            record_agent_config_error(uninstall, "Claude Code", op,
+                                      script_path_valid ? script_path : owned_scripts[i].name);
+            rc = CLI_ERR;
+        }
+#ifdef _WIN32
+        if (!hooks_dir_valid ||
+            cbm_remove_owned_legacy_hook_script(hooks_dir, owned_scripts[i].legacy_name,
+                                                owned_scripts[i].current, owned_scripts[i].legacy,
+                                                owned_scripts[i].legacy_count) != CLI_OK) {
+            char legacy_path[CLI_BUF_1K];
+            int written = hooks_dir_valid ? snprintf(legacy_path, sizeof(legacy_path), "%s/%s",
+                                                     hooks_dir, owned_scripts[i].legacy_name)
+                                          : CLI_ERR;
+            record_agent_config_error(uninstall, "Claude Code", "legacy_hook_script_uninstall",
+                                      written > 0 && (size_t)written < sizeof(legacy_path)
+                                          ? legacy_path
+                                          : owned_scripts[i].legacy_name);
+            rc = CLI_ERR;
+        }
+#endif
+    }
+    return rc;
+}
+
+/* Augment's SessionStart and PostToolUse view scripts are exact-owned: each is
+ * rebuilt from the binary path the install embedded and deleted only on a
+ * byte-for-byte match, so a script the user edited stays. Uninstall and the
+ * install-hook opt-out share this rule. */
+static void remove_augment_owned_hook_scripts(const char *binary_path, const char *session_path,
+                                              const char *coverage_path, bool uninstall) {
+    const struct {
+        const char *path;
+        int (*build)(const char *, char *, size_t);
+        const char *build_op;
+        const char *remove_op;
+    } scripts[] = {
+        {session_path, cbm_build_augment_session_script, "session_script_build",
+         uninstall ? "session_script_uninstall" : "session_script_disable"},
+        {coverage_path, cbm_build_augment_coverage_script, "coverage_script_build",
+         uninstall ? "coverage_script_uninstall" : "coverage_script_disable"},
+    };
+    for (size_t i = 0; i < sizeof(scripts) / sizeof(scripts[0]); i++) {
+        char script[CLI_BUF_8K];
+        if (scripts[i].build(binary_path, script, sizeof(script)) != CLI_OK) {
+            record_agent_config_error(uninstall, "Augment/Auggie", scripts[i].build_op,
+                                      scripts[i].path);
+        } else if (cbm_text_remove_owned_document(scripts[i].path, script) < 0) {
+            record_agent_config_error(uninstall, "Augment/Auggie", scripts[i].remove_op,
+                                      scripts[i].path);
+        }
+    }
+}
+
 static void install_claude_code_config(const char *home, const char *binary_path, bool force,
                                        bool dry_run) {
     char config_dir[CLI_BUF_1K];
@@ -8471,6 +9745,23 @@ static void install_claude_code_config(const char *home, const char *binary_path
 
     char settings_path[CLI_BUF_1K];
     snprintf(settings_path, sizeof(settings_path), "%s/settings.json", config_dir);
+    if (!g_install_hooks) {
+        if (!dry_run) {
+            if (cbm_remove_claude_hooks_with_binary(settings_path, binary_path) != CLI_OK) {
+                record_agent_config_error(false, "Claude Code", "hook_disable", settings_path);
+            }
+            if (cbm_remove_session_hooks(settings_path, binary_path) != CLI_OK) {
+                record_agent_config_error(false, "Claude Code", "hook_disable", settings_path);
+            }
+            if (cbm_remove_claude_subagent_hooks_with_binary(settings_path, binary_path) !=
+                CLI_OK) {
+                record_agent_config_error(false, "Claude Code", "hook_disable", settings_path);
+            }
+            remove_claude_owned_hook_scripts(config_dir, binary_path, false);
+        }
+        print_hooks_skipped();
+        goto claude_hooks_done;
+    }
     bool gate_ok = dry_run;
     bool session_ok = dry_run;
     bool subagent_ok = dry_run;
@@ -8550,6 +9841,7 @@ static void install_claude_code_config(const char *home, const char *binary_path
         }
     }
 
+claude_hooks_done:
     /* Migration nudge: when CLAUDE_CONFIG_DIR is set and a legacy ~/.claude tree
      * still exists, mention it so users can clean up stale artifacts. */
     if (home && home[0]) {
@@ -8670,6 +9962,270 @@ static void install_agent_skill(const char *label, const char *skills_dir, bool 
     printf("  skill: %s (%d installed)\n", skill_path, installed);
 }
 
+typedef enum {
+    CBM_CODEX_SKILL_ABSENT,
+    CBM_CODEX_SKILL_MANAGED,
+    CBM_CODEX_SKILL_UNOWNED,
+    CBM_CODEX_SKILL_UNSAFE,
+} cbm_codex_skill_state_t;
+
+typedef struct {
+    char canonical_dir[CLI_BUF_1K];
+    char legacy_dir[CLI_BUF_1K];
+    char canonical_file[CLI_BUF_1K];
+    char legacy_file[CLI_BUF_1K];
+    bool same_dir;
+} cbm_codex_skill_paths_t;
+
+static bool cbm_codex_skill_paths_init(const char *home, const char *config_dir,
+                                       cbm_codex_skill_paths_t *paths) {
+    if (!home || !home[0] || !config_dir || !config_dir[0] || !paths) {
+        return false;
+    }
+    memset(paths, 0, sizeof(*paths));
+    int canonical_dir =
+        snprintf(paths->canonical_dir, sizeof(paths->canonical_dir), "%s/.agents/skills", home);
+    int legacy_dir =
+        snprintf(paths->legacy_dir, sizeof(paths->legacy_dir), "%s/skills", config_dir);
+    int canonical_file = snprintf(paths->canonical_file, sizeof(paths->canonical_file),
+                                  "%s/codebase-memory/SKILL.md", paths->canonical_dir);
+    int legacy_file = snprintf(paths->legacy_file, sizeof(paths->legacy_file),
+                               "%s/codebase-memory/SKILL.md", paths->legacy_dir);
+    if (canonical_dir < 0 || (size_t)canonical_dir >= sizeof(paths->canonical_dir) ||
+        legacy_dir < 0 || (size_t)legacy_dir >= sizeof(paths->legacy_dir) || canonical_file < 0 ||
+        (size_t)canonical_file >= sizeof(paths->canonical_file) || legacy_file < 0 ||
+        (size_t)legacy_file >= sizeof(paths->legacy_file)) {
+        return false;
+    }
+    paths->same_dir = cbm_json_mcp_paths_equal(paths->canonical_dir, paths->legacy_dir) ||
+                      cbm_same_file(paths->canonical_dir, paths->legacy_dir);
+    return true;
+}
+
+static cbm_codex_skill_state_t cbm_codex_skill_state(const char *skills_dir,
+                                                     const char *skill_file) {
+    char skill_dir[CLI_BUF_1K];
+    int written = snprintf(skill_dir, sizeof(skill_dir), "%s/codebase-memory", skills_dir);
+    if (written < 0 || (size_t)written >= sizeof(skill_dir)) {
+        return CBM_CODEX_SKILL_UNSAFE;
+    }
+
+    struct stat state;
+    errno = 0;
+#ifndef _WIN32
+    int result = lstat(skill_dir, &state);
+#else
+    int result = stat(skill_dir, &state);
+#endif
+    if (result != 0) {
+        return errno == ENOENT ? CBM_CODEX_SKILL_ABSENT : CBM_CODEX_SKILL_UNSAFE;
+    }
+    if (!S_ISDIR(state.st_mode)) {
+        return CBM_CODEX_SKILL_UNSAFE;
+    }
+
+    errno = 0;
+#ifndef _WIN32
+    result = lstat(skill_file, &state);
+#else
+    result = stat(skill_file, &state);
+#endif
+    if (result != 0) {
+        return errno == ENOENT ? CBM_CODEX_SKILL_ABSENT : CBM_CODEX_SKILL_UNSAFE;
+    }
+    if (!S_ISREG(state.st_mode)) {
+        return CBM_CODEX_SKILL_UNSAFE;
+    }
+
+    int ownership = cbm_text_owned_document_status(
+        skill_file, skill_content, released_skill_contents, RELEASED_SKILL_CONTENT_COUNT);
+    if (ownership == CLI_OK) {
+        return CBM_CODEX_SKILL_MANAGED;
+    }
+    return ownership == CLI_TRUE ? CBM_CODEX_SKILL_UNOWNED : CBM_CODEX_SKILL_UNSAFE;
+}
+
+static void cbm_warn_codex_skill_conflict(const cbm_codex_skill_paths_t *paths,
+                                          const char *reason) {
+    (void)fprintf(stderr,
+                  "warning: Codex skill migration skipped: %s; documented_location=%s legacy=%s\n",
+                  reason, paths->canonical_file, paths->legacy_file);
+}
+
+static bool cbm_refresh_codex_managed_skill(const cbm_codex_skill_paths_t *paths, bool dry_run) {
+    if (dry_run) {
+        return true;
+    }
+    int result =
+        cbm_text_migrate_owned_document(paths->canonical_file, skill_content,
+                                        released_skill_contents, RELEASED_SKILL_CONTENT_COUNT);
+    if (result == CLI_OK) {
+        return true;
+    }
+    record_agent_config_error(false, "Codex CLI", "skill_install", paths->canonical_file);
+    return false;
+}
+
+static bool cbm_remove_codex_managed_skill(const char *skills_dir, const char *skill_file,
+                                           bool dry_run, bool uninstalling, const char *operation) {
+    cbm_codex_skill_state_t state = cbm_codex_skill_state(skills_dir, skill_file);
+    if (state == CBM_CODEX_SKILL_ABSENT) {
+        return true;
+    }
+    if (state != CBM_CODEX_SKILL_MANAGED) {
+        if (state == CBM_CODEX_SKILL_UNOWNED) {
+            printf("  preserved non-owned Codex skill: %s\n", skill_file);
+        } else if (dry_run) {
+            printf("  preserved unsafe Codex skill path: %s\n", skill_file);
+        } else {
+            record_agent_config_error(uninstalling, "Codex CLI", operation, skill_file);
+        }
+        return state == CBM_CODEX_SKILL_UNOWNED;
+    }
+    if (dry_run) {
+        printf("  Codex skill: %s (would remove)\n", skill_file);
+        return true;
+    }
+    int removed = cbm_text_remove_owned_document_any(
+        skill_file, skill_content, released_skill_contents, RELEASED_SKILL_CONTENT_COUNT);
+    if (removed == CLI_OK &&
+        cbm_codex_skill_state(skills_dir, skill_file) == CBM_CODEX_SKILL_ABSENT) {
+        char skill_dir[CLI_BUF_1K];
+        int written = snprintf(skill_dir, sizeof(skill_dir), "%s/codebase-memory", skills_dir);
+        if (written > 0 && (size_t)written < sizeof(skill_dir)) {
+            (void)cbm_remove_empty_directory(skill_dir, false);
+        }
+        return true;
+    }
+    record_agent_config_error(uninstalling, "Codex CLI", operation, skill_file);
+    return false;
+}
+
+static void install_codex_skill(const char *home, const char *config_dir, bool force,
+                                bool dry_run) {
+    cbm_codex_skill_paths_t paths;
+    if (!cbm_codex_skill_paths_init(home, config_dir, &paths)) {
+        if (!g_install_plan) {
+            record_agent_config_error(false, "Codex CLI", "skill_path", config_dir);
+        }
+        return;
+    }
+
+    cbm_codex_skill_state_t canonical =
+        cbm_codex_skill_state(paths.canonical_dir, paths.canonical_file);
+    cbm_codex_skill_state_t legacy =
+        paths.same_dir ? canonical : cbm_codex_skill_state(paths.legacy_dir, paths.legacy_file);
+
+    if (g_install_plan) {
+        if (canonical == CBM_CODEX_SKILL_ABSENT &&
+            (paths.same_dir || legacy == CBM_CODEX_SKILL_ABSENT ||
+             legacy == CBM_CODEX_SKILL_MANAGED)) {
+            plan_record("Codex CLI", "skill", paths.canonical_file);
+        }
+        if (!paths.same_dir && legacy == CBM_CODEX_SKILL_MANAGED &&
+            (canonical == CBM_CODEX_SKILL_ABSENT || canonical == CBM_CODEX_SKILL_MANAGED)) {
+            plan_record("Codex CLI", "cleanup_skill", paths.legacy_file);
+        }
+        return;
+    }
+
+    if (paths.same_dir) {
+        if (canonical == CBM_CODEX_SKILL_UNSAFE) {
+            record_agent_config_error(false, "Codex CLI", "skill_install", paths.canonical_file);
+            return;
+        }
+        if (!force && canonical == CBM_CODEX_SKILL_UNOWNED) {
+            printf("  preserved non-owned Codex skill: %s\n", paths.canonical_file);
+            return;
+        }
+        install_agent_skill("Codex CLI", paths.canonical_dir, force, dry_run);
+        if (!cbm_refresh_codex_managed_skill(&paths, dry_run)) {
+            return;
+        }
+        if (!dry_run && cbm_codex_skill_state(paths.canonical_dir, paths.canonical_file) !=
+                            CBM_CODEX_SKILL_MANAGED) {
+            record_agent_config_error(false, "Codex CLI", "skill_install", paths.canonical_file);
+        }
+        return;
+    }
+
+    if (canonical == CBM_CODEX_SKILL_UNSAFE) {
+        if (dry_run) {
+            cbm_warn_codex_skill_conflict(&paths, "the canonical skill path is unsafe");
+        } else {
+            record_agent_config_error(false, "Codex CLI", "skill_install", paths.canonical_file);
+        }
+        return;
+    }
+    if (legacy == CBM_CODEX_SKILL_UNSAFE) {
+        if (force && !dry_run) {
+            record_agent_config_error(false, "Codex CLI", "legacy_skill_migration",
+                                      paths.legacy_file);
+        } else {
+            cbm_warn_codex_skill_conflict(&paths, "the legacy skill path is unsafe");
+        }
+        return;
+    }
+
+    if (!force && legacy == CBM_CODEX_SKILL_UNOWNED) {
+        cbm_warn_codex_skill_conflict(&paths, "the legacy skill is not installer-owned");
+        return;
+    }
+    if (!force && canonical == CBM_CODEX_SKILL_UNOWNED) {
+        if (legacy == CBM_CODEX_SKILL_MANAGED) {
+            cbm_warn_codex_skill_conflict(&paths, "the canonical skill is not installer-owned");
+        } else {
+            printf("  preserved non-owned Codex skill: %s\n", paths.canonical_file);
+        }
+        return;
+    }
+
+    bool remove_legacy = legacy == CBM_CODEX_SKILL_MANAGED;
+    if (force && legacy == CBM_CODEX_SKILL_UNOWNED) {
+        remove_legacy = true;
+        if (dry_run) {
+            printf("  legacy Codex skill: %s (would replace for migration)\n", paths.legacy_file);
+        } else {
+            int replaced = cbm_install_skills(paths.legacy_dir, true, false);
+            printf("  legacy Codex skill: %s (%d updated for migration)\n", paths.legacy_file,
+                   replaced);
+            if (cbm_codex_skill_state(paths.legacy_dir, paths.legacy_file) !=
+                CBM_CODEX_SKILL_MANAGED) {
+                record_agent_config_error(false, "Codex CLI", "legacy_skill_migration",
+                                          paths.legacy_file);
+                return;
+            }
+        }
+    }
+
+    bool install_canonical = force || canonical == CBM_CODEX_SKILL_ABSENT;
+    if (install_canonical) {
+        install_agent_skill("Codex CLI", paths.canonical_dir, force, dry_run);
+    } else {
+        printf("  skill: %s (0 installed)\n", paths.canonical_file);
+    }
+
+    if (dry_run) {
+        if (remove_legacy) {
+            printf("  legacy Codex skill: %s (would remove after canonical install)\n",
+                   paths.legacy_file);
+        }
+        return;
+    }
+    if (!cbm_refresh_codex_managed_skill(&paths, false)) {
+        return;
+    }
+    if (cbm_codex_skill_state(paths.canonical_dir, paths.canonical_file) !=
+        CBM_CODEX_SKILL_MANAGED) {
+        record_agent_config_error(false, "Codex CLI", "skill_install", paths.canonical_file);
+        return;
+    }
+    if (remove_legacy && cbm_remove_codex_managed_skill(paths.legacy_dir, paths.legacy_file, false,
+                                                        false, "legacy_skill_cleanup")) {
+        printf("  legacy Codex skill: %s (removed)\n", paths.legacy_file);
+    }
+}
+
 /* Derive tier siblings only from the exact shipped Verify basename. This keeps
  * vendor-specific suffixes such as .agent.md, .toml, and .json intact. */
 static int cbm_tiered_profile_path(const char *verify_path, cbm_graph_tier_t tier, char *output,
@@ -8717,6 +10273,54 @@ static cbm_graph_access_t cbm_tiered_profile_set_access(cbm_tiered_profile_set_t
                : CBM_GRAPH_ACCESS_HANDOFF;
 }
 
+/* Every earlier rendering of one tier's profile that install/uninstall must
+ * still recognise as ours: the other access mode, the v0.9.1-rc.1 Codex
+ * shape, the pre-tier Verify file, and the v0.10.8 OpenCode shape (#2264). */
+typedef struct {
+    char *owned[4];
+    size_t owned_count;
+    const char *content[5];
+    size_t count;
+} tiered_released_profiles_t;
+
+static void tiered_released_profiles_keep(tiered_released_profiles_t *released, char *rendered) {
+    if (rendered) {
+        released->owned[released->owned_count++] = rendered;
+        released->content[released->count++] = rendered;
+    }
+}
+
+static void tiered_released_profiles_collect(cbm_tiered_profile_set_t profiles,
+                                             cbm_graph_tier_t tier, cbm_graph_access_t access,
+                                             tiered_released_profiles_t *released) {
+    memset(released, 0, sizeof(*released));
+    cbm_graph_access_t alternate_access =
+        access == CBM_GRAPH_ACCESS_DIRECT ? CBM_GRAPH_ACCESS_HANDOFF : CBM_GRAPH_ACCESS_DIRECT;
+    tiered_released_profiles_keep(
+        released,
+        cbm_render_graph_profile(profiles.dialect, tier, alternate_access, profiles.binary_path));
+    if (profiles.dialect == CBM_GRAPH_DIALECT_CODEX && access == CBM_GRAPH_ACCESS_DIRECT) {
+        tiered_released_profiles_keep(released, cbm_render_graph_profile_codex_rc1(tier));
+    }
+    if (profiles.dialect == CBM_GRAPH_DIALECT_OPENCODE) {
+        tiered_released_profiles_keep(released,
+                                      cbm_render_graph_profile_opencode_v0108(tier, access));
+        tiered_released_profiles_keep(
+            released, cbm_render_graph_profile_opencode_v0108(tier, alternate_access));
+    }
+    if (tier == CBM_GRAPH_TIER_VERIFY && profiles.legacy_verify_content) {
+        released->content[released->count++] = profiles.legacy_verify_content;
+    }
+}
+
+static void tiered_released_profiles_free(tiered_released_profiles_t *released) {
+    for (size_t i = 0U; i < released->owned_count; i++) {
+        free(released->owned[i]);
+    }
+    released->owned_count = 0U;
+    released->count = 0U;
+}
+
 static void install_tiered_agent_profiles(cbm_tiered_profile_set_t profiles, bool dry_run) {
     cbm_graph_access_t access = cbm_tiered_profile_set_access(profiles);
     for (int value = 0; value < (int)CBM_GRAPH_TIER_COUNT; value++) {
@@ -8740,30 +10344,13 @@ static void install_tiered_agent_profiles(cbm_tiered_profile_set_t profiles, boo
             record_agent_config_error(false, profiles.label, "agent_render", path);
             continue;
         }
-        cbm_graph_access_t alternate_access =
-            access == CBM_GRAPH_ACCESS_DIRECT ? CBM_GRAPH_ACCESS_HANDOFF : CBM_GRAPH_ACCESS_DIRECT;
-        char *alternate = cbm_render_graph_profile(profiles.dialect, tier, alternate_access,
-                                                   profiles.binary_path);
-        char *codex_rc1 =
-            profiles.dialect == CBM_GRAPH_DIALECT_CODEX && access == CBM_GRAPH_ACCESS_DIRECT
-                ? cbm_render_graph_profile_codex_rc1(tier)
-                : NULL;
-        const char *released[3];
-        size_t released_count = 0U;
-        if (alternate) {
-            released[released_count++] = alternate;
-        }
-        if (codex_rc1) {
-            released[released_count++] = codex_rc1;
-        }
-        if (tier == CBM_GRAPH_TIER_VERIFY && profiles.legacy_verify_content) {
-            released[released_count++] = profiles.legacy_verify_content;
-        }
-        int result = prepare_config_parent(path)
-                         ? cbm_text_migrate_owned_document(path, current, released, released_count)
-                         : CLI_ERR;
-        free(codex_rc1);
-        free(alternate);
+        tiered_released_profiles_t released;
+        tiered_released_profiles_collect(profiles, tier, access, &released);
+        int result =
+            prepare_config_parent(path)
+                ? cbm_text_migrate_owned_document(path, current, released.content, released.count)
+                : CLI_ERR;
+        tiered_released_profiles_free(&released);
         free(current);
         if (result != CLI_OK) {
             if (result > CLI_OK) {
@@ -8795,28 +10382,11 @@ static void uninstall_tiered_agent_profiles(cbm_tiered_profile_set_t profiles, b
             record_agent_config_error(true, profiles.label, "agent_render", path);
             continue;
         }
-        cbm_graph_access_t alternate_access =
-            access == CBM_GRAPH_ACCESS_DIRECT ? CBM_GRAPH_ACCESS_HANDOFF : CBM_GRAPH_ACCESS_DIRECT;
-        char *alternate = cbm_render_graph_profile(profiles.dialect, tier, alternate_access,
-                                                   profiles.binary_path);
-        char *codex_rc1 =
-            profiles.dialect == CBM_GRAPH_DIALECT_CODEX && access == CBM_GRAPH_ACCESS_DIRECT
-                ? cbm_render_graph_profile_codex_rc1(tier)
-                : NULL;
-        const char *released[3];
-        size_t released_count = 0U;
-        if (alternate) {
-            released[released_count++] = alternate;
-        }
-        if (codex_rc1) {
-            released[released_count++] = codex_rc1;
-        }
-        if (tier == CBM_GRAPH_TIER_VERIFY && profiles.legacy_verify_content) {
-            released[released_count++] = profiles.legacy_verify_content;
-        }
-        int result = cbm_text_remove_owned_document_any(path, current, released, released_count);
-        free(codex_rc1);
-        free(alternate);
+        tiered_released_profiles_t released;
+        tiered_released_profiles_collect(profiles, tier, access, &released);
+        int result =
+            cbm_text_remove_owned_document_any(path, current, released.content, released.count);
+        tiered_released_profiles_free(&released);
         free(current);
         if (result < CLI_OK) {
             record_agent_config_error(true, profiles.label, "agent_uninstall", path);
@@ -8929,6 +10499,14 @@ static void install_copilot_durable_context(const char *home, const char *binary
         plan_record("Copilot", "hook", hook_path);
         return;
     }
+    if (!g_install_hooks) {
+        if (!dry_run && cbm_file_exists(hook_path) &&
+            cbm_remove_copilot_hooks(hook_path, binary_path) != CLI_OK) {
+            record_agent_config_error(false, "Copilot", "hook_disable", hook_path);
+        }
+        print_hooks_skipped();
+        return;
+    }
     bool hook_ok = true;
     if (!dry_run && (!cbm_mkdir_p_ex(hooks_dir, CLI_OCTAL_PERM, CBM_MKDIR_FOLLOW_OWNED) ||
                      cbm_upsert_copilot_hooks(binary_path, hook_path) != CLI_OK)) {
@@ -8936,7 +10514,8 @@ static void install_copilot_durable_context(const char *home, const char *binary
         record_agent_config_error(false, "Copilot", "lifecycle_hook_install", hook_path);
     }
     if (hook_ok) {
-        printf("  hooks: SessionStart + SubagentStart (dynamic graph context)\n");
+        printf("  hooks: SessionStart + SubagentStart + PostToolUse searches (dynamic graph "
+               "context)\n");
     }
 }
 
@@ -8974,6 +10553,8 @@ typedef struct {
     char roo_config_path[CLI_BUF_1K];
     char cody_config_path[CLI_BUF_1K];
     char omp_agent_dir[CLI_BUF_1K];
+    char agentty_mcp_config[CLI_BUF_1K];
+    char minimax_data_dir[CLI_BUF_1K];
 } cbm_agent_registry_context_t;
 
 static const char *cbm_agent_registry_env_path(const char *env_name, const char *home,
@@ -9028,6 +10609,11 @@ static void cbm_init_agent_registry_context(const char *home,
     if (cbm_omp_agent_dir(home, registry->omp_agent_dir, sizeof(registry->omp_agent_dir))) {
         registry->options.omp_agent_dir = registry->omp_agent_dir;
     }
+    registry->options.agentty_mcp_config =
+        cbm_agent_registry_env_path("AGENTTY_MCP_CONFIG", home, registry->agentty_mcp_config,
+                                    sizeof(registry->agentty_mcp_config));
+    registry->options.minimax_data_dir = cbm_agent_registry_env_path(
+        "MINIMAX_DATA_DIR", home, registry->minimax_data_dir, sizeof(registry->minimax_data_dir));
 #ifdef _WIN32
     registry->options.is_windows = true;
 #else
@@ -9051,15 +10637,6 @@ static void print_detected_registry_agents(const char *home, bool *any) {
             *any = true;
         }
     }
-}
-
-static void cbm_agent_installed_binary_path(const char *home, char *binary_path,
-                                            size_t binary_path_size) {
-#ifdef _WIN32
-    snprintf(binary_path, binary_path_size, "%s/.local/bin/codebase-memory-mcp.exe", home);
-#else
-    snprintf(binary_path, binary_path_size, "%s/.local/bin/codebase-memory-mcp", home);
-#endif
 }
 
 static void install_managed_agent_instructions(const char *label, const char *instructions_path,
@@ -9102,6 +10679,14 @@ static void install_qoder_durable_context(const char *home, const char *binary_p
         if (hook_supported) {
             plan_record("Qoder CLI", "hook", settings_path);
         }
+        return;
+    }
+    if (!g_install_hooks) {
+        if (!dry_run && config_resolved && cbm_file_exists(settings_path) &&
+            cbm_remove_qoder_context_hook(settings_path, binary_path) != CLI_OK) {
+            record_agent_config_error(false, "Qoder CLI", "hook_disable", settings_path);
+        }
+        print_hooks_skipped();
         return;
     }
     if (!hook_supported) {
@@ -9163,6 +10748,14 @@ static void install_gitlab_durable_context(const cbm_agent_registry_context_t *r
         }
         return;
     }
+    if (!g_install_hooks) {
+        if (!dry_run && cbm_file_exists(hooks_path) &&
+            cbm_remove_gitlab_session_hook(hooks_path, binary_path) != CLI_OK) {
+            record_agent_config_error(false, "GitLab Duo CLI", "hook_disable", hooks_path);
+        }
+        print_hooks_skipped();
+        return;
+    }
     if (!hook_supported) {
         printf("  hook: withheld on Windows (vendor hook shell is undocumented)\n");
         return;
@@ -9198,6 +10791,14 @@ static void install_devin_durable_context(const cbm_agent_registry_context_t *re
         if (hook_supported) {
             plan_record("Devin CLI / Local", "hook", config_path);
         }
+        return;
+    }
+    if (!g_install_hooks) {
+        if (!dry_run && config_resolved && cbm_file_exists(config_path) &&
+            cbm_remove_devin_context_hooks(config_path, binary_path) != CLI_OK) {
+            record_agent_config_error(false, "Devin CLI / Local", "hook_disable", config_path);
+        }
+        print_hooks_skipped();
         return;
     }
     if (!hook_supported) {
@@ -9237,6 +10838,35 @@ static void install_devin_durable_context(const cbm_agent_registry_context_t *re
 static void install_generated_client_extension(const char *label, const char *path,
                                                const char *binary_path,
                                                char *(*generate)(const char *), bool dry_run) {
+    /* #2204: a module that already carries content but none of our markers is
+     * the user's. The generated header promises "remove the markers to take
+     * ownership", and appending our prelude to a foreign module produces a file
+     * the client cannot even parse — the prelude redeclares the user's own
+     * import and const names, and both sides declare a default export. Probe
+     * ownership before generating so the preview names the refusal instead of
+     * promising a write the run will not make. A probe failure (-1) falls
+     * through to the write, which reports it through the usual error path. */
+    bool foreign =
+        cbm_text_managed_block_status(path, CBM_ADAPTER_MARKER_START, CBM_ADAPTER_MARKER_END) == 1;
+    if (foreign) {
+        /* The --plan receipt (#388) lists only writes the run will make, and
+         * its stdout carries the receipt JSON, so plan mode records nothing
+         * and prints nothing here. The dry run names the skip instead. */
+        if (g_install_plan) {
+            return;
+        }
+        if (dry_run) {
+            printf("  extension: %s would be skipped — the file there is not ours (no "
+                   "codebase-memory-mcp markers), so it is left untouched; delete it or add the "
+                   "markers to let the installer manage it\n",
+                   path);
+        } else {
+            printf("  extension: %s left untouched — the file there is not ours (no "
+                   "codebase-memory-mcp markers)\n",
+                   path);
+        }
+        return;
+    }
     if (g_install_plan) {
         plan_record(label, "extension", path);
         return;
@@ -9270,7 +10900,7 @@ static void uninstall_generated_client_extension(const char *label, const char *
         record_agent_config_error(true, label, "extension_uninstall", path);
         return;
     }
-    printf("  extension: removed managed block\n");
+    printf("  extension: %s managed block\n", dry_run ? "would remove" : "removed");
 }
 
 static void install_pi_durable_context(const char *home, const char *binary_path, bool force,
@@ -9308,6 +10938,14 @@ static void install_kimi_durable_context(const cbm_agent_registry_context_t *reg
         plan_record("Kimi Code CLI", "hook", config_path);
         return;
     }
+    if (!g_install_hooks) {
+        if (!dry_run && cbm_file_exists(config_path) &&
+            cbm_remove_kimi_context_hook(config_path) != CLI_OK) {
+            record_agent_config_error(false, "Kimi Code CLI", "hook_disable", config_path);
+        }
+        print_hooks_skipped();
+        return;
+    }
     bool installed = true;
     if (!dry_run && (!prepare_config_parent(config_path) ||
                      cbm_upsert_kimi_context_hook(config_path, binary_path) != CLI_OK)) {
@@ -9319,18 +10957,21 @@ static void install_kimi_durable_context(const cbm_agent_registry_context_t *reg
     }
 }
 
-static void install_rovo_durable_context(const char *home, bool force, bool dry_run) {
+/* Rovo Dev CLI reads AGENTS.md, skills and subagents from ~/.rovodev. Rovo CLI,
+ * its replacement, reads the same files from ~/.rovo and ignores ~/.rovodev. */
+static void install_rovo_durable_context(const char *home, const char *root, const char *label,
+                                         bool force, bool dry_run) {
     char instructions_path[CLI_BUF_1K];
     char skills_dir[CLI_BUF_1K];
     char agent_path[CLI_BUF_1K];
-    snprintf(instructions_path, sizeof(instructions_path), "%s/.rovodev/AGENTS.md", home);
-    snprintf(skills_dir, sizeof(skills_dir), "%s/.rovodev/skills", home);
-    snprintf(agent_path, sizeof(agent_path), "%s/.rovodev/subagents/codebase-memory.md", home);
-    install_managed_agent_instructions("Rovo Dev CLI", instructions_path, dry_run);
-    install_agent_skill("Rovo Dev CLI", skills_dir, force, dry_run);
+    snprintf(instructions_path, sizeof(instructions_path), "%s/%s/AGENTS.md", home, root);
+    snprintf(skills_dir, sizeof(skills_dir), "%s/%s/skills", home, root);
+    snprintf(agent_path, sizeof(agent_path), "%s/%s/subagents/codebase-memory.md", home, root);
+    install_managed_agent_instructions(label, instructions_path, dry_run);
+    install_agent_skill(label, skills_dir, force, dry_run);
     install_tiered_agent_profiles(
         (cbm_tiered_profile_set_t){
-            .label = "Rovo Dev CLI",
+            .label = label,
             .verify_path = agent_path,
             .legacy_verify_content = legacy_rovo_verify_agent_content,
             .dialect = CBM_GRAPH_DIALECT_ROVO,
@@ -9426,6 +11067,30 @@ static void install_omp_durable_context(const cbm_agent_registry_context_t *regi
         dry_run);
 }
 
+/* MiniMax Code reads its user mcp.json, global AGENTS.md and skills from one
+ * data directory: $MINIMAX_DATA_DIR, or ~/.minimax when that is unset. */
+static const char *minimax_code_data_dir(const cbm_agent_registry_context_t *registry,
+                                         char *default_dir, size_t default_dir_size) {
+    const char *data_dir = registry->options.minimax_data_dir;
+    if (!data_dir || !data_dir[0]) {
+        snprintf(default_dir, default_dir_size, "%s/.minimax", registry->options.home_dir);
+        data_dir = default_dir;
+    }
+    return data_dir;
+}
+
+static void install_minimax_code_durable_context(const cbm_agent_registry_context_t *registry,
+                                                 bool force, bool dry_run) {
+    char default_dir[CLI_BUF_1K];
+    const char *data_dir = minimax_code_data_dir(registry, default_dir, sizeof(default_dir));
+    char instructions_path[CLI_BUF_1K];
+    char skills_dir[CLI_BUF_1K];
+    snprintf(instructions_path, sizeof(instructions_path), "%s/AGENTS.md", data_dir);
+    snprintf(skills_dir, sizeof(skills_dir), "%s/skills", data_dir);
+    install_managed_agent_instructions("MiniMax Code", instructions_path, dry_run);
+    install_agent_skill("MiniMax Code", skills_dir, force, dry_run);
+}
+
 static void install_agent_client_registry(const char *home, const char *binary_path,
                                           bool inherit_claude_session, bool force, bool dry_run) {
     cbm_agent_registry_context_t registry;
@@ -9481,7 +11146,9 @@ static void install_agent_client_registry(const char *home, const char *binary_p
         } else if (profile->id == CBM_AGENT_CLIENT_GITLAB_DUO) {
             install_gitlab_durable_context(&registry, binary_path, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_ROVO_DEV) {
-            install_rovo_durable_context(home, force, dry_run);
+            install_rovo_durable_context(home, ".rovodev", profile->display_name, force, dry_run);
+        } else if (profile->id == CBM_AGENT_CLIENT_ROVO) {
+            install_rovo_durable_context(home, ".rovo", profile->display_name, force, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_AMP) {
             install_amp_durable_context(home, force, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_DEVIN) {
@@ -9499,6 +11166,12 @@ static void install_agent_client_registry(const char *home, const char *binary_p
             install_pi_durable_context(home, binary_path, force, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_OMP) {
             install_omp_durable_context(&registry, force, dry_run);
+        } else if (profile->id == CBM_AGENT_CLIENT_AGENTTY) {
+            char skills_dir[CLI_BUF_1K];
+            snprintf(skills_dir, sizeof(skills_dir), "%s/.agentty/skills", home);
+            install_agent_skill(profile->display_name, skills_dir, force, dry_run);
+        } else if (profile->id == CBM_AGENT_CLIENT_MINIMAX_CODE) {
+            install_minimax_code_durable_context(&registry, force, dry_run);
         }
     }
 }
@@ -9525,6 +11198,22 @@ static void install_gemini_config(const char *home, const char *binary_path, boo
         dry_run);
     if (g_install_plan) {
         plan_record("Gemini CLI", "hook", cp); /* BeforeTool + SessionStart in settings.json */
+        return;
+    }
+    if (!g_install_hooks) {
+        if (!dry_run) {
+            int tool_result = cbm_remove_gemini_hooks(cp);
+            int coverage_result = CLI_OK;
+#ifndef _WIN32
+            coverage_result = cbm_remove_gemini_coverage_hook(cp, binary_path);
+#endif
+            int session_result = cbm_remove_gemini_session_hooks(cp);
+            if (tool_result != CLI_OK || coverage_result != CLI_OK || session_result != CLI_OK) {
+                record_agent_config_error(false, "Gemini CLI", "hook_disable", cp);
+            }
+        }
+        print_hooks_skipped();
+        printf("  subagents: Scout + Verify + Auditor\n");
         return;
     }
     if (!dry_run) {
@@ -9554,12 +11243,10 @@ static void install_cli_agent_configs(const cbm_detected_agents_t *agents, const
         char config_dir[CLI_BUF_1K];
         char cp[CLI_BUF_1K];
         char ip[CLI_BUF_1K];
-        char skills_dir[CLI_BUF_1K];
         char ap[CLI_BUF_1K];
         cbm_codex_config_dir(home, config_dir, sizeof(config_dir));
         snprintf(cp, sizeof(cp), "%s/config.toml", config_dir);
         snprintf(ip, sizeof(ip), "%s/AGENTS.md", config_dir);
-        snprintf(skills_dir, sizeof(skills_dir), "%s/skills", config_dir);
         snprintf(ap, sizeof(ap), "%s/agents/codebase-memory.toml", config_dir);
         /* A broken hook config must not keep legacy full guidance active. */
         bool pointer_installed = install_codex_activation_pointer(ip, dry_run);
@@ -9572,12 +11259,13 @@ static void install_cli_agent_configs(const cbm_detected_agents_t *agents, const
             cbm_build_augment_command(binary_path, command, sizeof(command)) == CLI_OK &&
             cbm_build_augment_command_windows(binary_path, command_windows,
                                               sizeof(command_windows)) == CLI_OK;
-        cbm_toml_codex_hook_action_t preflight_action =
-            use_hooks_json ? CBM_TOML_CODEX_HOOK_REMOVE : CBM_TOML_CODEX_HOOK_UPSERT;
+        cbm_toml_codex_hook_action_t preflight_action = !g_install_hooks || use_hooks_json
+                                                            ? CBM_TOML_CODEX_HOOK_REMOVE
+                                                            : CBM_TOML_CODEX_HOOK_UPSERT;
         cbm_toml_codex_hook_failure_t preflight_failure = CBM_TOML_CODEX_HOOK_FAILURE_NONE;
         int preflight_result = commands_ok ? cbm_reconcile_codex_hooks_command_detailed(
                                                  cp, command, command_windows, preflight_action,
-                                                 true, &preflight_failure)
+                                                 true, &preflight_failure, NULL)
                                            : CLI_ERR;
         if (preflight_result != CLI_OK) {
             if (!g_install_plan) {
@@ -9600,7 +11288,7 @@ static void install_cli_agent_configs(const cbm_detected_agents_t *agents, const
         if (!g_install_plan) {
             report_codex_activation_pointer_install(ip, pointer_installed);
         }
-        install_agent_skill("Codex CLI", skills_dir, force, dry_run);
+        install_codex_skill(home, config_dir, force, dry_run);
         install_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
                 .label = "Codex CLI",
@@ -9620,19 +11308,46 @@ static void install_cli_agent_configs(const cbm_detected_agents_t *agents, const
             plan_record("Codex CLI", "hook", hook_target);
         } else {
             bool hook_ok = true;
-            if (!dry_run && use_hooks_json) {
+            int pretool_written = 1;
+            if (!g_install_hooks && !dry_run) {
+                int toml_result = cbm_reconcile_codex_hooks_command(
+                    cp, command, command_windows, CBM_TOML_CODEX_HOOK_REMOVE, false);
+                int json_result = !cbm_file_exists(hooks_json)
+                                      ? CLI_OK
+                                      : cbm_remove_paired_lifecycle_hooks_json(hooks_json, command);
+                /* #2719: the PreToolUse Bash hook shares hooks.json with the
+                 * lifecycle pair, so the opt-out removes it the way uninstall does. */
+                int pretool_result = !cbm_file_exists(hooks_json)
+                                         ? CLI_OK
+                                         : cbm_remove_codex_pretool_hooks_json(hooks_json, command);
+                hook_ok =
+                    toml_result == CLI_OK && json_result == CLI_OK && pretool_result == CLI_OK;
+            } else if (!dry_run && use_hooks_json) {
                 hook_ok =
                     cbm_upsert_paired_lifecycle_hooks_json(hooks_json, command, command_windows,
                                                            NULL, CMM_HOOK_TIMEOUT_SEC) == CLI_OK &&
+                    cbm_upsert_codex_pretool_hooks_json(hooks_json, command, command_windows) ==
+                        CLI_OK &&
                     cbm_reconcile_codex_hooks_command(cp, command, command_windows,
                                                       CBM_TOML_CODEX_HOOK_REMOVE, false) == CLI_OK;
             } else if (!dry_run) {
-                hook_ok = cbm_upsert_codex_hooks_command(cp, command, command_windows) == CLI_OK;
+                hook_ok = cbm_reconcile_codex_hooks_command_detailed(
+                              cp, command, command_windows, CBM_TOML_CODEX_HOOK_UPSERT, false, NULL,
+                              &pretool_written) == CLI_OK;
             }
             if (!hook_ok) {
-                record_agent_config_error(false, "Codex CLI", "hook_install", hook_target);
+                record_agent_config_error(false, "Codex CLI",
+                                          g_install_hooks ? "hook_install" : "hook_disable",
+                                          hook_target);
+            } else if (!g_install_hooks) {
+                print_hooks_skipped();
             } else {
-                printf("  hooks: SessionStart + SubagentStart (dynamic graph context)\n");
+                printf(pretool_written
+                           ? "  hooks: SessionStart + SubagentStart + PreToolUse Bash (dynamic "
+                             "graph context)\n"
+                           : "  hooks: SessionStart + SubagentStart (dynamic graph context); "
+                             "PreToolUse skipped: config.toml already has an inline "
+                             "hooks.PreToolUse\n");
                 printf("  note: non-managed hooks require /hooks trust; definition changes "
                        "require re-trust\n");
             }
@@ -9671,8 +11386,17 @@ static void install_cli_agent_configs(const cbm_detected_agents_t *agents, const
         char plugin_path[CLI_BUF_1K];
         snprintf(plugin_path, sizeof(plugin_path), "%s/.config/opencode/plugins/cbm-augment.ts",
                  home);
-        install_generated_client_extension("OpenCode", plugin_path, binary_path,
-                                           cbm_client_adapter_opencode, dry_run);
+        if (g_install_hooks) {
+            install_generated_client_extension("OpenCode", plugin_path, binary_path,
+                                               cbm_client_adapter_opencode, dry_run);
+        } else if (!g_install_plan) {
+            if (!dry_run && cbm_file_exists(plugin_path) &&
+                cbm_text_remove_managed_block(plugin_path, CBM_ADAPTER_MARKER_START,
+                                              CBM_ADAPTER_MARKER_END) != 0) {
+                record_agent_config_error(false, "OpenCode", "hook_disable", plugin_path);
+            }
+            print_hooks_skipped();
+        }
     }
     if (agents->antigravity) {
         char cp[CLI_BUF_1K];
@@ -9954,6 +11678,13 @@ static void install_editor_agent_configs(const cbm_detected_agents_t *agents, co
             bool workspace_ok = cbm_openclaw_workspace_path(home, cp, workspace, sizeof(workspace));
             (void)install_generic_agent_config("OpenClaw", binary_path, cp, NULL, dry_run,
                                                cbm_install_openclaw_mcp);
+            if (!g_install_hooks && !g_install_plan) {
+                if (!dry_run && cbm_file_exists(cp) &&
+                    cbm_remove_openclaw_compaction(cp) != CLI_OK) {
+                    record_agent_config_error(false, "OpenClaw", "hook_disable", cp);
+                }
+                print_hooks_skipped();
+            }
             if (workspace_ok) {
                 char agents_path[CLI_BUF_1K];
                 char tools_path[CLI_BUF_1K];
@@ -9961,7 +11692,6 @@ static void install_editor_agent_configs(const cbm_detected_agents_t *agents, co
                 snprintf(tools_path, sizeof(tools_path), "%s/TOOLS.md", workspace);
                 if (g_install_plan) {
                     plan_record("OpenClaw", "instructions", agents_path);
-                    plan_record("OpenClaw", "instructions", tools_path);
                     plan_record("OpenClaw", "hook", cp);
                 } else {
                     bool compaction_installed = true;
@@ -9971,28 +11701,30 @@ static void install_editor_agent_configs(const cbm_detected_agents_t *agents, co
                             record_agent_config_error(false, "OpenClaw", "instructions_install",
                                                       agents_path);
                         }
-                        if (cbm_upsert_instructions(tools_path, agent_instructions_content) !=
-                            CLI_OK) {
-                            record_agent_config_error(false, "OpenClaw", "tools_context_install",
+                        /* OpenClaw retired TOOLS.md (AGENTS.md now carries tool notes
+                         * for sessions and subagents), so only drop the block older
+                         * releases wrote there. */
+                        if (cbm_file_exists(tools_path) &&
+                            cbm_remove_instructions(tools_path) != CLI_OK) {
+                            record_agent_config_error(false, "OpenClaw", "tools_context_cleanup",
                                                       tools_path);
                         }
-                        if (cbm_upsert_openclaw_compaction(cp) != CLI_OK) {
+                        if (g_install_hooks && cbm_upsert_openclaw_compaction(cp) != CLI_OK) {
                             compaction_installed = false;
                             record_agent_config_error(false, "OpenClaw", "compaction_install", cp);
                         }
                     }
                     printf("  instructions: %s\n", agents_path);
-                    printf("  tools context: %s\n", tools_path);
-                    if (compaction_installed) {
+                    if (g_install_hooks && compaction_installed) {
                         printf("  compaction: reinjects Codebase Memory\n");
-                    } else {
+                    } else if (g_install_hooks) {
                         printf("  compaction: could not update exact-owned augmentation\n");
                     }
                 }
             } else if (!g_install_plan) {
                 (void)fprintf(stderr,
-                              "  warning: OpenClaw workspace is ambiguous; skipped AGENTS.md, "
-                              "TOOLS.md, and compaction augmentation\n");
+                              "  warning: OpenClaw workspace is ambiguous; skipped AGENTS.md "
+                              "and compaction augmentation\n");
             }
         }
     }
@@ -10072,14 +11804,19 @@ static void install_additional_agent_configs(const cbm_detected_agents_t *agents
         } else {
             int hook_result = CBM_YAML_IDENTITY_EDIT_OK;
             if (!dry_run) {
-                hook_result = prepare_config_parent(cp)
-                                  ? cbm_upsert_hermes_context_hook(cp, binary_path)
-                                  : CBM_YAML_IDENTITY_EDIT_ERROR;
+                hook_result = g_install_hooks
+                                  ? (prepare_config_parent(cp)
+                                         ? cbm_upsert_hermes_context_hook(cp, binary_path)
+                                         : CBM_YAML_IDENTITY_EDIT_ERROR)
+                                  : cbm_remove_hermes_context_hook(cp, binary_path);
             }
             if (hook_result == CBM_YAML_IDENTITY_EDIT_FOREIGN) {
                 record_agent_config_error(false, "Hermes", "pre_llm_hook_foreign", cp);
             } else if (hook_result != CBM_YAML_IDENTITY_EDIT_OK) {
-                record_agent_config_error(false, "Hermes", "pre_llm_hook_install", cp);
+                record_agent_config_error(
+                    false, "Hermes", g_install_hooks ? "pre_llm_hook_install" : "hook_disable", cp);
+            } else if (!g_install_hooks) {
+                print_hooks_skipped();
             } else {
                 printf("  hook: %s (pre_llm_call)\n", cp);
             }
@@ -10146,7 +11883,12 @@ static void install_additional_agent_configs(const cbm_detected_agents_t *agents
         } else {
             bool hook_ok = true;
             if (!dry_run) {
-                if (!cbm_install_augment_session_script(binary_path, session_hp)) {
+                if (!g_install_hooks) {
+                    int session_result = cbm_remove_augment_session_hook(cp, session_hp);
+                    int coverage_result = cbm_remove_augment_coverage_hook(cp, coverage_hp);
+                    hook_ok = session_result == CLI_OK && coverage_result == CLI_OK;
+                    remove_augment_owned_hook_scripts(binary_path, session_hp, coverage_hp, false);
+                } else if (!cbm_install_augment_session_script(binary_path, session_hp)) {
                     hook_ok = false;
                     record_agent_config_error(false, "Augment/Auggie", "session_script_install",
                                               session_hp);
@@ -10154,16 +11896,23 @@ static void install_additional_agent_configs(const cbm_detected_agents_t *agents
                     hook_ok = false;
                     record_agent_config_error(false, "Augment/Auggie", "session_hook_install", cp);
                 }
-                if (!cbm_install_augment_coverage_script(binary_path, coverage_hp)) {
-                    hook_ok = false;
-                    record_agent_config_error(false, "Augment/Auggie", "coverage_script_install",
-                                              coverage_hp);
-                } else if (cbm_upsert_augment_coverage_hook(cp, coverage_hp) != CLI_OK) {
-                    hook_ok = false;
-                    record_agent_config_error(false, "Augment/Auggie", "coverage_hook_install", cp);
+                if (g_install_hooks) {
+                    if (!cbm_install_augment_coverage_script(binary_path, coverage_hp)) {
+                        hook_ok = false;
+                        record_agent_config_error(false, "Augment/Auggie",
+                                                  "coverage_script_install", coverage_hp);
+                    } else if (cbm_upsert_augment_coverage_hook(cp, coverage_hp) != CLI_OK) {
+                        hook_ok = false;
+                        record_agent_config_error(false, "Augment/Auggie", "coverage_hook_install",
+                                                  cp);
+                    }
                 }
             }
-            if (hook_ok) {
+            if (!hook_ok && !g_install_hooks) {
+                record_agent_config_error(false, "Augment/Auggie", "hook_disable", cp);
+            } else if (!g_install_hooks) {
+                print_hooks_skipped();
+            } else if (hook_ok) {
                 printf("  hooks: SessionStart + PostToolUse view coverage\n");
             }
         }
@@ -10224,11 +11973,20 @@ static void install_additional_agent_configs(const cbm_detected_agents_t *agents
 #else
             bool windows = false;
 #endif
-            if (cbm_upsert_qwen_lifecycle_hooks(cp, binary_path, windows) != CLI_OK) {
-                record_agent_config_error(false, "Qwen Code", "lifecycle_hook_install", cp);
+            int hook_result = g_install_hooks
+                                  ? cbm_upsert_qwen_lifecycle_hooks(cp, binary_path, windows)
+                                  : cbm_remove_qwen_lifecycle_hooks(cp, binary_path, windows);
+            if (hook_result != CLI_OK) {
+                record_agent_config_error(
+                    false, "Qwen Code", g_install_hooks ? "lifecycle_hook_install" : "hook_disable",
+                    cp);
+            } else if (!g_install_hooks) {
+                print_hooks_skipped();
             } else {
                 printf("  hooks: SessionStart + SubagentStart + PostToolUse ReadFile\n");
             }
+        } else if (!g_install_hooks) {
+            print_hooks_skipped();
         }
     }
     if (agents->copilot_cli) {
@@ -10273,6 +12031,12 @@ static void install_additional_agent_configs(const cbm_detected_agents_t *agents
             if (hook_supported) {
                 plan_record("Factory Droid", "hook", hp);
             }
+        } else if (!g_install_hooks) {
+            if (!dry_run && cbm_file_exists(hp) &&
+                cbm_remove_factory_hooks(hp, binary_path) != CLI_OK) {
+                record_agent_config_error(false, "Factory Droid", "hook_disable", hp);
+            }
+            print_hooks_skipped();
         } else if (!hook_supported) {
             printf("  hooks: withheld on Windows (vendor documents Bash only)\n");
         } else {
@@ -10423,7 +12187,7 @@ static int cbm_install_agent_configs_with_previous(const char *home, const char 
     return result;
 }
 
-/* Count .db files in the cache directory. */
+/* Count project index .db files in the cache directory (internal stores excluded). */
 static int count_db_indexes(const char *home) {
     const char *cache_dir = get_cache_dir(home);
     if (!cache_dir) {
@@ -10436,8 +12200,8 @@ static int count_db_indexes(const char *home) {
     int count = 0;
     cbm_dirent_t *ent;
     while ((ent = cbm_readdir(d)) != NULL) {
-        size_t len = strlen(ent->name);
-        if (len > DB_EXT_LEN && strcmp(ent->name + len - DB_EXT_LEN, ".db") == 0) {
+        if (cbm_is_project_index_db(ent->name) &&
+            !cli_is_adr_sidecar(ent->name, strlen(ent->name))) {
             count++;
         }
     }
@@ -10662,6 +12426,10 @@ const char *cbm_cli_clients_token_for_testing(size_t index) {
 void cbm_cli_set_client_selection_for_testing(const char *spec) {
     g_client_selection = spec;
 }
+bool cbm_cli_selects_registry_client_for_testing(const char *stable_id) {
+    const cbm_agent_client_profile_t *profile = cbm_agent_client_by_stable_id(stable_id);
+    return profile && cli_clients_selects_registry_client(g_client_selection, profile->id);
+}
 #endif
 
 /* ── Subcommand: install ──────────────────────────────────────── */
@@ -10671,7 +12439,20 @@ void cbm_cli_set_client_selection_for_testing(const char *spec) {
 /* Detect the running binary's path at runtime. The return value distinguishes
  * OS-reported identity (safe ownership evidence) from the ~/.local/bin fallback
  * used only as an install copy source. */
+#ifdef CBM_CLI_ENABLE_TEST_API
+static const char *g_cli_self_path_override_for_test = NULL;
+void cbm_cli_set_self_path_override_for_test(const char *self_path) {
+    g_cli_self_path_override_for_test = self_path;
+}
+#endif
+
 static bool cbm_detect_self_path(char *buf, size_t buf_sz, const char *home) {
+#ifdef CBM_CLI_ENABLE_TEST_API
+    if (g_cli_self_path_override_for_test) {
+        snprintf(buf, buf_sz, "%s", g_cli_self_path_override_for_test);
+        return true;
+    }
+#endif
     buf[0] = '\0';
     bool exact = false;
 #ifdef _WIN32
@@ -10810,6 +12591,44 @@ static bool cli_binary_is_externally_managed(const char *self_path, bool self_pa
     return cli_external_manager_name(self_path) != NULL;
 }
 
+static int cli_resolve_install_hooks(bool override_set, bool override_value) {
+    bool enabled = true;
+    if (!override_set) {
+        const char *cache_dir = cbm_resolve_cache_dir();
+        char db_path[CLI_BUF_1K];
+        int written =
+            cache_dir ? snprintf(db_path, sizeof(db_path), "%s/_config.db", cache_dir) : CLI_ERR;
+        if (written <= 0 || (size_t)written >= sizeof(db_path)) {
+            (void)fprintf(stderr, "error: config database path is unavailable\n");
+            return CLI_ERR;
+        }
+        if (cbm_file_exists(db_path)) {
+            cbm_config_t *cfg = cbm_config_open(cache_dir);
+            if (!cfg) {
+                (void)fprintf(stderr, "error: cannot read install_hooks preference\n");
+                return CLI_ERR;
+            }
+            enabled = cbm_config_get_bool(cfg, CBM_CONFIG_INSTALL_HOOKS, true);
+            cbm_config_close(cfg);
+        }
+    } else {
+        enabled = override_value;
+    }
+    g_install_hooks = enabled;
+    return CLI_OK;
+}
+
+static int cli_persist_install_hooks(void) {
+    const char *cache_dir = cbm_resolve_cache_dir();
+    cbm_config_t *cfg = cache_dir ? cbm_config_open(cache_dir) : NULL;
+    if (!cfg) {
+        return CLI_ERR;
+    }
+    int result = cbm_config_set(cfg, CBM_CONFIG_INSTALL_HOOKS, g_install_hooks ? "true" : "false");
+    cbm_config_close(cfg);
+    return result;
+}
+
 /* Build the agent.install.plan.v1 receipt (#388): a machine-readable list of
  * the config / instruction / skill / agent / hook files `install` WOULD write, produced by
  * running the real install dispatch in record-only mode (no mutation, no
@@ -10889,6 +12708,7 @@ static char *cbm_build_install_plan_json_options(const char *home, const char *b
     yyjson_mut_val *agent_files = yyjson_mut_arr(doc);
     yyjson_mut_val *prompt_files = yyjson_mut_arr(doc);
     yyjson_mut_val *hooks = yyjson_mut_arr(doc);
+    yyjson_mut_val *cleanup_actions = yyjson_mut_arr(doc);
     for (int i = 0; i < plan.count; i++) {
         cbm_plan_entry_t *e = &plan.items[i];
         if (strcmp(e->kind, "mcp_config") == 0) {
@@ -10907,6 +12727,14 @@ static char *cbm_build_install_plan_json_options(const char *home, const char *b
         } else if (strcmp(e->kind, "prompt") == 0) {
             yyjson_mut_arr_add_strcpy(doc, prompt_files, e->path);
             yyjson_mut_arr_add_strcpy(doc, instrs, e->path);
+        } else if (strcmp(e->kind, "cleanup_skill") == 0) {
+            yyjson_mut_val *cleanup = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, cleanup, "agent", e->agent);
+            yyjson_mut_obj_add_str(doc, cleanup, "kind", "skill");
+            yyjson_mut_obj_add_str(doc, cleanup, "operation",
+                                   "remove_owned_legacy_copy_if_migrated");
+            yyjson_mut_obj_add_strcpy(doc, cleanup, "path", e->path);
+            yyjson_mut_arr_add_val(cleanup_actions, cleanup);
         } else {
             yyjson_mut_arr_add_strcpy(doc, instrs, e->path);
         }
@@ -10917,6 +12745,7 @@ static char *cbm_build_install_plan_json_options(const char *home, const char *b
     yyjson_mut_obj_add_val(doc, root, "agent_files_planned", agent_files);
     yyjson_mut_obj_add_val(doc, root, "prompt_files_planned", prompt_files);
     yyjson_mut_obj_add_val(doc, root, "hooks_planned", hooks);
+    yyjson_mut_obj_add_val(doc, root, "cleanup_actions_planned", cleanup_actions);
     yyjson_mut_obj_add_bool(doc, root, "writes_started", false);
     yyjson_mut_obj_add_bool(doc, root, "network_after_install", false);
     yyjson_mut_obj_add_str(doc, root, "next_safe_command", "codebase-memory-mcp install -y");
@@ -10933,7 +12762,13 @@ char *cbm_build_install_plan_json(const char *home, const char *binary_path) {
 
 typedef struct {
     const char *bin_target;
+    const char *config_binary;
     const char *bin_dir;
+    /* #3337: the resolved forms of bin_dir and bin_target. Only directory
+     * creation and the activation transaction use them; every config, the
+     * PATH line and every message keep the logical path above. */
+    const char *stage_dir;
+    const char *stage_target;
     const char *home;
     const char *shell_rc;
     const char *prepared_candidate;
@@ -10947,16 +12782,19 @@ typedef struct {
     bool skip_binary;
     bool delete_indexes;
     bool skip_config;
+    bool persist_install_hooks;
     bool force;
     bool dry_run;
 } cli_install_activation_t;
 
 static int cli_install_activate(void *opaque) {
     cli_install_activation_t *activation = opaque;
-    if (!activation || !activation->bin_target || !activation->bin_dir || !activation->home ||
-        !activation->shell_rc) {
+    if (!activation || !activation->bin_target || !activation->bin_dir || !activation->stage_dir ||
+        !activation->stage_target || !activation->home || !activation->shell_rc) {
         return CLI_TRUE;
     }
+    const char *config_binary =
+        activation->config_binary ? activation->config_binary : activation->bin_target;
     char previous_managed_binary[CLI_BUF_1K] = {0};
     bool previous_managed_binary_exact = cbm_detect_self_path(
         previous_managed_binary, sizeof(previous_managed_binary), activation->home);
@@ -10966,13 +12804,13 @@ static int cli_install_activate(void *opaque) {
         }
     }
     if (!activation->dry_run && !activation->binary_transaction && activation->prepared_candidate) {
-        if (!cbm_mkdir_p(activation->bin_dir, CLI_OCTAL_PERM)) {
+        if (!cbm_mkdir_p(activation->stage_dir, CLI_OCTAL_PERM)) {
             (void)fprintf(stderr, "error: cannot create install directory %s\n",
                           activation->bin_dir);
             return CLI_TRUE;
         }
         cbm_activation_transaction_status_t stage_status = cbm_activation_transaction_stage_file(
-            activation->bin_target, activation->prepared_candidate,
+            activation->stage_target, activation->prepared_candidate,
             &activation->binary_transaction);
         cli_binary_validator_t restaged_validator = {{0}};
         if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !activation->binary_transaction ||
@@ -11000,15 +12838,25 @@ static int cli_install_activate(void *opaque) {
         }
         printf("Installed binary -> %s\n\n", activation->bin_target);
     }
+    if (!activation->dry_run && activation->persist_install_hooks &&
+        cli_persist_install_hooks() != CLI_OK) {
+        cli_activation_transaction_finalize_committed_or_fail_stop(
+            &activation->binary_transaction, "install_transaction_config_failure_finalize");
+        (void)fprintf(stderr, "error: cannot persist install_hooks preference\n");
+        return CLI_ACTIVATION_PARTIAL;
+    }
     /* Config and PATH refreshes are install mutations too. Keep them in this
      * callback so the startup lock covers the complete filesystem window,
      * including same-binary and non-force installs. */
     int agent_config_rc = CLI_OK;
     if (!activation->skip_config) {
+        const char *prev = previous_managed_binary_exact ? previous_managed_binary : NULL;
+        if (config_binary != activation->bin_target &&
+            (!prev || strcmp(prev, config_binary) == 0)) {
+            prev = activation->bin_target;
+        }
         agent_config_rc = cbm_install_agent_configs_with_previous(
-            activation->home, activation->bin_target,
-            previous_managed_binary_exact ? previous_managed_binary : NULL, activation->force,
-            activation->dry_run);
+            activation->home, config_binary, prev, activation->force, activation->dry_run);
     }
     if (agent_config_rc != CLI_OK) {
         cli_activation_transaction_finalize_committed_or_fail_stop(
@@ -11069,8 +12917,73 @@ static int cli_install_activate(void *opaque) {
     return CLI_OK;
 }
 
+/* #3337: resolve a home-rooted install dir before the activation transaction
+ * sees it. The transaction deliberately refuses symlink components in its
+ * O_NOFOLLOW walk, but ~/.local -> another volume is a user-owned arrangement,
+ * not an attack. Resolve the deepest existing ancestor and re-attach the rest
+ * so a first install (leaf not created yet) works too. Leaves the caller's
+ * path untouched when nothing resolves or the result would not fit.
+ * Windows reparse points follow a different policy and are out of scope here. */
+#ifndef _WIN32
+static bool cli_canonical_install_dir(const char *path, char *out, size_t out_sz) {
+    char work[4096];
+    char suffix[512] = "";
+    if (!path || !path[0] || !out || out_sz == 0 ||
+        snprintf(work, sizeof(work), "%s", path) >= (int)sizeof(work)) {
+        return false;
+    }
+    for (;;) {
+        char canonical[4096];
+        if (cbm_canonical_path(work, canonical, sizeof(canonical))) {
+            int written = snprintf(out, out_sz, "%s%s", canonical, suffix);
+            return written > 0 && (size_t)written < out_sz;
+        }
+        char *slash = strrchr(work, '/');
+        if (!slash || slash == work) {
+            return false;
+        }
+        size_t component_length = strlen(slash + 1);
+        size_t suffix_length = strlen(suffix);
+        if (component_length == 0 || component_length + suffix_length + 2 > sizeof(suffix)) {
+            return false;
+        }
+        memmove(suffix + component_length + 1, suffix, suffix_length + 1);
+        suffix[0] = '/';
+        memcpy(suffix + 1, slash + 1, component_length);
+        *slash = '\0';
+    }
+}
+#endif
+
+/* #3337: the directory the activation transaction stages through. Only the
+ * transaction and the directory creation see the resolved form. The agent
+ * configs, the PATH line and every message keep the path the user named, so
+ * uninstall (which matches owned config entries by that path) finds what
+ * install wrote, and moving the volume behind the link breaks nothing. Falls
+ * back to the logical path when nothing resolves or the result does not fit. */
+static void cli_install_stage_dir(const char *bin_dir, char *out, size_t out_sz) {
+    (void)snprintf(out, out_sz, "%s", bin_dir);
+#ifndef _WIN32
+    char canonical[4096];
+    if (cli_canonical_install_dir(bin_dir, canonical, sizeof(canonical)) &&
+        strlen(canonical) < out_sz) {
+        (void)snprintf(out, out_sz, "%s", canonical);
+    }
+#endif
+}
+
+static bool cli_install_target_path(const char *dir, char *out, size_t out_sz) {
+#ifdef _WIN32
+    int written = snprintf(out, out_sz, "%s/codebase-memory-mcp.exe", dir);
+#else
+    int written = snprintf(out, out_sz, "%s/codebase-memory-mcp", dir);
+#endif
+    return written > 0 && (size_t)written < out_sz;
+}
+
 int cbm_cmd_install(int argc, char **argv) {
     parse_auto_answer(argc, argv);
+    g_client_selection = NULL;
     bool dry_run = false;
     bool force = false;
     bool plan = false;
@@ -11078,6 +12991,8 @@ int cbm_cmd_install(int argc, char **argv) {
     bool skip_config = false;
     bool skip_binary = false;
     bool force_binary = false;
+    bool hooks_flag = false;
+    bool no_hooks_flag = false;
     const char *requested_clients = NULL;
     const char *requested_bin_dir = NULL;
     for (int i = 0; i < argc; i++) {
@@ -11091,6 +13006,10 @@ int cbm_cmd_install(int argc, char **argv) {
             reset_indexes = true;
         } else if (strcmp(argv[i], "--skip-config") == 0) {
             skip_config = true;
+        } else if (strcmp(argv[i], "--hooks") == 0) {
+            hooks_flag = true;
+        } else if (strcmp(argv[i], "--no-hooks") == 0) {
+            no_hooks_flag = true;
         } else if (strncmp(argv[i], "--clients=", SLEN("--clients=")) == 0) {
             requested_clients = argv[i] + SLEN("--clients=");
             if (!requested_clients[0]) {
@@ -11128,9 +13047,17 @@ int cbm_cmd_install(int argc, char **argv) {
         }
     }
 
+    if (hooks_flag && no_hooks_flag) {
+        (void)fprintf(stderr, "error: --hooks and --no-hooks cannot be used together\n");
+        return CLI_TRUE;
+    }
+
     const char *home = cbm_get_home_dir();
     if (!home) {
         (void)fprintf(stderr, "error: HOME not set (use USERPROFILE on Windows)\n");
+        return CLI_TRUE;
+    }
+    if (cli_resolve_install_hooks(hooks_flag || no_hooks_flag, hooks_flag) != CLI_OK) {
         return CLI_TRUE;
     }
 
@@ -11143,23 +13070,50 @@ int cbm_cmd_install(int argc, char **argv) {
         return CLI_TRUE;
     }
     cbm_normalize_path_sep(bin_dir);
+    char stage_dir[CLI_BUF_1K];
+    cli_install_stage_dir(bin_dir, stage_dir, sizeof(stage_dir));
     char bin_target[CLI_BUF_1K];
-#ifdef _WIN32
-    int target_length =
-        snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp.exe", bin_dir);
-#else
-    int target_length = snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp", bin_dir);
-#endif
-    if (target_length <= 0 || (size_t)target_length >= sizeof(bin_target)) {
+    char stage_target_path[CLI_BUF_1K];
+    if (!cli_install_target_path(bin_dir, bin_target, sizeof(bin_target)) ||
+        !cli_install_target_path(stage_dir, stage_target_path, sizeof(stage_target_path))) {
         (void)fprintf(stderr, "error: install target path is too long\n");
         return CLI_TRUE;
+    }
+
+    char self_path[CLI_BUF_1K] = {0};
+    bool self_path_exact = cbm_detect_self_path(self_path, sizeof(self_path), home);
+
+    /* #1566: a binary owned by mise/Homebrew/nix is not ours to relocate. Infer
+     * it, and let either flag override the inference in either direction. */
+    bool externally_managed =
+        !force_binary && cli_binary_is_externally_managed(self_path, self_path_exact, bin_dir);
+    bool explicit_skip_binary = skip_binary;
+    if (externally_managed) {
+        skip_binary = true;
+    }
+
+    /* NOT stat(): on Windows it goes through the ANSI code page, so an
+     * extended-length or non-ASCII target reports "absent" and a non-force
+     * install silently overwrites bytes the user asked to keep. */
+    cbm_path_info_t target_status;
+    bool target_exists = cbm_path_info_utf8(bin_target, &target_status) == 0;
+    bool same_binary = cbm_same_file(self_path, bin_target);
+
+    /* #2722: when a binary is managed externally (mise, brew, nix, etc.),
+     * do not write the non-existent default target into agent configurations.
+     * Use the running managed binary path instead. */
+    const char *config_binary = bin_target;
+    if (externally_managed && self_path_exact && self_path[0]) {
+        config_binary = self_path;
+    } else if (skip_binary && !target_exists && self_path_exact && self_path[0]) {
+        config_binary = self_path;
     }
 
     /* --plan: emit the machine-readable install receipt and exit WITHOUT
      * mutating anything (no config writes, no index deletion, no network) so
      * an agent can inspect exactly what install would touch first (#388). */
     if (plan) {
-        char *json = cbm_build_install_plan_json_options(home, bin_target, skip_config);
+        char *json = cbm_build_install_plan_json_options(home, config_binary, skip_config);
         if (!json) {
             (void)fprintf(stderr, "error: failed to build install plan\n");
             return CLI_TRUE;
@@ -11181,16 +13135,9 @@ int cbm_cmd_install(int argc, char **argv) {
 
     printf("codebase-memory-mcp install %s\n\n", CBM_VERSION);
 
-    char self_path[CLI_BUF_1K] = {0};
-    bool self_path_exact = cbm_detect_self_path(self_path, sizeof(self_path), home);
-
-    /* #1566: a binary owned by mise/Homebrew/nix is not ours to relocate. Infer
-     * it, and let either flag override the inference in either direction. */
-    bool externally_managed =
-        !force_binary && cli_binary_is_externally_managed(self_path, self_path_exact, bin_dir);
-    if (externally_managed || skip_binary) {
+    if (externally_managed || explicit_skip_binary) {
         const char *manager = cli_external_manager_name(self_path);
-        if (skip_binary) {
+        if (explicit_skip_binary) {
             printf("Skipping binary placement (--skip-binary); configuring agents only.\n\n");
         } else {
             printf("Binary is managed elsewhere%s%s:\n  %s\n"
@@ -11198,15 +13145,8 @@ int cbm_cmd_install(int argc, char **argv) {
                    "  (use --force-binary to install a copy into %s anyway)\n\n",
                    manager ? " by " : "", manager ? manager : "", self_path, bin_dir);
         }
-        skip_binary = true;
     }
 
-    /* NOT stat(): on Windows it goes through the ANSI code page, so an
-     * extended-length or non-ASCII target reports "absent" and a non-force
-     * install silently overwrites bytes the user asked to keep. */
-    cbm_path_info_t target_status;
-    bool target_exists = cbm_path_info_utf8(bin_target, &target_status) == 0;
-    bool same_binary = cbm_same_file(self_path, bin_target);
     bool do_copy = !skip_binary && !same_binary && (!target_exists || force);
 
     /* (#607) Default: preserve existing indexes. `--reset-indexes` opts into
@@ -11222,7 +13162,7 @@ int cbm_cmd_install(int argc, char **argv) {
      * `install --force` from a freshly built binary silently kept the OLD file
      * — operators ran stale code believing they had upgraded (#472). Copy the
      * running binary to ~/.local/bin (unless we ARE that file), then sign it. */
-    if (!same_binary && target_exists && !force) {
+    if (!skip_binary && !same_binary && target_exists && !force) {
         printf("A different binary already exists at:\n  %s\n", bin_target);
         if (prompt_yn("Replace it with the binary you ran install from?")) {
             do_copy = true;
@@ -11236,7 +13176,7 @@ int cbm_cmd_install(int argc, char **argv) {
      * and gets Killed:9 when spawned by an MCP host. Sign the private staged
      * candidate before disrupting sessions, then publish those exact verified
      * bytes inside the activation window. */
-    bool sign_binary = do_copy || target_exists;
+    bool sign_binary = !skip_binary && (do_copy || target_exists);
     bool prepare_binary = sign_binary;
 #else
     bool prepare_binary = do_copy;
@@ -11248,12 +13188,12 @@ int cbm_cmd_install(int argc, char **argv) {
     char prepared_candidate[CLI_BUF_1K] = {0};
     if (!dry_run && prepare_binary) {
 #ifdef __APPLE__
-        const char *candidate = do_copy ? self_path : bin_target;
+        const char *candidate = do_copy ? self_path : stage_target_path;
 #else
         /* Non-macOS activation reaches this block only for a real copy. */
         const char *candidate = self_path;
 #endif
-        bool target_parent_exists = cbm_is_dir(bin_dir);
+        bool target_parent_exists = cbm_is_dir(stage_dir);
         bool prepare_out_of_line = !target_parent_exists;
 #ifdef __APPLE__
         /* codesign may replace the file's inode. Sign a private published copy
@@ -11261,7 +13201,7 @@ int cbm_cmd_install(int argc, char **argv) {
          * mutating a transaction-owned stage invalidates its identity snapshot. */
         prepare_out_of_line = prepare_out_of_line || sign_binary;
 #endif
-        const char *stage_target = bin_target;
+        const char *stage_target = stage_target_path;
         if (prepare_out_of_line) {
             int dir_length =
                 snprintf(prepared_dir, sizeof(prepared_dir), "%s/cbm-install-XXXXXX", cbm_tmpdir());
@@ -11319,22 +13259,37 @@ int cbm_cmd_install(int argc, char **argv) {
                 return CLI_TRUE;
             }
 #endif
-            has_binary_validator =
+            bool fingerprint_verified =
                 cbm_daemon_build_fingerprint_file(prepared_candidate, binary_validator.fingerprint);
+            has_binary_validator = fingerprint_verified;
+            int candidate_version_rc = CLI_OK;
             if (has_binary_validator && !g_cli_activation_test_ops_set) {
                 const char *candidate_argv[] = {prepared_candidate, "--version", NULL};
-                has_binary_validator = cbm_exec_no_shell(candidate_argv) == CLI_OK;
+                candidate_version_rc = cbm_exec_no_shell(candidate_argv);
+                has_binary_validator = candidate_version_rc == CLI_OK;
             }
             if (!has_binary_validator) {
-                (void)fprintf(stderr, "error: prepared install candidate could not be "
-                                      "verified\n");
+                if (!fingerprint_verified) {
+                    (void)fprintf(stderr, "error: prepared install candidate could not be "
+                                          "verified while fingerprinting it\n");
+                } else if (candidate_version_rc == CBM_NOT_FOUND) {
+                    (void)fprintf(stderr, "error: prepared install candidate could not be "
+                                          "verified while running it: it could not run or was "
+                                          "killed\n");
+                } else {
+                    (void)fprintf(stderr,
+                                  "error: prepared install candidate could not be "
+                                  "verified while running it: --version exited with "
+                                  "status %d\n",
+                                  candidate_version_rc);
+                }
                 (void)cbm_unlink(prepared_candidate);
                 (void)cbm_rmdir(prepared_dir);
                 return CLI_TRUE;
             }
             if (target_parent_exists) {
-                stage_status = cbm_activation_transaction_stage_file(bin_target, prepared_candidate,
-                                                                     &binary_transaction);
+                stage_status = cbm_activation_transaction_stage_file(
+                    stage_target_path, prepared_candidate, &binary_transaction);
                 cli_binary_validator_t final_validator = {{0}};
                 if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !binary_transaction ||
                     !cli_activation_transaction_expected_build(binary_transaction,
@@ -11373,7 +13328,10 @@ int cbm_cmd_install(int argc, char **argv) {
 #endif
     cli_install_activation_t activation = {
         .bin_target = bin_target,
+        .config_binary = config_binary,
         .bin_dir = bin_dir,
+        .stage_dir = stage_dir,
+        .stage_target = stage_target_path,
         .home = home,
         .shell_rc = shell_rc,
         .prepared_candidate = prepared_candidate[0] ? prepared_candidate : NULL,
@@ -11383,6 +13341,7 @@ int cbm_cmd_install(int argc, char **argv) {
         .copy_binary = do_copy,
         .delete_indexes = delete_indexes,
         .skip_config = skip_config,
+        .persist_install_hooks = hooks_flag || no_hooks_flag,
         .skip_binary = skip_binary,
         .force = force,
         .dry_run = dry_run,
@@ -11438,6 +13397,24 @@ int cbm_cmd_install(int argc, char **argv) {
 
 /* ── Subcommand: uninstall ────────────────────────────────────── */
 
+/* One wording for every line the uninstall report prints. A --dry-run must not
+ * say "removed" for files it never opened, and a step that has just recorded an
+ * error must not say "removed" on the next line (#1954): a reader of either
+ * output would conclude the files had been rewritten. A failed step prints no
+ * line here, because record_agent_config_error has already named the agent, the
+ * operation and the path on stderr. */
+static const char *uninstall_verb(bool dry_run) {
+    return dry_run ? "would remove" : "removed";
+}
+
+/* True when nothing has recorded a failure since `errors_before` was read from
+ * g_agent_uninstall_errors: ties a line that covers several steps at once
+ * ("removed MCP config + hooks + instructions") to whether every one of them
+ * worked. */
+static bool uninstall_steps_succeeded(int errors_before) {
+    return g_agent_uninstall_errors == errors_before;
+}
+
 /* Remove Claude Code agent configs. */
 static void uninstall_claude_code(const char *home, const char *installed_binary, bool dry_run) {
     char config_dir[CLI_BUF_1K];
@@ -11448,7 +13425,7 @@ static void uninstall_claude_code(const char *home, const char *installed_binary
     char skills_dir[CLI_BUF_1K];
     snprintf(skills_dir, sizeof(skills_dir), "%s/skills", config_dir);
     int removed = cbm_remove_skills(skills_dir, dry_run);
-    printf("Claude Code: removed %d skill(s)\n", removed);
+    printf("Claude Code: %s %d skill(s)\n", uninstall_verb(dry_run), removed);
     char agent_path[CLI_BUF_1K];
     snprintf(agent_path, sizeof(agent_path), "%s/agents/codebase-memory.md", config_dir);
     uninstall_tiered_agent_profiles(
@@ -11465,8 +13442,9 @@ static void uninstall_claude_code(const char *home, const char *installed_binary
     snprintf(mcp_path, sizeof(mcp_path), "%s/.mcp.json", config_dir);
     if (!dry_run && cbm_remove_editor_mcp_owned(installed_binary, mcp_path) != CLI_OK) {
         record_agent_config_error(true, "Claude Code", "legacy_mcp_uninstall", mcp_path);
+    } else {
+        printf("  %s MCP config entry\n", uninstall_verb(dry_run));
     }
-    printf("  removed MCP config entry\n");
 
     char mcp_path2[CLI_BUF_1K];
     snprintf(mcp_path2, sizeof(mcp_path2), "%s/.claude.json", user_root);
@@ -11476,6 +13454,7 @@ static void uninstall_claude_code(const char *home, const char *installed_binary
 
     char settings_path[CLI_BUF_1K];
     snprintf(settings_path, sizeof(settings_path), "%s/settings.json", config_dir);
+    int hook_errors_before = g_agent_uninstall_errors;
     if (!dry_run) {
         if (cbm_remove_claude_hooks_with_binary(settings_path, installed_binary) != CLI_OK) {
             record_agent_config_error(true, "Claude Code", "pretool_hook_uninstall", settings_path);
@@ -11488,88 +13467,11 @@ static void uninstall_claude_code(const char *home, const char *installed_binary
             record_agent_config_error(true, "Claude Code", "subagent_hook_uninstall",
                                       settings_path);
         }
-        char current_gate[CLI_BUF_8K];
-        char current_session[CLI_BUF_8K];
-        char current_subagent[CLI_BUF_8K];
-        char released_gate[CLI_BUF_8K];
-        const char *const gate_legacy[] = {released_gate};
-        const char *const session_legacy[] = {cmm_released_session_script};
-        const char *const subagent_legacy[] = {cmm_released_subagent_script};
-        size_t gate_legacy_count = cbm_build_released_gate_script(installed_binary, released_gate,
-                                                                  sizeof(released_gate)) == CLI_OK
-                                       ? 1U
-                                       : 0U;
-        static const struct {
-            const char *name;
-            const char *legacy_name;
-            const char *prefix;
-        } hook_types[] = {
-            {CMM_HOOK_GATE_SCRIPT, CMM_HOOK_GATE_SCRIPT_LEGACY, cmm_gate_script_prefix},
-            {CMM_SESSION_REMINDER_SCRIPT, CMM_SESSION_REMINDER_SCRIPT_LEGACY,
-             cmm_session_script_prefix},
-            {CMM_SUBAGENT_REMINDER_SCRIPT, CMM_SUBAGENT_REMINDER_SCRIPT_LEGACY,
-             cmm_subagent_script_prefix},
-        };
-        struct {
-            const char *name;
-            const char *legacy_name;
-            const char *current;
-            const char *const *legacy;
-            size_t legacy_count;
-            bool current_valid;
-        } owned_scripts[] = {
-            {hook_types[0].name, hook_types[0].legacy_name, current_gate, gate_legacy,
-             gate_legacy_count,
-             cbm_build_current_hook_script(hook_types[0].prefix, installed_binary, current_gate,
-                                           sizeof(current_gate)) == CLI_OK},
-            {hook_types[1].name, hook_types[1].legacy_name, current_session, session_legacy, 1U,
-             cbm_build_current_hook_script(hook_types[1].prefix, installed_binary, current_session,
-                                           sizeof(current_session)) == CLI_OK},
-            {hook_types[2].name, hook_types[2].legacy_name, current_subagent, subagent_legacy, 1U,
-             cbm_build_current_hook_script(hook_types[2].prefix, installed_binary, current_subagent,
-                                           sizeof(current_subagent)) == CLI_OK},
-        };
-        char hooks_dir[CLI_BUF_1K];
-        int hooks_written = snprintf(hooks_dir, sizeof(hooks_dir), "%s/hooks", config_dir);
-        bool hooks_dir_valid = hooks_written > 0 && (size_t)hooks_written < sizeof(hooks_dir);
-        for (size_t i = 0; i < sizeof(owned_scripts) / sizeof(owned_scripts[0]); i++) {
-            char script_path[CLI_BUF_1K];
-            int script_written = hooks_dir_valid
-                                     ? snprintf(script_path, sizeof(script_path), "%s/%s",
-                                                hooks_dir, owned_scripts[i].name)
-                                     : CLI_ERR;
-            bool script_path_valid =
-                script_written > 0 && (size_t)script_written < sizeof(script_path);
-            if (!owned_scripts[i].current_valid) {
-                record_agent_config_error(true, "Claude Code", "hook_script_uninstall",
-                                          owned_scripts[i].name);
-                continue;
-            }
-            if (!script_path_valid ||
-                cbm_remove_owned_hook_script(script_path, owned_scripts[i].current,
-                                             owned_scripts[i].legacy,
-                                             owned_scripts[i].legacy_count) < CLI_OK) {
-                record_agent_config_error(true, "Claude Code", "hook_script_uninstall",
-                                          script_path_valid ? script_path : owned_scripts[i].name);
-            }
-#ifdef _WIN32
-            if (!hooks_dir_valid ||
-                cbm_remove_owned_legacy_hook_script(
-                    hooks_dir, owned_scripts[i].legacy_name, owned_scripts[i].current,
-                    owned_scripts[i].legacy, owned_scripts[i].legacy_count) != CLI_OK) {
-                char legacy_path[CLI_BUF_1K];
-                int written = hooks_dir_valid ? snprintf(legacy_path, sizeof(legacy_path), "%s/%s",
-                                                         hooks_dir, owned_scripts[i].legacy_name)
-                                              : CLI_ERR;
-                record_agent_config_error(true, "Claude Code", "legacy_hook_script_uninstall",
-                                          written > 0 && (size_t)written < sizeof(legacy_path)
-                                              ? legacy_path
-                                              : owned_scripts[i].legacy_name);
-            }
-#endif
-        }
+        remove_claude_owned_hook_scripts(config_dir, installed_binary, true);
     }
-    printf("  removed PreToolUse + SessionStart + SubagentStart hooks\n");
+    if (uninstall_steps_succeeded(hook_errors_before)) {
+        printf("  %s PreToolUse + SessionStart + SubagentStart hooks\n", uninstall_verb(dry_run));
+    }
 }
 
 /* Remove MCP + instructions for a generic agent. */
@@ -11579,28 +13481,30 @@ typedef struct {
     const char *config_path;
     const char *instr_path;
 } mcp_uninstall_args_t;
-static void uninstall_agent_mcp_instr(mcp_uninstall_args_t paths, bool dry_run,
-                                      int (*remove_fn)(const char *, const char *)) {
+static void uninstall_agent_mcp_instr(mcp_uninstall_args_t paths, const char *installed_binary,
+                                      bool dry_run, int (*remove_fn)(const char *, const char *)) {
     const char *name = paths.name;
     const char *instr_path = paths.instr_path;
+    bool mcp_removed = true;
     if (!dry_run) {
-        char binary_path[CLI_BUF_1K];
-        cbm_agent_installed_binary_path(cbm_get_home_dir(), binary_path, sizeof(binary_path));
-        int remove_result = remove_fn(binary_path, paths.config_path);
+        int remove_result = remove_fn(installed_binary, paths.config_path);
         if (remove_result < CLI_OK) {
             record_agent_config_error(true, name, "mcp_uninstall", paths.config_path);
+            mcp_removed = false;
         } else if (remove_result > CLI_OK) {
             printf("%s: preserved modified or foreign MCP entry\n", name);
+            mcp_removed = false;
         }
     }
-    printf("%s: removed MCP config entry\n", name);
+    if (mcp_removed) {
+        printf("%s: %s MCP config entry\n", name, uninstall_verb(dry_run));
+    }
     if (instr_path) {
-        if (!dry_run) {
-            if (cbm_remove_instructions(instr_path) != CLI_OK) {
-                record_agent_config_error(true, name, "instructions_uninstall", instr_path);
-            }
+        if (!dry_run && cbm_remove_instructions(instr_path) != CLI_OK) {
+            record_agent_config_error(true, name, "instructions_uninstall", instr_path);
+        } else {
+            printf("  %s instructions\n", uninstall_verb(dry_run));
         }
-        printf("  removed instructions\n");
     }
 }
 
@@ -11608,43 +13512,82 @@ static bool uninstall_codex_activation_pointer(const char *path, bool dry_run) {
     return path && (dry_run || cbm_remove_instructions(path) == CLI_OK);
 }
 
-static void report_codex_activation_pointer_uninstall(const char *path, bool removed) {
-    printf("  instructions: removed managed activation pointer\n");
-    if (!removed) {
+static void report_codex_activation_pointer_uninstall(const char *path, bool removed,
+                                                      bool dry_run) {
+    if (removed) {
+        printf("  instructions: %s managed activation pointer\n", uninstall_verb(dry_run));
+    } else {
         record_agent_config_error(true, "Codex CLI", "instructions_uninstall", path);
     }
 }
 
 static void uninstall_agent_skill(const char *label, const char *skills_dir, bool dry_run) {
     int removed = cbm_remove_skills(skills_dir, dry_run);
-    printf("  %s skill: %d removed\n", label, removed);
+    printf("  %s skill: %d %s\n", label, removed, dry_run ? "would be removed" : "removed");
 }
 
-static void uninstall_copilot_durable_context(const char *home, bool dry_run) {
+static void uninstall_codex_skills(const char *home, const char *config_dir, bool dry_run) {
+    cbm_codex_skill_paths_t paths;
+    if (!cbm_codex_skill_paths_init(home, config_dir, &paths)) {
+        if (!dry_run) {
+            record_agent_config_error(true, "Codex CLI", "skill_path", config_dir);
+        }
+        return;
+    }
+
+    int removed = 0;
+    if (cbm_codex_skill_state(paths.canonical_dir, paths.canonical_file) ==
+        CBM_CODEX_SKILL_MANAGED) {
+        if (cbm_remove_codex_managed_skill(paths.canonical_dir, paths.canonical_file, dry_run, true,
+                                           "skill_uninstall")) {
+            removed++;
+        }
+    } else {
+        (void)cbm_remove_codex_managed_skill(paths.canonical_dir, paths.canonical_file, dry_run,
+                                             true, "skill_uninstall");
+    }
+
+    if (!paths.same_dir &&
+        cbm_codex_skill_state(paths.legacy_dir, paths.legacy_file) == CBM_CODEX_SKILL_MANAGED) {
+        if (cbm_remove_codex_managed_skill(paths.legacy_dir, paths.legacy_file, dry_run, true,
+                                           "legacy_skill_uninstall")) {
+            removed++;
+        }
+    } else if (!paths.same_dir) {
+        (void)cbm_remove_codex_managed_skill(paths.legacy_dir, paths.legacy_file, dry_run, true,
+                                             "legacy_skill_uninstall");
+    }
+    printf("  Codex CLI skills: %d %s\n", removed, dry_run ? "would be removed" : "removed");
+}
+
+static void uninstall_copilot_durable_context(const char *home, const char *installed_binary,
+                                              bool dry_run) {
     char config_dir[CLI_BUF_1K];
     char hook_path[CLI_BUF_1K];
     char skills_dir[CLI_BUF_1K];
     char agent_path[CLI_BUF_1K];
-    char binary_path[CLI_BUF_1K];
     cbm_copilot_config_dir(home, config_dir, sizeof(config_dir));
     snprintf(hook_path, sizeof(hook_path), "%s/hooks/codebase-memory-mcp.json", config_dir);
     snprintf(skills_dir, sizeof(skills_dir), "%s/skills", config_dir);
     snprintf(agent_path, sizeof(agent_path), "%s/agents/codebase-memory.agent.md", config_dir);
-    cbm_agent_installed_binary_path(home, binary_path, sizeof(binary_path));
-    if (!dry_run && cbm_remove_copilot_hooks(hook_path, binary_path) != CLI_OK) {
+    bool copilot_hooks_removed = true;
+    if (!dry_run && cbm_remove_copilot_hooks(hook_path, installed_binary) != CLI_OK) {
         record_agent_config_error(true, "Copilot", "lifecycle_hook_uninstall", hook_path);
+        copilot_hooks_removed = false;
     }
     uninstall_agent_skill("Copilot", skills_dir, dry_run);
     uninstall_tiered_agent_profiles(
         (cbm_tiered_profile_set_t){
             .label = "Copilot",
             .verify_path = agent_path,
-            .binary_path = binary_path,
+            .binary_path = installed_binary,
             .legacy_verify_content = legacy_copilot_verify_agent_content,
             .dialect = CBM_GRAPH_DIALECT_COPILOT,
         },
         dry_run);
-    printf("  removed SessionStart + SubagentStart hooks\n");
+    if (copilot_hooks_removed) {
+        printf("  %s SessionStart + SubagentStart hooks\n", uninstall_verb(dry_run));
+    }
 }
 
 static int cbm_remove_managed_instructions(const char *instructions_path) {
@@ -11708,8 +13651,9 @@ static void uninstall_gitlab_durable_context(const cbm_agent_registry_context_t 
     }
     if (!dry_run && cbm_remove_gitlab_session_hook(hooks_path, binary_path) != CLI_OK) {
         record_agent_config_error(true, "GitLab Duo CLI", "session_hook_uninstall", hooks_path);
+    } else {
+        printf("  hook: %s canonical SessionStart entry\n", uninstall_verb(dry_run));
     }
-    printf("  hook: removed canonical SessionStart entry\n");
 }
 
 static void uninstall_devin_durable_context(const cbm_agent_registry_context_t *registry,
@@ -11749,8 +13693,9 @@ static void uninstall_pi_durable_context(const char *home, bool dry_run) {
     snprintf(skills_dir, sizeof(skills_dir), "%s/.pi/agent/skills", home);
     if (!dry_run && cbm_remove_managed_instructions(instructions_path) != CLI_OK) {
         record_agent_config_error(true, "Pi", "instructions_uninstall", instructions_path);
+    } else {
+        printf("  instructions: %s managed context\n", uninstall_verb(dry_run));
     }
-    printf("  instructions: removed managed context\n");
     uninstall_agent_skill("Pi", skills_dir, dry_run);
     char extension_path[CLI_BUF_1K];
     snprintf(extension_path, sizeof(extension_path), "%s/.pi/agent/extensions/cbmem.ts", home);
@@ -11761,8 +13706,9 @@ static void uninstall_managed_agent_instructions(const char *label, const char *
                                                  bool dry_run) {
     if (!dry_run && cbm_remove_managed_instructions(instructions_path) != CLI_OK) {
         record_agent_config_error(true, label, "instructions_uninstall", instructions_path);
+    } else {
+        printf("  instructions: %s managed context\n", uninstall_verb(dry_run));
     }
-    printf("  instructions: removed managed context\n");
 }
 
 static bool remove_cline_context_hooks(const char *cline_root, const char *binary_path,
@@ -11798,6 +13744,18 @@ static bool remove_cline_context_hooks(const char *cline_root, const char *binar
     return ok;
 }
 
+static void uninstall_minimax_code_durable_context(const cbm_agent_registry_context_t *registry,
+                                                   bool dry_run) {
+    char default_dir[CLI_BUF_1K];
+    const char *data_dir = minimax_code_data_dir(registry, default_dir, sizeof(default_dir));
+    char instructions_path[CLI_BUF_1K];
+    char skills_dir[CLI_BUF_1K];
+    snprintf(instructions_path, sizeof(instructions_path), "%s/AGENTS.md", data_dir);
+    snprintf(skills_dir, sizeof(skills_dir), "%s/skills", data_dir);
+    uninstall_managed_agent_instructions("MiniMax Code", instructions_path, dry_run);
+    uninstall_agent_skill("MiniMax Code", skills_dir, dry_run);
+}
+
 static void uninstall_kimi_durable_context(const cbm_agent_registry_context_t *registry,
                                            bool dry_run) {
     const char *kimi_home = registry->options.kimi_code_home;
@@ -11814,24 +13772,26 @@ static void uninstall_kimi_durable_context(const cbm_agent_registry_context_t *r
     snprintf(config_path, sizeof(config_path), "%s/config.toml", kimi_home);
     if (!dry_run && cbm_remove_kimi_context_hook(config_path) != CLI_OK) {
         record_agent_config_error(true, "Kimi Code CLI", "prompt_hook_uninstall", config_path);
+    } else {
+        printf("  hook: %s managed UserPromptSubmit entry\n", uninstall_verb(dry_run));
     }
-    printf("  hook: removed managed UserPromptSubmit entry\n");
     uninstall_managed_agent_instructions("Kimi Code CLI", instructions_path, dry_run);
     uninstall_agent_skill("Kimi Code CLI", skills_dir, dry_run);
 }
 
-static void uninstall_rovo_durable_context(const char *home, bool dry_run) {
+static void uninstall_rovo_durable_context(const char *home, const char *root, const char *label,
+                                           bool dry_run) {
     char instructions_path[CLI_BUF_1K];
     char skills_dir[CLI_BUF_1K];
     char agent_path[CLI_BUF_1K];
-    snprintf(instructions_path, sizeof(instructions_path), "%s/.rovodev/AGENTS.md", home);
-    snprintf(skills_dir, sizeof(skills_dir), "%s/.rovodev/skills", home);
-    snprintf(agent_path, sizeof(agent_path), "%s/.rovodev/subagents/codebase-memory.md", home);
-    uninstall_managed_agent_instructions("Rovo Dev CLI", instructions_path, dry_run);
-    uninstall_agent_skill("Rovo Dev CLI", skills_dir, dry_run);
+    snprintf(instructions_path, sizeof(instructions_path), "%s/%s/AGENTS.md", home, root);
+    snprintf(skills_dir, sizeof(skills_dir), "%s/%s/skills", home, root);
+    snprintf(agent_path, sizeof(agent_path), "%s/%s/subagents/codebase-memory.md", home, root);
+    uninstall_managed_agent_instructions(label, instructions_path, dry_run);
+    uninstall_agent_skill(label, skills_dir, dry_run);
     uninstall_tiered_agent_profiles(
         (cbm_tiered_profile_set_t){
-            .label = "Rovo Dev CLI",
+            .label = label,
             .verify_path = agent_path,
             .legacy_verify_content = legacy_rovo_verify_agent_content,
             .dialect = CBM_GRAPH_DIALECT_ROVO,
@@ -11928,11 +13888,10 @@ static void uninstall_omp_durable_context(const cbm_agent_registry_context_t *re
         dry_run);
 }
 
-static void uninstall_agent_client_registry(const char *home, bool dry_run) {
+static void uninstall_agent_client_registry(const char *home, const char *binary_path,
+                                            bool dry_run) {
     cbm_agent_registry_context_t registry;
     cbm_init_agent_registry_context(home, &registry);
-    char binary_path[CLI_BUF_1K];
-    cbm_agent_installed_binary_path(home, binary_path, sizeof(binary_path));
     for (size_t index = 0U; index < cbm_agent_client_count(); index++) {
         const cbm_agent_client_profile_t *profile = cbm_agent_client_at(index);
         if (!profile || !cbm_agent_client_cleanup_candidate(profile->id, &registry.options)) {
@@ -11954,11 +13913,17 @@ static void uninstall_agent_client_registry(const char *home, bool dry_run) {
                                       : profile->remove_mcp(profile->id, config_path, binary_path);
                 if (edit_result == CBM_AGENT_EDIT_FOREIGN) {
                     printf("  mcp: preserved modified or foreign entry in %s\n", config_path);
+                } else if (edit_result == CBM_AGENT_EDIT_NOT_APPLICABLE) {
+                    /* The client's MCP document is not there, so there is no
+                     * entry of ours to take out. A document that exists but
+                     * cannot be read is CBM_AGENT_EDIT_ERROR and fails below. */
+                    printf("  mcp: no managed entry to remove in %s\n", config_path);
                 } else if (edit_result != CBM_AGENT_EDIT_OK) {
                     record_agent_config_error(true, profile->display_name, "mcp_uninstall",
                                               config_path);
                 } else {
-                    printf("  mcp: removed canonical entry from %s\n", config_path);
+                    printf("  mcp: %s canonical entry from %s\n", uninstall_verb(dry_run),
+                           config_path);
                 }
             }
         }
@@ -11971,7 +13936,9 @@ static void uninstall_agent_client_registry(const char *home, bool dry_run) {
         } else if (profile->id == CBM_AGENT_CLIENT_GITLAB_DUO) {
             uninstall_gitlab_durable_context(&registry, binary_path, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_ROVO_DEV) {
-            uninstall_rovo_durable_context(home, dry_run);
+            uninstall_rovo_durable_context(home, ".rovodev", profile->display_name, dry_run);
+        } else if (profile->id == CBM_AGENT_CLIENT_ROVO) {
+            uninstall_rovo_durable_context(home, ".rovo", profile->display_name, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_AMP) {
             uninstall_amp_durable_context(home, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_DEVIN) {
@@ -11989,21 +13956,26 @@ static void uninstall_agent_client_registry(const char *home, bool dry_run) {
             uninstall_pi_durable_context(home, dry_run);
         } else if (profile->id == CBM_AGENT_CLIENT_OMP) {
             uninstall_omp_durable_context(&registry, dry_run);
+        } else if (profile->id == CBM_AGENT_CLIENT_AGENTTY) {
+            char skills_dir[CLI_BUF_1K];
+            snprintf(skills_dir, sizeof(skills_dir), "%s/.agentty/skills", home);
+            uninstall_agent_skill(profile->display_name, skills_dir, dry_run);
+        } else if (profile->id == CBM_AGENT_CLIENT_MINIMAX_CODE) {
+            uninstall_minimax_code_durable_context(&registry, dry_run);
         }
     }
 }
 
 /* Remove CLI agent configs (Codex, Gemini, OpenCode, Antigravity, Aider). */
 /* Uninstall Gemini CLI config + hooks. */
-static void uninstall_gemini_config(const char *home, bool dry_run) {
-    char installed_binary[CLI_BUF_1K];
-    cbm_agent_installed_binary_path(home, installed_binary, sizeof(installed_binary));
+static void uninstall_gemini_config(const char *home, const char *installed_binary, bool dry_run) {
     char cp[CLI_BUF_1K];
     char ip[CLI_BUF_1K];
     char ap[CLI_BUF_1K];
     snprintf(cp, sizeof(cp), "%s/.gemini/settings.json", home);
     snprintf(ip, sizeof(ip), "%s/.gemini/GEMINI.md", home);
     snprintf(ap, sizeof(ap), "%s/.gemini/agents/codebase-memory.md", home);
+    int gemini_errors_before = g_agent_uninstall_errors;
     if (!dry_run) {
         if (cbm_remove_editor_mcp_owned(installed_binary, cp) != CLI_OK) {
             record_agent_config_error(true, "Gemini CLI", "mcp_uninstall", cp);
@@ -12032,25 +14004,24 @@ static void uninstall_gemini_config(const char *home, bool dry_run) {
             .dialect = CBM_GRAPH_DIALECT_GEMINI,
         },
         dry_run);
-    printf("Gemini CLI: removed MCP config + hooks + instructions + tiered subagents\n");
+    if (uninstall_steps_succeeded(gemini_errors_before)) {
+        printf("Gemini CLI: %s MCP config + hooks + instructions + tiered subagents\n",
+               uninstall_verb(dry_run));
+    }
 }
 
 static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char *home,
-                                 bool dry_run) {
+                                 const char *installed_binary, bool dry_run) {
     if (agents->codex) {
         char config_dir[CLI_BUF_1K];
         char cp[CLI_BUF_1K];
         char ip[CLI_BUF_1K];
-        char skills_dir[CLI_BUF_1K];
         char ap[CLI_BUF_1K];
-        char installed_binary[CLI_BUF_1K];
         cbm_codex_config_dir(home, config_dir, sizeof(config_dir));
         snprintf(cp, sizeof(cp), "%s/config.toml", config_dir);
         snprintf(ip, sizeof(ip), "%s/AGENTS.md", config_dir);
-        snprintf(skills_dir, sizeof(skills_dir), "%s/skills", config_dir);
         snprintf(ap, sizeof(ap), "%s/agents/codebase-memory.toml", config_dir);
         bool pointer_removed = uninstall_codex_activation_pointer(ip, dry_run);
-        cbm_agent_installed_binary_path(home, installed_binary, sizeof(installed_binary));
         char hook_command[CLI_BUF_8K];
         char hook_command_windows[CLI_BUF_8K];
         bool hook_command_ok = cbm_build_augment_command(installed_binary, hook_command,
@@ -12059,10 +14030,10 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
                                                        installed_binary, hook_command_windows,
                                                        sizeof(hook_command_windows)) == CLI_OK;
         cbm_toml_codex_hook_failure_t preflight_failure = CBM_TOML_CODEX_HOOK_FAILURE_NONE;
-        bool hook_preflight_ok =
-            hook_commands_ok && cbm_reconcile_codex_hooks_command_detailed(
-                                    cp, hook_command, hook_command_windows,
-                                    CBM_TOML_CODEX_HOOK_REMOVE, true, &preflight_failure) == CLI_OK;
+        bool hook_preflight_ok = hook_commands_ok && cbm_reconcile_codex_hooks_command_detailed(
+                                                         cp, hook_command, hook_command_windows,
+                                                         CBM_TOML_CODEX_HOOK_REMOVE, true,
+                                                         &preflight_failure, NULL) == CLI_OK;
         if (!hook_preflight_ok) {
             printf("Codex CLI:\n");
             fflush(stdout);
@@ -12070,19 +14041,19 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
                                      ? NULL
                                      : cbm_toml_codex_hook_failure_name(preflight_failure);
             record_agent_config_error_with_reason(true, "Codex CLI", "hook_preflight", cp, reason);
-            report_codex_activation_pointer_uninstall(ip, pointer_removed);
+            report_codex_activation_pointer_uninstall(ip, pointer_removed, dry_run);
             goto codex_toml_done;
         }
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Codex CLI", cp, NULL}, dry_run,
-                                  cbm_remove_codex_mcp_owned);
-        report_codex_activation_pointer_uninstall(ip, pointer_removed);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Codex CLI", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_codex_mcp_owned);
+        report_codex_activation_pointer_uninstall(ip, pointer_removed, dry_run);
         if (!dry_run &&
             cbm_reconcile_codex_hooks_command(cp, hook_command, hook_command_windows,
                                               CBM_TOML_CODEX_HOOK_REMOVE, false) != CLI_OK) {
             record_agent_config_error(true, "Codex CLI", "hook_uninstall", cp);
         }
     codex_toml_done:
-        uninstall_agent_skill("Codex CLI", skills_dir, dry_run);
+        uninstall_codex_skills(home, config_dir, dry_run);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
                 .label = "Codex CLI",
@@ -12097,13 +14068,14 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
             snprintf(hooks_json, sizeof(hooks_json), "%s/hooks.json", config_dir);
             if (cbm_file_exists(hooks_json) &&
                 (!hook_command_ok ||
-                 cbm_remove_paired_lifecycle_hooks_json(hooks_json, hook_command) != CLI_OK)) {
+                 cbm_remove_paired_lifecycle_hooks_json(hooks_json, hook_command) != CLI_OK ||
+                 cbm_remove_codex_pretool_hooks_json(hooks_json, hook_command) != CLI_OK)) {
                 record_agent_config_error(true, "Codex CLI", "json_hook_uninstall", hooks_json);
             }
         }
     }
     if (agents->gemini) {
-        uninstall_gemini_config(home, dry_run);
+        uninstall_gemini_config(home, installed_binary, dry_run);
     }
     if (agents->opencode) {
         char cp[CLI_BUF_1K];
@@ -12114,8 +14086,8 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
         snprintf(ip, sizeof(ip), "%s/.config/opencode/AGENTS.md", home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/.config/opencode/skills", home);
         snprintf(ap, sizeof(ap), "%s/.config/opencode/agents/codebase-memory.md", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenCode", cp, ip}, dry_run,
-                                  cbm_remove_opencode_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenCode", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_opencode_mcp_owned);
         uninstall_agent_skill("OpenCode", skills_dir, dry_run);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
@@ -12135,8 +14107,8 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
         char ip[CLI_BUF_1K];
         snprintf(cp, sizeof(cp), "%s/.gemini/config/mcp_config.json", home);
         snprintf(ip, sizeof(ip), "%s/.gemini/GEMINI.md", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Antigravity", cp, ip}, dry_run,
-                                  cbm_remove_antigravity_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Antigravity", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_antigravity_mcp_owned);
         if (!dry_run) {
             char sp[CLI_BUF_1K];
             snprintf(sp, sizeof(sp), "%s/.gemini/antigravity-cli/settings.json", home);
@@ -12150,6 +14122,7 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
         char ip[CLI_BUF_1K];
         snprintf(cp, sizeof(cp), "%s/.aider.conf.yml", home);
         snprintf(ip, sizeof(ip), "%s/CONVENTIONS.md", home);
+        int aider_errors_before = g_agent_uninstall_errors;
         if (!dry_run) {
             if (cbm_yaml_remove_string_list_item(cp, "read", ip) != CLI_OK) {
                 record_agent_config_error(true, "Aider", "loader_uninstall", cp);
@@ -12158,15 +14131,15 @@ static void uninstall_cli_agents(const cbm_detected_agents_t *agents, const char
                 record_agent_config_error(true, "Aider", "instructions_uninstall", ip);
             }
         }
-        printf("Aider: removed instructions + loader reference\n");
+        if (uninstall_steps_succeeded(aider_errors_before)) {
+            printf("Aider: %s instructions + loader reference\n", uninstall_verb(dry_run));
+        }
     }
 }
 
 /* Remove editor agent configs (Zed, KiloCode, VS Code, OpenClaw). */
 static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const char *home,
-                                    bool dry_run) {
-    char installed_binary[CLI_BUF_1K];
-    cbm_agent_installed_binary_path(home, installed_binary, sizeof(installed_binary));
+                                    const char *installed_binary, bool dry_run) {
     if (agents->zed) {
         char config_dir[CLI_BUF_1K];
         char cp[CLI_BUF_1K];
@@ -12176,7 +14149,7 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         cbm_zed_instructions_path(home, ip, sizeof(ip));
         snprintf(cp, sizeof(cp), "%s/settings.json", config_dir);
         snprintf(skills_dir, sizeof(skills_dir), "%s/.agents/skills", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Zed", cp, ip}, dry_run,
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Zed", cp, ip}, installed_binary, dry_run,
                                   cbm_remove_zed_mcp_owned);
         uninstall_agent_skill("Zed", skills_dir, dry_run);
     }
@@ -12187,6 +14160,7 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         snprintf(cp, sizeof(cp), "%s/.config/kilo/kilo.jsonc", home);
         snprintf(ip, sizeof(ip), "%s/.config/kilo/rules/codebase-memory-mcp.md", home);
         snprintf(ap, sizeof(ap), "%s/.config/kilo/agents/codebase-memory.md", home);
+        int kilo_errors_before = g_agent_uninstall_errors;
         if (!dry_run) {
             if (cbm_remove_kilo_mcp_owned(installed_binary, cp) != CLI_OK) {
                 record_agent_config_error(true, "KiloCode", "mcp_uninstall", cp);
@@ -12234,7 +14208,9 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
                 .dialect = CBM_GRAPH_DIALECT_KILO,
             },
             dry_run);
-        printf("KiloCode: removed MCP config + instruction reference\n");
+        if (uninstall_steps_succeeded(kilo_errors_before)) {
+            printf("KiloCode: %s MCP config + instruction reference\n", uninstall_verb(dry_run));
+        }
     }
     if (agents->vscode) {
         char code_user[CLI_BUF_1K];
@@ -12245,8 +14221,8 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         snprintf(code_user, sizeof(code_user), "%s/Code/User", cbm_app_config_dir());
 #endif
         snprintf(cp, sizeof(cp), "%s/mcp.json", code_user);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"VS Code", cp, NULL}, dry_run,
-                                  cbm_remove_vscode_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"VS Code", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_vscode_mcp_owned);
         uninstall_vscode_profile_configs(code_user, installed_binary, dry_run);
     }
     if (agents->cursor) {
@@ -12256,8 +14232,8 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         snprintf(cp, sizeof(cp), "%s/.cursor/mcp.json", home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/.cursor/skills", home);
         snprintf(ap, sizeof(ap), "%s/.cursor/agents/codebase-memory.md", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cursor", cp, NULL}, dry_run,
-                                  cbm_remove_editor_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cursor", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_editor_mcp_owned);
         uninstall_agent_skill("Cursor", skills_dir, dry_run);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
@@ -12273,16 +14249,17 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         char ip[CLI_BUF_1K];
         snprintf(cp, sizeof(cp), "%s/.codeium/windsurf/mcp_config.json", home);
         snprintf(ip, sizeof(ip), "%s/.codeium/windsurf/memories/global_rules.md", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Windsurf", cp, ip}, dry_run,
-                                  cbm_remove_editor_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Windsurf", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_editor_mcp_owned);
     }
     if (agents->openclaw) {
         char cp[CLI_BUF_1K];
         if (cbm_openclaw_config_path(home, cp, sizeof(cp))) {
             char workspace[CLI_BUF_1K];
             bool workspace_ok = cbm_openclaw_workspace_path(home, cp, workspace, sizeof(workspace));
-            uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenClaw", cp, NULL}, dry_run,
-                                      cbm_remove_openclaw_mcp_owned);
+            uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenClaw", cp, NULL},
+                                      installed_binary, dry_run, cbm_remove_openclaw_mcp_owned);
+            int openclaw_errors_before = g_agent_uninstall_errors;
             if (!dry_run && cbm_remove_openclaw_compaction(cp) != CLI_OK) {
                 record_agent_config_error(true, "OpenClaw", "compaction_uninstall", cp);
             }
@@ -12301,9 +14278,13 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
                                                   tools_path);
                     }
                 }
-                printf("  removed workspace instructions + compaction augmentation\n");
-            } else {
-                printf("  removed compaction augmentation; workspace instructions unresolved\n");
+                if (uninstall_steps_succeeded(openclaw_errors_before)) {
+                    printf("  %s workspace instructions + compaction augmentation\n",
+                           uninstall_verb(dry_run));
+                }
+            } else if (uninstall_steps_succeeded(openclaw_errors_before)) {
+                printf("  %s compaction augmentation; workspace instructions unresolved\n",
+                       uninstall_verb(dry_run));
             }
         }
     }
@@ -12318,7 +14299,7 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         snprintf(ip, sizeof(ip), "%s/steering/codebase-memory.md", kiro_home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", kiro_home);
         snprintf(ap, sizeof(ap), "%s/agents/codebase-memory.json", kiro_home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Kiro", cp, ip}, dry_run,
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Kiro", cp, ip}, installed_binary, dry_run,
                                   cbm_remove_editor_mcp_owned);
         uninstall_agent_skill("Kiro", skills_dir, dry_run);
         char *legacy_agent_content = cbm_build_legacy_kiro_verify_agent_content(installed_binary);
@@ -12343,8 +14324,8 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
         snprintf(cp, sizeof(cp), "%s/.junie/mcp/mcp.json", home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/.junie/skills", home);
         snprintf(agent_path, sizeof(agent_path), "%s/.junie/agents/codebase-memory.md", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Junie", cp, NULL}, dry_run,
-                                  cbm_remove_junie_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Junie", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_junie_mcp_owned);
         uninstall_agent_skill("Junie", skills_dir, dry_run);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
@@ -12358,29 +14339,25 @@ static void uninstall_editor_agents(const cbm_detected_agents_t *agents, const c
 }
 
 static void uninstall_additional_agents(const cbm_detected_agents_t *agents, const char *home,
-                                        bool dry_run) {
-    char installed_binary[CLI_BUF_1K];
-    cbm_agent_installed_binary_path(home, installed_binary, sizeof(installed_binary));
+                                        const char *installed_binary, bool dry_run) {
     if (agents->hermes) {
         char hermes_home[CLI_BUF_1K];
         char cp[CLI_BUF_1K];
         char skills_dir[CLI_BUF_1K];
-        char binary_path[CLI_BUF_1K];
         cbm_hermes_home_dir(home, hermes_home, sizeof(hermes_home));
         snprintf(cp, sizeof(cp), "%s/config.yaml", hermes_home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", hermes_home);
-        cbm_agent_installed_binary_path(home, binary_path, sizeof(binary_path));
-        int hook_result =
-            dry_run ? CBM_YAML_IDENTITY_EDIT_OK : cbm_remove_hermes_context_hook(cp, binary_path);
+        int hook_result = dry_run ? CBM_YAML_IDENTITY_EDIT_OK
+                                  : cbm_remove_hermes_context_hook(cp, installed_binary);
         if (hook_result == CBM_YAML_IDENTITY_EDIT_FOREIGN) {
             printf("  hook: preserved modified pre_llm_call entry\n");
         } else if (hook_result != CBM_YAML_IDENTITY_EDIT_OK) {
             record_agent_config_error(true, "Hermes", "pre_llm_hook_uninstall", cp);
         } else {
-            printf("  hook: removed canonical pre_llm_call entry\n");
+            printf("  hook: %s canonical pre_llm_call entry\n", uninstall_verb(dry_run));
         }
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Hermes", cp, NULL}, dry_run,
-                                  cbm_remove_hermes_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Hermes", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_hermes_mcp_owned);
         uninstall_agent_skill("Hermes", skills_dir, dry_run);
     }
     if (agents->openhands) {
@@ -12392,9 +14369,10 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(skills_dir, sizeof(skills_dir), "%s/.agents/skills", home);
         snprintf(settings_path, sizeof(settings_path), "%s/.openhands/settings.json", home);
         snprintf(profiles_dir, sizeof(profiles_dir), "%s/.openhands/agent-profiles", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenHands", cp, NULL}, dry_run,
-                                  cbm_remove_editor_mcp_owned);
-        printf("  removed %d skill(s)\n", cbm_remove_skills(skills_dir, dry_run));
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"OpenHands", cp, NULL}, installed_binary,
+                                  dry_run, cbm_remove_editor_mcp_owned);
+        printf("  %d skill(s) %s\n", cbm_remove_skills(skills_dir, dry_run),
+               dry_run ? "would be removed" : "removed");
         /* #1826 counterpart: undo the settings.json registration and every
          * agent profile's mcp_server_refs entry the install above added. */
         if (!dry_run && cbm_remove_openhands_settings_mcp(settings_path) != CLI_OK) {
@@ -12408,7 +14386,6 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         char ap[CLI_BUF_1K];
         char session_hp[CLI_BUF_1K];
         char coverage_hp[CLI_BUF_1K];
-        char binary_path[CLI_BUF_1K];
         snprintf(cp, sizeof(cp), "%s/.augment/settings.json", home);
         snprintf(ip, sizeof(ip), "%s/.augment/rules/codebase-memory.md", home);
         snprintf(ap, sizeof(ap), "%s/.augment/agents/codebase-memory.md", home);
@@ -12419,14 +14396,14 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         /* The owned-document match must rebuild the scripts with the exact
          * binary path the install embedded — the managed canonical plain form
          * on Windows, not a hand-assembled default. */
-        cbm_agent_installed_binary_path(home, binary_path, sizeof(binary_path));
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Augment/Auggie", cp, ip}, dry_run,
-                                  cbm_remove_editor_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Augment/Auggie", cp, ip},
+                                  installed_binary, dry_run, cbm_remove_editor_mcp_owned);
+        int augment_errors_before = g_agent_uninstall_errors;
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
                 .label = "Augment/Auggie",
                 .verify_path = ap,
-                .binary_path = binary_path,
+                .binary_path = installed_binary,
                 .legacy_verify_content = legacy_augment_verify_agent_content,
                 .dialect = CBM_GRAPH_DIALECT_AUGMENT,
             },
@@ -12438,32 +14415,12 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
             if (cbm_remove_augment_coverage_hook(cp, coverage_hp) != CLI_OK) {
                 record_agent_config_error(true, "Augment/Auggie", "coverage_hook_uninstall", cp);
             }
-            char session_script[CLI_BUF_8K];
-            if (cbm_build_augment_session_script(binary_path, session_script,
-                                                 sizeof(session_script)) != CLI_OK) {
-                record_agent_config_error(true, "Augment/Auggie", "session_script_build",
-                                          session_hp);
-            } else {
-                int script_rc = cbm_text_remove_owned_document(session_hp, session_script);
-                if (script_rc < 0) {
-                    record_agent_config_error(true, "Augment/Auggie", "session_script_uninstall",
-                                              session_hp);
-                }
-            }
-            char coverage_script[CLI_BUF_8K];
-            if (cbm_build_augment_coverage_script(binary_path, coverage_script,
-                                                  sizeof(coverage_script)) != CLI_OK) {
-                record_agent_config_error(true, "Augment/Auggie", "coverage_script_build",
-                                          coverage_hp);
-            } else {
-                int script_rc = cbm_text_remove_owned_document(coverage_hp, coverage_script);
-                if (script_rc < 0) {
-                    record_agent_config_error(true, "Augment/Auggie", "coverage_script_uninstall",
-                                              coverage_hp);
-                }
-            }
+            remove_augment_owned_hook_scripts(installed_binary, session_hp, coverage_hp, true);
         }
-        printf("  removed SessionStart + PostToolUse hooks + dedicated subagent\n");
+        if (uninstall_steps_succeeded(augment_errors_before)) {
+            printf("  %s SessionStart + PostToolUse hooks + dedicated subagent\n",
+                   uninstall_verb(dry_run));
+        }
     }
     if (agents->cline) {
         char cline_root[CLI_BUF_1K];
@@ -12478,10 +14435,10 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(ide_cp, sizeof(ide_cp), "%s/settings/cline_mcp_settings.json", cline_data);
         snprintf(ip, sizeof(ip), "%s/rules/codebase-memory-mcp.md", cline_root);
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", cline_root);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cline", cli_cp, ip}, dry_run,
-                                  cbm_remove_cline_mcp_owned);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cline IDE", ide_cp, NULL}, dry_run,
-                                  cbm_remove_cline_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cline", cli_cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_cline_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Cline IDE", ide_cp, NULL},
+                                  installed_binary, dry_run, cbm_remove_cline_mcp_owned);
         uninstall_agent_skill("Cline", skills_dir, dry_run);
         (void)remove_cline_context_hooks(cline_root, installed_binary, dry_run, true);
     }
@@ -12501,8 +14458,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(ip, sizeof(ip), "%s/QWEN.md", qwen_home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", qwen_home);
         snprintf(ap, sizeof(ap), "%s/agents/codebase-memory.md", qwen_home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Qwen Code", cp, ip}, dry_run,
-                                  cbm_remove_editor_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Qwen Code", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_editor_mcp_owned);
         if (!dry_run) {
 #ifdef _WIN32
             bool windows = true;
@@ -12530,11 +14487,11 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         cbm_copilot_config_dir(home, config_dir, sizeof(config_dir));
         snprintf(cp, sizeof(cp), "%s/mcp-config.json", config_dir);
         snprintf(ip, sizeof(ip), "%s/copilot-instructions.md", config_dir);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Copilot CLI", cp, ip}, dry_run,
-                                  cbm_remove_copilot_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Copilot CLI", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_copilot_mcp_owned);
     }
     if (agents->vscode || agents->copilot_cli) {
-        uninstall_copilot_durable_context(home, dry_run);
+        uninstall_copilot_durable_context(home, installed_binary, dry_run);
     }
     if (agents->factory_droid) {
         char cp[CLI_BUF_1K];
@@ -12547,8 +14504,9 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(hp, sizeof(hp), "%s/.factory/hooks.json", home);
         snprintf(ap, sizeof(ap), "%s/.factory/droids/codebase-memory.md", home);
         snprintf(skills_dir, sizeof(skills_dir), "%s/.factory/skills", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Factory Droid", cp, ip}, dry_run,
-                                  cbm_remove_factory_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Factory Droid", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_factory_mcp_owned);
+        int factory_errors_before = g_agent_uninstall_errors;
         if (!dry_run && cbm_remove_factory_hooks(hp, installed_binary) != CLI_OK) {
             record_agent_config_error(true, "Factory Droid", "context_hook_uninstall", hp);
         }
@@ -12561,7 +14519,9 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
                 .dialect = CBM_GRAPH_DIALECT_FACTORY,
             },
             dry_run);
-        printf("  removed SessionStart + PostToolUse hooks\n");
+        if (uninstall_steps_succeeded(factory_errors_before)) {
+            printf("  %s SessionStart + PostToolUse hooks\n", uninstall_verb(dry_run));
+        }
     }
     if (agents->crush) {
         char cp[CLI_BUF_1K];
@@ -12571,8 +14531,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         if (!dry_run && cbm_remove_crush_context_path(cp, ip) != CLI_OK) {
             record_agent_config_error(true, "Crush", "context_reference_uninstall", cp);
         }
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Crush", cp, ip}, dry_run,
-                                  cbm_remove_crush_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Crush", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_crush_mcp_owned);
         char legacy_ip[CLI_BUF_1K];
         snprintf(legacy_ip, sizeof(legacy_ip), "%s/.config/crush/CRUSH.md", home);
         if (!dry_run && cbm_file_exists(legacy_ip) &&
@@ -12587,8 +14547,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         cbm_goose_config_dir(home, config_dir, sizeof(config_dir));
         snprintf(cp, sizeof(cp), "%s/config.yaml", config_dir);
         snprintf(ip, sizeof(ip), "%s/.config/goose/.goosehints", home);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Goose", cp, ip}, dry_run,
-                                  cbm_remove_goose_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Goose", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_goose_mcp_owned);
     }
     if (agents->mistral_vibe) {
         char config_dir[CLI_BUF_1K];
@@ -12603,8 +14563,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", config_dir);
         snprintf(ap, sizeof(ap), "%s/agents/codebase-memory.toml", config_dir);
         snprintf(prompt_path, sizeof(prompt_path), "%s/prompts/codebase-memory.md", config_dir);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Mistral Vibe", cp, ip}, dry_run,
-                                  cbm_remove_vibe_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Mistral Vibe", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_vibe_mcp_owned);
         uninstall_agent_skill("Mistral Vibe", skills_dir, dry_run);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
@@ -12628,8 +14588,8 @@ static void uninstall_additional_agents(const cbm_detected_agents_t *agents, con
         snprintf(ip, sizeof(ip), "%s/rules/codebase-memory.md", config_dir);
         snprintf(skills_dir, sizeof(skills_dir), "%s/skills", config_dir);
         snprintf(ap, sizeof(ap), "%s/agents/codebase-memory.md", config_dir);
-        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Grok Build", cp, ip}, dry_run,
-                                  cbm_remove_grok_mcp_owned);
+        uninstall_agent_mcp_instr((mcp_uninstall_args_t){"Grok Build", cp, ip}, installed_binary,
+                                  dry_run, cbm_remove_grok_mcp_owned);
         uninstall_agent_skill("Grok Build", skills_dir, dry_run);
         uninstall_tiered_agent_profiles(
             (cbm_tiered_profile_set_t){
@@ -12715,10 +14675,13 @@ static int cli_uninstall_activate(void *opaque) {
     if (activation->agents.claude_code) {
         uninstall_claude_code(activation->home, activation->bin_path, activation->dry_run);
     }
-    uninstall_cli_agents(&activation->agents, activation->home, activation->dry_run);
-    uninstall_editor_agents(&activation->agents, activation->home, activation->dry_run);
-    uninstall_additional_agents(&activation->agents, activation->home, activation->dry_run);
-    uninstall_agent_client_registry(activation->home, activation->dry_run);
+    uninstall_cli_agents(&activation->agents, activation->home, activation->bin_path,
+                         activation->dry_run);
+    uninstall_editor_agents(&activation->agents, activation->home, activation->bin_path,
+                            activation->dry_run);
+    uninstall_additional_agents(&activation->agents, activation->home, activation->bin_path,
+                                activation->dry_run);
+    uninstall_agent_client_registry(activation->home, activation->bin_path, activation->dry_run);
     cbm_config_edit_path_follow_clear();
 
     /* Agent-config failures are collected, never a gate: an entry the editors
@@ -12797,6 +14760,65 @@ static int cli_uninstall_activate(void *opaque) {
     return CLI_OK;
 }
 
+/* A generic auto-answer is not consent to erase project indexes. An explicit
+ * --delete-indexes takes precedence even over --no; otherwise only a separate
+ * interactive answer can select deletion. This helper decides and reports,
+ * but all deletion remains in the final guarded uninstall activation. */
+static bool uninstall_decide_index_deletion(const char *home, bool requested, bool dry_run) {
+    int index_count = count_db_indexes(home);
+    if (index_count <= 0) {
+        return false;
+    }
+    printf("\nFound %d index(es):\n", index_count);
+    cbm_list_indexes(home);
+    bool delete_indexes = requested;
+    if (!requested) {
+        bool can_ask = g_auto_answer == 0;
+#ifdef _WIN32
+        can_ask = can_ask && _isatty(_fileno(stdin));
+#else
+        can_ask = can_ask && isatty(fileno(stdin));
+#endif
+        delete_indexes = can_ask && prompt_yn("Delete these indexes? (default: no)");
+    }
+    if (!delete_indexes) {
+        const char *cache_dir = get_cache_dir(home);
+        printf("Indexes kept in %s. To remove them, uninstall with --delete-indexes "
+               "or delete the project .db files there.\n",
+               cache_dir ? cache_dir : "the cache directory");
+        return false;
+    }
+    if (dry_run) {
+        printf("(dry-run — indexes would be deleted)\n");
+        return false;
+    }
+    return true;
+}
+
+/* #3337: the path the removal transaction walks. Install staged through the
+ * resolved directory, and the transaction refuses a symlinked ~/.local the
+ * same way here. bin_path itself stays logical: it is what install wrote into
+ * every agent config, and the owned-entry matchers compare against it. Only
+ * the directory is resolved, never the leaf, so a symlinked binary is removed
+ * as the link and not as the file it points at. */
+static void cli_uninstall_stage_path(const char *bin_path, char *out, size_t out_sz) {
+    (void)snprintf(out, out_sz, "%s", bin_path);
+    const char *slash = strrchr(bin_path, '/');
+    if (!slash || slash == bin_path || (size_t)(slash - bin_path) >= CLI_BUF_1K) {
+        return;
+    }
+    char dir[CLI_BUF_1K];
+    char stage_dir[CLI_BUF_1K];
+    char staged[CLI_BUF_2K];
+    memcpy(dir, bin_path, (size_t)(slash - bin_path));
+    dir[slash - bin_path] = '\0';
+    cli_install_stage_dir(dir, stage_dir, sizeof(stage_dir));
+    int written = snprintf(staged, sizeof(staged), "%s%s", stage_dir, slash);
+    if (written > 0 && (size_t)written < out_sz) {
+        (void)snprintf(out, out_sz, "%s", staged);
+    }
+}
+
 int cbm_cmd_uninstall(int argc, char **argv) {
     /* `uninstall --help` used to UNINSTALL.
      *
@@ -12810,20 +14832,25 @@ int cbm_cmd_uninstall(int argc, char **argv) {
      * cannot auto-confirm the destruction we are trying to prevent. */
     for (int i = 0; i < argc; i++) {
         if (argv && argv[i] && (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0)) {
-            printf("Usage: codebase-memory-mcp uninstall [options]\n\n"
-                   "Removes the codebase-memory-mcp binary, its agent configurations and,\n"
-                   "with confirmation, its indexes. THIS IS DESTRUCTIVE.\n\n"
-                   "Options:\n"
-                   "  --dry-run        Show what would be removed, change nothing\n"
-                   "  --dir=PATH       Uninstall from a custom install directory\n"
-                   "  -y, --yes        Do not prompt for confirmation\n"
-                   "  -h, --help       Show this help and exit\n\n"
-                   "Run with --dry-run first if you are unsure.\n");
+            printf(
+                "Usage: codebase-memory-mcp uninstall [options]\n\n"
+                "Removes the codebase-memory-mcp binary and its agent configurations.\n"
+                "THIS IS DESTRUCTIVE. Project indexes are kept by default. An interactive\n"
+                "terminal is asked separately; the default answer is to keep them.\n\n"
+                "Options:\n"
+                "  --dry-run          Show what would be removed, change nothing\n"
+                "  --dir=PATH         Uninstall from a custom install directory\n"
+                "  --delete-indexes   Also delete every project index (overrides --no)\n"
+                "  -y, --yes          Do not prompt; indexes are kept unless explicitly deleted\n"
+                "  -n, --no           Decline prompts; --delete-indexes still takes precedence\n"
+                "  -h, --help         Show this help and exit\n\n"
+                "Run with --dry-run first if you are unsure.\n");
             return CLI_OK;
         }
     }
     parse_auto_answer(argc, argv);
     bool dry_run = false;
+    bool delete_indexes_requested = false;
     /* An install into a custom --dir must be removable from that same dir:
      * without this, anyone who installed outside ~/.local/bin has no supported
      * uninstall path at all. Mirrors cbm_cmd_install's parsing. */
@@ -12836,6 +14863,8 @@ int cbm_cmd_uninstall(int argc, char **argv) {
         }
         if (strcmp(argv[i], "--dry-run") == 0) {
             dry_run = true;
+        } else if (strcmp(argv[i], "--delete-indexes") == 0) {
+            delete_indexes_requested = true;
         } else if (strncmp(argv[i], "--dir=", SLEN("--dir=")) == 0) {
             requested_bin_dir = argv[i] + SLEN("--dir=");
             if (!requested_bin_dir[0]) {
@@ -12867,23 +14896,9 @@ int cbm_cmd_uninstall(int argc, char **argv) {
     agent_uninstall_failures_reset();
     cbm_detected_agents_t agents = cbm_detect_agents(home);
 
-    /* Confirm index removal outside the startup lock, but defer the mutation
-     * until the final guarded activation. Dry-run never removes indexes. */
-    bool delete_indexes = false;
-    int index_count = count_db_indexes(home);
-    if (index_count > 0) {
-        printf("\nFound %d index(es):\n", index_count);
-        cbm_list_indexes(home);
-        if (prompt_yn("Delete these indexes?")) {
-            if (dry_run) {
-                printf("(dry-run — indexes would be deleted)\n");
-            } else {
-                delete_indexes = true;
-            }
-        } else {
-            printf("Indexes kept.\n");
-        }
-    }
+    /* Decide outside the startup lock; mutate only in the final guarded
+     * activation. Dry-run never authorizes actual index removal. */
+    bool delete_indexes = uninstall_decide_index_deletion(home, delete_indexes_requested, dry_run);
 
     char bin_path_storage[CLI_BUF_1K];
     const char *bin_path = bin_path_storage;
@@ -12901,12 +14916,14 @@ int cbm_cmd_uninstall(int argc, char **argv) {
         return CLI_TRUE;
     }
     cbm_normalize_path_sep(bin_path_storage);
+    char removal_path[CLI_BUF_1K];
+    cli_uninstall_stage_path(bin_path, removal_path, sizeof(removal_path));
     cbm_path_info_t binary_status;
     bool binary_exists = cbm_path_info_utf8(bin_path, &binary_status) == 0;
     cbm_activation_transaction_t *binary_transaction = NULL;
     if (!dry_run && binary_exists) {
         cbm_activation_transaction_status_t stage_status =
-            cbm_activation_transaction_stage_removal(bin_path, &binary_transaction);
+            cbm_activation_transaction_stage_removal(removal_path, &binary_transaction);
         if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !binary_transaction) {
             (void)fprintf(stderr, "error: failed to stage uninstall transaction: %s\n",
                           cbm_activation_transaction_status_message(stage_status));
@@ -13028,6 +15045,45 @@ static int cli_update_activate_binary(void *opaque) {
     return CLI_OK;
 }
 
+#ifdef __APPLE__
+/* The first step of the signed-candidate preparation that failed. One boolean
+ * used to cover all of them, so a full disk read exactly like a broken
+ * codesign: "candidate preparation failed", and nothing else. */
+typedef struct {
+    const char *step;
+    int os_error;       /* errno left by an OS-level step; 0 when none applies */
+    const char *detail; /* the reason when no OS error applies, or NULL */
+} cli_update_prep_failure_t;
+
+/* Records the first failing step. An OS-level step keeps the errno it left; a
+ * step that succeeds clears errno so the next one starts clean. Returns ok, so
+ * the steps chain with &&. */
+static bool cli_update_prep_step(bool ok, const char *step, bool os_level, const char *detail,
+                                 cli_update_prep_failure_t *failure) {
+    if (ok) {
+        errno = 0;
+        return true;
+    }
+    if (!failure->step) {
+        failure->step = step;
+        failure->os_error = os_level ? errno : 0;
+        failure->detail = detail;
+    }
+    return false;
+}
+
+static void cli_update_prep_report(const cli_update_prep_failure_t *failure) {
+    const char *step = failure->step ? failure->step : "an unrecorded step";
+    const char *reason = failure->os_error != 0 ? strerror(failure->os_error) : failure->detail;
+    if (reason) {
+        (void)fprintf(stderr, "error: signed update candidate preparation failed while %s: %s\n",
+                      step, reason);
+    } else {
+        (void)fprintf(stderr, "error: signed update candidate preparation failed while %s\n", step);
+    }
+}
+#endif
+
 static int extract_and_install_binary(extract_install_args_t args) {
     const char *tmp_archive = args.tmp_archive;
     const char *ext = args.ext;
@@ -13085,42 +15141,79 @@ static int extract_and_install_binary(extract_install_args_t args) {
 #ifdef __APPLE__
     /* codesign replaces the signed file on current macOS releases. Publish and
      * sign a disposable private copy first, then stage the resulting immutable
-     * bytes into the final transaction. */
+     * bytes into the final transaction. Every step records why it failed, so a
+     * full disk is reported as one and not as a signing failure. */
+    cli_update_prep_failure_t failure = {0};
     char prepared_dir[CLI_BUF_1K];
     char prepared_candidate[CLI_BUF_1K];
     int prepared_dir_length =
         snprintf(prepared_dir, sizeof(prepared_dir), "%s/cbm-update-sign-XXXXXX", cbm_tmpdir());
-    bool prepared = prepared_dir_length > 0 && (size_t)prepared_dir_length < sizeof(prepared_dir) &&
-                    cbm_mkdtemp(prepared_dir) != NULL;
+    errno = 0;
+    bool prepared = cli_update_prep_step(prepared_dir_length > 0 &&
+                                             (size_t)prepared_dir_length < sizeof(prepared_dir) &&
+                                             cbm_mkdtemp(prepared_dir) != NULL,
+                                         "creating its private directory", true, NULL, &failure);
     int prepared_candidate_length = prepared
                                         ? snprintf(prepared_candidate, sizeof(prepared_candidate),
                                                    "%s/codebase-memory-mcp", prepared_dir)
                                         : CLI_ERR;
-    prepared = prepared && prepared_candidate_length > 0 &&
-               (size_t)prepared_candidate_length < sizeof(prepared_candidate);
+    prepared = prepared && cli_update_prep_step(prepared_candidate_length > 0 &&
+                                                    (size_t)prepared_candidate_length <
+                                                        sizeof(prepared_candidate),
+                                                "naming the candidate file", false, NULL, &failure);
     cbm_activation_transaction_t *preparation = NULL;
     stage_status = prepared ? cbm_activation_transaction_stage_bytes(prepared_candidate, bin_data,
                                                                      (size_t)bin_len, &preparation)
                             : CBM_ACTIVATION_TRANSACTION_IO;
+    prepared = prepared &&
+               cli_update_prep_step(
+                   stage_status == CBM_ACTIVATION_TRANSACTION_OK && preparation,
+                   "writing the unsigned candidate", stage_status == CBM_ACTIVATION_TRANSACTION_IO,
+                   cbm_activation_transaction_status_message(stage_status), &failure);
     free(bin_data);
     cli_binary_validator_t unsigned_validator = {{0}};
-    prepared = stage_status == CBM_ACTIVATION_TRANSACTION_OK && preparation &&
-               cli_activation_transaction_expected_build(preparation, &unsigned_validator) &&
-               cli_activation_transaction_commit_validated(preparation, &unsigned_validator,
-                                                           CLI_OCTAL_PERM) == CLI_OK &&
-               cli_activation_transaction_finalize_close(&preparation) == CLI_OK &&
-               cbm_macos_adhoc_sign(prepared_candidate) == CLI_OK &&
-               cbm_daemon_build_fingerprint_file(prepared_candidate, validator.fingerprint);
+    prepared = prepared &&
+               cli_update_prep_step(
+                   cli_activation_transaction_expected_build(preparation, &unsigned_validator),
+                   "fingerprinting the unsigned candidate", true, NULL, &failure) &&
+               cli_update_prep_step(cli_activation_transaction_commit_validated(
+                                        preparation, &unsigned_validator, CLI_OCTAL_PERM) == CLI_OK,
+                                    "publishing the unsigned candidate", false, NULL, &failure) &&
+               cli_update_prep_step(
+                   cli_activation_transaction_finalize_close(&preparation) == CLI_OK,
+                   "closing the unsigned candidate's transaction", false, NULL, &failure) &&
+               cli_update_prep_step(cbm_macos_adhoc_sign(prepared_candidate) == CLI_OK,
+                                    "signing the candidate ad hoc", false, NULL, &failure) &&
+               cli_update_prep_step(
+                   cbm_daemon_build_fingerprint_file(prepared_candidate, validator.fingerprint),
+                   "fingerprinting the signed candidate", true, NULL, &failure);
     const char *prepared_argv[] = {prepared_candidate, "--version", NULL};
-    prepared = prepared && cbm_exec_no_shell(prepared_argv) == CLI_OK;
+    int version_rc = prepared ? cbm_exec_no_shell(prepared_argv) : CLI_OK;
+    char version_detail[80];
+    if (version_rc == CBM_NOT_FOUND) {
+        snprintf(version_detail, sizeof(version_detail), "it could not run or was killed");
+    } else {
+        snprintf(version_detail, sizeof(version_detail), "--version exited with status %d",
+                 version_rc);
+    }
+    prepared =
+        prepared && cli_update_prep_step(version_rc == CLI_OK, "running the signed candidate",
+                                         false, version_detail, &failure);
     if (prepared) {
         stage_status = cbm_activation_transaction_stage_file(bin_dest, prepared_candidate,
                                                              &binary_transaction);
         cli_binary_validator_t staged_validator = {{0}};
         prepared =
-            stage_status == CBM_ACTIVATION_TRANSACTION_OK && binary_transaction &&
-            cli_activation_transaction_expected_build(binary_transaction, &staged_validator) &&
-            strcmp(staged_validator.fingerprint, validator.fingerprint) == 0;
+            cli_update_prep_step(
+                stage_status == CBM_ACTIVATION_TRANSACTION_OK && binary_transaction,
+                "staging the signed candidate", stage_status == CBM_ACTIVATION_TRANSACTION_IO,
+                cbm_activation_transaction_status_message(stage_status), &failure) &&
+            cli_update_prep_step(
+                cli_activation_transaction_expected_build(binary_transaction, &staged_validator),
+                "fingerprinting the staged candidate", true, NULL, &failure) &&
+            cli_update_prep_step(strcmp(staged_validator.fingerprint, validator.fingerprint) == 0,
+                                 "comparing the staged and signed candidates", false,
+                                 "their fingerprints differ", &failure);
         if (prepared) {
             validator = staged_validator;
         }
@@ -13134,18 +15227,35 @@ static int extract_and_install_binary(extract_install_args_t args) {
         (void)cbm_rmdir(prepared_dir);
     }
     if (!prepared) {
-        (void)fprintf(stderr, "error: signed update candidate preparation failed\n");
+        cli_update_prep_report(&failure);
         (void)cli_activation_transaction_abort(&binary_transaction);
         return CLI_TRUE;
     }
 #else
+    errno = 0;
     stage_status = cbm_activation_transaction_stage_bytes(bin_dest, bin_data, (size_t)bin_len,
                                                           &binary_transaction);
+    /* POSIX only: Windows staging reports through GetLastError, not errno. */
+#ifdef _WIN32
+    int stage_error = 0;
+#else
+    int stage_error = stage_status == CBM_ACTIVATION_TRANSACTION_IO ? errno : 0;
+#endif
     free(bin_data);
-    if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !binary_transaction ||
-        !cli_activation_transaction_expected_build(binary_transaction, &validator)) {
-        (void)fprintf(stderr, "error: failed to stage verified update: %s\n",
-                      cbm_activation_transaction_status_message(stage_status));
+    if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !binary_transaction) {
+        if (stage_error != 0) {
+            (void)fprintf(stderr, "error: failed to stage verified update: %s: %s\n",
+                          cbm_activation_transaction_status_message(stage_status),
+                          strerror(stage_error));
+        } else {
+            (void)fprintf(stderr, "error: failed to stage verified update: %s\n",
+                          cbm_activation_transaction_status_message(stage_status));
+        }
+        (void)cli_activation_transaction_abort(&binary_transaction);
+        return CLI_TRUE;
+    }
+    if (!cli_activation_transaction_expected_build(binary_transaction, &validator)) {
+        (void)fprintf(stderr, "error: failed to fingerprint the staged update\n");
         (void)cli_activation_transaction_abort(&binary_transaction);
         return CLI_TRUE;
     }
@@ -13420,6 +15530,9 @@ int cbm_cmd_update(int argc, char **argv) {
         (void)fprintf(stderr, "note: --ui/--standard are accepted but no longer do anything; since "
                               "v0.10.0 there is one build per platform and it always includes the "
                               "graph UI.\n");
+    }
+    if (cli_resolve_install_hooks(false, true) != CLI_OK) {
+        return CLI_TRUE;
     }
 
     /* #1566: we cannot update a binary a package manager owns, and pretending
@@ -13806,13 +15919,29 @@ static void cli_add_typed(yyjson_mut_doc *out, yyjson_mut_val *obj, const char *
     yyjson_mut_obj_add(obj, yyjson_mut_strcpy(out, key), vv);
 }
 
-static bool cli_stdin_allowed_for_schema(const char *schema_str);
+static bool cli_stdin_allowed_for_schema(const char *schema_str, cbm_cli_stdin_kind_t stdin_kind);
 
-bool cbm_cli_args_from_stdin_allowed(const char *tool_name, bool stdin_is_tty) {
+cbm_cli_stdin_kind_t cbm_cli_stdin_kind(int fd) {
+#ifdef _WIN32
+    bool terminal = _isatty(fd) != 0;
+#else
+    bool terminal = isatty(fd) != 0;
+#endif
+    if (terminal) {
+        return CBM_CLI_STDIN_TERMINAL;
+    }
+    struct stat state;
+    if (fstat(fd, &state) == 0 && S_ISREG(state.st_mode)) {
+        return CBM_CLI_STDIN_FILE;
+    }
+    return CBM_CLI_STDIN_STREAM;
+}
+
+bool cbm_cli_args_from_stdin_allowed(const char *tool_name, cbm_cli_stdin_kind_t stdin_kind) {
     /* An interactive run has nothing piped to read: consulting the terminal
      * would just sit waiting for the user to type JSON. Unchanged by #1359 —
      * this is why the hang was only ever reachable from automation. */
-    if (stdin_is_tty) {
+    if (stdin_kind == CBM_CLI_STDIN_TERMINAL) {
         return false;
     }
 
@@ -13823,12 +15952,9 @@ bool cbm_cli_args_from_stdin_allowed(const char *tool_name, bool stdin_is_tty) {
      * parent must call child.stdin.end() explicitly, which almost nobody does
      * for a command they are not writing to. fd 0 then stays open with no
      * writer and the read never returns; the reporter's shell script was still
-     * parked in fread(0) fourteen minutes later. For a tool whose input_schema
-     * declares no properties (list_projects) stdin cannot carry anything the
-     * tool would accept, so that read is pure deadlock with nothing to gain:
-     * never start it, and let the caller fall through to `{}` exactly as an
-     * interactive run already did. Tools that DO declare properties keep the
-     * documented `echo '<json>' | cli <tool>` channel untouched. */
+     * parked in fread(0) fourteen minutes later. A call that is complete
+     * without arguments must therefore never wait on such a stream: see
+     * cli_stdin_allowed_for_schema for which schemas that covers. */
     const char *schema_str = cbm_mcp_tool_input_schema(tool_name);
     if (!schema_str) {
         /* Unknown tool: dispatch rejects it by name and no stdin content can
@@ -13836,35 +15962,50 @@ bool cbm_cli_args_from_stdin_allowed(const char *tool_name, bool stdin_is_tty) {
         return false;
     }
 
-    return cli_stdin_allowed_for_schema(schema_str);
+    return cli_stdin_allowed_for_schema(schema_str, stdin_kind);
 }
 
-/* Schema→decision core of the stdin gate, split out so the zero-argument
- * branch stays TESTED even when no shipped tool is zero-argument anymore:
- * #1181 gave list_projects pagination parameters, retiring the last
- * empty-properties schema, and the #1359 regression tests had leaned on it
- * as their live example. The product contract is unchanged — a schema that
- * declares no properties means stdin has nothing to carry and the read is
- * pure deadlock; the tests now exercise this path directly. */
-static bool cli_stdin_allowed_for_schema(const char *schema_str) {
+/* Schema→decision core of the stdin gate, split out so every schema shape
+ * stays TESTED whatever the shipped tool table holds.
+ *   no properties   -> never: stdin cannot carry anything the tool accepts.
+ *   optional only   -> a regular file only. The bare call is already complete
+ *                      with `{}`, so blocking on a stream for optional extras
+ *                      is the #1359 deadlock again — #1181 gave list_projects
+ *                      paging properties and re-opened exactly that hang for
+ *                      every caller that leaves an inherited pipe open (ssh,
+ *                      Node spawn). A `< args.json` file always reaches EOF.
+ *   any required    -> file or stream: the bare call cannot succeed anyway, so
+ *                      the documented `echo '<json>' | cli <tool>` channel is
+ *                      the only way this invocation can carry its arguments. */
+static bool cli_stdin_allowed_for_schema(const char *schema_str, cbm_cli_stdin_kind_t stdin_kind) {
+    if (stdin_kind == CBM_CLI_STDIN_TERMINAL) {
+        return false;
+    }
     yyjson_doc *schema_doc = yyjson_read(schema_str, strlen(schema_str), 0);
     if (!schema_doc) {
         /* The schemas are compile-time constants, so a parse failure means a
          * malformed literal rather than caller input. Keep the documented stdin
          * channel rather than silently narrowing it on a schema we could not
-         * read — the gate must only ever fire on positive evidence that the
-         * tool takes no arguments. */
+         * read — the gate must only ever fire on positive evidence about the
+         * tool's arguments. */
         return true;
     }
-    yyjson_val *props = yyjson_obj_get(yyjson_doc_get_root(schema_doc), "properties");
+    yyjson_val *root = yyjson_doc_get_root(schema_doc);
+    yyjson_val *props = yyjson_obj_get(root, "properties");
+    yyjson_val *required = yyjson_obj_get(root, "required");
     bool accepts_arguments = props && yyjson_is_obj(props) && yyjson_obj_size(props) > 0;
+    bool requires_arguments = required && yyjson_is_arr(required) && yyjson_arr_size(required) > 0;
     yyjson_doc_free(schema_doc);
-    return accepts_arguments;
+    if (!accepts_arguments) {
+        return false;
+    }
+    return requires_arguments || stdin_kind == CBM_CLI_STDIN_FILE;
 }
 
 #ifdef CBM_CLI_ENABLE_TEST_API
-bool cbm_cli_stdin_allowed_for_schema_for_test(const char *schema_str) {
-    return cli_stdin_allowed_for_schema(schema_str);
+bool cbm_cli_stdin_allowed_for_schema_for_test(const char *schema_str,
+                                               cbm_cli_stdin_kind_t stdin_kind) {
+    return cli_stdin_allowed_for_schema(schema_str, stdin_kind);
 }
 #endif
 

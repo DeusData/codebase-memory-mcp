@@ -162,7 +162,7 @@ TEST(agent_clients_registry_is_stable_and_callback_driven) {
         "qoder",     "kimi",        "gitlab-duo",    "rovo-dev", "amp",      "devin",
         "tabnine",   "continue",    "visual-studio", "trae",     "roo-code", "amazon-q",
         "codebuddy", "ibm-bob-ide", "ibm-bob-shell", "pochi",    "pi",       "sourcegraph-cody",
-        "omp",
+        "omp",       "agentty",     "minimax-code",  "rovo",
     };
     static const uint32_t expected_capabilities[] = {
         CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_SKILL | CBM_AGENT_CAP_AGENT | CBM_AGENT_CAP_HOOK,
@@ -184,6 +184,9 @@ TEST(agent_clients_registry_is_stable_and_callback_driven) {
         CBM_AGENT_CAP_INSTRUCTIONS | CBM_AGENT_CAP_SKILL,
         CBM_AGENT_CAP_MCP,
         CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_SKILL | CBM_AGENT_CAP_AGENT,
+        CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_SKILL,
+        CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_INSTRUCTIONS | CBM_AGENT_CAP_SKILL,
+        CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_INSTRUCTIONS | CBM_AGENT_CAP_SKILL | CBM_AGENT_CAP_AGENT,
     };
     ASSERT_EQ(cbm_agent_client_count(), CBM_AGENT_CLIENT_COUNT);
     ASSERT_EQ(CBM_AGENT_CLIENT_COUNT, sizeof(expected) / sizeof(expected[0]));
@@ -469,6 +472,77 @@ TEST(agent_clients_rovo_compatibility_prefers_existing_documented_filename) {
     ASSERT_EQ(
         cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_ROVO_DEV, &options, path, sizeof(path)), 0);
     ASSERT_STR_EQ(path, "/home/tester/.rovodev/mcp.json");
+    PASS();
+}
+
+/* Rovo CLI replaces Rovo Dev CLI. It reads ~/.rovo/mcp.json and never the
+ * ~/.rovodev files, so each client is detected and resolved on its own root. */
+TEST(agent_clients_rovo_cli_uses_rovo_home) {
+    const cbm_agent_client_profile_t *rovo = cbm_agent_client_by_stable_id("rovo");
+    ASSERT_NOT_NULL(rovo);
+    ASSERT_STR_EQ(rovo->display_name, "Rovo CLI");
+    ASSERT_STR_EQ(rovo->detection_command, "rovo");
+    agent_probe_t probe = {.paths = {"/home/tester/.rovodev", "/home/tester/.rovodev/mcp.json"},
+                           .path_count = 2U};
+    cbm_agent_client_resolve_options_t options = agent_options(&probe);
+    char path[512];
+    ASSERT_EQ(cbm_agent_client_resolve_path(rovo->id, &options, path, sizeof(path)), 0);
+    ASSERT_STR_EQ(path, "/home/tester/.rovo/mcp.json");
+    ASSERT(!cbm_agent_client_detect(rovo->id, &options));
+    ASSERT(cbm_agent_client_detect(CBM_AGENT_CLIENT_ROVO_DEV, &options));
+
+    probe.paths[0] = "/home/tester/.rovo";
+    probe.path_count = 1U;
+    ASSERT(cbm_agent_client_detect(rovo->id, &options));
+    ASSERT(!cbm_agent_client_detect(CBM_AGENT_CLIENT_ROVO_DEV, &options));
+
+    probe.path_count = 0U;
+    probe.commands[probe.command_count++] = "rovo";
+    ASSERT(cbm_agent_client_detect(rovo->id, &options));
+    ASSERT(!cbm_agent_client_detect(CBM_AGENT_CLIENT_ROVO_DEV, &options));
+    PASS();
+}
+
+TEST(agent_clients_rovo_cli_override_stays_inside_rovo_home) {
+    const cbm_agent_client_profile_t *rovo = cbm_agent_client_by_stable_id("rovo");
+    ASSERT_NOT_NULL(rovo);
+    char *dir = th_mktempdir("cbm_agent_clients_rovo_cli");
+    ASSERT_NOT_NULL(dir);
+    char config[1024];
+    char custom[1024];
+    char tilde_expected[1024];
+    char rovodev_mcp[1024];
+    ASSERT(snprintf(config, sizeof(config), "%s/.rovo/config.yml", dir) > 0);
+    ASSERT(snprintf(custom, sizeof(custom), "%s/.rovo/custom/mcp.json", dir) > 0);
+    ASSERT(snprintf(tilde_expected, sizeof(tilde_expected), "%s/.rovo/tilde.json", dir) > 0);
+    ASSERT(snprintf(rovodev_mcp, sizeof(rovodev_mcp), "%s/.rovodev/mcp.json", dir) > 0);
+    agent_probe_t probe = {.paths = {config}, .path_count = 1U};
+    cbm_agent_client_resolve_options_t options = agent_options(&probe);
+    options.home_dir = dir;
+#ifdef _WIN32
+    options.is_windows = true;
+#endif
+    char path[1024];
+
+    ASSERT_EQ(agent_write_rovo_override(config, custom), 0);
+    ASSERT_EQ(cbm_agent_client_resolve_path(rovo->id, &options, path, sizeof(path)), 0);
+    ASSERT_STR_EQ(path, custom);
+    /* ~/.rovo/config.yml does not redirect Rovo Dev CLI. */
+    ASSERT_EQ(
+        cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_ROVO_DEV, &options, path, sizeof(path)), 0);
+    ASSERT_STR_EQ(path, rovodev_mcp);
+
+    ASSERT_EQ(agent_write_rovo_override(config, "~/.rovo/tilde.json"), 0);
+    ASSERT_EQ(cbm_agent_client_resolve_path(rovo->id, &options, path, sizeof(path)), 0);
+    ASSERT_STR_EQ(path, tilde_expected);
+
+    /* An override outside ~/.rovo, including the old ~/.rovodev root, fails
+     * closed exactly like the Rovo Dev CLI override. */
+    ASSERT_EQ(agent_write_rovo_override(config, rovodev_mcp), 0);
+    char resolved[1024] = "untouched-on-rejection";
+    ASSERT_EQ(cbm_agent_client_resolve_path(rovo->id, &options, resolved, sizeof(resolved)), -1);
+    ASSERT_STR_EQ(resolved, "untouched-on-rejection");
+    th_cleanup(dir);
     PASS();
 }
 
@@ -1053,6 +1127,23 @@ TEST(agent_clients_deep_same_name_json_fails_closed_byte_identically) {
     PASS();
 }
 
+/* Uninstall reports CBM_AGENT_EDIT_NOT_APPLICABLE as "no managed entry to
+ * remove" (#2099), so only a MISSING Continue config may return it. One that
+ * exists but cannot be read is an error and must keep failing the uninstall. */
+TEST(agent_clients_continue_unreadable_config_is_an_error) {
+    char *dir = th_mktempdir("cbm_agent_clients_continue_unreadable");
+    ASSERT_NOT_NULL(dir);
+    char missing[1024];
+    ASSERT(snprintf(missing, sizeof(missing), "%s/absent.yaml", dir) > 0);
+    ASSERT_EQ(cbm_agent_client_remove_mcp(CBM_AGENT_CLIENT_CONTINUE, missing, "/opt/cbm"),
+              CBM_AGENT_EDIT_NOT_APPLICABLE);
+    /* The temp directory stands in for a config path that is not a regular file. */
+    ASSERT_EQ(cbm_agent_client_remove_mcp(CBM_AGENT_CLIENT_CONTINUE, dir, "/opt/cbm"),
+              CBM_AGENT_EDIT_ERROR);
+    th_cleanup(dir);
+    PASS();
+}
+
 TEST(agent_clients_continue_uses_owned_yaml_sequence_item) {
     const char *initial = "name: Local\nmcpServers:\n  - name: other\n    command: other\n";
     char *dir = NULL;
@@ -1177,6 +1268,10 @@ TEST(client_adapter_pi_emits_parameters_and_execute) {
     /* TypeBox parameters schema is embedded with Type.Object syntax. */
     ASSERT_NOT_NULL(strstr(js, "Type.Object("));
     ASSERT_NOT_NULL(strstr(js, "Type.String("));
+    /* #2787: String enums must use Type.String({ enum: [...] }) without anyOf/const */
+    ASSERT_NOT_NULL(strstr(js, "Type.String({ enum: ["));
+    ASSERT_NULL(strstr(js, "Type.Union([Type.Literal"));
+    ASSERT_NULL(strstr(js, "Type.Literal("));
     /* A numeric registry property must remain numeric in the generated schema. */
     ASSERT_NOT_NULL(strstr(js, "depth: Type.Optional(Type.Integer("));
     /* TypeBox import should be present. */
@@ -1240,6 +1335,23 @@ TEST(client_adapter_pi_wraps_result_and_honors_abort) {
         strstr(js, "[{ type: 'text', text: JSON.stringify(result ?? null, null, 2) }]"));
     ASSERT_NOT_NULL(strstr(js, "signal?.addEventListener('abort', onAbort, { once: true })"));
     ASSERT_NOT_NULL(strstr(js, "if (!child.killed) child.kill();"));
+    free(js);
+    PASS();
+}
+
+/* #2787: Pi extension must emit string enums as Type.String({ enum: [...] })
+ * rather than Type.Union([Type.Literal(...)]) which TypeBox serializes as
+ * anyOf/const, breaking Gemini / Antigravity function declaration validation. */
+TEST(client_adapter_pi_emits_string_enum_issue2787) {
+    char *js = cbm_client_adapter_pi("/usr/local/bin/codebase-memory-mcp");
+    ASSERT_NOT_NULL(js);
+    ASSERT_NULL(strstr(js, "Type.Union([Type.Literal"));
+    ASSERT_NULL(strstr(js, "Type.Literal("));
+    ASSERT_NOT_NULL(strstr(js, "Type.String({ enum: ["));
+    ASSERT_NOT_NULL(strstr(js, "'full'"));
+    ASSERT_NOT_NULL(strstr(js, "'moderate'"));
+    ASSERT_NOT_NULL(strstr(js, "'fast'"));
+    ASSERT_NOT_NULL(strstr(js, "'cross-repo-intelligence'"));
     free(js);
     PASS();
 }
@@ -1321,6 +1433,140 @@ TEST(client_adapter_opencode_covers_lifecycle_read_and_compaction) {
     PASS();
 }
 
+/* #2077/#2089/#2204: the two OpenCode runtimes read different entries of the
+ * default export. 1.18.x dispatches the hooks returned by `server(ctx)`; 2.x
+ * ignores `server` and calls `setup(ctx)`, whose context provides the tool hook
+ * domain. The registration fails open, and the server() tool hook yields once
+ * it is registered. OpenCode 2 adds no note to a compaction (pinned by the
+ * compaction test below). */
+TEST(client_adapter_opencode_exports_the_v2_default_definition_issue2077) {
+    char *js = cbm_client_adapter_opencode("/usr/local/bin/codebase-memory-mcp");
+    ASSERT_NOT_NULL(js);
+    ASSERT_NOT_NULL(strstr(js, "export default {"));
+    ASSERT_NOT_NULL(strstr(js, "id: 'codebase-memory-augment'"));
+    /* OpenCode 1.18.x server runtime. */
+    ASSERT_NOT_NULL(strstr(js, "server: async (ctx) => {"));
+    /* OpenCode 2 registers through the setup context; the domains exist on
+     * 2.x, so setup is no longer the empty placeholder #2089 pinned. */
+    ASSERT_NOT_NULL(strstr(js, "async setup(ctx) {"));
+    ASSERT_NOT_NULL(strstr(js, "ctx.tool.hook('execute.after'"));
+    /* content is the surface the model reads; prefer it over output, and never
+     * synthesize content that would hide the tool's own result. */
+    const char *content_first = strstr(js, "if (typeof result.content === 'string') {");
+    const char *output_fallback = strstr(js, "if (typeof result.output === 'string') {");
+    ASSERT_NOT_NULL(content_first);
+    ASSERT_NOT_NULL(output_fallback);
+    ASSERT_TRUE(content_first < output_fallback);
+    ASSERT_NULL(strstr(js, "if (result.content === undefined)"));
+    /* The V2 hooks read the session id with optional chaining (fail open). */
+    ASSERT_NOT_NULL(strstr(js, "event?.sessionID"));
+    /* The plugin instance's location is not the session's location in a
+     * multi-project server: resolve each session's directory. */
+    ASSERT_NOT_NULL(strstr(js, "const dir = await dirFor("));
+    ASSERT_NOT_NULL(strstr(js, "ctx.session.get({ sessionID })"));
+    ASSERT_NOT_NULL(strstr(js, "dirs.has(sessionID)"));
+    ASSERT_NOT_NULL(strstr(js, "if (!dir) return;"));
+    /* No fallback to the plugin instance's location: that is not the session's
+     * location in a multi-project server. */
+    ASSERT_NULL(strstr(js, "ctx?.location?.directory"));
+    ASSERT_NULL(strstr(js, "pendingReinject"));
+    /* The registration fails open; the server() tool hook yields once it is in. */
+    ASSERT_NOT_NULL(strstr(js, "toolHooksRegistered = true;"));
+    ASSERT_NOT_NULL(strstr(js, "if (toolHooksRegistered) return;"));
+    ASSERT_NOT_NULL(strstr(js, "catch {"));
+    ASSERT_NOT_NULL(strstr(js, "event.result = appendResult(event.result, extra);"));
+    /* The empty setup placeholder and the old named export must both be gone. */
+    ASSERT_NULL(strstr(js, "setup() {}"));
+    ASSERT_NULL(strstr(js, "export const CodebaseMemory"));
+    free(js);
+    PASS();
+}
+
+/* #2204: OpenCode 2 gets no note after compaction until a compaction channel has
+ * run on a real 2.x host. A plain object pushed into `event.messages` would be
+ * rejected, if at all, inside OpenCode's own compaction, where the plugin's
+ * try/catch cannot reach it, so an untested channel could break compaction for
+ * every OpenCode 2 user. The note must not reach the system prompt either: not
+ * through `event.system`, and not through a session instruction entry. The
+ * 1.18.x server() path keeps its documented compaction surface. */
+TEST(client_adapter_opencode_v2_adds_no_note_to_the_compaction) {
+    char *js = cbm_client_adapter_opencode("/usr/local/bin/codebase-memory-mcp");
+    ASSERT_NOT_NULL(js);
+    ASSERT_NULL(strstr(js, "ctx.session.hook("));
+    ASSERT_NULL(strstr(js, "event.messages"));
+    ASSERT_NULL(strstr(js, "sessionHooksRegistered"));
+    ASSERT_NULL(strstr(js, ".system"));
+    ASSERT_NULL(strstr(js, "instructions"));
+    ASSERT_NULL(strstr(js, "entry.put"));
+    ASSERT_NOT_NULL(strstr(js, "'experimental.session.compacting'"));
+    free(js);
+    PASS();
+}
+
+/* #2204: Tool.Result allows `content: []`. appendResult adds a text part to a
+ * parts array only when the array already holds a part; an empty array falls
+ * through to the string `output` (or the unchanged result), so the note never
+ * becomes the whole content of a tool result. */
+TEST(client_adapter_opencode_v2_append_result_never_creates_note_only_content) {
+    char *js = cbm_client_adapter_opencode("/usr/local/bin/codebase-memory-mcp");
+    ASSERT_NOT_NULL(js);
+    const char *parts =
+        strstr(js, "if (Array.isArray(result.content) && result.content.length > 0) {");
+    const char *add_part = strstr(js, "content.push({ type: 'text', text: extra });");
+    const char *output_fallback = strstr(js, "if (typeof result.output === 'string') {");
+    ASSERT_NOT_NULL(parts);
+    ASSERT_NOT_NULL(add_part);
+    ASSERT_NOT_NULL(output_fallback);
+    /* The only part-adding push sits inside the non-empty branch; the string
+     * output fallback, where `content: []` lands, comes after it. */
+    ASSERT_TRUE(parts < add_part);
+    ASSERT_TRUE(add_part < output_fallback);
+    ASSERT_NULL(strstr(add_part + 1, "content.push("));
+    /* No unguarded array branch is left. */
+    ASSERT_NULL(strstr(js, "if (Array.isArray(result.content)) {"));
+    free(js);
+    PASS();
+}
+
+/* augment() is awaited inline inside 'tool.execute.after', so a hook-augment
+ * that never exits would stall every grep/glob/read completion in the host
+ * session until the agent is restarted. The generated plugin must bound the
+ * wait: SIGKILL the child after AUGMENT_TIMEOUT_MS and resolve with '' (fail
+ * open). The promise keeps the first resolution, so the kill-triggered
+ * 'close' event arriving late cannot smuggle in partial output. Stream
+ * errors fire on child.stdin, not the child — the emitted listener and the
+ * guarded end() keep a failed write (EPIPE, ENOENT) from crashing the host
+ * as an unhandled 'error' event (reproduced under Bun 1.4 with a >64KB
+ * payload and a non-reading child). */
+TEST(client_adapter_opencode_bounds_a_hung_hook_augment_child) {
+    char *js = cbm_client_adapter_opencode("/usr/local/bin/codebase-memory-mcp");
+    ASSERT_NOT_NULL(js);
+    ASSERT_NOT_NULL(strstr(js, "const AUGMENT_TIMEOUT_MS = 10000;"));
+    ASSERT_NOT_NULL(strstr(js, "const timer = setTimeout("));
+    ASSERT_NOT_NULL(strstr(js, "child.kill('SIGKILL');"));
+    /* error and close must both stop the timer once they own the outcome. */
+    ASSERT_NOT_NULL(strstr(js, "clearTimeout(timer);"));
+    /* stream-level failures must not escape as unhandled 'error' events. */
+    ASSERT_NOT_NULL(strstr(js, "child.stdin.on('error', () => {});"));
+    free(js);
+    PASS();
+}
+
+/* #3327: GUI hosts on Windows have no attached console, so child_process.spawn
+ * allocates a visible console window on every call unless windowsHide is set. */
+TEST(client_adapter_hides_windows_console_on_spawn_issue3327) {
+    char *oc = cbm_client_adapter_opencode("C:\\bin\\codebase-memory-mcp.exe");
+    ASSERT_NOT_NULL(oc);
+    ASSERT_NOT_NULL(strstr(oc, "windowsHide: true"));
+    free(oc);
+
+    char *pi = cbm_client_adapter_pi("C:\\bin\\codebase-memory-mcp.exe");
+    ASSERT_NOT_NULL(pi);
+    ASSERT_NOT_NULL(strstr(pi, "windowsHide: true"));
+    free(pi);
+    PASS();
+}
+
 /* Empty/NULL inputs must not produce a module at all. */
 TEST(client_adapter_rejects_missing_binary_path) {
     ASSERT_NULL(cbm_client_adapter_pi(NULL));
@@ -1338,6 +1584,8 @@ SUITE(agent_clients) {
     RUN_TEST(agent_clients_rovo_override_rejects_relative_and_traversal_paths);
     RUN_TEST(agent_clients_rovo_override_rejects_absolute_paths_outside_user_root);
     RUN_TEST(agent_clients_rovo_compatibility_prefers_existing_documented_filename);
+    RUN_TEST(agent_clients_rovo_cli_uses_rovo_home);
+    RUN_TEST(agent_clients_rovo_cli_override_stays_inside_rovo_home);
     RUN_TEST(agent_clients_detection_avoids_generic_binary_false_positives);
     RUN_TEST(agent_clients_visual_studio_cleanup_survives_missing_command);
     RUN_TEST(agent_clients_detect_installed_client_directories_before_mcp_exists);
@@ -1357,6 +1605,7 @@ SUITE(agent_clients) {
     RUN_TEST(agent_clients_registry_callbacks_apply_the_selected_schema);
     RUN_TEST(agent_clients_malformed_json_fails_byte_identically);
     RUN_TEST(agent_clients_deep_same_name_json_fails_closed_byte_identically);
+    RUN_TEST(agent_clients_continue_unreadable_config_is_an_error);
     RUN_TEST(agent_clients_continue_uses_owned_yaml_sequence_item);
     RUN_TEST(agent_clients_continue_refuses_foreign_same_name_and_nonsequence_section);
     RUN_TEST(client_adapter_pi_registers_every_registry_tool);
@@ -1364,8 +1613,14 @@ SUITE(agent_clients) {
     RUN_TEST(client_adapter_pi_emits_parameters_and_execute);
     RUN_TEST(client_adapter_pi_sends_arguments_over_stdin_issue1834);
     RUN_TEST(client_adapter_pi_wraps_result_and_honors_abort);
+    RUN_TEST(client_adapter_pi_emits_string_enum_issue2787);
     RUN_TEST(client_adapter_escapes_windows_paths_and_quotes);
     RUN_TEST(client_adapter_opencode_sends_the_required_hook_event);
     RUN_TEST(client_adapter_opencode_covers_lifecycle_read_and_compaction);
+    RUN_TEST(client_adapter_opencode_exports_the_v2_default_definition_issue2077);
+    RUN_TEST(client_adapter_opencode_v2_adds_no_note_to_the_compaction);
+    RUN_TEST(client_adapter_opencode_v2_append_result_never_creates_note_only_content);
+    RUN_TEST(client_adapter_opencode_bounds_a_hung_hook_augment_child);
+    RUN_TEST(client_adapter_hides_windows_console_on_spawn_issue3327);
     RUN_TEST(client_adapter_rejects_missing_binary_path);
 }

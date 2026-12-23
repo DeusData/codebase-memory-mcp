@@ -41,7 +41,9 @@ jobs:
             goarch: arm64
             cc: gcc
             cxx: g++
-          - os: macos-14
+          # The macOS minimum (14.0) is pinned in Makefile.cbm, not inherited
+          # from this runner's SDK, so both darwin binaries still start on macOS 14.
+          - os: macos-15
             goos: darwin
             goarch: arm64
             cc: cc
@@ -64,9 +66,10 @@ jobs:
 
       - name: Install deps (Ubuntu)
         if: startsWith(matrix.os, 'ubuntu')
-        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
+        timeout-minutes: 10
+        run: bash scripts/ci/apt-sources-guard.sh || exit 100; APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -105,7 +108,7 @@ jobs:
             release-candidates/${{ matrix.goos }}-${{ matrix.goarch }}/unstripped/*
             release-candidates/${{ matrix.goos }}-${{ matrix.goarch }}/THIRD_PARTY_NOTICES.md
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-candidates-${{ matrix.goos }}-${{ matrix.goarch }}
           path: release-candidates/${{ matrix.goos }}-${{ matrix.goarch }}
@@ -117,7 +120,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
           msystem: CLANG64
           path-type: inherit
@@ -128,8 +131,11 @@ jobs:
             python
             unzip
             zip
+      - name: Pin the CLANG64 toolchain (LLVM 22.1.8, mingw-w64 r426)
+        shell: msys2 {0}
+        run: scripts/ci/msys2-pin-clang64-toolchain.sh
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -163,7 +169,7 @@ jobs:
             release-candidates/windows-amd64/unstripped/*
             release-candidates/windows-amd64/THIRD_PARTY_NOTICES.md
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-candidates-windows-amd64
           path: release-candidates/windows-amd64
@@ -179,7 +185,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
-      - uses: msys2/setup-msys2@66cd2cce69caa17b53920067426061ca1de3a884 # v2
+      - uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2
         with:
           msystem: CLANGARM64
           path-type: inherit
@@ -191,7 +197,7 @@ jobs:
             unzip
             zip
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -225,7 +231,7 @@ jobs:
             release-candidates/windows-arm64/unstripped/*
             release-candidates/windows-arm64/THIRD_PARTY_NOTICES.md
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-candidates-windows-arm64
           path: release-candidates/windows-arm64
@@ -248,9 +254,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Install deps
-        run: sudo apt-get update && sudo apt-get install -y zlib1g-dev
+        timeout-minutes: 10
+        run: bash scripts/ci/apt-sources-guard.sh || exit 100; APT_RETRIES=3; [ -f /etc/apt/apt-mirrors.txt ] && APT_RETRIES=0; sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 --error-on=any update && sudo apt-get -o Acquire::Retries=$APT_RETRIES -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 install -y zlib1g-dev
 
-      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22"
 
@@ -288,17 +295,21 @@ jobs:
             release-candidates/linux-${{ matrix.arch }}-portable/unstripped/*
             release-candidates/linux-${{ matrix.arch }}-portable/THIRD_PARTY_NOTICES.md
 
-      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-candidates-linux-${{ matrix.arch }}-portable
           path: release-candidates/linux-${{ matrix.arch }}-portable
           if-no-files-found: error
 
   # One blocking join owns the security-sensitive transition from candidates
-  # to public artifacts. Each target tuple contributes exactly three behavior-
-  # equivalent candidates (unstripped/debug-stripped/stripped); the selector may
-  # only choose within that tuple. A hard result on ANY sibling blocks
-  # the all-target release rather than selecting around a real detection.
+  # to public artifacts. Each target tuple contributes its platform's fixed set
+  # of behavior-equivalent candidates (Linux unstripped/debug-stripped/stripped,
+  # macOS adds locals-stripped, Windows debug-stripped/stripped: 24 in all); the
+  # selector may only choose within that tuple. A hard result on ANY sibling blocks the
+  # all-target release rather than selecting around a real detection - with
+  # ONE exception (policy cbm-vt-candidate-selection-v2, SECURITY.md): a single
+  # "isolated" candidate, flagged by one non-Microsoft engine that judged every
+  # sibling form clean on the same definitions, is never shipped and disclosed.
   select-package:
     needs: [build-unix, build-windows, build-windows-arm64, build-linux-portable]
     runs-on: ubuntu-latest
@@ -313,7 +324,7 @@ jobs:
           persist-credentials: false
 
       - name: Download all native candidate pairs
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: release-candidates-*
           path: ${{ runner.temp }}/release-candidate-artifacts
@@ -341,8 +352,9 @@ jobs:
           request_rate: 4
 
       # The established gate tolerates only one Microsoft malicious label
-      # ending !ml and rejects every other malicious/suspicious combination.
-      # Every candidate still must complete with the minimum engine coverage.
+      # ending !ml and rejects every other malicious/suspicious combination,
+      # except the one isolated-sibling candidate this stage alone opts into
+      # (VT_ISOLATED_SIBLING_CANDIDATES; the archive surface scan stays strict).
       - name: Wait for complete VirusTotal candidate results
         if: ${{ inputs.scan_candidates }}
         env:
@@ -351,6 +363,7 @@ jobs:
           VT_EXPECTED_SCAN_SET: release-candidate-scan/scan-set.tsv
           VT_ASSOCIATIONS: release-candidate-scan/associations.tsv
           VT_RESULTS_PATH: release-candidate-scan/vt-results.tsv
+          VT_ISOLATED_SIBLING_CANDIDATES: release-candidate-scan/candidates.tsv
           VT_POLL_TIMEOUT_SECONDS: 14400
           MIN_ENGINES: 50
         run: scripts/ci/check-virustotal.sh
@@ -442,7 +455,7 @@ jobs:
 
       - name: Preserve candidate selection evidence
         if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: release-selection-evidence
           path: selection-evidence
@@ -451,56 +464,56 @@ jobs:
       # Keep the established artifact names so the reusable smoke workflow and
       # all callers consume only the selected, byte-verified containers.
       - name: Upload linux-amd64 containers
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-linux-amd64
           path: release-containers/linux-amd64/*
           if-no-files-found: error
 
       - name: Upload linux-arm64 containers
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-linux-arm64
           path: release-containers/linux-arm64/*
           if-no-files-found: error
 
       - name: Upload linux-amd64-portable containers
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-linux-amd64-portable
           path: release-containers/linux-amd64-portable/*
           if-no-files-found: error
 
       - name: Upload linux-arm64-portable containers
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-linux-arm64-portable
           path: release-containers/linux-arm64-portable/*
           if-no-files-found: error
 
       - name: Upload darwin-amd64 containers
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-darwin-amd64
           path: release-containers/darwin-amd64/*
           if-no-files-found: error
 
       - name: Upload darwin-arm64 containers
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-darwin-arm64
           path: release-containers/darwin-arm64/*
           if-no-files-found: error
 
       - name: Upload windows-amd64 containers
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-windows-amd64
           path: release-containers/windows-amd64/*
           if-no-files-found: error
 
       - name: Upload windows-arm64 containers
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: binaries-windows-arm64
           path: release-containers/windows-arm64/*

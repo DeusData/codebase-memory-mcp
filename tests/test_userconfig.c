@@ -39,7 +39,7 @@ TEST(userconfig_project_basic) {
     char proj[512];
     snprintf(proj, sizeof(proj), "%s/.codebase-memory.json", dir);
     ASSERT_EQ(
-        write_json(proj, "{\"extra_extensions\":{\".blade.php\":\"php\",\".mjs\":\"javascript\"}}"),
+        write_json(proj, "{\"extra_extensions\":{\".blade.php\":\"php\",\".mjs\":\"javascript\",\".html\":\"jinja2\"}}"),
         0);
 
     cbm_userconfig_t *cfg = cbm_userconfig_load(dir);
@@ -47,7 +47,68 @@ TEST(userconfig_project_basic) {
 
     ASSERT_EQ(cbm_userconfig_lookup(cfg, ".blade.php"), CBM_LANG_PHP);
     ASSERT_EQ(cbm_userconfig_lookup(cfg, ".mjs"), CBM_LANG_JAVASCRIPT);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".html"), CBM_LANG_JINJA2);
     ASSERT_EQ(cbm_userconfig_lookup(cfg, ".go"), CBM_LANG_COUNT); /* not in user config */
+
+    cbm_userconfig_free(cfg);
+    remove(proj);
+    PASS();
+}
+
+/* `vb` and `visualbasic` name VB.NET (VB6 keeps its own name), as do the
+ * language's own spellings; names match regardless of case. */
+TEST(userconfig_visualbasic_aliases) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s/uctest_vb_aliases", cbm_tmpdir());
+    cbm_mkdir_p(dir, 0755);
+
+    char proj[512];
+    snprintf(proj, sizeof(proj), "%s/.codebase-memory.json", dir);
+    ASSERT_EQ(write_json(proj, "{\"extra_extensions\":{\".vbx1\":\"vb\",\".vbx2\":\"visualbasic\","
+                               "\".vbx3\":\"VB.NET\",\".vbx4\":\"vbnet\"}}"),
+              0);
+
+    cbm_userconfig_t *cfg = cbm_userconfig_load(dir);
+    ASSERT_NOT_NULL(cfg);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx1"), CBM_LANG_VISUALBASIC);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx2"), CBM_LANG_VISUALBASIC);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx3"), CBM_LANG_VISUALBASIC);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".vbx4"), CBM_LANG_VISUALBASIC);
+
+    cbm_userconfig_free(cfg);
+    remove(proj);
+    PASS();
+}
+
+/* `vb6` and `vba` name Visual Basic 6 / VBA. An extension a user maps to it,
+ * .bas included, keeps it without the header markers the built-in
+ * .bas/.ctl/.dsr/.pag names need: the mapping is the evidence. */
+TEST(userconfig_vb6_aliases) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s/uctest_vb6_aliases", cbm_tmpdir());
+    cbm_mkdir_p(dir, 0755);
+
+    char proj[512];
+    snprintf(proj, sizeof(proj), "%s/.codebase-memory.json", dir);
+    ASSERT_EQ(write_json(proj, "{\"extra_extensions\":{\".v6a\":\"vb6\",\".v6b\":\"VBA\","
+                               "\".bas\":\"vba\"}}"),
+              0);
+
+    cbm_userconfig_t *cfg = cbm_userconfig_load(dir);
+    ASSERT_NOT_NULL(cfg);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".v6a"), CBM_LANG_VB6);
+    ASSERT_EQ(cbm_userconfig_lookup(cfg, ".v6b"), CBM_LANG_VB6);
+    static const char body[] = "Public Sub Go()\nEnd Sub\n";
+    ASSERT_EQ(cbm_language_classify_with(cfg, "Tools.v6a", (const unsigned char *)body,
+                                         sizeof(body) - 1, false, true),
+              CBM_LANG_VB6);
+    ASSERT_EQ(cbm_language_classify_with(cfg, "Plain.bas", (const unsigned char *)body,
+                                         sizeof(body) - 1, false, true),
+              CBM_LANG_VB6);
+    /* without the mapping the same file names no VB6 evidence */
+    ASSERT_EQ(cbm_language_classify_with(NULL, "Plain.bas", (const unsigned char *)body,
+                                         sizeof(body) - 1, false, true),
+              CBM_LANG_COUNT);
 
     cbm_userconfig_free(cfg);
     remove(proj);
@@ -220,10 +281,193 @@ TEST(userconfig_free_null) {
     PASS();
 }
 
+/* One-read project config evidence for declaration/index consumers. */
+typedef struct {
+    char dir[1024];
+    char path[1280];
+} source_fixture_t;
+
+static bool source_fixture(source_fixture_t *f) {
+    int n = snprintf(f->dir, sizeof(f->dir), "%s/uc_source_XXXXXX", cbm_tmpdir());
+    if (n < 0 || (size_t)n >= sizeof(f->dir) || !cbm_mkdtemp(f->dir))
+        return false;
+    n = snprintf(f->path, sizeof(f->path), "%s/.codebase-memory.json", f->dir);
+    return n > 0 && (size_t)n < sizeof(f->path);
+}
+
+static int source_write(const char *path, const char *bytes) {
+    FILE *file = cbm_fopen(path, "wb");
+    if (!file) return -1;
+    size_t len = strlen(bytes);
+    bool ok = fwrite(bytes, 1, len, file) == len;
+    if (fclose(file) != 0) ok = false;
+    return ok ? 0 : -1;
+}
+
+static void source_fixture_close(source_fixture_t *f) {
+    (void)remove(f->path);
+    (void)cbm_rmdir(f->path);
+    (void)cbm_rmdir(f->dir);
+}
+
+TEST(userconfig_source_owned_and_shared) {
+    source_fixture_t f;
+    ASSERT(source_fixture(&f));
+    const char before[] = " {\"extra_extensions\":{\".snap\":\"c\"}} \n";
+    const char after[] = " {\"extra_extensions\":{\".snap\":\"r\"}} \n";
+    ASSERT_EQ(source_write(f.path, before), 0);
+    cbm_userconfig_t *legacy = cbm_userconfig_load(f.dir);
+    cbm_userconfig_t *first = cbm_userconfig_load_with_source(f.dir);
+    ASSERT_EQ(source_write(f.path, after), 0);
+    cbm_userconfig_t *second = cbm_userconfig_load_with_source(f.dir);
+    const char *bytes = NULL;
+    size_t len = 0;
+    bool captured = cbm_userconfig_project_source(first, &bytes, &len) ==
+                        CBM_USERCONFIG_SOURCE_PRESENT &&
+                    bytes && len == sizeof(before) - 1 && memcmp(bytes, before, len) == 0;
+    bool shared = legacy && first &&
+                  cbm_userconfig_lookup(legacy, ".snap") == CBM_LANG_C &&
+                  cbm_userconfig_lookup(first, ".snap") == CBM_LANG_C &&
+                  strcmp(legacy->project_source_sha256, first->project_source_sha256) == 0;
+    const char *new_bytes = NULL;
+    size_t new_len = 0;
+    bool changed = cbm_userconfig_project_source(second, &new_bytes, &new_len) ==
+                       CBM_USERCONFIG_SOURCE_PRESENT &&
+                   new_bytes && new_len == sizeof(after) - 1 &&
+                   memcmp(new_bytes, after, new_len) == 0 && first && second &&
+                   strcmp(first->project_source_sha256, second->project_source_sha256) != 0;
+    cbm_userconfig_free(legacy);
+    cbm_userconfig_free(second);
+    source_fixture_close(&f);
+    /* Closing another owner and deleting the file cannot invalidate this view. */
+    captured = captured && bytes && memcmp(bytes, before, sizeof(before) - 1) == 0;
+    cbm_userconfig_free(first);
+    ASSERT(captured);
+    ASSERT(shared);
+    ASSERT(changed);
+    PASS();
+}
+
+TEST(userconfig_source_absence_is_explicit) {
+    source_fixture_t f;
+    ASSERT(source_fixture(&f));
+    cbm_userconfig_t *legacy = cbm_userconfig_load(f.dir);
+    cbm_userconfig_t *cfg = cbm_userconfig_load_with_source(f.dir);
+    const char *bytes = "sentinel";
+    size_t len = 99;
+    bool absent = cbm_userconfig_project_source(cfg, &bytes, &len) ==
+                      CBM_USERCONFIG_SOURCE_ABSENT &&
+                  !bytes && !len;
+    bool same_digest = legacy && cfg &&
+                       strcmp(legacy->project_source_sha256, cfg->project_source_sha256) == 0;
+    cbm_userconfig_free(legacy);
+    cbm_userconfig_free(cfg);
+    source_fixture_close(&f);
+    ASSERT(absent);
+    ASSERT(same_digest);
+    PASS();
+}
+
+TEST(userconfig_source_empty_and_malformed_are_present) {
+    source_fixture_t f;
+    ASSERT(source_fixture(&f));
+    ASSERT_EQ(source_write(f.path, ""), 0);
+    cbm_userconfig_t *empty = cbm_userconfig_load_with_source(f.dir);
+    const char *bytes = NULL;
+    size_t len = 17;
+    bool empty_present = cbm_userconfig_project_source(empty, &bytes, &len) ==
+                             CBM_USERCONFIG_SOURCE_PRESENT &&
+                         bytes && !len && bytes[0] == '\0';
+    const char malformed[] = "{ incomplete";
+    ASSERT_EQ(source_write(f.path, malformed), 0);
+    cbm_userconfig_t *bad = cbm_userconfig_load_with_source(f.dir);
+    bool bad_present = cbm_userconfig_project_source(bad, &bytes, &len) ==
+                           CBM_USERCONFIG_SOURCE_PRESENT &&
+                       bytes && len == sizeof(malformed) - 1 &&
+                       memcmp(bytes, malformed, len) == 0;
+    bool distinct = empty && bad &&
+                    strcmp(empty->project_source_sha256, bad->project_source_sha256) != 0;
+    cbm_userconfig_free(empty);
+    cbm_userconfig_free(bad);
+    source_fixture_close(&f);
+    ASSERT(empty_present);
+    ASSERT(bad_present);
+    ASSERT(distinct);
+    PASS();
+}
+
+TEST(userconfig_source_limit_and_errors) {
+    source_fixture_t f;
+    ASSERT(source_fixture(&f));
+    char bytes[65538];
+    memset(bytes, ' ', sizeof(bytes));
+    bytes[0] = '{';
+    bytes[1] = '}';
+    bytes[65536] = '\0';
+    ASSERT_EQ(source_write(f.path, bytes), 0);
+    cbm_userconfig_t *maximum = cbm_userconfig_load_with_source(f.dir);
+    const char *view = NULL;
+    size_t len = 0;
+    bool max_ok = cbm_userconfig_project_source(maximum, &view, &len) ==
+                      CBM_USERCONFIG_SOURCE_PRESENT &&
+                  view && len == 65536 && memcmp(view, bytes, len) == 0;
+    bytes[65536] = ' ';
+    bytes[65537] = '\0';
+    ASSERT_EQ(source_write(f.path, bytes), 0);
+    cbm_userconfig_t *oversized = cbm_userconfig_load_with_source(f.dir);
+    view = "sentinel";
+    len = 99;
+    bool oversize_error = oversized &&
+                          cbm_userconfig_project_source(oversized, &view, &len) ==
+                              CBM_USERCONFIG_SOURCE_ERROR && !view && !len;
+    ASSERT_EQ(remove(f.path), 0);
+    ASSERT(cbm_mkdir_p(f.path, 0755));
+    cbm_userconfig_t *directory = cbm_userconfig_load_with_source(f.dir);
+    view = "sentinel";
+    len = 99;
+    bool directory_error = directory &&
+                           cbm_userconfig_project_source(directory, &view, &len) ==
+                               CBM_USERCONFIG_SOURCE_ERROR && !view && !len;
+    cbm_userconfig_free(maximum);
+    cbm_userconfig_free(oversized);
+    cbm_userconfig_free(directory);
+    source_fixture_close(&f);
+    ASSERT(max_ok);
+    ASSERT(oversize_error);
+    ASSERT(directory_error);
+    PASS();
+}
+
+TEST(userconfig_source_unavailable_clears_views) {
+    const char *bytes = "sentinel";
+    size_t len = 13;
+    ASSERT_EQ(cbm_userconfig_project_source(NULL, &bytes, &len), CBM_USERCONFIG_SOURCE_ERROR);
+    ASSERT_NULL(bytes);
+    ASSERT_EQ(len, 0);
+    cbm_userconfig_t *legacy = cbm_userconfig_load(NULL);
+    ASSERT_NOT_NULL(legacy);
+    bytes = "sentinel";
+    len = 13;
+    bool unavailable = cbm_userconfig_project_source(legacy, &bytes, &len) ==
+                           CBM_USERCONFIG_SOURCE_ERROR && !bytes && !len;
+    cbm_userconfig_free(legacy);
+    ASSERT(unavailable);
+    PASS();
+}
+
+
 /* ── Suite ──────────────────────────────────────────────────────── */
 
 SUITE(userconfig) {
+    RUN_TEST(userconfig_source_owned_and_shared);
+    RUN_TEST(userconfig_source_absence_is_explicit);
+    RUN_TEST(userconfig_source_empty_and_malformed_are_present);
+    RUN_TEST(userconfig_source_limit_and_errors);
+    RUN_TEST(userconfig_source_unavailable_clears_views);
+
     RUN_TEST(userconfig_project_basic);
+    RUN_TEST(userconfig_visualbasic_aliases);
+    RUN_TEST(userconfig_vb6_aliases);
     RUN_TEST(userconfig_global_via_env);
     RUN_TEST(userconfig_project_wins_over_global);
     RUN_TEST(userconfig_unknown_lang_skipped);

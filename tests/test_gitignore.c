@@ -145,6 +145,58 @@ TEST(gi_bracket_range) {
     PASS();
 }
 
+TEST(gi_unclosed_bracket_class) {
+    const char *patterns[] = {"[abc\n", "[a-z\n", "[!abc\n", "[^abc\n"};
+    const char *paths[] = {"a", "m", "z", "z"};
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+        cbm_gitignore_t *gi = cbm_gitignore_parse(patterns[i]);
+        ASSERT_NOT_NULL(gi);
+        bool matched = cbm_gitignore_matches(gi, paths[i], false);
+        cbm_gitignore_free(gi);
+        ASSERT_FALSE(matched);
+    }
+    PASS();
+}
+
+/* Git: "A backslash can be used to escape any character". Expected values checked
+ * with `git check-ignore --no-index`. */
+TEST(gi_backslash_escapes) {
+    const struct {
+        const char *pattern, *path;
+        bool is_dir, ignored;
+    } rows[] = {
+        {"Generated\\ Files/", "src/Generated Files", true, true},
+        {"\\#*\\#", "#main.c#", false, true},
+        {"\\!keep.c", "!keep.c", false, true},
+        {"app/\\[id\\]/page.tsx", "app/[id]/page.tsx", false, true},
+        {"app/\\[id\\]/page.tsx", "app/i/page.tsx", false, false},
+        {"a\\*b", "a*b", false, true},
+        {"a\\*b", "axb", false, false},
+        {"a\\b", "ab", false, true},
+        {"a\\\\b", "a\\b", false, true},
+        {"a\\", "a\\", false, false},
+        {"x[\\]]", "x]", false, true},
+        {"x[a\\-c]", "xb", false, false},
+        {"x[a\\-c]", "x-", false, true},
+        {"x[a\\]", "xa", false, false},
+        {"tail\\ ", "tail ", false, true},
+        {"tail\\  ", "tail ", false, true},
+        {"tail\\\\ ", "tail\\", false, true},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        cbm_gitignore_t *gi = cbm_gitignore_parse(rows[i].pattern);
+        ASSERT_NOT_NULL(gi);
+        bool ignored = cbm_gitignore_matches(gi, rows[i].path, rows[i].is_dir);
+        cbm_gitignore_free(gi);
+        if (ignored != rows[i].ignored) {
+            fprintf(stderr, "pattern %s path %s: ignored=%d\n", rows[i].pattern, rows[i].path,
+                    ignored);
+        }
+        ASSERT_EQ(ignored, rows[i].ignored);
+    }
+    PASS();
+}
+
 TEST(gi_multiple_patterns) {
     cbm_gitignore_t *gi = cbm_gitignore_parse("*.pyc\n"
                                               "__pycache__/\n"
@@ -334,7 +386,61 @@ TEST(gi_doublestar_backtracking_terminates) {
 
 /* ── Suite ─────────────────────────────────────────────────────── */
 
+/* Git: "Other consecutive asterisks are considered regular asterisks", so only a
+ * "**" that is a whole path component may cross '/'. Expected values checked with
+ * `git check-ignore --no-index` from git 2.52.0 on. Git 2.51 and older treated
+ * a run right after a literal prefix as a whole component, so "x**" followed by
+ * "/y" or by an escaped slash, and "x/foo**" at the end, crossed '/'. */
+TEST(gi_consecutive_stars_inside_component_do_not_cross_slash) {
+    const struct {
+        const char *pattern, *path;
+        bool ignored;
+    } rows[] = {
+        {"src/**.c", "src/a.c", true}, {"src/**.c", "src/deep/a.c", false},
+        {"/gen**", "gen_api", true},   {"/gen**.c", "gen/api.c", false},
+        {"a**b", "axxb", true},        {"a**b", "a/x/b", false},
+        {"x**/y", "xa/y", true},       {"x**/y", "xa/b/y", false},
+        {"a/***b", "a/xb", true},      {"a/***b", "a/x/b", false},
+        {"a/***/b", "a/b", true},      {"a/***/b", "a/x/y/b", true},
+        {"a/***", "a/x/y", true},      {"a*/**/b", "ax/y/b", true},
+        {"**\\/b", "x/y/b", true},     {"**\\/b", "b", false},
+        {"a/**\\/b", "a/x/b", true},   {"a/**\\/b", "a/b", false},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        cbm_gitignore_t *gi = cbm_gitignore_parse(rows[i].pattern);
+        ASSERT_NOT_NULL(gi);
+        bool ignored = cbm_gitignore_matches(gi, rows[i].path, false);
+        cbm_gitignore_free(gi);
+        if (ignored != rows[i].ignored) {
+            fprintf(stderr, "pattern %s path %s: ignored=%d\n", rows[i].pattern, rows[i].path,
+                    ignored);
+        }
+        ASSERT_EQ(ignored, rows[i].ignored);
+    }
+    PASS();
+}
+
+TEST(gi_character_classes_do_not_cross_path_separators) {
+    const char *patterns[] = {"src[!x]test.c", "src[/]test.c", "src[.-0]test.c"};
+    for (size_t i = 0; i < sizeof(patterns) / sizeof(patterns[0]); i++) {
+        cbm_gitignore_t *gi = cbm_gitignore_parse(patterns[i]);
+        ASSERT_NOT_NULL(gi);
+        bool crossed = cbm_gitignore_matches(gi, "src/test.c", false);
+        cbm_gitignore_free(gi);
+        ASSERT_FALSE(crossed);
+    }
+    cbm_gitignore_t *gi = cbm_gitignore_parse("dir/src[!x]test.c\n");
+    ASSERT_NOT_NULL(gi);
+    ASSERT_TRUE(cbm_gitignore_matches(gi, "dir/srcatest.c", false));
+    ASSERT_FALSE(cbm_gitignore_matches(gi, "dir/srcxtest.c", false));
+    ASSERT_FALSE(cbm_gitignore_matches(gi, "dir/src/test.c", false));
+    cbm_gitignore_free(gi);
+    PASS();
+}
+
 SUITE(gitignore) {
+    RUN_TEST(gi_character_classes_do_not_cross_path_separators);
+    RUN_TEST(gi_consecutive_stars_inside_component_do_not_cross_slash);
     RUN_TEST(gi_doublestar_backtracking_terminates);
     RUN_TEST(gi_empty_pattern);
     RUN_TEST(gi_exact_file);
@@ -349,6 +455,8 @@ SUITE(gitignore) {
     RUN_TEST(gi_path_with_slash);
     RUN_TEST(gi_question_mark);
     RUN_TEST(gi_bracket_range);
+    RUN_TEST(gi_unclosed_bracket_class);
+    RUN_TEST(gi_backslash_escapes);
     RUN_TEST(gi_multiple_patterns);
     RUN_TEST(gi_null_safe_free);
     RUN_TEST(gi_load_file);

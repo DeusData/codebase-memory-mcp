@@ -7,8 +7,10 @@
  * indirectly via the integration test that builds a tmp tsconfig tree.
  */
 #include "test_framework.h"
+#include "test_helpers.h"
 #include "../src/pipeline/path_alias.h"
 #include "../src/foundation/compat.h"
+#include "../src/foundation/compat_fs.h"
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -68,9 +70,9 @@ static cbm_path_alias_map_t *make_map(const char *base_url, int count, ...) {
     return map;
 }
 
-/* The map produced by make_map() owns all heap memory the same way the
- * loader does, so the public free routine on the wrapping collection
- * works equivalently — but tests build naked maps, so use this helper. */
+/* make_map() allocates with the C allocator, the loader through the memory
+ * core, so a map built here is freed with this helper and never handed to
+ * cbm_path_alias_collection_free. */
 static void free_map(cbm_path_alias_map_t *map) {
     if (!map) {
         return;
@@ -211,7 +213,12 @@ TEST(path_alias_find_for_file_nearest_ancestor) {
     ASSERT_EQ(m2->count, 1);
     ASSERT_STR_EQ(m2->entries[0].alias_prefix, "@root/");
 
-    cbm_path_alias_collection_free(coll);
+    for (int i = 0; i < coll->count; i++) {
+        free(coll->scopes[i].dir_prefix);
+        free_map(coll->scopes[i].map);
+    }
+    free(coll->scopes);
+    free(coll);
     PASS();
 }
 
@@ -407,6 +414,261 @@ TEST(path_alias_loader_no_configs) {
     PASS();
 }
 
+/* ── Loader does not follow a linked directory ─────────────────── */
+
+/* The walk must not leave the repository through a link, as discovery does
+ * not. A config in a real subdirectory is collected; one reachable only
+ * through a link to a directory outside the tree is not. */
+TEST(path_alias_loader_skips_linked_directory) {
+#ifdef _WIN32
+    /* symlink() does not exist on Windows, and creating a symbolic link there
+     * needs a privilege an ordinary account (and the CI runner) does not hold.
+     * The Windows shape of this case is a directory junction (cmd.exe mklink
+     * /J), which this file has no cmd.exe fixture for; the junction case is
+     * not covered here. */
+    SKIP_PLATFORM("Windows: symlink() unavailable; links need a privilege");
+#else
+    char tmpl[256];
+    snprintf(tmpl, sizeof(tmpl), "/tmp/cbm_palias_link_XXXXXX");
+    char *root = cbm_mkdtemp(tmpl);
+    ASSERT_NOT_NULL(root);
+    char outside_tmpl[256];
+    snprintf(outside_tmpl, sizeof(outside_tmpl), "/tmp/cbm_palias_outside_XXXXXX");
+    char *outside = cbm_mkdtemp(outside_tmpl);
+    ASSERT_NOT_NULL(outside);
+
+    char sub[512];
+    snprintf(sub, sizeof(sub), "%s/pkg", root);
+    cbm_mkdir(sub);
+
+    char path[512];
+    snprintf(path, sizeof(path), "%s/pkg/tsconfig.json", root);
+    ASSERT_EQ(write_file(path,
+                         "{\n  \"compilerOptions\": {\n    \"paths\": {\n"
+                         "      \"@pkg/*\": [\"./src/*\"]\n    }\n  }\n}\n"),
+              0);
+    snprintf(path, sizeof(path), "%s/tsconfig.json", outside);
+    ASSERT_EQ(write_file(path,
+                         "{\n  \"compilerOptions\": {\n    \"paths\": {\n"
+                         "      \"@out/*\": [\"./src/*\"]\n    }\n  }\n}\n"),
+              0);
+
+    char link[512];
+    snprintf(link, sizeof(link), "%s/linked", root);
+    ASSERT_EQ(symlink(outside, link), 0);
+
+    cbm_path_alias_collection_t *coll = cbm_load_path_aliases(root);
+    ASSERT_NOT_NULL(coll);
+    /* Only the real subdirectory contributes a scope. */
+    ASSERT_EQ(coll->count, 1);
+    ASSERT_STR_EQ(coll->scopes[0].dir_prefix, "pkg");
+    ASSERT_NULL(cbm_path_alias_find_for_file(coll, "linked/src/x.ts"));
+    cbm_path_alias_collection_free(coll);
+
+    unlink(link);
+    snprintf(path, sizeof(path), "%s/pkg/tsconfig.json", root);
+    unlink(path);
+    snprintf(path, sizeof(path), "%s/pkg", root);
+    rmdir(path);
+    rmdir(root);
+    snprintf(path, sizeof(path), "%s/tsconfig.json", outside);
+    unlink(path);
+    rmdir(outside);
+    PASS();
+#endif
+}
+
+#ifdef _WIN32
+/* ── Loader does not follow a directory junction (Windows) ─────── */
+
+/* The Windows shape of the linked-directory case. A junction needs no
+ * privilege (a symbolic link does), and the directory listing reports it
+ * with the directory attribute, so is_dir alone would descend through it.
+ * Compiled out elsewhere: cmd.exe and junctions exist only on Windows, so
+ * this case runs on the Windows leg and nowhere else. */
+TEST(path_alias_loader_skips_junction) {
+    char root_tmpl[512];
+    char outside_tmpl[512];
+    snprintf(root_tmpl, sizeof(root_tmpl), "%s/cbm_palias_junction_XXXXXX", cbm_tmpdir());
+    snprintf(outside_tmpl, sizeof(outside_tmpl), "%s/cbm_palias_outside_XXXXXX", cbm_tmpdir());
+    char *root = cbm_mkdtemp(root_tmpl);
+    ASSERT_NOT_NULL(root);
+    char *outside = cbm_mkdtemp(outside_tmpl);
+    ASSERT_NOT_NULL(outside);
+
+    char sub[600];
+    snprintf(sub, sizeof(sub), "%s/pkg", root);
+    cbm_mkdir(sub);
+
+    char path[700];
+    snprintf(path, sizeof(path), "%s/pkg/tsconfig.json", root);
+    ASSERT_EQ(write_file(path,
+                         "{\n  \"compilerOptions\": {\n    \"paths\": {\n"
+                         "      \"@pkg/*\": [\"./src/*\"]\n    }\n  }\n}\n"),
+              0);
+    snprintf(path, sizeof(path), "%s/tsconfig.json", outside);
+    ASSERT_EQ(write_file(path,
+                         "{\n  \"compilerOptions\": {\n    \"paths\": {\n"
+                         "      \"@out/*\": [\"./src/*\"]\n    }\n  }\n}\n"),
+              0);
+
+    /* cbm_tmpdir() can expose the MSYS spelling C:/msys64/...; cmd's mklink
+     * builtin treats the slash before "msys64" as another option delimiter.
+     * Native backslashes are required only at this cmd.exe fixture boundary. */
+    char junction[600];
+    snprintf(junction, sizeof(junction), "%s/linked", root);
+    char junction_native[sizeof(junction)];
+    char outside_native[sizeof(outside_tmpl)];
+    snprintf(junction_native, sizeof(junction_native), "%s", junction);
+    snprintf(outside_native, sizeof(outside_native), "%s", outside);
+    for (char *cursor = junction_native; *cursor; cursor++) {
+        if (*cursor == '/') {
+            *cursor = '\\';
+        }
+    }
+    for (char *cursor = outside_native; *cursor; cursor++) {
+        if (*cursor == '/') {
+            *cursor = '\\';
+        }
+    }
+    const char *junction_argv[] = {"cmd.exe",       "/d",           "/c", "mklink", "/J",
+                                   junction_native, outside_native, NULL};
+    ASSERT_EQ(cbm_exec_no_shell(junction_argv), 0);
+
+    cbm_path_alias_collection_t *coll = cbm_load_path_aliases(root);
+    ASSERT_NOT_NULL(coll);
+    /* Only the real subdirectory contributes a scope. */
+    ASSERT_EQ(coll->count, 1);
+    ASSERT_STR_EQ(coll->scopes[0].dir_prefix, "pkg");
+    ASSERT_NULL(cbm_path_alias_find_for_file(coll, "linked/src/x.ts"));
+    cbm_path_alias_collection_free(coll);
+
+    /* Removing the junction removes the link, not its target. */
+    cbm_rmdir(junction);
+    snprintf(path, sizeof(path), "%s/pkg/tsconfig.json", root);
+    cbm_unlink(path);
+    cbm_rmdir(sub);
+    cbm_rmdir(root);
+    snprintf(path, sizeof(path), "%s/tsconfig.json", outside);
+    cbm_unlink(path);
+    cbm_rmdir(outside);
+    PASS();
+}
+#endif
+/* ── Solution tsconfig referencing sibling configs (#3405) ─────── */
+
+#define SOL_ROOT                                                        \
+    "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"}," \
+    "{\"path\":\"tsconfig.tools.json\"},{\"path\":\"./tsconfig.x.json\"}]}"
+#define SOL_APP                                                                             \
+    "{ /* app */ \"compilerOptions\": {\"paths\": {\"@theme/*\": [\"./src/styles/*\"]}},\n" \
+    "  \"include\": [\"./src/\"], }\n"
+#define SOL_TOOLS                                                      \
+    "{\"compilerOptions\":{\"paths\":{\"@theme/*\":[\"./tools/styles/" \
+    "*\"]}},\"include\":[\"tools\"]}"
+
+/* A solution root, the app (src) and tools siblings, and a third sibling x.
+ * src/pages/index.ts exists, so src/pages is a real nested directory. */
+static void sol_write(const char *dir, const char *root, const char *x) {
+    th_write_file(TH_PATH(dir, "tsconfig.json"), root);
+    th_write_file(TH_PATH(dir, "tsconfig.app.json"), SOL_APP);
+    th_write_file(TH_PATH(dir, "tsconfig.tools.json"), SOL_TOOLS);
+    th_write_file(TH_PATH(dir, "tsconfig.x.json"), x);
+    th_write_file(TH_PATH(dir, "src/pages/index.ts"), "export {};");
+    th_write_file(TH_PATH(dir, "tools/a.ts"), "export {};");
+}
+
+static const char *sol_resolve(const cbm_path_alias_collection_t *coll, const char *file,
+                               char *out) {
+    const cbm_path_alias_map_t *m = cbm_path_alias_find_for_file(coll, file);
+    return cbm_path_alias_resolve_into(m, "@theme/p", out, CBM_PATH_ALIAS_RESULT_MAX) ? out : NULL;
+}
+
+/* Each mapped sibling owns only its literal include directory; a disjoint
+ * file include that is not in the snapshot (vite.config.ts) claims nothing. */
+TEST(path_alias_solution_scopes_follow_literal_includes) {
+    char *dir = th_mktempdir("cbm_palias_sol");
+    ASSERT_NOT_NULL(dir);
+    sol_write(dir, SOL_ROOT, "{\"include\":[\"vite.config.ts\"]}");
+    cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+    ASSERT_NOT_NULL(coll);
+    char out[CBM_PATH_ALIAS_RESULT_MAX];
+    ASSERT_STR_EQ(sol_resolve(coll, "src/pages/index.ts", out), "src/styles/p");
+    ASSERT_STR_EQ(sol_resolve(coll, "tools/a.ts", out), "tools/styles/p");
+    ASSERT_NULL(cbm_path_alias_find_for_file(coll, "unrelated/other.ts"));
+    ASSERT_NULL(cbm_path_alias_find_for_file(coll, "vite.config.ts"));
+    ASSERT_EQ(coll->solution_ref_count, 3);
+    cbm_path_alias_collection_free(coll);
+    th_cleanup(dir);
+    PASS();
+}
+
+/* Overlapping or unknown membership of any referenced sibling: no scope for
+ * the whole solution. Only forward-slash include spellings are accepted, so
+ * "src\\pages" (one backslash once parsed) is unproven, not a disjoint
+ * missing path although TypeScript includes src/pages/index.ts there. */
+TEST(path_alias_solution_overlap_and_unknown_membership_yield_nothing) {
+    static const char *const x_configs[] = {
+        "{\"include\":[\"src/pages\"]}",             /* nested in src */
+        "{\"include\":[\"src\\\\pages\"]}",          /* backslash spelling of the same */
+        "{\"include\":[\"src/gen.ts\"]}",            /* absent, inside src */
+        "{\"include\":[\"tools/*\"]}",               /* glob */
+        "{\"include\":[\"x\"],\"exclude\":[\"y\"]}", /* exclude */
+    };
+    for (size_t i = 0; i < sizeof(x_configs) / sizeof(x_configs[0]); i++) {
+        char *dir = th_mktempdir("cbm_palias_ovl");
+        ASSERT_NOT_NULL(dir);
+        sol_write(dir, SOL_ROOT, x_configs[i]);
+        cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+        char out[CBM_PATH_ALIAS_RESULT_MAX];
+        if (coll && (sol_resolve(coll, "src/pages/index.ts", out) ||
+                     sol_resolve(coll, "tools/a.ts", out))) {
+            fprintf(stderr, "  case %zu still supplied an alias\n", i);
+            ASSERT_TRUE(0);
+        }
+        cbm_path_alias_collection_free(coll);
+        th_cleanup(dir);
+    }
+    /* A reference name holding a separator is not a direct sibling. */
+    char *dir = th_mktempdir("cbm_palias_sep");
+    ASSERT_NOT_NULL(dir);
+    sol_write(dir,
+              "{\"files\":[],\"references\":[{\"path\":\"./tsconfig.app.json\"},"
+              "{\"path\":\"sub\\\\tsconfig.tools.json\"}]}",
+              "{}");
+    cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+    ASSERT_NOT_NULL(coll);
+    ASSERT_EQ(coll->solution_ref_count, 1);
+    char out[CBM_PATH_ALIAS_RESULT_MAX];
+    ASSERT_NULL(sol_resolve(coll, "src/pages/index.ts", out));
+    cbm_path_alias_collection_free(coll);
+    th_cleanup(dir);
+    PASS();
+}
+
+/* A real config inside the included directory is nearer and wins; an
+ * excluded directory is never claimed. */
+TEST(path_alias_solution_keeps_nearer_config_and_exclusions) {
+    char *dir = th_mktempdir("cbm_palias_near");
+    ASSERT_NOT_NULL(dir);
+    sol_write(dir, SOL_ROOT, "{\"include\":[\"vite.config.ts\"]}");
+    th_write_file(TH_PATH(dir, "src/pages/tsconfig.json"),
+                  "{\"compilerOptions\":{\"paths\":{\"@theme/*\":[\"./local/*\"]}}}");
+    cbm_path_alias_collection_t *coll = cbm_load_path_aliases_excluded(dir, NULL, 0);
+    ASSERT_NOT_NULL(coll);
+    char out[CBM_PATH_ALIAS_RESULT_MAX];
+    ASSERT_STR_EQ(sol_resolve(coll, "src/pages/a.ts", out), "src/pages/local/p");
+    ASSERT_STR_EQ(sol_resolve(coll, "src/other.ts", out), "src/styles/p");
+    cbm_path_alias_collection_free(coll);
+
+    char *excluded[] = {"src"};
+    coll = cbm_load_path_aliases_excluded(dir, excluded, 1);
+    ASSERT_NULL(coll ? sol_resolve(coll, "src/other.ts", out) : NULL);
+    cbm_path_alias_collection_free(coll);
+    th_cleanup(dir);
+    PASS();
+}
+
 void suite_path_alias(void);
 void suite_path_alias(void) {
     RUN_TEST(path_alias_at_wildcard);
@@ -421,4 +683,11 @@ void suite_path_alias(void) {
     RUN_TEST(path_alias_loader_monorepo_dotdot_climb);
     RUN_TEST(path_alias_loader_honors_discovery_exclusions);
     RUN_TEST(path_alias_loader_no_configs);
+    RUN_TEST(path_alias_loader_skips_linked_directory);
+    RUN_TEST(path_alias_solution_scopes_follow_literal_includes);
+    RUN_TEST(path_alias_solution_overlap_and_unknown_membership_yield_nothing);
+    RUN_TEST(path_alias_solution_keeps_nearer_config_and_exclusions);
+#ifdef _WIN32
+    RUN_TEST(path_alias_loader_skips_junction);
+#endif
 }

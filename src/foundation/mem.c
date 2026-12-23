@@ -331,7 +331,7 @@ void cbm_mem_init_with_cap(double ram_fraction, size_t hard_cap_bytes) {
                             "init: arena creation and purging are disabled, memory would "
                             "never be returned to the OS");
         }
-        cbm_log_warn("mem.allocator.preloading_completed", "still_preloading", "false", "detail",
+        cbm_log_info("mem.allocator.preloading_completed", "still_preloading", "false", "detail",
                      "allocator was still preloading, so arena creation and purging were "
                      "disabled; process init completed explicitly");
     } else {
@@ -594,7 +594,15 @@ size_t cbm_mem_allocator_committed(void) {
 }
 
 static _Atomic size_t g_peak_charged;
+static _Atomic size_t g_charged_for_tests; /* 0 = live reading */
+void cbm_mem_set_charged_for_tests(size_t bytes) {
+    atomic_store_explicit(&g_charged_for_tests, bytes, memory_order_relaxed);
+}
 size_t cbm_mem_charged(void) {
+    size_t pinned = atomic_load_explicit(&g_charged_for_tests, memory_order_relaxed);
+    if (pinned != 0) {
+        return pinned;
+    }
     /* The OS number (phys_footprint on macOS, RSS elsewhere) is the charge for
      * everything the process maps, and the memory core's own live bytes are its
      * floor: macOS was measured under-reporting the OS number after
@@ -639,6 +647,14 @@ bool cbm_mem_over_budget(void) {
     size_t charged = cbm_mem_charged();
     check_pressure(charged);
     return charged > g_budget;
+}
+
+bool cbm_mem_would_exceed_budget(size_t additional_bytes) {
+    if (g_budget == 0) {
+        return false;
+    }
+    size_t charged = cbm_mem_charged();
+    return charged > g_budget || additional_bytes > g_budget - charged;
 }
 
 /* "Give memory back now" — true when our own budget is exceeded OR the MACHINE

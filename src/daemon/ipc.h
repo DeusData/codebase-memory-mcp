@@ -76,6 +76,19 @@ cbm_daemon_ipc_listener_t *cbm_daemon_ipc_listen_reserved(
     cbm_daemon_ipc_lifetime_reservation_t **reservation_io);
 void cbm_daemon_ipc_listener_close(cbm_daemon_ipc_listener_t *listener);
 
+/* Heartbeat for the daemon's long-lived runtime artifacts: refresh the held
+ * lifetime reservation, the listener's participant guard (if it owns one),
+ * external_guard (optional, a guard the caller retains beside this listener)
+ * and the published identity marker so an age-based temp cleaner never
+ * deletes them (#2178). Also verifies that .sock and .anc both name this
+ * listener's socket inode with nlink == 2. Returns 1 on success, 0 if any
+ * owned name disappears or is replaced, or if the socket link count or
+ * identity changes, and -1 on a transient lookup or refresh error.
+ * Only the thread that closes the listener may call it
+ * while the listener is open. */
+int cbm_daemon_ipc_listener_touch(cbm_daemon_ipc_listener_t *listener,
+                                  cbm_daemon_ipc_participant_guard_t *external_guard);
+
 /* Create or validate one private current-user directory at an already
  * canonical local path. Ancestors are handle-validated without mutation:
  * POSIX permits only root/current-user owners and no group/other write (apart
@@ -91,6 +104,17 @@ bool cbm_daemon_ipc_private_directory_secure(const char *directory_path);
  * validation refusal (empty string when none). Diagnostic only — callers
  * append it to their error messages; policy decisions never read it. */
 const char *cbm_daemon_ipc_validation_detail(void);
+
+/* #1717: advice, never a refusal. When cache_root lives on a network
+ * filesystem (Linux statfs: NFS, CIFS, SMB2, Lustre, GPFS), log one
+ * `daemon.cache_root_network_fs` warning per process pointing at local
+ * storage. Returns true only when this call emitted that warning. */
+bool cbm_daemon_ipc_warn_if_network_cache_root(const char *cache_root);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Report `magic` as the cache root's statfs f_type on every platform (active),
+ * or restore real detection; either way re-arm the once-per-process warning. */
+void cbm_daemon_ipc_set_fs_magic_for_test(bool active, unsigned long magic);
+#endif
 
 /* This process's most recent listener-publication failure: the stage that
  * refused, the errno the failing step reported (0 when the step reported
@@ -127,10 +151,19 @@ bool cbm_daemon_ipc_win_sid_trusted_for_testing(void *sid);
  * so they can be tested without a chown-able overflow-owned directory. */
 void cbm_daemon_ipc_posix_set_ancestor_overflow_uid_for_test(bool active,
                                                              unsigned long overflow_uid);
+/* #1717 seam (POSIX): report the directory at directory_path (matched by
+ * dev/ino) as owned by foreign_uid during the ancestor walk. False when the
+ * path is not a directory. Clear restores real ownership. */
+bool cbm_daemon_ipc_posix_set_foreign_owned_dir_for_test(const char *directory_path,
+                                                         unsigned long foreign_uid);
+void cbm_daemon_ipc_posix_clear_foreign_owned_dir_for_test(void);
 bool cbm_daemon_ipc_posix_uid_map_is_single_uid_for_test(const char *uid_map, unsigned long euid);
 bool cbm_daemon_ipc_posix_ancestor_stat_ok_for_test(unsigned long owner, unsigned int mode,
                                                     unsigned long euid, bool overflow_active,
                                                     unsigned long overflow_uid);
+/* #1687: treat every directory as on a WSL DrvFs mount so the remedy text in
+ * the private-directory refusal is testable off WSL. Diagnostic only. */
+void cbm_daemon_ipc_posix_force_wsl_drvfs_for_test(bool force);
 #if defined(__linux__)
 /* Number of REAL overflow-uid derivations so far. The value is meaningless on
  * its own; the point is that it must rise on every ancestor check, proving no
@@ -215,6 +248,23 @@ void cbm_daemon_ipc_connection_drain(cbm_daemon_ipc_connection_t *connection, ui
  * owning worker must still call connection_close after its I/O unwinds. */
 void cbm_daemon_ipc_connection_interrupt(cbm_daemon_ipc_connection_t *connection);
 
+/* Wake an idle server reader while leaving the write side available. On
+ * Windows this only cancels pending I/O, so the caller must retry until the
+ * reader observes its stop flag and must serialize this with future writes. */
+void cbm_daemon_ipc_connection_interrupt_read(cbm_daemon_ipc_connection_t *connection);
+
+/* Check for a complete empty response with the requested flags without
+ * waiting for input or consuming data. Call only while no other operation is
+ * using the connection. */
+bool cbm_daemon_ipc_connection_peek_empty_response(cbm_daemon_ipc_connection_t *connection,
+                                                   uint16_t flags);
+
+#ifdef _WIN32
+/* Drain one bounded chunk from a parked, evicted pipe. True when the peer has
+ * closed. Call only when no other operation is using the connection. */
+bool cbm_daemon_ipc_connection_drain_evicted(cbm_daemon_ipc_connection_t *connection);
+#endif
+
 /* Kernel-reported peer process ID for this established socket/pipe. Returns
  * zero when the platform cannot provide an authenticated peer PID. The daemon
  * uses this as the anchor for executable identity verification; protocol
@@ -226,6 +276,9 @@ uint64_t cbm_daemon_ipc_connection_peer_pid(const cbm_daemon_ipc_connection_t *c
 bool cbm_daemon_ipc_send_frame(cbm_daemon_ipc_connection_t *connection,
                                cbm_daemon_frame_type_t type, uint16_t flags, const void *payload,
                                uint32_t length);
+/* Send an empty terminal response after a receive-side failure. The outbound
+ * frame boundary must still be intact. The connection remains poisoned. */
+bool cbm_daemon_ipc_send_terminal_response(cbm_daemon_ipc_connection_t *connection, uint16_t flags);
 int cbm_daemon_ipc_receive_frame(cbm_daemon_ipc_connection_t *connection, uint32_t timeout_ms,
                                  cbm_daemon_frame_t *frame_out, uint8_t **payload_out);
 
@@ -270,6 +323,10 @@ bool cbm_daemon_ipc_startup_lock_release(cbm_daemon_ipc_startup_lock_t **lock_io
 int cbm_daemon_ipc_participant_guard_try_join(const cbm_daemon_ipc_endpoint_t *endpoint,
                                               cbm_daemon_ipc_participant_guard_t **guard_out);
 bool cbm_daemon_ipc_participant_guard_release(cbm_daemon_ipc_participant_guard_t **guard_io);
+/* Same heartbeat contract and 1/0/-1 result as cbm_daemon_ipc_listener_touch,
+ * for a guard the caller retains itself. */
+int cbm_daemon_ipc_participant_guard_touch(const cbm_daemon_ipc_endpoint_t *endpoint,
+                                           cbm_daemon_ipc_participant_guard_t *guard);
 
 /* Standalone CLI work joins the legacy-compatible current participant group
  * without becoming a daemon client. Acquisition retains startup-v2 only for
@@ -300,7 +357,13 @@ bool cbm_daemon_ipc_local_transition_begin_work(cbm_daemon_ipc_local_transition_
  * Windows teardown reacquires startup-v2 and the legacy mutex, releases group
  * SH, closes this participant's sentinel last, then releases mutex and v2.
  * Success consumes and clears *transition_io; a retryable native cleanup
- * failure returns false and retains it. */
+ * failure or startup-gate contention returns false and retains it. */
 bool cbm_daemon_ipc_local_transition_release(cbm_daemon_ipc_local_transition_t **transition_io);
+/* Nonblocking release: 1 consumes and clears *transition_io (also when already
+ * empty), 0 retains it while another startup owns a required gate, and -1
+ * retains it on an unsafe/native I/O failure. A NULL transition_io is invalid.
+ * Callers can give healthy contention its own wait policy without extending
+ * the deadline for repeated native cleanup failures. */
+int cbm_daemon_ipc_local_transition_try_release(cbm_daemon_ipc_local_transition_t **transition_io);
 
 #endif /* CBM_DAEMON_IPC_H */

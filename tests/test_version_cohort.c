@@ -22,6 +22,8 @@
 #endif
 #include <windows.h>
 #else
+#include <fcntl.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif
@@ -289,6 +291,63 @@ static bool version_cohort_wait_for_retries_above(uint64_t baseline, uint64_t de
         cbm_usleep(1000);
     }
     return cbm_version_cohort_conflict_retries_for_testing() > baseline;
+}
+
+/* #2683: a hook joins without hashing its own image. It adopts the holder's
+ * build, never claims an empty cohort (its build is unproven), and never takes
+ * over a mismatched holder. */
+TEST(version_cohort_join_active_adopts_the_holder_build_and_never_claims) {
+    version_cohort_fixture_t fixture;
+    ASSERT_TRUE(version_cohort_fixture_start(&fixture, "join"));
+    cbm_version_cohort_manager_t *holder = cbm_version_cohort_manager_new(fixture.endpoint);
+    cbm_version_cohort_manager_t *joiner = cbm_version_cohort_manager_new(fixture.endpoint);
+    ASSERT_NOT_NULL(holder);
+    ASSERT_NOT_NULL(joiner);
+
+    cbm_daemon_build_identity_t active = version_cohort_identity("2.4.0", VERSION_COHORT_BUILD_A);
+    cbm_daemon_build_identity_t unproven = version_cohort_identity("2.4.0", NULL);
+    cbm_daemon_build_identity_t other_version = version_cohort_identity("2.5.0", NULL);
+    cbm_version_cohort_lease_t *holder_lease = NULL;
+    cbm_version_cohort_lease_t *join_lease = NULL;
+    cbm_daemon_conflict_t conflict;
+    char adopted[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
+
+    /* Nobody holds the cohort: ABSENT, nothing held, nothing recorded. */
+    ASSERT_EQ(cbm_version_cohort_join_active(joiner, &unproven, cbm_now_ms(), &join_lease,
+                                             &conflict, adopted),
+              CBM_VERSION_COHORT_ABSENT);
+    ASSERT_NULL(join_lease);
+    ASSERT_STR_EQ(adopted, "");
+    /* The joiner left no record behind: a different build still claims fresh. */
+    cbm_daemon_build_identity_t build_b = version_cohort_identity("2.4.0", VERSION_COHORT_BUILD_B);
+    ASSERT_EQ(cbm_version_cohort_acquire(holder, &build_b, UINT64_MAX, &holder_lease, &conflict),
+              CBM_VERSION_COHORT_OK);
+    version_cohort_release(&holder_lease);
+
+    ASSERT_EQ(cbm_version_cohort_acquire(holder, &active, UINT64_MAX, &holder_lease, &conflict),
+              CBM_VERSION_COHORT_OK);
+    ASSERT_EQ(cbm_version_cohort_join_active(joiner, &unproven, UINT64_MAX, &join_lease, &conflict,
+                                             adopted),
+              CBM_VERSION_COHORT_OK);
+    ASSERT_NOT_NULL(join_lease);
+    ASSERT_STR_EQ(adopted, VERSION_COHORT_BUILD_A);
+    version_cohort_release(&join_lease);
+
+    /* Every field but the build is still compared, and the holder stays. */
+    ASSERT_EQ(cbm_version_cohort_join_active(joiner, &other_version, cbm_now_ms(), &join_lease,
+                                             &conflict, adopted),
+              CBM_VERSION_COHORT_CONFLICT);
+    ASSERT_NULL(join_lease);
+    ASSERT_EQ(conflict.status, CBM_DAEMON_HELLO_VERSION_CONFLICT);
+    ASSERT_EQ(cbm_version_cohort_acquire(joiner, &active, cbm_now_ms(), &join_lease, &conflict),
+              CBM_VERSION_COHORT_OK);
+    version_cohort_release(&join_lease);
+
+    version_cohort_release(&holder_lease);
+    version_cohort_manager_close(&joiner);
+    version_cohort_manager_close(&holder);
+    version_cohort_fixture_finish(&fixture);
+    PASS();
 }
 
 /* #2046: a mismatched holder that never leaves is still a conflict — but the
@@ -669,6 +728,64 @@ TEST(version_cohort_does_not_repurpose_daemon_startup_lock_for_lifetime) {
     PASS();
 }
 
+/* #2178: a live daemon's lease holds only the lifetime file after admission
+ * (admission and maintenance are released), and its claim holds the marker.
+ * Touch must report both intact, then name each as lost once an age-based
+ * temp cleaner unlinks it, independently of the other. */
+TEST(version_cohort_touch_reports_each_lost_file) {
+#ifdef _WIN32
+    SKIP_PLATFORM("unlinking a held lock file is POSIX behavior");
+#else
+    version_cohort_fixture_t fixture;
+    ASSERT_TRUE(version_cohort_fixture_start(&fixture, "touch"));
+    cbm_version_cohort_manager_t *manager = cbm_version_cohort_manager_new(fixture.endpoint);
+    ASSERT_NOT_NULL(manager);
+    cbm_daemon_build_identity_t identity = version_cohort_identity("1.0.0", VERSION_COHORT_BUILD_A);
+    cbm_daemon_conflict_t conflict;
+    cbm_version_cohort_lease_t *lease = NULL;
+    cbm_version_cohort_daemon_claim_t *claim = NULL;
+    ASSERT_EQ(
+        cbm_version_cohort_acquire(manager, &identity, cbm_now_ms() + 5000, &lease, &conflict),
+        CBM_VERSION_COHORT_OK);
+    ASSERT_EQ(cbm_version_cohort_daemon_claim_acquire(manager, &claim), CBM_VERSION_COHORT_OK);
+
+    const char *runtime_dir = cbm_daemon_ipc_endpoint_runtime_dir(fixture.endpoint);
+    char marker[VERSION_COHORT_TEST_PATH_CAP];
+    char lifetime[VERSION_COHORT_TEST_PATH_CAP];
+    ASSERT_TRUE(snprintf(marker, sizeof(marker), "%s/cbm-version-cohort-daemon-v1.lock",
+                         runtime_dir) < (int)sizeof(marker));
+    ASSERT_TRUE(snprintf(lifetime, sizeof(lifetime), "%s/cbm-version-cohort-lifetime-v1.lock",
+                         runtime_dir) < (int)sizeof(lifetime));
+
+    /* Age both held files the way a cleaner would see them, then prove the
+     * touch refreshed them through the held handles. */
+    const time_t stale = 1000000000;
+    struct timespec stale_times[2] = {{.tv_sec = stale}, {.tv_sec = stale}};
+    ASSERT_EQ(utimensat(AT_FDCWD, marker, stale_times, 0), 0);
+    ASSERT_EQ(utimensat(AT_FDCWD, lifetime, stale_times, 0), 0);
+    ASSERT_EQ(cbm_version_cohort_lease_touch(lease), CBM_VERSION_COHORT_OK);
+    ASSERT_EQ(cbm_version_cohort_daemon_claim_touch(claim), CBM_VERSION_COHORT_OK);
+    struct stat refreshed;
+    ASSERT_EQ(stat(marker, &refreshed), 0);
+    ASSERT_TRUE(refreshed.st_mtime > stale && refreshed.st_atime > stale);
+    ASSERT_EQ(stat(lifetime, &refreshed), 0);
+    ASSERT_TRUE(refreshed.st_mtime > stale && refreshed.st_atime > stale);
+
+    ASSERT_EQ(unlink(marker), 0);
+    ASSERT_EQ(cbm_version_cohort_daemon_claim_touch(claim), CBM_VERSION_COHORT_UNSAFE);
+    ASSERT_EQ(cbm_version_cohort_lease_touch(lease), CBM_VERSION_COHORT_OK);
+
+    ASSERT_EQ(unlink(lifetime), 0);
+    ASSERT_EQ(cbm_version_cohort_lease_touch(lease), CBM_VERSION_COHORT_UNSAFE);
+
+    ASSERT_EQ(cbm_version_cohort_daemon_claim_release(&claim), CBM_PRIVATE_FILE_LOCK_OK);
+    version_cohort_release(&lease);
+    version_cohort_manager_close(&manager);
+    version_cohort_fixture_finish(&fixture);
+    PASS();
+#endif
+}
+
 TEST(version_cohort_distinguishes_coordinated_daemon_without_connecting) {
     version_cohort_fixture_t fixture;
     ASSERT_TRUE(version_cohort_fixture_start(&fixture, "daemon-marker"));
@@ -1027,6 +1144,7 @@ SUITE(version_cohort) {
     RUN_TEST(version_cohort_rejects_same_hash_with_different_abi);
     RUN_TEST(version_cohort_rejects_missing_cache_fingerprint);
     RUN_TEST(version_cohort_rejects_exact_build_with_different_cache_root);
+    RUN_TEST(version_cohort_join_active_adopts_the_holder_build_and_never_claims);
     RUN_TEST(version_cohort_conflict_is_retried_until_the_deadline);
     RUN_TEST(version_cohort_conflict_waiter_is_admitted_when_the_holder_leaves);
     RUN_TEST(version_cohort_exclusive_activation_blocks_and_is_blocked_by_participants);
@@ -1034,6 +1152,7 @@ SUITE(version_cohort) {
     RUN_TEST(version_cohort_mutation_waits_for_every_lifetime_participant);
     RUN_TEST(version_cohort_mutation_timeout_releases_all_guards);
     RUN_TEST(version_cohort_does_not_repurpose_daemon_startup_lock_for_lifetime);
+    RUN_TEST(version_cohort_touch_reports_each_lost_file);
     RUN_TEST(version_cohort_distinguishes_coordinated_daemon_without_connecting);
     RUN_TEST(version_cohort_transition_presence_is_authoritative_and_marker_checked);
     RUN_TEST(version_cohort_transition_shutdown_order_has_no_false_conflict);

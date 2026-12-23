@@ -28,11 +28,12 @@ comments, and trailing whitespace is trimmed.
 |---|---|
 | `*` | matches any run of characters, except `/` |
 | `?` | matches exactly one character, except `/` |
-| `**` | matches across directory boundaries (`**/name`, `dir/**`, `a/**/b`) |
+| `**` | matches across directory boundaries (`**/name`, `dir/**`, `a/**/b`) when it is a whole path component; elsewhere (`src/**.c`) it acts like `*` |
 | `[abc]`, `[a-z]` | character classes; `[!a-z]` / `[^a-z]` negate the class |
 | trailing `/` | pattern matches **directories only** |
 | `/` anywhere else | anchors the pattern to the repo root |
 | no `/` in pattern | matches the file/directory name at **any depth** |
+| `\` | takes the next character literally (`\#notes`, `\[draft\]`); `\ ` keeps a trailing space |
 | leading `!` | negation — re-includes a previously matched path; the **last matching pattern wins** |
 
 Examples:
@@ -70,8 +71,25 @@ For directories:
 
 1. **Built-in skip list** — `.git`, `node_modules`, `dist`, `target`,
    `vendor`, tool caches, etc. (60+ names; the fast/moderate index modes add
-  more, e.g. `docs`, `examples`, `testdata`). A `.cbmignore` negation
-  (for example `!target/`) can un-skip these directories, except the
+  more, e.g. `docs`, `examples`, `testdata`). Generated output whose
+  folder name alone is too common to skip everywhere is matched by path
+  suffix instead: Laravel's compiled Blade view cache
+  `storage/framework/views/` (at any depth) is skipped even without
+  Laravel's stock `.gitignore` there, while other `views/` folders stay
+  indexed. Two names need more than the name: a folder called `env` is
+  skipped only when it is a Python environment (it holds `pyvenv.cfg`,
+  `bin/activate`, `Scripts/activate` or `conda-meta/history`, matched by
+  exact name), and `deploy/` and `deployed/` are walked for their
+  deployment and configuration files only. Kept there: Makefile, CMake,
+  YAML, TOML, JSON, INI, Dockerfile, Properties, XML, JSON5, Jsonnet,
+  Jinja2, Kustomize, Go templates, HCL (Terraform, OpenTofu, Packer), Bicep,
+  Nix, Puppet, Pkl, `.env` files, and Bash, Zsh, Fish and PowerShell
+  scripts. Skipped there: program source of every other language, SQL,
+  Groovy, and package manifests (`package.json`, `go.mod`, `Cargo.toml`,
+  `pyproject.toml`, `pom.xml`, ...). A large generated folder under these
+  names costs what it costs under any other name; exclude one with a
+  `.cbmignore` line such as `deploy/generated/`. A `.cbmignore` negation
+  (for example `!target/` or `!deploy/`) can un-skip these directories, except the
   non-negatable safety core: `.git`, `node_modules`, `.worktrees`, and
   `.claude-worktrees`.
 2. **Repo `.gitignore`** — `<repo>/.gitignore` merged with

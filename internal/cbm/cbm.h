@@ -17,6 +17,27 @@ TSNode cbm_ts_child_by_field_name(TSNode node, const char *name, uint32_t name_l
  * (TS_FIELD("body") expands to "body", 4), which must expand before the call. */
 #define ts_node_child_by_field_name(...) cbm_ts_child_by_field_name(__VA_ARGS__)
 
+/* Immutable, explicitly supplied test-declaration snapshot. */
+typedef struct cbm_test_declarations cbm_test_declarations_t;
+
+typedef enum {
+    CBM_TEST_ROLE_NONE = 0,
+    CBM_TEST_ROLE_CASE,
+    CBM_TEST_ROLE_SUITE
+} CBMTestDefinitionRole;
+
+typedef enum {
+    CBM_TEST_EXTRACT_OK = 0,
+    CBM_TEST_EXTRACT_UNSUPPORTED_LANGUAGE,
+    CBM_TEST_EXTRACT_UNSUPPORTED_PRESET,
+    CBM_TEST_EXTRACT_UNSUPPORTED_NAME,
+    CBM_TEST_EXTRACT_MISSING_ARGUMENT,
+    CBM_TEST_EXTRACT_UNSUPPORTED_ARGUMENT,
+    CBM_TEST_EXTRACT_AMBIGUOUS,
+    CBM_TEST_EXTRACT_UNSUPPORTED_FORM,
+    CBM_TEST_EXTRACT_OOM
+} CBMTestExtractStatus;
+
 // Language enum mirrors lang.Language in Go.
 // Order must match lang_specs.c tables.
 typedef enum {
@@ -185,9 +206,18 @@ typedef enum {
     CBM_LANG_OBJECTSCRIPT_UDL,     // InterSystems ObjectScript UDL (.cls class files)
     CBM_LANG_OBJECTSCRIPT_ROUTINE, // InterSystems ObjectScript routine (.mac/.int/.rtn/.inc)
     CBM_LANG_OBJECTSCRIPT_EXPORT,  // InterSystems Studio Export XML (<Export generator="Cache">)
-    CBM_LANG_ARKTS,    // ArkTS (HarmonyOS/OpenHarmony .ets — TypeScript superset + ArkUI)
-    CBM_LANG_PLSQL,    // Oracle PL/SQL
-    CBM_LANG_CHIALISP, // Chialisp (.clsp/.clib/.clinc — Chia smart-coin s-expression language)
+    CBM_LANG_ARKTS,       // ArkTS (HarmonyOS/OpenHarmony .ets — TypeScript superset + ArkUI)
+    CBM_LANG_PLSQL,       // Oracle PL/SQL
+    CBM_LANG_CHIALISP,    // Chialisp (.clsp/.clib/.clinc — Chia smart-coin s-expression language)
+    CBM_LANG_PDF,         // PDF documents: the text layer, read without a grammar (doc_pdf.c)
+    CBM_LANG_ASCIIDOC,    // AsciiDoc documents, read without a grammar (doc_adoc.c)
+    CBM_LANG_OPENAPI,     // openapi.json / swagger.json: the JSON grammar, no node per key; their
+                          // operations are Routes (openapi.c)
+    CBM_LANG_DIAGRAM,     // diagram files (PlantUML, DOT, D2, draw.io, Excalidraw), read
+                          // without a grammar (diagram.c)
+    CBM_LANG_VISUALBASIC, // VB.NET (.vb — WinForms, class libraries)
+    CBM_LANG_ST,          // IEC 61131-3 Structured Text (.st)
+    CBM_LANG_VB6,         // Visual Basic 6 / VBA (.bas/.cls/.frm/.ctl/.dsr/.pag — tree-sitter-vba)
     CBM_LANG_COUNT
 } CBMLanguage;
 
@@ -211,9 +241,16 @@ typedef struct {
     const char **param_types;           // NULL-terminated array (NULL if none)
     const char **signature_param_types; // ordered internal signature types; "?" means unknown
     int signature_param_count;          // number of entries in signature_param_types
-    const char **return_types;          // NULL-terminated array (NULL if none)
-    const char *route_path;   // HTTP route path from decorator (e.g., "/api/users") or NULL
-    const char *route_method; // HTTP method from decorator (e.g., "POST") or NULL
+    /* Kotlin: one mark per signature_param_types entry, 'p' a plain parameter,
+     * 'd' one with a default value, 'v' a vararg; NULL when every entry is
+     * plain (and for every other language). */
+    const char *signature_param_marks;
+    const char **return_types; // NULL-terminated array (NULL if none)
+    const char *route_path;    // HTTP route path from decorator (e.g., "/api/users") or NULL
+    const char *route_method;  // HTTP method from decorator (e.g., "POST") or NULL
+    // Path a client interface method requests (Retrofit @GET("v1/x")) or NULL;
+    // route_method is then its verb.
+    const char *client_route_path;
     int complexity;           // cyclomatic complexity
     int cognitive;            // cognitive complexity (nesting-weighted)
     int loop_count;           // number of loop constructs in the body
@@ -238,17 +275,240 @@ typedef struct {
      * that declared this method.  Kept at the tail so zero-initialised
      * callers in every other language remain ABI/source compatible. */
     const char *impl_trait;
+    /* JS/TS only (#1916): a module-level binding initialised by
+     * `axios.create(...)` records the client library here ("axios"), and the
+     * literal `baseURL` string (or NULL when absent / not a string literal).
+     * The Module def carries the pair when its default export is such a
+     * client. The call resolver composes `<binding>.get('/p')` into an
+     * HTTP_CALLS edge to base + path. Tail fields: zero-init stays valid. */
+    const char *http_client;
+    const char *http_base_url;
+    /* Set when this FILE holds two or more definitions with this QN and label
+     * (`#if`/`#else` twins, a macro redefined per platform, overloads): the
+     * graph keeps one node per QN, and this lists every one of those
+     * definitions' line spans, the surviving one included, as a JSON array
+     * sorted by start line, in graph_buffer.c's variants schema:
+     * [{"file_path":"a.c","start_line":10,"end_line":14},
+     *  {"file_path":"a.c","start_line":20,"end_line":26}].
+     * Carried by the definition the graph keeps for the file (the last by
+     * start line), which makes it the node's `variants` property. NULL on
+     * every other definition, and in every language outside
+     * cbm_is_c_preprocessor_lang. */
+    const char *variants;
+    /* Ruby only: a `def self.m` / `class << self` method, which lives on the
+     * singleton side of its class. False for every instance method and every
+     * other language. */
+    bool is_singleton;
+    /* Kotlin only: a function declared with the `override` modifier
+     * (cbm_kotlin_decl_is_override). False for every other definition and
+     * language. Kept in is_singleton's padding: the record does not grow. */
+    bool is_override;
+    /* Ruby only, on a class/module def: the `include`/`prepend`/`extend`
+     * macros of its body as "|"-separated "<k>:<Const>" pairs, k one of i, p,
+     * e, in source order ("i:Auditable|e:Finders"). NULL when none. */
+    const char *mixin_refs;
+    /* Callable identity (#2061): offset of the signature suffix inside
+     * qualified_name (base QN = the first qn_sig_off bytes); 0 = no suffix.
+     * Always 0 until a language enables its callable_identity mode. */
+    uint32_t qn_sig_off;
+    /* Call matching: defaulted parameters, indexed in declaration order. */
+    uint64_t param_default_mask;
+    uint8_t selector_param_count;
+    const char *call_selector;
+    /* C# only: declared namespace of a TOP-LEVEL type, "" for the global
+     * namespace (proven only by a clean parse), NULL for nested types, an
+     * unknown namespace and every other language. Per type, because the
+     * file-level namespace_name records only a file's first namespace. */
+    const char *decl_namespace;
+    /* Kotlin only: the QN of the class, interface or object whose body
+     * declares this type directly (a member type), NULL for a top-level or a
+     * local type and every other language. Kotlin's graph QN of a nested type
+     * does not nest; the JVM member-type walk reads this (as the owner of a
+     * cross-file definition), and no node property carries it. */
+    const char *decl_owner;
+    CBMTestDefinitionRole test_role; /* NONE preserves legacy helper/test-file semantics */
+    /* Configured raw definitions only; zero for all legacy rows. Exact spans
+     * are bound to the owning result's source identity before cross-file use. */
+    uint32_t test_name_start_byte, test_name_end_byte;
+    uint32_t test_body_start_byte, test_body_end_byte;
+    /* Facts a definition adds to its node's properties, as a NULL-terminated
+     * key, value, key, value, ... list: a document's (an ADR's id, status,
+     * date, deciders, title), or CBM_PROP_GENERATED on a member the compiler
+     * writes and the source never spells. Keys are fixed literals; the
+     * values are escaped where the properties are written. Tail field:
+     * zero-init stays valid. */
+    const char **extra_props;
+    /* C-family platform variants (helpers.h cbm_platform_neutral_qn): the
+     * platform-neutral QN of a non-static file-scope function whose path
+     * carries a platform token (foo_win.c, src/unix/fs.c). The definition
+     * keeps its own path QN; this becomes the node's `variant_key` property,
+     * and the nodes of a project sharing one key are the platform variants of
+     * one function (the test-impact walk treats a change in any of them as a
+     * change of all, store_impact.h follow_variant_keys). NULL on every other
+     * definition. Tail field: zero-init stays valid. */
+    const char *variant_key;
+    /* Go only (#2033): the raw aliased type text of an identity alias
+     * `type A = B` ("B"). Carried to the cross-file registries so a method
+     * call on A from another file follows the alias to B's method set. NULL
+     * for a defined type `type A B` (its method set is its own) and in every
+     * other language. Tail field: zero-init stays valid. */
+    const char *alias_target;
+    /* Go, Python and PHP only: the facts the declared-type scope step and the
+     * cross-file registrars read (CBMDefTypeFacts), in the result arena; NULL
+     * for a definition without one and in every other language. One pointer,
+     * so the other languages pay 8 bytes per definition. Tail field:
+     * zero-init stays valid. */
+    const struct CBMDefTypeFacts *type_facts;
+    /* JS/TS/TSX only: a `get prop(): T` or `set prop(v: T)` accessor
+     * (`method_definition` with an unnamed `get` or `set` keyword child).
+     * False for ordinary methods (including methods literally named `get`/`set`),
+     * arrow-function fields, and every other language. Tail fields: zero-init
+     * stays valid. */
+    bool is_getter;
+    bool is_setter;
 } CBMDefinition;
+
+/* Facts of one Go, Python or PHP definition that no graph property carries;
+ * only the cross-file step reads them (src/pipeline/type_scope.h, the Go,
+ * Python and PHP cross registrars, the member lookup lsp/member_walk.h).
+ * Every field is NULL when absent. */
+typedef struct CBMDefTypeFacts {
+    /* The names its type parameter lists declare, '|'-joined: Python PEP 695
+     * (`def f[T, *Ts, **P]`, `class C[T]`), Go (`func F[K, V any]`, a generic
+     * receiver `(s *Set[T])`, `type Box[T any]`). They never name a type of
+     * the project. */
+    const char *type_params;
+    /* Go: the type a package-level `var`/`const` declares, or the type its
+     * single initializer spells (`T{}` is T, `&T{}` and `new(T)` are *T, a
+     * const block's bare spec repeats the previous one's): the Variable's
+     * type in the cross-file LSP (go_lsp.c, package-level values). */
+    const char *value_type;
+    /* Go: the types a struct embeds, '|'-joined as written
+     * ("logging.LogHolder|*Base"): the cross-file LSP promotes their members
+     * and names them as fields (go_lsp.c, embedded-member hook). */
+    const char *go_embedded;
+    /* Python class: the names its body binds other than by a nested def or
+     * class (assignments, annotated assignments with a value, imports,
+     * for/with/except/match targets, walrus, global/nonlocal/del; an
+     * annotation alone binds nothing), '|'-joined. A method annotation naming
+     * one of them means the class attribute, not the module's name. */
+    const char *class_bindings;
+    /* Python function or class: the names its body declares `global` and
+     * binds, '|'-joined. The body rebinds them in the module, so no
+     * annotation of the file names them through the module's other binding. */
+    const char *global_names;
+    /* PHP class, interface, trait or enum (the member lookup): one kind letter
+     * per base_classes entry ('e' extends, 'i' implements), plus a trailing
+     * '+' when bases past the extractor's cap were not recorded; NULL = the
+     * kinds are unknown. */
+    const char *base_kinds;
+    /* PHP: each base_classes entry as the fully qualified name it denotes
+     * where the class is written (`\A\B\C`: the `use` aliases and the
+     * namespace applied, as for mixins), aligned with base_classes; NULL when
+     * the two lists do not line up. base_classes keeps the short name. */
+    const char **base_fqns;
+    /* PHP: the traits the body uses, as written (they stay out of
+     * base_classes, which makes INHERITS edges), one kind letter each ('t'),
+     * and the rules those uses apply to their members (`insteadof` / `as`,
+     * encoded by extract_defs.c extract_php_member_bases). */
+    const char **mixins;
+    const char *mixin_kinds;
+    const char *member_rules;
+} CBMDefTypeFacts;
+
+/* extra_props key of a generated member, one the compiler writes and the
+ * source never spells: a Java record's implicit accessor carries
+ * `generated: record`. The node keeps the property, and the pipeline registers
+ * such a definition by qualified name only, so no short-name guess can land on
+ * it (pipeline.h cbm_def_props_generated). An extractor may also name here
+ * the kind of a definition only typed rules reach (`generated: signature`,
+ * `generated: local`); such a definition carries CBM_PROP_TYPED_ONLY as well,
+ * and that stronger rule decides how it is registered. */
+#define CBM_PROP_GENERATED "generated"
+
+/* extra_props key of a definition an extractor adds for typed rules alone (a
+ * signature, a member-local declaration). Any language may set it (value
+ * CBM_TYPED_ONLY_TRUE); the node keeps the property.
+ *
+ * The principle: the name strategies and by-name lookups treat a marked
+ * definition as absent, so every answer they give is the one they give
+ * without the node; rules that name an exact qualified name from typed or
+ * scope facts reach it. Those routes are:
+ *   - the shared scope layer (scope_closure.c, site_bind.c), its proven and
+ *     its possible answers alike;
+ *   - the declared-type step (the registry's exact map, type_scope.c);
+ *   - the Java package type index;
+ *   - a typed answer that names the definition's exact qualified name, from
+ *     any engine (cbm_pipeline_lsp_target_node, the gateway the marking
+ *     change's own typed rules use too; the Python import-from binding).
+ *
+ * The name strategies are every short-name one (unique name, suffix match,
+ * qualified suffix, field type hint, fuzzy, and the tail-match and
+ * unique-callable fallbacks of cbm_pipeline_lsp_target_node) and every textual
+ * exact one (import map, same module, Python lexical_scope); the by-name
+ * lookups are the graph buffer's (cbm_gbuf_find_by_name,
+ * cbm_gbuf_find_named_by_qn). pipeline.h cbm_registry_add_typed_only also
+ * says why a CBM_PROP_GENERATED member keeps the weaker qn-only rule. */
+#define CBM_PROP_TYPED_ONLY "typed_only"
+#define CBM_TYPED_ONLY_TRUE "true"
+
+/* OCaml: a `let rec` definition (a `rec` token in its value_definition) sees
+ * its own name in its body; set to "true" in its node's properties, absent
+ * otherwise. The registry's enclosing-module step binds a self-call of such a
+ * definition to itself, and a self-call of any other to an outer binding. */
+#define CBM_PROP_OCAML_REC "rec"
+#define CBM_OCAML_REC_TRUE "true"
+
+/* VB6: what a member can take, read by the call fit check
+ * (cbm_registry_resolve_vb6_call): a Property with no index that holds a
+ * scalar value ("property": `Property Get Left() As Single`), any other
+ * Property ("property_args": an index, or an object or Variant result an
+ * argument list applies to), a scalar variable or a constant ("scalar").
+ * Arrays, Variant and object variables, Functions and Subs carry nothing.
+ * Every definition of one property (Get, Let, Set) carries the same value. */
+#define CBM_PROP_VB6_MEMBER "vb6_member"
+#define CBM_VB6_MEMBER_PROPERTY "property"
+#define CBM_VB6_MEMBER_PROPERTY_ARGS "property_args"
+#define CBM_VB6_MEMBER_SCALAR "scalar"
 
 /* Argument captured from a call expression */
 typedef struct {
-    const char *expr;    // raw expression text ("payload.info", "MY_URL", "'hello'")
-    const char *value;   // resolved string value or NULL (constant propagation)
-    const char *keyword; // keyword name if keyword arg ("url", "topic_id"), NULL if positional
-    int index;           // positional index (0-based)
+    const char *expr;      // raw expression text ("payload.info", "MY_URL", "'hello'")
+    const char *value;     // raw resolved string value or NULL (constant propagation)
+    const char *keyword;   // keyword name if keyword arg ("url", "topic_id"), NULL if positional
+    int index;             // positional index (0-based)
+    const char *url_value; // URL projection when different; never a topic/string identity
 } CBMCallArg;
 
 #define CBM_MAX_CALL_ARGS 8
+/* CBMCall.enclosing_class beside 1 + a definition index (Dart only). */
+#define CBM_CALL_CLASS_UNKNOWN 0
+#define CBM_CALL_CLASS_UNDEFINED 0xFFFE
+#define CBM_CALL_CLASS_NONE 0xFFFF
+/* Swift trailing-closure capture bound (#2061): more than this on one call
+ * marks the call truncated and the overload matcher fails closed. */
+#define CBM_MAX_TRAILING_CLOSURES 8
+
+/* The qualified name of a C-preprocessor macro (`#define NAME ...` in C, C++,
+ * CUDA, Objective-C, GLSL, ISPC) is `<module QN>.<NAME>#macro`. C keeps macros
+ * apart from ordinary identifiers, so a macro and a function, type, variable or
+ * enumerator may legally share a name in one file; the fence gives the macro
+ * an identity of its own, and the plain `<module QN>.<NAME>` always belongs to
+ * the definition. `name` stays NAME and the label stays "Macro".
+ *
+ * Tie rule for anything that resolves a NAME or a plain QN to a node: the
+ * definition is the target, and the macro only when no definition is visible. */
+#define CBM_MACRO_QN_SUFFIX "#macro"
+
+/* The qualified name of a Scala companion object -- an `object` with a
+ * same-named class, trait or enum in the same scope -- is `<Owner QN>#object`,
+ * and its members are `<Owner QN>#object.<member>`. The class and its companion
+ * share one source name; the fence gives the object an identity of its own, and
+ * the plain `<Owner QN>` always belongs to the type. An object without such a
+ * type beside it keeps its plain QN. `name` stays Owner. A plain Scala
+ * identifier never ends in `#object` (operator characters such as '#' do not
+ * mix with letters outside backquotes), so no other definition spells it. */
+#define CBM_SCALA_OBJECT_QN_SUFFIX "#object"
 
 /* Byte offsets are meaningful only within the source buffer that produced
  * them. C/C++/CUDA run both raw and preprocessed extraction passes, and those
@@ -262,6 +522,7 @@ typedef struct {
     const char *callee_name;       // raw callee text ("pkg.Func", "foo")
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
     const char *first_string_arg;  // first string literal argument (URL, topic, key) or NULL
+    const char *http_method;       // literal HTTP verb from JS/TS options object, or NULL
     const char *second_arg_name;   // second argument identifier (handler ref) or NULL
     /* First arg_count captured arguments, arena-allocated on first capture;
      * NULL when arg_count == 0. Was an inline args[CBM_MAX_CALL_ARGS] (256 of
@@ -269,37 +530,249 @@ typedef struct {
      * calls at 251 MB with most of that empty slots. Readers index it exactly
      * as before; only `sizeof` changed. */
     CBMCallArg *args;
-    int arg_count;                   // number of captured arguments (<= CBM_MAX_CALL_ARGS)
-    int loop_depth;                  // enclosing loop nesting at the call site
-    int branch_depth;                // enclosing branch nesting at the call site
-    int start_line;                  // 1-based source line of the call (for def range-match)
-    uint32_t site_start_byte;        // exact AST occurrence span; end > start when present
-    uint32_t site_end_byte;          // exclusive byte offset in the source file
-    CBMSourceOrigin source_origin;   // raw source or C-family preprocessed buffer
-    bool is_method;                  // method/member call with an UNRESOLVED receiver. Perl:
-                                     // arrow/method call ($obj->m). TS/JS/TSX: member call
-                                     // x.foo() whose receiver is not this/super. Python:
-                                     // x.foo() where x is not self/cls/super() and is not
-                                     // rooted in an imported name. Read by the weak-member
-                                     // guard and by the pxc synthetic-carrier dedup key in
-                                     // pass_lsp_cross.c. Default false.
-    bool requires_lsp_resolution;    // synthetic semantic candidate (for example an implicit
-                                     // C++ operator). Never fall back to textual resolution.
-    bool callee_is_locally_bound;    // bare call foo() whose callee identifier is bound as a
-                                     // parameter of an enclosing function, so it cannot be the
-                                     // module-level foo. Python only today. Read by the
-                                     // weak-local-binding guard. Default false.
-    bool receiver_is_self_attribute; // Python member call whose receiver is an attribute
-                                     // chain rooted at self/cls but not self/cls itself
-                                     // (self.compiler.apply_converters()). An object the
-                                     // class owns, not a parameter: read by the weak-member
-                                     // guard's unique-name exemption. Default false.
+    int loop_depth;           // enclosing loop nesting at the call site
+    int branch_depth;         // enclosing branch nesting at the call site
+    int start_line;           // 1-based source line of the call (for def range-match)
+    uint32_t site_start_byte; // exact AST occurrence span; end > start when present
+    uint32_t site_end_byte;   // exclusive byte offset in the source file
+    /* JS family: 1 + the file's call index of make() in `const { f } = make(); f()`.
+     * Zero for ordinary calls. Indices survive growth, compaction and spill. */
+    int js_producer_call;
+    int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
+    uint8_t source_origin;               // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
+                                         // arrow/method call ($obj->m). TS/JS/TSX: member call
+                                         // x.foo() whose receiver is not this/super. Python:
+                                         // x.foo() where x is not self/cls/super() and is not
+                                         // rooted in an imported name. Read by the weak-member
+                                         // guard and by the pxc synthetic-carrier dedup key in
+                                         // pass_lsp_cross.c. Default false.
+    bool requires_lsp_resolution : 1;    // synthetic semantic candidate (for example an implicit
+                                         // C++ operator). Never fall back to textual resolution.
+    bool callee_is_locally_bound : 1;    // bare call foo() whose callee identifier is bound as a
+                                         // parameter of an enclosing function, so it cannot be the
+                                         // module-level foo. Python, and Dart: there set at the end
+                                         // of the walk when a local binding (a parameter, local,
+                                         // loop, pattern or catch variable, local function) hides
+                                         // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
+                                         // local whose initializer clearly makes a value (a call,
+                                         // `new`, a literal; never an alias such as `const h = g`),
+                                         // or an array-pattern element. Read by the
+                                         // weak-local-binding guard (Python, JS family) and by the
+                                         // site hook's Dart answers (site_bind.c). Default false.
+    bool receiver_is_amd_dependency : 1; // JS/TS member call x.foo() whose receiver root x is a
+                                         // parameter the factory of an enclosing AMD
+                                         // define([...], fn) / require([...], fn) binds to a
+                                         // dependency (#1128). Not an import (no IMPORTS
+                                         // edge): read by the same-module bound-receiver
+                                         // guard. Default false.
+    bool receiver_is_self_attribute : 1; // Python member call whose receiver is an attribute
+                                         // chain rooted at self/cls but not self/cls itself
+                                         // (self.compiler.apply_converters()). An object the
+                                         // class owns, not a parameter: read by the weak-member
+                                         // guard's unique-name exemption. Default false.
+    bool has_trailing_closure : 1;
+    bool args_truncated : 1;
+    /* Swift multi-trailing-closure capture (#2061). `has_trailing_closure`
+     * stays the "there is at least one trailing closure" flag manual callers
+     * and existing tests set; `trailing_closure_count` is the actual number
+     * captured (0 => fall back to the bool, treated as one unlabelled closure).
+     * `trailing_closure_labels[i]` is closure i's argument label from the
+     * grammar's `lambda_literal (simple_identifier ':')*` sequence (NULL when
+     * unlabelled; entry 0 is always unlabelled). More closures than
+     * CBM_MAX_TRAILING_CLOSURES sets `trailing_closure_truncated`, and the
+     * overload matcher then fails closed rather than guessing a partial set. */
+    uint8_t trailing_closure_count;
+    bool trailing_closure_truncated : 1;
+    /* Dart only (false for every other language): the record's name is no
+     * callee written bare. Dart records a call for a selector that follows an
+     * identifier, and the call is bare only when that selector is the
+     * argument part (`helper()`, `helper<T>()`); after any other selector
+     * (`file.value`, `x[0]`, `x!`) the record names the receiver. A `new`
+     * expression, a call under a parse error and an identifier under a dot
+     * shorthand are no bare call either. Read by the site hook's Dart answers
+     * (site_bind.c). */
+    bool callee_not_bare : 1;
+    /* Only the corresponding file-local or import strategy may use this evidence. */
+    bool js_local_target : 1;
+    bool js_loader : 1;
+    /* VB6 only: the callee was written with a type character (`Left$(s, 3)`,
+     * `Time$`); callee_name holds it without one. Such a call names a String
+     * function, never a Property or a scalar variable (the resolver's fit
+     * check, cbm_registry_resolve_vb6_call). Default false. */
+    bool vb6_type_char : 1;
+    /* VB6 only: `.Member` inside `With obj ... End With` where obj is not Me:
+     * obj's member, so never the caller's own class member (the own-class
+     * step skips it; the name lookup answers as for any bare name). Default
+     * false. */
+    bool vb6_with_member : 1;
+    /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
+     * class-like declaration around a call inside one of its members' bodies,
+     * whatever node the call is later sourced to (a method, a local function
+     * in it, a constructor's body): 1 + the index of its definition in this
+     * file's defs, or CBM_CALL_CLASS_UNDEFINED inside one that has no
+     * definition (an unnamed extension, an extension type).
+     * CBM_CALL_CLASS_NONE outside any class-like declaration.
+     * CBM_CALL_CLASS_UNKNOWN means no fact, never "no class", and covers two
+     * cases: no fact was recorded (another language, a failed lookup), or one
+     * was withheld, for a call in class-level code (a field initialiser, a
+     * constructor's initialiser list or redirection, a parameter's default),
+     * where the walk does not model what a name binds. Read by the site
+     * hook's Dart answers (site_bind.c). */
+    uint16_t enclosing_class;
+    const char **trailing_closure_labels;
 } CBMCall;
 
+// Syntax-specific import kinds. PHP's `use function` / `use const` name
+// namespace members and must never be mapped to a class file (#1186).
+typedef enum {
+    CBM_IMPORT_KIND_DEFAULT = 0, // module / class / namespace (language default)
+    CBM_IMPORT_KIND_FUNCTION,    // PHP `use function A\b`
+    CBM_IMPORT_KIND_CONST,       // PHP `use const A\B`
+    CBM_IMPORT_KIND_TEMPLATE,    // CFML tag with a template attribute
+    /* JS `const { m, n: c } = require('./x')` (flat, relative; #3406): one row per
+     * name, CBMImport.member is the exported m or n; the module row is kept. */
+    CBM_IMPORT_KIND_REQUIRE_MEMBER,
+    CBM_IMPORT_KIND_HTML_URL, // HTML src/href attribute, not an inline JS import
+} CBMImportKind;
+
 typedef struct {
+    /* JS/TS: the statement binds no local name (side-effect `import './x'`,
+     * re-export, bare `require('x').y`), so local_name is the path's last segment,
+     * not a binding the file can call through (#1128). Default false. */
+    bool local_name_synthesized;
+    /* Byte offset of the import statement in the source, recorded by the
+     * spec-driven import parser (parse_spec_imports); 0 where no parser sets
+     * it. Scope facts (CBMScopeEvent INCLUDE) find their row by it. Fills
+     * padding: the struct does not grow. */
+    uint32_t start_byte;
     const char *local_name;  // local alias or name
     const char *module_path; // resolved module path / QN
+    const char *member;      // JS named import or flat require member: the exported name the
+                             // local binds (`get` in `import { get as navigate } from "axios"`,
+                             // `n` in `const { n: c } = require("./x")`); NULL otherwise
+    bool is_default;         // ES default import (`import X from "Y"`), JS/TS only (#1916)
+    bool type_checking_only; // Python: inside a module-level `if TYPE_CHECKING:` block --
+                             // binds the name for annotations, never at runtime (#1277)
+    bool function_scope;     // Python: inside a def body -- binds the name in that
+                             // function's scope only, never in the module's (#2285)
+    CBMImportKind kind;      // syntax-specific import kind, when needed for resolution
+                             // (CBM_IMPORT_KIND_REQUIRE_MEMBER: bound at the call, not by name)
+    /* The shared cross-file layer's view of the row (site_bind.h), in this
+     * order so the three take 16 bytes (the struct grows from 40 to 56). */
+    /* OPEN: the names it does not bring (Scala `{A => _, _}`), hidden_count
+     * of them; NULL when none. */
+    const char **hidden;
+    int hidden_count;
+    /* What the row makes visible (CBM_VIS_*; 0: the language's default, as
+     * before). Scala: an OPEN row's module_path is the prefix whose members
+     * it brings, NAMED binds local_name to module_path. */
+    uint8_t vis;
 } CBMImport;
+
+/* CBMImport.vis */
+enum {
+    CBM_VIS_DEFAULT = 0,
+    CBM_VIS_OPEN = 1,  /* every member of module_path but `hidden` */
+    CBM_VIS_NAMED = 2, /* local_name is module_path */
+};
+
+/* True when an import binds its local name in the module scope at runtime. A
+ * Python import under `if TYPE_CHECKING:` exists for annotations only: a call
+ * through that name cannot happen. A Python import inside a def binds a local
+ * of that function only: a call elsewhere in the file never goes through it.
+ * Either way no file-wide CALLS import map may bind it (an import_map edge
+ * through it would be fabricated by construction). THE one rule every CALLS
+ * import-map builder applies; the Python LSP binds both where they stand. */
+static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
+    return imp && !imp->type_checking_only && !imp->function_scope;
+}
+
+/* Content-only ordered Python namespace facts; no resolved target identities.
+ * The version travels in the lsp_surface "py" payload, and a stored payload of
+ * another version does not decode: an incremental run then re-extracts in full,
+ * so stored facts of an older extraction never mix with fresh ones.
+ * 2: string-literal statements are no effect; `from __future__` imports bind.
+ * The reason CBM_PY_NS_REASON_IMPORT came without a new number: the facts are
+ * read only inside the lsp_surface envelope, whose version is checked first,
+ * and the same change moved that envelope to version 7, so no surface written
+ * without that reason is ever read. A change to the facts that does not move
+ * the envelope must move this number. */
+#define CBM_PY_NAMESPACE_FACTS_VERSION 2u
+
+typedef enum {
+    CBM_PY_NS_NOT_CAPTURED = 0,
+    CBM_PY_NS_NOT_APPLICABLE = 1,
+    CBM_PY_NS_COMPLETE = 2,
+    CBM_PY_NS_INCOMPLETE = 3
+} CBMPyNamespaceStatus;
+typedef enum {
+    CBM_PY_NS_FAILURE_NONE = 0,
+    CBM_PY_NS_FAILURE_INVALID_INPUT = 1,
+    CBM_PY_NS_FAILURE_ALLOCATION = 2,
+    CBM_PY_NS_FAILURE_LIMIT = 3
+} CBMPyNamespaceFailure;
+typedef enum {
+    CBM_PY_NS_OWN_DEF = 1,
+    CBM_PY_NS_IMPORT_MODULE = 2,
+    CBM_PY_NS_IMPORT_NAME = 3,
+    CBM_PY_NS_IMPORT_STAR = 4,
+    CBM_PY_NS_SHADOW = 5,
+    CBM_PY_NS_DELETE = 6,
+    CBM_PY_NS_UNKNOWN = 7,
+    CBM_PY_NS_ALL_SET = 8,
+    CBM_PY_NS_ALL_APPEND = 9,
+    CBM_PY_NS_ALL_UNKNOWN = 10,
+    CBM_PY_NS_ALL_DELETE = 11
+} CBMPyNamespaceFactKind;
+typedef enum {
+    CBM_PY_NS_DEF_NONE = 0,
+    CBM_PY_NS_DEF_FUNCTION = 1,
+    CBM_PY_NS_DEF_CLASS = 2
+} CBMPyNamespaceDefKind;
+typedef enum {
+    CBM_PY_NS_SEQUENCE_NONE = 0,
+    CBM_PY_NS_SEQUENCE_LIST = 1,
+    CBM_PY_NS_SEQUENCE_TUPLE = 2
+} CBMPyNamespaceSequenceKind;
+typedef enum {
+    CBM_PY_NS_REASON_NONE = 0,
+    CBM_PY_NS_REASON_VALUE = 1,
+    CBM_PY_NS_REASON_DECORATED = 2,
+    CBM_PY_NS_REASON_UNPROVEN_CLASS = 3,
+    CBM_PY_NS_REASON_COMPOUND = 4,
+    CBM_PY_NS_REASON_EFFECT = 5,
+    CBM_PY_NS_REASON_UNSUPPORTED = 6,
+    CBM_PY_NS_REASON_PARSE = 7,
+    /* An import statement the facts reject (a non-ASCII identifier in it, or
+     * whitespace inside a dotted or relative path): an UNKNOWN like any other
+     * unsupported statement, whose import list entries have no import fact. */
+    CBM_PY_NS_REASON_IMPORT = 8
+} CBMPyNamespaceUnknownReason;
+enum { CBM_PY_NS_IMPORT_BINDS_ROOT = 1u << 0 };
+
+typedef struct {
+    CBMPyNamespaceFactKind kind;
+    CBMPyNamespaceDefKind def_kind;
+    CBMPyNamespaceSequenceKind sequence_kind;
+    CBMPyNamespaceUnknownReason reason;
+    uint32_t flags;
+    uint32_t relative_level;
+    const char *local_name;
+    const char *module_name;
+    const char *member_name;
+    const char **names;
+    int name_count;
+} CBMPyNamespaceFact;
+typedef struct {
+    uint32_t version;
+    CBMLanguage language;
+    CBMPyNamespaceStatus status;
+    CBMPyNamespaceFailure failure;
+    CBMPyNamespaceFact *items;
+    int count;
+    int cap;
+} CBMPyNamespaceFacts;
 
 typedef enum {
     CBM_USAGE_VALUE = 0,
@@ -309,20 +782,20 @@ typedef enum {
 typedef struct {
     const char *ref_name;          // referenced identifier
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
-    /* Fixed-width fields grouped so the record packs to 40 bytes (was 48; the
+    /* Fixed-width fields grouped so the record packs to 32 bytes (was 40; the
      * Go corpus holds 4.68M of these). Field meanings unchanged. */
-    uint32_t lexical_scope_id;       // extraction-local scope instance; never graph identity
-    uint32_t site_start_byte;        // exact reference-token span; end > start when present
-    uint32_t site_end_byte;          // exclusive byte offset in the source file
-    CBMUsageKind kind;               // ordinary USAGE or explicit callable reference
-    CBMSourceOrigin source_origin;   // raw source or C-family preprocessed buffer
-    bool may_be_call_reference;      // syntactic candidate; exact LSP proof may upgrade its edge
-    bool semantic_reference_blocked; // lexical evidence blocks only unproven textual fallback
-    bool semantic_reference_local_shadow; // blocker belongs to a non-module lexical scope
-    bool is_member_access;                // token is the member half of a selector/attribute
-                                          // (Go x.f — field_identifier). The extractor strips
-                                          // the receiver, so this is the only surviving record
-                                          // of selector shape (#1962). Default false.
+    uint32_t lexical_scope_id;         // extraction-local scope instance; never graph identity
+    uint32_t site_start_byte;          // exact reference-token span; end > start when present
+    uint32_t site_end_byte;            // exclusive byte offset in the source file
+    CBMUsageKind kind : 8;             // ordinary USAGE or explicit callable reference
+    CBMSourceOrigin source_origin : 8; // raw source or C-family preprocessed buffer
+    bool may_be_call_reference : 1;    // syntactic candidate; exact LSP proof may upgrade its edge
+    bool semantic_reference_blocked : 1; // lexical evidence blocks only unproven textual fallback
+    bool semantic_reference_local_shadow : 1; // blocker belongs to a non-module lexical scope
+    bool is_member_access : 1;                // token is the member half of a selector/attribute
+                                              // (Go x.f — field_identifier). The extractor strips
+                                              // the receiver, so this is the only surviving record
+                                              // of selector shape (#1962). Default false.
 } CBMUsage;
 
 typedef struct {
@@ -337,6 +810,10 @@ typedef struct {
     bool is_member_access;         // var_name is the field half of a selector/member LHS
                                    // (`t.err = x` → "err"); the receiver is stripped here,
                                    // so this is the only record of selector shape (#1962)
+    bool local_shadow;             // VB6 only: a local or parameter of the enclosing
+                                   // procedure binds var_name here (`Dim FontName`), so
+                                   // the write names no module member. Default false.
+    uint32_t site_start_byte;      // the written name's start byte; 0 when not recorded
 } CBMReadWrite;
 
 typedef struct {
@@ -351,8 +828,14 @@ typedef struct {
 
 typedef struct {
     const char *var_name;          // variable being assigned
-    const char *type_name;         // class/type name of RHS constructor
-    const char *enclosing_func_qn; // QN of enclosing function
+    const char *type_name;         // declared type or RHS constructor type
+    const char *enclosing_func_qn; // enclosing function, class, or module QN
+    uint32_t value_start_byte;     // Swift call initializer span; type_name may be unknown
+    uint32_t value_end_byte;       // exclusive; zero when no initializer call was recorded
+    uint32_t decl_end_byte;        // Swift: the binding is in scope from the end of its
+    uint32_t scope_end_byte;       // declaration to the end of its block; zero = unknown
+    bool constructed;              // Swift: type_name is the type the initializer call
+                                   // constructs (`Foo(...)`), not an annotation or parameter
 } CBMTypeAssign;
 
 // String reference: URL, config key, or async target found in source.
@@ -396,6 +879,17 @@ typedef struct {
     CBMChannelDirection direction;
 } CBMChannel;
 
+/* Python: one annotated instance field of a class -- `x: T` or `x: T = v` in
+ * the class body, `self.x: T = v` in __init__, or `self.x = p` where `p` is an
+ * annotated __init__ parameter. Not a graph node: it only carries the field's
+ * declared type to the cross-file LSP, so `obj.x.m()` on a class imported
+ * from another file can be typed (#1277). */
+typedef struct {
+    const char *class_qn;   // QN of the owning class
+    const char *field_name; // attribute name
+    const char *type_text;  // raw annotation text, resolved later per file
+} CBMFieldType;
+
 // Rust: impl Trait for Struct
 typedef struct {
     const char *trait_name;  // trait name (raw text)
@@ -409,6 +903,10 @@ typedef struct {
 typedef enum {
     CBM_RESOLVED_INVOCATION = 0,
     CBM_RESOLVED_CALL_REFERENCE,
+    /* C-family member access `a.b` / `a->b`: callee_qn is the Field `b` of the
+     * type of `a`. One row per (caller, field), not per occurrence, and no site
+     * span: the join is by enclosing function and member name. */
+    CBM_RESOLVED_FIELD_REFERENCE,
 } CBMResolvedKind;
 
 // LSP-resolved invocation/reference: high-confidence type-aware resolution.
@@ -422,6 +920,10 @@ typedef struct {
     uint32_t site_start_byte;      // exact source occurrence; end > start when present
     uint32_t site_end_byte;        // exclusive byte offset in the source file
     CBMSourceOrigin source_origin; // raw source or C-family preprocessed buffer
+    /* Callable identity (#2061): the resolved overload's signature suffix,
+     * appended to callee_qn when the edge is written; NULL = none (always,
+     * until a language enables its callable_identity mode). */
+    const char *callee_sig;
 } CBMResolvedCall;
 
 typedef struct {
@@ -429,6 +931,15 @@ typedef struct {
     int count;
     int cap;
 } CBMResolvedCallArray;
+
+/* Refinement status: existing parser/no-op exits are separate from these
+ * explicit evaluator failures. The caller retains prior completed output. */
+typedef enum {
+    CBM_LSP_COMPLETE = 0,
+    CBM_LSP_MEMO_FAILED,
+    CBM_LSP_DEPTH_EXCEEDED,
+    CBM_LSP_SCOPE_FAILED,
+} CBMLSPStatus;
 
 // Growable arrays used during extraction.
 typedef struct {
@@ -448,6 +959,114 @@ typedef struct {
     int count;
     int cap;
 } CBMImportArray;
+
+/* Scope facts (extract_scope.c): what one file defines and includes, in
+ * source order, for the languages with a scope row. A pure function of the
+ * file's bytes; empty for every other language. The values are those of the
+ * parked include-scope branch; the gaps are its ordered-row kinds (shell,
+ * Make), which keep their numbers when they come. */
+typedef enum {
+    CBM_SCOPE_DEF = 1,     /* result->defs[index] is defined here */
+    CBM_SCOPE_INCLUDE = 2, /* result->imports[index] takes effect after `pos` */
+    CBM_SCOPE_ASSIGN = 3,  /* `name` is defined here by a form the graph has no node for */
+    /* bytes [index, pos) are a qualified type reference written as `name`,
+     * qualifier included ("google.protobuf.Empty", ".a.B"): a usage site of
+     * the reference carries only its last identifier */
+    CBM_SCOPE_QREF = 5,
+    /* a parse the facts cannot trust: what is found past it is not proven */
+    CBM_SCOPE_OPAQUE = 8,
+    /* the file's package is `name` (Scala: the chain of its leading clauses) */
+    CBM_SCOPE_PACKAGE = 9,
+    /* bytes [index, pos) are the body of the definition whose full name is
+     * `name` (Scala templates); flags OBJECT, PARENTS */
+    CBM_SCOPE_BODY = 10,
+    /* bytes [index, pos) bind `name` (NULL: any name) in a scope the shared
+     * layer does not read: a parameter, a local definition, a pattern, an
+     * import inside a body */
+    CBM_SCOPE_SHADOW = 11,
+    /* bytes [index, pos) are the type a `new` expression names (Scala): a call
+     * there constructs, so a type definition is its target */
+    CBM_SCOPE_NEW = 12,
+    /* a written parent of the template whose full name is `qual` (Scala:
+     * extends, with, a self type, the type of an anonymous `new T {..}`):
+     * `name` as written without type arguments, NULL when it is no plain type
+     * path (a refinement, a type parameter, a function type) or a body import
+     * before the template may bind it; `pos` is the template's start byte;
+     * flags OBJECT (the template is an object) and STATIC (it is a member of
+     * an object or of the package) */
+    CBM_SCOPE_PARENT = 13,
+    /* a member of the template whose full name is `qual` that no DEF or
+     * ASSIGN event carries (Scala: a class parameter, a case class's copy), or
+     * with `name` NULL: its members are not read whole (a pattern definition,
+     * an extension); flags as PARENT's */
+    CBM_SCOPE_MEMBER = 14,
+    /* the access of the definition whose full name is `qual`, at its DEF or
+     * ASSIGN event's position, when it is not public (Scala): `name` is the
+     * full name of the package or template inside which it is visible, NULL
+     * for a qualifier the facts cannot place; flags CBM_SCOPE_ACC_* */
+    CBM_SCOPE_ACCESS = 15,
+} CBMScopeEventKind;
+
+/* ACCESS flags (Scala); bit 5 stays CBM_SCOPE_CONDITIONAL's. */
+enum {
+    CBM_SCOPE_ACC_PRIVATE = 1u << 0,   /* private: not inherited */
+    CBM_SCOPE_ACC_PROTECTED = 1u << 1, /* protected: inherited */
+    CBM_SCOPE_ACC_THIS = 1u << 2,      /* [this]: the owner itself, not its companion */
+    CBM_SCOPE_ACC_QUALIFIED = 1u << 3, /* [X]: visible inside X, the template or package `name` */
+    CBM_SCOPE_ACC_PACKAGE = 1u << 4,   /* `name` is a package (else a template) */
+    CBM_SCOPE_ACC_OBJECT = 1u << 6,    /* the template `name` is an object */
+};
+
+enum {
+    /* DEF/ASSIGN: a member of a package or of an object, reachable by its
+     * full name (Scala); without it a member of a class or trait */
+    CBM_SCOPE_STATIC = 1u << 0,
+    /* DEF/BODY: the definition is an object (or a package object) */
+    CBM_SCOPE_OBJECT = 1u << 1,
+    /* BODY: the template names a supertype (members may be inherited) */
+    CBM_SCOPE_PARENTS = 1u << 2,
+    CBM_SCOPE_REEXPORT = 1u << 4, /* INCLUDE: its names reach this file's includers */
+    /* inside a parse error: may or may not hold where a later name is used */
+    CBM_SCOPE_CONDITIONAL = 1u << 5,
+    /* QREF: on the way out, the first component names a symbol that is no
+     * type (Protobuf: a method of the enclosing service, a service of the
+     * file): protoc resolves the reference to it and rejects the file */
+    CBM_SCOPE_NOT_A_TYPE = 1u << 6,
+    /* DEF/ASSIGN: a class, trait, object or enum (Scala): what a parent may
+     * name */
+    CBM_SCOPE_TEMPLATE = 1u << 7,
+    /* INCLUDE of a symbol-import row (Scala; `name` is a named import's local
+     * name, NULL for a wildcard): which names it binds is not read (a given
+     * import) */
+    CBM_SCOPE_IMPORT_GIVEN = 1u << 0,
+    /* INCLUDE of a symbol-import row: a wildcard that hides some names */
+    CBM_SCOPE_IMPORT_HIDES = 1u << 1,
+    /* DEF/ASSIGN: a type (a type alias, a trait, a class without a case
+     * companion): no term, so no target of a call but a `new` one (Scala) */
+    CBM_SCOPE_TYPE = 1u << 3,
+};
+
+typedef struct {
+    const char *name; /* defined name, or QREF's text; NULL for INCLUDE and OPAQUE */
+    /* DEF: the full name where the row has packages or nesting (Protobuf:
+     * package, enclosing messages, name: "a.b.Outer.Inner"). INCLUDE: the
+     * importing file's package ("" when none), which its references are
+     * relative to. QREF: the innermost scope around the reference, its first
+     * scope to search (Protobuf: the enclosing message's full name, or the
+     * file's package outside any message); NULL when it is unknown. NULL
+     * elsewhere. */
+    const char *qual;
+    uint32_t pos;  /* byte offset after which the event is in effect */
+    int32_t index; /* into defs (DEF) or imports (INCLUDE); QREF: start byte; else -1 */
+    uint8_t kind;  /* CBMScopeEventKind */
+    uint8_t flags; /* CBM_SCOPE_* */
+} CBMScopeEvent;
+
+typedef struct {
+    CBMScopeEvent *items;
+    int count;
+    int cap;
+} CBMScopeEventArray;
 
 typedef struct {
     CBMUsage *items;
@@ -497,6 +1116,85 @@ typedef struct {
     int cap;
 } CBMInfraBindingArray;
 
+/* A fact a Kubernetes manifest states about other objects (extract_k8s.c),
+ * resolved by the K8s pass against the objects of the source's bundle.
+ *   CBM_K8S_FACT_REF: object def_index names a kind/ns/name object at a
+ *     reference path (via), drawn as edge (USAGE, INFRA_MAPS, DEPENDS_ON or
+ *     CONNECTS_TO); ns NULL = the source's own namespace. A CONNECTS_TO
+ *     reference (via "env") is the Service the value of environment variable
+ *     `key` of container `container` addresses -- the value is not kept.
+ *   CBM_K8S_FACT_CRD: the CRD def_index declares kind `kind` in group `name`.
+ *   CBM_K8S_FACT_DEPLOY: object def_index (a Flux Kustomization, an Argo
+ *     Application) deploys the repository directory `name` into namespace
+ *     `ns` (NULL: the objects' own); via "flux" / "argo". via "kustomize"
+ *     (def_index -1: the kustomization itself): a `helmCharts` entry
+ *     inflates chart `name` of repository `url` at `version` as release
+ *     `release` into namespace `ns`, with values file `path`.
+ *   CBM_K8S_FACT_ROUTE: object def_index (an Ingress, an HTTPRoute) exposes
+ *     `route` ("<host or *><path>") and sends it to the kind/ns/name backend
+ *     (name NULL: none); via "ingress" / "httproute".
+ *   CBM_K8S_FACT_SOURCE: object def_index (a Flux OCIRepository) fetches
+ *     from the URL `name`; a HelmRelease whose chartRef names it deploys the
+ *     chart there.
+ *   CBM_K8S_FACT_IMAGE: object def_index runs its container `container`
+ *     (NULL: unnamed) from image `name` (a literal reference, or a Helm
+ *     template's placeholder `<...>`, which names none); via "container";
+ *     `line` the image's line, start_line / end_line the container's.
+ *   CBM_K8S_FACT_ENV: object def_index sets environment variable `name` in
+ *     its container `container` (NULL: unnamed) at `line`; via = where the
+ *     value comes from ("value", or the valueFrom kind) -- never the value.
+ *   CBM_K8S_FACT_PATCH: a kustomization's `patches` entry at `line` patches
+ *     the objects of its build named by kind / group / version / name / ns
+ *     (any NULL: any) -- its `target`, else an inline patch document's own
+ *     kind / group / name / ns; `path` is
+ *     the patch file (as written, relative to the kustomization), NULL for an
+ *     inline patch. kind and name both NULL: the patch file's documents name
+ *     them. def_index -1: the kustomization itself is the source.
+ *   CBM_K8S_FACT_FILE: a kustomization reads the file `path` (as written,
+ *     relative to the kustomization) at `line`, named by `via`: an entry of a
+ *     configMapGenerator's or secretGenerator's `files` (the path after
+ *     `key=`), `envs` or `env`, or of `configurations`. The file is input to
+ *     the build, not a member of it. def_index -1: the kustomization itself
+ *     is the source. */
+typedef enum {
+    CBM_K8S_FACT_REF = 0,
+    CBM_K8S_FACT_CRD,
+    CBM_K8S_FACT_DEPLOY,
+    CBM_K8S_FACT_ROUTE,
+    CBM_K8S_FACT_SOURCE,
+    CBM_K8S_FACT_IMAGE,
+    CBM_K8S_FACT_ENV,
+    CBM_K8S_FACT_PATCH,
+    CBM_K8S_FACT_FILE
+} CBMK8sFactKind;
+typedef struct {
+    CBMK8sFactKind fact;
+    int def_index;
+    const char *kind;
+    const char *ns;
+    const char *name;
+    const char *via;
+    const char *edge;
+    const char *route;
+    const char *container;
+    const char *key;      /* CONNECTS_TO: the environment variable addressing it */
+    const char *group;    /* PATCH: the API group named ("core"), NULL: any */
+    const char *version;  /* PATCH: the API version named, NULL: any */
+    const char *path;     /* PATCH: the patch file, NULL: inline */
+    const char *selector; /* PATCH: the target's labelSelector, NULL: none */
+    const char *url;      /* DEPLOY (kustomize): the chart repository */
+    const char *release;  /* DEPLOY (kustomize): the release name */
+    int line;
+    int start_line; /* IMAGE: the container mapping's first line */
+    int end_line;   /* IMAGE: its last line */
+} CBMK8sFact;
+
+typedef struct {
+    CBMK8sFact *items;
+    int count;
+    int cap;
+} CBMK8sFactArray;
+
 typedef struct {
     CBMImplTrait *items;
     int count;
@@ -509,13 +1207,64 @@ typedef struct {
     int cap;
 } CBMChannelArray;
 
+/* One arrow of a diagram (diagram.c): from one DiagramElement definition of
+ * the file to another, written as a DIAGRAM_ARROW edge. */
+typedef struct {
+    const char *from_qn;
+    const char *to_qn;
+    const char *label; /* the arrow's text, NULL for none */
+    const char *style; /* what the arrow means as its format writes it: "flow",
+                        * "message", "inherits", "composition", ... */
+    uint32_t line;
+} CBMDiagramArrow;
+
+typedef struct {
+    CBMDiagramArrow *items;
+    int count;
+    int cap;
+} CBMDiagramArrowArray;
+
+typedef struct {
+    CBMFieldType *items;
+    int count;
+    int cap;
+} CBMFieldTypeArray;
+
+/* One reference found in a definition's complete doc comment, or in the file's
+ * own doc (doclink.h has the syntax table and the per-language parsers).
+ * Resolution happens later, per file, in the pipeline
+ * (src/pipeline/doc_links.c). */
+typedef struct {
+    const char *source_qn; // QN of the documented definition (the edge source);
+                           // for a file-level reference the file's module QN
+    const char *raw;       // the reference as written, markup entities decoded
+    uint32_t line;         // 1-based source line of the reference
+    uint32_t def_line;     // 1-based start line of the documented definition
+    uint16_t syntax;       // CBMDocLinkSyntax (doclink.h)
+    uint16_t flags;        // CBM_DOCLINK_FLAG_* (doclink.h); set by the driver
+} CBMDocLink;
+
+typedef struct {
+    CBMDocLink *items;
+    int count;
+    int cap;
+    /* Memory ran out while this file's doc-link data was extracted (a token,
+     * a reference value, a doc text or the scope blob was lost): the
+     * resolving half fails the layer instead of publishing a silently
+     * incomplete graph. */
+    bool failed;
+} CBMDocLinkArray;
+
 // Full extraction result for one file.
 typedef struct CBMFileResult {
     CBMArena arena; // owns local memory; composites may also retain child arenas below
 
+    uint64_t markdown_collection_steps; // collector cursor moves/node visits, not parser internals
+    uint64_t markdown_name_checks;      // heading-name lookup/group checks, excluding sorting
     CBMDefArray defs;
     CBMCallArray calls;
     CBMImportArray imports;
+    CBMPyNamespaceFacts py_namespace;
     CBMUsageArray usages;
     CBMThrowArray throws;
     CBMRWArray rw;
@@ -526,7 +1275,10 @@ typedef struct CBMFileResult {
     CBMResolvedCallArray resolved_calls; // LSP-resolved invocations/references (high confidence)
     CBMStringRefArray string_refs;       // URL/config string literals from AST
     CBMInfraBindingArray infra_bindings; // topic→URL pairs from IaC configs
+    CBMK8sFactArray k8s_facts;           // Kubernetes references and CRD declarations
     CBMChannelArray channels;            // Socket.IO / EventEmitter pub/sub participation
+    CBMDiagramArrowArray diagram_arrows; // arrows between the file's DiagramElement defs
+    CBMFieldTypeArray field_types;       // Python: annotated instance fields (#1277)
 
     const char *module_qn;      // module qualified name
     const char *namespace_name; // declared namespace/package (Java/Kotlin/C#/PHP), NULL if none
@@ -534,6 +1286,11 @@ typedef struct CBMFileResult {
     const char **constants;     // NULL-terminated (NULL if none)
     const char **global_vars;   // NULL-terminated (NULL if none)
     const char **macros;        // NULL-terminated, C/C++ only (NULL if none)
+    /* C, C++, CUDA: the repository files the preprocessed pass's #include
+     * lookup read (repository-relative, sorted, NULL-terminated; NULL if none).
+     * The file's graph depends on their bytes as well as its own, so an
+     * incremental refresh re-extracts the file when one of them changes. */
+    const char **included_files;
 
     bool has_error;
     const char *error_msg;
@@ -560,6 +1317,13 @@ typedef struct CBMFileResult {
      * `parse_partial` instead. That mismatch is historical, not deliberate —
      * do not copy it. */
     bool parse_unusable;
+    /* The syntax tree holds an ERROR or MISSING node anywhere, as parsed,
+     * before any error region is counted as recovered. Narrower flags:
+     * has_error says the extraction failed (no tree, a timeout), and
+     * parse_incomplete keeps only the regions left once the recovered ones
+     * are subtracted, so a tree with an error can leave both false. Read by
+     * the site hook's Dart call answers only. */
+    bool tree_has_error;
     const char *error_ranges;
     int error_region_count;
     bool is_test_file;
@@ -597,6 +1361,45 @@ typedef struct CBMFileResult {
     // by cbm_free_result(); ordinary single-file results leave these zeroed.
     struct CBMFileResult **owned_results;
     int owned_result_count;
+
+    /* The file's own doc, set on its File node: the Go package comment or
+     * the Rust inner docs (//!). NULL for other languages and undocumented
+     * files. */
+    const char *module_doc;
+    /* A consumed configured definition could not be mapped safely. Only an
+     * allocation failure (OOM) still aborts publication: any other status is
+     * degraded per file by cbm_test_declarations_degrade. error_msg is
+     * arena-owned as usual. */
+    CBMTestExtractStatus test_declarations_status;
+    int test_declaration_index;     /* meaningful on failure; -1 = preset */
+    uint32_t test_declaration_line; /* 0 = snapshot preflight */
+    bool has_test_definition_owners;
+    /* has_error was raised by a configured-definition issue alone. */
+    bool test_error_only;
+    /* The file's configured test forms could not be mapped: it carries no
+     * configured test roles; the status names why (no pointer: compaction
+     * and spill relocate only the strings they know). */
+    bool test_declarations_degraded;
+    CBMTestExtractStatus test_declarations_degraded_status;
+    int test_owner_source_len;
+    CBMLanguage test_owner_language;
+    char test_owner_source_sha256[65]; /* exact raw source; identity, not authentication */
+    /* The def walk named this file's GoogleTest macro heads TEST_Suite_Case
+     * (cbm_cpp_test_macro_names_on): the C/C++ engine, per file and across
+     * files, names the callers in those bodies the same way. */
+    bool cpp_test_macro_names;
+
+    /* Doc-comment references of this file's definitions (doclink.h), and the
+     * file's doc-link scope: a language-tagged text blob with what OTHER
+     * files' doc-link resolution needs from this file (C#: namespaces,
+     * usings, type and member declarations). A pure function of the file's
+     * bytes; NULL for languages without a scope scanner. */
+    CBMDocLinkArray doc_links;
+    const char *doc_scope;
+
+    /* Scope facts: definitions and includes in source order (extract_scope.c);
+     * empty outside the languages with a scope row. */
+    CBMScopeEventArray scope;
 } CBMFileResult;
 
 // --- Enclosing function cache ---
@@ -622,12 +1425,47 @@ typedef struct {
 typedef struct {
     const char *names[CBM_MAX_STRING_CONSTANTS];
     const char *values[CBM_MAX_STRING_CONSTANTS];
+    const char *url_values[CBM_MAX_STRING_CONSTANTS]; // extraction-only URL projections
     bool is_url_builder[CBM_MAX_STRING_CONSTANTS];
     int count;
 } CBMStringConstantMap;
 
 // Forward declaration: ObjectScript macro table (defined in macro_table.h).
 typedef struct CBMMacroTable CBMMacroTable;
+
+/* The raw line span of a GoogleTest definition the def walk named with
+ * cbm_cpp_test_macro_name, and its qualified name. */
+typedef struct {
+    uint32_t start_line;
+    uint32_t end_line;
+    const char *qualified_name;
+} CBMTestSpan;
+
+/* A top-level function definition of the preprocessed view (directly in the
+ * translation unit or in a namespace body) by its bytes in that view, and the
+ * raw test span its first and last lines map onto; span -1 when another
+ * top-level definition of the view maps onto the same span. */
+typedef struct {
+    uint32_t start_byte;
+    uint32_t end_byte;
+    int span;
+} CBMTestViewDef;
+
+/* What the preprocessed second view of a C/C++ file needs to name a test body
+ * as the raw view did: the raw test definitions sorted by (start_line,
+ * end_line), the preprocessor's 1-based map from expanded lines to raw lines
+ * (0 = no raw line) with the lines that belong to the file itself, and the
+ * view's top-level definitions that map onto a raw test span, in document
+ * order (cbm_test_span_index_view). */
+typedef struct {
+    const CBMTestSpan *spans;
+    int count;
+    const uint32_t *raw_line_by_line;
+    const uint8_t *in_main_file;
+    int line_count;
+    const CBMTestViewDef *view_defs;
+    int view_def_count;
+} CBMTestSpanMap;
 
 // Method-return-type table for ObjectScript variable type inference. Populated
 // from definition nodes (method QN -> declared return type) so a later
@@ -683,7 +1521,140 @@ typedef struct {
     /* How many nodes the unified walk actually visited (whether or not it ran
      * out of budget) — the measurement the budget has to be expressed in. */
     uint32_t walk_nodes_visited;
+    /* Doc-comment lookup state (extract_defs.c), NULL until first used and
+     * allocated in `scratch`: the memo of parents' child arrays and the Perl
+     * POD section index. */
+    void *doc_memo;
+    void *doc_pod_index;
+    /* Markdown: the settled names of the file's headings (extract_defs.c),
+     * NULL until the first heading; allocated in `scratch`. */
+    void *md_headings;
+    const cbm_test_declarations_t *test_declarations; /* borrowed for this call only */
+    bool test_declarations_raw_source;
+    struct CBMTestDefinitionMatch *test_definition_matches; /* traversal scratch */
+    int test_definition_match_count;
+    int test_definition_match_cap;
+    /* Start line of every doc text doc_run_text built, keyed by the returned
+     * pointer (doclink.c), so a definition's doc references get exact source
+     * lines. NULL until the first doc; allocated in `scratch`. */
+    void *doc_lines;
+    /* A per-file slot for the language's doc-link hooks (parse_doc and
+     * scan_scope, internal/cbm/doclink_<lang>.c): state that has to survive
+     * between the hook calls of ONE file, e.g. an index of the file's doc
+     * sections. NULL at the start of every file. What a hook stores here must
+     * be allocated in `scratch` (or `arena`), so that it ends with the file.
+     * The core never reads, interprets or frees it. It is the only place for
+     * such state: a static or thread-local cache is not. */
+    void *doclink_state;
+    /* C#: the first named file-scoped namespace among the children of the
+     * tree top cs_file_ns_top (extract_defs.c), found once per file. */
+    const void *cs_file_ns_top;
+    const char *cs_file_ns_name;
+    uint32_t cs_file_ns_start;
+    /* Go: what each block's statements bind (extract_calls.c), NULL until a route call asks;
+     * allocated in `scratch`. */
+    void *go_block_bindings;
+    /* Scala: the companion-object answers (helpers.c cbm_scala_is_companion_object),
+     * NULL until the first object asks; allocated in `scratch` (or `arena`) and
+     * tied to the `source` it was built for, so a copy of this context with
+     * another source builds its own. Nothing in a CBMFileResult points at it. */
+    void *scala_companions;
+    /* C++/CUDA raw view: the GoogleTest definitions the def walk named
+     * (CBMTestSpan, in `scratch`), in walk order. */
+    CBMTestSpan *test_spans;
+    int test_span_count;
+    int test_span_cap;
+    /* The preprocessed second view only: the raw view's test definitions and
+     * the line map (cbm_test_span_owner_qn). NULL in every raw view. */
+    const CBMTestSpanMap *pp_test_spans;
+    /* PHP: the file's namespace changes and class `use` aliases in byte order,
+     * and how far a class's trait names have been qualified with them
+     * (extract_defs.c php_names_at); NULL until a class uses a trait;
+     * allocated in `scratch`. */
+    void *php_names;
+    const char *cpp_namespace_names;
 } CBMExtractCtx;
+
+/* Internal configured-definition seams. No declarations pointer enters a result. */
+/* A configured test form the extractor cannot map degrades the FILE, not
+ * the index (user decision 2026-10-04): its configured test roles, owner
+ * spans and owner flag are dropped, the status reads OK again, an error the
+ * issue alone raised is cleared, and test_declarations_degraded keeps the
+ * reason for a per-file diagnostic. OK and OOM results are left unchanged:
+ * an allocation failure still fails. Idempotent. */
+void cbm_test_declarations_degrade(CBMFileResult *result);
+/* The fixed description of a configured-definition status (static). */
+const char *cbm_test_extract_status_message(CBMTestExtractStatus status);
+bool cbm_test_declarations_validate(CBMFileResult *result,
+                                    const cbm_test_declarations_t *declarations);
+void cbm_test_declarations_finish(CBMExtractCtx *ctx);
+/* Raw AST candidate only: no declaration/configuration decisions. A C split
+ * invocation uses its adjacent compound body as scope; ordinary definitions
+ * use their function node. Callers still validate raw bytes before ownership. */
+bool cbm_test_definition_candidate(TSNode scope, CBMLanguage language, TSNode *name, TSNode *body);
+const char *cbm_test_definition_qn(CBMExtractCtx *ctx, TSNode function);
+bool cbm_test_definition_owners_match(const CBMFileResult *owners, const char *source,
+                                      int source_len, bool cpp_mode, const char *module_qn);
+const char *cbm_test_definition_owner_qn(const CBMFileResult *owners, TSNode function);
+
+/* The most Kotlin parameters the extractor stores for one declaration (the
+ * signature lists' cap). A list of this length may have been cut: its shape
+ * (minimum count, vararg) is unknown to every reader. */
+#define CBM_KOTLIN_PARAM_CAP 31
+
+/* Kotlin value parameters of `params` (function_value_parameters, or a primary
+ * constructor's class_parameters): up to `cap` of them, each parameter's node
+ * into `nodes` (when non-NULL) and its mark into `marks` ('p' plain, 'd' with a
+ * default value, 'v' vararg; CBMDefinition.signature_param_marks). The
+ * modifiers and the default value's expression that tree-sitter-kotlin puts
+ * beside a parameter are no parameters. Returns the number of parameters. */
+int cbm_kotlin_value_params(TSNode params, const char *source, TSNode *nodes, char *marks, int cap);
+
+/* Whether a Kotlin declaration (a function_declaration) carries the
+ * `override` modifier: a member_modifier of that text in its modifiers. The
+ * extractor (CBMDefinition.is_override) and the Kotlin engine's own run read
+ * it through this one function. */
+bool cbm_kotlin_decl_is_override(TSNode decl, const char *source);
+
+/* GoogleTest test-case macros (TEST, TEST_F, TEST_P, TYPED_TEST, TYPED_TEST_P)
+ * parse as function definitions named by the bare macro. With the gtest preset
+ * on, a C++/CUDA definition is named <MACRO>_<Suite>_<Case> (#1266), and every
+ * place that names the caller of a call in such a body names it through this
+ * one function: the def walk, the call-scope walk (compute_func_qn),
+ * cbm_enclosing_func_qn_cached and the C/C++ engine (c_process_function).
+ * `func_node` is the function_definition. NULL when `enabled` is false, `name`
+ * is not one of the five macros, or the head carries no argument; the caller
+ * keeps its own name then. */
+char *cbm_cpp_test_macro_name(CBMArena *a, bool enabled, const char *name, TSNode func_node,
+                              const char *source);
+/* The `enabled` argument above for a file of `language`: C++ or CUDA with the
+ * gtest preset on (on when nothing is configured). */
+bool cbm_cpp_test_macro_names_on(CBMLanguage language, const cbm_test_declarations_t *declarations);
+/* The preprocessed view reads a head after macro expansion and without its
+ * comments, so it can spell a test differently from the raw view (a project
+ * macro among the arguments, a project's own TEST macro). A top-level function
+ * definition of that view whose first and last lines map to exactly one raw
+ * test definition's span (CBMTestSpanMap), and the only top-level definition
+ * of the view that does, is that test: its QN. Otherwise NULL and the caller
+ * names the body as usual: a method of a local class, a function written on a
+ * one-line test's line, two raw tests on one line. Used by the call scope, the
+ * enclosing-function helper and the C/C++ engine, the three places that name
+ * a caller. A binary search over the view's indexed definitions. */
+const char *cbm_test_span_owner_qn(const CBMTestSpanMap *map, TSNode function);
+/* Index the preprocessed view's top-level function definitions (directly in
+ * the translation unit, or in namespace, extern-block, template and
+ * conditional bodies; never inside a function or class body) that map onto a
+ * raw test span, into map->view_defs (allocated in `a`). One pass over those
+ * containers plus a binary search per definition. On allocation failure the
+ * index stays empty and no body is named from a span. */
+void cbm_test_span_index_view(CBMTestSpanMap *map, CBMArena *a, TSNode root);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Steps of the test-span searches and the view index walk plus spans indexed,
+ * since reset. */
+void cbm_test_span_test_reset(void);
+uint64_t cbm_test_span_test_work(void);
+void cbm_test_span_test_count(uint64_t work);
+#endif
 
 // --- Public API ---
 
@@ -729,9 +1700,6 @@ const char *cbm_index_quarantine_phase(const char *rel_path);
 void cbm_index_mark_start(const char *rel_path);
 void cbm_index_mark_done(const char *rel_path);
 
-// Extract all data from one file. Caller must call cbm_free_result().
-// source must remain valid for the duration of the call.
-// timeout_micros: per-file parse timeout in microseconds (0 = no timeout).
 /* Compact a finished result: copy everything reachable from it -- every
  * record array at exact count, every string once (interned by content within
  * the file), the retained source -- into one exact-size arena, and destroy the
@@ -767,6 +1735,19 @@ void cbm_work_arena_keep_begin(void);
 /* Free the compaction scratch this thread kept (cbm_work_arena_release calls it). */
 void cbm_result_compact_release_thread(void);
 
+/* Parse one whole file as if its last line ended with "\n" (#2078). The
+ * parser sees the source plus one virtual newline when the last byte is not
+ * already one; the returned tree is then clamped back to `source_len`, so no
+ * node range, point or text reaches past the real bytes. Every whole-file parse
+ * goes through here, so a retained tree and a fallback re-parse agree. */
+TSTree *cbm_parse_source(TSParser *parser, const char *source, uint32_t source_len,
+                         TSParseOptions opts);
+
+// Extract all data from one file. Caller must call cbm_free_result().
+// source must remain valid for the duration of the call.
+// timeout_micros: per-file tree-sitter parse budget in microseconds of the
+// calling thread's CPU time, with a wall-clock backstop of
+// CBM_PARSE_WALL_CEILING_FACTOR x the budget (0 = no budget).
 CBMFileResult *cbm_extract_file(const char *source, int source_len, CBMLanguage language,
                                 const char *project, const char *rel_path, int64_t timeout_micros,
                                 const char **extra_defines, // NULL-terminated, or NULL
@@ -785,6 +1766,30 @@ CBMFileResult *cbm_extract_file_ex(
     const CBMReturnTypeTable *return_type_table // OS return types, or NULL
 );
 
+/* The indexed repository as the C-family preprocessed pass's #include lookup
+ * sees it (#2993): `root` is the directory rel_path is relative to, and a
+ * quoted include resolves only to a file is_indexed() accepts -- one of the
+ * files the index run covers -- so the expansion is a function of the indexed
+ * tree alone, never of the process working directory. */
+typedef struct {
+    const char *root;
+    bool (*is_indexed)(const void *userdata, const char *rel_path);
+    const void *userdata;
+} CBMIncludeScope;
+
+/* Additive immutable-snapshot entry point. NULL preserves legacy behavior.
+ * Snapshot must outlive this call; returned data is independently result-owned.
+ * A non-OK result status is an explicit configured-mapping failure, not a
+ * successful empty inventory. error_msg may be NULL on diagnostic OOM.
+ * include_scope: where quoted #include names resolve (preprocessor.h); NULL
+ * resolves none. */
+CBMFileResult *cbm_extract_file_ex_with_tests(
+    const char *source, int source_len, CBMLanguage language, const char *project,
+    const char *rel_path, int64_t timeout_micros, const char **extra_defines,
+    const char **include_paths, const CBMMacroTable *macro_table,
+    const CBMReturnTypeTable *return_type_table, const cbm_test_declarations_t *test_declarations,
+    const CBMIncludeScope *include_scope);
+
 // Free all memory associated with a result.
 void cbm_free_result(CBMFileResult *result);
 
@@ -799,6 +1804,12 @@ void cbm_free_tree(CBMFileResult *result);
 
 // Free a standalone TSTree pointer (for Go layer cleanup).
 void cbm_free_tree_ptr(TSTree *tree);
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+// Test-only: source bytes this thread has read to locate lines for the #1071
+// macro-invocation check, cumulative (#1735).
+uint64_t cbm_test_macro_line_scan_bytes(void);
+#endif
 
 // Reset the thread-local parser's internal state, releasing slab-allocated
 // subtrees. Must be called BEFORE cbm_slab_reset_thread() so the slab rebuild
@@ -857,6 +1868,11 @@ uint64_t cbm_usage_field_lookup_test_work(void);
 uint64_t cbm_usage_slow_parent_fallback_test_count(void);
 #endif
 
+// Number of 1-based lines in a source buffer. The single line-count convention
+// for coverage reporting (#1967): a trailing '\n' ends the last line and opens
+// no new one; an empty buffer counts as 1 line. See the definition in cbm.c.
+uint32_t cbm_source_line_count(const char *src, int src_len);
+
 // Toggle C/C++ preprocessor Macro-node extraction (#375). The pipeline enables
 // it only for full/advanced index modes (it dominates extraction on macro-dense
 // codebases). Default ON. Set before extraction; read-only during.
@@ -865,21 +1881,63 @@ int cbm_macro_extraction_enabled(void);
 
 // --- Internal helpers used by extractors ---
 
+CBMPyNamespaceStatus cbm_extract_python_namespace_facts(CBMExtractCtx *ctx);
+bool cbm_py_namespace_facts_valid(const CBMPyNamespaceFacts *facts);
+bool cbm_py_namespace_facts_copy(CBMArena *arena, const CBMPyNamespaceFacts *source,
+                                 CBMPyNamespaceFacts *out);
+#ifdef CBM_ENABLE_TEST_SEAMS
+void cbm_py_namespace_test_capture_fail_after(int successful_allocations);
+void cbm_py_namespace_test_copy_fail_after(int successful_allocations);
+/* Lexical tracking failures, on this thread: the next `successful_...`
+ * growths of a Dart walk's kept call sites, or re-entries of an existing
+ * lexical scope (a body taking its signature's scope), succeed and every one
+ * after them fails, until reset with -1 (the default: none fails). */
+void cbm_dart_test_call_site_fail_after(int successful_allocations);
+void cbm_extract_test_scope_reentry_fail_after(int successful_pushes);
+/* Work of building Go structs' embedded-type texts (field-list entries
+ * visited plus spelling bytes): the growth test counts it at three sizes. */
+uint64_t cbm_extract_test_go_embedded_work(void);
+/* Mark every definition with one of these short names, or whose qualified name
+ * ends in an entry that has a '.' (at a '.' boundary), CBM_PROP_TYPED_ONLY as
+ * extraction ends, in any language (NULL-terminated list, borrowed until reset
+ * with NULL). */
+void cbm_extract_test_mark_typed_only(const char *const *names);
+#endif
+
 // Growable array push functions (arena-allocated, no individual free needed).
 void cbm_defs_push(CBMDefArray *arr, CBMArena *a, CBMDefinition def);
 void cbm_calls_push(CBMCallArray *arr, CBMArena *a, CBMCall call);
 void cbm_imports_push(CBMImportArray *arr, CBMArena *a, CBMImport imp);
+void cbm_scope_events_push(CBMScopeEventArray *arr, CBMArena *a, CBMScopeEvent ev);
+/* True unless every import of `imports` that binds `local_name` is
+ * annotation-only (cbm_import_binds_runtime_name), so also true when no import
+ * names it: the rule for the builders that key IMPORTS edges by local name. */
+bool cbm_imports_local_binds_runtime_name(const CBMImportArray *imports, const char *local_name);
+/* The same for the `len` bytes at `name` (not NUL-terminated): lets a caller
+ * decide before it copies the name. */
+bool cbm_imports_local_span_binds_runtime_name(const CBMImportArray *imports, const char *name,
+                                               size_t len);
 void cbm_usages_push(CBMUsageArray *arr, CBMArena *a, CBMUsage usage);
 void cbm_throws_push(CBMThrowArray *arr, CBMArena *a, CBMThrow thr);
 void cbm_rw_push(CBMRWArray *arr, CBMArena *a, CBMReadWrite rw);
 void cbm_typerefs_push(CBMTypeRefArray *arr, CBMArena *a, CBMTypeRef tr);
 void cbm_envaccess_push(CBMEnvAccessArray *arr, CBMArena *a, CBMEnvAccess ea);
 void cbm_typeassign_push(CBMTypeAssignArray *arr, CBMArena *a, CBMTypeAssign ta);
+void cbm_fieldtype_push(CBMFieldTypeArray *arr, CBMArena *a, CBMFieldType ft);
 void cbm_stringref_push(CBMStringRefArray *arr, CBMArena *a, CBMStringRef sr);
 void cbm_infrabinding_push(CBMInfraBindingArray *arr, CBMArena *a, CBMInfraBinding ib);
+void cbm_k8sfact_push(CBMK8sFactArray *arr, CBMArena *a, CBMK8sFact f);
 void cbm_impltrait_push(CBMImplTraitArray *arr, CBMArena *a, CBMImplTrait it);
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* #1527 seam: how many of result's calls get a different innermost enclosing
+ * Function/Method from the call-context sweep than from the reference
+ * per-call scan (0 = identical), or -1 when the sweep could not allocate. */
+int cbm_test_enclosing_sweep_mismatches(const CBMFileResult *result);
+#endif
 void cbm_resolvedcall_push(CBMResolvedCallArray *arr, CBMArena *a, CBMResolvedCall rc);
 void cbm_channels_push(CBMChannelArray *arr, CBMArena *a, CBMChannel ch);
+void cbm_diagram_arrows_push(CBMDiagramArrowArray *arr, CBMArena *a, CBMDiagramArrow da);
 
 // --- Sub-extractor entry points ---
 
@@ -891,6 +1949,15 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx);
 // per ref()/source() call. No-op unless the file parses as SQL and actually
 // contains a dbt builtin call. Defined in extract_dbt.c.
 void cbm_extract_dbt(CBMExtractCtx *ctx);
+// PHP source with its inline-HTML regions blanked so the php_only grammar can
+// parse past `?>` (#2000). Same length and line breaks as the input; returns
+// `source` itself when nothing needs rewriting. Defined in php_inline_html.c.
+const char *cbm_php_mask_inline_html(CBMArena *arena, const char *source, int source_len);
+// C-family source with each `\` CR LF line splice rewritten as space `\` LF so
+// the grammars built on tree-sitter-c read it as they read the LF splice
+// (#1546). Same length and line breaks as the input; returns `source` itself
+// when there is no such splice. Defined in cbm.c.
+const char *cbm_c_mask_crlf_splices(CBMArena *arena, const char *source, int source_len);
 void cbm_extract_imports(CBMExtractCtx *ctx);
 void cbm_extract_usages(CBMExtractCtx *ctx);
 void cbm_extract_semantic(CBMExtractCtx *ctx);
@@ -898,9 +1965,66 @@ void cbm_extract_type_refs(CBMExtractCtx *ctx);
 void cbm_extract_env_accesses(CBMExtractCtx *ctx);
 void cbm_extract_type_assigns(CBMExtractCtx *ctx);
 void cbm_extract_channels(CBMExtractCtx *ctx);
+/* Diagrams (diagram.c): a Diagram definition per diagram -- a Markdown, reST
+ * or AsciiDoc block, or a diagram file -- with a DiagramElement definition per
+ * element and the arrows between them. */
+void cbm_extract_diagrams(CBMExtractCtx *ctx);
+/* Is a Markdown block a diagram fence, and the labels its parser reads from
+ * it (space-joined; NULL for none): a Section's text keeps those labels in
+ * place of the fence (extract_markdown_section_body). */
+bool cbm_diagram_fence_is_diagram(const char *source, TSNode block);
+const char *cbm_diagram_fence_labels(CBMExtractCtx *ctx, TSNode block);
+/* A diagram file (CBM_LANG_DIAGRAM): its format comes from its extension. */
+void cbm_extract_diagram_file(CBMExtractCtx *ctx);
+
+/* OpenAPI / Swagger documents (openapi.c): a Route definition per operation and
+ * a doc link per operationId. Self-gated: openapi.json / swagger.json, and YAML
+ * or JSON files whose root says `openapi` or `swagger`. */
+void cbm_extract_openapi(CBMExtractCtx *ctx);
+
+/* Next.js App Router route handlers (extract_nextjs.c): the HTTP verb Functions
+ * a route file exports carry the route path its directories name. Self-gated:
+ * TS / JS route.ts and route.js under app/ or src/app/. */
+void cbm_extract_nextjs_routes(CBMExtractCtx *ctx);
+
+/* Canonicalize route-path parameter placeholders (":id", "{id}", "<id>",
+ * "${...}") to a single "{}" token so that client call sites, server handlers
+ * and OpenAPI operations rendezvous on the same Route QN regardless of
+ * framework syntax. Parameter names are intentionally discarded ("/u/{id}" and
+ * "/u/{slug}" both canonicalize to "/u/{}"). The result never exceeds the
+ * input length, so out_sz >= strlen(in) + 1 always suffices. Returns out.
+ * (route_path.c) */
+const char *cbm_route_canon_path(const char *in, char *out, size_t out_sz);
 
 // Single-pass unified extraction (replaces the 7 calls above except defs+imports).
 void cbm_extract_unified(CBMExtractCtx *ctx);
+
+/* True for a language with a scope row. */
+bool cbm_extract_scope_has_row(CBMLanguage lang);
+/* Nodes visited and index probes of every scope walk so far (growth tests). */
+uint64_t cbm_extract_scope_nodes_visited(void);
+
+/* Scope facts (extract_scope.c): result->scope for a language with a scope
+ * row, nothing for any other language. The scope walk of one file runs in
+ * steps, so that another walk's cursor can carry it (cbm.c: the unified
+ * walk's). Begin after the file's definitions and imports, which it reads
+ * then: NULL for a language without a row, and when memory ran out. A step
+ * takes one node at its cursor depth, in depth-first order, and answers
+ * whether the scope walk descends into it; below a node it does not descend
+ * into, steps do nothing. The walk on its own goes from a cursor's node to the
+ * end of the cursor's tree. End after the last step on every path. All but
+ * the step accept NULL. */
+typedef struct CBMScopeWalk CBMScopeWalk;
+CBMScopeWalk *cbm_scope_begin(CBMExtractCtx *ctx);
+bool cbm_scope_step(CBMScopeWalk *w, TSNode n, uint32_t depth);
+void cbm_scope_walk_rest(CBMScopeWalk *w, TSTreeCursor *cur, uint32_t depth);
+void cbm_scope_walk_tree(CBMScopeWalk *w);
+void cbm_scope_end(CBMScopeWalk *w);
+/* Steps the scope walk took on its own, on this thread (tests read the route). */
+uint64_t cbm_extract_scope_solo_steps(void);
+/* The unified walk with the file's scope walk stepping on its cursor (one
+ * traversal for both); NULL: the unified walk alone. */
+void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope);
 
 // K8s / Kustomize semantic extractor (called when language is CBM_LANG_K8S or CBM_LANG_KUSTOMIZE).
 void cbm_extract_k8s(CBMExtractCtx *ctx);
@@ -930,5 +2054,33 @@ bool cbm_label_is_relation(const char *label);
 // all seed through this predicate so their registries never diverge.
 // `label` may be NULL (returns false). Defined in helpers.c.
 bool cbm_label_is_registry_symbol(const char *label);
+
+/* Python symbol scope only: callers must establish the language explicitly.
+ * A trailing .__init__ is omitted when a nonempty prefix precedes it; raw
+ * Module/file identity is unchanged. NULL returns zero. */
+size_t cbm_fqn_symbol_scope_len(const char *module_qn);
+
+/* A file stem that the QNs of the file's definitions leave out while its
+ * module QN keeps it: `index` (index.ts, index.svelte, index.php, ...) and
+ * `__init__`. One rule for both sides: the QN builders (cbm_fqn_compute,
+ * cbm_pipeline_fqn_compute) drop such a last path segment before a name, and
+ * the registry's same-module step looks a file's own definitions up without
+ * it (cbm_fqn_module_symbol_scope_len). Defined in helpers.c. */
+bool cbm_fqn_stem_left_out(const char *stem, size_t len);
+
+/* The stem the QN builders read from `rel_path`: its basename without the
+ * last extension, as they strip it. Returns its length; `*stem` points into
+ * `rel_path`. Defined in helpers.c. */
+size_t cbm_fqn_path_stem(const char *rel_path, const char **stem);
+
+/* Length of the QN prefix the definitions of the file whose module QN is
+ * `module_qn` carry: the module QN without a last segment cbm_fqn_stem_left_out
+ * names, when a nonempty prefix precedes it; `__init__` only for Python, the
+ * one language whose package it marks. A language whose module is its
+ * directory (Java, Go) keeps the whole module QN, whatever the directory is
+ * called. A dotted stem ending in one (`foo.index.ts`) cannot be told from
+ * `foo/index.ts` here: the registry therefore tries the whole module QN first.
+ * NULL returns zero. */
+size_t cbm_fqn_module_symbol_scope_len(const char *module_qn, CBMLanguage lang);
 
 #endif // CBM_H

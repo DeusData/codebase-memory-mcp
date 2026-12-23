@@ -35,8 +35,37 @@ FORKS = {  # self-maintained forks: vendored LICENSE must match the original ups
     "arkts": "tree-sitter/tree-sitter-typescript",
     "cfml": "cfmleditor/tree-sitter-cfml",
     "cfscript": "cfmleditor/tree-sitter-cfml",
-    "dotenv": "pnx/tree-sitter-dotenv",
+    # dotenv: not a fork; routed here by its license row (MANIFEST.md has no pin
+    # column for it). Compared at the commit we vendored, where parser.c,
+    # scanner.c and LICENSE are byte-identical; upstream's later year bump
+    # (b76a31794041, 2026-12-21) is not the grant we vendored under.
+    "dotenv": ("pnx/tree-sitter-dotenv", "bed97e448a70be12842e8c55672cbaf8dd5e5a39"),
+    # haskell: our escaped-char-literal fork (#2547) of the pin we vendored before;
+    # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
+    "haskell": "tree-sitter/tree-sitter-haskell",
+    # java: our final-record-component fork (#1409) of the pin we vendored before;
+    # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
+    "java": "tree-sitter/tree-sitter-java",
+    # javascript / tsx: our JSX lone-ampersand forks (#1736) of the pins we vendored
+    # before; same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
+    "javascript": "tree-sitter/tree-sitter-javascript",
+    # pascal: our Unicode-identifier fork (#2211) of the pin we vendored before;
+    # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
+    "pascal": "Isopod/tree-sitter-pascal",
     "qml": "yuja/tree-sitter-qmljs",
+    # sql: our SQLite-migration fork (#2246) of the pin we vendored before;
+    # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
+    "sql": "DerekStride/tree-sitter-sql",
+    "tsx": "tree-sitter/tree-sitter-typescript",
+    # vba: tree-sitter-vba's vba dialect, generated here because upstream tracks
+    # no parser.c; no local patch. Same routing rule as arkts -- upstream's MIT
+    # verbatim, byte-verified.
+    "vba": "harumiWeb/tree-sitter-vba",
+    # vbnet: tree-sitter-vbnet + CodeGraph's real-world VB.NET patch; same
+    # routing rule as arkts -- `LICENSE` is upstream's MIT verbatim and is the
+    # file byte-verified here (local_license() takes it before the sibling
+    # LICENSE-codegraph, whose provenance MANIFEST.md records by SHA-256).
+    "vbnet": "govindbanura/tree-sitter-vbnet",
 }
 SPECIAL_NOTICE = {
     "assembly": "RETAINED-MIT (upstream RubixDev/tree-sitter-assembly deleted from GitHub)",
@@ -206,7 +235,8 @@ def main():
                 results[key] = ("FIRST-PARTY-VAR", f"{fname}: differs from root LICENSE")
             continue
         if g in FORKS:
-            check_upstream(key, d, FORKS[g])
+            repo, pinned = FORKS[g] if isinstance(FORKS[g], tuple) else (FORKS[g], None)
+            check_upstream(key, d, repo, pinned=pinned)
             continue
         if g in SPECIAL_NOTICE:
             results[key] = ("MANUAL-VERIFIED", SPECIAL_NOTICE[g])

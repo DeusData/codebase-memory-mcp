@@ -4,6 +4,7 @@
  * RED phase: These tests define the expected behavior for registered languages.
  */
 #include "../src/foundation/compat.h"
+#include "../src/foundation/compat_fs.h"
 #include "test_framework.h"
 #include "discover/discover.h"
 
@@ -101,6 +102,11 @@ TEST(lang_ext_razor) {
  * ASP.NET Core app's entire view layer was invisible to discovery. */
 TEST(lang_ext_cshtml) {
     ASSERT_EQ(cbm_language_for_extension(".cshtml"), CBM_LANG_CSHARP);
+    PASS();
+}
+TEST(lang_ext_visualbasic) {
+    ASSERT_EQ(cbm_language_for_extension(".vb"), CBM_LANG_VISUALBASIC);
+    ASSERT_EQ(cbm_language_for_filename("Form1.Designer.vb"), CBM_LANG_VISUALBASIC);
     PASS();
 }
 TEST(lang_ext_php) {
@@ -385,6 +391,14 @@ TEST(lang_ext_hcl2) {
     ASSERT_EQ(cbm_language_for_extension(".hcl"), CBM_LANG_HCL);
     PASS();
 }
+/* OpenTofu's own configuration files and Terraform/OpenTofu variable files
+ * are HCL too; neither was indexed (cloud-foundation-fabric: 104 .tofu,
+ * 208 .tfvars). */
+TEST(lang_ext_tofu_tfvars) {
+    ASSERT_EQ(cbm_language_for_extension(".tofu"), CBM_LANG_HCL);
+    ASSERT_EQ(cbm_language_for_extension(".tfvars"), CBM_LANG_HCL);
+    PASS();
+}
 TEST(lang_ext_sql) {
     ASSERT_EQ(cbm_language_for_extension(".sql"), CBM_LANG_SQL);
     PASS();
@@ -491,6 +505,15 @@ TEST(lang_ext_vert) {
     ASSERT_EQ(cbm_language_for_extension(".vert"), CBM_LANG_GLSL);
     PASS();
 }
+/* Compute, geometry and tessellation stages are GLSL too (glslang naming). */
+TEST(lang_ext_glsl_other_stages) {
+    ASSERT_EQ(cbm_language_for_extension(".comp"), CBM_LANG_GLSL);
+    ASSERT_EQ(cbm_language_for_extension(".geom"), CBM_LANG_GLSL);
+    ASSERT_EQ(cbm_language_for_extension(".tesc"), CBM_LANG_GLSL);
+    ASSERT_EQ(cbm_language_for_extension(".tese"), CBM_LANG_GLSL);
+    PASS();
+}
+
 TEST(lang_ext_frag) {
     ASSERT_EQ(cbm_language_for_extension(".frag"), CBM_LANG_GLSL);
     PASS();
@@ -538,6 +561,39 @@ TEST(lang_fn_cmake) {
 }
 TEST(lang_fn_dockerfile) {
     ASSERT_EQ(cbm_language_for_filename("Dockerfile"), CBM_LANG_DOCKERFILE);
+    PASS();
+}
+/* Build files named for a variant; a template or ignore file of one is not. */
+TEST(lang_fn_dockerfile_variants) {
+    ASSERT_EQ(cbm_language_for_filename("Dockerfile.debug"), CBM_LANG_DOCKERFILE);
+    ASSERT_EQ(cbm_language_for_filename("Dockerfile.multiarch"), CBM_LANG_DOCKERFILE);
+    ASSERT_EQ(cbm_language_for_filename("Dockerfile-test"), CBM_LANG_DOCKERFILE);
+    ASSERT_EQ(cbm_language_for_filename("Dockerfile_base"), CBM_LANG_DOCKERFILE);
+    ASSERT_EQ(cbm_language_for_filename("Containerfile"), CBM_LANG_DOCKERFILE);
+    ASSERT_EQ(cbm_language_for_filename("Containerfile.arm64"), CBM_LANG_DOCKERFILE);
+    ASSERT_EQ(cbm_language_for_filename("pipeline.Dockerfile"), CBM_LANG_DOCKERFILE);
+    ASSERT_EQ(cbm_language_for_filename("Dockerfile.j2"), CBM_LANG_JINJA2);
+    ASSERT_NEQ(cbm_language_for_filename("Dockerfile.dockerignore"), CBM_LANG_DOCKERFILE);
+    ASSERT_NEQ(cbm_language_for_filename("Dockerfile."), CBM_LANG_DOCKERFILE);
+    ASSERT_NEQ(cbm_language_for_filename("Dockerfiles"), CBM_LANG_DOCKERFILE);
+    PASS();
+}
+/* A name shorter than "Dockerfile" / "Containerfile" is read no further than
+ * its end: each name sits in a heap block of exactly its size, so a sanitizer
+ * sees the overread the variant check once made (GCC ASan, doc-link code
+ * asking for the language of `a.go`). */
+TEST(lang_fn_short_names_read_in_bounds) {
+    static const char *const NAMES[] = {"a",    "a.go",       "go.mod", "Dock",
+                                        "Dockerf", "Containe", "x.yaml"};
+    for (size_t i = 0; i < sizeof(NAMES) / sizeof(NAMES[0]); i++) {
+        size_t n = strlen(NAMES[i]) + 1;
+        char *exact = malloc(n);
+        ASSERT_NOT_NULL(exact);
+        memcpy(exact, NAMES[i], n);
+        CBMLanguage lang = cbm_language_for_filename(exact);
+        free(exact);
+        ASSERT_NEQ(lang, CBM_LANG_DOCKERFILE);
+    }
     PASS();
 }
 TEST(lang_fn_meson_build) {
@@ -597,6 +653,10 @@ TEST(lang_name_cpp) {
 }
 TEST(lang_name_csharp) {
     ASSERT_STR_EQ(cbm_language_name(CBM_LANG_CSHARP), "C#");
+    PASS();
+}
+TEST(lang_name_visualbasic) {
+    ASSERT_STR_EQ(cbm_language_name(CBM_LANG_VISUALBASIC), "VB.NET");
     PASS();
 }
 TEST(lang_name_unknown) {
@@ -682,13 +742,13 @@ static bool write_probe_file(const char *path, const char *content) {
     return true;
 }
 
-TEST(lang_cls_vb6_class_module_unsupported) {
+TEST(lang_cls_vb6_class_module) {
     char path[256];
     snprintf(path, sizeof(path), "%s/test_lang_vb6.cls", cbm_tmpdir());
     ASSERT_TRUE(write_probe_file(path, "VERSION 1.0 CLASS\r\nBEGIN\r\n  MultiUse = -1  'True\r\n"
                                        "END\r\nAttribute VB_Name = \"Widget\"\r\n"
                                        "Option Explicit\r\n\r\nPublic Sub Go()\r\nEnd Sub\r\n"));
-    ASSERT_EQ(cbm_disambiguate_cls(path), CBM_LANG_COUNT);
+    ASSERT_EQ(cbm_disambiguate_cls(path), CBM_LANG_VB6);
     remove(path);
     PASS();
 }
@@ -715,13 +775,13 @@ TEST(lang_cls_objectscript_stays_objectscript) {
     PASS();
 }
 
-TEST(lang_frm_vb6_form_unsupported) {
+TEST(lang_frm_vb6_form) {
     char path[256];
     snprintf(path, sizeof(path), "%s/test_lang_vb6.frm", cbm_tmpdir());
     ASSERT_TRUE(write_probe_file(path, "VERSION 5.00\r\nBegin VB.Form Form1 \r\n"
                                        "   Caption         =   \"Hi\"\r\nEnd\r\n"
                                        "Attribute VB_Name = \"Form1\"\r\nOption Explicit\r\n"));
-    ASSERT_EQ(cbm_disambiguate_frm(path), CBM_LANG_COUNT);
+    ASSERT_EQ(cbm_disambiguate_frm(path), CBM_LANG_VB6);
     remove(path);
     PASS();
 }
@@ -733,6 +793,35 @@ TEST(lang_frm_form_stays_form) {
     ASSERT_EQ(cbm_disambiguate_frm(path), CBM_LANG_FORM);
     remove(path);
     ASSERT_EQ(cbm_disambiguate_frm("/tmp/nonexistent_file_12345.frm"), CBM_LANG_FORM);
+    PASS();
+}
+
+/* #2176: a Godot binary resource shares the .res extension with ReScript.
+ * Parsed as ReScript it produced an error tree that never finished indexing;
+ * binary content is not ReScript source and must not be indexed as such. */
+TEST(lang_res_binary_resource_unsupported) {
+    static const unsigned char godot_head[] = {'R',  'S',  'R',  'C',  0x00, 0x00, 0x00, 0x00,
+                                               0x04, 0x00, 0x00, 0x00, 'A',  'r',  'r',  'a',
+                                               'y',  'M',  'e',  's',  'h',  0x00, 0xff, 0x80};
+    char path[256];
+    snprintf(path, sizeof(path), "%s/test_lang_godot.res", cbm_tmpdir());
+    FILE *f = cbm_fopen(path, "wb");
+    ASSERT_NOT_NULL(f);
+    ASSERT_EQ(fwrite(godot_head, 1, sizeof(godot_head), f), sizeof(godot_head));
+    fclose(f);
+    ASSERT_EQ(cbm_disambiguate_res(path), CBM_LANG_COUNT);
+    remove(path);
+    PASS();
+}
+
+TEST(lang_res_rescript_stays_rescript) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/test_lang_rescript.res", cbm_tmpdir());
+    ASSERT_TRUE(write_probe_file(path, "let greet = name => `Hello ${name}`\n"
+                                       "module M = {\n  let x = 1\n}\n"));
+    ASSERT_EQ(cbm_disambiguate_res(path), CBM_LANG_RESCRIPT);
+    remove(path);
+    ASSERT_EQ(cbm_disambiguate_res("/tmp/nonexistent_file_12345.res"), CBM_LANG_RESCRIPT);
     PASS();
 }
 
@@ -805,6 +894,73 @@ TEST(lang_cfc_default_on_read_fail) {
     PASS();
 }
 
+/* ── .d: D source vs make/cargo dep-info ───────────────────────── */
+
+/* Write content to a temp .d file and return cbm_disambiguate_d() for it. A
+ * setup failure returns -1 so neither a D nor a COUNT expectation can pass
+ * vacuously. */
+static int disambiguate_d_content(const char *content) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/test_lang_dotd.d", cbm_tmpdir());
+    if (!write_probe_file(path, content)) {
+        return -1;
+    }
+    CBMLanguage lang = cbm_disambiguate_d(path);
+    remove(path);
+    return (int)lang;
+}
+
+TEST(lang_d_dep_info_unsupported) {
+    /* cargo (absolute target), gcc -MD continuation, CMake object rule, Windows
+     * drive letter (not the rule colon), escaped space (one target, not "app"),
+     * and the GNU make manual's "foo.o foo.d : ..." (two targets, spaced colon). */
+    ASSERT_EQ(disambiguate_d_content("/home/u/t/debug/deps/foo-abc123.d: src/lib.rs src/a.rs\n"
+                                     "\nsrc/lib.rs:\n"),
+              CBM_LANG_COUNT);
+    ASSERT_EQ(disambiguate_d_content("foo.o: foo.c /usr/include/stdio.h \\\n"
+                                     " /usr/include/features.h\n"),
+              CBM_LANG_COUNT);
+    ASSERT_EQ(disambiguate_d_content("CMakeFiles/x.dir/a.cpp.o: \\\n /src/a.cpp\n"),
+              CBM_LANG_COUNT);
+    ASSERT_EQ(disambiguate_d_content("C:/b/foo.o: C:/s/foo.c \\\r\n C:/s/foo.h\r\n"),
+              CBM_LANG_COUNT);
+    ASSERT_EQ(disambiguate_d_content("out/my\\ app: main.c\n"), CBM_LANG_COUNT);
+    ASSERT_EQ(disambiguate_d_content("foo.o foo.d : foo.c defs.h\n"), CBM_LANG_COUNT);
+    PASS();
+}
+
+TEST(lang_d_source_stays_dlang) {
+    ASSERT_EQ(disambiguate_d_content("module a;\n"), CBM_LANG_DLANG);
+    ASSERT_EQ(disambiguate_d_content("import std.stdio : writeln;\n"), CBM_LANG_DLANG);
+    ASSERT_EQ(disambiguate_d_content("@safe:\nvoid f() {}\n"), CBM_LANG_DLANG);
+    /* A leading comment is D, even DUB's "/+ dub.sdl:" single-file recipe. */
+    ASSERT_EQ(disambiguate_d_content("/+ dub.sdl:\n    name \"hello\"\n+/\nvoid main() {}\n"),
+              CBM_LANG_DLANG);
+    ASSERT_EQ(disambiguate_d_content("enum E : ubyte {\n    a,\n}\n"), CBM_LANG_DLANG);
+    /* A float UDA ("@ FloatLiteral") has a '.' before its colon, alone or glued
+     * to a keyword. */
+    ASSERT_EQ(disambiguate_d_content("@1.0:\nvoid f() {}\n"), CBM_LANG_DLANG);
+    ASSERT_EQ(disambiguate_d_content("nothrow@1.0:\nvoid f() {}\n"), CBM_LANG_DLANG);
+    /* A comment between tokens puts a '/' before the colon. */
+    ASSERT_EQ(disambiguate_d_content("public/**/:\nvoid f() {}\n"), CBM_LANG_DLANG);
+    ASSERT_EQ(disambiguate_d_content("public/+ +/:\nvoid f() {}\n"), CBM_LANG_DLANG);
+    ASSERT_EQ(disambiguate_d_content("public//note: x\nvoid f() {}\n"), CBM_LANG_DLANG);
+    /* Every D whitespace splits tokens, not only space, tab and CR: form feed,
+     * vertical tab, U+2028 and U+2029. */
+    ASSERT_EQ(disambiguate_d_content("import\fstd.stdio : writeln;\n"), CBM_LANG_DLANG);
+    ASSERT_EQ(disambiguate_d_content("import\vstd.stdio : writeln;\n"), CBM_LANG_DLANG);
+    ASSERT_EQ(disambiguate_d_content("import\xE2\x80\xA8"
+                                     "std.stdio : writeln;\n"),
+              CBM_LANG_DLANG);
+    ASSERT_EQ(disambiguate_d_content("import\xE2\x80\xA9"
+                                     "std.stdio : writeln;\n"),
+              CBM_LANG_DLANG);
+    /* Default on doubt: empty or unreadable. */
+    ASSERT_EQ(disambiguate_d_content(""), CBM_LANG_DLANG);
+    ASSERT_EQ(cbm_disambiguate_d("/tmp/nonexistent_file_12345.d"), CBM_LANG_DLANG);
+    PASS();
+}
+
 /* --- New languages (auto-generated) --- */
 TEST(lang_ext_solidity) {
     ASSERT_EQ(cbm_language_for_extension(".sol"), CBM_LANG_SOLIDITY);
@@ -864,6 +1020,113 @@ TEST(lang_ext_chialisp) {
     ASSERT_EQ(cbm_language_for_extension(".clinc"), CBM_LANG_CHIALISP);
     /* .clj stays Clojure — the Chialisp extensions must not widen it. */
     ASSERT_EQ(cbm_language_for_extension(".clj"), CBM_LANG_CLOJURE);
+    PASS();
+}
+
+TEST(lang_ext_vb6) {
+    /* No VB6 name decides by itself: .bas/.ctl/.dsr/.pag name no language
+     * until the head shows VB6 (lang_vb6_named_files_need_vb6_evidence). */
+    ASSERT_EQ(cbm_language_for_extension(".bas"), CBM_LANG_COUNT);
+    ASSERT_EQ(cbm_language_for_extension(".ctl"), CBM_LANG_COUNT);
+    ASSERT_EQ(cbm_language_for_extension(".dsr"), CBM_LANG_COUNT);
+    ASSERT_EQ(cbm_language_for_extension(".pag"), CBM_LANG_COUNT);
+    /* Shared extensions keep their table owner; discover sniffs content. */
+    ASSERT_EQ(cbm_language_for_extension(".cls"), CBM_LANG_APEX);
+    ASSERT_EQ(cbm_language_for_extension(".frm"), CBM_LANG_FORM);
+    ASSERT_STR_EQ(cbm_language_name(CBM_LANG_VB6), "Visual Basic 6");
+    PASS();
+}
+
+TEST(lang_ext_st) {
+    ASSERT_EQ(cbm_language_for_extension(".st"), CBM_LANG_ST);
+    PASS();
+}
+
+/* Content of a .st file as classified by cbm_disambiguate_st. */
+static CBMLanguage st_probe(const char *content) {
+    char path[256];
+    snprintf(path, sizeof(path), "%s/test_lang_probe.st", cbm_tmpdir());
+    if (!write_probe_file(path, content)) {
+        return CBM_LANG_JSON; /* never a valid answer: fails the assert */
+    }
+    CBMLanguage lang = cbm_disambiguate_st(path);
+    remove(path);
+    return lang;
+}
+
+TEST(lang_st_pharo_tonel_not_st) {
+    ASSERT_EQ(st_probe("\"A Foo is a sample class\"\n"
+                       "Class {\n\t#name : #Foo,\n\t#superclass : #Object,\n"
+                       "\t#category : #Sample\n}\n\n"
+                       "{ #category : #accessing }\nFoo >> bar [\n\t^ 42\n]\n"),
+              CBM_LANG_COUNT);
+    /* Without the leading comment the head is "Class {", not a declaration. */
+    ASSERT_EQ(st_probe("Class {\n\t#name : #Foo,\n\t#superclass : #Object\n}\n"), CBM_LANG_COUNT);
+    ASSERT_EQ(st_probe("Extension { #name : #Foo }\n"), CBM_LANG_COUNT);
+    PASS();
+}
+
+TEST(lang_st_gnu_smalltalk_not_st) {
+    ASSERT_EQ(st_probe("Object subclass: Animal [\n"
+                       "    | name |\n"
+                       "    speak [ ^ 'generic noise' ]\n"
+                       "]\n"),
+              CBM_LANG_COUNT);
+    ASSERT_EQ(st_probe("Object subclass: #Account\n"
+                       "  instanceVariableNames: 'balance'\n"
+                       "  classVariableNames: ''\n"
+                       "  package: 'Bank'\n"),
+              CBM_LANG_COUNT);
+    PASS();
+}
+
+TEST(lang_st_stringtemplate_not_st) {
+    ASSERT_EQ(st_probe("program(name, body) ::= <<\n"
+                       "int main() { <body> }\n"
+                       ">>\n"),
+              CBM_LANG_COUNT);
+    ASSERT_EQ(st_probe("group simple;\n\nvardef(type,name) ::= \"<type> <name>;\"\n"),
+              CBM_LANG_COUNT);
+    ASSERT_EQ(st_probe("<html><body>$title$</body></html>\n"), CBM_LANG_COUNT);
+    PASS();
+}
+
+TEST(lang_st_long_comment_header_is_st) {
+    char content[4096];
+    size_t off = 0;
+    for (int i = 0; i < 40; i++) {
+        off += (size_t)snprintf(content + off, sizeof(content) - off,
+                                "// Line %d of a long license and revision header\n", i);
+    }
+    (void)snprintf(content + off, sizeof(content) - off,
+                   "(* block comment *)\n/* C-style comment */\n"
+                   "{attribute 'qualified_only'}\n"
+                   "FUNCTION_BLOCK FB_Motor\nVAR\n\tbOn : BOOL;\nEND_VAR\nEND_FUNCTION_BLOCK\n");
+    ASSERT_GT(off, 1024);
+    ASSERT_EQ(st_probe(content), CBM_LANG_ST);
+    PASS();
+}
+
+TEST(lang_st_declaration_heads_are_st) {
+    ASSERT_EQ(st_probe("\xEF\xBB\xBFPROGRAM Main\nEND_PROGRAM\n"), CBM_LANG_ST);
+    ASSERT_EQ(st_probe("FUNCTION Add : INT\nEND_FUNCTION\n"), CBM_LANG_ST);
+    ASSERT_EQ(st_probe("TYPE\n\tE_Mode : (Off, On);\nEND_TYPE\n"), CBM_LANG_ST);
+    ASSERT_EQ(st_probe("interface I_Motor\nend_interface\n"), CBM_LANG_ST);
+    ASSERT_EQ(st_probe("ABSTRACT FUNCTION_BLOCK FB_Base\nEND_FUNCTION_BLOCK\n"), CBM_LANG_ST);
+    ASSERT_EQ(st_probe("VAR_GLOBAL\n\t{attribute 'hide'}\n\tn : INT;\nEND_VAR\n"), CBM_LANG_ST);
+    ASSERT_EQ(st_probe("USING Lib.Motion;\nPROGRAM Main\nEND_PROGRAM\n"), CBM_LANG_ST);
+    PASS();
+}
+
+TEST(lang_st_not_st_heads) {
+    /* Keyword prefix of a longer word, an unterminated header comment, and a
+     * keyword that is not followed by a name. */
+    ASSERT_EQ(st_probe("PROGRAMS are listed below\n"), CBM_LANG_COUNT);
+    ASSERT_EQ(st_probe("(* header that never ends\nPROGRAM Main\n"), CBM_LANG_COUNT);
+    ASSERT_EQ(st_probe("TYPE: text\n"), CBM_LANG_COUNT);
+    ASSERT_EQ(st_probe(""), CBM_LANG_COUNT);
+    ASSERT_EQ(cbm_disambiguate_st("/tmp/nonexistent_file_12345.st"), CBM_LANG_COUNT);
+    ASSERT_EQ(cbm_disambiguate_st(NULL), CBM_LANG_COUNT);
     PASS();
 }
 
@@ -1284,6 +1547,331 @@ TEST(lang_all_have_names) {
     PASS();
 }
 
+/* ── One classifier for a name plus its first bytes ─────────────────
+ * Discovery reads files from disk; the pinned test-impact inventory reads git
+ * blobs. Both must give every file the same language, so both go through
+ * cbm_language_classify with the bytes cbm_language_probe_bytes asks for. */
+
+/* The file `name` with `content`, written byte for byte (no text-mode
+ * conversion on any platform). */
+static bool write_exact(const char *path, const char *content, size_t len) {
+    FILE *f = fopen(path, "wb");
+    if (!f) {
+        return false;
+    }
+    bool ok = fwrite(content, 1, len, f) == len;
+    return fclose(f) == 0 && ok;
+}
+
+/* The classifier on the first probe_bytes(name) bytes of `content`, as the
+ * pinned inventory calls it. */
+static CBMLanguage classify_content(const char *name, const char *content, size_t len) {
+    size_t probe = cbm_language_probe_bytes(name);
+    size_t head = len < probe ? len : probe;
+    return cbm_language_classify(name, (const unsigned char *)content, head, len > head, true);
+}
+
+static CBMLanguage classify_text(const char *name, const char *content) {
+    return classify_content(name, content, strlen(content));
+}
+
+/* .bas, .ctl, .dsr and .pag are VB6 only on the markers the IDE writes; other
+ * BASICs, SQL*Loader control files and anything else under those names stay
+ * unindexed (#721). All sources are synthetic. */
+TEST(lang_vb6_named_files_need_vb6_evidence) {
+    /* standard modules: `Attribute VB_Name` on line 1, as the IDE exports them */
+    ASSERT_EQ(classify_text("Module1.bas", "Attribute VB_Name = \"Module1\"\r\n"
+                                           "Option Explicit\r\n\r\nPublic Sub Go()\r\nEnd Sub\r\n"),
+              CBM_LANG_VB6);
+    /* FreeBASIC, QuickBASIC, a line-numbered BASIC: no VB6 evidence */
+    ASSERT_EQ(classify_text("game.bas", "#include \"fbgfx.bi\"\nOption Explicit\n"
+                                        "Dim As Integer x = 1\nPrint x\n"),
+              CBM_LANG_COUNT);
+    ASSERT_EQ(classify_text("menu.bas", "DECLARE SUB Menu ()\nCLS\nCALL Menu\nEND\n"),
+              CBM_LANG_COUNT);
+    ASSERT_EQ(classify_text("hello.bas", "10 PRINT \"HELLO\"\n20 GOTO 10\n"), CBM_LANG_COUNT);
+    /* a .bas needs the attribute: a VERSION line alone is a form's header */
+    ASSERT_EQ(classify_text("odd.bas", "VERSION 5.00\nPrint 1\n"), CBM_LANG_COUNT);
+    /* the attribute must start a line, not sit inside one */
+    ASSERT_EQ(classify_text("note.bas", "REM see Attribute VB_Name in the VB6 docs\n"),
+              CBM_LANG_COUNT);
+    /* user controls, designers, property pages: "VERSION x.yy" on line 1 */
+    ASSERT_EQ(classify_text("Gauge.ctl", "VERSION 5.00\r\nBegin VB.UserControl Gauge \r\n"
+                                         "   ClientHeight    =   3600\r\nEnd\r\n"),
+              CBM_LANG_VB6);
+    ASSERT_EQ(classify_text("DataEnvironment1.dsr",
+                            "VERSION 5.00\r\n"
+                            "Begin {C0E45035-5775-11D0-B388-00A0C9055D8E} DataEnvironment1 \r\n"),
+              CBM_LANG_VB6);
+    ASSERT_EQ(classify_text("General.pag", "VERSION 5.00\r\nBegin VB.PropertyPage General \r\n"),
+              CBM_LANG_VB6);
+    /* an SQL*Loader control file and other text under the same names */
+    ASSERT_EQ(classify_text("emp.ctl", "LOAD DATA\nINFILE 'emp.dat'\nINTO TABLE emp\n"
+                                       "FIELDS TERMINATED BY ','\n(empno, ename)\n"),
+              CBM_LANG_COUNT);
+    ASSERT_EQ(classify_text("notes.dsr", "design notes\n"), CBM_LANG_COUNT);
+    ASSERT_EQ(classify_text("page.pag", ""), CBM_LANG_COUNT);
+    /* unreadable: no evidence */
+    ASSERT_EQ(cbm_language_classify("Module1.bas", NULL, 0, false, false), CBM_LANG_COUNT);
+    PASS();
+}
+
+/* A LaTeX class file is no VB6 class module (#721): it carries none of the
+ * markers, so the .cls rule leaves it where it was. */
+TEST(lang_cls_latex_class_not_vb6) {
+    /* exactly where main puts it (the .cls default), not VB6 */
+    ASSERT_EQ(classify_text("article.cls", "\\NeedsTeXFormat{LaTeX2e}\n"
+                                           "\\ProvidesClass{article}[2024/01/01]\n"
+                                           "\\LoadClass{report}\n"),
+              CBM_LANG_APEX);
+    PASS();
+}
+
+/* One rule for the first line of all six VB6 names: a UTF-8 byte-order mark
+ * and blank lines before it do not hide the header. A UTF-16 export stays
+ * what it is without VB6. Without VB6 evidence a file is exactly what it was
+ * before VB6 had a grammar: a script by its shebang, a Dockerfile.ctl a
+ * Dockerfile. */
+TEST(lang_vb6_header_bom_blank_lines_and_fallbacks) {
+    ASSERT_EQ(classify_text("Module1.bas", "\xEF\xBB\xBF"
+                                           "Attribute VB_Name = \"Module1\"\r\n"),
+              CBM_LANG_VB6);
+    ASSERT_EQ(classify_text("Module2.bas", "\r\n\r\nAttribute VB_Name = \"Module2\"\r\n"),
+              CBM_LANG_VB6);
+    ASSERT_EQ(classify_text("Gauge.ctl", "\xEF\xBB\xBF"
+                                         "VERSION 5.00\r\nBegin VB.UserControl G\r\n"),
+              CBM_LANG_VB6);
+    ASSERT_EQ(classify_text("Page.pag", "\n\nVERSION 5.00\r\nBegin VB.PropertyPage P\r\n"),
+              CBM_LANG_VB6);
+    ASSERT_EQ(classify_text("Form1.frm", "\xEF\xBB\xBF"
+                                         "VERSION 5.00\r\nBegin VB.Form Form1\r\n"),
+              CBM_LANG_VB6);
+    ASSERT_EQ(classify_text("Widget.cls", "\xEF\xBB\xBF"
+                                          "VERSION 1.0 CLASS\r\nBEGIN\r\nEND\r\n"),
+              CBM_LANG_VB6);
+    /* UTF-16LE: the NUL after the first character ends the head text */
+    static const char utf16[] = "\xFF\xFEV\0E\0R\0S\0I\0O\0N\0 \0"
+                                "5\0";
+    ASSERT_EQ(classify_content("Old.bas", utf16, sizeof(utf16) - 1), CBM_LANG_COUNT);
+    ASSERT_EQ(classify_content("Old.frm", utf16, sizeof(utf16) - 1), CBM_LANG_FORM);
+    /* no VB6 evidence: today's answer */
+    ASSERT_EQ(classify_text("tool.bas", "#!/usr/bin/env python3\nprint('x')\n"), CBM_LANG_PYTHON);
+    ASSERT_EQ(classify_text("deploy.ctl", "#!/bin/sh\necho deploy\n"), CBM_LANG_BASH);
+    ASSERT_EQ(cbm_language_for_filename("Dockerfile.ctl"), CBM_LANG_DOCKERFILE);
+    ASSERT_EQ(classify_text("Dockerfile.ctl", "FROM alpine\nRUN true\n"), CBM_LANG_DOCKERFILE);
+    ASSERT_EQ(classify_text("Containerfile.pag", "FROM alpine\n"), CBM_LANG_DOCKERFILE);
+    PASS();
+}
+
+typedef CBMLanguage (*path_probe_fn)(const char *path);
+
+/* Exercise the shared classifier and both disk entry points. All sources are
+ * synthetic; the recipe bodies deliberately contain misleading C-like code. */
+TEST(lang_inc_c_family_and_existing_dialects) {
+    static const struct {
+        const char *content;
+        CBMLanguage expected;
+    } cases[] = {
+        {"#include \"sample.h\"\nextern \"C\" int sample_export() { return 0; }\n", CBM_LANG_CPP},
+        {"extern \"C\" __declspec(dllexport) int sample_export() { return 0; }\n", CBM_LANG_CPP},
+        {"#define SAMPLE_CALLBACK(T) T\nstatic SAMPLE_CALLBACK(int) sample() { return 0; }\n",
+         CBM_LANG_CPP},
+        {"/* in-function fragment */\n#ifdef SAMPLE_ENABLED\nif (check()) return 1;\n#endif\n",
+         CBM_LANG_CPP},
+        {"int sample(void) { return 0; }\n", CBM_LANG_CPP},
+        {" \t# include <stdint.h>\r\n", CBM_LANG_CPP},
+        {"/* example:\nextern \"C\" int example();\n*/\nSUMMARY = \"sample\"\n", CBM_LANG_BITBAKE},
+        {"// extern \"C\" example only\n", CBM_LANG_BITBAKE},
+        {"#include_extra \"sample.h\"\n", CBM_LANG_BITBAKE},
+        {"#define Value 1\n", CBM_LANG_OBJECTSCRIPT_ROUTINE},
+        {"#ifndef SAMPLE\n#define SAMPLE 1\n#endif\n", CBM_LANG_OBJECTSCRIPT_ROUTINE},
+        {"ROUTINE Sample [Type=INC]\n#define Value 1\n", CBM_LANG_OBJECTSCRIPT_ROUTINE},
+        {"#def1arg Value(%x) %x\n", CBM_LANG_OBJECTSCRIPT_ROUTINE},
+        {"#; ObjectScript comment\n", CBM_LANG_OBJECTSCRIPT_ROUTINE},
+        {"#include <sample.h>\n#def1arg Value(%x) %x\n", CBM_LANG_OBJECTSCRIPT_ROUTINE},
+        {"# recipe\nSUMMARY = \"sample\"\nrequire base.inc\n", CBM_LANG_BITBAKE},
+        {"SRC_URI += \"file://sample.c\"\ndo_compile() {\nif (check) { return; }\n}\n",
+         CBM_LANG_BITBAKE},
+        {"python do_generate() {\nif (ready):\n    pass\n}\n", CBM_LANG_BITBAKE},
+        {"do_compile() {\ncat <<'EOF'\n#include <stdio.h>\nstatic int sample;\nEOF\n}\n",
+         CBM_LANG_BITBAKE},
+        {"require base.inc\nextern \"C\" example in recipe text\n", CBM_LANG_BITBAKE},
+        {"", CBM_LANG_BITBAKE},
+    };
+    char path[512];
+    snprintf(path, sizeof(path), "%s/cbm_lang_inc_routing.inc", cbm_tmpdir());
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        size_t len = strlen(cases[i].content);
+        ASSERT_EQ(classify_content("sample.inc", cases[i].content, len), cases[i].expected);
+        ASSERT_TRUE(write_exact(path, cases[i].content, len));
+        CBMLanguage by_probe = cbm_disambiguate_inc(path);
+        CBMLanguage by_file = cbm_language_for_file("sample.inc", path);
+        remove(path);
+        ASSERT_EQ(by_probe, cases[i].expected);
+        ASSERT_EQ(by_file, cases[i].expected);
+    }
+    ASSERT_EQ(cbm_disambiguate_inc(NULL), CBM_LANG_BITBAKE);
+    PASS();
+}
+
+TEST(lang_probe_bytes_follow_the_name) {
+    ASSERT_EQ(cbm_language_probe_bytes("main.go"), 0);
+    ASSERT_EQ(cbm_language_probe_bytes("Makefile"), 0);
+    ASSERT_EQ(cbm_language_probe_bytes("Foo.m"), 4096);
+    ASSERT_EQ(cbm_language_probe_bytes("Foo.cls"), 4096);
+    ASSERT_EQ(cbm_language_probe_bytes("foo.inc"), 4096);
+    ASSERT_EQ(cbm_language_probe_bytes("Form1.frm"), 4096);
+    ASSERT_EQ(cbm_language_probe_bytes("App.res"), 4096);
+    ASSERT_EQ(cbm_language_probe_bytes("app.d"), 4096);
+    ASSERT_EQ(cbm_language_probe_bytes("Widget.cfc"), 16384);
+    ASSERT_EQ(cbm_language_probe_bytes("Main.st"), 16384);
+    ASSERT_EQ(cbm_language_probe_bytes("pom.xml"), 255);
+    /* An unknown name falls back to a shebang probe of the first line. */
+    ASSERT_EQ(cbm_language_probe_bytes("run-tests"), 255);
+    ASSERT_EQ(cbm_language_probe_bytes("package.json"), 0);
+    PASS();
+}
+
+/* Every content rule, through the classifier and through the path probe
+ * discovery used before: both must agree, and agree with the expectation. */
+TEST(lang_classify_matches_every_content_rule) {
+    static const struct {
+        const char *name;
+        const char *content;
+        CBMLanguage expect;
+        path_probe_fn path_probe; /* NULL: no public path probe for this rule */
+    } cases[] = {
+        {"a.m", "#import <Foundation/Foundation.h>\n@interface A\n@end\n", CBM_LANG_OBJC,
+         cbm_disambiguate_m},
+        {"b.m", "function f(x)\n  return x;\nend function;\n", CBM_LANG_MAGMA, cbm_disambiguate_m},
+        {"c.m", "intrinsic Foo(x) -> RngIntElt\n{}\n", CBM_LANG_MAGMA, cbm_disambiguate_m},
+        {"d.m", "% a comment\nx = 1;\n", CBM_LANG_MATLAB, cbm_disambiguate_m},
+        {"e.cls", "VERSION 1.0 CLASS\r\nAttribute VB_Name = \"W\"\r\n", CBM_LANG_VB6,
+         cbm_disambiguate_cls},
+        {"f.cls", "/// doc\nClass Demo.Person Extends %Persistent\n{\n}\n",
+         CBM_LANG_OBJECTSCRIPT_UDL, cbm_disambiguate_cls},
+        {"g.cls", "public class Account { }\n", CBM_LANG_APEX, cbm_disambiguate_cls},
+        {"h.inc", "ROUTINE MyMacros [Type=INC]\n", CBM_LANG_OBJECTSCRIPT_ROUTINE,
+         cbm_disambiguate_inc},
+        {"i.inc", "#define Max 10\n", CBM_LANG_OBJECTSCRIPT_ROUTINE, cbm_disambiguate_inc},
+        {"j.inc", "# a BitBake comment\nSRC_URI = \"x\"\n", CBM_LANG_BITBAKE, cbm_disambiguate_inc},
+        {"k.cfc", "<!--- header --->\n<cfcomponent>\n</cfcomponent>\n", CBM_LANG_CFML,
+         cbm_disambiguate_cfc},
+        {"l.cfc", "<!--- header --->\n<cfscript>component {}</cfscript>\n", CBM_LANG_CFSCRIPT,
+         cbm_disambiguate_cfc},
+        {"m.cfc", "<cfquery name=\"q\">select 1</cfquery>\n", CBM_LANG_CFML, cbm_disambiguate_cfc},
+        {"n.cfc", "component {\n  function f() {}\n}\n", CBM_LANG_CFSCRIPT, cbm_disambiguate_cfc},
+        {"o.frm", "VERSION 5.00\r\nBegin VB.Form Form1\r\n", CBM_LANG_VB6, cbm_disambiguate_frm},
+        {"p.frm", "#procedure foo\nLocal F = a;\n", CBM_LANG_FORM, cbm_disambiguate_frm},
+        {"q.res", "RSRC\0\0\0\1binary", CBM_LANG_COUNT, cbm_disambiguate_res},
+        {"r.res", "let x = 1\n", CBM_LANG_RESCRIPT, cbm_disambiguate_res},
+        {"r2.st", "(* header *)\nFUNCTION_BLOCK FB_Motor\nEND_FUNCTION_BLOCK\n", CBM_LANG_ST,
+         cbm_disambiguate_st},
+        {"r3.st", "Class {\n\t#name : #Foo\n}\n", CBM_LANG_COUNT, cbm_disambiguate_st},
+        {"dep.d", "target/debug/deps/app-0a1b2c.d: src/main.rs src/lib.rs\n", CBM_LANG_COUNT,
+         cbm_disambiguate_d},
+        {"app.d", "module app;\nimport std.stdio : writeln;\n", CBM_LANG_DLANG, cbm_disambiguate_d},
+        {"s.xml", "<?xml version=\"1.0\"?>\n<Export generator=\"IRIS\" version=\"26\">\n",
+         CBM_LANG_OBJECTSCRIPT_EXPORT, NULL},
+        {"t.xml", "<?xml version=\"1.0\"?>\n<project/>\n", CBM_LANG_XML, NULL},
+        {"package.json", "{}\n", CBM_LANG_COUNT, NULL},
+        {"data.json", "{}\n", CBM_LANG_JSON, NULL},
+        {"u", "#!/usr/bin/env python3\nprint(1)\n", CBM_LANG_PYTHON, cbm_language_from_shebang},
+        {"v", "#!/bin/sh\r\necho hi\r\n", CBM_LANG_BASH, cbm_language_from_shebang},
+        {"w", "#!/usr/bin/env -S node --no-warnings\n", CBM_LANG_JAVASCRIPT,
+         cbm_language_from_shebang},
+        {"x", "#!/usr/bin/env PYTHON=/usr/bin/python python\n", CBM_LANG_COUNT,
+         cbm_language_from_shebang},
+        {"y", "plain text, no shebang\n", CBM_LANG_COUNT, cbm_language_from_shebang},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        /* q.res holds NULs: its length is the literal's, not strlen. */
+        size_t len = strcmp(cases[i].name, "q.res") == 0 ? 15 : strlen(cases[i].content);
+        CBMLanguage got = classify_content(cases[i].name, cases[i].content, len);
+        if (got != cases[i].expect) {
+            printf("  %s: classifier %d, expected %d\n", cases[i].name, (int)got,
+                   (int)cases[i].expect);
+        }
+        ASSERT_EQ(got, cases[i].expect);
+        if (cases[i].path_probe) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/cbm_lang_classify_%s", cbm_tmpdir(), cases[i].name);
+            ASSERT_TRUE(write_exact(path, cases[i].content, len));
+            CBMLanguage by_path = cases[i].path_probe(path);
+            remove(path);
+            if (by_path != cases[i].expect) {
+                printf("  %s: path probe %d, expected %d\n", cases[i].name, (int)by_path,
+                       (int)cases[i].expect);
+            }
+            ASSERT_EQ(by_path, cases[i].expect);
+        }
+    }
+    PASS();
+}
+
+/* Content that cannot be read gets what a failed open gave before: the
+ * name's default, and no language for a name that needed a shebang. */
+TEST(lang_classify_unreadable_content_keeps_the_name_default) {
+    ASSERT_EQ(cbm_language_classify("a.m", NULL, 0, false, false), CBM_LANG_MATLAB);
+    ASSERT_EQ(cbm_language_classify("a.cls", NULL, 0, false, false), CBM_LANG_APEX);
+    ASSERT_EQ(cbm_language_classify("a.inc", NULL, 0, false, false), CBM_LANG_BITBAKE);
+    ASSERT_EQ(cbm_language_classify("a.cfc", NULL, 0, false, false), CBM_LANG_CFSCRIPT);
+    ASSERT_EQ(cbm_language_classify("a.frm", NULL, 0, false, false), CBM_LANG_FORM);
+    ASSERT_EQ(cbm_language_classify("a.res", NULL, 0, false, false), CBM_LANG_RESCRIPT);
+    ASSERT_EQ(cbm_language_classify("a.st", NULL, 0, false, false), CBM_LANG_COUNT);
+    ASSERT_EQ(cbm_language_classify("a.d", NULL, 0, false, false), CBM_LANG_DLANG);
+    ASSERT_EQ(cbm_language_classify("a.xml", NULL, 0, false, false), CBM_LANG_XML);
+    ASSERT_EQ(cbm_language_classify("run-tests", NULL, 0, false, false), CBM_LANG_COUNT);
+    ASSERT_EQ(cbm_language_classify("main.go", NULL, 0, false, false), CBM_LANG_GO);
+    ASSERT_EQ(cbm_language_classify("package.json", NULL, 0, false, false), CBM_LANG_COUNT);
+    PASS();
+}
+
+/* A shebang counts only when the whole first line was seen: a first line that
+ * runs past the probe is cut, and a cut line names no interpreter. */
+TEST(lang_classify_shebang_needs_the_whole_first_line) {
+    char line[300];
+    memset(line, ' ', sizeof(line));
+    memcpy(line, "#!/bin/sh", 9);
+    /* 255 bytes of first line, and more bytes follow: cut. */
+    ASSERT_EQ(cbm_language_classify("tool", (const unsigned char *)line, 255, true, true),
+              CBM_LANG_COUNT);
+    /* The same 255 bytes are the whole file: the line is complete. */
+    ASSERT_EQ(cbm_language_classify("tool", (const unsigned char *)line, 255, false, true),
+              CBM_LANG_BASH);
+    /* The path probe agrees on both shapes. */
+    char path[512];
+    snprintf(path, sizeof(path), "%s/cbm_lang_classify_long_shebang", cbm_tmpdir());
+    ASSERT_TRUE(write_exact(path, line, sizeof(line)));
+    ASSERT_EQ(cbm_language_from_shebang(path), CBM_LANG_COUNT);
+    ASSERT_TRUE(write_exact(path, line, 255));
+    ASSERT_EQ(cbm_language_from_shebang(path), CBM_LANG_BASH);
+    remove(path);
+    PASS();
+}
+
+/* A probe reads a fixed number of leading bytes and nothing beyond: a marker
+ * past the probe does not count, on either path. */
+TEST(lang_classify_reads_only_its_probe) {
+    static char content[5000];
+    memset(content, ' ', sizeof(content));
+    content[sizeof(content) - 1] = '\0';
+    memcpy(content + 4500, "@interface", 10);
+    size_t len = strlen(content);
+    ASSERT_EQ(classify_content("late.m", content, len), CBM_LANG_MATLAB);
+    char path[512];
+    snprintf(path, sizeof(path), "%s/cbm_lang_classify_late.m", cbm_tmpdir());
+    ASSERT_TRUE(write_exact(path, content, len));
+    ASSERT_EQ(cbm_disambiguate_m(path), CBM_LANG_MATLAB);
+    /* Moved inside the probe it counts. */
+    memcpy(content + 100, "@interface", 10);
+    ASSERT_EQ(classify_content("late.m", content, len), CBM_LANG_OBJC);
+    ASSERT_TRUE(write_exact(path, content, len));
+    ASSERT_EQ(cbm_disambiguate_m(path), CBM_LANG_OBJC);
+    remove(path);
+    PASS();
+}
+
 /* ── Suite ─────────────────────────────────────────────────────── */
 
 SUITE(language) {
@@ -1309,6 +1897,7 @@ SUITE(language) {
     RUN_TEST(lang_ext_csharp);
     RUN_TEST(lang_ext_razor);
     RUN_TEST(lang_ext_cshtml);
+    RUN_TEST(lang_ext_visualbasic);
     RUN_TEST(lang_ext_php);
     RUN_TEST(lang_ext_lua);
     RUN_TEST(lang_ext_scala);
@@ -1384,6 +1973,7 @@ SUITE(language) {
     RUN_TEST(lang_ext_toml);
     RUN_TEST(lang_ext_hcl);
     RUN_TEST(lang_ext_hcl2);
+    RUN_TEST(lang_ext_tofu_tfvars);
     RUN_TEST(lang_ext_sql);
     RUN_TEST(lang_ext_dockerfile);
     RUN_TEST(lang_ext_json);
@@ -1408,6 +1998,7 @@ SUITE(language) {
     RUN_TEST(lang_ext_glsl);
     RUN_TEST(lang_ext_vert);
     RUN_TEST(lang_ext_frag);
+    RUN_TEST(lang_ext_glsl_other_stages);
     RUN_TEST(lang_ext_ini);
     RUN_TEST(lang_ext_cfg);
     RUN_TEST(lang_ext_conf);
@@ -1422,6 +2013,8 @@ SUITE(language) {
     RUN_TEST(lang_fn_makefile_lower);
     RUN_TEST(lang_fn_cmake);
     RUN_TEST(lang_fn_dockerfile);
+    RUN_TEST(lang_fn_dockerfile_variants);
+    RUN_TEST(lang_fn_short_names_read_in_bounds);
     RUN_TEST(lang_fn_meson_build);
     RUN_TEST(lang_fn_meson_opts);
     RUN_TEST(lang_fn_meson_opts_txt);
@@ -1436,6 +2029,7 @@ SUITE(language) {
     RUN_TEST(lang_name_python);
     RUN_TEST(lang_name_cpp);
     RUN_TEST(lang_name_csharp);
+    RUN_TEST(lang_name_visualbasic);
     RUN_TEST(lang_name_unknown);
 
     /* .m disambiguation */
@@ -1451,11 +2045,18 @@ SUITE(language) {
     RUN_TEST(lang_cfc_tag_after_license_comment);
     RUN_TEST(lang_cfc_script_after_license_comment);
     RUN_TEST(lang_cfc_default_on_read_fail);
-    RUN_TEST(lang_cls_vb6_class_module_unsupported);
+    RUN_TEST(lang_cls_vb6_class_module);
     RUN_TEST(lang_cls_apex_stays_apex);
     RUN_TEST(lang_cls_objectscript_stays_objectscript);
-    RUN_TEST(lang_frm_vb6_form_unsupported);
+    RUN_TEST(lang_frm_vb6_form);
     RUN_TEST(lang_frm_form_stays_form);
+    RUN_TEST(lang_vb6_named_files_need_vb6_evidence);
+    RUN_TEST(lang_cls_latex_class_not_vb6);
+    RUN_TEST(lang_vb6_header_bom_blank_lines_and_fallbacks);
+    RUN_TEST(lang_res_binary_resource_unsupported);
+    RUN_TEST(lang_res_rescript_stays_rescript);
+    RUN_TEST(lang_d_dep_info_unsupported);
+    RUN_TEST(lang_d_source_stays_dlang);
 
     /* Go test ports */
     /* New languages */
@@ -1469,6 +2070,14 @@ SUITE(language) {
     RUN_TEST(lang_ext_nim);
     RUN_TEST(lang_ext_scheme);
     RUN_TEST(lang_ext_chialisp);
+    RUN_TEST(lang_ext_vb6);
+    RUN_TEST(lang_ext_st);
+    RUN_TEST(lang_st_pharo_tonel_not_st);
+    RUN_TEST(lang_st_gnu_smalltalk_not_st);
+    RUN_TEST(lang_st_stringtemplate_not_st);
+    RUN_TEST(lang_st_long_comment_header_is_st);
+    RUN_TEST(lang_st_declaration_heads_are_st);
+    RUN_TEST(lang_st_not_st_heads);
     RUN_TEST(lang_ext_fennel);
     RUN_TEST(lang_ext_fish);
     RUN_TEST(lang_ext_awk);
@@ -1545,4 +2154,10 @@ SUITE(language) {
     RUN_TEST(lang_ext_sosl);
 
     RUN_TEST(lang_all_have_names);
+    RUN_TEST(lang_inc_c_family_and_existing_dialects);
+    RUN_TEST(lang_probe_bytes_follow_the_name);
+    RUN_TEST(lang_classify_matches_every_content_rule);
+    RUN_TEST(lang_classify_unreadable_content_keeps_the_name_default);
+    RUN_TEST(lang_classify_shebang_needs_the_whole_first_line);
+    RUN_TEST(lang_classify_reads_only_its_probe);
 }

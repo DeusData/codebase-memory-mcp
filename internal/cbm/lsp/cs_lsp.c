@@ -40,6 +40,8 @@
  */
 
 #include "cs_lsp.h"
+#include "lsp_name_rows.h"
+#include "lsp_work.h"
 #include "lsp_node_iter.h"
 #include "../helpers.h"
 #include <ctype.h>
@@ -51,6 +53,10 @@
 #define CS_USING_INITIAL_CAP 16
 #define CS_NAMESPACE_INITIAL_CAP 8
 #define CS_LSP_PARENT_WALK_MAX 32
+/* Nested-type qualifier walk depth: one level per type nesting step of `A.B.C`
+ * (a namespace-qualified top-level type binds without recursing), so 8 covers
+ * real nesting while a cyclic alias such as `using A = A.B;` stops after 8. */
+#define CS_QUALIFIER_MAX_DEPTH 8
 
 extern const TSLanguage *tree_sitter_c_sharp(void);
 
@@ -74,6 +80,8 @@ static char *cs_node_text_cached(CSLSPContext *ctx, TSNode node);
 static const CBMType *cs_unwrap_task(CSLSPContext *ctx, const CBMType *t);
 static const CBMType *cs_unwrap_nullable(const CBMType *t);
 static const char *cs_resolve_callable_value(CSLSPContext *ctx, TSNode node, TSNode *callable_leaf);
+static const char *cs_top_level_namespace(const char *type_qn, const char *short_name,
+                                          const char *module_qn, const char *namespace_name);
 
 /* ── small helpers ──────────────────────────────────────────────── */
 
@@ -255,11 +263,15 @@ void cs_lsp_init(CSLSPContext *ctx, CBMArena *arena, const char *source, int sou
 
 /* ── using management ───────────────────────────────────────────── */
 
-void cs_lsp_add_using(CSLSPContext *ctx, CBMCSUsingKind kind, const char *local_name,
-                      const char *target_qn, bool is_global) {
+/* Append a using directive; `in_namespace` marks one declared inside a
+ * namespace body (CBMCSUsing.in_namespace). */
+static void cs_add_using_scoped(CSLSPContext *ctx, CBMCSUsingKind kind, const char *local_name,
+                                const char *target_qn, bool is_global, bool in_namespace) {
     if (!target_qn)
         return;
-    /* Dedupe by (kind, local_name, target). */
+    /* Dedupe by (kind, local_name, target). The cross-file entry pre-loads
+     * the pipeline's import list without placement; the AST walk then finds
+     * the same directive and is the authority on where it was declared. */
     for (int i = 0; i < ctx->using_count; i++) {
         CBMCSUsing *u = &ctx->usings[i];
         if (u->kind != kind)
@@ -270,6 +282,7 @@ void cs_lsp_add_using(CSLSPContext *ctx, CBMCSUsingKind kind, const char *local_
         const char *b = u->local_name ? u->local_name : "";
         if (strcmp(a, b) != 0)
             continue;
+        u->in_namespace = u->in_namespace || in_namespace;
         return;
     }
     if (ctx->using_count >= ctx->using_cap) {
@@ -287,6 +300,12 @@ void cs_lsp_add_using(CSLSPContext *ctx, CBMCSUsingKind kind, const char *local_
     slot->local_name = local_name ? cbm_arena_strdup(ctx->arena, local_name) : "";
     slot->target_qn = cbm_arena_strdup(ctx->arena, target_qn);
     slot->is_global = is_global;
+    slot->in_namespace = in_namespace;
+}
+
+void cs_lsp_add_using(CSLSPContext *ctx, CBMCSUsingKind kind, const char *local_name,
+                      const char *target_qn, bool is_global) {
+    cs_add_using_scoped(ctx, kind, local_name, target_qn, is_global, false);
 }
 
 /* ── namespace stack ────────────────────────────────────────────── */
@@ -356,6 +375,108 @@ static const char *cs_try_type_qn(CSLSPContext *ctx, const char *qn) {
     return NULL;
 }
 
+/* Append the file's using-namespace targets declared inside (`in_namespace`)
+ * or outside a namespace body. */
+static int cs_append_using_namespaces(const CSLSPContext *ctx, bool in_namespace, const char **out,
+                                      int n, int cap) {
+    for (int i = 0; i < ctx->using_count && n < cap; i++) {
+        const CBMCSUsing *u = &ctx->usings[i];
+        if (u->kind == CBM_CS_USING_NAMESPACE && u->in_namespace == in_namespace && u->target_qn &&
+            u->target_qn[0])
+            out[n++] = u->target_qn;
+    }
+    return n;
+}
+
+/* Namespaces through which `qualifier` (the part of a type reference before
+ * its simple name, NULL for a simple name) can reach a top-level type, in C#
+ * lookup order: each enclosing namespace innermost outward, then the global
+ * namespace (qualified references only) or, for a simple name, the usings
+ * of the enclosing namespace bodies, the global namespace "" and last the
+ * compilation-unit usings (a using-namespace directive does not import nested
+ * namespaces). C# consults the members of the global namespace BEFORE the
+ * compilation unit's usings: a top-level type declared without a namespace
+ * hides an imported type of the same name. Returns the count written to
+ * `out` (at most `cap`). */
+static int cs_visible_namespaces(CSLSPContext *ctx, const char *qualifier, const char **out,
+                                 int cap) {
+    int n = 0;
+    const char *ns = ctx->namespace_count > 0 ? cs_namespace_qn(ctx) : NULL;
+    while (ns && *ns && n < cap) {
+        out[n++] = qualifier ? cbm_arena_sprintf(ctx->arena, "%s.%s", ns, qualifier) : ns;
+        const char *dot = strrchr(ns, '.');
+        ns = dot ? cbm_arena_strndup(ctx->arena, ns, (size_t)(dot - ns)) : NULL;
+    }
+    if (qualifier) {
+        if (n < cap)
+            out[n++] = qualifier;
+        return n;
+    }
+    n = cs_append_using_namespaces(ctx, true, out, n, cap);
+    /* The global namespace (#2120 residual: such types used to be invisible
+     * to step 8b) ranks after every enclosing namespace and namespace-body
+     * using, and before the compilation-unit usings. */
+    if (n < cap)
+        out[n++] = "";
+    return cs_append_using_namespaces(ctx, false, out, n, cap);
+}
+
+/* Bind a (possibly namespace-qualified) type reference to the project type
+ * whose DECLARED namespace the current file can see, preferring the earliest
+ * namespace in C# lookup order; equal ranks keep registration order. NULL when
+ * no top-level type with that simple name is visible (#2120). */
+static const char *cs_resolve_by_declared_namespace(CSLSPContext *ctx, const char *name) {
+    if (!ctx->registry || !name || !*name)
+        return NULL;
+    const char *simple = cs_short_name(name);
+    if (!simple || !*simple)
+        return NULL;
+    const char *qualifier =
+        simple > name ? cbm_arena_strndup(ctx->arena, name, (size_t)(simple - name - 1)) : NULL;
+    enum { CS_VISIBLE_NS_MAX = 128 };
+    const char *visible[CS_VISIBLE_NS_MAX];
+    int visible_count = cs_visible_namespaces(ctx, qualifier, visible, CS_VISIBLE_NS_MAX);
+    if (visible_count == 0)
+        return NULL;
+
+    const CBMRegisteredType *best = NULL;
+    int best_rank = visible_count;
+    CBMTypeShortIter it;
+    cbm_registry_types_by_short_name_chain(ctx->registry, simple, &it);
+    int i;
+    while ((i = cbm_type_short_iter_next(&it)) >= 0) {
+        const CBMRegisteredType *cand = &it.reg->types[i];
+        if (!cand->namespace_qn || !cand->short_name || strcmp(cand->short_name, simple) != 0)
+            continue;
+        for (int r = 0; r < best_rank; r++) {
+            if (strcmp(cand->namespace_qn, visible[r]) == 0) {
+                best = cand;
+                best_rank = r;
+                break;
+            }
+        }
+    }
+    /* No namespace-qualified hit: a qualified `A.B` may name a NESTED type —
+     * A a type in scope (resolved recursively, one segment shorter), B a
+     * member type of it. Nested QNs are the parent QN plus the simple name,
+     * which step 8b's namespace scan can never produce because nested types
+     * carry no namespace_qn (#2120 residual: `new Command.Result(...)`,
+     * `new Grain.Handler(dep).Handle(...)`). The walk is depth-bounded: an
+     * alias whose target names the alias itself (`using A = A.B;`, or a
+     * mutual pair) re-enters this path through step 8 with no end. */
+    if (!best && qualifier && ctx->qualifier_depth < CS_QUALIFIER_MAX_DEPTH) {
+        ctx->qualifier_depth++;
+        const char *qtype = cs_resolve_type_name(ctx, qualifier);
+        ctx->qualifier_depth--;
+        if (qtype) {
+            const char *nested = cbm_arena_sprintf(ctx->arena, "%s.%s", qtype, simple);
+            if (cs_lookup_type_qn(ctx, nested))
+                return nested;
+        }
+    }
+    return best ? best->qualified_name : NULL;
+}
+
 /* Returns a fully-qualified type name resolved against:
  *   1. predefined alias (int -> System.Int32)
  *   2. type-parameter substitution map
@@ -365,9 +486,34 @@ static const char *cs_try_type_qn(CSLSPContext *ctx, const char *qn) {
  *   6. module-prefixed (file-local QN that the unified extractor produced)
  *   7. each `using namespace X` prefix
  *   8. each `using A = X` alias substitution
- *   9. fall back to bare name (registry will fail; pipeline drops the call)
+ *   8b. declared namespace of a top-level project type (enclosing namespaces,
+ *       then `using` namespaces)
+ *   9. short-name fallback, then the bare name (registry miss drops the call)
  */
-const char *cs_resolve_type_name(CSLSPContext *ctx, const char *raw) {
+/* The whole name is an alias (`using A = X;`): the type X names. A generic X
+ * names the type of its arity (`using X = Y<int>;` is Y`1) and its plain name
+ * only a seed type, resolved like any reference with type arguments (#3357).
+ * A non-generic X binds the registered type, else through the declared
+ * namespace (a project type is registered under its path-derived QN), else
+ * stays as written. */
+static const char *cs_resolve_alias_target(CSLSPContext *ctx, const char *target) {
+    if (strchr(target, '<')) {
+        if (ctx->in_alias_target) {
+            return NULL;
+        }
+        ctx->in_alias_target = true;
+        const char *qn = cs_resolve_type_name(ctx, target);
+        ctx->in_alias_target = false;
+        return qn;
+    }
+    if (cs_lookup_type_qn(ctx, target)) {
+        return cbm_arena_strdup(ctx->arena, target);
+    }
+    const char *declared = cs_resolve_by_declared_namespace(ctx, target);
+    return declared ? declared : cbm_arena_strdup(ctx->arena, target);
+}
+
+static const char *cs_resolve_type_name_plain(CSLSPContext *ctx, const char *raw) {
     if (!raw || !*raw)
         return NULL;
     char *name = cs_normalize_name(ctx->arena, raw);
@@ -453,11 +599,7 @@ const char *cs_resolve_type_name(CSLSPContext *ctx, const char *raw) {
         size_t alias_len = strlen(u->local_name);
         if (strncmp(bare, u->local_name, alias_len) == 0) {
             if (bare[alias_len] == '\0') {
-                /* Whole name is the alias. Strip generic args from target. */
-                char *target_bare = cs_strip_generic_args(ctx->arena, u->target_qn);
-                if (target_bare && cs_lookup_type_qn(ctx, target_bare))
-                    return target_bare;
-                return cbm_arena_strdup(ctx->arena, u->target_qn);
+                return cs_resolve_alias_target(ctx, u->target_qn);
             }
             if (bare[alias_len] == '.') {
                 /* `Alias.Sub` -> `Target.Sub` */
@@ -468,6 +610,15 @@ const char *cs_resolve_type_name(CSLSPContext *ctx, const char *raw) {
                     return try_qn;
             }
         }
+    }
+
+    /* 8b. Declared-namespace binding for project types (#2120): their QNs are
+     * path-derived, so steps 5 and 7 cannot hit them; bind by the namespace
+     * each top-level type declares, in C# lookup order. */
+    {
+        const char *declared = cs_resolve_by_declared_namespace(ctx, bare);
+        if (declared)
+            return declared;
     }
 
     /* 9. Short-name fallback: scan the registry for any type whose
@@ -525,6 +676,125 @@ const char *cs_resolve_type_name(CSLSPContext *ctx, const char *raw) {
     return bare;
 }
 
+/* The number of type arguments a reference writes (`Box<int>` 1,
+ * `Dictionary<K, Map<A, B>>` 2, `Box` 0): top-level commas of its first
+ * `<..>`, plus one. */
+/* A generic type's QN and short name carry its arity per path segment
+ * (`Box`1`, `Outer`1.Inner`: extracted so that `class Box` and `class Box<T>`
+ * in one file are two types). A reference with type arguments binds that form;
+ * the arity is part of the type's identity, so its plain name may name only a
+ * seed type, which the seed knows without an arity (`List<T>` is
+ * System.Collections.Generic.List), never a project type (#3357). */
+const char *cs_resolve_type_name(CSLSPContext *ctx, const char *raw) {
+    if (!raw || !strchr(raw, '<')) {
+        return cs_resolve_type_name_plain(ctx, raw);
+    }
+    char *name = cs_normalize_name(ctx->arena, raw);
+    const char *with_arity = name ? cbm_csharp_arity_name(ctx->arena, name) : NULL;
+    const char *hit = with_arity ? cs_resolve_type_name_plain(ctx, with_arity) : NULL;
+    if (hit && strchr(hit, '`') && cs_lookup_type_qn(ctx, hit)) {
+        return hit;
+    }
+    const char *plain = cs_resolve_type_name_plain(ctx, raw);
+    const CBMRegisteredType *rt = plain ? cs_lookup_type_qn(ctx, plain) : NULL;
+    return rt && !rt->is_seed ? NULL : plain;
+}
+
+/* The short name a type registers under: its QN's last segment when that
+ * carries an arity (`Box`1`), else its name. */
+static const char *cs_registered_short_name(const char *qn, const char *name) {
+    const char *dot = qn ? strrchr(qn, '.') : NULL;
+    const char *tail = dot ? dot + 1 : qn;
+    return tail && strchr(tail, '`') ? tail : name;
+}
+
+/* A seed type (stdlib, frameworks): the seed knows a generic type by its plain
+ * name, without an arity. */
+static bool cs_is_seed_type(CSLSPContext *ctx, const char *qn) {
+    const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, qn);
+    return rt && rt->is_seed;
+}
+
+/* `base` (as recorded) names `name`: exactly, or, for a seed type only, by its
+ * plain form. A generic base is recorded with its arity (`List<Order>` is
+ * List`1); the arity is part of a project type's identity, while the seed and
+ * the extension receivers know a framework type as List. */
+static bool cs_base_names(CSLSPContext *ctx, const char *base, const char *name) {
+    if (strcmp(base, name) == 0) {
+        return true;
+    }
+    size_t len = cbm_csharp_plain_base_len(base);
+    return len > 0 && strlen(name) == len && strncmp(base, name, len) == 0 &&
+           cs_is_seed_type(ctx, name);
+}
+
+/* No project type of a base's arity: its plain name is asked next when that
+ * names a seed type (`System.Collections.Generic.List` for its List`1), while
+ * the frontier has room. Never a project type: the arity is its identity. */
+static void cs_frontier_push_plain(CSLSPContext *ctx, const char *parent, const char **frontier,
+                                   int *count) {
+    size_t len = cbm_csharp_plain_base_len(parent);
+    if (len == 0 || *count >= CS_LSP_PARENT_WALK_MAX) {
+        return;
+    }
+    const char *plain = cbm_arena_strndup(ctx->arena, parent, len);
+    if (plain && cs_is_seed_type(ctx, plain)) {
+        frontier[(*count)++] = plain;
+    }
+}
+
+/* A TEMPLATE extension receiver (IEnumerable<T>) matches when the receiver
+ * type, or one of its bases, shares the template name. */
+static bool cs_template_receiver_matches(CSLSPContext *ctx, const char *receiver_qn,
+                                         const char *tn) {
+    if (!tn) {
+        return false;
+    }
+    const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, receiver_qn);
+    for (int j = 0; rt && rt->embedded_types && rt->embedded_types[j]; j++) {
+        if (cs_base_names(ctx, rt->embedded_types[j], tn)) {
+            return true;
+        }
+    }
+    return strcmp(receiver_qn, tn) == 0;
+}
+
+/* Other top-level declarations of the type `t` names: same simple name, same
+ * declared namespace, different entry. Registration order; at most `cap`.
+ * A type in the global namespace ("") has no twins: without a namespace the
+ * same name across a repository is a different type per assembly (every test
+ * project's own `Program`), so pooling them would bind a member of one to an
+ * unrelated other, ahead of the type's own base classes. */
+static int cs_namespace_twins(CSLSPContext *ctx, const CBMRegisteredType *t,
+                              const CBMRegisteredType **out, int cap) {
+    if (!ctx->registry || !t || !t->namespace_qn || !t->namespace_qn[0] || !t->short_name)
+        return 0;
+    int n = 0;
+    CBMTypeShortIter it;
+    cbm_registry_types_by_short_name_chain(ctx->registry, t->short_name, &it);
+    int i;
+    while (n < cap && (i = cbm_type_short_iter_next(&it)) >= 0) {
+        const CBMRegisteredType *c = &it.reg->types[i];
+        if (!c->namespace_qn || !c->short_name || !c->qualified_name ||
+            strcmp(c->short_name, t->short_name) != 0 ||
+            strcmp(c->namespace_qn, t->namespace_qn) != 0 ||
+            strcmp(c->qualified_name, t->qualified_name) == 0)
+            continue;
+        out[n++] = c;
+    }
+    return n;
+}
+
+/* The C# seed (stdlib, test frameworks), its types marked is_seed: a reference
+ * with type arguments falls back to its plain name only for a seed type. */
+static void cs_register_seed(CBMTypeRegistry *reg, CBMArena *arena) {
+    int first = reg->type_count;
+    cbm_csharp_stdlib_register(reg, arena);
+    for (int i = first; i < reg->type_count; i++) {
+        reg->types[i].is_seed = true;
+    }
+}
+
 /* Look up a method on a type, walking inheritance chain. */
 const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn,
                                           const char *method_name) {
@@ -535,19 +805,34 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
     if (f)
         return f;
 
-    /* Walk inheritance chain (base + interfaces + transitive bases). */
     const CBMRegisteredType *t = cs_lookup_type_qn(ctx, type_qn);
     if (!t)
         return NULL;
 
+    /* The other declarations of this same type -- `partial` pieces in other
+     * files, reference-assembly copies -- are separate registry entries
+     * (path-derived QNs) but one C# type: a member declared on any of them is
+     * a member of this one, and so is a base declared on any of them. */
+    const CBMRegisteredType *twins[CS_LSP_PARENT_WALK_MAX] = {0};
+    int twin_count = cs_namespace_twins(ctx, t, twins, CS_LSP_PARENT_WALK_MAX);
+    for (int k = 0; k < twin_count; k++) {
+        f = cbm_registry_lookup_method(ctx->registry, twins[k]->qualified_name, method_name);
+        if (f)
+            return f;
+    }
+
+    /* Walk inheritance chain (base + interfaces + transitive bases). */
     const char *visited[CS_LSP_PARENT_WALK_MAX];
     int visited_count = 0;
     const char *frontier[CS_LSP_PARENT_WALK_MAX];
     int frontier_count = 0;
 
-    if (t->embedded_types) {
-        for (int i = 0; t->embedded_types[i] && frontier_count < CS_LSP_PARENT_WALK_MAX; i++) {
-            frontier[frontier_count++] = t->embedded_types[i];
+    for (int k = -1; k < twin_count; k++) {
+        const CBMRegisteredType *decl = k < 0 ? t : twins[k];
+        for (int i = 0; decl->embedded_types && decl->embedded_types[i] &&
+                        frontier_count < CS_LSP_PARENT_WALK_MAX;
+             i++) {
+            frontier[frontier_count++] = decl->embedded_types[i];
         }
     }
 
@@ -570,8 +855,10 @@ const CBMRegisteredFunc *cs_lookup_method(CSLSPContext *ctx, const char *type_qn
             return f;
 
         const CBMRegisteredType *next = cs_lookup_type_qn(ctx, parent);
-        if (!next)
+        if (!next) {
+            cs_frontier_push_plain(ctx, parent, frontier, &frontier_count);
             continue;
+        }
         if (next->embedded_types) {
             for (int i = 0; next->embedded_types[i] && frontier_count < CS_LSP_PARENT_WALK_MAX;
                  i++) {
@@ -682,25 +969,16 @@ static const CBMRegisteredFunc *cs_lookup_extension(CSLSPContext *ctx, const cha
             const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, receiver_qn);
             if (rt && rt->embedded_types && !match) {
                 for (int j = 0; rt->embedded_types[j]; j++) {
-                    if (strcmp(rt->embedded_types[j], first->data.named.qualified_name) == 0) {
+                    if (cs_base_names(ctx, rt->embedded_types[j],
+                                      first->data.named.qualified_name)) {
                         match = true;
                         break;
                     }
                 }
             }
         } else if (first->kind == CBM_TYPE_TEMPLATE) {
-            const char *tn = first->data.template_type.template_name;
-            const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, receiver_qn);
-            if (rt && rt->embedded_types) {
-                for (int j = 0; rt->embedded_types[j]; j++) {
-                    if (strcmp(rt->embedded_types[j], tn) == 0) {
-                        match = true;
-                        break;
-                    }
-                }
-            }
-            if (!match && strcmp(receiver_qn, tn) == 0)
-                match = true;
+            match = cs_template_receiver_matches(ctx, receiver_qn,
+                                                 first->data.template_type.template_name);
         }
         if (!match)
             continue;
@@ -785,7 +1063,7 @@ const CBMType *cs_parse_type_node(CSLSPContext *ctx, TSNode node) {
             args_node = cs_child_named_kind(node, "type_argument_list");
         if (ts_node_is_null(name_node))
             return cbm_type_unknown();
-        char *raw = cs_node_text(ctx, name_node);
+        char *raw = cs_node_text(ctx, ts_node_is_null(args_node) ? name_node : node);
         if (!raw)
             return cbm_type_unknown();
         const char *resolved = cs_resolve_type_name(ctx, raw);
@@ -2199,6 +2477,9 @@ static void cs_resolve_object_creation(CSLSPContext *ctx, TSNode call) {
      * Look it up by the class short name, mirroring the Java resolver. */
     const char *dot = strrchr(tqn, '.');
     const char *short_name = dot ? dot + 1 : tqn;
+    const char *tick = strchr(short_name, '`');
+    if (tick)
+        short_name = cbm_arena_strndup(ctx->arena, short_name, (size_t)(tick - short_name));
     const CBMRegisteredFunc *f = cs_lookup_method(ctx, tqn, short_name);
     if (f) {
         cs_emit_resolved(ctx, f->qualified_name, "cs_ctor", 0.95f);
@@ -2210,6 +2491,19 @@ static void cs_resolve_object_creation(CSLSPContext *ctx, TSNode call) {
      * always exists, so a CALLS edge forms carrying the strategy — rather than
      * the old `Foo..ctor`, whose ".ctor" short name joined nothing and resolved
      * to no node. */
+    /* Only to a type the registry holds: an unregistered name (a type of
+     * another file the per-file pass cannot see, `Box` for `Box<int>` before
+     * the cross-file pass binds Box`1) named no class node and was joined to
+     * a same-named module instead. */
+    if (!cs_lookup_type_qn(ctx, tqn))
+        return;
+    /* A generic type's leaf carries its arity (Box`1) and the call's does not
+     * (`new Box<int>()`): the written name is the reason the pipeline joins
+     * the call by. */
+    if (tick) {
+        cs_emit_resolved_reason(ctx, tqn, "cs_ctor_synthetic", 0.85f, short_name);
+        return;
+    }
     cs_emit_resolved(ctx, tqn, "cs_ctor_synthetic", 0.85f);
 }
 
@@ -2543,6 +2837,12 @@ static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
     const char **tp_names = NULL;
     int tp_count = 0;
     cs_collect_type_params(ctx, node, &tp_names, &tp_count);
+    /* A generic type's QN carries its arity, as the extractor writes it
+     * (emit_class_def): `class Svc<T>` is Svc`1, so its own methods resolve. */
+    if (tp_count > 0 && ctx->enclosing_class_qn) {
+        ctx->enclosing_class_qn =
+            cbm_arena_sprintf(ctx->arena, "%s`%d", ctx->enclosing_class_qn, tp_count);
+    }
     if (tp_count > 0) {
         const CBMType **args =
             (const CBMType **)cbm_arena_alloc(ctx->arena, (size_t)(tp_count + 1) * sizeof(*args));
@@ -2572,9 +2872,9 @@ static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
                 char *t = cs_node_text(ctx, c);
                 if (!t)
                     continue;
-                /* Strip generic args for QN resolution. */
-                char *bare = cs_strip_generic_args(ctx->arena, t);
-                const char *qn = cs_resolve_type_name(ctx, bare ? bare : t);
+                /* With its type arguments: `Base<T>` binds the arity-1 type
+                 * (Base`1) first, the plain name after (#3357). */
+                const char *qn = cs_resolve_type_name(ctx, t);
                 if (!qn)
                     continue;
                 /* Heuristic: first base whose registry says is_interface=true
@@ -2676,12 +2976,22 @@ static void cs_process_type_decl(CSLSPContext *ctx, TSNode node) {
 
 static void cs_collect_imports(CSLSPContext *ctx, TSNode root) {
     /* Walk the entire tree once at top — using directives can appear at file
-     * scope or inside namespace blocks. */
-    TSNode stack[256];
-    int top = 0;
-    stack[top++] = root;
+     * scope or inside namespace blocks. `in_ns` records per stacked node
+     * whether it sits inside a namespace declaration: a block namespace's
+     * body, or the compilation-unit siblings after a file-scoped namespace
+     * (the grammar may attach those either way). */
+    typedef struct {
+        TSNode node;
+        bool in_ns;
+    } cs_import_walk_t;
+    enum { CS_IMPORT_WALK_INLINE = 256 };
+    cs_import_walk_t held[CS_IMPORT_WALK_INLINE];
+    cs_import_walk_t *stack = held;
+    int top = 0, capacity = CS_IMPORT_WALK_INLINE;
+    stack[top++] = (cs_import_walk_t){.node = root, .in_ns = false};
     while (top > 0) {
-        TSNode n = stack[--top];
+        TSNode n = stack[--top].node;
+        bool n_in_ns = stack[top].in_ns;
         if (ts_node_is_null(n))
             continue;
         const char *k = ts_node_type(n);
@@ -2765,20 +3075,23 @@ static void cs_collect_imports(CSLSPContext *ctx, TSNode root) {
             }
             if (target) {
                 if (is_alias) {
-                    cs_lsp_add_using(ctx, CBM_CS_USING_ALIAS, alias_name ? alias_name : "", target,
-                                     is_global);
+                    cs_add_using_scoped(ctx, CBM_CS_USING_ALIAS, alias_name ? alias_name : "",
+                                        target, is_global, n_in_ns);
                 } else if (is_static) {
-                    cs_lsp_add_using(ctx, CBM_CS_USING_STATIC, "", target, is_global);
+                    cs_add_using_scoped(ctx, CBM_CS_USING_STATIC, "", target, is_global, n_in_ns);
                 } else {
-                    cs_lsp_add_using(ctx, CBM_CS_USING_NAMESPACE, "", target, is_global);
+                    cs_add_using_scoped(ctx, CBM_CS_USING_NAMESPACE, "", target, is_global,
+                                        n_in_ns);
                 }
             }
         }
         /* Push children for traversal. We don't recurse into method bodies
          * (using directives can't appear there), but namespace bodies may
          * contain more usings. */
+        bool child_in_ns = n_in_ns || strcmp(k, "namespace_declaration") == 0 ||
+                           strcmp(k, "file_scoped_namespace_declaration") == 0;
         uint32_t cnc = ts_node_child_count(n);
-        for (uint32_t i = 0; i < cnc && top < 256; i++) {
+        for (uint32_t i = 0; i < cnc; i++) {
             TSNode c = ts_node_child(n, i);
             if (ts_node_is_null(c))
                 continue;
@@ -2787,7 +3100,19 @@ static void cs_collect_imports(CSLSPContext *ctx, TSNode root) {
                 strcmp(ck, "constructor_declaration") == 0 || strcmp(ck, "block") == 0) {
                 continue;
             }
-            stack[top++] = c;
+            if (top == capacity) {
+                cs_import_walk_t *grown =
+                    cbm_arena_alloc(ctx->arena, (size_t)capacity * 2 * sizeof(*grown));
+                if (!grown)
+                    return;
+                memcpy(grown, stack, (size_t)top * sizeof(*grown));
+                stack = grown;
+                capacity *= 2;
+            }
+            stack[top++] = (cs_import_walk_t){.node = c, .in_ns = child_in_ns};
+            /* A file-scoped namespace covers the siblings that follow it. */
+            if (strcmp(ck, "file_scoped_namespace_declaration") == 0)
+                child_in_ns = true;
         }
     }
 }
@@ -3094,17 +3419,36 @@ static void cs_fields_add_debug(CBMArena *arena, cs_fields_t *f, const char *nam
     f->field_types[f->count] = NULL;
 }
 
+enum { CS_WALK_STACK_INLINE = 512 };
+
+static bool cs_walk_stack_push(TSNode **stack, int *cap, int *top, TSNode n,
+                               const TSNode *inline_buf, const char *walker) {
+    if (*top >= *cap && !cbm_walk_stack_reserve((void **)stack, cap, *top + 1, sizeof(TSNode),
+                                                inline_buf, walker)) {
+        return false;
+    }
+    (*stack)[(*top)++] = n;
+    return true;
+}
+
 static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSNode root,
                                     cs_fields_table_t *tab) {
+    if (ts_node_is_null(root))
+        return;
     /* Walk the AST and collect field/property/event declarations into tab.
      * We need the namespace + using context to resolve types, so this runs
-     * after cs_collect_imports. */
-    TSNode stack[512];
+     * after cs_collect_imports. The stack grows on demand so wide types are
+     * never truncated (#2388). */
+    TSNode inline_stack[CS_WALK_STACK_INLINE];
+    TSNode *stack = inline_stack;
+    int cap = CS_WALK_STACK_INLINE;
     int top = 0;
+    bool walking = true;
     stack[top++] = root;
+    TSTreeCursor cur = ts_tree_cursor_new(root);
     /* Maintain enclosing class for each decl we visit. We simply re-derive it
      * via parent_chain inspection (limited to direct class parent). */
-    while (top > 0) {
+    while (walking && top > 0) {
         TSNode n = stack[--top];
         if (ts_node_is_null(n))
             continue;
@@ -3207,23 +3551,33 @@ static void cs_collect_class_fields(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
             }
         }
 
-        uint32_t cnc = ts_node_child_count(n);
-        for (uint32_t i = 0; i < cnc && top + 1 < 512; i++) {
-            TSNode c = ts_node_child(n, i);
-            if (ts_node_is_null(c))
-                continue;
-            const char *ck = ts_node_type(c);
-            /* Skip method/ctor bodies — fields can't be there. */
-            if (strcmp(ck, "method_declaration") == 0 ||
-                strcmp(ck, "constructor_declaration") == 0 ||
-                strcmp(ck, "destructor_declaration") == 0 ||
-                strcmp(ck, "operator_declaration") == 0 || strcmp(ck, "indexer_declaration") == 0 ||
-                strcmp(ck, "block") == 0) {
-                continue;
+        if (ts_node_child_count(n) > 0) {
+            ts_tree_cursor_reset(&cur, n);
+            if (ts_tree_cursor_goto_first_child(&cur)) {
+                do {
+                    TSNode c = ts_tree_cursor_current_node(&cur);
+                    if (ts_node_is_null(c))
+                        continue;
+                    const char *ck = ts_node_type(c);
+                    /* Skip method/ctor bodies — fields can't be there. */
+                    if (strcmp(ck, "method_declaration") == 0 ||
+                        strcmp(ck, "constructor_declaration") == 0 ||
+                        strcmp(ck, "destructor_declaration") == 0 ||
+                        strcmp(ck, "operator_declaration") == 0 ||
+                        strcmp(ck, "indexer_declaration") == 0 || strcmp(ck, "block") == 0) {
+                        continue;
+                    }
+                    if (!cs_walk_stack_push(&stack, &cap, &top, c, inline_stack,
+                                            "cs_class_fields")) {
+                        walking = false;
+                        break;
+                    }
+                } while (ts_tree_cursor_goto_next_sibling(&cur));
             }
-            stack[top++] = c;
         }
     }
+    ts_tree_cursor_delete(&cur);
+    cbm_walk_stack_release(stack, inline_stack);
     (void)reg;
 }
 
@@ -3242,20 +3596,38 @@ typedef struct {
     const CBMType *rt;
 } cs_method_rt_entry_t;
 
+enum { CS_SCRATCH_ARENA_BLOCK = 4096 };
+
 typedef struct {
     cs_method_rt_entry_t *items;
     int count;
     int cap;
+    /* The rows by QN (lsp_name_rows.h), when the caller gives a scratch arena;
+     * without one, or once a row could not be filed, the dedup scans. */
+    CBMNameRows by_qn;
+    CBMArena *rows_arena;
+    bool rows_failed;
 } cs_method_rt_table_t;
+
+static bool cs_method_rt_seen(const cs_method_rt_table_t *tab, const char *qn) {
+    if (tab->rows_arena && !tab->rows_failed) {
+        CBM_LSP_WORK(1);
+        return cbm_name_rows_lookup(&tab->by_qn, NULL, qn) >= 0;
+    }
+    for (int i = 0; i < tab->count; i++) {
+        CBM_LSP_WORK(1);
+        if (strcmp(tab->items[i].qn, qn) == 0)
+            return true;
+    }
+    return false;
+}
 
 static void cs_method_rt_add(CBMArena *arena, cs_method_rt_table_t *tab, const char *qn,
                              const CBMType *rt) {
     if (!qn || !rt)
         return;
-    for (int i = 0; i < tab->count; i++) {
-        if (strcmp(tab->items[i].qn, qn) == 0)
-            return;
-    }
+    if (cs_method_rt_seen(tab, qn))
+        return;
     if (tab->count + 1 >= tab->cap) {
         int new_cap = tab->cap ? tab->cap * 2 : 16;
         cs_method_rt_entry_t *ne =
@@ -3269,17 +3641,64 @@ static void cs_method_rt_add(CBMArena *arena, cs_method_rt_table_t *tab, const c
     }
     tab->items[tab->count].qn = qn;
     tab->items[tab->count].rt = rt;
+    if (tab->rows_arena && !tab->rows_failed &&
+        !cbm_name_rows_add(tab->rows_arena, &tab->by_qn, NULL, qn, tab->count))
+        tab->rows_failed = true;
     tab->count++;
+}
+
+/* The first registration of `qn` among reg's functions or types. `qns` is a
+ * snapshot of their QNs, chained by name (lsp_name_rows.h); nothing registers
+ * while a caller uses it. Without a snapshot this is the scan it replaces. */
+static int cs_first_func_row(const CBMTypeRegistry *reg, CBMNameRows *rows, CBMArena *arena,
+                             const char **qns, const char *qn) {
+    if (qns)
+        return cbm_name_rows_first(rows, arena, qns, reg->func_count, qn);
+    for (int j = 0; j < reg->func_count; j++) {
+        CBM_LSP_WORK(1);
+        if (reg->funcs[j].qualified_name && strcmp(reg->funcs[j].qualified_name, qn) == 0)
+            return j;
+    }
+    return -1;
+}
+
+static int cs_first_type_row(const CBMTypeRegistry *reg, CBMNameRows *rows, CBMArena *arena,
+                             const char **qns, const char *qn) {
+    if (qns)
+        return cbm_name_rows_first(rows, arena, qns, reg->type_count, qn);
+    for (int t = 0; t < reg->type_count; t++) {
+        CBM_LSP_WORK(1);
+        if (reg->types[t].qualified_name && strcmp(reg->types[t].qualified_name, qn) == 0)
+            return t;
+    }
+    return -1;
+}
+
+/* The QNs of reg's functions (types: false -> functions), in a scratch arena. */
+static const char **cs_qn_snapshot(CBMArena *arena, const CBMTypeRegistry *reg, bool types) {
+    int count = types ? reg->type_count : reg->func_count;
+    const char **qns =
+        count > 0 ? (const char **)cbm_arena_alloc(arena, (size_t)count * sizeof(*qns)) : NULL;
+    for (int i = 0; qns && i < count; i++)
+        qns[i] = types ? reg->types[i].qualified_name : reg->funcs[i].qualified_name;
+    return qns;
 }
 
 /* Walk the tree, finding method_declaration / property_declaration nodes
  * and recording (parent_class_qn + "." + method_name → return type). */
 static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
                                            cs_method_rt_table_t *tab) {
-    TSNode stack[512];
+    if (ts_node_is_null(root))
+        return;
+    /* Growable DFS stack so wide types never truncate late methods (#2388). */
+    TSNode inline_stack[CS_WALK_STACK_INLINE];
+    TSNode *stack = inline_stack;
+    int cap = CS_WALK_STACK_INLINE;
     int top = 0;
+    bool walking = true;
     stack[top++] = root;
-    while (top > 0) {
+    TSTreeCursor cur = ts_tree_cursor_new(root);
+    while (walking && top > 0) {
         TSNode n = stack[--top];
         if (ts_node_is_null(n))
             continue;
@@ -3301,16 +3720,30 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
                     TSNode pn = ts_node_child_by_field_name(p, "name", 4);
                     if (!ts_node_is_null(pn))
                         cls_short = cs_node_text(ctx, pn);
+                    /* A generic type's QN carries its arity (Box`1). */
+                    const char **tpn = NULL;
+                    int tpc = 0;
+                    cs_collect_type_params(ctx, p, &tpn, &tpc);
+                    if (cls_short && tpc > 0)
+                        cls_short = cbm_arena_sprintf(ctx->arena, "%s`%d", cls_short, tpc);
                     break;
                 }
                 p = ts_node_parent(p);
             }
             if (!cls_short) {
-                uint32_t cnc = ts_node_child_count(n);
-                for (uint32_t i = 0; i < cnc && top + 1 < 512; i++) {
-                    TSNode c = ts_node_child(n, i);
-                    if (!ts_node_is_null(c))
-                        stack[top++] = c;
+                if (ts_node_child_count(n) > 0) {
+                    ts_tree_cursor_reset(&cur, n);
+                    if (ts_tree_cursor_goto_first_child(&cur)) {
+                        do {
+                            TSNode c = ts_tree_cursor_current_node(&cur);
+                            if (!ts_node_is_null(c) &&
+                                !cs_walk_stack_push(&stack, &cap, &top, c, inline_stack,
+                                                    "cs_method_return_types")) {
+                                walking = false;
+                                break;
+                            }
+                        } while (ts_tree_cursor_goto_next_sibling(&cur));
+                    }
                 }
                 continue;
             }
@@ -3366,31 +3799,48 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
         }
 
         /* Push children unless we're inside a method body. */
-        uint32_t cnc = ts_node_child_count(n);
-        for (uint32_t i = 0; i < cnc && top + 1 < 512; i++) {
-            TSNode c = ts_node_child(n, i);
-            if (ts_node_is_null(c))
-                continue;
-            const char *ck = ts_node_type(c);
-            if (strcmp(ck, "block") == 0 || strcmp(ck, "arrow_expression_clause") == 0) {
-                continue;
+        if (ts_node_child_count(n) > 0) {
+            ts_tree_cursor_reset(&cur, n);
+            if (ts_tree_cursor_goto_first_child(&cur)) {
+                do {
+                    TSNode c = ts_tree_cursor_current_node(&cur);
+                    if (ts_node_is_null(c))
+                        continue;
+                    const char *ck = ts_node_type(c);
+                    if (strcmp(ck, "block") == 0 || strcmp(ck, "arrow_expression_clause") == 0) {
+                        continue;
+                    }
+                    if (!cs_walk_stack_push(&stack, &cap, &top, c, inline_stack,
+                                            "cs_method_return_types")) {
+                        walking = false;
+                        break;
+                    }
+                } while (ts_tree_cursor_goto_next_sibling(&cur));
             }
-            stack[top++] = c;
         }
     }
+    ts_tree_cursor_delete(&cur);
+    cbm_walk_stack_release(stack, inline_stack);
 }
 
 void cbm_cs_refine_ast_return_types(CSLSPContext *ctx, CBMTypeRegistry *reg, TSNode root) {
     if (!ctx || !reg || ts_node_is_null(root))
         return;
 
+    /* Each method patches the first registration of its QN; the loop starts there. */
+    CBMArena scratch;
+    cbm_arena_init_lazy(&scratch, CS_SCRATCH_ARENA_BLOCK);
     cs_method_rt_table_t mtab = {0};
+    mtab.rows_arena = &scratch;
     cs_collect_method_return_types(ctx, root, &mtab);
+    const char **func_qns = mtab.count > 0 ? cs_qn_snapshot(&scratch, reg, false) : NULL;
+    CBMNameRows func_rows = {0};
     for (int i = 0; i < mtab.count; i++) {
         const char *qn = mtab.items[i].qn;
         const CBMType *rt = mtab.items[i].rt;
         bool patched = false;
-        for (int j = 0; j < reg->func_count; j++) {
+        int first = cs_first_func_row(reg, &func_rows, &scratch, func_qns, qn);
+        for (int j = first >= 0 ? first : reg->func_count; j < reg->func_count; j++) {
             if (strcmp(reg->funcs[j].qualified_name, qn) == 0) {
                 const CBMType **rets =
                     (const CBMType **)cbm_arena_alloc(ctx->arena, 2 * sizeof(const CBMType *));
@@ -3406,6 +3856,7 @@ void cbm_cs_refine_ast_return_types(CSLSPContext *ctx, CBMTypeRegistry *reg, TSN
         }
         (void)patched;
     }
+    cbm_arena_destroy(&scratch);
 }
 
 /* ── parse return type from CBMDefinition.return_type ──────────── */
@@ -3452,7 +3903,7 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     cbm_registry_init(&reg, arena);
 
     /* Phase A: stdlib. */
-    cbm_csharp_stdlib_register(&reg, arena);
+    cs_register_seed(&reg, arena);
 
     const char *module_qn = result->module_qn;
 
@@ -3468,7 +3919,9 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
             CBMRegisteredType rt;
             memset(&rt, 0, sizeof(rt));
             rt.qualified_name = d->qualified_name;
-            rt.short_name = d->name;
+            rt.short_name = cs_registered_short_name(d->qualified_name, d->name);
+            rt.namespace_qn = cs_top_level_namespace(d->qualified_name, rt.short_name, module_qn,
+                                                     d->decl_namespace);
             rt.is_interface = (strcmp(d->label, "Interface") == 0);
             if (d->base_classes) {
                 int bc = 0;
@@ -3516,6 +3969,15 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
         }
     }
 
+    /* The registrations are complete: each patch below finds the first registration
+     * of its QN by name instead of scanning them all per definition. */
+    CBMArena scratch;
+    cbm_arena_init_lazy(&scratch, CS_SCRATCH_ARENA_BLOCK);
+    const char **func_qns = cs_qn_snapshot(&scratch, &reg, false);
+    const char **type_qns = cs_qn_snapshot(&scratch, &reg, true);
+    CBMNameRows func_rows = {0};
+    CBMNameRows type_rows = {0};
+
     /* Phase C: build context for type resolution + run the resolver. */
     CSLSPContext ctx;
     cs_lsp_init(&ctx, arena, source, source_len, &reg, module_qn, &result->resolved_calls);
@@ -3538,7 +4000,8 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
         const CBMType **param_types = cbm_type_materialize_signature_params(
             arena, d->signature_param_types, d->signature_param_count,
             cs_signature_param_type_adapter, &ctx);
-        for (int j = 0; j < reg.func_count; j++) {
+        int first = cs_first_func_row(&reg, &func_rows, &scratch, func_qns, d->qualified_name);
+        for (int j = first >= 0 ? first : reg.func_count; j < reg.func_count; j++) {
             if (strcmp(reg.funcs[j].qualified_name, d->qualified_name) != 0)
                 continue;
             const CBMType **return_types = NULL;
@@ -3560,7 +4023,8 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
             continue;
         const CBMType *rt = cs_parse_return_type_text(&ctx, d->return_type);
         /* Find the registered func and patch its signature. */
-        for (int j = 0; j < reg.func_count; j++) {
+        int first = cs_first_func_row(&reg, &func_rows, &scratch, func_qns, d->qualified_name);
+        for (int j = first >= 0 ? first : reg.func_count; j < reg.func_count; j++) {
             if (strcmp(reg.funcs[j].qualified_name, d->qualified_name) == 0) {
                 const CBMType **rets =
                     (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(const CBMType *));
@@ -3588,7 +4052,8 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
             cs_fields_t *f = &tab.items[i];
             if (f->count == 0)
                 continue;
-            for (int t = 0; t < reg.type_count; t++) {
+            int first = cs_first_type_row(&reg, &type_rows, &scratch, type_qns, f->class_qn);
+            for (int t = first >= 0 ? first : reg.type_count; t < reg.type_count; t++) {
                 if (strcmp(reg.types[t].qualified_name, f->class_qn) == 0) {
                     reg.types[t].field_names = f->field_names;
                     reg.types[t].field_types = f->field_types;
@@ -3597,6 +4062,7 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
             }
         }
     }
+    cbm_arena_destroy(&scratch);
 
     /* Re-bind ctx state since collect_class_fields may have temporarily
      * adjusted namespace stack (it doesn't, but be safe). */
@@ -3620,6 +4086,25 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
 
 /* ── cross-file entry ───────────────────────────────────────────── */
 
+/* The type's declared `namespace_name` when `type_qn` is a TOP-LEVEL type of
+ * the file whose module QN is `module_qn` (top-level C# type QNs are exactly
+ * module.Name; nested ones are module.Outer.Name and stay NULL, since a nested
+ * type is not reachable by its simple name through a namespace). */
+static const char *cs_top_level_namespace(const char *type_qn, const char *short_name,
+                                          const char *module_qn, const char *namespace_name) {
+    if (!type_qn || !short_name || !module_qn)
+        return NULL;
+    size_t mlen = strlen(module_qn);
+    if (strncmp(type_qn, module_qn, mlen) != 0 || type_qn[mlen] != '.' ||
+        strcmp(type_qn + mlen + 1, short_name) != 0)
+        return NULL;
+    /* Top-level C# type: its declared namespace, "" for the global namespace
+     * so step 8b can bind it, NULL when extraction could not tell (a parse
+     * error dissolved the namespace; see cs_type_decl_namespace). NULL stays
+     * invisible to step 8b, as do nested types. */
+    return namespace_name;
+}
+
 /* Register one batch of CBMLSPDef[] into a registry. Shared by the
  * per-file cross-LSP path and the Tier 2 pre-built registry builder.
  * Def-driven (no per-file AST mutation) so deterministic per def set. */
@@ -3635,7 +4120,9 @@ static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
             CBMRegisteredType rt;
             memset(&rt, 0, sizeof(rt));
             rt.qualified_name = d->qualified_name;
-            rt.short_name = d->short_name;
+            rt.short_name = cs_registered_short_name(d->qualified_name, d->short_name);
+            rt.namespace_qn = cs_top_level_namespace(d->qualified_name, rt.short_name,
+                                                     d->def_module_qn, d->namespace_name);
             rt.is_interface = d->is_interface || (strcmp(d->label, "Interface") == 0);
             if (d->embedded_types && *d->embedded_types) {
                 /* Parse "|"-separated list. */
@@ -3713,7 +4200,7 @@ CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
     if (!reg)
         return NULL;
     cbm_registry_init(reg, arena);
-    cbm_csharp_stdlib_register(reg, arena);
+    cs_register_seed(reg, arena);
     /* Two-phase registration, same fix as the Java builder: func registration
      * parses signatures, and type-name qualification does registry lookups
      * that are LINEAR scans until finalize builds the hash buckets — one
@@ -3726,8 +4213,12 @@ CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
      * NULL, which must not be mistaken for OOM — the empty registry is still
      * built, finalized, and shared. */
     CBMLSPDef *cs = NULL;
-    if (def_count > 0) {
-        cs = (CBMLSPDef *)cbm_arena_alloc(arena, (size_t)def_count * sizeof(*cs));
+    int cs_count = 0;
+    for (int i = 0; i < def_count; i++) {
+        cs_count += defs[i].lang == CBM_LANG_CSHARP;
+    }
+    if (cs_count > 0) {
+        cs = (CBMLSPDef *)cbm_arena_alloc(arena, (size_t)cs_count * sizeof(*cs));
         if (!cs)
             return NULL;
     }
@@ -3743,7 +4234,9 @@ CBMTypeRegistry *cbm_cs_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
     }
     cs_register_lsp_defs(arena, reg, cs, type_count);
     cbm_registry_finalize(reg);
-    cs_register_lsp_defs(arena, reg, cs + type_count, total - type_count);
+    if (total > type_count) { /* cs is NULL for an empty corpus: no offset */
+        cs_register_lsp_defs(arena, reg, cs + type_count, total - type_count);
+    }
     cbm_registry_finalize(reg);
     reg->read_only = true; /* seal: shared Tier-2 registry is read-only during resolve */
     return reg;
@@ -3763,8 +4256,9 @@ void cbm_run_cs_lsp_cross_with_registry(CBMArena *arena, const char *source, int
         if (!parser)
             return;
         ts_parser_set_language(parser, tree_sitter_c_sharp());
-        tree = ts_parser_parse_string(
-            parser, NULL, source, source_len > 0 ? (uint32_t)source_len : (uint32_t)strlen(source));
+        tree = cbm_parse_source(parser, source,
+                                source_len > 0 ? (uint32_t)source_len : (uint32_t)strlen(source),
+                                (TSParseOptions){0});
         ts_parser_delete(parser);
         owns = true;
     }
@@ -3794,7 +4288,7 @@ void cbm_run_cs_lsp_cross(CBMArena *arena, const char *source, int source_len,
 
     CBMTypeRegistry reg;
     cbm_registry_init(&reg, arena);
-    cbm_csharp_stdlib_register(&reg, arena);
+    cs_register_seed(&reg, arena);
     cs_register_lsp_defs(arena, &reg, defs, def_count);
 
     /* Parse if needed. */
@@ -3805,8 +4299,9 @@ void cbm_run_cs_lsp_cross(CBMArena *arena, const char *source, int source_len,
         if (!parser)
             return;
         ts_parser_set_language(parser, tree_sitter_c_sharp());
-        tree = ts_parser_parse_string(
-            parser, NULL, source, source_len > 0 ? (uint32_t)source_len : (uint32_t)strlen(source));
+        tree = cbm_parse_source(parser, source,
+                                source_len > 0 ? (uint32_t)source_len : (uint32_t)strlen(source),
+                                (TSParseOptions){0});
         ts_parser_delete(parser);
         owns = true;
     }

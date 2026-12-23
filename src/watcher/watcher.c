@@ -2,7 +2,10 @@
  * watcher.c — Git-based file change watcher.
  *
  * Strategy: git status + HEAD tracking (the most reliable approach).
- * For non-git projects, the watcher skips polling (no fsnotify/dirmtime yet).
+ * Non-git projects are NOT polled by default. With the opt-in
+ * cbm_watcher_set_poll_non_git(w, true) (config key `watch_non_git`, #1948)
+ * they are polled with a tree signature instead: the indexer's own discovery
+ * walk (same ignore rules), folded over (relative path, size, mtime).
  *
  *
  * Per-project state tracks:
@@ -32,6 +35,7 @@
 #include "foundation/str_util.h"
 #include "foundation/subprocess.h"
 #include "pipeline/artifact.h" /* CBM_ARTIFACT_DIR: the indexer's own output directory */
+#include "discover/discover.h" /* cbm_discover: the non-git tree signature (#1948) */
 #ifdef _WIN32
 #include "foundation/win_utf8.h"
 #define WIN32_LEAN_AND_MEAN
@@ -52,29 +56,52 @@
 typedef struct {
     char *project_name;
     char *root_path;
+    /* Unique nonzero registration generation assigned under projects_lock.
+     * Identical re-watches preserve it; unwatch or replacement retires it. */
+    uint64_t generation;
     /* poll_once snapshots retain state pointers after projects_lock is
      * released. Unwatch/replacement tombstones a removed state so a later
-     * snapshot entry cannot admit new indexing work. */
+     * snapshot entry cannot admit new indexing work and an in-flight callback
+     * has its completion rejected. */
     atomic_bool registered;
+    /* Lifecycle flags serialized by watcher->projects_lock:
+     *   in_poll: currently held by a poll_once snapshot (prevents concurrent
+     *     polling of the same state and blocks premature pending_free drain).
+     *   in_callback: currently executing index_fn on this state.
+     *   sync_requested_seq / sync_completed_seq: when a replacement overlaps
+     *     an in-flight callback (or a retired callback finishes after the
+     *     replacement is installed), sync_requested_seq advances so the
+     *     replacement synchronizes even if its working tree is clean. */
+    bool in_poll;
+    bool in_callback;
+    uint64_t sync_requested_seq;
+    uint64_t sync_completed_seq;
     /* Published only while one supervised Git command is active. Access is
      * serialized by watcher->projects_lock; cancellation itself is atomic. */
     cbm_subprocess_t *active_git;
     /* Room for Git's 64-hex SHA-256 object ID plus newline/NUL while reading. */
-    char last_head[CBM_SZ_128]; /* git HEAD hash (committed baseline) */
-    bool is_git;                /* false → skip polling */
-    bool baseline_done;         /* true after first poll */
-    int missing_root_count;     /* consecutive polls where root was missing (ENOENT/ENOTDIR) */
-    uint64_t first_missing_ms;  /* cbm_now_ms() of the streak's first miss (0 = no streak) */
-    int file_count;             /* approximate, for interval calc */
-    int interval_ms;            /* adaptive poll interval */
-    int64_t next_poll_ns;       /* next poll time (monotonic ns) */
+    char last_head[CBM_SZ_128];   /* git HEAD hash (committed baseline) */
+    bool is_git;                  /* false → tree-polled if tree_poll, else skipped */
+    bool tree_poll;               /* non-git root polled by tree signature (#1948) */
+    bool baseline_done;           /* true after first poll */
+    int missing_root_count;       /* consecutive polls where root was missing (ENOENT/ENOTDIR) */
+    uint64_t first_missing_ms;    /* cbm_now_ms() of the streak's first miss (0 = no streak) */
+    int file_count;               /* approximate, for interval calc */
+    int interval_ms;              /* adaptive poll interval */
+    _Atomic int64_t next_poll_ns; /* next poll time (monotonic ns) */
     /* Dirty-state signature (#937): a persistently dirty worktree must
      * reindex once per DISTINCT dirty state, not on every poll. Baselines
      * are committed only after a SUCCESSFUL reindex (busy-skips and failed
      * runs retry); check_changes stages its observations in the pending_*
      * fields. 0 = clean tree. */
-    uint64_t last_dirty_sig;       /* committed dirty-state signature */
-    uint64_t pending_dirty_sig;    /* observed at check time */
+    uint64_t last_dirty_sig;    /* committed dirty-state signature */
+    uint64_t pending_dirty_sig; /* observed at check time */
+    /* Non-git tree signature (#1948), same commit discipline as the dirty
+     * signature. 0 = unknown: the baseline never adopts the tree as already
+     * indexed, so the first poll reindexes once (at-least-once, like a tree
+     * that is already dirty at a git baseline). Signatures are never 0. */
+    uint64_t last_tree_sig;
+    uint64_t pending_tree_sig;
     char pending_head[CBM_SZ_128]; /* HEAD observed at check time */
     /* Consecutive hard index failures (index_fn < 0). A hard error is
      * usually persistent — a poisoned coordination endpoint, an unreadable
@@ -88,6 +115,12 @@ typedef struct {
      * from `rev-parse --show-cdup`. Porcelain paths are repository-relative, so
      * the signature needs this to stat them. Resolved once at baseline. */
     char repo_cdup[CBM_SZ_4K];
+    /* Published status for cbm_watcher_project_info (#2167). The poll path
+     * writes these while index_status reads them from a session thread, so
+     * they are atomics: the diagnostic read is never a data race. */
+    atomic_int status_strategy;         /* cbm_watcher_strategy_t */
+    atomic_int status_interval_ms;      /* mirrors interval_ms */
+    _Atomic int64_t status_last_scan_s; /* wall-clock seconds; 0 = none yet */
 } project_state_t;
 
 /* ── Watcher struct ─────────────────────────────────────────────── */
@@ -106,11 +139,27 @@ struct cbm_watcher {
     cbm_watcher_project_pruned_fn project_pruned;
     void *mutation_context;
     atomic_int stopped;
-    /* Deferred-free list: freed after the next poll_once. */
+    atomic_bool running;
+    /* Opt-in (#1948): poll non-git roots by tree signature. Default false —
+     * non-git roots are not watched. Read at each project's baseline. */
+    atomic_bool poll_non_git;
+    /* Deferred-free list: freed after the next poll_once once in_poll is false. */
     project_state_t **pending_free;
     int pending_free_count;
     int pending_free_cap;
+    /* Monotonic registration generation counter (protected by projects_lock). */
+    uint64_t next_generation;
 };
+
+/* Thread-local identity of the active index_fn invocation on this thread so
+ * cbm_watcher_registration_is_current() can reject ABA re-registrations. */
+typedef struct {
+    cbm_watcher_t *watcher;
+    project_state_t *state;
+    uint64_t generation;
+} active_callback_t;
+
+static CBM_TLS active_callback_t g_active_callback = {0};
 
 /* ── Constants ─────────────────────────────────────────────────── */
 
@@ -133,6 +182,15 @@ struct cbm_watcher {
  * daemon log names the stuck project instead of only repeating the warning. */
 #define INDEX_FAIL_SUSTAINED 10
 
+/* Success cooldown (#2835): after a successful re-index the next poll waits
+ * INDEX_COOLDOWN_FACTOR x the index's own duration, counted from when the
+ * index finished, so short rebuilds spend at most ~1/(K+1) of wall time
+ * indexing one project. Sub-second indexes stay at the plain cadence. The
+ * cooldown is capped at INDEX_FAIL_CEILING_MS (5 min) so that, under
+ * continuous writes, a project never falls more than one rebuild plus five
+ * minutes behind. */
+#define INDEX_COOLDOWN_FACTOR 3
+
 /* Stale-root pruning (#286): a watched project whose root directory stays
  * missing is pruned — its cached DB is deleted and the watch entry removed.
  * Deletion is destructive (the DB can hold user-authored data such as the
@@ -154,7 +212,17 @@ struct cbm_watcher {
 
 /* ── Time helper ────────────────────────────────────────────────── */
 
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+/* Test seam: nonzero freezes the watcher's scheduling clock at this value. */
+static int64_t test_clock_ns = 0;
+#endif
+
 static int64_t now_ns(void) {
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+    if (test_clock_ns != 0) {
+        return test_clock_ns;
+    }
+#endif
     struct timespec ts;
     cbm_clock_gettime(CLOCK_MONOTONIC, &ts);
     return ((int64_t)ts.tv_sec * NS_PER_SEC) + ts.tv_nsec;
@@ -181,6 +249,20 @@ int cbm_watcher_index_backoff_ms(int interval_ms, int consecutive_failures) {
      * the current constants can produce — the caller's contract is "a delay
      * that never shrinks as failures accumulate". */
     return (int)(delay < interval_ms ? interval_ms : delay);
+}
+
+int cbm_watcher_success_delay_ms(int interval_ms, int64_t index_elapsed_ms) {
+    if (interval_ms < 0) {
+        interval_ms = 0;
+    }
+    if (index_elapsed_ms <= 0) {
+        return interval_ms;
+    }
+    /* Divide instead of multiply so a huge elapsed cannot overflow. */
+    int64_t cooldown = index_elapsed_ms > INDEX_FAIL_CEILING_MS / INDEX_COOLDOWN_FACTOR
+                           ? INDEX_FAIL_CEILING_MS
+                           : index_elapsed_ms * INDEX_COOLDOWN_FACTOR;
+    return (int)(cooldown > interval_ms ? cooldown : interval_ms);
 }
 
 int cbm_watcher_poll_interval_ms(int file_count) {
@@ -393,6 +475,7 @@ static watcher_git_status_t watcher_git_run(cbm_watcher_t *w, project_state_t *s
         .quiet_timeout_ms = 0,
         .cancel_grace_ms = CBM_SUBPROCESS_DEFAULT_CANCEL_GRACE_MS,
         .delete_log_on_exit = false,
+        .strip_git_repo_env = true, /* #2003: an inherited GIT_DIR must not redirect -C */
     };
     cbm_subprocess_t *process = NULL;
     if (cbm_subprocess_spawn(&options, &process) != 0) {
@@ -500,14 +583,28 @@ static watcher_git_status_t git_repo_status(cbm_watcher_t *w, project_state_t *s
  * a `.git` file (the gitlink form used by linked worktrees and initialized
  * submodules). Deliberately a filesystem check, not a git invocation — the whole
  * point is to learn something `rev-parse` cannot tell us, because it walks up. */
+/* Preserve stat's link-following behavior while inspecting UTF-8 paths. */
+static int watcher_path_info(const char *path, cbm_path_info_t *info) {
+    int status = cbm_path_info_utf8(path, info);
+    if (status == CBM_PATH_INFO_OK && info->is_symlink) {
+        char canonical[CBM_SZ_4K];
+        if (!cbm_canonical_path(path, canonical, sizeof(canonical))) {
+            return CBM_PATH_INFO_UNAVAILABLE;
+        }
+        status = cbm_path_info_utf8(canonical, info);
+    }
+    return status;
+}
+
 static bool git_has_own_dot_git(const char *root_path) {
     char path[CBM_SZ_4K];
     int written = snprintf(path, sizeof(path), "%s/.git", root_path);
     if (written <= 0 || (size_t)written >= sizeof(path)) {
         return false;
     }
-    struct stat st;
-    return stat(path, &st) == 0 && (S_ISDIR(st.st_mode) || S_ISREG(st.st_mode));
+    cbm_path_info_t info;
+    return watcher_path_info(path, &info) == CBM_PATH_INFO_OK &&
+           (info.is_directory || info.is_regular);
 }
 
 /* Does the ancestor repository actually track anything inside this directory?
@@ -520,6 +617,11 @@ static watcher_git_status_t git_tracks_anything_here(cbm_watcher_t *w, project_s
     const char *argv[] = {"git", "-C", state->root_path, "ls-files", "-z", "--", ".", NULL};
     watcher_git_output_t output;
     watcher_git_status_t status = watcher_git_run(w, state, argv, WATCHER_GIT_HEAD_MAX, &output);
+    if (status == WATCHER_GIT_OUTPUT_LIMIT) {
+        /* More output than the cap is still a non-empty listing (#3420). */
+        *tracked_out = true;
+        return WATCHER_GIT_OK;
+    }
     if (status != WATCHER_GIT_OK) {
         return status;
     }
@@ -620,21 +722,18 @@ static uint64_t sig_fold(uint64_t h, const void *data, size_t len) {
     return h;
 }
 
-/* Platform-portable mtime_ns (mirrors pipeline_incremental.c). */
-static int64_t sig_stat_mtime_ns(const struct stat *st) {
-#ifdef __APPLE__
-    return ((int64_t)st->st_mtimespec.tv_sec * NS_PER_SEC) + (int64_t)st->st_mtimespec.tv_nsec;
-#elif defined(_WIN32)
-    return (int64_t)st->st_mtime * NS_PER_SEC;
-#else
-    return ((int64_t)st->st_mtim.tv_sec * NS_PER_SEC) + (int64_t)st->st_mtim.tv_nsec;
-#endif
-}
-
 /* Fold a listed path's (size, mtime) into the signature so an in-place edit
  * of an already-dirty file still produces a new signature. A failed stat
  * (deleted file, quoting artifact) degrades to the entry text alone — the
- * deletion itself is represented by the porcelain status. */
+ * deletion itself is represented by the porcelain status.
+ *
+ * cbm_path_info_utf8 rather than raw stat(): on Windows, stat()'s st_mtime
+ * is SECOND-granularity, so two edits inside one second with an unchanged
+ * size produced the same signature — a missed reindex the Windows leg
+ * caught as test_watcher:2045. The path-info helper reads FILETIME (100ns
+ * ticks) and handles non-ASCII paths. A transiently unreadable file (AV
+ * real-time scan holding a just-written file) gets ONE short retry so the
+ * degradation stays for genuinely-gone files only. */
 /* `rel` is repository-relative (that is what porcelain prints), so it is joined
  * through `cdup` — the hop from root_path up to the repository root — rather than
  * onto root_path directly. cdup is "" when the project IS the repository root,
@@ -643,12 +742,15 @@ static uint64_t sig_fold_path_stat(uint64_t h, const char *root_path, const char
                                    const char *rel) {
     char abs[CBM_SZ_4K];
     snprintf(abs, sizeof(abs), "%s/%s%s", root_path, cdup ? cdup : "", rel);
-    struct stat st;
-    if (stat(abs, &st) == 0) {
-        int64_t mt = sig_stat_mtime_ns(&st);
-        int64_t sz = (int64_t)st.st_size;
-        h = sig_fold(h, &mt, sizeof(mt));
-        h = sig_fold(h, &sz, sizeof(sz));
+    cbm_path_info_t info;
+    int rc = cbm_path_info_utf8(abs, &info);
+    if (rc != 0) {
+        cbm_usleep(1000);
+        rc = cbm_path_info_utf8(abs, &info);
+    }
+    if (rc == 0) {
+        h = sig_fold(h, &info.mtime_ns, sizeof(info.mtime_ns));
+        h = sig_fold(h, &info.size, sizeof(info.size));
     }
     return h;
 }
@@ -850,6 +952,46 @@ static watcher_git_status_t git_file_count(cbm_watcher_t *w, project_state_t *st
     return WATCHER_GIT_OK;
 }
 
+/* ── Non-git tree signature (#1948) ─────────────────────────────── */
+
+static int tree_entry_cmp(const void *a, const void *b) {
+    const cbm_file_info_t *fa = a;
+    const cbm_file_info_t *fb = b;
+    return strcmp(fa->rel_path, fb->rel_path);
+}
+
+/* Signature of a non-git tree: FNV-1a over every file the INDEXER would
+ * discover (cbm_discover, full mode — the same skip lists, .gitignore stack
+ * and .cbmignore), folding each (relative path, size, mtime) in path order so
+ * readdir order cannot change the value. Adding, deleting, renaming or editing
+ * an indexable file yields a new signature; touching anything discovery skips
+ * does not. That includes everything cbm writes itself: the .codebase-memory
+ * artifact directory is a built-in skip and the cache directory is pruned by
+ * absolute path, so a successful reindex can never look like a new change
+ * (the runaway history in init_baseline and #1953). Never returns 0 in
+ * *sig_out, which stays reserved for "unknown". */
+static bool tree_signature(const char *root_path, uint64_t *sig_out, int *count_out) {
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    if (cbm_discover(root_path, &opts, &files, &count) != 0) {
+        return false;
+    }
+    if (count > 1) {
+        qsort(files, (size_t)count, sizeof(*files), tree_entry_cmp);
+    }
+    uint64_t h = SIG_FNV_OFFSET;
+    for (int i = 0; i < count; i++) {
+        h = sig_fold(h, files[i].rel_path, strlen(files[i].rel_path) + SKIP_ONE);
+        h = sig_fold(h, &files[i].size, sizeof(files[i].size));
+        h = sig_fold(h, &files[i].mtime_ns, sizeof(files[i].mtime_ns));
+    }
+    cbm_discover_free(files, count);
+    *sig_out = h ? h : 1;
+    *count_out = count;
+    return true;
+}
+
 /* ── Project state lifecycle ────────────────────────────────────── */
 
 static void state_free(project_state_t *s);
@@ -867,7 +1009,38 @@ static project_state_t *state_new(const char *name, const char *root_path) {
     }
     atomic_init(&s->registered, true);
     s->interval_ms = POLL_BASE_MS;
+    atomic_init(&s->next_poll_ns, 0);
+    atomic_init(&s->status_strategy, CBM_WATCHER_STRATEGY_PENDING);
+    atomic_init(&s->status_interval_ms, POLL_BASE_MS);
+    atomic_init(&s->status_last_scan_s, 0);
     return s;
+}
+
+static uint64_t next_generation_locked(cbm_watcher_t *w) {
+    w->next_generation++;
+    if (w->next_generation == 0) {
+        w->next_generation = 1;
+    }
+    return w->next_generation;
+}
+
+/* Caller holds w->projects_lock. True when any retired state for project_name
+ * still has an index_fn callback in flight. */
+static bool has_in_flight_callback_locked(const cbm_watcher_t *w, const char *project_name) {
+    for (int i = 0; i < w->pending_free_count; i++) {
+        const project_state_t *entry = w->pending_free[i];
+        if (entry && entry->in_callback && strcmp(entry->project_name, project_name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool state_needs_sync(cbm_watcher_t *w, const project_state_t *s) {
+    cbm_mutex_lock(&w->projects_lock);
+    bool needed = s->sync_completed_seq < s->sync_requested_seq;
+    cbm_mutex_unlock(&w->projects_lock);
+    return needed;
 }
 
 static void state_free(project_state_t *s) {
@@ -925,13 +1098,17 @@ static root_status_t root_status(const char *root_path, int *out_errno) {
     if (!root_path) {
         return ROOT_UNCERTAIN;
     }
-    struct stat st;
-    if (stat(root_path, &st) == 0) {
-        /* Exists but is no longer a directory → the root directory is gone. */
-        return S_ISDIR(st.st_mode) ? ROOT_PRESENT : ROOT_MISSING;
+    cbm_path_info_t info;
+    int status = watcher_path_info(root_path, &info);
+    if (status == CBM_PATH_INFO_OK) {
+        return info.is_directory ? ROOT_PRESENT : ROOT_MISSING;
     }
+#ifdef _WIN32
+    *out_errno = status == CBM_PATH_INFO_ABSENT ? ENOENT : EIO;
+#else
     *out_errno = errno;
-    return cbm_watcher_root_missing_errno(errno) ? ROOT_MISSING : ROOT_UNCERTAIN;
+#endif
+    return status == CBM_PATH_INFO_ABSENT ? ROOT_MISSING : ROOT_UNCERTAIN;
 }
 
 /* Sustained-absence window (seconds) before a missing root may be pruned.
@@ -940,7 +1117,7 @@ static root_status_t root_status(const char *root_path, int *out_errno) {
  * each call so tests/operators can adjust via setenv without a restart —
  * same convention as cbm_max_file_bytes in limits.c. */
 static long prune_grace_s(void) {
-    const char *raw = getenv("CBM_WATCHER_PRUNE_GRACE_S");
+    const char *raw = cbm_runtime_getenv("CBM_WATCHER_PRUNE_GRACE_S");
     if (raw && raw[0]) {
         errno = 0;
         char *end = NULL;
@@ -1041,7 +1218,15 @@ cbm_watcher_t *cbm_watcher_new(cbm_store_t *store, cbm_index_fn index_fn, void *
     cbm_mutex_init(&w->projects_lock);
     cbm_mutex_init(&w->coordination_lock);
     atomic_init(&w->stopped, 0);
+    atomic_init(&w->running, false);
+    atomic_init(&w->poll_non_git, false);
     return w;
+}
+
+void cbm_watcher_set_poll_non_git(cbm_watcher_t *w, bool enabled) {
+    if (w) {
+        atomic_store_explicit(&w->poll_non_git, enabled, memory_order_release);
+    }
 }
 
 void cbm_watcher_free(cbm_watcher_t *w) {
@@ -1122,6 +1307,12 @@ bool cbm_watcher_watch(cbm_watcher_t *w, const char *project_name, const char *r
         }
         cbm_ht_delete(w->projects, project_name);
     }
+    s->generation = next_generation_locked(w);
+    if ((old && old->in_callback) || has_in_flight_callback_locked(w, project_name)) {
+        /* Replacing or re-registering while an older callback is still in
+         * flight means the replacement root must be synchronized once polled. */
+        s->sync_requested_seq = 1;
+    }
     cbm_ht_set(w->projects, s->project_name, s);
     bool registered = cbm_ht_get(w->projects, project_name) == s;
     if (!registered && old) {
@@ -1184,9 +1375,24 @@ void cbm_watcher_touch(cbm_watcher_t *w, const char *project_name) {
     project_state_t *s = cbm_ht_get(w->projects, project_name);
     if (s) {
         /* Reset backoff — poll immediately on next cycle */
-        s->next_poll_ns = 0;
+        atomic_store_explicit(&s->next_poll_ns, 0, memory_order_release);
     }
     cbm_mutex_unlock(&w->projects_lock);
+}
+
+cbm_watcher_project_status_t cbm_watcher_project_status(cbm_watcher_t *w,
+                                                        const char *project_name) {
+    cbm_watcher_project_status_t status = {0};
+    if (!w) {
+        return status;
+    }
+    cbm_mutex_lock(&w->projects_lock);
+    project_state_t *project = project_name ? cbm_ht_get(w->projects, project_name) : NULL;
+    status.registered = project && atomic_load_explicit(&project->registered, memory_order_acquire);
+    status.running = atomic_load_explicit(&w->running, memory_order_acquire) &&
+                     !atomic_load_explicit(&w->stopped, memory_order_acquire);
+    cbm_mutex_unlock(&w->projects_lock);
+    return status;
 }
 
 int cbm_watcher_index_failure_count(cbm_watcher_t *w, const char *project_name) {
@@ -1200,6 +1406,25 @@ int cbm_watcher_index_failure_count(cbm_watcher_t *w, const char *project_name) 
     return failures;
 }
 
+bool cbm_watcher_project_info(cbm_watcher_t *w, const char *project_name,
+                              cbm_watcher_project_info_t *out) {
+    if (out) {
+        memset(out, 0, sizeof(*out));
+    }
+    if (!w || !project_name || !out) {
+        return false;
+    }
+    cbm_mutex_lock(&w->projects_lock);
+    project_state_t *s = cbm_ht_get(w->projects, project_name);
+    if (s) {
+        out->strategy = (cbm_watcher_strategy_t)atomic_load(&s->status_strategy);
+        out->poll_interval_ms = atomic_load(&s->status_interval_ms);
+        out->last_scan_unix_s = atomic_load(&s->status_last_scan_s);
+    }
+    cbm_mutex_unlock(&w->projects_lock);
+    return s != NULL;
+}
+
 int cbm_watcher_watch_count(cbm_watcher_t *w) {
     if (!w) {
         return 0;
@@ -1210,15 +1435,64 @@ int cbm_watcher_watch_count(cbm_watcher_t *w) {
     return count;
 }
 
+uint64_t cbm_watcher_project_generation(cbm_watcher_t *w, const char *project_name) {
+    if (!w || !project_name || !project_name[0]) {
+        return 0;
+    }
+    cbm_mutex_lock(&w->projects_lock);
+    project_state_t *s = cbm_ht_get(w->projects, project_name);
+    uint64_t generation =
+        (s && atomic_load_explicit(&s->registered, memory_order_acquire)) ? s->generation : 0;
+    cbm_mutex_unlock(&w->projects_lock);
+    return generation;
+}
+
+bool cbm_watcher_registration_is_current(cbm_watcher_t *w, const char *project_name,
+                                         const char *root_path) {
+    if (!w || !project_name || !project_name[0] || !root_path || !root_path[0]) {
+        return false;
+    }
+    cbm_mutex_lock(&w->projects_lock);
+    project_state_t *current = cbm_ht_get(w->projects, project_name);
+    bool match = current != NULL &&
+                 atomic_load_explicit(&current->registered, memory_order_acquire) &&
+                 strcmp(current->root_path, root_path) == 0;
+    if (match && g_active_callback.watcher == w && g_active_callback.state != NULL &&
+        strcmp(g_active_callback.state->project_name, project_name) == 0) {
+        match = (current == g_active_callback.state &&
+                 current->generation == g_active_callback.generation);
+    }
+    cbm_mutex_unlock(&w->projects_lock);
+    return match;
+}
+
 /* ── Single poll cycle ──────────────────────────────────────────── */
+
+/* Publish what index_status reports: the strategy, the current cadence and,
+ * when a check just completed, the wall-clock time of that scan. A non-git
+ * root is "tree" when watch_non_git polls it (#1948), else "none". */
+static void publish_status(project_state_t *s, bool scanned) {
+    cbm_watcher_strategy_t strategy = CBM_WATCHER_STRATEGY_NONE;
+    if (s->is_git) {
+        strategy = CBM_WATCHER_STRATEGY_GIT;
+    } else if (s->tree_poll) {
+        strategy = CBM_WATCHER_STRATEGY_TREE;
+    }
+    atomic_store(&s->status_strategy, strategy);
+    atomic_store(&s->status_interval_ms, s->interval_ms);
+    if (scanned) {
+        atomic_store(&s->status_last_scan_s, (int64_t)time(NULL));
+    }
+}
 
 /* Init baseline for a project: check if git, get HEAD, count files */
 static bool init_baseline(cbm_watcher_t *w, project_state_t *s) {
-    struct stat st;
-    if (stat(s->root_path, &st) != 0) {
+    cbm_path_info_t info;
+    if (watcher_path_info(s->root_path, &info) != CBM_PATH_INFO_OK || !info.is_directory) {
         cbm_log_warn("watcher.root_gone", "project", s->project_name, "path", s->root_path);
         s->baseline_done = true;
         s->is_git = false;
+        publish_status(s, false);
         return true;
     }
 
@@ -1237,8 +1511,10 @@ static bool init_baseline(cbm_watcher_t *w, project_state_t *s) {
      * A directory is only really git-managed here if it carries its own .git,
      * or the ancestor repository actually tracks something inside it. A
      * genuine sub-package of a monorepo passes the second test; a scratch or
-     * gitignored folder sitting under a repo fails both and is polled as a
-     * plain directory instead. */
+     * gitignored folder sitting under a repo fails both and is treated as a
+     * non-git root: NOT polled by default, or polled by its own tree signature
+     * when the watch_non_git opt-in is on (#1948). Either way the ancestor's
+     * dirty state never reaches it. */
     if (s->is_git && !git_has_own_dot_git(s->root_path)) {
         bool tracked = false;
         watcher_git_status_t tracked_status = git_tracks_anything_here(w, s, &tracked);
@@ -1281,11 +1557,21 @@ static bool init_baseline(cbm_watcher_t *w, project_state_t *s) {
         s->interval_ms = cbm_watcher_poll_interval_ms(s->file_count);
         cbm_log_info("watcher.baseline", "project", s->project_name, "strategy", "git", "files",
                      s->file_count > 0 ? "yes" : "0");
+    } else if (atomic_load_explicit(&w->poll_non_git, memory_order_acquire)) {
+        /* #1948 opt-in. last_tree_sig stays 0 ("unknown"): nothing records
+         * which tree state the DB holds (edits made while the daemon was down
+         * are exactly the silent-staleness case), so the first poll reindexes
+         * once and the signature gates every poll after it. The interval is
+         * sized from the file count of each signature walk. */
+        s->tree_poll = true;
+        cbm_log_info("watcher.baseline", "project", s->project_name, "strategy", "tree");
     } else {
         cbm_log_info("watcher.baseline", "project", s->project_name, "strategy", "none");
     }
 
-    s->next_poll_ns = now_ns() + ((int64_t)s->interval_ms * US_PER_MS);
+    atomic_store_explicit(&s->next_poll_ns, now_ns() + ((int64_t)s->interval_ms * US_PER_MS),
+                          memory_order_release);
+    publish_status(s, true);
     return true;
 }
 
@@ -1294,13 +1580,32 @@ static bool init_baseline(cbm_watcher_t *w, project_state_t *s) {
  * poll_project commits them only after a SUCCESSFUL reindex so that
  * busy-skips and failed runs retry instead of silently losing the change
  * (#937). Observations are staged in the pending_* fields. */
+/* Non-git leg of check_changes (#1948). A failed walk reports "no verdict"
+ * (false) so the committed baseline is kept and a later poll retries. */
+static bool check_tree_changes(project_state_t *s, bool *changed_out) {
+    uint64_t sig = 0;
+    int file_count = 0;
+    if (!tree_signature(s->root_path, &sig, &file_count)) {
+        cbm_log_warn("watcher.tree_walk_failed", "project", s->project_name, "path", s->root_path);
+        /* Retry at the regular cadence, not on every run-loop tick. */
+        atomic_store_explicit(&s->next_poll_ns, now_ns() + ((int64_t)s->interval_ms * US_PER_MS),
+                              memory_order_release);
+        return false;
+    }
+    s->pending_tree_sig = sig;
+    s->file_count = file_count;
+    s->interval_ms = cbm_watcher_poll_interval_ms(file_count);
+    *changed_out = sig != s->last_tree_sig;
+    return true;
+}
+
 static bool check_changes(cbm_watcher_t *w, project_state_t *s, bool *changed_out) {
     if (!changed_out) {
         return false;
     }
     *changed_out = false;
     if (!s->is_git) {
-        return true;
+        return s->tree_poll ? check_tree_changes(s, changed_out) : true;
     }
 
     bool changed = false;
@@ -1415,6 +1720,29 @@ static void prune_missing_project(cbm_watcher_t *w, project_state_t *s) {
     free(root_path);
 }
 
+/* After a SUCCESSFUL reindex, commit the baselines OBSERVED AT CHECK TIME —
+ * the state whose reindex just succeeded. A commit/edit landing during the
+ * reindex is deliberately not absorbed: the next poll sees it as a new delta
+ * (at-least-once, never lost). */
+static void commit_baselines(cbm_watcher_t *w, project_state_t *s) {
+    if (!s->is_git) {
+        /* Tree strategy (#1948): the walk already refreshed the file count. */
+        s->last_tree_sig = s->pending_tree_sig;
+        return;
+    }
+    if (s->pending_head[0] != '\0') {
+        snprintf(s->last_head, sizeof(s->last_head), "%s", s->pending_head);
+    }
+    s->last_dirty_sig = s->pending_dirty_sig;
+    /* Refresh file count for interval */
+    int file_count = 0;
+    if (git_file_count(w, s, &file_count) == WATCHER_GIT_OK) {
+        s->file_count = file_count;
+        s->interval_ms = cbm_watcher_poll_interval_ms(s->file_count);
+        publish_status(s, false);
+    }
+}
+
 static void poll_project(const char *key, void *val, void *ud) {
     (void)key;
     poll_ctx_t *ctx = ud;
@@ -1463,17 +1791,25 @@ static void poll_project(const char *key, void *val, void *ud) {
 
     /* Initialize baseline on first poll */
     if (!s->baseline_done) {
-        (void)init_baseline(ctx->w, s);
-        return;
+        if (!init_baseline(ctx->w, s)) {
+            return;
+        }
+        if (!state_needs_sync(ctx->w, s)) {
+            return;
+        }
+        /* This replacement overlapped an in-flight retired callback: do not
+         * defer synchronization behind the baseline poll interval. */
+        atomic_store_explicit(&s->next_poll_ns, 0, memory_order_release);
     }
 
-    /* Skip non-git projects */
-    if (!s->is_git) {
+    /* Non-git projects are skipped unless the watch_non_git opt-in turned on
+     * tree polling for them at baseline (#1948). */
+    if (!s->is_git && !s->tree_poll) {
         return;
     }
 
     /* Respect adaptive interval */
-    if (ctx->now < s->next_poll_ns) {
+    if (ctx->now < atomic_load_explicit(&s->next_poll_ns, memory_order_acquire)) {
         return;
     }
 
@@ -1482,37 +1818,85 @@ static void poll_project(const char *key, void *val, void *ud) {
     if (!check_changes(ctx->w, s, &changed)) {
         return;
     }
-    if (!changed) {
-        s->next_poll_ns = ctx->now + ((int64_t)s->interval_ms * US_PER_MS);
+    publish_status(s, true);
+    if (!changed && !state_needs_sync(ctx->w, s)) {
+        atomic_store_explicit(&s->next_poll_ns, ctx->now + ((int64_t)s->interval_ms * US_PER_MS),
+                              memory_order_release);
         return;
     }
 
-    /* Trigger reindex */
-    if (!atomic_load_explicit(&s->registered, memory_order_acquire)) {
+    /* Trigger reindex: admit under projects_lock so unwatch/replacement and
+     * callback entry are strictly ordered. */
+    cbm_mutex_lock(&ctx->w->projects_lock);
+    bool admitted = atomic_load_explicit(&s->registered, memory_order_acquire) &&
+                    cbm_ht_get(ctx->w->projects, s->project_name) == s;
+    uint64_t sync_target = s->sync_requested_seq;
+    if (admitted && ctx->w->index_fn) {
+        s->in_callback = true;
+    }
+    cbm_mutex_unlock(&ctx->w->projects_lock);
+    if (!admitted) {
         /* Git inspection can take long enough for the final owning daemon
-         * session to disconnect. Unwatch tombstones the snapshot state; do
-         * not admit an index callback after that ownership boundary. */
+         * session to disconnect or replace the root. Unwatch/replacement
+         * tombstones the snapshot state; do not admit an index callback
+         * after that ownership boundary. */
         return;
     }
-    cbm_log_info("watcher.changed", "project", s->project_name, "strategy", "git");
+    cbm_log_info("watcher.changed", "project", s->project_name, "strategy",
+                 s->is_git ? "git" : "tree");
+    int delay_ms = -1;            /* < 0: use the failure-backoff cadence below */
+    int64_t anchor_ns = ctx->now; /* success re-anchors to when the index finished */
     if (ctx->w->index_fn) {
+        int64_t index_start = now_ns();
+        active_callback_t prev_cb = g_active_callback;
+        g_active_callback = (active_callback_t){
+            .watcher = ctx->w,
+            .state = s,
+            .generation = s->generation,
+        };
         int rc = ctx->w->index_fn(s->project_name, s->root_path, ctx->w->user_data);
+        g_active_callback = prev_cb;
+
+        /* Re-check registration generation under projects_lock before
+         * accepting the callback result. A registration retired mid-callback
+         * must never commit baselines or count as published, and any live
+         * replacement must be synchronized on the next poll. */
+        bool still_current = false;
+        bool more_sync_pending = false;
+        cbm_mutex_lock(&ctx->w->projects_lock);
+        s->in_callback = false;
+        project_state_t *current = cbm_ht_get(ctx->w->projects, s->project_name);
+        still_current = current == s && atomic_load_explicit(&s->registered, memory_order_acquire);
+        if (!still_current) {
+            if (current != NULL) {
+                current->sync_requested_seq++;
+                atomic_store_explicit(&current->next_poll_ns, 0, memory_order_release);
+            }
+        } else if (rc == 0) {
+            s->sync_completed_seq = sync_target;
+            more_sync_pending = s->sync_completed_seq < s->sync_requested_seq;
+        }
+        cbm_mutex_unlock(&ctx->w->projects_lock);
+
+        if (!still_current) {
+            cbm_log_info("watcher.index.retired", "project", s->project_name, "path", s->root_path);
+            return;
+        }
+
         if (rc == 0) {
             ctx->reindexed++;
             s->index_failures = 0;
-            /* Commit the baselines OBSERVED AT CHECK TIME — the state whose
-             * reindex just succeeded. A commit/edit landing during the
-             * reindex is deliberately not absorbed: the next poll sees it
-             * as a new delta (at-least-once, never lost). */
-            if (s->pending_head[0] != '\0') {
-                snprintf(s->last_head, sizeof(s->last_head), "%s", s->pending_head);
+            commit_baselines(ctx->w, s);
+            anchor_ns = now_ns();
+            delay_ms =
+                cbm_watcher_success_delay_ms(s->interval_ms, (anchor_ns - index_start) / US_PER_MS);
+            if (delay_ms > s->interval_ms) {
+                cbm_log_info("watcher.cooldown", "project", s->project_name, "delay_ms",
+                             itoa_buf(delay_ms));
             }
-            s->last_dirty_sig = s->pending_dirty_sig;
-            /* Refresh file count for interval */
-            int file_count = 0;
-            if (git_file_count(ctx->w, s, &file_count) == WATCHER_GIT_OK) {
-                s->file_count = file_count;
-                s->interval_ms = cbm_watcher_poll_interval_ms(s->file_count);
+            if (more_sync_pending) {
+                atomic_store_explicit(&s->next_poll_ns, 0, memory_order_release);
+                return;
             }
         } else if (rc > 0) {
             /* Busy-skip: baseline stays uncommitted, next poll retries. */
@@ -1536,10 +1920,13 @@ static void poll_project(const char *key, void *val, void *ud) {
         }
     }
 
-    /* Failures back off; success and busy-skip keep the adaptive cadence. */
-    s->next_poll_ns =
-        ctx->now +
-        ((int64_t)cbm_watcher_index_backoff_ms(s->interval_ms, s->index_failures) * US_PER_MS);
+    /* Success pays back the index's cost; failures back off; busy-skip keeps
+     * the adaptive cadence. */
+    if (delay_ms < 0) {
+        delay_ms = cbm_watcher_index_backoff_ms(s->interval_ms, s->index_failures);
+    }
+    atomic_store_explicit(&s->next_poll_ns, anchor_ns + ((int64_t)delay_ms * US_PER_MS),
+                          memory_order_release);
 }
 
 /* Callback to snapshot project state pointers into an array. */
@@ -1552,8 +1939,10 @@ typedef struct {
 static void snapshot_project(const char *key, void *val, void *ud) {
     (void)key;
     snapshot_ctx_t *sc = ud;
-    if (val && sc->count < sc->cap) {
-        sc->items[sc->count++] = val;
+    project_state_t *s = val;
+    if (s && !s->in_poll && sc->count < sc->cap) {
+        s->in_poll = true;
+        sc->items[sc->count++] = s;
     }
 }
 
@@ -1567,11 +1956,18 @@ int cbm_watcher_poll_once(cbm_watcher_t *w) {
      * and may invoke index_fn which runs the full pipeline. */
     cbm_mutex_lock(&w->projects_lock);
 
-    /* Free deferred entries from the previous cycle. */
+    /* Free deferred entries from prior cycles that are no longer referenced
+     * by any in-flight poll snapshot. */
+    int kept = 0;
     for (int i = 0; i < w->pending_free_count; i++) {
-        state_free(w->pending_free[i]);
+        project_state_t *entry = w->pending_free[i];
+        if (entry && entry->in_poll) {
+            w->pending_free[kept++] = entry;
+        } else {
+            state_free(entry);
+        }
     }
-    w->pending_free_count = 0;
+    w->pending_free_count = kept;
 
     int n = cbm_ht_count(w->projects);
     if (n == 0) {
@@ -1594,6 +1990,13 @@ int cbm_watcher_poll_once(cbm_watcher_t *w) {
     };
     for (int i = 0; i < sc.count; i++) {
         poll_project(NULL, snap[i], &ctx);
+    }
+    if (sc.count > 0) {
+        cbm_mutex_lock(&w->projects_lock);
+        for (int i = 0; i < sc.count; i++) {
+            snap[i]->in_poll = false;
+        }
+        cbm_mutex_unlock(&w->projects_lock);
     }
     free(snap);
     return ctx.reindexed;
@@ -1633,6 +2036,7 @@ int cbm_watcher_run(cbm_watcher_t *w, int base_interval_ms) {
         base_interval_ms = POLL_BASE_MS;
     }
 
+    atomic_store_explicit(&w->running, true, memory_order_release);
     cbm_log_info("watcher.start", "interval_ms", base_interval_ms > 999 ? "multi-sec" : "fast");
 
     while (!atomic_load(&w->stopped)) {
@@ -1650,6 +2054,59 @@ int cbm_watcher_run(cbm_watcher_t *w, int base_interval_ms) {
         }
     }
 
+    atomic_store_explicit(&w->running, false, memory_order_release);
     cbm_log_info("watcher.stop");
     return 0;
 }
+
+#if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
+/* Test seam: expose one project's dirty-state signatures so a failing
+ * watcher assertion can print WHY. The watcher-poll flake family blocked
+ * two releases precisely because a bare count assert cannot distinguish
+ * "the poll saw an unchanged signature" (sigs equal — a detection miss)
+ * from "the reindex path itself misbehaved" (sigs differ). Returns 0 and
+ * fills the committed and pending signatures, or nonzero when the project
+ * is not watched. */
+int cbm_watcher_test_dirty_sigs(cbm_watcher_t *w, const char *project, uint64_t *last_out,
+                                uint64_t *pending_out) {
+    if (!w || !project) {
+        return -1;
+    }
+    project_state_t *s = cbm_ht_get(w->projects, project);
+    if (!s) {
+        return -1;
+    }
+    if (last_out) {
+        *last_out = s->last_dirty_sig;
+    }
+    if (pending_out) {
+        *pending_out = s->pending_dirty_sig;
+    }
+    return 0;
+}
+
+int cbm_watcher_test_pending_free_count(cbm_watcher_t *w) {
+    if (!w) {
+        return -1;
+    }
+    cbm_mutex_lock(&w->projects_lock);
+    int count = w->pending_free_count;
+    cbm_mutex_unlock(&w->projects_lock);
+    return count;
+}
+
+void cbm_watcher_test_set_clock_ns(int64_t ns) {
+    test_clock_ns = ns;
+}
+
+int64_t cbm_watcher_test_next_poll_ns(cbm_watcher_t *w, const char *project) {
+    if (!w || !project) {
+        return -1;
+    }
+    cbm_mutex_lock(&w->projects_lock);
+    project_state_t *s = cbm_ht_get(w->projects, project);
+    int64_t next = s ? atomic_load_explicit(&s->next_poll_ns, memory_order_acquire) : -1;
+    cbm_mutex_unlock(&w->projects_lock);
+    return next;
+}
+#endif

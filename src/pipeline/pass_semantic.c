@@ -23,6 +23,7 @@
 #include "foundation/compat_fs.h"
 #include "foundation/limits.h"
 #include "cbm.h"
+#include "callable_sig.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -37,6 +38,7 @@ static bool ps_module_is_dir(CBMLanguage lang) {
 }
 
 static char *read_file(const char *path, int *out_len) {
+    *out_len = -1; /* unknown/read failure; zero is a proven empty file */
     FILE *f = cbm_fopen(path, "rb");
     if (!f) {
         return NULL;
@@ -45,6 +47,9 @@ static char *read_file(const char *path, int *out_len) {
     long size = ftell(f);
     (void)fseek(f, 0, SEEK_SET);
     if (size <= 0 || size > cbm_max_file_bytes()) { /* generous, env-configurable cap (B4) */
+        if (size == 0) {
+            *out_len = 0;
+        }
         (void)fclose(f);
         return NULL;
     }
@@ -95,11 +100,16 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
 
         for (int i = 0; i < result->imports.count; i++) {
             const CBMImport *imp = &result->imports.items[i];
-            if (!imp->local_name || !imp->local_name[0] || !imp->module_path) {
+            /* A def's own import (#2285) binds no file-wide name: the parallel
+             * driver's map (cbm_import_binds_runtime_name) skips it as well. */
+            if (!imp->local_name || !imp->local_name[0] || !imp->module_path ||
+                imp->function_scope) {
                 continue;
             }
             char *target_qn = cbm_pipeline_fqn_module(ctx->project_name, imp->module_path);
-            const cbm_gbuf_node_t *target = cbm_gbuf_find_by_qn(ctx->gbuf, target_qn);
+            /* An import names its target: never a node only typed rules
+             * reach (cbm.h CBM_PROP_TYPED_ONLY), as in pass_pkgmap.c. */
+            const cbm_gbuf_node_t *target = cbm_gbuf_find_named_by_qn(ctx->gbuf, target_qn);
             free(target_qn);
             if (!target) {
                 continue;
@@ -115,7 +125,8 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
         return 0;
     }
 
-    /* Slow path: scan graph buffer IMPORTS edges + parse JSON properties */
+    /* Slow path: scan graph buffer IMPORTS edges + parse JSON properties. Only a
+     * file with no extracted import reaches it, so no def's own import does. */
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel_path, "__file__");
     const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
     free(file_qn);
@@ -149,9 +160,17 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
             start += strlen("\"local_name\":\"");
             const char *end = strchr(start, '"');
             if (end && end > start) {
-                keys[count] = cbm_strndup(start, end - start);
-                vals[count] = target->qualified_name;
-                count++;
+                /* free_import_map releases every key through the memory core,
+                 * so this key comes from it too, like the fast path's. */
+                size_t len = (size_t)(end - start);
+                char *key = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, len + SKIP_ONE);
+                if (key) {
+                    memcpy(key, start, len);
+                    key[len] = '\0';
+                    keys[count] = key;
+                    vals[count] = target->qualified_name;
+                    count++;
+                }
             }
         }
     }
@@ -177,9 +196,9 @@ static void free_import_map(const char **keys, const char **vals, int count) {
 /* Resolve a class/type name through the registry. Returns borrowed QN or NULL. */
 static const char *resolve_as_class(const cbm_registry_t *reg, const char *name,
                                     const char *module_qn, const char **imp_keys,
-                                    const char **imp_vals, int imp_count) {
+                                    const char **imp_vals, int imp_count, CBMLanguage lang) {
     cbm_resolution_t res =
-        cbm_registry_resolve(reg, name, module_qn, imp_keys, imp_vals, imp_count);
+        cbm_registry_resolve_base(reg, name, module_qn, imp_keys, imp_vals, imp_count, lang);
     if (!res.qualified_name || res.qualified_name[0] == '\0') {
         return NULL;
     }
@@ -261,9 +280,9 @@ static int check_go_class_implements(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_nod
     }
     /* Resolve the struct's methods two ways and use whichever finds them:
      *   (a) the struct's DEFINES_METHOD edges, matched by method NAME — the real
-     *       pipeline path, where Go receiver methods carry a flat QN (e.g.
-     *       "pkg.Area" rather than "pkg.Circle.Area"), so QN-string
-     *       reconstruction would miss; and
+     *       pipeline path. Go method QNs are receiver-qualified since #1913
+     *       ("pkg.Circle.Area"), so (b) matches them as well, but the edges
+     *       stay the primary join; and
      *   (b) the reconstructed QN "<ClassQN>.<methodName>" — used by tests and any
      *       extractor that does emit class-qualified method QNs without
      *       DEFINES_METHOD edges from the class. */
@@ -282,7 +301,8 @@ static int check_go_class_implements(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_nod
         /* (a) DEFINES_METHOD edge by name */
         for (int d = 0; d < cls_dm_count; d++) {
             const cbm_gbuf_node_t *cm = cbm_gbuf_find_by_id(ctx->gbuf, cls_dm[d]->target_id);
-            if (cm && cm->name && strcmp(cm->name, imethods[m].name) == 0) {
+            if (cm && cm->name && strcmp(cm->name, imethods[m].name) == 0 &&
+                cbm_gbuf_node_name_lookup(cm)) {
                 found = cm;
                 break;
             }
@@ -292,11 +312,21 @@ static int check_go_class_implements(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_nod
             char method_qn[CBM_SZ_512];
             snprintf(method_qn, sizeof(method_qn), "%s%s", prefix, imethods[m].name);
             found = cbm_gbuf_find_by_qn(ctx->gbuf, method_qn);
+            if (found && !cbm_gbuf_node_name_lookup(found)) {
+                found = NULL; /* by name: as if a node only typed rules reach were absent */
+            }
         }
         if (!found) {
             return 0; /* struct does not satisfy the interface */
         }
         matched[m] = found;
+    }
+    /* Satisfaction is decided by method names: a type only typed rules reach
+     * (cbm.h CBM_PROP_TYPED_ONLY) is as if absent, on either side. Asked once
+     * the names matched: the loop above has no effect, so the answer is the
+     * same, and the scan of the properties runs only for a match. */
+    if (!cbm_gbuf_node_name_lookup(cls) || !cbm_gbuf_node_name_lookup(iface)) {
+        return 0;
     }
     cbm_gbuf_insert_edge(ctx->gbuf, cls->id, iface->id, "IMPLEMENTS", "{}");
     int edges = SKIP_ONE;
@@ -355,8 +385,18 @@ static void go_index_add(go_method_index_t *ix, const char *name, int type_index
 
 static void go_index_visit_node(const cbm_gbuf_node_t *node, void *userdata) {
     go_method_index_t *ix = userdata;
+    if (!cbm_gbuf_node_name_lookup(node)) {
+        return; /* method names are matched here: never a node only typed rules reach */
+    }
     const char *qn = node->qualified_name;
-    const char *dot = qn ? strrchr(qn, '.') : NULL;
+    /* Last '.' of the base QN (a callable identity suffix never holds one). */
+    const char *dot = NULL;
+    size_t base_len = cbm_qn_callable_base_len_named(qn, node->name);
+    for (size_t i = 0; qn && i < base_len; i++) {
+        if (qn[i] == '.') {
+            dot = qn + i;
+        }
+    }
     if (!dot || dot == qn || !dot[SKIP_ONE]) {
         return;
     }
@@ -455,7 +495,7 @@ int cbm_pipeline_implements_go(cbm_pipeline_ctx_t *ctx) {
                                                &tdm_count);
             for (int d = 0; d < tdm_count; d++) {
                 const cbm_gbuf_node_t *cm = cbm_gbuf_find_by_id(ctx->gbuf, tdm[d]->target_id);
-                if (cm && cm->name) {
+                if (cm && cm->name && cbm_gbuf_node_name_lookup(cm)) {
                     go_index_add(&ix, cm->name, t);
                 }
             }
@@ -484,7 +524,7 @@ int cbm_pipeline_implements_go(cbm_pipeline_ctx_t *ctx) {
         int im_count = 0;
         for (int j = 0; j < dm_count && im_count < CBM_SZ_128; j++) {
             const cbm_gbuf_node_t *m = cbm_gbuf_find_by_id(ctx->gbuf, dm_edges[j]->target_id);
-            if (m && m->name) {
+            if (m && m->name && cbm_gbuf_node_name_lookup(m)) { /* matched by name */
                 imethods[im_count++] = (go_imethod_t){m->name, m->id};
             }
         }
@@ -546,14 +586,14 @@ static void synth_decorator_qn(const char *func_name, char *out, size_t outsz) {
 /* Resolve one decorator and create DECORATES edge. */
 static void resolve_decorator(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *node,
                               const char *decorator, const char *module_qn, const char **imp_keys,
-                              const char **imp_vals, int imp_count, int *count) {
+                              const char **imp_vals, int imp_count, int *count, CBMLanguage lang) {
     char func_name[CBM_SZ_256];
     extract_decorator_func(decorator, func_name, sizeof(func_name));
     if (func_name[0] == '\0') {
         return;
     }
-    cbm_resolution_t res =
-        cbm_registry_resolve(ctx->registry, func_name, module_qn, imp_keys, imp_vals, imp_count);
+    cbm_resolution_t res = cbm_registry_resolve_lang(ctx->registry, func_name, module_qn, imp_keys,
+                                                     imp_vals, imp_count, lang);
     if ((!res.qualified_name || res.qualified_name[0] == '\0') && !strchr(func_name, '.')) {
         /* C# attributes are referenced by their short name (`[Log]`) but declared
          * with the conventional `Attribute` suffix (`class LogAttribute`).  Retry
@@ -561,8 +601,8 @@ static void resolve_decorator(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *no
         char with_suffix[CBM_SZ_256];
         int wn = snprintf(with_suffix, sizeof(with_suffix), "%sAttribute", func_name);
         if (wn > 0 && (size_t)wn < sizeof(with_suffix)) {
-            res = cbm_registry_resolve(ctx->registry, with_suffix, module_qn, imp_keys, imp_vals,
-                                       imp_count);
+            res = cbm_registry_resolve_lang(ctx->registry, with_suffix, module_qn, imp_keys,
+                                            imp_vals, imp_count, lang);
         }
     }
     const cbm_gbuf_node_t *dec = NULL;
@@ -610,9 +650,53 @@ static void resolve_decorator(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *no
     }
 }
 
+static const cbm_gbuf_node_t *sem_resolve_base(const cbm_pipeline_ctx_t *ctx,
+                                               const CBMDefinition *def, int b,
+                                               const cbm_base_scope_t *scope) {
+    const char *name = def->base_classes[b];
+    if (cbm_pipeline_php_vendor_bound(scope->php_vendor, name)) {
+        return NULL;
+    }
+    /* A fully named PHP base (#3124) or Java import (#1233) may have no
+     * project target. Never replace it with a short-name guess. */
+    const cbm_gbuf_node_t *bound = NULL;
+    if (cbm_pipeline_php_base_type(ctx->gbuf, def, b, &bound) ||
+        (scope->lang == CBM_LANG_JAVA &&
+         cbm_pipeline_java_imported_base(ctx->gbuf, ctx->project_name, scope->imports, name,
+                                         &bound))) {
+        return bound;
+    }
+    /* An earlier sibling in a Python class body shadows imported names. */
+    const char *qn = cbm_registry_resolve_python_class_body_base(
+        ctx->registry, ctx->gbuf, def->qualified_name, name, scope->lang);
+    if (!qn) {
+        qn = resolve_as_class(ctx->registry, name, scope->module_qn, scope->imp_keys,
+                              scope->imp_vals, scope->imp_count, scope->lang);
+        if (!qn || cbm_python_external_base_contradicts(scope->lang, scope->imports, name, qn,
+                                                        ctx->gbuf, ctx->project_name, scope->rel)) {
+            return NULL;
+        }
+    }
+    return cbm_gbuf_find_by_qn(ctx->gbuf, qn);
+}
+
+int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
+                            const CBMDefinition *def, const cbm_gbuf_node_t *node,
+                            const cbm_base_scope_t *scope) {
+    int count = 0;
+    for (int b = 0; def->base_classes && def->base_classes[b]; b++) {
+        const cbm_gbuf_node_t *base = sem_resolve_base(ctx, def, b, scope);
+        if (base && node->id != base->id) {
+            cbm_gbuf_insert_edge(edges, node->id, base->id, cbm_semantic_base_edge_type(base),
+                                 "{}");
+            count++;
+        }
+    }
+    return count;
+}
+
 static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def,
-                                  const char *module_qn, const char **imp_keys,
-                                  const char **imp_vals, int imp_count, int *inherits_count,
+                                  const cbm_base_scope_t *scope, int *inherits_count,
                                   int *decorates_count) {
     if (!def->qualified_name) {
         return;
@@ -621,32 +705,11 @@ static void sem_process_def_edges(cbm_pipeline_ctx_t *ctx, const CBMDefinition *
     if (!node) {
         return;
     }
-    if (def->base_classes) {
-        for (int b = 0; def->base_classes[b]; b++) {
-            const char *base_qn = resolve_as_class(ctx->registry, def->base_classes[b], module_qn,
-                                                   imp_keys, imp_vals, imp_count);
-            if (!base_qn) {
-                continue;
-            }
-            const cbm_gbuf_node_t *base_node = cbm_gbuf_find_by_qn(ctx->gbuf, base_qn);
-            if (base_node && node->id != base_node->id) {
-                /* A base that resolves to an Interface is an IMPLEMENTS relation
-                 * (Java `implements`, C# `: IFace`, TS `implements`); a Class/
-                 * Type/Enum base is plain INHERITS. Keyed off the target NODE's
-                 * label — the graph truth the edge attaches to — so the
-                 * sequential and parallel venues cannot diverge (the parallel
-                 * path once hardcoded INHERITS and demoted every explicit
-                 * implements at scale). */
-                cbm_gbuf_insert_edge(ctx->gbuf, node->id, base_node->id,
-                                     cbm_semantic_base_edge_type(base_node), "{}");
-                (*inherits_count)++;
-            }
-        }
-    }
+    *inherits_count += cbm_semantic_base_edges(ctx, ctx->gbuf, def, node, scope);
     if (def->decorators) {
         for (int dc = 0; def->decorators[dc]; dc++) {
-            resolve_decorator(ctx, node, def->decorators[dc], module_qn, imp_keys, imp_vals,
-                              imp_count, decorates_count);
+            resolve_decorator(ctx, node, def->decorators[dc], scope->module_qn, scope->imp_keys,
+                              scope->imp_vals, scope->imp_count, decorates_count, scope->lang);
         }
     }
 }
@@ -661,11 +724,20 @@ static CBMFileResult *sem_get_or_extract(cbm_pipeline_ctx_t *ctx, int file_idx,
     int source_len = 0;
     char *source = read_file(fi->path, &source_len);
     if (!source) {
+        if (source_len != 0) {
+            (void)cbm_pipeline_test_extraction_ok(ctx, fi->language, NULL);
+        }
         return NULL;
     }
-    CBMFileResult *r = cbm_extract_file(source, source_len, fi->language, ctx->project_name,
-                                        fi->rel_path, CBM_EXTRACT_BUDGET, NULL, NULL);
+    CBMIncludeScope include_scope = cbm_pipeline_include_scope(ctx);
+    CBMFileResult *r =
+        cbm_pipeline_test_force_extract_null(ctx, fi->language)
+            ? NULL
+            : cbm_extract_file_ex_with_tests(source, source_len, fi->language, ctx->project_name,
+                                             fi->rel_path, CBM_EXTRACT_BUDGET, NULL, NULL, NULL,
+                                             NULL, ctx->test_declarations, &include_scope);
     cbm_free(CBM_MEM_CLASS_SEMANTIC, source);
+    (void)cbm_pipeline_test_extraction_ok(ctx, fi->language, r);
     if (r) {
         *owned = true;
     }
@@ -683,12 +755,12 @@ static int resolve_impl_traits(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
             continue;
         }
         const char *trait_qn = resolve_as_class(ctx->registry, it->trait_name, module_qn, imp_keys,
-                                                imp_vals, imp_count);
+                                                imp_vals, imp_count, CBM_LANG_RUST);
         if (!trait_qn) {
             continue;
         }
         const char *struct_qn = resolve_as_class(ctx->registry, it->struct_name, module_qn,
-                                                 imp_keys, imp_vals, imp_count);
+                                                 imp_keys, imp_vals, imp_count, CBM_LANG_RUST);
         if (!struct_qn) {
             continue;
         }
@@ -721,8 +793,18 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         bool result_owned = false;
         CBMFileResult *result = sem_get_or_extract(ctx, i, &files[i], &result_owned);
         if (!result) {
+            if (atomic_load(&ctx->test_declarations_failed)) {
+                return CBM_PIPELINE_ABORT_PRESERVE_DB;
+            }
             errors++;
             continue;
+        }
+
+        if (!cbm_pipeline_test_result_ok(ctx, result)) {
+            if (result_owned) {
+                cbm_free_result(result);
+            }
+            return CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
 
         /* Build import map for resolution */
@@ -730,21 +812,30 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         const char **imp_vals = NULL;
         int imp_count = 0;
         build_import_map(ctx, rel, result, &imp_keys, &imp_vals, &imp_count);
+        cbm_php_vendor_names_t php_vendor;
+        cbm_pipeline_php_vendor_names_build(ctx->gbuf, ctx->project_name, rel, result, &php_vendor);
 
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       ps_module_is_dir(files[i].language));
 
         /* ── INHERITS + DECORATES from definitions ──────────────── */
+        cbm_registry_caller_file_begin(ctx->gbuf, rel);
+        const cbm_base_scope_t scope = {
+            &result->imports, rel,      files[i].language, module_qn,
+            imp_keys,         imp_vals, imp_count,         &php_vendor,
+        };
         for (int d = 0; d < result->defs.count; d++) {
-            sem_process_def_edges(ctx, &result->defs.items[d], module_qn, imp_keys, imp_vals,
-                                  imp_count, &inherits_count, &decorates_count);
+            sem_process_def_edges(ctx, &result->defs.items[d], &scope, &inherits_count,
+                                  &decorates_count);
         }
 
         /* ── IMPLEMENTS from impl_traits (Rust) ─────────────────── */
         implements_count +=
             resolve_impl_traits(ctx, result, module_qn, imp_keys, imp_vals, imp_count);
+        cbm_registry_caller_file_end();
 
         free(module_qn);
+        cbm_pipeline_php_vendor_names_free(&php_vendor);
         free_import_map(imp_keys, imp_vals, imp_count);
         if (result_owned) {
             cbm_free_result(result);
@@ -770,34 +861,214 @@ const char *cbm_semantic_base_edge_type(const cbm_gbuf_node_t *base_node) {
                : "INHERITS";
 }
 
-/* Create OVERRIDE edges from one class's methods to same-named methods of one
- * explicit base (interface or superclass). */
-static int override_match_methods(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t *cls,
-                                  const cbm_gbuf_node_t *base) {
-    const cbm_gbuf_edge_t **cls_dm = NULL;
-    int cls_dm_count = 0;
-    cbm_gbuf_find_edges_by_source_type(ctx->gbuf, cls->id, "DEFINES_METHOD", &cls_dm,
-                                       &cls_dm_count);
-    if (cls_dm_count == 0) {
-        return 0;
+/* ── Explicit OVERRIDE: nearest declaring ancestor (#1278) ──────────
+ *
+ * A method overrides the same-named method of its NEAREST ancestor that
+ * declares one, not only of its direct base: `Leaf(Intermediate(Processor))`
+ * with an Intermediate that redeclares nothing still binds
+ * Leaf.process -> Processor.process.
+ *
+ * The walk is level-synchronous over explicit IMPLEMENTS/INHERITS edges:
+ * level 1 is every direct base, level k+1 every not-yet-visited base of
+ * level k. A method is bound to every declaring ancestor on the FIRST level
+ * that has one and is not looked up further, so the edge set does not depend
+ * on edge or node order (a diamond's two equally near declarations both
+ * bind; its shared root binds once, via insert-edge dedup). Direct bases are
+ * level 1, so every edge the direct-base-only matcher made is still made.
+ * A visited set makes every ancestor enter the walk at most once: cycles and
+ * self-loops in a malformed hierarchy terminate, and the level count can
+ * never exceed the node count (the check below is only that invariant). */
+
+typedef struct {
+    int64_t *ids;
+    int count;
+    int cap;
+} ovr_id_list_t;
+
+static bool ovr_ids_push(ovr_id_list_t *list, int64_t id) {
+    if (list->count == list->cap) {
+        int cap = list->cap ? list->cap * 2 : 16;
+        int64_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_SEMANTIC, list->ids, (size_t)cap * sizeof(int64_t));
+        if (!grown) {
+            return false;
+        }
+        list->ids = grown;
+        list->cap = cap;
     }
+    list->ids[list->count++] = id;
+    return true;
+}
+
+static int ovr_cmp_id(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a;
+    int64_t y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+/* Sort + unique in place. */
+static void ovr_ids_normalize(ovr_id_list_t *list) {
+    if (list->count < 2) {
+        return;
+    }
+    qsort(list->ids, (size_t)list->count, sizeof(int64_t), ovr_cmp_id);
+    int w = 1;
+    for (int r = 1; r < list->count; r++) {
+        if (list->ids[r] != list->ids[w - 1]) {
+            list->ids[w++] = list->ids[r];
+        }
+    }
+    list->count = w;
+}
+
+static bool ovr_ids_has(const ovr_id_list_t *sorted, int64_t id) {
+    return sorted->count > 0 &&
+           bsearch(&id, sorted->ids, (size_t)sorted->count, sizeof(int64_t), ovr_cmp_id) != NULL;
+}
+
+static const char *const ovr_base_edge_types[] = {"IMPLEMENTS", "INHERITS"};
+enum { OVR_BASE_EDGE_TYPE_COUNT = 2 };
+
+/* Append every explicit base of `node` to `out`. */
+static bool ovr_push_bases(const cbm_gbuf_t *gb, int64_t node, ovr_id_list_t *out) {
+    for (int t = 0; t < OVR_BASE_EDGE_TYPE_COUNT; t++) {
+        const cbm_gbuf_edge_t **edges = NULL;
+        int n = 0;
+        cbm_gbuf_find_edges_by_source_type(gb, node, ovr_base_edge_types[t], &edges, &n);
+        for (int e = 0; e < n; e++) {
+            if (!ovr_ids_push(out, edges[e]->target_id)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/* Bind each still-unbound method of the class to the same-named methods of
+ * one ancestor. Marks nothing: a level's bindings are committed by the caller
+ * after the whole level ran, so equally near declarations all bind. Matched by
+ * name: a node only typed rules reach (cbm.h CBM_PROP_TYPED_ONLY) is on
+ * neither side, as if absent -- the method goes on to the next level and
+ * binds there. */
+static int ovr_match_ancestor(cbm_gbuf_t *gb, const cbm_gbuf_edge_t **cls_dm, int cls_dm_count,
+                              const bool *bound, bool *bound_now, int64_t ancestor) {
     const cbm_gbuf_edge_t **base_dm = NULL;
     int base_dm_count = 0;
-    cbm_gbuf_find_edges_by_source_type(ctx->gbuf, base->id, "DEFINES_METHOD", &base_dm,
-                                       &base_dm_count);
+    cbm_gbuf_find_edges_by_source_type(gb, ancestor, "DEFINES_METHOD", &base_dm, &base_dm_count);
     int created = 0;
     for (int c = 0; c < cls_dm_count; c++) {
-        const cbm_gbuf_node_t *cm = cbm_gbuf_find_by_id(ctx->gbuf, cls_dm[c]->target_id);
-        if (!cm || !cm->name) {
+        if (bound[c]) {
+            continue;
+        }
+        const cbm_gbuf_node_t *cm = cbm_gbuf_find_by_id(gb, cls_dm[c]->target_id);
+        if (!cm || !cm->name || !cbm_gbuf_node_name_lookup(cm)) {
             continue;
         }
         for (int b = 0; b < base_dm_count; b++) {
-            const cbm_gbuf_node_t *bm = cbm_gbuf_find_by_id(ctx->gbuf, base_dm[b]->target_id);
-            if (bm && bm->name && cm->id != bm->id && strcmp(cm->name, bm->name) == 0) {
-                cbm_gbuf_insert_edge(ctx->gbuf, cm->id, bm->id, "OVERRIDE", "{}");
+            const cbm_gbuf_node_t *bm = cbm_gbuf_find_by_id(gb, base_dm[b]->target_id);
+            if (bm && bm->name && cm->id != bm->id && strcmp(cm->name, bm->name) == 0 &&
+                cbm_gbuf_node_name_lookup(bm)) {
+                cbm_gbuf_insert_edge(gb, cm->id, bm->id, "OVERRIDE", "{}");
+                bound_now[c] = true;
                 created++;
                 break;
             }
+        }
+    }
+    return created;
+}
+
+typedef struct {
+    ovr_id_list_t visited; /* sorted */
+    ovr_id_list_t level;
+    ovr_id_list_t next;
+    bool *bound;
+    bool *bound_now;
+    int flags_cap;
+} ovr_walk_t;
+
+static void ovr_walk_free(ovr_walk_t *w) {
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, w->visited.ids);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, w->level.ids);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, w->next.ids);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, w->bound);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, w->bound_now);
+}
+
+static bool ovr_walk_reserve_flags(ovr_walk_t *w, int n) {
+    if (n <= w->flags_cap) {
+        return true;
+    }
+    bool *b = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, w->bound, (size_t)n * sizeof(bool));
+    if (!b) {
+        return false;
+    }
+    w->bound = b;
+    bool *bn = cbm_realloc(CBM_MEM_CLASS_SEMANTIC, w->bound_now, (size_t)n * sizeof(bool));
+    if (!bn) {
+        return false;
+    }
+    w->bound_now = bn;
+    w->flags_cap = n;
+    return true;
+}
+
+/* Drop from `next` every id already visited, then add the rest to visited. */
+static bool ovr_walk_advance(ovr_walk_t *w) {
+    ovr_ids_normalize(&w->next);
+    w->level.count = 0;
+    for (int i = 0; i < w->next.count; i++) {
+        int64_t id = w->next.ids[i];
+        if (!ovr_ids_has(&w->visited, id) && !ovr_ids_push(&w->level, id)) {
+            return false;
+        }
+    }
+    for (int i = 0; i < w->level.count; i++) {
+        if (!ovr_ids_push(&w->visited, w->level.ids[i])) {
+            return false;
+        }
+    }
+    ovr_ids_normalize(&w->visited);
+    w->next.count = 0;
+    return true;
+}
+
+/* All OVERRIDE edges of one class: walk its ancestors level by level until
+ * every method is bound or the ancestors run out. */
+static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w) {
+    const cbm_gbuf_edge_t **cls_dm = NULL;
+    int cls_dm_count = 0;
+    cbm_gbuf_find_edges_by_source_type(gb, cls_id, "DEFINES_METHOD", &cls_dm, &cls_dm_count);
+    if (cls_dm_count == 0 || !ovr_walk_reserve_flags(w, cls_dm_count)) {
+        return 0;
+    }
+    memset(w->bound, 0, (size_t)cls_dm_count * sizeof(bool));
+    memset(w->bound_now, 0, (size_t)cls_dm_count * sizeof(bool));
+    w->visited.count = 0;
+    w->next.count = 0;
+    if (!ovr_ids_push(&w->visited, cls_id) || !ovr_push_bases(gb, cls_id, &w->next) ||
+        !ovr_walk_advance(w)) {
+        return 0;
+    }
+    int created = 0;
+    int unbound = cls_dm_count;
+    const int max_levels = cbm_gbuf_node_count(gb); /* invariant, never reached */
+    for (int depth = 0; w->level.count > 0 && unbound > 0 && depth < max_levels; depth++) {
+        for (int i = 0; i < w->level.count; i++) {
+            created += ovr_match_ancestor(gb, cls_dm, cls_dm_count, w->bound, w->bound_now,
+                                          w->level.ids[i]);
+            if (!ovr_push_bases(gb, w->level.ids[i], &w->next)) {
+                return created;
+            }
+        }
+        for (int c = 0; c < cls_dm_count; c++) {
+            if (w->bound_now[c] && !w->bound[c]) {
+                w->bound[c] = true;
+                unbound--;
+            }
+        }
+        if (!ovr_walk_advance(w)) {
+            return created;
         }
     }
     return created;
@@ -807,25 +1078,33 @@ int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx) {
     if (!ctx || !ctx->gbuf) {
         return 0;
     }
-    int created = 0;
-    static const char *base_edge_types[] = {"IMPLEMENTS", "INHERITS"};
-    for (size_t t = 0; t < sizeof(base_edge_types) / sizeof(base_edge_types[0]); t++) {
+    /* Every class with at least one explicit base, once, in id order. */
+    ovr_id_list_t classes = {0};
+    for (int t = 0; t < OVR_BASE_EDGE_TYPE_COUNT; t++) {
         const cbm_gbuf_edge_t **edges = NULL;
         int edge_count = 0;
-        cbm_gbuf_find_edges_by_type(ctx->gbuf, base_edge_types[t], &edges, &edge_count);
+        cbm_gbuf_find_edges_by_type(ctx->gbuf, ovr_base_edge_types[t], &edges, &edge_count);
         for (int e = 0; e < edge_count; e++) {
-            const cbm_gbuf_node_t *cls = cbm_gbuf_find_by_id(ctx->gbuf, edges[e]->source_id);
-            const cbm_gbuf_node_t *base = cbm_gbuf_find_by_id(ctx->gbuf, edges[e]->target_id);
-            if (!cls || !base) {
-                continue;
+            if (!ovr_ids_push(&classes, edges[e]->source_id)) {
+                cbm_free(CBM_MEM_CLASS_SEMANTIC, classes.ids);
+                return 0;
             }
-            /* Go's implicit satisfaction already emits OVERRIDE with interface
-             * semantics; running both would double-cover .go sources. */
-            if (cls->file_path && fp_ends_with(cls->file_path, ".go")) {
-                continue;
-            }
-            created += override_match_methods(ctx, cls, base);
         }
     }
+    ovr_ids_normalize(&classes);
+
+    int created = 0;
+    ovr_walk_t walk = {0};
+    for (int i = 0; i < classes.count; i++) {
+        const cbm_gbuf_node_t *cls = cbm_gbuf_find_by_id(ctx->gbuf, classes.ids[i]);
+        /* Go's implicit satisfaction already emits OVERRIDE with interface
+         * semantics; running both would double-cover .go sources. */
+        if (!cls || (cls->file_path && fp_ends_with(cls->file_path, ".go"))) {
+            continue;
+        }
+        created += ovr_class_overrides(ctx->gbuf, cls->id, &walk);
+    }
+    ovr_walk_free(&walk);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, classes.ids);
     return created;
 }

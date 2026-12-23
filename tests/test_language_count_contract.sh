@@ -46,14 +46,12 @@ if [[ "$manifest_count" != "$expected" ]]; then
 fi
 
 # --- 3. Every published surface must claim exactly that number. ---
+# The #2729 messaging refresh dropped the count from docs/index.html,
+# docs/llms.txt, pkg/npm/README.md, scripts/package-release.sh and server.json;
+# section 4 below still fails if any of them states a count again unregistered.
 SURFACES=(
     README.md
-    docs/index.html
-    docs/llms.txt
-    pkg/npm/README.md
     pkg/chocolatey/codebase-memory-mcp.nuspec
-    scripts/package-release.sh
-    server.json
 )
 
 # Files that legitimately say "<N> languages" about something OTHER than the
@@ -67,6 +65,7 @@ EXEMPT=(
     'tests/repro/repro_grammar_scripting.c'    # scripting-grammar probe scope (12)
     'tests/test_grammar_probe_b.c'             # grammar probe scope (12)
     'tests/test_language_count_contract.sh'    # this file, which names the numbers above
+    'graph-ui/verification/pr-2068/audit-architecture.json' # captured README badges in the dated PR browser audit, not current support claims
     'pkg/winget/manifests/'                    # version-pinned published manifests: 0.8.1
                                                # really did ship 155, and rewriting a
                                                # released manifest would falsify it
@@ -121,7 +120,12 @@ while IFS= read -r path; do
         "SURFACES so it stays in step with the registry, or to EXEMPT with a" \
         "note saying what its number actually counts." >&2
     failures=$((failures + 1))
-done < <(git grep -IlE '[0-9]{2,3} languages|languages-[0-9]{2,3}' || true)
+# Generated tree-sitter parser.c tables (~1.5 GB across 164 grammars) never
+# carry product-count prose; skipping them cuts this scan ~20x on Windows while
+# still checking MANIFEST.md, docs, manifests, scripts, and all source files.
+done < <(git grep -IlE '[0-9]{2,3} languages|languages-[0-9]{2,3}' -- \
+    ':(glob,exclude)internal/cbm/vendored/grammars/**/parser.c' \
+    ':(glob,exclude)tools/**/parser.c' || true)
 
 if ((failures > 0)); then
     echo "FAIL: $failures language-count contract violation(s)" >&2

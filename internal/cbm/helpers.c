@@ -1,11 +1,13 @@
 #include "helpers.h"
-#include "arena.h" // CBMArena, cbm_arena_alloc/strdup/strndup/sprintf
-#include "cbm.h"   // CBMExtractCtx, CBMLanguage, CBM_LANG_*, EFCEntry, EFC_SIZE
+#include "foundation/arena.h" // CBMArena, cbm_arena_alloc/strdup/strndup/sprintf
+#include "cbm.h"              // CBMExtractCtx, CBMLanguage, CBM_LANG_*, EFCEntry, EFC_SIZE
 #include "lang_specs.h"
 #include "tree_sitter/api.h" // TSNode, ts_node_*
 #include "foundation/constants.h"
-#include "foundation/compat.h" // CBM_TLS
-#include <stdlib.h>            // calloc/free for the symbol-set cache
+#include "foundation/compat.h"   // CBM_TLS
+#include "foundation/log.h"      // cbm_log_error -- walker stack allocation failure
+#include "foundation/mem_core.h" // cbm_alloc/cbm_realloc/cbm_free -- walker stacks
+#include <stdlib.h>              // calloc/free for the symbol-set cache
 
 enum {
     MIN_ROUTE_LEN = 3,
@@ -25,7 +27,8 @@ enum {
 
 /* Prefix length helper for strncmp with string literals. */
 #define SLEN(s) (sizeof(s) - SKIP_ONE)
-#include <stdint.h> // uint32_t
+#include <stdint.h> // uint32_t, SIZE_MAX
+#include <limits.h> // INT_MAX
 #include <string.h>
 #include <ctype.h>
 #include <stdio.h>
@@ -60,6 +63,75 @@ char *cbm_node_text(CBMArena *a, TSNode node, const char *source) {
         return cbm_arena_strdup(a, "");
     }
     return cbm_arena_strndup(a, source + start, end - start);
+}
+
+bool cbm_cjs_flat_pattern_entry(TSNode entry, TSNode *member, TSNode *local) {
+    const char *kind = ts_node_type(entry);
+    if (strcmp(kind, "shorthand_property_identifier_pattern") == 0) {
+        *member = entry;
+        *local = entry;
+        return true;
+    }
+    if (strcmp(kind, "pair_pattern") == 0) {
+        *member = ts_node_child_by_field_name(entry, TS_FIELD("key"));
+        *local = ts_node_child_by_field_name(entry, TS_FIELD("value"));
+        return !ts_node_is_null(*member) && !ts_node_is_null(*local) &&
+               strcmp(ts_node_type(*member), "property_identifier") == 0 &&
+               strcmp(ts_node_type(*local), "identifier") == 0;
+    }
+    return false;
+}
+
+bool cbm_cjs_flat_require_pattern(TSNode declarator, const char *source) {
+    if (ts_node_is_null(declarator) ||
+        strcmp(ts_node_type(declarator), "variable_declarator") != 0) {
+        return false;
+    }
+    TSNode decl = ts_node_parent(declarator);
+    TSNode prog = ts_node_is_null(decl) ? decl : ts_node_parent(decl);
+    if (ts_node_is_null(prog) || strcmp(ts_node_type(prog), "program") != 0) {
+        return false;
+    }
+    TSNode pattern = ts_node_child_by_field_name(declarator, TS_FIELD("name"));
+    TSNode call = ts_node_child_by_field_name(declarator, TS_FIELD("value"));
+    if (ts_node_is_null(pattern) || ts_node_is_null(call) ||
+        strcmp(ts_node_type(pattern), "object_pattern") != 0 ||
+        strcmp(ts_node_type(call), "call_expression") != 0) {
+        return false;
+    }
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (ts_node_is_null(fn) || ts_node_is_null(args) ||
+        strcmp(ts_node_type(fn), "identifier") != 0 ||
+        ts_node_end_byte(fn) - ts_node_start_byte(fn) != strlen("require") ||
+        memcmp(source + ts_node_start_byte(fn), "require", strlen("require")) != 0 ||
+        ts_node_named_child_count(args) != SKIP_ONE) {
+        return false;
+    }
+    TSNode arg = ts_node_named_child(args, 0);
+    uint32_t len = ts_node_end_byte(arg) - ts_node_start_byte(arg);
+    const char *text = source + ts_node_start_byte(arg);
+    /* "./x" or "../x", quoted: at least quote + "./" + one char + quote. */
+    if (strcmp(ts_node_type(arg), "string") != 0 || len < SLEN("'./x'") ||
+        !(strncmp(text + SKIP_ONE, "./", SLEN("./")) == 0 ||
+          strncmp(text + SKIP_ONE, "../", SLEN("../")) == 0)) {
+        return false;
+    }
+    int entries = 0;
+    uint32_t n = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode entry = ts_node_named_child(pattern, i);
+        TSNode member;
+        TSNode local;
+        if (strcmp(ts_node_type(entry), "comment") == 0) {
+            continue;
+        }
+        if (!cbm_cjs_flat_pattern_entry(entry, &member, &local)) {
+            return false;
+        }
+        entries++;
+    }
+    return entries > 0;
 }
 
 // --- Keyword sets per language ---
@@ -158,6 +230,29 @@ static const char *puppet_keywords[] = {"true",   "false",  "undef",    "if",   
                                         "unless", "case",   "and",      "or",      "in",     "node",
                                         "class",  "define", "inherits", "default", "return", NULL};
 
+/* VB6/VBA reserved words + intrinsic type names. The VB6 IDE canonicalises
+ * keyword casing on save, so the PascalCase spellings below are what exported
+ * source contains (strcmp is exact). `Me` is a keyword, not a resolvable
+ * receiver; `Debug` is the Debug object (`Debug.Print`). */
+static const char *vb6_keywords[] = {
+    "If",         "Then",      "Else",     "ElseIf",     "End",        "Sub",       "Function",
+    "Property",   "Get",       "Let",      "Set",        "Dim",        "As",        "New",
+    "Nothing",    "True",      "False",    "Not",        "And",        "Or",        "Xor",
+    "Eqv",        "Imp",       "Mod",      "Is",         "Like",       "For",       "Next",
+    "To",         "Step",      "Each",     "In",         "Do",         "Loop",      "While",
+    "Wend",       "Until",     "Select",   "Case",       "With",       "Exit",      "GoTo",
+    "GoSub",      "Return",    "On",       "Error",      "Resume",     "Call",      "Const",
+    "Static",     "Public",    "Private",  "Friend",     "Global",     "Option",    "Explicit",
+    "Base",       "Compare",   "Type",     "Enum",       "Declare",    "Lib",       "Alias",
+    "ByVal",      "ByRef",     "Optional", "ParamArray", "Implements", "Event",     "RaiseEvent",
+    "WithEvents", "Me",        "Null",     "Empty",      "ReDim",      "Preserve",  "Erase",
+    "Integer",    "Long",      "Single",   "Double",     "String",     "Boolean",   "Byte",
+    "Currency",   "Date",      "Object",   "Variant",    "Any",        "Print",     "Debug",
+    "Stop",       "Beep",      "Open",     "Close",      "Input",      "Output",    "Append",
+    "Write",      "Attribute", "Version",  "Begin",      "TypeOf",     "AddressOf", "Len",
+    "LenB",       "Seek",      "Lock",     "Unlock",     "Load",       "Unload",    "Name",
+    "Line",       "Rem",       NULL};
+
 // True when `label` names a type-like container definition (see cbm.h). Single
 // source of truth for the type-resolution / registry / IMPLEMENTS / LSP-type
 // consumers — adding a label here updates them all.
@@ -168,6 +263,352 @@ bool cbm_label_is_type_like(const char *label) {
     return strcmp(label, "Class") == 0 || strcmp(label, "Struct") == 0 ||
            strcmp(label, "Interface") == 0 || strcmp(label, "Enum") == 0 ||
            strcmp(label, "Type") == 0 || strcmp(label, "Trait") == 0;
+}
+
+/* --- Scala companion objects ---
+ *
+ * The answer for every Scala object_definition whose scope has been read: is
+ * there a class, trait or enum of the same name beside it. The table is keyed
+ * by node id (open addressing, power-of-two capacity) and holds one more key
+ * per read scope, so no scope is read twice. Reading a scope walks its children
+ * with a cursor: indexed child access and ts_node_parent both re-walk from the
+ * start, which made a wide scope quadratic. The table lives in `scratch` (or
+ * `arena`) for one file and records the source it was built for: a copy of the
+ * context with another source (extract_defs.c's spliced-source audit) builds a
+ * table of its own instead of answering from another tree's node ids. */
+enum { SCC_EMPTY = 0, SCC_PLAIN = 1, SCC_COMPANION = 2, SCC_SCOPE = 3 };
+enum { SCC_MIN_CAP = 64 };
+
+typedef struct {
+    const void *id;
+    uint8_t kind; /* SCC_*; SCC_EMPTY marks a free slot */
+} scc_slot_t;
+
+typedef struct {
+    const char *source;
+    scc_slot_t *slots;
+    uint32_t cap;
+    uint32_t count;
+    bool root_read;
+} scc_table_t;
+
+/* The class/trait/enum names of one scope while it is read: byte ranges into
+ * the source, len 0 = free slot. */
+typedef struct {
+    uint32_t off;
+    uint32_t len;
+} scc_name_t;
+
+static uint32_t scc_id_hash(const void *id) {
+    uint64_t x = (uint64_t)(uintptr_t)id;
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33;
+    return (uint32_t)x;
+}
+
+static uint32_t scc_bytes_hash(const char *p, uint32_t len) {
+    uint32_t h = 2166136261U;
+    for (uint32_t i = 0; i < len; i++) {
+        h = (h ^ (unsigned char)p[i]) * 16777619U;
+    }
+    return h;
+}
+
+/* The slot holding `id` (an object answer, or with `scope` the read mark), or
+ * the free slot where it would go. */
+static scc_slot_t *scc_find(const scc_table_t *t, const void *id, bool scope) {
+    uint32_t mask = t->cap - 1;
+    for (uint32_t i = scc_id_hash(id) & mask;; i = (i + 1) & mask) {
+        scc_slot_t *s = &t->slots[i];
+        if (s->kind == SCC_EMPTY || (s->id == id && (s->kind == SCC_SCOPE) == scope)) {
+            return s;
+        }
+    }
+}
+
+/* Room for `more` new keys at half load; false on OOM (the table is kept). */
+static bool scc_reserve(scc_table_t *t, CBMArena *a, uint32_t more) {
+    if (t->count > UINT32_MAX / 4 || more > UINT32_MAX / 4 - t->count) {
+        return false;
+    }
+    uint32_t need = (t->count + more) * 2;
+    if (need <= t->cap) {
+        return true;
+    }
+    uint32_t cap = t->cap ? t->cap : SCC_MIN_CAP;
+    while (cap < need) {
+        cap *= 2;
+    }
+    scc_slot_t *slots = cbm_arena_calloc(a, (size_t)cap * sizeof(*slots));
+    if (!slots) {
+        return false;
+    }
+    scc_table_t grown = {.source = t->source, .slots = slots, .cap = cap};
+    for (uint32_t i = 0; i < t->cap; i++) {
+        if (t->slots[i].kind != SCC_EMPTY) {
+            *scc_find(&grown, t->slots[i].id, t->slots[i].kind == SCC_SCOPE) = t->slots[i];
+        }
+    }
+    t->slots = slots;
+    t->cap = cap;
+    return true;
+}
+
+static void scc_put(scc_table_t *t, const void *id, uint8_t kind) {
+    scc_slot_t *s = scc_find(t, id, kind == SCC_SCOPE);
+    if (s->kind == SCC_EMPTY) {
+        t->count++;
+    }
+    s->id = id;
+    s->kind = kind;
+}
+
+static bool scc_is_type_kind(const char *kind) {
+    return strcmp(kind, "class_definition") == 0 || strcmp(kind, "trait_definition") == 0 ||
+           strcmp(kind, "enum_definition") == 0;
+}
+
+/* The name of a definition as a byte range of the source; false when it has
+ * none (or it lies outside the source). */
+static bool scc_name_range(const CBMExtractCtx *ctx, TSNode def, uint32_t *off, uint32_t *len) {
+    TSNode name = ts_node_child_by_field_name(def, TS_FIELD("name"));
+    if (ts_node_is_null(name)) {
+        return false;
+    }
+    uint32_t start = ts_node_start_byte(name);
+    uint32_t end = ts_node_end_byte(name);
+    if (end <= start || ctx->source_len < 0 || end > (uint32_t)ctx->source_len) {
+        return false;
+    }
+    *off = start;
+    *len = end - start;
+    return true;
+}
+
+static scc_name_t *scc_name_find(scc_name_t *names, uint32_t mask, const char *source, uint32_t off,
+                                 uint32_t len) {
+    for (uint32_t i = scc_bytes_hash(source + off, len) & mask;; i = (i + 1) & mask) {
+        scc_name_t *n = &names[i];
+        if (n->len == 0 || (n->len == len && memcmp(source + n->off, source + off, len) == 0)) {
+            return n;
+        }
+    }
+}
+
+/* Read `scope` once: answer each of its object_definition children and mark
+ * the scope read. Three linear cursor passes over the children, the last two
+ * only for a scope that holds an object: count, collect the type names, answer
+ * the objects (a companion may come before or after its type). */
+static void scc_read_scope(CBMExtractCtx *ctx, scc_table_t *t, CBMArena *a, TSNode scope) {
+    if (ts_node_is_null(scope) || (t->cap && scc_find(t, scope.id, true)->kind != SCC_EMPTY)) {
+        return;
+    }
+    uint32_t types = 0;
+    uint32_t objects = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(scope);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            const char *kind = ts_node_type(ts_tree_cursor_current_node(&cur));
+            if (strcmp(kind, "object_definition") == 0) {
+                objects++;
+            } else if (scc_is_type_kind(kind)) {
+                types++;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    if (!scc_reserve(t, a, objects + 1)) {
+        ts_tree_cursor_delete(&cur);
+        return;
+    }
+    scc_name_t *names = NULL;
+    uint32_t mask = 0;
+    if (objects && types && types <= UINT32_MAX / 4) {
+        uint32_t cap = SCC_MIN_CAP;
+        while (cap < types * 2) {
+            cap *= 2;
+        }
+        names = cbm_arena_calloc(a, (size_t)cap * sizeof(*names));
+        mask = cap - 1;
+    }
+    if (names) {
+        ts_tree_cursor_reset(&cur, scope);
+        if (ts_tree_cursor_goto_first_child(&cur)) {
+            do {
+                TSNode kid = ts_tree_cursor_current_node(&cur);
+                uint32_t off = 0;
+                uint32_t len = 0;
+                if (scc_is_type_kind(ts_node_type(kid)) && scc_name_range(ctx, kid, &off, &len)) {
+                    scc_name_t *n = scc_name_find(names, mask, ctx->source, off, len);
+                    n->off = off;
+                    n->len = len;
+                }
+            } while (ts_tree_cursor_goto_next_sibling(&cur));
+        }
+    }
+    if (objects) {
+        ts_tree_cursor_reset(&cur, scope);
+        if (ts_tree_cursor_goto_first_child(&cur)) {
+            do {
+                TSNode kid = ts_tree_cursor_current_node(&cur);
+                if (strcmp(ts_node_type(kid), "object_definition") != 0) {
+                    continue;
+                }
+                uint32_t off = 0;
+                uint32_t len = 0;
+                bool companion = names && scc_name_range(ctx, kid, &off, &len) &&
+                                 scc_name_find(names, mask, ctx->source, off, len)->len != 0;
+                scc_put(t, kid.id, companion ? SCC_COMPANION : SCC_PLAIN);
+            } while (ts_tree_cursor_goto_next_sibling(&cur));
+        }
+    }
+    ts_tree_cursor_delete(&cur);
+    scc_put(t, scope.id, SCC_SCOPE);
+}
+
+/* This context's table, built for its own source; NULL without an arena. */
+static scc_table_t *scc_table(CBMExtractCtx *ctx, CBMArena **arena) {
+    CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+    if (!a || !ctx->source) {
+        return NULL;
+    }
+    *arena = a;
+    scc_table_t *t = (scc_table_t *)ctx->scala_companions;
+    if (t && t->source == ctx->source) {
+        return t;
+    }
+    t = cbm_arena_calloc(a, sizeof(*t));
+    if (!t) {
+        return NULL;
+    }
+    t->source = ctx->source;
+    ctx->scala_companions = t;
+    return t;
+}
+
+void cbm_scala_prime_scope(CBMExtractCtx *ctx, TSNode scope) {
+    CBMArena *a = NULL;
+    scc_table_t *t = ctx && ctx->language == CBM_LANG_SCALA ? scc_table(ctx, &a) : NULL;
+    if (t) {
+        scc_read_scope(ctx, t, a, scope);
+    }
+}
+
+/* The answer recorded for `node`: SCC_EMPTY until its scope has been read. */
+static uint8_t scc_answer(const scc_table_t *t, TSNode node) {
+    return t->cap ? scc_find(t, node.id, false)->kind : SCC_EMPTY;
+}
+
+bool cbm_scala_is_companion_object(CBMExtractCtx *ctx, TSNode node, TSNode scope) {
+    if (!ctx || ctx->language != CBM_LANG_SCALA || ts_node_is_null(node) ||
+        strcmp(ts_node_type(node), "object_definition") != 0) {
+        return false;
+    }
+    CBMArena *a = NULL;
+    scc_table_t *t = scc_table(ctx, &a);
+    if (!t) {
+        return false;
+    }
+    uint8_t kind = scc_answer(t, node);
+    if (kind == SCC_EMPTY && !t->root_read) {
+        t->root_read = true;
+        scc_read_scope(ctx, t, a, ctx->root);
+        kind = scc_answer(t, node);
+    }
+    if (kind == SCC_EMPTY && !ts_node_is_null(scope)) {
+        scc_read_scope(ctx, t, a, scope);
+        kind = scc_answer(t, node);
+    }
+    if (kind == SCC_EMPTY) {
+        /* An object in a scope nobody read ahead (a block, a package body):
+         * one parent step, and that whole scope is answered with it. */
+        scc_read_scope(ctx, t, a, ts_node_parent(node));
+        kind = scc_answer(t, node);
+    }
+    return kind == SCC_COMPANION;
+}
+
+int cbm_csharp_type_arity(TSNode node) {
+    TSNode tps = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+    if (ts_node_is_null(tps)) {
+        tps = cbm_find_child_by_kind(node, "type_parameter_list");
+    }
+    int arity = 0;
+    uint32_t tpc = ts_node_is_null(tps) ? 0 : ts_node_named_child_count(tps);
+    for (uint32_t t = 0; t < tpc; t++) {
+        arity += strcmp(ts_node_type(ts_node_named_child(tps, t)), "type_parameter") == 0;
+    }
+    return arity;
+}
+
+size_t cbm_csharp_plain_base_len(const char *base) {
+    const char *tick = base ? strrchr(base, '`') : NULL;
+    if (!tick || tick == base) {
+        return 0;
+    }
+    const char *digits = tick + SKIP_ONE;
+    size_t n = strspn(digits, "0123456789");
+    return n > 0 && digits[n] == '\0' ? (size_t)(tick - base) : 0;
+}
+
+/* The type arguments `<...>` opening at `lt`: their count (the first, then one
+ * per top-level comma) into *arity; returns the character after the matching `>`, or the end of
+ * the text when it is unbalanced. */
+static const char *csharp_skip_type_args(const char *lt, int *arity) {
+    int depth = 0;
+    *arity = 0;
+    for (const char *p = lt; *p; p++) {
+        if (*p == '<' || *p == '(' || *p == '[') {
+            *arity += depth == 0; /* the opening `<`: the first argument */
+            depth++;
+        } else if (*p == '>' || *p == ')' || *p == ']') {
+            if (--depth == 0) {
+                return p + SKIP_ONE;
+            }
+        } else if (*p == ',' && depth == SKIP_ONE) {
+            (*arity)++;
+        }
+    }
+    return lt + strlen(lt);
+}
+
+const char *cbm_csharp_arity_name(CBMArena *a, const char *text) {
+    if (!text || !strchr(text, '<')) {
+        return text;
+    }
+    /* A closed `<T>` (3 characters) becomes "`1" (2), so the result is never
+     * longer; an unclosed trailing `<` could be, and gives NULL below. */
+    size_t cap = strlen(text) + SKIP_ONE;
+    char *out = (char *)cbm_arena_alloc(a, cap);
+    if (!out) {
+        return NULL;
+    }
+    size_t w = 0;
+    for (const char *p = text; *p;) {
+        if (*p != '<') {
+            out[w++] = *p++;
+            continue;
+        }
+        int arity = 0;
+        p = csharp_skip_type_args(p, &arity);
+        int n = snprintf(out + w, cap - w, "`%d", arity);
+        if (n < 0 || (size_t)n >= cap - w) {
+            return NULL;
+        }
+        w += (size_t)n;
+    }
+    out[w] = '\0';
+    return out;
+}
+
+const char *cbm_scala_object_qn(CBMExtractCtx *ctx, TSNode node, TSNode scope,
+                                const char *plain_qn) {
+    if (!ctx || ctx->language != CBM_LANG_SCALA || !plain_qn ||
+        !cbm_scala_is_companion_object(ctx, node, scope)) {
+        return plain_qn;
+    }
+    const char *qn = cbm_arena_sprintf(ctx->arena, "%s" CBM_SCALA_OBJECT_QN_SUFFIX, plain_qn);
+    return qn ? qn : plain_qn;
 }
 
 // True when `label` names a data relation: SQL CREATE TABLE / CREATE VIEW, and
@@ -298,6 +739,19 @@ bool cbm_is_keyword(const char *name, CBMLanguage lang) {
     case CBM_LANG_PUPPET:
         keywords = puppet_keywords;
         break;
+    case CBM_LANG_VB6:
+        keywords = vb6_keywords;
+        break;
+    case CBM_LANG_SWIFT:
+        /* `init` and `deinit` are Swift keywords. A reference to one
+         * (`.init(...)`, `Foo.init`) names an initializer of a type the bare
+         * name does not carry, so resolving it by name can only guess among
+         * every type's initializer (#2379). Otherwise the generic set. */
+        if (strcmp(name, "init") == 0 || strcmp(name, "deinit") == 0) {
+            return true;
+        }
+        keywords = generic_keywords;
+        break;
     default:
         keywords = generic_keywords;
         break;
@@ -390,22 +844,117 @@ static void strip_ext(const char *base, char *buf, size_t buflen) {
     }
 }
 
+static bool is_ascii_lower_char(char c) {
+    return c >= 'a' && c <= 'z';
+}
+
+const char *cbm_find_jvm_source_set(const char *path, size_t dir_end, const char *seg,
+                                    size_t seg_len) {
+    if (!path || dir_end < seg_len) {
+        return NULL;
+    }
+    const char *match = NULL;
+    for (size_t i = 0; i <= dir_end - seg_len; i++) {
+        if ((i == 0 || path[i - SKIP_ONE] == '/') && memcmp(path + i, seg, seg_len) == 0) {
+            match = path + i;
+        }
+    }
+    return match;
+}
+
+bool cbm_path_in_test_dir(const char *path, size_t dir_end) {
+    if (!path || dir_end == 0) {
+        return false;
+    }
+    size_t scan_end = dir_end;
+    const char *base = path + dir_end;
+    if (has_suffix(base, ".java") || has_suffix(base, ".kt")) {
+        const char *main_ss =
+            cbm_find_jvm_source_set(path, dir_end, "src/main/", SLEN("src/main/"));
+        if (main_ss) {
+            const char *test_ss =
+                cbm_find_jvm_source_set(path, dir_end, "src/test/", SLEN("src/test/"));
+            const char *it_ss = cbm_find_jvm_source_set(path, dir_end, "src/integrationTest/",
+                                                        SLEN("src/integrationTest/"));
+            bool has_later_test_ss = (test_ss && test_ss > main_ss) || (it_ss && it_ss > main_ss);
+            if (!has_later_test_ss) {
+                scan_end = (size_t)(main_ss - path);
+            }
+        }
+    }
+    if (scan_end == 0) {
+        return false;
+    }
+    if (cbm_memmem(path, scan_end, "__tests__/", SLEN("__tests__/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "tests/", SLEN("tests/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "test/", SLEN("test/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "spec/", SLEN("spec/")) != NULL) {
+        return true;
+    }
+    return cbm_find_jvm_source_set(path, scan_end, "src/integrationTest/",
+                                   SLEN("src/integrationTest/")) != NULL;
+}
+
+bool cbm_jvm_match_test_filename(const char *base, size_t base_len, bool allow_spec,
+                                 size_t *out_stem_len, const char **out_ext, size_t *out_ext_len) {
+    if (!base) {
+        return false;
+    }
+    const char *ext = NULL;
+    size_t ext_len = 0;
+    if (base_len >= SLEN(".kt") && memcmp(base + base_len - SLEN(".kt"), ".kt", SLEN(".kt")) == 0) {
+        ext = ".kt";
+        ext_len = SLEN(".kt");
+    } else if (base_len >= SLEN(".java") &&
+               memcmp(base + base_len - SLEN(".java"), ".java", SLEN(".java")) == 0) {
+        ext = ".java";
+        ext_len = SLEN(".java");
+    } else {
+        return false;
+    }
+
+    size_t noext_len = base_len - ext_len;
+    size_t stem_len = 0;
+    if (noext_len > SLEN("Tests") &&
+        memcmp(base + noext_len - SLEN("Tests"), "Tests", SLEN("Tests")) == 0) {
+        stem_len = noext_len - SLEN("Tests");
+    } else if (noext_len > SLEN("Test") &&
+               memcmp(base + noext_len - SLEN("Test"), "Test", SLEN("Test")) == 0) {
+        stem_len = noext_len - SLEN("Test");
+    } else if (allow_spec && noext_len > SLEN("Spec") &&
+               memcmp(base + noext_len - SLEN("Spec"), "Spec", SLEN("Spec")) == 0) {
+        stem_len = noext_len - SLEN("Spec");
+    } else if (noext_len > SLEN("IT") &&
+               memcmp(base + noext_len - SLEN("IT"), "IT", SLEN("IT")) == 0 &&
+               is_ascii_lower_char(base[noext_len - SLEN("IT") - SKIP_ONE])) {
+        stem_len = noext_len - SLEN("IT");
+    } else {
+        return false;
+    }
+
+    if (out_stem_len) {
+        *out_stem_len = stem_len;
+    }
+    if (out_ext) {
+        *out_ext = ext;
+    }
+    if (out_ext_len) {
+        *out_ext_len = ext_len;
+    }
+    return true;
+}
+
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     if (!rel_path) {
         return false;
     }
     const char *base = path_basename(rel_path);
+    size_t dir_end = (size_t)(base - rel_path);
 
-    /* Directory-based, language-agnostic: a file under a conventional test
-     * directory is a test file regardless of its own basename (e.g.
-     * tests/helpers/fixtures.c, which no per-language suffix/prefix rule
-     * below would otherwise catch). Mirrors the directory set cbm_is_test_path
-     * (src/pipeline/pass_tests.c) already uses for TESTS-edge detection, so
-     * the extraction-time is_test_file flag agrees with it (#1294). */
-    if (strstr(rel_path, "__tests__/") || strstr(rel_path, "/tests/") ||
-        strstr(rel_path, "/test/") || strstr(rel_path, "/spec/") ||
-        has_prefix(rel_path, "tests/") || has_prefix(rel_path, "test/") ||
-        has_prefix(rel_path, "spec/") || has_prefix(rel_path, "__tests__/")) {
+    /* Directory-based, language-agnostic: shared with cbm_is_test_path
+     * (src/pipeline/pass_tests.c) so the extraction-time is_test_file flag
+     * agrees with TESTS-edge detection (#1294, #1556). */
+    if (cbm_path_in_test_dir(rel_path, dir_end)) {
         return true;
     }
 
@@ -426,11 +975,9 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     }
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
+        return cbm_jvm_match_test_filename(base, strlen(base), false, NULL, NULL, NULL);
     case CBM_LANG_SCALA:
-        return has_suffix(base, "Test.java") || has_suffix(base, "Tests.java") ||
-               has_suffix(base, "Spec.java") || has_suffix(base, "Test.kt") ||
-               has_suffix(base, "Spec.kt") || has_suffix(base, "Test.scala") ||
-               has_suffix(base, "Spec.scala");
+        return has_suffix(base, "Test.scala") || has_suffix(base, "Spec.scala");
     case CBM_LANG_RUST:
         // Rust tests are typically mod tests inside the file, but test files too
         return has_suffix(base, "_test.rs") || has_prefix(base, "test_");
@@ -441,6 +988,8 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
         return has_suffix(base, "Test.php");
     case CBM_LANG_CSHARP:
         return has_suffix(base, "Tests.cs") || has_suffix(base, "Test.cs");
+    case CBM_LANG_VISUALBASIC:
+        return has_suffix(base, "Tests.vb") || has_suffix(base, "Test.vb");
     case CBM_LANG_CPP:
     case CBM_LANG_C:
         return has_suffix(base, "_test.c") || has_suffix(base, "_test.cc") ||
@@ -464,6 +1013,31 @@ TSNode cbm_find_child_by_kind(TSNode parent, const char *kind) {
     }
     TSNode null_node = {0};
     return null_node;
+}
+
+TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node) {
+    if (lang != CBM_LANG_DART || strcmp(ts_node_type(node), "mixin_declaration") != 0) {
+        return (TSNode){0};
+    }
+    return cbm_find_child_by_kind(node, "identifier");
+}
+
+bool cbm_objectscript_is_instance_call(TSNode node) {
+    const char *kind = ts_node_type(node);
+    if (strcmp(kind, "method_call") == 0) {
+        return true;
+    }
+    if (strcmp(kind, "do_parameter") != 0 && strcmp(kind, "job_argument") != 0) {
+        return false;
+    }
+    return !ts_node_is_null(cbm_find_child_by_kind(node, "oref_method"));
+}
+
+bool cbm_is_call_site(CBMLanguage lang, TSNode node, const char **call_types) {
+    if (cbm_kind_in_set(node, call_types)) {
+        return true;
+    }
+    return lang == CBM_LANG_OBJECTSCRIPT_UDL && cbm_objectscript_is_instance_call(node);
 }
 
 int cbm_find_children_by_kind(TSNode parent, const char *kind, TSNode *out, int max) {
@@ -597,7 +1171,19 @@ bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind) {
     if (lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX || lang == CBM_LANG_ARKTS) {
         return strcmp(kind, "internal_module") == 0;
     }
+    /* OCaml: `module M = struct ... end` is a module_definition holding one
+     * module_binding per `and`-joined module; each binding names its scope. */
+    if (lang == CBM_LANG_OCAML) {
+        return strcmp(kind, "module_binding") == 0;
+    }
     return false;
+}
+
+TSNode cbm_ocaml_module_binding_name(CBMLanguage lang, TSNode node) {
+    if (lang != CBM_LANG_OCAML || strcmp(ts_node_type(node), "module_binding") != 0) {
+        return (TSNode){0};
+    }
+    return cbm_find_child_by_kind(node, "module_name");
 }
 
 /* Free the calling thread's node-type bitset cache (the calloc'd `bits` arrays
@@ -630,10 +1216,52 @@ bool cbm_has_ancestor_kind(TSNode node, const char *kind, int max_depth) {
     return false;
 }
 
-// Recursive branching count
-#define BRANCHING_STACK_CAP 4096
+bool cbm_walk_stack_reserve(void **items, int *cap, int need, size_t elem_size,
+                            const void *inline_buf, const char *walker) {
+    if (need <= *cap) {
+        return true;
+    }
+    size_t new_cap = (size_t)*cap;
+    while (new_cap < (size_t)need) {
+        new_cap *= 2;
+    }
+    void *grown = NULL;
+    if (new_cap <= (size_t)INT_MAX && new_cap <= SIZE_MAX / elem_size) {
+        if (*items == inline_buf) {
+            grown = cbm_alloc(CBM_MEM_CLASS_EXTRACT, new_cap * elem_size);
+            if (grown) {
+                memcpy(grown, inline_buf, (size_t)*cap * elem_size);
+            }
+        } else {
+            grown = cbm_realloc(CBM_MEM_CLASS_EXTRACT, *items, new_cap * elem_size);
+        }
+    }
+    if (!grown) {
+        char pending[24];
+        snprintf(pending, sizeof(pending), "%d", need);
+        cbm_log_error("extract.walk_stack_alloc_failed", "walker", walker, "pending", pending);
+        return false;
+    }
+    *items = grown;
+    *cap = (int)new_cap;
+    return true;
+}
+
+void cbm_walk_stack_release(void *items, const void *inline_buf) {
+    if (items != inline_buf) {
+        cbm_free(CBM_MEM_CLASS_EXTRACT, items);
+    }
+}
+
+// On-stack first chunk of the walker stacks. Normal functions never leave it;
+// only a pending set this large (a very wide or deep body) spills to the heap.
+enum { WALK_STACK_INLINE = 512 };
+
+// Iterative branching count (pre-order; no cap on the pending set).
 static int count_branching_iter(TSNode root, const char **types) {
-    TSNode stack[BRANCHING_STACK_CAP];
+    TSNode inline_stack[WALK_STACK_INLINE];
+    TSNode *stack = inline_stack;
+    int cap = WALK_STACK_INLINE;
     int top = 0;
     int count = 0;
     stack[top++] = root;
@@ -647,10 +1275,16 @@ static int count_branching_iter(TSNode root, const char **types) {
             }
         }
         uint32_t n = ts_node_child_count(node);
-        for (int i = (int)n - SKIP_ONE; i >= 0 && top < BRANCHING_STACK_CAP; i--) {
+        if (!cbm_walk_stack_reserve((void **)&stack, &cap, top + (int)n, sizeof(TSNode),
+                                    inline_stack, "count_branching")) {
+            count = CBM_WALK_METRIC_UNAVAILABLE;
+            break;
+        }
+        for (int i = (int)n - SKIP_ONE; i >= 0; i--) {
             stack[top++] = ts_node_child(node, (uint32_t)i);
         }
     }
+    cbm_walk_stack_release(stack, inline_stack);
     return count;
 }
 
@@ -723,7 +1357,9 @@ void cbm_compute_complexity(TSNode node, const char **branching_types, cbm_compl
         int ldepth;
         int adepth;
     };
-    struct cx_frame stack[BRANCHING_STACK_CAP];
+    struct cx_frame inline_stack[WALK_STACK_INLINE];
+    struct cx_frame *stack = inline_stack;
+    int cap = WALK_STACK_INLINE;
     int top = 0;
     stack[top].node = node;
     stack[top].bdepth = 0;
@@ -770,7 +1406,16 @@ void cbm_compute_complexity(TSNode node, const char **branching_types, cbm_compl
             child_l = d;
         }
         uint32_t n = ts_node_child_count(f.node);
-        for (int i = (int)n - SKIP_ONE; i >= 0 && top < BRANCHING_STACK_CAP; i--) {
+        if (!cbm_walk_stack_reserve((void **)&stack, &cap, top + (int)n, sizeof(struct cx_frame),
+                                    inline_stack, "compute_complexity")) {
+            out->cyclomatic = CBM_WALK_METRIC_UNAVAILABLE;
+            out->cognitive = CBM_WALK_METRIC_UNAVAILABLE;
+            out->loop_count = CBM_WALK_METRIC_UNAVAILABLE;
+            out->loop_depth = CBM_WALK_METRIC_UNAVAILABLE;
+            out->max_access_depth = CBM_WALK_METRIC_UNAVAILABLE;
+            break;
+        }
+        for (int i = (int)n - SKIP_ONE; i >= 0; i--) {
             stack[top].node = ts_node_child(f.node, (uint32_t)i);
             stack[top].bdepth = child_b;
             stack[top].ldepth = child_l;
@@ -778,6 +1423,7 @@ void cbm_compute_complexity(TSNode node, const char **branching_types, cbm_compl
             top++;
         }
     }
+    cbm_walk_stack_release(stack, inline_stack);
 }
 
 // --- Enclosing function detection ---
@@ -801,7 +1447,8 @@ static const char *func_kinds_ocaml[] = {"value_definition", "let_binding", NULL
 static const char *func_kinds_zig[] = {"function_declaration", "test_declaration", NULL};
 static const char *func_kinds_bash[] = {"function_definition", NULL};
 static const char *func_kinds_erlang[] = {"function_clause", NULL};
-static const char *func_kinds_csharp[] = {"method_declaration", "constructor_declaration", NULL};
+static const char *func_kinds_csharp[] = {"method_declaration", "constructor_declaration",
+                                          "operator_declaration", NULL};
 static const char *func_kinds_matlab[] = {"function_definition", NULL};
 static const char *func_kinds_lean[] = {"def", "theorem", "instance", "abbrev", NULL};
 static const char *func_kinds_form[] = {"procedure_definition", NULL};
@@ -915,6 +1562,12 @@ static bool is_c_terminal_name(const char *dk) {
 static TSNode resolve_qualified_name(TSNode decl) {
     static const char *name_kinds[] = {"operator_name", "operator_cast",    "destructor_name",
                                        "identifier",    "field_identifier", NULL};
+    for (TSNode inner = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+         !ts_node_is_null(inner) && (strcmp(ts_node_type(inner), "qualified_identifier") == 0 ||
+                                     strcmp(ts_node_type(inner), "scoped_identifier") == 0);
+         inner = ts_node_child_by_field_name(decl, TS_FIELD("name"))) {
+        decl = inner;
+    }
     for (const char **k = name_kinds; *k; k++) {
         TSNode found = cbm_find_child_by_kind(decl, *k);
         if (!ts_node_is_null(found)) {
@@ -925,17 +1578,152 @@ static TSNode resolve_qualified_name(TSNode decl) {
     return null_node;
 }
 
+bool cbm_c_qualifier_is_recovered(TSNode qid) {
+    if (ts_node_is_null(qid)) {
+        return false;
+    }
+    uint32_t nc = ts_node_child_count(qid);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_child(qid, i);
+        if (!ts_node_is_named(c) && strcmp(ts_node_type(c), "::") == 0) {
+            return ts_node_is_missing(c);
+        }
+    }
+    return false;
+}
+
+/* A function DEFINITION's parameter list: empty, `(void)`, or every parameter
+ * named (variadic `...` allowed). A function-like macro invocation that only
+ * looks like a declarator — `TEST_BEGIN(test_name)`, whose one "parameter" is
+ * an untyped identifier read as a type — fails this, so its macro name is never
+ * mistaken for the defined function's name. */
+static bool c_params_name_every_parameter(TSNode params) {
+    enum { MAX_PARAMS_CHECKED = 64 }; /* indexed child access: keep it small */
+    uint32_t nc = ts_node_named_child_count(params);
+    if (nc > MAX_PARAMS_CHECKED) {
+        return false;
+    }
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode p = ts_node_named_child(params, i);
+        const char *pk = ts_node_type(p);
+        if (strcmp(pk, "comment") == 0 || strcmp(pk, "variadic_parameter") == 0) {
+            continue;
+        }
+        if (!ts_node_is_null(ts_node_child_by_field_name(p, TS_FIELD("declarator")))) {
+            continue;
+        }
+        /* `(void)`: the one parameter is an unnamed primitive type. */
+        TSNode type = ts_node_child_by_field_name(p, TS_FIELD("type"));
+        if (nc != 1 || ts_node_is_null(type) || strcmp(ts_node_type(type), "primitive_type") != 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+TSNode cbm_c_recovered_func_name(TSNode func_declarator) {
+    TSNode null_node = {0};
+    if (ts_node_is_null(func_declarator) ||
+        strcmp(ts_node_type(func_declarator), "function_declarator") != 0) {
+        return null_node;
+    }
+    TSNode params = ts_node_child_by_field_name(func_declarator, TS_FIELD("parameters"));
+    if (ts_node_is_null(params) || !c_params_name_every_parameter(params)) {
+        return null_node;
+    }
+    TSNode err = ts_node_prev_sibling(params);
+    if (ts_node_is_null(err) || strcmp(ts_node_type(err), "ERROR") != 0) {
+        return null_node;
+    }
+    /* Only the macro-prefix shape: the ERROR holds nothing but bare identifiers
+     * (the real name, possibly after further attribute macros). Any other token
+     * means the region is not a declaration this rule can vouch for. */
+    enum { MAX_PREFIX_TOKENS = 4 };
+    uint32_t nc = ts_node_child_count(err);
+    if (nc == 0 || nc > MAX_PREFIX_TOKENS) {
+        return null_node;
+    }
+    TSNode last = null_node;
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_child(err, i);
+        const char *ck = ts_node_type(c);
+        if (strcmp(ck, "identifier") != 0 && strcmp(ck, "type_identifier") != 0) {
+            return null_node;
+        }
+        last = c;
+    }
+    return last;
+}
+
+// Macro-wrapped definition name — see the header for the full rationale (#946).
+TSNode cbm_c_macro_wrapped_name_node(TSNode decl) {
+    TSNode null_node = {0};
+    if (ts_node_is_null(decl) || strcmp(ts_node_type(decl), "function_declarator") != 0) {
+        return null_node;
+    }
+    TSNode macro = ts_node_child_by_field_name(decl, TS_FIELD("declarator"));
+    if (ts_node_is_null(macro) || strcmp(ts_node_type(macro), "function_declarator") != 0) {
+        return null_node;
+    }
+    // The macro itself is a plain or class-qualified name: FNAME / Cls::__API_HOOK.
+    TSNode macro_name = ts_node_child_by_field_name(macro, TS_FIELD("declarator"));
+    const char *mk = ts_node_is_null(macro_name) ? "" : ts_node_type(macro_name);
+    if (strcmp(mk, "identifier") != 0 && strcmp(mk, "qualified_identifier") != 0) {
+        return null_node;
+    }
+    // Exactly one argument, and that argument is a bare name: the grammar reads
+    // it as a parameter whose type is the name, with no declarator or qualifier.
+    // A multi-argument wrapper does not say which argument names the function.
+    TSNode args = ts_node_child_by_field_name(macro, TS_FIELD("parameters"));
+    if (ts_node_is_null(args) || ts_node_named_child_count(args) != SKIP_ONE) {
+        return null_node;
+    }
+    TSNode arg = ts_node_named_child(args, 0);
+    if (strcmp(ts_node_type(arg), "parameter_declaration") != 0 ||
+        ts_node_named_child_count(arg) != SKIP_ONE) {
+        return null_node;
+    }
+    TSNode name = ts_node_child_by_field_name(arg, TS_FIELD("type"));
+    const char *nk = ts_node_is_null(name) ? "" : ts_node_type(name);
+    if (strcmp(nk, "type_identifier") != 0 && strcmp(nk, "identifier") != 0) {
+        return null_node;
+    }
+    return name;
+}
+
 // Resolve function name from C/C++/CUDA/GLSL declarator chain. Shared canonical
 // implementation — see the header for the full rationale (#438).
 TSNode cbm_resolve_c_declarator_name_node(TSNode func_node) {
     TSNode decl = ts_node_child_by_field_name(func_node, TS_FIELD("declarator"));
+    /* Set once a recovered `RetT::name` qualifier was stepped through: on that
+     * path the C++ grammar names the function with a type_identifier. */
+    bool recovered = false;
     for (int depth = 0; depth < CBM_DECLARATOR_DEPTH_LIMIT && !ts_node_is_null(decl); depth++) {
         const char *dk = ts_node_type(decl);
-        if (is_c_terminal_name(dk)) {
+        if (is_c_terminal_name(dk) || (recovered && strcmp(dk, "type_identifier") == 0)) {
             return decl;
         }
+        if (strcmp(dk, "function_declarator") == 0) {
+            TSNode real = cbm_c_recovered_func_name(decl);
+            if (!ts_node_is_null(real)) {
+                return real;
+            }
+        }
         if (strcmp(dk, "qualified_identifier") == 0 || strcmp(dk, "scoped_identifier") == 0) {
+            if (cbm_c_qualifier_is_recovered(decl)) {
+                /* `API RetT name(...)`: the "scope" is the return type, the name
+                 * side carries the real declarator chain. */
+                decl = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+                recovered = true;
+                continue;
+            }
             return resolve_qualified_name(decl);
+        }
+        /* #946: `FNAME(first)(void)` names the def `first`, not `FNAME` — every
+         * definition wrapped by the same macro otherwise shares one QN. */
+        TSNode wrapped = cbm_c_macro_wrapped_name_node(decl);
+        if (!ts_node_is_null(wrapped)) {
+            return wrapped;
         }
         TSNode inner = ts_node_child_by_field_name(decl, TS_FIELD("declarator"));
         if (ts_node_is_null(inner) && ts_node_named_child_count(decl) > 0) {
@@ -950,6 +1738,36 @@ TSNode cbm_resolve_c_declarator_name_node(TSNode func_node) {
     return null_node;
 }
 
+/* The C-declarator grammars: same set resolve_func_name_c_family routes through
+ * cbm_resolve_c_declarator_name_node. */
+static bool c_declarator_lang(CBMLanguage lang) {
+    return lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA ||
+           lang == CBM_LANG_GLSL || lang == CBM_LANG_HLSL || lang == CBM_LANG_ISPC ||
+           lang == CBM_LANG_SLANG || lang == CBM_LANG_OBJC;
+}
+
+bool cbm_c_reserved_func_name(const char *name) {
+    /* Statement/operator keywords: error recovery over preprocessor-split code
+     * reads `else if (a) (b) {` as a definition `else if(...) {...}`. */
+    static const char *const kw[] = {"if",       "else", "for",     "while",   "do",
+                                     "switch",   "case", "default", "return",  "break",
+                                     "continue", "goto", "sizeof",  "typedef", NULL};
+    if (!name) {
+        return false;
+    }
+    for (const char *const *k = kw; *k; k++) {
+        if (strcmp(name, *k) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_is_c_preprocessor_lang(CBMLanguage lang) {
+    return lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA ||
+           lang == CBM_LANG_GLSL || lang == CBM_LANG_OBJC || lang == CBM_LANG_ISPC;
+}
+
 // Convert a resolved function/method name node to its name string. Most nodes
 // map directly to their text, but a C++ conversion-operator's `operator_cast`
 // node spans the full "operator bool() const" — this grammar folds the parameter
@@ -959,7 +1777,26 @@ TSNode cbm_resolve_c_declarator_name_node(TSNode func_node) {
 // const", and a member lookup for "operator bool" (the implicit call in
 // `if (obj)`) misses.
 char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source, CBMLanguage lang) {
+    if (lang == CBM_LANG_SWIFT) {
+        const char *kind = ts_node_type(name_node);
+        if (strcmp(kind, "init_declaration") == 0) {
+            return cbm_arena_strdup(a, "init");
+        }
+        if (strcmp(kind, "deinit_declaration") == 0) {
+            return cbm_arena_strdup(a, "deinit");
+        }
+    }
+
     char *text = cbm_node_text(a, name_node, source);
+    if (text && lang == CBM_LANG_VB6) {
+        cbm_vb6_strip_type_suffix(text); /* `Function GetText$()` is GetText */
+    }
+    /* A C keyword is never a function name: the definition is an error-recovery
+     * artifact. No name means no def and no call scope (calls inside fall back
+     * to the enclosing scope), the same as any unnamed definition. */
+    if (text && c_declarator_lang(lang) && cbm_c_reserved_func_name(text)) {
+        return NULL;
+    }
     if (text && strcmp(ts_node_type(name_node), "operator_cast") == 0) {
         char *paren = strchr(text, '(');
         if (paren) {
@@ -968,6 +1805,13 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
             }
             *paren = '\0';
         }
+    }
+    /* C# `operator +` is named by its token alone, an anonymous node; any other C# name
+     * is a named node. Spelled like C++'s `operator+` and `operator bool`, here so the
+     * def name and the call-scope QN cannot disagree. */
+    if (text && lang == CBM_LANG_CSHARP && !ts_node_is_named(name_node)) {
+        bool word = text[0] >= 'a' && text[0] <= 'z'; /* operator true, operator false */
+        return cbm_arena_sprintf(a, "operator%s%s", word ? " " : "", text);
     }
     /* Nix quoted attrpath segment: `"kebab-case" = a: a;` and `services."my.svc" = …`
      * are ordinary names that merely need quoting in source. The node text carries
@@ -979,6 +1823,14 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
     if (text && lang == CBM_LANG_NIX) {
         cbm_nix_strip_attr_quotes(text);
     }
+    /* Haskell infix-form operator definition: `a <+> b = …` resolves to the bare
+     * `operator` node `<+>`, while the prefix form `(<+>) a b = …` is named by its
+     * `prefix_id` text `(<+>)`. Parenthesise here, not in the resolver, so both
+     * forms mint the same name and the def name and the call-scope QN, which both
+     * route through this function, cannot disagree (#2440). */
+    if (text && lang == CBM_LANG_HASKELL && strcmp(ts_node_type(name_node), "operator") == 0) {
+        return cbm_arena_sprintf(a, "(%s)", text);
+    }
     return text;
 }
 
@@ -989,10 +1841,6 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
  * (call-scope) extractors so both compute the same QN — if they disagree, a CALLS
  * edge names a source node that does not exist and is dropped at write, which is
  * precisely how the function-header bug manifested. */
-
-/* Bound on the interpolation scan below. An attrpath segment is an identifier or a
- * string, so its subtree is shallow; this only has to stop a pathological input. */
-enum { NIX_ATTR_SCAN_MAX = 32 };
 
 /* Strip one matching pair of surrounding double quotes, in place. */
 void cbm_nix_strip_attr_quotes(char *text) {
@@ -1007,26 +1855,37 @@ void cbm_nix_strip_attr_quotes(char *text) {
 }
 
 /* True when a segment contains a `${...}` interpolation, and therefore has no
- * statically knowable name. Iterative and bounded — the lint forbids unlisted
- * recursion, and an attrpath segment is shallow by construction. */
+ * statically knowable name. Iterative pre-order cursor walk: no pending-node
+ * stack, so a long quoted segment never hides its interpolation (#2388), and the
+ * lint forbids unlisted recursion. */
 bool cbm_nix_attr_is_interpolated(TSNode attr) {
     if (ts_node_is_null(attr)) {
         return false;
     }
-    TSNode stack[NIX_ATTR_SCAN_MAX];
-    int top = 0;
-    stack[top++] = attr;
-    while (top > 0) {
-        TSNode cur = stack[--top];
-        if (strcmp(ts_node_type(cur), "interpolation") == 0) {
-            return true;
+    TSTreeCursor cursor = ts_tree_cursor_new(attr);
+    bool found = false;
+    for (;;) {
+        TSNode cur = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(cur) && strcmp(ts_node_type(cur), "interpolation") == 0) {
+            found = true;
+            break;
         }
-        uint32_t n = ts_node_named_child_count(cur);
-        for (uint32_t i = 0; i < n && top < NIX_ATTR_SCAN_MAX; i++) {
-            stack[top++] = ts_node_named_child(cur, i);
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            continue;
+        }
+        bool done = false;
+        while (!ts_tree_cursor_goto_next_sibling(&cursor)) {
+            if (!ts_tree_cursor_goto_parent(&cursor)) {
+                done = true;
+                break;
+            }
+        }
+        if (done) {
+            break;
         }
     }
-    return false;
+    ts_tree_cursor_delete(&cursor);
+    return found;
 }
 
 /* The leaf segment of an attrpath — the name. `attr` is a FIELD in this grammar,
@@ -1140,6 +1999,93 @@ const char *cbm_nix_qn_name(CBMArena *a, TSNode func_node, const char *source, c
     return scope ? cbm_arena_sprintf(a, "%s.%s", scope, name) : name;
 }
 
+/* ── Elixir def-head guards ─────────────────────────────────── */
+
+/* The guard sits on the head, not beside it: `def name(args) when guard` parses
+ * as a single `when` binary_operator whose left operand is `name(args)`. The
+ * operator field is an exact anonymous token, so the check is the token type
+ * rather than the node kind — `def a + b` is a binary_operator head too, and
+ * unwrapping it would name the function after its left parameter. */
+bool cbm_elixir_is_when_guard(TSNode node) {
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "binary_operator") != 0) {
+        return false;
+    }
+    TSNode op = ts_node_child_by_field_name(node, TS_FIELD("operator"));
+    return !ts_node_is_null(op) && strcmp(ts_node_type(op), "when") == 0;
+}
+
+/* One `when` level off a def's first argument, or the node unchanged.
+ *
+ * There is deliberately no named-child fallback for a missing `left`. An infix
+ * operator cannot reduce without a left operand, so tree-sitter-elixir never
+ * builds a `when` binary_operator that lacks one: measured over every guarded
+ * shape in the suite plus a corpus of truncated heads (`def when true`,
+ * `def f(x) when`, `def f(x) when when is_x(x)`, `def when() when when`),
+ * `left` was present on all 66 unwraps, ERROR-recovered parses included, and
+ * every one had the left operand as named child 0. Where the left operand was
+ * genuinely absent the grammar produced no `when` operator at all -- it read
+ * `when` as the head identifier -- so the unwrap is never entered. A
+ * named-child fallback would therefore be dead on a well-formed tree and, on
+ * the hypothetical malformed one, would hand back named child 0 without
+ * knowing it is the left operand rather than the guard expression: naming the
+ * function after its own guard. Returning the node unchanged degrades to the
+ * pre-guard behaviour instead, which is the safe direction. */
+static TSNode elixir_unwrap_one_guard(TSNode first_arg) {
+    if (!cbm_elixir_is_when_guard(first_arg)) {
+        return first_arg;
+    }
+    TSNode lhs = ts_node_child_by_field_name(first_arg, TS_FIELD("left"));
+    return ts_node_is_null(lhs) ? first_arg : lhs;
+}
+
+/* The head under every guard a def's first argument carries, or first_arg
+ * unchanged when it carries none. Elixir admits more than one guard on a
+ * clause -- `def f(x) when is_atom(x) when is_binary(x)` -- and
+ * tree-sitter-elixir nests those RIGHT-associatively, measured on that exact
+ * source: `when(f(x), when(is_atom(x), is_binary(x)))`. The declared head is
+ * therefore the outer operator's left operand and one peel reaches it. The
+ * peel still runs to a fixed point: the extra iteration is one token compare,
+ * and it is what makes the helper's contract "the head under EVERY guard"
+ * rather than "the head under the first one", which is the property the three
+ * walks rely on.
+ *
+ * Left wrapped, the defs walk drops the clause, the unified walk opens no
+ * function scope (so every call in a guarded body sources to the FILE node),
+ * the calls walk stops recognising the head and emits it as an invocation of
+ * the very function being defined, and the usages walk swallows every
+ * identifier in the guard as part of the binding. Four walks read this same
+ * argument, which is why the unwrap lives here rather than in any one of
+ * them. */
+TSNode cbm_elixir_def_head_unwrap_guard(TSNode first_arg) {
+    for (;;) {
+        TSNode next = elixir_unwrap_one_guard(first_arg);
+        if (ts_node_eq(next, first_arg)) {
+            return first_arg;
+        }
+        first_arg = next;
+    }
+}
+
+/* True when `node` is the head a def declares, or any of the `when` guard
+ * operators wrapping it. The calls walk needs the whole chain, not just its
+ * ends: each member reaches that walk by its own route -- `def f(x) when g`
+ * arrives as the inner `f(x)` call, `def f when g` has no inner call at all and
+ * the operator itself falls through to extract_callee_name's first-identifier
+ * last resort -- and a member it fails to recognise as a declaration is emitted
+ * as an invocation of the function being defined. */
+bool cbm_elixir_def_head_is(TSNode signature, TSNode node) {
+    for (;;) {
+        if (ts_node_eq(signature, node)) {
+            return true;
+        }
+        TSNode next = elixir_unwrap_one_guard(signature);
+        if (ts_node_eq(next, signature)) {
+            return false;
+        }
+        signature = next;
+    }
+}
+
 static const char *func_node_name(CBMArena *a, TSNode func_node, const char *source,
                                   CBMLanguage lang) {
     // Wolfram: set_delayed_top/set_top/set_delayed/set — LHS is apply(user_symbol("f"), ...)
@@ -1164,6 +2110,11 @@ static const char *func_node_name(CBMArena *a, TSNode func_node, const char *sou
     if (!ts_node_is_null(name_node)) {
         return cbm_node_text(a, name_node, source);
     }
+    // C#: an overloaded operator has no name field, its token names it.
+    if (lang == CBM_LANG_CSHARP && strcmp(ts_node_type(func_node), "operator_declaration") == 0) {
+        TSNode op = ts_node_child_by_field_name(func_node, TS_FIELD("operator"));
+        return ts_node_is_null(op) ? NULL : cbm_func_name_node_text(a, op, source, lang);
+    }
     // Arrow functions: check parent variable_declarator
     if (strcmp(ts_node_type(func_node), "arrow_function") == 0) {
         TSNode parent = ts_node_parent(func_node);
@@ -1185,15 +2136,28 @@ static const char *func_node_name(CBMArena *a, TSNode func_node, const char *sou
 }
 
 const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, const char *source,
-                                  const char *project, const char *rel_path,
-                                  const char *module_qn) {
+                                  const char *project, const char *rel_path, const char *module_qn,
+                                  bool test_macro_names, const CBMTestSpanMap *pp_test_spans,
+                                  CBMExtractCtx *scala_ctx) {
     TSNode func_node = cbm_find_enclosing_func(node, lang);
     if (ts_node_is_null(func_node)) {
         return module_qn;
     }
+    /* The preprocessed view: a raw GoogleTest definition's body is that test. */
+    if (pp_test_spans && strcmp(ts_node_type(func_node), "function_definition") == 0) {
+        const char *raw_test = cbm_test_span_owner_qn(pp_test_spans, func_node);
+        if (raw_test) {
+            return raw_test;
+        }
+    }
     const char *name = func_node_name(a, func_node, source, lang);
     if (!name || !name[0]) {
         return module_qn;
+    }
+    /* GoogleTest TEST(Suite, Case): the def walk's TEST_Suite_Case (#1266). */
+    const char *test_name = cbm_cpp_test_macro_name(a, test_macro_names, name, func_node, source);
+    if (test_name) {
+        name = test_name;
     }
 
     // Check if the function is inside a class — compute classQN.funcName.
@@ -1209,19 +2173,28 @@ const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, co
         // to the innermost. Walk parents collecting class names innermost-first,
         // then prepend each as we ascend so the result reads Outer.Inner.
         const char *class_chain = NULL;
-        for (TSNode cur = ts_node_parent(func_node); !ts_node_is_null(cur);
-             cur = ts_node_parent(cur)) {
+        TSNode next = {0};
+        for (TSNode cur = ts_node_parent(func_node); !ts_node_is_null(cur); cur = next) {
+            next = ts_node_parent(cur);
             if (!cbm_kind_in_set(cur, spec->class_node_types) &&
                 !cbm_is_namespace_scope_kind(lang, ts_node_type(cur))) {
                 continue;
             }
             TSNode class_name = ts_node_child_by_field_name(cur, TS_FIELD("name"));
             if (ts_node_is_null(class_name)) {
+                class_name = cbm_ocaml_module_binding_name(lang, cur);
+            }
+            if (ts_node_is_null(class_name)) {
                 continue;
             }
-            char *cname = cbm_node_text(a, class_name, source);
+            const char *cname = cbm_node_text(a, class_name, source);
             if (!cname || !cname[0]) {
                 continue;
+            }
+            /* Scala: a companion object is Owner#object in the def walk, and
+             * `next` is its scope. */
+            if (scala_ctx) {
+                cname = cbm_scala_object_qn(scala_ctx, cur, next, cname);
             }
             class_chain = class_chain ? cbm_arena_sprintf(a, "%s.%s", cname, class_chain) : cname;
         }
@@ -1237,6 +2210,18 @@ const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, co
 // --- Cached enclosing function QN ---
 
 const char *cbm_enclosing_func_qn_cached(CBMExtractCtx *ctx, TSNode node) {
+    if (ctx->test_definition_match_count > 0) {
+        const char **function_kinds = func_kinds_for_lang(ctx->language);
+        for (TSNode current = node; !ts_node_is_null(current); current = ts_node_parent(current)) {
+            const char *configured_qn = cbm_test_definition_qn(ctx, current);
+            if (configured_qn)
+                return configured_qn;
+            /* A nested native function owns its own body; do not inherit a
+             * surrounding configured macro's QN through that boundary. */
+            if (cbm_kind_in_set(current, function_kinds))
+                break;
+        }
+    }
     uint32_t pos = ts_node_start_byte(node);
 
     // Check cache: find a function range that contains this position.
@@ -1249,8 +2234,10 @@ const char *cbm_enclosing_func_qn_cached(CBMExtractCtx *ctx, TSNode node) {
     }
 
     // Cache miss: compute via parent walk
-    const char *qn = cbm_enclosing_func_qn(ctx->arena, node, ctx->language, ctx->source,
-                                           ctx->project, ctx->rel_path, ctx->module_qn);
+    const char *qn = cbm_enclosing_func_qn(
+        ctx->arena, node, ctx->language, ctx->source, ctx->project, ctx->rel_path, ctx->module_qn,
+        cbm_cpp_test_macro_names_on(ctx->language, ctx->test_declarations), ctx->pp_test_spans,
+        ctx);
 
     // Cache the result: find the enclosing function's byte range
     TSNode func_node = cbm_find_enclosing_func(node, ctx->language);
@@ -1389,6 +2376,8 @@ static const char **get_module_parents(CBMLanguage lang) {
         return module_parents_properties;
     case CBM_LANG_GOMOD: // require_directive lives at source_file top level
         return module_parents_zig;
+    case CBM_LANG_VB6: // module-level Dim/Const/Type/Enum are children of source_file
+        return module_parents_zig;
     default:
         return NULL;
     }
@@ -1447,7 +2436,29 @@ bool cbm_is_module_level(TSNode node, CBMLanguage lang) {
 // Mirrors Go's fqn.Compute(): project + path_parts_dotted + name
 
 // Internal helper: find extension start in basename (returns length without ext)
+/* A container build file named for its variant ("Dockerfile.debug") keeps
+ * the suffix (no language extension; dropping it gives the variant the QN of
+ * the plain Dockerfile beside it). Mirrors strip_file_extension in
+ * src/pipeline/fqn.c -- both must agree. */
+static bool build_file_variant(const char *s, size_t len) {
+    size_t b = len;
+    while (b > 0 && s[b - SKIP_ONE] != '/') {
+        b--;
+    }
+    static const char *const BASES[] = {"Dockerfile.", "Containerfile."};
+    for (size_t i = 0; i < sizeof(BASES) / sizeof(BASES[0]); i++) {
+        size_t bl = strlen(BASES[i]);
+        if (len - b > bl && strncmp(s + b, BASES[i], bl) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static size_t strip_ext_len(const char *s, size_t len) {
+    if (build_file_variant(s, len)) {
+        return len;
+    }
     for (size_t i = len; i > 0; i--) {
         if (s[i - SKIP_ONE] == '.') {
             /* A dot at the very start of a filename segment (index 0, or right
@@ -1468,18 +2479,28 @@ static size_t strip_ext_len(const char *s, size_t len) {
     return len;
 }
 
+size_t cbm_fqn_path_stem(const char *rel_path, const char **stem) {
+    *stem = rel_path ? rel_path : "";
+    if (!rel_path) {
+        return 0;
+    }
+    size_t plen = strip_ext_len(rel_path, strlen(rel_path));
+    size_t start = plen;
+    while (start > 0 && rel_path[start - SKIP_ONE] != '/') {
+        start--;
+    }
+    *stem = rel_path + start;
+    return plen - start;
+}
+
+bool cbm_fqn_stem_left_out(const char *stem, size_t len) {
+    return stem && ((len == INIT_FILE_LEN && memcmp(stem, "__init__", INIT_FILE_LEN) == 0) ||
+                    (len == INDEX_FILE_LEN && memcmp(stem, "index", INDEX_FILE_LEN) == 0));
+}
+
 // Check if a path part should be skipped (Python __init__, JS/TS index).
 static bool should_skip_fqn_part(const char *part, size_t part_len, bool is_last, bool has_name) {
-    if (!is_last || !has_name) {
-        return false;
-    }
-    if (part_len == INIT_FILE_LEN && memcmp(part, "__init__", INIT_FILE_LEN) == 0) {
-        return true;
-    }
-    if (part_len == INDEX_FILE_LEN && memcmp(part, "index", INDEX_FILE_LEN) == 0) {
-        return true;
-    }
-    return false;
+    return is_last && has_name && cbm_fqn_stem_left_out(part, part_len);
 }
 
 // Append dotted path segments from rel_path (extension-stripped) to output buffer.
@@ -1548,6 +2569,37 @@ char *cbm_fqn_compute(CBMArena *a, const char *project, const char *rel_path, co
     return buf;
 }
 
+char *cbm_fqn_symbol_scope(CBMArena *a, const char *project, const char *rel_path) {
+    if (!project) {
+        project = "";
+    }
+    if (!rel_path) {
+        rel_path = "";
+    }
+    size_t proj_len = strlen(project);
+    size_t path_len = strlen(rel_path);
+    char *buf = (char *)cbm_arena_alloc(a, proj_len + SKIP_ONE + path_len + SKIP_ONE);
+    if (!buf) {
+        return NULL;
+    }
+    memcpy(buf, project, proj_len);
+    char *out =
+        append_path_segments(buf + proj_len, rel_path, strip_ext_len(rel_path, path_len), true);
+    *out = '\0';
+    return buf;
+}
+
+size_t cbm_fqn_symbol_scope_len(const char *module_qn) {
+    if (!module_qn)
+        return 0;
+    size_t len = strlen(module_qn);
+    static const char suffix[] = ".__init__";
+    size_t suffix_len = sizeof(suffix) - 1;
+    if (len > suffix_len && memcmp(module_qn + len - suffix_len, suffix, suffix_len) == 0)
+        return len - suffix_len;
+    return len;
+}
+
 char *cbm_fqn_module(CBMArena *a, const char *project, const char *rel_path) {
     return cbm_fqn_compute(a, project, rel_path, NULL);
 }
@@ -1560,6 +2612,26 @@ char *cbm_fqn_module(CBMArena *a, const char *project, const char *rel_path) {
 // belongs to module `proj.myapp.db`, not `proj.myapp.db.conn`.
 static bool cbm_lang_module_is_dir(CBMLanguage lang) {
     return lang == CBM_LANG_JAVA || lang == CBM_LANG_GO;
+}
+
+size_t cbm_fqn_module_symbol_scope_len(const char *module_qn, CBMLanguage lang) {
+    if (!module_qn) {
+        return 0;
+    }
+    size_t len = strlen(module_qn);
+    const char *dot = strrchr(module_qn, '.');
+    if (cbm_lang_module_is_dir(lang) || !dot || dot == module_qn) {
+        return len;
+    }
+    const char *stem = dot + SKIP_ONE;
+    size_t stem_len = len - (size_t)(stem - module_qn);
+    if (!cbm_fqn_stem_left_out(stem, stem_len)) {
+        return len;
+    }
+    /* `__init__` marks a Python package only: other languages keep the whole
+     * module QN there (registry_python_package_scope_is_explicit). */
+    bool init = stem_len == INIT_FILE_LEN;
+    return init && lang != CBM_LANG_PYTHON ? len : (size_t)(dot - module_qn);
 }
 
 char *cbm_fqn_module_source_lang(CBMArena *a, const char *project, const char *rel_path,
@@ -1601,6 +2673,145 @@ char *cbm_fqn_compute_source_lang(CBMArena *a, const char *project, const char *
         return module;
     }
     return cbm_arena_sprintf(a, "%s.%s", module, name);
+}
+
+/* Operating systems and CPU architectures only: a token names a platform, so a
+ * path segment or stem suffix made of one marks a platform alternative. Vague
+ * words (generic, default, common, stub) are deliberately absent. */
+static const char *const platform_tokens[] = {
+    "win",       "win32",       "win64",   "windows", "wince",  "nt",        "posix",   "unix",
+    "linux",     "darwin",      "mac",     "macos",   "macosx", "osx",       "apple",   "ios",
+    "android",   "bsd",         "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "sunos",
+    "aix",       "hpux",        "haiku",   "fuchsia", "cygwin", "mingw",     "msvc",    "wasm",
+    "wasi",      "emscripten",  "x86",     "x86_64",  "x64",    "amd64",     "i386",    "i686",
+    "ia32",      "arm",         "arm64",   "aarch64", "armv7",  "riscv",     "riscv64", "mips",
+    "mips64",    "ppc",         "ppc64",   "powerpc", "s390",   "s390x",     "sparc",   "sparc64",
+    "loongarch", "loongarch64", NULL};
+
+static bool platform_token_eq(const char *s, size_t len) {
+    for (int i = 0; platform_tokens[i]; i++) {
+        const char *t = platform_tokens[i];
+        size_t tl = strlen(t);
+        if (tl != len) {
+            continue;
+        }
+        size_t k = 0;
+        while (k < len && tolower((unsigned char)s[k]) == t[k]) {
+            k++;
+        }
+        if (k == len) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Length of `stem` without a trailing `_<token>` / `-<token>` / `.<token>`
+ * platform suffix (the longest one), or `len` when it has none. */
+static size_t platform_stem_len(const char *stem, size_t len) {
+    size_t best = len;
+    for (size_t sep = 1; sep < len; sep++) {
+        char c = stem[sep - 1];
+        if ((c == '_' || c == '-' || c == '.') && platform_token_eq(stem + sep, len - sep)) {
+            if (sep - 1 < best) {
+                best = sep - 1;
+            }
+        }
+    }
+    return best;
+}
+
+static bool c_family_variant_lang(CBMLanguage lang) {
+    return lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA ||
+           lang == CBM_LANG_OBJC;
+}
+
+static bool func_is_static(TSNode func_node) {
+    uint32_t n = ts_node_child_count(func_node);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode child = ts_node_child(func_node, i);
+        if (strcmp(ts_node_type(child), "storage_class_specifier") == 0 &&
+            ts_node_child_count(child) > 0 &&
+            strcmp(ts_node_type(ts_node_child(child, 0)), "static") == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *cbm_platform_neutral_qn(CBMArena *a, CBMLanguage lang, const char *project,
+                                    const char *rel_path, const char *name, const char *qn,
+                                    TSNode func_node) {
+    if (!c_family_variant_lang(lang) || !rel_path || !name || !name[0] || !qn ||
+        ts_node_is_null(func_node) || func_is_static(func_node)) {
+        return NULL;
+    }
+    char *plain = cbm_fqn_compute(a, project, rel_path, name);
+    if (!plain || strcmp(plain, qn) != 0) {
+        return NULL; /* namespaced or otherwise scoped: not a file-scope function */
+    }
+    /* Rebuild the path without platform tokens: a directory segment that is
+     * one is dropped; a filename stem loses its platform suffix, and a stem
+     * that IS a token leaves the function at its directory. */
+    size_t len = strlen(rel_path);
+    char *neutral = (char *)cbm_arena_alloc(a, len + SKIP_ONE);
+    if (!neutral) {
+        return NULL;
+    }
+    size_t out = 0;
+    bool changed = false;
+    bool dir_level = false;
+    const char *seg = rel_path;
+    while (*seg) {
+        const char *slash = strchr(seg, '/');
+        size_t seg_len = slash ? (size_t)(slash - seg) : strlen(seg);
+        if (slash) {
+            if (platform_token_eq(seg, seg_len)) {
+                changed = true;
+            } else {
+                memcpy(neutral + out, seg, seg_len);
+                out += seg_len;
+                neutral[out++] = '/';
+            }
+            seg = slash + SKIP_ONE;
+            continue;
+        }
+        const char *dot = NULL;
+        for (const char *p = seg + seg_len; p > seg; p--) {
+            if (p[-1] == '.') {
+                dot = p - 1;
+                break;
+            }
+        }
+        size_t stem_len = dot && dot > seg ? (size_t)(dot - seg) : seg_len;
+        size_t keep = platform_token_eq(seg, stem_len) ? 0 : platform_stem_len(seg, stem_len);
+        if (keep != stem_len) {
+            changed = true;
+        }
+        if (keep == 0) {
+            dir_level = true; /* the function lives at the directory */
+            if (out > 0 && neutral[out - SKIP_ONE] == '/') {
+                out--;
+            }
+        } else {
+            memcpy(neutral + out, seg, keep);
+            out += keep;
+            memcpy(neutral + out, seg + stem_len, seg_len - stem_len);
+            out += seg_len - stem_len;
+        }
+        break;
+    }
+    neutral[out] = '\0';
+    if (!changed) {
+        return NULL;
+    }
+    if (dir_level) {
+        /* No file stem left: the folder form keeps every directory segment
+         * (cbm_fqn_compute would strip a dotted segment as an extension). */
+        char *folder = cbm_fqn_folder(a, project ? project : "", neutral);
+        return folder ? cbm_arena_sprintf(a, "%s.%s", folder, name) : NULL;
+    }
+    return cbm_fqn_compute(a, project, neutral, name);
 }
 
 char *cbm_fqn_folder(CBMArena *a, const char *project, const char *rel_dir) {
@@ -1722,6 +2933,170 @@ static bool is_env_var_pattern(const char *s, int len) {
     return has_upper && has_underscore;
 }
 
+/* ── Service addresses in environment values ──────────────────────── */
+
+static bool env_addr_key(const char *key) {
+    static const char *const SUFFIXES[] = {"_ADDR", "_ADDRESS",  "_HOST",
+                                           "_URL",  "_ENDPOINT", "_URI"};
+    size_t kl = strlen(key);
+    for (size_t i = 0; i < sizeof(SUFFIXES) / sizeof(SUFFIXES[0]); i++) {
+        size_t sl = strlen(SUFFIXES[i]);
+        if (kl >= sl && strcmp(key + kl - sl, SUFFIXES[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static bool env_label_char(char c) {
+    return islower((unsigned char)c) || isdigit((unsigned char)c) || c == '-';
+}
+
+/* A bare DNS name: `[a-z0-9][a-z0-9-]*(\.[a-z0-9-]+)*`, not only digits. */
+static bool env_bare_name(const char *v) {
+    bool digits_only = true;
+    if (!env_label_char(v[0]) || v[0] == '-') {
+        return false;
+    }
+    for (const char *p = v; *p; p++) {
+        if (*p == '.' ? (p[SKIP_ONE] == '\0' || p[SKIP_ONE] == '.') : !env_label_char(*p)) {
+            return false;
+        }
+        digits_only = digits_only && (isdigit((unsigned char)*p) || *p == '.');
+    }
+    return !digits_only;
+}
+
+static bool env_copy(char *out, size_t sz, const char *s, size_t n) {
+    if (n == 0 || n >= sz) {
+        return false;
+    }
+    memcpy(out, s, n);
+    out[n] = '\0';
+    return true;
+}
+
+/* The host of a URL value (after any user@, before :port). */
+static bool env_url_host(const char *v, char *host, size_t sz) {
+    const char *q = v;
+    if (!islower((unsigned char)*q)) {
+        return false;
+    }
+    while (islower((unsigned char)*q) || isdigit((unsigned char)*q) || *q == '+' || *q == '.' ||
+           *q == '-') {
+        q++;
+    }
+    if (strncmp(q, "://", strlen("://")) != 0) {
+        return false;
+    }
+    const char *h = q + strlen("://");
+    size_t hl = strcspn(h, "/ \t\r\n\"'");
+    for (size_t i = hl; i > 0; i--) {
+        if (h[i - SKIP_ONE] == '@') {
+            hl -= i;
+            h += i;
+            break;
+        }
+    }
+    size_t colon = strcspn(h, ":");
+    return env_copy(host, sz, h, colon < hl ? colon : hl);
+}
+
+/* `host:port` with a 2-5 digit port. */
+static bool env_hostport(const char *v, char *host, size_t sz) {
+    enum { PORT_MIN = 2, PORT_MAX = 5 };
+    const char *c = strrchr(v, ':');
+    size_t pl = c ? strlen(c + SKIP_ONE) : 0;
+    if (!c || c == v || !isalnum((unsigned char)v[0]) || pl < PORT_MIN || pl > PORT_MAX ||
+        strspn(c + SKIP_ONE, "0123456789") != pl) {
+        return false;
+    }
+    for (const char *p = v; p < c; p++) {
+        if (!isalnum((unsigned char)*p) && *p != '.' && *p != '-') {
+            return false;
+        }
+    }
+    return env_copy(host, sz, v, (size_t)(c - v));
+}
+
+/* A `<svc>.<ns>.svc` name anywhere in the value. */
+static bool env_svc_dns(const char *v, char *host, size_t sz) {
+    for (const char *m = strstr(v, ".svc"); m; m = strstr(m + SKIP_ONE, ".svc")) {
+        char after = m[strlen(".svc")];
+        if (isalnum((unsigned char)after) || after == '_') {
+            continue;
+        }
+        const char *ns = m;
+        while (ns > v && env_label_char(ns[-SKIP_ONE])) {
+            ns--;
+        }
+        if (ns == m || ns == v || ns[-SKIP_ONE] != '.' || ns[0] == '-') {
+            continue;
+        }
+        const char *name = ns - SKIP_ONE;
+        while (name > v && env_label_char(name[-SKIP_ONE])) {
+            name--;
+        }
+        bool word_start =
+            name == v || !(isalnum((unsigned char)name[-SKIP_ONE]) || name[-SKIP_ONE] == '_');
+        if (name == ns - SKIP_ONE || name[0] == '-' || !word_start) {
+            continue;
+        }
+        return env_copy(host, sz, name, (size_t)(m + strlen(".svc") - name));
+    }
+    return false;
+}
+
+int cbm_env_address(const char *key, const char *value, char *svc, size_t svc_sz, char *ns,
+                    size_t ns_sz) {
+    char host[CBM_SZ_256];
+    if (!key || !value || !svc || !ns || svc_sz == 0 || ns_sz == 0) {
+        return 0;
+    }
+    bool found = env_addr_key(key) && env_bare_name(value) &&
+                 env_copy(host, sizeof(host), value, strlen(value));
+    if (!found && (strstr(value, "{{") || strchr(value, '$'))) {
+        return 0;
+    }
+    found = found || env_url_host(value, host, sizeof(host)) ||
+            env_hostport(value, host, sizeof(host)) || env_svc_dns(value, host, sizeof(host));
+    if (!found) {
+        return 0;
+    }
+    int labels = 0;
+    const char *third = NULL;
+    for (const char *p = host; p;) {
+        const char *dot = strchr(p, '.');
+        size_t len = dot ? (size_t)(dot - p) : strlen(p);
+        if (labels == 0 && !env_copy(svc, svc_sz, p, len)) {
+            return 0;
+        }
+        if (labels == SKIP_ONE && !env_copy(ns, ns_sz, p, len)) {
+            return 0;
+        }
+        if (labels == PAIR_LEN) {
+            third = p;
+        }
+        labels++;
+        p = dot ? dot + SKIP_ONE : NULL;
+    }
+    if (labels == SKIP_ONE) {
+        ns[0] = '\0';
+    }
+    for (const char *p = svc; *p; p++) {
+        if (!env_label_char(*p)) {
+            return 0;
+        }
+    }
+    if (strcmp(svc, "localhost") == 0 || strspn(svc, "0123456789") == strlen(svc)) {
+        return 0;
+    }
+    bool svc_form =
+        labels <= PAIR_LEN || (third && strncmp(third, "svc", strlen("svc")) == 0 &&
+                               (third[strlen("svc")] == '\0' || third[strlen("svc")] == '.'));
+    return svc_form ? labels : 0;
+}
+
 int cbm_classify_string(const char *str, int len) {
     if (!str || len < PAIR_LEN) {
         return NOT_FOUND;
@@ -1738,6 +3113,65 @@ int cbm_classify_string(const char *str, int len) {
     }
 
     return NOT_FOUND;
+}
+
+/* 1-based source-order ordinal of a top-level Go `init` function_declaration
+ * among the file's `init`s. Unlike a line number, the ordinal is stable under
+ * edits above the function — QNs are node identity, and a line-based suffix
+ * would churn nodes on every unrelated insertion (the #495 cfg suffix and the
+ * GoogleTest derivation are both edit-stable for the same reason).
+ * One cursor pass over the top-level declarations: ts_node_named_child(root, i)
+ * is O(i), so an indexed loop is O(n^2) per init on a wide file, and generated
+ * Go (.pb.go, tables) carries thousands of top-level declarations next to its
+ * init(). */
+static int go_init_ordinal(TSNode fn_node, const char *source) {
+    TSNode root = fn_node;
+    for (TSNode p = ts_node_parent(root); !ts_node_is_null(p); p = ts_node_parent(p)) {
+        root = p;
+    }
+    int ordinal = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(root);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        do {
+            TSNode child = ts_tree_cursor_current_node(&cur);
+            if (strcmp(ts_node_type(child), "function_declaration") != 0) {
+                continue;
+            }
+            TSNode name = ts_node_child_by_field_name(child, TS_FIELD("name"));
+            if (ts_node_is_null(name)) {
+                continue;
+            }
+            uint32_t start = ts_node_start_byte(name);
+            if (ts_node_end_byte(name) - start != 4 || memcmp(source + start, "init", 4) != 0) {
+                continue;
+            }
+            ordinal++;
+            if (ts_node_eq(child, fn_node)) {
+                break;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+    return ordinal;
+}
+
+/* Qualified name of a Go `init` function (#1910). Go allows any number of
+ * init() per package — even several in one file — so the flat `pkg.init`
+ * collides and the graph upsert keeps one node. The QN folds in the file
+ * basename and the init's per-file ordinal: `pkg.init#file.go:N`. Every side
+ * that names an init calls this one function — the definition extractor, the
+ * call-scope side (compute_func_qn) and the Go LSP's enclosing-function QN —
+ * so the three cannot drift. A NULL base QN or path keeps base_qn as is. */
+const char *cbm_go_init_qn(CBMArena *a, const char *base_qn, const char *rel_path, TSNode fn_node,
+                           const char *source) {
+    if (!base_qn || !rel_path) {
+        return base_qn;
+    }
+    const char *base = strrchr(rel_path, '/');
+    base = base ? base + 1 : rel_path;
+    const char *qn =
+        cbm_arena_sprintf(a, "%s#%s:%d", base_qn, base, go_init_ordinal(fn_node, source));
+    return qn ? qn : base_qn;
 }
 
 /* Flatten a JS/TS `template_string` node into plain text (issue #1006).
@@ -1777,4 +3211,121 @@ const char *cbm_template_string_text(CBMArena *a, TSNode node, const char *sourc
         return NULL;
     }
     return cbm_arena_strndup(a, buf, pos);
+}
+
+// --- VB6 class-module identity ---
+
+/* Case-insensitive ASCII compare of a file extension (VB6 projects on Windows
+ * mix `.CLS`/`.cls`). Avoids strcasecmp (POSIX-only header on MinGW). */
+static bool ext_equals_ci(const char *ext, const char *want) {
+    for (; *ext && *want; ext++, want++) {
+        if (tolower((unsigned char)*ext) != tolower((unsigned char)*want)) {
+            return false;
+        }
+    }
+    return *ext == '\0' && *want == '\0';
+}
+
+/* VB6 type-declaration characters: `GetText$`, `Count%`, `Total&`, `Ratio!`,
+ * `Value#`, `Price@` and VBA's LongLong `Big^` name GetText, Count, ... A
+ * definition and its calls meet on the bare name, whichever way each is
+ * written. Strips one trailing character after an identifier character, in
+ * place. */
+void cbm_vb6_strip_type_suffix(char *name) {
+    size_t len = name ? strlen(name) : 0;
+    if (len < 2 || !strchr("$%&!#@^", name[len - 1])) {
+        return;
+    }
+    unsigned char prev = (unsigned char)name[len - 2];
+    if (isalnum(prev) || prev == '_') {
+        name[len - 1] = '\0';
+    }
+}
+
+bool cbm_vb6_is_class_module_path(const char *rel_path) {
+    if (!rel_path) {
+        return false;
+    }
+    const char *dot = strrchr(rel_path, '.');
+    if (!dot) {
+        return false;
+    }
+    /* Class module, form, user control, designer, property page — each file is
+     * one COM class. `.bas` (standard module) is deliberately absent. */
+    static const char *class_exts[] = {".cls", ".frm", ".ctl", ".dsr", ".pag", NULL};
+    for (const char **e = class_exts; *e; e++) {
+        if (ext_equals_ci(dot, *e)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *cbm_vb6_file_class_name(CBMExtractCtx *ctx) {
+    if (!ctx || ctx->language != CBM_LANG_VB6 || !cbm_vb6_is_class_module_path(ctx->rel_path)) {
+        return NULL;
+    }
+    CBMArena *a = ctx->arena;
+
+    /* `Attribute VB_Name = "Widget"` is written by the IDE and is the class's
+     * COM identity — prefer it over the file stem (files get renamed; the
+     * attribute is what other modules reference). The header block precedes all
+     * code, so a bounded scan of the leading top-level items suffices. */
+    enum { VB6_HEADER_SCAN_MAX = 256 };
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    const char *found = NULL;
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        int seen = 0;
+        do {
+            TSNode node = ts_tree_cursor_current_node(&cursor);
+            if (!ts_node_is_named(node)) {
+                continue;
+            }
+            if (++seen > VB6_HEADER_SCAN_MAX) {
+                break;
+            }
+            if (strcmp(ts_node_type(node), "attribute_statement") != 0) {
+                continue;
+            }
+            TSNode nm = ts_node_child_by_field_name(node, TS_FIELD("name"));
+            TSNode val = ts_node_child_by_field_name(node, TS_FIELD("value"));
+            if (ts_node_is_null(nm) || ts_node_is_null(val)) {
+                continue;
+            }
+            char *nt = cbm_node_text(a, nm, ctx->source);
+            if (!nt || strcmp(nt, "VB_Name") != 0) {
+                continue;
+            }
+            char *vt = cbm_node_text(a, val, ctx->source);
+            size_t vl = vt ? strlen(vt) : 0;
+            if (vl >= CBM_QUOTE_PAIR && vt[0] == '"' && vt[vl - CBM_QUOTE_OFFSET] == '"') {
+                vt = cbm_arena_strndup(a, vt + CBM_QUOTE_OFFSET, vl - CBM_QUOTE_PAIR);
+                vl -= CBM_QUOTE_PAIR;
+            }
+            if (vt && vl > 0) {
+                found = vt;
+            }
+            break;
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    if (found) {
+        return found;
+    }
+
+    /* Fallback: file stem (`Forms/MainWindow.frm` -> `MainWindow`). */
+    const char *base = strrchr(ctx->rel_path, '/');
+    base = base ? base + 1 : ctx->rel_path;
+    const char *dot = strrchr(base, '.');
+    size_t len = dot ? (size_t)(dot - base) : strlen(base);
+    return len > 0 ? cbm_arena_strndup(a, base, len) : NULL;
+}
+
+const char *cbm_vb6_file_class_qn(CBMExtractCtx *ctx) {
+    const char *name = cbm_vb6_file_class_name(ctx);
+    if (!name) {
+        return NULL;
+    }
+    return cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, name,
+                                       ctx->language);
 }

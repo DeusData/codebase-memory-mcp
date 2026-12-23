@@ -9,6 +9,7 @@
 #include "foundation/compat_fs.h"
 #include "foundation/log.h"
 #include "foundation/platform.h"
+#include "foundation/subprocess.h"
 
 #include <errno.h>
 #include <limits.h>
@@ -22,7 +23,6 @@
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
-#include "foundation/subprocess.h"
 #include "foundation/win_utf8.h"
 #include <windows.h>
 #else
@@ -141,6 +141,12 @@ static bool bootstrap_worker_argv_exact(int argc, char *const argv[]) {
         }
         next += 2;
     }
+    if (next < argc && bootstrap_arg_is(argv[next], "--index-worker-publish-fence")) {
+        if (next + 1 >= argc || !argv[next + 1] || !argv[next + 1][0]) {
+            return false;
+        }
+        next += 2;
+    }
     return next == argc;
 }
 
@@ -178,6 +184,10 @@ cbm_daemon_process_role_t cbm_daemon_process_role(int argc, char *const argv[]) 
          * project, so it needs no daemon. Listed here rather than routed through
          * the daemon so enrolling a root cannot depend on daemon state. */
         "allow-root",
+        /* test-impact runs its own frozen index of a pinned tree in process
+         * (CI: publish the team artifact, select tests); it never reads or
+         * writes the daemon's projects, so it needs no daemon. */
+        "test-impact",
     };
     /* Stop at the first top-level mode token. Tool names, flag values, and JSON
      * following `cli` are opaque user input: a search query named "install"
@@ -241,21 +251,49 @@ static const char *bootstrap_runtime_parent_override(char *buffer, size_t capaci
     return value && value[0] != '\0' ? value : NULL;
 }
 
+/* An explicit parent keeps precedence: it carries the compile-time test seam
+ * and the lifecycle guards' isolated namespace. NULL means the account-wide
+ * default rendezvous. */
+static const char *bootstrap_runtime_parent_resolve(const char *runtime_parent, char *buffer,
+                                                    size_t capacity) {
+    return runtime_parent ? runtime_parent : bootstrap_runtime_parent_override(buffer, capacity);
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Armed once by a test runner before any suite starts its threads. */
+static bool g_bootstrap_default_runtime_forbidden = false;
+
+void cbm_daemon_bootstrap_forbid_default_runtime_for_test(bool forbid) {
+    g_bootstrap_default_runtime_forbidden = forbid;
+}
+
+bool cbm_daemon_bootstrap_default_runtime_refused_for_test(const char *runtime_parent) {
+    char override_parent[BOOTSTRAP_PATH_CAP];
+    return g_bootstrap_default_runtime_forbidden &&
+           !bootstrap_runtime_parent_resolve(runtime_parent, override_parent,
+                                             sizeof(override_parent));
+}
+#endif
+
 cbm_daemon_ipc_endpoint_t *cbm_daemon_bootstrap_endpoint_new(const char *runtime_parent) {
     char key[CBM_DAEMON_KEY_SIZE];
     if (!cbm_daemon_rendezvous_key(key)) {
         return NULL;
     }
-    /* An explicit parent keeps precedence: it carries the compile-time test
-     * seam and the lifecycle guards' isolated namespace. The override is
-     * resolved HERE, the one function every product endpoint goes through
-     * (daemon, MCP client, local CLI, index worker, activation), so no call
-     * site can silently keep the default. */
+    /* The override is resolved HERE, the one function every product endpoint
+     * goes through (daemon, MCP client, local CLI, index worker, activation),
+     * so no call site can silently keep the default. */
     char override_parent[BOOTSTRAP_PATH_CAP];
     const char *parent =
-        runtime_parent
-            ? runtime_parent
-            : bootstrap_runtime_parent_override(override_parent, sizeof(override_parent));
+        bootstrap_runtime_parent_resolve(runtime_parent, override_parent, sizeof(override_parent));
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (!parent && g_bootstrap_default_runtime_forbidden) {
+        (void)fprintf(stderr, "codebase-memory-mcp: test run refused the default daemon runtime "
+                              "directory (no explicit parent and CBM_RUNTIME_DIR unset): the "
+                              "developer's live daemon listens there\n");
+        return NULL;
+    }
+#endif
     return cbm_daemon_ipc_endpoint_new(key, parent);
 }
 
@@ -858,6 +896,11 @@ cbm_daemon_bootstrap_status_t cbm_daemon_bootstrap_execute_with_ops(
     result_out->status = CBM_DAEMON_BOOTSTRAP_FAILED;
     if (start_failed) {
         /* result_out->message already names the recorded cause. */
+    } else if (probe == CBM_DAEMON_BOOTSTRAP_PROBE_RESERVED &&
+               connect_result.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED &&
+               connect_result.message[0]) {
+        (void)snprintf(result_out->message, sizeof(result_out->message), "%s",
+                       connect_result.message);
     } else if (muted_holder_pid != 0) {
         /* The one diagnostic the 2026-08-29 zombie recovery had to assemble by
          * hand from process, pipe, and log correlation: name the pid that
@@ -1269,17 +1312,8 @@ static bool bootstrap_production_spawn(void *context,
     return true;
 }
 #else
-static void bootstrap_child_close_fds(void) {
-    long open_max = sysconf(_SC_OPEN_MAX);
-    if (open_max < 0 || open_max > 1048576L) {
-        open_max = 65536L;
-    }
-    for (int fd = 3; fd < open_max; fd++) {
-        (void)close(fd);
-    }
-}
-
-static void bootstrap_daemon_grandchild(const cbm_daemon_bootstrap_launch_spec_t *spec) {
+static void bootstrap_daemon_grandchild(const cbm_daemon_bootstrap_launch_spec_t *spec,
+                                        long max_fd) {
     (void)umask(077);
     sigset_t empty;
     (void)sigemptyset(&empty);
@@ -1292,7 +1326,7 @@ static void bootstrap_daemon_grandchild(const cbm_daemon_bootstrap_launch_spec_t
     if (null_fd > STDERR_FILENO) {
         (void)close(null_fd);
     }
-    bootstrap_child_close_fds();
+    (void)cbm_posix_close_fds_from(STDERR_FILENO + 1, max_fd);
     execv(spec->executable_path, (char *const *)spec->argv);
     _exit(127);
 }
@@ -1303,6 +1337,11 @@ static bool bootstrap_production_spawn(void *context,
     if (!spec || !spec->detached || spec->inherit_standard_handles || spec->use_shell) {
         return false;
     }
+    /* Read the loop bound before fork(): the client relaunches its daemon
+     * from a worker thread (#1784), and sysconf() is not async-signal-safe in
+     * the fork child of a multi-threaded process. The sweep itself is the
+     * subprocess one: a single close_range(2) where the kernel has it. */
+    long max_fd = cbm_posix_fd_close_cap();
     pid_t first = fork();
     if (first < 0) {
         return false;
@@ -1318,7 +1357,7 @@ static bool bootstrap_production_spawn(void *context,
         if (daemon > 0) {
             _exit(0);
         }
-        bootstrap_daemon_grandchild(spec);
+        bootstrap_daemon_grandchild(spec, max_fd);
     }
 
     int status = 0;
@@ -1368,6 +1407,12 @@ void cbm_daemon_bootstrap_spawn_override_set_for_test(cbm_daemon_bootstrap_spawn
 static bool bootstrap_seam_spawn(void *context, const cbm_daemon_bootstrap_launch_spec_t *spec) {
     (void)context;
     return g_bootstrap_spawn_override_for_test(g_bootstrap_spawn_override_context_for_test, spec);
+}
+
+bool cbm_daemon_bootstrap_production_spawn_for_test(
+    const cbm_daemon_bootstrap_launch_spec_t *spec) {
+    bootstrap_production_context_t context = {0};
+    return bootstrap_production_spawn(&context, spec);
 }
 #endif
 
