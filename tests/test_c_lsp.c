@@ -15708,6 +15708,41 @@ TEST(clsp_method_return_refinement_is_copy_on_write) {
     PASS();
 }
 
+/* A registry that is not finalized answers a symbol lookup by a linear scan
+ * over every registered function. One registered without a qualified name
+ * (a definition a registration could not name) is skipped by that scan, as
+ * the finalized hash path skips it, instead of reaching strcmp with NULL;
+ * the named function after it is still found, by types and by argument
+ * count alike. */
+TEST(clsp_symbol_lookup_skips_a_function_without_a_name) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry reg;
+    cbm_registry_init(&reg, &arena);
+    CBMRegisteredFunc unnamed;
+    memset(&unnamed, 0, sizeof(unnamed));
+    unnamed.short_name = "helper";
+    cbm_registry_add_func(&reg, unnamed);
+    CBMRegisteredFunc named;
+    memset(&named, 0, sizeof(named));
+    named.qualified_name = "test.mod.helper";
+    named.short_name = "helper";
+    cbm_registry_add_func(&reg, named);
+    ASSERT(reg.func_qn_buckets == NULL); /* the linear path is the one under test */
+
+    const CBMType *args[1] = {NULL};
+    const CBMRegisteredFunc *by_types =
+        cbm_registry_lookup_symbol_by_types(&reg, "test.mod", "helper", args, 0);
+    const CBMRegisteredFunc *by_args =
+        cbm_registry_lookup_symbol_by_args(&reg, "test.mod", "helper", 0);
+    ASSERT_NOT_NULL(by_types);
+    ASSERT_NOT_NULL(by_args);
+    ASSERT_STR_EQ(by_types->qualified_name, "test.mod.helper");
+    ASSERT_STR_EQ(by_args->qualified_name, "test.mod.helper");
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* The per-file overlay contract (type_registry.c chain API): a walk is handed
  * an overlay chained to a sealed base. Lookups and iterators see the base
  * through the overlay, every yielded index belongs to it.reg, a refinement is
@@ -17712,6 +17747,7 @@ SUITE(c_lsp_b) {
     RUN_TEST(seal_py_shared_registry_readonly);
     RUN_TEST(registry_overlay_chain_iterates_and_copies_on_write);
     RUN_TEST(clsp_method_return_refinement_is_copy_on_write);
+    RUN_TEST(clsp_symbol_lookup_skips_a_function_without_a_name);
     RUN_TEST(seal_py_shared_registry_readonly_fields);
     RUN_TEST(seal_py_overlay_existing_field_keeps_shared_type);
     RUN_TEST(seal_cs_shared_registry_readonly);
