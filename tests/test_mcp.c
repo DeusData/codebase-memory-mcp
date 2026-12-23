@@ -23753,11 +23753,6 @@ TEST(detect_changes_node_in_hunks_overlap_issue1363) {
     PASS();
 }
 
-/* End-to-end regression test for issue #1363: a same-line-count edit inside
- * one function must seed only that function, not every definition in the
- * file. A flat file with two independent top-level functions (no enclosing
- * class) makes this unambiguous — before the fix, editing foo() also seeded
- * bar() because seeding was scoped to the whole changed file. */
 /* detect_changes is a read-only query tool: when a tracked file has stale stat
  * metadata (same content, newer mtime), neither its changed-files lookup nor
  * its hunk diff may rewrite `.git/index` (#3466). */
@@ -23799,9 +23794,12 @@ TEST(detect_changes_does_not_rewrite_git_index_issue3466) {
     struct stat before;
     ASSERT_EQ(stat(git_index, &before), 0);
 
-    /* Advance mtime on mod.py without changing its content (stat-dirty). */
-    cbm_usleep(1100000);
-    ASSERT_EQ(th_write_file(src, orig), 0);
+    /* No clock decides this test. The index is dated an hour back, so any
+     * rewrite changes its mtime; mod.py gets a date its index entry does not
+     * have, so it is stat-dirty with the same content. */
+    ASSERT_TRUE(mcp_owned_set_mtime(repo, ".git/index", (int64_t)before.st_mtime - 3600));
+    ASSERT_TRUE(mcp_owned_set_mtime(repo, "mod.py", (int64_t)before.st_mtime + 10));
+    ASSERT_EQ(stat(git_index, &before), 0);
 
     char *project = cbm_project_name_from_path(repo);
     ASSERT_NOT_NULL(project);
@@ -23842,6 +23840,11 @@ TEST(detect_changes_does_not_rewrite_git_index_issue3466) {
     PASS();
 }
 
+/* End-to-end regression test for issue #1363: a same-line-count edit inside
+ * one function must seed only that function, not every definition in the
+ * file. A flat file with two independent top-level functions (no enclosing
+ * class) makes this unambiguous — before the fix, editing foo() also seeded
+ * bar() because seeding was scoped to the whole changed file. */
 TEST(detect_changes_seeds_only_touched_symbol_issue1363) {
     char repo[512];
     snprintf(repo, sizeof(repo), "%s/cbm-detect-seed-scope-XXXXXX", cbm_tmpdir());
