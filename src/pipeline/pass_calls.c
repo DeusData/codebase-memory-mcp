@@ -1110,9 +1110,10 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
 }
 
 /* The one binding-precedence choice of both call resolvers (MUST match
- * pass_parallel.c): a flat `require` member binding (#3406) before generic name
- * resolution, then the VB6 step (cbm_registry_resolve_vb6_call), then OCaml's
- * enclosing modules' binding written before the call, else
+ * pass_parallel.c): a flat `require` member binding (#3406), then a whole-module
+ * binding of an anonymous `module.exports` function (#3446), before generic
+ * name resolution, then the VB6 step (cbm_registry_resolve_vb6_call), then
+ * OCaml's enclosing modules' binding written before the call, else
  * cbm_registry_resolve_call_scoped. */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const CBMCall *call, const char *module_qn,
@@ -1122,7 +1123,9 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
                                                  bool caller_test) {
     cbm_resolution_t member = {0};
     if (cbm_registry_resolve_require_member(r, call, lang, imports, import_map_keys,
-                                            import_map_vals, import_map_count, &member)) {
+                                            import_map_vals, import_map_count, &member) ||
+        cbm_registry_resolve_require_exports(r, call, lang, imports, import_map_keys,
+                                             import_map_vals, import_map_count, &member)) {
         return member;
     }
     if (lang == CBM_LANG_VB6) {

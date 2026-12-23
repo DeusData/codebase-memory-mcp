@@ -375,11 +375,19 @@ bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall 
                                          CBMLanguage lang, const CBMImportArray *imports,
                                          const char **import_map_keys, const char **import_map_vals,
                                          int import_map_count, cbm_resolution_t *res);
+/* JS/TS #3446: a bare callee a whole-module import (`const c = require('./x')`)
+ * binds is x's CBM_CJS_EXPORTS_NAME Function when x defines one. True, with the
+ * answer in `res`, only then; false for a callee a parameter shadows. */
+bool cbm_registry_resolve_require_exports(const cbm_registry_t *r, const CBMCall *call,
+                                          CBMLanguage lang, const CBMImportArray *imports,
+                                          const char **import_map_keys,
+                                          const char **import_map_vals, int import_map_count,
+                                          cbm_resolution_t *res);
 /* The one binding-precedence choice of BOTH call resolvers, before generic name
- * resolution: the require-member answer when it claims the call, then for OCaml
- * the enclosing modules' binding written before the call (`gb` holds the
- * candidates' lines), otherwise cbm_registry_resolve_call_scoped on the call's
- * callee and enclosing scope. */
+ * resolution: the require-member answer when it claims the call, then the
+ * require-exports one, then for OCaml the enclosing modules' binding written
+ * before the call (`gb` holds the candidates' lines), otherwise
+ * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope. */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
@@ -2264,8 +2272,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      global scope, a C type and a name only a `using` brings in stay as
  *      written (c_lsp.c). An index built before holds the old targets for
  *      its unchanged C++ files, so it rebuilds once on upgrade.
+ *  35: JavaScript and TypeScript: a function or arrow assigned anonymously to
+ *      `module.exports` at the top of a file is a Function named
+ *      <module_exports> in that file, which owns the calls in its body, and a
+ *      bare call through a whole-module `require` (or default import) of that
+ *      file binds it (extract_defs.c, helpers.c, cbm.c, registry.c,
+ *      pass_calls.c). An index built before holds no such node and credits
+ *      those calls to the Module for its unchanged files, so it rebuilds once
+ *      on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 34 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 35 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
