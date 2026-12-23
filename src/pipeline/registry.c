@@ -7371,6 +7371,87 @@ static bool vb_candidate_language_ok(const uint8_t *langs, int i) {
 
 #define CONF_VB_EXTENSION 0.55
 
+/* Well-known BCL types whose instance members the index cannot see. A member
+ * of the type shadows any same-named <Extension()> in real VB, but the
+ * relaxed name match (vb_resolve_extension, name_match_ok) cannot know that
+ * (review #3402: `List(Of T).Sort` reached a project's
+ * `Sort(Of T)(IEnumerable(Of T))` extension). The table lists the instance
+ * members such a call most often names; lower-case, compared
+ * case-insensitively. Applies only when the declared type is no project type
+ * — a project's own `List` keeps plain extension semantics. */
+typedef struct {
+    const char *type_leaf;
+    const char *const *members;
+} vb_bcl_type_t;
+
+static const char *const VB_BCL_LIST_MEMBERS[] = {
+    "add",           "addrange",    "asreadonly",    "binarysearch", "capacity",
+    "clear",         "contains",    "convertall",    "copyto",       "count",
+    "exists",        "find",        "findall",       "findindex",    "findlast",
+    "findlastindex", "foreach",     "getenumerator", "getrange",     "indexof",
+    "insert",        "insertrange", "item",          "lastindexof",  "remove",
+    "removeall",     "removeat",    "removerange",   "reverse",      "sort",
+    "toarray",       "trimexcess",  "trueforall",    NULL,
+};
+static const char *const VB_BCL_DICTIONARY_MEMBERS[] = {
+    "add",  "clear", "contains", "containskey", "containsvalue", "count", "getenumerator",
+    "item", "keys",  "remove",   "trygetvalue", "values",        NULL,
+};
+static const char *const VB_BCL_HASHSET_MEMBERS[] = {
+    "add",
+    "clear",
+    "contains",
+    "count",
+    "exceptwith",
+    "getenumerator",
+    "intersectwith",
+    "ispropersubsetof",
+    "ispropersupersetof",
+    "issubsetof",
+    "issupersetof",
+    "overlaps",
+    "remove",
+    "removewhere",
+    "setequals",
+    "symmetricexceptwith",
+    "trimexcess",
+    "unionwith",
+    NULL,
+};
+static const char *const VB_BCL_QUEUE_MEMBERS[] = {
+    "clear",         "contains", "copyto",  "count",      "dequeue", "enqueue",
+    "getenumerator", "peek",     "toarray", "trimexcess", NULL,
+};
+static const char *const VB_BCL_STACK_MEMBERS[] = {
+    "clear", "contains", "copyto", "count", "getenumerator", "peek", "pop", "push", "toarray", NULL,
+};
+
+static const vb_bcl_type_t VB_BCL_TYPES[] = {
+    {"List", VB_BCL_LIST_MEMBERS},       {"Dictionary", VB_BCL_DICTIONARY_MEMBERS},
+    {"HashSet", VB_BCL_HASHSET_MEMBERS}, {"Queue", VB_BCL_QUEUE_MEMBERS},
+    {"Stack", VB_BCL_STACK_MEMBERS},     {NULL, NULL},
+};
+
+/* True when `member` names an instance member of the well-known BCL type
+ * `type_leaf` (so no extension may answer a call of that name on it). */
+static bool vb_bcl_instance_member(const char *type_leaf, const char *member) {
+    if (!type_leaf || !member) {
+        return false;
+    }
+    for (const vb_bcl_type_t *t = VB_BCL_TYPES; t->type_leaf; t++) {
+        if (strcasecmp(t->type_leaf, type_leaf) != 0) {
+            continue;
+        }
+        for (const char *const *m = t->members; *m; m++) {
+            if (strcasecmp(*m, member) == 0) {
+                return true;
+            }
+        }
+        return false; /* a tabled type: only its own members shadow */
+    }
+    return false;
+}
+
 /* A receiver-typed VB call no instance member answered may still name a
  * project <Extension()> method (review #3402: staxrip's *Extensions modules
  * — `value.RightLast`, `tbProfileName.SendMessageCue`). The extension's
@@ -7389,8 +7470,9 @@ static bool vb_candidate_language_ok(const uint8_t *langs, int i) {
  * (`form.ScaleClientSize`, the extension taking Control above the stated
  * Form). There the closure can neither prove nor disprove the extension's
  * receiver type, and the name match is mostly right (review #3402 census).
- * The price is a framework member the index cannot see (`List(Of T).Sort`
- * next to a `Sort(Of T)(IEnumerable(Of T))` extension): accepted. */
+ * The caller refuses the framework members the index cannot see first
+ * (vb_bcl_instance_member: `List(Of T).Sort` next to a
+ * `Sort(Of T)(IEnumerable(Of T))` extension). */
 static cbm_resolution_t vb_resolve_extension(const cbm_registry_t *r, const qn_array_t *arr,
                                              const vb_owner_closure_t *closure, bool receiver_known,
                                              const char *module_qn, bool caller_test,
@@ -7555,6 +7637,14 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
          * `form.ScaleClientSize`). A truncated closure fails open the same
          * way. */
         bool known = vb_type_known(r, leaf);
+        /* A framework instance member the index cannot see shadows any
+         * same-named <Extension()>: `l.Sort()` on `Dim l As List(Of String)`
+         * is List.Sort, never a project's Sort extension (review #3402's
+         * remaining tradeoff). Only when the declared type is no project
+         * type — a project's own List keeps plain extension semantics. */
+        if (!known && vb_bcl_instance_member(leaf, simple_name(callee_name))) {
+            return empty_result();
+        }
         bool name_match_ok = !known || closure.truncated || !closure.bases_complete;
         return vb_resolve_extension(r, arr, &closure, known, module_qn, caller_test, name_match_ok);
     }

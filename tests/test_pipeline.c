@@ -18534,6 +18534,61 @@ TEST(pipeline_vb_extension_relaxation_bounds_parallel) {
     PASS();
 }
 
+/* A framework instance member the index cannot see shadows a same-named
+ * <Extension()> (review #3402: `List(Of T).Sort` next to a project's Sort
+ * extension): no edge then; a member name the BCL type does not declare still
+ * reaches the extension by name. */
+static int vb_assert_bcl_member_shadows_extension(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_bcl_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module ListExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Sort(Of T)(values As IEnumerable(Of T))\n"
+                    "    End Sub\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Flatten(values As IEnumerable(Of String))\n"
+                    "    End Sub\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Go()\n"
+                    "        Dim l As New List(Of String)\n"
+                    "        l.Sort()\n"
+                    "        l.Flatten()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* List.Sort is an instance member of the framework type: the extension
+     * must not answer. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ListExtensions.Sort", NULL), 0);
+    /* Flatten is no List member: the name match still reaches the extension. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ListExtensions.Flatten", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_bcl_member_shadows_extension) {
+    ASSERT_EQ(vb_assert_bcl_member_shadows_extension(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_bcl_member_shadows_extension_parallel) {
+    ASSERT_EQ(vb_assert_bcl_member_shadows_extension(true), 0);
+    PASS();
+}
+
 /* A call written with brackets binds the definition stored under the bare
  * word: bare, through Me, and through a typed member. Other declares the
  * same names, so a name-only guess would show. */
@@ -52625,6 +52680,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_extension_unreadable_hierarchy_binds_parallel);
     RUN_TEST(pipeline_vb_extension_relaxation_bounds);
     RUN_TEST(pipeline_vb_extension_relaxation_bounds_parallel);
+    RUN_TEST(pipeline_vb_bcl_member_shadows_extension);
+    RUN_TEST(pipeline_vb_bcl_member_shadows_extension_parallel);
     RUN_TEST(pipeline_vb_escaped_calls_bind);
     RUN_TEST(pipeline_vb_escaped_calls_bind_parallel);
     RUN_TEST(pipeline_vb_module_global_conflict_refuses);
