@@ -51892,6 +51892,134 @@ TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel) {
     return go_wrapped_handler_typed_only_case(true);
 }
 
+/* Both routes resolve a Python file's CALLS with the reach of the
+ * sequential route's import map. `from pkg import router` names an object
+ * pkg/__init__.py makes (`router = ConnectionRouter()`, django.db's router);
+ * the import resolver names the package pkg, so `router.allow_migrate()`
+ * finds pkg.utils.ConnectionRouter.allow_migrate under it (import_map_suffix)
+ * and not other.ops.Operation.allow_migrate. The parallel route (52 filler
+ * modules, four workers) spelled the import pkg.router, under which nothing
+ * is defined, so it bound the other class's method by name (django: 4429 /
+ * 4195 links differed between one and four workers, 27 of them this
+ * router.allow_migrate_model). Writes the target of `caller`'s CALLS to a
+ * node named `name`, without the project prefix, to `out`. */
+static const char PY_REACH_USER[] = "from pkg import router\n\n\ndef go(db):\n"
+                                    "    router.allow_migrate(db)\n    return run()\n";
+
+static int py_reach_route_target(bool parallel, const char *caller, const char *name, char *out,
+                                 size_t outsz) {
+    enum { PY_FILLERS = 52, PY_FILES = 8 };
+    static char names[PY_FILLERS][32];
+    static char bodies[PY_FILLERS][48];
+    const char *files[PY_FILES + PY_FILLERS] = {
+        "pkg/__init__.py",   "pkg/utils.py",   "pkg/sub/__init__.py", "pkg/sub/thing.py",
+        "other/__init__.py", "other/ops.py",   "other/thing.py",      "user.py"};
+    const char *contents[PY_FILES + PY_FILLERS] = {
+        "from pkg.utils import ConnectionRouter\n\nrouter = ConnectionRouter()\n",
+        "class ConnectionRouter:\n    def allow_migrate(self, db):\n        return True\n",
+        "",
+        "def run():\n    return 1\n",
+        "",
+        "class Operation:\n    def allow_migrate(self, db):\n        return False\n",
+        "def run():\n    return 2\n",
+        PY_REACH_USER};
+    int count = PY_FILES;
+    for (int i = 0; parallel && i < PY_FILLERS; i++) {
+        snprintf(names[i], sizeof(names[i]), "fill/f%d.py", i);
+        snprintf(bodies[i], sizeof(bodies[i]), "def filler_%d():\n    return %d\n", i, i);
+        files[count] = names[i];
+        contents[count] = bodies[i];
+        count++;
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    int rc = -1;
+    out[0] = '\0';
+    if (setup_lang_repo(files, contents, count) == 0) {
+        char db[512];
+        snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+        cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+        cbm_store_t *s = p && cbm_pipeline_run(p) == 0 ? cbm_store_open_path(db) : NULL;
+        if (s) {
+            const char *proj = cbm_pipeline_project_name(p);
+            char caller_qn[512];
+            snprintf(caller_qn, sizeof(caller_qn), "%s.%s", proj, caller);
+            cbm_node_t src = {0};
+            cbm_edge_t *edges = NULL;
+            int n = 0;
+            if (cbm_store_find_node_by_qn(s, proj, caller_qn, &src) == CBM_STORE_OK) {
+                cbm_store_find_edges_by_source_type(s, src.id, "CALLS", &edges, &n);
+            }
+            for (int i = 0; i < n; i++) {
+                cbm_node_t t = {0};
+                if (cbm_store_find_node_by_id(s, edges[i].target_id, &t) == CBM_STORE_OK &&
+                    t.name && strcmp(t.name, name) == 0 && t.qualified_name) {
+                    size_t plen = strlen(proj);
+                    const char *tail = strncmp(t.qualified_name, proj, plen) == 0
+                                           ? t.qualified_name + plen
+                                           : t.qualified_name;
+                    /* The strategy too: the answer must come from the
+                     * registry's import reach, not from the cross-LSP. */
+                    const char *props = edges[i].properties_json ? edges[i].properties_json : "";
+                    const char *st = strstr(props, "\"strategy\":\"");
+                    int st_len = 0;
+                    if (st) {
+                        st += strlen("\"strategy\":\"");
+                        const char *end = strchr(st, '"');
+                        st_len = end ? (int)(end - st) : 0;
+                    }
+                    snprintf(out, outsz, "%s %.*s", tail, st_len, st ? st : "");
+                }
+                cbm_node_free_fields(&t);
+            }
+            cbm_store_free_edges(edges, n);
+            cbm_node_free_fields(&src);
+            cbm_store_close(s);
+            rc = 0;
+        }
+        if (p) {
+            cbm_pipeline_free(p);
+        }
+        teardown_lang_repo();
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    return rc;
+}
+
+TEST(pipeline_python_calls_import_reach_on_both_routes) {
+    char seq[256];
+    char par[256];
+    /* The object the package makes: its method under pkg, through the
+     * import reach (import_map_suffix), on both routes. */
+    const char *want = ".pkg.utils.ConnectionRouter.allow_migrate import_map_suffix";
+    ASSERT_EQ(py_reach_route_target(false, "user.go", "allow_migrate", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_reach_route_target(true, "user.go", "allow_migrate", par, sizeof(par)), 0);
+    if (strcmp(seq, want) != 0 || strcmp(par, seq) != 0) {
+        printf("  python reach allow_migrate: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, want);
+    ASSERT_STR_EQ(par, seq);
+    /* A bare `run()` no import names: the package's reach admits
+     * pkg.sub.thing.run and not other.thing.run, on both routes. Not a claim
+     * that the call is right (Python would raise NameError), only that the
+     * routes give one answer; the parallel route gave other.thing.run. */
+    const char *want_run = ".pkg.sub.thing.run suffix_match";
+    ASSERT_EQ(py_reach_route_target(false, "user.go", "run", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_reach_route_target(true, "user.go", "run", par, sizeof(par)), 0);
+    if (strcmp(seq, want_run) != 0 || strcmp(par, seq) != 0) {
+        printf("  python reach run: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, want_run);
+    ASSERT_STR_EQ(par, seq);
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
@@ -51901,6 +52029,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_inc_c_family_fragments);
     RUN_TEST(pipeline_python_module_callers_sequential);
     RUN_TEST(pipeline_python_module_callers_parallel);
+    RUN_TEST(pipeline_python_calls_import_reach_on_both_routes);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
     RUN_TEST(pipeline_python_class_body_calls_sequential);

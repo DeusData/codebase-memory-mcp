@@ -5069,7 +5069,22 @@ static bool pp_has_unowned_c_member(const CBMFileResult *result, CBMLanguage lan
     return unowned;
 }
 
-enum { RESOLVE_PROGRESS_EVERY = 500 };
+enum { RESOLVE_PROGRESS_EVERY = 500, RESOLVE_CACHE_SLACK = 64 };
+
+/* The per-file registry caches (import reach, import-map prefix, resolve
+ * results) memoize answers for ONE import map. A file whose CALLS resolve
+ * through their own map (cbm_pxc_build_calls_import_map) closes them
+ * and opens them again for the next map, so no answer crosses maps. */
+static void pp_registry_caches_restart(const CBMFileResult *result, const char **keys,
+                                       const char **vals, int count) {
+    cbm_registry_reach_cache_end();
+    cbm_registry_import_map_cache_end();
+    cbm_registry_resolve_cache_end();
+    int expected = result->calls.count + result->usages.count + RESOLVE_CACHE_SLACK;
+    cbm_registry_reach_cache_begin(expected);
+    cbm_registry_import_map_cache_begin(keys, vals, count);
+    cbm_registry_resolve_cache_begin(expected);
+}
 
 static void resolve_worker(int worker_id, void *ctx_ptr) {
     resolve_ctx_t *rc = ctx_ptr;
@@ -5194,6 +5209,19 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         uint64_t _imp_t0 = extract_now_ns();
         cbm_pxc_build_import_map(rc->main_gbuf, rc->project_name, rel, lang, result, &imp_keys,
                                  &imp_vals, &imp_count);
+        /* A Python file's CALLS resolve through the reach of the
+         * sequential route's CALLS map (cbm_pxc_build_calls_import_map: a
+         * re-exported `from pkg import X` reaches the package); the cross-LSP
+         * and the other resolve passes keep imp_keys, as they do on the
+         * sequential route. */
+        const char **call_keys = imp_keys;
+        const char **call_vals = imp_vals;
+        int call_count = imp_count;
+        bool own_calls_map = lang == CBM_LANG_PYTHON;
+        if (own_calls_map) {
+            cbm_pxc_build_calls_import_map(rc->main_gbuf, rc->project_name, rel, lang, result,
+                                           &call_keys, &call_vals, &call_count);
+        }
         atomic_fetch_add_explicit(&rc->time_ns_import_map, extract_now_ns() - _imp_t0,
                                   memory_order_relaxed);
         cbm_php_vendor_names_t php_vendor;
@@ -5355,8 +5383,14 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         evidence = resolve_evidence_new(rc, result);
         /* ── CALLS resolution ──────────────────────────────────── */
         _ph_t0 = extract_now_ns();
-        resolve_file_calls(rc, ws, result, rel, module_qn, imp_keys, imp_vals, imp_count, lang,
+        if (own_calls_map) {
+            pp_registry_caches_restart(result, call_keys, call_vals, call_count);
+        }
+        resolve_file_calls(rc, ws, result, rel, module_qn, call_keys, call_vals, call_count, lang,
                            &php_vendor, evidence);
+        if (own_calls_map) {
+            pp_registry_caches_restart(result, imp_keys, imp_vals, imp_count);
+        }
         atomic_fetch_add_explicit(&rc->time_ns_calls, extract_now_ns() - _ph_t0,
                                   memory_order_relaxed);
 
@@ -5405,6 +5439,9 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
 
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);
+        if (own_calls_map) {
+            cbm_pxc_free_import_map(call_keys, call_vals, call_count);
+        }
         cbm_pxc_free_import_map(imp_keys, imp_vals, imp_count);
 
         atomic_fetch_add_explicit(&rc->time_ns_total_loop, extract_now_ns() - _loop_t0,

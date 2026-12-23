@@ -2721,14 +2721,17 @@ static char *pxc_kotlin_import_from_metadata(const CBMFileResult *result, const 
  * as module_path=`target.handler` while its edge targets Module `P.target`.
  * Reattach that member only when the raw metadata proves one unique,
  * non-aliased path. The shared Python registry must still materialize the
- * resulting exact QN before it earns CALL_REFERENCE. */
+ * resulting exact QN before it earns CALL_REFERENCE. calls_reach (the
+ * Python CALLS reach map, cbm_pxc_build_calls_import_map): the target's own
+ * QN, no member reattached, as the sequential route's CALLS map holds it. */
 static char *pxc_import_value_qn(CBMLanguage lang, const CBMFileResult *result,
-                                 const char *local_name, const cbm_gbuf_node_t *target) {
+                                 const char *local_name, const cbm_gbuf_node_t *target,
+                                 bool calls_reach) {
     if (!target || !target->qualified_name)
         return NULL;
     if (lang == CBM_LANG_KOTLIN)
         return pxc_kotlin_import_from_metadata(result, local_name);
-    if (lang != CBM_LANG_PYTHON)
+    if (lang != CBM_LANG_PYTHON || calls_reach)
         return strdup(target->qualified_name);
 
     bool ambiguous = false;
@@ -2813,6 +2816,46 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf, const char 
     return qualified;
 }
 
+/* The node a Python local without an IMPORTS edge names, for the CALLS
+ * reach map (cbm_pxc_build_calls_import_map): the node the import names when
+ * the project holds it, else the module it is imported from (a re-export of
+ * a package names the package, as the import resolver does), else NULL (no
+ * entry). The value is spelled by pxc_import_value_qn, the map's one
+ * allocation. */
+static const cbm_gbuf_node_t *pxc_python_import_reach_node(const cbm_gbuf_t *gbuf,
+                                                           const char *project_name,
+                                                           const char *local_name,
+                                                           const char *module_path) {
+    if (!gbuf || !local_name || !module_path)
+        return NULL;
+    const char *source_leaf = pxc_import_leaf(module_path);
+    if (!source_leaf || strcmp(source_leaf, local_name) != 0 || module_path[0] == '.')
+        return NULL;
+    const cbm_gbuf_node_t *exact =
+        cbm_pipeline_lsp_target_node(gbuf, project_name, module_path, false);
+    if (exact && exact->qualified_name)
+        return exact;
+    const char *last_dot = strrchr(module_path, '.');
+    size_t module_len = last_dot ? (size_t)(last_dot - module_path) : 0;
+    char module[CBM_SZ_512];
+    if (module_len == 0 || module_len >= sizeof(module))
+        return NULL;
+    memcpy(module, module_path, module_len);
+    module[module_len] = '\0';
+    const cbm_gbuf_node_t *module_node =
+        cbm_pipeline_lsp_target_node(gbuf, project_name, module, false);
+    if (module_node && module_node->qualified_name && module_node->label &&
+        (strcmp(module_node->label, "Module") == 0 || strcmp(module_node->label, "Folder") == 0))
+        return module_node;
+    return NULL;
+}
+
+static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project_name,
+                                     const char *rel_path, CBMLanguage lang,
+                                     const CBMFileResult *result, bool include_type_only,
+                                     bool calls_reach, const char ***out_keys,
+                                     const char ***out_vals, int *out_count);
+
 /* Build per-file import map (local_name -> semantic import QN) from gbuf
  * IMPORTS edges. Both pipeline drivers call this implementation. Returns 0
  * with *out_count = 0 when the file has no IMPORTS edges. The CALLS map. */
@@ -2835,6 +2878,24 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
                                 const char *rel_path, CBMLanguage lang, const CBMFileResult *result,
                                 bool include_type_only, const char ***out_keys,
                                 const char ***out_vals, int *out_count) {
+    return pxc_build_import_map_impl(gbuf, project_name, rel_path, lang, result, include_type_only,
+                                     false, out_keys, out_vals, out_count);
+}
+
+int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const char *project_name,
+                                   const char *rel_path, CBMLanguage lang,
+                                   const CBMFileResult *result, const char ***out_keys,
+                                   const char ***out_vals, int *out_count) {
+    return pxc_build_import_map_impl(gbuf, project_name, rel_path, lang, result, false,
+                                     lang == CBM_LANG_PYTHON, out_keys, out_vals, out_count);
+}
+
+/* calls_reach (Python only): the values of cbm_pxc_build_calls_import_map. */
+static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project_name,
+                                     const char *rel_path, CBMLanguage lang,
+                                     const CBMFileResult *result, bool include_type_only,
+                                     bool calls_reach, const char ***out_keys,
+                                     const char ***out_vals, int *out_count) {
     *out_keys = NULL;
     *out_vals = NULL;
     *out_count = 0;
@@ -2895,7 +2956,7 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         /* An annotation-only import (#1277) binds no CALLS name: it gets no value. */
         bool binds = include_type_only ||
                      cbm_imports_local_binds_runtime_name(result ? &result->imports : NULL, local);
-        char *value = binds ? pxc_import_value_qn(lang, result, local, target) : NULL;
+        char *value = binds ? pxc_import_value_qn(lang, result, local, target, calls_reach) : NULL;
         if (!value) {
             free(local);
             continue;
@@ -2920,10 +2981,16 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         const char *path = pxc_unique_import_path(result, imp->local_name, &ambiguous);
         if (ambiguous || !path)
             continue;
-        char *value =
-            lang == CBM_LANG_KOTLIN
-                ? pxc_kotlin_import_from_metadata(result, imp->local_name)
-                : pxc_python_import_from_metadata(gbuf, project_name, imp->local_name, path);
+        char *value = NULL;
+        if (lang == CBM_LANG_KOTLIN) {
+            value = pxc_kotlin_import_from_metadata(result, imp->local_name);
+        } else if (calls_reach) {
+            const cbm_gbuf_node_t *node =
+                pxc_python_import_reach_node(gbuf, project_name, imp->local_name, path);
+            value = pxc_import_value_qn(lang, result, imp->local_name, node, true);
+        } else {
+            value = pxc_python_import_from_metadata(gbuf, project_name, imp->local_name, path);
+        }
         if (!value)
             continue;
         char *local = strdup(imp->local_name);
