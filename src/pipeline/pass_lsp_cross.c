@@ -5317,9 +5317,10 @@ typedef struct {
 } pxc_kt_group_t;
 
 struct CBMModuleDefIndex {
-    CBMHashTable *ht;           /* module_qn → pxc_module_entry_t* */
-    CBMHashTable *namespace_ht; /* declared package/namespace → pxc_module_entry_t* */
-    int def_count;              /* total entries in the all_defs[] array */
+    CBMHashTable *ht;                   /* module_qn → pxc_module_entry_t* */
+    CBMHashTable *namespace_ht;         /* declared package/namespace → pxc_module_entry_t* */
+    CBMHashTable *cpp_class_methods_ht; /* C++ scoped class name ("db.Parser") → Method defs */
+    int def_count;                      /* total entries in the all_defs[] array */
     /* Kotlin's shared registry: what the identities of the entries'
      * definitions reach, as groups of the condensed entry graph with interval
      * lists (pxc_kt_groups_build), built once under the lock on the first
@@ -5722,6 +5723,52 @@ bool cbm_pxc_test_kt_package_value(const CBMModuleDefIndex *idx, const char *pac
 }
 #endif
 
+/* Scoped symbol name after `mod` (`proj.parser.parser.db.Parser` ->
+ * `db.Parser`), falling back to cbm_fqn_module_symbol_scope_len. NULL when
+ * `mod` is not a prefix. Mirrors c_scoped_after_module in c_lsp.c. */
+static const char *pxc_cpp_scoped_after_module(const char *qn, const char *mod, CBMLanguage lang) {
+    size_t len = mod ? strlen(mod) : 0;
+    if (!qn || len == 0) {
+        return NULL;
+    }
+    if (strncmp(qn, mod, len) != 0 || qn[len] != '.' || qn[len + 1] == '\0') {
+        len = cbm_fqn_module_symbol_scope_len(mod, lang);
+        if (len == 0 || strncmp(qn, mod, len) != 0 || qn[len] != '.' || qn[len + 1] == '\0') {
+            return NULL;
+        }
+    }
+    return qn + len + 1;
+}
+
+static void pxc_mark_cpp_out_of_line_methods(const CBMModuleDefIndex *idx, bool *selected,
+                                             const CBMLSPDef *all_defs, CBMLanguage caller_lang,
+                                             int *total) {
+    if (!idx->cpp_class_methods_ht ||
+        (caller_lang != CBM_LANG_CPP && caller_lang != CBM_LANG_CUDA)) {
+        return;
+    }
+    for (int i = 0; i < idx->def_count; i++) {
+        if (!selected[i]) {
+            continue;
+        }
+        const CBMLSPDef *d = &all_defs[i];
+        if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->label ||
+            !cbm_label_is_type_like(d->label)) {
+            continue;
+        }
+        const char *scoped =
+            pxc_cpp_scoped_after_module(d->qualified_name, d->def_module_qn, d->lang);
+        if (!scoped) {
+            continue;
+        }
+        const pxc_module_entry_t *e =
+            (const pxc_module_entry_t *)cbm_ht_get(idx->cpp_class_methods_ht, scoped);
+        if (e) {
+            *total += pxc_mark_entry_defs(selected, e, all_defs, caller_lang);
+        }
+    }
+}
+
 CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_count) {
     if (!all_defs || def_count <= 0) {
         return NULL;
@@ -5735,7 +5782,10 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
         return NULL;
     }
 
-    /* Single pass: index each def by file module and by declared package.
+    CBMHashTable *cpp_class_methods_ht = NULL;
+
+    /* Single pass: index each def by file module, by declared package, and
+     * (for C++/CUDA Method defs) by scoped owner class name (#3476).
      * JVM mixed roots (`src/main/java` + `src/main/kotlin`) share the
      * declared package, not the path-derived module prefix. */
     for (int i = 0; i < def_count; i++) {
@@ -5745,6 +5795,21 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
             pxc_module_entry_get_or_create(namespace_ht,
                                            pxc_namespace_index_key(all_defs[i].namespace_name)),
             i);
+        const CBMLSPDef *d = &all_defs[i];
+        if ((d->lang == CBM_LANG_CPP || d->lang == CBM_LANG_CUDA) && d->label &&
+            strcmp(d->label, "Method") == 0 && d->receiver_type && d->def_module_qn) {
+            const char *scoped =
+                pxc_cpp_scoped_after_module(d->receiver_type, d->def_module_qn, d->lang);
+            if (scoped) {
+                if (!cpp_class_methods_ht) {
+                    cpp_class_methods_ht = cbm_ht_create(64);
+                }
+                if (cpp_class_methods_ht) {
+                    pxc_module_entry_add_index(
+                        pxc_module_entry_get_or_create(cpp_class_methods_ht, scoped), i);
+                }
+            }
+        }
     }
 
     CBMModuleDefIndex *idx = (CBMModuleDefIndex *)calloc(1, sizeof(*idx));
@@ -5753,10 +5818,15 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
         cbm_ht_free(ht);
         cbm_ht_foreach(namespace_ht, pxc_module_entry_free_cb, NULL);
         cbm_ht_free(namespace_ht);
+        if (cpp_class_methods_ht) {
+            cbm_ht_foreach(cpp_class_methods_ht, pxc_module_entry_free_cb, NULL);
+            cbm_ht_free(cpp_class_methods_ht);
+        }
         return NULL;
     }
     idx->ht = ht;
     idx->namespace_ht = namespace_ht;
+    idx->cpp_class_methods_ht = cpp_class_methods_ht;
     cbm_mutex_init(&idx->kt_reach_lock);
     idx->def_count = def_count;
     pxc_kt_index_top_values(idx, all_defs, def_count);
@@ -5799,6 +5869,10 @@ void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx) {
     if (idx->namespace_ht) {
         cbm_ht_foreach(idx->namespace_ht, pxc_module_entry_free_cb, NULL);
         cbm_ht_free(idx->namespace_ht);
+    }
+    if (idx->cpp_class_methods_ht) {
+        cbm_ht_foreach(idx->cpp_class_methods_ht, pxc_module_entry_free_cb, NULL);
+        cbm_ht_free(idx->cpp_class_methods_ht);
     }
     pxc_kt_reach_free(idx);
     cbm_mutex_destroy(&idx->kt_reach_lock);
@@ -6872,9 +6946,14 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
         pxc_module_entry_t *e = (pxc_module_entry_t *)cbm_ht_get(idx->namespace_ht, namespace_key);
         total += pxc_mark_entry_defs(selected, e, all_defs, caller_lang);
     }
+    pxc_mark_cpp_out_of_line_methods(idx, selected, all_defs, caller_lang, &total);
     if (caller_lang == CBM_LANG_PYTHON || cbm_pxc_wants_identities(caller_lang) ||
         caller_lang == CBM_LANG_CPP || caller_lang == CBM_LANG_CUDA) {
+        int before_reach = total;
         pxc_mark_reached_targets(idx, selected, all_defs, caller_lang, &total);
+        if (total > before_reach) {
+            pxc_mark_cpp_out_of_line_methods(idx, selected, all_defs, caller_lang, &total);
+        }
     }
 
     if (total == 0) {

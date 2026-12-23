@@ -7690,6 +7690,92 @@ void cbm_c_resolve_def_bases(CBMArena *arena, CBMLSPDef *defs, int def_count) {
     cbm_arena_destroy(&tmp);
 }
 
+/* Where `qn` carries its scoped symbol name after `mod` (whole module QN first,
+ * then cbm_fqn_module_symbol_scope_len). NULL when `mod` is not a prefix. */
+static const char *c_scoped_after_module(const char *qn, const char *mod, CBMLanguage lang) {
+    size_t len = mod ? strlen(mod) : 0;
+    if (!qn || len == 0) {
+        return NULL;
+    }
+    if (strncmp(qn, mod, len) != 0 || qn[len] != '.' || qn[len + 1] == '\0') {
+        len = cbm_fqn_module_symbol_scope_len(mod, lang);
+        if (len == 0 || strncmp(qn, mod, len) != 0 || qn[len] != '.' || qn[len + 1] == '\0') {
+            return NULL;
+        }
+    }
+    return qn + len + 1;
+}
+
+/* Register method-lookup aliases for C++/CUDA out-of-line methods whose
+ * defining .cpp lives in a different module from the header that declares the
+ * class (#3476). For example, `include/db/parser.hpp` declares
+ * `proj.include.db.parser.db.Parser` while `parser/parser.cpp` defines
+ * `proj.parser.parser.db.Parser.ParseQuery` with receiver_type
+ * `proj.parser.parser.db.Parser`. When the class's scoped name (`db.Parser`)
+ * uniquely identifies a declaring type in another module, also register the
+ * method under that declaring type's QN while keeping the method's own
+ * qualified_name intact. No graph nodes are added. */
+static void c_register_out_of_line_method_aliases(CBMArena *arena, CBMTypeRegistry *reg,
+                                                  const CBMLSPDef *defs, int def_count) {
+    if (!arena || !reg || !defs || def_count <= 0) {
+        return;
+    }
+    bool has_type = false;
+    bool has_method = false;
+    for (int i = 0; i < def_count; i++) {
+        if (!has_type && c_base_def_is_cpp_type(&defs[i])) {
+            has_type = true;
+        } else if (!has_method && (defs[i].lang == CBM_LANG_CPP || defs[i].lang == CBM_LANG_CUDA) &&
+                   defs[i].label && strcmp(defs[i].label, "Method") == 0 && defs[i].receiver_type &&
+                   defs[i].def_module_qn) {
+            has_method = true;
+        }
+        if (has_type && has_method) {
+            break;
+        }
+    }
+    if (!has_type || !has_method) {
+        return;
+    }
+    c_base_index_t ix = {cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0),
+                         cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0),
+                         cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0)};
+    CBMArena tmp;
+    cbm_arena_init(&tmp);
+    bool ok = ix.types && ix.scoped && ix.unplaced;
+    for (int i = 0; ok && i < def_count; i++) {
+        ok = c_base_index_add(&ix, &tmp, &defs[i]);
+    }
+    for (int i = 0; ok && i < def_count; i++) {
+        const CBMLSPDef *d = &defs[i];
+        if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->label ||
+            strcmp(d->label, "Method") != 0 || !d->receiver_type || !d->def_module_qn) {
+            continue;
+        }
+        if (cbm_ht_get(ix.types, d->receiver_type)) {
+            continue; /* declaring type is already in the same module */
+        }
+        const char *scoped = c_scoped_after_module(d->receiver_type, d->def_module_qn, d->lang);
+        if (!scoped) {
+            continue;
+        }
+        const c_base_slot_t *slot = (const c_base_slot_t *)cbm_ht_get(ix.scoped, scoped);
+        if (!slot || !slot->qn || slot->other || slot->more) {
+            continue;
+        }
+        if (strcmp(slot->qn, d->receiver_type) == 0) {
+            continue;
+        }
+        CBMLSPDef alias = *d;
+        alias.receiver_type = slot->qn;
+        c_register_lsp_defs(arena, reg, "", &alias, 1);
+    }
+    cbm_ht_free(ix.types);
+    cbm_ht_free(ix.scoped);
+    cbm_ht_free(ix.unplaced);
+    cbm_arena_destroy(&tmp);
+}
+
 /* Tier 2: build a project-wide C/C++/CUDA registry ONCE from all defs.
  * Registers both C and C++ stdlibs (C is a subset; harmless overlap)
  * and all C-family defs. Shared READ-ONLY across resolve workers.
@@ -7714,6 +7800,7 @@ CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, in
         }
         c_register_lsp_defs(arena, reg, "", d, 1);
     }
+    c_register_out_of_line_method_aliases(arena, reg, defs, def_count);
     cbm_registry_finalize(reg);
     cbm_registry_build_type_short_index(reg);
     reg->read_only = true; /* seal: shared Tier-2 registry is read-only during resolve */
@@ -7850,6 +7937,8 @@ static bool c_lsp_cross_run(CBMArena *arena, const char *source, int source_len,
 
     // Register all defs (shared helper — def-driven)
     c_register_lsp_defs(arena, &reg, module_qn, defs, def_count);
+    if (cpp_mode)
+        c_register_out_of_line_method_aliases(arena, &reg, defs, def_count);
 
     // Use cached tree if available, otherwise parse fresh
     TSParser *parser = NULL;
