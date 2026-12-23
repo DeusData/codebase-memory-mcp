@@ -432,6 +432,69 @@ const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_inde
     return NULL;
 }
 
+void cbm_vb_usage_member_push(CBMVbUsageMemberArray *arr, CBMArena *a, uint32_t usage_index,
+                              const char *receiver, const char *receiver_type) {
+    if (!receiver && !receiver_type) {
+        return;
+    }
+    GROW_ARRAY(arr, a);
+    arr->items[arr->count++] =
+        (CBMVbUsageMember){usage_index, {.receiver = receiver, .receiver_type = receiver_type}};
+}
+
+void cbm_vb_rw_member_push(CBMVbRwMemberArray *arr, CBMArena *a, uint32_t rw_index,
+                           const char *receiver, const char *receiver_type) {
+    if (!receiver && !receiver_type) {
+        return;
+    }
+    GROW_ARRAY(arr, a);
+    arr->items[arr->count++] =
+        (CBMVbRwMember){rw_index, {.receiver = receiver, .receiver_type = receiver_type}};
+}
+
+/* Binary search over a side array's increasing record indices. */
+const CBMVbUsageMember *cbm_vb_usage_member(const CBMFileResult *result, int usage_index) {
+    if (!result || usage_index < 0) {
+        return NULL;
+    }
+    int lo = 0;
+    int hi = result->vb_usage_members.count - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        uint32_t have = result->vb_usage_members.items[mid].usage_index;
+        if (have == (uint32_t)usage_index) {
+            return &result->vb_usage_members.items[mid];
+        }
+        if (have < (uint32_t)usage_index) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return NULL;
+}
+
+const CBMVbRwMember *cbm_vb_rw_member(const CBMFileResult *result, int rw_index) {
+    if (!result || rw_index < 0) {
+        return NULL;
+    }
+    int lo = 0;
+    int hi = result->vb_rw_members.count - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        uint32_t have = result->vb_rw_members.items[mid].rw_index;
+        if (have == (uint32_t)rw_index) {
+            return &result->vb_rw_members.items[mid];
+        }
+        if (have < (uint32_t)rw_index) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return NULL;
+}
+
 void cbm_imports_push(CBMImportArray *arr, CBMArena *a, CBMImport imp) {
     GROW_ARRAY(arr, a);
     arr->items[arr->count++] = imp;
@@ -4399,7 +4462,7 @@ static CBMFileResult *extract_file_ex_body(
             cbm_run_ruby_lsp(a, result, source, source_len, root);
         }
         if (language == CBM_LANG_PYTHON) {
-            cbm_run_py_lsp(a, result, source, source_len, root);
+            cbm_run_py_lsp(a, result, source, source_len, root, rel_path);
         }
         if (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
             language == CBM_LANG_TSX) {

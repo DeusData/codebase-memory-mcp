@@ -17572,6 +17572,52 @@ TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel) {
     PASS();
 }
 
+/* `Me.Ping()` in an index.vb: the file's class and members are named without
+ * the `index` stem its module QN keeps (app.Index.Ping under the module
+ * app.index), so the own-class step looked under the module, missed them, and
+ * the weak name-only pick it then refuses left the call without an edge.
+ * Controls: the same call in a plain file, and its class's namesake Ping,
+ * which the index file's call never reaches. */
+static int vb_assert_index_self_member(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_ixself_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "app/index.vb",
+                    "Public Class Index\n    Public Sub Ping()\n    End Sub\n"
+                    "    Public Sub Go()\n        Me.Ping()\n    End Sub\nEnd Class\n");
+    write_temp_file(tmp, "app/Peer.vb",
+                    "Public Class Peer\n    Public Sub Ping()\n    End Sub\n"
+                    "    Public Sub Pong()\n        Me.Ping()\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    int own = count_calls_with(s, project, ".app.Index.Go", ".app.Index.Ping", "vb_self_member");
+    int other = count_calls_with(s, project, ".app.Index.Go", ".Peer.Ping", NULL);
+    int peer = count_calls_with(s, project, ".Peer.Pong", ".Peer.Ping", "vb_self_member");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(own, 1);   /* the index file's own class */
+    ASSERT_EQ(other, 0); /* never the other class's Ping */
+    ASSERT_EQ(peer, 1);  /* control: a plain file */
+    return 0;
+}
+
+TEST(pipeline_vb_index_file_self_call_binds_own_member) {
+    ASSERT_EQ(vb_assert_index_self_member(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_index_file_self_call_binds_own_member_parallel) {
+    ASSERT_EQ(vb_assert_index_self_member(true), 0);
+    PASS();
+}
+
 
 static int vb_assert_me_chain_refuses_name_guess(bool parallel) {
     char tmp[256];
@@ -18485,6 +18531,61 @@ TEST(pipeline_vb_extension_relaxation_bounds) {
 
 TEST(pipeline_vb_extension_relaxation_bounds_parallel) {
     ASSERT_EQ(vb_assert_extension_relaxation_bounds(true), 0);
+    PASS();
+}
+
+/* A framework instance member the index cannot see shadows a same-named
+ * <Extension()> (review #3402: `List(Of T).Sort` next to a project's Sort
+ * extension): no edge then; a member name the BCL type does not declare still
+ * reaches the extension by name. */
+static int vb_assert_bcl_member_shadows_extension(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_bcl_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module ListExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Sort(Of T)(values As IEnumerable(Of T))\n"
+                    "    End Sub\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Flatten(values As IEnumerable(Of String))\n"
+                    "    End Sub\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Go()\n"
+                    "        Dim l As New List(Of String)\n"
+                    "        l.Sort()\n"
+                    "        l.Flatten()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* List.Sort is an instance member of the framework type: the extension
+     * must not answer. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ListExtensions.Sort", NULL), 0);
+    /* Flatten is no List member: the name match still reaches the extension. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ListExtensions.Flatten", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_bcl_member_shadows_extension) {
+    ASSERT_EQ(vb_assert_bcl_member_shadows_extension(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_bcl_member_shadows_extension_parallel) {
+    ASSERT_EQ(vb_assert_bcl_member_shadows_extension(true), 0);
     PASS();
 }
 
@@ -20453,6 +20554,160 @@ static int rust_calls_by_strategy_count(cbm_store_t *s, const char *project, con
     return count;
 }
 
+/* A generic free function in a sibling module spells its map type through
+ * an alias import of its own file (`HashMap as Table`). The call binds the
+ * Option payload, so `session.flush()` dispatches to Session::flush, never
+ * to the decoy's. A repeated type variable with a conflicting argument, or
+ * another map constructor, supplies no payload. pick.rs imports `Table`
+ * twice, under cfg, with different paths: the type is undecided there, so
+ * `pick_value` supplies no payload either. */
+static const char RUST_GENERIC_LOOKUP[] =
+    "use std::collections::HashMap as Table;\n"
+    "use std::hash::Hash;\n"
+    "pub(super) fn map_value<Key: Eq + Hash, Value: Copy>(map: &Table<Key, Value>, "
+    "key: Key) -> Option<Value> {\n"
+    "    map.get(&key).copied()\n"
+    "}\n";
+static const char RUST_GENERIC_PICK[] =
+    "#[cfg(unix)]\n"
+    "use std::collections::HashMap as Table;\n"
+    "#[cfg(not(unix))]\n"
+    "use std::collections::BTreeMap as Table;\n"
+    "pub(super) fn pick_value<Key: Ord, Value: Copy>(map: &Table<Key, Value>, key: Key) "
+    "-> Option<Value> {\n"
+    "    map.get(&key).copied()\n"
+    "}\n";
+static const char RUST_GENERIC_APP[] =
+    "use std::collections::HashMap;\n"
+    "use super::lookup;\n"
+    "use super::pick;\n"
+    "#[derive(Clone, Copy)]\n"
+    "pub struct Session;\n"
+    "impl Session { fn flush(&mut self) {} }\n"
+    "pub fn handle_session(records: HashMap<u64, Session>, key: u64) {\n"
+    "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
+    "    session.flush();\n"
+    "}\n"
+    "pub fn handle_pick(records: HashMap<u64, Session>, key: u64) {\n"
+    "    let Some(mut session) = pick::pick_value(&records, key) else { return };\n"
+    "    session.flush();\n"
+    "}\n"
+    "#[cfg(any())]\n"
+    "fn conflicting_key(records: HashMap<u64, Session>, key: bool) {\n"
+    "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
+    "    session.flush();\n"
+    "}\n"
+    "#[cfg(any())]\n"
+    "fn mismatched_map(records: std::collections::BTreeMap<u64, Session>, key: u64) {\n"
+    "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
+    "    session.flush();\n"
+    "}\n";
+
+static void rust_generic_fixture(const char *tmp) {
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"generic\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod app;\nmod lookup;\nmod pick;\nmod decoy;\n");
+    write_temp_file(tmp, "src/lookup.rs", RUST_GENERIC_LOOKUP);
+    write_temp_file(tmp, "src/pick.rs", RUST_GENERIC_PICK);
+    write_temp_file(tmp, "src/app.rs", RUST_GENERIC_APP);
+    write_temp_file(tmp, "src/decoy.rs",
+                    "pub struct Other;\nimpl Other { pub fn flush(&self) {} }\n");
+}
+
+static int rust_generic_case(int pad_files) {
+    char tmp[CBM_SZ_512] = "/tmp/cbm_rust_generic_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    rust_generic_fixture(tmp);
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_generic.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "handle_session", "map_value",
+                                       "src/lookup.rs"),
+              1);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "handle_session", "flush", "lsp_method_dispatch"),
+        1);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALLS", "handle_session", "flush", "src/app.rs"), 1);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALLS", "handle_session", "flush", "src/decoy.rs"),
+        0);
+    /* The indexer still sees disabled or incomplete source. A conflicting
+     * repeated variable or different map constructor supplies no inferred payload. */
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "conflicting_key", "map_value"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "CALLS", "mismatched_map", "map_value"), 1);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "conflicting_key", "flush", "lsp_method_dispatch"),
+        0);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "mismatched_map", "flush", "lsp_method_dispatch"),
+        0);
+    ASSERT_EQ(
+        named_edge_to_file_count(s, project, "CALLS", "handle_pick", "pick_value", "src/pick.rs"),
+        1);
+    ASSERT_EQ(
+        rust_calls_by_strategy_count(s, project, "handle_pick", "flush", "lsp_method_dispatch"), 0);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_generic_call_infers_option_payload) {
+    return rust_generic_case(0);
+}
+
+TEST(pipeline_rust_generic_call_infers_option_payload_parallel) {
+    return rust_generic_case(52);
+}
+
+/* An edit of the caller re-extracts only app.rs; map_value's definition,
+ * its signature resolved through lookup.rs's imports and its type
+ * parameters, comes from the surface cache (surface codec 14). The call
+ * must bind the payload as a fresh full index of the edited tree binds it. */
+TEST(pipeline_rust_generic_call_incremental_matches_full) {
+    char tmp[CBM_SZ_512] = "/tmp/cbm_rust_generic_inc_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    rust_generic_fixture(tmp);
+    int typed[3];
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_generic_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    typed[0] = rust_calls_by_strategy_count(s, cbm_pipeline_project_name(p), "handle_session",
+                                            "flush", "lsp_method_dispatch");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Only the caller changes (its size too, so the file is re-extracted). */
+    char edited[sizeof(RUST_GENERIC_APP) + 32];
+    snprintf(edited, sizeof(edited), "%s// caller-only edit\n", RUST_GENERIC_APP);
+    write_temp_file(tmp, "src/app.rs", edited);
+    cbm_pipeline_incremental_test_reset_faults();
+    s = rust_fixture_run(tmp, 0, "rust_generic_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    typed[1] = rust_calls_by_strategy_count(s, cbm_pipeline_project_name(p), "handle_session",
+                                            "flush", "lsp_method_dispatch");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    s = rust_fixture_run(tmp, 0, "rust_generic_full.db", &p);
+    ASSERT_NOT_NULL(s);
+    typed[2] = rust_calls_by_strategy_count(s, cbm_pipeline_project_name(p), "handle_session",
+                                            "flush", "lsp_method_dispatch");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    if (typed[0] != 1 || typed[1] != typed[2]) {
+        printf("  rust generic incremental: base=%d inc=%d full=%d\n", typed[0], typed[1],
+               typed[2]);
+    }
+    ASSERT_EQ(typed[0], 1);
+    ASSERT_EQ(typed[2], 1);
+    ASSERT_EQ(typed[1], typed[2]);
+    PASS();
+}
+
 /* A Cargo workspace of two crates that both define util::helper and
  * net::proto::encode. A relative `use` names a path inside the importing
  * crate, so `crate::util::helper` and `super::proto::encode` from beta bind
@@ -20769,6 +21024,352 @@ TEST(pipeline_rust_use_never_targets_a_method) {
 
 TEST(pipeline_rust_use_never_targets_a_method_parallel) {
     return rust_use_never_targets_a_method_case(52);
+}
+
+/* Keep a same-named Cursor in the consumer crate so bare method names cannot
+ * substitute for resolving the field type through the sibling crate's glob. */
+static int rust_workspace_typed_field_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/consumer\", \"crates/some-abi\"]\n");
+    write_temp_file(tmp, "crates/some-abi/Cargo.toml",
+                    "[package]\nname = \"some-abi\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/some-abi/src/lib.rs", "pub mod cursor;\n");
+    static const char cursor_file[] = "crates/some-abi/src/cursor.rs";
+    static const char decoy_file[] = "crates/consumer/src/decoy.rs";
+    static const char cursor_src[] = "pub struct Cursor;\n"
+                                     "impl Cursor {\n"
+                                     "    pub fn begin(&mut self) {}\n"
+                                     "    pub fn finish(&mut self) {}\n"
+                                     "    pub fn active(&self) -> bool { true }\n"
+                                     "}\n";
+    write_temp_file(tmp, cursor_file, cursor_src);
+    write_temp_file(tmp, decoy_file, cursor_src);
+    write_temp_file(tmp, "crates/consumer/Cargo.toml",
+                    "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n"
+                    "\n[dependencies]\nsome-abi = { path = \"../some-abi\" }\n");
+    write_temp_file(tmp, "crates/consumer/src/lib.rs",
+                    "pub mod decoy;\n"
+                    "use some_abi::cursor::*;\n"
+                    "\n"
+                    "pub struct Consumer {\n"
+                    "    cursor: Cursor,\n"
+                    "}\n"
+                    "\n"
+                    "pub fn drive(mut consumer: Consumer) -> bool {\n"
+                    "    consumer.cursor.begin();\n"
+                    "    consumer.cursor.finish();\n"
+                    "    consumer.cursor.active()\n"
+                    "}\n");
+
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_field.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char *const methods[] = {"begin", "finish", "active"};
+    enum { METHOD_COUNT = sizeof(methods) / sizeof(methods[0]) };
+    int exact[METHOD_COUNT];
+    int decoy[METHOD_COUNT];
+    bool typed[METHOD_COUNT];
+    for (int i = 0; i < METHOD_COUNT; i++) {
+        exact[i] = named_edge_to_file_count(s, project, "CALLS", "drive", methods[i], cursor_file);
+        decoy[i] = named_edge_to_file_count(s, project, "CALLS", "drive", methods[i], decoy_file);
+        typed[i] =
+            cross_file_call_has_strategy(s, project, "drive", methods[i], "lsp_method_dispatch");
+    }
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    for (int i = 0; i < METHOD_COUNT; i++) {
+        ASSERT_EQ(exact[i], 1);
+        ASSERT_EQ(decoy[i], 0);
+        ASSERT_TRUE(typed[i]);
+    }
+    PASS();
+}
+
+TEST(pipeline_rust_workspace_typed_field_calls) {
+    return rust_workspace_typed_field_case(0);
+}
+
+TEST(pipeline_rust_workspace_typed_field_calls_parallel) {
+    return rust_workspace_typed_field_case(52);
+}
+
+/* The struct and its caller in two files: an edit of the caller re-extracts
+ * only the caller, and the struct's definition, its field types resolved
+ * through its own file's imports, comes from the surface cache. The calls
+ * through the field must bind as a fresh full index of the edited tree binds
+ * them (surface codec 13). */
+static void rust_typed_field_counts(cbm_store_t *s, const char *project, const char *cursor_file,
+                                    int *exact, bool *typed) {
+    static const char *const methods[] = {"begin", "active"};
+    for (int i = 0; i < 2; i++) {
+        exact[i] = named_edge_to_file_count(s, project, "CALLS", "drive", methods[i], cursor_file);
+        typed[i] =
+            cross_file_call_has_strategy(s, project, "drive", methods[i], "lsp_method_dispatch");
+    }
+}
+
+TEST(pipeline_rust_typed_field_incremental_matches_full) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_inc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/consumer\", \"crates/some-abi\"]\n");
+    write_temp_file(tmp, "crates/some-abi/Cargo.toml",
+                    "[package]\nname = \"some-abi\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/some-abi/src/lib.rs", "pub mod cursor;\n");
+    static const char cursor_file[] = "crates/some-abi/src/cursor.rs";
+    write_temp_file(tmp, cursor_file,
+                    "pub struct Cursor;\n"
+                    "impl Cursor {\n"
+                    "    pub fn begin(&mut self) {}\n"
+                    "    pub fn active(&self) -> bool { true }\n"
+                    "}\n");
+    write_temp_file(tmp, "crates/consumer/Cargo.toml",
+                    "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n"
+                    "\n[dependencies]\nsome-abi = { path = \"../some-abi\" }\n");
+    write_temp_file(tmp, "crates/consumer/src/lib.rs",
+                    "pub mod run;\n"
+                    "use some_abi::cursor::*;\n"
+                    "\n"
+                    "pub struct Consumer {\n"
+                    "    pub cursor: Cursor,\n"
+                    "}\n");
+    static const char run_src[] = "use crate::Consumer;\n"
+                                  "\n"
+                                  "pub fn drive(mut consumer: Consumer) -> bool {\n"
+                                  "    consumer.cursor.begin();\n"
+                                  "    consumer.cursor.active()\n"
+                                  "}\n";
+    write_temp_file(tmp, "crates/consumer/src/run.rs", run_src);
+
+    int base[2], inc[2], full[2];
+    bool base_typed[2], inc_typed[2], full_typed[2];
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_field_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_typed_field_counts(s, cbm_pipeline_project_name(p), cursor_file, base, base_typed);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Only the caller changes (its size too, so the file is re-extracted). */
+    char edited[sizeof(run_src) + 32];
+    snprintf(edited, sizeof(edited), "%s// caller-only edit\n", run_src);
+    write_temp_file(tmp, "crates/consumer/src/run.rs", edited);
+    cbm_pipeline_incremental_test_reset_faults();
+    s = rust_fixture_run(tmp, 0, "rust_field_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_typed_field_counts(s, cbm_pipeline_project_name(p), cursor_file, inc, inc_typed);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    s = rust_fixture_run(tmp, 0, "rust_field_full.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_typed_field_counts(s, cbm_pipeline_project_name(p), cursor_file, full, full_typed);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    for (int i = 0; i < 2; i++) {
+        if (base[i] != 1 || inc[i] != full[i] || inc_typed[i] != full_typed[i]) {
+            printf("  rust field incremental: method %d base=%d inc=%d full=%d typed %d/%d\n", i,
+                   base[i], inc[i], full[i], inc_typed[i], full_typed[i]);
+        }
+        ASSERT_EQ(base[i], 1);
+        ASSERT_TRUE(base_typed[i]);
+        ASSERT_EQ(full[i], 1);
+        ASSERT_EQ(inc[i], full[i]);
+        ASSERT_EQ(inc_typed[i], full_typed[i]);
+    }
+    PASS();
+}
+
+/* Field receivers, one small crate per row: a call `drive` makes through a
+ * field binds the method of the field's declared type, found through the
+ * declaring file's imports, or gets no typed answer at all:
+ *   field70    the 70th field of a struct (no field count limit);
+ *   longtype   a field type spelled in 286 characters (no length limit);
+ *   alias      `use crate::types::Cursor as Pen`, the field typed `Pen`;
+ *   qualified  the field typed `crate::types::Cursor`, no import;
+ *   chain      car.wheel.axle.gear.spin(), each hop typed in another file;
+ *   globs      two globs both export `Cursor`: the type is not decided;
+ *   error      `use std::io::Error` beside the project's own `Error`: the
+ *              field's type is outside the project.
+ * A negative row asserts no TYPED answer: a type picked by its short name
+ * would bind the project's Error here. The textual fallback's guess by
+ * method name (unique_name / suffix_match) still binds both today, as on main
+ * before this change; that is recorded separately. */
+typedef struct {
+    const char *name;
+    const char *files[4][2]; /* path under src/, contents; {NULL} ends */
+    const char *method;
+    const char *target_file; /* NULL: no typed answer for `method` */
+} rust_field_shape_t;
+
+static char g_rust_long_type[300];
+static char g_rust_long_types_rs[700];
+static char g_rust_long_holder_rs[900];
+static char g_rust_field70_holder_rs[2048];
+
+static void rust_field_shape_texts(void) {
+    snprintf(g_rust_long_type, sizeof(g_rust_long_type), "Cursor");
+    for (int i = 0; i < 40; i++) {
+        strncat(g_rust_long_type, "Segment",
+                sizeof(g_rust_long_type) - strlen(g_rust_long_type) - 1);
+    }
+    snprintf(g_rust_long_types_rs, sizeof(g_rust_long_types_rs),
+             "pub struct %s;\nimpl %s {\n    pub fn begin(&mut self) {}\n}\n", g_rust_long_type,
+             g_rust_long_type);
+    snprintf(g_rust_long_holder_rs, sizeof(g_rust_long_holder_rs),
+             "use crate::types::%s;\n\npub struct Holder {\n    pub cursor: %s,\n}\n",
+             g_rust_long_type, g_rust_long_type);
+    size_t at = (size_t)snprintf(g_rust_field70_holder_rs, sizeof(g_rust_field70_holder_rs),
+                                 "use crate::types::Cursor;\n\npub struct Holder {\n");
+    for (int i = 0; i < 69 && at < sizeof(g_rust_field70_holder_rs); i++) {
+        at += (size_t)snprintf(g_rust_field70_holder_rs + at, sizeof(g_rust_field70_holder_rs) - at,
+                               "    pub f%d: u32,\n", i);
+    }
+    if (at < sizeof(g_rust_field70_holder_rs)) {
+        snprintf(g_rust_field70_holder_rs + at, sizeof(g_rust_field70_holder_rs) - at,
+                 "    pub cursor: Cursor,\n}\n");
+    }
+}
+
+static const char RUST_SHAPE_CURSOR[] = "pub struct Cursor;\nimpl Cursor {\n"
+                                        "    pub fn begin(&mut self) {}\n}\n";
+static const char RUST_SHAPE_DRIVE[] = "use crate::holder::Holder;\n\n"
+                                       "pub fn drive(mut h: Holder) {\n    h.cursor.begin();\n}\n";
+
+static const char RUST_SHAPE_ALIAS_HOLDER[] = "use crate::types::Cursor as Pen;\n\n"
+                                              "pub struct Holder {\n    pub cursor: Pen,\n}\n";
+static const char RUST_SHAPE_GLOBS_HOLDER[] = "use crate::a::*;\nuse crate::b::*;\n\n"
+                                              "pub struct Holder {\n    pub cursor: Cursor,\n}\n";
+static const char RUST_SHAPE_ERRORS[] = "pub struct Error;\nimpl Error {\n"
+                                        "    pub fn kind(&self) -> u32 {\n        1\n    }\n}\n";
+static const char RUST_SHAPE_ERROR_RUN[] =
+    "use crate::holder::Holder;\n\npub fn drive(h: Holder) {\n"
+    "    let _ = h.err.kind();\n}\n";
+static const char RUST_SHAPE_CHAIN_RUN[] = "use crate::wheel::Wheel;\n\npub struct Car {\n"
+                                           "    pub wheel: Wheel,\n}\n\npub fn drive(car: Car) {\n"
+                                           "    car.wheel.axle.gear.spin();\n}\n";
+
+static int rust_field_shape_run(const rust_field_shape_t *row, int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_shape_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"shapes\"\nversion = \"0.1.0\"\n");
+    char lib[256] = "";
+    for (int i = 0; i < 4 && row->files[i][0]; i++) {
+        char path[128];
+        snprintf(path, sizeof(path), "src/%s", row->files[i][0]);
+        write_temp_file(tmp, path, row->files[i][1]);
+        size_t len = strcspn(row->files[i][0], ".");
+        size_t used = strlen(lib);
+        snprintf(lib + used, sizeof(lib) - used, "pub mod %.*s;\n", (int)len, row->files[i][0]);
+    }
+    write_temp_file(tmp, "src/lib.rs", lib);
+
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_shape.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int hits = 0;
+    if (row->target_file) {
+        char target[128];
+        snprintf(target, sizeof(target), "src/%s", row->target_file);
+        hits = named_edge_to_file_count(s, project, "CALLS", "drive", row->method, target);
+    }
+    bool typed = cross_file_call_has_strategy(s, project, "drive", row->method,
+                                              "\"strategy\":\"lsp_method_dispatch\"");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    bool wrong = row->target_file ? (hits != 1 || !typed) : typed;
+    if (wrong) {
+        printf("  rust field shape %s (pad %d): hits=%d typed=%d\n", row->name, pad_files, hits,
+               typed);
+    }
+    return wrong ? 1 : 0;
+}
+
+static int rust_field_shapes_case(int pad_files) {
+    rust_field_shape_texts();
+    const rust_field_shape_t rows[] = {
+        {"field70",
+         {{"types.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", g_rust_field70_holder_rs},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs"},
+        {"longtype",
+         {{"types.rs", g_rust_long_types_rs},
+          {"holder.rs", g_rust_long_holder_rs},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs"},
+        {"alias",
+         {{"types.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", RUST_SHAPE_ALIAS_HOLDER},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs"},
+        {"qualified",
+         {{"types.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", "pub struct Holder {\n    pub cursor: crate::types::Cursor,\n}\n"},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs"},
+        {"chain",
+         {{"gear.rs", "pub struct Gear;\nimpl Gear {\n    pub fn spin(&self) {}\n}\n"},
+          {"axle.rs", "use crate::gear::Gear;\n\npub struct Axle {\n    pub gear: Gear,\n}\n"},
+          {"wheel.rs", "use crate::axle::Axle;\n\npub struct Wheel {\n    pub axle: Axle,\n}\n"},
+          {"run.rs", RUST_SHAPE_CHAIN_RUN}},
+         "spin",
+         "gear.rs"},
+        {"globs",
+         {{"a.rs", RUST_SHAPE_CURSOR},
+          {"b.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", RUST_SHAPE_GLOBS_HOLDER},
+          {"run.rs", RUST_SHAPE_DRIVE}},
+         "begin",
+         NULL},
+        {"error",
+         {{"errors.rs", RUST_SHAPE_ERRORS},
+          {"holder.rs", "use std::io::Error;\n\npub struct Holder {\n    pub err: Error,\n}\n"},
+          {"run.rs", RUST_SHAPE_ERROR_RUN},
+          {NULL, NULL}},
+         "kind",
+         NULL},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        wrong += rust_field_shape_run(&rows[i], pad_files);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_field_receiver_shapes) {
+    return rust_field_shapes_case(0);
+}
+
+TEST(pipeline_rust_field_receiver_shapes_parallel) {
+    return rust_field_shapes_case(52);
 }
 
 /* #3006: a multi-candidate Rust member call `pool.spawn()` whose receiver has
@@ -23890,6 +24491,125 @@ TEST(pipeline_python_package_relative_imports) {
 
 TEST(pipeline_python_package_relative_imports_parallel) {
     return check_python_package_relative_imports(true);
+}
+
+/* A class declared in an index file. The definitions of app/index.py are
+ * named without the stem (proj.app.Child, proj.app.use_new) while the file's
+ * module keeps it (proj.app.index), so Python's lookups under the module found
+ * neither the class nor the caller: Child().ping(), an annotated c.ping() and
+ * an own method made no edge. VB6's own-class step missed an index.cls the same
+ * way (proj.cls.Index.Ping under the module proj.cls.index). Controls: the same
+ * code in a plain module, a package directory named index (only a file's stem
+ * is left out), a dotted stem ending in index (app/x.index.py keeps it: its
+ * definitions are proj.app.x.index.*, which the module QN alone cannot tell
+ * from app/x/index.py, so the path decides), and a plain .cls whose same-named
+ * Ping never answers. */
+static const char *const IXC_FILES[][2] = {
+    {"app/__init__.py", ""},
+    {"app/base.py", "class Base:\n    def ping(self):\n        return 1\n"},
+    {"app/index.py", "from .base import Base\n\n\n"
+                     "class Child(Base):\n    def own(self):\n        return 2\n\n\n"
+                     "def use_new():\n    return Child().ping()\n\n\n"
+                     "def use_param(c: Child):\n    return c.ping()\n\n\n"
+                     "def use_own():\n    return Child().own()\n"},
+    {"app/plain.py", "from .base import Base\n\n\n"
+                     "class Plain(Base):\n    pass\n\n\n"
+                     "def plain_new():\n    return Plain().ping()\n"},
+    {"app/x.index.py", "from .base import Base\n\n\n"
+                       "class Kid(Base):\n    def mine(self):\n        return 2\n\n\n"
+                       "def kid_new():\n    return Kid().ping()\n\n\n"
+                       "def kid_param(k: Kid):\n    return k.ping()\n\n\n"
+                       "def kid_own():\n    return Kid().mine()\n"},
+    {"lib/__init__.py", ""},
+    {"lib/index/__init__.py", ""},
+    {"lib/index/tool.py", "class Tool:\n    def run(self):\n        return 3\n\n\n"
+                          "def use_tool():\n    return Tool().run()\n"},
+    {"cls/index.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"Index\"\nOption Explicit\n\n"
+                                    "Public Sub Ping()\nEnd Sub\n\n"
+                                    "Public Sub Go2()\n    Ping\nEnd Sub\n\n"
+                                    "Public Sub Go3()\n    Me.Ping\nEnd Sub\n"},
+    {"cls/Peer.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"Peer\"\nOption Explicit\n\n"
+                                   "Public Sub Ping()\nEnd Sub\n\n"
+                                   "Public Sub Pong()\n    Ping\nEnd Sub\n"},
+};
+
+static int check_index_file_classes(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ixclass_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    for (size_t i = 0; i < sizeof(IXC_FILES) / sizeof(IXC_FILES[0]); i++) {
+        write_temp_file(tmp, IXC_FILES[i][0], IXC_FILES[i][1]);
+    }
+    py_write_padding(tmp, "ixpad", parallel);
+
+    py_workers_pin_t pin = py_pin_workers(parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ixclass.db", tmp);
+    cbm_pipeline_t *p = pin.rc == 0 ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    bool opened = s != NULL;
+    bool guessed = false;
+    int py_new = -1, py_param = -1, py_own = -1, py_module = -1, py_plain = -1, py_tool = -1;
+    int x_new = -1, x_param = -1, x_own = -1, x_module = -1;
+    int vb_own = -1, vb_me = -1, vb_peer = -1, vb_other = -1;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        py_new = py_calls_between(s, project, ".app.use_new", ".app.base.Base.ping", &guessed);
+        py_param = py_calls_between(s, project, ".app.use_param", ".app.base.Base.ping", &guessed);
+        py_own = py_calls_between(s, project, ".app.use_own", ".app.Child.own", &guessed);
+        py_module = py_calls_between(s, project, ".app.index", ".app.base.Base.ping", NULL);
+        py_plain =
+            py_calls_between(s, project, ".app.plain.plain_new", ".app.base.Base.ping", &guessed);
+        py_tool = py_calls_between(s, project, ".lib.index.tool.use_tool",
+                                   ".lib.index.tool.Tool.run", &guessed);
+        x_new =
+            py_calls_between(s, project, ".app.x.index.kid_new", ".app.base.Base.ping", &guessed);
+        x_param =
+            py_calls_between(s, project, ".app.x.index.kid_param", ".app.base.Base.ping", &guessed);
+        x_own =
+            py_calls_between(s, project, ".app.x.index.kid_own", ".app.x.index.Kid.mine", &guessed);
+        x_module = py_calls_between(s, project, ".app.x.index", ".app.base.Base.ping", NULL);
+        vb_own = py_calls_between(s, project, ".cls.Index.Go2", ".cls.Index.Ping", NULL);
+        vb_me = py_calls_between(s, project, ".cls.Index.Go3", ".cls.Index.Ping", NULL);
+        vb_peer = py_calls_between(s, project, ".Peer.Pong", ".Peer.Ping", NULL);
+        vb_other = py_calls_between(s, project, ".cls.Index.Go2", ".Peer.Ping", NULL);
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    int unpin_rc = py_unpin_workers(parallel, &pin);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(pin.rc, 0);
+    ASSERT_EQ(unpin_rc, 0);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_TRUE(opened);
+    ASSERT_EQ(py_new, 1);    /* Child() in index.py: the inherited method */
+    ASSERT_EQ(py_param, 1);  /* c: Child, annotated */
+    ASSERT_EQ(py_own, 1);    /* the class's own method */
+    ASSERT_EQ(py_module, 0); /* the caller is the function, never the module */
+    ASSERT_EQ(py_plain, 1);  /* control: a plain module */
+    ASSERT_EQ(py_tool, 1);   /* control: a package directory named index */
+    ASSERT_EQ(x_new, 1);     /* x.index.py keeps its stem: Kid() and the base */
+    ASSERT_EQ(x_param, 1);   /* k: Kid */
+    ASSERT_EQ(x_own, 1);     /* Kid's own method */
+    ASSERT_EQ(x_module, 0);  /* from the function, never the module */
+    ASSERT_FALSE(guessed);   /* bound by the resolver, not by a name guess */
+    ASSERT_EQ(vb_own, 1);    /* index.cls: Ping, its own member */
+    ASSERT_EQ(vb_me, 1);     /* and Me.Ping */
+    ASSERT_EQ(vb_peer, 1);   /* control: a plain .cls */
+    ASSERT_EQ(vb_other, 0);  /* never the other class's Ping */
+    PASS();
+}
+
+TEST(pipeline_index_file_classes_bind_their_members) {
+    return check_index_file_classes(false);
+}
+
+TEST(pipeline_index_file_classes_bind_their_members_parallel) {
+    return check_index_file_classes(true);
 }
 
 /* #1237: a plain `from pkg.db import get_row_or_none` and bare calls resolve to
@@ -46737,7 +47457,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":12,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":14,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -46868,24 +47588,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":12,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":12,\"v\":12,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":14,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":14,\"v\":14,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -46905,7 +47625,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":14,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -46933,7 +47653,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":12,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":14,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -47026,7 +47746,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":12") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":14") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -47466,12 +48186,18 @@ static int iris_cls_calls(cbm_store_t *s, const char *project, const char *func,
     return n;
 }
 
-TEST(pipeline_python_iris_cls_class_aware_calls) {
-    /* The #1260 repro: two ObjectScript classes share a method name. Python
-     * callers must reach the class named in iris.cls("<literal>"), and a call
-     * that names no indexed class must not borrow an edge from one that does. */
+/* The #1260 repro: two ObjectScript classes share a method name. Python
+ * callers must reach the class named in iris.cls("<literal>"), and a call
+ * that names no indexed class must not borrow an edge from one that does.
+ * `parallel` pads the project past the parallel threshold (four workers): that
+ * route builds Python's import map from the IMPORTS edges and the import
+ * metadata, so `import iris` gives the file a non-empty map, and the
+ * qualified callee Pkg.DoesNotExist.Run took the strategy-4 exit with imports,
+ * which skipped the receiver-chain check the exit without imports makes. */
+static int iris_cls_case(bool parallel) {
     char *tmp = th_mktempdir("cbm_iris_cls");
     ASSERT_NOT_NULL(tmp);
+    py_write_padding(tmp, "irispad", parallel);
     const char *run_body = "{\n"
                            "ClassMethod Run(x As %String) As %String\n"
                            "{\n"
@@ -47514,9 +48240,14 @@ TEST(pipeline_python_iris_cls_class_aware_calls) {
 
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/iris_cls.db", tmp);
-    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    py_workers_pin_t pin = py_pin_workers(parallel);
+    cbm_pipeline_t *p = pin.rc == 0 ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    int unpin_rc = py_unpin_workers(parallel, &pin);
+    ASSERT_EQ(pin.rc, 0);
+    ASSERT_EQ(unpin_rc, 0);
     ASSERT_NOT_NULL(p);
-    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    ASSERT_EQ(run_rc, 0);
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
     const char *project = cbm_pipeline_project_name(p);
@@ -47539,6 +48270,14 @@ TEST(pipeline_python_iris_cls_class_aware_calls) {
     cbm_pipeline_free(p);
     th_rmtree(tmp);
     PASS();
+}
+
+TEST(pipeline_python_iris_cls_class_aware_calls) {
+    return iris_cls_case(false);
+}
+
+TEST(pipeline_python_iris_cls_class_aware_calls_parallel) {
+    return iris_cls_case(true);
 }
 
 /* #518/#519 item-7 regression: the DELTA merge is the warm path most users
@@ -51946,6 +52685,318 @@ TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel) {
     return go_wrapped_handler_typed_only_case(true);
 }
 
+/* Both routes resolve a Python file's CALLS with the reach of the
+ * sequential route's import map. `from pkg import router` names an object
+ * pkg/__init__.py makes (`router = ConnectionRouter()`, django.db's router);
+ * the import resolver names the package pkg, so `router.allow_migrate()`
+ * finds pkg.utils.ConnectionRouter.allow_migrate under it (import_map_suffix)
+ * and not other.ops.Operation.allow_migrate. The parallel route (52 filler
+ * modules, four workers) spelled the import pkg.router, under which nothing
+ * is defined, so it bound the other class's method by name (django: 4429 /
+ * 4195 links differed between one and four workers, 27 of them this
+ * router.allow_migrate_model). Writes the target of `caller`'s CALLS to a
+ * node named `name`, without the project prefix, to `out`. */
+static const char PY_REACH_USER[] = "from pkg import router\n\n\ndef go(db):\n"
+                                    "    router.allow_migrate(db)\n    return run()\n";
+
+static int py_reach_route_target(bool parallel, const char *caller, const char *name, char *out,
+                                 size_t outsz) {
+    enum { PY_FILLERS = 52, PY_FILES = 8 };
+    static char names[PY_FILLERS][32];
+    static char bodies[PY_FILLERS][48];
+    const char *files[PY_FILES + PY_FILLERS] = {
+        "pkg/__init__.py",   "pkg/utils.py",   "pkg/sub/__init__.py", "pkg/sub/thing.py",
+        "other/__init__.py", "other/ops.py",   "other/thing.py",      "user.py"};
+    const char *contents[PY_FILES + PY_FILLERS] = {
+        "from pkg.utils import ConnectionRouter\n\nrouter = ConnectionRouter()\n",
+        "class ConnectionRouter:\n    def allow_migrate(self, db):\n        return True\n",
+        "",
+        "def run():\n    return 1\n",
+        "",
+        "class Operation:\n    def allow_migrate(self, db):\n        return False\n",
+        "def run():\n    return 2\n",
+        PY_REACH_USER};
+    int count = PY_FILES;
+    for (int i = 0; parallel && i < PY_FILLERS; i++) {
+        snprintf(names[i], sizeof(names[i]), "fill/f%d.py", i);
+        snprintf(bodies[i], sizeof(bodies[i]), "def filler_%d():\n    return %d\n", i, i);
+        files[count] = names[i];
+        contents[count] = bodies[i];
+        count++;
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    int rc = -1;
+    out[0] = '\0';
+    if (setup_lang_repo(files, contents, count) == 0) {
+        char db[512];
+        snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+        cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+        cbm_store_t *s = p && cbm_pipeline_run(p) == 0 ? cbm_store_open_path(db) : NULL;
+        if (s) {
+            const char *proj = cbm_pipeline_project_name(p);
+            char caller_qn[512];
+            snprintf(caller_qn, sizeof(caller_qn), "%s.%s", proj, caller);
+            cbm_node_t src = {0};
+            cbm_edge_t *edges = NULL;
+            int n = 0;
+            if (cbm_store_find_node_by_qn(s, proj, caller_qn, &src) == CBM_STORE_OK) {
+                cbm_store_find_edges_by_source_type(s, src.id, "CALLS", &edges, &n);
+            }
+            for (int i = 0; i < n; i++) {
+                cbm_node_t t = {0};
+                if (cbm_store_find_node_by_id(s, edges[i].target_id, &t) == CBM_STORE_OK &&
+                    t.name && strcmp(t.name, name) == 0 && t.qualified_name) {
+                    size_t plen = strlen(proj);
+                    const char *tail = strncmp(t.qualified_name, proj, plen) == 0
+                                           ? t.qualified_name + plen
+                                           : t.qualified_name;
+                    /* The strategy too: the answer must come from the
+                     * registry's import reach, not from the cross-LSP. */
+                    const char *props = edges[i].properties_json ? edges[i].properties_json : "";
+                    const char *st = strstr(props, "\"strategy\":\"");
+                    int st_len = 0;
+                    if (st) {
+                        st += strlen("\"strategy\":\"");
+                        const char *end = strchr(st, '"');
+                        st_len = end ? (int)(end - st) : 0;
+                    }
+                    snprintf(out, outsz, "%s %.*s", tail, st_len, st ? st : "");
+                }
+                cbm_node_free_fields(&t);
+            }
+            cbm_store_free_edges(edges, n);
+            cbm_node_free_fields(&src);
+            cbm_store_close(s);
+            rc = 0;
+        }
+        if (p) {
+            cbm_pipeline_free(p);
+        }
+        teardown_lang_repo();
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    return rc;
+}
+
+TEST(pipeline_python_calls_import_reach_on_both_routes) {
+    char seq[256];
+    char par[256];
+    /* The object the package makes: its method under pkg, through the
+     * import reach (import_map_suffix), on both routes. */
+    const char *want = ".pkg.utils.ConnectionRouter.allow_migrate import_map_suffix";
+    ASSERT_EQ(py_reach_route_target(false, "user.go", "allow_migrate", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_reach_route_target(true, "user.go", "allow_migrate", par, sizeof(par)), 0);
+    if (strcmp(seq, want) != 0 || strcmp(par, seq) != 0) {
+        printf("  python reach allow_migrate: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, want);
+    ASSERT_STR_EQ(par, seq);
+    /* A bare `run()` no import names: the package's reach admits
+     * pkg.sub.thing.run and not other.thing.run, on both routes. Not a claim
+     * that the call is right (Python would raise NameError), only that the
+     * routes give one answer; the parallel route gave other.thing.run. */
+    const char *want_run = ".pkg.sub.thing.run suffix_match";
+    ASSERT_EQ(py_reach_route_target(false, "user.go", "run", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_reach_route_target(true, "user.go", "run", par, sizeof(par)), 0);
+    if (strcmp(seq, want_run) != 0 || strcmp(par, seq) != 0) {
+        printf("  python reach run: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, want_run);
+    ASSERT_STR_EQ(par, seq);
+    PASS();
+}
+
+/* Index `files` (plus 52 filler modules on the parallel route,
+ * four workers) and write the target of `caller`'s CALLS to a node named
+ * `name`, without the project prefix, to `out` (empty: no such edge). */
+static int py_fixture_call_target(bool parallel, const char **files, const char **contents, int n,
+                                  const char *caller, const char *name, char *out, size_t outsz) {
+    enum { PY_FILLERS = 52, PY_MAX_FILES = 8 };
+    static char names[PY_FILLERS][32];
+    static char bodies[PY_FILLERS][48];
+    const char *all_files[PY_MAX_FILES + PY_FILLERS];
+    const char *all_contents[PY_MAX_FILES + PY_FILLERS];
+    int count = 0;
+    for (int i = 0; i < n && i < PY_MAX_FILES; i++, count++) {
+        all_files[count] = files[i];
+        all_contents[count] = contents[i];
+    }
+    for (int i = 0; parallel && i < PY_FILLERS; i++, count++) {
+        snprintf(names[i], sizeof(names[i]), "fill/f%d.py", i);
+        snprintf(bodies[i], sizeof(bodies[i]), "def filler_%d():\n    return %d\n", i, i);
+        all_files[count] = names[i];
+        all_contents[count] = bodies[i];
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    int rc = -1;
+    out[0] = '\0';
+    if (setup_lang_repo(all_files, all_contents, count) == 0) {
+        char db[512];
+        snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+        cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+        cbm_store_t *s = p && cbm_pipeline_run(p) == 0 ? cbm_store_open_path(db) : NULL;
+        if (s) {
+            const char *proj = cbm_pipeline_project_name(p);
+            char caller_qn[512];
+            snprintf(caller_qn, sizeof(caller_qn), "%s.%s", proj, caller);
+            cbm_node_t src = {0};
+            cbm_edge_t *edges = NULL;
+            int ne = 0;
+            if (cbm_store_find_node_by_qn(s, proj, caller_qn, &src) == CBM_STORE_OK) {
+                cbm_store_find_edges_by_source_type(s, src.id, "CALLS", &edges, &ne);
+            }
+            for (int i = 0; i < ne; i++) {
+                cbm_node_t t = {0};
+                if (cbm_store_find_node_by_id(s, edges[i].target_id, &t) == CBM_STORE_OK &&
+                    t.name && strcmp(t.name, name) == 0 && t.qualified_name) {
+                    size_t plen = strlen(proj);
+                    const char *tail = strncmp(t.qualified_name, proj, plen) == 0
+                                           ? t.qualified_name + plen
+                                           : t.qualified_name;
+                    snprintf(out, outsz, "%s", tail);
+                }
+                cbm_node_free_fields(&t);
+            }
+            cbm_store_free_edges(edges, ne);
+            cbm_node_free_fields(&src);
+            cbm_store_close(s);
+            rc = 0;
+        }
+        if (p) {
+            cbm_pipeline_free(p);
+        }
+        teardown_lang_repo();
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    return rc;
+}
+
+/* A bare Python call never binds a Method by a name guess.
+ * celery's shape: `from pkg import group`, where pkg/__init__.py
+ * re-exports lazily (a module __getattr__), so the import names the package,
+ * nothing there defines group, and only a name guess binds the call. Its
+ * candidates are the class pkg.canvas.group and the method chunks.group;
+ * the method is dropped from them and the class wins on both routes
+ * (celery: 119 `group(...)` calls bound chunks.group). */
+static const char PY_GROUP_INIT[] = "import importlib\n\n\ndef __getattr__(name):\n"
+                                    "    return getattr(importlib.import_module(\"pkg.canvas\"), name)\n";
+static const char PY_GROUP_CANVAS[] =
+    "class group:\n    def __init__(self, *tasks):\n        self.tasks = tasks\n\n\n"
+    "class chunks:\n    def group(self):\n        return 1\n";
+static const char *const PY_GROUP_FILES[] = {"pkg/__init__.py", "pkg/canvas.py", "user.py"};
+static const char *const PY_GROUP_CONTENTS[] = {
+    PY_GROUP_INIT, PY_GROUP_CANVAS,
+    "from pkg import group\n\n\ndef go():\n    return group(1, 2)\n"};
+
+TEST(pipeline_python_bare_call_skips_method_guess) {
+    char seq[256];
+    char par[256];
+    const char **f = (const char **)PY_GROUP_FILES;
+    const char **c = (const char **)PY_GROUP_CONTENTS;
+    ASSERT_EQ(py_fixture_call_target(false, f, c, 3, "user.go", "group", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_fixture_call_target(true, f, c, 3, "user.go", "group", par, sizeof(par)), 0);
+    if (strcmp(seq, ".pkg.canvas.group") != 0 || strcmp(par, seq) != 0) {
+        printf("  python bare group: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, ".pkg.canvas.group");
+    ASSERT_STR_EQ(par, seq);
+    PASS();
+}
+
+/* A class-body bare call to a method defined earlier in that body is legal
+ * Python and keeps its link on both routes, though that rule drops every
+ * Method from a bare name guess. A guard: the Python LSP answers it
+ * (lsp_callable_alias), and without the LSP the lexical step would, both
+ * before any name guess, so the rule never meets it. */
+static const char *const PY_CLASS_BODY_FILES[] = {"mod.py", "other.py"};
+static const char *const PY_CLASS_BODY_CONTENTS[] = {
+    "class Settings:\n    def helper():\n        return 1\n\n    value = helper()\n",
+    "class Other:\n    def helper(self):\n        return 2\n"};
+
+TEST(pipeline_python_class_body_call_keeps_sibling_method) {
+    char seq[256];
+    char par[256];
+    const char **f = (const char **)PY_CLASS_BODY_FILES;
+    const char **c = (const char **)PY_CLASS_BODY_CONTENTS;
+    ASSERT_EQ(py_fixture_call_target(false, f, c, 2, "mod", "helper", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_fixture_call_target(true, f, c, 2, "mod", "helper", par, sizeof(par)), 0);
+    if (strcmp(seq, ".mod.Settings.helper") != 0 || strcmp(par, seq) != 0) {
+        printf("  python class body helper: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, ".mod.Settings.helper");
+    ASSERT_STR_EQ(par, seq);
+    PASS();
+}
+
+/* One Python local, two imports. A later import rebinds the name, so
+ * `from fast.impl import Engine` then `from slow.impl import Engine` calls
+ * slow's (the sequential route took the first row, the parallel one the
+ * last); an `if TYPE_CHECKING:` re-import binds nothing at runtime, so
+ * geometry's Shape, imported first, stays the name's value (the parallel route
+ * admitted both rows by the name and took the last). Both routes give the
+ * runtime binding. */
+static const char PY_ENGINE_FAST[] = "class Engine:\n    def start(self):\n        return 1\n";
+static const char PY_ENGINE_SLOW[] = "class Engine:\n    def start(self):\n        return 2\n";
+static const char PY_ENGINE_USER[] = "from fast.impl import Engine\nfrom slow.impl import Engine\n\n\n"
+                                     "def go():\n    return Engine.start(Engine())\n";
+static const char *const PY_REBIND_FILES[] = {"fast/__init__.py", "fast/impl.py",
+                                              "slow/__init__.py", "slow/impl.py", "user.py"};
+static const char *const PY_REBIND_CONTENTS[] = {"", PY_ENGINE_FAST, "", PY_ENGINE_SLOW,
+                                                 PY_ENGINE_USER};
+static const char PY_SHAPE_ONE[] = "class Shape:\n    def area(self):\n        return 1\n";
+static const char PY_SHAPE_TWO[] = "class Shape:\n    def area(self):\n        return 2\n";
+static const char PY_SHAPE_USER[] =
+    "from typing import TYPE_CHECKING\n\nfrom geometry.ops import Shape\n\nif TYPE_CHECKING:\n"
+    "    from shapes.ops import Shape\n\n\ndef go():\n    return Shape.area(Shape())\n";
+static const char *const PY_TYPE_ONLY_FILES[] = {"geometry/__init__.py", "geometry/ops.py",
+                                                 "shapes/__init__.py", "shapes/ops.py", "user.py"};
+static const char *const PY_TYPE_ONLY_CONTENTS[] = {"", PY_SHAPE_ONE, "", PY_SHAPE_TWO,
+                                                    PY_SHAPE_USER};
+
+TEST(pipeline_python_import_rebinding_same_on_both_routes) {
+    char seq[256];
+    char par[256];
+    const char **f = (const char **)PY_REBIND_FILES;
+    const char **c = (const char **)PY_REBIND_CONTENTS;
+    ASSERT_EQ(py_fixture_call_target(false, f, c, 5, "user.go", "start", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_fixture_call_target(true, f, c, 5, "user.go", "start", par, sizeof(par)), 0);
+    if (strcmp(seq, ".slow.impl.Engine.start") != 0 || strcmp(par, seq) != 0) {
+        printf("  python rebinding: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, ".slow.impl.Engine.start");
+    ASSERT_STR_EQ(par, seq);
+    PASS();
+}
+
+TEST(pipeline_python_type_only_reimport_same_on_both_routes) {
+    char seq[256];
+    char par[256];
+    const char **f = (const char **)PY_TYPE_ONLY_FILES;
+    const char **c = (const char **)PY_TYPE_ONLY_CONTENTS;
+    ASSERT_EQ(py_fixture_call_target(false, f, c, 5, "user.go", "area", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_fixture_call_target(true, f, c, 5, "user.go", "area", par, sizeof(par)), 0);
+    if (strcmp(seq, ".geometry.ops.Shape.area") != 0 || strcmp(par, seq) != 0) {
+        printf("  python type-only re-import: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, ".geometry.ops.Shape.area");
+    ASSERT_STR_EQ(par, seq);
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
@@ -51955,6 +53006,11 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_inc_c_family_fragments);
     RUN_TEST(pipeline_python_module_callers_sequential);
     RUN_TEST(pipeline_python_module_callers_parallel);
+    RUN_TEST(pipeline_python_calls_import_reach_on_both_routes);
+    RUN_TEST(pipeline_python_bare_call_skips_method_guess);
+    RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
+    RUN_TEST(pipeline_python_import_rebinding_same_on_both_routes);
+    RUN_TEST(pipeline_python_type_only_reimport_same_on_both_routes);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
     RUN_TEST(pipeline_python_class_body_calls_sequential);
@@ -52171,6 +53227,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner);
     RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member);
     RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel);
+    RUN_TEST(pipeline_vb_index_file_self_call_binds_own_member);
+    RUN_TEST(pipeline_vb_index_file_self_call_binds_own_member_parallel);
     RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner);
     RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner_parallel);
     RUN_TEST(pipeline_vb_external_receiver_refuses_weak_pick);
@@ -52195,6 +53253,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_vb_extension_unreadable_hierarchy_binds_parallel);
     RUN_TEST(pipeline_vb_extension_relaxation_bounds);
     RUN_TEST(pipeline_vb_extension_relaxation_bounds_parallel);
+    RUN_TEST(pipeline_vb_bcl_member_shadows_extension);
+    RUN_TEST(pipeline_vb_bcl_member_shadows_extension_parallel);
     RUN_TEST(pipeline_vb_escaped_calls_bind);
     RUN_TEST(pipeline_vb_escaped_calls_bind_parallel);
     RUN_TEST(pipeline_vb_module_global_conflict_refuses);
@@ -52261,6 +53321,14 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_reexport_of_two_candidates_is_no_import_target_parallel);
     RUN_TEST(pipeline_rust_use_never_targets_a_method);
     RUN_TEST(pipeline_rust_use_never_targets_a_method_parallel);
+    RUN_TEST(pipeline_rust_workspace_typed_field_calls);
+    RUN_TEST(pipeline_rust_workspace_typed_field_calls_parallel);
+    RUN_TEST(pipeline_rust_typed_field_incremental_matches_full);
+    RUN_TEST(pipeline_rust_field_receiver_shapes);
+    RUN_TEST(pipeline_rust_field_receiver_shapes_parallel);
+    RUN_TEST(pipeline_rust_generic_call_infers_option_payload);
+    RUN_TEST(pipeline_rust_generic_call_infers_option_payload_parallel);
+    RUN_TEST(pipeline_rust_generic_call_incremental_matches_full);
     RUN_TEST(pipeline_rust_field_type_hint_sequential_issue3006);
     RUN_TEST(pipeline_rust_field_type_hint_parallel_issue3006);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
@@ -52293,6 +53361,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_external_import_shadow_keeps_route_registration_issue1355);
     RUN_TEST(pipeline_python_package_relative_imports);
     RUN_TEST(pipeline_python_package_relative_imports_parallel);
+    RUN_TEST(pipeline_index_file_classes_bind_their_members);
+    RUN_TEST(pipeline_index_file_classes_bind_their_members_parallel);
     RUN_TEST(pipeline_python_from_import_bare_call_issue1237);
     RUN_TEST(pipeline_python_from_import_bare_call_issue1237_parallel);
     RUN_TEST(pipeline_parallel_python_cross_only_dunder_gets_synthetic_carrier);
@@ -52757,6 +53827,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_ensemble_routing_edges);
     RUN_TEST(pipeline_ensemble_routing_method_scoping);
     RUN_TEST(pipeline_python_iris_cls_class_aware_calls);
+    RUN_TEST(pipeline_python_iris_cls_class_aware_calls_parallel);
     RUN_TEST(pipeline_ensemble_routing_attr_does_not_leak_across_items);
     RUN_TEST(pipeline_ensemble_routing_settings_targets);
     RUN_TEST(pipeline_ensemble_routing_unterminated_item_is_safe);

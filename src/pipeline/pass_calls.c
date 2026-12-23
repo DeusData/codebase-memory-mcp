@@ -164,6 +164,18 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
             if (!target) {
                 continue;
             }
+            /* In Python a later import of the same name rebinds it
+             * (`from fast import E` then `from slow import E`): the last one
+             * is the name's value, as cbm_pxc_build_calls_import_map keeps it
+             * on the parallel route. */
+            int rebound = -1;
+            for (int k = 0; language == CBM_LANG_PYTHON && k < count && rebound < 0; k++) {
+                rebound = strcmp(keys[k], imp->local_name) == 0 ? k : -1;
+            }
+            if (rebound >= 0) {
+                vals[rebound] = target->qualified_name;
+                continue;
+            }
             keys[count] = strdup(imp->local_name);
             vals[count] = target->qualified_name; /* borrowed from gbuf */
             count++;
@@ -1141,9 +1153,20 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
             return enclosing;
         }
     }
-    return cbm_registry_resolve_call_scoped(r, call->callee_name, module_qn, import_map_keys,
-                                            import_map_vals, import_map_count, lang,
-                                            call->enclosing_func_qn, caller_test);
+    cbm_resolution_t res = cbm_registry_resolve_call_scoped(
+        r, call->callee_name, module_qn, import_map_keys, import_map_vals, import_map_count, lang,
+        call->enclosing_func_qn, caller_test);
+    /* #1260: iris.cls("Pkg.Name").Method() names its class. With an import map,
+     * the name-only fallback the imports do not reach bound such a call to some
+     * project Method whose class the literal does not name (callee
+     * Pkg.DoesNotExist.Run took a Run), and only the parallel route gave the
+     * file a map. Every other Python guess keeps its answer. */
+    if (call->python_iris_class_call && res.qualified_name && res.qualified_name[0] &&
+        !cbm_registry_named_class_admits(r, call->callee_name, res.qualified_name, import_map_vals,
+                                         import_map_count, lang)) {
+        return (cbm_resolution_t){0};
+    }
+    return res;
 }
 
 /* Field type hint resolution for obj.Method() with multiple candidates.
@@ -1281,19 +1304,11 @@ static cbm_resolution_t calls_registry_resolution(
                  * class when it declares one (R2); a weak short-name pick
                  * onto anything else (an unrelated Field/Const) is refused. */
                 bool self_bound = false;
-                char caller_class[CBM_SZ_256];
-                cbm_vb_caller_class(call->enclosing_func_qn, caller_class, sizeof(caller_class));
-                if (caller_class[0] && module_qn) {
-                    const char *leaf = strrchr(call->callee_name, '.');
-                    leaf = leaf ? leaf + SKIP_ONE : call->callee_name;
-                    char self_qn[CBM_SZ_512];
-                    snprintf(self_qn, sizeof(self_qn), "%s.%s.%s", module_qn, caller_class, leaf);
-                    const cbm_gbuf_node_t *self_node = cbm_gbuf_find_by_qn(ctx->gbuf, self_qn);
-                    if (self_node) {
-                        res = (cbm_resolution_t){self_node->qualified_name, "vb_self_member", 0.90,
-                                                 1};
-                        self_bound = true;
-                    }
+                const cbm_gbuf_node_t *self_node = cbm_vb_self_member(
+                    ctx->gbuf, module_qn, call->enclosing_func_qn, call->callee_name);
+                if (self_node) {
+                    res = (cbm_resolution_t){self_node->qualified_name, "vb_self_member", 0.90, 1};
+                    self_bound = true;
                 }
                 if (!self_bound && cbm_suppress_weak_member_match(true, true, res.strategy)) {
                     res = (cbm_resolution_t){0};

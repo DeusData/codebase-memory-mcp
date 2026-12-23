@@ -333,6 +333,10 @@ cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, con
 /* The caller's own class from its enclosing QN (see
  * cbm_vb_receiver_owns_candidate). Writes it into `out` (empty when none). */
 void cbm_vb_caller_class(const char *enclosing_func_qn, char *out, size_t cap);
+/* The member of the caller's own class a self-rooted VB.NET call (`Me.X()`,
+ * `MyClass.X()`) names, or NULL. Shared by both call resolvers. */
+const cbm_gbuf_node_t *cbm_vb_self_member(const cbm_gbuf_t *gb, const char *module_qn,
+                                          const char *enclosing_func_qn, const char *callee_name);
 /* The registry step of BOTH call resolvers once the LSP has not answered:
  * for VB6, the member of the caller's own class first (`scope_qn` names the
  * class); for Python, the def or class `callee_name` binds in the nearest def
@@ -346,6 +350,13 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test);
+/* Whether `chosen_qn` may answer a call whose callee names its class in its
+ * receiver chain (CBMCall.python_iris_class_call): the file's imports reach
+ * it, or the chain names its class, the receiver-chain check the registry's
+ * name-only exits make. */
+bool cbm_registry_named_class_admits(const cbm_registry_t *r, const char *callee_name,
+                                     const char *chosen_qn, const char **import_map_vals,
+                                     int import_map_count, CBMLanguage lang);
 /* The VB6 call step of BOTH call resolvers: no answer for a callee a local or
  * parameter binds (CBMCall.callee_is_locally_bound); the caller's own class
  * member first, then cbm_registry_resolve_call_lang; and an answer whose
@@ -1142,6 +1153,9 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                                                         CBMLanguage language, const CBMImport *imp,
                                                         CBMHashTable *namespace_map,
                                                         const cbm_scala_index_t *scala_index);
+const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_ctx_t *ctx,
+                                                             const char *source_rel,
+                                                             const char *path);
 
 /* The import-resolution maps of one definitions/registry pass, built after
  * all definition nodes are in the graph buffer:
@@ -2301,8 +2315,29 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      pass_calls.c). An index built before holds no such node and credits
  *      those calls to the Module for its unchanged files, so it rebuilds once
  *      on upgrade.
+ *  36: Python: the parallel route resolves calls with the sequential
+ *      route's import reach; a bare call never binds a method by a name
+ *      guess; a local imported twice binds its runtime import on both
+ *      routes; an IRIS class call binds only a method of the class it
+ *      names. The definitions of an index file (index.py, index.cls,
+ *      index.vb) bind their own class members (pass_lsp_cross.c,
+ *      pass_parallel.c, pass_calls.c, registry.c, py_lsp.c). An index built
+ *      before holds the old targets for its unchanged files, so it rebuilds
+ *      once on upgrade.
+ *  37: VB.NET: a call on a well-known framework type (List, Dictionary,
+ *      HashSet, Queue, Stack) that names one of that type's own members no
+ *      longer binds a project extension of the same name (registry.c). An
+ *      index built before holds the old targets for its unchanged files, so
+ *      it rebuilds once on upgrade.
+ *  38: Rust: a struct field's type is resolved through the imports of the
+ *      file that declares it, so a call through the field binds the method
+ *      of that type in another module or crate; a generic function's return
+ *      type is inferred from the call's arguments, its signature read
+ *      through the declaring file's imports (extract_defs.c, rust_lsp.c,
+ *      pass_lsp_cross.c, pass_pkgmap.c). An index built before holds the old
+ *      targets for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 35 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 38 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -4159,6 +4159,37 @@ static void candidates_without(const cbm_registry_t *r, const qn_array_t *arr, b
         .items = items, .count = n, .cap = n, .is_test = is_test, .is_test_cap = n, .lang = lang};
 }
 
+/* The same-name candidates a bare Python call may reach, in
+ * `view` as candidates_without builds it: every candidate but the Methods. A
+ * bare name never calls a method -- that takes a receiver (`self.m()`,
+ * `obj.m()`, `Cls.m()`). The one legal case, a class body naming a method
+ * defined earlier in that body, is answered before any name guess (the Python
+ * LSP, else the lexical step), and so is everything same_module finds. On
+ * django and celery, the 22 same-file Methods a name guess bound this way
+ * were all builtins (open, all, setattr, ...) or local variables. Filtering
+ * the candidates, not the answer: a Function or Class of the name left over
+ * is chosen among the rest by the usual steps (celery `group(...)`: the class
+ * celery.canvas.group, not the method celery.canvas.chunks.group). */
+static void py_bare_call_candidates(const cbm_registry_t *r, const qn_array_t *arr,
+                                    qn_array_t *view, char **items, uint8_t *is_test,
+                                    uint8_t *lang) {
+    const uint8_t *flags = qn_test_flags(arr);
+    const uint8_t *langs = qn_lang_flags(arr);
+    int n = 0;
+    for (int i = 0; i < arr->count; i++) {
+        const char *label = cbm_registry_label_of(r, arr->items[i]);
+        if (label && strcmp(label, "Method") == 0) {
+            continue;
+        }
+        items[n] = arr->items[i];
+        is_test[n] = flags[i];
+        lang[n] = langs[i];
+        n++;
+    }
+    *view = (qn_array_t){
+        .items = items, .count = n, .cap = n, .is_test = is_test, .is_test_cap = n, .lang = lang};
+}
+
 /* ── Scala, Strategy 4 with an import map (#2360 follow-up) ──────────
  * Since Scala imports resolve (#2360), almost every Scala file reaches
  * Strategy 4 with an import map, and resolve_multi_with_imports keeps only
@@ -4412,6 +4443,22 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
         return empty_result(); /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
     }
     bool member_call = (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && strchr(callee_name, '.');
+    /* A bare Python CALL (lang is the call's language only on
+     * the CALLS path) never binds a Method by a name guess. */
+    if (lang == CBM_LANG_PYTHON && !strpbrk(callee_name, ".:")) {
+        qn_array_t view;
+        char *view_items[REG_MAX_CANDIDATES];
+        uint8_t view_test[REG_MAX_CANDIDATES];
+        uint8_t view_lang[REG_MAX_CANDIDATES];
+        py_bare_call_candidates(r, arr, &view, view_items, view_test, view_lang);
+        if (view.count == 0) {
+            return empty_result();
+        }
+        if (view.count < arr->count) {
+            return resolve_name_candidates(r, &view, callee_name, module_qn, import_vals,
+                                           import_count, lang, caller_test);
+        }
+    }
     if (skip_members || member_call) {
         qn_array_t view;
         char *view_items[REG_MAX_CANDIDATES];
@@ -7324,6 +7371,87 @@ static bool vb_candidate_language_ok(const uint8_t *langs, int i) {
 
 #define CONF_VB_EXTENSION 0.55
 
+/* Well-known BCL types whose instance members the index cannot see. A member
+ * of the type shadows any same-named <Extension()> in real VB, but the
+ * relaxed name match (vb_resolve_extension, name_match_ok) cannot know that
+ * (review #3402: `List(Of T).Sort` reached a project's
+ * `Sort(Of T)(IEnumerable(Of T))` extension). The table lists the instance
+ * members such a call most often names; lower-case, compared
+ * case-insensitively. Applies only when the declared type is no project type
+ * — a project's own `List` keeps plain extension semantics. */
+typedef struct {
+    const char *type_leaf;
+    const char *const *members;
+} vb_bcl_type_t;
+
+static const char *const VB_BCL_LIST_MEMBERS[] = {
+    "add",           "addrange",    "asreadonly",    "binarysearch", "capacity",
+    "clear",         "contains",    "convertall",    "copyto",       "count",
+    "exists",        "find",        "findall",       "findindex",    "findlast",
+    "findlastindex", "foreach",     "getenumerator", "getrange",     "indexof",
+    "insert",        "insertrange", "item",          "lastindexof",  "remove",
+    "removeall",     "removeat",    "removerange",   "reverse",      "sort",
+    "toarray",       "trimexcess",  "trueforall",    NULL,
+};
+static const char *const VB_BCL_DICTIONARY_MEMBERS[] = {
+    "add",  "clear", "contains", "containskey", "containsvalue", "count", "getenumerator",
+    "item", "keys",  "remove",   "trygetvalue", "values",        NULL,
+};
+static const char *const VB_BCL_HASHSET_MEMBERS[] = {
+    "add",
+    "clear",
+    "contains",
+    "count",
+    "exceptwith",
+    "getenumerator",
+    "intersectwith",
+    "ispropersubsetof",
+    "ispropersupersetof",
+    "issubsetof",
+    "issupersetof",
+    "overlaps",
+    "remove",
+    "removewhere",
+    "setequals",
+    "symmetricexceptwith",
+    "trimexcess",
+    "unionwith",
+    NULL,
+};
+static const char *const VB_BCL_QUEUE_MEMBERS[] = {
+    "clear",         "contains", "copyto",  "count",      "dequeue", "enqueue",
+    "getenumerator", "peek",     "toarray", "trimexcess", NULL,
+};
+static const char *const VB_BCL_STACK_MEMBERS[] = {
+    "clear", "contains", "copyto", "count", "getenumerator", "peek", "pop", "push", "toarray", NULL,
+};
+
+static const vb_bcl_type_t VB_BCL_TYPES[] = {
+    {"List", VB_BCL_LIST_MEMBERS},       {"Dictionary", VB_BCL_DICTIONARY_MEMBERS},
+    {"HashSet", VB_BCL_HASHSET_MEMBERS}, {"Queue", VB_BCL_QUEUE_MEMBERS},
+    {"Stack", VB_BCL_STACK_MEMBERS},     {NULL, NULL},
+};
+
+/* True when `member` names an instance member of the well-known BCL type
+ * `type_leaf` (so no extension may answer a call of that name on it). */
+static bool vb_bcl_instance_member(const char *type_leaf, const char *member) {
+    if (!type_leaf || !member) {
+        return false;
+    }
+    for (const vb_bcl_type_t *t = VB_BCL_TYPES; t->type_leaf; t++) {
+        if (strcasecmp(t->type_leaf, type_leaf) != 0) {
+            continue;
+        }
+        for (const char *const *m = t->members; *m; m++) {
+            if (strcasecmp(*m, member) == 0) {
+                return true;
+            }
+        }
+        return false; /* a tabled type: only its own members shadow */
+    }
+    return false;
+}
+
 /* A receiver-typed VB call no instance member answered may still name a
  * project <Extension()> method (review #3402: staxrip's *Extensions modules
  * — `value.RightLast`, `tbProfileName.SendMessageCue`). The extension's
@@ -7342,8 +7470,9 @@ static bool vb_candidate_language_ok(const uint8_t *langs, int i) {
  * (`form.ScaleClientSize`, the extension taking Control above the stated
  * Form). There the closure can neither prove nor disprove the extension's
  * receiver type, and the name match is mostly right (review #3402 census).
- * The price is a framework member the index cannot see (`List(Of T).Sort`
- * next to a `Sort(Of T)(IEnumerable(Of T))` extension): accepted. */
+ * The caller refuses the framework members the index cannot see first
+ * (vb_bcl_instance_member: `List(Of T).Sort` next to a
+ * `Sort(Of T)(IEnumerable(Of T))` extension). */
 static cbm_resolution_t vb_resolve_extension(const cbm_registry_t *r, const qn_array_t *arr,
                                              const vb_owner_closure_t *closure, bool receiver_known,
                                              const char *module_qn, bool caller_test,
@@ -7508,6 +7637,14 @@ cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const
          * `form.ScaleClientSize`). A truncated closure fails open the same
          * way. */
         bool known = vb_type_known(r, leaf);
+        /* A framework instance member the index cannot see shadows any
+         * same-named <Extension()>: `l.Sort()` on `Dim l As List(Of String)`
+         * is List.Sort, never a project's Sort extension (review #3402's
+         * remaining tradeoff). Only when the declared type is no project
+         * type — a project's own List keeps plain extension semantics. */
+        if (!known && vb_bcl_instance_member(leaf, simple_name(callee_name))) {
+            return empty_result();
+        }
         bool name_match_ok = !known || closure.truncated || !closure.bases_complete;
         return vb_resolve_extension(r, arr, &closure, known, module_qn, caller_test, name_match_ok);
     }
@@ -7717,6 +7854,31 @@ void cbm_vb_caller_class(const char *enclosing_func_qn, char *out, size_t cap) {
     }
     memcpy(out, prev, len);
     out[len] = '\0';
+}
+
+/* <module>.<Class>.<member> for a self-rooted VB.NET call. An index.vb names
+ * its classes and members without the `index` stem its module QN keeps
+ * (lang_scope_len): the whole module QN is tried first, as the same-module
+ * step does, then that scope. */
+const cbm_gbuf_node_t *cbm_vb_self_member(const cbm_gbuf_t *gb, const char *module_qn,
+                                          const char *enclosing_func_qn, const char *callee_name) {
+    char caller_class[CBM_SZ_256];
+    cbm_vb_caller_class(enclosing_func_qn, caller_class, sizeof(caller_class));
+    if (!gb || !module_qn || !callee_name || !caller_class[0]) {
+        return NULL;
+    }
+    const char *leaf = strrchr(callee_name, '.');
+    leaf = leaf ? leaf + SKIP_ONE : callee_name;
+    size_t whole = strlen(module_qn);
+    size_t scope = lang_scope_len(module_qn, CBM_LANG_VISUALBASIC);
+    char self_qn[CBM_SZ_512];
+    snprintf(self_qn, sizeof(self_qn), "%s.%s.%s", module_qn, caller_class, leaf);
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, self_qn);
+    if (!node && scope > 0 && scope < whole) {
+        snprintf(self_qn, sizeof(self_qn), "%.*s.%s.%s", (int)scope, module_qn, caller_class, leaf);
+        node = cbm_gbuf_find_by_qn(gb, self_qn);
+    }
+    return node;
 }
 
 /* ── Class-qualified route handlers (PHP, #1146) ─────────────────── */
@@ -8683,7 +8845,9 @@ enum { VB6_ME_PREFIX_LEN = sizeof(VB6_ME_PREFIX) - SKIP_ONE };
  * (<module>.<Class>.<Proc>): the same-module step looks under <module> and
  * misses them, so the class is tried before anything by name. A standard
  * module's (.bas) procedures are <module>.<name>, which the same-module step
- * finds. Empty when the class has no such member. */
+ * finds. An index.cls names its class and members without the `index` stem its
+ * module QN keeps (lang_scope_len): the whole module QN is tried first, as the
+ * same-module step does. Empty when the class has no such member. */
 static cbm_resolution_t vb6_resolve_own_class(const cbm_registry_t *r, const char *callee_name,
                                               const char *scope_qn, const char *module_qn) {
     const char *name = callee_name;
@@ -8691,6 +8855,10 @@ static cbm_resolution_t vb6_resolve_own_class(const cbm_registry_t *r, const cha
         name += VB6_ME_PREFIX_LEN;
     }
     size_t mlen = module_qn ? strlen(module_qn) : 0;
+    if (mlen > 0 && scope_qn &&
+        (strncmp(scope_qn, module_qn, mlen) != 0 || scope_qn[mlen] != '.')) {
+        mlen = lang_scope_len(module_qn, CBM_LANG_VB6);
+    }
     if (!r || !name || !name[0] || strchr(name, '.') || strstr(name, "::") || !scope_qn ||
         mlen == 0 || strncmp(scope_qn, module_qn, mlen) != 0 || scope_qn[mlen] != '.') {
         return empty_result();
@@ -8775,6 +8943,21 @@ cbm_resolution_t cbm_registry_resolve_vb6_call(const cbm_registry_t *r, const cb
         return empty_result();
     }
     return res;
+}
+
+/* #1260: a callee whose receiver chain names its class (IRIS Embedded
+ * Python's iris.cls("Pkg.Name").Method(), rewritten to Pkg.Name.Method). An
+ * answer the file's imports reach stands; any other answer must pass the
+ * receiver-chain check the registry's name-only exits make, so a name guess
+ * never binds a method of a class the literal does not name. */
+bool cbm_registry_named_class_admits(const cbm_registry_t *r, const char *callee_name,
+                                     const char *chosen_qn, const char **import_map_vals,
+                                     int import_map_count, CBMLanguage lang) {
+    if (!r || !callee_name || !chosen_qn || !chosen_qn[0]) {
+        return true;
+    }
+    return is_import_reachable(chosen_qn, import_map_vals, import_map_count) ||
+           receiver_chain_admits(r, callee_name, chosen_qn, lang, false, false);
 }
 
 /* The registry step both call resolvers (pass_calls.c, pass_parallel.c) run

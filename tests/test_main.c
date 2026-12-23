@@ -2228,11 +2228,46 @@ static void tf_msan_mi_output(const char *msg, void *arg) {
 }
 #endif
 
+#ifdef _WIN32
+/* Commit this thread's whole stack, except the last KEEP bytes, which stay for
+ * the guard page and the overflow tests.
+ *
+ * Windows commits a stack page by page, through one guard page. AddressSanitizer
+ * commits its shadow memory on demand too, by handling an access violation, and
+ * to deliver that exception Windows writes the processor state below the stack
+ * pointer. With AVX-512 that state is larger than a page. When the stack pointer
+ * is close to the end of the committed part, as in the first test that goes
+ * deep, the write lands behind the guard page, and Windows ends the process
+ * with 0xC0000005 before any handler runs: no report, no test name, and only on
+ * some CI machines (crash dump of 2026-12-23: the stack pointer was 688 bytes
+ * below the committed end, inside ASan's memset check). A committed stack has
+ * no such edge.
+ *
+ * Reading is enough to move the guard page, and the pages are read in order,
+ * from the top down, as __chkstk does. Not instrumented: a checked read would
+ * itself need shadow memory for this stack. */
+__attribute__((no_sanitize("address"), noinline)) static void tf_commit_main_stack(void) {
+    enum { PAGE = 4096, KEEP = 64 * 1024 };
+    volatile char here = 0;
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery((LPCVOID)&here, &info, sizeof(info)) == 0) {
+        return;
+    }
+    uintptr_t low = (uintptr_t)info.AllocationBase + KEEP;
+    for (uintptr_t p = ((uintptr_t)&here & ~(uintptr_t)(PAGE - 1)) - PAGE; p >= low; p -= PAGE) {
+        (void)*(volatile const char *)p;
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
     /* First thing in every runner process, re-executed children included: a
      * child that crashes on purpose must not wait on Windows Error Reporting
      * (crash_dump_mode.h). Only the suite process may clear this, below. */
     cbm_crash_dump_mode_default();
+#ifdef _WIN32
+    tf_commit_main_stack(); /* before anything can go deep */
+#endif
 #ifdef TF_MSAN_MIMALLOC_OUTPUT
     mi_register_output(tf_msan_mi_output, NULL);
     tf_msan_mi_output_live = true;
