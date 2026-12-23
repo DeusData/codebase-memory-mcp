@@ -4399,7 +4399,7 @@ static CBMFileResult *extract_file_ex_body(
             cbm_run_ruby_lsp(a, result, source, source_len, root);
         }
         if (language == CBM_LANG_PYTHON) {
-            cbm_run_py_lsp(a, result, source, source_len, root);
+            cbm_run_py_lsp(a, result, source, source_len, root, rel_path);
         }
         if (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
             language == CBM_LANG_TSX) {

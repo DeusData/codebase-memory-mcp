@@ -6411,6 +6411,7 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                 if (iris_callee) {
                     call.callee_name = iris_callee;
                     call.is_method = false;
+                    call.python_iris_class_call = true;
                 }
             }
             /* The call first, then its side entry: a failed calls push (OOM)

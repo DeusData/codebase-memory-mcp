@@ -427,7 +427,7 @@ static const CBMPyBaseIndex *pxc_py_index(const pxc_base_scope_t *bs, const char
     }
     if (!h->tried) {
         h->tried = true;
-        h->ix = cbm_py_base_index_new(h->fr, h->module_qn);
+        h->ix = cbm_py_base_index_new(h->fr, h->module_qn, bs->rel);
     }
     return h->ix;
 }
@@ -2721,14 +2721,17 @@ static char *pxc_kotlin_import_from_metadata(const CBMFileResult *result, const 
  * as module_path=`target.handler` while its edge targets Module `P.target`.
  * Reattach that member only when the raw metadata proves one unique,
  * non-aliased path. The shared Python registry must still materialize the
- * resulting exact QN before it earns CALL_REFERENCE. */
+ * resulting exact QN before it earns CALL_REFERENCE. calls_reach (the
+ * Python CALLS reach map, cbm_pxc_build_calls_import_map): the target's own
+ * QN, no member reattached, as the sequential route's CALLS map holds it. */
 static char *pxc_import_value_qn(CBMLanguage lang, const CBMFileResult *result,
-                                 const char *local_name, const cbm_gbuf_node_t *target) {
+                                 const char *local_name, const cbm_gbuf_node_t *target,
+                                 bool calls_reach) {
     if (!target || !target->qualified_name)
         return NULL;
     if (lang == CBM_LANG_KOTLIN)
         return pxc_kotlin_import_from_metadata(result, local_name);
-    if (lang != CBM_LANG_PYTHON)
+    if (lang != CBM_LANG_PYTHON || calls_reach)
         return strdup(target->qualified_name);
 
     bool ambiguous = false;
@@ -2813,6 +2816,99 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf, const char 
     return qualified;
 }
 
+/* The node a Python local without an IMPORTS edge names, for the CALLS
+ * reach map (cbm_pxc_build_calls_import_map): the node the import names when
+ * the project holds it, else the module it is imported from (a re-export of
+ * a package names the package, as the import resolver does), else NULL (no
+ * entry). The value is spelled by pxc_import_value_qn, the map's one
+ * allocation. */
+static const cbm_gbuf_node_t *pxc_python_import_reach_node(const cbm_gbuf_t *gbuf,
+                                                           const char *project_name,
+                                                           const char *local_name,
+                                                           const char *module_path) {
+    if (!gbuf || !local_name || !module_path)
+        return NULL;
+    const char *source_leaf = pxc_import_leaf(module_path);
+    if (!source_leaf || strcmp(source_leaf, local_name) != 0 || module_path[0] == '.')
+        return NULL;
+    const cbm_gbuf_node_t *exact =
+        cbm_pipeline_lsp_target_node(gbuf, project_name, module_path, false);
+    if (exact && exact->qualified_name)
+        return exact;
+    const char *last_dot = strrchr(module_path, '.');
+    size_t module_len = last_dot ? (size_t)(last_dot - module_path) : 0;
+    char module[CBM_SZ_512];
+    if (module_len == 0 || module_len >= sizeof(module))
+        return NULL;
+    memcpy(module, module_path, module_len);
+    module[module_len] = '\0';
+    const cbm_gbuf_node_t *module_node =
+        cbm_pipeline_lsp_target_node(gbuf, project_name, module, false);
+    if (module_node && module_node->qualified_name && module_node->label &&
+        (strcmp(module_node->label, "Module") == 0 || strcmp(module_node->label, "Folder") == 0))
+        return module_node;
+    return NULL;
+}
+
+/* Whether the map already holds the local spelled by the span start[0..n). */
+static bool pxc_import_map_has_span(const char *const *keys, int count, const char *start,
+                                    size_t n) {
+    for (int i = 0; keys && i < count; i++) {
+        if (keys[i] && strlen(keys[i]) == n && strncmp(keys[i], start, n) == 0)
+            return true;
+    }
+    return false;
+}
+
+/* Whether a Python IMPORTS row (`local` -> `target`) names `target` through
+ * the import whose dotted path ends target's QN, or ends it once its member
+ * is left out (a re-export names the package). */
+static bool pxc_import_names_target(const CBMImport *imp, const char *target_qn) {
+    const char *path = imp->module_path;
+    while (*path == '.')
+        path++;
+    size_t pl = strlen(path);
+    size_t ql = strlen(target_qn);
+    if (pl > 0 && ql > pl && target_qn[ql - pl - 1] == '.' &&
+        strcmp(target_qn + ql - pl, path) == 0)
+        return true;
+    const char *dot = strrchr(path, '.');
+    size_t ml = dot ? (size_t)(dot - path) : 0;
+    return ml > 0 && ql > ml && target_qn[ql - ml - 1] == '.' &&
+           strncmp(target_qn + ql - ml, path, ml) == 0;
+}
+
+/* Whether a Python IMPORTS row binds its local at runtime, decided per
+ * row as the sequential route's CALLS map decides per import: a row that only
+ * an annotation-only import (`if TYPE_CHECKING:`) names binds nothing, though
+ * the same local has a runtime import elsewhere in the file. A row no import
+ * of the local names is judged by the name, as before. */
+static bool pxc_python_row_binds_runtime(const CBMFileResult *result, const char *local,
+                                         const cbm_gbuf_node_t *target) {
+    const CBMImportArray *imports = result ? &result->imports : NULL;
+    bool runtime_names = false;
+    bool type_only_names = false;
+    for (int i = 0; imports && i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (!imp->local_name || !imp->module_path || strcmp(imp->local_name, local) != 0 ||
+            !pxc_import_names_target(imp, target->qualified_name))
+            continue;
+        if (cbm_import_binds_runtime_name(imp))
+            runtime_names = true;
+        else
+            type_only_names = true;
+    }
+    if (type_only_names && !runtime_names)
+        return false;
+    return cbm_imports_local_binds_runtime_name(imports, local);
+}
+
+static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project_name,
+                                     const char *rel_path, CBMLanguage lang,
+                                     const CBMFileResult *result, bool include_type_only,
+                                     bool calls_reach, const char ***out_keys,
+                                     const char ***out_vals, int *out_count);
+
 /* Build per-file import map (local_name -> semantic import QN) from gbuf
  * IMPORTS edges. Both pipeline drivers call this implementation. Returns 0
  * with *out_count = 0 when the file has no IMPORTS edges. The CALLS map. */
@@ -2835,6 +2931,24 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
                                 const char *rel_path, CBMLanguage lang, const CBMFileResult *result,
                                 bool include_type_only, const char ***out_keys,
                                 const char ***out_vals, int *out_count) {
+    return pxc_build_import_map_impl(gbuf, project_name, rel_path, lang, result, include_type_only,
+                                     false, out_keys, out_vals, out_count);
+}
+
+int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const char *project_name,
+                                   const char *rel_path, CBMLanguage lang,
+                                   const CBMFileResult *result, const char ***out_keys,
+                                   const char ***out_vals, int *out_count) {
+    return pxc_build_import_map_impl(gbuf, project_name, rel_path, lang, result, false,
+                                     lang == CBM_LANG_PYTHON, out_keys, out_vals, out_count);
+}
+
+/* calls_reach (Python only): the values of cbm_pxc_build_calls_import_map. */
+static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project_name,
+                                     const char *rel_path, CBMLanguage lang,
+                                     const CBMFileResult *result, bool include_type_only,
+                                     bool calls_reach, const char ***out_keys,
+                                     const char ***out_vals, int *out_count) {
     *out_keys = NULL;
     *out_vals = NULL;
     *out_count = 0;
@@ -2874,10 +2988,14 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         return 0;
     }
     int count = 0;
+    /* calls_reach: one entry per local, the last runtime import of it
+     * (a later Python import rebinds the name), as the sequential route's
+     * CALLS map holds it: the rows are read from the last, and a local that
+     * already has its entry is skipped. */
     for (int i = 0; i < edge_count; i++) {
-        const cbm_gbuf_edge_t *e = edges[i];
+        const cbm_gbuf_edge_t *e = edges[calls_reach ? edge_count - 1 - i : i];
         const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(gbuf, e->target_id);
-        if (!target || !e->properties_json)
+        if (!target || !target->qualified_name || !e->properties_json)
             continue;
         const char *start = strstr(e->properties_json, "\"local_name\":\"");
         if (!start)
@@ -2887,15 +3005,19 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         if (!end || end <= start)
             continue;
         size_t n = (size_t)(end - start);
+        if (calls_reach && pxc_import_map_has_span(keys, count, start, n))
+            continue;
         char *local = (char *)malloc(n + 1);
         if (!local)
             continue;
         memcpy(local, start, n);
         local[n] = '\0';
         /* An annotation-only import (#1277) binds no CALLS name: it gets no value. */
+        const CBMImportArray *imports = result ? &result->imports : NULL;
         bool binds = include_type_only ||
-                     cbm_imports_local_binds_runtime_name(result ? &result->imports : NULL, local);
-        char *value = binds ? pxc_import_value_qn(lang, result, local, target) : NULL;
+                     (calls_reach ? pxc_python_row_binds_runtime(result, local, target)
+                                  : cbm_imports_local_binds_runtime_name(imports, local));
+        char *value = binds ? pxc_import_value_qn(lang, result, local, target, calls_reach) : NULL;
         if (!value) {
             free(local);
             continue;
@@ -2920,10 +3042,16 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         const char *path = pxc_unique_import_path(result, imp->local_name, &ambiguous);
         if (ambiguous || !path)
             continue;
-        char *value =
-            lang == CBM_LANG_KOTLIN
-                ? pxc_kotlin_import_from_metadata(result, imp->local_name)
-                : pxc_python_import_from_metadata(gbuf, project_name, imp->local_name, path);
+        char *value = NULL;
+        if (lang == CBM_LANG_KOTLIN) {
+            value = pxc_kotlin_import_from_metadata(result, imp->local_name);
+        } else if (calls_reach) {
+            const cbm_gbuf_node_t *node =
+                pxc_python_import_reach_node(gbuf, project_name, imp->local_name, path);
+            value = pxc_import_value_qn(lang, result, imp->local_name, node, true);
+        } else {
+            value = pxc_python_import_from_metadata(gbuf, project_name, imp->local_name, path);
+        }
         if (!value)
             continue;
         char *local = strdup(imp->local_name);
@@ -3541,10 +3669,13 @@ static bool pxc_go_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── Python ── */
 
+/* f->rel_path decides the prefix the file's definitions carry (an index stem
+ * left out, x.index kept); the cbm_pxc_run_one route has none, and the
+ * module QN decides there. */
 static bool pxc_py_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     CBMLSPStatus status = cbm_run_py_lsp_cross_with_registry_status(
-        w->scratch, f->source, f->source_len, f->module_qn, w->reg, f->imp_keys, f->imp_vals,
-        f->imp_count, f->result->cached_tree, w->out, w->synthetic);
+        w->scratch, f->source, f->source_len, f->module_qn, f->rel_path, w->reg, f->imp_keys,
+        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, w->synthetic);
     if (status != CBM_LSP_COMPLETE)
         cbm_py_lsp_record_failure(f->result, status);
     return true;
@@ -3552,8 +3683,8 @@ static bool pxc_py_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
 
 static bool pxc_py_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     CBMLSPStatus status = cbm_run_py_lsp_cross_status(
-        w->scratch, f->source, f->source_len, f->module_qn, w->defs, w->def_count, f->imp_keys,
-        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, w->synthetic);
+        w->scratch, f->source, f->source_len, f->module_qn, f->rel_path, w->defs, w->def_count,
+        f->imp_keys, f->imp_vals, f->imp_count, f->result->cached_tree, w->out, w->synthetic);
     if (status != CBM_LSP_COMPLETE)
         cbm_py_lsp_record_failure(f->result, status);
     return true;
