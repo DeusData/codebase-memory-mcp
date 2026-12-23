@@ -2020,6 +2020,26 @@ TEST(lrp_ts_import_type_array_keeps_call_issue2576) {
     PASS();
 }
 
+/* ── JSON, Rust and C++ grammar fixes: the graph side ──
+ * Each fixture is the issue's shape. parse_partial is what index_repository
+ * reports as parse_partial_count; the edges and nodes are the ones the parse
+ * gap lost or could have doubled. */
+
+/* #3235: a JSON config with a plus-signed exponent is no longer parse_partial. */
+TEST(lrp_json_plus_signed_exponent_not_partial_issue3235) {
+    const LRP_File f[] = {
+        {"config/limits.json", "{\n  \"max\": 3.4028234663852886e+38,\n  \"min\": 1E+5\n}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    printf("  [json/3235] parse_partial=%d\n", partial);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    PASS();
+}
+
 /* Python: ClassName() with a user __init__ is an exact CALLS edge to that
  * method. The Class node no longer receives the instantiation edge. */
 TEST(lrp_python_usage_instantiation) {
@@ -2288,6 +2308,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_generic_tagged_template_calls_tag_issue1975);
     RUN_TEST(lrp_ts_typeof_import_type_argument_keeps_call_issue3248);
     RUN_TEST(lrp_ts_import_type_array_keeps_call_issue2576);
+    RUN_TEST(lrp_json_plus_signed_exponent_not_partial_issue3235);
     RUN_TEST(lrp_tsx_usage_import_type_with_decoy);
     RUN_TEST(lrp_python_usage_instantiation);
     RUN_TEST(lrp_python_subclass_constructor_own_init_only);

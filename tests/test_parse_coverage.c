@@ -1762,6 +1762,44 @@ TEST(ts_import_type_array_broken_still_parse_partial_issue2576) {
     PASS();
 }
 
+/* ── JSON, Rust and C++: valid shapes the vendored parsers misread ───────────
+ * json is upstream's newer parser; rust and cpp are built from tools/, one rule
+ * per issue below. Each case must parse completely and keep its definitions. */
+static int g1_parse_failures(CBMLanguage lang, const char *path, const char *src,
+                             const char *const *defs) {
+    CBMFileResult *r = do_extract(src, lang, path);
+    if (!r) {
+        return 1;
+    }
+    int failures = 0;
+    if (r->parse_incomplete || r->error_region_count != 0) {
+        fprintf(stderr, "  %s: flagged=%d ranges=%s\n", path, (int)r->parse_incomplete,
+                r->error_ranges ? r->error_ranges : "(none)");
+        failures++;
+    }
+    for (size_t i = 0; defs && defs[i]; i++) {
+        if (!has_def(r, defs[i])) {
+            fprintf(stderr, "  %s: no definition %s\n", path, defs[i]);
+            failures++;
+        }
+    }
+    cbm_free_result(r);
+    return failures;
+}
+
+/* #3235: a JSON number whose exponent has a plus sign, 3.4028234663852886e+38,
+ * was an ERROR node, so the file was parse_partial. */
+TEST(json_plus_signed_exponent_parses_issue3235) {
+    const char *src = "{\n"
+                      "  \"max\": 3.4028234663852886e+38,\n"
+                      "  \"big\": 1E+5,\n"
+                      "  \"small\": -2.5e-3,\n"
+                      "  \"plain\": 7e2\n"
+                      "}\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_JSON, "config/limits.json", src, NULL), 0);
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -3158,6 +3196,7 @@ SUITE(parse_coverage) {
     RUN_TEST(ts_typeof_import_type_argument_parses_issue3248);
     RUN_TEST(ts_import_type_array_in_type_argument_parses_issue2576);
     RUN_TEST(ts_import_type_array_broken_still_parse_partial_issue2576);
+    RUN_TEST(json_plus_signed_exponent_parses_issue3235);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);
