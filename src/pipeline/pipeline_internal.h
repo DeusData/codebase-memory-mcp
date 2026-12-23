@@ -2342,8 +2342,17 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      every name gets the type, however long the list (extract_defs.c). An
  *      index built before holds the old targets and types for its unchanged
  *      files, so it rebuilds once on upgrade.
+ *  40: TypeScript and TSX: both parsers are regenerated from the shared
+ *      grammar source with three rules: a tagged template with type
+ *      arguments (db<Row[]>`...`) is a call of its tag; a call whose type
+ *      argument is `typeof import(...)` stays a call
+ *      (f<typeof import('./x')>()); an import type is a primary type, so
+ *      an array of one (import('./x').T[]) parses in a type argument
+ *      (typescript/parser.c, tsx/parser.c). An index built before holds
+ *      these files as partial parses that miss the call at the error, so
+ *      it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 39 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 40 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

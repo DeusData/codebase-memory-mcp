@@ -77,8 +77,9 @@ License summary:
   smart-coin language, written for this project because no usable public
   grammar exists; its source and corpus tests live in
   `tools/tree-sitter-chialisp/`.
-- Sixteen further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `dotenv`,
-  `haskell`, `java`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `vba`, `vbnet`) are
+- Seventeen further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `dotenv`,
+  `haskell`, `java`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `typescript`,
+  `vba`, `vbnet`) are
   self-maintained forks that retain their original upstream authors' licenses —
   see the manifest for per-grammar provenance. `arkts` is a first-party derivative of
   [tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)
@@ -99,7 +100,16 @@ License summary:
   `tsx` dialect, MIT, (c) 2017 Max Brunsfeld, on the same javascript base) are
   the upstream grammars with one (c) 2026 DeusData patch that lets a lone `&`
   appear in JSX strings and text; their grammar sources live in
-  `tools/tree-sitter-javascript/` and `tools/tree-sitter-tsx/`. `pascal`
+  `tools/tree-sitter-javascript/` and `tools/tree-sitter-tsx/`. `typescript`
+  (the same upstream's `typescript` dialect, MIT, (c) 2017 Max Brunsfeld) and
+  `tsx` share one grammar source, `tools/tree-sitter-tsx/define-grammar.js`,
+  with three (c) 2026 DeusData rules so that a tagged template with type
+  arguments, a call whose type argument is `typeof import(...)` and an array
+  of an import type in a type argument parse. They were contributed by
+  DavidHLP, Kiborgik and lorenzozanee, the third follows pradipk1978's
+  upstream proposal, and the reports came from dazaiio, Kiborgik and
+  infodao-sys; the `typescript` grammar file lives in
+  `tools/tree-sitter-typescript/`. `pascal`
   ([Isopod/tree-sitter-pascal](https://github.com/Isopod/tree-sitter-pascal),
   MIT, (c) 2018 Benjamin Gray) is the upstream grammar with one (c) 2026
   DeusData patch that accepts non-ASCII letters in identifiers; its grammar

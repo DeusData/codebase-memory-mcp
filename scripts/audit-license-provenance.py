@@ -67,6 +67,11 @@ FORKS = {  # self-maintained forks: vendored LICENSE must match the original ups
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
     "sql": ("DerekStride/tree-sitter-sql", "851e9cb257ba7c66cc8c14214a31c44d2f1e954e"),
     "tsx": ("tree-sitter/tree-sitter-typescript", "75b3874edb2dc714fb1fd77a32013d0f8699989f"),
+    # typescript: the same source as tsx, with its three TypeScript rules
+    # (#1975, #3248, #2576) and without the JSX patch, at the pin we vendored
+    # before; same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
+    "typescript": ("tree-sitter/tree-sitter-typescript",
+                   "75b3874edb2dc714fb1fd77a32013d0f8699989f"),
     # vba: tree-sitter-vba's vba dialect, generated here because upstream tracks
     # no parser.c; no local patch. Same routing rule as arkts -- upstream's MIT
     # verbatim, byte-verified.
