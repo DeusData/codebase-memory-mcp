@@ -2272,8 +2272,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      global scope, a C type and a name only a `using` brings in stay as
  *      written (c_lsp.c). An index built before holds the old targets for
  *      its unchanged C++ files, so it rebuilds once on upgrade.
+ *  35: JavaScript and TypeScript: a function or arrow assigned anonymously to
+ *      `module.exports` at the top of a file is a Function named
+ *      <module_exports> in that file, which owns the calls in its body, and a
+ *      bare call through a whole-module `require` (or default import) of that
+ *      file binds it (extract_defs.c, helpers.c, cbm.c, registry.c,
+ *      pass_calls.c). An index built before holds no such node and credits
+ *      those calls to the Module for its unchanged files, so it rebuilds once
+ *      on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 34 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 35 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
