@@ -64,6 +64,9 @@ static const ext_entry_t EXT_TABLE[] = {
      * markup lands in ERROR regions and is reported via parse_partial. */
     {".cshtml", CBM_LANG_CSHARP},
 
+    /* VB.NET */
+    {".vb", CBM_LANG_VISUALBASIC},
+
     /* Clojure */
     {".clj", CBM_LANG_CLOJURE},
     {".cljc", CBM_LANG_CLOJURE},
@@ -119,7 +122,8 @@ static const ext_entry_t EXT_TABLE[] = {
     {".fsi", CBM_LANG_FSHARP},
     {".fsx", CBM_LANG_FSHARP},
 
-    /* FORM */
+    /* FORM (.frm collides with VB6 forms — content-disambiguated in
+     * cbm_disambiguate_frm()) */
     {".frm", CBM_LANG_FORM},
     {".prc", CBM_LANG_FORM},
 
@@ -405,8 +409,13 @@ static const ext_entry_t EXT_TABLE[] = {
     /* Cap'n Proto */
     {".capnp", CBM_LANG_CAPNP},
 
-    /* Apex */
+    /* Apex (.cls collides with VB6 class modules — content-disambiguated in
+     * cbm_disambiguate_cls()) */
     {".cls", CBM_LANG_APEX},
+
+    /* Visual Basic 6 / VBA has no row here: .bas, .ctl, .dsr and .pag name no
+     * language until the head says VB6 (lang_vb6_named_text in
+     * cbm_language_classify_with); .cls / .frm are sniffed. */
 
     /* Crystal */
     {".cr", CBM_LANG_CRYSTAL},
@@ -661,6 +670,9 @@ static const ext_entry_t EXT_TABLE[] = {
 
     /* Scheme */
     {".ss", CBM_LANG_SCHEME},
+
+    /* Structured Text */
+    {".st", CBM_LANG_ST},
 
     /* Starlark */
     {".star", CBM_LANG_STARLARK},
@@ -948,6 +960,9 @@ static const char *LANG_NAMES[CBM_LANG_COUNT] = {
     [CBM_LANG_OBJECTSCRIPT_EXPORT] = "ObjectScript Export XML",
     [CBM_LANG_ARKTS] = "ArkTS",
     [CBM_LANG_PLSQL] = "PL/SQL",
+    [CBM_LANG_VISUALBASIC] = "VB.NET",
+    [CBM_LANG_ST] = "Structured Text",
+    [CBM_LANG_VB6] = "Visual Basic 6",
 
 };
 
@@ -1221,6 +1236,8 @@ enum {
     LANG_PROBE_LINE = 255,       /* a shebang first line; the ObjectScript export marker */
     LANG_PROBE_HEAD = CBM_SZ_4K, /* .m .cls .inc .frm .res */
     LANG_PROBE_CFC = CBM_SZ_16K, /* .cfc: a long license block may precede the first tag */
+    LANG_PROBE_ST = CBM_SZ_16K,  /* Structured Text: a long license block may precede the
+                                  * first declaration */
 };
 
 /* The first min(n, cap) bytes as a C string in dst[cap + 1]. The probes are
@@ -1427,6 +1444,29 @@ CBMLanguage cbm_disambiguate_m(const char *path) {
     return lang_m_text(buf);
 }
 
+/* Where a VB6 export's first line starts: past a UTF-8 byte-order mark and
+ * any blank lines. Every line-1 rule of the six VB6 names reads from here. A
+ * UTF-16 export has a NUL among its first bytes, so its head text ends before
+ * any marker and the file stays what it is without VB6 (unindexed, FORM or
+ * Apex); the grammar reads UTF-8 and could not parse it anyway. */
+static const char *lang_vb6_first_line(const char *buf) {
+    if ((unsigned char)buf[0] == 0xEF && (unsigned char)buf[1] == 0xBB &&
+        (unsigned char)buf[2] == 0xBF) {
+        buf += SLEN("\xEF\xBB\xBF");
+    }
+    while (*buf == '\r' || *buf == '\n' || *buf == ' ' || *buf == '\t') {
+        buf++;
+    }
+    return buf;
+}
+
+/* "VERSION x.yy" on line 1: a form, user control, designer or property page. */
+static bool lang_vb6_version_line(const char *buf) {
+    const char *line = lang_vb6_first_line(buf);
+    return strncmp(line, "VERSION ", SLEN("VERSION ")) == 0 &&
+           isdigit((unsigned char)line[SLEN("VERSION ")]);
+}
+
 /* Visual Basic 6 / VBA source exports are recognisable from their header (#721):
  * every module carries `Attribute VB_Name = "..."`, class modules open with
  * `VERSION 1.0 CLASS`, forms/controls with `VERSION 5.00` + `Begin VB.Form` /
@@ -1438,17 +1478,15 @@ static bool has_vb6_markers(const char *buf) {
 }
 
 /* Disambiguate .frm files: shared by the FORM symbolic-manipulation language
- * and Visual Basic 6 forms (#721). There is no Visual Basic language yet, so a
- * VB6 form is reported as unsupported (CBM_LANG_COUNT) rather than handed to
- * the FORM grammar, which yields no defs and stray junk nodes. Defaults to
- * FORM on any doubt (preserves existing behaviour). */
+ * and Visual Basic 6 forms (#721). A VB6 form routes to the tree-sitter-vba
+ * grammar (CBM_LANG_VB6) rather than to FORM, which yields no defs and stray
+ * junk nodes. Defaults to FORM on any doubt (preserves existing behaviour). */
 static CBMLanguage lang_frm_text(const char *buf) {
     /* VB6 form files open with "VERSION x.yy" on line 1. */
-    if (strncmp(buf, "VERSION ", SLEN("VERSION ")) == 0 &&
-        isdigit((unsigned char)buf[SLEN("VERSION ")])) {
-        return CBM_LANG_COUNT;
+    if (lang_vb6_version_line(buf)) {
+        return CBM_LANG_VB6;
     }
-    return has_vb6_markers(buf) ? CBM_LANG_COUNT : CBM_LANG_FORM;
+    return has_vb6_markers(buf) ? CBM_LANG_VB6 : CBM_LANG_FORM;
 }
 
 CBMLanguage cbm_disambiguate_frm(const char *path) {
@@ -1585,11 +1623,11 @@ CBMLanguage cbm_disambiguate_d(const char *path) {
 /* Disambiguate .cls files: shared by InterSystems ObjectScript UDL, Salesforce
  * Apex and Visual Basic 6 class modules (#721). ObjectScript class files begin
  * with a line of the form "Class <UppercasePackage>..."; VB6 class modules
- * carry the VB6 header markers and are reported as unsupported (CBM_LANG_COUNT)
- * until a Visual Basic grammar exists. Defaults to Apex on any doubt. */
+ * carry the VB6 header markers and route to CBM_LANG_VB6. Defaults to Apex
+ * on any doubt. */
 static CBMLanguage lang_cls_text(const char *buf) {
     if (has_vb6_markers(buf)) {
-        return CBM_LANG_COUNT;
+        return CBM_LANG_VB6;
     }
 
     const char *line = buf;
@@ -1841,6 +1879,108 @@ CBMLanguage cbm_disambiguate_cfc(const char *path) {
     return lang_cfc_text(buf);
 }
 
+/* ── .st file gating (IEC 61131-3 Structured Text) ─────────────────── */
+
+/* True for a character that can continue an IEC identifier. */
+static bool st_ident_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+/* End of the IEC comment ("(* ... *)", "//" or C-style block comment) or, when
+ * skip_pragmas is set, the "{...}" pragma that opens at p; the end of the
+ * buffer when it is unterminated, so the caller sees no token; NULL when p
+ * opens neither. */
+static const char *st_trivia_end(const char *p, bool skip_pragmas) {
+    const char *close = NULL;
+    size_t close_len = PAIR_LEN;
+    if (p[0] == '(' && p[SKIP_ONE] == '*') {
+        close = strstr(p + PAIR_LEN, "*)");
+    } else if (p[0] == '/' && p[SKIP_ONE] == '*') {
+        close = strstr(p + PAIR_LEN, "*/");
+    } else if (p[0] == '/' && p[SKIP_ONE] == '/') {
+        close = strchr(p, '\n');
+        close_len = SKIP_ONE;
+    } else if (skip_pragmas && p[0] == '{') {
+        close = strchr(p, '}');
+        close_len = SKIP_ONE;
+    } else {
+        return NULL;
+    }
+    return close ? close + close_len : p + strlen(p);
+}
+
+/* Skip whitespace, comments and (when skip_pragmas is set) pragmas. */
+static const char *st_skip_trivia(const char *p, bool skip_pragmas) {
+    for (;;) {
+        while (*p && isspace((unsigned char)*p)) {
+            p++;
+        }
+        const char *end = st_trivia_end(p, skip_pragmas);
+        if (!end) {
+            return p;
+        }
+        p = end;
+    }
+}
+
+/* Declaration keywords a Structured Text source file can open with (the
+ * grammar's top-level items plus CLASS and the ABSTRACT/FINAL/INTERNAL
+ * modifiers that may precede them). Only VAR_GLOBAL may be followed by a
+ * pragma: after the others comes a name or another keyword. */
+typedef struct {
+    const char *keyword;
+    bool pragma_may_follow;
+} st_head_keyword_t;
+
+static const st_head_keyword_t ST_HEAD_KEYWORDS[] = {
+    {"PROGRAM", false},   {"FUNCTION_BLOCK", false}, {"FUNCTION", false},  {"INTERFACE", false},
+    {"CLASS", false},     {"TYPE", false},           {"NAMESPACE", false}, {"CONFIGURATION", false},
+    {"USING", false},     {"ABSTRACT", false},       {"FINAL", false},     {"INTERNAL", false},
+    {"VAR_GLOBAL", true},
+};
+
+/* True when p opens with an IEC declaration keyword (case-insensitive, whole
+ * word) followed by an identifier. The identifier requirement keeps out
+ * "Class {" (Pharo/Tonel) and "program(x) ::=" (StringTemplate). */
+static bool st_head_is_declaration(const char *p) {
+    for (size_t i = 0; i < sizeof(ST_HEAD_KEYWORDS) / sizeof(ST_HEAD_KEYWORDS[0]); i++) {
+        const char *kw = ST_HEAD_KEYWORDS[i].keyword;
+        size_t len = strlen(kw);
+        if (!starts_with_ci(p, kw) || st_ident_char(p[len])) {
+            continue;
+        }
+        const char *next = st_skip_trivia(p + len, ST_HEAD_KEYWORDS[i].pragma_may_follow);
+        return isalpha((unsigned char)*next) || *next == '_';
+    }
+    return false;
+}
+
+/* A head is Structured Text when its first token, past a UTF-8 BOM, comments
+ * and pragmas, is an IEC declaration keyword followed by a name. */
+static CBMLanguage lang_st_text(const char *buf) {
+    const char *p = buf;
+    if (strncmp(p, "\xEF\xBB\xBF", SLEN("\xEF\xBB\xBF")) == 0) {
+        p += SLEN("\xEF\xBB\xBF");
+    }
+    return st_head_is_declaration(st_skip_trivia(p, true)) ? CBM_LANG_ST : CBM_LANG_COUNT;
+}
+
+/* Gate .st files by content: the extension is shared by IEC 61131-3
+ * Structured Text, Smalltalk (Pharo/Tonel class files, GNU Smalltalk) and
+ * StringTemplate. A file is Structured Text only when its first token, past a
+ * UTF-8 BOM, comments and pragmas, is an IEC declaration keyword; anything
+ * else, including a read failure, is left unindexed (CBM_LANG_COUNT). */
+CBMLanguage cbm_disambiguate_st(const char *path) {
+    unsigned char head[LANG_PROBE_ST];
+    size_t n = 0;
+    if (!lang_read_head(path, head, sizeof(head), &n)) {
+        return CBM_LANG_COUNT;
+    }
+    char buf[LANG_PROBE_ST + SKIP_ONE];
+    lang_head_text(buf, LANG_PROBE_ST, head, n);
+    return lang_st_text(buf);
+}
+
 /* ── One classifier for a name plus its first bytes ──────────────── */
 
 /* JSON files that are configuration, not source worth indexing. */
@@ -1885,6 +2025,59 @@ static bool lang_objectscript_export(const unsigned char *head, size_t n) {
 }
 
 _Static_assert(LANG_PROBE_CFC == CBM_LANGUAGE_PROBE_MAX, "the longest probe is the public bound");
+_Static_assert(LANG_PROBE_ST <= CBM_LANGUAGE_PROBE_MAX, "the public bound covers the .st probe");
+
+/* A name that maps to Structured Text keeps it only when its head says so:
+ * the .st extension is shared by Smalltalk and StringTemplate. */
+static CBMLanguage lang_st_gate(CBMLanguage lang, const unsigned char *head, size_t head_len,
+                                bool readable) {
+    if (lang != CBM_LANG_ST) {
+        return lang;
+    }
+    if (!readable) {
+        return CBM_LANG_COUNT;
+    }
+    char buf[LANG_PROBE_ST + SKIP_ONE];
+    lang_head_text(buf, LANG_PROBE_ST, head, head_len);
+    return lang_st_text(buf);
+}
+
+/* The Visual Basic 6 / VBA names no row of EXT_TABLE claims; .cls and .frm
+ * are decided by content (lang_cls_text, lang_frm_text). */
+static const char *const VB6_NAMED_EXTS[] = {".bas", ".ctl", ".dsr", ".pag", NULL};
+
+static bool lang_vb6_named(const char *filename) {
+    const char *dot = strrchr(filename, '.');
+    return dot && lang_name_in(dot, VB6_NAMED_EXTS);
+}
+
+CBMLanguage cbm_language_for_indexed_filename(const char *filename) {
+    CBMLanguage lang = cbm_language_for_filename(filename);
+    /* .bas/.ctl/.dsr/.pag name no language: discovery indexes such a file as
+     * Visual Basic 6 on the evidence of its head (lang_vb6_named_text), or, with
+     * a shebang and no VB6 head, as the script language the shebang names. The
+     * second is rare; this answer calls it VB6 all the same, so such a script
+     * (a Python `tool.bas`) loses its references into itself to the
+     * cross-language guard. Accepted (#2564): telling it apart needs
+     * the file's recorded language at every guard site. */
+    return lang == CBM_LANG_COUNT && filename && lang_vb6_named(filename) ? CBM_LANG_VB6 : lang;
+}
+
+/* .bas, .ctl, .dsr and .pag are Visual Basic 6 / VBA only on evidence in the
+ * head (#721). The IDE writes `Attribute VB_Name = "..."` as the first line of
+ * every standard module (.bas) and of every module VBA exports; a user control
+ * (.ctl), designer (.dsr) or property page (.pag) opens with "VERSION x.yy" on
+ * line 1, as a form does. FreeBASIC, QB64 and QuickBASIC share .bas, and
+ * SQL*Loader control files share .ctl; none writes either marker, and without
+ * one the file is classified exactly as before VB6 had a grammar (the shebang
+ * probe of an unknown name; a Dockerfile.ctl stays a Dockerfile). */
+static CBMLanguage lang_vb6_named_text(const char *buf, bool standard_module) {
+    if (strncmp(lang_vb6_first_line(buf), "Attribute VB_Name", SLEN("Attribute VB_Name")) == 0 ||
+        str_contains(buf, "\nAttribute VB_Name")) {
+        return CBM_LANG_VB6;
+    }
+    return !standard_module && lang_vb6_version_line(buf) ? CBM_LANG_VB6 : CBM_LANG_COUNT;
+}
 
 size_t cbm_language_probe_bytes_with(const cbm_userconfig_t *config, const char *filename) {
     if (!filename) {
@@ -1892,7 +2085,8 @@ size_t cbm_language_probe_bytes_with(const cbm_userconfig_t *config, const char 
     }
     CBMLanguage lang = lang_for_filename(config, filename);
     if (lang == CBM_LANG_COUNT) {
-        return LANG_PROBE_LINE; /* the shebang fallback */
+        /* the shebang fallback; a VB6 name reads its header (lang_vb6_named_text) */
+        return lang_vb6_named(filename) ? LANG_PROBE_HEAD : LANG_PROBE_LINE;
     }
     const char *ext = lang_probe_extension(filename);
     if (ext) {
@@ -1900,6 +2094,9 @@ size_t cbm_language_probe_bytes_with(const cbm_userconfig_t *config, const char 
     }
     if (lang_probe_d(lang, filename)) {
         return LANG_PROBE_HEAD;
+    }
+    if (lang == CBM_LANG_ST) {
+        return LANG_PROBE_ST;
     }
     return lang == CBM_LANG_XML ? LANG_PROBE_LINE : 0;
 }
@@ -1918,6 +2115,15 @@ CBMLanguage cbm_language_classify_with(const cbm_userconfig_t *config, const cha
     if (lang == CBM_LANG_COUNT) {
         /* The name says nothing: a conservative shebang probe, so extensionless
          * scripts get indexed (#1199). The name stays authoritative otherwise. */
+        if (readable && lang_vb6_named(filename)) {
+            /* .bas/.ctl/.dsr/.pag: VB6 on its own evidence only (#721) */
+            char buf[LANG_PROBE_HEAD + SKIP_ONE];
+            lang_head_text(buf, LANG_PROBE_HEAD, head, head_len);
+            const char *dot = strrchr(filename, '.');
+            if (lang_vb6_named_text(buf, strcmp(dot, ".bas") == 0) == CBM_LANG_VB6) {
+                return CBM_LANG_VB6;
+            }
+        }
         return readable ? lang_shebang(head, head_len, more) : CBM_LANG_COUNT;
     }
     const char *ext = lang_probe_extension(filename);
@@ -1950,6 +2156,7 @@ CBMLanguage cbm_language_classify_with(const cbm_userconfig_t *config, const cha
         lang_head_text(buf, LANG_PROBE_HEAD, head, head_len);
         lang = readable ? lang_d_text(buf, head_len) : CBM_LANG_DLANG;
     }
+    lang = lang_st_gate(lang, head, head_len, readable);
     if (lang == CBM_LANG_XML && readable && lang_objectscript_export(head, head_len)) {
         return CBM_LANG_OBJECTSCRIPT_EXPORT;
     }

@@ -28,6 +28,15 @@
  * Returns CBM_LANG_COUNT if unknown. */
 CBMLanguage cbm_language_for_filename(const char *filename);
 
+/* The language of a file the graph holds, judged by its name: as
+ * cbm_language_for_filename, and Visual Basic 6 for a .bas/.ctl/.dsr/.pag name
+ * no row claims -- discovery indexes such a file as VB6 on the evidence of its
+ * head (#721), and only a rare shebang script otherwise, which this answer
+ * calls VB6 too. For checks on nodes already in the graph (the cross-language
+ * guards, Markdown code references), never for discovery or for paths the
+ * graph may not hold. */
+CBMLanguage cbm_language_for_indexed_filename(const char *filename);
+
 /* Detect language from a file extension (including the dot, e.g. ".go").
  * Returns CBM_LANG_COUNT if unknown. */
 CBMLanguage cbm_language_for_extension(const char *ext);
@@ -43,12 +52,12 @@ CBMLanguage cbm_disambiguate_m(const char *path);
 
 /* Disambiguate .cls files by reading first 4KB of content.
  * Returns CBM_LANG_OBJECTSCRIPT_UDL if a line starts with "Class <Uppercase>",
- * CBM_LANG_COUNT (unsupported) for a Visual Basic 6 class module (#721),
+ * CBM_LANG_VB6 for a Visual Basic 6 class module (#721),
  * otherwise CBM_LANG_APEX. On read failure, defaults to CBM_LANG_APEX. */
 CBMLanguage cbm_disambiguate_cls(const char *path);
 
 /* Disambiguate .frm files by reading first 4KB of content (#721).
- * Returns CBM_LANG_COUNT (unsupported) for a Visual Basic 6 form, otherwise
+ * Returns CBM_LANG_VB6 for a Visual Basic 6 form, otherwise
  * CBM_LANG_FORM. On read failure, defaults to CBM_LANG_FORM. */
 CBMLanguage cbm_disambiguate_frm(const char *path);
 
@@ -70,6 +79,14 @@ CBMLanguage cbm_disambiguate_d(const char *path);
  * BitBake recipe syntax and unknown content retain CBM_LANG_BITBAKE.
  * On read failure, defaults to CBM_LANG_BITBAKE. */
 CBMLanguage cbm_disambiguate_inc(const char *path);
+
+/* Gate .st files by reading the first 16KB of content. The extension is
+ * shared by IEC 61131-3 Structured Text, Smalltalk and StringTemplate.
+ * Returns CBM_LANG_ST when the first token past a BOM, comments and pragmas
+ * is an IEC declaration keyword (PROGRAM, FUNCTION_BLOCK, FUNCTION, TYPE,
+ * INTERFACE, ...) followed by a name, otherwise CBM_LANG_COUNT (not indexed).
+ * On read failure, returns CBM_LANG_COUNT. */
+CBMLanguage cbm_disambiguate_st(const char *path);
 
 /* Detect a supported script language from a file's shebang (#!...) first line.
  * Conservative fallback used only when filename/extension detection is unknown

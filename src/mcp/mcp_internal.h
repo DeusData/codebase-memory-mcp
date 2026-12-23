@@ -39,6 +39,33 @@ void cbm_mcp_server_set_search_scan_timeout_for_test(cbm_mcp_server_t *srv, uint
  * scratch count cannot see other processes' entries in the shared temp dir.
  * The server borrows dir until it is reset or the server is freed. */
 void cbm_mcp_server_set_search_scratch_dir_for_test(cbm_mcp_server_t *srv, const char *dir);
+/* Remove, from the private cache's logs folder `logs_dir`, command outputs of
+ * earlier processes: regular files named `.mcp-command-` plus the six
+ * characters cbm_mkstemp fills in, older than a day relative to `now_s`
+ * (seconds since the epoch). Nothing is followed, an unknown time (<= 0) keeps
+ * the file, at most `max_removed` go per call, and only names of that shape
+ * count toward the bound on how many are looked at. Returns how many went.
+ * Production runs it once per process, never on TEMP. */
+int cbm_mcp_sweep_stale_command_outputs(const char *logs_dir, int64_t now_s, int max_removed);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* search_scratch_close on a scratch built from these paths (NULL or empty =
+ * absent; scan_path is the in-process scan output). */
+void cbm_mcp_server_scratch_close_for_test(cbm_mcp_server_t *srv, const char *dir,
+                                           const char *pattern_path, const char *filelist_path,
+                                           const char *scan_path);
+/* The next `count` owned deletes of an in-process scan output (scan-XXXXXX)
+ * fail with EACCES, as a reader holding that file makes them fail on Windows. */
+void cbm_mcp_set_scan_delete_failures_for_test(int count);
+/* Nonzero: every search scratch file fails to open with this errno (0 = off). */
+void cbm_mcp_set_scratch_file_errno_for_test(int error);
+/* Scratch folders the server keeps for a retry, and that retry. */
+int cbm_mcp_server_scratch_pending_for_test(cbm_mcp_server_t *srv);
+void cbm_mcp_server_scratch_retry_for_test(cbm_mcp_server_t *srv);
+/* The folder the once-per-process command-output sweep looks at in a test
+ * build (empty = none; test builds never sweep the real cache), and a reset of
+ * its once flag so the next server sweeps again. */
+void cbm_mcp_set_command_sweep_dir_for_test(const char *logs_dir);
+#endif
 /* search_code's in-process scan of `filelist_path` (records separated as the
  * scoped list is written: NUL on POSIX, newline on Windows) into `out_path`.
  * Returns the scan cause in mcp_scan_cause_t order: 0 success, 1 command
@@ -112,6 +139,17 @@ cbm_index_attempt_read_status_t cbm_mcp_index_attempt_add_status(yyjson_mut_doc 
 bool cbm_mcp_index_attempt_remove(const char *project);
 void cbm_mcp_index_attempt_recover_abandoned(void);
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Called when a caller finds a project's record lock held and is about to
+ * wait for it. */
+typedef void (*cbm_index_attempt_lock_wait_hook_fn)(const char *project, void *context);
+void cbm_mcp_index_attempt_set_lock_wait_hook_for_testing(cbm_index_attempt_lock_wait_hook_fn hook,
+                                                          void *context);
+/* Hold a project's record lock as a writer would; NULL on failure. */
+void *cbm_mcp_index_attempt_lock_hold_for_testing(const char *project);
+void cbm_mcp_index_attempt_lock_release_for_testing(void *held);
+#endif
+
 enum { CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50000 };
 
 /* Count indexable files with the pipeline's native full-mode discovery policy,
@@ -121,7 +159,9 @@ enum { CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50000 };
 /* Map an internal resolver strategy (as recorded on a CALLS edge by
  * pass_calls.c) to the CLOSED public class published by trace_path's
  * include_evidence output: "lsp" | "language_rule" | "heuristic" |
- * "unresolved". NULL only for a NULL/empty strategy.
+ * "unresolved". "language_rule" is an engine that resolves by its own
+ * language's rules (PHP, Perl, Ruby, C#) or a proven answer of the shared scope
+ * layer. NULL only for a NULL/empty strategy.
  *
  * Exposed so tests/test_mcp.c can pin every strategy production can emit to a
  * known class — a new resolver KIND must fail there rather than leaking an

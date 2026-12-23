@@ -15,7 +15,8 @@ duplicate:
   # close-reason: not planned
 
 # When a maintainer marks an issue as waiting on the reporter.
-# (The stale workflow then warns at 21 days and closes at 35.)
+# (The stale workflow then marks it `stale` at 21 days; it never closes
+# issues -- see .github/workflows/stale.yml.)
 awaiting-reporter:
   comment: >
     Thanks for the report! To move this forward we need a bit more so we can
@@ -30,6 +31,6 @@ awaiting-reporter:
     please don't paste proprietary code
 
 
-    Once that's here we'll pick it straight back up. Heads-up: issues left
-    `awaiting-reporter` are automatically closed after a few weeks of silence,
-    but a comment reopens the door anytime.
+    Once that's here we'll pick it straight back up. Heads-up: after three
+    weeks without a reply the issue is marked `stale`. It is not closed
+    automatically, and a comment clears the label anytime.

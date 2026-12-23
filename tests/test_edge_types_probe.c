@@ -353,6 +353,7 @@ TEST(graphql_operation_identity_parser_issue598) {
         {"${UserFields} query WithFrag($id: ID) { u { ...UserFields } }", 1, "query", "WithFrag"},
         {"fragment F on T @dir(x: \"{\") { a } mutation M2 { b }", 1, "mutation", "M2"},
         {"\"\"\"doc { brace\"\"\" subscription S3 { c }", 1, "subscription", "S3"},
+        {"\"\"\"unterminated { query Q4 { d }", 0, "operation", ""}, /* runs to the end */
         {"  query  \n ( $x: Int ) { a }", 0, "query", ""},
         {"  { viewer { id } }", 0, "query", ""},
         {"query GetUserByIdentifier { a }", 1, "query", "GetUserByIdenti"}, /* bounded */
@@ -428,6 +429,117 @@ TEST(calls_jsx_component_via_tsconfig_alias_parallel_issue1085) {
                 hits);
     }
     ASSERT_EQ(hits, 2);
+    PASS();
+}
+
+/* #3407: JSX rendered FROM a nested views/index.tsx. The caller module keeps
+ * "index" while its symbol QNs drop it, so the caller of an imported component
+ * lost its CALLS edge although the same source in views/Screen.tsx resolved.
+ * Exact edge set (file + name on both ends, Function target for CALLS): the
+ * import-resolved Badge in Badge.tsx, never the same-named views.tsx Badge a
+ * module-local lookup under "proj.views" would pick; the Override(Badge)
+ * parameter shadows the import. */
+typedef struct {
+    const char *src_file;
+    const char *src_name;
+    const char *tgt_file;
+    const char *tgt_name;
+} EtLink;
+
+static int et_links_exact(cbm_store_t *store, const char *project, const char *edge,
+                          const char *tgt_label, const EtLink *want, int nwant) {
+    int found[ET_ROUTE_ASSERT_MAX] = {0};
+    cbm_edge_t *edges = NULL;
+    int n = 0;
+    int ok = store != NULL && nwant <= ET_ROUTE_ASSERT_MAX &&
+             cbm_store_find_edges_by_type(store, project, edge, &edges, &n) == CBM_STORE_OK &&
+             n == nwant;
+    for (int i = 0; store && i < n; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        int have = cbm_store_find_node_by_id(store, edges[i].source_id, &src) == CBM_STORE_OK &&
+                   cbm_store_find_node_by_id(store, edges[i].target_id, &tgt) == CBM_STORE_OK;
+        int matched = 0;
+        for (int w = 0; have && w < nwant; w++) {
+            if (!found[w] && src.file_path && tgt.file_path && src.name && tgt.name &&
+                strcmp(src.file_path, want[w].src_file) == 0 &&
+                strcmp(src.name, want[w].src_name) == 0 &&
+                strcmp(tgt.file_path, want[w].tgt_file) == 0 &&
+                strcmp(tgt.name, want[w].tgt_name) == 0 &&
+                (!tgt_label || (tgt.label && strcmp(tgt.label, tgt_label) == 0))) {
+                found[w] = matched = 1;
+                break;
+            }
+        }
+        if (!matched) {
+            ok = 0;
+            fprintf(
+                stderr, "  [3407-%s] unexpected %s:%s -> %s:%s\n", edge,
+                have && src.file_path ? src.file_path : "<?>", have && src.name ? src.name : "<?>",
+                have && tgt.file_path ? tgt.file_path : "<?>", have && tgt.name ? tgt.name : "<?>");
+        }
+        if (src.name)
+            cbm_node_free_fields(&src);
+        if (tgt.name)
+            cbm_node_free_fields(&tgt);
+    }
+    for (int w = 0; w < nwant; w++) {
+        if (!found[w]) {
+            ok = 0;
+            fprintf(stderr, "  [3407-%s] missing %s:%s -> %s:%s\n", edge, want[w].src_file,
+                    want[w].src_name, want[w].tgt_file, want[w].tgt_name);
+        }
+    }
+    if (edges)
+        cbm_store_free_edges(edges, n);
+    return ok;
+}
+
+static const EtFile et_tsx_index_caller[] = {
+    {"Badge.tsx", "export function Badge() { return <span/>; }\n"},
+    {"views.tsx", "export function Badge() { return <div/>; }\n"},
+    {"views/Other.tsx", "import { Badge } from '../Badge';\n"
+                        "export function Other() { return <Badge />; }\n"},
+    {"views/index.tsx", "import { Badge } from '../Badge';\n"
+                        "export function Main() { return <Badge />; }\n"
+                        "export const Compact = () => <Badge />;\n"
+                        "export class Card { render() { return <Badge />; } }\n"
+                        "export function Override(Badge: any) { return <Badge />; }\n"},
+    /* Dotted control: a plain file whose module QN also ends in ".index". */
+    {"views/Panel.index.tsx", "import { Badge } from '../Badge';\n"
+                              "export function Dotted() { return <Badge />; }\n"}};
+
+static const EtLink et_tsx_index_caller_calls[] = {
+    {"views/Other.tsx", "Other", "Badge.tsx", "Badge"},
+    {"views/index.tsx", "Main", "Badge.tsx", "Badge"},
+    {"views/index.tsx", "Compact", "Badge.tsx", "Badge"},
+    {"views/index.tsx", "render", "Badge.tsx", "Badge"},
+    {"views/Panel.index.tsx", "Dotted", "Badge.tsx", "Badge"}};
+
+static const EtLink et_tsx_index_caller_imports[] = {
+    {"views/Other.tsx", "Other.tsx", "Badge.tsx", "Badge.tsx"},
+    {"views/index.tsx", "index.tsx", "Badge.tsx", "Badge.tsx"},
+    {"views/Panel.index.tsx", "Panel.index.tsx", "Badge.tsx", "Badge.tsx"}};
+
+static int et_tsx_index_caller_run(int parallel) {
+    const int nf = (int)(sizeof(et_tsx_index_caller) / sizeof(et_tsx_index_caller[0]));
+    EtProj lp;
+    cbm_store_t *store = parallel ? et_index_parallel(&lp, et_tsx_index_caller, nf)
+                                  : et_index_files(&lp, et_tsx_index_caller, nf);
+    int ok = store != NULL &&
+             et_links_exact(store, lp.project, "CALLS", "Function", et_tsx_index_caller_calls, 5) &&
+             et_links_exact(store, lp.project, "IMPORTS", NULL, et_tsx_index_caller_imports, 3);
+    et_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(calls_jsx_from_nested_index_tsx_sequential_issue3407) {
+    ASSERT_TRUE(et_tsx_index_caller_run(0));
+    PASS();
+}
+
+TEST(calls_jsx_from_nested_index_tsx_parallel_issue3407) {
+    ASSERT_TRUE(et_tsx_index_caller_run(1));
     PASS();
 }
 
@@ -792,25 +904,6 @@ TEST(handles_jaxrs_java_relative_path) {
          "    public String count() {\n"
          "        return \"42\";\n    }\n}\n"}};
     ASSERT_TRUE(et_edge_present(f, 1, "HANDLES", 2));
-    ASSERT_TRUE(et_routes_exact(f, 1, routes));
-    PASS();
-}
-
-/* Negative control: the relative-template acceptance is scoped to JAX-RS
- * @Path. A slash-less string on a Spring mapping annotation is still not read
- * as a route path, so the handler keeps the "/" fallback and no "/api/orders"
- * Route node appears. */
-TEST(handles_spring_java_relative_string_not_route) {
-    static const char *routes[] = {"/", NULL};
-    static const EtFile f[] = {
-        {"OrderController.java",
-         "package com.example;\n\n"
-         "import org.springframework.web.bind.annotation.RequestMapping;\n"
-         "import org.springframework.web.bind.annotation.GetMapping;\n\n"
-         "@RequestMapping(\"api\")\npublic class OrderController {\n"
-         "    @GetMapping(\"orders\")\n"
-         "    public String listOrders() {\n"
-         "        return \"orders\";\n    }\n}\n"}};
     ASSERT_TRUE(et_routes_exact(f, 1, routes));
     PASS();
 }
@@ -1268,6 +1361,150 @@ static int et_handles_exact_routes(const EtFile *files, int nfiles, const EtHand
 
 static int et_handles_exact(const EtFile *files, int nfiles, const EtHandles *want, int parallel) {
     return et_handles_exact_routes(files, nfiles, want, parallel, NULL);
+}
+
+/* Issue #734: Spring MVC allows class- and method-level mapping paths without
+ * a leading slash (positional, named value/path, and array forms). Both
+ * sequential and parallel pipelines must emit the composed rooted Route nodes
+ * and canonical QNs rather than dropping the class prefix onto "/{id}". */
+TEST(handles_spring_java_relative_mapping_issue734) {
+    static const EtFile f[] = {
+        {"src/main/java/com/example/CheckController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "@RestController\n"
+         "@RequestMapping(\"api/check\")\n"
+         "public class CheckController {\n"
+         "    @GetMapping(\"/{id}\")\n"
+         "    public String getCheck(@PathVariable String id) { return id; }\n"
+         "}\n"},
+        {"src/main/java/com/example/ItemController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "@RestController\n"
+         "@RequestMapping(value = \"api/check\")\n"
+         "public class ItemController {\n"
+         "    @PostMapping(\"items\")\n"
+         "    public String createItem() { return \"created\"; }\n"
+         "}\n"},
+        {"src/main/java/com/example/UserController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "@RestController\n"
+         "@RequestMapping(path = {\"api/v1/users\"})\n"
+         "public class UserController {\n"
+         "    @GetMapping\n"
+         "    public String listUsers() { return \"[]\"; }\n"
+         "}\n"},
+        {"src/main/java/com/example/RootController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "@RestController\n"
+         "public class RootController {\n"
+         "    @GetMapping(\"items/{id}\")\n"
+         "    public String getItem(@PathVariable String id) { return id; }\n"
+         "}\n"}};
+    static const EtHandles want[] = {
+        {"CheckController.getCheck", "/api/check/{id}"},
+        {"ItemController.createItem", "/api/check/items"},
+        {"UserController.listUsers", "/api/v1/users"},
+        {"RootController.getItem", "/items/{id}"},
+        {NULL, NULL},
+    };
+    static const char *const qns[] = {
+        "__route__GET__/api/check/{}",
+        "__route__POST__/api/check/items",
+        "__route__GET__/api/v1/users",
+        "__route__GET__/items/{}",
+        NULL,
+    };
+    for (int parallel = 0; parallel <= 1; parallel++) {
+        ASSERT_TRUE(et_handles_exact_routes(f, 4, want, parallel, qns));
+    }
+    PASS();
+}
+
+/* Issue #734: Kotlin Spring controllers with relative paths and named
+ * produces/consumes attributes in both sequential and parallel pipelines. */
+TEST(handles_spring_kotlin_relative_mapping_issue734) {
+    static const EtFile f[] = {
+        {"src/main/kotlin/com/example/StatusController.kt",
+         "package com.example\n\n"
+         "import org.springframework.web.bind.annotation.*\n\n"
+         "@RestController\n"
+         "@RequestMapping(\"api/kotlin\")\n"
+         "class StatusController {\n"
+         "    @GetMapping(\"status\")\n"
+         "    fun status(): String = \"ok\"\n"
+         "}\n"},
+        {"src/main/kotlin/com/example/EventController.kt",
+         "package com.example\n\n"
+         "import org.springframework.web.bind.annotation.*\n\n"
+         "@RestController\n"
+         "@RequestMapping(produces = [\"application/json\"], path = [\"api/v2\"])\n"
+         "class EventController {\n"
+         "    @PostMapping(consumes = [\"application/json\"], value = [\"events\"])\n"
+         "    fun create(): String = \"created\"\n"
+         "}\n"}};
+    static const EtHandles want[] = {
+        {"StatusController.status", "/api/kotlin/status"},
+        {"EventController.create", "/api/v2/events"},
+        {NULL, NULL},
+    };
+    static const char *const qns[] = {
+        "__route__GET__/api/kotlin/status",
+        "__route__POST__/api/v2/events",
+        NULL,
+    };
+    for (int parallel = 0; parallel <= 1; parallel++) {
+        ASSERT_TRUE(et_handles_exact_routes(f, 2, want, parallel, qns));
+    }
+    PASS();
+}
+
+/* Negative control (#734): Spring non-path attributes (produces, consumes,
+ * name, headers, params) and bare verb annotations (@GET) must never turn
+ * relative strings into Route nodes. */
+TEST(handles_spring_java_non_path_attrs_control_issue734) {
+    static const EtFile f[] = {
+        {"src/main/java/com/example/OrderController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "@RequestMapping(produces = \"application/json\", consumes = \"application/xml\")\n"
+         "public class OrderController {\n"
+         "    @GetMapping(\"/orders\")\n"
+         "    public String listOrders() { return \"orders\"; }\n"
+         "}\n"},
+        {"src/main/java/com/example/AttrController.java",
+         "package com.example;\n\n"
+         "import org.springframework.web.bind.annotation.*;\n\n"
+         "public class AttrController {\n"
+         "    @GetMapping(produces = \"application/json\", value = \"items\")\n"
+         "    public String listItems() { return \"items\"; }\n"
+         "    @GetMapping(name = \"listReports\", headers = \"X-Api=1\", params = \"v=2\", path = "
+         "\"reports\")\n"
+         "    public String listReports() { return \"reports\"; }\n"
+         "    @GetMapping(produces = \"text/plain\")\n"
+         "    public String plainRoot() { return \"ok\"; }\n"
+         "    @GET(\"contacts\")\n"
+         "    public String bareVerb() { return \"contacts\"; }\n"
+         "}\n"}};
+    static const EtHandles want[] = {
+        {"OrderController.listOrders", "/orders"},  {"AttrController.listItems", "/items"},
+        {"AttrController.listReports", "/reports"}, {"AttrController.plainRoot", "/"},
+        {"AttrController.bareVerb", "/"},           {NULL, NULL},
+    };
+    static const char *const qns[] = {
+        "__route__GET__/orders",
+        "__route__GET__/items",
+        "__route__GET__/reports",
+        "__route__GET__/",
+        NULL,
+    };
+    for (int parallel = 0; parallel <= 1; parallel++) {
+        ASSERT_TRUE(et_handles_exact_routes(f, 2, want, parallel, qns));
+    }
+    PASS();
 }
 
 /* Retrofit (#2723): an interface method's @GET("...") declares a request the
@@ -3048,6 +3285,8 @@ TEST(routes_express_get_survives_xlang_guard_parallel) {
 SUITE(edge_types_probe) {
     /* HANDLES — route→handler across web frameworks */
     RUN_TEST(calls_jsx_component_via_tsconfig_alias_parallel_issue1085);
+    RUN_TEST(calls_jsx_from_nested_index_tsx_sequential_issue3407);
+    RUN_TEST(calls_jsx_from_nested_index_tsx_parallel_issue3407);
     RUN_TEST(graphql_route_keyed_by_operation_name_issue598);
     RUN_TEST(graphql_operation_identity_parser_issue598);
     RUN_TEST(handles_flask_python);
@@ -3068,7 +3307,9 @@ SUITE(edge_types_probe) {
     RUN_TEST(handles_spring_kotlin);
     RUN_TEST(handles_jaxrs_java);
     RUN_TEST(handles_jaxrs_java_relative_path);
-    RUN_TEST(handles_spring_java_relative_string_not_route);
+    RUN_TEST(handles_spring_java_relative_mapping_issue734);
+    RUN_TEST(handles_spring_kotlin_relative_mapping_issue734);
+    RUN_TEST(handles_spring_java_non_path_attrs_control_issue734);
     RUN_TEST(handles_jaxrs_scala);
     RUN_TEST(http_calls_retrofit_kotlin_interface_issue2723);
     RUN_TEST(http_calls_retrofit_java_interface_issue2723);
