@@ -42032,6 +42032,232 @@ TEST(pipeline_cpp_header_class_with_out_of_line_methods_dispatches_as_one_type) 
     PASS();
 }
 
+/* A C++ base written with its namespace path and declared in another file
+ * (memory.h: `class Memory : public detail::Buffer`, Buffer in buffer.h)
+ * reaches the base's members: the shared C/C++ registry resolves the base from
+ * the derived class's namespace on every route that builds it -- the
+ * sequential and the parallel full build, and an incremental run whose
+ * registry comes from the stored surfaces of the files it did not parse. The
+ * Buffer of another namespace, with the same method, never answers. */
+typedef struct {
+    int run_rc;
+    int base_full;  /* fill -> app::detail::Buffer::push by lsp_base_dispatch */
+    int decoy_full; /* fill -> other::Buffer::push */
+    int route;      /* the incremental route of the run after the edit */
+    int base_incr;
+    int decoy_incr;
+} CppBaseObservation;
+
+static void cpp_base_observe(const char *db_path, const char *project, int *base, int *decoy) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return;
+    }
+    *base = count_calls_between_prop(s, project, "app.fill", "app.detail.Buffer.push",
+                                     "lsp_base_dispatch");
+    *decoy = count_calls_between(s, project, "app.fill", "other.Buffer.push");
+    cbm_store_close(s);
+}
+
+static CppBaseObservation run_cpp_base_case(bool parallel) {
+    CppBaseObservation o = {-1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppbase_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    write_temp_file(tmp, "src/buffer.h",
+                    "#pragma once\n"
+                    "namespace app {\n"
+                    "namespace detail {\n"
+                    "class Buffer {\n"
+                    "public:\n"
+                    "    void push(int v) { size_ += v; }\n"
+                    "private:\n"
+                    "    int size_ = 0;\n"
+                    "};\n"
+                    "}  // namespace detail\n"
+                    "}  // namespace app\n");
+    write_temp_file(tmp, "src/other_buffer.h",
+                    "#pragma once\n"
+                    "namespace other {\n"
+                    "class Buffer {\n"
+                    "public:\n"
+                    "    void push(int v) { last_ = v; }\n"
+                    "private:\n"
+                    "    int last_ = 0;\n"
+                    "};\n"
+                    "}  // namespace other\n");
+    write_temp_file(tmp, "src/memory.h",
+                    "#pragma once\n"
+                    "#include \"buffer.h\"\n"
+                    "namespace app {\n"
+                    "class Memory : public detail::Buffer {\n"
+                    "public:\n"
+                    "    void reserve(int n) { cap_ = n; }\n"
+                    "private:\n"
+                    "    int cap_ = 0;\n"
+                    "};\n"
+                    "}  // namespace app\n");
+    write_temp_file(tmp, "src/fill.cpp",
+                    "#include \"memory.h\"\n"
+                    "namespace app {\n"
+                    "void fill(Memory &m) { m.push(1); }\n"
+                    "}  // namespace app\n");
+    py_write_padding(tmp, "cbpad", parallel);
+    XlangEnvSave save = xlang_env_select(parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppbase.db", tmp);
+    char project[256] = "";
+    bool ok = true;
+    for (int run = 0; ok && run < 2; run++) {
+        if (run == 1) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/src/fill.cpp", tmp);
+            ok = th_append_file(path, "// edited\n") == 0;
+        }
+        cbm_pipeline_t *p = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+        o.run_rc = p ? cbm_pipeline_run(p) : -1;
+        ok = o.run_rc == 0;
+        if (ok && cbm_pipeline_project_name(p)) {
+            snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
+        }
+        if (run == 1) {
+            o.route = (int)cbm_pipeline_incremental_test_last_route();
+        }
+        cbm_pipeline_free(p);
+        if (ok && run == 0) {
+            cpp_base_observe(db_path, project, &o.base_full, &o.decoy_full);
+        } else if (ok) {
+            cpp_base_observe(db_path, project, &o.base_incr, &o.decoy_incr);
+        }
+    }
+    xlang_env_restore(&save);
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_cpp_base_case(CppBaseObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_EQ(o.base_full, 1);
+    ASSERT_EQ(o.decoy_full, 0);
+    ASSERT_TRUE(o.route == (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR ||
+                o.route == (int)CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
+    ASSERT_EQ(o.base_incr, 1);
+    ASSERT_EQ(o.decoy_incr, 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_call_through_qualified_base_in_another_file_seq) {
+    return check_cpp_base_case(run_cpp_base_case(false));
+}
+
+TEST(pipeline_cpp_call_through_qualified_base_in_another_file_par) {
+    return check_cpp_base_case(run_cpp_base_case(true));
+}
+
+/* Two namesakes, app::Base in lib/a and in lib/b: a full build resolves a
+ * base only to the one type the project has, so `Derived : Base` stays as
+ * written and d.ping() gets no edge through it. The edited file includes only
+ * lib/a's header, so its own view (the per-file registry of a small update)
+ * holds exactly one app::Base. The update must still give the project's
+ * answer: the same CALLS from go as the full build, never a link its view
+ * alone would make. */
+typedef struct {
+    int run_rc;
+    int route;
+    int full_base; /* go -> ping by lsp_base_dispatch, full build */
+    int incr_base; /* the same after the edit */
+    int full_a;    /* go -> lib/a's ping, any strategy */
+    int incr_a;
+    int full_b; /* go -> lib/b's ping, any strategy */
+    int incr_b;
+} CppNamesakeObservation;
+
+static void cpp_namesake_observe(const char *db_path, const char *project, int *base, int *a,
+                                 int *b) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return;
+    }
+    *base = count_calls_between_prop(s, project, "app.go", ".ping", "lsp_base_dispatch");
+    *a = count_calls_between(s, project, "app.go", "lib.a.base.app.Base.ping");
+    *b = count_calls_between(s, project, "app.go", "lib.b.base.app.Base.ping");
+    cbm_store_close(s);
+}
+
+static CppNamesakeObservation run_cpp_namesake_base_case(bool parallel) {
+    CppNamesakeObservation o = {-1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnamesake_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    write_temp_file(tmp, "lib/a/base.h",
+                    "#pragma once\nnamespace app {\nclass Base {\npublic:\n"
+                    "    int ping() { return 1; }\n};\n}  // namespace app\n");
+    write_temp_file(tmp, "lib/b/base.h",
+                    "#pragma once\nnamespace app {\nclass Base {\npublic:\n"
+                    "    int ping() { return 2; }\n};\n}  // namespace app\n");
+    write_temp_file(tmp, "src/derived.h",
+                    "#pragma once\n#include \"../lib/a/base.h\"\nnamespace app {\n"
+                    "class Derived : public Base {\npublic:\n"
+                    "    int own() { return 3; }\n};\n}  // namespace app\n");
+    write_temp_file(tmp, "src/use.cpp",
+                    "#include \"../lib/a/base.h\"\n#include \"derived.h\"\nnamespace app {\n"
+                    "int go(Derived &d) { return d.ping(); }\n}  // namespace app\n");
+    py_write_padding(tmp, "nspad", parallel);
+    XlangEnvSave save = xlang_env_select(parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppnamesake.db", tmp);
+    char project[256] = "";
+    bool ok = true;
+    for (int run = 0; ok && run < 2; run++) {
+        if (run == 1) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/src/use.cpp", tmp);
+            ok = th_append_file(path, "// edited\n") == 0;
+        }
+        cbm_pipeline_t *p = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+        o.run_rc = p ? cbm_pipeline_run(p) : -1;
+        ok = o.run_rc == 0;
+        if (ok && cbm_pipeline_project_name(p)) {
+            snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
+        }
+        if (run == 1) {
+            o.route = (int)cbm_pipeline_incremental_test_last_route();
+        }
+        cbm_pipeline_free(p);
+        if (ok && run == 0) {
+            cpp_namesake_observe(db_path, project, &o.full_base, &o.full_a, &o.full_b);
+        } else if (ok) {
+            cpp_namesake_observe(db_path, project, &o.incr_base, &o.incr_a, &o.incr_b);
+        }
+    }
+    xlang_env_restore(&save);
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_cpp_namesake_base_case(CppNamesakeObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_TRUE(o.route == (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR ||
+                o.route == (int)CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
+    ASSERT_EQ(o.full_base, 0); /* the project has two app::Base: no base */
+    ASSERT_EQ(o.incr_base, o.full_base);
+    ASSERT_EQ(o.incr_a, o.full_a);
+    ASSERT_EQ(o.incr_b, o.full_b);
+    PASS();
+}
+
+TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_seq) {
+    return check_cpp_namesake_base_case(run_cpp_namesake_base_case(false));
+}
+
+TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_par) {
+    return check_cpp_namesake_base_case(run_cpp_namesake_base_case(true));
+}
+
 TEST(registry_find_by_name) {
     cbm_registry_t *reg = cbm_registry_new();
     cbm_registry_add(reg, "Foo", "proj.pkg.Foo", "Function", false);
@@ -52245,6 +52471,10 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_cpp_call_through_optional_pointer_reaches_the_out_of_line_method);
     RUN_TEST(pipeline_cpp_signature_type_resolves_to_the_class_of_its_own_module);
     RUN_TEST(pipeline_cpp_header_class_with_out_of_line_methods_dispatches_as_one_type);
+    RUN_TEST(pipeline_cpp_call_through_qualified_base_in_another_file_seq);
+    RUN_TEST(pipeline_cpp_call_through_qualified_base_in_another_file_par);
+    RUN_TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_seq);
+    RUN_TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_par);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the

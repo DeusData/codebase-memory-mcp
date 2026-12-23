@@ -220,6 +220,13 @@ bool cbm_run_c_lsp_cross(CBMArena *arena, const char *source, int source_len, co
 // (no AST field collection) → identical entries to the per-file build.
 CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count);
 
+// The project-wide answer for each C++ base: rewrites the embedded_types of
+// every C++/CUDA type def in `defs` to the QNs its bases name (c_lsp.c). Run
+// over ALL defs, after their surface rows are built: the shared registry does
+// (cbm_c_build_cross_registry), and so must an update that resolves its files
+// through per-file registries of a subset. Idempotent.
+void cbm_c_resolve_def_bases(CBMArena *arena, CBMLSPDef *defs, int def_count);
+
 // Cross-file LSP using a pre-built shared registry (Tier 2). Skips the
 // per-file registry build; just parse + resolve.
 CBMLSPStatus cbm_run_c_lsp_cross_with_registry_status(

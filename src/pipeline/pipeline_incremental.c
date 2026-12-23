@@ -2143,6 +2143,13 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 if (ci > CLOSURE_BUDGET_FLOOR_FILES) {
                     cbm_pxc_build_cross_registries(&closure->arena, all_defs, all_def_count,
                                                    &cross_registries);
+                } else {
+                    /* A per-file registry sees one file's view; what the
+                     * shared registry decides from every def (a C++ base's
+                     * one type in the project) is decided here, once, over
+                     * all of them, so the update names what a full build
+                     * names. Linear, as the module index above. */
+                    cbm_pxc_prepare_subset_defs(&closure->arena, all_defs, all_def_count);
                 }
             } else {
                 all_def_count = 0;
