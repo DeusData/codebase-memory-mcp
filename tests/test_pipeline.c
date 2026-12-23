@@ -21201,6 +21201,10 @@ TEST(pipeline_rust_typed_field_incremental_matches_full) {
  *   alias      `use crate::types::Cursor as Pen`, the field typed `Pen`;
  *   qualified  the field typed `crate::types::Cursor`, no import;
  *   chain      car.wheel.axle.gear.spin(), each hop typed in another file;
+ *   arc, boxed the field typed `Arc<Cursor>` / `Box<Cursor>`, Cursor imported:
+ *              the smart pointer is peeled to the imported type;
+ *   reference  the field typed `&'a mut Cursor`;
+ *   std_qualified  `std::sync::Arc<crate::types::Cursor>`, nothing imported;
  *   globs      two globs both export `Cursor`: the type is not decided;
  *   error      `use std::io::Error` beside the project's own `Error`: the
  *              field's type is outside the project.
@@ -21213,6 +21217,7 @@ typedef struct {
     const char *files[4][2]; /* path under src/, contents; {NULL} ends */
     const char *method;
     const char *target_file; /* NULL: no typed answer for `method` */
+    const char *strategy;    /* the typed strategy expected; NULL: lsp_method_dispatch */
 } rust_field_shape_t;
 
 static char g_rust_long_type[300];
@@ -21258,6 +21263,18 @@ static const char RUST_SHAPE_ERRORS[] = "pub struct Error;\nimpl Error {\n"
 static const char RUST_SHAPE_ERROR_RUN[] =
     "use crate::holder::Holder;\n\npub fn drive(h: Holder) {\n"
     "    let _ = h.err.kind();\n}\n";
+static const char RUST_SHAPE_DEREF[] = "\"strategy\":\"lsp_deref_dispatch\"";
+static const char RUST_SHAPE_ARC_HOLDER[] =
+    "use std::sync::Arc;\nuse crate::types::Cursor;\n\n"
+    "pub struct Holder {\n    pub cursor: Arc<Cursor>,\n}\n";
+static const char RUST_SHAPE_BOX_HOLDER[] =
+    "use crate::types::Cursor;\n\n"
+    "pub struct Holder {\n    pub cursor: Box<Cursor>,\n}\n";
+static const char RUST_SHAPE_REF_HOLDER[] =
+    "use crate::types::Cursor;\n\n"
+    "pub struct Holder<'a> {\n    pub cursor: &'a mut Cursor,\n}\n";
+static const char RUST_SHAPE_STDQ_HOLDER[] =
+    "pub struct Holder {\n    pub cursor: std::sync::Arc<crate::types::Cursor>,\n}\n";
 static const char RUST_SHAPE_CHAIN_RUN[] = "use crate::wheel::Wheel;\n\npub struct Car {\n"
                                            "    pub wheel: Wheel,\n}\n\npub fn drive(car: Car) {\n"
                                            "    car.wheel.axle.gear.spin();\n}\n";
@@ -21290,8 +21307,9 @@ static int rust_field_shape_run(const rust_field_shape_t *row, int pad_files) {
         snprintf(target, sizeof(target), "src/%s", row->target_file);
         hits = named_edge_to_file_count(s, project, "CALLS", "drive", row->method, target);
     }
-    bool typed = cross_file_call_has_strategy(s, project, "drive", row->method,
-                                              "\"strategy\":\"lsp_method_dispatch\"");
+    const char *want =
+        row->target_file && row->strategy ? row->strategy : "\"strategy\":\"lsp_method_dispatch\"";
+    bool typed = cross_file_call_has_strategy(s, project, "drive", row->method, want);
     cbm_store_close(s);
     cbm_pipeline_free(p);
     th_rmtree(tmp);
@@ -21312,41 +21330,79 @@ static int rust_field_shapes_case(int pad_files) {
           {"run.rs", RUST_SHAPE_DRIVE},
           {NULL, NULL}},
          "begin",
-         "types.rs"},
+         "types.rs",
+         NULL},
         {"longtype",
          {{"types.rs", g_rust_long_types_rs},
           {"holder.rs", g_rust_long_holder_rs},
           {"run.rs", RUST_SHAPE_DRIVE},
           {NULL, NULL}},
          "begin",
-         "types.rs"},
+         "types.rs",
+         NULL},
         {"alias",
          {{"types.rs", RUST_SHAPE_CURSOR},
           {"holder.rs", RUST_SHAPE_ALIAS_HOLDER},
           {"run.rs", RUST_SHAPE_DRIVE},
           {NULL, NULL}},
          "begin",
-         "types.rs"},
+         "types.rs",
+         NULL},
         {"qualified",
          {{"types.rs", RUST_SHAPE_CURSOR},
           {"holder.rs", "pub struct Holder {\n    pub cursor: crate::types::Cursor,\n}\n"},
           {"run.rs", RUST_SHAPE_DRIVE},
           {NULL, NULL}},
          "begin",
-         "types.rs"},
+         "types.rs",
+         NULL},
         {"chain",
          {{"gear.rs", "pub struct Gear;\nimpl Gear {\n    pub fn spin(&self) {}\n}\n"},
           {"axle.rs", "use crate::gear::Gear;\n\npub struct Axle {\n    pub gear: Gear,\n}\n"},
           {"wheel.rs", "use crate::axle::Axle;\n\npub struct Wheel {\n    pub axle: Axle,\n}\n"},
           {"run.rs", RUST_SHAPE_CHAIN_RUN}},
          "spin",
-         "gear.rs"},
+         "gear.rs",
+         NULL},
+        {"arc",
+         {{"types.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", RUST_SHAPE_ARC_HOLDER},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs",
+         RUST_SHAPE_DEREF},
+        {"boxed",
+         {{"types.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", RUST_SHAPE_BOX_HOLDER},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs",
+         RUST_SHAPE_DEREF},
+        {"reference",
+         {{"types.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", RUST_SHAPE_REF_HOLDER},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs",
+         NULL},
+        {"std_qualified",
+         {{"types.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", RUST_SHAPE_STDQ_HOLDER},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs",
+         RUST_SHAPE_DEREF},
         {"globs",
          {{"a.rs", RUST_SHAPE_CURSOR},
           {"b.rs", RUST_SHAPE_CURSOR},
           {"holder.rs", RUST_SHAPE_GLOBS_HOLDER},
           {"run.rs", RUST_SHAPE_DRIVE}},
          "begin",
+         NULL,
          NULL},
         {"error",
          {{"errors.rs", RUST_SHAPE_ERRORS},
@@ -21354,6 +21410,7 @@ static int rust_field_shapes_case(int pad_files) {
           {"run.rs", RUST_SHAPE_ERROR_RUN},
           {NULL, NULL}},
          "kind",
+         NULL,
          NULL},
     };
     int wrong = 0;
@@ -21361,6 +21418,373 @@ static int rust_field_shapes_case(int pad_files) {
         wrong += rust_field_shape_run(&rows[i], pad_files);
     }
     ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A field typed through a lock of another crate (`use parking_lot::Mutex`,
+ * `value: Mutex<bool>`): `self.value.lock()` is that crate's method. The
+ * project's own `lock` methods (Reader::lock, Other::lock) must not take the
+ * call by its name. The wrapper is written with its import's path, so the
+ * receiver stays an outside type after the field is resolved. */
+static int rust_outside_lock_field_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_lock_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"locks\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod other;\npub mod reader;\npub mod run;\n");
+    write_temp_file(tmp, "src/reader.rs",
+                    "pub struct Reader;\nimpl Reader {\n    pub fn lock(&self) -> u32 {\n"
+                    "        1\n    }\n}\n");
+    write_temp_file(tmp, "src/other.rs",
+                    "pub struct Other;\nimpl Other {\n    pub fn lock(&self) -> u32 {\n"
+                    "        2\n    }\n}\n");
+    write_temp_file(tmp, "src/run.rs",
+                    "use parking_lot::Mutex;\n\npub struct Ready {\n    value: Mutex<bool>,\n}\n\n"
+                    "impl Ready {\n    pub fn drive(&self) {\n        let _g = self.value.lock();\n"
+                    "    }\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_lock.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int reader = named_edge_to_file_count(s, project, "CALLS", "drive", "lock", "src/reader.rs");
+    int other = named_edge_to_file_count(s, project, "CALLS", "drive", "lock", "src/other.rs");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(reader, 0);
+    ASSERT_EQ(other, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_outside_lock_field_never_binds_project_method) {
+    return rust_outside_lock_field_case(0);
+}
+
+TEST(pipeline_rust_outside_lock_field_never_binds_project_method_parallel) {
+    return rust_outside_lock_field_case(52);
+}
+
+/* Shapes around field types written through a wrapper. Each row is a call that
+ * is easy to bind wrongly once the type inside the wrapper is known:
+ *   own_box      the file declares its own `Box<T>` with `get`; a field
+ *                `root: Box<Node>` must not reach Node::get;
+ *   own_mutex    `use crate::sync::Mutex`; `state() -> &'static Mutex<State>`:
+ *                `state().lock()` stays the project's Mutex::lock;
+ *   refcell_get  `buf: RefCell<Buffer>`: `get_mut` is RefCell's own method,
+ *                never Buffer::get_mut;
+ *   cell_local   `let mut c = Cell::new(1u32); c.get_mut()` is Cell's own
+ *                method, never the project's only `get_mut` by its name;
+ *   refcell_borrow, refcell_local  `borrow_mut()` hands out the inner
+ *                value through its return type: a field `RefCell<Buffer>` and a
+ *                local `RefCell::new(Buffer)` both reach Buffer::flush typed;
+ *   arc_as_ref, box_as_mut, pin_get_mut  a wrapper's own method (AsRef,
+ *                AsMut, Pin) never falls through to the inner type's;
+ *   generic      `struct Tree<Node> { root: Box<Node> }` beside a glob that
+ *                exports a `Node`: the parameter is no import. */
+typedef enum {
+    RUST_NESTED_NO_EDGE_TO,  /* no CALLS edge to a target whose QN ends with `target` */
+    RUST_NESTED_EDGE_TO,     /* at least one CALLS edge to such a target */
+    RUST_NESTED_NO_TYPED_TO, /* no lsp_* CALLS edge to such a target */
+    RUST_NESTED_TYPED_TO     /* at least one lsp_* CALLS edge to such a target */
+} rust_nested_expect_t;
+
+typedef struct {
+    const char *name;
+    const char *files[5][2]; /* path under src/, contents; {NULL} ends */
+    const char *caller;
+    const char *method;
+    const char *target; /* QN suffix of the target node */
+    rust_nested_expect_t expect;
+} rust_nested_shape_t;
+
+static int rust_nested_edge_count(cbm_store_t *s, const char *project, const char *caller,
+                                  const char *method, const char *target, bool typed_only) {
+    static const char sql[] =
+        "SELECT count(*) FROM edges e JOIN nodes f ON f.id=e.source_id "
+        "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND e.type='CALLS' "
+        "AND f.name=?2 AND t.name=?3 AND substr(t.qualified_name, -length(?4)) = ?4 "
+        "AND (?5 = 0 OR json_extract(e.properties,'$.strategy') LIKE 'lsp_%')";
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_stmt *st = NULL;
+    if (!db || sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    int count = -1;
+    if (sqlite3_bind_text(st, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 2, caller, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 3, method, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 4, target, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_int(st, 5, typed_only ? 1 : 0) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        count = sqlite3_column_int(st, 0);
+    }
+    sqlite3_finalize(st);
+    return count;
+}
+
+static int rust_nested_shape_run(const rust_nested_shape_t *row, int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_nested_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"nested\"\nversion = \"0.1.0\"\n");
+    char lib[256] = "";
+    bool own_lib = false;
+    for (int i = 0; i < 5 && row->files[i][0]; i++) {
+        if (strcmp(row->files[i][0], "lib.rs") == 0) {
+            own_lib = true;
+        }
+        char path[128];
+        snprintf(path, sizeof(path), "src/%s", row->files[i][0]);
+        write_temp_file(tmp, path, row->files[i][1]);
+        size_t len = strcspn(row->files[i][0], ".");
+        size_t used = strlen(lib);
+        snprintf(lib + used, sizeof(lib) - used, "pub mod %.*s;\n", (int)len, row->files[i][0]);
+    }
+    if (!own_lib) {
+        write_temp_file(tmp, "src/lib.rs", lib);
+    }
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_nested.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    bool typed_only = row->expect == RUST_NESTED_NO_TYPED_TO || row->expect == RUST_NESTED_TYPED_TO;
+    int n = rust_nested_edge_count(s, project, row->caller, row->method, row->target, typed_only);
+    bool wrong =
+        row->expect == RUST_NESTED_EDGE_TO || row->expect == RUST_NESTED_TYPED_TO ? n < 1 : n != 0;
+    if (wrong) {
+        static const char sql[] = "SELECT group_concat(json_extract(e.properties,'$.strategy')) "
+                                  "FROM edges e JOIN nodes f ON f.id=e.source_id "
+                                  "JOIN nodes t ON t.id=e.target_id WHERE e.type='CALLS' "
+                                  "AND f.name=?1 AND t.name=?2";
+        sqlite3_stmt *st = NULL;
+        const char *strategies = NULL;
+        if (sqlite3_prepare_v2(cbm_store_get_db(s), sql, -1, &st, NULL) == SQLITE_OK &&
+            sqlite3_bind_text(st, 1, row->caller, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+            sqlite3_bind_text(st, 2, row->method, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW) {
+            strategies = (const char *)sqlite3_column_text(st, 0);
+        }
+        printf("  rust nested shape %s (pad %d): edges=%d strategies=%s\n", row->name, pad_files, n,
+               strategies ? strategies : "-");
+        sqlite3_finalize(st);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return wrong ? 1 : 0;
+}
+
+static const char RUST_NESTED_OWN_BOX[] =
+    "pub struct Box<T>(pub T);\nimpl<T> Box<T> {\n    pub fn get(&self) -> u32 {\n        1\n    "
+    "}\n}\n"
+    "pub struct Node;\nimpl Node {\n    pub fn get(&self) -> u32 {\n        2\n    }\n}\n"
+    "pub struct Tree {\n    root: Box<Node>,\n}\nimpl Tree {\n    pub fn drive(&self) {\n"
+    "        self.root.get();\n    }\n}\n";
+static const char RUST_NESTED_SYNC[] =
+    "pub struct Mutex<T>(pub T);\nimpl<T> Mutex<T> {\n    pub fn lock(&self) -> u32 {\n        1\n"
+    "    }\n}\n";
+static const char RUST_NESTED_API[] =
+    "use crate::state::State;\nuse crate::sync::Mutex;\n\n"
+    "pub fn state() -> &'static Mutex<State> {\n    unimplemented!()\n}\n";
+static const char RUST_NESTED_BUFFER[] =
+    "pub struct Buffer;\nimpl Buffer {\n    pub fn get_mut(&mut self) -> u32 {\n        1\n    }\n"
+    "    pub fn flush(&mut self) {}\n}\n";
+static const char RUST_NESTED_NODE[] =
+    "pub struct Node;\nimpl Node {\n    pub fn as_ref(&self) -> u32 {\n        1\n    }\n"
+    "    pub fn as_mut(&mut self) -> u32 {\n        2\n    }\n"
+    "    pub fn get_mut(&mut self) -> u32 {\n        3\n    }\n    pub fn grow(&self) {}\n}\n";
+
+static int rust_nested_shapes_case(int pad_files) {
+    const rust_nested_shape_t rows[] = {
+        {"own_box",
+         {{"tree.rs", RUST_NESTED_OWN_BOX}, {NULL, NULL}},
+         "drive",
+         "get",
+         ".Node.get",
+         RUST_NESTED_NO_EDGE_TO},
+        {"own_mutex",
+         {{"sync.rs", RUST_NESTED_SYNC},
+          {"state.rs", "pub struct State;\n"},
+          {"api.rs", RUST_NESTED_API},
+          {"run.rs", "use crate::api::state;\n\npub fn drive() {\n    state().lock();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "lock",
+         "sync.Mutex.lock",
+         RUST_NESTED_EDGE_TO},
+        {"refcell_get",
+         {{"types.rs", RUST_NESTED_BUFFER},
+          {"holder.rs", "use std::cell::RefCell;\nuse crate::types::Buffer;\n\n"
+                        "pub struct Holder {\n    pub buf: RefCell<Buffer>,\n}\n"},
+          {"run.rs", "use crate::holder::Holder;\n\npub fn drive(mut h: Holder) {\n"
+                     "    h.buf.get_mut();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "get_mut",
+         ".Buffer.get_mut",
+         RUST_NESTED_NO_EDGE_TO},
+        {"cell_local",
+         {{"types.rs", RUST_NESTED_BUFFER},
+          {"run.rs", "use std::cell::Cell;\n\npub fn drive() {\n"
+                     "    let mut c = Cell::new(1u32);\n    c.get_mut();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "get_mut",
+         ".Buffer.get_mut",
+         RUST_NESTED_NO_EDGE_TO},
+        {"refcell_borrow",
+         {{"types.rs", RUST_NESTED_BUFFER},
+          {"holder.rs", "use std::cell::RefCell;\nuse crate::types::Buffer;\n\n"
+                        "pub struct Holder {\n    pub buf: RefCell<Buffer>,\n}\n"},
+          {"run.rs", "use crate::holder::Holder;\n\npub fn drive(h: Holder) {\n"
+                     "    h.buf.borrow_mut().flush();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "flush",
+         ".Buffer.flush",
+         RUST_NESTED_TYPED_TO},
+        {"refcell_local",
+         {{"types.rs", RUST_NESTED_BUFFER},
+          {"run.rs", "use std::cell::RefCell;\nuse crate::types::Buffer;\n\npub fn drive() {\n"
+                     "    let cell = RefCell::new(Buffer);\n    cell.borrow_mut().flush();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "flush",
+         ".Buffer.flush",
+         RUST_NESTED_TYPED_TO},
+        {"arc_as_ref",
+         {{"types.rs", RUST_NESTED_NODE},
+          {"holder.rs", "use std::sync::Arc;\nuse crate::types::Node;\n\n"
+                        "pub struct Holder {\n    pub node: Arc<Node>,\n}\n"},
+          {"run.rs", "use crate::holder::Holder;\n\npub fn drive(h: Holder) {\n"
+                     "    h.node.as_ref();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "as_ref",
+         ".Node.as_ref",
+         RUST_NESTED_NO_EDGE_TO},
+        {"box_as_mut",
+         {{"types.rs", RUST_NESTED_NODE},
+          {"holder.rs",
+           "use crate::types::Node;\n\npub struct Holder {\n    pub node: Box<Node>,\n}\n"},
+          {"run.rs", "use crate::holder::Holder;\n\npub fn drive(mut h: Holder) {\n"
+                     "    h.node.as_mut();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "as_mut",
+         ".Node.as_mut",
+         RUST_NESTED_NO_EDGE_TO},
+        {"pin_get_mut",
+         {{"types.rs", RUST_NESTED_NODE},
+          {"holder.rs", "use std::pin::Pin;\nuse crate::types::Node;\n\n"
+                        "pub struct Holder {\n    pub node: Pin<Box<Node>>,\n}\n"},
+          {"run.rs", "use crate::holder::Holder;\n\npub fn drive(mut h: Holder) {\n"
+                     "    h.node.get_mut();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "get_mut",
+         ".Node.get_mut",
+         RUST_NESTED_NO_EDGE_TO},
+        {"generic",
+         {{"types.rs", RUST_NESTED_NODE},
+          {"tree.rs",
+           "use crate::types::*;\n\npub struct Tree<Node> {\n    pub root: Box<Node>,\n}\n"},
+          {"run.rs",
+           "use crate::tree::Tree;\n\npub fn drive<N>(t: Tree<N>) {\n    t.root.grow();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "grow",
+         ".Node.grow",
+         RUST_NESTED_NO_TYPED_TO},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        wrong += rust_nested_shape_run(&rows[i], pad_files);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_wrapper_field_shapes) {
+    return rust_nested_shapes_case(0);
+}
+
+TEST(pipeline_rust_wrapper_field_shapes_parallel) {
+    return rust_nested_shapes_case(52);
+}
+
+/* A field typed `Arc<Cursor>`: an edit of the declaring file's import (from
+ * a::Cursor to b::Cursor) re-extracts only that file. The caller in run.rs is
+ * unchanged and must bind as a fresh full index of the edited tree binds it:
+ * typed, to b's Cursor (surface codec 15). */
+static const char RUST_INC_CURSOR[] = "pub struct Cursor;\nimpl Cursor {\n"
+                                      "    pub fn begin(&mut self) {}\n}\n";
+static const char RUST_INC_HOLDER_A[] = "use std::sync::Arc;\nuse crate::a::Cursor;\n\n"
+                                        "pub struct Holder {\n    pub cursor: Arc<Cursor>,\n}\n";
+static const char RUST_INC_HOLDER_B[] = "use std::sync::Arc;\nuse crate::b::Cursor;\n\n"
+                                        "pub struct Holder {\n    pub cursor: Arc<Cursor>,\n}\n"
+                                        "// the import moved to b\n";
+
+static void rust_inc_wrapped_counts(cbm_store_t *s, cbm_pipeline_t *p, int out[3]) {
+    const char *project = cbm_pipeline_project_name(p);
+    out[0] = rust_nested_edge_count(s, project, "drive", "begin", ".a.Cursor.begin", false);
+    out[1] = rust_nested_edge_count(s, project, "drive", "begin", ".b.Cursor.begin", false);
+    out[2] = rust_nested_edge_count(s, project, "drive", "begin", ".b.Cursor.begin", true);
+}
+
+TEST(pipeline_rust_wrapped_field_incremental_matches_full) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_wrap_inc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"wrapinc\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod a;\npub mod b;\npub mod holder;\npub mod run;\n");
+    write_temp_file(tmp, "src/a.rs", RUST_INC_CURSOR);
+    write_temp_file(tmp, "src/b.rs", RUST_INC_CURSOR);
+    write_temp_file(tmp, "src/holder.rs", RUST_INC_HOLDER_A);
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::holder::Holder;\n\npub fn drive(h: Holder) {\n"
+                    "    h.cursor.begin();\n}\n");
+    int base[3], inc[3], full[3];
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_wrap_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_inc_wrapped_counts(s, p, base);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    write_temp_file(tmp, "src/holder.rs", RUST_INC_HOLDER_B);
+    cbm_pipeline_incremental_test_reset_faults();
+    s = rust_fixture_run(tmp, 0, "rust_wrap_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_inc_wrapped_counts(s, p, inc);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    s = rust_fixture_run(tmp, 0, "rust_wrap_full.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_inc_wrapped_counts(s, p, full);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    if (base[0] != 1 || inc[0] != full[0] || inc[1] != full[1] || inc[2] != full[2]) {
+        printf("  rust wrapped incremental: base a=%d | inc a=%d b=%d typed=%d | full a=%d b=%d "
+               "typed=%d\n",
+               base[0], inc[0], inc[1], inc[2], full[0], full[1], full[2]);
+    }
+    ASSERT_EQ(base[0], 1);
+    ASSERT_EQ(full[0], 0);
+    ASSERT_EQ(full[1], 1);
+    ASSERT_EQ(full[2], 1);
+    ASSERT_EQ(inc[0], full[0]);
+    ASSERT_EQ(inc[1], full[1]);
+    ASSERT_EQ(inc[2], full[2]);
     PASS();
 }
 
@@ -47457,7 +47881,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":14,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":15,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -47588,24 +48012,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":14,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":14,\"v\":14,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":15,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":15,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":15,\"v\":15,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -47625,7 +48049,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":15,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -47653,7 +48077,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":14,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":15,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -47746,7 +48170,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":14") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":15") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -53324,6 +53748,11 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_workspace_typed_field_calls);
     RUN_TEST(pipeline_rust_workspace_typed_field_calls_parallel);
     RUN_TEST(pipeline_rust_typed_field_incremental_matches_full);
+    RUN_TEST(pipeline_rust_outside_lock_field_never_binds_project_method);
+    RUN_TEST(pipeline_rust_outside_lock_field_never_binds_project_method_parallel);
+    RUN_TEST(pipeline_rust_wrapper_field_shapes);
+    RUN_TEST(pipeline_rust_wrapper_field_shapes_parallel);
+    RUN_TEST(pipeline_rust_wrapped_field_incremental_matches_full);
     RUN_TEST(pipeline_rust_field_receiver_shapes);
     RUN_TEST(pipeline_rust_field_receiver_shapes_parallel);
     RUN_TEST(pipeline_rust_generic_call_infers_option_payload);
