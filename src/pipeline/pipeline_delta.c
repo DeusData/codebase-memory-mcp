@@ -278,7 +278,7 @@ void cbm_delta_free_snapshot(cbm_delta_saved_edge_t *items, int count) {
 
 typedef struct {
     CBMTsBarrelStore iface;
-    sqlite3_stmt *stmt; /* the stored edges of one type out of one node */
+    sqlite3_stmt *stmt; /* the stored edges of one type out of one node; NULL: snapshot only */
     const char *project;
     const cbm_gbuf_t *gbuf;
     const cbm_delta_saved_edge_t *snapshot;
@@ -316,25 +316,31 @@ static bool delta_barrel_push(delta_barrel_edges_t *v, CBMArena *arena, int64_t 
     return true;
 }
 
-static int delta_barrel_edges(void *ud, int64_t source_id, const char *type, CBMArena *arena,
-                              const CBMStoredEdge **out) {
-    delta_barrel_store_t *bs = (delta_barrel_store_t *)ud;
-    *out = NULL;
-    delta_barrel_edges_t v = {0};
+/* The stored `type` edges out of source_id; false on a failure. */
+static bool delta_barrel_stored(delta_barrel_store_t *bs, int64_t source_id, const char *type,
+                                CBMArena *arena, delta_barrel_edges_t *v) {
     sqlite3_reset(bs->stmt);
     sqlite3_bind_text(bs->stmt, DELTA_BIND_1, bs->project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
     sqlite3_bind_int64(bs->stmt, DELTA_BIND_2, source_id);
     sqlite3_bind_text(bs->stmt, DELTA_BIND_3, type, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
     int rc;
     while ((rc = sqlite3_step(bs->stmt)) == SQLITE_ROW) {
-        if (!delta_barrel_push(&v, arena, sqlite3_column_int64(bs->stmt, 0),
+        if (!delta_barrel_push(v, arena, sqlite3_column_int64(bs->stmt, 0),
                                (const char *)sqlite3_column_text(bs->stmt, 1))) {
             sqlite3_reset(bs->stmt);
-            return CBM_NOT_FOUND;
+            return false;
         }
     }
     sqlite3_reset(bs->stmt);
-    if (rc != SQLITE_DONE) {
+    return rc == SQLITE_DONE;
+}
+
+static int delta_barrel_edges(void *ud, int64_t source_id, const char *type, CBMArena *arena,
+                              const CBMStoredEdge **out) {
+    delta_barrel_store_t *bs = (delta_barrel_store_t *)ud;
+    *out = NULL;
+    delta_barrel_edges_t v = {0};
+    if (bs->stmt && !delta_barrel_stored(bs, source_id, type, arena, &v)) {
         return CBM_NOT_FOUND;
     }
     const cbm_gbuf_node_t *source = bs->snap_first && strcmp(type, "IMPORTS") == 0
@@ -369,8 +375,8 @@ struct CBMTsBarrelStore *cbm_delta_barrel_store_new(cbm_store_t *store, const ch
                                                     const cbm_gbuf_t *gbuf,
                                                     const cbm_delta_saved_edge_t *snapshot,
                                                     int snapshot_count) {
-    sqlite3 *db = cbm_store_get_db(store);
-    if (!db || !project || !gbuf) {
+    sqlite3 *db = store ? cbm_store_get_db(store) : NULL;
+    if ((store && !db) || !project || !gbuf) {
         return NULL;
     }
     delta_barrel_store_t *bs =
@@ -382,10 +388,10 @@ struct CBMTsBarrelStore *cbm_delta_barrel_store_new(cbm_store_t *store, const ch
     bs->project = project;
     bs->gbuf = gbuf;
     bs->snapshot = snapshot;
-    if (sqlite3_prepare_v2(db,
-                           "SELECT target_id, properties FROM edges WHERE project = ?1"
-                           " AND source_id = ?2 AND type = ?3",
-                           CBM_NOT_FOUND, &bs->stmt, NULL) != SQLITE_OK) {
+    if (db && sqlite3_prepare_v2(db,
+                                 "SELECT target_id, properties FROM edges WHERE project = ?1"
+                                 " AND source_id = ?2 AND type = ?3",
+                                 CBM_NOT_FOUND, &bs->stmt, NULL) != SQLITE_OK) {
         cbm_delta_barrel_store_free(&bs->iface);
         return NULL;
     }

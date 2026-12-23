@@ -652,9 +652,10 @@ typedef struct {
      * files (pass_envjoin.c). Borrowed; NULL in a full run. */
     const cbm_envjoin_base_t *envjoin_base;
 
-    /* A closure repair: the stored edges its proxy graph lacks, for the JS/TS
-     * barrel walk (pass_lsp_cross.h CBMTsBarrelStore). Borrowed; NULL on
-     * every other route, whose graph holds every edge. */
+    /* An incremental update: the stored edges its graph lacks while it
+     * resolves, for the JS/TS barrel walk (pass_lsp_cross.h
+     * CBMTsBarrelStore). Borrowed; NULL in a full build, whose graph holds
+     * every edge. */
     const struct CBMTsBarrelStore *ts_barrel_store;
 
     /* Sequential cross-LSP registry arena. The lsp_cross pass builds its
@@ -2396,8 +2397,10 @@ void cbm_envjoin_base_free(cbm_envjoin_base_t *b);
  * (ctx->ts_barrel_store): the edges of the unchanged files, read from
  * `store` as the walk reaches each node, and the inbound snapshot's
  * re-export IMPORTS rows, whose targets the purge removed and the re-parse
- * made again in `gbuf` under the same QN. `store`, `gbuf` and `snapshot`
- * must outlive it. NULL on an allocation or SQL failure. */
+ * made again in `gbuf` under the same QN. NULL `store`: `gbuf` holds the
+ * unchanged files' edges itself (the whole-graph partial update), and only the
+ * snapshot's rows are missing there. `store`, `gbuf` and `snapshot` must
+ * outlive it. NULL on an allocation or SQL failure. */
 struct CBMTsBarrelStore *cbm_delta_barrel_store_new(cbm_store_t *store, const char *project,
                                                     const cbm_gbuf_t *gbuf,
                                                     const cbm_delta_saved_edge_t *snapshot,

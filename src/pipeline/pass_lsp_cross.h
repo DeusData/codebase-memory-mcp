@@ -214,7 +214,9 @@ typedef struct CBMStoredEdge {
  * IMPORTS and the DEFINES of the unchanged files here, one node at a time as
  * it reaches them. `edges` writes the `type` edges out of `source_id` into
  * *out (allocated in `arena`, strings too) and returns their count, -1 on a
- * failure. NULL on every other route: there the graph holds every edge. */
+ * failure. A partial update that loads the whole graph lacks only the edges
+ * the purge removed, and uses it for those. NULL in a full build: there the
+ * graph holds every edge. */
 typedef struct CBMTsBarrelStore {
     int (*edges)(void *ud, int64_t source_id, const char *type, CBMArena *arena,
                  const CBMStoredEdge **out);

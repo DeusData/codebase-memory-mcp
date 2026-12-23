@@ -1223,12 +1223,7 @@ static void free_mode_skipped(cbm_file_hash_t *ms, int count) {
  *   - A target whose qualified_name no longer exists (symbol deleted or
  *     renamed by the edit) is dropped — matching full-reindex semantics. */
 
-typedef struct {
-    char *source_qn;
-    char *target_qn;
-    char *type;
-    char *props;
-} cbm_saved_edge_t;
+typedef cbm_delta_saved_edge_t cbm_saved_edge_t; /* read by the barrel walk too */
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -5336,7 +5331,16 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
 
     ctx.build_decl_files = decl_files;
     ctx.build_decl_count = decl_count;
-    int phase_rc = run_extract_resolve(&ctx, changed_files, ci, NULL);
+    /* The purge took the re-exports of unchanged barrels into re-parsed files
+     * out of this graph, and they are re-linked only after the resolve: the
+     * barrel walk reads them from the snapshot. */
+    struct CBMTsBarrelStore *barrel_store =
+        cbm_delta_barrel_store_new(NULL, project, existing, edge_cap.items, edge_cap.count);
+    ctx.ts_barrel_store = barrel_store;
+    int phase_rc =
+        barrel_store ? run_extract_resolve(&ctx, changed_files, ci, NULL) : CBM_NOT_FOUND;
+    cbm_delta_barrel_store_free(barrel_store);
+    ctx.ts_barrel_store = NULL;
     if (phase_rc == 0) {
         phase_rc = cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
     }
