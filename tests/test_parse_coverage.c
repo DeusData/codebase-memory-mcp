@@ -944,12 +944,14 @@ TEST(c_thread_local_grammar_limit_is_pinned_issue963) {
 }
 
 /* Two error nodes can sit on ONE line. Line 113 of scripts/setup-windows.ps1
- * does exactly that, and the report used to read "113-113,113-113" — the same
+ * did exactly that, and the report used to read "113-113,113-113" — the same
  * line named twice. A line range says nothing new the second time, so repeated
- * or overlapping regions must collapse into one. */
-static const char *PS_TWO_ERRORS_ONE_LINE = "Write-Host \"start\"\n"             /* 1 */
-                                            "wsl.exe -- bash -c $Command 2>&1\n" /* 2 */
-                                            "Write-Host \"end\"\n";              /* 3 */
+ * or overlapping regions must collapse into one. That line (a bare `--` native
+ * argument) parses since tree-sitter-powershell v0.26.6; two comparisons with a
+ * missing right operand (#3259's case) keep two errors on one line. */
+static const char *PS_TWO_ERRORS_ONE_LINE = "Write-Host \"start\"\n"              /* 1 */
+                                            "if (1 -eq) { } elseif (2 -ne) { }\n" /* 2 */
+                                            "Write-Host \"end\"\n";               /* 3 */
 
 /* An error region that runs to the end of the file stops just after the last
  * newline. Tree-sitter calls that position row N, column 0 — a row that holds
@@ -1935,6 +1937,30 @@ TEST(css_block_declarations_and_pseudo_classes_unchanged_issue3234) {
                       "  li:first-child { margin: calc(1rem + 2px); }\n"
                       "}\n";
     ASSERT_EQ(g2_parse_failures(CBM_LANG_CSS, "src/card.css", src, NULL, calls), 0);
+    PASS();
+}
+
+/* #3236: native-command arguments (a bare `--` or `-`) and an unquoted
+ * Select-Object list before `; return` were ERROR nodes. */
+TEST(powershell_native_arguments_and_comma_list_parse_issue3236) {
+    static const char *const defs[] = {"Invoke-Helper", "Get-Log", "Get-Names", "Use-Names", NULL};
+    static const char *const calls[] = {"git", "tar", "Invoke-Helper", "Get-Names", NULL};
+    const char *src = "function Invoke-Helper {\n"
+                      "    param($Rest)\n"
+                      "    return $Rest\n"
+                      "}\n"
+                      "function Get-Log {\n"
+                      "    git log -- src/app.ps1\n"
+                      "    tar -xf -\n"
+                      "    Invoke-Helper -- --verbose\n"
+                      "}\n"
+                      "function Get-Names {\n"
+                      "    $items = Get-ChildItem . | Select-Object Name, Length; return $items\n"
+                      "}\n"
+                      "function Use-Names {\n"
+                      "    Invoke-Helper (Get-Names)\n"
+                      "}\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_POWERSHELL, "scripts/build.ps1", src, defs, calls), 0);
     PASS();
 }
 
@@ -3341,6 +3367,7 @@ SUITE(parse_coverage) {
     RUN_TEST(css_named_container_query_parses_issue3234);
     RUN_TEST(css_custom_variant_selector_parses_issue3234);
     RUN_TEST(css_block_declarations_and_pseudo_classes_unchanged_issue3234);
+    RUN_TEST(powershell_native_arguments_and_comma_list_parse_issue3236);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);

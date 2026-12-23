@@ -2233,6 +2233,45 @@ TEST(lrp_css_custom_variant_not_partial_issue3234) {
     PASS();
 }
 
+/* #3236: functions whose bodies hold a bare `--` / `-` argument or a
+ * Select-Object list before `; return` keep their calls. */
+TEST(lrp_powershell_native_arguments_keep_calls_issue3236) {
+    const LRP_File f[] = {
+        {"scripts/build.ps1",
+         "function Invoke-Helper {\n"
+         "    param($Rest)\n"
+         "    return $Rest\n"
+         "}\n"
+         "function Get-Log {\n"
+         "    git log -- src/app.ps1\n"
+         "    tar -xf -\n"
+         "    Invoke-Helper -- --verbose\n"
+         "}\n"
+         "function Get-Names {\n"
+         "    $items = Get-ChildItem . | Select-Object Name, Length; return $items\n"
+         "}\n"
+         "function Use-Names {\n"
+         "    Invoke-Helper (Get-Names)\n"
+         "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    int log_helper = lrp_calls_named(store, lp.project, "Get-Log", "Invoke-Helper");
+    int use_names = lrp_calls_named(store, lp.project, "Use-Names", "Get-Names");
+    int use_helper = lrp_calls_named(store, lp.project, "Use-Names", "Invoke-Helper");
+    printf("  [ps/3236 native] parse_partial=%d Get-Log->Invoke-Helper=%d "
+           "Use-Names->Get-Names=%d Use-Names->Invoke-Helper=%d\n",
+           partial, log_helper, use_names, use_helper);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    ASSERT_EQ(log_helper, 1);
+    ASSERT_EQ(use_names, 1);
+    ASSERT_EQ(use_helper, 1);
+    PASS();
+}
+
 /* Python: ClassName() with a user __init__ is an exact CALLS edge to that
  * method. The Class node no longer receives the instantiation edge. */
 TEST(lrp_python_usage_instantiation) {
@@ -2506,6 +2545,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_cpp_class_explicit_instantiation_one_class_node_issue3233);
     RUN_TEST(lrp_css_named_container_not_partial_issue3234);
     RUN_TEST(lrp_css_custom_variant_not_partial_issue3234);
+    RUN_TEST(lrp_powershell_native_arguments_keep_calls_issue3236);
     RUN_TEST(lrp_tsx_usage_import_type_with_decoy);
     RUN_TEST(lrp_python_usage_instantiation);
     RUN_TEST(lrp_python_subclass_constructor_own_init_only);
