@@ -8747,7 +8747,7 @@ TEST(tool_check_index_coverage_summarizes_unresolved_calls_issue3472) {
     ASSERT_NULL(strstr(inner, "\"detail\""));
     ASSERT_NOT_NULL(strstr(inner, "\"unresolved_count\":6"));
     ASSERT_NOT_NULL(
-        strstr(inner, "\"lines\":[{\"start\":3,\"end\":5},{\"start\":12,\"end\":12}]"));
+        strstr(inner, "\"ranges\":[{\"start\":3,\"end\":5},{\"start\":12,\"end\":12}]"));
     ASSERT_NOT_NULL(strstr(inner, "\"unresolved_truncated\":true"));
     ASSERT_NULL(strstr(inner, "\"ranges_truncated\""));
     free(inner);

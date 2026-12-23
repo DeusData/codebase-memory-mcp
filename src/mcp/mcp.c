@@ -7565,8 +7565,9 @@ static bool coverage_add_unresolved_summary(yyjson_mut_doc *doc, yyjson_mut_val 
                                             const char *detail) {
     yyjson_doc *parsed = detail ? yyjson_read(detail, strlen(detail), 0) : NULL;
     yyjson_val *sites = parsed ? yyjson_doc_get_root(parsed) : NULL;
-    int *lines =
-        yyjson_is_arr(sites) ? malloc((yyjson_arr_size(sites) + 1) * sizeof(*lines)) : NULL;
+    int *lines = yyjson_is_arr(sites)
+                     ? cbm_alloc(CBM_MEM_CLASS_OTHER, (yyjson_arr_size(sites) + 1) * sizeof(*lines))
+                     : NULL;
     if (!lines) {
         yyjson_doc_free(parsed);
         return false;
@@ -7604,14 +7605,14 @@ static bool coverage_add_unresolved_summary(yyjson_mut_doc *doc, yyjson_mut_val 
         yyjson_mut_arr_add_val(ranges, range);
     }
     yyjson_mut_obj_add_int(doc, row, "unresolved_count", call_count);
-    yyjson_mut_obj_add_val(doc, row, "lines", ranges);
+    yyjson_mut_obj_add_val(doc, row, "ranges", ranges);
     if (next < line_count) {
         yyjson_mut_obj_add_bool(doc, row, "ranges_truncated", true);
     }
     if (sites_truncated) {
         yyjson_mut_obj_add_bool(doc, row, "unresolved_truncated", true);
     }
-    free(lines);
+    cbm_free(CBM_MEM_CLASS_OTHER, lines);
     yyjson_doc_free(parsed);
     return true;
 }
