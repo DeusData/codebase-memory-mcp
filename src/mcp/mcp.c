@@ -8170,22 +8170,31 @@ static void index_attempt_lock_contended(const char *project) {
 #endif
 }
 
-static bool index_attempt_lock_acquire(index_attempt_lock_t *lock, const char *project) {
+/* "<status>/<project>.lock" beside "<status>/<project>.json". */
+static bool index_attempt_lock_path(const char *record, char *path, size_t path_size) {
+    int path_length = snprintf(path, path_size, "%s", record);
+    if (path_length <= 5 || (size_t)path_length >= path_size) {
+        return false;
+    }
+    memcpy(path + path_length - 5, ".lock", 6);
+    return true;
+}
+
+/* create_directory: writers create the status directory; remove never does. */
+static bool index_attempt_lock_acquire(index_attempt_lock_t *lock, const char *project,
+                                       bool create_directory) {
     if (!lock || !project) {
         return false;
     }
     memset(lock, 0, sizeof(*lock));
     char directory[CBM_SZ_4K];
     char record[CBM_SZ_4K];
-    if (!index_attempt_paths(project, true, directory, sizeof(directory), record, sizeof(record))) {
-        return false;
-    }
     char path[CBM_SZ_4K];
-    int path_length = snprintf(path, sizeof(path), "%s", record);
-    if (path_length <= 5 || (size_t)path_length >= sizeof(path)) {
+    if (!index_attempt_paths(project, create_directory, directory, sizeof(directory), record,
+                             sizeof(record)) ||
+        !index_attempt_lock_path(record, path, sizeof(path))) {
         return false;
     }
-    memcpy(path + path_length - 5, ".lock", 6);
 #ifdef _WIN32
     wchar_t *wide_path = cbm_utf8_to_wide(path);
     if (!wide_path) {
@@ -8259,7 +8268,7 @@ void *cbm_mcp_index_attempt_lock_hold_for_testing(const char *project) {
     if (!lock) {
         return NULL;
     }
-    if (!index_attempt_lock_acquire(lock, project)) {
+    if (!index_attempt_lock_acquire(lock, project, true)) {
         cbm_free(CBM_MEM_CLASS_OTHER, lock);
         return NULL;
     }
@@ -8315,6 +8324,10 @@ static char *index_attempt_read_bytes(const char *record, size_t *length_out, bo
     return bytes;
 }
 
+static yyjson_doc *index_attempt_sanitize(yyjson_val *raw, const char *project);
+
+/* The project's record, rebuilt from its known fields only
+ * (index_attempt_sanitize); NULL when absent, unreadable or malformed. */
 static yyjson_doc *index_attempt_read(const char *project, bool *exists_out) {
     if (exists_out) {
         *exists_out = false;
@@ -8336,22 +8349,10 @@ static yyjson_doc *index_attempt_read(const char *project, bool *exists_out) {
     }
     yyjson_doc *document = yyjson_read(bytes, length, 0);
     cbm_free(CBM_MEM_CLASS_OTHER, bytes);
-    yyjson_val *root = document ? yyjson_doc_get_root(document) : NULL;
-    yyjson_val *schema =
-        root && yyjson_is_obj(root) ? yyjson_obj_get(root, "schema_version") : NULL;
-    yyjson_val *stored_project =
-        root && yyjson_is_obj(root) ? yyjson_obj_get(root, "project") : NULL;
-    yyjson_val *attempt_id =
-        root && yyjson_is_obj(root) ? yyjson_obj_get(root, "attempt_id") : NULL;
-    yyjson_val *state = root && yyjson_is_obj(root) ? yyjson_obj_get(root, "state") : NULL;
-    if (!schema || !yyjson_is_uint(schema) || yyjson_get_uint(schema) != 1U || !stored_project ||
-        !yyjson_is_str(stored_project) || strcmp(yyjson_get_str(stored_project), project) != 0 ||
-        !attempt_id || !yyjson_is_str(attempt_id) || yyjson_get_len(attempt_id) != 32U || !state ||
-        !yyjson_is_str(state)) {
-        yyjson_doc_free(document);
-        return NULL;
-    }
-    return document;
+    yyjson_doc *clean =
+        document ? index_attempt_sanitize(yyjson_doc_get_root(document), project) : NULL;
+    yyjson_doc_free(document);
+    return clean;
 }
 
 static bool index_attempt_put_string(yyjson_mut_doc *document, yyjson_mut_val *object,
@@ -8379,6 +8380,229 @@ static bool index_attempt_put_value(yyjson_mut_doc *document, yyjson_mut_val *ob
                                     const char *key, yyjson_mut_val *value) {
     yyjson_mut_val *json_key = yyjson_mut_strcpy(document, key);
     return json_key && value && yyjson_mut_obj_put(object, json_key, value);
+}
+
+/* The words a record may carry, which are the only words that leave it. The
+ * failure codes are every code cbm writes into a record, here and in
+ * daemon/application.c, including those of index_repository errors. */
+typedef struct {
+    const char *const *words;
+    size_t count;
+} index_attempt_words_t;
+
+static const char *const INDEX_ATTEMPT_STATE_WORDS[] = {"queued", "running", "completed", "failed",
+                                                        "cancelled"};
+static const char *const INDEX_ATTEMPT_ORIGIN_WORDS[] = {"explicit", "auto", "watcher"};
+static const char *const INDEX_ATTEMPT_PROFILE_WORDS[] = {"off", "balanced", "strict"};
+static const char *const INDEX_ATTEMPT_POLICY_SOURCE_WORDS[] = {"off", "profile", "override",
+                                                                "profile+override"};
+static const char *const INDEX_ATTEMPT_FAILURE_WORDS[] = {
+    "index_failed",       "resource_limit_exceeded", "resource_probe_failed",
+    "supervision_failed", "worker_start_failed",     "worker_lost",
+    "cancelled",          "request_timeout",
+};
+static const index_attempt_words_t INDEX_ATTEMPT_STATES = {
+    INDEX_ATTEMPT_STATE_WORDS,
+    sizeof(INDEX_ATTEMPT_STATE_WORDS) / sizeof(INDEX_ATTEMPT_STATE_WORDS[0])};
+static const index_attempt_words_t INDEX_ATTEMPT_ORIGINS = {
+    INDEX_ATTEMPT_ORIGIN_WORDS,
+    sizeof(INDEX_ATTEMPT_ORIGIN_WORDS) / sizeof(INDEX_ATTEMPT_ORIGIN_WORDS[0])};
+static const index_attempt_words_t INDEX_ATTEMPT_PROFILES = {
+    INDEX_ATTEMPT_PROFILE_WORDS,
+    sizeof(INDEX_ATTEMPT_PROFILE_WORDS) / sizeof(INDEX_ATTEMPT_PROFILE_WORDS[0])};
+static const index_attempt_words_t INDEX_ATTEMPT_POLICY_SOURCES = {
+    INDEX_ATTEMPT_POLICY_SOURCE_WORDS,
+    sizeof(INDEX_ATTEMPT_POLICY_SOURCE_WORDS) / sizeof(INDEX_ATTEMPT_POLICY_SOURCE_WORDS[0])};
+static const index_attempt_words_t INDEX_ATTEMPT_FAILURES = {
+    INDEX_ATTEMPT_FAILURE_WORDS,
+    sizeof(INDEX_ATTEMPT_FAILURE_WORDS) / sizeof(INDEX_ATTEMPT_FAILURE_WORDS[0])};
+
+/* The table's own copy of `text`, or NULL when it is not one of its words. */
+static const char *index_attempt_table_word(const index_attempt_words_t *table, const char *text) {
+    for (size_t index = 0; text && index < table->count; index++) {
+        if (strcmp(table->words[index], text) == 0) {
+            return table->words[index];
+        }
+    }
+    return NULL;
+}
+
+static const char *index_attempt_word(const index_attempt_words_t *table, yyjson_val *value) {
+    return yyjson_is_str(value) ? index_attempt_table_word(table, yyjson_get_str(value)) : NULL;
+}
+
+/* Lowercase hex of exactly `length` characters. */
+static bool index_attempt_hex(yyjson_val *value, size_t length) {
+    const char *text = yyjson_is_str(value) ? yyjson_get_str(value) : NULL;
+    if (!text || yyjson_get_len(value) != length) {
+        return false;
+    }
+    for (size_t index = 0; index < length; index++) {
+        char ch = text[index];
+        if (!((ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* "YYYY-MM-DDTHH:MM:SSZ", the shape index_attempt_now and the store write. */
+static bool index_attempt_timestamp(yyjson_val *value) {
+    static const char SHAPE[] = "dddd-dd-ddTdd:dd:ddZ";
+    const char *text = yyjson_is_str(value) ? yyjson_get_str(value) : NULL;
+    if (!text || yyjson_get_len(value) != sizeof(SHAPE) - 1U) {
+        return false;
+    }
+    for (size_t index = 0; index < sizeof(SHAPE) - 1U; index++) {
+        bool digit = text[index] >= '0' && text[index] <= '9';
+        if (SHAPE[index] == 'd' ? !digit : text[index] != SHAPE[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/* A repository path as recorded: non-empty, bounded, no control characters. */
+static bool index_attempt_path_text(yyjson_val *value) {
+    const char *text = yyjson_is_str(value) ? yyjson_get_str(value) : NULL;
+    size_t length = text ? yyjson_get_len(value) : 0;
+    if (length == 0 || length >= CBM_SZ_4K) {
+        return false;
+    }
+    for (size_t index = 0; index < length; index++) {
+        unsigned char ch = (unsigned char)text[index];
+        if (ch < 0x20U || ch == 0x7fU) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool index_attempt_copy_word(yyjson_mut_doc *clean, yyjson_mut_val *root, yyjson_val *raw,
+                                    const char *key, const index_attempt_words_t *table) {
+    const char *word = index_attempt_word(table, yyjson_obj_get(raw, key));
+    return !word || index_attempt_put_string(clean, root, key, word);
+}
+
+static bool index_attempt_copy_bool(yyjson_mut_doc *clean, yyjson_mut_val *root, yyjson_val *raw,
+                                    const char *key) {
+    yyjson_val *value = yyjson_obj_get(raw, key);
+    return !yyjson_is_bool(value) ||
+           index_attempt_put_bool(clean, root, key, yyjson_get_bool(value));
+}
+
+static bool index_attempt_copy_uint(yyjson_mut_doc *clean, yyjson_mut_val *root, yyjson_val *raw,
+                                    const char *key) {
+    yyjson_val *value = yyjson_obj_get(raw, key);
+    return !yyjson_is_uint(value) ||
+           index_attempt_put_uint(clean, root, key, yyjson_get_uint(value));
+}
+
+static bool index_attempt_copy_timestamp(yyjson_mut_doc *clean, yyjson_mut_val *root,
+                                         yyjson_val *raw, const char *key) {
+    yyjson_val *value = yyjson_obj_get(raw, key);
+    return !index_attempt_timestamp(value) ||
+           index_attempt_put_string(clean, root, key, yyjson_get_str(value));
+}
+
+/* A git commit: SHA-1 or SHA-256, lowercase hex. */
+static bool index_attempt_copy_commit(yyjson_mut_doc *clean, yyjson_mut_val *root, yyjson_val *raw,
+                                      const char *key) {
+    yyjson_val *value = yyjson_obj_get(raw, key);
+    bool commit = index_attempt_hex(value, 40U) || index_attempt_hex(value, 64U);
+    return !commit || index_attempt_put_string(clean, root, key, yyjson_get_str(value));
+}
+
+static cbm_index_resource_t index_attempt_resource_from_name(const char *name);
+
+/* The resource failure, rebuilt from cbm's own resource table: name and unit
+ * come from index_policy.c, never from the file. */
+static bool index_attempt_copy_resource_failure(yyjson_mut_doc *clean, yyjson_mut_val *root,
+                                                yyjson_val *raw) {
+    yyjson_val *failure = yyjson_obj_get(raw, "resource_failure");
+    if (!yyjson_is_obj(failure)) {
+        return true;
+    }
+    yyjson_val *name = yyjson_obj_get(failure, "resource");
+    cbm_index_resource_t resource = yyjson_is_str(name)
+                                        ? index_attempt_resource_from_name(yyjson_get_str(name))
+                                        : CBM_INDEX_RESOURCE_NONE;
+    if (resource == CBM_INDEX_RESOURCE_NONE) {
+        return true;
+    }
+    yyjson_val *probe = yyjson_obj_get(failure, "probe_failed");
+    bool probe_failed = yyjson_is_bool(probe) && yyjson_get_bool(probe);
+    yyjson_val *observed = yyjson_obj_get(failure, "observed");
+    yyjson_val *limit = yyjson_obj_get(failure, "limit");
+    yyjson_mut_val *copy = yyjson_mut_obj(clean);
+    bool valid =
+        copy &&
+        index_attempt_put_string(clean, copy, "resource", cbm_index_resource_name(resource)) &&
+        index_attempt_put_bool(clean, copy, "probe_failed", probe_failed);
+    if (valid && !probe_failed && yyjson_is_uint(observed) && yyjson_is_uint(limit)) {
+        valid = index_attempt_put_uint(clean, copy, "observed", yyjson_get_uint(observed)) &&
+                index_attempt_put_uint(clean, copy, "limit", yyjson_get_uint(limit)) &&
+                index_attempt_put_string(clean, copy, "unit", cbm_index_resource_unit(resource));
+    }
+    return valid && index_attempt_put_value(clean, root, "resource_failure", copy);
+}
+
+/* The record as it may leave this file. Every value is one of cbm's own words
+ * (the tables above, the resource table), a number, a boolean, a timestamp or
+ * commit of the shape cbm writes, or the repository path without control
+ * characters. Any other key or value -- a hand edit, a foreign or damaged
+ * file -- is dropped, so neither index_status nor a notice worded from the
+ * record can carry text cbm did not write. NULL when a required field is
+ * missing or malformed. */
+static yyjson_doc *index_attempt_sanitize(yyjson_val *raw, const char *project) {
+    if (!project || !yyjson_is_obj(raw)) {
+        return NULL;
+    }
+    yyjson_val *schema = yyjson_obj_get(raw, "schema_version");
+    yyjson_val *stored_project = yyjson_obj_get(raw, "project");
+    yyjson_val *attempt_id = yyjson_obj_get(raw, "attempt_id");
+    const char *state = index_attempt_word(&INDEX_ATTEMPT_STATES, yyjson_obj_get(raw, "state"));
+    if (!yyjson_is_uint(schema) || yyjson_get_uint(schema) != 1U ||
+        !yyjson_is_str(stored_project) || strcmp(yyjson_get_str(stored_project), project) != 0 ||
+        !index_attempt_hex(attempt_id, 32U) || !state) {
+        return NULL;
+    }
+    yyjson_mut_doc *clean = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = clean ? yyjson_mut_obj(clean) : NULL;
+    bool valid = root != NULL;
+    if (valid) {
+        yyjson_mut_doc_set_root(clean, root);
+        valid = index_attempt_put_uint(clean, root, "schema_version", 1U) &&
+                index_attempt_put_string(clean, root, "project", project) &&
+                index_attempt_put_string(clean, root, "attempt_id", yyjson_get_str(attempt_id)) &&
+                index_attempt_put_string(clean, root, "state", state);
+    }
+    yyjson_val *repo_path = yyjson_obj_get(raw, "repo_path");
+    if (valid && index_attempt_path_text(repo_path)) {
+        valid = index_attempt_put_string(clean, root, "repo_path", yyjson_get_str(repo_path));
+    }
+    valid =
+        valid && index_attempt_copy_uint(clean, root, raw, "owner_pid") &&
+        index_attempt_copy_uint(clean, root, raw, "owner_start_token") &&
+        index_attempt_copy_word(clean, root, raw, "origin", &INDEX_ATTEMPT_ORIGINS) &&
+        index_attempt_copy_word(clean, root, raw, "profile", &INDEX_ATTEMPT_PROFILES) &&
+        index_attempt_copy_word(clean, root, raw, "policy_source", &INDEX_ATTEMPT_POLICY_SOURCES) &&
+        index_attempt_copy_timestamp(clean, root, raw, "queued_at") &&
+        index_attempt_copy_timestamp(clean, root, raw, "started_at") &&
+        index_attempt_copy_timestamp(clean, root, raw, "finished_at") &&
+        index_attempt_copy_word(clean, root, raw, "failure_code", &INDEX_ATTEMPT_FAILURES) &&
+        index_attempt_copy_resource_failure(clean, root, raw) &&
+        index_attempt_copy_bool(clean, root, raw, "attempt_snapshot_available") &&
+        index_attempt_copy_commit(clean, root, raw, "attempt_commit") &&
+        index_attempt_copy_bool(clean, root, raw, "attempt_dirty") &&
+        index_attempt_copy_bool(clean, root, raw, "generation_snapshot_available") &&
+        index_attempt_copy_commit(clean, root, raw, "generation_commit") &&
+        index_attempt_copy_bool(clean, root, raw, "generation_dirty") &&
+        index_attempt_copy_timestamp(clean, root, raw, "serviceable_generation") &&
+        index_attempt_copy_bool(clean, root, raw, "watcher_observed_change");
+    yyjson_doc *result = valid ? yyjson_mut_doc_imut_copy(clean, NULL) : NULL;
+    yyjson_mut_doc_free(clean);
+    return result;
 }
 
 static bool index_attempt_now(char out[32]) {
@@ -8557,7 +8781,7 @@ bool cbm_mcp_index_attempt_begin(const char *project, const char *repo_path, con
         return false;
     }
     index_attempt_lock_t lock;
-    if (!index_attempt_lock_acquire(&lock, project)) {
+    if (!index_attempt_lock_acquire(&lock, project, true)) {
         return false;
     }
     yyjson_doc *previous_document = index_attempt_read(project, NULL);
@@ -8715,7 +8939,7 @@ bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path
     index_attempt_facts_gather(&facts, project, repo_path, strcmp(state, "running") == 0,
                                generation_completed);
     index_attempt_lock_t lock;
-    if (!index_attempt_lock_acquire(&lock, project)) {
+    if (!index_attempt_lock_acquire(&lock, project, true)) {
         index_attempt_facts_free(&facts);
         return false;
     }
@@ -8749,8 +8973,17 @@ bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path
     } else if (valid && terminal) {
         valid = index_attempt_put_string(document, root, "finished_at", timestamp);
     }
-    if (valid && failure_code && failure_code[0]) {
-        valid = index_attempt_put_string(document, root, "failure_code", failure_code);
+    /* Only a code from INDEX_ATTEMPT_FAILURE_WORDS is stored; any other code
+     * a response carried is recorded as the generic index_failed. */
+    const char *stored_failure = NULL;
+    if (failure_code && failure_code[0]) {
+        stored_failure = index_attempt_table_word(&INDEX_ATTEMPT_FAILURES, failure_code);
+        if (!stored_failure) {
+            stored_failure = "index_failed";
+        }
+    }
+    if (valid && stored_failure) {
+        valid = index_attempt_put_string(document, root, "failure_code", stored_failure);
     } else if (valid && terminal) {
         (void)yyjson_mut_obj_remove_key(root, "failure_code");
     }
@@ -8789,7 +9022,7 @@ bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path
  * into the next attempt. */
 bool cbm_mcp_index_attempt_mark_watcher_change(const char *project, const char *attempt_id) {
     index_attempt_lock_t lock;
-    if (!index_attempt_lock_acquire(&lock, project)) {
+    if (!index_attempt_lock_acquire(&lock, project, true)) {
         return false;
     }
     yyjson_doc *source = index_attempt_read(project, NULL);
@@ -8892,23 +9125,34 @@ cbm_index_attempt_read_status_t cbm_mcp_index_attempt_add_status(yyjson_mut_doc 
     return CBM_INDEX_ATTEMPT_AVAILABLE;
 }
 
+/* Remove the project's record and its lock file. Creates nothing: with no
+ * record there is no lock to take, and an absent lock file stays absent. The
+ * lock file can go because the caller (delete_project) holds the project's
+ * mutation lease, which excludes every writer of this record; it is removed
+ * after the lock is released, as Windows cannot delete an open file. */
 bool cbm_mcp_index_attempt_remove(const char *project) {
-    index_attempt_lock_t lock;
-    if (!index_attempt_lock_acquire(&lock, project)) {
-        return false;
-    }
     char directory[CBM_SZ_4K];
     char record[CBM_SZ_4K];
+    char lock_path[CBM_SZ_4K];
     if (!index_attempt_paths(project, false, directory, sizeof(directory), record,
-                             sizeof(record))) {
-        index_attempt_lock_release(&lock);
+                             sizeof(record)) ||
+        !index_attempt_lock_path(record, lock_path, sizeof(lock_path))) {
         return false;
     }
     cbm_path_info_t info;
-    bool removed =
-        cbm_path_info_utf8(record, &info) == CBM_PATH_INFO_ABSENT || cbm_unlink(record) == 0;
-    index_attempt_lock_release(&lock);
-    return removed;
+    bool removed = true;
+    if (cbm_path_info_utf8(record, &info) != CBM_PATH_INFO_ABSENT) {
+        index_attempt_lock_t lock;
+        if (!index_attempt_lock_acquire(&lock, project, false)) {
+            return false;
+        }
+        removed =
+            cbm_path_info_utf8(record, &info) == CBM_PATH_INFO_ABSENT || cbm_unlink(record) == 0;
+        index_attempt_lock_release(&lock);
+    }
+    bool lock_removed =
+        cbm_path_info_utf8(lock_path, &info) == CBM_PATH_INFO_ABSENT || cbm_unlink(lock_path) == 0;
+    return removed && lock_removed;
 }
 
 void cbm_mcp_index_attempt_recover_abandoned(void) {
