@@ -503,7 +503,7 @@ TEST(query_open_immutable_fallback_warns_on_nonempty_wal_issue3464) {
     SKIP_PLATFORM("read-only directory WAL probe test requires POSIX chmod semantics");
 #else
     if (geteuid() == 0) {
-        SKIP("running as root bypasses read-only directory permissions");
+        SKIP_PLATFORM("running as root bypasses read-only directory permissions");
     }
     char *td = th_mktempdir("cbm_query_wal_warn_3464");
     ASSERT_NOT_NULL(td);
