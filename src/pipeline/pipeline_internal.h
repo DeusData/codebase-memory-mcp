@@ -2342,8 +2342,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      every name gets the type, however long the list (extract_defs.c). An
  *      index built before holds the old targets and types for its unchanged
  *      files, so it rebuilds once on upgrade.
+ *  40: gRPC: a client call's Route is keyed by the service its generated
+ *      client names, without the project and package path in front of it, so
+ *      it equals the Route the .proto declares (pass_parallel.c). An index
+ *      built before holds the old keys for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 39 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 40 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
