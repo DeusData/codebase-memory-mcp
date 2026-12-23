@@ -1218,15 +1218,25 @@ enum {
     ST_QUERY_PROBE_BUSY_TIMEOUT_MS = 2000,
 };
 
+/* Whether a failed first read may be retried with immutable=1. Never when
+ * another connection holds the file (BUSY, LOCKED, or PROTOCOL: the WAL lock
+ * race that did not settle). Always when the place is read-only. Any other
+ * error (a damaged file, an I/O error such as a mount without POSIX locks)
+ * only with `allow_damaged`: the index then still opens, and the integrity
+ * check says what is wrong with it instead of "not indexed". */
 static bool store_probe_allows_immutable_fallback(int rc, bool allow_damaged) {
-    int primary = rc & 0xFF;
-    if (primary == SQLITE_BUSY || primary == SQLITE_LOCKED) {
+    switch (rc & 0xFF) {
+    case SQLITE_BUSY:
+    case SQLITE_LOCKED:
+    case SQLITE_PROTOCOL:
         return false;
-    }
-    if (primary == SQLITE_CANTOPEN || primary == SQLITE_READONLY || primary == SQLITE_PERM) {
+    case SQLITE_CANTOPEN:
+    case SQLITE_READONLY:
+    case SQLITE_PERM:
         return true;
+    default:
+        return allow_damaged;
     }
-    return allow_damaged && (primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB);
 }
 
 #ifdef CBM_ENABLE_TEST_SEAMS
@@ -1276,11 +1286,9 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
     if (rc != SQLITE_OK) {
         sqlite3_close(s->db); /* no-op if already NULL */
         s->db = NULL;
-        /* Fail closed on lock contention (SQLITE_BUSY/SQLITE_LOCKED) so a live
-         * writer is never bypassed via immutable=1. Read-only/permission errors
-         * and damaged files (SQLITE_CORRUPT/SQLITE_NOTADB) still open via
-         * immutable=1 so read tools can report corruption instead of "not found"
-         * (#3464). */
+        /* Fail closed on lock contention so a live writer is never bypassed
+         * via immutable=1. Everything else still opens that way, so read tools
+         * can report a damaged index instead of "not found" (#3464). */
         if (!store_probe_allows_immutable_fallback(rc, true)) {
             return false;
         }

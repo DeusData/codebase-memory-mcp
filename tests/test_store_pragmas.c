@@ -425,13 +425,17 @@ TEST(query_open_busy_does_not_fallback_to_immutable_issue3464) {
     ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_BUSY, true));
     ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_BUSY_SNAPSHOT, true));
     ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_LOCKED, true));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_PROTOCOL, true));
     ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_CANTOPEN, true));
     ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_READONLY, true));
     ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_PERM, true));
     ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_CORRUPT, true));
     ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_NOTADB, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_IOERR, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_IOERR_LOCK, true));
     ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_CORRUPT, false));
     ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_NOTADB, false));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_IOERR, false));
 
     char *td = th_mktempdir("cbm_query_busy_3464");
     ASSERT_NOT_NULL(td);
