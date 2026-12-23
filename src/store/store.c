@@ -12759,6 +12759,53 @@ static int adr_read_row(cbm_store_t *s, sqlite3 *adb, const char *project, cbm_a
     return CBM_STORE_OK;
 }
 
+/* Open an existing ADR sidecar read-only. Because the sidecar uses WAL mode
+ * and SQLite opens lazily, a read-only cache directory/filesystem surfaces
+ * SQLITE_CANTOPEN / SQLITE_READONLY / SQLITE_PERM on the first statement when
+ * SQLite cannot create or open the -shm file. Probe with a trivial read and
+ * reuse store_probe_allows_immutable_fallback(..., false) so only read-only /
+ * permission errors fall back to immutable=1 (lock contention and corrupt
+ * sidecars fail closed), and warn via query_warn_if_immutable_skips_wal() if
+ * an uncheckpointed -wal sidecar would be skipped. */
+static int adr_open_readonly(cbm_store_t *s, const char *raw, const char *api, sqlite3 **out_db) {
+    *out_db = NULL;
+    sqlite3 *ro = NULL;
+    int rc = sqlite3_open_v2(api, &ro, SQLITE_OPEN_READONLY, NULL);
+    if (rc == SQLITE_OK) {
+        (void)sqlite3_busy_timeout(ro, 10000);
+        rc = sqlite3_exec(ro, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+    }
+    if (rc == SQLITE_OK) {
+        *out_db = ro;
+        return CBM_STORE_OK;
+    }
+    if (!store_probe_allows_immutable_fallback(rc, false)) {
+        store_set_error_sqlite_on(s, ro, "adr sidecar open (ro)");
+        sqlite3_close_v2(ro);
+        return CBM_STORE_ERR;
+    }
+    sqlite3_close_v2(ro);
+    ro = NULL;
+
+    char uri[ST_QUERY_URI_MAX];
+    if (!build_immutable_uri(raw, uri, sizeof(uri))) {
+        store_set_error(s, "adr sidecar open (ro): immutable URI overflow");
+        return CBM_STORE_ERR;
+    }
+    rc = sqlite3_open_v2(uri, &ro, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_exec(ro, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+    }
+    if (rc != SQLITE_OK) {
+        store_set_error_sqlite_on(s, ro, "adr sidecar open (immutable)");
+        sqlite3_close_v2(ro);
+        return CBM_STORE_ERR;
+    }
+    query_warn_if_immutable_skips_wal(raw);
+    *out_db = ro;
+    return CBM_STORE_OK;
+}
+
 int cbm_store_adr_get(cbm_store_t *s, const char *project, cbm_adr_t *out) {
     if (!s || !s->db || !project || !out) {
         return CBM_STORE_ERR;
@@ -12780,12 +12827,9 @@ int cbm_store_adr_get(cbm_store_t *s, const char *project, cbm_adr_t *out) {
     char api[4096];
     if (adr_sidecar_path(s, raw, sizeof(raw), api, sizeof(api)) && cbm_file_exists(raw)) {
         sqlite3 *ro = NULL;
-        if (sqlite3_open_v2(api, &ro, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-            store_set_error_sqlite_on(s, ro, "adr sidecar open (ro)");
-            sqlite3_close_v2(ro);
+        if (adr_open_readonly(s, raw, api, &ro) != CBM_STORE_OK) {
             return CBM_STORE_ERR;
         }
-        (void)sqlite3_exec(ro, "PRAGMA busy_timeout = 10000;", NULL, NULL, NULL);
         /* A sidecar that exists but was never marked migrated is half-created:
          * the legacy copy did not commit, so the ADR (if any) still lives only
          * in the graph DB. Fall back to the graph row so a partial sidecar never

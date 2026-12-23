@@ -12,6 +12,7 @@
 #include "../src/foundation/compat.h"
 #include "test_framework.h"
 #include "test_helpers.h"
+#include <foundation/log.h>
 #include <store/store.h>
 #include <errno.h>
 #include <sqlite3.h>
@@ -490,8 +491,149 @@ TEST(store_query_first_access_is_one_process_section) {
     PASS();
 }
 
+static bool g_adr_immutable_wal_warn_seen;
+static void capture_adr_immutable_wal_warn(const char *line) {
+    if (line && strstr(line, "store.query.immutable_wal_skipped") != NULL &&
+        strstr(line, ".adr.db") != NULL) {
+        g_adr_immutable_wal_warn_seen = true;
+    }
+}
+
+TEST(adr_get_succeeds_on_readonly_cache_dir_issue3463) {
+#ifdef _WIN32
+    SKIP_PLATFORM("POSIX chmod 0555 read-only directory semantics");
+#else
+    if (geteuid() == 0) {
+        SKIP_PLATFORM("running as root bypasses read-only directory permissions");
+    }
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s/cbm-adr-ro-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+
+    char db[512];
+    char adr_db[512];
+    char adr_wal[520];
+    char adr_shm[520];
+    snprintf(db, sizeof(db), "%s/proj.db", dir);
+    snprintf(adr_db, sizeof(adr_db), "%s.adr.db", db);
+    snprintf(adr_wal, sizeof(adr_wal), "%s-wal", adr_db);
+    snprintf(adr_shm, sizeof(adr_shm), "%s-shm", adr_db);
+
+    const char *expected = "## PURPOSE\nRead-only cache ADR regression test.\n";
+    cbm_store_t *w = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(w);
+    ASSERT_EQ(cbm_store_upsert_project(w, "proj", "/tmp/proj"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_adr_store(w, "proj", expected), CBM_STORE_OK);
+    cbm_store_close(w);
+
+    /* Remove WAL/SHM files so the read-only copy mirrors a sealed read-only cache. */
+    char sidecar[520];
+    snprintf(sidecar, sizeof(sidecar), "%s-wal", db);
+    (void)unlink(sidecar);
+    snprintf(sidecar, sizeof(sidecar), "%s-shm", db);
+    (void)unlink(sidecar);
+    (void)unlink(adr_wal);
+    (void)unlink(adr_shm);
+
+    ASSERT_EQ(chmod(dir, 0555), 0);
+
+    /* 1. No -wal on sidecar: reads ADR via immutable=1 silently (no WAL warning). */
+    g_adr_immutable_wal_warn_seen = false;
+    cbm_log_set_sink(capture_adr_immutable_wal_warn);
+    cbm_store_t *q = cbm_store_open_path_query(db);
+    cbm_adr_t adr;
+    memset(&adr, 0, sizeof(adr));
+    int rc = q ? cbm_store_adr_get(q, "proj", &adr) : CBM_STORE_ERR;
+    bool content_ok = (rc == CBM_STORE_OK && adr.content && strcmp(adr.content, expected) == 0);
+    bool shm_created = cbm_file_exists(adr_shm);
+    bool warn_without_wal = g_adr_immutable_wal_warn_seen;
+    cbm_store_adr_free(&adr);
+    if (q) {
+        cbm_store_close(q);
+    }
+
+    /* 2. Non-empty -wal (>32-byte WAL header) beside read-only sidecar: immutable=1
+     *    fallback emits store.query.immutable_wal_skipped naming the sidecar. */
+    (void)chmod(dir, 0700);
+    FILE *wf = fopen(adr_wal, "wb");
+    bool wal_planted = false;
+    if (wf) {
+        char buf[64];
+        memset(buf, 0, sizeof(buf));
+        wal_planted = fwrite(buf, 1, sizeof(buf), wf) == sizeof(buf);
+        (void)fclose(wf);
+    }
+    (void)chmod(dir, 0555);
+    g_adr_immutable_wal_warn_seen = false;
+    cbm_store_t *q2 = cbm_store_open_path_query(db);
+    memset(&adr, 0, sizeof(adr));
+    int rc2 = q2 ? cbm_store_adr_get(q2, "proj", &adr) : CBM_STORE_ERR;
+    bool warn_with_wal = g_adr_immutable_wal_warn_seen;
+    cbm_log_set_sink(NULL);
+    cbm_store_adr_free(&adr);
+    if (q2) {
+        cbm_store_close(q2);
+    }
+
+    (void)chmod(dir, 0700);
+    tsc_cleanup_db(adr_db);
+    tsc_cleanup_db(db);
+    th_rmtree(dir);
+
+    ASSERT_NOT_NULL(q);
+    ASSERT_EQ(rc, CBM_STORE_OK);
+    ASSERT_TRUE(content_ok);
+    ASSERT_FALSE(shm_created);
+    ASSERT_FALSE(warn_without_wal);
+    ASSERT_TRUE(wal_planted);
+    ASSERT_NOT_NULL(q2);
+    ASSERT_EQ(rc2, CBM_STORE_OK);
+    ASSERT_TRUE(warn_with_wal);
+    PASS();
+#endif
+}
+
+TEST(adr_get_corrupt_sidecar_fails_closed_issue3463) {
+    char dir[256];
+    snprintf(dir, sizeof(dir), "%s/cbm-adr-corrupt-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+
+    char db[512];
+    char adr_db[512];
+    snprintf(db, sizeof(db), "%s/proj.db", dir);
+    snprintf(adr_db, sizeof(adr_db), "%s.adr.db", db);
+
+    cbm_store_t *w = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(w);
+    ASSERT_EQ(cbm_store_upsert_project(w, "proj", "/tmp/proj"), CBM_STORE_OK);
+    cbm_store_close(w);
+
+    FILE *f = fopen(adr_db, "wb");
+    ASSERT_NOT_NULL(f);
+    static const char garbage[] = "not a sqlite database file at all";
+    ASSERT_EQ(fwrite(garbage, 1, sizeof(garbage) - 1, f), sizeof(garbage) - 1);
+    fclose(f);
+
+    cbm_store_t *q = cbm_store_open_path_query(db);
+    ASSERT_NOT_NULL(q);
+    cbm_adr_t adr;
+    memset(&adr, 0, sizeof(adr));
+    int rc = cbm_store_adr_get(q, "proj", &adr);
+    cbm_store_adr_free(&adr);
+    cbm_store_close(q);
+
+    tsc_cleanup_db(adr_db);
+    tsc_cleanup_db(db);
+    th_rmtree(dir);
+
+    ASSERT_EQ(rc, CBM_STORE_ERR);
+    PASS();
+}
+
 SUITE(store_checkpoint) {
     RUN_TEST(store_query_first_access_is_one_process_section);
+    RUN_TEST(adr_get_succeeds_on_readonly_cache_dir_issue3463);
+    RUN_TEST(adr_get_corrupt_sidecar_fails_closed_issue3463);
     RUN_TEST(checkpoint_does_not_truncate_wal);
     RUN_TEST(seal_for_atomic_publish_makes_main_file_self_contained);
     RUN_TEST(seal_for_atomic_publish_fails_closed_while_reader_pins_wal);
