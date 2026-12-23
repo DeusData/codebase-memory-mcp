@@ -1941,6 +1941,45 @@ TEST(lrp_ts_generic_tagged_template_calls_tag_issue1975) {
     PASS();
 }
 
+/* #3248: `await importOriginal<typeof import('./math')>()`, the Vitest mock
+ * shape, fell apart into a comparison and an ERROR node. The parser nests the
+ * await inside the call's function, as for every `await f<T>()`; the
+ * extractor unwraps it, so the CALLS edge reaches importOriginal. */
+TEST(lrp_ts_typeof_import_type_argument_keeps_call_issue3248) {
+    for (size_t x = 0; x < sizeof(LRP_TS_REFRESH_EXTS) / sizeof(LRP_TS_REFRESH_EXTS[0]); x++) {
+        char helpers[32];
+        char math[32];
+        char setup[32];
+        snprintf(helpers, sizeof(helpers), "src/helpers.%s", LRP_TS_REFRESH_EXTS[x]);
+        snprintf(math, sizeof(math), "src/math.%s", LRP_TS_REFRESH_EXTS[x]);
+        snprintf(setup, sizeof(setup), "src/setup.%s", LRP_TS_REFRESH_EXTS[x]);
+        const LRP_File f[] = {
+            {helpers, "export async function importOriginal<T>(): Promise<T> {\n"
+                      "  return undefined as unknown as T;\n"
+                      "}\n"},
+            {math, "export function add(a: number, b: number): number {\n"
+                   "  return a + b;\n"
+                   "}\n"},
+            {setup, "import { importOriginal } from './helpers';\n"
+                    "export async function load() {\n"
+                    "  const actual = await importOriginal<typeof import('./math')>();\n"
+                    "  return actual;\n"
+                    "}\n"},
+        };
+        LRP_Proj lp;
+        cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+        ASSERT_NOT_NULL(store);
+        int partial = lrp_parse_partial_count(store, lp.project);
+        int calls = lrp_calls_named(store, lp.project, "load", "importOriginal");
+        printf("  [ts/3248 .%s] parse_partial=%d load->importOriginal=%d\n", LRP_TS_REFRESH_EXTS[x],
+               partial, calls);
+        lrp_cleanup(&lp, store);
+        ASSERT_EQ(partial, 0);
+        ASSERT_EQ(calls, 1);
+    }
+    PASS();
+}
+
 /* Python: ClassName() with a user __init__ is an exact CALLS edge to that
  * method. The Class node no longer receives the instantiation edge. */
 TEST(lrp_python_usage_instantiation) {
@@ -2207,6 +2246,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_usage_type_param);
     RUN_TEST(lrp_ts_usage_import_type_with_decoy);
     RUN_TEST(lrp_ts_generic_tagged_template_calls_tag_issue1975);
+    RUN_TEST(lrp_ts_typeof_import_type_argument_keeps_call_issue3248);
     RUN_TEST(lrp_tsx_usage_import_type_with_decoy);
     RUN_TEST(lrp_python_usage_instantiation);
     RUN_TEST(lrp_python_subclass_constructor_own_init_only);

@@ -1675,6 +1675,21 @@ TEST(ts_generic_tagged_template_parses_issue1975) {
     PASS();
 }
 
+/* #3248: a call whose type argument is typeof import(...), the reporter's
+ * Vitest shape, fell apart into a comparison and an ERROR node. */
+TEST(ts_typeof_import_type_argument_parses_issue3248) {
+    static const ts_refresh_case_t cases[] = {
+        {"#3248 typeof import type argument",
+         "async function load() {\n"
+         "  const actual = await importOriginal<typeof import('./math')>();\n"
+         "  return actual;\n"
+         "}\n",
+         "importOriginal"},
+    };
+    ASSERT_EQ(ts_refresh_failures(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -3068,6 +3083,7 @@ SUITE(parse_coverage) {
     RUN_TEST(jsx_lone_ampersand_is_not_parse_partial_issue1736);
     RUN_TEST(jsx_broken_markup_still_parse_partial_issue1736);
     RUN_TEST(ts_generic_tagged_template_parses_issue1975);
+    RUN_TEST(ts_typeof_import_type_argument_parses_issue3248);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);
