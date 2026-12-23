@@ -1244,10 +1244,14 @@ typedef struct {
  * edge a full reindex would not produce:
  *   - SIMILAR_TO / SEMANTICALLY_RELATED: rebuilt wholesale by the incremental
  *     post-passes (similarity / semantic_edges) over a drifting corpus.
- *   - FILE_CHANGES_WITH (git-history coupling) and DATA_FLOWS (route data flow):
- *     produced only by full-pipeline post-passes (githistory / route_nodes)
- *     that do NOT run during incremental; they remain a known incremental
- *     limitation rather than something to restore stale.
+ *   - FILE_CHANGES_WITH (git-history coupling): produced only by the
+ *     full-pipeline githistory pass, which does NOT run during incremental;
+ *     it remains a known incremental limitation rather than something to
+ *     restore stale.
+ *   - DATA_FLOWS (route data flow): made again after the repair for every
+ *     pair with an end in a re-parsed file (cbm_delta_data_flows,
+ *     cbm_pipeline_route_data_flows_scoped), from the Routes as they are
+ *     now; a restored copy could contradict that.
  * Every other edge type IS safe to re-link, by one of two routes that both
  * match a full reindex: edges re-emitted by the per-file resolution passes that
  * run incrementally (CALLS, CALL_REFERENCE, USAGE, DEFINES, DEFINES_METHOD, INHERITS,
@@ -4611,6 +4615,20 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         goto out;
     }
 
+    /* DATA_FLOWS of the Routes this update touched: only the patched graph
+     * holds the unchanged callers and handlers they pair with. The purge
+     * dropped every flow with an end in a re-parsed file and the snapshot
+     * does not restore them; this makes exactly those again, as the route
+     * pass's phase 3 makes them in a full build. A failure is a delta-route
+     * failure, like the steps below. */
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    if (cbm_delta_data_flows(staging, project, cbm_pipeline_repo_path(p), changed_files, ci) < 0) {
+        cbm_log_error("delta.err", "phase", "data_flows");
+        goto out;
+    }
+    cbm_log_info("pass.timing", "pass", "delta_data_flows", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
+
     /* Importance, in SQL, over the now-complete staging graph. This is the
      * FIRST point on this route where the whole project is queryable: the
      * patch has just inserted the repaired files' nodes AND re-linked the
@@ -5468,7 +5486,6 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         }
     }
 
-    free(changed_files);
     cbm_registry_free(registry);
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
@@ -5484,16 +5501,37 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
                  itoa_buf(edge_cap.count), "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
     incr_free_edge_capture(&edge_cap);
 
+    /* DATA_FLOWS with an end in a re-parsed file, which the purge dropped
+     * (cbm_delta_data_flows on the closure route); this buffer holds the
+     * whole graph, so the scoped phase 3 runs on it directly. Only after the
+     * re-link: phase 3 makes no flow for a caller that also CALLS the
+     * handler, and an unchanged caller's CALLS into a re-parsed handler is
+     * back only now. The snapshot holds no DATA_FLOWS (incr_capture_inbound_edge),
+     * so nothing restored above competes with these. A failure aborts the
+     * update through the manifest check below. */
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    bool flows_ok = cbm_pipeline_route_data_flows_scoped(existing, changed_files, ci) >= 0;
+    if (flows_ok) {
+        cbm_log_info("pass.timing", "pass", "incr_data_flows", "elapsed_ms",
+                     itoa_buf((int)elapsed_ms(t)));
+    } else {
+        cbm_log_error("incremental.err", "phase", "data_flows");
+    }
+    free(changed_files);
+
     cbm_file_hash_t *manifest = NULL;
     int manifest_count = 0;
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
     cbm_pipeline_persist_test_run_before_final_manifest();
 #endif
-    int manifest_rc =
-        cbm_pipeline_build_fresh_semantic_manifest(p, project, &manifest, &manifest_count);
-    if (manifest_rc != 0 || !cbm_pipeline_semantic_manifests_equal(
-                                baseline_manifest, baseline_count, manifest, manifest_count)) {
-        cbm_log_warn("incremental.abort", "reason", "semantic_inputs_changed");
+    int manifest_rc = flows_ok ? cbm_pipeline_build_fresh_semantic_manifest(p, project, &manifest,
+                                                                            &manifest_count)
+                               : 0;
+    if (!flows_ok || manifest_rc != 0 ||
+        !cbm_pipeline_semantic_manifests_equal(baseline_manifest, baseline_count, manifest,
+                                               manifest_count)) {
+        cbm_log_warn("incremental.abort", "reason",
+                     flows_ok ? "semantic_inputs_changed" : "data_flows");
         cbm_pipeline_free_semantic_manifest(manifest, manifest_count);
         free(cov);
         cbm_store_free_coverage(old_cov, old_cov_count);

@@ -1583,6 +1583,19 @@ void cbm_pipeline_post_resolve_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_inf
 void cbm_pipeline_post_resolve_routes_all(cbm_gbuf_t *gb);
 int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *files, int file_count);
 
+/* DATA_FLOWS after an incremental update: the route pass's phase 3 for the
+ * pairs with an end in one of `files` (the re-parsed files), through every
+ * Route such an end calls or handles, directly or behind an INFRA_MAPS hop.
+ * The repair purged those pairs' flows, and nothing else re-makes them; a
+ * pair with both ends elsewhere keeps the flow on disk. A full build pairs
+ * before the gRPC, SvelteKit and ensemble Routes and HANDLES exist, so this
+ * skips them. `gb` must hold each such Route with its callers, handlers,
+ * INFRA_MAPS hops and the CALLS between them: the legacy partial route's
+ * whole graph, or the closure route's cbm_delta_data_flows load. Returns the
+ * flows made, or CBM_NOT_FOUND when memory runs out. */
+int cbm_pipeline_route_data_flows_scoped(cbm_gbuf_t *gb, const cbm_file_info_t *files,
+                                         int file_count);
+
 /* ── Pass function prototypes ────────────────────────────────────── */
 
 int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
@@ -2383,6 +2396,15 @@ int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const c
  * any type touches (a Route whose last caller and handler were purged);
  * returns how many, or -1 on failure. */
 int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char *label);
+/* The DATA_FLOWS of the Routes an update touched, on the patched staging
+ * graph (the closure route's proxy buffer holds no edges of the unchanged
+ * files): the Routes a node of one of `files` calls or handles, and those
+ * mapping onto them through INFRA_MAPS, are loaded with their callers,
+ * handlers, hops and the CALLS between them into a scratch buffer under their
+ * database ids, cbm_pipeline_route_data_flows_scoped pairs them, and the new
+ * flows are written. Returns how many, or -1 on failure. */
+int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *repo_path,
+                         const cbm_file_info_t *files, int file_count);
 /* An Image's build edges (Image -DEPENDS_ON {via:build}-> Dockerfile,
  * pass_docker.c) belong to the build configuration declaring them, not to
  * either end: every run recomputes them whole from all build files, the

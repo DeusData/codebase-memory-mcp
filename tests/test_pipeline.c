@@ -43719,15 +43719,17 @@ static void rti_write_project(const char *repo, int fillers) {
 }
 
 /* Every edge of the compared types (HANDLES with its properties, the others
- * with their strategy) and every Route node, one sorted line each. */
-static char *rti_signature(const char *db, const char *project) {
+ * with their strategy; with `all_props` the HTTP_CALLS, ASYNC_CALLS and
+ * DATA_FLOWS edges keep their whole properties too) and every Route node,
+ * one sorted line each. */
+static char *rti_signature_ex(const char *db, const char *project, bool all_props) {
     cbm_store_t *s = cbm_store_open_path(db);
     if (!s) {
         return NULL;
     }
     static const char *const types[] = {"HANDLES", "HTTP_CALLS", "ASYNC_CALLS",   "DATA_FLOWS",
                                         "CALLS",   "DEFINES",    "DEFINES_METHOD"};
-    enum { RTI_TYPES = (int)(sizeof(types) / sizeof(types[0])) };
+    enum { RTI_TYPES = (int)(sizeof(types) / sizeof(types[0])), RTI_ROUTE_TYPES = 4 };
     char **lines = NULL;
     int n = 0;
     size_t total = 1;
@@ -43747,7 +43749,9 @@ static char *rti_signature(const char *db, const char *project) {
             const char *props = edges[i].properties_json ? edges[i].properties_json : "";
             const char *shown = props;
             int shown_len = (int)strlen(props);
-            if (t > 0) { /* only HANDLES keeps its whole properties */
+            /* HANDLES keeps its whole properties, and with all_props so do
+             * the next three types (the edges a Route's flows are made of) */
+            if (t >= (all_props ? RTI_ROUTE_TYPES : 1)) {
                 const char *st = strstr(props, "\"strategy\":\"");
                 shown = "";
                 shown_len = 0;
@@ -43814,6 +43818,10 @@ static char *rti_signature(const char *db, const char *project) {
     return out;
 }
 
+static char *rti_signature(const char *db, const char *project) {
+    return rti_signature_ex(db, project, false);
+}
+
 /* Whether `sig` holds the Route `qn` and a HANDLES edge onto it. */
 static bool rti_has_route(const char *sig, const char *qn) {
     char route_line[256];
@@ -43841,15 +43849,20 @@ typedef struct {
 
 enum { RTI_ANY_ROUTE = -1 };
 
-/* HANDLES rows in a signature (one line per row). */
-static int rti_count_handles(const char *sig) {
+/* Rows of a signature that start with `prefix` (one line per row). */
+static int rti_count_rows(const char *sig, const char *prefix) {
     int n = 0;
     for (const char *line = sig; line && *line;) {
-        n += strncmp(line, "HANDLES ", 8) == 0;
+        n += strncmp(line, prefix, strlen(prefix)) == 0;
         const char *end = strchr(line, '\n');
         line = end ? end + 1 : NULL;
     }
     return n;
+}
+
+/* HANDLES rows in a signature. */
+static int rti_count_handles(const char *sig) {
+    return rti_count_rows(sig, "HANDLES ");
 }
 
 /* Write each file, or delete it when its content is NULL. */
@@ -43878,6 +43891,10 @@ typedef struct {
     const char *after_qn;
     bool after_present;
     bool legacy;
+    bool all_props;   /* compare the route edges' whole properties (rti_signature_ex) */
+    bool check_flows; /* the base and the second index hold these many DATA_FLOWS */
+    int base_flows;
+    int flows;
 } rti_case_t;
 
 /* 0 when the base index holds `base_qn`'s Route, the second index took
@@ -43902,7 +43919,7 @@ static int rti_run_case(const rti_case_t *c, int *handles_out) {
     rti_apply(repo, c->extra, c->n_extra);
 
     int rc_base = fdi_index(repo, inc_db);
-    char *base_sig = rc_base == 0 ? rti_signature(inc_db, "fdinc") : NULL;
+    char *base_sig = rc_base == 0 ? rti_signature_ex(inc_db, "fdinc", c->all_props) : NULL;
     rti_apply(repo, c->edits, c->n_edits);
     cbm_pipeline_incremental_test_reset_faults(); /* no route left from an earlier run */
     if (c->legacy) {
@@ -43910,9 +43927,9 @@ static int rti_run_case(const rti_case_t *c, int *handles_out) {
     }
     int rc_repair = fdi_index(repo, inc_db);
     cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
-    char *repair_sig = rc_repair == 0 ? rti_signature(inc_db, "fdinc") : NULL;
+    char *repair_sig = rc_repair == 0 ? rti_signature_ex(inc_db, "fdinc", c->all_props) : NULL;
     int rc_full = fdi_index(repo, full_db);
-    char *full_sig = rc_full == 0 ? rti_signature(full_db, "fdinc") : NULL;
+    char *full_sig = rc_full == 0 ? rti_signature_ex(full_db, "fdinc", c->all_props) : NULL;
     int repair_handles = rti_count_handles(repair_sig);
     int full_handles = rti_count_handles(full_sig);
     if (handles_out) {
@@ -43932,6 +43949,10 @@ static int rti_run_case(const rti_case_t *c, int *handles_out) {
         verdict = 5;
     } else if (rti_has_route(repair_sig, c->after_qn) != c->after_present) {
         verdict = 6;
+    } else if (c->check_flows && rti_count_rows(base_sig, "DATA_FLOWS ") != c->base_flows) {
+        verdict = 10; /* the base index must hold the flows, or nothing is tested */
+    } else if (c->check_flows && rti_count_rows(repair_sig, "DATA_FLOWS ") != c->flows) {
+        verdict = 11;
     }
     if (verdict != 0) {
         printf("  %s: verdict %d (route %d, HANDLES %d vs %d)\n  repair:\n%s  full:\n%s", c->name,
@@ -44252,6 +44273,234 @@ TEST(incremental_routes_grpc_proto_deleted) {
     ASSERT_EQ(
         rti_run("grpc proto deleted", edits, 1, RTI_ANY_ROUTE, RTI_GRPC_LIST, RTI_GRPC_LIST, false),
         0);
+    PASS();
+}
+
+/* DATA_FLOWS across an edit. The route pass's phase 3 links each caller of a
+ * Route (HTTP_CALLS) with each handler (HANDLES), unless the caller already
+ * calls the handler or the pair crosses the test-file boundary. The repair
+ * purges every flow with an end in a re-parsed file, so after the patch it
+ * makes those again (cbm_delta_data_flows), and only those: a flow between
+ * two unchanged ends stays on disk. Same comparison as above, with the route
+ * edges' whole properties. On top of the project above: a Flask handler
+ * list_items behind /items; two callers in other files (fetch_items with an
+ * argument, fetch_report); one that also calls the handler directly (both)
+ * and a test that requests it (test_items), neither of which gets a flow;
+ * and a SvelteKit fallback handler on the Route a Python caller requests
+ * (/api/x, method ANY on both sides), which a full build never pairs because
+ * the SvelteKit HANDLES come after phase 3. */
+static const char DFI_API_PY[] = "from flask import Flask\n\napp = Flask(__name__)\n\n\n"
+                                 "@app.route(\"/items\")\ndef list_items(limit=10):\n"
+                                 "    return {\"items\": [], \"limit\": limit}\n";
+static const char DFI_CLIENT_PY[] = "def requests_get(url, params=None):\n"
+                                    "    return {\"url\": url}\n\n\n"
+                                    "def fetch_items():\n"
+                                    "    return requests_get(\"/items\", params={\"limit\": 5})\n";
+static const char DFI_REPORT_PY[] = "from app.api import list_items\n\n\n"
+                                    "def requests_get(url, params=None):\n"
+                                    "    return {\"url\": url}\n\n\n"
+                                    "def fetch_report():\n    return requests_get(\"/items\")\n\n\n"
+                                    "def both():\n    list_items(1)\n"
+                                    "    return requests_get(\"/items\")\n";
+static const char DFI_TEST_PY[] = "def requests_get(url, params=None):\n"
+                                  "    return {\"url\": url}\n\n\n"
+                                  "def test_items():\n    return requests_get(\"/items\")\n";
+static const char DFI_KIT_CLIENT_PY[] = "def requests_get(url, params=None):\n"
+                                        "    return {\"url\": url}\n\n\n"
+                                        "def kit_call():\n    return requests_get(\"/api/x\")\n";
+static const char DFI_KIT_SERVER_TS[] = "export async function fallback() {\n"
+                                        "  return new Response(\"x\");\n"
+                                        "}\n";
+static const char DFI_KIT_SERVER_REL[] = "src/routes/api/x/+server.ts";
+static const char DFI_ITEMS_ROUTE[] = "__route__ANY__/items";
+static const char DFI_KIT_ROUTE[] = "__route__ANY__/api/x";
+static const rti_edit_t DFI_FILES[] = {
+    {"app/__init__.py", ""},
+    {"app/api.py", DFI_API_PY},
+    {"app/client.py", DFI_CLIENT_PY},
+    {"app/report.py", DFI_REPORT_PY},
+    {"app/other.py", "def other():\n    return 1\n"},
+    {"app/kit_client.py", DFI_KIT_CLIENT_PY},
+    {"tests/test_client.py", DFI_TEST_PY},
+    {DFI_KIT_SERVER_REL, DFI_KIT_SERVER_TS},
+};
+enum { DFI_BASE_FLOWS = 2 }; /* fetch_items and fetch_report -> list_items */
+static const char DFI_API_EDITED_PY[] = "from flask import Flask\n\napp = Flask(__name__)\n\n\n"
+                                        "@app.route(\"/items\")\ndef list_items(limit=10):\n"
+                                        "    items = []\n"
+                                        "    return {\"items\": items, \"limit\": limit}\n";
+static const char DFI_CLIENT_EDITED_PY[] = "def requests_get(url, params=None):\n"
+                                           "    return {\"url\": url}\n\n\n"
+                                           "def fetch_items():\n"
+                                           "    query = {\"limit\": 5}\n"
+                                           "    return requests_get(\"/items\", params=query)\n";
+static const char DFI_CLIENT_ORDERS_PY[] =
+    "def requests_get(url, params=None):\n"
+    "    return {\"url\": url}\n\n\n"
+    "def fetch_items():\n"
+    "    return requests_get(\"/orders\", params={\"limit\": 5})\n";
+
+static int dfi_run(const char *name, const rti_edit_t *edits, int n_edits, int want_route,
+                   const char *qn, int flows, bool legacy) {
+    const rti_case_t c = {.name = name,
+                          .extra = DFI_FILES,
+                          .n_extra = (int)(sizeof(DFI_FILES) / sizeof(DFI_FILES[0])),
+                          .edits = edits,
+                          .n_edits = n_edits,
+                          .want_route = want_route,
+                          .base_qn = qn,
+                          .after_qn = qn,
+                          .after_present = true,
+                          .legacy = legacy,
+                          .all_props = true,
+                          .check_flows = true,
+                          .base_flows = DFI_BASE_FLOWS,
+                          .flows = flows};
+    return rti_run_case(&c, NULL);
+}
+
+/* The handler's file is re-parsed: both unchanged callers get their flows
+ * back, while both and test_items, which the scoped pairing meets too, still
+ * get none. */
+TEST(incremental_data_flows_handler_body_edit) {
+    const rti_edit_t edits[] = {{"app/api.py", DFI_API_EDITED_PY}};
+    ASSERT_EQ(dfi_run("handler body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      DFI_ITEMS_ROUTE, DFI_BASE_FLOWS, false),
+              0);
+    PASS();
+}
+
+/* A caller's file is re-parsed: its flow comes back with the new argument
+ * text, the other caller's flow stays. */
+TEST(incremental_data_flows_caller_body_edit) {
+    const rti_edit_t edits[] = {{"app/client.py", DFI_CLIENT_EDITED_PY}};
+    ASSERT_EQ(dfi_run("caller body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      DFI_ITEMS_ROUTE, DFI_BASE_FLOWS, false),
+              0);
+    PASS();
+}
+
+/* The caller now requests a path no handler serves: its flow goes, the other
+ * stays. Either route, as the planner decides for a changed literal. A guard
+ * only, it does not bind the repair: the flow that stays has neither end in
+ * the re-parsed file, so the purge never drops it, and the case passes with
+ * the repair removed too. */
+TEST(incremental_data_flows_caller_url_changed) {
+    const rti_edit_t edits[] = {{"app/client.py", DFI_CLIENT_ORDERS_PY}};
+    ASSERT_EQ(dfi_run("caller url changed", edits, 1, RTI_ANY_ROUTE, DFI_ITEMS_ROUTE, 1, false), 0);
+    PASS();
+}
+
+/* A file that is neither: the flows on disk stay, none doubles. */
+TEST(incremental_data_flows_unrelated_edit) {
+    const rti_edit_t edits[] = {{"app/other.py", "def other():\n    return 2\n"}};
+    ASSERT_EQ(dfi_run("unrelated edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      DFI_ITEMS_ROUTE, DFI_BASE_FLOWS, false),
+              0);
+    PASS();
+}
+
+/* The full build's order, from both ends: re-parsing the SvelteKit server
+ * file, or the file of the Python caller on its Route, makes no flow to the
+ * fallback handler, as a full build makes none. */
+TEST(incremental_data_flows_sveltekit_handler_edit) {
+    const rti_edit_t edits[] = {{DFI_KIT_SERVER_REL, "export async function fallback() {\n"
+                                                     "  const body = \"x\";\n"
+                                                     "  return new Response(body);\n"
+                                                     "}\n"}};
+    ASSERT_EQ(dfi_run("sveltekit handler edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      DFI_KIT_ROUTE, DFI_BASE_FLOWS, false),
+              0);
+    PASS();
+}
+
+TEST(incremental_data_flows_sveltekit_caller_edit) {
+    const rti_edit_t edits[] = {{"app/kit_client.py", "def requests_get(url, params=None):\n"
+                                                      "    return {\"url\": url}\n\n\n"
+                                                      "def kit_call():\n"
+                                                      "    path = \"/api/x\"\n"
+                                                      "    return requests_get(\"/api/x\")\n"}};
+    ASSERT_EQ(dfi_run("sveltekit caller edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      DFI_KIT_ROUTE, DFI_BASE_FLOWS, false),
+              0);
+    PASS();
+}
+
+/* The handler edit on the legacy partial route, whose buffer holds the whole
+ * graph: the scoped phase 3 runs on it directly, after the inbound re-link.
+ * Run before it, `both` (unchanged, it CALLS the re-parsed handler) got a
+ * flow a full build does not make, its CALLS edge not yet restored. */
+TEST(incremental_data_flows_handler_body_edit_legacy) {
+    const rti_edit_t edits[] = {{"app/api.py", DFI_API_EDITED_PY}};
+    ASSERT_EQ(dfi_run("handler body edit (legacy)", edits, 1, CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL,
+                      DFI_ITEMS_ROUTE, DFI_BASE_FLOWS, true),
+              0);
+    PASS();
+}
+
+static int dfi_flows_between(const cbm_gbuf_t *gb, int64_t src, int64_t tgt) {
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    int n = 0;
+    if (cbm_gbuf_find_edges_by_source_type(gb, src, "DATA_FLOWS", &edges, &count) == 0) {
+        for (int i = 0; i < count; i++) {
+            n += edges[i]->target_id == tgt;
+        }
+    }
+    return n;
+}
+
+/* The scoped phase 3's own contract, apart from the planner: a pair is made
+ * only where an end lies in a listed file, never through a SvelteKit HANDLES
+ * or a gRPC Route (a full build pairs before both exist), and no list makes
+ * nothing. ASYNC_CALLS callers, which phase 3 takes as they are. */
+TEST(incremental_data_flows_scoped_contract) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("dfs", "/tmp/dfs");
+    ASSERT_NOT_NULL(gb);
+    int64_t route =
+        cbm_gbuf_upsert_node(gb, "Route", "orders", "__route__async__orders", "", 0, 0, "{}");
+    int64_t grpc = cbm_gbuf_upsert_node(gb, "Route", "List", "__grpc__Items/List",
+                                        "proto/items.proto", 9, 9, "{}");
+    int64_t caller = cbm_gbuf_upsert_node(gb, "Function", "send", "dfs.a.send", "a.py", 1, 2, "{}");
+    int64_t other =
+        cbm_gbuf_upsert_node(gb, "Function", "resend", "dfs.c.resend", "c.py", 1, 2, "{}");
+    int64_t handler =
+        cbm_gbuf_upsert_node(gb, "Function", "on_order", "dfs.b.on_order", "b.py", 1, 2, "{}");
+    int64_t kit = cbm_gbuf_upsert_node(gb, "Function", "fallback", "dfs.k.fallback",
+                                       "src/routes/x/+server.ts", 1, 2, "{}");
+    static const char async_props[] = "{\"callee\":\"publish\",\"url_path\":\"orders\"}";
+    cbm_gbuf_insert_edge(gb, caller, route, "ASYNC_CALLS", async_props);
+    cbm_gbuf_insert_edge(gb, other, route, "ASYNC_CALLS", async_props);
+    cbm_gbuf_insert_edge(gb, handler, route, "HANDLES", "{\"handler\":\"dfs.b.on_order\"}");
+    cbm_gbuf_insert_edge(gb, kit, route, "HANDLES",
+                         "{\"handler\":\"dfs.k.fallback\",\"framework\":\"sveltekit\"}");
+    cbm_gbuf_insert_edge(gb, caller, grpc, "ASYNC_CALLS", async_props);
+    cbm_gbuf_insert_edge(gb, handler, grpc, "HANDLES", "{\"via\":\"proto_rpc\"}");
+    cbm_file_info_t caller_file[1] = {{.rel_path = (char *)"a.py"}};
+    cbm_file_info_t handler_file[1] = {{.rel_path = (char *)"b.py"}};
+
+    int rc_null = cbm_pipeline_route_data_flows_scoped(gb, NULL, 0);
+    int rc_empty = cbm_pipeline_route_data_flows_scoped(gb, caller_file, 0);
+    int none_yet = dfi_flows_between(gb, caller, handler);
+    int rc_caller = cbm_pipeline_route_data_flows_scoped(gb, caller_file, 1);
+    int caller_handler = dfi_flows_between(gb, caller, handler);
+    int other_before = dfi_flows_between(gb, other, handler); /* neither end listed */
+    int rc_handler = cbm_pipeline_route_data_flows_scoped(gb, handler_file, 1);
+    int other_after = dfi_flows_between(gb, other, handler);
+    int caller_again = dfi_flows_between(gb, caller, handler); /* one edge, not two */
+    int to_kit = dfi_flows_between(gb, caller, kit) + dfi_flows_between(gb, other, kit);
+    cbm_gbuf_free(gb);
+
+    ASSERT_EQ(rc_null, 0);
+    ASSERT_EQ(rc_empty, 0);
+    ASSERT_EQ(none_yet, 0);
+    ASSERT_EQ(rc_caller, 1); /* send -> on_order; not through __grpc__Items/List */
+    ASSERT_EQ(caller_handler, 1);
+    ASSERT_EQ(other_before, 0);
+    ASSERT_TRUE(rc_handler >= 1);
+    ASSERT_EQ(other_after, 1);
+    ASSERT_EQ(caller_again, 1);
+    ASSERT_EQ(to_kit, 0); /* the SvelteKit HANDLES never pairs */
     PASS();
 }
 
@@ -52348,6 +52597,14 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_unrelated_file_deleted_only);
     RUN_TEST(incremental_routes_slot_without_files_makes_no_route);
     RUN_TEST(incremental_routes_grpc_proto_deleted);
+    RUN_TEST(incremental_data_flows_handler_body_edit);
+    RUN_TEST(incremental_data_flows_caller_body_edit);
+    RUN_TEST(incremental_data_flows_caller_url_changed);
+    RUN_TEST(incremental_data_flows_unrelated_edit);
+    RUN_TEST(incremental_data_flows_sveltekit_handler_edit);
+    RUN_TEST(incremental_data_flows_sveltekit_caller_edit);
+    RUN_TEST(incremental_data_flows_handler_body_edit_legacy);
+    RUN_TEST(incremental_data_flows_scoped_contract);
     /* Incremental */
     RUN_TEST(incremental_full_then_noop);
     RUN_TEST(incremental_detects_changed_file);
