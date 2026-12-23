@@ -1610,6 +1610,71 @@ TEST(jsx_broken_markup_still_parse_partial_issue1736) {
     PASS();
 }
 
+/* ── TypeScript and TSX: valid shapes the vendored parsers misread ───────────
+ * Both dialects are built from one source, tools/tree-sitter-tsx/define-grammar.js,
+ * with one rule per issue below. Each case must parse completely in .ts and
+ * .tsx, keep its call, and keep the function after it. */
+typedef struct {
+    const char *name;
+    const char *src;
+    const char *callee;
+} ts_refresh_case_t;
+
+static const struct {
+    CBMLanguage lang;
+    const char *path;
+} TS_REFRESH_LANGS[] = {
+    {CBM_LANG_TYPESCRIPT, "src/api.ts"},
+    {CBM_LANG_TSX, "src/api.tsx"},
+};
+
+enum { TS_REFRESH_SRC_CAP = 1024 };
+
+/* The cases that fail in some dialect (each reported); 0 when all pass. */
+static int ts_refresh_failures(const ts_refresh_case_t *cases, size_t nc) {
+    size_t nl = sizeof(TS_REFRESH_LANGS) / sizeof(TS_REFRESH_LANGS[0]);
+    int failures = 0;
+    for (size_t l = 0; l < nl; l++) {
+        for (size_t c = 0; c < nc; c++) {
+            char src[TS_REFRESH_SRC_CAP];
+            snprintf(src, sizeof(src), "%sexport function after() {\n  return 1;\n}\n",
+                     cases[c].src);
+            CBMFileResult *r = do_extract(src, TS_REFRESH_LANGS[l].lang, TS_REFRESH_LANGS[l].path);
+            if (!r) {
+                failures++;
+                continue;
+            }
+            int call = has_call_named(r, cases[c].callee);
+            int after = has_def(r, "after");
+            if (r->parse_incomplete || !call || !after) {
+                fprintf(stderr, "  %s %s: flagged=%d ranges=%s call=%d after=%d\n",
+                        TS_REFRESH_LANGS[l].path, cases[c].name, (int)r->parse_incomplete,
+                        r->error_ranges ? r->error_ranges : "(none)", call, after);
+                failures++;
+            }
+            cbm_free_result(r);
+        }
+    }
+    return failures;
+}
+
+/* #1975: a tagged template with type arguments, db<Row[]>`...` (the
+ * reporter's file), parsed as an ERROR node, so the tag got no CALLS edge. */
+TEST(ts_generic_tagged_template_parses_issue1975) {
+    static const ts_refresh_case_t cases[] = {
+        {"#1975 generic tagged template",
+         "type Row = { id: string }\n"
+         "declare const db: any\n"
+         "export async function withGeneric(): Promise<Row[]> {\n"
+         "  const rows = await db<Row[]>`SELECT id FROM widgets`\n"
+         "  return rows\n"
+         "}\n",
+         "db"},
+    };
+    ASSERT_EQ(ts_refresh_failures(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -3002,6 +3067,7 @@ SUITE(parse_coverage) {
     RUN_TEST(sql_dump_of_many_megabytes_is_indexed_not_timed_out_issue1735);
     RUN_TEST(jsx_lone_ampersand_is_not_parse_partial_issue1736);
     RUN_TEST(jsx_broken_markup_still_parse_partial_issue1736);
+    RUN_TEST(ts_generic_tagged_template_parses_issue1975);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);

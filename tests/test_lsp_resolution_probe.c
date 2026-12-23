@@ -1837,6 +1837,110 @@ TEST(lrp_tsx_usage_import_type_with_decoy) {
     PASS();
 }
 
+/* ── TypeScript and TSX grammar rules: the graph side ──
+ * Each fixture is the reporter's shape, indexed once as .ts and once as .tsx.
+ * The parse_partial rows are what index_repository reports as
+ * parse_partial_count; the CALLS edge is the one the parse gap lost. */
+
+/* The project's parse_partial coverage rows; -1 when they cannot be read. */
+static int lrp_parse_partial_count(cbm_store_t *store, const char *project) {
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    if (!store || cbm_store_coverage_get(store, project, &rows, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    int partial = 0;
+    for (int i = 0; i < count; i++) {
+        if (rows[i].kind && strcmp(rows[i].kind, "parse_partial") == 0) {
+            partial++;
+        }
+    }
+    cbm_store_free_coverage(rows, count);
+    return partial;
+}
+
+/* CALLS edges from any node named `source_name` to any node named
+ * `target_name`; -1 when the store cannot be read. Names, not QNs: an object
+ * member's arrow function is reached by its key's name. */
+static int lrp_calls_named(cbm_store_t *store, const char *project, const char *source_name,
+                           const char *target_name) {
+    cbm_node_t *sources = NULL;
+    cbm_node_t *targets = NULL;
+    int source_count = 0;
+    int target_count = 0;
+    if (!store ||
+        cbm_store_find_nodes_by_name(store, project, source_name, &sources, &source_count) !=
+            CBM_STORE_OK ||
+        cbm_store_find_nodes_by_name(store, project, target_name, &targets, &target_count) !=
+            CBM_STORE_OK) {
+        cbm_store_free_nodes(sources, source_count);
+        cbm_store_free_nodes(targets, target_count);
+        return -1;
+    }
+    int matches = 0;
+    for (int s = 0; s < source_count && matches >= 0; s++) {
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source_type(store, sources[s].id, "CALLS", &edges,
+                                                &edge_count) != CBM_STORE_OK) {
+            matches = -1;
+            break;
+        }
+        for (int e = 0; e < edge_count; e++) {
+            for (int t = 0; t < target_count; t++) {
+                matches += edges[e].target_id == targets[t].id;
+            }
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    cbm_store_free_nodes(sources, source_count);
+    cbm_store_free_nodes(targets, target_count);
+    return matches;
+}
+
+static const char *const LRP_TS_REFRESH_EXTS[] = {"ts", "tsx"};
+
+/* #1975: `await db<Row[]>`...`` reached the tag as an ERROR node, so it got no
+ * CALLS edge while the plain `db`...`` beside it did. The tag is a real
+ * function here, as in the issue's lost-edge query. */
+TEST(lrp_ts_generic_tagged_template_calls_tag_issue1975) {
+    for (size_t x = 0; x < sizeof(LRP_TS_REFRESH_EXTS) / sizeof(LRP_TS_REFRESH_EXTS[0]); x++) {
+        char lib[32];
+        char uses[32];
+        snprintf(lib, sizeof(lib), "src/lib.%s", LRP_TS_REFRESH_EXTS[x]);
+        snprintf(uses, sizeof(uses), "src/uses.%s", LRP_TS_REFRESH_EXTS[x]);
+        const LRP_File f[] = {
+            {lib,
+             "export function db<T>(strings: TemplateStringsArray, ...values: unknown[]): T {\n"
+             "  return undefined as unknown as T;\n"
+             "}\n"},
+            {uses, "import { db } from './lib';\n"
+                   "type Row = { id: string };\n"
+                   "export async function withGeneric(): Promise<Row[]> {\n"
+                   "  const rows = await db<Row[]>`SELECT id FROM widgets`;\n"
+                   "  return rows;\n"
+                   "}\n"
+                   "export async function withoutGeneric() {\n"
+                   "  const rows = await db`SELECT id FROM widgets`;\n"
+                   "  return rows;\n"
+                   "}\n"},
+        };
+        LRP_Proj lp;
+        cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+        ASSERT_NOT_NULL(store);
+        int partial = lrp_parse_partial_count(store, lp.project);
+        int generic = lrp_calls_named(store, lp.project, "withGeneric", "db");
+        int plain = lrp_calls_named(store, lp.project, "withoutGeneric", "db");
+        printf("  [ts/1975 .%s] parse_partial=%d generic->db=%d plain->db=%d\n",
+               LRP_TS_REFRESH_EXTS[x], partial, generic, plain);
+        lrp_cleanup(&lp, store);
+        ASSERT_EQ(partial, 0);
+        ASSERT_EQ(generic, 1);
+        ASSERT_EQ(plain, 1);
+    }
+    PASS();
+}
+
 /* Python: ClassName() with a user __init__ is an exact CALLS edge to that
  * method. The Class node no longer receives the instantiation edge. */
 TEST(lrp_python_usage_instantiation) {
@@ -2102,6 +2206,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_go_usage_struct_literal);
     RUN_TEST(lrp_ts_usage_type_param);
     RUN_TEST(lrp_ts_usage_import_type_with_decoy);
+    RUN_TEST(lrp_ts_generic_tagged_template_calls_tag_issue1975);
     RUN_TEST(lrp_tsx_usage_import_type_with_decoy);
     RUN_TEST(lrp_python_usage_instantiation);
     RUN_TEST(lrp_python_subclass_constructor_own_init_only);
