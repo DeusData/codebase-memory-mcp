@@ -260,6 +260,12 @@ bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs,
 /* Every row's, in row order. */
 void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_count,
                                     CBMCrossLspRegistries *out);
+/* What the shared registries decide from every def before any file resolves,
+ * applied to `defs` itself, for a run that resolves its files through per-file
+ * registries of a subset instead (an update that builds no shared registry):
+ * C++ bases (cbm_c_resolve_def_bases). Call after the surface rows are built
+ * from these defs, over all of them. */
+void cbm_pxc_prepare_subset_defs(CBMArena *arena, CBMLSPDef *defs, int def_count);
 /* The pre-built registry of the engine serving `lang`, or NULL if none was
  * built (or the language has no engine; r may be NULL). */
 CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang);
