@@ -1139,9 +1139,20 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
             return enclosing;
         }
     }
-    return cbm_registry_resolve_call_scoped(r, call->callee_name, module_qn, import_map_keys,
-                                            import_map_vals, import_map_count, lang,
-                                            call->enclosing_func_qn, caller_test);
+    cbm_resolution_t res = cbm_registry_resolve_call_scoped(
+        r, call->callee_name, module_qn, import_map_keys, import_map_vals, import_map_count, lang,
+        call->enclosing_func_qn, caller_test);
+    /* #1260: iris.cls("Pkg.Name").Method() names its class. With an import map,
+     * the name-only fallback the imports do not reach bound such a call to some
+     * project Method whose class the literal does not name (callee
+     * Pkg.DoesNotExist.Run took a Run), and only the parallel route gave the
+     * file a map. Every other Python guess keeps its answer. */
+    if (call->python_iris_class_call && res.qualified_name && res.qualified_name[0] &&
+        !cbm_registry_named_class_admits(r, call->callee_name, res.qualified_name, import_map_vals,
+                                         import_map_count, lang)) {
+        return (cbm_resolution_t){0};
+    }
+    return res;
 }
 
 /* Vendor receivers, Java library receivers and cross-language name guesses

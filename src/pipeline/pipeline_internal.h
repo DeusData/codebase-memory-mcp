@@ -346,6 +346,13 @@ cbm_resolution_t cbm_registry_resolve_call_scoped(const cbm_registry_t *r, const
                                                   const char **import_map_vals,
                                                   int import_map_count, CBMLanguage lang,
                                                   const char *scope_qn, bool caller_test);
+/* Whether `chosen_qn` may answer a call whose callee names its class in its
+ * receiver chain (CBMCall.python_iris_class_call): the file's imports reach
+ * it, or the chain names its class, the receiver-chain check the registry's
+ * name-only exits make. */
+bool cbm_registry_named_class_admits(const cbm_registry_t *r, const char *callee_name,
+                                     const char *chosen_qn, const char **import_map_vals,
+                                     int import_map_count, CBMLanguage lang);
 /* The VB6 call step of BOTH call resolvers: no answer for a callee a local or
  * parameter binds (CBMCall.callee_is_locally_bound); the caller's own class
  * member first, then cbm_registry_resolve_call_lang; and an answer whose

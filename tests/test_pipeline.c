@@ -47393,12 +47393,18 @@ static int iris_cls_calls(cbm_store_t *s, const char *project, const char *func,
     return n;
 }
 
-TEST(pipeline_python_iris_cls_class_aware_calls) {
-    /* The #1260 repro: two ObjectScript classes share a method name. Python
-     * callers must reach the class named in iris.cls("<literal>"), and a call
-     * that names no indexed class must not borrow an edge from one that does. */
+/* The #1260 repro: two ObjectScript classes share a method name. Python
+ * callers must reach the class named in iris.cls("<literal>"), and a call
+ * that names no indexed class must not borrow an edge from one that does.
+ * `parallel` pads the project past the parallel threshold (four workers): that
+ * route builds Python's import map from the IMPORTS edges and the import
+ * metadata, so `import iris` gives the file a non-empty map, and the
+ * qualified callee Pkg.DoesNotExist.Run took the strategy-4 exit with imports,
+ * which skipped the receiver-chain check the exit without imports makes. */
+static int iris_cls_case(bool parallel) {
     char *tmp = th_mktempdir("cbm_iris_cls");
     ASSERT_NOT_NULL(tmp);
+    py_write_padding(tmp, "irispad", parallel);
     const char *run_body = "{\n"
                            "ClassMethod Run(x As %String) As %String\n"
                            "{\n"
@@ -47441,9 +47447,14 @@ TEST(pipeline_python_iris_cls_class_aware_calls) {
 
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/iris_cls.db", tmp);
-    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    py_workers_pin_t pin = py_pin_workers(parallel);
+    cbm_pipeline_t *p = pin.rc == 0 ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    int unpin_rc = py_unpin_workers(parallel, &pin);
+    ASSERT_EQ(pin.rc, 0);
+    ASSERT_EQ(unpin_rc, 0);
     ASSERT_NOT_NULL(p);
-    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    ASSERT_EQ(run_rc, 0);
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
     const char *project = cbm_pipeline_project_name(p);
@@ -47466,6 +47477,14 @@ TEST(pipeline_python_iris_cls_class_aware_calls) {
     cbm_pipeline_free(p);
     th_rmtree(tmp);
     PASS();
+}
+
+TEST(pipeline_python_iris_cls_class_aware_calls) {
+    return iris_cls_case(false);
+}
+
+TEST(pipeline_python_iris_cls_class_aware_calls_parallel) {
+    return iris_cls_case(true);
 }
 
 /* #518/#519 item-7 regression: the DELTA merge is the warm path most users
@@ -52682,6 +52701,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_ensemble_routing_edges);
     RUN_TEST(pipeline_ensemble_routing_method_scoping);
     RUN_TEST(pipeline_python_iris_cls_class_aware_calls);
+    RUN_TEST(pipeline_python_iris_cls_class_aware_calls_parallel);
     RUN_TEST(pipeline_ensemble_routing_attr_does_not_leak_across_items);
     RUN_TEST(pipeline_ensemble_routing_settings_targets);
     RUN_TEST(pipeline_ensemble_routing_unterminated_item_is_safe);

@@ -8777,6 +8777,21 @@ cbm_resolution_t cbm_registry_resolve_vb6_call(const cbm_registry_t *r, const cb
     return res;
 }
 
+/* #1260: a callee whose receiver chain names its class (IRIS Embedded
+ * Python's iris.cls("Pkg.Name").Method(), rewritten to Pkg.Name.Method). An
+ * answer the file's imports reach stands; any other answer must pass the
+ * receiver-chain check the registry's name-only exits make, so a name guess
+ * never binds a method of a class the literal does not name. */
+bool cbm_registry_named_class_admits(const cbm_registry_t *r, const char *callee_name,
+                                     const char *chosen_qn, const char **import_map_vals,
+                                     int import_map_count, CBMLanguage lang) {
+    if (!r || !callee_name || !chosen_qn || !chosen_qn[0]) {
+        return true;
+    }
+    return is_import_reachable(chosen_qn, import_map_vals, import_map_count) ||
+           receiver_chain_admits(r, callee_name, chosen_qn, lang, false, false);
+}
+
 /* The registry step both call resolvers (pass_calls.c, pass_parallel.c) run
  * once the LSP has not answered: a VB6 class module's own member first
  * (vb6_resolve_own_class), a Python bare name bound in an enclosing def first

@@ -606,6 +606,13 @@ typedef struct {
      * step skips it; the name lookup answers as for any bare name). Default
      * false. */
     bool vb6_with_member : 1;
+    /* Python only: the extractor rewrote `iris.cls("Pkg.Name").Method()`
+     * (IRIS Embedded Python, #1260) to the callee `Pkg.Name.Method`. The
+     * literal names the class, so an answer whose class that chain does not
+     * name is a guess (cbm_pipeline_resolve_bound_call refuses it). The
+     * callee's shape alone does not mark it: `module.func()`, `super().m()`
+     * and `self.m()` are dotted with is_method false too. Default false. */
+    bool python_iris_class_call : 1;
     /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
      * class-like declaration around a call inside one of its members' bodies,
      * whatever node the call is later sourced to (a method, a local function
