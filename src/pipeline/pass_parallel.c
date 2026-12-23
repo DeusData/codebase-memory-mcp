@@ -3902,6 +3902,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                   memory_order_relaxed);
         _rc_t0 = extract_now_ns();
         const cbm_gbuf_node_t *lsp_target = NULL;
+        /* The LSP answer named the caller itself (see below). */
+        bool lsp_self_target = false;
         /* Mirrors pass_calls.c: a Java call on a JDK/library type is never
          * bound to a project method found by name. */
         bool java_external = cbm_pipeline_java_external_target(lang, lsp);
@@ -3924,6 +3926,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              * not block the registry/import_map fallback (#3484). */
             if (lsp_target && lsp_target->id == source_node->id) {
                 lsp_target = NULL;
+                lsp_self_target = true;
             }
             if (lsp_target) {
                 res.qualified_name = lsp_target->qualified_name;
@@ -3959,7 +3962,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         /* Typed Swift calls must not scan the global name bucket first. */
         const char *candidates[CBM_SZ_256];
         int count = 0;
-        if (lang == CBM_LANG_SWIFT && !lsp_target && !call->requires_lsp_resolution) {
+        /* Not after an LSP answer that named the caller: see pass_calls.c. */
+        if (lang == CBM_LANG_SWIFT && !lsp_target && !lsp_self_target &&
+            !call->requires_lsp_resolution) {
             count = cbm_registry_swift_candidates_in_file(rc->registry, call, result, rc->main_gbuf,
                                                           module_qn, imp_vals, imp_count,
                                                           candidates, CBM_SZ_256);
@@ -4068,6 +4073,18 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * vetoed call still reaches route/HTTP classification. */
         if (cbm_registry_name_guess_vetoed(rc->registry, lang, &res)) {
             res = (cbm_resolution_t){0};
+        }
+        /* An LSP answer that named the caller itself stands unless the
+         * answer reached here (the name chain, the VB.NET receiver step, the
+         * hint and the veto above, which pass_calls.c's chain applies before
+         * its own check) is explained by more than the bare name; it is then
+         * dropped below as a self-call. No answer stays empty. MUST match
+         * pass_calls.c. */
+        if (lsp_self_target && res.qualified_name && res.qualified_name[0] &&
+            !cbm_registry_self_target_fallback_explained(res.strategy, call->callee_name)) {
+            res = (cbm_resolution_t){source_node->qualified_name,
+                                     lsp->strategy ? lsp->strategy : "lsp_override",
+                                     (double)lsp->confidence, 1};
         }
         atomic_fetch_add_explicit(&rc->time_ns_rc_hint, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);

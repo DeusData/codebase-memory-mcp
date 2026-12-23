@@ -1072,13 +1072,16 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
     return target_node;
 }
 
+/* *self_target: set when the LSP answer named the caller itself, which is set
+ * aside for the name chain (see cbm_registry_self_target_fallback_explained). */
 static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                   const CBMResolvedCall *lsp, bool allow_tail, bool java_external,
                                   CBMLanguage lang, const CBMFileResult *result,
                                   const CBMImportArray *imports, const cbm_gbuf_node_t *source_node,
                                   const char *module_qn, const char **imp_keys,
                                   const char **imp_vals, int imp_count, const char *route_mount,
-                                  CBMCallEvidence *evidence) {
+                                  CBMCallEvidence *evidence, bool *self_target) {
+    *self_target = false;
     if (!lsp) {
         return false;
     }
@@ -1093,7 +1096,11 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                                                       lsp->callee_qn, allow_tail)
                                 : cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name,
                                                                lsp->callee_qn, allow_tail);
-    if (!target_node || source_node->id == target_node->id) {
+    if (target_node && source_node->id == target_node->id) {
+        *self_target = true;
+        return false;
+    }
+    if (!target_node) {
         return false;
     }
     /* LSP textual fallbacks can also name data, as with static imports. The
@@ -1293,9 +1300,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * found by name (no tail match, no registry guess). MUST match
      * pass_parallel.c. */
     bool java_external = cbm_pipeline_java_external_target(lang, lsp);
+    bool lsp_self_target = false;
     if (calls_emit_lsp_target(ctx, call, lsp, allow_tail, java_external, lang, result, imports,
                               source_node, module_qn, imp_keys, imp_vals, imp_count, route_mount,
-                              evidence)) {
+                              evidence, &lsp_self_target)) {
         return SKIP_ONE;
     }
 
@@ -1370,8 +1378,12 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * fallbacks below still run, mirroring the Swift block in pass_parallel.c
      * (service edges survive overload suppression, per #523/#606/#856).
      * count == 0: no overload metadata for this name — resolve normally. */
+    /* Not after an LSP answer that named the caller: the file's other types
+     * with that labelled name are a pick by name, like the registry's below
+     * (cbm_registry_self_target_fallback_explained). MUST match
+     * pass_parallel.c. */
     int swift_candidates = 0;
-    if (lang == CBM_LANG_SWIFT) {
+    if (lang == CBM_LANG_SWIFT && !lsp_self_target) {
         const char *candidates[CBM_SZ_256];
         swift_candidates =
             cbm_registry_swift_candidates_in_file(ctx->registry, call, result, ctx->gbuf, module_qn,
@@ -1419,6 +1431,19 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                           lsp_calls, NULL, ctx->gbuf, ctx->registry, ctx->project_name,
                           call->enclosing_func_qn, call->callee_name,
                           cbm_c_member_rule_file(lang, rel), &res) != NULL;
+    }
+    /* The LSP answer named the caller itself and was set aside for the name
+     * chain (#3484). A recursive call or an overload's call to another
+     * overload names the caller for real, so a pick by name alone does not
+     * replace it: the LSP answer stands and is dropped below as a self-call,
+     * instead of binding some other class's method with that name. No answer
+     * at all stays empty, so the unresolved-call fallbacks still run. MUST
+     * match pass_parallel.c. */
+    if (lsp_self_target && res.qualified_name && res.qualified_name[0] &&
+        !cbm_registry_self_target_fallback_explained(res.strategy, call->callee_name)) {
+        res = (cbm_resolution_t){source_node->qualified_name,
+                                 lsp->strategy ? lsp->strategy : "lsp_override",
+                                 (double)lsp->confidence, 1};
     }
     /* A call that starts another program (subprocess.run, exec.Command,
      * posix_spawn): a SPAWNS edge to its Process node instead of a CALLS

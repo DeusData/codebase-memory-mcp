@@ -6399,6 +6399,333 @@ TEST(pipeline_rust_shadowed_module_call_seq_par_parity_issue3484) {
     PASS();
 }
 
+/* Index `repo_dir` into `db_path` on the sequential route
+ * (CBM_INDEX_SINGLE_THREAD=1) or on the parallel one (CBM_WORKERS=4); the
+ * environment is restored. Returns the pipeline's result code. */
+static int run_self_target_route(const char *repo_dir, const char *db_path, bool parallel) {
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+    if (parallel) {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    } else {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+    int rc = -1;
+    cbm_pipeline_t *p = cbm_pipeline_new(repo_dir, db_path, CBM_MODE_FULL);
+    if (p) {
+        rc = cbm_pipeline_run(p);
+        cbm_pipeline_free(p);
+    }
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    return rc;
+}
+
+/* CALLS edges that leave the definitions named `caller` whose QN holds the
+ * owner segment `.<owner>.`: how many such callers there are, how many edges
+ * land on a definition of another owner (no `.<owner>.` in its QN), and how
+ * many edges there are in all. */
+typedef struct {
+    bool store_opened;
+    int callers;
+    int to_other_owner;
+    int total;
+} SelfTargetCallObservation;
+
+static SelfTargetCallObservation query_self_target_calls(const char *repo_dir, const char *db_path,
+                                                         const char *caller, const char *owner) {
+    SelfTargetCallObservation obs = {0};
+    cbm_store_t *st = cbm_store_open_path(db_path);
+    if (!st) {
+        return obs;
+    }
+    obs.store_opened = true;
+    char seg[128];
+    snprintf(seg, sizeof(seg), ".%s.", owner);
+    char *proj = cbm_project_name_from_path(repo_dir);
+    cbm_node_t *nodes = NULL;
+    int node_count = 0;
+    if (cbm_store_find_nodes_by_name(st, proj, caller, &nodes, &node_count) == CBM_STORE_OK) {
+        for (int i = 0; i < node_count; i++) {
+            if (!nodes[i].qualified_name || !strstr(nodes[i].qualified_name, seg)) {
+                continue;
+            }
+            obs.callers++;
+            cbm_edge_t *edges = NULL;
+            int edge_count = 0;
+            if (cbm_store_find_edges_by_source_type(st, nodes[i].id, "CALLS", &edges,
+                                                    &edge_count) != CBM_STORE_OK) {
+                continue;
+            }
+            for (int e = 0; e < edge_count; e++) {
+                obs.total++;
+                cbm_node_t target = {0};
+                if (cbm_store_find_node_by_id(st, edges[e].target_id, &target) == CBM_STORE_OK) {
+                    if (getenv("CBM_TEST_TRACE_SELF_TARGET")) {
+                        printf("  [trace] %s -> %s %s\n", nodes[i].qualified_name,
+                               target.qualified_name ? target.qualified_name : "?",
+                               edges[e].properties_json ? edges[e].properties_json : "{}");
+                    }
+                    if (!target.qualified_name || !strstr(target.qualified_name, seg)) {
+                        obs.to_other_owner++;
+                    }
+                    cbm_node_free_fields(&target);
+                }
+            }
+            cbm_store_free_edges(edges, edge_count);
+        }
+        cbm_store_free_nodes(nodes, node_count);
+    }
+    free(proj);
+    cbm_store_close(st);
+    return obs;
+}
+
+/* Enough files for the parallel route (MIN_FILES_FOR_PARALLEL is 50). */
+static void write_self_target_padding(const char *dir, const char *fmt_path, const char *fmt_body) {
+    for (int i = 0; i < 56; i++) {
+        char rel[96];
+        char body[160];
+        snprintf(rel, sizeof(rel), fmt_path, i);
+        snprintf(body, sizeof(body), fmt_body, i, i);
+        write_temp_file(dir, rel, body);
+    }
+}
+
+/* Both routes index `tmp`; for each caller name, no call of the owner's
+ * definitions may land on another owner's, and the routes agree. */
+static int assert_self_target_both_routes(const char *tmp, const char *db_tmp,
+                                          const char *const *names, int name_count,
+                                          const char *owner) {
+    char seq_db[512];
+    char par_db[512];
+    snprintf(seq_db, sizeof(seq_db), "%s/seq.db", db_tmp);
+    snprintf(par_db, sizeof(par_db), "%s/par.db", db_tmp);
+    ASSERT_EQ(run_self_target_route(tmp, seq_db, false), 0);
+    ASSERT_EQ(run_self_target_route(tmp, par_db, true), 0);
+    for (int n = 0; n < name_count; n++) {
+        SelfTargetCallObservation sequential =
+            query_self_target_calls(tmp, seq_db, names[n], owner);
+        SelfTargetCallObservation parallel = query_self_target_calls(tmp, par_db, names[n], owner);
+        ASSERT_TRUE(sequential.store_opened);
+        ASSERT_TRUE(parallel.store_opened);
+        ASSERT_GT(sequential.callers, 0);
+        ASSERT_GT(parallel.callers, 0);
+        ASSERT_EQ(sequential.to_other_owner, 0);
+        ASSERT_EQ(parallel.to_other_owner, 0);
+        ASSERT_EQ(parallel.total, sequential.total);
+    }
+    return 0;
+}
+
+/* An LSP answer that names the caller itself is set aside so an import can
+ * still bind a same-named callee elsewhere (#3484), but such an answer is
+ * usually right. An overload calling another overload names the caller (the
+ * graph keeps overloads as one node): no edge may then go to another class's
+ * method that only shares the name, in the same header (`Before`) or in
+ * another file (`After`), on either route. */
+TEST(pipeline_self_target_overload_no_namesake_edge_seq_par) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_self_overload_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_self_overload_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+    write_temp_file(tmp, "include/matchers.h",
+                    "#pragma once\n"
+                    "class Before {\n"
+                    " public:\n"
+                    "  bool Match(int x) const { return x > 0; }\n"
+                    "  bool Match(int x, int y) const { return x > y; }\n"
+                    "};\n\n"
+                    "class Matcher {\n"
+                    " public:\n"
+                    "  bool Match(int x) const { return Match(x, 0); }\n"
+                    "  bool Match(int x, int y) const { return x == y; }\n"
+                    "};\n");
+    write_temp_file(tmp, "src/after.cpp",
+                    "class After {\n"
+                    " public:\n"
+                    "  bool Match(int x, int y) const { return x < y; }\n"
+                    "};\n");
+    write_self_target_padding(tmp, "src/pad/p%02d.cpp", "int pad_%02d() { return %d; }\n");
+    const char *names[] = {"Match"};
+    int rc = assert_self_target_both_routes(tmp, db_tmp, names, 1, "Matcher");
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+    if (rc != 0) {
+        return rc;
+    }
+    PASS();
+}
+
+/* The same rule for Rust: a trait method delegating to the type's inherent
+ * method of the same name (`self.area()`, `Self::perimeter(self)`), and a
+ * method that really recurses (`self.count(n - 1)`), next to other types that
+ * own methods with those names (`Square` in the same file, `Triangle` in
+ * another). No call of `Circle` may land on another type, on either route. */
+TEST(pipeline_rust_self_target_delegation_and_recursion_seq_par) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_self_rust_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_self_rust_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"self_target\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod circle;\npub mod shapes;\npub mod other;\npub mod wrap;\n"
+                    "pub mod writer;\npub mod rule;\n");
+    /* Two types in one file with a method of one name, one of them recursing
+     * through self; and a trait whose implementation recurses: the name
+     * fallback finds the other same-named method in the caller's own file. */
+    write_temp_file(tmp, "src/writer.rs",
+                    "pub struct IndexWriter;\n\n"
+                    "impl IndexWriter {\n"
+                    "    pub fn push_document(&mut self, d: u32) {\n"
+                    "        let _ = d;\n"
+                    "    }\n"
+                    "}\n\n"
+                    "pub struct UpdateFile {\n"
+                    "    started: bool,\n"
+                    "}\n\n"
+                    "impl UpdateFile {\n"
+                    "    pub fn push_document(&mut self, d: u32) {\n"
+                    "        if !self.started {\n"
+                    "            self.started = true;\n"
+                    "            self.push_document(d);\n"
+                    "        }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/rule.rs",
+                    "pub trait RankingRule {\n"
+                    "    fn next_bucket(&mut self, n: u32) -> u32;\n"
+                    "}\n\n"
+                    "pub struct VectorSort {\n"
+                    "    left: u32,\n"
+                    "}\n\n"
+                    "impl RankingRule for VectorSort {\n"
+                    "    fn next_bucket(&mut self, n: u32) -> u32 {\n"
+                    "        if self.left == 0 {\n"
+                    "            return n;\n"
+                    "        }\n"
+                    "        self.left -= 1;\n"
+                    "        self.next_bucket(n)\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/wrap.rs",
+                    "use std::fmt;\n\n"
+                    "pub struct Wrapper(pub u32);\n\n"
+                    "impl fmt::Display for Wrapper {\n"
+                    "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n"
+                    "        self.0.fmt(f)\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/report.rs",
+                    "pub struct Report;\n\n"
+                    "impl Report {\n"
+                    "    pub fn fmt(&self, s: &str) -> String {\n"
+                    "        s.to_string()\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/circle.rs",
+                    "pub struct Circle;\n\n"
+                    "impl Circle {\n"
+                    "    pub fn area(&self) -> f64 {\n"
+                    "        1.0\n"
+                    "    }\n\n"
+                    "    pub fn perimeter(&self) -> f64 {\n"
+                    "        2.0\n"
+                    "    }\n\n"
+                    "    pub fn count(&self, n: u32) -> u32 {\n"
+                    "        if n == 0 { 0 } else { self.count(n - 1) }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/shapes.rs",
+                    "use crate::circle::Circle;\n\n"
+                    "pub struct Square;\n\n"
+                    "impl Square {\n"
+                    "    pub fn area(&self) -> f64 {\n"
+                    "        4.0\n"
+                    "    }\n\n"
+                    "    pub fn perimeter(&self) -> f64 {\n"
+                    "        8.0\n"
+                    "    }\n\n"
+                    "    pub fn count(&self, n: u32) -> u32 {\n"
+                    "        n\n"
+                    "    }\n"
+                    "}\n\n"
+                    "pub trait Shape {\n"
+                    "    fn area(&self) -> f64;\n"
+                    "    fn perimeter(&self) -> f64;\n"
+                    "}\n\n"
+                    "impl Shape for Circle {\n"
+                    "    fn area(&self) -> f64 {\n"
+                    "        self.area()\n"
+                    "    }\n\n"
+                    "    fn perimeter(&self) -> f64 {\n"
+                    "        Self::perimeter(self)\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/other.rs",
+                    "pub struct Triangle;\n\n"
+                    "impl Triangle {\n"
+                    "    pub fn area(&self) -> f64 {\n"
+                    "        3.0\n"
+                    "    }\n\n"
+                    "    pub fn perimeter(&self) -> f64 {\n"
+                    "        6.0\n"
+                    "    }\n\n"
+                    "    pub fn count(&self, n: u32) -> u32 {\n"
+                    "        n + 1\n"
+                    "    }\n"
+                    "}\n");
+    write_self_target_padding(tmp, "src/pad/f%02d.rs", "pub fn pad_%02d() -> i32 { %d }\n");
+    const char *names[] = {"area", "perimeter", "count"};
+    int rc = assert_self_target_both_routes(tmp, db_tmp, names, 3, "Circle");
+    if (rc == 0) {
+        const char *wrap_names[] = {"fmt"};
+        rc = assert_self_target_both_routes(tmp, db_tmp, wrap_names, 1, "Wrapper");
+    }
+    if (rc == 0) {
+        const char *writer_names[] = {"push_document"};
+        rc = assert_self_target_both_routes(tmp, db_tmp, writer_names, 1, "UpdateFile");
+    }
+    if (rc == 0) {
+        const char *rule_names[] = {"next_bucket"};
+        rc = assert_self_target_both_routes(tmp, db_tmp, rule_names, 1, "VectorSort");
+    }
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+    if (rc != 0) {
+        return rc;
+    }
+    PASS();
+}
+
 /* Sequential and fused-parallel resolution must materialize the same precise
  * CALL_REFERENCE edge set.  The table covers each independently implemented
  * resolver family involved in callable-value/reference semantics; sibling
@@ -53285,6 +53612,8 @@ SUITE(pipeline_d) {
 #endif
     RUN_TEST(pipeline_env_access_configures_sequential_parallel_parity);
     RUN_TEST(pipeline_rust_shadowed_module_call_seq_par_parity_issue3484);
+    RUN_TEST(pipeline_self_target_overload_no_namesake_edge_seq_par);
+    RUN_TEST(pipeline_rust_self_target_delegation_and_recursion_seq_par);
     RUN_TEST(pipeline_call_reference_sequential_parallel_edge_set_parity);
     RUN_TEST(pipeline_complexity_props_independent_of_worker_order);
     RUN_TEST(pipeline_incremental_cross_file_call_reference_matches_fresh_full);

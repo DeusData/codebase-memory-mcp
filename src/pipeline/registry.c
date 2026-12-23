@@ -846,6 +846,35 @@ static bool weak_short_name_strategy(const char *strategy) {
            strcmp(strategy, "field_type_hint") == 0 || strcmp(strategy, "fuzzy") == 0;
 }
 
+/* Both resolvers set aside an LSP answer that names the calling definition
+ * itself, so that an import can still bind a same-named callee in another
+ * module (#3484: `launchd::status()` called from a `status()` of its own). But
+ * such an answer is usually right: a recursive call, or an overload calling
+ * another overload, which the graph keeps as one node. The name chain's answer
+ * may then replace it only when something besides the bare name explains it:
+ * an import (import_map, import_map_suffix), a qualified path
+ * (qualified_suffix, php_psr4, php_namespace_path), the language's scope rules
+ * (lexical_scope) or the receiver's declared type (vb_receiver_type,
+ * vb_receiver_member, vb_extension, vb_self_member). A callee written as a
+ * path (`launchd::status`, `meilisearch_types::document_formats::read_json`)
+ * names its module or type too, whatever strategy found it, except when the
+ * path starts at `Self`: `Self::area()` is the caller's own type, a delegation
+ * to another of its methods or the recursion itself. A pick by name alone
+ * would bind the recursion or the delegation to some other class's method
+ * with that name: the weak strategies above, and same_module, which here
+ * finds another class of the caller's own file (one header full of matchers,
+ * each with a MatchAndExplain). Then the LSP answer stands. */
+bool cbm_registry_self_target_fallback_explained(const char *strategy, const char *callee_name) {
+    if (!strategy || !strategy[0]) {
+        return false;
+    }
+    if (!weak_short_name_strategy(strategy) && strcmp(strategy, "same_module") != 0) {
+        return true;
+    }
+    return callee_name && strstr(callee_name, "::") != NULL &&
+           strncmp(callee_name, "Self::", sizeof("Self::") - 1) != 0;
+}
+
 bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *strategy) {
     if (!enabled || !is_method) {
         return false;

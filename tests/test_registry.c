@@ -3042,6 +3042,36 @@ TEST(python_builtin_member_table_matches_builtin_type_methods) {
     PASS();
 }
 
+/* After an LSP answer that named the caller itself, only an answer explained
+ * by more than the bare name may replace it: an explaining strategy, or a
+ * callee written as a path that does not start at `Self`. */
+TEST(self_target_fallback_explained_only_beyond_the_bare_name) {
+    const char *explained[] = {"import_map",       "import_map_suffix",  "qualified_suffix",
+                               "lexical_scope",    "php_psr4",           "php_namespace_path",
+                               "vb_receiver_type", "vb_receiver_member", "vb_extension",
+                               "vb_self_member"};
+    for (size_t i = 0; i < sizeof(explained) / sizeof(explained[0]); i++) {
+        ASSERT_TRUE(cbm_registry_self_target_fallback_explained(explained[i], NULL));
+    }
+    const char *by_name[] = {"suffix_match", "unique_name", "field_type_hint", "fuzzy",
+                             "same_module"};
+    for (size_t i = 0; i < sizeof(by_name) / sizeof(by_name[0]); i++) {
+        ASSERT_FALSE(cbm_registry_self_target_fallback_explained(by_name[i], NULL));
+    }
+    /* A path explains a name-only pick, unless it starts at the caller's own
+     * type. */
+    ASSERT_TRUE(cbm_registry_self_target_fallback_explained("suffix_match", "launchd::status"));
+    ASSERT_TRUE(cbm_registry_self_target_fallback_explained("unique_name", "svc::status"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained("suffix_match", "Self::area"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained("suffix_match", "area"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained("same_module", "self.area"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained(NULL, "launchd::status"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained("", "launchd::status"));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained(NULL, NULL));
+    ASSERT_FALSE(cbm_registry_self_target_fallback_explained("", NULL));
+    PASS();
+}
+
 TEST(weak_member_unique_name_exempt_is_python_self_rooted_unique_and_specific_only) {
     /* The exemption: Python, self/cls-rooted receiver, unique_name, callee not
      * a builtin member. */
@@ -5524,6 +5554,7 @@ SUITE(registry) {
     RUN_TEST(dynamic_suppress_drops_weak_method_matches);
     RUN_TEST(dynamic_suppress_keeps_high_confidence_and_non_methods);
     RUN_TEST(python_builtin_member_table_matches_builtin_type_methods);
+    RUN_TEST(self_target_fallback_explained_only_beyond_the_bare_name);
     RUN_TEST(weak_member_unique_name_exempt_is_python_self_rooted_unique_and_specific_only);
     RUN_TEST(local_binding_suppress_drops_weak_shadowed_bare_calls);
     RUN_TEST(local_binding_suppress_keeps_unshadowed_and_strong_strategies);
