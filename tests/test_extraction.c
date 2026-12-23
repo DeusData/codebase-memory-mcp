@@ -23142,6 +23142,87 @@ TEST(vb_field_types_from_as_clauses) {
     PASS();
 }
 
+/* #2388: the untyped names waiting for an As clause sat in a 16-slot array, so
+ * the 17th untyped name of `Dim a0, ..., aN As Integer` flushed the waiting
+ * names with no type. Every name must take the clause's type however long the
+ * group is, and a group with no As clause at all must stay untyped. */
+static const CBMDefinition *vb_find_field(const CBMFileResult *r, const char *qn) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Field") == 0 && strcmp(d->qualified_name, qn) == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+static bool vb_check_dim_group(int n, const char *clause, const char *want_type, const char *eol) {
+    size_t cap = (size_t)n * 12 + 256;
+    char *src = malloc(cap);
+    if (!src) {
+        return false;
+    }
+    size_t pos = (size_t)snprintf(src, cap, "Class Holder%s    Dim ", eol);
+    for (int i = 0; i < n; i++) {
+        int w = snprintf(src + pos, cap - pos, "%sa%d", i ? ", " : "", i);
+        if (w < 0 || pos + (size_t)w >= cap) {
+            free(src);
+            return false;
+        }
+        pos += (size_t)w;
+    }
+    int w = snprintf(src + pos, cap - pos,
+                     "%s%s    Dim d0, d1 As String%sEnd Class%s"
+                     "Class Decoy%s    Dim a0 As Date%sEnd Class%s",
+                     clause, eol, eol, eol, eol, eol, eol);
+    if (w < 0 || pos + (size_t)w >= cap) {
+        free(src);
+        return false;
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_VISUALBASIC, "t", "Holder.vb");
+    free(src);
+    if (!r) {
+        return false;
+    }
+    bool ok = !r->has_error;
+    for (int i = 0; ok && i < n; i++) {
+        char qn[32];
+        snprintf(qn, sizeof(qn), "t.Holder.Holder.a%d", i);
+        const CBMDefinition *d = vb_find_field(r, qn);
+        ok = d && (want_type ? (d->return_type && strcmp(d->return_type, want_type) == 0)
+                             : d->return_type == NULL);
+    }
+    const CBMDefinition *d0 = vb_find_field(r, "t.Holder.Holder.d0");
+    const CBMDefinition *d1 = vb_find_field(r, "t.Holder.Holder.d1");
+    const CBMDefinition *decoy = vb_find_field(r, "t.Holder.Decoy.a0");
+    ok = ok && d0 && d0->return_type && strcmp(d0->return_type, "String") == 0 && d1 &&
+         d1->return_type && strcmp(d1->return_type, "String") == 0 && decoy && decoy->return_type &&
+         strcmp(decoy->return_type, "Date") == 0;
+    int fields = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        fields += strcmp(r->defs.items[i].label, "Field") == 0;
+    }
+    ok = ok && fields == n + 3;
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(vb_field_group_past_16_names_keeps_as_clause_type) {
+    /* 17 names is the last group the old array held: 16 waiting, the 17th
+     * carries the clause. 18 is the first to lose types on the old code. */
+    ASSERT_TRUE(vb_check_dim_group(17, " As Integer", "Integer", "\n"));
+    ASSERT_TRUE(vb_check_dim_group(18, " As Integer", "Integer", "\n"));
+    ASSERT_TRUE(vb_check_dim_group(40, " As Integer", "Integer", "\n"));
+    ASSERT_TRUE(vb_check_dim_group(600, " As Integer", "Integer", "\n"));
+    /* No As clause anywhere in the group: every name stays untyped. */
+    ASSERT_TRUE(vb_check_dim_group(17, "", NULL, "\n"));
+    ASSERT_TRUE(vb_check_dim_group(600, "", NULL, "\n"));
+    /* CRLF line endings. */
+    ASSERT_TRUE(vb_check_dim_group(18, " As Integer", "Integer", "\r\n"));
+    ASSERT_TRUE(vb_check_dim_group(18, "", NULL, "\r\n"));
+    PASS();
+}
+
 /* Imports with and without an alias (coverage from #2885). */
 TEST(vb_imports_alias_and_path) {
     CBMFileResult *r = extract("Imports System.Text\n"
@@ -23381,6 +23462,7 @@ SUITE(extraction) {
     RUN_TEST(vb_new_dotted_type_is_one_constructor_call);
     RUN_TEST(vb_calls_with_arguments_and_any_case_receiver);
     RUN_TEST(vb_field_types_from_as_clauses);
+    RUN_TEST(vb_field_group_past_16_names_keeps_as_clause_type);
     RUN_TEST(vb_imports_alias_and_path);
     RUN_TEST(vb_interface_abstract_and_nested_members);
     RUN_TEST(vb_test_file_names);
