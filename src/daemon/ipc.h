@@ -78,14 +78,17 @@ void cbm_daemon_ipc_listener_close(cbm_daemon_ipc_listener_t *listener);
 
 /* Heartbeat for the daemon's long-lived runtime artifacts: refresh the held
  * lifetime reservation, the listener's participant guard (if it owns one),
- * external_guard (optional, a guard the caller retains beside this listener)
- * and the published identity marker so an age-based temp cleaner never
- * deletes them (#2178). Also verifies that .sock and .anc both name this
- * listener's socket inode with nlink == 2. Returns 1 on success, 0 if any
- * owned name disappears or is replaced, or if the socket link count or
- * identity changes, and -1 on a transient lookup or refresh error.
- * Only the thread that closes the listener may call it
- * while the listener is open. */
+ * external_guard (optional, a guard the caller retains beside this listener),
+ * the published identity marker, and the published rendezvous socket so an
+ * age-based temp cleaner never deletes them (#2178, #3188). Also verifies
+ * that .sock and .anc both name this listener's socket inode with
+ * nlink == 2. Returns 1 when all were refreshed, 0 once any no longer names
+ * the inode this listener owns (a lost lifetime file lets a peer start a
+ * second generation; a lost identity marker makes listener close leave the
+ * socket pair behind; a lost published name is a rendezvous no client can
+ * open; a changed link count or socket identity), and -1 when a still-valid
+ * file could not be refreshed or a lookup failed (transient). Only the
+ * thread that closes the listener may call it while the listener is open. */
 int cbm_daemon_ipc_listener_touch(cbm_daemon_ipc_listener_t *listener,
                                   cbm_daemon_ipc_participant_guard_t *external_guard);
 
