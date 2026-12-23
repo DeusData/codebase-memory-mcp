@@ -169,6 +169,11 @@ never treated as evidence of freshness or staleness, and checkout freshness is
 left to its own object. `delete_project` also removes a matching attempt
 record when no database was published.
 
+While the recorded attempt is `failed` or `cancelled`, the graph-answering
+tools also attach a `last_index_attempt_failed` notice. It says the last
+rebuild failed and that the published graph may be missing later changes; it
+does not claim the graph is stale. A completed rebuild clears it.
+
 ### `ignore_worktrees`
 
 Every indexed project is registered under its own absolute root path, so each
