@@ -99,8 +99,13 @@
  * global: a visibility edit (Public -> Private) changes which files may type
  * a bare receiver through it, so it must change the surface like a type
  * change. A v12 row written before "m" existed simply mismatches on the
- * first comparison and declines the repair — the safe direction. */
-enum { SURFACE_CODEC_VERSION = 12 };
+ * first comparison and declines the repair — the safe direction.
+ * 13: a Rust struct def carries its fields in "fd", each type resolved through
+ * the declaring file's imports (pxc_rust_field_type). A version-12 surface
+ * has none for Rust: a field receiver re-resolved against it in an unchanged
+ * file loses the method dispatch a full index gives (`a.field.method()`
+ * through a field typed by another crate); it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 13 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still

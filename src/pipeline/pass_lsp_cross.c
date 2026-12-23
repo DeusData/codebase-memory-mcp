@@ -4496,6 +4496,12 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
                            const char *module_qn, pxc_field_item_t *items) {
     int n = 0;
     if (e->field_source == PXC_FIELDS_DEFS) {
+        /* Rust: one resolution per distinct type text of the file. Each one
+         * asks the Rust use resolver, which scans the name's whole bucket, so
+         * a file whose structs repeat a field type must not pay it per field.
+         * Keys and values are borrowed (the file's definitions, the arena or
+         * graph-buffer QNs), all alive past this call. */
+        CBMHashTable *rust_types = NULL;
         for (int di = 0; di < fr->defs.count; di++) {
             const CBMDefinition *fd = &fr->defs.items[di];
             if (!fd->label || !fd->parent_class || !fd->name || !fd->name[0] || !fd->return_type ||
@@ -4508,10 +4514,23 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
                 if (strchr(type, '|')) {
                     continue;
                 }
-                type = pxc_rust_field_type(arena, bs, module_qn, type);
+                if (!rust_types) {
+                    rust_types = cbm_ht_create(CBM_SZ_16);
+                }
+                const char *known = rust_types ? (const char *)cbm_ht_get(rust_types, type) : NULL;
+                if (known) {
+                    type = known;
+                } else {
+                    const char *resolved = pxc_rust_field_type(arena, bs, module_qn, type);
+                    if (rust_types) {
+                        cbm_ht_set(rust_types, type, (void *)resolved);
+                    }
+                    type = resolved;
+                }
             }
             items[n++] = (pxc_field_item_t){fd->parent_class, fd->name, type, 0};
         }
+        cbm_ht_free(rust_types);
         return n;
     }
     for (int f = 0; f < fr->field_types.count; f++) {

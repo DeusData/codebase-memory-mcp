@@ -20892,6 +20892,98 @@ TEST(pipeline_rust_workspace_typed_field_calls_parallel) {
     return rust_workspace_typed_field_case(52);
 }
 
+/* The struct and its caller in two files: an edit of the caller re-extracts
+ * only the caller, and the struct's definition, its field types resolved
+ * through its own file's imports, comes from the surface cache. The calls
+ * through the field must bind as a fresh full index of the edited tree binds
+ * them (surface codec 13). */
+static void rust_typed_field_counts(cbm_store_t *s, const char *project, const char *cursor_file,
+                                    int *exact, bool *typed) {
+    static const char *const methods[] = {"begin", "active"};
+    for (int i = 0; i < 2; i++) {
+        exact[i] = named_edge_to_file_count(s, project, "CALLS", "drive", methods[i], cursor_file);
+        typed[i] =
+            cross_file_call_has_strategy(s, project, "drive", methods[i], "lsp_method_dispatch");
+    }
+}
+
+TEST(pipeline_rust_typed_field_incremental_matches_full) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_inc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/consumer\", \"crates/some-abi\"]\n");
+    write_temp_file(tmp, "crates/some-abi/Cargo.toml",
+                    "[package]\nname = \"some-abi\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/some-abi/src/lib.rs", "pub mod cursor;\n");
+    static const char cursor_file[] = "crates/some-abi/src/cursor.rs";
+    write_temp_file(tmp, cursor_file,
+                    "pub struct Cursor;\n"
+                    "impl Cursor {\n"
+                    "    pub fn begin(&mut self) {}\n"
+                    "    pub fn active(&self) -> bool { true }\n"
+                    "}\n");
+    write_temp_file(tmp, "crates/consumer/Cargo.toml",
+                    "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n"
+                    "\n[dependencies]\nsome-abi = { path = \"../some-abi\" }\n");
+    write_temp_file(tmp, "crates/consumer/src/lib.rs",
+                    "pub mod run;\n"
+                    "use some_abi::cursor::*;\n"
+                    "\n"
+                    "pub struct Consumer {\n"
+                    "    pub cursor: Cursor,\n"
+                    "}\n");
+    static const char run_src[] = "use crate::Consumer;\n"
+                                  "\n"
+                                  "pub fn drive(mut consumer: Consumer) -> bool {\n"
+                                  "    consumer.cursor.begin();\n"
+                                  "    consumer.cursor.active()\n"
+                                  "}\n";
+    write_temp_file(tmp, "crates/consumer/src/run.rs", run_src);
+
+    int base[2], inc[2], full[2];
+    bool base_typed[2], inc_typed[2], full_typed[2];
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_field_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_typed_field_counts(s, cbm_pipeline_project_name(p), cursor_file, base, base_typed);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Only the caller changes (its size too, so the file is re-extracted). */
+    char edited[sizeof(run_src) + 32];
+    snprintf(edited, sizeof(edited), "%s// caller-only edit\n", run_src);
+    write_temp_file(tmp, "crates/consumer/src/run.rs", edited);
+    cbm_pipeline_incremental_test_reset_faults();
+    s = rust_fixture_run(tmp, 0, "rust_field_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_typed_field_counts(s, cbm_pipeline_project_name(p), cursor_file, inc, inc_typed);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    s = rust_fixture_run(tmp, 0, "rust_field_full.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_typed_field_counts(s, cbm_pipeline_project_name(p), cursor_file, full, full_typed);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    for (int i = 0; i < 2; i++) {
+        if (base[i] != 1 || inc[i] != full[i] || inc_typed[i] != full_typed[i]) {
+            printf("  rust field incremental: method %d base=%d inc=%d full=%d typed %d/%d\n", i,
+                   base[i], inc[i], full[i], inc_typed[i], full_typed[i]);
+        }
+        ASSERT_EQ(base[i], 1);
+        ASSERT_TRUE(base_typed[i]);
+        ASSERT_EQ(full[i], 1);
+        ASSERT_EQ(inc[i], full[i]);
+        ASSERT_EQ(inc_typed[i], full_typed[i]);
+    }
+    PASS();
+}
+
 static int count_nodes_named(cbm_store_t *s, const char *project, const char *name);
 
 /* Fixture for the #1942 bare-reference-vs-Field probes: a Go struct field
@@ -46904,7 +46996,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":12,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":13,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -47035,24 +47127,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":12,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":12,\"v\":12,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":13,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":13,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":13,\"v\":13,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":13,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -47072,7 +47164,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":12,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":13,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -47100,7 +47192,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":12,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":13,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -47193,7 +47285,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":12") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":13") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -52768,6 +52860,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_use_never_targets_a_method_parallel);
     RUN_TEST(pipeline_rust_workspace_typed_field_calls);
     RUN_TEST(pipeline_rust_workspace_typed_field_calls_parallel);
+    RUN_TEST(pipeline_rust_typed_field_incremental_matches_full);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field_parallel);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);

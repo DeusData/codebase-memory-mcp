@@ -3701,7 +3701,7 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_
     }
     /* Field types require the named item in its exact module. */
     rust_pick_t pick = rust_use_pick(ctx, NULL, &use, &use.cands[0], true);
-    return pick.extra == 0 ? pick.node : NULL;
+    return pick.extra == 0 && !pick.tied ? pick.node : NULL;
 }
 
 /* Match a local HTML stylesheet URL by its full path relative to the page.
