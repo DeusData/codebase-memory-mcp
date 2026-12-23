@@ -452,6 +452,212 @@ TEST(pipeline_discovery_limit_returns_exact_violation_without_publishing) {
     PASS();
 }
 
+typedef struct {
+    const char *target_db;
+    cbm_pipeline_storage_checkpoint_t fail_at;
+    cbm_index_resource_t failed_resource;
+    cbm_index_storage_sample_t samples[3];
+    bool sample_set[3];
+    int calls[3];
+    int unexpected_paths;
+} pipeline_storage_probe_fake_t;
+
+static bool pipeline_storage_probe_fake(cbm_pipeline_storage_checkpoint_t checkpoint,
+                                        const char *final_db_path, const char *staging_db_path,
+                                        cbm_index_storage_sample_t *sample,
+                                        cbm_index_resource_t *failed_resource, void *context) {
+    (void)staging_db_path;
+    pipeline_storage_probe_fake_t *fake = (pipeline_storage_probe_fake_t *)context;
+    fake->calls[checkpoint]++;
+    if (fake->target_db && (!final_db_path || strcmp(fake->target_db, final_db_path) != 0)) {
+        fake->unexpected_paths++;
+    }
+    *sample = (cbm_index_storage_sample_t){
+        .current_cache_bytes = 0,
+        .free_disk_bytes = UINT64_MAX,
+    };
+    if (fake->sample_set[checkpoint]) {
+        *sample = fake->samples[checkpoint];
+    }
+    if (fake->failed_resource != CBM_INDEX_RESOURCE_NONE && checkpoint == fake->fail_at &&
+        fake->target_db && final_db_path && strcmp(fake->target_db, final_db_path) == 0) {
+        *failed_resource = fake->failed_resource;
+        return false;
+    }
+    return true;
+}
+
+static int pipeline_stage_artifact_count(const char *directory) {
+    cbm_dir_t *dir = cbm_opendir(directory);
+    if (!dir) {
+        return -1;
+    }
+    int count = 0;
+    cbm_dirent_t *entry;
+    while ((entry = cbm_readdir(dir)) != NULL) {
+        if (strstr(entry->name, ".stage.")) {
+            count++;
+        }
+    }
+    cbm_closedir(dir);
+    return count;
+}
+
+TEST(pipeline_disabled_storage_policy_performs_no_probes) {
+    char *repo = th_mktempdir("cbm_pipeline_storage_off");
+    ASSERT_NOT_NULL(repo);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "main.c"), "int main(void) { return 0; }\n"), 0);
+    char db_path[CBM_SZ_4K];
+    (void)snprintf(db_path, sizeof(db_path), "%s/index.db", repo);
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(pipeline);
+    pipeline_storage_probe_fake_t fake = {.target_db = db_path,
+                                          .fail_at = CBM_PIPELINE_STORAGE_PREFLIGHT,
+                                          .failed_resource = CBM_INDEX_RESOURCE_FREE_DISK_BYTES};
+    cbm_pipeline_set_storage_probe_for_testing(pipeline, pipeline_storage_probe_fake, &fake);
+
+    ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+    ASSERT_EQ(fake.calls[CBM_PIPELINE_STORAGE_PREFLIGHT], 0);
+    ASSERT_EQ(fake.calls[CBM_PIPELINE_STORAGE_GROWTH], 0);
+    ASSERT_EQ(fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH], 0);
+    cbm_pipeline_free(pipeline);
+    th_cleanup(repo);
+    PASS();
+}
+
+TEST(pipeline_storage_probe_failure_preserves_old_db_and_cleans_stage) {
+    char *repo = th_mktempdir("cbm_pipeline_storage_probe");
+    ASSERT_NOT_NULL(repo);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "main.c"), "int original(void) { return 1; }\n"), 0);
+    char db_path[CBM_SZ_4K];
+    (void)snprintf(db_path, sizeof(db_path), "%s/index.db", repo);
+    cbm_pipeline_t *first = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(first);
+    ASSERT_EQ(cbm_pipeline_run(first), 0);
+    const char *project = cbm_pipeline_project_name(first);
+    char *project_copy = project ? strdup(project) : NULL;
+    cbm_pipeline_free(first);
+    ASSERT_NOT_NULL(project_copy);
+
+    cbm_store_t *before = cbm_store_open_path_query(db_path);
+    cbm_project_t before_project = {0};
+    ASSERT_NOT_NULL(before);
+    ASSERT_EQ(cbm_store_get_project(before, project_copy, &before_project), CBM_STORE_OK);
+    char *indexed_at = before_project.indexed_at ? strdup(before_project.indexed_at) : NULL;
+    cbm_project_free_fields(&before_project);
+    cbm_store_close(before);
+    ASSERT_NOT_NULL(indexed_at);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "main.c"), "int changed(void) { return 2; }\n"), 0);
+
+    cbm_pipeline_t *second = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(second);
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.min_free_disk_bytes = (cbm_index_limit_u64_t){.enabled = true, .value = 1};
+    cbm_pipeline_set_resource_policy(second, &policy);
+    pipeline_storage_probe_fake_t fake = {.target_db = db_path,
+                                          .fail_at = CBM_PIPELINE_STORAGE_PREPUBLISH,
+                                          .failed_resource = CBM_INDEX_RESOURCE_FREE_DISK_BYTES};
+    cbm_pipeline_set_storage_probe_for_testing(second, pipeline_storage_probe_fake, &fake);
+    int rc = cbm_pipeline_run(second);
+    cbm_index_resource_violation_t violation = {0};
+    cbm_pipeline_get_resource_violation(second, &violation);
+    cbm_pipeline_free(second);
+
+    cbm_store_t *after = cbm_store_open_path_query(db_path);
+    cbm_project_t after_project = {0};
+    bool preserved = after &&
+                     cbm_store_get_project(after, project_copy, &after_project) == CBM_STORE_OK &&
+                     after_project.indexed_at && strcmp(indexed_at, after_project.indexed_at) == 0;
+    cbm_project_free_fields(&after_project);
+    cbm_store_close(after);
+    int stage_count = pipeline_stage_artifact_count(repo);
+    free(indexed_at);
+    free(project_copy);
+    th_cleanup(repo);
+
+    ASSERT_EQ(rc, CBM_PIPELINE_RESOURCE_LIMIT);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_FREE_DISK_BYTES);
+    ASSERT_TRUE(violation.probe_failed);
+    ASSERT_TRUE(fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH] > 0);
+    ASSERT_TRUE(preserved);
+    ASSERT_EQ(stage_count, 0);
+    PASS();
+}
+
+TEST(pipeline_full_and_incremental_storage_limits_report_identical_failure) {
+    char *full_repo = th_mktempdir("cbm_pipeline_storage_full");
+    char *incremental_repo = th_mktempdir("cbm_pipeline_storage_incremental");
+    ASSERT_NOT_NULL(full_repo);
+    ASSERT_NOT_NULL(incremental_repo);
+    ASSERT_EQ(th_write_file(TH_PATH(full_repo, "main.c"), "int full(void) { return 1; }\n"), 0);
+    ASSERT_EQ(
+        th_write_file(TH_PATH(incremental_repo, "main.c"), "int incremental(void) { return 1; }\n"),
+        0);
+    char full_db[CBM_SZ_4K];
+    char incremental_db[CBM_SZ_4K];
+    (void)snprintf(full_db, sizeof(full_db), "%s/index.db", full_repo);
+    (void)snprintf(incremental_db, sizeof(incremental_db), "%s/index.db", incremental_repo);
+
+    cbm_pipeline_t *seed = cbm_pipeline_new(incremental_repo, incremental_db, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(seed);
+    ASSERT_EQ(cbm_pipeline_run(seed), 0);
+    cbm_pipeline_free(seed);
+    ASSERT_EQ(
+        th_write_file(TH_PATH(incremental_repo, "main.c"), "int incremental(void) { return 2; }\n"),
+        0);
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.max_staging_bytes = (cbm_index_limit_u64_t){.enabled = true, .value = 100};
+    pipeline_storage_probe_fake_t full_fake = {.target_db = full_db};
+    full_fake.sample_set[CBM_PIPELINE_STORAGE_GROWTH] = true;
+    full_fake.samples[CBM_PIPELINE_STORAGE_GROWTH] =
+        (cbm_index_storage_sample_t){.free_disk_bytes = UINT64_MAX, .staging_bytes = 101};
+    pipeline_storage_probe_fake_t incremental_fake = full_fake;
+    incremental_fake.target_db = incremental_db;
+
+    cbm_pipeline_t *full = cbm_pipeline_new(full_repo, full_db, CBM_MODE_FAST);
+    cbm_pipeline_t *incremental = cbm_pipeline_new(incremental_repo, incremental_db, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(full);
+    ASSERT_NOT_NULL(incremental);
+    cbm_pipeline_set_resource_policy(full, &policy);
+    cbm_pipeline_set_resource_policy(incremental, &policy);
+    cbm_pipeline_set_storage_probe_for_testing(full, pipeline_storage_probe_fake, &full_fake);
+    cbm_pipeline_set_storage_probe_for_testing(incremental, pipeline_storage_probe_fake,
+                                               &incremental_fake);
+    int full_rc = cbm_pipeline_run(full);
+    int incremental_rc = cbm_pipeline_run(incremental);
+    cbm_index_resource_violation_t full_violation = {0};
+    cbm_index_resource_violation_t incremental_violation = {0};
+    cbm_pipeline_get_resource_violation(full, &full_violation);
+    cbm_pipeline_get_resource_violation(incremental, &incremental_violation);
+    cbm_pipeline_free(full);
+    cbm_pipeline_free(incremental);
+
+    ASSERT_EQ(full_rc, CBM_PIPELINE_RESOURCE_LIMIT);
+    ASSERT_EQ(incremental_rc, CBM_PIPELINE_RESOURCE_LIMIT);
+    ASSERT_EQ(full_violation.resource, CBM_INDEX_RESOURCE_STAGING_BYTES);
+    ASSERT_EQ(incremental_violation.resource, full_violation.resource);
+    ASSERT_EQ(incremental_violation.observed, full_violation.observed);
+    ASSERT_EQ(incremental_violation.limit, full_violation.limit);
+    ASSERT_STR_EQ(cbm_index_resource_unit(incremental_violation.resource),
+                  cbm_index_resource_unit(full_violation.resource));
+    ASSERT_EQ(full_fake.unexpected_paths, 0);
+    ASSERT_EQ(incremental_fake.unexpected_paths, 0);
+    ASSERT_EQ(full_fake.calls[CBM_PIPELINE_STORAGE_PREFLIGHT], 1);
+    ASSERT_EQ(full_fake.calls[CBM_PIPELINE_STORAGE_GROWTH], 1);
+    ASSERT_EQ(full_fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH], 0);
+    ASSERT_EQ(incremental_fake.calls[CBM_PIPELINE_STORAGE_PREFLIGHT], 1);
+    ASSERT_EQ(incremental_fake.calls[CBM_PIPELINE_STORAGE_GROWTH], 1);
+    ASSERT_EQ(incremental_fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH], 0);
+    ASSERT_EQ(pipeline_stage_artifact_count(full_repo), 0);
+    ASSERT_EQ(pipeline_stage_artifact_count(incremental_repo), 0);
+    th_cleanup(full_repo);
+    th_cleanup(incremental_repo);
+    PASS();
+}
+
 /* ── Focused: file-backed store persistence ─────────────────────── */
 
 TEST(store_file_persistence) {
@@ -11911,7 +12117,14 @@ TEST(pipeline_stale_zero_byte_stage_beside_valid_db_routes_incremental_and_is_sw
  * the OOM killer left ~15 GB parked until someone re-indexed the kernel, and
  * indefinitely if nobody ever did. Indexing ANY project now reclaims the
  * orphans of every project sharing that cache directory -- while the lock probe
- * still keeps a LIVE writer's stage, whichever project owns it. */
+ * still keeps a LIVE writer's stage, whichever project owns it.
+ *
+ * A supervised worker's stage carries its attempt's token:
+ * "<db>.stage.<supervisor pid>-<6 chars>.<6 alphanumerics>". With a pid of
+ * 100000 or more the token itself starts with six alphanumerics, and the sweep
+ * used to read it as a short-form stage with an unknown tail, so a killed
+ * worker's stage was never reclaimed. Both pid widths and the short form are
+ * pinned here, dead and live, next to names that only look like a stage. */
 TEST(pipeline_sweep_reclaims_orphans_of_other_projects_and_keeps_their_live_stages) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_stage_sweep_other_XXXXXX");
@@ -11920,35 +12133,89 @@ TEST(pipeline_sweep_reclaims_orphans_of_other_projects_and_keeps_their_live_stag
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/mine.db", tmp);
 
-    /* Two stages of a DIFFERENT project sharing the cache directory: one whose
-     * writer died (nothing holds its lock) and one whose writer is alive. */
-    char other_dead[600];
-    char other_dead_wal[600];
-    char other_live[600];
-    snprintf(other_dead, sizeof(other_dead), "%s/other.db.stage.cccccc", tmp);
-    snprintf(other_dead_wal, sizeof(other_dead_wal), "%s/other.db.stage.cccccc-wal", tmp);
-    snprintf(other_live, sizeof(other_live), "%s/other.db.stage.dddddd", tmp);
-    static const char other_live_bytes[] = "other-project-live-bytes";
-    ASSERT_EQ(th_write_file(other_dead, "other-project-dead-bytes"), 0);
-    ASSERT_EQ(th_write_file(other_dead_wal, "other-project-dead-wal"), 0);
-    ASSERT_EQ(th_write_file(other_live, other_live_bytes), 0);
-    int other_live_fd = cbm_pipeline_stage_lock_hold(other_live);
-    ASSERT_TRUE(other_live_fd >= 0);
+    /* Stages of a DIFFERENT project sharing the cache directory whose writers
+     * died, each with every sidecar a killed writer leaves (its .lock no longer
+     * held): the short in-process form, and worker stages of a six-digit and
+     * of a two-digit supervisor pid. */
+    enum { DEAD_STAGES = 3, DEAD_TAILS = 4, LIVE_STAGES = 2, BYSTANDERS = 3 };
+    static const char *const dead_stages[DEAD_STAGES] = {
+        "other.db.stage.cccccc",
+        "other.db.stage.123456-aB3dE9.Xy12Z3",
+        "other.db.stage.99-aB3dE9.Xy12Z3",
+    };
+    static const char *const dead_tails[DEAD_TAILS] = {"", "-wal", "-shm", ".lock"};
+    char dead[DEAD_STAGES][DEAD_TAILS][600];
+    for (int s = 0; s < DEAD_STAGES; s++) {
+        for (int t = 0; t < DEAD_TAILS; t++) {
+            snprintf(dead[s][t], sizeof(dead[s][t]), "%s/%s%s", tmp, dead_stages[s],
+                     dead_tails[t]);
+            ASSERT_EQ(th_write_file(dead[s][t], "other-project-dead-bytes"), 0);
+        }
+    }
+
+    /* Stages whose writers are alive (the test holds their locks), in both
+     * forms: the sweep must recognise them and still keep them. */
+    static const char *const live_stages[LIVE_STAGES] = {
+        "other.db.stage.dddddd",
+        "other.db.stage.234567-qWeRtY.LiVe01",
+    };
+    static const char live_bytes[] = "other-project-live-bytes";
+    char live[LIVE_STAGES][600];
+    char live_lock[LIVE_STAGES][600];
+    int live_fd[LIVE_STAGES];
+    for (int s = 0; s < LIVE_STAGES; s++) {
+        snprintf(live[s], sizeof(live[s]), "%s/%s", tmp, live_stages[s]);
+        snprintf(live_lock[s], sizeof(live_lock[s]), "%s.lock", live[s]);
+        ASSERT_EQ(th_write_file(live[s], live_bytes), 0);
+        live_fd[s] = cbm_pipeline_stage_lock_hold(live[s]);
+        ASSERT_TRUE(live_fd[s] >= 0);
+    }
+
+    /* Not stages: a stage-shaped name with an unknown tail, and the live
+     * database of a project whose base name ("min") is a prefix of ours. */
+    static const char *const bystanders[BYSTANDERS] = {
+        "other.db.stage.123456-aB3dE9.Xy12Z3.txt",
+        "min.db",
+        "min.db-wal",
+    };
+    static const char bystander_bytes[] = "not-a-stage-bytes";
+    char bystander[BYSTANDERS][600];
+    for (int b = 0; b < BYSTANDERS; b++) {
+        snprintf(bystander[b], sizeof(bystander[b]), "%s/%s", tmp, bystanders[b]);
+        ASSERT_EQ(th_write_file(bystander[b], bystander_bytes), 0);
+    }
 
     cbm_pipeline_incremental_test_reset_faults();
     cbm_pipeline_t *mine = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
     ASSERT_NOT_NULL(mine);
-    ASSERT_EQ(cbm_pipeline_run(mine), 0);
+    int run_rc = cbm_pipeline_run(mine);
     cbm_pipeline_free(mine);
 
-    bool dead_gone = !path_exists(other_dead);
-    bool dead_wal_gone = !path_exists(other_dead_wal);
-    bool live_kept = file_has_content(other_live, other_live_bytes);
-    cbm_pipeline_stage_lock_drop(other_live, other_live_fd);
+    int dead_left[DEAD_STAGES] = {0};
+    for (int s = 0; s < DEAD_STAGES; s++) {
+        for (int t = 0; t < DEAD_TAILS; t++) {
+            dead_left[s] += path_exists(dead[s][t]) ? 1 : 0;
+        }
+    }
+    bool live_kept[LIVE_STAGES];
+    for (int s = 0; s < LIVE_STAGES; s++) {
+        live_kept[s] = file_has_content(live[s], live_bytes) && path_exists(live_lock[s]);
+        cbm_pipeline_stage_lock_drop(live[s], live_fd[s]);
+    }
+    int bystanders_kept = 0;
+    for (int b = 0; b < BYSTANDERS; b++) {
+        bystanders_kept += file_has_content(bystander[b], bystander_bytes) ? 1 : 0;
+    }
+    cbm_pipeline_incremental_test_reset_faults();
+    th_rmtree(tmp);
 
-    ASSERT_TRUE(dead_gone);     /* reclaimed even though it belongs to "other" */
-    ASSERT_TRUE(dead_wal_gone); /* sidecars go with their stage */
-    ASSERT_TRUE(live_kept);     /* another project's LIVE stage is untouched */
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(dead_left[0], 0); /* short form, reclaimed though it belongs to "other" */
+    ASSERT_EQ(dead_left[1], 0); /* six-digit pid token: the form that used to stay */
+    ASSERT_EQ(dead_left[2], 0); /* two-digit pid token */
+    ASSERT_TRUE(live_kept[0]);  /* a LIVE stage is untouched, short form */
+    ASSERT_TRUE(live_kept[1]);  /* and token form */
+    ASSERT_EQ(bystanders_kept, BYSTANDERS);
     PASS();
 }
 
@@ -50619,6 +50886,9 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cancel_null);
     RUN_TEST(pipeline_run_null);
     RUN_TEST(pipeline_discovery_limit_returns_exact_violation_without_publishing);
+    RUN_TEST(pipeline_disabled_storage_policy_performs_no_probes);
+    RUN_TEST(pipeline_storage_probe_failure_preserves_old_db_and_cleans_stage);
+    RUN_TEST(pipeline_full_and_incremental_storage_limits_report_identical_failure);
     RUN_TEST(pipeline_late_source_limit_preserves_previous_generation);
     /* Extraction back-pressure */
     RUN_TEST(pipeline_cross_registry_ignores_unrelated_allocation_size);
