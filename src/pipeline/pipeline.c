@@ -4983,34 +4983,48 @@ static bool stage_token_char(unsigned char ch) {
            ch == '-' || ch == '_';
 }
 
-static bool stage_random_suffix(const char *text) {
+static bool stage_token_span_valid(const char *text, size_t length) {
+    if (length < 6U || length >= CBM_SZ_64) {
+        return false;
+    }
+    for (size_t index = 0; index < length; index++) {
+        if (!stage_token_char((unsigned char)text[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool stage_random_at(const char *text) {
     for (int i = 0; i < CBM_STAGE_SUFFIX_RANDOM_CHARS; i++) {
         if (!isalnum((unsigned char)text[i])) {
             return false;
         }
     }
-    return text[CBM_STAGE_SUFFIX_RANDOM_CHARS] == '\0';
+    return true;
 }
 
-/* after ".stage.": 6 alphanumerics, or <token>.<6 alphanumerics>, through end. */
-static bool stage_body_at(const char *after_marker) {
-    if (stage_random_suffix(after_marker)) {
-        return true;
-    }
+/* The minted body after ".stage.": "<token>.<6 alphanumerics>" for a worker's
+ * stage, "<6 alphanumerics>" for an in-process one. Returns where the body
+ * ends (the start of a sidecar tail, or the NUL), or NULL for any other shape.
+ * The token form is tried FIRST: a worker token is "<supervisor pid>-<6
+ * chars>", so with a pid of 100000 or more it starts with six alphanumerics.
+ * Read as the short form, the rest matched no sidecar tail and the sweep never
+ * reclaimed a killed worker's stage. A short-form name never parses as a
+ * token, because none of its tails is a dot followed by six alphanumerics. */
+static const char *stage_body_end(const char *after_marker) {
     const char *dot = strchr(after_marker, '.');
-    if (!dot || dot == after_marker) {
-        return false;
+    if (dot && stage_token_span_valid(after_marker, (size_t)(dot - after_marker)) &&
+        stage_random_at(dot + 1)) {
+        return dot + 1 + CBM_STAGE_SUFFIX_RANDOM_CHARS;
     }
-    size_t token_len = (size_t)(dot - after_marker);
-    if (token_len < 6U || token_len >= CBM_SZ_64) {
-        return false;
-    }
-    for (size_t i = 0; i < token_len; i++) {
-        if (!stage_token_char((unsigned char)after_marker[i])) {
-            return false;
-        }
-    }
-    return stage_random_suffix(dot + 1);
+    return stage_random_at(after_marker) ? after_marker + CBM_STAGE_SUFFIX_RANDOM_CHARS : NULL;
+}
+
+/* after ".stage.": a minted body, through the end of the name. */
+static bool stage_body_at(const char *after_marker) {
+    const char *end = stage_body_end(after_marker);
+    return end && *end == '\0';
 }
 
 static size_t stage_root_length(const char *path) {
@@ -5039,16 +5053,7 @@ static size_t stage_root_length(const char *path) {
 }
 
 static bool staging_token_valid(const char *token) {
-    size_t length = token ? strlen(token) : 0;
-    if (length < 6U || length >= CBM_SZ_64) {
-        return false;
-    }
-    for (size_t index = 0; index < length; index++) {
-        if (!stage_token_char((unsigned char)token[index])) {
-            return false;
-        }
-    }
-    return true;
+    return token && stage_token_span_valid(token, strlen(token));
 }
 
 static char *stage_allocate_template(const char *final_path) {
@@ -5279,7 +5284,8 @@ static int export_after_publish(cbm_pipeline_t *p, const char *final_path) {
 
 static const char *const cbm_stage_sidecar_tails[] = {"", "-wal", "-shm", "-journal", ".lock"};
 
-/* If `name` is "<base>.stage.<6 alphanumerics><known tail>", return the
+/* If `name` is "<base>.stage.<6 alphanumerics><known tail>" or, for a worker's
+ * stage, "<base>.stage.<token>.<6 alphanumerics><known tail>", return the
  * length of the stage name proper (without the tail); 0 otherwise. */
 static size_t stage_entry_stage_length(const char *name, const char *base, size_t base_len);
 
@@ -5300,34 +5306,6 @@ static size_t stage_entry_stage_length_any_base(const char *name) {
     return stage_entry_stage_length(name, name, (size_t)(marker - name));
 }
 
-static const char *stage_name_after_marker(const char *after_marker) {
-    for (int i = 0; i < CBM_STAGE_SUFFIX_RANDOM_CHARS; i++) {
-        if (!isalnum((unsigned char)after_marker[i])) {
-            const char *dot = strchr(after_marker, '.');
-            if (!dot || dot == after_marker) {
-                return NULL;
-            }
-            size_t token_len = (size_t)(dot - after_marker);
-            if (token_len < 6U || token_len >= CBM_SZ_64) {
-                return NULL;
-            }
-            for (size_t n = 0; n < token_len; n++) {
-                if (!stage_token_char((unsigned char)after_marker[n])) {
-                    return NULL;
-                }
-            }
-            after_marker = dot + 1;
-            for (int j = 0; j < CBM_STAGE_SUFFIX_RANDOM_CHARS; j++) {
-                if (!isalnum((unsigned char)after_marker[j])) {
-                    return NULL;
-                }
-            }
-            return after_marker + CBM_STAGE_SUFFIX_RANDOM_CHARS;
-        }
-    }
-    return after_marker + CBM_STAGE_SUFFIX_RANDOM_CHARS;
-}
-
 static size_t stage_entry_stage_length(const char *name, const char *base, size_t base_len) {
     if (strncmp(name, base, base_len) != 0) {
         return 0;
@@ -5336,7 +5314,7 @@ static size_t stage_entry_stage_length(const char *name, const char *base, size_
     if (strncmp(at, cbm_stage_marker, sizeof(cbm_stage_marker) - 1) != 0) {
         return 0;
     }
-    at = stage_name_after_marker(at + sizeof(cbm_stage_marker) - 1);
+    at = stage_body_end(at + sizeof(cbm_stage_marker) - 1);
     if (!at) {
         return 0;
     }

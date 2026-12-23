@@ -12066,7 +12066,14 @@ TEST(pipeline_stale_zero_byte_stage_beside_valid_db_routes_incremental_and_is_sw
  * the OOM killer left ~15 GB parked until someone re-indexed the kernel, and
  * indefinitely if nobody ever did. Indexing ANY project now reclaims the
  * orphans of every project sharing that cache directory -- while the lock probe
- * still keeps a LIVE writer's stage, whichever project owns it. */
+ * still keeps a LIVE writer's stage, whichever project owns it.
+ *
+ * A supervised worker's stage carries its attempt's token:
+ * "<db>.stage.<supervisor pid>-<6 chars>.<6 alphanumerics>". With a pid of
+ * 100000 or more the token itself starts with six alphanumerics, and the sweep
+ * used to read it as a short-form stage with an unknown tail, so a killed
+ * worker's stage was never reclaimed. Both pid widths and the short form are
+ * pinned here, dead and live, next to names that only look like a stage. */
 TEST(pipeline_sweep_reclaims_orphans_of_other_projects_and_keeps_their_live_stages) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_stage_sweep_other_XXXXXX");
@@ -12075,35 +12082,89 @@ TEST(pipeline_sweep_reclaims_orphans_of_other_projects_and_keeps_their_live_stag
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/mine.db", tmp);
 
-    /* Two stages of a DIFFERENT project sharing the cache directory: one whose
-     * writer died (nothing holds its lock) and one whose writer is alive. */
-    char other_dead[600];
-    char other_dead_wal[600];
-    char other_live[600];
-    snprintf(other_dead, sizeof(other_dead), "%s/other.db.stage.cccccc", tmp);
-    snprintf(other_dead_wal, sizeof(other_dead_wal), "%s/other.db.stage.cccccc-wal", tmp);
-    snprintf(other_live, sizeof(other_live), "%s/other.db.stage.dddddd", tmp);
-    static const char other_live_bytes[] = "other-project-live-bytes";
-    ASSERT_EQ(th_write_file(other_dead, "other-project-dead-bytes"), 0);
-    ASSERT_EQ(th_write_file(other_dead_wal, "other-project-dead-wal"), 0);
-    ASSERT_EQ(th_write_file(other_live, other_live_bytes), 0);
-    int other_live_fd = cbm_pipeline_stage_lock_hold(other_live);
-    ASSERT_TRUE(other_live_fd >= 0);
+    /* Stages of a DIFFERENT project sharing the cache directory whose writers
+     * died, each with every sidecar a killed writer leaves (its .lock no longer
+     * held): the short in-process form, and worker stages of a six-digit and
+     * of a two-digit supervisor pid. */
+    enum { DEAD_STAGES = 3, DEAD_TAILS = 4, LIVE_STAGES = 2, BYSTANDERS = 3 };
+    static const char *const dead_stages[DEAD_STAGES] = {
+        "other.db.stage.cccccc",
+        "other.db.stage.123456-aB3dE9.Xy12Z3",
+        "other.db.stage.99-aB3dE9.Xy12Z3",
+    };
+    static const char *const dead_tails[DEAD_TAILS] = {"", "-wal", "-shm", ".lock"};
+    char dead[DEAD_STAGES][DEAD_TAILS][600];
+    for (int s = 0; s < DEAD_STAGES; s++) {
+        for (int t = 0; t < DEAD_TAILS; t++) {
+            snprintf(dead[s][t], sizeof(dead[s][t]), "%s/%s%s", tmp, dead_stages[s],
+                     dead_tails[t]);
+            ASSERT_EQ(th_write_file(dead[s][t], "other-project-dead-bytes"), 0);
+        }
+    }
+
+    /* Stages whose writers are alive (the test holds their locks), in both
+     * forms: the sweep must recognise them and still keep them. */
+    static const char *const live_stages[LIVE_STAGES] = {
+        "other.db.stage.dddddd",
+        "other.db.stage.234567-qWeRtY.LiVe01",
+    };
+    static const char live_bytes[] = "other-project-live-bytes";
+    char live[LIVE_STAGES][600];
+    char live_lock[LIVE_STAGES][600];
+    int live_fd[LIVE_STAGES];
+    for (int s = 0; s < LIVE_STAGES; s++) {
+        snprintf(live[s], sizeof(live[s]), "%s/%s", tmp, live_stages[s]);
+        snprintf(live_lock[s], sizeof(live_lock[s]), "%s.lock", live[s]);
+        ASSERT_EQ(th_write_file(live[s], live_bytes), 0);
+        live_fd[s] = cbm_pipeline_stage_lock_hold(live[s]);
+        ASSERT_TRUE(live_fd[s] >= 0);
+    }
+
+    /* Not stages: a stage-shaped name with an unknown tail, and the live
+     * database of a project whose base name ("min") is a prefix of ours. */
+    static const char *const bystanders[BYSTANDERS] = {
+        "other.db.stage.123456-aB3dE9.Xy12Z3.txt",
+        "min.db",
+        "min.db-wal",
+    };
+    static const char bystander_bytes[] = "not-a-stage-bytes";
+    char bystander[BYSTANDERS][600];
+    for (int b = 0; b < BYSTANDERS; b++) {
+        snprintf(bystander[b], sizeof(bystander[b]), "%s/%s", tmp, bystanders[b]);
+        ASSERT_EQ(th_write_file(bystander[b], bystander_bytes), 0);
+    }
 
     cbm_pipeline_incremental_test_reset_faults();
     cbm_pipeline_t *mine = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
     ASSERT_NOT_NULL(mine);
-    ASSERT_EQ(cbm_pipeline_run(mine), 0);
+    int run_rc = cbm_pipeline_run(mine);
     cbm_pipeline_free(mine);
 
-    bool dead_gone = !path_exists(other_dead);
-    bool dead_wal_gone = !path_exists(other_dead_wal);
-    bool live_kept = file_has_content(other_live, other_live_bytes);
-    cbm_pipeline_stage_lock_drop(other_live, other_live_fd);
+    int dead_left[DEAD_STAGES] = {0};
+    for (int s = 0; s < DEAD_STAGES; s++) {
+        for (int t = 0; t < DEAD_TAILS; t++) {
+            dead_left[s] += path_exists(dead[s][t]) ? 1 : 0;
+        }
+    }
+    bool live_kept[LIVE_STAGES];
+    for (int s = 0; s < LIVE_STAGES; s++) {
+        live_kept[s] = file_has_content(live[s], live_bytes) && path_exists(live_lock[s]);
+        cbm_pipeline_stage_lock_drop(live[s], live_fd[s]);
+    }
+    int bystanders_kept = 0;
+    for (int b = 0; b < BYSTANDERS; b++) {
+        bystanders_kept += file_has_content(bystander[b], bystander_bytes) ? 1 : 0;
+    }
+    cbm_pipeline_incremental_test_reset_faults();
+    th_rmtree(tmp);
 
-    ASSERT_TRUE(dead_gone);     /* reclaimed even though it belongs to "other" */
-    ASSERT_TRUE(dead_wal_gone); /* sidecars go with their stage */
-    ASSERT_TRUE(live_kept);     /* another project's LIVE stage is untouched */
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(dead_left[0], 0); /* short form, reclaimed though it belongs to "other" */
+    ASSERT_EQ(dead_left[1], 0); /* six-digit pid token: the form that used to stay */
+    ASSERT_EQ(dead_left[2], 0); /* two-digit pid token */
+    ASSERT_TRUE(live_kept[0]);  /* a LIVE stage is untouched, short form */
+    ASSERT_TRUE(live_kept[1]);  /* and token form */
+    ASSERT_EQ(bystanders_kept, BYSTANDERS);
     PASS();
 }
 
