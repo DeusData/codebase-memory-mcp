@@ -89,6 +89,12 @@ int cbm_lsp_surface_scope_from_json(CBMArena *arena, const char *json, cbm_lsp_s
  */
 int cbm_lsp_surface_python_change(const char *old_json, const char *new_json);
 
+/* Whether two surface rows' VB.NET declared-type payloads ("vb": Field and
+ * Property return types, <Extension()> receiver types — review #3402)
+ * differ. Returns 1 when they differ or exactly one row carries the key,
+ * 0 when both are absent or equal, -1 when either row is unreadable. */
+int cbm_lsp_surface_vb_types_changed(const char *old_json, const char *new_json);
+
 /* Whether a closure repair keeps every stored declared-type identity valid.
  * An identity depends on the writing file's own content, which the surface
  * hash covers, and on which project definitions are types of the label its

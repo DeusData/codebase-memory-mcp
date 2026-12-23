@@ -6198,6 +6198,111 @@ TEST(clsp_call_gap_constructor_from_parens) {
     PASS();
 }
 
+/* `Widget w(size);` has the syntax of a prototype; the argument decides. */
+TEST(clsp_call_gap_constructor_from_variables) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "struct Widget {\n"
+                                   "    explicit Widget(int size) {}\n"
+                                   "    void draw() {}\n"
+                                   "};\n"
+                                   "struct Panel {\n"
+                                   "    int width;\n"
+                                   "    void from_member();\n"
+                                   "};\n"
+                                   "\n"
+                                   "void from_parameter(int size) {\n"
+                                   "    Widget w(size);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "void from_local() {\n"
+                                   "    int a = 1, b = 2;\n"
+                                   "    Widget w(a * b);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "void Panel::from_member() {\n"
+                                   "    Widget w(width);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "from_parameter", "Widget.Widget"), 0);
+    ASSERT_GTE(find_resolved(r, "from_parameter", "Widget.draw"), 0);
+    ASSERT_GTE(find_resolved(r, "from_local", "Widget.draw"), 0);
+    ASSERT_GTE(find_resolved(r, "from_member", "Widget.draw"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A prototype in a function body names types only: nothing is constructed. */
+TEST(clsp_call_gap_local_prototype_is_not_a_variable) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "struct Size {};\n"
+                                   "struct Widget {\n"
+                                   "    explicit Widget(Size size) {}\n"
+                                   "    void draw() {}\n"
+                                   "};\n"
+                                   "\n"
+                                   "void test(int count) {\n"
+                                   "    using Length = int;\n"
+                                   "    Widget known(Size);\n"
+                                   "    Widget aliased(Length);\n"
+                                   "    Widget unseen(Handle);\n"
+                                   "    Widget named(Size count);\n"
+                                   "}\n"
+                                   "");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "test", "Widget"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* In a template the argument is a parameter of the template's own type: still
+ * a value, so `w` is a variable. */
+TEST(clsp_call_gap_constructor_from_template_parameter) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "struct Widget {\n"
+                                   "    explicit Widget(int size) {}\n"
+                                   "    void draw() {}\n"
+                                   "};\n"
+                                   "\n"
+                                   "template <class T> void from_template(T a) {\n"
+                                   "    Widget w(a);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "from_template", "Widget.draw"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The same text in C is a prototype: the rule is C++ only. In C++ `w` is a
+ * variable and `w.size` reads Widget's field; in C nothing is bound. */
+static const char *const CLSP_CONSTRUCTED_C_AND_CPP = "\n"
+                                                      "typedef struct Widget {\n"
+                                                      "    int size;\n"
+                                                      "} Widget;\n"
+                                                      "\n"
+                                                      "int read_size(int size) {\n"
+                                                      "    Widget w(size);\n"
+                                                      "    return w.size;\n"
+                                                      "}\n"
+                                                      "";
+
+TEST(clsp_call_gap_constructed_variable_is_cpp_only) {
+    CBMFileResult *cpp = extract_cpp(CLSP_CONSTRUCTED_C_AND_CPP);
+    ASSERT_NOT_NULL(cpp);
+    int in_cpp = find_resolved(cpp, "read_size", "Widget.size");
+    cbm_free_result(cpp);
+    CBMFileResult *c = extract_c(CLSP_CONSTRUCTED_C_AND_CPP);
+    ASSERT_NOT_NULL(c);
+    int in_c = count_resolved(c, "read_size", "Widget.size");
+    cbm_free_result(c);
+    ASSERT_GTE(in_cpp, 0); /* the C++ control: the field read is typed */
+    ASSERT_EQ(in_c, 0);
+    PASS();
+}
+
 TEST(clsp_call_gap_copy_constructor_emission) {
     CBMFileResult *r = extract_cpp("\n"
                                    "struct Widget {\n"
@@ -7039,6 +7144,135 @@ TEST(clsp_call_edge_base_class_method_via_using) {
                                    "");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(find_resolved(r, "own_method", "shared_method"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(clsp_auto_from_member_template_explicit_args_is_typed) {
+    CBMFileResult *r = extract_cpp("namespace db {\n"
+                                   "struct FunctionData {\n"
+                                   "    void ToSql() {}\n"
+                                   "};\n"
+                                   "struct LogicalGet {\n"
+                                   "    FunctionData function;\n"
+                                   "};\n"
+                                   "struct LogicalOperator {\n"
+                                   "    template <class TARGET>\n"
+                                   "    TARGET &Cast() { return *(TARGET *)this; }\n"
+                                   "};\n"
+                                   "inline void ByType(LogicalOperator *op) {\n"
+                                   "    LogicalGet &get = op->Cast<LogicalGet>();\n"
+                                   "    get.function.ToSql();\n"
+                                   "}\n"
+                                   "inline void ByAuto(LogicalOperator *op) {\n"
+                                   "    auto &get = op->Cast<LogicalGet>();\n"
+                                   "    get.function.ToSql();\n"
+                                   "}\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    static const char *const callers[] = {"ByType", "ByAuto"};
+    static const char *const callees[] = {"FunctionData.ToSql", "LogicalOperator.Cast"};
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        for (size_t j = 0; j < sizeof(callees) / sizeof(callees[0]); j++) {
+            ASSERT_GTE(find_resolved(r, callers[i], callees[j]), 0);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type) {
+    CBMFileResult *r = extract_cpp("struct Foo {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "struct Bar {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "template <class = Foo>\n"
+                                   "Foo *make() { return nullptr; }\n"
+                                   "template <class = Foo>\n"
+                                   "struct Box {\n"
+                                   "    Foo *get() { return nullptr; }\n"
+                                   "};\n"
+                                   "void UseMake() {\n"
+                                   "    make<Bar>()->run();\n"
+                                   "}\n"
+                                   "void UseBox() {\n"
+                                   "    Box<Bar> box;\n"
+                                   "    box.get()->run();\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    static const char *const callers[] = {"UseMake", "UseBox"};
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        ASSERT_GTE(find_resolved(r, callers[i], "Foo.run"), 0);
+        ASSERT_LT(find_resolved(r, callers[i], "Bar.run"), 0);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A receiver's template arguments are its class's. A member template's own
+ * parameter (`template <class U> U as(U)`) is not the class's T: Box<Bar>
+ * binds T, so b.as(foo) is no Bar and x.run() no Bar.run call. An out-of-line
+ * member template (`template <class T> template <class... A>`) keeps the
+ * class's T: b.emplace(1, 2) is a Bar &. Known limit: a member template's own
+ * return parameter (U) stays untyped, so x.run() binds nothing. */
+TEST(clsp_member_template_receiver_binds_class_params) {
+    CBMFileResult *r = extract_cpp("struct Foo {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "struct Bar {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "template <class T>\n"
+                                   "struct Box {\n"
+                                   "    template <class U>\n"
+                                   "    U as(U v) { return v; }\n"
+                                   "    template <class... A>\n"
+                                   "    T &emplace(A &&...args);\n"
+                                   "};\n"
+                                   "template <class T>\n"
+                                   "template <class... A>\n"
+                                   "T &Box<T>::emplace(A &&...args) { return *(T *)nullptr; }\n"
+                                   "void UseAs(Foo foo) {\n"
+                                   "    Box<Bar> b;\n"
+                                   "    auto x = b.as(foo);\n"
+                                   "    x.run();\n"
+                                   "}\n"
+                                   "void UseEmplace() {\n"
+                                   "    Box<Bar> b;\n"
+                                   "    b.emplace(1, 2).run();\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "UseAs", "Bar.run"), 0);
+    ASSERT_GTE(find_resolved(r, "UseEmplace", "Bar.run"), 0);
+    ASSERT_LT(find_resolved(r, "UseEmplace", "Foo.run"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A member call's explicit template arguments are its own template's: with no
+ * parameter names registered for the member, they bind nothing, never the
+ * class's T by position. Box<Bar>'s with<Foo>(1) is the class's T, a Bar &, so
+ * .run() is Bar.run and never Foo.run. */
+TEST(clsp_member_explicit_args_never_bind_class_params) {
+    CBMFileResult *r = extract_cpp("struct Foo {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "struct Bar {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "template <class T>\n"
+                                   "struct Box {\n"
+                                   "    T &with(int x);\n"
+                                   "};\n"
+                                   "void UseWith() {\n"
+                                   "    Box<Bar> b;\n"
+                                   "    b.with<Foo>(1).run();\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "UseWith", "Foo.run"), 0);
+    ASSERT_GTE(find_resolved(r, "UseWith", "Bar.run"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -17596,6 +17830,10 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_call_gap_delete_destructor_emission);
     RUN_TEST(clsp_call_gap_constructor_from_init_list);
     RUN_TEST(clsp_call_gap_constructor_from_parens);
+    RUN_TEST(clsp_call_gap_constructor_from_variables);
+    RUN_TEST(clsp_call_gap_local_prototype_is_not_a_variable);
+    RUN_TEST(clsp_call_gap_constructor_from_template_parameter);
+    RUN_TEST(clsp_call_gap_constructed_variable_is_cpp_only);
     RUN_TEST(clsp_call_gap_copy_constructor_emission);
     RUN_TEST(clsp_call_gap_conversion_operator_in_if);
     RUN_TEST(clsp_call_gap_functor_call_emission);
@@ -17639,6 +17877,10 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_call_edge_method_call_on_this);
     RUN_TEST(clsp_call_edge_base_class_method_via_using);
     RUN_TEST(clsp_call_edge_template_method_explicit_args);
+    RUN_TEST(clsp_auto_from_member_template_explicit_args_is_typed);
+    RUN_TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type);
+    RUN_TEST(clsp_member_template_receiver_binds_class_params);
+    RUN_TEST(clsp_member_explicit_args_never_bind_class_params);
     RUN_TEST(clsp_call_edge_recursive_mutual_call);
     RUN_TEST(clsp_call_edge_overloaded_func_diff_arg_count);
     RUN_TEST(clsp_call_edge_global_func_from_method);

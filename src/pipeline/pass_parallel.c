@@ -1856,6 +1856,8 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
                            cbm_registry_test_double_path(def_rel);
             cbm_registry_add_lang_in_module(ctx->registry, def->name, def->qualified_name,
                                             def->label, lang, module_prefix_len, is_test);
+            cbm_registry_note_stem_owner(ctx->registry, def->qualified_name, ctx->project_name,
+                                         def_rel, lang);
         }
         if (def->qn_sig_off) {
             cbm_registry_set_swift_signature(ctx->registry, def->qualified_name,
@@ -2064,13 +2066,11 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             free(file_qn);
             pp_add_file_doc(ctx->gbuf, file_node, result->module_doc);
             /* Bounds the function-local detection to this file (pass_definitions.c). */
-            size_t py_prefix_len = files[i].language == CBM_LANG_PYTHON
-                                       ? cbm_pipeline_fqn_symbol_prefix_len(ctx->project_name, rel)
-                                       : 0;
+            size_t symbol_prefix_len = cbm_pipeline_fqn_symbol_prefix_len(ctx->project_name, rel);
             for (int d = 0; d < result->defs.count; d++) {
                 defines_edges +=
                     register_and_link_def(ctx, &result->defs.items[d], rel, file_node_id,
-                                          files[i].language, py_prefix_len, &reg_entries);
+                                          files[i].language, symbol_prefix_len, &reg_entries);
             }
         }
 
@@ -2094,6 +2094,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
 
     cbm_registry_build_swift_owners(ctx->registry, ctx->gbuf, ctx->repo_path, ctx->excluded_dirs,
                                     ctx->excluded_count);
+    cbm_registry_build_vb_base_closures(ctx->registry, ctx->gbuf);
 
     cbm_log_info("parallel.registry.done", "entries", itoa_log(reg_entries), "defines",
                  itoa_log(defines_edges), "imports", itoa_log(imports_edges));
@@ -2194,6 +2195,12 @@ typedef struct {
      * cbm_parallel_for synchronization barrier at the end. */
     _Atomic uint64_t time_ns_total_loop;
     _Atomic int total_files_visited;
+    /* Dispatched-file counter for the progress heartbeat below. Resolve is
+     * the only heavyweight pass with no per-batch log line, so a single
+     * pathological file looks exactly like a deadlock to the worker
+     * quiet-timeout; the heartbeat keeps the timeout honest and shows
+     * throughput. */
+    _Atomic int progress_files;
     /* Sub-breakdowns inside resolve_file_calls — finds the 553µs-per-
      * iteration hot path that the high-level resolve_calls counter
      * doesn't pinpoint. */
@@ -3038,8 +3045,10 @@ static const cbm_gbuf_node_t *find_source_node(const cbm_gbuf_t *gbuf, const cha
         src = cbm_gbuf_find_by_qn(gbuf, enclosing_qn);
         /* A class-level reference in a directory-module language carries the
          * DIRECTORY module QN, which hits the shared Folder/Project node —
-         * attribute to this file's File node instead (#787). */
-        if (cbm_pipeline_node_is_dir_container(src)) {
+         * attribute to this file's File node instead (#787). An index
+         * file's definition can carry a sibling's module QN: not its source. */
+        if (cbm_pipeline_node_is_dir_container(src) ||
+            cbm_pipeline_node_is_foreign_module(src, rel)) {
             src = NULL;
         }
     }
@@ -3861,6 +3870,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                  evidence);
     for (int c = 0; c < result->calls.count; c++) {
         const CBMCall *call = &result->calls.items[c];
+        /* VB.NET receiver-type evidence lives in the file result's side
+         * array, keyed by the call's index (review #3402). */
+        const char *vb_receiver_type =
+            lang == CBM_LANG_VISUALBASIC ? cbm_vb_call_receiver_type(result, c) : NULL;
         CBMCallEvidence fallback = {0};
         CBMCallEvidence *site_evidence = resolve_evidence_at(evidence, c, &fallback);
         if (!call->callee_name) {
@@ -3934,8 +3947,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * pass_calls.c; the service fallbacks below still see the call. */
         bool php_vendor_call = cbm_pipeline_php_vendor_call(php_vendor, result, call) ||
                                (lsp && !lsp_target && cbm_pipeline_lsp_external_receiver(lsp));
-        bool rust_external = lsp && cbm_pipeline_rust_external_target(
-                                        lang, lsp->strategy, lsp->callee_qn, rc->project_name);
+        bool rust_external = cbm_pipeline_rust_call_external(
+            lang, lsp, rc->project_name, call->callee_name, imp_keys, imp_count);
         /* Typed Swift calls must not scan the global name bucket first. */
         const char *candidates[CBM_SZ_256];
         int count = 0;
@@ -3958,8 +3971,53 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             } else {
                 /* Python LEGB fallback first (MUST match pass_calls.c). */
                 res = cbm_pipeline_resolve_bound_call(
-                    rc->registry, call, module_qn, imp_keys, imp_vals, imp_count, lang,
-                    &result->imports, cbm_pipeline_caller_is_test(source_node, rel, lang));
+                    rc->registry, rc->main_gbuf, call, module_qn, imp_keys, imp_vals, imp_count,
+                    lang, &result->imports, cbm_pipeline_caller_is_test(source_node, rel, lang));
+            }
+        }
+        /* VB.NET member call with receiver-type evidence (the file
+         * result's vb_call_receivers side array, extract_calls.c): bind the
+         * declared owner, or refuse the weak name-only pick — a same-named
+         * method of an unrelated class or test double must not answer. MUST
+         * match pass_calls.c. The cross-language veto leaves the
+         * receiver-aware "vb_receiver_type" strategy standing: the name bucket
+         * holds every language, so the resolver keeps only candidates a
+         * VB.NET caller can call (cbm_lang_resolution_compatible, the veto's
+         * rule: a VB6 Widget.cls never answers `w.Refresh()`). */
+        if (lang == CBM_LANG_VISUALBASIC && vb_receiver_type) {
+            if (vb_receiver_type[0]) {
+                cbm_resolution_t typed = cbm_registry_resolve_vb_receiver(
+                    rc->registry, call->callee_name, vb_receiver_type, module_qn, imp_vals,
+                    imp_count, cbm_pipeline_caller_is_test(source_node, rel, lang));
+                if (typed.qualified_name) {
+                    res = typed;
+                } else if (cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                    res = (cbm_resolution_t){0};
+                }
+            } else {
+                /* "" marks a self-rooted call (Me.X() / MyClass.X() reduced
+                 * to the bare member, or a Me.F.M chain whose F the class
+                 * does not declare): the member belongs to the caller's own
+                 * class when it declares one (R2); a weak short-name pick
+                 * onto anything else is refused. MUST match pass_calls.c. */
+                bool self_bound = false;
+                char caller_class[CBM_SZ_256];
+                cbm_vb_caller_class(call->enclosing_func_qn, caller_class, sizeof(caller_class));
+                if (caller_class[0] && module_qn) {
+                    const char *leaf = strrchr(call->callee_name, '.');
+                    leaf = leaf ? leaf + SKIP_ONE : call->callee_name;
+                    char self_qn[CBM_SZ_512];
+                    snprintf(self_qn, sizeof(self_qn), "%s.%s.%s", module_qn, caller_class, leaf);
+                    const cbm_gbuf_node_t *self_node = cbm_gbuf_find_by_qn(rc->main_gbuf, self_qn);
+                    if (self_node) {
+                        res = (cbm_resolution_t){self_node->qualified_name, "vb_self_member", 0.90,
+                                                 1};
+                        self_bound = true;
+                    }
+                }
+                if (!self_bound && cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                    res = (cbm_resolution_t){0};
+                }
             }
         }
         /* `p->open(fd)`: the registry does not split a callee on the arrow.
@@ -3995,8 +4053,14 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * `...T...Run`), with no type evidence. The sequential resolver has no
          * such step, so for Go it produced parallel-only edges (par/seq CALLS
          * diverged), and the Go selector guard could not see them as the weak
-         * pick they are. SCIP precision of Go field_type_hint: 0.016. */
-        if (lang != CBM_LANG_GO) {
+         * pick they are. SCIP precision of Go field_type_hint: 0.016. Not for
+         * OCaml or F# either: `IO.flush` / `IO.Flush()` names a module or a
+         * type, never a typed receiver, and the hint matched that name in
+         * another file's QN (seq/par diverged on irmin and fantomas). Not for
+         * VB6: the same guess from a receiver variable's name, parallel-only
+         * edges again (#2564). */
+        if (lang != CBM_LANG_GO && lang != CBM_LANG_OCAML && lang != CBM_LANG_FSHARP &&
+            lang != CBM_LANG_VB6) {
             try_field_type_hint(rc, &res, call->callee_name, source_node->id);
         }
         /* Cross-language veto — the same predicate as pass_calls.c, applied
@@ -4060,6 +4124,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              !cbm_weak_member_unique_name_exempt(lang == CBM_LANG_PYTHON,
                                                  call->receiver_is_self_attribute,
                                                  call->callee_name, res.strategy)) ||
+            /* F# value receivers and the standard .NET members: MUST match the
+             * other resolver exactly. */
+            cbm_fsharp_suppress_dotnet_member(lang == CBM_LANG_FSHARP, call->callee_name,
+                                              res.strategy) ||
             cbm_suppress_weak_local_binding_call(suppress_weak_local_binding,
                                                  call->callee_is_locally_bound, res.strategy) ||
             cbm_js_binding_contradicts(rc->registry, lang, call, result, rc->main_gbuf, rel, &res,
@@ -4242,15 +4310,15 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * and for a bare C call; a C/C++ member call takes the Field its
          * object's type names. Mirrors the sequential twin (pass_calls.c). */
         if (target_node && source_node->id != target_node->id) {
-            cbm_field_call_policy_t field_policy = cbm_call_onto_field_policy(
-                lang, call->callee_name, target_node->label, target_node->file_path,
-                source_node->qualified_name, target_node->qualified_name);
+            cbm_field_call_policy_t field_policy = cbm_call_onto_field_policy_from(
+                lang, rel, call->callee_name, target_node->label, target_node->file_path,
+                source_node->qualified_name, target_node->qualified_name, res.strategy);
             if (field_policy == CBM_FIELD_CALL_DROP) {
                 continue;
             }
             if (field_policy == CBM_FIELD_CALL_AS_USAGE) {
                 cbm_pipeline_emit_field_call_usage(ws->local_edge_buf, source_node, target_node,
-                                                   call);
+                                                   call, vb_receiver_type);
                 continue;
             }
             if (field_policy == CBM_FIELD_CALL_BY_OWNER && !arrow_bound) {
@@ -4356,6 +4424,8 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                                  NULL);
     for (int u = 0; u < result->usages.count; u++) {
         CBMUsage *usage = &result->usages.items[u];
+        const char *vb_receiver = usage->vb_member ? usage->vb_member->receiver : NULL;
+        const char *vb_receiver_type = usage->vb_member ? usage->vb_member->receiver_type : NULL;
         if (!usage->ref_name) {
             continue;
         }
@@ -4396,7 +4466,8 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                 const cbm_gbuf_node_t *field =
                     only ? cbm_gbuf_find_by_qn(rc->main_gbuf, only) : NULL;
                 if (field && field->id != src->id &&
-                    !cbm_suppress_cross_language_ref(lang, field->file_path)) {
+                    (!cbm_suppress_cross_language_ref(lang, field->file_path) ||
+                     cbm_vb6_same_file_ref(lang, rel, field->file_path))) {
                     cbm_gbuf_insert_edge(ws->local_edge_buf, src->id, field->id, "USAGE",
                                          member_props);
                     ws->usages_resolved++;
@@ -4479,13 +4550,41 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             /* #1928: the registry fallback is a bare-name guess — never let it
              * bind a reference across a language boundary. Mirrors the
              * sequential twin (pass_usages.c). */
-            if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
+            if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path) &&
+                !cbm_vb6_same_file_ref(lang, rel, tgt->file_path)) {
                 continue;
             }
             /* #1942/#1962/#2666: a bare Go or C reference can never denote
              * a struct field; the member half of a selector may. */
             if (tgt && cbm_suppress_bare_field_ref(lang, usage->is_member_access, tgt->label)) {
                 continue;
+            }
+            /* VB member-access ref: a weak name-only pick onto a Field is a
+             * phantom (TZ member-access-resolution R1); the candidate the
+             * receiver owns is the binding instead (A2). MUST match
+             * pass_usages.c. */
+            if (lang == CBM_LANG_VISUALBASIC && usage->is_member_access && vb_receiver) {
+                char caller_class[CBM_SZ_256];
+                cbm_vb_caller_class(usage->enclosing_func_qn, caller_class, sizeof(caller_class));
+                cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
+                    rc->registry, rc->main_gbuf, usage->ref_name, vb_receiver, vb_receiver_type,
+                    caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
+                    cbm_pipeline_caller_is_test(src, rel, lang));
+                if (owned.qualified_name && owned.qualified_name[0]) {
+                    const cbm_gbuf_node_t *otgt =
+                        cbm_gbuf_find_by_qn(rc->main_gbuf, owned.qualified_name);
+                    if (otgt && otgt->id != src->id) {
+                        res = owned;
+                        tgt = otgt;
+                    }
+                }
+                if (tgt && cbm_vb_suppress_member_field_ref(
+                               true, tgt->label, res.strategy,
+                               cbm_vb_receiver_owns_candidate(
+                                   rc->registry, rc->main_gbuf, vb_receiver, vb_receiver_type,
+                                   tgt->qualified_name, caller_class[0] ? caller_class : NULL))) {
+                    continue;
+                }
             }
             /* A bare Go `init` names a local (cbm_go_suppress_bare_init_bind).
              * Mirrors the sequential twin (pass_usages.c). */
@@ -4515,6 +4614,16 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             /* a proven answer of the shared layer names its strategy
              * (site_bind.h). MUST match pass_usages.c. */
             cbm_pipeline_site_usage_props(uprops, sizeof(uprops), usage, CBM_SITE_PROVEN);
+        } else if (usage->is_member_access && vb_receiver) {
+            /* Evidence for member-access references (TZ member-access-
+             * resolution 3.3). MUST match pass_usages.c. */
+            char esc_ref[CBM_SZ_256];
+            char esc_recv[CBM_SZ_256];
+            cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);
+            cbm_json_escape(esc_recv, sizeof(esc_recv), vb_receiver);
+            snprintf(uprops, sizeof(uprops),
+                     "{\"callee\":\"%s\",\"member_access\":true,\"receiver\":\"%s\"}", esc_ref,
+                     esc_recv);
         } else {
             char esc_ref[CBM_SZ_256]; /* sliced source text: escape quotes/newlines */
             cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);
@@ -4573,7 +4682,9 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
         cbm_pipeline_lsp_field_index_build(&result->resolved_calls, &field_index);
     for (int r = 0; r < result->rw.count; r++) {
         CBMReadWrite *rw = &result->rw.items[r];
-        if (!rw->var_name) {
+        /* a VB6 local or parameter holds the name: no module member is meant
+         * (the sequential twin, pass_usages.c) */
+        if (!rw->var_name || rw->local_shadow) {
             continue;
         }
         const cbm_gbuf_node_t *src =
@@ -4604,7 +4715,8 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
                 const cbm_gbuf_node_t *field =
                     only ? cbm_gbuf_find_by_qn(rc->main_gbuf, only) : NULL;
                 if (field && field->id != src->id &&
-                    !cbm_suppress_cross_language_ref(lang, field->file_path)) {
+                    (!cbm_suppress_cross_language_ref(lang, field->file_path) ||
+                     cbm_vb6_same_file_ref(lang, rel, field->file_path))) {
                     cbm_gbuf_insert_edge(ws->local_edge_buf, src->id, field->id, member_edge, "{}");
                 }
             }
@@ -4624,13 +4736,41 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
         /* #1928: every resolution here is a bare-name registry guess — never
          * let it bind a read/write across a language boundary. Mirrors the
          * sequential twin (pass_usages.c). */
-        if (cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
+        if (cbm_suppress_cross_language_ref(lang, tgt->file_path) &&
+            !cbm_vb6_same_file_ref(lang, rel, tgt->file_path)) {
             continue;
         }
         /* #1942/#1962/#2666: a bare Go or C reference can never denote a
          * struct field; a selector-LHS write (`t.err = x`) may bind it. */
         if (cbm_suppress_bare_field_ref(lang, rw->is_member_access, tgt->label)) {
             continue;
+        }
+        /* VB member-access write/read: as the USAGE path (TZ
+         * member-access-resolution R1/A2). MUST match pass_usages.c. */
+        const char *rw_receiver = rw->vb_member ? rw->vb_member->receiver : NULL;
+        const char *rw_receiver_type = rw->vb_member ? rw->vb_member->receiver_type : NULL;
+        if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw_receiver) {
+            char caller_class[CBM_SZ_256];
+            cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));
+            cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
+                rc->registry, rc->main_gbuf, rw->var_name, rw_receiver, rw_receiver_type,
+                caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
+                cbm_pipeline_caller_is_test(src, rel, lang));
+            if (owned.qualified_name && owned.qualified_name[0]) {
+                const cbm_gbuf_node_t *otgt =
+                    cbm_gbuf_find_by_qn(rc->main_gbuf, owned.qualified_name);
+                if (otgt && otgt->id != src->id) {
+                    res = owned;
+                    tgt = otgt;
+                }
+            }
+            if (cbm_vb_suppress_member_field_ref(
+                    true, tgt->label, res.strategy,
+                    cbm_vb_receiver_owns_candidate(rc->registry, rc->main_gbuf, rw_receiver,
+                                                   rw_receiver_type, tgt->qualified_name,
+                                                   caller_class[0] ? caller_class : NULL))) {
+                continue;
+            }
         }
         /* A bare Go `init` names a local (cbm_go_suppress_bare_init_bind).
          * Mirrors the sequential twin (pass_usages.c). */
@@ -4802,10 +4942,25 @@ static int pp_call_reference_site_count(const CBMFileResult *result, CBMLanguage
     return count;
 }
 
-static int pp_qualified_lsp_site_count(const CBMFileResult *result) {
+/* A C/C++ constructor or destructor row stands for no call site: `Widget w(3);`
+ * is a declaration and a destructor call is implicit. Counted, such a row
+ * stands in for a real site like `w.draw()` that the file could not resolve on
+ * its own, and the cross-file run that would resolve it is skipped. The
+ * sequential route runs it for every file. */
+static bool pp_row_without_c_site(CBMLanguage lang, const CBMResolvedCall *resolved) {
+    return (lang == CBM_LANG_C || lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) &&
+           resolved->strategy &&
+           (strcmp(resolved->strategy, "lsp_constructor") == 0 ||
+            strcmp(resolved->strategy, "lsp_destructor") == 0);
+}
+
+static int pp_qualified_lsp_site_count(const CBMFileResult *result, CBMLanguage lang) {
     int count = 0;
     for (int i = 0; i < result->resolved_calls.count; i++) {
         const CBMResolvedCall *resolved = &result->resolved_calls.items[i];
+        if (pp_row_without_c_site(lang, resolved)) {
+            continue;
+        }
         if ((resolved->kind == CBM_RESOLVED_INVOCATION ||
              resolved->kind == CBM_RESOLVED_CALL_REFERENCE) &&
             resolved->caller_qn && resolved->callee_qn &&
@@ -4914,6 +5069,8 @@ static bool pp_has_unowned_c_member(const CBMFileResult *result, CBMLanguage lan
     return unowned;
 }
 
+enum { RESOLVE_PROGRESS_EVERY = 500 };
+
 static void resolve_worker(int worker_id, void *ctx_ptr) {
     resolve_ctx_t *rc = ctx_ptr;
     resolve_worker_state_t *ws = &rc->workers[worker_id];
@@ -4943,6 +5100,12 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         cbm_scale_tick(&rc->scale, file_idx);
         if (atomic_load_explicit(rc->cancelled, memory_order_relaxed)) {
             break;
+        }
+        int dispatched =
+            atomic_fetch_add_explicit(&rc->progress_files, 1, memory_order_relaxed) + 1;
+        if (dispatched % RESOLVE_PROGRESS_EVERY == 0) {
+            cbm_log_info("parallel.resolve.progress", "files_dispatched", itoa_log(dispatched),
+                         "files", itoa_log(rc->file_count));
         }
 
         uint64_t _loop_t0 = extract_now_ns();
@@ -5002,7 +5165,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
             (lang == CBM_LANG_RUST && rc->rust_manifest && rc->rust_manifest->member_count > 0);
         int call_reference_sites = pp_call_reference_site_count(result, lang);
         int semantic_sites = result->calls.count + call_reference_sites;
-        int qualified_lsp_sites = pp_qualified_lsp_site_count(result);
+        int qualified_lsp_sites = pp_qualified_lsp_site_count(result, lang);
         bool pending_lsp_site = pp_has_pending_lsp_site(result);
         bool unowned_c_member = pp_has_unowned_c_member(result, lang, rel);
         bool cross_lsp_eligible =
@@ -5057,6 +5220,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
          * strategy chain, repeats are O(1). On K8s this targets the
          * 98.7% hot spot in resolve_file_calls (881 of 893s CPU). */
         cbm_registry_resolve_cache_begin(result->calls.count + result->usages.count + 64);
+        cbm_registry_caller_file_begin(rc->main_gbuf, rel);
 
         char *module_qn =
             cbm_pipeline_fqn_module_dir(rc->project_name, rel, pp_module_is_dir(lang));
@@ -5236,6 +5400,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         cbm_registry_reach_cache_end();
         cbm_registry_import_map_cache_end();
         cbm_registry_resolve_cache_end();
+        cbm_registry_caller_file_end();
         cbm_registry_project_names_end();
 
         free(module_qn);
@@ -5344,6 +5509,7 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
         .lsp_failures = lsp_failures,
     };
     atomic_init(&rc.next_file_idx, 0);
+    atomic_init(&rc.progress_files, 0);
     atomic_init(&rc.lsp_cross_processed, 0);
     atomic_init(&rc.lsp_cross_skipped_no_source, 0);
     /* F4 lazy shared Rust registry: mutex up before workers spawn. */

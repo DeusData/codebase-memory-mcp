@@ -522,6 +522,12 @@ static const char *const gn_write_nodes[] = {"assignment_statement", NULL};
 static const char *const objectscript_binding_nodes[] = {"argument", "tag_parameter", NULL};
 static const char *const objectscript_write_nodes[] = {"set_argument", NULL};
 static const char *const st_binding_nodes[] = {"variable_declaration", NULL};
+/* VB6: a Const, an Enum member and a designer line (a control's `Begin`
+ * block, a property line) declare the name they carry; it is no reference to
+ * that declaration. Their `value` and `initializer` stay reads (`Dark = Light
+ * + 1` uses Light), and so does their `type` (#2564). */
+static const char *const vb6_binding_nodes[] = {"const_declarator", "enum_member",
+                                                "frm_begin_block", "frm_property_statement", NULL};
 
 /* Parallel to lang_specs: occurrence semantics evolve without adding fields to
  * the positional CBMLangSpec initializer used by every language. */
@@ -577,6 +583,7 @@ static const CBMOccurrenceSpec occurrence_specs[CBM_LANG_COUNT] = {
      * the whole POU, so parameter-like whole-scope binding is the ST semantics.
      * The `type` field and (see is_binding_occurrence) `initial_value` stay reads. */
     [CBM_LANG_ST] = {st_binding_nodes, NULL, CBM_OCCURRENCE_STANDARD, false},
+    [CBM_LANG_VB6] = {vb6_binding_nodes, NULL, CBM_OCCURRENCE_STANDARD, false},
 };
 
 static bool text_equals(CBMExtractCtx *ctx, TSNode node, const char *expected) {
@@ -1918,6 +1925,12 @@ static TSNode call_reference_candidate_site(CBMExtractCtx *ctx, TSNode node, con
 
 static char *reference_name(CBMExtractCtx *ctx, TSNode node) {
     char *name = cbm_node_text(ctx->arena, node, ctx->source);
+    if (name && ctx->language == CBM_LANG_VB6) {
+        /* A type character is no part of a VB6 name: `gPath$` reads gPath,
+         * the name its definition carries (cbm_vb6_strip_type_suffix). */
+        cbm_vb6_strip_type_suffix(name);
+        return name;
+    }
     if (!name || ctx->language != CBM_LANG_MAKEFILE ||
         strcmp(ts_node_type(node), "variable_reference") != 0) {
         return name;
@@ -1939,6 +1952,7 @@ static bool lexical_identifier_case_insensitive(CBMLanguage language) {
     case CBM_LANG_PASCAL:
     case CBM_LANG_COBOL:
     case CBM_LANG_VHDL:
+    case CBM_LANG_VB6:
         return true;
     default:
         return false;
@@ -3674,6 +3688,47 @@ static void dart_finalize_call_bindings(CBMExtractCtx *ctx, WalkState *state) {
     }
 }
 
+/* VB6: whether a local or a parameter of the enclosing procedure binds `name`
+ * at `position` (a module-level declaration does not). */
+static bool vb6_locally_bound(CBMExtractCtx *ctx, WalkState *state, const char *name,
+                              uint32_t position) {
+    const char *key = lexical_binding_key(ctx, state, name);
+    if (!key) {
+        return false;
+    }
+    const CBMLexicalScope *scope =
+        lexical_binding_scope_at(state, lexical_scope_at(state, position), key, position, false);
+    return scope && scope->kind != CBM_LEXICAL_SCOPE_MODULE;
+}
+
+/* VB6: a bare call whose name a local or a parameter binds (`Dim DayState()
+ * As Long` ... `DayState(1)`) indexes or reads that local and calls nothing
+ * (CBMCall.callee_is_locally_bound). A write to such a name (`Dim FontName`
+ * ... `FontName = x`) writes the local, never a module member
+ * (CBMReadWrite.local_shadow). A procedure's own name on the left of its body
+ * (`Load = x` in Function Load) is its return value: no local binds it, so
+ * that write is left as it was. When binding tracking failed nothing is
+ * flagged: the resolver then answers as before. */
+static void vb6_flag_local_bindings(CBMExtractCtx *ctx, WalkState *state) {
+    if (ctx->language != CBM_LANG_VB6 || state->lexical_binding_tracking_failed) {
+        return;
+    }
+    for (int i = state->call_start_index; i < ctx->result->calls.count; i++) {
+        CBMCall *call = &ctx->result->calls.items[i];
+        const char *name = call->callee_name;
+        if (name && name[0] && !strchr(name, '.') && call->site_end_byte != 0) {
+            call->callee_is_locally_bound =
+                vb6_locally_bound(ctx, state, name, call->site_start_byte);
+        }
+    }
+    for (int i = 0; i < ctx->result->rw.count; i++) {
+        CBMReadWrite *rw = &ctx->result->rw.items[i];
+        if (rw->var_name && rw->var_name[0] && !rw->is_member_access && rw->site_start_byte != 0) {
+            rw->local_shadow = vb6_locally_bound(ctx, state, rw->var_name, rw->site_start_byte);
+        }
+    }
+}
+
 void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     if (!ctx || !state) {
         return;
@@ -3709,6 +3764,7 @@ void cbm_finalize_lexical_usages(CBMExtractCtx *ctx, WalkState *state) {
     }
 
     dart_finalize_call_bindings(ctx, state);
+    vb6_flag_local_bindings(ctx, state);
 
     /* Allocation failure must never widen textual fallback. Exact semantic
      * occurrence proof still runs first, but every unproven value fails closed
@@ -3996,6 +4052,11 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     }
 
     char *name = reference_name(ctx, node);
+    /* VB keyword-escaped reference (`[Errors].FILE_NOT_FOUND`): the brackets
+     * are lexical, the declared name is the bare word (review #3402). */
+    if (name && ctx->language == CBM_LANG_VISUALBASIC) {
+        cbm_vb_strip_escape_brackets(name);
+    }
     if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
         CBMUsage usage = {0};
         usage.ref_name = name;
@@ -4007,6 +4068,38 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
          * the identifier of a `.x`, `?.x` or `..x` selector. */
         usage.is_member_access = strcmp(ts_node_type(node), "field_identifier") == 0 ||
                                  is_dart_member_half(ctx, state, node);
+        /* VB.NET: the member half of a member_access_expression
+         * (`x.Count`, `list.Add`) — with the receiver's source text, so the
+         * resolve passes can keep qualified references (`RMHomeConst.ADD`)
+         * and self receivers while refusing the weak short-name Field bind
+         * (TZ member-access-resolution R1/R2). The receiver's declared type
+         * goes along when the file states it (review #3402: `npu.ChildDevices`
+         * with `Dim npu As X` binds X's field). */
+        if (ctx->language == CBM_LANG_VISUALBASIC && !usage.is_member_access) {
+            TSNode parent = ts_node_parent(node);
+            if (!ts_node_is_null(parent) &&
+                strcmp(ts_node_type(parent), "member_access_expression") == 0) {
+                TSNode member = ts_node_child_by_field_name(parent, TS_FIELD("member"));
+                if (!ts_node_is_null(member) && ts_node_eq(member, node)) {
+                    usage.is_member_access = true;
+                    /* One arena pair per member access keeps CBMUsage at
+                     * main's packing (review #3402). */
+                    CBMVbMemberRef *vb = cbm_arena_alloc(ctx->arena, sizeof(*vb));
+                    if (vb) {
+                        vb->receiver = NULL;
+                        vb->receiver_type = NULL;
+                        TSNode object = ts_node_child_by_field_name(parent, TS_FIELD("object"));
+                        if (!ts_node_is_null(object)) {
+                            char *recv = cbm_node_text(ctx->arena, object, ctx->source);
+                            cbm_vb_strip_escape_brackets(recv);
+                            vb->receiver = recv;
+                        }
+                        vb->receiver_type = cbm_vb_access_receiver_type(ctx, parent, true);
+                        usage.vb_member = vb;
+                    }
+                }
+            }
+        }
         stamp_usage_site(ctx, &usage, node, name, state);
         cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
     }

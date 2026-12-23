@@ -2954,7 +2954,10 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     for (int si = 0; si < PL_SEQ_PASSES && rc == 0; si++) {
         cbm_clock_gettime(CLOCK_MONOTONIC, t);
         int pr = seq_passes[si].fn(ctx, files, file_count);
-        if (pr == CBM_PIPELINE_ABORT_PRESERVE_DB || atomic_load(&ctx->test_declarations_failed)) {
+        if (pr == CBM_PIPELINE_ABORT_OVER_BUDGET) {
+            rc = pr;
+        } else if (pr == CBM_PIPELINE_ABORT_PRESERVE_DB ||
+                   atomic_load(&ctx->test_declarations_failed)) {
             rc = CBM_PIPELINE_ABORT_PRESERVE_DB;
         } else if (pr != 0 && !seq_passes[si].ignore_err) {
             rc = pr;
@@ -3125,6 +3128,7 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     int def_count = 0;
     CBMLSPDef *all_defs = NULL;
     int *def_starts = NULL;
+    CBMModuleDefIndex *module_def_index = NULL;
     /* The collected defs own their strings in this arena (results may be on
      * disk by now); the per-language cross registries share it. */
     CBMArena cross_lsp_arena;
@@ -3139,6 +3143,10 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
                                                      file_count, ctx->project_name, def_modules,
                                                      &def_count, def_starts, &packages)
                        : NULL;
+    }
+    if (def_count == CBM_PXC_DEFS_OVER_BUDGET) {
+        rc = CBM_PIPELINE_ABORT_OVER_BUDGET;
+        goto cross_lsp_cleanup;
     }
     if (def_count < 0) {
         atomic_store(&ctx->test_declarations_failed, 1);
@@ -3161,7 +3169,6 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         }
     }
     CBM_PROF_END_N("lsp_cross_prepare", "2_surface_rows", t_surfaces, file_count);
-    free(def_starts);
     /* Build inverted index: module_qn → defs. The fused resolve_worker
      * uses this to filter the global all_defs[] down to just the defs
      * each file actually needs (own_module + imported modules) — the
@@ -3169,8 +3176,7 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * cost from O(all_defs) to O(relevant_defs), typically 50-100×
      * smaller per file. */
     CBM_PROF_START(t_module_index);
-    CBMModuleDefIndex *module_def_index =
-        all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
+    module_def_index = all_defs ? cbm_pxc_build_module_def_index(all_defs, def_count) : NULL;
     CBM_PROF_END_N("lsp_cross_prepare", "3_module_def_index", t_module_index, def_count);
     /* Tier 2 full: pre-build each engine's shared cross-LSP registry (the
      * engine table, pass_lsp_cross.c). Built ONCE here; shared READ-ONLY
@@ -3212,12 +3218,19 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     rc = cbm_parallel_resolve(ctx, files, file_count, cache, &shared_ids, worker_count, all_defs,
                               def_count, def_modules, module_def_index, &cross_registries);
     cbm_doclinks_end(ctx);
-    cbm_pipeline_site_scope_free(ctx->site_scope);
-    ctx->site_scope = NULL;
     cbm_log_info("pass.timing", "pass", "parallel_resolve", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
     pipeline_phase_mark("parallel_resolve");
     log_result_arenas("post_resolve", cache, file_count);
+cross_lsp_cleanup:
+    /* Freed here, not after the resolve: the over-budget jump above skips the
+     * resolve, and the scope is built before that jump. */
+    cbm_pipeline_site_scope_free(ctx->site_scope);
+    ctx->site_scope = NULL;
+    if (rc == CBM_PIPELINE_ABORT_OVER_BUDGET) {
+        cbm_log_error("mem.budget.exceeded", "phase", "lsp_cross_prepare", "action", "fail_whole");
+    }
+    free(def_starts);
     cbm_pxc_free_module_def_index(module_def_index);
     cbm_arena_destroy(&cross_lsp_arena); /* releases all per-lang registries */
     free(all_defs);
@@ -3228,12 +3241,14 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         free(def_modules);
     }
     cbm_pipeline_sync_next_id(p->gbuf, &shared_ids);
-    /* Issue #2945 fix: run FastAPI Depends() pass on the parallel pipeline path too */
-    ctx->result_cache = cache;
-    cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
-    ctx->result_cache = NULL;
-    cbm_pipeline_extract_infra_routes(ctx, p->gbuf, files, cache, file_count);
-    cbm_pipeline_process_infra_bindings(ctx, p->gbuf, files, cache, file_count);
+    if (rc == 0) {
+        /* Issue #2945 fix: run FastAPI Depends() pass on the parallel pipeline path too */
+        ctx->result_cache = cache;
+        cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
+        ctx->result_cache = NULL;
+        cbm_pipeline_extract_infra_routes(ctx, p->gbuf, files, cache, file_count);
+        cbm_pipeline_process_infra_bindings(ctx, p->gbuf, files, cache, file_count);
+    }
     for (int i = 0; i < file_count; i++) {
         if (cache[i]) {
             cbm_free_result(cache[i]);

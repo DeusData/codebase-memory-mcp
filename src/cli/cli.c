@@ -2943,10 +2943,32 @@ static char *cbm_json_mcp_render_command_value(const char *binary_path,
     return json;
 }
 
-static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config_path,
-                                     const char *const *object_path, size_t path_len,
-                                     cbm_json_mcp_schema_t schema, const char *entry_name,
-                                     const char *argument) {
+/* What a path chooser decided for one snapshot. */
+typedef enum {
+    /* Upsert on the (possibly redirected) path as usual. */
+    CBM_JSON_MCP_PATH_WRITE = 0,
+    /* As usual, but an exact entry already naming this binary stays exactly
+     * as written there instead of being rewritten in our canonical form. */
+    CBM_JSON_MCP_PATH_KEEP_CURRENT,
+    /* Another entry is the one the client uses: where the upsert would refuse
+     * a foreign entry, write nothing and succeed. */
+    CBM_JSON_MCP_PATH_YIELD,
+} cbm_json_mcp_path_choice_t;
+
+/* For a client whose MCP envelope depends on what the config already holds:
+ * called once with the snapshot the upsert reads (never for a missing file),
+ * it may redirect the entry to another object path. The upsert then runs on
+ * that same snapshot, so the choice and the write see one document. */
+typedef cbm_json_mcp_path_choice_t (*cbm_json_mcp_path_chooser_t)(
+    const char *document, size_t document_length, const char *binary_path,
+    const char *const **object_path_io, size_t *path_len_io, void *context);
+
+static int cbm_upsert_json_named_mcp_chosen(const char *binary_path, const char *config_path,
+                                            const char *const *object_path, size_t path_len,
+                                            cbm_json_mcp_schema_t schema, const char *entry_name,
+                                            const char *argument,
+                                            cbm_json_mcp_path_chooser_t choose_path,
+                                            void *choose_context) {
     if (!binary_path || !config_path || !object_path || !entry_name || !entry_name[0]) {
         return CLI_ERR;
     }
@@ -2956,11 +2978,21 @@ static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config
     if (read_result < 0) {
         return CLI_ERR;
     }
+    cbm_json_mcp_path_choice_t path_choice = CBM_JSON_MCP_PATH_WRITE;
+    if (read_result == 0 && choose_path) {
+        path_choice = choose_path(document, document_length, binary_path, &object_path, &path_len,
+                                  choose_context);
+    }
     if (read_result == 0) {
         char *command = NULL;
         int ownership = cbm_json_mcp_snapshot_ownership(
             document, document_length, object_path, path_len, schema, entry_name, argument,
             binary_path, g_previous_managed_mcp_command, &command);
+        bool current_exact = path_choice == CBM_JSON_MCP_PATH_KEEP_CURRENT &&
+                             ownership == CBM_JSON_LIKE_OBJECT_MATCH && command &&
+                             cbm_json_mcp_paths_equal(command, binary_path);
+        bool yield =
+            path_choice == CBM_JSON_MCP_PATH_YIELD && ownership == CBM_JSON_LIKE_OBJECT_MISMATCH;
         /* An entry that already says what we would say, but carries extra keys
          * the client added, is ALREADY SATISFIED. Return success without
          * touching the file.
@@ -2976,14 +3008,17 @@ static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config
          * UI hit `op=mcp_install` failure. Confirmed on Linux and Windows with
          * two independent configs. Merging our fields into an annotated entry
          * while preserving the rest is the fuller fix and is tracked there;
-         * this makes the common case work without risking anyone's config. */
-        if (ownership == CBM_JSON_LIKE_OBJECT_MATCH_WITH_EXTRAS) {
+         * this makes the common case work without risking anyone's config.
+         * An exact entry already naming this binary is satisfied the same way
+         * when the chooser asked to keep it as written (its layout, comments),
+         * and so is a foreign entry when the chooser yielded to another one. */
+        if (ownership == CBM_JSON_LIKE_OBJECT_MATCH_WITH_EXTRAS || current_exact || yield) {
             /* Owned via the PREVIOUS managed binary during a relocating
              * update: the annotated entry still names the old location, and a
              * wholesale rewrite would drop the client's keys — repair only the
              * command member (#1630's deferred field-merge). An entry already
              * naming the current binary needs nothing. */
-            bool via_previous = command && g_previous_managed_mcp_command &&
+            bool via_previous = !yield && command && g_previous_managed_mcp_command &&
                                 strcmp(command, g_previous_managed_mcp_command) == 0 &&
                                 strcmp(command, binary_path) != 0;
             if (!via_previous) {
@@ -3047,6 +3082,14 @@ static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config
     return edit_result == 0 ? CLI_OK : CLI_ERR;
 }
 
+static int cbm_upsert_json_named_mcp(const char *binary_path, const char *config_path,
+                                     const char *const *object_path, size_t path_len,
+                                     cbm_json_mcp_schema_t schema, const char *entry_name,
+                                     const char *argument) {
+    return cbm_upsert_json_named_mcp_chosen(binary_path, config_path, object_path, path_len, schema,
+                                            entry_name, argument, NULL, NULL);
+}
+
 static int cbm_upsert_json_mcp(const char *binary_path, const char *config_path,
                                const char *const *object_path, size_t path_len,
                                cbm_json_mcp_schema_t schema) {
@@ -3054,10 +3097,13 @@ static int cbm_upsert_json_mcp(const char *binary_path, const char *config_path,
                                      CBM_DEFAULT_MCP_SERVER_NAME, NULL);
 }
 
-static int cbm_remove_json_named_mcp(const char *config_path, const char *const *object_path,
-                                     size_t path_len, cbm_json_mcp_schema_t schema,
-                                     const char *entry_name, const char *argument,
-                                     const char *expected_binary) {
+/* include_stale also removes our exact shape whose command is a conclusively
+ * missing Windows path (CBM_JSON_MCP_OWNERSHIP_STALE): the entry upsert would
+ * repair in place. Only a caller whose live copy sits elsewhere asks for it. */
+static int cbm_remove_json_named_mcp_ex(const char *config_path, const char *const *object_path,
+                                        size_t path_len, cbm_json_mcp_schema_t schema,
+                                        const char *entry_name, const char *argument,
+                                        const char *expected_binary, bool include_stale) {
     if (!config_path || !object_path || !entry_name || !entry_name[0]) {
         return CLI_ERR;
     }
@@ -3075,12 +3121,13 @@ static int cbm_remove_json_named_mcp(const char *config_path, const char *const 
     int ownership =
         cbm_json_mcp_snapshot_ownership(document, document_length, object_path, path_len, schema,
                                         entry_name, argument, expected_binary, NULL, NULL);
+    bool remove_stale = include_stale && ownership == CBM_JSON_MCP_OWNERSHIP_STALE;
     if (ownership == CBM_JSON_LIKE_OBJECT_MISSING || ownership == CBM_JSON_LIKE_OBJECT_MISMATCH ||
-        ownership == CBM_JSON_MCP_OWNERSHIP_STALE) {
+        (ownership == CBM_JSON_MCP_OWNERSHIP_STALE && !remove_stale)) {
         free(document);
         return CLI_OK;
     }
-    if (ownership != CBM_JSON_LIKE_OBJECT_MATCH) {
+    if (ownership != CBM_JSON_LIKE_OBJECT_MATCH && !remove_stale) {
         free(document);
         return CLI_ERR;
     }
@@ -3088,6 +3135,14 @@ static int cbm_remove_json_named_mcp(const char *config_path, const char *const 
         config_path, object_path, path_len, entry_name, document, document_length);
     free(document);
     return edit_result == 0 ? CLI_OK : CLI_ERR;
+}
+
+static int cbm_remove_json_named_mcp(const char *config_path, const char *const *object_path,
+                                     size_t path_len, cbm_json_mcp_schema_t schema,
+                                     const char *entry_name, const char *argument,
+                                     const char *expected_binary) {
+    return cbm_remove_json_named_mcp_ex(config_path, object_path, path_len, schema, entry_name,
+                                        argument, expected_binary, false);
 }
 
 static int cbm_remove_json_mcp(const char *config_path, const char *const *object_path,
@@ -4570,12 +4625,13 @@ int cbm_remove_instructions(const char *path) {
 #define CODEX_MCP_BEGIN "# >>> codebase-memory-mcp MCP >>>"
 #define CODEX_MCP_END "# <<< codebase-memory-mcp MCP <<<"
 
-/* Remove the unmarked section emitted by releases before managed TOML blocks.
- * Managed configurations are left to config_toml_edit so marker validation
- * remains fail-closed. */
+/* Remove the unmarked section emitted by releases before managed TOML blocks,
+ * with the tool-approval tables Codex wrote below it (#2873). Managed
+ * configurations are left to config_toml_edit so marker validation remains
+ * fail-closed. */
 static int cbm_remove_codex_legacy_mcp(const char *config_path) {
-    return cbm_toml_remove_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN,
-                                        CODEX_MCP_END);
+    return cbm_toml_adopt_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN, CODEX_MCP_END,
+                                       0);
 }
 
 int cbm_upsert_codex_mcp(const char *binary_path, const char *config_path) {
@@ -4611,7 +4667,8 @@ int cbm_upsert_codex_mcp(const char *binary_path, const char *config_path) {
                                              "\"CBM_RUNTIME_DIR\"]\n",
                            escaped);
     if (written < 0 || (size_t)written >= sizeof(block) ||
-        cbm_remove_codex_legacy_mcp(config_path) != 0) {
+        cbm_toml_adopt_legacy_table(config_path, CODEX_CMM_TABLE, CODEX_MCP_BEGIN, CODEX_MCP_END,
+                                    1) != 0) {
         return CLI_ERR;
     }
     return cbm_toml_upsert_managed_block(config_path, CODEX_MCP_BEGIN, CODEX_MCP_END, block) == 0
@@ -4789,19 +4846,135 @@ int cbm_remove_codex_hooks(const char *config_path) {
 
 /* ── OpenCode MCP config (JSON with "mcp" key) ───────────────── */
 
+/* OpenCode reads a server from the top-level `mcp.<name>` every release
+ * understands and from `mcp.servers.<name>`, which newer releases prefer and
+ * which wins when both name the same server. Releases before 1.18.24 reject a
+ * whole config that contains `mcp.servers`, so we never introduce it. An entry
+ * of ours already under `mcp.servers` (the stale entry #3307 reports) is the
+ * one we manage there; the user's own entry there is the live one, so a
+ * top-level entry we would refuse is left alone; in every other case install
+ * is the plain top-level upsert. */
+static const char *const cbm_opencode_mcp_top_path[] = {"mcp"};
+static const char *const cbm_opencode_mcp_servers_path[] = {"mcp", "servers"};
+static const char *const cbm_opencode_mcp_servers_entry_path[] = {"mcp", "servers",
+                                                                  CBM_DEFAULT_MCP_SERVER_NAME};
+
+typedef struct {
+    bool servers;           /* our entry was found, and handled, under mcp.servers */
+    bool kept_user_servers; /* the user's own mcp.servers entry is the live one */
+} cbm_opencode_mcp_choice_t;
+
+static bool cbm_opencode_mcp_owned(int ownership) {
+    return ownership == CBM_JSON_LIKE_OBJECT_MATCH ||
+           ownership == CBM_JSON_LIKE_OBJECT_MATCH_WITH_EXTRAS ||
+           ownership == CBM_JSON_MCP_OWNERSHIP_STALE ||
+           ownership == CBM_JSON_MCP_OWNERSHIP_EXTRAS_STALE;
+}
+
+static cbm_json_mcp_path_choice_t cbm_opencode_mcp_choose_path(const char *document,
+                                                               size_t document_length,
+                                                               const char *binary_path,
+                                                               const char *const **object_path_io,
+                                                               size_t *path_len_io, void *context) {
+    cbm_opencode_mcp_choice_t *choice = context;
+    /* Ours: exact (this binary, the bare name, or the binary an update
+     * replaces), annotated, or command-stale by the #1630 classification. */
+    int in_servers = cbm_json_mcp_snapshot_ownership(
+        document, document_length, cbm_opencode_mcp_servers_path, 2U, CBM_JSON_MCP_LOCAL_ARRAY,
+        CBM_DEFAULT_MCP_SERVER_NAME, NULL, binary_path, g_previous_managed_mcp_command, NULL);
+    if (cbm_opencode_mcp_owned(in_servers)) {
+        *object_path_io = cbm_opencode_mcp_servers_path;
+        *path_len_io = 2U;
+        choice->servers = true;
+        return CBM_JSON_MCP_PATH_KEEP_CURRENT;
+    }
+    /* Any other object under our name in mcp.servers is the user's own entry
+     * (a wrapper script, for example), and it is the one OpenCode runs, so the
+     * top level has no effect: a top-level entry the upsert would refuse is
+     * left alone instead of failing the install. No entry under our name, or
+     * a `servers` or `mcp` that is not an object, keeps the plain top-level
+     * upsert, refusals included. */
+    if (cbm_json_like_object_at_path(document, document_length, cbm_opencode_mcp_servers_entry_path,
+                                     3U) != CBM_JSON_LIKE_OBJECT_MATCH) {
+        return CBM_JSON_MCP_PATH_WRITE;
+    }
+    choice->kept_user_servers = true;
+    int top = cbm_json_mcp_snapshot_ownership(
+        document, document_length, cbm_opencode_mcp_top_path, 1U, CBM_JSON_MCP_LOCAL_ARRAY,
+        CBM_DEFAULT_MCP_SERVER_NAME, NULL, binary_path, g_previous_managed_mcp_command, NULL);
+    return top == CBM_JSON_LIKE_OBJECT_MISMATCH ? CBM_JSON_MCP_PATH_YIELD : CBM_JSON_MCP_PATH_WRITE;
+}
+
 int cbm_upsert_opencode_mcp(const char *binary_path, const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_upsert_json_mcp(binary_path, config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY);
+    cbm_opencode_mcp_choice_t choice = {.servers = false, .kept_user_servers = false};
+    int result = cbm_upsert_json_named_mcp_chosen(
+        binary_path, config_path, cbm_opencode_mcp_top_path, 1U, CBM_JSON_MCP_LOCAL_ARRAY,
+        CBM_DEFAULT_MCP_SERVER_NAME, NULL, cbm_opencode_mcp_choose_path, &choice);
+    if (result == CLI_OK && choice.kept_user_servers) {
+        /* It may also be a stale entry whose old path we cannot recognise as
+         * ours, so success must not be silent about which entry is live. */
+        (void)fprintf(stderr, "  note: OpenCode uses the mcp.servers entry for codebase-memory-mcp "
+                              "that is already in this config. It was left as it is; check its "
+                              "command if the server does not start.\n");
+    }
+    if (result != CLI_OK || !choice.servers) {
+        return result;
+    }
+    /* The live entry is the one under mcp.servers, so our own top-level copy
+     * is a shadowed duplicate. Remove it only while it is an exact copy (this
+     * binary, the bare name, the binary an update replaces, or that shape
+     * naming a dead Windows path); a foreign, annotated or disabled entry is
+     * never touched, and a failed removal never fails the activation. */
+    (void)cbm_remove_json_named_mcp_ex(config_path, cbm_opencode_mcp_top_path, 1U,
+                                       CBM_JSON_MCP_LOCAL_ARRAY, CBM_DEFAULT_MCP_SERVER_NAME, NULL,
+                                       binary_path, true);
+    if (g_previous_managed_mcp_command && g_previous_managed_mcp_command[0] &&
+        strcmp(g_previous_managed_mcp_command, binary_path) != 0) {
+        (void)cbm_remove_json_named_mcp_ex(config_path, cbm_opencode_mcp_top_path, 1U,
+                                           CBM_JSON_MCP_LOCAL_ARRAY, CBM_DEFAULT_MCP_SERVER_NAME,
+                                           NULL, g_previous_managed_mcp_command, true);
+    }
+    return CLI_OK;
+}
+
+#ifdef CBM_CLI_ENABLE_TEST_API
+int cbm_upsert_opencode_mcp_with_previous_for_testing(const char *binary_path,
+                                                      const char *previous_binary_path,
+                                                      const char *config_path) {
+    const char *saved = g_previous_managed_mcp_command;
+    g_previous_managed_mcp_command = previous_binary_path;
+    int result = cbm_upsert_opencode_mcp(binary_path, config_path);
+    g_previous_managed_mcp_command = saved;
+    return result;
+}
+
+/* The top-level-only upsert, exactly as cbm_upsert_opencode_mcp was before
+ * #3307: the oracle the envelope tests compare byte for byte against. */
+int cbm_upsert_opencode_mcp_top_level_only_for_testing(const char *binary_path,
+                                                       const char *config_path) {
+    return cbm_upsert_json_mcp(binary_path, config_path, cbm_opencode_mcp_top_path, 1U,
+                               CBM_JSON_MCP_LOCAL_ARRAY);
+}
+#endif
+
+/* Uninstall removes our exact copy from both places. An annotated entry of
+ * ours is kept and reported (CLI_ERR) wherever it sits: under mcp.servers too,
+ * where nothing used to be removed and the result was 0, by the same rule the
+ * top-level entry has always followed. */
+static int cbm_remove_opencode_mcp_both(const char *config_path, const char *binary_path) {
+    int servers = cbm_remove_json_mcp(config_path, cbm_opencode_mcp_servers_path, 2U,
+                                      CBM_JSON_MCP_LOCAL_ARRAY, binary_path);
+    int top = cbm_remove_json_mcp(config_path, cbm_opencode_mcp_top_path, 1U,
+                                  CBM_JSON_MCP_LOCAL_ARRAY, binary_path);
+    return servers == CLI_OK && top == CLI_OK ? CLI_OK : CLI_ERR;
 }
 
 int cbm_remove_opencode_mcp(const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_remove_json_mcp(config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY, NULL);
+    return cbm_remove_opencode_mcp_both(config_path, NULL);
 }
 
 int cbm_remove_opencode_mcp_owned(const char *binary_path, const char *config_path) {
-    static const char *const path[] = {"mcp"};
-    return cbm_remove_json_mcp(config_path, path, 1U, CBM_JSON_MCP_LOCAL_ARRAY, binary_path);
+    return cbm_remove_opencode_mcp_both(config_path, binary_path);
 }
 
 static int cbm_upsert_kilo_mcp(const char *binary_path, const char *config_path) {
@@ -8207,14 +8380,18 @@ cbm_config_t *cbm_config_open(const char *cache_dir) {
         return NULL;
     }
 
-    char dbpath[CLI_BUF_1K];
-    snprintf(dbpath, sizeof(dbpath), "%s/" CBM_CONFIG_DB_FILENAME, cache_dir);
+    char dbpath[4096];
+    int dbpath_length = snprintf(dbpath, sizeof(dbpath), "%s/" CBM_CONFIG_DB_FILENAME, cache_dir);
+    if (dbpath_length < 0 || (size_t)dbpath_length >= sizeof(dbpath)) {
+        return NULL;
+    }
 
     /* Ensure directory exists */
     mkdirp(cache_dir, DIR_PERMS);
 
     sqlite3 *db = NULL;
-    if (sqlite3_open(dbpath, &db) != SQLITE_OK) {
+    if (cbm_runtime_settings_open_db(dbpath, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) !=
+        SQLITE_OK) {
         if (db) {
             sqlite3_close(db);
         }
@@ -12587,6 +12764,11 @@ typedef struct {
     const char *bin_target;
     const char *config_binary;
     const char *bin_dir;
+    /* #3337: the resolved forms of bin_dir and bin_target. Only directory
+     * creation and the activation transaction use them; every config, the
+     * PATH line and every message keep the logical path above. */
+    const char *stage_dir;
+    const char *stage_target;
     const char *home;
     const char *shell_rc;
     const char *prepared_candidate;
@@ -12607,8 +12789,8 @@ typedef struct {
 
 static int cli_install_activate(void *opaque) {
     cli_install_activation_t *activation = opaque;
-    if (!activation || !activation->bin_target || !activation->bin_dir || !activation->home ||
-        !activation->shell_rc) {
+    if (!activation || !activation->bin_target || !activation->bin_dir || !activation->stage_dir ||
+        !activation->stage_target || !activation->home || !activation->shell_rc) {
         return CLI_TRUE;
     }
     const char *config_binary =
@@ -12622,13 +12804,13 @@ static int cli_install_activate(void *opaque) {
         }
     }
     if (!activation->dry_run && !activation->binary_transaction && activation->prepared_candidate) {
-        if (!cbm_mkdir_p(activation->bin_dir, CLI_OCTAL_PERM)) {
+        if (!cbm_mkdir_p(activation->stage_dir, CLI_OCTAL_PERM)) {
             (void)fprintf(stderr, "error: cannot create install directory %s\n",
                           activation->bin_dir);
             return CLI_TRUE;
         }
         cbm_activation_transaction_status_t stage_status = cbm_activation_transaction_stage_file(
-            activation->bin_target, activation->prepared_candidate,
+            activation->stage_target, activation->prepared_candidate,
             &activation->binary_transaction);
         cli_binary_validator_t restaged_validator = {{0}};
         if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !activation->binary_transaction ||
@@ -12735,6 +12917,70 @@ static int cli_install_activate(void *opaque) {
     return CLI_OK;
 }
 
+/* #3337: resolve a home-rooted install dir before the activation transaction
+ * sees it. The transaction deliberately refuses symlink components in its
+ * O_NOFOLLOW walk, but ~/.local -> another volume is a user-owned arrangement,
+ * not an attack. Resolve the deepest existing ancestor and re-attach the rest
+ * so a first install (leaf not created yet) works too. Leaves the caller's
+ * path untouched when nothing resolves or the result would not fit.
+ * Windows reparse points follow a different policy and are out of scope here. */
+#ifndef _WIN32
+static bool cli_canonical_install_dir(const char *path, char *out, size_t out_sz) {
+    char work[4096];
+    char suffix[512] = "";
+    if (!path || !path[0] || !out || out_sz == 0 ||
+        snprintf(work, sizeof(work), "%s", path) >= (int)sizeof(work)) {
+        return false;
+    }
+    for (;;) {
+        char canonical[4096];
+        if (cbm_canonical_path(work, canonical, sizeof(canonical))) {
+            int written = snprintf(out, out_sz, "%s%s", canonical, suffix);
+            return written > 0 && (size_t)written < out_sz;
+        }
+        char *slash = strrchr(work, '/');
+        if (!slash || slash == work) {
+            return false;
+        }
+        size_t component_length = strlen(slash + 1);
+        size_t suffix_length = strlen(suffix);
+        if (component_length == 0 || component_length + suffix_length + 2 > sizeof(suffix)) {
+            return false;
+        }
+        memmove(suffix + component_length + 1, suffix, suffix_length + 1);
+        suffix[0] = '/';
+        memcpy(suffix + 1, slash + 1, component_length);
+        *slash = '\0';
+    }
+}
+#endif
+
+/* #3337: the directory the activation transaction stages through. Only the
+ * transaction and the directory creation see the resolved form. The agent
+ * configs, the PATH line and every message keep the path the user named, so
+ * uninstall (which matches owned config entries by that path) finds what
+ * install wrote, and moving the volume behind the link breaks nothing. Falls
+ * back to the logical path when nothing resolves or the result does not fit. */
+static void cli_install_stage_dir(const char *bin_dir, char *out, size_t out_sz) {
+    (void)snprintf(out, out_sz, "%s", bin_dir);
+#ifndef _WIN32
+    char canonical[4096];
+    if (cli_canonical_install_dir(bin_dir, canonical, sizeof(canonical)) &&
+        strlen(canonical) < out_sz) {
+        (void)snprintf(out, out_sz, "%s", canonical);
+    }
+#endif
+}
+
+static bool cli_install_target_path(const char *dir, char *out, size_t out_sz) {
+#ifdef _WIN32
+    int written = snprintf(out, out_sz, "%s/codebase-memory-mcp.exe", dir);
+#else
+    int written = snprintf(out, out_sz, "%s/codebase-memory-mcp", dir);
+#endif
+    return written > 0 && (size_t)written < out_sz;
+}
+
 int cbm_cmd_install(int argc, char **argv) {
     parse_auto_answer(argc, argv);
     g_client_selection = NULL;
@@ -12824,14 +13070,12 @@ int cbm_cmd_install(int argc, char **argv) {
         return CLI_TRUE;
     }
     cbm_normalize_path_sep(bin_dir);
+    char stage_dir[CLI_BUF_1K];
+    cli_install_stage_dir(bin_dir, stage_dir, sizeof(stage_dir));
     char bin_target[CLI_BUF_1K];
-#ifdef _WIN32
-    int target_length =
-        snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp.exe", bin_dir);
-#else
-    int target_length = snprintf(bin_target, sizeof(bin_target), "%s/codebase-memory-mcp", bin_dir);
-#endif
-    if (target_length <= 0 || (size_t)target_length >= sizeof(bin_target)) {
+    char stage_target_path[CLI_BUF_1K];
+    if (!cli_install_target_path(bin_dir, bin_target, sizeof(bin_target)) ||
+        !cli_install_target_path(stage_dir, stage_target_path, sizeof(stage_target_path))) {
         (void)fprintf(stderr, "error: install target path is too long\n");
         return CLI_TRUE;
     }
@@ -12944,12 +13188,12 @@ int cbm_cmd_install(int argc, char **argv) {
     char prepared_candidate[CLI_BUF_1K] = {0};
     if (!dry_run && prepare_binary) {
 #ifdef __APPLE__
-        const char *candidate = do_copy ? self_path : bin_target;
+        const char *candidate = do_copy ? self_path : stage_target_path;
 #else
         /* Non-macOS activation reaches this block only for a real copy. */
         const char *candidate = self_path;
 #endif
-        bool target_parent_exists = cbm_is_dir(bin_dir);
+        bool target_parent_exists = cbm_is_dir(stage_dir);
         bool prepare_out_of_line = !target_parent_exists;
 #ifdef __APPLE__
         /* codesign may replace the file's inode. Sign a private published copy
@@ -12957,7 +13201,7 @@ int cbm_cmd_install(int argc, char **argv) {
          * mutating a transaction-owned stage invalidates its identity snapshot. */
         prepare_out_of_line = prepare_out_of_line || sign_binary;
 #endif
-        const char *stage_target = bin_target;
+        const char *stage_target = stage_target_path;
         if (prepare_out_of_line) {
             int dir_length =
                 snprintf(prepared_dir, sizeof(prepared_dir), "%s/cbm-install-XXXXXX", cbm_tmpdir());
@@ -13044,8 +13288,8 @@ int cbm_cmd_install(int argc, char **argv) {
                 return CLI_TRUE;
             }
             if (target_parent_exists) {
-                stage_status = cbm_activation_transaction_stage_file(bin_target, prepared_candidate,
-                                                                     &binary_transaction);
+                stage_status = cbm_activation_transaction_stage_file(
+                    stage_target_path, prepared_candidate, &binary_transaction);
                 cli_binary_validator_t final_validator = {{0}};
                 if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !binary_transaction ||
                     !cli_activation_transaction_expected_build(binary_transaction,
@@ -13086,6 +13330,8 @@ int cbm_cmd_install(int argc, char **argv) {
         .bin_target = bin_target,
         .config_binary = config_binary,
         .bin_dir = bin_dir,
+        .stage_dir = stage_dir,
+        .stage_target = stage_target_path,
         .home = home,
         .shell_rc = shell_rc,
         .prepared_candidate = prepared_candidate[0] ? prepared_candidate : NULL,
@@ -14549,6 +14795,30 @@ static bool uninstall_decide_index_deletion(const char *home, bool requested, bo
     return true;
 }
 
+/* #3337: the path the removal transaction walks. Install staged through the
+ * resolved directory, and the transaction refuses a symlinked ~/.local the
+ * same way here. bin_path itself stays logical: it is what install wrote into
+ * every agent config, and the owned-entry matchers compare against it. Only
+ * the directory is resolved, never the leaf, so a symlinked binary is removed
+ * as the link and not as the file it points at. */
+static void cli_uninstall_stage_path(const char *bin_path, char *out, size_t out_sz) {
+    (void)snprintf(out, out_sz, "%s", bin_path);
+    const char *slash = strrchr(bin_path, '/');
+    if (!slash || slash == bin_path || (size_t)(slash - bin_path) >= CLI_BUF_1K) {
+        return;
+    }
+    char dir[CLI_BUF_1K];
+    char stage_dir[CLI_BUF_1K];
+    char staged[CLI_BUF_2K];
+    memcpy(dir, bin_path, (size_t)(slash - bin_path));
+    dir[slash - bin_path] = '\0';
+    cli_install_stage_dir(dir, stage_dir, sizeof(stage_dir));
+    int written = snprintf(staged, sizeof(staged), "%s%s", stage_dir, slash);
+    if (written > 0 && (size_t)written < out_sz) {
+        (void)snprintf(out, out_sz, "%s", staged);
+    }
+}
+
 int cbm_cmd_uninstall(int argc, char **argv) {
     /* `uninstall --help` used to UNINSTALL.
      *
@@ -14646,12 +14916,14 @@ int cbm_cmd_uninstall(int argc, char **argv) {
         return CLI_TRUE;
     }
     cbm_normalize_path_sep(bin_path_storage);
+    char removal_path[CLI_BUF_1K];
+    cli_uninstall_stage_path(bin_path, removal_path, sizeof(removal_path));
     cbm_path_info_t binary_status;
     bool binary_exists = cbm_path_info_utf8(bin_path, &binary_status) == 0;
     cbm_activation_transaction_t *binary_transaction = NULL;
     if (!dry_run && binary_exists) {
         cbm_activation_transaction_status_t stage_status =
-            cbm_activation_transaction_stage_removal(bin_path, &binary_transaction);
+            cbm_activation_transaction_stage_removal(removal_path, &binary_transaction);
         if (stage_status != CBM_ACTIVATION_TRANSACTION_OK || !binary_transaction) {
             (void)fprintf(stderr, "error: failed to stage uninstall transaction: %s\n",
                           cbm_activation_transaction_status_message(stage_status));

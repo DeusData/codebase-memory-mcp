@@ -15,6 +15,7 @@
 #include "daemon/host_internal.h"
 #include "daemon/ipc.h"
 #include "daemon/runtime.h"
+#include "daemon/runtime_status_details_internal.h"
 #include "daemon/service.h"
 #include "daemon/version_cohort.h"
 #include "foundation/compat.h"
@@ -179,6 +180,7 @@ typedef struct {
     cbm_daemon_runtime_connect_result_t result;
     cbm_daemon_runtime_client_t *client;
     atomic_bool completed;
+    uint32_t timeout_ms; /* 0 = RUNTIME_TEST_TIMEOUT_MS */
 } runtime_application_connect_call_t;
 
 static cbm_daemon_build_identity_t runtime_test_identity(const char *version, const char *build) {
@@ -972,8 +974,9 @@ static void runtime_test_restore_environment(const char *name, const char *saved
 
 static void *runtime_application_client_connect_thread(void *opaque) {
     runtime_application_connect_call_t *call = opaque;
-    call->client = cbm_daemon_runtime_client_connect(call->endpoint, &call->identity,
-                                                     RUNTIME_TEST_TIMEOUT_MS, &call->result);
+    uint32_t timeout_ms = call->timeout_ms ? call->timeout_ms : RUNTIME_TEST_TIMEOUT_MS;
+    call->client = cbm_daemon_runtime_client_connect(call->endpoint, &call->identity, timeout_ms,
+                                                     &call->result);
     atomic_store_explicit(&call->completed, true, memory_order_release);
     return NULL;
 }
@@ -1295,6 +1298,7 @@ static bool runtime_test_fixture_start_failed(const char *tag, const char *stage
 static bool runtime_test_fixture_permanent = false;
 static bool runtime_test_fixture_reserve_control_connection;
 static bool runtime_test_fixture_evict_idle_on_capacity;
+static const char *runtime_test_fixture_cache_directory;
 
 typedef struct {
     cbm_version_cohort_manager_t *manager;
@@ -1361,6 +1365,7 @@ static bool runtime_test_fixture_start_configured(
     cbm_daemon_runtime_service_config_t config = {
         .endpoint = fixture->endpoint,
         .identity = *identity,
+        .cache_directory = runtime_test_fixture_cache_directory,
         .conflict_log_path = fixture->log_path,
         .conflict_log_cap_bytes = 64U * 1024U,
         .max_clients = max_clients,
@@ -3403,6 +3408,130 @@ TEST(daemon_runtime_ephemeral_linger_retires_within_bound) {
     ASSERT_TRUE(started);
     ASSERT_TRUE(peer_accepted);
     ASSERT_TRUE(exited);
+    PASS();
+}
+
+/* Direction 3 (the racer keeps the linger while it opens its session): a racer
+ * that was mid-HELLO when the last committed client left is the peer the linger
+ * waits for, also once it has passed HELLO and is opening its application
+ * session (admitted, not yet committed). A reconcile at that point must keep
+ * the generation RUNNING, and the racer's commit must then admit it. Reading
+ * the admitted racer as drained retired the generation between admission and
+ * commit ("ephemeral_peer_drained") and rejected the racer as "stopping" -- the
+ * idle-eviction recovery red of daemon_frontend on CI (2026-12-19, 2026-12-22).
+ * Every step is a held state: the hello hook holds the racer
+ * before its HELLO, the peer-wait seam keeps its worker waiting for that first
+ * frame, block_second_open holds it admitted, and the reconcile runs
+ * explicitly at that point. The linger window is far longer than the test, so
+ * expiry cannot decide the verdict; the remaining timeouts are hang guards. */
+static atomic_bool runtime_linger_racer_held;
+static atomic_bool runtime_linger_racer_release;
+
+static void runtime_linger_racer_hook(cbm_daemon_runtime_hello_point_t point) {
+    if (point != CBM_DAEMON_RUNTIME_HELLO_POINT_CLIENT_CONNECTED ||
+        atomic_exchange(&runtime_linger_racer_held, true)) {
+        return;
+    }
+    while (!atomic_load(&runtime_linger_racer_release)) {
+        cbm_usleep(1000);
+    }
+}
+
+TEST(daemon_runtime_ephemeral_linger_holds_for_racer_opening_session) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    cbm_daemon_runtime_service_set_ephemeral_linger_timeout_for_testing(600000);
+    cbm_daemon_runtime_hold_peer_waits_for_testing(true);
+    runtime_application_context_t context;
+    runtime_application_context_init(&context, false);
+    atomic_store_explicit(&context.block_second_open, true, memory_order_release);
+    runtime_test_fixture_t fixture;
+    bool started =
+        runtime_test_fixture_start_application(&fixture, "storm-opening", &identity, &context);
+    cbm_daemon_runtime_connect_result_t owner_result = {0};
+    cbm_daemon_runtime_client_t *owner = NULL;
+    if (started) {
+        owner = cbm_daemon_runtime_client_connect(fixture.endpoint, &identity,
+                                                  RUNTIME_TEST_CLEANUP_TIMEOUT_MS, &owner_result);
+    }
+    runtime_application_connect_call_t racer = {
+        .endpoint = fixture.endpoint,
+        .identity = identity,
+        .timeout_ms = RUNTIME_TEST_CLEANUP_TIMEOUT_MS,
+    };
+    atomic_init(&racer.completed, false);
+    atomic_store(&runtime_linger_racer_held, false);
+    atomic_store(&runtime_linger_racer_release, false);
+    cbm_daemon_runtime_set_hello_hook_for_testing(runtime_linger_racer_hook);
+    cbm_thread_t racer_thread;
+    bool racer_started =
+        owner && cbm_thread_create(&racer_thread, 128U * 1024U,
+                                   runtime_application_client_connect_thread, &racer) == 0;
+    /* The racer is accepted by the daemon and held before its HELLO. */
+    bool racer_pre_hello = racer_started &&
+                           runtime_test_wait_atomic_bool(&runtime_linger_racer_held,
+                                                         RUNTIME_TEST_CLEANUP_TIMEOUT_MS) &&
+                           cbm_daemon_runtime_service_wait_for_connections(
+                               fixture.service, 2, RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+    bool owner_left = false;
+    bool lingered = false;
+    bool racer_opening = false;
+    bool held_while_opening = false;
+    if (racer_pre_hello) {
+        bool owner_closed = cbm_daemon_runtime_client_close(owner, RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+        owner = NULL;
+        /* No committed client is left. The linger decision is made in the same
+         * critical section, so it saw the racer before its HELLO. */
+        owner_left = owner_closed && cbm_daemon_runtime_service_wait_for_clients(
+                                         fixture.service, 0, RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+    }
+    if (owner_left) {
+        lingered =
+            cbm_daemon_runtime_service_state(fixture.service) == CBM_DAEMON_RUNTIME_SERVICE_RUNNING;
+    }
+    if (lingered) {
+        atomic_store(&runtime_linger_racer_release, true);
+        racer_opening = runtime_test_wait_atomic_bool(&context.second_open_started,
+                                                      RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+    }
+    if (racer_opening) {
+        /* Admitted, session opening, not committed: the racer is still racing. */
+        cbm_daemon_runtime_service_reconcile_lifetime(fixture.service);
+        held_while_opening =
+            cbm_daemon_runtime_service_state(fixture.service) == CBM_DAEMON_RUNTIME_SERVICE_RUNNING;
+    }
+
+    /* Release on every setup outcome so neither the server worker nor the
+     * helper can retain stack-owned test state during cleanup. */
+    atomic_store(&runtime_linger_racer_release, true);
+    atomic_store_explicit(&context.release_second_open, true, memory_order_release);
+    bool racer_joined = racer_started && cbm_thread_join(&racer_thread) == 0;
+    if (racer_started && !racer_joined) {
+        while (!atomic_load_explicit(&racer.completed, memory_order_acquire)) {
+            cbm_usleep(1000);
+        }
+    }
+    cbm_daemon_runtime_set_hello_hook_for_testing(NULL);
+    bool racer_admitted =
+        racer.client != NULL && racer.result.status == CBM_DAEMON_RUNTIME_CONNECT_ACCEPTED;
+    if (racer.client) {
+        (void)cbm_daemon_runtime_client_close(racer.client, RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+        racer.client = NULL;
+    }
+    if (owner) {
+        (void)cbm_daemon_runtime_client_close(owner, RUNTIME_TEST_CLEANUP_TIMEOUT_MS);
+    }
+    cbm_daemon_runtime_hold_peer_waits_for_testing(false);
+    cbm_daemon_runtime_service_set_ephemeral_linger_timeout_for_testing(UINT32_MAX);
+    runtime_test_fixture_finish(&fixture);
+
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(racer_pre_hello);
+    ASSERT_TRUE(owner_left);
+    ASSERT_TRUE(lingered);
+    ASSERT_TRUE(racer_opening);
+    ASSERT_TRUE(held_while_opening);
+    ASSERT_TRUE(racer_admitted);
     PASS();
 }
 #endif
@@ -6321,6 +6450,308 @@ TEST(daemon_runtime_close_begin_releases_admission_with_inflight_request) {
     PASS();
 }
 
+TEST(daemon_runtime_status_details_preserves_long_paths_and_owns_copy) {
+    const size_t lengths[] = {259, 260, 261, 4095};
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    for (size_t i = 0; i < sizeof(lengths) / sizeof(lengths[0]); i++) {
+        char cache[4096] = {0};
+        const char prefix[] = "C:/cache-中文 space/line\nbreak\t\"\\";
+        memcpy(cache, prefix, sizeof(prefix) - 1);
+        memset(cache + sizeof(prefix) - 1, 'x', lengths[i] - sizeof(prefix) + 1);
+        cache[lengths[i]] = '\0';
+        char expected[4096];
+        memcpy(expected, cache, sizeof(cache));
+        runtime_test_fixture_t fixture;
+        runtime_test_fixture_permanent = true;
+        runtime_test_fixture_cache_directory = cache;
+        bool started = runtime_test_fixture_start(&fixture, "status-path", &identity);
+        runtime_test_fixture_cache_directory = NULL;
+        runtime_test_fixture_permanent = false;
+        memset(cache, 'z', lengths[i]); /* must not change the service's path */
+        cbm_daemon_runtime_status_details_t details = {0};
+        cbm_daemon_runtime_status_t legacy = {0};
+        bool queried =
+            started && cbm_daemon_runtime_request_status_details(fixture.endpoint, &identity,
+                                                                 RUNTIME_TEST_TIMEOUT_MS, &details);
+        bool legacy_ok =
+            started && cbm_daemon_runtime_request_status(fixture.endpoint, &identity,
+                                                         RUNTIME_TEST_TIMEOUT_MS, &legacy);
+        size_t admitted = started ? cbm_daemon_runtime_service_active_clients(fixture.service) : 1;
+        runtime_test_fixture_finish(&fixture);
+        ASSERT_TRUE(started);
+        ASSERT_TRUE(queried);
+        ASSERT_STR_EQ(details.cache_directory, expected);
+        ASSERT_TRUE(legacy_ok);
+        ASSERT_EQ(details.status.daemon_pid, legacy.daemon_pid);
+        ASSERT_EQ(admitted, 0);
+    }
+    PASS();
+}
+
+TEST(daemon_runtime_status_details_does_not_disclose_paths_to_forged_peers) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    runtime_test_fixture_t fixture;
+    runtime_test_fixture_permanent = true;
+    runtime_test_fixture_cache_directory = "C:/private cache";
+    bool started = runtime_test_fixture_start(&fixture, "status-auth", &identity);
+    runtime_test_fixture_cache_directory = NULL;
+    runtime_test_fixture_permanent = false;
+    bool rejected = started;
+    for (uint32_t length = 64; started && length <= 65; length++) {
+        cbm_daemon_ipc_connection_t *connection =
+            cbm_daemon_ipc_connect(fixture.endpoint, RUNTIME_TEST_TIMEOUT_MS);
+        bool sent = connection && cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_REQUEST,
+                                                            CBM_DAEMON_RUNTIME_OP_STATUS_DETAILS,
+                                                            RUNTIME_BUILD_B, length);
+        cbm_daemon_frame_t frame = {0};
+        uint8_t *payload = NULL;
+        int received = sent ? cbm_daemon_ipc_receive_frame(connection, RUNTIME_TEST_TIMEOUT_MS,
+                                                           &frame, &payload)
+                            : 0;
+        rejected = rejected && received == 1 && frame.length == 4217 && payload;
+        for (uint32_t byte = 0; payload && byte < frame.length; byte++) {
+            rejected = rejected && payload[byte] == 0;
+        }
+        free(payload);
+        cbm_daemon_ipc_connection_close(connection);
+    }
+    runtime_test_fixture_finish(&fixture);
+    ASSERT_TRUE(started);
+    ASSERT_TRUE(rejected);
+    PASS();
+}
+
+typedef struct {
+    cbm_daemon_ipc_listener_t *listener;
+    bool malformed_details;
+    bool served;
+} runtime_legacy_status_t;
+
+static void *runtime_test_legacy_status_thread(void *opaque) {
+    runtime_legacy_status_t *server = opaque;
+    for (size_t attempt = 0; attempt < 2; attempt++) {
+        cbm_daemon_ipc_connection_t *connection = NULL;
+        if (cbm_daemon_ipc_accept(server->listener, RUNTIME_TEST_TIMEOUT_MS, &connection) != 1) {
+            return NULL;
+        }
+        cbm_daemon_frame_t frame = {0};
+        uint8_t *payload = NULL;
+        int received =
+            cbm_daemon_ipc_receive_frame(connection, RUNTIME_TEST_TIMEOUT_MS, &frame, &payload);
+        if (received == 1 && frame.length == 65) {
+            if (attempt == 0 && server->malformed_details) {
+                uint8_t malformed[4217];
+                memset(malformed, 'x', sizeof(malformed)); /* no path terminator */
+                malformed[0] = 1;
+                (void)cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_RESPONSE,
+                                                CBM_DAEMON_RUNTIME_OP_STATUS_DETAILS, malformed,
+                                                sizeof(malformed));
+            } else if (attempt == 1 && frame.flags == 10) {
+                uint8_t legacy[121] = {1}; /* frozen legacy STATUS envelope */
+                runtime_test_put_u32(legacy + 4, 77);
+                server->served = cbm_daemon_ipc_send_frame(connection, CBM_DAEMON_FRAME_RESPONSE,
+                                                           10, legacy, sizeof(legacy));
+            }
+        }
+        free(payload);
+        cbm_daemon_ipc_connection_close(connection);
+    }
+    return NULL;
+}
+
+/* An opaque token replaces IPC; only the scripted clock advances. Scheduler
+ * delays cannot consume the test budget or decide its result. */
+typedef struct {
+    uint64_t now;
+    uint32_t connect_cost[2], send_cost[2], receive_cost[2];
+    uint32_t connect_budget[2], receive_budget[2];
+    unsigned connects, sends, receives, closes;
+    int first_reply; /* 0 = unsupported, 1 = malformed, 2 = supported */
+    bool valid;
+} runtime_status_transport_stub_t;
+static runtime_status_transport_stub_t runtime_status_stub;
+
+static uint64_t runtime_test_status_now(void) {
+    return runtime_status_stub.now;
+}
+static cbm_daemon_ipc_connection_t *runtime_test_status_connect(
+    const cbm_daemon_ipc_endpoint_t *endpoint, uint32_t timeout) {
+    runtime_status_transport_stub_t *stub = &runtime_status_stub;
+    if (stub->connects >= 2) {
+        stub->valid = false;
+        return NULL;
+    }
+    unsigned attempt = stub->connects++;
+    stub->valid &= endpoint == (const void *)stub;
+    stub->connect_budget[attempt] = timeout;
+    stub->now += stub->connect_cost[attempt];
+    return (void *)stub;
+}
+static bool runtime_test_status_send(cbm_daemon_ipc_connection_t *connection,
+                                     cbm_daemon_frame_type_t type, uint16_t flags,
+                                     const void *payload, uint32_t length) {
+    runtime_status_transport_stub_t *stub = &runtime_status_stub;
+    unsigned attempt = stub->connects - 1;
+    stub->valid &= connection == (void *)stub && type == CBM_DAEMON_FRAME_REQUEST &&
+                   flags == (attempt == 0 ? CBM_DAEMON_RUNTIME_OP_STATUS_DETAILS
+                                          : CBM_DAEMON_RUNTIME_OP_STATUS) &&
+                   payload && length == CBM_DAEMON_CONTROL_REQUEST_SIZE;
+    stub->sends++;
+    stub->now += stub->send_cost[attempt];
+    return true;
+}
+static int runtime_test_status_receive(cbm_daemon_ipc_connection_t *connection, uint32_t timeout,
+                                       uint32_t cap, cbm_daemon_frame_t *frame, uint8_t **payload) {
+    runtime_status_transport_stub_t *stub = &runtime_status_stub;
+    unsigned attempt = stub->connects - 1;
+    stub->valid &=
+        connection == (void *)stub && cap == (attempt == 0 ? CBM_DAEMON_STATUS_DETAILS_RESPONSE_SIZE
+                                                           : CBM_DAEMON_STATUS_RESPONSE_SIZE);
+    stub->receives++;
+    stub->receive_budget[attempt] = timeout;
+    *payload = NULL;
+    if (stub->receive_cost[attempt] >= timeout) {
+        stub->now += timeout;
+        return 0;
+    }
+    stub->now += stub->receive_cost[attempt];
+    if (attempt == 0 && stub->first_reply == 0)
+        return 0;
+    *payload = calloc(cap, 1);
+    if (!*payload)
+        return -1;
+    (*payload)[0] = 1;
+    runtime_test_put_u32(*payload + 4, 77);
+    if (attempt == 0) {
+        memset(*payload + CBM_DAEMON_STATUS_RESPONSE_SIZE, stub->first_reply == 1 ? 'x' : 0,
+               CBM_DAEMON_STATUS_CACHE_PATH_SIZE);
+    }
+    frame->type = CBM_DAEMON_FRAME_RESPONSE;
+    frame->flags =
+        attempt == 0 ? CBM_DAEMON_RUNTIME_OP_STATUS_DETAILS : CBM_DAEMON_RUNTIME_OP_STATUS;
+    frame->length = cap;
+    return 1;
+}
+static void runtime_test_status_close(cbm_daemon_ipc_connection_t *connection) {
+    runtime_status_stub.valid &= connection == (void *)&runtime_status_stub;
+    runtime_status_stub.closes++;
+}
+static const cbm_daemon_status_details_transport_t runtime_test_status_transport = {
+    .now_ms = runtime_test_status_now,
+    .ipc_connect = runtime_test_status_connect,
+    .send = runtime_test_status_send,
+    .receive = runtime_test_status_receive,
+    .close = runtime_test_status_close,
+};
+
+TEST(daemon_runtime_status_details_uses_one_budget_across_legacy_fallback) {
+    cbm_daemon_build_identity_t identity = runtime_test_identity("2.4.0", RUNTIME_BUILD_B);
+    for (int reply = 0; reply < 3; reply++) {
+        runtime_status_stub = (runtime_status_transport_stub_t){
+            .now = 10000,
+            .connect_cost = {100, 200},
+            .send_cost = {20, 30},
+            .receive_cost = {200, 300},
+            .first_reply = reply,
+            .valid = true,
+        };
+        cbm_daemon_runtime_status_details_t details = {0};
+        cbm_daemon_runtime_set_status_details_transport_for_testing(&runtime_test_status_transport);
+        bool queried = cbm_daemon_runtime_request_status_details((const void *)&runtime_status_stub,
+                                                                 &identity, 1000, &details);
+        cbm_daemon_runtime_set_status_details_transport_for_testing(NULL);
+        ASSERT_TRUE(queried && runtime_status_stub.valid);
+        ASSERT_EQ(details.status.daemon_pid, 77);
+        ASSERT_EQ(runtime_status_stub.connect_budget[0], 1000);
+        ASSERT_EQ(runtime_status_stub.receive_budget[0], 880);
+        ASSERT_EQ(runtime_status_stub.connects, reply == 2 ? 1 : 2);
+        ASSERT_EQ(runtime_status_stub.closes, runtime_status_stub.connects);
+        if (reply != 2) {
+            ASSERT_EQ(runtime_status_stub.connect_budget[1], 680);
+            ASSERT_EQ(runtime_status_stub.receive_budget[1], 450);
+            ASSERT_EQ(details.cache_directory[0], '\0');
+        }
+    }
+    PASS();
+}
+
+TEST(daemon_runtime_status_details_stops_when_budget_expires) {
+    cbm_daemon_build_identity_t identity = runtime_test_identity("2.4.0", RUNTIME_BUILD_B);
+    for (int stage = 0; stage < 4; stage++) {
+        runtime_status_stub = (runtime_status_transport_stub_t){.now = 10000, .valid = true};
+        if (stage == 0)
+            runtime_status_stub.connect_cost[0] = 1000;
+        else if (stage == 1)
+            runtime_status_stub.send_cost[0] = 1000;
+        else if (stage == 2)
+            runtime_status_stub.receive_cost[0] = 1000;
+        else {
+            runtime_status_stub.receive_cost[0] = 400;
+            runtime_status_stub.connect_cost[1] = 600;
+        }
+        cbm_daemon_runtime_status_details_t details = {0};
+        cbm_daemon_runtime_set_status_details_transport_for_testing(&runtime_test_status_transport);
+        bool queried = cbm_daemon_runtime_request_status_details((const void *)&runtime_status_stub,
+                                                                 &identity, 1000, &details);
+        cbm_daemon_runtime_set_status_details_transport_for_testing(NULL);
+        ASSERT_FALSE(queried);
+        ASSERT_TRUE(runtime_status_stub.valid);
+        ASSERT_EQ(runtime_status_stub.now, 11000);
+        ASSERT_EQ(runtime_status_stub.connects, stage == 3 ? 2 : 1);
+        ASSERT_EQ(runtime_status_stub.closes, runtime_status_stub.connects);
+        ASSERT_EQ(runtime_status_stub.sends, stage == 0 ? 0 : 1);
+        ASSERT_EQ(runtime_status_stub.receives, stage < 2 ? 0 : 1);
+        if (stage == 3)
+            ASSERT_EQ(runtime_status_stub.connect_budget[1], 600);
+    }
+    PASS();
+}
+
+TEST(daemon_runtime_status_details_falls_back_to_legacy_on_unsupported_or_malformed_reply) {
+    cbm_daemon_build_identity_t identity =
+        runtime_test_identity("2.4.0", runtime_test_self_build());
+    for (int malformed = 0; malformed < 2; malformed++) {
+        char parent[RUNTIME_TEST_PATH_CAP] = {0};
+        char key[CBM_DAEMON_KEY_SIZE] = {0};
+        char runtime_dir[RUNTIME_TEST_PATH_CAP] = {0};
+        bool prepared = th_secure_runtime_parent_new(parent, sizeof(parent), "status-legacy") &&
+                        cbm_daemon_rendezvous_key(key);
+        cbm_daemon_ipc_endpoint_t *endpoint =
+            prepared ? cbm_daemon_ipc_endpoint_new(key, parent) : NULL;
+        bool copied = endpoint && runtime_test_copy_path(
+                                      runtime_dir, cbm_daemon_ipc_endpoint_runtime_dir(endpoint));
+        runtime_legacy_status_t server = {
+            .listener = endpoint ? cbm_daemon_ipc_listen(endpoint) : NULL,
+            .malformed_details = malformed != 0,
+        };
+        cbm_thread_t thread;
+        bool started =
+            server.listener &&
+            cbm_thread_create(&thread, 0, runtime_test_legacy_status_thread, &server) == 0;
+        cbm_daemon_runtime_status_details_t details = {0};
+        bool queried = started && cbm_daemon_runtime_request_status_details(
+                                      endpoint, &identity, RUNTIME_TEST_TIMEOUT_MS, &details);
+        if (started) {
+            (void)cbm_thread_join(&thread);
+        }
+        cbm_daemon_ipc_listener_close(server.listener);
+        cbm_daemon_ipc_endpoint_free(endpoint);
+        (void)cbm_rmdir(runtime_dir);
+        (void)cbm_rmdir(parent);
+        ASSERT_TRUE(prepared);
+        ASSERT_TRUE(copied);
+        ASSERT_TRUE(started);
+        ASSERT_TRUE(queried);
+        ASSERT_TRUE(server.served);
+        ASSERT_EQ(details.status.daemon_pid, 77);
+        ASSERT_EQ(details.cache_directory[0], '\0');
+        ASSERT_EQ(details.status.muted_endpoint_holder_pid, 0);
+    }
+    PASS();
+}
+
 TEST(daemon_runtime_permanent_service_survives_last_disconnect_until_stop) {
     cbm_daemon_build_identity_t identity =
         runtime_test_identity("2.4.0", runtime_test_self_build());
@@ -6463,6 +6894,11 @@ SUITE(daemon_runtime) {
     cbm_daemon_runtime_fingerprint_cache_reset_for_testing();
     cbm_daemon_runtime_fingerprint_cache_set_hash_stub_for_testing(runtime_stub_digest);
 #endif
+    RUN_TEST(daemon_runtime_status_details_uses_one_budget_across_legacy_fallback);
+    RUN_TEST(daemon_runtime_status_details_stops_when_budget_expires);
+    RUN_TEST(daemon_runtime_status_details_preserves_long_paths_and_owns_copy);
+    RUN_TEST(daemon_runtime_status_details_does_not_disclose_paths_to_forged_peers);
+    RUN_TEST(daemon_runtime_status_details_falls_back_to_legacy_on_unsupported_or_malformed_reply);
     RUN_TEST(daemon_runtime_permanent_service_survives_last_disconnect_until_stop);
     RUN_TEST(daemon_runtime_stop_refuses_while_committed_clients_exist);
     RUN_TEST(daemon_runtime_control_connection_reports_full_client_pool);
@@ -6492,6 +6928,7 @@ SUITE(daemon_runtime) {
 #if defined(CBM_ENABLE_TEST_SEAMS)
     RUN_TEST(daemon_runtime_ephemeral_lingers_while_peer_mid_hello);
     RUN_TEST(daemon_runtime_ephemeral_linger_retires_within_bound);
+    RUN_TEST(daemon_runtime_ephemeral_linger_holds_for_racer_opening_session);
 #endif
     RUN_TEST(daemon_runtime_authenticated_idle_connection_outlives_lease_interval);
     RUN_TEST(daemon_runtime_connection_cap_covers_slow_hello_and_stopping_is_terminal);

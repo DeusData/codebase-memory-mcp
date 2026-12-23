@@ -389,6 +389,12 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     for (int i = 0; i < r->calls.count && r->calls.items; i++) {
         cr_walk_call(c, &r->calls.items[i]);
     }
+    /* The VB call side array (strings sit in the arena like any other). */
+    cr_array(c, (void **)&r->vb_call_receivers.items, r->vb_call_receivers.count,
+             sizeof(CBMVbCallReceiver));
+    for (int i = 0; i < r->vb_call_receivers.count && r->vb_call_receivers.items; i++) {
+        cr_str(c, &r->vb_call_receivers.items[i].receiver_type);
+    }
     cr_array(c, (void **)&r->imports.items, r->imports.count, sizeof(CBMImport));
     for (int i = 0; i < r->imports.count && r->imports.items; i++) {
         cr_str(c, &r->imports.items[i].local_name);
@@ -409,6 +415,14 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     for (int i = 0; i < r->usages.count && r->usages.items; i++) {
         cr_str(c, &r->usages.items[i].ref_name);
         cr_str(c, &r->usages.items[i].enclosing_func_qn);
+        /* VB member-access evidence: one arena pair, then its strings. */
+        cr_array(c, (void **)&r->usages.items[i].vb_member, r->usages.items[i].vb_member ? 1 : 0,
+                 sizeof(CBMVbMemberRef));
+        CBMVbMemberRef *vb = (CBMVbMemberRef *)r->usages.items[i].vb_member;
+        if (vb) {
+            cr_str(c, &vb->receiver);
+            cr_str(c, &vb->receiver_type);
+        }
     }
     cr_array(c, (void **)&r->throws.items, r->throws.count, sizeof(CBMThrow));
     for (int i = 0; i < r->throws.count && r->throws.items; i++) {
@@ -419,6 +433,13 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
     for (int i = 0; i < r->rw.count && r->rw.items; i++) {
         cr_str(c, &r->rw.items[i].var_name);
         cr_str(c, &r->rw.items[i].enclosing_func_qn);
+        cr_array(c, (void **)&r->rw.items[i].vb_member, r->rw.items[i].vb_member ? 1 : 0,
+                 sizeof(CBMVbMemberRef));
+        CBMVbMemberRef *vb = (CBMVbMemberRef *)r->rw.items[i].vb_member;
+        if (vb) {
+            cr_str(c, &vb->receiver);
+            cr_str(c, &vb->receiver_type);
+        }
     }
     cr_array(c, (void **)&r->type_refs.items, r->type_refs.count, sizeof(CBMTypeRef));
     for (int i = 0; i < r->type_refs.count && r->type_refs.items; i++) {

@@ -2764,6 +2764,233 @@ TEST(cli_install_dir_and_skip_config_stage_first_install_safely) {
     PASS();
 }
 
+/* #3337: a user-owned symlink in the install-dir path (the common "~/.local
+ * lives on another volume" layout) made 0.13.0 stage the candidate through an
+ * activation transaction that refuses symlink components, surfacing as a bare
+ * "activation transaction I/O failed". The installer must resolve a
+ * home-rooted --dir before the transaction sees it; the real-path run below
+ * is the non-symlinked control. */
+TEST(cli_install_stages_binary_through_symlinked_install_dir) {
+#ifndef _WIN32
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-install-symlink-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    (void)chmod(tmpdir, 0700);
+
+    char real_local[640];
+    char real_bin[768];
+    char link_home[640];
+    char link_local[768];
+    char link_bin[896];
+    char real_target[1024];
+    char cache_dir[640];
+    char probe_dir[640];
+    char probe_copy[768];
+    char probe_src[1024];
+
+    snprintf(real_local, sizeof(real_local), "%s/vol/local", tmpdir);
+    snprintf(real_bin, sizeof(real_bin), "%s/bin", real_local);
+    snprintf(link_home, sizeof(link_home), "%s/home", tmpdir);
+    snprintf(link_local, sizeof(link_local), "%s/.local", link_home);
+    snprintf(link_bin, sizeof(link_bin), "%s/bin", link_local);
+    snprintf(real_target, sizeof(real_target), "%s/codebase-memory-mcp", real_bin);
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+
+    ASSERT_EQ(test_mkdirp(real_bin), 0);
+    ASSERT_EQ(chmod(real_bin, 0700), 0);
+    ASSERT_EQ(test_mkdirp(link_home), 0);
+    ASSERT_EQ(chmod(link_home, 0700), 0);
+    ASSERT_EQ(test_mkdirp(cache_dir), 0);
+    ASSERT_EQ(chmod(cache_dir, 0700), 0);
+    ASSERT_EQ(symlink(real_local, link_local), 0);
+
+    /* Private source image: a group-writable build dir would be refused by
+     * the source-side activation check for reasons unrelated to this bug. */
+    snprintf(probe_dir, sizeof(probe_dir), "%s/probe", tmpdir);
+    ASSERT_EQ(test_mkdirp(probe_dir), 0);
+    ASSERT_EQ(chmod(probe_dir, 0700), 0);
+    snprintf(probe_copy, sizeof(probe_copy), "%s/codebase-memory-mcp", probe_dir);
+    ASSERT_TRUE(th_image_probe_path(probe_src, sizeof(probe_src)));
+    ASSERT_EQ(cbm_clone_or_copy_file(probe_src, probe_copy), 0);
+    ASSERT_EQ(chmod(probe_copy, 0700), 0);
+
+    char *old_home = NULL;
+    char *old_cache = NULL;
+    cli_activation_save_env(&old_home, &old_cache);
+    const char *shell = getenv("SHELL");
+    char *old_shell = shell ? strdup(shell) : NULL;
+    cbm_setenv("HOME", link_home, 1);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    cbm_setenv("SHELL", "/bin/zsh", 1);
+    cbm_cli_set_self_path_override_for_test(probe_copy);
+
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+
+    char control_arg[1024];
+    snprintf(control_arg, sizeof(control_arg), "--dir=%s", real_bin);
+    char *control_argv[] = {"--force", "--skip-config", "--yes", control_arg};
+    int control_rc = cli_test_cmd_install(4, control_argv);
+    struct stat target_status;
+    bool control_published =
+        control_rc == 0 && stat(real_target, &target_status) == 0 && S_ISREG(target_status.st_mode);
+
+    char symlink_arg[1024];
+    snprintf(symlink_arg, sizeof(symlink_arg), "--dir=%s", link_bin);
+    char *symlink_argv[] = {"--force", "--skip-config", "--yes", symlink_arg};
+    int symlink_rc = cli_test_cmd_install(4, symlink_argv);
+    bool symlink_published =
+        symlink_rc == 0 && stat(real_target, &target_status) == 0 && S_ISREG(target_status.st_mode);
+
+    /* First install: the leaf bin/ does not exist yet, so the canonicalizer
+     * must resolve the symlinked ancestor and re-attach the missing part. */
+    char fresh_local[640];
+    char fresh_link[768];
+    char fresh_bin[896];
+    char fresh_target[1024];
+    snprintf(fresh_local, sizeof(fresh_local), "%s/vol/fresh", tmpdir);
+    ASSERT_EQ(test_mkdirp(fresh_local), 0);
+    ASSERT_EQ(chmod(fresh_local, 0700), 0);
+    snprintf(fresh_link, sizeof(fresh_link), "%s/.local-fresh", link_home);
+    ASSERT_EQ(symlink(fresh_local, fresh_link), 0);
+    snprintf(fresh_bin, sizeof(fresh_bin), "%s/bin", fresh_link);
+    snprintf(fresh_target, sizeof(fresh_target), "%s/bin/codebase-memory-mcp", fresh_local);
+    char fresh_arg[1024];
+    snprintf(fresh_arg, sizeof(fresh_arg), "--dir=%s", fresh_bin);
+    char *fresh_argv[] = {"--force", "--skip-config", "--yes", fresh_arg};
+    int fresh_rc = cli_test_cmd_install(4, fresh_argv);
+    bool fresh_published =
+        fresh_rc == 0 && stat(fresh_target, &target_status) == 0 && S_ISREG(target_status.st_mode);
+
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_cli_set_self_path_override_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+    if (old_shell) {
+        cbm_setenv("SHELL", old_shell, 1);
+    } else {
+        cbm_unsetenv("SHELL");
+    }
+    free(old_shell);
+    cli_activation_restore_env(old_home, old_cache);
+    test_rmdir_r(tmpdir);
+
+    ASSERT_TRUE(control_published);
+    ASSERT_TRUE(symlink_published);
+    ASSERT_TRUE(fresh_published);
+#endif
+    PASS();
+}
+
+/* #3337 round trip: install and uninstall through a symlinked ~/.local. Only
+ * the transaction sees the resolved directory. The agent config and the PATH
+ * line keep naming ~/.local/bin, and uninstall, which matches its owned entries
+ * by that same logical path, removes both the config entry and the binary. A
+ * config naming the resolved path would survive uninstall. */
+TEST(cli_install_uninstall_roundtrip_through_symlinked_local) {
+#ifndef _WIN32
+    char tmpdir[512];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-install-symlink-rt-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+    (void)chmod(tmpdir, 0700);
+
+    char real_local[640];
+    char real_target[1024];
+    char home[640];
+    char link_local[768];
+    char link_bin[896];
+    char link_target[1024];
+    char cache_dir[640];
+    char codex_dir[768];
+    char codex_config[896];
+    char zshrc[768];
+    char probe_dir[640];
+    char probe_copy[768];
+    char probe_src[1024];
+    snprintf(real_local, sizeof(real_local), "%s/vol/local", tmpdir);
+    snprintf(real_target, sizeof(real_target), "%s/bin/codebase-memory-mcp", real_local);
+    snprintf(home, sizeof(home), "%s/home", tmpdir);
+    snprintf(link_local, sizeof(link_local), "%s/.local", home);
+    snprintf(link_bin, sizeof(link_bin), "%s/bin", link_local);
+    snprintf(link_target, sizeof(link_target), "%s/codebase-memory-mcp", link_bin);
+    snprintf(cache_dir, sizeof(cache_dir), "%s/cache", tmpdir);
+    snprintf(codex_dir, sizeof(codex_dir), "%s/.codex", home);
+    snprintf(codex_config, sizeof(codex_config), "%s/config.toml", codex_dir);
+    snprintf(zshrc, sizeof(zshrc), "%s/.zshrc", home);
+
+    /* bin/ does not exist behind the link yet: the default first install. */
+    ASSERT_EQ(test_mkdirp(real_local), 0);
+    ASSERT_EQ(chmod(real_local, 0700), 0);
+    ASSERT_EQ(test_mkdirp(codex_dir), 0);
+    ASSERT_EQ(chmod(home, 0700), 0);
+    ASSERT_EQ(test_mkdirp(cache_dir), 0);
+    ASSERT_EQ(chmod(cache_dir, 0700), 0);
+    ASSERT_EQ(symlink(real_local, link_local), 0);
+
+    snprintf(probe_dir, sizeof(probe_dir), "%s/probe", tmpdir);
+    ASSERT_EQ(test_mkdirp(probe_dir), 0);
+    ASSERT_EQ(chmod(probe_dir, 0700), 0);
+    snprintf(probe_copy, sizeof(probe_copy), "%s/codebase-memory-mcp", probe_dir);
+    ASSERT_TRUE(th_image_probe_path(probe_src, sizeof(probe_src)));
+    ASSERT_EQ(cbm_clone_or_copy_file(probe_src, probe_copy), 0);
+    ASSERT_EQ(chmod(probe_copy, 0700), 0);
+
+    const char *const env_names[] = {"HOME", "CBM_CACHE_DIR", "CODEX_HOME", "PATH", "SHELL"};
+    char *saved_env[sizeof(env_names) / sizeof(env_names[0])];
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        saved_env[i] = save_test_env(env_names[i]);
+        cbm_unsetenv(env_names[i]);
+    }
+    cbm_setenv("HOME", home, 1);
+    cbm_setenv("CBM_CACHE_DIR", cache_dir, 1);
+    cbm_setenv("PATH", tmpdir, 1);
+    cbm_setenv("SHELL", "/bin/zsh", 1);
+    cbm_cli_set_self_path_override_for_test(probe_copy);
+    cli_activation_fake_t fake = {.mutation_reserve_result = 1};
+    cbm_cli_activation_ops_t ops = cli_activation_fake_ops(&fake);
+    cbm_cli_set_activation_ops_for_test(&ops);
+
+    char *install_argv[] = {"--clients=codex", "--yes"};
+    int install_rc = cli_test_cmd_install(2, install_argv);
+    struct stat state;
+    bool published = install_rc == 0 && stat(real_target, &state) == 0 && S_ISREG(state.st_mode);
+    char *text = read_test_file_alloc(codex_config);
+    bool config_logical = text && strstr(text, link_target) && !strstr(text, "/vol/local");
+    free(text);
+    text = read_test_file_alloc(zshrc);
+    bool path_logical = text && strstr(text, link_bin) && !strstr(text, "/vol/local");
+    free(text);
+
+    char *uninstall_argv[] = {"uninstall", "--yes"};
+    int uninstall_rc = cli_test_cmd_uninstall(2, uninstall_argv);
+    bool binary_removed = lstat(link_target, &state) != 0 && lstat(real_target, &state) != 0;
+    text = read_test_file_alloc(codex_config);
+    bool config_removed =
+        !text || (!strstr(text, "[mcp_servers.codebase-memory-mcp]") && !strstr(text, link_target));
+    free(text);
+
+    cbm_cli_set_activation_ops_for_test(NULL);
+    cbm_cli_set_self_path_override_for_test(NULL);
+    cbm_set_auto_answer_for_test(0);
+    for (size_t i = 0U; i < sizeof(env_names) / sizeof(env_names[0]); i++) {
+        restore_test_env(env_names[i], saved_env[i]);
+    }
+    test_rmdir_r(tmpdir);
+
+    ASSERT_EQ(install_rc, 0);
+    ASSERT_TRUE(published);
+    ASSERT_TRUE(config_logical);
+    ASSERT_TRUE(path_logical);
+    ASSERT_EQ(uninstall_rc, 0);
+    ASSERT_TRUE(binary_removed);
+    ASSERT_TRUE(config_removed);
+#endif
+    PASS();
+}
 #ifndef _WIN32
 TEST(cli_install_candidate_verification_names_execution_failure) {
     char tmpdir[256];
@@ -13765,6 +13992,527 @@ TEST(cli_opencode_still_refuses_foreign_command_issue1630) {
     PASS();
 }
 
+/* #3307: OpenCode reads a server from the top-level `mcp.<name>` and from
+ * `mcp.servers.<name>`, and newer releases let the servers entry win; releases
+ * before 1.18.24 reject a config that contains `mcp.servers` at all. So
+ * `mcp.servers` is touched only when an entry of ours is already there; in
+ * every other shape install must equal the top-level-only upsert byte for
+ * byte, which cbm_upsert_opencode_mcp_top_level_only_for_testing runs. */
+#define OC3307_BIN "/usr/local/bin/codebase-memory-mcp"
+#define OC3307_OLD "/opt/old/codebase-memory-mcp"
+
+typedef enum { OC3307_INSTALL, OC3307_TOP_LEVEL_ONLY, OC3307_UNINSTALL } oc3307_op_t;
+
+static char *oc3307_run(const char *initial, oc3307_op_t op, const char *previous, int runs,
+                        int *rc_out) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-oc3307-XXXXXX");
+    *rc_out = -99;
+    if (!cbm_mkdtemp(tmpdir))
+        return NULL;
+    char path[512];
+    snprintf(path, sizeof(path), "%s/opencode.jsonc", tmpdir);
+    if (initial && write_test_file(path, initial) != 0) {
+        test_rmdir_r(tmpdir);
+        return NULL; /* never let a case pass on a config that was not written */
+    }
+    for (int i = 0; i < runs; i++) {
+        if (op == OC3307_UNINSTALL)
+            *rc_out = cbm_remove_opencode_mcp_owned(OC3307_BIN, path);
+        else if (op == OC3307_TOP_LEVEL_ONLY)
+            *rc_out = cbm_upsert_opencode_mcp_top_level_only_for_testing(OC3307_BIN, path);
+        else if (previous)
+            *rc_out = cbm_upsert_opencode_mcp_with_previous_for_testing(OC3307_BIN, previous, path);
+        else
+            *rc_out = cbm_upsert_opencode_mcp(OC3307_BIN, path);
+    }
+    char *after = read_test_file_alloc(path);
+    test_rmdir_r(tmpdir);
+    return after;
+}
+
+static yyjson_doc *oc3307_parse(const char *text) {
+    return text ? yyjson_read(text, strlen(text),
+                              YYJSON_READ_ALLOW_COMMENTS | YYJSON_READ_ALLOW_TRAILING_COMMAS)
+                : NULL;
+}
+
+/* mcp.<a>, or mcp.<a>.<b> when b is given. */
+static yyjson_val *oc3307_get(yyjson_doc *doc, const char *a, const char *b) {
+    yyjson_val *mcp = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "mcp") : NULL;
+    yyjson_val *value = mcp && yyjson_is_obj(mcp) ? yyjson_obj_get(mcp, a) : NULL;
+    return b ? (value && yyjson_is_obj(value) ? yyjson_obj_get(value, b) : NULL) : value;
+}
+
+static bool oc3307_command_is(yyjson_val *entry, const char *want) {
+    yyjson_val *command = entry ? yyjson_obj_get(entry, "command") : NULL;
+    const char *first = command && yyjson_is_arr(command) && yyjson_arr_size(command) == 1U
+                            ? yyjson_get_str(yyjson_arr_get(command, 0U))
+                            : NULL;
+    return first && strcmp(first, want) == 0;
+}
+
+/* Install leaves what the top-level-only upsert leaves: same bytes, same rc. */
+static bool oc3307_install_matches_top_level_only(const char *initial) {
+    int rc = 0;
+    int top_rc = 0;
+    char *ours = oc3307_run(initial, OC3307_INSTALL, NULL, 1, &rc);
+    char *top = oc3307_run(initial, OC3307_TOP_LEVEL_ONLY, NULL, 1, &top_rc);
+    bool same = rc == top_rc && ours && top && strcmp(ours, top) == 0;
+    free(ours);
+    free(top);
+    return same;
+}
+
+/* No entry of ours under mcp.servers, and no refused top-level entry beside the
+ * user's own servers entry (reproduction B, tested on its own): install is
+ * exactly the old top-level upsert, whether the file is new, older, or holds a
+ * servers object without us, a foreign entry under our name there with no
+ * top-level entry or our own top-level copy (no new failure), a
+ * disabled top-level entry with an unknown old path or an extra argument and
+ * no servers entry under our name (still refused, no shadowing
+ * copy), a server literally named "servers", or a `servers` or
+ * `mcp` that is not an object. */
+TEST(cli_opencode_without_our_servers_entry_matches_top_level_only_issue3307) {
+    static const char *const cases[][2] = {
+        {"fresh config", NULL},
+        {"older config", "{\n  \"$schema\": \"https://opencode.ai/config.json\",\n"
+                         "  \"theme\": \"dark\"\n}\n"},
+        {"our stale top-level entry", "{\"mcp\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+                                      "\"command\":[\"codebase-memory-mcp\"]}}}\n"},
+        {"servers object without us", "{\"mcp\":{\"servers\":{\"other-server\":{\"type\":"
+                                      "\"local\",\"command\":[\"/usr/bin/other\"]}}}}\n"},
+        {"servers without us, our top-level copy",
+         "{\"mcp\":{\"servers\":{},\"codebase-memory-mcp\":{\"type\":\"local\","
+         "\"command\":[\"codebase-memory-mcp\"]}}}\n"},
+        {"foreign entry under our name in servers",
+         "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+         "\"command\":[\"/opt/other/bin/tool\"]}}}}\n"},
+        {"foreign servers entry, our top-level copy",
+         "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+         "\"command\":[\"/opt/other/bin/tool\"]}},\"codebase-memory-mcp\":{\"type\":\"local\","
+         "\"command\":[\"codebase-memory-mcp\"]}}}\n"},
+        {"foreign servers entry, our annotated top-level copy",
+         "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+         "\"command\":[\"/opt/other/bin/tool\"]}},\"codebase-memory-mcp\":{\"type\":\"local\","
+         "\"command\":[\"" OC3307_BIN "\"],\"enabled\":false}}}\n"},
+        {"our name in servers is not an object",
+         "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":\"x\"}}}\n"},
+        {"our name twice in servers",
+         "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+         "\"command\":[\"codebase-memory-mcp\"]},\"codebase-memory-mcp\":{\"type\":\"local\","
+         "\"command\":[\"codebase-memory-mcp\"]}}}}\n"},
+        {"disabled top-level entry, unknown old path",
+         "{\"mcp\":{\"servers\":{},\"codebase-memory-mcp\":{\"type\":\"local\","
+         "\"command\":[\"/old/place/codebase-memory-mcp\"],\"enabled\":false}}}\n"},
+        {"disabled top-level entry, extra argument",
+         "{\"mcp\":{\"servers\":{},\"codebase-memory-mcp\":{\"type\":\"local\","
+         "\"command\":[\"" OC3307_BIN "\",\"--tool-profile=scout\"],\"enabled\":false}}}\n"},
+        {"a server named servers", "{\"mcp\":{\"servers\":{\"type\":\"local\","
+                                   "\"command\":[\"/x\"]}}}\n"},
+        {"servers is a string", "{\"mcp\":{\"servers\":\"not-an-object\"}}\n"},
+        {"servers is an array", "{\"mcp\":{\"servers\":[]}}\n"},
+        {"mcp is not an object", "{\"mcp\":\"x\"}\n"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        if (!oc3307_install_matches_top_level_only(cases[i][1])) {
+            fprintf(stderr, "  differs from the top-level-only upsert: %s\n", cases[i][0]);
+            FAIL("without an entry of ours under mcp.servers install must not change");
+        }
+    }
+    PASS();
+}
+
+/* #3307 reproduction A, as the issue writes it: our up-to-date entry under
+ * mcp.servers and nothing at the top level. Install leaves the file
+ * byte-identical; it used to add a top-level duplicate. */
+TEST(cli_opencode_issue_reproduction_a_is_left_unchanged_issue3307) {
+    const char *initial = "{\n"
+                          "  \"$schema\": \"https://opencode.ai/config.json\",\n"
+                          "  \"mcp\": {\n"
+                          "    \"servers\": {\n"
+                          "      \"codebase-memory-mcp\": {\n"
+                          "        \"type\": \"local\",\n"
+                          "        \"command\": [\"" OC3307_BIN "\"]\n"
+                          "      }\n"
+                          "    }\n"
+                          "  }\n"
+                          "}\n";
+    int rc = 0;
+    char *after = oc3307_run(initial, OC3307_INSTALL, NULL, 1, &rc);
+    bool unchanged = after && strcmp(after, initial) == 0;
+    free(after);
+    if (rc != 0)
+        FAIL("reproduction A must install successfully");
+    if (!unchanged)
+        FAIL("reproduction A must leave the config byte-identical");
+    PASS();
+}
+
+/* #3307 reproduction B: the user's own wrapper under mcp.servers (not ours, and
+ * the entry OpenCode runs) beside a leftover top-level entry from another
+ * machine, or a disabled one with an unknown path. Install used to refuse the
+ * top-level entry and abort the activation; now it succeeds and writes
+ * nothing, and uninstall leaves the file alone too. */
+TEST(cli_opencode_issue_reproduction_b_is_left_unchanged_issue3307) {
+    static const char *const tops[] = {
+        "{\"command\": [\"/home/otheruser/.local/bin/codebase-memory-mcp\"], \"type\": \"local\"}",
+        "{\"command\": [\"/old/place/codebase-memory-mcp\"], \"type\": \"local\", "
+        "\"enabled\": false}",
+    };
+    for (size_t i = 0; i < 2U; i++) {
+        char initial[768];
+        snprintf(initial, sizeof(initial),
+                 "{\n"
+                 "  \"mcp\": {\n"
+                 "    \"servers\": {\n"
+                 "      \"codebase-memory-mcp\": {\"type\": \"local\", \"command\": "
+                 "[\"bash\", \"-c\", \"exec codebase-memory-mcp\"]}\n"
+                 "    },\n"
+                 "    \"codebase-memory-mcp\": %s\n"
+                 "  }\n"
+                 "}\n",
+                 tops[i]);
+        int rc = 0;
+        char *after = oc3307_run(initial, OC3307_INSTALL, NULL, 1, &rc);
+        bool unchanged = after && strcmp(after, initial) == 0;
+        free(after);
+        if (rc != 0)
+            FAIL("reproduction B must not fail the install");
+        if (!unchanged)
+            FAIL("reproduction B must leave the config byte-identical");
+        after = oc3307_run(initial, OC3307_UNINSTALL, NULL, 1, &rc);
+        unchanged = after && strcmp(after, initial) == 0;
+        free(after);
+        if (rc != 0 || !unchanged)
+            FAIL("uninstall must leave reproduction B byte-identical and succeed");
+    }
+    PASS();
+}
+
+/* Without our name under mcp.servers the top-level entry is the one OpenCode
+ * runs, so a foreign top-level entry under our name is still refused loudly
+ * and left byte-identical. */
+TEST(cli_opencode_foreign_top_level_without_servers_name_is_refused_issue3307) {
+    static const char *const servers_values[] = {
+        NULL,
+        "{}",
+        "{\"other-server\":{\"type\":\"local\",\"command\":[\"/usr/bin/other\"]}}",
+    };
+    for (size_t i = 0; i < 3U; i++) {
+        char initial[512];
+        snprintf(initial, sizeof(initial),
+                 "{\"mcp\":{%s%s%s\"codebase-memory-mcp\":{\"type\":\"local\","
+                 "\"command\":[\"/home/otheruser/.local/bin/codebase-memory-mcp\"]}}}\n",
+                 servers_values[i] ? "\"servers\":" : "",
+                 servers_values[i] ? servers_values[i] : "", servers_values[i] ? "," : "");
+        int rc = 0;
+        char *after = oc3307_run(initial, OC3307_INSTALL, NULL, 1, &rc);
+        bool unchanged = after && strcmp(after, initial) == 0;
+        free(after);
+        if (rc == 0)
+            FAIL("a foreign top-level entry OpenCode runs must still be refused");
+        if (!unchanged)
+            FAIL("a refused config must stay byte-identical");
+    }
+    PASS();
+}
+
+/* The harmful half of #3307: our entry under mcp.servers (the bare name, or
+ * the binary an update replaces) wins on newer OpenCode and must be the one
+ * refreshed, without a top-level copy being added. */
+TEST(cli_opencode_refreshes_our_servers_entry_issue3307) {
+    const char *bare = "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+                       "\"command\":[\"codebase-memory-mcp\"]}}}}\n";
+    const char *moved = "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+                        "\"command\":[\"" OC3307_OLD "\"]}}}}\n";
+    const char *initials[] = {bare, moved};
+    const char *previous[] = {NULL, OC3307_OLD};
+    for (size_t i = 0; i < 2U; i++) {
+        int rc = 0;
+        char *after = oc3307_run(initials[i], OC3307_INSTALL, previous[i], 1, &rc);
+        yyjson_doc *doc = oc3307_parse(after);
+        bool refreshed =
+            oc3307_command_is(oc3307_get(doc, "servers", "codebase-memory-mcp"), OC3307_BIN);
+        bool no_top_level = doc && oc3307_get(doc, "codebase-memory-mcp", NULL) == NULL;
+        yyjson_doc_free(doc);
+        free(after);
+        if (rc != 0)
+            FAIL("refreshing our servers entry must succeed");
+        if (!refreshed)
+            FAIL("our mcp.servers entry must be refreshed to the installed binary");
+        if (!no_top_level)
+            FAIL("no top-level copy may be added");
+    }
+    PASS();
+}
+
+/* Finding 4: our servers entry already naming this binary is not rewritten,
+ * so its layout and inner comment survive; the second run is a no-op too. */
+TEST(cli_opencode_current_servers_entry_is_not_rewritten_issue3307) {
+    const char *initial = "{\n"
+                          "  \"mcp\": {\n"
+                          "    \"servers\": {\n"
+                          "      \"codebase-memory-mcp\": {\n"
+                          "        // kept by hand\n"
+                          "        \"type\": \"local\",\n"
+                          "        \"command\": [\n"
+                          "          \"" OC3307_BIN "\"\n"
+                          "        ]\n"
+                          "      }\n"
+                          "    }\n"
+                          "  }\n"
+                          "}\n";
+    int rc = 0;
+    char *after = oc3307_run(initial, OC3307_INSTALL, NULL, 2, &rc);
+    bool unchanged = after && strcmp(after, initial) == 0;
+    free(after);
+    if (rc != 0)
+        FAIL("an up-to-date servers entry of ours must be accepted");
+    if (!unchanged)
+        FAIL("an up-to-date servers entry must stay byte-identical, and nothing added");
+    PASS();
+}
+
+/* With our entry under mcp.servers, our exact top-level copy (bare name, this
+ * binary, or the binary an update replaces) is a shadowed duplicate: removed. */
+TEST(cli_opencode_servers_entry_removes_our_top_level_copy_issue3307) {
+    static const char *const tops[] = {"codebase-memory-mcp", OC3307_BIN, OC3307_OLD};
+    const char *previous[] = {NULL, NULL, OC3307_OLD};
+    for (size_t i = 0; i < 3U; i++) {
+        char initial[512];
+        snprintf(initial, sizeof(initial),
+                 "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+                 "\"command\":[\"codebase-memory-mcp\"]}},\"codebase-memory-mcp\":"
+                 "{\"type\":\"local\",\"command\":[\"%s\"]}}}\n",
+                 tops[i]);
+        int rc = 0;
+        char *after = oc3307_run(initial, OC3307_INSTALL, previous[i], 1, &rc);
+        yyjson_doc *doc = oc3307_parse(after);
+        bool refreshed =
+            oc3307_command_is(oc3307_get(doc, "servers", "codebase-memory-mcp"), OC3307_BIN);
+        bool top_removed = doc && oc3307_get(doc, "codebase-memory-mcp", NULL) == NULL;
+        yyjson_doc_free(doc);
+        free(after);
+        if (rc != 0)
+            FAIL("refreshing our servers entry must succeed");
+        if (!refreshed)
+            FAIL("our mcp.servers entry must be refreshed");
+        if (!top_removed)
+            FAIL("our exact top-level copy must be removed");
+    }
+    PASS();
+}
+
+/* With our entry under mcp.servers, a foreign, annotated or disabled top-level
+ * entry under our name is never touched and never fails the install. */
+TEST(cli_opencode_servers_entry_leaves_other_top_level_entries_issue3307) {
+    static const char *const tops[] = {
+        "{\"type\":\"local\",\"command\":[\"/home/otheruser/.local/bin/codebase-memory-mcp\"]}",
+        "{\"type\":\"local\",\"command\":[\"" OC3307_BIN "\"],\"enabled\":false,"
+        "\"environment\":{\"K\":\"V\"},\"cwd\":\"/w\"}",
+        "{\"type\":\"local\",\"command\":[\"/old/place/codebase-memory-mcp\"],\"enabled\":false}",
+    };
+    for (size_t i = 0; i < 3U; i++) {
+        char initial[768];
+        snprintf(initial, sizeof(initial),
+                 "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+                 "\"command\":[\"codebase-memory-mcp\"]}},\"codebase-memory-mcp\":%s}}\n",
+                 tops[i]);
+        int rc = 0;
+        char *after = oc3307_run(initial, OC3307_INSTALL, NULL, 1, &rc);
+        yyjson_doc *doc = oc3307_parse(after);
+        bool refreshed =
+            oc3307_command_is(oc3307_get(doc, "servers", "codebase-memory-mcp"), OC3307_BIN);
+        bool top_kept = after && strstr(after, tops[i]) != NULL;
+        yyjson_doc_free(doc);
+        free(after);
+        if (rc != 0)
+            FAIL("an entry we do not remove must not fail the install");
+        if (!refreshed)
+            FAIL("our mcp.servers entry must be refreshed");
+        if (!top_kept)
+            FAIL("a foreign, annotated or disabled top-level entry must stay byte-identical");
+    }
+    PASS();
+}
+
+/* An annotated servers entry of ours follows the #1630 rules on that path:
+ * untouched when it names this binary, command-only repair for a moved
+ * install; uninstall keeps it and reports it (on purpose, like the top-level entry). */
+TEST(cli_opencode_annotated_servers_entry_issue3307) {
+    const char *current = "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+                          "\"command\":[\"" OC3307_BIN "\"],\"enabled\":false,"
+                          "\"environment\":{\"K\":\"V\"}}}}}\n";
+    int rc = 0;
+    char *after = oc3307_run(current, OC3307_INSTALL, NULL, 1, &rc);
+    bool unchanged = after && strcmp(after, current) == 0;
+    free(after);
+    if (rc != 0 || !unchanged)
+        FAIL("an annotated servers entry naming this binary must stay byte-identical");
+
+    const char *moved = "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+                        "\"command\":[\"" OC3307_OLD "\"],\"enabled\":false,"
+                        "\"environment\":{\"K\":\"V\"}}}}}\n";
+    after = oc3307_run(moved, OC3307_INSTALL, OC3307_OLD, 1, &rc);
+    yyjson_doc *doc = oc3307_parse(after);
+    yyjson_val *entry = oc3307_get(doc, "servers", "codebase-memory-mcp");
+    bool repaired = oc3307_command_is(entry, OC3307_BIN);
+    yyjson_val *enabled = entry ? yyjson_obj_get(entry, "enabled") : NULL;
+    bool kept = enabled && yyjson_is_false(enabled) && yyjson_obj_get(entry, "environment");
+    bool no_top_level = doc && oc3307_get(doc, "codebase-memory-mcp", NULL) == NULL;
+    yyjson_doc_free(doc);
+    free(after);
+    if (rc != 0 || !repaired)
+        FAIL("a moved annotated servers entry must get only its command repaired");
+    if (!kept || !no_top_level)
+        FAIL("enabled:false and environment must survive, with no top-level copy added");
+
+    after = oc3307_run(current, OC3307_UNINSTALL, NULL, 1, &rc);
+    unchanged = after && strcmp(after, current) == 0;
+    free(after);
+    if (rc == 0)
+        FAIL("uninstall must report an annotated entry of ours, as for the top level");
+    if (!unchanged)
+        FAIL("uninstall must leave an annotated servers entry byte-identical");
+    PASS();
+}
+
+/* Uninstall removes our exact copy from mcp.servers and from the top level. */
+TEST(cli_opencode_uninstall_removes_our_servers_entry_issue3307) {
+    const char *servers = "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+                          "\"command\":[\"" OC3307_BIN "\"]},\"other-server\":{\"type\":\"local\","
+                          "\"command\":[\"/usr/bin/other\"]}}}}\n";
+    const char *both = "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+                       "\"command\":[\"" OC3307_BIN "\"]},\"other-server\":{\"type\":\"local\","
+                       "\"command\":[\"/usr/bin/other\"]}},\"codebase-memory-mcp\":"
+                       "{\"type\":\"local\",\"command\":[\"codebase-memory-mcp\"]}}}\n";
+    const char *initials[] = {servers, both};
+    for (size_t i = 0; i < 2U; i++) {
+        int rc = 0;
+        char *after = oc3307_run(initials[i], OC3307_UNINSTALL, NULL, 1, &rc);
+        yyjson_doc *doc = oc3307_parse(after);
+        bool gone = doc && oc3307_get(doc, "codebase-memory-mcp", NULL) == NULL &&
+                    oc3307_get(doc, "servers", "codebase-memory-mcp") == NULL;
+        bool other_kept = oc3307_get(doc, "servers", "other-server") != NULL;
+        yyjson_doc_free(doc);
+        free(after);
+        if (rc != 0)
+            FAIL("uninstalling our exact entries must succeed");
+        if (!gone)
+            FAIL("uninstall must remove our entry from mcp.servers and the top level");
+        if (!other_kept)
+            FAIL("uninstall must not touch other servers");
+    }
+    PASS();
+}
+
+/* Uninstall leaves everything that is not our exact copy: a foreign servers
+ * entry under our name, and `servers` values that are not objects. */
+TEST(cli_opencode_uninstall_keeps_foreign_and_odd_shapes_issue3307) {
+    const char *top_exact = "\"codebase-memory-mcp\":{\"type\":\"local\","
+                            "\"command\":[\"" OC3307_BIN "\"]}";
+    static const char *const servers_values[] = {
+        "{\"codebase-memory-mcp\":{\"type\":\"local\",\"command\":[\"/opt/other/bin/tool\"]}}",
+        "\"not-an-object\"",
+        "[]",
+    };
+    for (size_t i = 0; i < 3U; i++) {
+        for (int with_top = 0; with_top < 2; with_top++) {
+            char initial[512];
+            snprintf(initial, sizeof(initial), "{\"mcp\":{\"servers\":%s%s%s}}\n",
+                     servers_values[i], with_top ? "," : "", with_top ? top_exact : "");
+            char expected[512];
+            snprintf(expected, sizeof(expected), "{\"mcp\":{\"servers\":%s}}\n", servers_values[i]);
+            int rc = 0;
+            char *after = oc3307_run(initial, OC3307_UNINSTALL, NULL, 1, &rc);
+            yyjson_doc *doc = oc3307_parse(after);
+            yyjson_doc *want = oc3307_parse(expected);
+            bool same =
+                doc && want && yyjson_equals(yyjson_doc_get_root(doc), yyjson_doc_get_root(want));
+            yyjson_doc_free(doc);
+            yyjson_doc_free(want);
+            free(after);
+            if (rc != 0)
+                FAIL("uninstall must succeed when nothing of ours is in mcp.servers");
+            if (!same)
+                FAIL("uninstall must keep the servers value and remove only our top-level copy");
+        }
+    }
+    int rc = 0;
+    const char *not_object = "{\"mcp\":\"x\"}\n";
+    char *after = oc3307_run(not_object, OC3307_UNINSTALL, NULL, 1, &rc);
+    bool unchanged = after && strcmp(after, not_object) == 0;
+    free(after);
+    if (rc != 0 || !unchanged)
+        FAIL("uninstall must leave an mcp value that is not an object alone");
+    PASS();
+}
+
+/* Our entry moves to its live place on the first run; the second run changes
+ * nothing, and JSONC comments outside the entries survive both edits. */
+TEST(cli_opencode_servers_install_is_idempotent_and_keeps_comments_issue3307) {
+    const char *jsonc = "{\n"
+                        "  // keep this line comment\n"
+                        "  \"mcp\": {\n"
+                        "    /* keep this block comment */\n"
+                        "    \"servers\": {\n"
+                        "      \"codebase-memory-mcp\": {\"type\": \"local\", \"command\": "
+                        "[\"codebase-memory-mcp\"]}\n"
+                        "    },\n"
+                        "    \"codebase-memory-mcp\": {\"type\": \"local\", \"command\": "
+                        "[\"codebase-memory-mcp\"]}\n"
+                        "  }\n"
+                        "}\n";
+    int rc_once = 0;
+    int rc_twice = 0;
+    char *once = oc3307_run(jsonc, OC3307_INSTALL, NULL, 1, &rc_once);
+    char *twice = oc3307_run(jsonc, OC3307_INSTALL, NULL, 2, &rc_twice);
+    bool same = once && twice && strcmp(once, twice) == 0;
+    bool comments = once && strstr(once, "// keep this line comment") &&
+                    strstr(once, "/* keep this block comment */");
+    yyjson_doc *doc = oc3307_parse(once);
+    bool moved = oc3307_command_is(oc3307_get(doc, "servers", "codebase-memory-mcp"), OC3307_BIN) &&
+                 oc3307_get(doc, "codebase-memory-mcp", NULL) == NULL;
+    yyjson_doc_free(doc);
+    free(once);
+    free(twice);
+    if (rc_once != 0 || rc_twice != 0)
+        FAIL("install must succeed on the first and the second run");
+    if (!moved)
+        FAIL("our servers entry must be refreshed and our top-level copy removed");
+    if (!same)
+        FAIL("a second install run must not change the config");
+    if (!comments)
+        FAIL("JSONC comments must survive the refresh and the removal");
+    PASS();
+}
+
+#ifdef _WIN32
+/* Finding 5: with our entry under mcp.servers, our exact top-level copy that
+ * names a conclusively missing Windows path is removed too, so it cannot
+ * resurface as the live entry after uninstall. */
+TEST(cli_opencode_servers_entry_removes_stale_top_level_copy_issue3307) {
+    const char *initial = "{\"mcp\":{\"servers\":{\"codebase-memory-mcp\":{\"type\":\"local\","
+                          "\"command\":[\"" OC3307_BIN "\"]}},\"codebase-memory-mcp\":"
+                          "{\"type\":\"local\",\"command\":"
+                          "[\"C:\\\\cbm-definitely-missing\\\\codebase-memory-mcp.exe\"]}}}\n";
+    int rc = 0;
+    char *after = oc3307_run(initial, OC3307_INSTALL, NULL, 1, &rc);
+    yyjson_doc *doc = oc3307_parse(after);
+    bool live_kept =
+        oc3307_command_is(oc3307_get(doc, "servers", "codebase-memory-mcp"), OC3307_BIN);
+    bool stale_removed = doc && oc3307_get(doc, "codebase-memory-mcp", NULL) == NULL;
+    yyjson_doc_free(doc);
+    free(after);
+    if (rc != 0 || !live_kept)
+        FAIL("our current servers entry must stay the live entry");
+    if (!stale_removed)
+        FAIL("our stale top-level copy must be removed, not left to resurface");
+    PASS();
+}
+#endif
+
 /* #1038: `uninstall --help` performed a REAL uninstall - it removed the binary
  * and every agent configuration. The top-level dispatcher matches the
  * subcommand at argv[1] and forwards the rest, so its own --help check never
@@ -19164,6 +19912,81 @@ TEST(cli_codex_mcp_keeps_foreign_tables_in_managed_region_issue2228) {
     PASS();
 }
 
+/* #2873 through the install path: the approvals move inside our markers with
+ * our entry, a second install leaves the file byte-identical, uninstall takes
+ * them with the entry, and an entry with a foreign sub-table behind its
+ * approvals fails the install without touching the file (F1). */
+TEST(cli_codex_mcp_tool_approval_tables_issue2873) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-codex-2873-XXXXXX");
+    if (!cbm_mkdtemp(tmpdir))
+        FAIL("cbm_mkdtemp failed");
+    char configpath[512];
+    snprintf(configpath, sizeof(configpath), "%s/config.toml", tmpdir);
+    const char *before = "model = \"gpt-5\"\n\n"
+                         "[mcp_servers.codebase-memory-mcp]\n"
+                         "command = \"/old/codebase-memory-mcp\"\n"
+                         "args = []\n"
+                         "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n\n"
+                         "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                         "approval_mode = \"approve\"\n\n"
+                         "[mcp_servers.codebase-memory-mcp.tools.trace_path]\n"
+                         "approval_mode = \"approve\"\n";
+    const char *installed = "model = \"gpt-5\"\n\n"
+                            "# >>> codebase-memory-mcp MCP >>>\n"
+                            "[mcp_servers.codebase-memory-mcp]\n"
+                            "command = \"/new/codebase-memory-mcp\"\n"
+                            "args = []\n"
+                            "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n"
+                            "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                            "approval_mode = \"approve\"\n\n"
+                            "[mcp_servers.codebase-memory-mcp.tools.trace_path]\n"
+                            "approval_mode = \"approve\"\n"
+                            "# <<< codebase-memory-mcp MCP <<<\n";
+    const char *uninstalled = "model = \"gpt-5\"\n\n";
+    const char *foreign = "[mcp_servers.codebase-memory-mcp]\n"
+                          "command = \"/old/codebase-memory-mcp\"\n"
+                          "env_vars = [\"CBM_CACHE_DIR\", \"CBM_RUNTIME_DIR\"]\n\n"
+                          "[mcp_servers.codebase-memory-mcp.tools.search_graph]\n"
+                          "approval_mode = \"approve\"\n\n"
+                          "[mcp_servers.codebase-memory-mcp.env]\n"
+                          "KEEP = \"1\"\n";
+
+    write_test_file(configpath, before);
+    int install_rc = cbm_upsert_codex_mcp("/new/codebase-memory-mcp", configpath);
+    char *after_install = read_test_file_alloc(configpath);
+    int reinstall_rc = cbm_upsert_codex_mcp("/new/codebase-memory-mcp", configpath);
+    char *after_reinstall = read_test_file_alloc(configpath);
+    int remove_rc = cbm_remove_codex_mcp(configpath);
+    char *after_remove = read_test_file_alloc(configpath);
+    write_test_file(configpath, foreign);
+    int foreign_rc = cbm_upsert_codex_mcp("/new/codebase-memory-mcp", configpath);
+    char *after_foreign = read_test_file_alloc(configpath);
+    bool install_ok = install_rc == 0 && after_install && strcmp(after_install, installed) == 0;
+    bool reinstall_ok =
+        reinstall_rc == 0 && after_reinstall && strcmp(after_reinstall, installed) == 0;
+    bool remove_ok = remove_rc == 0 && after_remove && strcmp(after_remove, uninstalled) == 0;
+    bool foreign_ok = foreign_rc != 0 && after_foreign && strcmp(after_foreign, foreign) == 0;
+    if (!install_ok && after_install)
+        printf("  install produced:\n%s\n", after_install);
+    if (!remove_ok && after_remove)
+        printf("  uninstall produced:\n%s\n", after_remove);
+    free(after_install);
+    free(after_reinstall);
+    free(after_remove);
+    free(after_foreign);
+    test_rmdir_r(tmpdir);
+    if (!install_ok)
+        FAIL("Codex install must carry the tool approvals inside its markers with its entry");
+    if (!reinstall_ok)
+        FAIL("a second Codex install must leave the file byte-identical");
+    if (!remove_ok)
+        FAIL("Codex uninstall must remove the tool approvals with its entry");
+    if (!foreign_ok)
+        FAIL("a foreign sub-table behind the approvals must fail the install untouched");
+    PASS();
+}
+
 TEST(cli_upsert_codex_mcp_existing) {
     char tmpdir[256];
     snprintf(tmpdir, sizeof(tmpdir), "/tmp/cli-codex-XXXXXX");
@@ -23232,6 +24055,8 @@ SUITE(cli) {
     RUN_TEST(cli_install_skip_binary_preserves_target_and_path_while_updating_config);
     RUN_TEST(cli_install_force_quiesces_active_cohort_before_replacing_binary);
     RUN_TEST(cli_install_dir_and_skip_config_stage_first_install_safely);
+    RUN_TEST(cli_install_stages_binary_through_symlinked_install_dir);
+    RUN_TEST(cli_install_uninstall_roundtrip_through_symlinked_local);
 #ifndef _WIN32
     RUN_TEST(cli_install_candidate_verification_names_execution_failure);
 #endif
@@ -23500,6 +24325,21 @@ SUITE(cli_b) {
     RUN_TEST(cli_opencode_prefers_existing_jsonc_config_discussion1560);
     RUN_TEST(cli_opencode_accepts_entry_annotated_with_enabled_issue1630);
     RUN_TEST(cli_opencode_still_refuses_foreign_command_issue1630);
+    RUN_TEST(cli_opencode_without_our_servers_entry_matches_top_level_only_issue3307);
+    RUN_TEST(cli_opencode_issue_reproduction_a_is_left_unchanged_issue3307);
+    RUN_TEST(cli_opencode_issue_reproduction_b_is_left_unchanged_issue3307);
+    RUN_TEST(cli_opencode_foreign_top_level_without_servers_name_is_refused_issue3307);
+    RUN_TEST(cli_opencode_refreshes_our_servers_entry_issue3307);
+    RUN_TEST(cli_opencode_current_servers_entry_is_not_rewritten_issue3307);
+    RUN_TEST(cli_opencode_servers_entry_removes_our_top_level_copy_issue3307);
+    RUN_TEST(cli_opencode_servers_entry_leaves_other_top_level_entries_issue3307);
+    RUN_TEST(cli_opencode_annotated_servers_entry_issue3307);
+    RUN_TEST(cli_opencode_uninstall_removes_our_servers_entry_issue3307);
+    RUN_TEST(cli_opencode_uninstall_keeps_foreign_and_odd_shapes_issue3307);
+    RUN_TEST(cli_opencode_servers_install_is_idempotent_and_keeps_comments_issue3307);
+#ifdef _WIN32
+    RUN_TEST(cli_opencode_servers_entry_removes_stale_top_level_copy_issue3307);
+#endif
     RUN_TEST(cli_uninstall_help_does_not_uninstall_issue1038);
     RUN_TEST(cli_opencode_config_dir_detects_without_retargeting_global_json);
     RUN_TEST(cli_kiro_and_hermes_homes_are_honored);
@@ -23609,6 +24449,7 @@ SUITE(cli_b) {
     RUN_TEST(cli_upsert_codex_mcp_fresh);
     RUN_TEST(cli_upsert_codex_mcp_escapes_windows_path);
     RUN_TEST(cli_codex_mcp_keeps_foreign_tables_in_managed_region_issue2228);
+    RUN_TEST(cli_codex_mcp_tool_approval_tables_issue2873);
     RUN_TEST(cli_upsert_codex_mcp_existing);
     RUN_TEST(cli_upsert_codex_mcp_replace);
     RUN_TEST(cli_codex_legacy_migration_ignores_header_text_in_multiline_string);

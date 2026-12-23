@@ -176,6 +176,8 @@ static const lang_name_entry_t LANG_NAME_TABLE[] = {
     {"wolfram", CBM_LANG_WOLFRAM},
     {"jinja2", CBM_LANG_JINJA2},
     {"jinja", CBM_LANG_JINJA2},
+    {"vb6", CBM_LANG_VB6},
+    {"vba", CBM_LANG_VB6},
 };
 
 #define LANG_NAME_TABLE_SIZE (sizeof(LANG_NAME_TABLE) / sizeof(LANG_NAME_TABLE[0]))
