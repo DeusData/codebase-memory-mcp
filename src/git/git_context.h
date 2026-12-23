@@ -65,7 +65,8 @@ void cbm_git_snapshot_free(cbm_git_snapshot_t *snapshot);
  * shell-unsafe path, spawn failure, nonzero exit, malformed/oversized record,
  * trailing partial record — leaves available=false with zero counts and no
  * samples. Callers MUST treat !available as "status unavailable", never as a
- * clean worktree.
+ * clean worktree. The probe runs with --no-optional-locks, so it never takes
+ * .git/index.lock and never writes the index back.
  *
  * The entire stream is counted, but only max_samples paths per class (tracked
  * / untracked) are ever retained, in stream order; exceeding the cap sets the

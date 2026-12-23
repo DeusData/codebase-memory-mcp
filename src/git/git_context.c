@@ -125,35 +125,6 @@ static int git_capture(const char *repo_path, const char *git_args, char **out) 
     return *out ? 0 : CBM_NOT_FOUND;
 }
 
-static int git_dirty_status(const char *repo_path, bool *dirty_out) {
-    if (!dirty_out || !repo_path || !git_validate_repo_path(repo_path)) {
-        return CBM_NOT_FOUND;
-    }
-    *dirty_out = false;
-#ifdef _WIN32
-    const char *null_dev = "NUL";
-#else
-    const char *null_dev = "/dev/null";
-#endif
-    char cmd[GIT_CMD_MAX];
-    int n = snprintf(
-        cmd, sizeof(cmd),
-        "git --no-optional-locks -C \"%s\" status --porcelain --untracked-files=normal 2>%s",
-        repo_path, null_dev);
-    if (n < 0 || n >= (int)sizeof(cmd)) {
-        return CBM_NOT_FOUND;
-    }
-    FILE *fp = cbm_popen(cmd, "r");
-    if (!fp) {
-        return CBM_NOT_FOUND;
-    }
-    char buffer[CBM_SZ_4K];
-    while (fread(buffer, 1, sizeof(buffer), fp) > 0) {
-        *dirty_out = true;
-    }
-    return cbm_pclose(fp) == 0 ? 0 : CBM_NOT_FOUND;
-}
-
 /* Regular file, not a directory and not a symlink. Uses the Unicode-safe
  * path probe: stat() follows links and rejects non-ASCII paths on Windows,
  * which upstream removed from this file in the Unicode repository-path fix. */
@@ -499,10 +470,16 @@ int cbm_git_snapshot_read(const char *path, cbm_git_snapshot_t *out) {
     if (status != 0 || !head_buf[0]) {
         return status == 0 ? CBM_NOT_FOUND : status;
     }
-    bool dirty = false;
-    if (git_dirty_status(path, &dirty) != 0) {
+    /* The same bounded status probe index_status uses: it spawns through
+     * cbm_popen_git(), so an inherited GIT_DIR/GIT_WORK_TREE cannot point it
+     * at another repository. Counts only, no samples. */
+    cbm_worktree_status_t status = {0};
+    if (cbm_git_worktree_status(path, 0, &status) != 0 || !status.available) {
+        cbm_git_worktree_status_free(&status);
         return CBM_NOT_FOUND;
     }
+    bool dirty = status.tracked_count > 0 || status.untracked_count > 0;
+    cbm_git_worktree_status_free(&status);
     out->head_sha = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, head_buf);
     if (!out->head_sha) {
         return CBM_NOT_FOUND;
@@ -864,9 +841,15 @@ int cbm_git_worktree_status(const char *validated_root, int max_samples,
 #else
     const char *null_dev = "/dev/null";
 #endif
-    int n = snprintf(cmd, sizeof(cmd),
-                     "git -C \"%s\" status --porcelain=v1 -z --untracked-files=all 2>%s",
-                     validated_root, null_dev);
+    /* --no-optional-locks: a status probe is a read. Plain `git status`
+     * refreshes stale stat data and writes the index back whenever it can
+     * take .git/index.lock, so a user's own git command running at that
+     * moment fails on our lock. The refresh still happens in memory, so the
+     * answer is the same; only the write-back is skipped. */
+    int n = snprintf(
+        cmd, sizeof(cmd),
+        "git --no-optional-locks -C \"%s\" status --porcelain=v1 -z --untracked-files=all 2>%s",
+        validated_root, null_dev);
     if (n < 0 || n >= (int)sizeof(cmd)) {
         return CBM_NOT_FOUND;
     }
