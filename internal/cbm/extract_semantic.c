@@ -186,6 +186,11 @@ static char *resolve_lhs_write_name(CBMExtractCtx *ctx, TSNode left, bool *is_me
         if (ts_node_is_null(fld)) {
             fld = ts_node_child_by_field_name(left, TS_FIELD("name"));
         }
+        /* VB.NET's member_access_expression names the written member in
+         * "member" (and the receiver in "object"). */
+        if (ts_node_is_null(fld)) {
+            fld = ts_node_child_by_field_name(left, TS_FIELD("member"));
+        }
         if (!ts_node_is_null(fld)) {
             if (is_member_out) {
                 *is_member_out = true;
@@ -269,6 +274,25 @@ static void try_emit_assignment_write(CBMExtractCtx *ctx, TSNode node, const cha
         rw.enclosing_func_qn = func_qn;
         rw.is_member_access = is_member;
         rw.site_start_byte = ts_node_start_byte(left);
+        /* VB.NET member-access LHS: keep the receiver text for the Field
+         * guard (see CBMVbMemberRef.receiver), and its declared type when the file
+         * states it (review #3402). */
+        rw.vb_member = NULL;
+        if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
+            CBMVbMemberRef *vb = cbm_arena_alloc(ctx->arena, sizeof(*vb));
+            if (vb) {
+                vb->receiver = NULL;
+                vb->receiver_type = NULL;
+                TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
+                if (!ts_node_is_null(object)) {
+                    char *recv = cbm_node_text(ctx->arena, object, ctx->source);
+                    cbm_vb_strip_escape_brackets(recv);
+                    vb->receiver = recv;
+                }
+                vb->receiver_type = cbm_vb_access_receiver_type(ctx, left, true);
+                rw.vb_member = vb;
+            }
+        }
         cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
     }
 }
@@ -353,6 +377,25 @@ void handle_readwrites(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                 rw.enclosing_func_qn = state->enclosing_func_qn;
                 rw.is_member_access = is_member;
                 rw.site_start_byte = ts_node_start_byte(left);
+                /* VB.NET member-access LHS: keep the receiver text for the
+                 * Field guard (see CBMVbMemberRef.receiver), and its declared type
+                 * when the file states it (review #3402). */
+                rw.vb_member = NULL;
+                if (is_member && ctx->language == CBM_LANG_VISUALBASIC) {
+                    CBMVbMemberRef *vb = cbm_arena_alloc(ctx->arena, sizeof(*vb));
+                    if (vb) {
+                        vb->receiver = NULL;
+                        vb->receiver_type = NULL;
+                        TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
+                        if (!ts_node_is_null(object)) {
+                            char *recv = cbm_node_text(ctx->arena, object, ctx->source);
+                            cbm_vb_strip_escape_brackets(recv);
+                            vb->receiver = recv;
+                        }
+                        vb->receiver_type = cbm_vb_access_receiver_type(ctx, left, true);
+                        rw.vb_member = vb;
+                    }
+                }
                 cbm_rw_push(&ctx->result->rw, ctx->arena, rw);
             }
         }

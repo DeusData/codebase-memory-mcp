@@ -138,6 +138,29 @@ typedef struct {
 } swift_owners_t;
 _Static_assert(CBM_LANG_COUNT <= UINT8_MAX, "CBMLanguage must fit the per-entry lang byte");
 
+/* VB.NET member-access ownership: the memoized Inherits closure of one
+ * class — its own name leaf plus every base-name leaf reachable through
+ * base_classes, unresolved base names included. Built once per registry by
+ * cbm_registry_build_vb_base_closures, which runs before the resolve phase
+ * turns the registry read-only (parallel workers share it). Each leaf
+ * carries its Inherits distance from the cached class (own leaf = 0, a
+ * direct base = 1, …): the VB member lookup binds the NEAREST Shadows /
+ * Overrides member up the chain, so resolvers rank candidates by it. */
+enum { VB_BASE_LEAF_CAP = 64, VB_BASE_LEAF_LEN = 128, VB_BASE_WALK_DEPTH = 32 };
+typedef struct {
+    char (*leaves)[VB_BASE_LEAF_LEN]; /* heap array, count entries */
+    uint8_t *depths;                  /* Inherits distance per leaf */
+    int count;
+    bool truncated; /* a cap stopped the walk: users must fail open */
+    /* Every base a class in the chain STATES names a class-like def in the
+     * index. False when any stated base is outside the index (a framework
+     * class, typically): the hierarchy cannot be read further there, so a
+     * receiver of this type may name an <Extension()> by name alone
+     * (review #3402: `form.ScaleClientSize` with the extension taking
+     * Control, two inheritance hops above the stated Form). */
+    bool bases_complete;
+} vb_base_closure_t;
+
 struct cbm_registry {
     /* Interned label strings (<=~30 distinct labels; owned here, freed in
      * _free). The exact map's VALUES point into this pool instead of one
@@ -170,6 +193,28 @@ struct cbm_registry {
     bool scala_object_fences;
     CBMHashTable *scope_names;
     CBMHashTable *file_scope_defs;
+    /* VB.NET: class QN -> its memoized Inherits closure (vb_base_closure_t,
+     * key and value owned). NULL until cbm_registry_build_vb_base_closures
+     * runs; the VB ownership walk falls back to a bounded live walk then. */
+    CBMHashTable *vb_base_closures;
+    /* VB.NET: "classQN|foldedMember" -> the member's declared type, for
+     * Field/Property defs (key and value owned). The chain receiver marker
+     * ("<chain>T.M", CBMVbCallReceiver.receiver_type) resolves through it.
+     * NULL until
+     * cbm_registry_build_vb_base_closures runs. */
+    CBMHashTable *vb_member_types;
+    /* VB.NET: extension method QN -> its first parameter's declared type
+     * ("" when unstated; key and value owned). A receiver-typed call that no
+     * instance member answers may still name an <Extension()> candidate
+     * (review #3402). NULL until cbm_registry_build_vb_base_closures runs. */
+    CBMHashTable *vb_extensions;
+    /* VB.NET: folded module-global name -> its declared type (key and value
+     * owned). A Module's members are implicitly Shared and visible
+     * unqualified project-wide, so a bare receiver the file does not bind
+     * (`p.SourceFile` with `Public p As New Project` in another file's
+     * Module) types through this index (review #3402). NULL until
+     * cbm_registry_build_vb_base_closures runs. */
+    CBMHashTable *vb_module_globals;
 };
 
 /* ── Helpers ─────────────────────────────────────────────────────── */
@@ -1739,6 +1784,26 @@ bool cbm_suppress_cross_language_ref(CBMLanguage caller_lang, const char *target
     return true;
 }
 
+/* VB.NET: the member half of a member-access (`x.Count`, `list.Add`) is not
+ * a name in any project-wide scope — the receiver's type owns it. A weak
+ * name-only pick must not bind it to a Field (or a Variable: VB enum members
+ * are Variables). A receiver that names the candidate's owner (a qualified
+ * reference `RMHomeConst.ADD`, or the caller's own class for a self receiver)
+ * keeps its bind — that verdict is computed by the caller, which has the
+ * graph for the INHERITS walk. Bare references keep their binds: VB Modules
+ * open their members (TZ member-access-resolution, rules R1/R3). */
+bool cbm_vb_suppress_member_field_ref(bool is_member_access, const char *target_label,
+                                      const char *strategy, bool receiver_owns_candidate) {
+    if (!is_member_access || receiver_owns_candidate) {
+        return false;
+    }
+    if (!target_label ||
+        (strcmp(target_label, "Field") != 0 && strcmp(target_label, "Variable") != 0)) {
+        return false;
+    }
+    return weak_short_name_strategy(strategy);
+}
+
 bool cbm_vb6_same_file_ref(CBMLanguage caller_lang, const char *caller_rel,
                            const char *target_file_path) {
     /* A VB6 reference into the caller's own file: that file is VB6 (it is the
@@ -1781,15 +1846,16 @@ bool cbm_suppress_bare_field_ref(CBMLanguage lang, bool is_member_access,
 cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, const char *callee_text,
                                                    const char *target_label,
                                                    const char *target_file_path,
-                                                   const char *caller_qn, const char *target_qn) {
+                                                   const char *caller_qn, const char *target_qn,
+                                                   const char *strategy) {
     return cbm_call_onto_field_policy_from(caller_lang, NULL, callee_text, target_label,
-                                           target_file_path, caller_qn, target_qn);
+                                           target_file_path, caller_qn, target_qn, strategy);
 }
 
 cbm_field_call_policy_t cbm_call_onto_field_policy_from(
     CBMLanguage caller_lang, const char *caller_rel, const char *callee_text,
     const char *target_label, const char *target_file_path, const char *caller_qn,
-    const char *target_qn) {
+    const char *target_qn, const char *strategy) {
     /* The short-name registry holds Field nodes, so a call spelled like some
      * struct member can resolve onto that Field. Three shapes are decided here:
      *   - a caller in another language: nothing but the spelling connects a
@@ -1829,8 +1895,18 @@ cbm_field_call_policy_t cbm_call_onto_field_policy_from(
     }
     /* VB.NET writes indexing like a call (`items(0)`, `Me.Cache(key)`), so a
      * parenthesised name that lands on a Field indexes it or reads a property:
-     * it calls nothing, and it references the Field as C#'s `items[0]` does. */
+     * it calls nothing, and it references the Field as C#'s `items[0]` does.
+     * But a MEMBER-ACCESS call (`list.Add(x)`) that a weak name-only pick
+     * (`suffix_match` & co.) landed on a Field is a phantom: the member is the
+     * receiver type's business, not a project-wide name (TZ
+     * member-access-resolution: CmHomeConstBase.ADD collected 6,115 bogus
+     * USAGE edges). Bare names keep the indexing read; receiver- or
+     * module-aware strategies keep theirs. */
     if (caller_lang == CBM_LANG_VISUALBASIC) {
+        bool has_receiver = callee_text != NULL && strchr(callee_text, '.') != NULL;
+        if (has_receiver && cbm_suppress_weak_member_match(true, true, strategy)) {
+            return CBM_FIELD_CALL_DROP;
+        }
         return CBM_FIELD_CALL_AS_USAGE;
     }
     if (caller_lang != CBM_LANG_C && caller_lang != CBM_LANG_CPP) {
@@ -2003,6 +2079,17 @@ static void free_vb_folded(const char *key, void *value, void *ud) {
     cbm_free(CBM_MEM_CLASS_OTHER, (void *)key);
 }
 
+static void free_vb_base_closure(const char *key, void *value, void *ud) {
+    (void)ud;
+    vb_base_closure_t *bc = value;
+    if (bc) {
+        cbm_free(CBM_MEM_CLASS_OTHER, bc->leaves);
+        cbm_free(CBM_MEM_CLASS_OTHER, bc->depths);
+        cbm_free(CBM_MEM_CLASS_OTHER, bc);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, (void *)key);
+}
+
 static void swift_owners_free(swift_owners_t *index) {
     if (!index) {
         return;
@@ -2050,6 +2137,23 @@ void cbm_registry_free(cbm_registry_t *r) {
     }
     if (r->file_scope_defs) {
         cbm_ht_free(r->file_scope_defs);
+    }
+    if (r->vb_base_closures) {
+        cbm_ht_foreach(r->vb_base_closures, free_vb_base_closure, NULL);
+        cbm_ht_free(r->vb_base_closures);
+    }
+    /* Same owned-key/owned-value shape as vb_folded. */
+    if (r->vb_member_types) {
+        cbm_ht_foreach(r->vb_member_types, free_vb_folded, NULL);
+        cbm_ht_free(r->vb_member_types);
+    }
+    if (r->vb_extensions) {
+        cbm_ht_foreach(r->vb_extensions, free_vb_folded, NULL);
+        cbm_ht_free(r->vb_extensions);
+    }
+    if (r->vb_module_globals) {
+        cbm_ht_foreach(r->vb_module_globals, free_vb_folded, NULL);
+        cbm_ht_free(r->vb_module_globals);
     }
     cbm_ht_foreach(r->exact, free_label, NULL);
     cbm_ht_free(r->exact);
@@ -6363,6 +6467,1224 @@ cbm_resolution_t cbm_registry_resolve_call_lang(const cbm_registry_t *r, const c
                                                 CBMLanguage lang) {
     return resolve_call_lang(r, callee_name, module_qn, import_map_keys, import_map_vals,
                              import_map_count, lang, false);
+}
+
+#define CONF_VB_RECEIVER_TYPE 0.90
+
+/* A dot-segment of `qn` before its final name equals `leaf`, compared without
+ * case (VB.NET identifiers fold). Mirrors receiver_chain_admits' ancestry
+ * walk: the owner class of a method is SOME segment of the QN, not only the
+ * immediate parent (a nested class or a namespace tail may sit between). */
+static bool vb_qn_owns_type(const char *qn, const char *leaf) {
+    size_t tlen = strlen(leaf);
+    const char *last = strrchr(qn, '.');
+    if (!last || last == qn) {
+        return false;
+    }
+    for (const char *seg = qn; seg < last;) {
+        const char *end = strchr(seg, '.');
+        if (!end || end > last) {
+            end = last;
+        }
+        size_t len = (size_t)(end - seg);
+        if (len == tlen) {
+            bool eq = true;
+            for (size_t i = 0; i < len; i++) {
+                char ca = seg[i] >= 'A' && seg[i] <= 'Z' ? seg[i] - 'A' + 'a' : seg[i];
+                char cb = leaf[i] >= 'A' && leaf[i] <= 'Z' ? leaf[i] - 'A' + 'a' : leaf[i];
+                if (ca != cb) {
+                    eq = false;
+                    break;
+                }
+            }
+            if (eq) {
+                return true;
+            }
+        }
+        seg = end + SKIP_ONE;
+    }
+    return false;
+}
+
+/* ── VB.NET member-access receiver ownership (TZ member-access-resolution) ──
+ * Whether the receiver of a member-access reference names an owner of the
+ * candidate: directly when the receiver's leaf is a segment of the
+ * candidate's ancestry (`RMHomeConst.ADD`), through the Inherits chain when a
+ * class named like the receiver leaf derives from the candidate's owner
+ * (`DerivedConst.ADD` with DerivedConst Inherits ModConst), or through the
+ * caller's own class for a self receiver (`Me.Cache`). */
+
+enum { VB_BASE_WALK_CAP = 8 };
+/* Hard caps on the FALLBACK ownership walk (used only when the prebuilt
+ * closure cache is absent — registry tests, one-off tools). Without them a
+ * popular base-leaf name (`Base`, `Helper`, …) fans the by_name recursion
+ * out exponentially and a single phantom reference stalls parallel.resolve
+ * past the worker quiet-timeout (observed on a 2.1M-def VB.NET repo). The
+ * production path memoizes each class's closure once per registry instead
+ * (cbm_registry_build_vb_base_closures), so these caps are cold. */
+enum { VB_BASE_EXPAND_CAP = 256 };
+
+/* The receiver's ownership closure: the receiver leaf itself (or the
+ * caller's class for a self receiver) plus every class name reachable through
+ * Inherits chains — computed ONCE per reference, so a bucket of N same-named
+ * candidates costs one walk plus N cheap segment tests instead of N walks. */
+typedef struct {
+    const cbm_registry_t *r;
+    const cbm_gbuf_t *gbuf;
+    char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN];
+    uint8_t depths[VB_BASE_LEAF_CAP]; /* Inherits distance of each leaf */
+    int leaf_count;
+    /* A cap stopped the walk: the closure may be partial, so users must
+     * fail open (keep the binding) instead of trusting a negative. */
+    bool truncated;
+    /* No stated base in the chain is outside the index (see vb_base_closure_t).
+     * Constructors set it true; the walks AND in each memoized closure. */
+    bool bases_complete;
+    const char *visited[VB_BASE_EXPAND_CAP];
+    int visited_count;
+} vb_owner_closure_t;
+
+static bool vb_bc_label_class_like(const char *label);
+
+static void vb_closure_add_leaf(vb_owner_closure_t *c, const char *leaf, int depth) {
+    if (!leaf || !leaf[0]) {
+        return;
+    }
+    size_t len = strlen(leaf);
+    if (len >= VB_BASE_LEAF_LEN) {
+        return;
+    }
+    for (int i = 0; i < c->leaf_count; i++) {
+        if (strcasecmp(c->leaves[i], leaf) == 0) {
+            /* Diamond ancestry: the shorter path to the leaf wins. */
+            if (depth < c->depths[i]) {
+                c->depths[i] = (uint8_t)depth;
+            }
+            return;
+        }
+    }
+    if (c->leaf_count >= VB_BASE_LEAF_CAP) {
+        c->truncated = true;
+        return;
+    }
+    memcpy(c->leaves[c->leaf_count], leaf, len + 1);
+    c->depths[c->leaf_count] = (uint8_t)depth;
+    c->leaf_count++;
+}
+
+static bool vb_closure_seen(const vb_owner_closure_t *c, const char *class_qn) {
+    for (int i = 0; i < c->visited_count; i++) {
+        if (strcmp(c->visited[i], class_qn) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void vb_closure_walk(vb_owner_closure_t *c, const char *class_qn, int depth) {
+    if (c->r->vb_base_closures) {
+        /* Production path: the class's Inherits closure was memoized before
+         * the read-only resolve phase; merging it is array copies. */
+        const vb_base_closure_t *bc = cbm_ht_get(c->r->vb_base_closures, class_qn);
+        if (!bc) {
+            const char *leaf = strrchr(class_qn, '.');
+            vb_closure_add_leaf(c, leaf ? leaf + SKIP_ONE : class_qn, 0);
+            return;
+        }
+        for (int i = 0; i < bc->count; i++) {
+            vb_closure_add_leaf(c, bc->leaves[i], bc->depths[i]);
+        }
+        c->truncated = c->truncated || bc->truncated;
+        c->bases_complete = c->bases_complete && bc->bases_complete;
+        return;
+    }
+    if (depth > VB_BASE_WALK_CAP || vb_closure_seen(c, class_qn)) {
+        c->truncated = c->truncated || depth > VB_BASE_WALK_CAP;
+        return;
+    }
+    if (c->visited_count >= VB_BASE_EXPAND_CAP) {
+        c->truncated = true;
+        return;
+    }
+    c->visited[c->visited_count++] = class_qn;
+    const char *leaf = strrchr(class_qn, '.');
+    vb_closure_add_leaf(c, leaf ? leaf + SKIP_ONE : class_qn, depth);
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(c->gbuf, class_qn);
+    if (!node || !node->properties_json) {
+        return;
+    }
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    if (!doc) {
+        return;
+    }
+    yyjson_val *bases = yyjson_obj_get(yyjson_doc_get_root(doc), "base_classes");
+    size_t i, max;
+    yyjson_val *base;
+    yyjson_arr_foreach(bases, i, max, base) {
+        const char *name = yyjson_get_str(base);
+        if (!name || !name[0]) {
+            continue;
+        }
+        const char *bleaf = strrchr(name, '.');
+        bleaf = bleaf ? bleaf + SKIP_ONE : name;
+        vb_closure_add_leaf(c, bleaf, depth + 1);
+        const qn_array_t *barr = cbm_ht_get(c->r->by_name, bleaf);
+        bool base_known = false;
+        if (barr) {
+            for (int b = 0; b < barr->count; b++) {
+                if (vb_bc_label_class_like(cbm_registry_label_of(c->r, barr->items[b]))) {
+                    base_known = true;
+                }
+                vb_closure_walk(c, barr->items[b], depth + 1);
+            }
+        }
+        if (!base_known) {
+            c->bases_complete = false;
+        }
+    }
+    yyjson_doc_free(doc);
+}
+
+/* ── Prebuilt per-class Inherits closures ──
+ * The resolve phase shares the registry read-only across workers, so the
+ * ownership walk cannot memoize lazily. cbm_registry_build_vb_base_closures
+ * runs next to cbm_registry_build_swift_owners (both pipelines, still
+ * single-threaded) and computes each VB/C# class's closure once. Only
+ * class-like defs expand (a Field or Method sharing a base's name used to
+ * drag the walk through its properties JSON), an in-progress stack makes
+ * Inherits cycles finite, and hitting a cap marks the closure truncated —
+ * fail-open, never a false negative. */
+
+typedef struct {
+    cbm_registry_t *r;
+    const cbm_gbuf_t *gbuf;
+} vb_bc_build_t;
+
+static bool vb_bc_label_class_like(const char *label) {
+    return label && (strcmp(label, "Class") == 0 || strcmp(label, "Module") == 0 ||
+                     strcmp(label, "Interface") == 0 || strcmp(label, "Structure") == 0);
+}
+
+static void vb_bc_add(char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN],
+                      uint8_t depths[VB_BASE_LEAF_CAP], int *count, const char *leaf, int depth,
+                      bool *truncated) {
+    if (!leaf || !leaf[0]) {
+        return;
+    }
+    size_t len = strlen(leaf);
+    if (len >= VB_BASE_LEAF_LEN) {
+        return;
+    }
+    for (int i = 0; i < *count; i++) {
+        if (strcasecmp(leaves[i], leaf) == 0) {
+            if (depth < depths[i]) {
+                depths[i] = (uint8_t)depth; /* the shorter ancestry path wins */
+            }
+            return;
+        }
+    }
+    if (*count >= VB_BASE_LEAF_CAP) {
+        *truncated = true;
+        return;
+    }
+    memcpy(leaves[*count], leaf, len + 1);
+    depths[*count] = (uint8_t)depth;
+    (*count)++;
+}
+
+static void vb_bc_compute(vb_bc_build_t *b, const char *class_qn, const char **stack, int depth);
+
+/* One def the base leaf names: compute (or reuse) its closure and merge. */
+static void vb_bc_expand(vb_bc_build_t *b, const char *base_qn, const char **stack, int depth,
+                         char leaves[VB_BASE_LEAF_CAP][VB_BASE_LEAF_LEN],
+                         uint8_t depths[VB_BASE_LEAF_CAP], int *count, bool *truncated,
+                         bool *complete) {
+    for (int i = 0; i < depth; i++) {
+        if (strcmp(stack[i], base_qn) == 0) {
+            /* An Inherits cycle (invalid VB, but a leaf name shared across
+             * namespaces can fake one): the cut makes the closure partial,
+             * so fail open downstream rather than refuse a true owner. */
+            *truncated = true;
+            return;
+        }
+    }
+    if (depth + 1 >= VB_BASE_WALK_DEPTH) {
+        *truncated = true;
+        return;
+    }
+    vb_bc_compute(b, base_qn, stack, depth + 1);
+    const vb_base_closure_t *sub = cbm_ht_get(b->r->vb_base_closures, base_qn);
+    if (!sub) {
+        return;
+    }
+    for (int i = 0; i < sub->count; i++) {
+        vb_bc_add(leaves, depths, count, sub->leaves[i], sub->depths[i] + 1, truncated);
+    }
+    *truncated = *truncated || sub->truncated;
+    *complete = *complete && sub->bases_complete;
+}
+
+static void vb_bc_compute(vb_bc_build_t *b, const char *class_qn, const char **stack, int depth) {
+    if (cbm_ht_get(b->r->vb_base_closures, class_qn)) {
+        return; /* memoized */
+    }
+    char (*leaves)[VB_BASE_LEAF_LEN] =
+        cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)VB_BASE_LEAF_CAP * VB_BASE_LEAF_LEN);
+    uint8_t *depths = cbm_alloc(CBM_MEM_CLASS_OTHER, VB_BASE_LEAF_CAP);
+    if (!leaves || !depths) {
+        cbm_free(CBM_MEM_CLASS_OTHER, leaves);
+        cbm_free(CBM_MEM_CLASS_OTHER, depths);
+        return;
+    }
+    int count = 0;
+    bool truncated = false;
+    bool complete = true;
+    const char *leaf = strrchr(class_qn, '.');
+    vb_bc_add(leaves, depths, &count, leaf ? leaf + SKIP_ONE : class_qn, 0, &truncated);
+    stack[depth] = class_qn;
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(b->gbuf, class_qn);
+    yyjson_doc *doc = node && node->properties_json
+                          ? yyjson_read(node->properties_json, strlen(node->properties_json), 0)
+                          : NULL;
+    if (doc) {
+        yyjson_val *bases = yyjson_obj_get(yyjson_doc_get_root(doc), "base_classes");
+        size_t i, max;
+        yyjson_val *base;
+        yyjson_arr_foreach(bases, i, max, base) {
+            const char *name = yyjson_get_str(base);
+            if (!name || !name[0]) {
+                continue;
+            }
+            const char *bleaf = strrchr(name, '.');
+            bleaf = bleaf ? bleaf + SKIP_ONE : name;
+            vb_bc_add(leaves, depths, &count, bleaf, 1, &truncated);
+            const qn_array_t *barr = cbm_ht_get(b->r->by_name, bleaf);
+            bool base_known = false;
+            if (barr) {
+                for (int k = 0; k < barr->count; k++) {
+                    if (!vb_bc_label_class_like(cbm_registry_label_of(b->r, barr->items[k]))) {
+                        continue;
+                    }
+                    base_known = true;
+                    vb_bc_expand(b, barr->items[k], stack, depth, leaves, depths, &count,
+                                 &truncated, &complete);
+                }
+            }
+            /* A stated base the index does not hold (a framework class): the
+             * hierarchy is unreadable past this point. */
+            if (!base_known) {
+                complete = false;
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+    vb_base_closure_t *bc = cbm_alloc(CBM_MEM_CLASS_OTHER, sizeof(*bc));
+    if (bc) {
+        size_t n = (size_t)(count > 0 ? count : 1);
+        bc->leaves = cbm_alloc(CBM_MEM_CLASS_OTHER, n * VB_BASE_LEAF_LEN);
+        bc->depths = cbm_alloc(CBM_MEM_CLASS_OTHER, n);
+        char *key = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, class_qn);
+        if (bc->leaves && bc->depths && key) {
+            memcpy(bc->leaves, leaves, (size_t)count * VB_BASE_LEAF_LEN);
+            memcpy(bc->depths, depths, (size_t)count);
+            bc->count = count;
+            bc->truncated = truncated;
+            bc->bases_complete = complete;
+            cbm_ht_set(b->r->vb_base_closures, key, bc);
+        } else {
+            cbm_free(CBM_MEM_CLASS_OTHER, key);
+            cbm_free(CBM_MEM_CLASS_OTHER, bc->leaves);
+            cbm_free(CBM_MEM_CLASS_OTHER, bc->depths);
+            cbm_free(CBM_MEM_CLASS_OTHER, bc);
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, leaves);
+    cbm_free(CBM_MEM_CLASS_OTHER, depths);
+}
+
+static void vb_bc_build_bucket(const char *name, void *value, void *ud) {
+    (void)name;
+    vb_bc_build_t *b = ud;
+    qn_array_t *arr = value;
+    const uint8_t *langs = qn_lang_flags(arr);
+    for (int i = 0; i < arr->count; i++) {
+        if (langs && langs[i] != (uint8_t)CBM_LANG_VISUALBASIC &&
+            langs[i] != (uint8_t)CBM_LANG_CSHARP) {
+            continue;
+        }
+        if (!vb_bc_label_class_like(cbm_registry_label_of(b->r, arr->items[i]))) {
+            continue;
+        }
+        const char *stack[VB_BASE_WALK_DEPTH];
+        vb_bc_compute(b, arr->items[i], stack, 0);
+    }
+}
+
+/* A flat string property of a node properties JSON ("key":"value"), copied
+ * into `buf`; false when absent. The strstr scan (not a full JSON parse) is
+ * what build_return_type_table does on the same text (pass_calls.c); the
+ * values read here are type names and the extension marker, which carry no
+ * escapes worth decoding. */
+static bool vb_props_str(const char *json, const char *key, char *buf, size_t cap) {
+    if (!json || !key || cap < PAIR_LEN) {
+        return false;
+    }
+    char pat[CBM_SZ_64];
+    snprintf(pat, sizeof(pat), "\"%s\":", key);
+    const char *p = strstr(json, pat);
+    if (!p) {
+        return false;
+    }
+    p += strlen(pat);
+    while (*p == ' ') {
+        p++;
+    }
+    if (*p != '"') {
+        return false;
+    }
+    p++;
+    size_t n = 0;
+    while (p[n] && p[n] != '"' && n + SKIP_ONE < cap) {
+        buf[n] = p[n];
+        n++;
+    }
+    if (p[n] != '"') {
+        return false;
+    }
+    buf[n] = '\0';
+    return true;
+}
+
+/* One by_name bucket of the member-type / extension build: Field defs feed
+ * vb_member_types ("ownerQN|foldedMember" -> declared type), Method defs
+ * with the extension prop feed vb_extensions (QN -> first parameter type). */
+static void vb_mt_build_bucket(const char *name, void *value, void *ud) {
+    (void)name;
+    vb_bc_build_t *b = ud;
+    qn_array_t *arr = value;
+    const uint8_t *langs = qn_lang_flags(arr);
+    for (int i = 0; i < arr->count; i++) {
+        if (langs && langs[i] != (uint8_t)CBM_LANG_VISUALBASIC) {
+            continue;
+        }
+        const char *label = cbm_registry_label_of(b->r, arr->items[i]);
+        if (!label) {
+            continue;
+        }
+        bool is_field = strcmp(label, "Field") == 0;
+        bool is_method =
+            !is_field && (strcmp(label, "Method") == 0 || strcmp(label, "Function") == 0);
+        if (!is_field && !is_method) {
+            continue;
+        }
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(b->gbuf, arr->items[i]);
+        if (!node || !node->properties_json) {
+            continue;
+        }
+        if (is_method) {
+            char ext[CBM_SZ_8];
+            if (!vb_props_str(node->properties_json, "extension", ext, sizeof(ext)) ||
+                strcmp(ext, "true") != 0) {
+                continue;
+            }
+            char recv[CBM_SZ_256];
+            if (!vb_props_str(node->properties_json, "extension_recv", recv, sizeof(recv))) {
+                recv[0] = '\0';
+            }
+            if (!cbm_ht_get(b->r->vb_extensions, arr->items[i])) {
+                char *key = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, arr->items[i]);
+                char *val = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, recv);
+                if (key && val) {
+                    cbm_ht_set(b->r->vb_extensions, key, val);
+                } else {
+                    cbm_free(CBM_MEM_CLASS_OTHER, key);
+                    cbm_free(CBM_MEM_CLASS_OTHER, val);
+                }
+            }
+            continue;
+        }
+        char type[CBM_SZ_256];
+        if (!vb_props_str(node->properties_json, "return_type", type, sizeof(type)) || !type[0]) {
+            continue;
+        }
+        /* The member's owner is its QN minus the last segment (a same-named
+         * method twin carries the #field fence — cut it too). */
+        const char *qn = arr->items[i];
+        const char *dot = strrchr(qn, '.');
+        if (!dot || dot == qn) {
+            continue;
+        }
+        const char *mname = dot + SKIP_ONE;
+        const char *fence = strchr(mname, '#');
+        size_t mlen = fence ? (size_t)(fence - mname) : strlen(mname);
+        char mfold[CBM_SZ_512];
+        if (!vb_fold(mname, mlen, mfold, sizeof(mfold))) {
+            continue;
+        }
+        char key[CBM_SZ_1K];
+        int kn = snprintf(key, sizeof(key), "%.*s|%s", (int)(dot - qn), qn, mfold);
+        if (kn <= 0 || (size_t)kn >= sizeof(key)) {
+            continue;
+        }
+        if (!cbm_ht_get(b->r->vb_member_types, key)) {
+            char *k = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, key);
+            char *v = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, type);
+            if (k && v) {
+                cbm_ht_set(b->r->vb_member_types, k, v);
+            } else {
+                cbm_free(CBM_MEM_CLASS_OTHER, k);
+                cbm_free(CBM_MEM_CLASS_OTHER, v);
+            }
+        }
+        /* A Module's field is visible unqualified project-wide: the folded
+         * bare name maps to its declared type (vb_module_globals). Two
+         * Modules declaring the same global with different types must not
+         * let the build order decide: blank the entry, which
+         * vb_module_global_type reads as no answer (review #3402). */
+        char vbm[CBM_SZ_8];
+        if (b->r->vb_module_globals &&
+            vb_props_str(node->properties_json, "vb_module", vbm, sizeof(vbm)) &&
+            strcmp(vbm, "true") == 0) {
+            char *existing = cbm_ht_get(b->r->vb_module_globals, mfold);
+            if (existing) {
+                if (existing[0] && strcasecmp(existing, type) != 0) {
+                    existing[0] = '\0'; /* conflicting globals: refuse */
+                }
+            } else {
+                char *k = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, mfold);
+                char *v = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, type);
+                if (k && v) {
+                    cbm_ht_set(b->r->vb_module_globals, k, v);
+                } else {
+                    cbm_free(CBM_MEM_CLASS_OTHER, k);
+                    cbm_free(CBM_MEM_CLASS_OTHER, v);
+                }
+            }
+        }
+    }
+}
+
+void cbm_registry_build_vb_base_closures(cbm_registry_t *r, const cbm_gbuf_t *gbuf) {
+    /* vb_folded is filled only by VB.NET definitions: no VB, no work. */
+    if (!r || !gbuf || r->vb_base_closures || !r->vb_folded) {
+        return;
+    }
+    r->vb_base_closures = cbm_ht_create(CBM_SZ_1K);
+    if (!r->vb_base_closures) {
+        return;
+    }
+    vb_bc_build_t b = {r, gbuf};
+    cbm_ht_foreach(r->by_name, vb_bc_build_bucket, &b);
+    /* The member-type and extension indexes ride the same one-time build:
+     * both are read only through a receiver-typed VB resolve. */
+    r->vb_member_types = cbm_ht_create(CBM_SZ_1K);
+    r->vb_extensions = cbm_ht_create(CBM_SZ_256);
+    r->vb_module_globals = cbm_ht_create(CBM_SZ_256);
+    if (r->vb_member_types && r->vb_extensions && r->vb_module_globals) {
+        cbm_ht_foreach(r->by_name, vb_mt_build_bucket, &b);
+    }
+}
+
+/* Case-insensitive prefix test with a boundary: `receiver` starts with
+ * `root` (VB folds case) followed by '.' or the end. */
+static bool vb_receiver_rooted_at(const char *receiver, const char *root) {
+    size_t i = 0;
+    for (; root[i]; i++) {
+        char ca = receiver[i] >= 'A' && receiver[i] <= 'Z' ? receiver[i] - 'A' + 'a' : receiver[i];
+        char cb = root[i] >= 'A' && root[i] <= 'Z' ? root[i] - 'A' + 'a' : root[i];
+        if (ca != cb) {
+            return false;
+        }
+    }
+    return receiver[i] == '\0' || receiver[i] == '.';
+}
+
+/* Fill `c` with the receiver's ownership closure; returns the leaf count
+ * (0 = nothing usable: no receiver, a call in it, or an unknown root). */
+static int vb_receiver_owner_closure(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                     const char *receiver, const char *caller_class,
+                                     vb_owner_closure_t *c) {
+    memset(c, 0, sizeof(*c));
+    c->r = r;
+    c->gbuf = gbuf;
+    c->bases_complete = true;
+    if (!receiver || !receiver[0] || strchr(receiver, '(') != NULL) {
+        return 0;
+    }
+    /* Self receivers: the member belongs to the caller's own class (or its
+     * bases — walk from the caller's class). */
+    static const char *const self_roots[] = {"me", "myclass", "mybase"};
+    for (size_t i = 0; i < sizeof(self_roots) / sizeof(self_roots[0]); i++) {
+        if (vb_receiver_rooted_at(receiver, self_roots[i])) {
+            if (caller_class) {
+                vb_closure_add_leaf(c, caller_class, 0);
+                const qn_array_t *arr = cbm_ht_get(r->by_name, caller_class);
+                if (arr) {
+                    for (int k = 0; k < arr->count; k++) {
+                        vb_closure_walk(c, arr->items[k], 0);
+                    }
+                }
+            }
+            return c->leaf_count;
+        }
+    }
+    const char *leaf = strrchr(receiver, '.');
+    leaf = leaf ? leaf + SKIP_ONE : receiver;
+    vb_closure_add_leaf(c, leaf, 0);
+    /* A qualified reference through a derived class: the class named like the
+     * receiver inherits the candidate's owner. */
+    const qn_array_t *arr = cbm_ht_get(r->by_name, leaf);
+    if (arr) {
+        for (int k = 0; k < arr->count; k++) {
+            const char *label = cbm_registry_label_of(r, arr->items[k]);
+            if (!label || (strcmp(label, "Class") != 0 && strcmp(label, "Module") != 0 &&
+                           strcmp(label, "Interface") != 0)) {
+                continue;
+            }
+            vb_closure_walk(c, arr->items[k], 0);
+        }
+    }
+    return c->leaf_count;
+}
+
+static bool vb_closure_owns(const vb_owner_closure_t *c, const char *candidate_qn) {
+    for (int i = 0; i < c->leaf_count; i++) {
+        if (vb_qn_owns_type(candidate_qn, c->leaves[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The smallest Inherits distance of a closure leaf owning the candidate,
+ * or -1 when no leaf owns it. The VB member lookup binds the NEAREST
+ * Shadows/Overrides member up the chain: among owned candidates only those
+ * at this depth may answer (a nearer same-named member hides the rest). */
+static int vb_closure_owns_depth(const vb_owner_closure_t *c, const char *candidate_qn) {
+    int best = -1;
+    for (int i = 0; i < c->leaf_count; i++) {
+        if (vb_qn_owns_type(candidate_qn, c->leaves[i]) && (best < 0 || c->depths[i] < best)) {
+            best = c->depths[i];
+        }
+    }
+    return best;
+}
+
+/* The declared type's ownership closure for a receiver-typed call: the type
+ * leaf plus its Inherits chain from the prebuilt cache, so `Dim d As
+ * DerivedHelper` + `d.Run()` reaches a Run declared in BaseHelper. Without
+ * the cache (registry tests, one-off tools) it is the declared type leaf
+ * alone — the fallback walk needs the graph buffer, which this resolver
+ * does not receive. */
+static void vb_declared_type_closure(const cbm_registry_t *r, const char *type_leaf,
+                                     vb_owner_closure_t *c) {
+    memset(c, 0, sizeof(*c));
+    c->r = r;
+    c->gbuf = NULL;
+    c->bases_complete = true;
+    vb_closure_add_leaf(c, type_leaf, 0);
+    if (!r->vb_base_closures) {
+        return;
+    }
+    const qn_array_t *arr = cbm_ht_get(r->by_name, type_leaf);
+    if (!arr) {
+        return;
+    }
+    for (int k = 0; k < arr->count; k++) {
+        if (!vb_bc_label_class_like(cbm_registry_label_of(r, arr->items[k]))) {
+            continue;
+        }
+        vb_closure_walk(c, arr->items[k], 0);
+    }
+}
+
+/* Receiver-type markers written by extraction (extract_calls.c; the
+ * CBMVbCallReceiver comment documents the contract). MUST match. */
+#define VB_CHAIN_MARK "<chain>"
+#define VB_EXTERNAL_MARK "<external>"
+#define VB_TYPE_MARK "<type>"
+/* The file declares the receiver without a type (`Dim p`, an untyped
+ * field): the declaration shadows any module global of the name, so the
+ * receiver owns nothing the index could name (review #3402). Member reads
+ * only — a call keeps NULL, the same-as-main name match. */
+#define VB_UNTYPED_MARK "<untyped>"
+
+/* The declared type a bare receiver names through a module global declared
+ * in another file (`p.SourceFile` with `Public p As New Project` in a
+ * Module elsewhere): the folded receiver leaf in vb_module_globals. NULL
+ * when no module global of that name carries a type (review #3402). */
+static const char *vb_module_global_type(const cbm_registry_t *r, const char *receiver) {
+    if (!r->vb_module_globals || !receiver || !receiver[0] || strchr(receiver, '(') != NULL) {
+        return NULL;
+    }
+    const char *leaf = strrchr(receiver, '.');
+    leaf = leaf ? leaf + SKIP_ONE : receiver;
+    char fold[CBM_SZ_512];
+    if (!vb_fold(leaf, strlen(leaf), fold, sizeof(fold))) {
+        return NULL;
+    }
+    const char *type = cbm_ht_get(r->vb_module_globals, fold);
+    return type && type[0] ? type : NULL;
+}
+
+/* The ownership closure of a receiver extraction left untyped: the
+ * receiver-as-type walk first; when the receiver names no type, the
+ * module-globals index (`p.SourceFile` with `Public p As New Project` in
+ * another file's Module) types it instead (review #3402), unless the file
+ * declares the receiver without a type (`with_globals` false): that local
+ * shadows any module global of the name, and only the walk answers. Returns
+ * the leaf count (0 = nothing known of the receiver). */
+static int vb_untyped_receiver_closure(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                       const char *receiver, const char *caller_class,
+                                       bool with_globals, vb_owner_closure_t *c) {
+    int n = vb_receiver_owner_closure(r, gbuf, receiver, caller_class, c);
+    if (n <= 0 || !receiver || !with_globals) {
+        return n;
+    }
+    /* vb_receiver_owner_closure adds the receiver's own leaf even when
+     * nothing knows it; the walk found a real owner only when the receiver
+     * is self-rooted or its leaf names a Class/Module/Interface. */
+    static const char *const self_roots[] = {"me", "myclass", "mybase"};
+    for (size_t i = 0; i < sizeof(self_roots) / sizeof(self_roots[0]); i++) {
+        if (vb_receiver_rooted_at(receiver, self_roots[i])) {
+            return n;
+        }
+    }
+    const char *leaf = strrchr(receiver, '.');
+    leaf = leaf ? leaf + SKIP_ONE : receiver;
+    const qn_array_t *arr = cbm_ht_get(r->by_name, leaf);
+    if (arr) {
+        for (int k = 0; k < arr->count; k++) {
+            const char *label = cbm_registry_label_of(r, arr->items[k]);
+            if (label && (strcmp(label, "Class") == 0 || strcmp(label, "Module") == 0 ||
+                          strcmp(label, "Interface") == 0)) {
+                return n;
+            }
+        }
+    }
+    const char *gtype = vb_module_global_type(r, receiver);
+    if (!gtype) {
+        return n;
+    }
+    const char *gleaf = strrchr(gtype, '.');
+    vb_declared_type_closure(r, gleaf ? gleaf + SKIP_ONE : gtype, c);
+    c->gbuf = gbuf; /* the no-cache walk (tests) reads it */
+    return c->leaf_count;
+}
+
+/* The declared type the chain receiver "<chain>T.M" names: the declared type
+ * of member M of T (or of the nearest base declaring it), read from the
+ * graph's Field defs (vb_member_types). NULL when the graph holds no such
+ * member — the receiver then stays unknown to the instance-member closure. */
+static const char *vb_chain_member_type(const cbm_registry_t *r, const char *chain) {
+    if (!r->vb_member_types) {
+        return NULL;
+    }
+    const char *body = chain + sizeof(VB_CHAIN_MARK) - 1;
+    const char *dot = strrchr(body, '.');
+    if (!dot || dot == body || !dot[SKIP_ONE]) {
+        return NULL;
+    }
+    char mfold[CBM_SZ_512];
+    if (!vb_fold(dot + SKIP_ONE, strlen(dot + SKIP_ONE), mfold, sizeof(mfold))) {
+        return NULL;
+    }
+    /* The type text may be qualified (`Ns.HelpForm.Doc`): its leaf names the
+     * type, as in cbm_registry_resolve_vb_receiver. */
+    const char *tleaf = dot;
+    while (tleaf > body && tleaf[-1] != '.') {
+        tleaf--;
+    }
+    size_t tllen = (size_t)(dot - tleaf);
+    char leaf_buf[VB_BASE_LEAF_LEN];
+    if (tllen == 0 || tllen >= sizeof(leaf_buf)) {
+        return NULL;
+    }
+    memcpy(leaf_buf, tleaf, tllen);
+    leaf_buf[tllen] = '\0';
+    vb_owner_closure_t closure;
+    vb_declared_type_closure(r, leaf_buf, &closure);
+    for (int i = 0; i < closure.leaf_count; i++) {
+        const qn_array_t *arr = cbm_ht_get(r->by_name, closure.leaves[i]);
+        if (!arr) {
+            continue;
+        }
+        for (int k = 0; k < arr->count; k++) {
+            if (!vb_bc_label_class_like(cbm_registry_label_of(r, arr->items[k]))) {
+                continue;
+            }
+            char key[CBM_SZ_1K];
+            int kn = snprintf(key, sizeof(key), "%s|%s", arr->items[k], mfold);
+            if (kn <= 0 || (size_t)kn >= sizeof(key)) {
+                continue;
+            }
+            const char *type = cbm_ht_get(r->vb_member_types, key);
+            if (type && type[0]) {
+                return type;
+            }
+        }
+    }
+    return NULL;
+}
+
+/* The receiver's leaf names a project type: only then does the extension
+ * parameter check have something to test against — a framework hierarchy
+ * (TextBox : Control) is unread here, so its receiver fails the check. */
+static bool vb_type_known(const cbm_registry_t *r, const char *leaf) {
+    const qn_array_t *arr = cbm_ht_get(r->by_name, leaf);
+    if (!arr) {
+        return false;
+    }
+    for (int i = 0; i < arr->count; i++) {
+        if (vb_bc_label_class_like(cbm_registry_label_of(r, arr->items[i]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The effective receiver of a "<type>T" text (a bare `Root.Member` root
+ * nothing in the file binds, extract_calls.c): T itself when it names a
+ * project type — a static call then, so *is_bare_type stays true and no
+ * <Extension()> candidate may answer — else the declared type of a module
+ * global named T in another file (`G.ProjectPath` with
+ * `Public G As New GlobalClass` in a Module elsewhere; the global IS an
+ * instance, so the bare mark clears), else T unchanged, an unknown
+ * framework type (review #3402). */
+static const char *vb_bare_type_text(const cbm_registry_t *r, const char *receiver_type,
+                                     bool *is_bare_type) {
+    *is_bare_type = false;
+    if (strncmp(receiver_type, VB_TYPE_MARK, sizeof(VB_TYPE_MARK) - 1) != 0) {
+        return receiver_type;
+    }
+    const char *t = receiver_type + sizeof(VB_TYPE_MARK) - 1;
+    const char *leaf = strrchr(t, '.');
+    leaf = leaf ? leaf + SKIP_ONE : t;
+    if (vb_type_known(r, leaf)) {
+        *is_bare_type = true;
+        return t;
+    }
+    const char *g = vb_module_global_type(r, leaf);
+    if (g) {
+        return g;
+    }
+    *is_bare_type = true;
+    return t;
+}
+
+static bool vb_closure_names_leaf(const vb_owner_closure_t *c, const char *leaf) {
+    for (int i = 0; i < c->leaf_count; i++) {
+        if (strcasecmp(c->leaves[i], leaf) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Whether candidate `i` of a name bucket is in a language a VB.NET caller can
+ * call. The bucket holds every language: a VB6 Widget.cls is no VB.NET type,
+ * while C# and F# share the .NET family. The same rule as the cross-language
+ * veto (cbm_lang_resolution_compatible), which the typed VB.NET steps run
+ * after, so they apply it to their own candidates. */
+static bool vb_candidate_language_ok(const uint8_t *langs, int i) {
+    return !langs || cbm_lang_resolution_compatible(CBM_LANG_VISUALBASIC, (CBMLanguage)langs[i]);
+}
+
+#define CONF_VB_EXTENSION 0.55
+
+/* A receiver-typed VB call no instance member answered may still name a
+ * project <Extension()> method (review #3402: staxrip's *Extensions modules
+ * — `value.RightLast`, `tbProfileName.SendMessageCue`). The extension's
+ * stated first parameter type must be evidenced by the receiver: it sits in
+ * the receiver's ownership closure — for a framework type the index does
+ * not hold, the closure is the declared type's own leaf, so
+ * `Dim value As String` still reaches `RightLast(value As String)`. An
+ * unstated parameter type answers only a receiver that names a project
+ * type. Without any evidence — an unreadable chain, a bare type name (the
+ * caller refuses those outright: a static call is never an extension
+ * target), an unknown instance — no edge is better than a guess.
+ *
+ * name_match_ok lifts the evidence rule for a receiver whose hierarchy the
+ * index cannot read: the declared type itself is outside the index
+ * (`Double.ToInvariantString`, `List(Of String).Join`) or a stated base is
+ * (`form.ScaleClientSize`, the extension taking Control above the stated
+ * Form). There the closure can neither prove nor disprove the extension's
+ * receiver type, and the name match is mostly right (review #3402 census).
+ * The price is a framework member the index cannot see (`List(Of T).Sort`
+ * next to a `Sort(Of T)(IEnumerable(Of T))` extension): accepted. */
+static cbm_resolution_t vb_resolve_extension(const cbm_registry_t *r, const qn_array_t *arr,
+                                             const vb_owner_closure_t *closure, bool receiver_known,
+                                             const char *module_qn, bool caller_test,
+                                             bool name_match_ok) {
+    if (!r->vb_extensions || !arr) {
+        return empty_result();
+    }
+    char *matches[REG_MAX_CANDIDATES];
+    uint8_t match_test[REG_MAX_CANDIDATES];
+    uint8_t match_lang[REG_MAX_CANDIDATES];
+    const uint8_t *flags = qn_test_flags(arr);
+    const uint8_t *langs = qn_lang_flags(arr);
+    int n = 0;
+    for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
+        const char *label = cbm_registry_label_of(r, arr->items[i]);
+        if (!label || (strcmp(label, "Method") != 0 && strcmp(label, "Function") != 0)) {
+            continue;
+        }
+        const char *recv = cbm_ht_get(r->vb_extensions, arr->items[i]);
+        if (!recv || !vb_candidate_language_ok(langs, i)) {
+            continue;
+        }
+        if (!recv[0]) {
+            /* The extension states no receiver type: only a receiver that
+             * names a project type — or one whose hierarchy is unreadable —
+             * gives the name match any evidence. */
+            if (!receiver_known && !name_match_ok) {
+                continue;
+            }
+        } else if (closure && !closure->truncated) {
+            const char *rleaf = strrchr(recv, '.');
+            rleaf = rleaf ? rleaf + SKIP_ONE : recv;
+            /* Readable hierarchy: the stated receiver must be in it. Relaxed
+             * (the declared type or a stated base is outside the index): a
+             * stated receiver that is a PROJECT type must still be in the
+             * closure (no framework type derives from a project type, and
+             * the closure holds every project type of the chain), so only a
+             * framework receiver type answers by name alone. */
+            if ((!name_match_ok || vb_type_known(r, rleaf)) &&
+                !vb_closure_names_leaf(closure, rleaf)) {
+                continue;
+            }
+        }
+        matches[n] = arr->items[i];
+        match_test[n] = flags[i];
+        match_lang[n] = langs ? langs[i] : (uint8_t)CBM_LANG_COUNT;
+        n++;
+    }
+    if (n == 0) {
+        return empty_result();
+    }
+    const char *best =
+        best_by_import_distance(r, (const char **)matches, match_test, langs ? match_lang : NULL, n,
+                                module_qn, caller_test);
+    if (!best) {
+        return empty_result();
+    }
+    double conf = candidate_count_penalty(CONF_VB_EXTENSION, n);
+    return (cbm_resolution_t){best, "vb_extension", conf, n};
+}
+
+cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const char *callee_name,
+                                                  const char *receiver_type, const char *module_qn,
+                                                  const char **import_map_vals,
+                                                  int import_map_count, bool caller_test) {
+    if (!r || !callee_name || !receiver_type || !receiver_type[0]) {
+        return empty_result();
+    }
+    /* Two or more unread hops (System.IO.File.Exists, My.Settings.Save):
+     * nothing is known of the receiver, not even that it is an instance,
+     * so no candidate answers by name, an <Extension()> one included. A
+     * receiver the file declares without a type ("<untyped>") shadows any
+     * module global of the name and owns nothing either. */
+    if (strcmp(receiver_type, VB_EXTERNAL_MARK) == 0 ||
+        strcmp(receiver_type, VB_UNTYPED_MARK) == 0) {
+        return empty_result();
+    }
+    /* The declared type may be qualified (`A.B.Helper`): the leaf names the
+     * type, the segments qualify it within the project. */
+    const char *leaf = strrchr(receiver_type, '.');
+    leaf = leaf ? leaf + SKIP_ONE : receiver_type;
+    const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(callee_name));
+    if (!arr || arr->count == 0) {
+        return empty_result();
+    }
+    /* A chain receiver (<chain>T.M, extract_calls.c): the call goes through
+     * member M of T, so the receiver's type is M's declared type, read from
+     * the graph (Application.Log -> AppLog). An unreadable chain leaves the
+     * receiver unknown: no instance bind and no extension guess — nothing
+     * evidences the receiver's type (review #3402). */
+    if (strncmp(receiver_type, VB_CHAIN_MARK, sizeof(VB_CHAIN_MARK) - 1) == 0) {
+        const char *mt = vb_chain_member_type(r, receiver_type);
+        if (!mt) {
+            return empty_result();
+        }
+        receiver_type = mt;
+        leaf = strrchr(receiver_type, '.');
+        leaf = leaf ? leaf + SKIP_ONE : receiver_type;
+    }
+    /* A bare type-name receiver (<type>T, extract_calls.c): T names a
+     * project type — a static call, which no <Extension()> may answer — or
+     * T is no project type but a module global of that name declared in
+     * another file, and the global's declared type carries the call
+     * (review #3402). */
+    bool bare_type = false;
+    receiver_type = vb_bare_type_text(r, receiver_type, &bare_type);
+    leaf = strrchr(receiver_type, '.');
+    leaf = leaf ? leaf + SKIP_ONE : receiver_type;
+    vb_owner_closure_t closure;
+    vb_declared_type_closure(r, leaf, &closure);
+    char *matches[REG_MAX_CANDIDATES];
+    uint8_t match_test[REG_MAX_CANDIDATES];
+    uint8_t match_lang[REG_MAX_CANDIDATES];
+    int match_depth[REG_MAX_CANDIDATES];
+    const uint8_t *flags = qn_test_flags(arr);
+    const uint8_t *langs = qn_lang_flags(arr);
+    int n = 0;
+    int min_depth = -1;
+    for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
+        /* A call only ever targets a routine: same-named Fields/Variables or
+         * the type itself must not displace the member. */
+        const char *label = cbm_registry_label_of(r, arr->items[i]);
+        if (label && strcmp(label, "Method") != 0 && strcmp(label, "Function") != 0) {
+            continue;
+        }
+        if (!vb_candidate_language_ok(langs, i)) {
+            continue;
+        }
+        /* The owner is the NEAREST type in the receiver's Inherits chain
+         * declaring the member: a nearer Shadows/Overrides member hides
+         * every same-named member further up (verified on a 3E-style
+         * collection hierarchy: without the depth filter every MyBase.Add
+         * bound the alphabetically-first ancestor's Add — fan-in sinks of
+         * 1.3k+ phantom edges — instead of the nearest Shadows Add). A
+         * truncated closure fails open, as everywhere else. */
+        int depth = closure.truncated ? 0 : vb_closure_owns_depth(&closure, arr->items[i]);
+        if (depth < 0) {
+            continue;
+        }
+        matches[n] = arr->items[i];
+        match_test[n] = flags[i];
+        match_lang[n] = langs ? langs[i] : (uint8_t)CBM_LANG_COUNT;
+        match_depth[n] = depth;
+        if (min_depth < 0 || depth < min_depth) {
+            min_depth = depth;
+        }
+        n++;
+    }
+    if (n == 0) {
+        /* No instance member of the receiver's type answers: VB then
+         * considers extension methods — but a bare type name is a static
+         * call, never an extension target (review #3402). The weak
+         * name-only pick stays refused either way. */
+        if (bare_type) {
+            return empty_result();
+        }
+        /* The evidence rule holds where the hierarchy is readable. Where it
+         * is not — the declared type itself is outside the index, or a
+         * stated base is — the closure can neither prove nor disprove an
+         * extension's receiver type, and the name match is mostly right
+         * (review #3402 census: `Double.ToInvariantString`,
+         * `form.ScaleClientSize`). A truncated closure fails open the same
+         * way. */
+        bool known = vb_type_known(r, leaf);
+        bool name_match_ok = !known || closure.truncated || !closure.bases_complete;
+        return vb_resolve_extension(r, arr, &closure, known, module_qn, caller_test, name_match_ok);
+    }
+    if (!closure.truncated) {
+        int w = 0;
+        for (int i = 0; i < n; i++) {
+            if (match_depth[i] == min_depth) {
+                matches[w] = matches[i];
+                match_test[w] = match_test[i];
+                match_lang[w] = match_lang[i];
+                w++;
+            }
+        }
+        n = w;
+    }
+    const char *best =
+        best_by_import_distance(r, (const char **)matches, match_test, langs ? match_lang : NULL, n,
+                                module_qn, caller_test);
+    if (!best) {
+        return empty_result();
+    }
+    double conf = candidate_count_penalty(CONF_VB_RECEIVER_TYPE, n);
+    return (cbm_resolution_t){best, "vb_receiver_type", conf, n};
+}
+
+/* The ownership closure of a receiver whose declared type extraction stated
+ * (the call side array / CBMVbMemberRef receiver_type): the chain marker
+ * resolves through the
+ * graph's member types; "<external>", "<untyped>" and an unreadable chain
+ * name nothing (0 leaves — the receiver IS typed, or shadows a module
+ * global, so nothing may answer by name). */
+static int vb_typed_receiver_closure(const cbm_registry_t *r, const char *receiver_type,
+                                     vb_owner_closure_t *c) {
+    memset(c, 0, sizeof(*c));
+    c->r = r;
+    c->gbuf = NULL;
+    c->bases_complete = true;
+    const char *t = receiver_type;
+    if (strncmp(t, VB_CHAIN_MARK, sizeof(VB_CHAIN_MARK) - 1) == 0) {
+        t = vb_chain_member_type(r, t);
+        if (!t) {
+            return 0;
+        }
+    }
+    if (strcmp(t, VB_EXTERNAL_MARK) == 0 || strcmp(t, VB_UNTYPED_MARK) == 0 ||
+        strchr(t, '(') != NULL) {
+        return 0;
+    }
+    /* A bare type-name receiver (<type>T): T itself, or the declared type
+     * of a module global named T in another file (review #3402). A member
+     * READ resolves the same through either, so the mark is not kept. */
+    bool bare_type = false;
+    t = vb_bare_type_text(r, t, &bare_type);
+    (void)bare_type;
+    const char *leaf = strrchr(t, '.');
+    leaf = leaf ? leaf + SKIP_ONE : t;
+    vb_declared_type_closure(r, leaf, c);
+    return c->leaf_count;
+}
+
+bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                    const char *receiver, const char *receiver_type,
+                                    const char *candidate_qn, const char *caller_class) {
+    if (!candidate_qn || !candidate_qn[0]) {
+        return false;
+    }
+    /* A candidate in a language VB.NET cannot call (a VB6 module's
+     * variable) is owned by no VB.NET receiver. */
+    if (!cbm_lang_resolution_compatible(CBM_LANG_VISUALBASIC,
+                                        registry_entry_language(r, candidate_qn))) {
+        return false;
+    }
+    vb_owner_closure_t closure;
+    bool declared_untyped = receiver_type && strcmp(receiver_type, VB_UNTYPED_MARK) == 0;
+    if (receiver_type && receiver_type[0] && !declared_untyped) {
+        /* Typed receiver evidence decides ownership directly (review #3402):
+         * `npu.ChildDevices` with `Dim npu As X` owns X's members, and an
+         * unreadable chain or external receiver owns nothing. */
+        if (vb_typed_receiver_closure(r, receiver_type, &closure) == 0) {
+            return false;
+        }
+    } else if (vb_untyped_receiver_closure(r, gbuf, receiver, caller_class, !declared_untyped,
+                                           &closure) == 0) {
+        return false;
+    }
+    if (closure.truncated) {
+        return true; /* fail open: a partial closure must not suppress */
+    }
+    return vb_closure_owns(&closure, candidate_qn);
+}
+
+#define CONF_VB_RECEIVER_MEMBER 0.85
+
+/* A VB member-access value reference (`RMHomeConst.ADD`, `Me.Cache`): pick
+ * the Field/Variable candidate the receiver's ownership closure owns,
+ * instead of any same-named Field in the project. The weak name-only pick
+ * binds the alphabetically/import-nearest candidate — on a generated-code
+ * corpus hundreds of unrelated classes share one constant name, so the pick
+ * lands anywhere and the suppression then drops the reference entirely
+ * (TZ member-access-resolution A2: `RMHomeConst.ADD` bound nothing). */
+cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                                    const char *ref_name, const char *receiver,
+                                                    const char *receiver_type,
+                                                    const char *caller_class, const char *module_qn,
+                                                    const char **import_map_vals,
+                                                    int import_map_count, bool caller_test) {
+    if (!r || !ref_name || !ref_name[0]) {
+        return empty_result();
+    }
+    vb_owner_closure_t closure;
+    /* A receiver the file declares without a type ("<untyped>") is no
+     * typed evidence: it takes the untyped walk, minus the module globals
+     * its declaration shadows. */
+    bool declared_untyped = receiver_type && strcmp(receiver_type, VB_UNTYPED_MARK) == 0;
+    if (receiver_type && receiver_type[0] && !declared_untyped) {
+        /* The receiver's declared type decides (review #3402: a Field read
+         * through a typed receiver, `npu.ChildDevices` with `Dim npu As X`,
+         * is a real edge onto X's member). A typed receiver that names
+         * nothing owns nothing — refuse, never fall back to the name pick. */
+        if (vb_typed_receiver_closure(r, receiver_type, &closure) == 0) {
+            return empty_result();
+        }
+    } else if (vb_untyped_receiver_closure(r, gbuf, receiver, caller_class, !declared_untyped,
+                                           &closure) == 0) {
+        return empty_result();
+    }
+    const qn_array_t *arr = cbm_ht_get(r->by_name, simple_name(ref_name));
+    if (!arr || arr->count == 0) {
+        return empty_result();
+    }
+    char *matches[REG_MAX_CANDIDATES];
+    uint8_t match_test[REG_MAX_CANDIDATES];
+    uint8_t match_lang[REG_MAX_CANDIDATES];
+    int match_depth[REG_MAX_CANDIDATES];
+    const uint8_t *flags = qn_test_flags(arr);
+    const uint8_t *langs = qn_lang_flags(arr);
+    int n = 0;
+    int min_depth = -1;
+    for (int i = 0; i < arr->count && n < REG_MAX_CANDIDATES; i++) {
+        const char *label = cbm_registry_label_of(r, arr->items[i]);
+        if (!label || (strcmp(label, "Field") != 0 && strcmp(label, "Variable") != 0) ||
+            !vb_candidate_language_ok(langs, i)) {
+            continue;
+        }
+        /* The nearest owner wins, as for calls (a nearer Shadows member
+         * hides the rest). Fail open on a truncated closure: the ownership
+         * filter may not drop the true owner, so fall back to the
+         * unfiltered name pick. */
+        int depth = closure.truncated ? 0 : vb_closure_owns_depth(&closure, arr->items[i]);
+        if (depth < 0) {
+            continue;
+        }
+        matches[n] = arr->items[i];
+        match_test[n] = flags[i];
+        match_lang[n] = langs ? langs[i] : (uint8_t)CBM_LANG_COUNT;
+        match_depth[n] = depth;
+        if (min_depth < 0 || depth < min_depth) {
+            min_depth = depth;
+        }
+        n++;
+    }
+    if (n == 0) {
+        return empty_result();
+    }
+    if (!closure.truncated) {
+        int w = 0;
+        for (int i = 0; i < n; i++) {
+            if (match_depth[i] == min_depth) {
+                matches[w] = matches[i];
+                match_test[w] = match_test[i];
+                match_lang[w] = match_lang[i];
+                w++;
+            }
+        }
+        n = w;
+    }
+    const char *best =
+        best_by_import_distance(r, (const char **)matches, match_test, langs ? match_lang : NULL, n,
+                                module_qn, caller_test);
+    if (!best) {
+        return empty_result();
+    }
+    double conf = candidate_count_penalty(CONF_VB_RECEIVER_MEMBER, n);
+    return (cbm_resolution_t){best, "vb_receiver_member", conf, n};
+}
+
+/* The caller's own class: the segment of `enclosing_func_qn` before its
+ * final name (`<module>.<Class>.<method>` → Class). Writes it into `out`;
+ * empty when the QN has no class segment. Shared by both reference resolvers
+ * (pass_usages.c / pass_parallel.c). */
+void cbm_vb_caller_class(const char *enclosing_func_qn, char *out, size_t cap) {
+    out[0] = '\0';
+    if (!enclosing_func_qn || cap < PAIR_LEN) {
+        return;
+    }
+    const char *last = strrchr(enclosing_func_qn, '.');
+    if (!last || last == enclosing_func_qn) {
+        return;
+    }
+    const char *prev = last - SKIP_ONE;
+    while (prev > enclosing_func_qn && prev[-SKIP_ONE] != '.') {
+        prev--;
+    }
+    size_t len = (size_t)(last - prev);
+    if (len == 0 || len >= cap) {
+        return;
+    }
+    memcpy(out, prev, len);
+    out[len] = '\0';
 }
 
 /* ── Class-qualified route handlers (PHP, #1146) ─────────────────── */

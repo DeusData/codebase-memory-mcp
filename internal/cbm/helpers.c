@@ -1823,6 +1823,13 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
     if (text && lang == CBM_LANG_NIX) {
         cbm_nix_strip_attr_quotes(text);
     }
+    /* VB keyword-escaped name (`Sub [Option]`): the brackets are lexical, the
+     * def name and every reference spell the bare word. Stripped here, not in
+     * the resolver, so the def name and the call-scope QN — both route
+     * through this function — cannot disagree (review #3402). */
+    if (text && lang == CBM_LANG_VISUALBASIC) {
+        cbm_vb_strip_escape_brackets(text);
+    }
     /* Haskell infix-form operator definition: `a <+> b = …` resolves to the bare
      * `operator` node `<+>`, while the prefix form `(<+>) a b = …` is named by its
      * `prefix_id` text `(<+>)`. Parenthesise here, not in the resolver, so both
@@ -1852,6 +1859,63 @@ void cbm_nix_strip_attr_quotes(char *text) {
         memmove(text, text + SKIP_ONE, len - PAIR_LEN);
         text[len - PAIR_LEN] = '\0';
     }
+}
+
+/* Whether one dotted segment (`seg`, `len` bytes) is a VB escaped name whose
+ * brackets go: `[Errors]`. A word the keyword filters drop (`[default]`,
+ * `[new]`) keeps its brackets, at its declaration and at every reference
+ * alike, so the two still meet. `[]` names nothing: cbm_is_keyword counts the
+ * empty word as a keyword, so it keeps its brackets the same way. */
+static bool vb_escaped_segment(const char *seg, size_t len) {
+    if (len < PAIR_LEN || seg[0] != '[' || seg[len - SKIP_ONE] != ']') {
+        return false;
+    }
+    size_t inner_len = len - PAIR_LEN;
+    char inner[CBM_SZ_64];
+    if (inner_len >= sizeof(inner)) {
+        return true; /* longer than any keyword */
+    }
+    memcpy(inner, seg + SKIP_ONE, inner_len);
+    inner[inner_len] = '\0';
+    return !cbm_is_keyword(inner, CBM_LANG_VISUALBASIC);
+}
+
+/* VB escapes an identifier that collides with a keyword in brackets:
+ * `Enum [Errors]` declares the type Errors, and every reference spells it
+ * without the brackets. Strip the bracket pair of every dotted segment in
+ * place (in place, like cbm_nix_strip_attr_quotes), so a declared name, a
+ * callee (`[Stop]`, `a.[Next]`) and a receiver (`Me.[Errors]`) all spell the
+ * bare word (review #3402: `Errors.FILE_NOT_FOUND` never reached the member of
+ * `[Errors]`). A dot inside parentheses separates nothing. */
+void cbm_vb_strip_escape_brackets(char *text) {
+    if (!text) {
+        return;
+    }
+    char *out = text;
+    const char *seg = text;
+    int depth = 0;
+    for (const char *p = text;; p++) {
+        char c = *p;
+        if (c == '(') {
+            depth++;
+        } else if (c == ')' && depth > 0) {
+            depth--;
+        }
+        if (c != '\0' && (c != '.' || depth > 0)) {
+            continue;
+        }
+        size_t len = (size_t)(p - seg);
+        bool strip = vb_escaped_segment(seg, len);
+        size_t keep = strip ? len - PAIR_LEN : len;
+        memmove(out, strip ? seg + SKIP_ONE : seg, keep);
+        out += keep;
+        if (c == '\0') {
+            break;
+        }
+        *out++ = '.';
+        seg = p + SKIP_ONE;
+    }
+    *out = '\0';
 }
 
 /* True when a segment contains a `${...}` interpolation, and therefore has no

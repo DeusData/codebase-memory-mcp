@@ -253,6 +253,12 @@ void cbm_registry_build_swift_owners(cbm_registry_t *registry, const cbm_gbuf_t 
                                      const char *repo_path, char **excluded_dirs,
                                      int excluded_count);
 
+/* Memoize every VB/C# class's Inherits closure for the member-access
+ * ownership walk, while the registry is still mutable (the resolve phase
+ * shares it read-only across workers). No-op without VB definitions; the
+ * walk falls back to a bounded live walk when this did not run. */
+void cbm_registry_build_vb_base_closures(cbm_registry_t *registry, const cbm_gbuf_t *graph);
+
 /* For the calls of ONE file, on this thread: the names its imports bind through
  * a path that starts inside the project. A qualified callee past the registry's
  * candidate cap may take one as its root (#2924). `names` is borrowed until
@@ -290,6 +296,43 @@ cbm_resolution_t cbm_registry_resolve_call_lang(const cbm_registry_t *r, const c
                                                 const char *module_qn, const char **import_map_keys,
                                                 const char **import_map_vals, int import_map_count,
                                                 CBMLanguage lang);
+/* VB.NET receiver-typed member resolution (the vb_call_receivers side
+ * array). Looks the
+ * member up by its simple name and keeps the candidates whose ancestry
+ * contains a segment equal to the receiver's declared type (compared without
+ * case: VB.NET identifiers are case-insensitive). With matches, ranks them as
+ * every multi-candidate pick (best_by_import_distance) and returns the
+ * "vb_receiver_type" resolution; with none, returns EMPTY — the caller then
+ * refuses a name-only guess instead of binding the member to whichever class
+ * happens to share the method name. */
+cbm_resolution_t cbm_registry_resolve_vb_receiver(const cbm_registry_t *r, const char *callee_name,
+                                                  const char *receiver_type, const char *module_qn,
+                                                  const char **import_map_vals,
+                                                  int import_map_count, bool caller_test);
+/* VB.NET member-access guards (TZ member-access-resolution): whether the
+ * receiver of a member-access reference names an owner of the candidate —
+ * directly (`RMHomeConst.ADD`), through Inherits (`DerivedConst.ADD`), or
+ * through the caller's own class for a self receiver (`Me.Cache`;
+ * `caller_class` is the caller's class from its enclosing QN). Used by both
+ * reference resolvers (pass_usages.c / pass_parallel.c — MUST stay in
+ * lockstep). */
+bool cbm_vb_receiver_owns_candidate(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                    const char *receiver, const char *receiver_type,
+                                    const char *candidate_qn, const char *caller_class);
+/* VB.NET member-access value reference (TZ member-access-resolution A2):
+ * pick the Field/Variable candidate the receiver's ownership closure owns
+ * (strategy "vb_receiver_member"), empty when none — the caller keeps its
+ * suppression behavior then. `receiver_type` (CBMVbMemberRef.receiver_type) states
+ * the receiver's declared type; NULL keeps the receiver-text rules. */
+cbm_resolution_t cbm_registry_resolve_vb_member_ref(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                                    const char *ref_name, const char *receiver,
+                                                    const char *receiver_type,
+                                                    const char *caller_class, const char *module_qn,
+                                                    const char **import_map_vals,
+                                                    int import_map_count, bool caller_test);
+/* The caller's own class from its enclosing QN (see
+ * cbm_vb_receiver_owns_candidate). Writes it into `out` (empty when none). */
+void cbm_vb_caller_class(const char *enclosing_func_qn, char *out, size_t cap);
 /* The registry step of BOTH call resolvers once the LSP has not answered:
  * for VB6, the member of the caller's own class first (`scope_qn` names the
  * class); for Python, the def or class `callee_name` binds in the nearest def
@@ -1058,7 +1101,8 @@ void cbm_pipeline_emit_spawn(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, co
  * landed on, with the properties the usage pass writes. Shared by
  * pass_calls.c and pass_parallel.c. */
 void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
-                                        const cbm_gbuf_node_t *field, const CBMCall *call);
+                                        const cbm_gbuf_node_t *field, const CBMCall *call,
+                                        const char *vb_receiver_type);
 
 /* Resolve an import to its in-graph target node, or NULL if unresolvable.
  *
@@ -2165,8 +2209,24 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      pass_parallel.c, pass_pkgmap.c, doc_links_md.c). An index built before
  *      holds these files under another language or none, so it rebuilds once
  *      on upgrade.
+ *  33: VB.NET: a member call, read or write binds through its receiver's
+ *      declared type (a local, parameter, field or module global, the cast
+ *      or New of an initializer, a chain through the members of that type)
+ *      and the nearest owner up the Inherits chain, the Inherits of all parts
+ *      of a Partial Class joined, never a candidate in a language VB.NET
+ *      cannot call (a VB6 class); an <Extension()> answers a receiver whose
+ *      type evidences it, or by name where the hierarchy leaves the index,
+ *      never for a project type the receiver cannot be; a module global
+ *      counts only when Public or Friend and unambiguous, and a local
+ *      declared without a type shadows it; escape brackets are dropped from
+ *      declared names, callees and receivers (extract_calls.c,
+ *      extract_defs.c, extract_usages.c, extract_semantic.c, helpers.c,
+ *      graph_buffer.c, registry.c, pass_calls.c, pass_usages.c,
+ *      pass_parallel.c, lsp_surface.c). An index built before holds the old
+ *      targets and the bracketed names for its unchanged VB.NET files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 32 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 33 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

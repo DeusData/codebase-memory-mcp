@@ -1146,6 +1146,48 @@ TEST(visual_basic_exact_spelling_wins) {
     PASS();
 }
 
+/* A VB.NET member call whose receiver's declared type is known binds the
+ * same-named member of THAT type, not the name-only pick among every class
+ * that shares the method name (the P1 shape of the 3E graph audit). */
+TEST(visual_basic_receiver_resolution_picks_declared_owner) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Run", "proj.FileA.HelperA.Run", "Method", CBM_LANG_VISUALBASIC,
+                          false);
+    cbm_registry_add_lang(r, "Run", "proj.FileB.HelperB.Run", "Method", CBM_LANG_VISUALBASIC,
+                          false);
+    cbm_resolution_t res = cbm_registry_resolve_vb_receiver(r, "h.Run", "HelperB",
+                                                            "proj.FileC.Caller", NULL, 0, false);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.FileB.HelperB.Run");
+    ASSERT_STR_EQ(res.strategy, "vb_receiver_type");
+    /* VB.NET is case-insensitive, the declared type as written may differ in
+     * case from the definition's spelling. */
+    res = cbm_registry_resolve_vb_receiver(r, "h.Run", "helperb", "proj.FileC.Caller", NULL, 0,
+                                           false);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.FileB.HelperB.Run");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* A declared receiver type that no candidate's owner matches yields EMPTY:
+ * the name-only fallback would bind the member to an unrelated class. */
+TEST(visual_basic_receiver_resolution_refuses_unknown_owner) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Debug", "proj.Tests.Fakes.FakeLogMgr.Debug", "Method",
+                          CBM_LANG_VISUALBASIC, false);
+    cbm_registry_add_lang(r, "Debug", "proj.Log.OtherLogger.Debug", "Method", CBM_LANG_VISUALBASIC,
+                          false);
+    /* The receiver's declared type LogMgr is a framework type: unindexed. */
+    cbm_resolution_t res = cbm_registry_resolve_vb_receiver(r, "Me.LogMgr.Debug", "LogMgr",
+                                                            "proj.Worker", NULL, 0, false);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    cbm_registry_free(r);
+    PASS();
+}
+
 /* Only VB.NET folds: C# stays case-sensitive, even next to VB.NET symbols. */
 TEST(case_folding_is_visual_basic_only) {
     cbm_registry_t *r = cbm_registry_new();
@@ -2126,11 +2168,11 @@ TEST(resolve_vb6_own_class_first) {
     ASSERT_FALSE(cbm_vb6_same_file_ref(CBM_LANG_CSHARP, "lib/Foo.cls", "lib/Foo.cls"));
     ASSERT_EQ(cbm_call_onto_field_policy_from(CBM_LANG_VB6, "lib/Foo.cls", "mItems", "Variable",
                                               "lib/Foo.cls", "proj.lib.Foo.Foo.Init",
-                                              "proj.lib.Foo.Foo.mItems"),
+                                              "proj.lib.Foo.Foo.mItems", NULL),
               CBM_FIELD_CALL_AS_USAGE);
     ASSERT_EQ(cbm_call_onto_field_policy_from(CBM_LANG_VB6, "lib/Foo.cls", "mItems", "Variable",
                                               "lib/Bar.cls", "proj.lib.Foo.Foo.Init",
-                                              "proj.lib.Bar.Bar.mItems"),
+                                              "proj.lib.Bar.Bar.mItems", NULL),
               CBM_FIELD_CALL_DROP);
     PASS();
 }
@@ -2539,55 +2581,100 @@ TEST(call_onto_field_follows_language_and_shape) {
     /* A call the registry resolved onto a Field node. */
     /* Another language: only the spelling connects them. */
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "command", "Field", "src/probe.h", NULL,
-                                         NULL),
+                                         NULL, NULL),
               CBM_FIELD_CALL_DROP);
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_PYTHON, "sorted", "Field", "src/pool.c", NULL,
-                                         NULL),
+                                         NULL, NULL),
               CBM_FIELD_CALL_DROP);
     /* A bare C call is never a struct member. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", "Field", "tests/t.c", NULL, NULL),
-              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(
+        cbm_call_onto_field_policy(CBM_LANG_C, "socket", "Field", "tests/t.c", NULL, NULL, NULL),
+        CBM_FIELD_CALL_DROP);
     /* A C member call is decided by its object's type, in a .c or a .h. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "cb.close", "Field", "src/cb.h", NULL, NULL),
-              CBM_FIELD_CALL_BY_OWNER);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "w->svc->app.cancel", "Field", "src/a.c",
+    ASSERT_EQ(
+        cbm_call_onto_field_policy(CBM_LANG_C, "cb.close", "Field", "src/cb.h", NULL, NULL, NULL),
+        CBM_FIELD_CALL_BY_OWNER);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "w->svc->app.cancel", "Field", "src/a.c", NULL,
                                          NULL, NULL),
               CBM_FIELD_CALL_BY_OWNER);
     /* C++ reaches its own members bare, so a bare call keeps its resolution;
      * a member call is typed like C's (`text.size()` is not some struct's
      * `size` member). */
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h",
-                                         "p.src.a.Box.run", "p.src.a.Box.handler"),
+                                         "p.src.a.Box.run", "p.src.a.Box.handler", NULL),
               CBM_FIELD_CALL_KEEP);
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h",
-                                         "p.src.b.main", "p.src.a.Box.handler"),
+                                         "p.src.b.main", "p.src.a.Box.handler", NULL),
               CBM_FIELD_CALL_DROP);
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "Box::handler", "Field", "src/a.h",
-                                         "p.src.b.main", "p.src.a.Box.handler"),
+                                         "p.src.b.main", "p.src.a.Box.handler", NULL),
               CBM_FIELD_CALL_KEEP);
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "std::string", "Field", "src/a.h",
-                                         "p.src.b.main", "p.src.a.Literal.string"),
+                                         "p.src.b.main", "p.src.a.Literal.string", NULL),
               CBM_FIELD_CALL_DROP);
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "text.size", "Field", "src/a.h",
-                                         "p.src.b.main", "p.src.a.Box.size"),
+                                         "p.src.b.main", "p.src.a.Box.size", NULL),
               CBM_FIELD_CALL_BY_OWNER);
     /* The same language as the Field keeps its resolution too. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go", NULL, NULL),
-              CBM_FIELD_CALL_KEEP);
+    ASSERT_EQ(
+        cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go", NULL, NULL, NULL),
+        CBM_FIELD_CALL_KEEP);
     /* VB.NET writes indexing like a call: `items(0)` on a Field references it
      * (a USAGE, as C#'s `items[0]`), it calls nothing. */
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/Form1.vb",
-                                         NULL, NULL),
+                                         NULL, NULL, NULL),
               CBM_FIELD_CALL_AS_USAGE);
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Run", "Method", "src/Form1.vb",
-                                         NULL, NULL),
+                                         NULL, NULL, NULL),
               CBM_FIELD_CALL_KEEP);
     /* Not a Field target: not this rule's business. */
     ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "main", "Function", "src/main.c", NULL,
-                                         NULL),
+                                         NULL, NULL),
               CBM_FIELD_CALL_KEEP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", NULL, "tests/t.c", NULL, NULL),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", NULL, "tests/t.c", NULL, NULL, NULL),
               CBM_FIELD_CALL_KEEP);
+    PASS();
+}
+
+/* TZ member-access-resolution R1/R2/R4: a VB member-access call onto a Field
+ * by a weak name-only pick is a phantom (`list.Add(x)` bound
+ * CmHomeConstBase.ADD — 6,115 bogus USAGE edges); bare indexing and
+ * receiver/module-aware binds keep their USAGE. */
+TEST(visual_basic_member_call_onto_field_drops_weak_name_picks) {
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "list.Add", "Field", "src/a.vb",
+                                         NULL, NULL, "suffix_match"),
+              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "list.Add", "Field", "src/a.vb",
+                                         NULL, NULL, "unique_name"),
+              CBM_FIELD_CALL_DROP);
+    /* Bare indexing `items(0)` — the shape the AS_USAGE rule exists for. */
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/a.vb", NULL,
+                                         NULL, "suffix_match"),
+              CBM_FIELD_CALL_AS_USAGE);
+    /* Receiver/module-aware binds keep the read: `Me.Cache(key)` resolved
+     * same-module, or the declared-owner pick of the receiver type. */
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Me.Cache", "Field", "src/a.vb",
+                                         NULL, NULL, "same_module"),
+              CBM_FIELD_CALL_AS_USAGE);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Me.Cache", "Field", "src/a.vb",
+                                         NULL, NULL, "vb_receiver_type"),
+              CBM_FIELD_CALL_AS_USAGE);
+    PASS();
+}
+
+/* R1 for references: the member half of a VB member-access never binds a
+ * Field by a weak short-name pick unless its receiver names the owner. */
+TEST(visual_basic_member_access_field_ref_suppression) {
+    /* `list.Count` — receiver is a variable, names no owner: suppressed. */
+    ASSERT_TRUE(cbm_vb_suppress_member_field_ref(true, "Field", "suffix_match", false));
+    ASSERT_TRUE(cbm_vb_suppress_member_field_ref(true, "Variable", "unique_name", false));
+    /* A qualified reference whose receiver names the owner survives. */
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(true, "Field", "suffix_match", true));
+    /* Receiver/module-aware strategies are not weak picks. */
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(true, "Field", "same_module", false));
+    /* Not a member access (bare `ADD` in an expression) or not data: kept. */
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(false, "Field", "suffix_match", false));
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(true, "Method", "suffix_match", false));
     PASS();
 }
 
@@ -5347,6 +5434,8 @@ SUITE(registry) {
     RUN_TEST(visual_basic_call_resolution_is_case_insensitive);
     RUN_TEST(visual_basic_reference_resolution_is_case_insensitive);
     RUN_TEST(visual_basic_exact_spelling_wins);
+    RUN_TEST(visual_basic_receiver_resolution_picks_declared_owner);
+    RUN_TEST(visual_basic_receiver_resolution_refuses_unknown_owner);
     RUN_TEST(case_folding_is_visual_basic_only);
     RUN_TEST(resolve_many_nodes);
     /* Confidence band */
@@ -5408,6 +5497,8 @@ SUITE(registry) {
     RUN_TEST(registry_receiver_gate_judges_type_roots_at_import_fallback);
     RUN_TEST(registry_scala_same_file_candidate_outranks_imported_namesake);
     RUN_TEST(call_onto_field_follows_language_and_shape);
+    RUN_TEST(visual_basic_member_call_onto_field_drops_weak_name_picks);
+    RUN_TEST(visual_basic_member_access_field_ref_suppression);
     RUN_TEST(c_bare_call_does_not_weigh_field_namesakes);
     RUN_TEST(c_arrow_member_call_is_c_family_and_arrow_only);
     RUN_TEST(unique_field_qn_needs_exactly_one_field_of_that_name);

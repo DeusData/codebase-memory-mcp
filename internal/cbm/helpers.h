@@ -198,6 +198,12 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
 // Strip one matching pair of surrounding double quotes, in place.
 void cbm_nix_strip_attr_quotes(char *text);
 
+// VB keyword-escaped identifiers: strip the bracket pair of every dotted
+// segment, in place (`[Errors]` -> `Errors`, `Me.[Errors].X` -> `Me.Errors.X`),
+// so declared names, callees and receivers agree. `[]` and a bracketed word the
+// keyword filters drop (`[default]`) keep their brackets everywhere.
+void cbm_vb_strip_escape_brackets(char *text);
+
 // True when an attrpath segment contains a `${...}` interpolation and therefore
 // has no statically knowable name.
 bool cbm_nix_attr_is_interpolated(TSNode attr);
