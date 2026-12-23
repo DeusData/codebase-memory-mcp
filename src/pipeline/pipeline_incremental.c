@@ -2130,7 +2130,6 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                     memcpy(all_defs + closure->base_def_count, fresh_defs,
                            (size_t)fresh_count * sizeof(CBMLSPDef));
                 }
-                module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
                 /* Tier-2 shared registries are an amortization: the full
                  * pipeline pays one build over all defs to make 85k per-file
                  * resolves O(1). A floor-sized closure resolves a handful of
@@ -2150,11 +2149,14 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 } else {
                     /* A per-file registry sees one file's view; what the
                      * shared registry decides from every def (a C++ base's
-                     * one type in the project) is decided here, once, over
-                     * all of them, so the update names what a full build
-                     * names. Linear, as the module index above. */
+                     * one type in the project, and out-of-line method owners)
+                     * is decided here, once, over all of them BEFORE the
+                     * module index is built, so the filter pulls in exactly
+                     * the resolved out-of-line methods and the update names
+                     * what a full build names. */
                     cbm_pxc_prepare_subset_defs(&closure->arena, all_defs, all_def_count);
                 }
+                module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
             } else {
                 all_def_count = 0;
             }

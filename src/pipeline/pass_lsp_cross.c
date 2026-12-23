@@ -4493,6 +4493,7 @@ void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_co
 
 void cbm_pxc_prepare_subset_defs(CBMArena *arena, CBMLSPDef *defs, int def_count) {
     cbm_c_resolve_def_bases(arena, defs, def_count);
+    cbm_c_resolve_out_of_line_methods(defs, def_count);
 }
 
 CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang) {
@@ -5514,9 +5515,10 @@ typedef struct {
 } pxc_kt_group_t;
 
 struct CBMModuleDefIndex {
-    CBMHashTable *ht;           /* module_qn → pxc_module_entry_t* */
-    CBMHashTable *namespace_ht; /* declared package/namespace → pxc_module_entry_t* */
-    int def_count;              /* total entries in the all_defs[] array */
+    CBMHashTable *ht;                   /* module_qn → pxc_module_entry_t* */
+    CBMHashTable *namespace_ht;         /* declared package/namespace → pxc_module_entry_t* */
+    CBMHashTable *cpp_class_methods_ht; /* declaring class QN → out-of-line Method defs (#3476) */
+    int def_count;                      /* total entries in the all_defs[] array */
     /* Kotlin's shared registry: what the identities of the entries'
      * definitions reach, as groups of the condensed entry graph with interval
      * lists (pxc_kt_groups_build), built once under the lock on the first
@@ -5919,6 +5921,30 @@ bool cbm_pxc_test_kt_package_value(const CBMModuleDefIndex *idx, const char *pac
 }
 #endif
 
+static void pxc_mark_cpp_out_of_line_methods(const CBMModuleDefIndex *idx, bool *selected,
+                                             const CBMLSPDef *all_defs, CBMLanguage caller_lang,
+                                             int *total) {
+    if (!idx->cpp_class_methods_ht ||
+        (caller_lang != CBM_LANG_CPP && caller_lang != CBM_LANG_CUDA)) {
+        return;
+    }
+    for (int i = 0; i < idx->def_count; i++) {
+        if (!selected[i]) {
+            continue;
+        }
+        const CBMLSPDef *d = &all_defs[i];
+        if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->label ||
+            !d->qualified_name || !cbm_label_is_type_like(d->label)) {
+            continue;
+        }
+        const pxc_module_entry_t *e =
+            (const pxc_module_entry_t *)cbm_ht_get(idx->cpp_class_methods_ht, d->qualified_name);
+        if (e) {
+            *total += pxc_mark_entry_defs(selected, e, all_defs, caller_lang);
+        }
+    }
+}
+
 CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_count) {
     if (!all_defs || def_count <= 0) {
         return NULL;
@@ -5932,8 +5958,11 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
         return NULL;
     }
 
-    /* Single pass: index each def by file module and by declared package.
-     * JVM mixed roots (`src/main/java` + `src/main/kotlin`) share the
+    CBMHashTable *cpp_class_methods_ht = NULL;
+
+    /* Single pass: index each def by file module, by declared package, and
+     * (for pre-resolved C++/CUDA out-of-line methods) by declaring class QN
+     * (#3476). JVM mixed roots (`src/main/java` + `src/main/kotlin`) share the
      * declared package, not the path-derived module prefix. */
     for (int i = 0; i < def_count; i++) {
         pxc_module_entry_add_index(pxc_module_entry_get_or_create(ht, all_defs[i].def_module_qn),
@@ -5942,6 +5971,16 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
             pxc_module_entry_get_or_create(namespace_ht,
                                            pxc_namespace_index_key(all_defs[i].namespace_name)),
             i);
+        if (all_defs[i].cpp_decl_owner_qn) {
+            if (!cpp_class_methods_ht) {
+                cpp_class_methods_ht = cbm_ht_create(64);
+            }
+            if (cpp_class_methods_ht) {
+                pxc_module_entry_add_index(pxc_module_entry_get_or_create(
+                                               cpp_class_methods_ht, all_defs[i].cpp_decl_owner_qn),
+                                           i);
+            }
+        }
     }
 
     CBMModuleDefIndex *idx = (CBMModuleDefIndex *)calloc(1, sizeof(*idx));
@@ -5950,10 +5989,15 @@ CBMModuleDefIndex *cbm_pxc_build_module_def_index(CBMLSPDef *all_defs, int def_c
         cbm_ht_free(ht);
         cbm_ht_foreach(namespace_ht, pxc_module_entry_free_cb, NULL);
         cbm_ht_free(namespace_ht);
+        if (cpp_class_methods_ht) {
+            cbm_ht_foreach(cpp_class_methods_ht, pxc_module_entry_free_cb, NULL);
+            cbm_ht_free(cpp_class_methods_ht);
+        }
         return NULL;
     }
     idx->ht = ht;
     idx->namespace_ht = namespace_ht;
+    idx->cpp_class_methods_ht = cpp_class_methods_ht;
     cbm_mutex_init(&idx->kt_reach_lock);
     idx->def_count = def_count;
     pxc_kt_index_top_values(idx, all_defs, def_count);
@@ -5996,6 +6040,10 @@ void cbm_pxc_free_module_def_index(CBMModuleDefIndex *idx) {
     if (idx->namespace_ht) {
         cbm_ht_foreach(idx->namespace_ht, pxc_module_entry_free_cb, NULL);
         cbm_ht_free(idx->namespace_ht);
+    }
+    if (idx->cpp_class_methods_ht) {
+        cbm_ht_foreach(idx->cpp_class_methods_ht, pxc_module_entry_free_cb, NULL);
+        cbm_ht_free(idx->cpp_class_methods_ht);
     }
     pxc_kt_reach_free(idx);
     cbm_mutex_destroy(&idx->kt_reach_lock);
@@ -7069,9 +7117,14 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
         pxc_module_entry_t *e = (pxc_module_entry_t *)cbm_ht_get(idx->namespace_ht, namespace_key);
         total += pxc_mark_entry_defs(selected, e, all_defs, caller_lang);
     }
+    pxc_mark_cpp_out_of_line_methods(idx, selected, all_defs, caller_lang, &total);
     if (caller_lang == CBM_LANG_PYTHON || cbm_pxc_wants_identities(caller_lang) ||
         caller_lang == CBM_LANG_CPP || caller_lang == CBM_LANG_CUDA) {
+        int before_reach = total;
         pxc_mark_reached_targets(idx, selected, all_defs, caller_lang, &total);
+        if (total > before_reach) {
+            pxc_mark_cpp_out_of_line_methods(idx, selected, all_defs, caller_lang, &total);
+        }
     }
 
     if (total == 0) {

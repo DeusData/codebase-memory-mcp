@@ -227,6 +227,11 @@ CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, in
 // through per-file registries of a subset. Idempotent.
 void cbm_c_resolve_def_bases(CBMArena *arena, CBMLSPDef *defs, int def_count);
 
+/* Decide project-wide declaring-class aliases for C++/CUDA out-of-line methods
+ * (#3476), populating CBMLSPDef.cpp_decl_owner_qn so both the shared registry
+ * and the per-file subset route agree identically. */
+void cbm_c_resolve_out_of_line_methods(CBMLSPDef *defs, int def_count);
+
 // Cross-file LSP using a pre-built shared registry (Tier 2). Skips the
 // per-file registry build; just parse + resolve.
 CBMLSPStatus cbm_run_c_lsp_cross_with_registry_status(
