@@ -2765,9 +2765,12 @@ static char *pxc_import_value_qn(CBMLanguage lang, const CBMFileResult *result,
  * passes create the edges, they record each JS/TS named import's (target,
  * member) request. Once every IMPORTS edge exists, each distinct request is
  * answered once and the registry is published; the import-map builders of
- * both drivers only read it. One answer walks an explicit worklist bounded
- * by its (file, name) visited set: there is no recursion, and no depth cap
- * decides what lands in the graph. Each barrel is indexed once per pass
+ * both drivers only read it. A (file, name) search is a state answered once
+ * per pass, whichever requests reach it: an iterative depth-first walk with
+ * Tarjan's components, so a re-export cycle shares one answer. There is no
+ * recursion, and no depth or count cap decides what lands in the graph. A
+ * chain of barrels entered at every level costs its length once, not once
+ * per entry. Each barrel is indexed once per pass
  * (named re-exports by public name, the top-level definitions of its plain
  * star targets by name), so one step of a walk costs the entries that carry
  * the name plus the barrel's star targets that are barrels themselves, not
@@ -2894,7 +2897,7 @@ static bool pxc_file_reexports(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *fi
 }
 
 /* Work counters for the complexity guard: requests answered, and walk steps
- * (worklist items, index entries and edges examined). */
+ * (states expanded, index entries, successors and edges examined). */
 static _Atomic uint64_t g_pxc_barrel_requests = 0;
 static _Atomic uint64_t g_pxc_barrel_steps = 0;
 
@@ -2936,26 +2939,45 @@ typedef struct {
     int star_barrel_count;
 } pxc_rx_file_t;
 
+/* One state of the walk: the search for `name` at a barrel file. Its answer
+ * is what every state it reaches finds: no definition, one, or several (no
+ * answer). It is the same for whichever request reaches it, so it is
+ * computed once per pass. States that reach each other (a star cycle) form
+ * one strongly connected component and share one answer. */
 typedef struct {
     int64_t file_id;
     const char *name;
-} pxc_rx_item_t;
+    const int *succ; /* the states this one continues in */
+    int succ_count;
+    int order; /* depth-first order, -1 before the first visit */
+    int low;   /* the smallest order reachable on the stack */
+    bool on_stack;
+    bool many;   /* two different definitions, or an incomplete expansion */
+    int64_t def; /* the one definition found, 0 = none */
+} pxc_rx_state_t;
 
-/* One resolve: the per-barrel index (lives through every request) and one
- * walk's worklist and visited set (reset per request). */
+/* One frame of the depth-first walk: a state and its next successor. */
+typedef struct {
+    int state;
+    int next;
+} pxc_rx_frame_t;
+
+/* One resolve: the per-barrel index and the answered states, both living
+ * through every request of the pass. */
 typedef struct {
     const cbm_gbuf_t *gbuf;
     const char *project;
-    CBMArena arena;          /* index entries and keys */
+    CBMArena arena;          /* index entries, state keys and successor lists */
     CBMHashTable *files;     /* "file id" -> pxc_rx_file_t */
     CBMHashTable *named;     /* "file id\x1fpublic name" -> pxc_rx_entry_t list */
     CBMHashTable *star_defs; /* "file id\x1fname" -> pxc_rx_entry_t list */
-    CBMArena walk_arena;     /* visited keys of one walk */
-    CBMHashTable *visited;   /* "file id\x1fname" */
-    CBM_DYN_ARRAY(pxc_rx_item_t) work;
-    int64_t found;
-    bool conflict; /* two definitions, or an incomplete walk: no answer */
-    bool failed;   /* an allocation failed: the index is incomplete */
+    CBMHashTable *state_ix;  /* "file id\x1fname" -> state index + 1 */
+    CBM_DYN_ARRAY(pxc_rx_state_t) states;
+    CBM_DYN_ARRAY(pxc_rx_frame_t) frames; /* the depth-first path */
+    CBM_DYN_ARRAY(int) stack;             /* states of components not yet complete */
+    CBM_DYN_ARRAY(int) succ;              /* one expansion's successors */
+    int next_order;
+    bool failed; /* an allocation failed: the index or the states are incomplete */
 } pxc_rx_ctx_t;
 
 static void pxc_rx_prepend(pxc_rx_ctx_t *c, CBMHashTable *ht, int64_t file_id, const char *name,
@@ -3067,100 +3089,247 @@ static const pxc_rx_file_t *pxc_rx_index(pxc_rx_ctx_t *c, const cbm_gbuf_node_t 
     return f;
 }
 
-static void pxc_rx_found(pxc_rx_ctx_t *c, int64_t id) {
-    if (c->found == 0) {
-        c->found = id;
-    } else if (c->found != id) {
-        c->conflict = true;
+/* Join one finding into the answer of state i: a definition, or (many) an
+ * answer that is already several definitions or incomplete. */
+static void pxc_rx_join(pxc_rx_ctx_t *c, int i, int64_t def, bool many) {
+    pxc_rx_state_t *s = &c->states.items[i];
+    if (many) {
+        s->many = true;
+    } else if (def != 0 && s->def == 0) {
+        s->def = def;
+    } else if (def != 0 && s->def != def) {
+        s->many = true;
     }
 }
 
-static void pxc_rx_enqueue_file(pxc_rx_ctx_t *c, const cbm_gbuf_node_t *file, const char *name) {
-    char *key = cbm_arena_sprintf(&c->walk_arena, "%lld\x1f%s", (long long)file->id, name);
-    if (!key) {
-        c->conflict = true;
+/* The index of the state of (file, name), created unvisited on first use;
+ * -1 when it cannot be stored (the caller's answer is then incomplete). */
+static int pxc_rx_state(pxc_rx_ctx_t *c, int64_t file_id, const char *name) {
+    char key[CBM_SZ_512];
+    if (!pxc_rx_key(key, sizeof(key), file_id, name)) {
+        return -1;
+    }
+    intptr_t known = (intptr_t)cbm_ht_get(c->state_ix, key);
+    if (known > 0) {
+        return (int)(known - 1);
+    }
+    char *stored = cbm_arena_strdup(&c->arena, key);
+    if (!stored) {
+        c->failed = true;
+        return -1;
+    }
+    pxc_rx_state_t st = {
+        .file_id = file_id, .name = strchr(stored, '\x1f') + SKIP_ONE, .order = -1};
+    int index = c->states.count;
+    cbm_da_push(&c->states, st);
+    if (c->states.count == index) {
+        c->failed = true;
+        return -1;
+    }
+    cbm_ht_set(c->state_ix, stored, (void *)(intptr_t)(index + 1));
+    return index;
+}
+
+/* State i continues in the search for `name` at file_id. */
+static void pxc_rx_continue_file(pxc_rx_ctx_t *c, int i, int64_t file_id, const char *name) {
+    int to = pxc_rx_state(c, file_id, name);
+    if (to < 0) {
+        pxc_rx_join(c, i, 0, true);
         return;
     }
-    if (cbm_ht_has(c->visited, key)) {
-        return;
-    }
-    cbm_ht_set(c->visited, key, key);
-    pxc_rx_item_t item = {.file_id = file->id, .name = strchr(key, '\x1f') + SKIP_ONE};
-    int before = c->work.count;
-    cbm_da_push(&c->work, item);
-    if (c->work.count == before) {
-        c->conflict = true;
+    int before = c->succ.count;
+    cbm_da_push(&c->succ, to);
+    if (c->succ.count == before) {
+        c->failed = true;
     }
 }
 
-/* Queue the search for `name` at an IMPORTS target. A named re-export edge
- * that reaches a definition directly (ordinary import resolution proved its
+/* State i continues at an IMPORTS target. A named re-export edge that
+ * reaches a definition directly (ordinary import resolution proved its
  * imported member) is that definition. */
-static void pxc_rx_enqueue(pxc_rx_ctx_t *c, const cbm_gbuf_node_t *target, const char *name) {
+static void pxc_rx_continue(pxc_rx_ctx_t *c, int i, const cbm_gbuf_node_t *target,
+                            const char *name) {
     if (!target || !target->label) {
         return;
     }
     if (!pxc_label_is_container(target->label)) {
         if (target->qualified_name) {
-            pxc_rx_found(c, target->id);
+            pxc_rx_join(c, i, target->id, false);
         }
         return;
     }
     const cbm_gbuf_node_t *file = pxc_barrel_file_of(c->gbuf, c->project, target);
     if (file && file->file_path) {
-        pxc_rx_enqueue_file(c, file, name);
+        pxc_rx_continue_file(c, i, file->id, name);
+    }
+}
+
+/* The first visit of state i: the definitions it finds itself join its
+ * answer, and the states it continues in become its successor list. A file
+ * that defines the name answers with that definition and continues nowhere. */
+static void pxc_rx_expand(pxc_rx_ctx_t *c, int i) {
+    pxc_barrel_step();
+    cbm_da_clear(&c->succ);
+    const char *name = c->states.items[i].name; /* arena-owned: stable */
+    const cbm_gbuf_node_t *file = cbm_gbuf_find_by_id(c->gbuf, c->states.items[i].file_id);
+    if (!file || !file->file_path) {
+        return;
+    }
+    const cbm_gbuf_node_t *def = pxc_defined_symbol(c->gbuf, c->project, file->file_path, name);
+    if (def) {
+        pxc_rx_join(c, i, def->id, false);
+        return;
+    }
+    const pxc_rx_file_t *idx = pxc_rx_index(c, file);
+    char key[CBM_SZ_512];
+    if (!idx || !pxc_rx_key(key, sizeof(key), file->id, name)) {
+        pxc_rx_join(c, i, 0, true);
+        return;
+    }
+    for (const pxc_rx_entry_t *e = (const pxc_rx_entry_t *)cbm_ht_get(c->named, key); e;
+         e = e->next) {
+        pxc_barrel_step();
+        pxc_rx_continue(c, i, cbm_gbuf_find_by_id(c->gbuf, e->node_id), e->imported);
+    }
+    /* `export *` never re-exports a default export. */
+    if (strcmp(name, "default") != 0) {
+        for (const pxc_rx_entry_t *e = (const pxc_rx_entry_t *)cbm_ht_get(c->star_defs, key); e;
+             e = e->next) {
+            pxc_barrel_step();
+            pxc_rx_join(c, i, e->node_id, false);
+        }
+        for (int b = 0; b < idx->star_barrel_count; b++) {
+            pxc_barrel_step();
+            if (cbm_gbuf_find_by_id(c->gbuf, idx->star_barrels[b])) {
+                pxc_rx_continue_file(c, i, idx->star_barrels[b], name);
+            }
+        }
+    }
+    if (c->succ.count == 0) {
+        return;
+    }
+    int *succ = (int *)cbm_arena_alloc(&c->arena, (size_t)c->succ.count * sizeof(int));
+    if (!succ) {
+        c->failed = true;
+        return;
+    }
+    memcpy(succ, c->succ.items, (size_t)c->succ.count * sizeof(int));
+    c->states.items[i].succ = succ;
+    c->states.items[i].succ_count = c->succ.count;
+}
+
+/* Enter state i: number it, put it on the component stack, expand it and
+ * start its frame. */
+static void pxc_rx_enter(pxc_rx_ctx_t *c, int i) {
+    pxc_rx_state_t *s = &c->states.items[i];
+    s->order = c->next_order;
+    s->low = c->next_order;
+    s->on_stack = true;
+    c->next_order++;
+    int stacked = c->stack.count;
+    cbm_da_push(&c->stack, i);
+    pxc_rx_expand(c, i);
+    pxc_rx_frame_t frame = {.state = i, .next = 0};
+    int framed = c->frames.count;
+    cbm_da_push(&c->frames, frame);
+    if (c->stack.count == stacked || c->frames.count == framed) {
+        c->failed = true;
+    }
+}
+
+/* A state whose depth-first visit is done. When it is the first state of its
+ * component, the component is complete: its states share the join of their
+ * answers (each already holds the answers of the completed components it
+ * reaches) and leave the stack. */
+static void pxc_rx_finish(pxc_rx_ctx_t *c, int i) {
+    if (c->states.items[i].low != c->states.items[i].order) {
+        return;
+    }
+    int first = c->stack.count;
+    int64_t def = 0;
+    bool many = false;
+    do {
+        first--;
+        const pxc_rx_state_t *m = &c->states.items[c->stack.items[first]];
+        if (m->many || (m->def != 0 && def != 0 && m->def != def)) {
+            many = true;
+        } else if (m->def != 0) {
+            def = m->def;
+        }
+    } while (first > 0 && c->stack.items[first] != i);
+    for (int k = first; k < c->stack.count; k++) {
+        pxc_rx_state_t *m = &c->states.items[c->stack.items[k]];
+        m->def = def;
+        m->many = many;
+        m->on_stack = false;
+    }
+    c->stack.count = first;
+}
+
+/* Answer state root and every state it reaches that has no answer yet: an
+ * iterative depth-first walk (no recursion) over states created on first
+ * use, with Tarjan's components, so a star cycle gets one answer instead of a
+ * revisit. Every state is expanded once per pass and every successor examined
+ * once, so the work of a pass is linear in the states and successors its
+ * requests reach, however many requests share them; no depth or count limit
+ * decides an answer. */
+static void pxc_rx_solve(pxc_rx_ctx_t *c, int root) {
+    if (c->states.items[root].order >= 0) {
+        return; /* answered for an earlier request */
+    }
+    cbm_da_clear(&c->frames);
+    pxc_rx_enter(c, root);
+    while (c->frames.count > 0 && !c->failed) {
+        pxc_rx_frame_t *top = &c->frames.items[c->frames.count - 1];
+        int s = top->state;
+        if (top->next < c->states.items[s].succ_count) {
+            int t = c->states.items[s].succ[top->next++]; /* before any push moves frames */
+            pxc_barrel_step();
+            if (c->states.items[t].order < 0) {
+                pxc_rx_enter(c, t);
+            } else if (c->states.items[t].on_stack) {
+                if (c->states.items[t].order < c->states.items[s].low) {
+                    c->states.items[s].low = c->states.items[t].order;
+                }
+            } else {
+                pxc_rx_join(c, s, c->states.items[t].def, c->states.items[t].many);
+            }
+            continue;
+        }
+        c->frames.count--;
+        pxc_rx_finish(c, s);
+        if (c->frames.count == 0) {
+            break;
+        }
+        int parent = c->frames.items[c->frames.count - 1].state;
+        if (c->states.items[s].on_stack) {
+            if (c->states.items[s].low < c->states.items[parent].low) {
+                c->states.items[parent].low = c->states.items[s].low;
+            }
+        } else {
+            pxc_rx_join(c, parent, c->states.items[s].def, c->states.items[s].many);
+        }
     }
 }
 
 /* The one definition `name` reaches from target, else 0. */
 static int64_t pxc_rx_walk(pxc_rx_ctx_t *c, const cbm_gbuf_node_t *target, const char *name) {
-    c->found = 0;
-    c->conflict = false;
-    cbm_da_clear(&c->work);
-    cbm_ht_clear(c->visited);
-    cbm_arena_reset(&c->walk_arena);
-    pxc_rx_enqueue(c, target, name);
-    for (int w = 0; w < c->work.count && !c->conflict; w++) {
-        pxc_rx_item_t item = c->work.items[w]; /* by value: pushes may move the array */
-        pxc_barrel_step();
-        const cbm_gbuf_node_t *file = cbm_gbuf_find_by_id(c->gbuf, item.file_id);
-        if (!file || !file->file_path) {
-            continue;
-        }
-        const cbm_gbuf_node_t *def =
-            pxc_defined_symbol(c->gbuf, c->project, file->file_path, item.name);
-        if (def) {
-            pxc_rx_found(c, def->id);
-            continue;
-        }
-        const pxc_rx_file_t *idx = pxc_rx_index(c, file);
-        char key[CBM_SZ_512];
-        if (!idx || !pxc_rx_key(key, sizeof(key), file->id, item.name)) {
-            c->conflict = true;
-            break;
-        }
-        for (const pxc_rx_entry_t *e = (const pxc_rx_entry_t *)cbm_ht_get(c->named, key); e;
-             e = e->next) {
-            pxc_barrel_step();
-            pxc_rx_enqueue(c, cbm_gbuf_find_by_id(c->gbuf, e->node_id), e->imported);
-        }
-        if (strcmp(item.name, "default") == 0) {
-            continue; /* `export *` never re-exports a default export */
-        }
-        for (const pxc_rx_entry_t *e = (const pxc_rx_entry_t *)cbm_ht_get(c->star_defs, key); e;
-             e = e->next) {
-            pxc_barrel_step();
-            pxc_rx_found(c, e->node_id);
-        }
-        for (int b = 0; b < idx->star_barrel_count; b++) {
-            pxc_barrel_step();
-            const cbm_gbuf_node_t *star = cbm_gbuf_find_by_id(c->gbuf, idx->star_barrels[b]);
-            if (star) {
-                pxc_rx_enqueue_file(c, star, item.name);
-            }
-        }
+    if (!target || !target->label || c->failed) {
+        return 0;
     }
-    return c->conflict || c->failed ? 0 : c->found;
+    if (!pxc_label_is_container(target->label)) {
+        return target->qualified_name ? target->id : 0;
+    }
+    const cbm_gbuf_node_t *file = pxc_barrel_file_of(c->gbuf, c->project, target);
+    int s = file && file->file_path ? pxc_rx_state(c, file->id, name) : -1;
+    if (s < 0) {
+        return 0;
+    }
+    pxc_rx_solve(c, s);
+    if (c->failed) {
+        return 0;
+    }
+    return c->states.items[s].many ? 0 : c->states.items[s].def;
 }
 
 CBMTsBarrels *cbm_pxc_ts_barrels_new(void) {
@@ -3226,12 +3395,11 @@ void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *b, const cbm_gbuf_t *gbuf, const c
     }
     pxc_rx_ctx_t c = {.gbuf = gbuf, .project = project_name};
     cbm_arena_init(&c.arena);
-    cbm_arena_init(&c.walk_arena);
     c.files = cbm_ht_create(CBM_SZ_64);
     c.named = cbm_ht_create(CBM_SZ_64);
     c.star_defs = cbm_ht_create(CBM_SZ_64);
-    c.visited = cbm_ht_create(CBM_SZ_64);
-    if (c.files && c.named && c.star_defs && c.visited) {
+    c.state_ix = cbm_ht_create(CBM_SZ_64);
+    if (c.files && c.named && c.star_defs && c.state_ix) {
         for (int i = 0; i < b->order.count; i++) {
             pxc_barrel_req_t *r = b->order.items[i];
             atomic_fetch_add_explicit(&g_pxc_barrel_requests, 1, memory_order_relaxed);
@@ -3251,9 +3419,11 @@ void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *b, const cbm_gbuf_t *gbuf, const c
     cbm_ht_free(c.files);
     cbm_ht_free(c.named);
     cbm_ht_free(c.star_defs);
-    cbm_ht_free(c.visited);
-    cbm_da_free(&c.work);
-    cbm_arena_destroy(&c.walk_arena);
+    cbm_ht_free(c.state_ix);
+    cbm_da_free(&c.states);
+    cbm_da_free(&c.frames);
+    cbm_da_free(&c.stack);
+    cbm_da_free(&c.succ);
     cbm_arena_destroy(&c.arena);
 }
 

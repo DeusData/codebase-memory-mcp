@@ -1443,13 +1443,48 @@ TEST(lrp_ts_barrel_alias_binds_member_not_alias) {
     PASS();
 }
 
+/* Star re-exports that form a cycle (a -> b -> a) share one answer: what b
+ * re-exports from d under a new name is what a, and c above a, export too,
+ * whichever importer asks first. The search for viaB at a returns to a while a
+ * is still open; a state may not be fixed as "nothing found" then. The rename
+ * keeps the TypeScript resolver's own `export *` chase out, so only the
+ * barrel walk can bind these calls, and a decoy defines the same name. */
+TEST(lrp_ts_barrel_star_cycle_shares_answer) {
+    static const LRP_File f[] = {
+        {"src/cyc/d.ts", "export function deepFn(): number { return 4; }\n"},
+        {"src/cyc/a.ts", "export * from './b';\n"},
+        {"src/cyc/b.ts", "export * from './a';\n"
+                         "export { deepFn as viaB } from './d';\n"},
+        {"src/cyc/c.ts", "export * from './a';\n"},
+        {"src/other/decoy.ts", "export function viaB(): number { return 99; }\n"},
+        {"src/app.ts", "import { viaB } from './cyc/c';\n"
+                       "import { viaB as again } from './cyc/a';\n"
+                       "export function runC(): number { return viaB(); }\n"
+                       "export function runA(): number { return again(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int via_c = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.runC", "d.deepFn");
+    int via_a = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.runA", "d.deepFn");
+    int decoy_c = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.runC", "decoy.viaB");
+    int decoy_a = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.runA", "decoy.viaB");
+    printf("  [ts/barrel-cycle] c=%d a=%d decoy=%d/%d\n", via_c, via_a, decoy_c, decoy_a);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(via_c, 1);
+    ASSERT_EQ(via_a, 1);
+    ASSERT_EQ(decoy_c, 0);
+    ASSERT_EQ(decoy_a, 0);
+    PASS();
+}
+
 /* A chain of 12 re-export hops, longer than the old depth cap of 8, each
  * renaming what the previous one exports (deepFn -> hop1 -> ... -> hop11 ->
  * deepFn). The TypeScript resolver follows a plain `export *` chain by
- * itself, but no rename, so only the barrel walk binds this; the walk is
- * bounded by its (file, name) visited set alone, so the call still reaches
- * the defining file. A decoy defines the same name, so a name guess cannot
- * pass this test. */
+ * itself, but no rename, so only the barrel walk binds this; each (file,
+ * name) state is answered once and no depth cap stops the walk, so the call
+ * still reaches the defining file. A decoy defines the same name, so a name
+ * guess cannot pass this test. */
 TEST(lrp_ts_barrel_long_rename_chain_binds_definition) {
     enum { HOPS = 12 };
     LRP_File f[HOPS + 3];
@@ -2375,6 +2410,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_reexport_member_calls);
     RUN_TEST(lrp_ts_barrel_star_and_renamed_same_module);
     RUN_TEST(lrp_ts_barrel_alias_binds_member_not_alias);
+    RUN_TEST(lrp_ts_barrel_star_cycle_shares_answer);
     RUN_TEST(lrp_ts_barrel_long_rename_chain_binds_definition);
     RUN_TEST(lrp_ts_reexport_binds_no_local_name);
     RUN_TEST(lrp_ts_barrel_parallel_resolver);
