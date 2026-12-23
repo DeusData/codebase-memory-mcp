@@ -29,6 +29,23 @@ static const index_policy_metadata_t INDEX_POLICY_METADATA[] = {
      1, CBM_INDEX_MAX_STORAGE_MB_VALUE, CBM_INDEX_MIB_BYTES},
 };
 
+/* The table row of `key`, or NULL. */
+static const index_policy_metadata_t *index_policy_row(const char *key) {
+    for (size_t index = 0;
+         key && index < sizeof(INDEX_POLICY_METADATA) / sizeof(INDEX_POLICY_METADATA[0]); index++) {
+        if (strcmp(key, INDEX_POLICY_METADATA[index].key) == 0) {
+            return &INDEX_POLICY_METADATA[index];
+        }
+    }
+    return NULL;
+}
+
+/* The override_mask bit an explicit setting of `row` records: its position in
+ * the table. */
+static uint64_t index_policy_row_bit(const index_policy_metadata_t *row) {
+    return UINT64_C(1) << (size_t)(row - INDEX_POLICY_METADATA);
+}
+
 static cbm_index_limit_u64_t limit_value(uint64_t value) {
     return (cbm_index_limit_u64_t){.enabled = true, .value = value};
 }
@@ -175,7 +192,10 @@ void cbm_index_policy_finalize(cbm_index_resource_policy_t *policy, uint64_t hos
     uint64_t host_cap = host_memory_bytes > 0
                             ? (host_memory_bytes / 5U) * 4U + ((host_memory_bytes % 5U) * 4U) / 5U
                             : 0;
-    const uint64_t rss_override_bit = UINT64_C(1) << 2U;
+    /* An explicitly set index_max_rss_mb wins over the profile's baseline: its
+     * bit, as cbm_index_policy_set records it. */
+    const index_policy_metadata_t *rss_row = index_policy_row(CBM_INDEX_CONFIG_MAX_RSS_MB);
+    const uint64_t rss_override_bit = rss_row ? index_policy_row_bit(rss_row) : 0;
     if ((policy->override_mask & rss_override_bit) == 0) {
         if (policy->profile == CBM_INDEX_PROFILE_BALANCED) {
             /* Balanced guards the host, not the workload. Any fixed ceiling
@@ -354,13 +374,7 @@ bool cbm_index_policy_set(cbm_index_resource_policy_t *policy, const char *key, 
         return false;
     }
 
-    const index_policy_metadata_t *metadata = NULL;
-    for (size_t index = 0; index < cbm_index_policy_key_count(); index++) {
-        if (strcmp(key, INDEX_POLICY_METADATA[index].key) == 0) {
-            metadata = &INDEX_POLICY_METADATA[index];
-            break;
-        }
-    }
+    const index_policy_metadata_t *metadata = index_policy_row(key);
     if (!metadata) {
         set_error(error, error_size, key, 0, 0);
         return false;
@@ -379,7 +393,7 @@ bool cbm_index_policy_set(cbm_index_resource_policy_t *policy, const char *key, 
         candidate.value = parsed * metadata->multiplier;
     }
     *target = candidate;
-    policy->override_mask |= UINT64_C(1) << (size_t)(metadata - INDEX_POLICY_METADATA);
+    policy->override_mask |= index_policy_row_bit(metadata);
     return true;
 }
 

@@ -112,7 +112,7 @@ static void strip_init_or_index(const char **segments, int *seg_count, const cha
         return;
     }
     const char *last = segments[*seg_count - SKIP_ONE];
-    if (strcmp(last, "__init__") != 0 && strcmp(last, "index") != 0) {
+    if (!cbm_fqn_stem_left_out(last, strlen(last))) {
         return;
     }
     if (name && name[0] != '\0') {

@@ -22,7 +22,10 @@
  *   __cbm_runtime_activation_client <parent> <key> <version> <build> <action>
  *   __cbm_runtime_mapped_hello_client <mapped-image> <parent> <key> <version> <build>
  *   __cbm_runtime_image_holder [<ready-event>]
- * The probe's main also answers --version (install verification runs it).
+ *   __cbm_git_facts_diff_probe <marker-path>
+ * The probe's main also answers --version (install verification runs it) and
+ * the blocking-git probe when invoked as git/git.exe with
+ * CBM_TEST_RUNTIME_BLOCKING_GIT_PID_FILE set.
  */
 
 #include "foundation/compat_fs.h" /* cbm_fopen: the probe path may be non-ASCII */
@@ -45,6 +48,11 @@
 
 /* Runs the role argv[1] names: its exit code, or -1 when argv names none. */
 int tf_image_probe_dispatch(int argc, char **argv);
+
+/* Blocking-git probe shared by test-runner and test-runner-image-probe:
+ * returns its exit code when invoked as git/git.exe with
+ * CBM_TEST_RUNTIME_BLOCKING_GIT_PID_FILE set, or -1 otherwise. */
+int tf_maybe_run_blocking_git_probe(int argc, char **argv);
 
 /* The probe built beside the running runner: the runner's own image path
  * without ".exe", then "-image-probe" (".exe" again on Windows). False when

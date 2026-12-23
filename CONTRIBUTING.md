@@ -18,7 +18,7 @@ scripts/build.sh
 ```
 
 macOS: `xcode-select --install` provides clang.
-Linux: `sudo apt install build-essential zlib1g-dev` (Debian/Ubuntu) or `sudo dnf install gcc zlib-devel` (Fedora).
+Linux: `sudo apt install build-essential zlib1g-dev` (Debian/Ubuntu), `sudo dnf install gcc zlib-devel` (Fedora) or `sudo zypper install gcc gcc-c++ make zlib-devel` (openSUSE).
 
 The binary is output to `build/c/codebase-memory-mcp`.
 
@@ -60,7 +60,6 @@ src/
   mcp/              MCP server (JSON-RPC 2.0 over stdio, 17 tools)
   pipeline/         Multi-pass indexing pipeline
     pass_*.c        Individual pipeline passes (definitions, calls, usages, etc.)
-    httplink.c      HTTP route extraction (Go/Express/Laravel/Ktor/Python)
   discover/         File discovery with gitignore support
   watcher/          Git-based background auto-sync
   cli/              CLI subcommands (install, update, uninstall, config)
@@ -83,9 +82,8 @@ Language support is split between two layers:
 
 1. Check the language spec in `internal/cbm/lang_specs.c`
 2. Use regression tests to verify extraction: `tests/test_extraction.c`
-3. Check parity tests: `internal/cbm/regression_test.go` (legacy, being migrated)
-4. Add a test case in `tests/test_pipeline.c` for integration-level fixes
-5. Verify with a real open-source repo
+3. Add a test case in `tests/test_pipeline.c` for integration-level fixes
+4. Verify with a real open-source repo
 
 ### Infrastructure Languages (Infra-Pass Pattern)
 

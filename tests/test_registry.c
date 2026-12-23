@@ -8,7 +8,10 @@
 #include "test_helpers.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h" /* cbm_python_import_binding_contradicts (#2127) */
+#include "cbm.h"     /* cbm_extract_test_mark_typed_only */
+#include "sqlite3.h" /* the indexed graph, read back */
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -387,6 +390,243 @@ TEST(resolve_same_module) {
     ASSERT_STR_EQ(res.strategy, "same_module");
     ASSERT_TRUE(res.confidence >= 0.85);
 
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* An index file's definitions leave its stem out (proj.src.routes.limit in
+ * src/routes/index.ts, module proj.src.routes.index): the same-module step
+ * finds them under that scope, for a call and a reference -- but that scope is
+ * the directory, so it takes only what this index file made, in its language
+ * (cbm_registry_note_stem_owner). A sibling file's definition, a `dir.ext`
+ * beside it, a package's __init__.py, a Go package or a same-stem file in
+ * another language is left to the name lookup exactly as before. The whole
+ * module QN is still tried first, so a dotted stem (src/foo.index.ts, whose
+ * definitions keep `index`) binds its own name, never foo.ts's. A Go or Java
+ * module is its directory: a package called `index` keeps its whole QN. A
+ * Python package (__init__) keeps its one unfiltered scope. */
+TEST(resolve_same_module_index_file_scope) {
+    const char *stem = NULL;
+    ASSERT_EQ(cbm_fqn_path_stem("src/routes/index.ts", &stem), strlen("index"));
+    ASSERT_STR_EQ(stem, "index.ts");
+    ASSERT_EQ(cbm_fqn_path_stem("src/foo.index.ts", &stem), strlen("foo.index"));
+    ASSERT_EQ(cbm_fqn_path_stem("src/.index", &stem), strlen(".index"));
+    ASSERT_EQ(cbm_fqn_path_stem("index", &stem), strlen("index"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.src.routes.index", CBM_LANG_TYPESCRIPT),
+              strlen("proj.src.routes"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.pkg.__init__", CBM_LANG_PYTHON),
+              strlen("proj.pkg"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.pkg.__init__", CBM_LANG_JAVASCRIPT),
+              strlen("proj.pkg.__init__"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.pkg.index", CBM_LANG_PYTHON),
+              strlen("proj.pkg"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.pkg.index", CBM_LANG_GO),
+              strlen("proj.pkg.index"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("index", CBM_LANG_JAVASCRIPT), strlen("index"));
+    ASSERT_EQ(cbm_fqn_module_symbol_scope_len("proj.src.indexer", CBM_LANG_TYPESCRIPT),
+              strlen("proj.src.indexer"));
+
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "limit", "proj.src.routes.limit", "Variable", false);
+    cbm_registry_note_stem_owner(r, "proj.src.routes.limit", "proj", "src/routes/index.ts",
+                                 CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "limit", "proj.src.routes.alpha.limit", "Variable", false);
+    cbm_registry_add(r, "run", "proj.src.routes.run", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.src.routes.run", "proj", "src/routes/index.svelte",
+                                 CBM_LANG_SVELTE);
+    cbm_registry_add(r, "run", "proj.src.routes.alpha.run", "Function", false);
+    /* src/routes/session/index.ts is a DEEPER index file of the same
+     * language: its load is recorded, under its own scope
+     * (proj.src.routes.session), never under src/routes/index.ts's.
+     * src/routes.ts is no index file: no record. */
+    cbm_registry_add(r, "load", "proj.src.routes.session.load", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.src.routes.session.load", "proj",
+                                 "src/routes/session/index.ts", CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "fmt", "proj.src.routes.fmt", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.src.routes.fmt", "proj", "src/routes.ts",
+                                 CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "fmt", "proj.src.other.fmt", "Function", false);
+    cbm_resolution_t res = cbm_registry_resolve_ref(r, "limit", "proj.src.routes.index", NULL, NULL,
+                                                    0, CBM_LANG_TYPESCRIPT, false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.src.routes.limit");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+    res = cbm_registry_resolve_call_lang(r, "run", "proj.src.routes.index", NULL, NULL, 0,
+                                         CBM_LANG_SVELTE);
+    ASSERT_STR_EQ(res.qualified_name, "proj.src.routes.run");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+    /* index.svelte's run is not index.ts's, nor any file's of another language */
+    res = cbm_registry_resolve_call_lang(r, "run", "proj.src.routes.index", NULL, NULL, 0,
+                                         CBM_LANG_TYPESCRIPT);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    /* a dotted callee must not find a sibling file's member under the
+     * directory, nor a bare name a `dir.ext` beside it */
+    res = cbm_registry_resolve_call_lang(r, "session.load", "proj.src.routes.index", NULL, NULL, 0,
+                                         CBM_LANG_TYPESCRIPT);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    res = cbm_registry_resolve_call_lang(r, "fmt", "proj.src.routes.index", NULL, NULL, 0,
+                                         CBM_LANG_TYPESCRIPT);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+
+    /* pkg/__init__.py made proj.pkg.load: pkg/index.py does not take it as
+     * its own; pkg/__init__.py's own lookup is unchanged */
+    cbm_registry_add(r, "load", "proj.pkg.load", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.pkg.load", "proj", "pkg/__init__.py", CBM_LANG_PYTHON);
+    res =
+        cbm_registry_resolve_call_lang(r, "load", "proj.pkg.index", NULL, NULL, 0, CBM_LANG_PYTHON);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    res = cbm_registry_resolve_call_lang(r, "load", "proj.pkg.__init__", NULL, NULL, 0,
+                                         CBM_LANG_PYTHON);
+    ASSERT_STR_EQ(res.qualified_name, "proj.pkg.load");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+
+    /* index.ts and index.svelte both define helper (one QN): each one's own
+     * lookup stands, whichever registered first */
+    cbm_registry_add(r, "helper", "proj.web.helper", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.web.helper", "proj", "web/index.svelte", CBM_LANG_SVELTE);
+    cbm_registry_note_stem_owner(r, "proj.web.helper", "proj", "web/index.ts", CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "draw", "proj.web.draw", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.web.draw", "proj", "web/index.ts", CBM_LANG_TYPESCRIPT);
+    cbm_registry_note_stem_owner(r, "proj.web.draw", "proj", "web/index.svelte", CBM_LANG_SVELTE);
+    static const char *const both[] = {"helper", "draw"};
+    for (size_t i = 0; i < sizeof(both) / sizeof(both[0]); i++) {
+        res = cbm_registry_resolve_call_lang(r, both[i], "proj.web.index", NULL, NULL, 0,
+                                             CBM_LANG_SVELTE);
+        ASSERT_STR_EQ(res.strategy, "same_module");
+        res = cbm_registry_resolve_call_lang(r, both[i], "proj.web.index", NULL, NULL, 0,
+                                             CBM_LANG_TYPESCRIPT);
+        ASSERT_STR_EQ(res.strategy, "same_module");
+        res = cbm_registry_resolve_call_lang(r, both[i], "proj.web.index", NULL, NULL, 0,
+                                             CBM_LANG_JAVASCRIPT);
+        ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    }
+
+    /* SQL lineage from db/index.sql: db/index.ts's `users` variable is no
+     * relation of the SQL file's own; the table of db/schema.sql stays */
+    cbm_registry_add(r, "users", "proj.db.users", "Variable", false);
+    cbm_registry_note_stem_owner(r, "proj.db.users", "proj", "db/index.ts", CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "users", "proj.db.schema.users", "Table", false);
+    res = cbm_registry_resolve_lineage(r, "users", "proj.db.index", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.db.schema.users");
+
+    cbm_registry_add(r, "fmt", "proj.src.foo.index.fmt", "Function", false);
+    cbm_registry_add(r, "fmt", "proj.src.foo.fmt", "Function", false);
+    res = cbm_registry_resolve_call_lang(r, "fmt", "proj.src.foo.index", NULL, NULL, 0,
+                                         CBM_LANG_TYPESCRIPT);
+    ASSERT_STR_EQ(res.qualified_name, "proj.src.foo.index.fmt");
+
+    cbm_registry_add(r, "Open", "proj.store.index.Open", "Function", false);
+    cbm_registry_add(r, "Open", "proj.store.Open", "Function", false);
+    res = cbm_registry_resolve_call_lang(r, "Open", "proj.store.index", NULL, NULL, 0, CBM_LANG_GO);
+    ASSERT_STR_EQ(res.qualified_name, "proj.store.index.Open");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* Whether the same-module step answers `name` for a caller in `lang` under
+ * proj.web.index's scope. */
+static bool idx_same_module(const cbm_registry_t *r, const char *name, CBMLanguage lang) {
+    cbm_resolution_t res =
+        cbm_registry_resolve_call_lang(r, name, "proj.web.index", NULL, NULL, 0, lang);
+    return res.strategy && strcmp(res.strategy, "same_module") == 0;
+}
+
+/* The index-owner record is a small owned record per QN (no packing into a
+ * pointer-sized value, so it holds on a 32-bit build): three index files of
+ * one directory defining one name, in two registration orders, give the same
+ * answers, and two of the three makers stand. Under an index file's scope only
+ * a bare name looks: a call with a receiver (`canvas.toDataURL`, `this.x`,
+ * `make().render`) is no same-module answer there, while a non-index file
+ * answers it as before. */
+/* An answer under an index file's scope stands only when its node lies in
+ * the calling file (cbm_registry_caller_file_begin).
+ *  - index.svelte and index.ts both define `helper`: one QN, one node, here
+ *    index.svelte's. The svelte file's call keeps the same-module answer; the
+ *    ts file's call and reference get what the chain gives without that step
+ *    (the name lookup still finds the one node), never a same-module answer.
+ *  - index.js's nested `cloneDeep` is named dep.cloneDeep, the QN of
+ *    cloneDeep.js's Module node: no same-module answer for index.js.
+ *  - Without a declared caller the owner record alone decides, as before. */
+TEST(resolve_same_module_index_answer_needs_callers_node) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "helper", "proj.web.helper", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.web.helper", "proj", "web/index.svelte", CBM_LANG_SVELTE);
+    cbm_registry_note_stem_owner(r, "proj.web.helper", "proj", "web/index.ts", CBM_LANG_TYPESCRIPT);
+    cbm_registry_add(r, "cloneDeep", "proj.dep.cloneDeep", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.dep.cloneDeep", "proj", "dep/index.js",
+                                 CBM_LANG_JAVASCRIPT);
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/test");
+    ASSERT_NOT_NULL(gb);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "helper", "proj.web.helper", "web/index.svelte",
+                                   2, 4, "{}"),
+              0);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Module", "dep/cloneDeep.js", "proj.dep.cloneDeep",
+                                   "dep/cloneDeep.js", 1, 6, "{}"),
+              0);
+
+    cbm_registry_caller_file_begin(gb, "web/index.svelte");
+    cbm_resolution_t own = cbm_registry_resolve_call_lang(r, "helper", "proj.web.index", NULL, NULL,
+                                                          0, CBM_LANG_SVELTE);
+    cbm_registry_caller_file_end();
+    cbm_registry_caller_file_begin(gb, "web/index.ts");
+    cbm_resolution_t call = cbm_registry_resolve_call_lang(r, "helper", "proj.web.index", NULL,
+                                                           NULL, 0, CBM_LANG_TYPESCRIPT);
+    cbm_resolution_t ref = cbm_registry_resolve_ref(r, "helper", "proj.web.index", NULL, NULL, 0,
+                                                    CBM_LANG_TYPESCRIPT, false);
+    cbm_registry_caller_file_end();
+    cbm_registry_caller_file_begin(gb, "dep/index.js");
+    cbm_resolution_t clone = cbm_registry_resolve_call_lang(r, "cloneDeep", "proj.dep.index", NULL,
+                                                            NULL, 0, CBM_LANG_JAVASCRIPT);
+    cbm_registry_caller_file_end();
+    cbm_resolution_t undeclared = cbm_registry_resolve_call_lang(
+        r, "helper", "proj.web.index", NULL, NULL, 0, CBM_LANG_TYPESCRIPT);
+
+    ASSERT_STR_EQ(own.qualified_name, "proj.web.helper");
+    ASSERT_STR_EQ(own.strategy, "same_module");
+    ASSERT_STR_EQ(call.qualified_name, "proj.web.helper");
+    ASSERT_TRUE(call.strategy && strcmp(call.strategy, "same_module") != 0);
+    ASSERT_STR_EQ(ref.qualified_name, "proj.web.helper");
+    ASSERT_TRUE(ref.strategy && strcmp(ref.strategy, "same_module") != 0);
+    ASSERT_TRUE(!clone.strategy || strcmp(clone.strategy, "same_module") != 0);
+    ASSERT_STR_EQ(undeclared.strategy, "same_module");
+    cbm_gbuf_free(gb);
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_same_module_index_owner_record) {
+    static const char *const files[] = {"web/index.svelte", "web/index.ts", "web/index.js"};
+    static const CBMLanguage langs[] = {CBM_LANG_SVELTE, CBM_LANG_TYPESCRIPT, CBM_LANG_JAVASCRIPT};
+    cbm_registry_t *fwd = cbm_registry_new();
+    cbm_registry_t *rev = cbm_registry_new();
+    cbm_registry_add(fwd, "mix", "proj.web.mix", "Function", false);
+    cbm_registry_add(rev, "mix", "proj.web.mix", "Function", false);
+    for (int i = 0; i < 3; i++) {
+        cbm_registry_note_stem_owner(fwd, "proj.web.mix", "proj", files[i], langs[i]);
+        cbm_registry_note_stem_owner(rev, "proj.web.mix", "proj", files[2 - i], langs[2 - i]);
+    }
+    int standing = 0;
+    for (int i = 0; i < 3; i++) {
+        bool a = idx_same_module(fwd, "mix", langs[i]);
+        ASSERT_EQ(a, idx_same_module(rev, "mix", langs[i]));
+        standing += a;
+    }
+    ASSERT_EQ(standing, 2);
+    cbm_registry_free(fwd);
+    cbm_registry_free(rev);
+
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "toDataURL", "proj.web.toDataURL", "Function", false);
+    cbm_registry_note_stem_owner(r, "proj.web.toDataURL", "proj", "web/index.ts",
+                                 CBM_LANG_TYPESCRIPT);
+    ASSERT_TRUE(idx_same_module(r, "toDataURL", CBM_LANG_TYPESCRIPT));
+    ASSERT_FALSE(idx_same_module(r, "canvas.toDataURL", CBM_LANG_TYPESCRIPT));
+    ASSERT_FALSE(idx_same_module(r, "this.toDataURL", CBM_LANG_TYPESCRIPT));
+    ASSERT_FALSE(idx_same_module(r, "make().toDataURL", CBM_LANG_TYPESCRIPT));
+    cbm_registry_add(r, "toDataURL", "proj.web.app.toDataURL", "Function", false);
+    cbm_resolution_t res = cbm_registry_resolve_call_lang(r, "canvas.toDataURL", "proj.web.app",
+                                                          NULL, NULL, 0, CBM_LANG_TYPESCRIPT);
+    ASSERT_STR_EQ(res.qualified_name, "proj.web.app.toDataURL");
+    ASSERT_STR_EQ(res.strategy, "same_module");
     cbm_registry_free(r);
     PASS();
 }
@@ -847,6 +1087,123 @@ TEST(resolve_unresolved) {
     PASS();
 }
 
+/* VB.NET names are case-insensitive: a call spelled CALCULATE reaches the
+ * Calculate method (shape from #2885). */
+TEST(visual_basic_call_resolution_is_case_insensitive) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Calculate", "proj.Worker.Calculate", "Method",
+                          CBM_LANG_VISUALBASIC, false);
+    cbm_resolution_t res =
+        cbm_registry_resolve_call_scoped(r, "CALCULATE", "proj.Worker", NULL, NULL, 0,
+                                         CBM_LANG_VISUALBASIC, "proj.Worker.Run", false);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.Worker.Calculate");
+    /* Every segment of a qualified callee is respelled, not only the last. */
+    cbm_registry_add_lang(r, "Helpers", "proj.Helpers.Helpers", "Class", CBM_LANG_VISUALBASIC,
+                          false);
+    cbm_registry_add_lang(r, "Format", "proj.Helpers.Helpers.Format", "Method",
+                          CBM_LANG_VISUALBASIC, false);
+    res = cbm_registry_resolve_lang(r, "helpers.format", "proj.Worker", NULL, NULL, 0,
+                                    CBM_LANG_VISUALBASIC);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.Helpers.Helpers.Format");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* References (USAGE, READS, WRITES) fold as calls do: they resolve through
+ * cbm_registry_resolve_ref, for production and test code alike. */
+TEST(visual_basic_reference_resolution_is_case_insensitive) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Helpers", "proj.Helpers.Helpers", "Class", CBM_LANG_VISUALBASIC,
+                          false);
+    cbm_resolution_t res = cbm_registry_resolve_ref(r, "helpers", "proj.Worker", NULL, NULL, 0,
+                                                    CBM_LANG_VISUALBASIC, false);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.Helpers.Helpers");
+    res = cbm_registry_resolve_ref(r, "HELPERS", "proj.WorkerTests", NULL, NULL, 0,
+                                   CBM_LANG_VISUALBASIC, true);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.Helpers.Helpers");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* The folded retry runs only when the spelling as written finds nothing, so
+ * an exact spelling keeps its own target. */
+TEST(visual_basic_exact_spelling_wins) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "run", "proj.Lower.run", "Method", CBM_LANG_VISUALBASIC, false);
+    cbm_registry_add_lang(r, "RUN", "proj.Upper.RUN", "Method", CBM_LANG_VISUALBASIC, false);
+    cbm_resolution_t res =
+        cbm_registry_resolve_lang(r, "RUN", "proj.Upper", NULL, NULL, 0, CBM_LANG_VISUALBASIC);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.Upper.RUN");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* A VB.NET member call whose receiver's declared type is known binds the
+ * same-named member of THAT type, not the name-only pick among every class
+ * that shares the method name (the P1 shape of the 3E graph audit). */
+TEST(visual_basic_receiver_resolution_picks_declared_owner) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Run", "proj.FileA.HelperA.Run", "Method", CBM_LANG_VISUALBASIC,
+                          false);
+    cbm_registry_add_lang(r, "Run", "proj.FileB.HelperB.Run", "Method", CBM_LANG_VISUALBASIC,
+                          false);
+    cbm_resolution_t res = cbm_registry_resolve_vb_receiver(r, "h.Run", "HelperB",
+                                                            "proj.FileC.Caller", NULL, 0, false);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.FileB.HelperB.Run");
+    ASSERT_STR_EQ(res.strategy, "vb_receiver_type");
+    /* VB.NET is case-insensitive, the declared type as written may differ in
+     * case from the definition's spelling. */
+    res = cbm_registry_resolve_vb_receiver(r, "h.Run", "helperb", "proj.FileC.Caller", NULL, 0,
+                                           false);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.FileB.HelperB.Run");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* A declared receiver type that no candidate's owner matches yields EMPTY:
+ * the name-only fallback would bind the member to an unrelated class. */
+TEST(visual_basic_receiver_resolution_refuses_unknown_owner) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Debug", "proj.Tests.Fakes.FakeLogMgr.Debug", "Method",
+                          CBM_LANG_VISUALBASIC, false);
+    cbm_registry_add_lang(r, "Debug", "proj.Log.OtherLogger.Debug", "Method", CBM_LANG_VISUALBASIC,
+                          false);
+    /* The receiver's declared type LogMgr is a framework type: unindexed. */
+    cbm_resolution_t res = cbm_registry_resolve_vb_receiver(r, "Me.LogMgr.Debug", "LogMgr",
+                                                            "proj.Worker", NULL, 0, false);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* Only VB.NET folds: C# stays case-sensitive, even next to VB.NET symbols. */
+TEST(case_folding_is_visual_basic_only) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "Calculate", "proj.Worker.Calculate", "Method", CBM_LANG_CSHARP,
+                          false);
+    cbm_registry_add_lang(r, "Total", "proj.Vb.Total", "Method", CBM_LANG_VISUALBASIC, false);
+    cbm_resolution_t res =
+        cbm_registry_resolve_lang(r, "CALCULATE", "proj.Worker", NULL, NULL, 0, CBM_LANG_CSHARP);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    res = cbm_registry_resolve_lang(r, "total", "proj.Worker", NULL, NULL, 0, CBM_LANG_CSHARP);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(resolve_many_nodes) {
     cbm_registry_t *r = cbm_registry_new();
     /* Add 500 functions */
@@ -926,6 +1283,172 @@ TEST(resolve_caps_unresolvably_ambiguous_names) {
     ASSERT_STR_EQ(res.qualified_name, "proj.mod7.flags");
     ASSERT_STR_EQ(res.strategy, "same_module");
 
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* #2924: the candidate cap is for names that would have to be weighed. A
+ * qualified callee whose whole tail names exactly one candidate needs none,
+ * so it resolves however crowded the bare name is. */
+TEST(resolve_qualified_callee_past_candidate_cap_issue2924) {
+    cbm_registry_t *r = cbm_registry_new();
+    for (int i = 0; i < 300; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "proj.mod%d.S.new", i);
+        cbm_registry_add(r, "new", qn, "Method", false);
+    }
+    cbm_registry_add(r, "new", "proj.other.Other.new", "Method", false);
+
+    cbm_resolution_t res =
+        cbm_registry_resolve(r, "other::Other::new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_NOT_NULL(res.qualified_name);
+    ASSERT_STR_EQ(res.qualified_name, "proj.other.Other.new");
+    ASSERT_STR_EQ(res.strategy, "qualified_suffix");
+
+    /* A tail several candidates share, one none has, and the bare name all
+     * stay unresolved. */
+    res = cbm_registry_resolve(r, "S::new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    res = cbm_registry_resolve(r, "Missing::new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+    res = cbm_registry_resolve(r, "new", "proj.app.run", NULL, NULL, 0);
+    ASSERT_TRUE(res.qualified_name == NULL || res.qualified_name[0] == '\0');
+
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* Past the cap, the tail answers only for a qualifier that names this
+ * project's own namespace: a dependency's name that ends like a project
+ * definition abstains, as it did before the cap was lifted for tails. */
+static cbm_registry_t *crowded_registry(const char *name, const char *label) {
+    cbm_registry_t *r = cbm_registry_new();
+    for (int i = 0; i < 300; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "proj.pad%d.S.%s", i, name);
+        cbm_registry_add(r, name, qn, label, false);
+    }
+    return r;
+}
+
+static bool resolves_to(cbm_resolution_t res, const char *qn) {
+    return res.qualified_name && strcmp(res.qualified_name, qn) == 0 &&
+           strcmp(res.strategy, "qualified_suffix") == 0;
+}
+
+static bool unresolved(cbm_resolution_t res) {
+    return res.qualified_name == NULL || res.qualified_name[0] == '\0';
+}
+
+TEST(resolve_past_cap_rust_dependency_root_abstains_issue2924) {
+    /* tokio: `use std::sync::atomic::AtomicUsize;` then `AtomicUsize::new(0)`
+     * must not land on the project's own loom shim. */
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.loom.shim.AtomicUsize.new", "Method", false);
+    cbm_registry_add(r, "new", "proj.shapes.Square.new", "Method", false);
+    /* The project's own namespaces, as the caller reaches them. */
+    ASSERT_TRUE(unresolved(
+        cbm_registry_resolve_lang(r, "AtomicUsize::new", "proj.sync.x", NULL, NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "atomic::AtomicUsize::new", "proj.sync.x",
+                                                     NULL, NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "shapes::Square::new", "proj.app.run",
+                                                      NULL, NULL, 0, CBM_LANG_RUST),
+                            "proj.shapes.Square.new"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_rust_sibling_namespace_and_import_resolve_issue2924) {
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.loom.shim.AtomicUsize.new", "Method", false);
+    /* The same tail needs the caller beside it, or an import that bound its root. */
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.sync.x",
+                                                     NULL, NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.loom.x",
+                                                      NULL, NULL, 0, CBM_LANG_RUST),
+                            "proj.loom.shim.AtomicUsize.new"));
+    const char *keys[] = {"shim"};
+    const char *vals[] = {"proj.elsewhere.unrelated"};
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "shim::AtomicUsize::new", "proj.sync.x",
+                                                      keys, vals, 1, CBM_LANG_RUST),
+                            "proj.loom.shim.AtomicUsize.new"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_rust_project_import_name_resolves_issue2924) {
+    /* `use crate::loom::cell::UnsafeCell;` through a re-export: the import does
+     * not resolve, but its path starts in the project. */
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.mocks.UnsafeCell.new", "Method", false);
+    const char *names[] = {"UnsafeCell"};
+    cbm_registry_project_names_begin(names, 1);
+    cbm_resolution_t res = cbm_registry_resolve_lang(r, "UnsafeCell::new", "proj.sync.x", NULL,
+                                                     NULL, 0, CBM_LANG_RUST);
+    cbm_registry_project_names_end();
+    ASSERT_TRUE(resolves_to(res, "proj.mocks.UnsafeCell.new"));
+    /* The names end with their file. */
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "UnsafeCell::new", "proj.sync.x", NULL,
+                                                     NULL, 0, CBM_LANG_RUST)));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_rust_method_call_abstains_issue2924) {
+    /* `server.index()` is a method call on a value, not a path into the module
+     * `server` that happens to sit beside the caller. */
+    cbm_registry_t *r = crowded_registry("index", "Method");
+    cbm_registry_add(r, "index", "proj.src.server.index", "Function", false);
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_call_lang(r, "server.index", "proj.src.sync", NULL,
+                                                          NULL, 0, CBM_LANG_RUST)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_call_lang(r, "server::index", "proj.src.sync",
+                                                           NULL, NULL, 0, CBM_LANG_RUST),
+                            "proj.src.server.index"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_go_external_package_abstains_issue2924) {
+    /* `http.Get` on net/http, with a project package of the same name. */
+    cbm_registry_t *r = crowded_registry("Get", "Function");
+    cbm_registry_add(r, "Get", "proj.internal.http.Get", "Function", false);
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "http.Get", "proj.cmd.main", NULL, NULL, 0,
+                                                     CBM_LANG_GO)));
+    /* From inside that package's own tree it is the project's. */
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "http.Get", "proj.internal.http.client",
+                                                      NULL, NULL, 0, CBM_LANG_GO),
+                            "proj.internal.http.Get"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_ruby_external_constant_abstains_issue2924) {
+    /* A gem's `Faraday::Connection.new` against a project shim that ends alike. */
+    cbm_registry_t *r = crowded_registry("new", "Method");
+    cbm_registry_add(r, "new", "proj.lib.shim.Faraday.Connection.new", "Method", false);
+    ASSERT_TRUE(unresolved(cbm_registry_resolve_lang(r, "Faraday::Connection.new",
+                                                     "proj.app.client", NULL, NULL, 0,
+                                                     CBM_LANG_RUBY)));
+    ASSERT_TRUE(resolves_to(cbm_registry_resolve_lang(r, "Faraday::Connection.new",
+                                                      "proj.lib.shim.client", NULL, NULL, 0,
+                                                      CBM_LANG_RUBY),
+                            "proj.lib.shim.Faraday.Connection.new"));
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(resolve_past_cap_base_name_leaves_members_out_issue2924) {
+    /* A qualified base-class name past the cap: a Method whose QN ends alike
+     * competes for it unless members are left out, as for a base elsewhere. */
+    cbm_registry_t *r = crowded_registry("Base", "Method");
+    cbm_registry_add(r, "Base", "proj.ns.Base", "Class", false);
+    cbm_registry_add(r, "Base", "proj.other.ns.Base", "Method", false);
+    ASSERT_TRUE(resolves_to(
+        cbm_registry_resolve_base(r, "ns::Base", "proj.app.run", NULL, NULL, 0, CBM_LANG_RUST),
+        "proj.ns.Base"));
+    /* An ordinary reference still counts the Method, so the tail is shared. */
+    ASSERT_TRUE(unresolved(
+        cbm_registry_resolve_lang(r, "ns::Base", "proj.app.run", NULL, NULL, 0, CBM_LANG_RUST)));
     cbm_registry_free(r);
     PASS();
 }
@@ -1584,6 +2107,76 @@ TEST(cross_language_ref_drops_go_vs_c) {
     PASS();
 }
 
+/* #721: a .bas/.ctl/.dsr/.pag names no language by itself, yet discovery
+ * indexes one only as VB6. So another language's reference or suffix_match
+ * call stays out of it, while VB6's own stays in; a Dockerfile.ctl keeps the
+ * language its name gives. Nothing else changes: the check only blocks. */
+TEST(cross_language_ref_keeps_other_languages_out_of_vb6_files) {
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_PYTHON, "src/Module1.bas"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_CSHARP, "ui/Gauge.ctl"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_GO, "ui/Designer.dsr"));
+    ASSERT_TRUE(cbm_suppress_cross_language_ref(CBM_LANG_JAVASCRIPT, "ui/Page.pag"));
+    ASSERT_FALSE(cbm_suppress_cross_language_ref(CBM_LANG_VB6, "src/Module1.bas"));
+    ASSERT_FALSE(cbm_suppress_cross_language_ref(CBM_LANG_VB6, "ui/Gauge.ctl"));
+    ASSERT_TRUE(cbm_suppress_cross_language_suffix_match(CBM_LANG_PYTHON, "src/Module1.bas",
+                                                         "suffix_match"));
+    ASSERT_FALSE(
+        cbm_suppress_cross_language_suffix_match(CBM_LANG_VB6, "src/Module1.bas", "suffix_match"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("Module1.bas"), CBM_LANG_VB6);
+    ASSERT_EQ(cbm_language_for_indexed_filename("Dockerfile.ctl"),
+              cbm_language_for_filename("Dockerfile.ctl"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("notes.txt"),
+              cbm_language_for_filename("notes.txt"));
+    ASSERT_EQ(cbm_language_for_indexed_filename("tool.py"), CBM_LANG_PYTHON);
+    PASS();
+}
+
+/* VB6: a bare name in a class module is the module's own member first, and
+ * `Me.name` is: Foo's Init binds Foo's LoadCommon, never Bar's (both are
+ * Methods under <module>.<Class>, which the same-module step misses). A name
+ * with another receiver, a standard module's caller (no class in its QN) and a
+ * class without that member go on as before. A reference into the caller's
+ * own file stands although a .cls reads as Apex by its name. */
+TEST(resolve_vb6_own_class_first) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "Foo", "proj.lib.Foo.Foo", "Class", false);
+    cbm_registry_add(r, "Bar", "proj.lib.Bar.Bar", "Class", false);
+    cbm_registry_add(r, "LoadCommon", "proj.lib.Foo.Foo.LoadCommon", "Method", false);
+    cbm_registry_add(r, "LoadCommon", "proj.lib.Bar.Bar.LoadCommon", "Method", false);
+    cbm_registry_add(r, "Other", "proj.lib.Bar.Bar.Other", "Method", false);
+    static const char *const own[] = {"LoadCommon", "Me.LoadCommon", "me.LoadCommon"};
+    for (size_t i = 0; i < sizeof(own) / sizeof(own[0]); i++) {
+        cbm_resolution_t res = cbm_registry_resolve_call_scoped(
+            r, own[i], "proj.lib.Foo", NULL, NULL, 0, CBM_LANG_VB6, "proj.lib.Foo.Foo.Init", false);
+        ASSERT_STR_EQ(res.qualified_name, "proj.lib.Foo.Foo.LoadCommon");
+        ASSERT_STR_EQ(res.strategy, "same_module");
+    }
+    cbm_resolution_t res =
+        cbm_registry_resolve_call_scoped(r, "x.LoadCommon", "proj.lib.Foo", NULL, NULL, 0,
+                                         CBM_LANG_VB6, "proj.lib.Foo.Foo.Init", false);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    res = cbm_registry_resolve_call_scoped(r, "LoadCommon", "proj.lib.Main", NULL, NULL, 0,
+                                           CBM_LANG_VB6, "proj.lib.Main.Go", false);
+    ASSERT_TRUE(!res.strategy || strcmp(res.strategy, "same_module") != 0);
+    res = cbm_registry_resolve_call_scoped(r, "Other", "proj.lib.Foo", NULL, NULL, 0, CBM_LANG_VB6,
+                                           "proj.lib.Foo.Foo.Init", false);
+    ASSERT_TRUE(!res.qualified_name || strcmp(res.qualified_name, "proj.lib.Foo.Foo.Other") != 0);
+    cbm_registry_free(r);
+
+    ASSERT_TRUE(cbm_vb6_same_file_ref(CBM_LANG_VB6, "lib/Foo.cls", "lib/Foo.cls"));
+    ASSERT_FALSE(cbm_vb6_same_file_ref(CBM_LANG_VB6, "lib/Foo.cls", "lib/Bar.cls"));
+    ASSERT_FALSE(cbm_vb6_same_file_ref(CBM_LANG_CSHARP, "lib/Foo.cls", "lib/Foo.cls"));
+    ASSERT_EQ(cbm_call_onto_field_policy_from(CBM_LANG_VB6, "lib/Foo.cls", "mItems", "Variable",
+                                              "lib/Foo.cls", "proj.lib.Foo.Foo.Init",
+                                              "proj.lib.Foo.Foo.mItems", NULL),
+              CBM_FIELD_CALL_AS_USAGE);
+    ASSERT_EQ(cbm_call_onto_field_policy_from(CBM_LANG_VB6, "lib/Foo.cls", "mItems", "Variable",
+                                              "lib/Bar.cls", "proj.lib.Foo.Foo.Init",
+                                              "proj.lib.Bar.Bar.mItems", NULL),
+              CBM_FIELD_CALL_DROP);
+    PASS();
+}
+
 TEST(go_bare_ref_never_binds_field) {
     /* #1942/#1962: a bare Go identifier can never denote a struct field —
      * field access is always a selector expression. The extractor strips the
@@ -1642,6 +2235,67 @@ TEST(go_bare_init_never_binds_init_namesake) {
     /* Degenerate input → nothing to judge. */
     ASSERT_FALSE(cbm_go_suppress_bare_init_bind(true, false, NULL, "suffix_match", "Function"));
     ASSERT_FALSE(cbm_go_suppress_bare_init_bind(true, false, "init", "suffix_match", NULL));
+    PASS();
+}
+
+TEST(go_non_test_never_binds_test_file) {
+    /* #2037: non-_test.go files cannot reference symbols in _test.go files. */
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
+                                                 "same_module"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
+                                                 "unique_name"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
+                                                 "import_map"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
+                                                 "import_map_suffix"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
+                                                 "suffix_match"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
+                                                 "qualified_suffix"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
+                                                 "include_scope"));
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "other/x_test.go",
+                                                 "import_scope"));
+    ASSERT_TRUE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go", NULL));
+    /* Non-_test.go files inside a test/ directory are still non-test in Go. */
+    ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "test/e2e/helper.go",
+                                                 "test/e2e/suite_test.go", "same_module"));
+    /* Exact 8-byte "_test.go" target boundary. */
+    ASSERT_TRUE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "_test.go", "same_module"));
+
+    /* _test.go -> _test.go and _test.go -> non-_test.go are allowed. */
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod_test.go",
+                                                  "pkg/other_test.go", "same_module"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod_test.go",
+                                                  "pkg/other_test.go", "unique_name"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod_test.go", "pkg/prod.go",
+                                                  "same_module"));
+    /* non-_test.go -> non-_test.go (including test.go without underscore) allowed. */
+    ASSERT_FALSE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/real.go", "same_module"));
+    ASSERT_FALSE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/test.go", "same_module"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go",
+                                                  "pkg/prod_test.go.bak", "same_module"));
+    /* Non-Go languages are untouched. */
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_PYTHON, "pkg/prod.go",
+                                                  "pkg/prod_test.go", "same_module"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_RUST, "pkg/prod.go", "pkg/prod_test.go",
+                                                  "unique_name"));
+    /* lsp_* strategies are untouched for seq/parallel parity and sole-mock dispatch. */
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
+                                                  "lsp_interface_resolve"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
+                                                  "lsp_direct"));
+    /* Degenerate inputs. */
+    ASSERT_FALSE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, NULL, "pkg/prod_test.go", "same_module"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", NULL, "same_module"));
+    ASSERT_FALSE(
+        cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "", "pkg/prod_test.go", "same_module"));
+    ASSERT_FALSE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "", "same_module"));
     PASS();
 }
 
@@ -1926,33 +2580,101 @@ TEST(registry_scala_same_file_candidate_outranks_imported_namesake) {
 TEST(call_onto_field_follows_language_and_shape) {
     /* A call the registry resolved onto a Field node. */
     /* Another language: only the spelling connects them. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "command", "Field", "src/probe.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "command", "Field", "src/probe.h", NULL,
+                                         NULL, NULL),
               CBM_FIELD_CALL_DROP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_PYTHON, "sorted", "Field", "src/pool.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_PYTHON, "sorted", "Field", "src/pool.c", NULL,
+                                         NULL, NULL),
               CBM_FIELD_CALL_DROP);
     /* A bare C call is never a struct member. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", "Field", "tests/t.c"),
-              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(
+        cbm_call_onto_field_policy(CBM_LANG_C, "socket", "Field", "tests/t.c", NULL, NULL, NULL),
+        CBM_FIELD_CALL_DROP);
     /* A C member call is decided by its object's type, in a .c or a .h. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "cb.close", "Field", "src/cb.h"),
-              CBM_FIELD_CALL_BY_OWNER);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "w->svc->app.cancel", "Field", "src/a.c"),
+    ASSERT_EQ(
+        cbm_call_onto_field_policy(CBM_LANG_C, "cb.close", "Field", "src/cb.h", NULL, NULL, NULL),
+        CBM_FIELD_CALL_BY_OWNER);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "w->svc->app.cancel", "Field", "src/a.c", NULL,
+                                         NULL, NULL),
               CBM_FIELD_CALL_BY_OWNER);
     /* C++ reaches its own members bare, so a bare call keeps its resolution;
      * a member call is typed like C's (`text.size()` is not some struct's
      * `size` member). */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h",
+                                         "p.src.a.Box.run", "p.src.a.Box.handler", NULL),
               CBM_FIELD_CALL_KEEP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "text.size", "Field", "src/a.h"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "handler", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Box.handler", NULL),
+              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "Box::handler", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Box.handler", NULL),
+              CBM_FIELD_CALL_KEEP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "std::string", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Literal.string", NULL),
+              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_CPP, "text.size", "Field", "src/a.h",
+                                         "p.src.b.main", "p.src.a.Box.size", NULL),
               CBM_FIELD_CALL_BY_OWNER);
     /* The same language as the Field keeps its resolution too. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go"),
+    ASSERT_EQ(
+        cbm_call_onto_field_policy(CBM_LANG_GO, "s.fn", "Field", "pkg/s.go", NULL, NULL, NULL),
+        CBM_FIELD_CALL_KEEP);
+    /* VB.NET writes indexing like a call: `items(0)` on a Field references it
+     * (a USAGE, as C#'s `items[0]`), it calls nothing. */
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/Form1.vb",
+                                         NULL, NULL, NULL),
+              CBM_FIELD_CALL_AS_USAGE);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Run", "Method", "src/Form1.vb",
+                                         NULL, NULL, NULL),
               CBM_FIELD_CALL_KEEP);
     /* Not a Field target: not this rule's business. */
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "main", "Function", "src/main.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_BASH, "main", "Function", "src/main.c", NULL,
+                                         NULL, NULL),
               CBM_FIELD_CALL_KEEP);
-    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", NULL, "tests/t.c"),
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_C, "socket", NULL, "tests/t.c", NULL, NULL, NULL),
               CBM_FIELD_CALL_KEEP);
+    PASS();
+}
+
+/* TZ member-access-resolution R1/R2/R4: a VB member-access call onto a Field
+ * by a weak name-only pick is a phantom (`list.Add(x)` bound
+ * CmHomeConstBase.ADD — 6,115 bogus USAGE edges); bare indexing and
+ * receiver/module-aware binds keep their USAGE. */
+TEST(visual_basic_member_call_onto_field_drops_weak_name_picks) {
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "list.Add", "Field", "src/a.vb",
+                                         NULL, NULL, "suffix_match"),
+              CBM_FIELD_CALL_DROP);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "list.Add", "Field", "src/a.vb",
+                                         NULL, NULL, "unique_name"),
+              CBM_FIELD_CALL_DROP);
+    /* Bare indexing `items(0)` — the shape the AS_USAGE rule exists for. */
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "items", "Field", "src/a.vb", NULL,
+                                         NULL, "suffix_match"),
+              CBM_FIELD_CALL_AS_USAGE);
+    /* Receiver/module-aware binds keep the read: `Me.Cache(key)` resolved
+     * same-module, or the declared-owner pick of the receiver type. */
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Me.Cache", "Field", "src/a.vb",
+                                         NULL, NULL, "same_module"),
+              CBM_FIELD_CALL_AS_USAGE);
+    ASSERT_EQ(cbm_call_onto_field_policy(CBM_LANG_VISUALBASIC, "Me.Cache", "Field", "src/a.vb",
+                                         NULL, NULL, "vb_receiver_type"),
+              CBM_FIELD_CALL_AS_USAGE);
+    PASS();
+}
+
+/* R1 for references: the member half of a VB member-access never binds a
+ * Field by a weak short-name pick unless its receiver names the owner. */
+TEST(visual_basic_member_access_field_ref_suppression) {
+    /* `list.Count` — receiver is a variable, names no owner: suppressed. */
+    ASSERT_TRUE(cbm_vb_suppress_member_field_ref(true, "Field", "suffix_match", false));
+    ASSERT_TRUE(cbm_vb_suppress_member_field_ref(true, "Variable", "unique_name", false));
+    /* A qualified reference whose receiver names the owner survives. */
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(true, "Field", "suffix_match", true));
+    /* Receiver/module-aware strategies are not weak picks. */
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(true, "Field", "same_module", false));
+    /* Not a member access (bare `ADD` in an expression) or not data: kept. */
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(false, "Field", "suffix_match", false));
+    ASSERT_FALSE(cbm_vb_suppress_member_field_ref(true, "Method", "suffix_match", false));
     PASS();
 }
 
@@ -2058,6 +2780,18 @@ TEST(java_call_never_binds_data_member) {
     PASS();
 }
 
+/* The language gate both call resolvers share: Java, and VB.NET (whose
+ * Variables are enum members, never called). Languages with callable data
+ * keep their binds. */
+TEST(call_never_names_data_gate) {
+    ASSERT_TRUE(cbm_call_never_names_data(CBM_LANG_JAVA));
+    ASSERT_TRUE(cbm_call_never_names_data(CBM_LANG_VISUALBASIC));
+    ASSERT_FALSE(cbm_call_never_names_data(CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_call_never_names_data(CBM_LANG_C));
+    ASSERT_FALSE(cbm_call_never_names_data(CBM_LANG_CSHARP));
+    PASS();
+}
+
 TEST(generated_member_registers_by_qn_only) {
     /* A generated member (a Java record's implicit accessor) is found by its
      * qualified name, never by a short-name guess. The same member registered
@@ -2080,6 +2814,152 @@ TEST(generated_member_registers_by_qn_only) {
     cbm_registry_add_qn_only(r, "proj.geo.Point.Point.z", NULL);
     cbm_registry_add_qn_only(NULL, "proj.geo.Point.Point.z", "Method");
     ASSERT_EQ(cbm_registry_size(r), 2);
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(typed_only_definition_answers_no_name_strategy) {
+    /* Name-strategy exclusion: a definition only typed rules reach is held for
+     * exact lookups (a typed resolver's target) and is no answer of any name
+     * strategy: not same module, not the import map, and no second candidate
+     * that makes a unique name ambiguous. */
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_typed_only(r, "proj.mod.helper", "Function");
+    cbm_registry_add_typed_only(r, "proj.mod.Box.each", "Method");
+    ASSERT_TRUE(cbm_registry_exists(r, "proj.mod.helper"));
+    ASSERT_STR_EQ(cbm_registry_label_of(r, "proj.mod.helper"), "Function");
+    cbm_resolution_t res = cbm_registry_resolve(r, "helper", "proj.mod", NULL, NULL, 0);
+    ASSERT_NULL(res.qualified_name);
+    const char *keys[] = {"m"};
+    const char *vals[] = {"proj.mod"};
+    res = cbm_registry_resolve(r, "m.helper", "proj.other", keys, vals, 1);
+    ASSERT_NULL(res.qualified_name);
+    res = cbm_registry_resolve(r, "m.Box.each", "proj.other", keys, vals, 1);
+    ASSERT_NULL(res.qualified_name);
+    cbm_registry_add(r, "each", "proj.lib.List.each", "Method", false);
+    res = cbm_registry_resolve(r, "xs.each", "proj.app", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.lib.List.each");
+    ASSERT_STR_EQ(res.strategy, "unique_name");
+    /* Degenerate input registers nothing. */
+    cbm_registry_add_typed_only(r, NULL, "Method");
+    cbm_registry_add_typed_only(r, "proj.mod.z", NULL);
+    cbm_registry_add_typed_only(NULL, "proj.mod.z", "Method");
+    ASSERT_EQ(cbm_registry_size(r), 3);
+    cbm_registry_free(r);
+    PASS();
+}
+
+TEST(typed_only_mark_on_defs_and_nodes) {
+    static const char *const added[] = {"generated", "signature", "typed_only", "true", NULL};
+    static const char *const record[] = {"generated", "record", NULL};
+    static const char *const off[] = {"typed_only", "false", NULL};
+    ASSERT_TRUE(cbm_def_props_typed_only(added));
+    ASSERT_FALSE(cbm_def_props_typed_only(record)); /* a generated member alone is not typed-only */
+    ASSERT_FALSE(cbm_def_props_typed_only(off));
+    ASSERT_FALSE(cbm_def_props_typed_only(NULL));
+    ASSERT_TRUE(cbm_node_props_typed_only("{\"generated\":\"local\",\"typed_only\":\"true\"}"));
+    ASSERT_FALSE(cbm_node_props_typed_only("{\"generated\":\"record\"}"));
+    ASSERT_FALSE(cbm_node_props_typed_only("{\"docstring\":\"typed_only true\"}"));
+    ASSERT_FALSE(cbm_node_props_typed_only(NULL));
+    PASS();
+}
+
+/* The unmarked definitions of typed_only_definition_leaves_fallbacks; `extra`
+ * adds three more: 0 none, 1 typed-only, 2 qn-only (generated members). */
+static cbm_registry_t *typed_only_main_defs(int extra) {
+    static const char *const qns[] = {
+        "proj.m.close",   /* the import map's candidate */
+        "proj.mod.x.run", /* same module's callee */
+        "proj.m.f",       /* the import map's direct hit */
+    };
+    static const char *const labels[] = {"Method", "Method", "Function"};
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "close", "proj.m.Real.close", "Method", false);
+    cbm_registry_add(r, "run", "proj.mod.run", "Function", false);
+    cbm_registry_add(r, "g", "proj.app.g", "Function", false);
+    for (int i = 0; extra != 0 && i < 3; i++) {
+        if (extra == 1) {
+            cbm_registry_add_typed_only(r, qns[i], labels[i]);
+        } else {
+            cbm_registry_add_qn_only(r, qns[i], labels[i]);
+        }
+    }
+    return r;
+}
+
+TEST(typed_only_definition_leaves_fallbacks) {
+    /* Name-strategy exclusion: an exact lookup of a textual strategy that lands
+     * on a typed-only definition is a miss inside the strategy, so the strategy
+     * goes on to its own fallback (import_map_suffix, the same-module suffix
+     * retry) exactly as it does without the definition. Each case resolves once
+     * on the unmarked definitions and once with the typed-only ones added; the
+     * answers are the same, and are the fallback answers. The same definitions
+     * registered qn-only (generated members, cbm_registry_add_qn_only) are
+     * ordinary candidates, and the import map and same module answer with them. */
+    static const struct {
+        const char *callee, *module_qn, *key, *val, *qn, *strategy, *generated_qn;
+    } cases[] = {
+        {"m.close", "proj.app", "m", "proj.m", "proj.m.Real.close", "import_map_suffix",
+         "proj.m.close"},
+        {"x.run", "proj.mod", NULL, NULL, "proj.mod.run", "same_module", "proj.mod.x.run"},
+        {"g", "proj.app", "g", "proj.m.f", "proj.app.g", "same_module", "proj.m.f"},
+    };
+    cbm_registry_t *main_defs = typed_only_main_defs(0);
+    cbm_registry_t *both = typed_only_main_defs(1);
+    cbm_registry_t *generated = typed_only_main_defs(2);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *keys[] = {cases[i].key};
+        const char *vals[] = {cases[i].val};
+        int n = cases[i].key ? 1 : 0;
+        cbm_resolution_t before =
+            cbm_registry_resolve(main_defs, cases[i].callee, cases[i].module_qn, keys, vals, n);
+        cbm_resolution_t after =
+            cbm_registry_resolve(both, cases[i].callee, cases[i].module_qn, keys, vals, n);
+        cbm_resolution_t gen =
+            cbm_registry_resolve(generated, cases[i].callee, cases[i].module_qn, keys, vals, n);
+        ASSERT_STR_EQ(before.qualified_name, cases[i].qn);
+        ASSERT_STR_EQ(before.strategy, cases[i].strategy);
+        ASSERT_STR_EQ(after.qualified_name, before.qualified_name);
+        ASSERT_STR_EQ(after.strategy, before.strategy);
+        ASSERT_TRUE(after.confidence == before.confidence);
+        ASSERT_STR_EQ(gen.qualified_name, cases[i].generated_qn);
+    }
+    cbm_registry_free(generated);
+    cbm_registry_free(both);
+    cbm_registry_free(main_defs);
+    PASS();
+}
+
+/* Once the registry holds a Scala companion object, the import map and same
+ * module try Owner#object.m before Owner.m. A typed-only companion member is a
+ * miss in both probes, as if it were not defined: the class's own member answers.
+ * The unmarked partner's companion member wins as it does without any mark. */
+TEST(typed_only_companion_member_is_a_miss_in_scala_probes) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "Owner", "proj.m.Owner.Owner", "Class", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", "proj.m.Owner.Owner.make", "Method", CBM_LANG_SCALA, false);
+    cbm_registry_add_typed_only(r, "proj.m.Owner.Owner#object.make", "Method");
+    cbm_registry_add_lang(r, "Pal", "proj.m.Pal.Pal", "Class", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "Pal", "proj.m.Pal.Pal#object", "Class", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", "proj.m.Pal.Pal.make", "Method", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", "proj.m.Pal.Pal#object.make", "Method", CBM_LANG_SCALA,
+                          false);
+    const char *keys[] = {"Owner", "Pal"};
+    const char *vals[] = {"proj.m.Owner.Owner", "proj.m.Pal.Pal"};
+    /* import map */
+    cbm_resolution_t res = cbm_registry_resolve(r, "Owner.make", "proj.app.Main", keys, vals, 2);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.Owner.Owner.make");
+    ASSERT_STR_EQ(res.strategy, "import_map");
+    res = cbm_registry_resolve(r, "Pal.make", "proj.app.Main", keys, vals, 2);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.Pal.Pal#object.make");
+    ASSERT_STR_EQ(res.strategy, "import_map");
+    /* same module, from each declaring file */
+    res = cbm_registry_resolve(r, "Owner.make", "proj.m.Owner", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.Owner.Owner.make");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+    res = cbm_registry_resolve(r, "Pal.make", "proj.m.Pal", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.Pal.Pal#object.make");
+    ASSERT_STR_EQ(res.strategy, "same_module");
     cbm_registry_free(r);
     PASS();
 }
@@ -2223,6 +3103,15 @@ TEST(local_binding_suppress_keeps_unshadowed_and_strong_strategies) {
     ASSERT_FALSE(cbm_suppress_weak_local_binding_call(true, true, "lsp_direct"));
     /* Languages outside the caller's gate are never affected. */
     ASSERT_FALSE(cbm_suppress_weak_local_binding_call(false, true, "suffix_match"));
+    /* The gate both resolvers share: the languages whose extractor sets the
+     * flag, and no other. */
+    ASSERT_TRUE(cbm_weak_local_binding_guard_lang(CBM_LANG_PYTHON));
+    ASSERT_TRUE(cbm_weak_local_binding_guard_lang(CBM_LANG_JAVASCRIPT));
+    ASSERT_TRUE(cbm_weak_local_binding_guard_lang(CBM_LANG_TYPESCRIPT));
+    ASSERT_TRUE(cbm_weak_local_binding_guard_lang(CBM_LANG_TSX));
+    ASSERT_TRUE(cbm_weak_local_binding_guard_lang(CBM_LANG_ARKTS));
+    ASSERT_FALSE(cbm_weak_local_binding_guard_lang(CBM_LANG_GO));
+    ASSERT_FALSE(cbm_weak_local_binding_guard_lang(CBM_LANG_VUE));
     /* No match (NULL/empty strategy) → nothing to suppress. */
     ASSERT_FALSE(cbm_suppress_weak_local_binding_call(true, true, NULL));
     ASSERT_FALSE(cbm_suppress_weak_local_binding_call(true, true, ""));
@@ -2412,8 +3301,9 @@ TEST(external_import_shadow_keeps_everything_else) {
         {.local_name = "eq", .module_path = "drizzle-orm"},
         {.local_name = "normalize", .module_path = "./text-utils"},
         {.local_name = "getRootContainer", .module_path = "@repo/shared"},
+        {.local_name = "fail", .module_path = "pkg.outcomes.fail", .function_scope = true},
     };
-    CBMImportArray arr = {.items = imports, .count = 3, .cap = 3};
+    CBMImportArray arr = {.items = imports, .count = 4, .cap = 4};
     /* The relative import and the workspace package both materialized. */
     const char *keys[] = {"normalize", "getRootContainer"};
     const int nkeys = 2;
@@ -2442,6 +3332,10 @@ TEST(external_import_shadow_keeps_everything_else) {
     /* A package the import map DOES bind resolved in-graph (workspace package). */
     ASSERT_FALSE(cbm_suppress_external_import_shadow("getRootContainer", "unique_name", &arr, keys,
                                                      nkeys, NULL, NULL));
+    /* A Python def's own import (#2285) never enters the file-wide import map:
+     * its missing key is no evidence of an external binding. */
+    ASSERT_FALSE(
+        cbm_suppress_external_import_shadow("fail", "unique_name", &arr, keys, nkeys, NULL, NULL));
     /* A name the file never imports (called with no import at all). */
     ASSERT_FALSE(cbm_suppress_external_import_shadow("helper", "unique_name", &arr, keys, nkeys,
                                                      NULL, NULL));
@@ -2738,6 +3632,157 @@ TEST(resolve_import_map_alias_with_suffix_hits_method) {
     ASSERT_STR_EQ(res.qualified_name, "proj.auth.signals.user_logged_in.send");
     ASSERT_STR_EQ(res.strategy, "import_map");
     cbm_registry_free(r);
+    PASS();
+}
+
+/* A Scala companion object is Owner#object (CBM_SCALA_OBJECT_QN_SUFFIX). A
+ * call written on the class name (`Rational.make`) must reach the companion
+ * member through every strategy that compares owner segments: import_map,
+ * same_module and the qualified-tail disambiguator. Unfenced QNs are matched
+ * exactly as before. */
+TEST(resolve_scala_companion_owner_matches_class_name) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "Rational", "proj.num.Rational.Rational", "Class", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "Rational", "proj.num.Rational.Rational#object", "Class",
+                          CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", "proj.num.Rational.Rational#object.make", "Method",
+                          CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "make", "proj.other.Builder.Builder.make", "Method", CBM_LANG_SCALA,
+                          false);
+
+    /* import_map: the import binds the class; the method lives in Rational#object */
+    const char *keys[] = {"Rational"};
+    const char *vals[] = {"proj.num.Rational.Rational"};
+    cbm_resolution_t res = cbm_registry_resolve(r, "Rational.make", "proj.app.Main", keys, vals, 1);
+    ASSERT_STR_EQ(res.qualified_name, "proj.num.Rational.Rational#object.make");
+    ASSERT_STR_EQ(res.strategy, "import_map");
+
+    /* same_module: called from the declaring file */
+    res = cbm_registry_resolve(r, "Rational.make", "proj.num.Rational", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.num.Rational.Rational#object.make");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+
+    /* qualified_suffix: two `make` candidates, the owner segment picks the object */
+    res = cbm_registry_resolve(r, "Rational.make", "proj.elsewhere.X", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.num.Rational.Rational#object.make");
+    ASSERT_STR_EQ(res.strategy, "qualified_suffix");
+
+    /* A plain owner does not match an unfenced candidate any more loosely. */
+    res = cbm_registry_resolve(r, "Builder.make", "proj.elsewhere.X", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.other.Builder.Builder.make");
+    ASSERT_STR_EQ(res.strategy, "qualified_suffix");
+    res = cbm_registry_resolve(r, "Other.make", "proj.elsewhere.X", NULL, NULL, 0);
+    ASSERT(res.strategy == NULL || strcmp(res.strategy, "qualified_suffix") != 0);
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* The class and its companion object both declare the member (cats Chain: the
+ * class's `concat(c)`, the object's `concat(c, c2)`). A call written on the
+ * name, `Chain.concat(a, b)`, is the object's even from inside the class: the
+ * term `Chain` is the object. import_map and same_module try Owner#object.m
+ * before Owner.m, and the qualified tail takes the object's twin instead of
+ * calling the pair ambiguous. */
+TEST(resolve_scala_companion_object_member_beats_class_twin) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "Chain", "proj.data.Chain.Chain", "Class", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "Chain", "proj.data.Chain.Chain#object", "Class", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "concat", "proj.data.Chain.Chain.concat", "Method", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "concat", "proj.data.Chain.Chain#object.concat", "Method",
+                          CBM_LANG_SCALA, false);
+
+    const char *keys[] = {"Chain"};
+    const char *vals[] = {"proj.data.Chain.Chain"};
+    cbm_resolution_t res = cbm_registry_resolve(r, "Chain.concat", "proj.app.Main", keys, vals, 1);
+    ASSERT_STR_EQ(res.qualified_name, "proj.data.Chain.Chain#object.concat");
+    ASSERT_STR_EQ(res.strategy, "import_map");
+
+    res = cbm_registry_resolve(r, "Chain.concat", "proj.data.Chain", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.data.Chain.Chain#object.concat");
+    ASSERT_STR_EQ(res.strategy, "same_module");
+
+    res = cbm_registry_resolve(r, "Chain.concat", "proj.elsewhere.X", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.data.Chain.Chain#object.concat");
+    ASSERT_STR_EQ(res.strategy, "qualified_suffix");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* The fence's '#' sorts before '.', so a plain strcmp tie-break would let any
+ * member nested in a companion object outrank its unfenced rivals. Ties order
+ * as if the fence were absent: `ev.abs` keeps the trait's abs over the abs of
+ * a trait nested in the companion (cats Signed, as before the fence existed),
+ * and of two twins (X.m, X#object.m) a call through a value takes the class
+ * member. */
+TEST(resolve_scala_object_fence_does_not_reorder_ties) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add_lang(r, "Signed", "proj.ring.Signed.Signed", "Class", CBM_LANG_SCALA, false);
+    cbm_registry_add_lang(r, "Signed", "proj.ring.Signed.Signed#object", "Class", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "abs", "proj.ring.Signed.Signed.abs", "Method", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "abs", "proj.ring.Signed.Signed#object.forGroup.abs", "Method",
+                          CBM_LANG_SCALA, false);
+    cbm_resolution_t res = cbm_registry_resolve(r, "ev.abs", "proj.laws.OrderLaws", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.ring.Signed.Signed.abs");
+
+    cbm_registry_add_lang(r, "concat", "proj.ring.Chain.Chain.concat", "Method", CBM_LANG_SCALA,
+                          false);
+    cbm_registry_add_lang(r, "concat", "proj.ring.Chain.Chain#object.concat", "Method",
+                          CBM_LANG_SCALA, false);
+    res = cbm_registry_resolve(r, "xs.concat", "proj.laws.OrderLaws", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "proj.ring.Chain.Chain.concat");
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* `$` is not special: it is a legal identifier character in Java and JS/TS
+ * (`user$` streams, `Foo$` helper classes), so a class `Foo$` next to `Foo` is
+ * an ordinary sibling there, and only the Scala object fence (`#object`)
+ * makes `Foo.m` read as a companion member. With both registered from a Java
+ * or a TypeScript file, `Foo.m` resolves exactly as it does on a registry
+ * without any companion rule: import_map, same_module and the qualified tail
+ * never reach the `$` owner's member, and the receiver chain does not admit it
+ * as a unique-name hit. */
+TEST(resolve_java_ts_dollar_class_next_to_class_is_unchanged) {
+    const CBMLanguage langs[] = {CBM_LANG_JAVA, CBM_LANG_TYPESCRIPT};
+    for (size_t li = 0; li < sizeof(langs) / sizeof(langs[0]); li++) {
+        CBMLanguage lang = langs[li];
+        cbm_registry_t *r = cbm_registry_new();
+        cbm_registry_add_lang(r, "Foo", "proj.a.Foo", "Class", lang, false);
+        cbm_registry_add_lang(r, "Foo$", "proj.a.Foo$", "Class", lang, false);
+        cbm_registry_add_lang(r, "m", "proj.a.Foo$.m", "Method", lang, false);
+        cbm_registry_add_lang(r, "m", "proj.b.Bar.m", "Method", CBM_LANG_JAVA, false);
+
+        const char *keys[] = {"Foo"};
+        const char *vals[] = {"proj.a.Foo"};
+        /* Without companion rules the import path gives up and the bare-name
+         * scorer picks the import-nearest candidate at suffix_match confidence;
+         * that verdict must stay exactly as it is. */
+        cbm_resolution_t res = cbm_registry_resolve(r, "Foo.m", "proj.app.Main", keys, vals, 1);
+        ASSERT_STR_EQ(res.strategy, "suffix_match");
+        ASSERT_STR_EQ(res.qualified_name, "proj.a.Foo$.m");
+
+        res = cbm_registry_resolve(r, "Foo.m", "proj.a", NULL, NULL, 0);
+        ASSERT_NULL(res.strategy);
+
+        res = cbm_registry_resolve(r, "Foo.m", "proj.elsewhere.X", NULL, NULL, 0);
+        ASSERT_NULL(res.strategy);
+        cbm_registry_free(r);
+
+        /* Unique candidate: the receiver chain `Foo` must not be read as the
+         * ancestor `Foo$`. */
+        r = cbm_registry_new();
+        cbm_registry_add_lang(r, "Foo", "proj.a.Foo", "Class", lang, false);
+        cbm_registry_add_lang(r, "Foo$", "proj.a.Foo$", "Class", lang, false);
+        cbm_registry_add_lang(r, "m", "proj.a.Foo$.m", "Method", lang, false);
+        res = cbm_registry_resolve(r, "Foo.m", "proj.elsewhere.X", NULL, NULL, 0);
+        ASSERT_NULL(res.strategy);
+        cbm_registry_free(r);
+    }
     PASS();
 }
 
@@ -3567,6 +4612,47 @@ TEST(registry_resolve_lexical_walks_enclosing_defs_issue1548) {
     PASS();
 }
 
+/* Name-strategy exclusion on the Python lexical walk, through the entry both
+ * call resolvers use: a typed-only nested def is a miss, as if it were not defined,
+ * and the walk goes on outward to the next enclosing def. The same def unmarked
+ * is the lexical_scope answer. */
+static cbm_registry_t *typed_only_lexical_defs(bool marked) {
+    cbm_registry_t *r = cbm_registry_new();
+    static const char *const defs[][3] = {
+        {"factory", "proj.m.factory", "Function"},
+        {"inner", "proj.m.factory.inner", "Function"},
+        {"helper", "proj.m.factory.helper", "Function"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(r, defs[i][0], defs[i][1], defs[i][2], CBM_LANG_PYTHON,
+                                        strlen("proj.m"), false);
+    }
+    if (marked) {
+        cbm_registry_add_typed_only(r, "proj.m.factory.inner.helper", "Function");
+    } else {
+        cbm_registry_add_lang_in_module(r, "helper", "proj.m.factory.inner.helper", "Function",
+                                        CBM_LANG_PYTHON, strlen("proj.m"), false);
+    }
+    return r;
+}
+
+TEST(typed_only_nested_def_is_no_lexical_scope_answer) {
+    cbm_registry_t *plain = typed_only_lexical_defs(false);
+    cbm_resolution_t res = cbm_registry_resolve_call_scoped(
+        plain, "helper", "proj.m", NULL, NULL, 0, CBM_LANG_PYTHON, "proj.m.factory.inner", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.factory.inner.helper");
+    ASSERT_STR_EQ(res.strategy, "lexical_scope");
+    cbm_registry_free(plain);
+
+    cbm_registry_t *marked = typed_only_lexical_defs(true);
+    res = cbm_registry_resolve_call_scoped(marked, "helper", "proj.m", NULL, NULL, 0,
+                                           CBM_LANG_PYTHON, "proj.m.factory.inner", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.m.factory.helper");
+    ASSERT_STR_EQ(res.strategy, "lexical_scope");
+    cbm_registry_free(marked);
+    PASS();
+}
+
 /* A package __init__.py function can share a submodule's QN: poetry's
  * layouts/__init__.py `def layout` is proj.pkg.layout, the QN prefix of every
  * symbol in layouts/layout.py. Bounded at its own file, class Layout and its
@@ -3629,6 +4715,653 @@ TEST(fqn_symbol_prefix_len_matches_fqn_compute) {
     PASS();
 }
 
+/* F# has no type-aware member resolution and every type member is a Method,
+ * so a member call named like a member every .NET value has (`x.ToString()`
+ * on an int), or like a standard collection, delegate or writer member
+ * (`xs.Add 1`), is not bound to a project member by a short-name guess. Other
+ * member names, and resolver-backed strategies, are untouched. */
+TEST(registry_fsharp_dotnet_member_guess_suppressed) {
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "x.ToString", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "dt.ToString", "unique_name"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "a.Equals", "unique_name"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "h.GetHashCode", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "conn.Dispose", "suffix_match"));
+    /* The standard collection, delegate and writer members too, on every weak
+     * strategy the predicate knows (F# itself never runs field_type_hint). */
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "xs.Add", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "m.Remove", "field_type_hint"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "s.GetEnumerator", "unique_name"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "handler.Invoke", "suffix_match"));
+    ASSERT_TRUE(cbm_fsharp_suppress_dotnet_member(true, "w.Write", "unique_name"));
+    /* Contains keeps its guess; a longer name is not the member it starts with. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "set.Contains", "unique_name"));
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "w.WriteLine", "suffix_match"));
+    /* Not a standard member: a project method keeps its guess. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "ctx.GetLogger", "unique_name"));
+    /* A bare call has no receiver: not a member call on a value. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "ToString", "unique_name"));
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "Add", "unique_name"));
+    /* Only a guess is refused. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "x.ToString", "same_module"));
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(true, "xs.Add", "import_map"));
+    /* Other languages are not asked. */
+    ASSERT_FALSE(cbm_fsharp_suppress_dotnet_member(false, "x.ToString", "suffix_match"));
+    PASS();
+}
+
+/* OCaml looks a bare name up in the module holding the caller, then in each
+ * module around it, then at the top of the file, and only at bindings written
+ * before the call. Two modules each define and call their own `g`, a nested
+ * module has one too, and the file has a top-level `g`; a `let g = ... g ...`
+ * without `rec` names the outer g. In DB (the merlin_config.ml shape) `get`
+ * calls `create` before DB.create is written, `reset` after it. */
+TEST(registry_resolve_ocaml_enclosing_modules) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/test");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(gb);
+    /* name, QN, the line its `let` starts on in t.ml */
+    static const struct {
+        const char *name;
+        const char *qn;
+        int line;
+    } defs[] = {
+        {"g", "proj.t.g", 1},
+        {"g", "proj.t.A.g", 3},
+        {"f", "proj.t.A.f", 4},
+        {"g", "proj.t.B.g", 7},
+        {"make", "proj.t.B.make", 8},
+        {"g", "proj.t.B.Inner.g", 10},
+        {"create", "proj.t.B.Inner.create", 11},
+        {"h", "proj.t.C.h", 15},
+        {"create", "proj.t.create", 18},
+        {"get", "proj.t.DB.get", 20},
+        {"create", "proj.t.DB.create", 21},
+        {"reset", "proj.t.DB.reset", 22},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(r, defs[i].name, defs[i].qn, "Function", CBM_LANG_OCAML,
+                                        strlen("proj.t"), false);
+        ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", defs[i].name, defs[i].qn, "t.ml",
+                                       defs[i].line, defs[i].line, "{}"),
+                  0);
+    }
+    cbm_resolution_t res =
+        cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.A.f", "proj.t", 4);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.A.g");
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.B.make", "proj.t", 8);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.B.g");
+    /* The innermost module first. */
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.B.Inner.create", "proj.t", 11);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.B.Inner.g");
+    /* A module without its own g: this step answers nothing, and the
+     * same-module step that runs after it finds the file's. */
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.C.h", "proj.t", 15);
+    ASSERT_NULL(res.qualified_name);
+    res = cbm_registry_resolve_call_scoped(r, "g", "proj.t", NULL, NULL, 0, CBM_LANG_OCAML,
+                                           "proj.t.C.h", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.g");
+    /* `let g x = g x` in A, without rec: not itself. */
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.A.g", "proj.t", 3);
+    ASSERT_NULL(res.qualified_name);
+    /* Source order: DB.create is written after get's call, so get's `create`
+     * is no DB.create (the file's, by the same-module step); reset's is. */
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "create", "proj.t.DB.get", "proj.t", 20);
+    ASSERT_NULL(res.qualified_name);
+    res = cbm_registry_resolve_call_scoped(r, "create", "proj.t", NULL, NULL, 0, CBM_LANG_OCAML,
+                                           "proj.t.DB.get", false);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.create");
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "create", "proj.t.DB.reset", "proj.t", 22);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.DB.create");
+    /* A name bound twice in one module (`let f () = 1  let h () = f ()  let f
+     * () = 2`): the buffer keeps the later f's line, but h's call follows the
+     * first f, which is visible. */
+    cbm_registry_add_lang_in_module(r, "f", "proj.t.M.f", "Function", CBM_LANG_OCAML,
+                                    strlen("proj.t"), false);
+    cbm_registry_add_lang_in_module(r, "h", "proj.t.M.h", "Function", CBM_LANG_OCAML,
+                                    strlen("proj.t"), false);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "f", "proj.t.M.f", "t.ml", 30, 30, "{}"), 0);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "h", "proj.t.M.h", "t.ml", 31, 31, "{}"), 0);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "f", "proj.t.M.f", "t.ml", 32, 32, "{}"), 0);
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "f", "proj.t.M.h", "proj.t", 31);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.M.f");
+    /* One line (`module N = struct let f x = x let k x = f x end`): f starts on
+     * the call's line and is visible. */
+    cbm_registry_add_lang_in_module(r, "f", "proj.t.N.f", "Function", CBM_LANG_OCAML,
+                                    strlen("proj.t"), false);
+    cbm_registry_add_lang_in_module(r, "k", "proj.t.N.k", "Function", CBM_LANG_OCAML,
+                                    strlen("proj.t"), false);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "f", "proj.t.N.f", "t.ml", 40, 40, "{}"), 0);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "k", "proj.t.N.k", "t.ml", 40, 40, "{}"), 0);
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "f", "proj.t.N.k", "proj.t", 40);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.N.f");
+    /* `let rec g x = ... g (x - 1)` in R sees itself, though the file has a g. */
+    cbm_registry_add_lang_in_module(r, "g", "proj.t.R.g", "Function", CBM_LANG_OCAML,
+                                    strlen("proj.t"), false);
+    ASSERT_GT(cbm_gbuf_upsert_node(gb, "Function", "g", "proj.t.R.g", "t.ml", 50, 52,
+                                   "{\"" CBM_PROP_OCAML_REC "\":\"" CBM_OCAML_REC_TRUE "\"}"),
+              0);
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.R.g", "proj.t", 51);
+    ASSERT_STR_EQ(res.qualified_name, "proj.t.R.g");
+    /* No line to order by: nothing binds. */
+    res = cbm_registry_resolve_ocaml_enclosing(r, NULL, "g", "proj.t.A.f", "proj.t", 4);
+    ASSERT_NULL(res.qualified_name);
+    res = cbm_registry_resolve_ocaml_enclosing(r, gb, "g", "proj.t.A.f", "proj.t", 0);
+    ASSERT_NULL(res.qualified_name);
+    cbm_gbuf_free(gb);
+    cbm_registry_free(r);
+    PASS();
+}
+
+/* ── The mark through the pipeline, at every registration site ───────────
+ * A definition marked CBM_PROP_TYPED_ONLY -- here by a language-neutral test
+ * seam, cbm_extract_test_mark_typed_only, not by any extractor -- answers no
+ * name strategy on every route that registers definitions: the sequential
+ * definitions pass (pass_definitions.c process_def), the parallel one
+ * (pass_parallel.c register_and_link_def), the incremental registry built from
+ * the stored graph (pipeline_incremental.c registry_visitor) and the
+ * closure-delta route's proxies (pipeline_delta.c cbm_delta_preseed, then
+ * registry_visitor). The fixture is Lua, which no type-aware resolver serves:
+ * a bare call is bound by name strategies alone. The unmarked partner
+ * tmb_other, called the same way beside it, shows the strategy binds there. */
+enum { TMB_FILLER = 60 }; /* past the parallel route's 50-file floor */
+
+static void tmb_write(const char *dir, const char *rel, const char *text) {
+    char path[512];
+    snprintf(path, sizeof(path), "%s/%s", dir, rel);
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fputs(text, f);
+        fclose(f);
+    }
+}
+
+static const char TMB_USE[] = "function tmb_use()\n  return tmb_helper() + tmb_other()\nend\n";
+
+static bool tmb_repo(char *dir, size_t cap, int filler) {
+    snprintf(dir, cap, "/tmp/cbm_tmb_XXXXXX");
+    if (!cbm_mkdtemp(dir)) {
+        return false;
+    }
+    tmb_write(dir, "a.lua",
+              "function tmb_helper()\n  return 1\nend\n\nfunction tmb_other()\n  return 2\nend\n");
+    tmb_write(dir, "b.lua", TMB_USE);
+    for (int i = 0; i < filler; i++) {
+        char name[64];
+        char text[128];
+        snprintf(name, sizeof(name), "fill_%02d.lua", i);
+        snprintf(text, sizeof(text), "function fill_%02d()\n  return %d\nend\n", i, i);
+        tmb_write(dir, name, text);
+    }
+    return true;
+}
+
+/* Index `dir` into `db` with CBM_WORKERS=`workers` (restored after). */
+static int tmb_index(const char *dir, const char *db, const char *workers) {
+    const char *saved = getenv("CBM_WORKERS");
+    char *keep = saved ? strdup(saved) : NULL;
+    cbm_setenv("CBM_WORKERS", workers, 1);
+    cbm_pipeline_t *p = cbm_pipeline_new(dir, db, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (keep) {
+        cbm_setenv("CBM_WORKERS", keep, 1);
+        free(keep);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    return rc;
+}
+
+/* One integer the query answers (its ?1, ?2 bound to a, b), -1 on failure. */
+static int tmb_int(const char *db, const char *sql, const char *a, const char *b) {
+    sqlite3 *h = NULL;
+    sqlite3_stmt *st = NULL;
+    int n = -1;
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, a, -1, SQLITE_STATIC);
+        if (b) {
+            sqlite3_bind_text(st, 2, b, -1, SQLITE_STATIC);
+        }
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            n = sqlite3_column_int(st, 0);
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    return n;
+}
+
+static int tmb_calls(const char *db, const char *src, const char *dst) {
+    return tmb_int(db,
+                   "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                   "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'CALLS' AND "
+                   "s.name = ?1 AND t.name = ?2",
+                   src, dst);
+}
+
+/* The marked node is there and carries the mark; no CALLS edge reaches it by
+ * name; the partner's does. */
+static bool tmb_expect(const char *db, const char *when) {
+    int marked = tmb_int(db,
+                         "SELECT count(*) FROM nodes WHERE name = ?1 AND "
+                         "instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE
+                         "\"') > 0",
+                         "tmb_helper", NULL);
+    int helper = tmb_calls(db, "tmb_use", "tmb_helper");
+    int other = tmb_calls(db, "tmb_use", "tmb_other");
+    bool ok = marked == 1 && helper == 0 && other == 1;
+    if (!ok) {
+        printf("\n  %s: marked node %d (want 1), tmb_use -> tmb_helper %d (want 0), "
+               "tmb_use -> tmb_other %d (want 1)",
+               when, marked, helper, other);
+    }
+    return ok;
+}
+
+static void tmb_rm_db(const char *db) {
+    char side[600];
+    remove(db);
+    snprintf(side, sizeof(side), "%s-wal", db);
+    remove(side);
+    snprintf(side, sizeof(side), "%s-shm", db);
+    remove(side);
+}
+
+static const char *const TMB_MARK[] = {"tmb_helper", NULL};
+
+TEST(typed_only_mark_holds_on_full_routes) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), TMB_FILLER));
+    snprintf(db, sizeof(db), "%s.db", dir);
+    cbm_extract_test_mark_typed_only(TMB_MARK);
+    int seq_rc = tmb_index(dir, db, "1"); /* sequential: process_def */
+    bool seq = seq_rc == 0 && tmb_expect(db, "sequential");
+    tmb_rm_db(db);
+    cbm_pipeline_worker_count_test_reset();
+    int par_rc = tmb_index(dir, db, "4"); /* parallel: register_and_link_def */
+    /* The parallel route runs only past one worker and the 50-file floor
+     * (pipeline.c MIN_FILES_FOR_PARALLEL); a run that did not take it proves
+     * nothing about register_and_link_def. */
+    int par_workers = cbm_pipeline_worker_count_test_last();
+    int par_files = tmb_int(db, "SELECT count(*) FROM nodes WHERE label = ?1", "File", NULL);
+    bool par = par_rc == 0 && tmb_expect(db, "parallel");
+    tmb_rm_db(db);
+    cbm_extract_test_mark_typed_only(NULL);
+    th_rmtree(dir);
+    ASSERT_EQ(seq_rc, 0);
+    ASSERT_EQ(par_rc, 0);
+    ASSERT_GT(par_workers, 1);
+    ASSERT_GT(par_files, 50);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+TEST(typed_only_mark_holds_on_incremental_routes) {
+    char dir[256];
+    char db[320];
+    ASSERT_TRUE(tmb_repo(dir, sizeof(dir), 0));
+    snprintf(db, sizeof(db), "%s.db", dir);
+    cbm_extract_test_mark_typed_only(TMB_MARK);
+    /* The closure-delta route: proxies preseeded from the store, a body edit.
+     * a.lua is not extracted again in either route below, so its node's stored
+     * mark is all the route has. */
+    int full_rc = tmb_index(dir, db, "1");
+    tmb_write(dir, "b.lua", "function tmb_use()\n  local x = 0\n"
+                            "  return tmb_helper() + tmb_other() + x\nend\n");
+    int delta_rc = tmb_index(dir, db, "1");
+    cbm_incremental_route_t delta_route = cbm_pipeline_incremental_test_last_route();
+    bool delta = delta_rc == 0 && tmb_expect(db, "incremental, closure delta");
+    /* The stored graph's registry (registry_visitor), forced. */
+    tmb_write(dir, "b.lua", "-- edited\n" "function tmb_use()\n"
+                            "  return tmb_helper() + tmb_other()\nend\n");
+    cbm_pipeline_incremental_test_force_legacy_partial_once();
+    int legacy_rc = tmb_index(dir, db, "1");
+    cbm_incremental_route_t legacy_route = cbm_pipeline_incremental_test_last_route();
+    bool legacy = legacy_rc == 0 && tmb_expect(db, "incremental, stored graph");
+    cbm_extract_test_mark_typed_only(NULL);
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(full_rc, 0);
+    ASSERT_EQ(legacy_rc, 0);
+    ASSERT_EQ(delta_rc, 0);
+    ASSERT_EQ(legacy_route, CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
+    ASSERT_EQ(delta_route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_TRUE(legacy);
+    ASSERT_TRUE(delta);
+    PASS();
+}
+
+/* Outside the registry: a config key names code by its name (pass_configlink.c
+ * collect_code_entries), and never a node only typed rules reach. The marked
+ * function of a key's name gets no CONFIGURES edge; its unmarked neighbour of
+ * another key's name does. */
+TEST(typed_only_mark_blinds_config_keys) {
+    char dir[256];
+    char db[320];
+    snprintf(dir, sizeof(dir), "/tmp/cbm_tmbc_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    char cfg[300];
+    snprintf(cfg, sizeof(cfg), "%s/config", dir);
+    ASSERT_EQ(cbm_mkdir(cfg), 0);
+    tmb_write(dir, "config/app.yaml", "max_retry_count: 3\ncache_size_limit: 10\n");
+    tmb_write(dir, "k.lua",
+              "function max_retry_count()\n  return 1\nend\n\n"
+              "function cache_size_limit()\n  return 9\nend\n");
+    snprintf(db, sizeof(db), "%s.db", dir);
+    static const char *const mark[] = {"max_retry_count", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    static const char sql[] = "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                              "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'CONFIGURES' "
+                              "AND s.name = ?1 AND s.label = 'Function' AND t.name = ?2";
+    int marked = tmb_int(db, sql, "max_retry_count", "max_retry_count");
+    int partner = tmb_int(db, sql, "cache_size_limit", "cache_size_limit");
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(marked, 0);
+    ASSERT_EQ(partner, 1);
+    PASS();
+}
+
+static int tmb_overrides(const char *db, const char *src_suffix, const char *dst_suffix) {
+    return tmb_int(db,
+                   "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                   "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'OVERRIDE' AND "
+                   "s.qualified_name LIKE '%' || ?1 AND t.qualified_name LIKE '%' || ?2",
+                   src_suffix, dst_suffix);
+}
+
+/* The class OVERRIDE pass (pass_semantic.c ovr_match_ancestor) matches a
+ * method to the nearest ancestor's same-named method by name. A marked method
+ * nearer in the hierarchy is as if absent on either side: Impl.run binds to
+ * Base.run as it does with no Mid.run at all, and the marked Mid.run gets no
+ * edge by name. The unmarked partner `stop` binds to the nearest level. */
+TEST(typed_only_mark_blinds_override_matching) {
+    char dir[256];
+    char db[320];
+    snprintf(dir, sizeof(dir), "/tmp/cbm_tmbo_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    tmb_write(dir, "ovr.py",
+              "class Base:\n    def run(self):\n        return 1\n\n"
+              "    def stop(self):\n        return 2\n\n\n"
+              "class Mid(Base):\n    def run(self):\n        return 3\n\n"
+              "    def stop(self):\n        return 4\n\n\n"
+              "class Impl(Mid):\n    def run(self):\n        return 5\n\n"
+              "    def stop(self):\n        return 6\n");
+    snprintf(db, sizeof(db), "%s.db", dir);
+    static const char *const mark[] = {"Mid.run", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    int marked = tmb_int(db,
+                         "SELECT count(*) FROM nodes WHERE qualified_name LIKE '%' || ?1 AND "
+                         "instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE
+                         "\"') > 0",
+                         ".Mid.run", NULL);
+    int impl_base = tmb_overrides(db, ".Impl.run", ".Base.run");
+    int impl_mid = tmb_overrides(db, ".Impl.run", ".Mid.run");
+    int mid_base = tmb_overrides(db, ".Mid.run", ".Base.run");
+    int stop_mid = tmb_overrides(db, ".Impl.stop", ".Mid.stop");
+    int stop_base = tmb_overrides(db, ".Impl.stop", ".Base.stop");
+    int mid_stop_base = tmb_overrides(db, ".Mid.stop", ".Base.stop");
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(marked, 1);
+    ASSERT_EQ(impl_mid, 0);
+    ASSERT_EQ(impl_base, 1);
+    ASSERT_EQ(mid_base, 0);
+    ASSERT_EQ(stop_mid, 1);
+    ASSERT_EQ(stop_base, 0);
+    ASSERT_EQ(mid_stop_base, 1);
+    PASS();
+}
+
+/* A Python class body's bare base names a sibling class of the enclosing
+ * class (cbm_registry_resolve_python_class_body_base): a marked sibling is as
+ * if absent, so no INHERITS edge reaches it by that name; the unmarked
+ * partner's base is bound. */
+TEST(typed_only_mark_blinds_class_body_bases) {
+    char dir[256];
+    char db[320];
+    snprintf(dir, sizeof(dir), "/tmp/cbm_tmbb_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    tmb_write(dir, "adapter.py",
+              "class Outer:\n    class TmbBase(Exception):\n        pass\n\n"
+              "    class TmbChild(TmbBase):\n        pass\n\n\n"
+              "class Outer2:\n    class TmbBase2(Exception):\n        pass\n\n"
+              "    class TmbChild2(TmbBase2):\n        pass\n");
+    snprintf(db, sizeof(db), "%s.db", dir);
+    static const char *const mark[] = {"Outer.TmbBase", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    static const char sql[] = "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                              "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'INHERITS' AND "
+                              "s.name = ?1 AND t.name = ?2";
+    int marked = tmb_int(db, sql, "TmbChild", "TmbBase");
+    int partner = tmb_int(db, sql, "TmbChild2", "TmbBase2");
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(marked, 0);
+    ASSERT_EQ(partner, 1);
+    PASS();
+}
+
+/* A SvelteKit server file's handler is the file's definition of that name,
+ * reached through its DEFINES edges (pass_route_nodes.c
+ * sveltekit_file_visitor): a marked `load` handles no route; the unmarked
+ * `load` of the other route file does. */
+TEST(typed_only_mark_blinds_route_handlers) {
+    char dir[256];
+    char db[320];
+    snprintf(dir, sizeof(dir), "/tmp/cbm_tmbr_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    static const char *const dirs[] = {"src", "src/routes", "src/routes/blog", "src/routes/about"};
+    for (int i = 0; i < 4; i++) {
+        char sub[320];
+        snprintf(sub, sizeof(sub), "%s/%s", dir, dirs[i]);
+        ASSERT_EQ(cbm_mkdir(sub), 0);
+    }
+    tmb_write(dir, "src/routes/blog/+page.server.js", "export function load() {\n  return 1;\n}\n");
+    tmb_write(dir, "src/routes/about/+page.server.js", "export function load() {\n  return 2;\n}\n");
+    snprintf(db, sizeof(db), "%s.db", dir);
+    static const char *const mark[] = {"blog.+page.server.load", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    static const char sql[] = "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+                              "WHERE e.type = 'HANDLES' AND s.name = 'load' AND s.file_path = ?1";
+    int marked = tmb_int(db, sql, "src/routes/blog/+page.server.js", NULL);
+    int partner = tmb_int(db, sql, "src/routes/about/+page.server.js", NULL);
+    int marked_nodes = tmb_int(db,
+                               "SELECT count(*) FROM nodes WHERE file_path = ?1 AND name = 'load' "
+                               "AND instr(properties, '\"" CBM_PROP_TYPED_ONLY
+                               "\":\"" CBM_TYPED_ONLY_TRUE "\"') > 0",
+                               "src/routes/blog/+page.server.js", NULL);
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(marked_nodes, 1);
+    ASSERT_EQ(marked, 0);
+    ASSERT_EQ(partner, 1);
+    PASS();
+}
+
+/* An import names its target (pass_pkgmap.c resolve_import_module_path and
+ * its siblings build the target's QN from the import text): a marked
+ * definition at that QN is as if absent, so no IMPORTS edge reaches it; the
+ * unmarked partner imported the same way is the target. */
+TEST(typed_only_mark_blinds_import_targets) {
+    char dir[256];
+    char db[320];
+    snprintf(dir, sizeof(dir), "/tmp/cbm_tmbi_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    char pkg[300];
+    snprintf(pkg, sizeof(pkg), "%s/pkg", dir);
+    ASSERT_EQ(cbm_mkdir(pkg), 0);
+    tmb_write(dir, "pkg/__init__.py", "");
+    tmb_write(dir, "pkg/mod.py",
+              "def tmb_marked():\n    return 1\n\n\ndef tmb_plain():\n    return 2\n");
+    tmb_write(dir, "use.py",
+              "from pkg.mod import tmb_marked\nfrom pkg.mod import tmb_plain\n\n\n"
+              "def tmb_use():\n    return tmb_marked() + tmb_plain()\n");
+    snprintf(db, sizeof(db), "%s.db", dir);
+    static const char *const mark[] = {"mod.tmb_marked", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    static const char sql[] = "SELECT count(*) FROM edges e JOIN nodes t ON t.id = e.target_id "
+                              "WHERE e.type = 'IMPORTS' AND t.name = ?1 AND t.label = 'Function'";
+    int marked = tmb_int(db, sql, "tmb_marked", NULL);
+    int partner = tmb_int(db, sql, "tmb_plain", NULL);
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(marked, 0);
+    ASSERT_EQ(partner, 1);
+    PASS();
+}
+
+/* ── The mark leaves the shared scope layer open (deliberate) ────────────
+ * The mark closes name guesses only. The shared scope layer (scope_closure.c,
+ * site_bind.c) names its target from the file's own scope facts, so its
+ * proven and its possible answers both reach a marked definition. Scala
+ * row: topFn is a Scala 3 top-level definition, marked by the
+ * seam; topOther beside it is not. Far imports both explicitly (proven);
+ * Use3 is their package mate behind a given import, whose names are not read
+ * (possible); Inner4 imports them inside a body, where the layer gives no
+ * answer and the name chain decides: blind to the marked topFn, it binds
+ * the unmarked topOther. */
+static const char *const TMB_SCALA[][2] = {
+    {"src3/s3/Top.scala", "package s3\n\ndef topFn(): Int = 1\n\ndef topOther(): Int = 2\n\n"
+                          "object Gv {\n  given gi: Int = 4\n}\n"},
+    {"src3/u3/Far.scala", "package u3\n\nimport s3.topFn\nimport s3.topOther\n\nobject Far {\n"
+                          "  def go(): Int = topFn() + topOther()\n}\n"},
+    {"src3/s3/Use3.scala", "package s3\n\nimport s3.Gv.given\n\nobject Use3 {\n"
+                           "  def go(): Int = topFn() + topOther()\n}\n"},
+    {"src3/u4/Inner4.scala", "package u4\n\nobject Inner4 {\n  def go(): Int = {\n"
+                             "    import s3._\n    topFn() + topOther()\n  }\n}\n"},
+};
+
+/* CALLS edges from the node whose QN ends in `src` to the node named `dst`
+ * with strategy `strategy` (NULL: any strategy). */
+static int tmb_calls_by(const char *db, const char *src, const char *dst, const char *strategy) {
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT count(*) FROM edges e JOIN nodes s ON s.id = e.source_id "
+             "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'CALLS' AND "
+             "s.qualified_name LIKE '%%.' || ?1 AND t.name = ?2%s",
+             strategy ? " AND json_extract(e.properties, '$.strategy') = ?3" : "");
+    sqlite3 *h = NULL;
+    sqlite3_stmt *st = NULL;
+    int n = -1;
+    if (sqlite3_open_v2(db, &h, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(h, sql, -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, src, -1, SQLITE_STATIC);
+        sqlite3_bind_text(st, 2, dst, -1, SQLITE_STATIC);
+        if (strategy) {
+            sqlite3_bind_text(st, 3, strategy, -1, SQLITE_STATIC);
+        }
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            n = sqlite3_column_int(st, 0);
+        }
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(h);
+    return n;
+}
+
+/* Index the Scala fixture with topFn marked into `db` (dir and db filled). */
+static int tmb_scala_index(char *dir, size_t dir_cap, char *db, size_t db_cap) {
+    snprintf(dir, dir_cap, "/tmp/cbm_tmbs_XXXXXX");
+    if (!cbm_mkdtemp(dir)) {
+        return -1;
+    }
+    for (size_t i = 0; i < sizeof(TMB_SCALA) / sizeof(TMB_SCALA[0]); i++) {
+        if (th_write_file(TH_PATH(dir, TMB_SCALA[i][0]), TMB_SCALA[i][1]) != 0) {
+            return -1;
+        }
+    }
+    snprintf(db, db_cap, "%s.db", dir);
+    static const char *const mark[] = {"topFn", NULL};
+    cbm_extract_test_mark_typed_only(mark);
+    int rc = tmb_index(dir, db, "1");
+    cbm_extract_test_mark_typed_only(NULL);
+    return rc;
+}
+
+/* The marked node exists, and the name chain, deciding where the layer
+ * gives no answer (Inner4), is blind to it and binds its unmarked partner. */
+static bool tmb_scala_names_blind(const char *db) {
+    int marked = tmb_int(db,
+                         "SELECT count(*) FROM nodes WHERE name = ?1 AND "
+                         "instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE
+                         "\"') > 0",
+                         "topFn", NULL);
+    int inner_marked = tmb_calls_by(db, "Inner4.go", "topFn", NULL);
+    int inner_other = tmb_calls_by(db, "Inner4.go", "topOther", NULL);
+    int inner_other_layer = tmb_calls_by(db, "Inner4.go", "topOther", "import_scope") +
+                            tmb_calls_by(db, "Inner4.go", "topOther", "import_scope_may");
+    bool ok = marked == 1 && inner_marked == 0 && inner_other == 1 && inner_other_layer == 0;
+    if (!ok) {
+        printf("\n  marked node %d (want 1), Inner4.go -> topFn %d (want 0), -> topOther %d "
+               "(want 1, %d of them the layer's, want 0)",
+               marked, inner_marked, inner_other, inner_other_layer);
+    }
+    return ok;
+}
+
+TEST(typed_only_mark_reached_by_a_proven_scope_answer) {
+    char dir[256];
+    char db[320];
+    int rc = tmb_scala_index(dir, sizeof(dir), db, sizeof(db));
+    int far_marked = tmb_calls_by(db, "Far.go", "topFn", "import_scope");
+    int far_marked_any = tmb_calls_by(db, "Far.go", "topFn", NULL);
+    int far_other = tmb_calls_by(db, "Far.go", "topOther", "import_scope");
+    bool blind = rc == 0 && tmb_scala_names_blind(db);
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(far_marked, 1); /* proven: reaches the marked definition */
+    ASSERT_EQ(far_marked_any, 1);
+    ASSERT_EQ(far_other, 1);
+    ASSERT_TRUE(blind);
+    PASS();
+}
+
+TEST(typed_only_mark_reached_by_a_possible_scope_answer) {
+    char dir[256];
+    char db[320];
+    int rc = tmb_scala_index(dir, sizeof(dir), db, sizeof(db));
+    /* Possible: the name chain, blind to the marked topFn, draws nothing there,
+     * so the layer's own possible edge is the one edge; at topOther the name
+     * chain draws, and the layer adds nothing. */
+    int use_marked = tmb_calls_by(db, "Use3.go", "topFn", "import_scope_may");
+    int use_marked_any = tmb_calls_by(db, "Use3.go", "topFn", NULL);
+    int use_other = tmb_calls_by(db, "Use3.go", "topOther", NULL);
+    int use_other_proven = tmb_calls_by(db, "Use3.go", "topOther", "import_scope");
+    bool blind = rc == 0 && tmb_scala_names_blind(db);
+    tmb_rm_db(db);
+    th_rmtree(dir);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(use_marked, 1); /* possible: reaches the marked definition */
+    ASSERT_EQ(use_marked_any, 1);
+    ASSERT_EQ(use_other, 1);
+    ASSERT_EQ(use_other_proven, 0);
+    ASSERT_TRUE(blind);
+    PASS();
+}
+
 SUITE(registry) {
     RUN_TEST(python_symbol_scope_len_preserves_file_identity);
     RUN_TEST(registry_python_package_scope_is_explicit);
@@ -3669,6 +5402,9 @@ SUITE(registry) {
     RUN_TEST(registry_no_duplicates);
     /* Resolution */
     RUN_TEST(resolve_same_module);
+    RUN_TEST(resolve_same_module_index_file_scope);
+    RUN_TEST(resolve_same_module_index_owner_record);
+    RUN_TEST(resolve_same_module_index_answer_needs_callers_node);
     RUN_TEST(resolve_same_module_only_on_self_receiver);
     RUN_TEST(suppress_same_module_bound_receiver_binding_facts);
     RUN_TEST(resolve_qualified_disambiguates_same_name);
@@ -3680,6 +5416,10 @@ SUITE(registry) {
     RUN_TEST(resolve_import_map_bare_alias);
     RUN_TEST(resolve_import_map_aliased_from_import);
     RUN_TEST(resolve_import_map_alias_with_suffix_hits_method);
+    RUN_TEST(resolve_scala_companion_owner_matches_class_name);
+    RUN_TEST(resolve_scala_companion_object_member_beats_class_twin);
+    RUN_TEST(resolve_scala_object_fence_does_not_reorder_ties);
+    RUN_TEST(resolve_java_ts_dollar_class_next_to_class_is_unchanged);
     RUN_TEST(swift_receiver_resolution_is_independent_of_registration_order);
     RUN_TEST(swift_manifest_root_targets_respect_nested_package_boundaries);
     RUN_TEST(swift_overload_labels_defaults_and_trailing_closure);
@@ -3691,6 +5431,12 @@ SUITE(registry) {
     RUN_TEST(resolve_unique_name);
     RUN_TEST(resolve_qualified_receiver_awareness);
     RUN_TEST(resolve_unresolved);
+    RUN_TEST(visual_basic_call_resolution_is_case_insensitive);
+    RUN_TEST(visual_basic_reference_resolution_is_case_insensitive);
+    RUN_TEST(visual_basic_exact_spelling_wins);
+    RUN_TEST(visual_basic_receiver_resolution_picks_declared_owner);
+    RUN_TEST(visual_basic_receiver_resolution_refuses_unknown_owner);
+    RUN_TEST(case_folding_is_visual_basic_only);
     RUN_TEST(resolve_many_nodes);
     /* Confidence band */
     RUN_TEST(confidence_band_high);
@@ -3699,6 +5445,14 @@ SUITE(registry) {
     /* Suffix match + import map suffix */
     RUN_TEST(resolve_suffix_match);
     RUN_TEST(resolve_caps_unresolvably_ambiguous_names);
+    RUN_TEST(resolve_qualified_callee_past_candidate_cap_issue2924);
+    RUN_TEST(resolve_past_cap_rust_dependency_root_abstains_issue2924);
+    RUN_TEST(resolve_past_cap_rust_sibling_namespace_and_import_resolve_issue2924);
+    RUN_TEST(resolve_past_cap_rust_project_import_name_resolves_issue2924);
+    RUN_TEST(resolve_past_cap_rust_method_call_abstains_issue2924);
+    RUN_TEST(resolve_past_cap_go_external_package_abstains_issue2924);
+    RUN_TEST(resolve_past_cap_ruby_external_constant_abstains_issue2924);
+    RUN_TEST(resolve_past_cap_base_name_leaves_members_out_issue2924);
     RUN_TEST(resolve_import_map_suffix);
     /* Import reachability */
     RUN_TEST(resolve_is_import_reachable);
@@ -3732,22 +5486,41 @@ SUITE(registry) {
     RUN_TEST(registry_tie_ignores_nesting_depth);
     RUN_TEST(registry_tie_prefers_csharp_implementation_over_ref_stub);
     RUN_TEST(cross_language_ref_drops_go_vs_c);
+    RUN_TEST(cross_language_ref_keeps_other_languages_out_of_vb6_files);
+    RUN_TEST(resolve_vb6_own_class_first);
     RUN_TEST(go_bare_ref_never_binds_field);
     RUN_TEST(go_bare_init_never_binds_init_namesake);
+    RUN_TEST(go_non_test_never_binds_test_file);
     RUN_TEST(c_bare_ref_never_binds_field);
     RUN_TEST(registry_receiver_gate_judges_value_receivers);
     RUN_TEST(registry_receiver_gate_runs_by_measured_language);
     RUN_TEST(registry_receiver_gate_judges_type_roots_at_import_fallback);
     RUN_TEST(registry_scala_same_file_candidate_outranks_imported_namesake);
     RUN_TEST(call_onto_field_follows_language_and_shape);
+    RUN_TEST(visual_basic_member_call_onto_field_drops_weak_name_picks);
+    RUN_TEST(visual_basic_member_access_field_ref_suppression);
     RUN_TEST(c_bare_call_does_not_weigh_field_namesakes);
     RUN_TEST(c_arrow_member_call_is_c_family_and_arrow_only);
     RUN_TEST(unique_field_qn_needs_exactly_one_field_of_that_name);
     RUN_TEST(c_member_access_binds_by_owner_only);
     RUN_TEST(c_member_rule_covers_c_files_and_every_dot_h);
     RUN_TEST(java_call_never_binds_data_member);
+    RUN_TEST(call_never_names_data_gate);
     RUN_TEST(generated_member_registers_by_qn_only);
     RUN_TEST(generated_member_mark_on_defs_and_nodes);
+    RUN_TEST(typed_only_definition_answers_no_name_strategy);
+    RUN_TEST(typed_only_mark_on_defs_and_nodes);
+    RUN_TEST(typed_only_definition_leaves_fallbacks);
+    RUN_TEST(typed_only_companion_member_is_a_miss_in_scala_probes);
+    RUN_TEST(typed_only_mark_holds_on_full_routes);
+    RUN_TEST(typed_only_mark_holds_on_incremental_routes);
+    RUN_TEST(typed_only_mark_blinds_config_keys);
+    RUN_TEST(typed_only_mark_blinds_override_matching);
+    RUN_TEST(typed_only_mark_blinds_import_targets);
+    RUN_TEST(typed_only_mark_blinds_route_handlers);
+    RUN_TEST(typed_only_mark_blinds_class_body_bases);
+    RUN_TEST(typed_only_mark_reached_by_a_proven_scope_answer);
+    RUN_TEST(typed_only_mark_reached_by_a_possible_scope_answer);
     RUN_TEST(dynamic_suppress_drops_weak_method_matches);
     RUN_TEST(dynamic_suppress_keeps_high_confidence_and_non_methods);
     RUN_TEST(python_builtin_member_table_matches_builtin_type_methods);
@@ -3769,6 +5542,9 @@ SUITE(registry) {
     RUN_TEST(go_suppress_keeps_typed_and_import_aware_matches);
     RUN_TEST(registry_python_function_local_is_exact_only_issue1548);
     RUN_TEST(registry_resolve_lexical_walks_enclosing_defs_issue1548);
+    RUN_TEST(typed_only_nested_def_is_no_lexical_scope_answer);
     RUN_TEST(registry_python_local_bound_at_own_file_issue1548);
+    RUN_TEST(registry_fsharp_dotnet_member_guess_suppressed);
+    RUN_TEST(registry_resolve_ocaml_enclosing_modules);
     RUN_TEST(fqn_symbol_prefix_len_matches_fqn_compute);
 }
