@@ -8730,7 +8730,9 @@ enum { VB6_ME_PREFIX_LEN = sizeof(VB6_ME_PREFIX) - SKIP_ONE };
  * (<module>.<Class>.<Proc>): the same-module step looks under <module> and
  * misses them, so the class is tried before anything by name. A standard
  * module's (.bas) procedures are <module>.<name>, which the same-module step
- * finds. Empty when the class has no such member. */
+ * finds. An index.cls names its class and members without the `index` stem its
+ * module QN keeps (lang_scope_len): the whole module QN is tried first, as the
+ * same-module step does. Empty when the class has no such member. */
 static cbm_resolution_t vb6_resolve_own_class(const cbm_registry_t *r, const char *callee_name,
                                               const char *scope_qn, const char *module_qn) {
     const char *name = callee_name;
@@ -8738,6 +8740,10 @@ static cbm_resolution_t vb6_resolve_own_class(const cbm_registry_t *r, const cha
         name += VB6_ME_PREFIX_LEN;
     }
     size_t mlen = module_qn ? strlen(module_qn) : 0;
+    if (mlen > 0 && scope_qn &&
+        (strncmp(scope_qn, module_qn, mlen) != 0 || scope_qn[mlen] != '.')) {
+        mlen = lang_scope_len(module_qn, CBM_LANG_VB6);
+    }
     if (!r || !name || !name[0] || strchr(name, '.') || strstr(name, "::") || !scope_qn ||
         mlen == 0 || strncmp(scope_qn, module_qn, mlen) != 0 || scope_qn[mlen] != '.') {
         return empty_result();

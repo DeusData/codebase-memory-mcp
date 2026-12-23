@@ -427,7 +427,7 @@ static const CBMPyBaseIndex *pxc_py_index(const pxc_base_scope_t *bs, const char
     }
     if (!h->tried) {
         h->tried = true;
-        h->ix = cbm_py_base_index_new(h->fr, h->module_qn);
+        h->ix = cbm_py_base_index_new(h->fr, h->module_qn, bs->rel);
     }
     return h->ix;
 }
@@ -3669,10 +3669,13 @@ static bool pxc_go_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── Python ── */
 
+/* f->rel_path decides the prefix the file's definitions carry (an index stem
+ * left out, x.index kept); the cbm_pxc_run_one route has none, and the
+ * module QN decides there. */
 static bool pxc_py_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     CBMLSPStatus status = cbm_run_py_lsp_cross_with_registry_status(
-        w->scratch, f->source, f->source_len, f->module_qn, w->reg, f->imp_keys, f->imp_vals,
-        f->imp_count, f->result->cached_tree, w->out, w->synthetic);
+        w->scratch, f->source, f->source_len, f->module_qn, f->rel_path, w->reg, f->imp_keys,
+        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, w->synthetic);
     if (status != CBM_LSP_COMPLETE)
         cbm_py_lsp_record_failure(f->result, status);
     return true;
@@ -3680,8 +3683,8 @@ static bool pxc_py_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
 
 static bool pxc_py_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     CBMLSPStatus status = cbm_run_py_lsp_cross_status(
-        w->scratch, f->source, f->source_len, f->module_qn, w->defs, w->def_count, f->imp_keys,
-        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, w->synthetic);
+        w->scratch, f->source, f->source_len, f->module_qn, f->rel_path, w->defs, w->def_count,
+        f->imp_keys, f->imp_vals, f->imp_count, f->result->cached_tree, w->out, w->synthetic);
     if (status != CBM_LSP_COMPLETE)
         cbm_py_lsp_record_failure(f->result, status);
     return true;

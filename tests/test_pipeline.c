@@ -23819,6 +23819,125 @@ TEST(pipeline_python_package_relative_imports_parallel) {
     return check_python_package_relative_imports(true);
 }
 
+/* A class declared in an index file. The definitions of app/index.py are
+ * named without the stem (proj.app.Child, proj.app.use_new) while the file's
+ * module keeps it (proj.app.index), so Python's lookups under the module found
+ * neither the class nor the caller: Child().ping(), an annotated c.ping() and
+ * an own method made no edge. VB6's own-class step missed an index.cls the same
+ * way (proj.cls.Index.Ping under the module proj.cls.index). Controls: the same
+ * code in a plain module, a package directory named index (only a file's stem
+ * is left out), a dotted stem ending in index (app/x.index.py keeps it: its
+ * definitions are proj.app.x.index.*, which the module QN alone cannot tell
+ * from app/x/index.py, so the path decides), and a plain .cls whose same-named
+ * Ping never answers. */
+static const char *const IXC_FILES[][2] = {
+    {"app/__init__.py", ""},
+    {"app/base.py", "class Base:\n    def ping(self):\n        return 1\n"},
+    {"app/index.py", "from .base import Base\n\n\n"
+                     "class Child(Base):\n    def own(self):\n        return 2\n\n\n"
+                     "def use_new():\n    return Child().ping()\n\n\n"
+                     "def use_param(c: Child):\n    return c.ping()\n\n\n"
+                     "def use_own():\n    return Child().own()\n"},
+    {"app/plain.py", "from .base import Base\n\n\n"
+                     "class Plain(Base):\n    pass\n\n\n"
+                     "def plain_new():\n    return Plain().ping()\n"},
+    {"app/x.index.py", "from .base import Base\n\n\n"
+                       "class Kid(Base):\n    def mine(self):\n        return 2\n\n\n"
+                       "def kid_new():\n    return Kid().ping()\n\n\n"
+                       "def kid_param(k: Kid):\n    return k.ping()\n\n\n"
+                       "def kid_own():\n    return Kid().mine()\n"},
+    {"lib/__init__.py", ""},
+    {"lib/index/__init__.py", ""},
+    {"lib/index/tool.py", "class Tool:\n    def run(self):\n        return 3\n\n\n"
+                          "def use_tool():\n    return Tool().run()\n"},
+    {"cls/index.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"Index\"\nOption Explicit\n\n"
+                                    "Public Sub Ping()\nEnd Sub\n\n"
+                                    "Public Sub Go2()\n    Ping\nEnd Sub\n\n"
+                                    "Public Sub Go3()\n    Me.Ping\nEnd Sub\n"},
+    {"cls/Peer.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"Peer\"\nOption Explicit\n\n"
+                                   "Public Sub Ping()\nEnd Sub\n\n"
+                                   "Public Sub Pong()\n    Ping\nEnd Sub\n"},
+};
+
+static int check_index_file_classes(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ixclass_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    for (size_t i = 0; i < sizeof(IXC_FILES) / sizeof(IXC_FILES[0]); i++) {
+        write_temp_file(tmp, IXC_FILES[i][0], IXC_FILES[i][1]);
+    }
+    py_write_padding(tmp, "ixpad", parallel);
+
+    py_workers_pin_t pin = py_pin_workers(parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ixclass.db", tmp);
+    cbm_pipeline_t *p = pin.rc == 0 ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    bool opened = s != NULL;
+    bool guessed = false;
+    int py_new = -1, py_param = -1, py_own = -1, py_module = -1, py_plain = -1, py_tool = -1;
+    int x_new = -1, x_param = -1, x_own = -1, x_module = -1;
+    int vb_own = -1, vb_me = -1, vb_peer = -1, vb_other = -1;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        py_new = py_calls_between(s, project, ".app.use_new", ".app.base.Base.ping", &guessed);
+        py_param = py_calls_between(s, project, ".app.use_param", ".app.base.Base.ping", &guessed);
+        py_own = py_calls_between(s, project, ".app.use_own", ".app.Child.own", &guessed);
+        py_module = py_calls_between(s, project, ".app.index", ".app.base.Base.ping", NULL);
+        py_plain =
+            py_calls_between(s, project, ".app.plain.plain_new", ".app.base.Base.ping", &guessed);
+        py_tool = py_calls_between(s, project, ".lib.index.tool.use_tool",
+                                   ".lib.index.tool.Tool.run", &guessed);
+        x_new =
+            py_calls_between(s, project, ".app.x.index.kid_new", ".app.base.Base.ping", &guessed);
+        x_param =
+            py_calls_between(s, project, ".app.x.index.kid_param", ".app.base.Base.ping", &guessed);
+        x_own =
+            py_calls_between(s, project, ".app.x.index.kid_own", ".app.x.index.Kid.mine", &guessed);
+        x_module = py_calls_between(s, project, ".app.x.index", ".app.base.Base.ping", NULL);
+        vb_own = py_calls_between(s, project, ".cls.Index.Go2", ".cls.Index.Ping", NULL);
+        vb_me = py_calls_between(s, project, ".cls.Index.Go3", ".cls.Index.Ping", NULL);
+        vb_peer = py_calls_between(s, project, ".Peer.Pong", ".Peer.Ping", NULL);
+        vb_other = py_calls_between(s, project, ".cls.Index.Go2", ".Peer.Ping", NULL);
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    int unpin_rc = py_unpin_workers(parallel, &pin);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(pin.rc, 0);
+    ASSERT_EQ(unpin_rc, 0);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_TRUE(opened);
+    ASSERT_EQ(py_new, 1);    /* Child() in index.py: the inherited method */
+    ASSERT_EQ(py_param, 1);  /* c: Child, annotated */
+    ASSERT_EQ(py_own, 1);    /* the class's own method */
+    ASSERT_EQ(py_module, 0); /* the caller is the function, never the module */
+    ASSERT_EQ(py_plain, 1);  /* control: a plain module */
+    ASSERT_EQ(py_tool, 1);   /* control: a package directory named index */
+    ASSERT_EQ(x_new, 1);     /* x.index.py keeps its stem: Kid() and the base */
+    ASSERT_EQ(x_param, 1);   /* k: Kid */
+    ASSERT_EQ(x_own, 1);     /* Kid's own method */
+    ASSERT_EQ(x_module, 0);  /* from the function, never the module */
+    ASSERT_FALSE(guessed);   /* bound by the resolver, not by a name guess */
+    ASSERT_EQ(vb_own, 1);    /* index.cls: Ping, its own member */
+    ASSERT_EQ(vb_me, 1);     /* and Me.Ping */
+    ASSERT_EQ(vb_peer, 1);   /* control: a plain .cls */
+    ASSERT_EQ(vb_other, 0);  /* never the other class's Ping */
+    PASS();
+}
+
+TEST(pipeline_index_file_classes_bind_their_members) {
+    return check_index_file_classes(false);
+}
+
+TEST(pipeline_index_file_classes_bind_their_members_parallel) {
+    return check_index_file_classes(true);
+}
+
 /* #1237: a plain `from pkg.db import get_row_or_none` and bare calls resolve to
  * the imported module-level def (function and method callers, plus the
  * same-file caller), never to a same-named def elsewhere that a name guess
@@ -52554,6 +52673,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_external_import_shadow_keeps_route_registration_issue1355);
     RUN_TEST(pipeline_python_package_relative_imports);
     RUN_TEST(pipeline_python_package_relative_imports_parallel);
+    RUN_TEST(pipeline_index_file_classes_bind_their_members);
+    RUN_TEST(pipeline_index_file_classes_bind_their_members_parallel);
     RUN_TEST(pipeline_python_from_import_bare_call_issue1237);
     RUN_TEST(pipeline_python_from_import_bare_call_issue1237_parallel);
     RUN_TEST(pipeline_parallel_python_cross_only_dunder_gets_synthetic_carrier);
