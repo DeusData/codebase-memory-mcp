@@ -2225,8 +2225,17 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      pass_parallel.c, lsp_surface.c). An index built before holds the old
  *      targets and the bracketed names for its unchanged VB.NET files, so it
  *      rebuilds once on upgrade.
+ *  34: C++: a base class names the type the derived class sees: the shared
+ *      C/C++ registry resolves it once, from the derived class's scopes
+ *      innermost first, to its own file's type or to the one C++ type that
+ *      scope names in the project (`class Memory : public detail::Buffer`,
+ *      Buffer in another header), so a call through the derived class binds
+ *      the base's method; a base two files declare, a bare name at the
+ *      global scope, a C type and a name only a `using` brings in stay as
+ *      written (c_lsp.c). An index built before holds the old targets for
+ *      its unchanged C++ files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 33 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 34 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
