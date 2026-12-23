@@ -12079,6 +12079,11 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     if (ctx->language == CBM_LANG_KOTLIN) {
         def_set_type_params(a, &def, kotlin_type_param_names(a, node, ctx->source));
     }
+    if (ctx->language == CBM_LANG_RUST) {
+        /* A struct's own generic parameters are never paths its fields
+         * import (pxc_rust_field_type). */
+        def_set_type_params(a, &def, rust_declared_type_params(a, node, ctx->source));
+    }
     if (ctx->language == CBM_LANG_GO) {
         def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));
         const char *embedded = go_struct_embedded_text(a, node, ctx->source);
