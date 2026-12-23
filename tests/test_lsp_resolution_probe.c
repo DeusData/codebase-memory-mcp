@@ -2122,6 +2122,81 @@ TEST(lrp_rust_tuple_element_attribute_keeps_references_issue3237) {
     PASS();
 }
 
+/* Nodes with this name and label, and in *exact how many of them span exactly
+ * [start, end]; -1 when the store fails. */
+static int lrp_nodes_named(cbm_store_t *store, const char *project, const char *name,
+                           const char *label, int start, int end, int *exact) {
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    *exact = 0;
+    if (cbm_store_find_nodes_by_name(store, project, name, &nodes, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    int matches = 0;
+    for (int i = 0; i < count; i++) {
+        if (nodes[i].label && strcmp(nodes[i].label, label) == 0) {
+            matches++;
+            *exact += nodes[i].start_line == start && nodes[i].end_line == end;
+        }
+    }
+    cbm_store_free_nodes(nodes, count);
+    return matches;
+}
+
+/* #3233: `template class Foo<int>;`, `extern template class Foo<long>;` and
+ * `template struct ns::Bar<&f>;` hold a class or struct specifier without a body.
+ * That is a reference to the class, never a definition: the real class stays
+ * the only node of its name, with its own range, and the instantiation lines
+ * make no node at all. */
+TEST(lrp_cpp_class_explicit_instantiation_one_class_node_issue3233) {
+    const LRP_File f[] = {
+        {"src/inst.cpp", "template <typename T> class Foo {\n"
+                         " public:\n"
+                         "  void run() {}\n"
+                         "};\n"
+                         "template class Foo<int>;\n"
+                         "extern template class Foo<long>;\n"
+                         "namespace ns { template <auto F> struct Bar { void go() {} }; }\n"
+                         "void f() {}\n"
+                         "template struct ns::Bar<&f>;\n"
+                         "void use() {\n"
+                         "  f();\n"
+                         "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    int foo_exact = 0;
+    int bar_exact = 0;
+    int foo = lrp_nodes_named(store, lp.project, "Foo", "Class", 1, 4, &foo_exact);
+    int bar = lrp_nodes_named(store, lp.project, "Bar", "Class", 7, 7, &bar_exact);
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    int on_inst_lines = 0;
+    if (cbm_store_find_nodes_by_file(store, lp.project, "src/inst.cpp", &nodes, &count) ==
+        CBM_STORE_OK) {
+        for (int i = 0; i < count; i++) {
+            int line = nodes[i].start_line;
+            on_inst_lines += line == 5 || line == 6 || line == 9;
+        }
+        cbm_store_free_nodes(nodes, count);
+    }
+    int calls = lrp_calls_named(store, lp.project, "use", "f");
+    printf("  [cpp/3233] parse_partial=%d Foo=%d (range 1-4: %d) Bar=%d (line 7: %d) "
+           "nodes on instantiation lines=%d use->f=%d\n",
+           partial, foo, foo_exact, bar, bar_exact, on_inst_lines, calls);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    ASSERT_EQ(foo, 1);
+    ASSERT_EQ(foo_exact, 1);
+    ASSERT_EQ(bar, 1);
+    ASSERT_EQ(bar_exact, 1);
+    ASSERT_EQ(on_inst_lines, 0);
+    ASSERT_EQ(calls, 1);
+    PASS();
+}
+
 /* Python: ClassName() with a user __init__ is an exact CALLS edge to that
  * method. The Class node no longer receives the instantiation edge. */
 TEST(lrp_python_usage_instantiation) {
@@ -2392,6 +2467,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_import_type_array_keeps_call_issue2576);
     RUN_TEST(lrp_json_plus_signed_exponent_not_partial_issue3235);
     RUN_TEST(lrp_rust_tuple_element_attribute_keeps_references_issue3237);
+    RUN_TEST(lrp_cpp_class_explicit_instantiation_one_class_node_issue3233);
     RUN_TEST(lrp_tsx_usage_import_type_with_decoy);
     RUN_TEST(lrp_python_usage_instantiation);
     RUN_TEST(lrp_python_subclass_constructor_own_init_only);

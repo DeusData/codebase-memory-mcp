@@ -1819,6 +1819,52 @@ TEST(rust_attribute_on_tuple_element_parses_issue3237) {
     PASS();
 }
 
+/* #3233: an explicit instantiation of a class template has no declarator,
+ * `template struct ui::Builder<&ui::on_click>;`; it got a MISSING identifier. */
+TEST(cpp_class_explicit_instantiation_parses_issue3233) {
+    static const char *const defs[] = {"on_click", "Builder", "Foo", "run", NULL};
+    const char *src = "namespace ui {\n"
+                      "void on_click() {}\n"
+                      "template <auto F> struct Builder {\n"
+                      "  void build() { F(); }\n"
+                      "};\n"
+                      "}\n"
+                      "template struct ui::Builder<&ui::on_click>;\n"
+                      "template <typename T> class Foo {\n"
+                      " public:\n"
+                      "  void run() {}\n"
+                      "};\n"
+                      "template class Foo<int>;\n"
+                      "extern template class Foo<long>;\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_CPP, "src/builder.cpp", src, defs), 0);
+    PASS();
+}
+
+/* GUARD (#3233, #949): Godot's GDCLASS(Name, Base) line in a class body stays
+ * flagged -- a macro whose expansion can define members the graph does not see
+ * -- while the class and its written members are still read. */
+TEST(cpp_godot_gdclass_line_stays_flagged_issue3233) {
+    const char *src = "class MyNode : public ::godot::Node {\n"
+                      "    GDCLASS(MyNode, ::godot::Node)\n"
+                      "public:\n"
+                      "    void set_speed(int value) { (void)value; }\n"
+                      "};\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_CPP, "src/my_node.hpp");
+    ASSERT_NOT_NULL(r);
+    bool flagged = r->parse_incomplete;
+    int regions = r->error_region_count;
+    bool ranges_ok = r->error_ranges && strcmp(r->error_ranges, "2-2") == 0;
+    bool cls = has_def(r, "MyNode");
+    bool member = has_def(r, "set_speed");
+    cbm_free_result(r);
+    ASSERT_TRUE(flagged);
+    ASSERT_EQ(regions, 1);
+    ASSERT_TRUE(ranges_ok);
+    ASSERT_TRUE(cls);
+    ASSERT_TRUE(member);
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -3217,6 +3263,8 @@ SUITE(parse_coverage) {
     RUN_TEST(ts_import_type_array_broken_still_parse_partial_issue2576);
     RUN_TEST(json_plus_signed_exponent_parses_issue3235);
     RUN_TEST(rust_attribute_on_tuple_element_parses_issue3237);
+    RUN_TEST(cpp_class_explicit_instantiation_parses_issue3233);
+    RUN_TEST(cpp_godot_gdclass_line_stays_flagged_issue3233);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);

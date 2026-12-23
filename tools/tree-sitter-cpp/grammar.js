@@ -446,11 +446,17 @@ module.exports = grammar(C, {
       ),
     ),
 
+    // cbm (#3233, as Kiborgik proposed in #3261; upstream's open
+    // tree-sitter/tree-sitter-cpp#385 takes a similar route): an explicit
+    // instantiation of a class template has no declarator,
+    // `template struct ui::Builder<&ui::on_click>;`.
     template_instantiation: $ => prec(1, seq(
       optional('extern'),
       'template',
-      optional($._declaration_specifiers),
-      field('declarator', $._declarator),
+      choice(
+        seq(optional($._declaration_specifiers), field('declarator', $._declarator)),
+        $._declaration_specifiers,
+      ),
       ';',
     )),
 
