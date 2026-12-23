@@ -405,6 +405,14 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
                                                  const char **import_map_vals, int import_map_count,
                                                  CBMLanguage lang, const CBMImportArray *imports,
                                                  bool caller_test);
+/* The field-type hint of both call resolvers: a member call `obj.m()` left with
+ * several candidates re-picks the one whose owner segment is `obj` capitalized
+ * (C# `_`/`m_` stripped) or its `I` interface, never the caller itself
+ * (`source_id`). pass_parallel.c runs it for most languages, pass_calls.c for
+ * Rust (#3006), so both routes make the same pick. */
+void cbm_pipeline_field_type_hint(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                  cbm_resolution_t *res, const char *callee_name,
+                                  int64_t source_id);
 /* The test verdict of the code making a reference, by the same three rules the
  * registry ranks candidates with: the extractor's verdict stored on the
  * caller's node (cbm_node_is_test), the extractor's file rule
@@ -2328,13 +2336,19 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      through the declaring file's imports (extract_defs.c, rust_lsp.c,
  *      pass_lsp_cross.c, pass_pkgmap.c). An index built before holds the old
  *      targets for its unchanged files, so it rebuilds once on upgrade.
- *  39: gRPC: a client call's Route is keyed by the service its generated
+ *  39: Rust with one worker: a call through a receiver variable binds the
+ *      type the variable's name points to, as with many workers
+ *      (pass_calls.c, pass_parallel.c). VB.NET: in `Dim a, b, ... As T`
+ *      every name gets the type, however long the list (extract_defs.c). An
+ *      index built before holds the old targets and types for its unchanged
+ *      files, so it rebuilds once on upgrade.
+ *  40: gRPC: a client call's Route is keyed by the service its generated
  *      client names, without the project and package path in front of it, so
  *      it equals the Route the .proto declares (pass_parallel.c). An index
  *      built before holds the old keys for its unchanged files, so it
  *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 39 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 40 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
