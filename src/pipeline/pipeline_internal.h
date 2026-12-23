@@ -1282,9 +1282,6 @@ bool cbm_python_external_base_contradicts(CBMLanguage lang, const CBMImportArray
 /* Check if a file path is worth tracking for git history analysis. */
 bool cbm_is_trackable_file(const char *path);
 
-/* Check if a file path looks like a test file (language-agnostic). */
-bool cbm_is_test_path(const char *path);
-
 /* Check if a function name looks like a test function (language-agnostic). */
 bool cbm_is_test_func_name(const char *name);
 
@@ -1542,8 +1539,41 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
 
 /* Post-merge: create Route nodes for HTTP_CALLS/ASYNC_CALLS edges that
  * have url_path in properties but point to library functions instead of routes.
- * Re-targets these edges to Route nodes for cross-service traversal. */
+ * Re-targets these edges to Route nodes for cross-service traversal. Ends with
+ * cbm_pipeline_post_resolve_routes_all. */
 void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
+
+/* -- Post-resolve file step --
+ * The edges and Route nodes that one file's own content decides once its calls
+ * are resolved. Every path that resolves files runs this step for exactly those
+ * files: the full builds, sequential and parallel, for every file, and the
+ * incremental repair for the files it re-parsed (whose old rows the repair
+ * purged). A producer added here reaches all of them.
+ *
+ * The step has two slots, because the full build's pass order fixes where each
+ * output may first appear, and moving one would change what a full build
+ * produces:
+ *   calls  - right after resolve, before the TESTS pass reads every CALLS
+ *            edge: FastAPI Depends() CALLS edges;
+ *   routes - inside the route pass, after its cross-file phases (HTTP
+ *            retargeting, decorator, prefix and infra routes, DATA_FLOWS),
+ *            which never see these Routes: gRPC rpc Routes and SvelteKit
+ *            filesystem Routes, each with its HANDLES edges.
+ * The incremental repair calls the routes slot at the same point of its own
+ * post passes (after doclinks, before similarity).
+ *
+ * The routes slot has two entries, so no list value can mean "everything":
+ * cbm_pipeline_post_resolve_routes_all covers every file in the buffer and is
+ * the full build's (cbm_pipeline_create_route_nodes calls it);
+ * cbm_pipeline_post_resolve_routes covers exactly the listed files, and an
+ * empty or NULL list covers none (an update that only deletes files). A repair
+ * touches only its re-parsed files and costs nothing when none of them is a
+ * .proto or SvelteKit server file. Returns 0, or CBM_NOT_FOUND when memory runs
+ * out, so the repair fails over to a full rebuild rather than lose routes. */
+void cbm_pipeline_post_resolve_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                     int file_count);
+void cbm_pipeline_post_resolve_routes_all(cbm_gbuf_t *gb);
+int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *files, int file_count);
 
 /* ── Pass function prototypes ────────────────────────────────────── */
 
@@ -2225,8 +2255,17 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      pass_parallel.c, lsp_surface.c). An index built before holds the old
  *      targets and the bracketed names for its unchanged VB.NET files, so it
  *      rebuilds once on upgrade.
+ *  34: C++: a base class names the type the derived class sees: the shared
+ *      C/C++ registry resolves it once, from the derived class's scopes
+ *      innermost first, to its own file's type or to the one C++ type that
+ *      scope names in the project (`class Memory : public detail::Buffer`,
+ *      Buffer in another header), so a call through the derived class binds
+ *      the base's method; a base two files declare, a bare name at the
+ *      global scope, a C type and a name only a `using` brings in stay as
+ *      written (c_lsp.c). An index built before holds the old targets for
+ *      its unchanged C++ files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 33 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 34 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2266,6 +2305,9 @@ typedef struct {
      * them); a row whose node is gone resolves to nothing when read. */
     bool doc_candidates_in_place;
 } cbm_pipeline_generation_t;
+
+int cbm_pipeline_storage_admit(cbm_pipeline_t *p, cbm_pipeline_storage_checkpoint_t checkpoint,
+                               const char *final_path, const char *staging_path);
 
 /* Serialize and fully populate a sibling staging database, then atomically
  * replace final_db_path. The old generation is untouched on every failure or

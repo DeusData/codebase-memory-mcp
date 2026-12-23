@@ -2143,6 +2143,13 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 if (ci > CLOSURE_BUDGET_FLOOR_FILES) {
                     cbm_pxc_build_cross_registries(&closure->arena, all_defs, all_def_count,
                                                    &cross_registries);
+                } else {
+                    /* A per-file registry sees one file's view; what the
+                     * shared registry decides from every def (a C++ base's
+                     * one type in the project) is decided here, once, over
+                     * all of them, so the update names what a full build
+                     * names. Linear, as the module index above. */
+                    cbm_pxc_prepare_subset_defs(&closure->arena, all_defs, all_def_count);
                 }
             } else {
                 all_def_count = 0;
@@ -2200,18 +2207,18 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         cbm_log_info("pass.timing", "pass", "incr_resolve", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
         cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
-        /* FastAPI Depends() edges of the re-parsed files, as both full builds
-         * emit them after resolve (pass_calls.c, pipeline.c). The repair
-         * purged every edge out of these files, so without this step an edit
-         * dropped their Depends edges until the next full build. Edges out of
-         * the other files are not touched, and those into the re-parsed files
-         * come back with the inbound snapshot (sources outside the repaired
-         * set only), so no edge is doubled; a Depends the edit removed is
-         * simply not emitted again. Non-Python files cost one language check. */
+        /* The post-resolve step's calls slot for the re-parsed files, as both
+         * full builds run it after resolve (pass_calls.c, pipeline.c): FastAPI
+         * Depends() edges. The repair purged every edge out of these files, so
+         * without this step an edit dropped them until the next full build.
+         * Edges out of the other files are not touched, and those into the
+         * re-parsed files come back with the inbound snapshot (sources outside
+         * the repaired set only), so no edge is doubled; an edge the edit
+         * removed is simply not emitted again. */
         if (rc == 0) {
             CBMFileResult **prior_cache = ctx->result_cache;
             ctx->result_cache = cache;
-            cbm_pipeline_pass_fastapi_depends(ctx, changed_files, ci);
+            cbm_pipeline_post_resolve_calls(ctx, changed_files, ci);
             ctx->result_cache = prior_cache;
         }
         free_incremental_result_cache(cache, ci);
@@ -2345,6 +2352,24 @@ static int run_postpasses(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed_file
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     rc = cbm_pipeline_pass_doclinks(ctx);
     cbm_log_info("pass.timing", "pass", "incr_doclinks", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
+    if (rc < 0 || cbm_pipeline_check_cancel(ctx)) {
+        return rc < 0 ? rc : CBM_NOT_FOUND;
+    }
+
+    /* The post-resolve step's routes slot for the re-parsed files, where the
+     * full build's route pass runs it: the gRPC and SvelteKit Routes and
+     * HANDLES those files decide. The repair purged their old rows (a gRPC
+     * Route lives in its .proto file; a file-less SvelteKit Route loses its
+     * HANDLES and is dropped after the patch if nothing re-attaches), so
+     * without this an edit lost them until the next full build. A re-created
+     * Route whose QN is still on disk maps onto that row (cbm_delta_patch).
+     * An update that only deletes files has no list (NULL, 0): nothing to
+     * make. Out of memory fails the repair over to a full rebuild, as the
+     * passes above do. */
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    rc = cbm_pipeline_post_resolve_routes(ctx->gbuf, changed_files, ci);
+    cbm_log_info("pass.timing", "pass", "incr_post_resolve_routes", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(t)));
     if (rc < 0 || cbm_pipeline_check_cancel(ctx)) {
         return rc < 0 ? rc : CBM_NOT_FOUND;

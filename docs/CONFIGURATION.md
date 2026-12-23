@@ -93,10 +93,13 @@ Current keys:
 | `doc_candidates` | `auto` | Score documentation sections against code to store doc↔code candidates (the possible targets of a section, and the sections that may describe a function or file, each with a judged probability). Unset (`auto`), the index mode decides: on for `full` indexes (the default mode), off for `moderate` and `fast`. Set `true` or `false` to choose for every mode; `config reset doc_candidates` returns to `auto`. The scoring grows with sections × functions: under a second up to ~100k functions, ~15 s at ~400k, ~3 minutes on the Linux kernel. Off stores no candidates and leaves the rest of the graph unchanged; on in `fast` mode stores candidates without adding `fast`'s skipped `SIMILAR_TO` / `SEMANTICALLY_RELATED` edges. `index_repository` also takes `doc_candidates` for a single index, which wins over this setting. Applies from the next index. |
 | `watcher_enabled` | `true` | Master switch for the background watcher subsystem. Set `false` to stop the watcher from starting at all — no poll thread and no project registration. Reindex manually with `index_repository` when disabled. Active MCP sessions can register their root project and successful explicit index targets; under `daemon start` those watches outlive the session until the daemon stops, the project is deleted, its directory disappears, or `auto_watch` is set to `false`. `index_status` reports the current state in its `watch` object. |
 | `watch_non_git` | `false` | Also poll project roots that are **not git repositories**. By default the watcher only follows git projects, so a project indexed from a plain directory is never refreshed after its first index — reindex it manually with `index_repository`. Set `true` to poll such roots on the same adaptive cadence with a file-tree scan: the indexer's own discovery walk (same skip lists, `.gitignore` and `.cbmignore` rules) hashed over each file's path, size and mtime. Any change reindexes once; paths the indexer skips (including cbm's own `.codebase-memory/` output) never trigger. The first poll after the daemon starts reindexes each such project once, since nothing records which tree state the index holds. The scan walks the whole tree every poll, so it costs more than git polling on very large trees. Read once when the daemon starts, like `watcher_enabled`. |
+| `index_resource_profile` | `off` | Composed index resource baseline: `off`, `balanced`, or `strict`. 80% of detected host memory is a hard ceiling on `index_max_rss_mb`. |
 | `index_max_files` | `off` | Optional maximum number of accepted source files in one discovery run. |
 | `index_max_source_mb` | `off` | Optional maximum accepted source size in MiB in one discovery run. |
 | `index_max_rss_mb` | `off` | Optional maximum charged memory in MiB for the complete contained index-worker process tree (`64..1048576`). On macOS this is phys_footprint, not resident size. |
 | `index_max_duration_seconds` | `off` | Optional maximum wall-clock duration in seconds for the whole index request, including crash/hang recovery (`1..86400`). Like `index_max_rss_mb`, it stops a worker only before it starts to publish the new index; see [INDEX_RESOURCE_LIMITS.md](INDEX_RESOURCE_LIMITS.md). |
+| `index_cache_max_mb` | `off` | Optional maximum projected cache size in MiB after publication. |
+| `index_min_free_disk_mb` | `off` | Optional minimum free MiB reserved on the cache filesystem while indexing. |
 | `install_hooks` | `true` | Install CBM-managed client hooks. `install --no-hooks` persists `false`; `install --hooks` restores `true`. |
 | `ui-lang` | `auto` | Pin the graph UI language (`en`, `zh`, or `auto`). Applied on subsequent HTTP requests. |
 | `ui_enabled` | `false` | Serve the graph UI on a loopback HTTP port (`true` or `false`). Persisted in `_config.db` (with legacy `config.json` as fallback); restart the daemon for changes to take effect. See [UI Settings](#3-ui-settings). |
@@ -144,13 +147,18 @@ has not run yet).
 > `auto_index` still runs, and `index_repository` stays available for manual
 > reindexing.
 
-The four `index_max_*` settings are independent and disabled by default. They
-apply to explicit indexing, automatic indexing, and watcher re-indexing, but not
-to `cross-repo-intelligence`, which does not scan repository source files.
-Equality is allowed; exceeding any setting fails the complete index request and
-preserves any previously serving database. Worker RSS covers descendants and is
-not the same as the internal `CBM_MEM_BUDGET_MB` allocation budget. Total
-duration is independent of the existing 15-minute no-log-progress timeout. See
+The profile and all six individual resource settings are disabled by default.
+An individual stored value replaces its profile dimension; storing `off`
+disables only that dimension. Profile-only limits also bound traversed
+directories, directory entries, depth, discovery time, final database size,
+staging size, and task temporary size. Effective limits apply to explicit
+indexing, automatic indexing, and watcher re-indexing,
+but not to `cross-repo-intelligence`, which does not scan or publish repository
+source indexes. Equality is allowed; exceeding a setting fails the complete
+index request and preserves any previously serving database. Worker RSS covers
+descendants and is not the same as the internal `CBM_MEM_BUDGET_MB` allocation
+budget. Total duration is independent of the existing 15-minute no-log-progress
+timeout. See
 [Index resource limits](INDEX_RESOURCE_LIMITS.md) for counting, validation, and
 error-response details.
 
@@ -227,6 +235,7 @@ These environment variables affect runtime behavior:
 | `CBM_CACHE_DIR` | `~/.cache/codebase-memory-mcp` | Override the cache directory used for indexes, `_config.db`, and UI `config.json`. |
 | `CBM_DIAGNOSTICS` | `false` | Enable periodic `snapshot.json` and retained `trajectory.ndjson` below a fresh owner-private directory in the system temp directory. The daemon records the randomized paths in the `diagnostics.start` discovery record (a single JSON line) in `${CBM_CACHE_DIR}/logs/cbm-daemon.log`; that one record is emitted even when `CBM_LOG_LEVEL` suppresses ordinary logging, so the paths always remain discoverable. |
 | `CBM_DOWNLOAD_URL` | GitHub releases | Override the update download URL. |
+| `CBM_IN_PROCESS` | *(unset)* | Set to `1` (or `true`) to serve MCP sessions read-only from their own process, without the coordination daemon. Only for hosts that cannot reach the daemon — see below. |
 | `CBM_LOG_LEVEL` | role-aware | Set the log level to `debug`, `info`, `warn`, `error`, or `none` (or `0`-`4`). Thin MCP/CLI/hook frontends default to `warn`; the detached daemon and supervised index workers default to `info`. Physical workers retain INFO liveness records because their private logs drive the supervisor's no-progress timeout. Frontend messages use that session's stderr; detached daemon events use `${CBM_CACHE_DIR}/logs/cbm-daemon.log`. |
 | `CBM_RUNTIME_DIR` | `%LOCALAPPDATA%` (Windows), `/private/tmp` (macOS), `/tmp` (other) | Parent directory for the daemon/CLI rendezvous directory, which CBM creates inside it as `cbm-daemon-<uid>` (`cbm-daemon-<key>` on Windows). Set it when the default ancestry cannot pass the private-directory check — see below. `CBM_CACHE_DIR` does **not** move the rendezvous. |
 | `CBM_WORKERS` | auto-detected | Override the indexing worker count. |
@@ -284,6 +293,57 @@ which is also much faster than a 9p-mounted Windows drive.
 
 Environment used by daemon-owned components—such as diagnostics, daemon logging, and process-wide indexing resource limits—is captured from the first daemon-backed session that starts the daemon. Later sessions join the existing process and cannot replace those values. To change them, close every daemon-backed session, update the relevant agent configurations consistently, and restart a session. `CBM_ALLOWED_ROOT` remains session-specific, a conflicting `CBM_CACHE_DIR` is rejected, and a one-shot CLI command is not exempt from the rule above: it connects to the coordination daemon like any other session, starting one if none is running, so its own environment becomes the captured daemon-owned environment only when its invocation is the one that starts the daemon — joining an already-running daemon, it inherits that daemon's already-captured values instead.
 
+### Running without the daemon
+
+`CBM_IN_PROCESS=1` is for MCP hosts whose sandbox denies socket system calls, so
+the daemon can never be reached — for example a macOS seatbelt profile with
+`(deny network*)`, under which even `AF_UNIX` `bind()` and `connect()` fail with
+`EPERM`. Only `1` or `true` turn it on. It affects MCP server sessions only;
+`cli`, hooks and `daemon` commands ignore it. Set it in the MCP server entry's
+`env` rather than exporting it globally: some clients forward only selected
+variables to MCP servers, and a global export would make every MCP session
+read-only.
+
+Such a session opts out of the shared daemon entirely:
+
+- **Nothing is shared between clients.** Each client that sets it runs its own
+  standalone server process, which opens the indexes under `CBM_CACHE_DIR`
+  itself. There are no shared indexing jobs, no watcher or auto-indexing, no
+  UI, and no cross-session lease. It is also outside exact-build admission:
+  nothing checks that it runs the same build or uses the same `CBM_CACHE_DIR`
+  as the daemon, and `update` does not drain it — point it at the cache the
+  indexing sessions use, and restart it after updating.
+- **Each session has its own memory budget.** It sizes the budget for itself,
+  as the daemon does once for all its clients, so several such sessions
+  together can use more memory than one daemon would. `CBM_MEM_BUDGET_MB` in
+  the server entry's `env` caps each session.
+- **Read-only.** It serves the `analysis` tool set (or `scout`, if that profile
+  was requested), so `index_repository`, `delete_project`, `manage_adr` and
+  `ingest_traces` are not offered. It never builds or refreshes an index: do
+  that from a daemon-backed session, or with
+  `codebase-memory-mcp cli index_repository` outside the sandbox.
+- **No shared state is written.** It creates no rendezvous, takes no cohort,
+  lifetime or project lock, and writes neither `_config.db` nor any index page,
+  so it cannot disturb a daemon running alongside it. The one exception is
+  SQLite's own reader protocol: reading a database in WAL mode, like any reader
+  it creates `<db>-shm` and an empty `<db>-wal` if they are absent.
+- **The cache may be read-only.** Every daemon-backed CBM process (MCP
+  sessions, `cli`, hooks, the daemon) creates `CBM_CACHE_DIR` and makes it
+  owner-only at startup — `0700` with no ACL, or an owner-only DACL on Windows.
+  This mode never creates, chmods or otherwise changes it. It checks that the
+  directory already exists, belongs to you and is owner-only — no group or
+  other permission bits (`0500` is fine), no extended ACL on macOS, an
+  owner-only DACL on Windows — and that every directory containing it passes
+  the same ownership checks as for any CBM cache; otherwise it refuses to
+  start, saying why. So the cache can be a read-only mount or a read-only
+  snapshot of the indexing sessions' cache. Scratch files that `search_code`
+  and `detect_changes` stage go to `/tmp` (`%TEMP%` on Windows), not into the
+  cache.
+
+Leave it unset whenever the daemon is reachable, when a session must index,
+re-index, read or edit ADRs, or delete projects, or when you need the UI or
+indexes that refresh themselves. It is not a fix for a rendezvous directory that
+fails its checks — that is what `CBM_RUNTIME_DIR` is for.
 
 ### Roots that are always refused
 

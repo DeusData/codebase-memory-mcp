@@ -4244,6 +4244,10 @@ void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_co
     }
 }
 
+void cbm_pxc_prepare_subset_defs(CBMArena *arena, CBMLSPDef *defs, int def_count) {
+    cbm_c_resolve_def_bases(arena, defs, def_count);
+}
+
 CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang) {
     int e = r ? cbm_pxc_engine_of_lang(lang) : -1;
     return e >= 0 ? r->by_engine[e] : NULL;
@@ -5591,10 +5595,21 @@ static const pxc_module_entry_t *pxc_module_of_qn(const CBMModuleDefIndex *idx, 
     return pxc_jvm_package_entry(idx, key);
 }
 
-/* A def the selection reaches through: a Python namespace record, or a def
- * whose declared types carry identities (type_scope.h). */
+/* A C++ or CUDA type with bases: after cbm_c_resolve_def_bases, a base the
+ * project names is a QN, whose module the per-file view needs for the walk
+ * through the base (a spelled base names no module and is passed over). */
+static bool pxc_cpp_def_has_bases(const CBMLSPDef *d) {
+    return (d->lang == CBM_LANG_CPP || d->lang == CBM_LANG_CUDA) && d->embedded_types &&
+           d->embedded_types[0] && d->label &&
+           (strcmp(d->label, "Class") == 0 || strcmp(d->label, "Type") == 0 ||
+            strcmp(d->label, "Interface") == 0);
+}
+
+/* A def the selection reaches through: a Python namespace record, a def
+ * whose declared types carry identities (type_scope.h), or a C++ type with
+ * bases. */
 static bool pxc_def_reaches(const CBMLSPDef *d) {
-    return pxc_is_py_reexport_record(d) || d->type_scope;
+    return pxc_is_py_reexport_record(d) || d->type_scope || pxc_cpp_def_has_bases(d);
 }
 
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
@@ -5693,6 +5708,17 @@ static void pxc_mark_reached_targets(const CBMModuleDefIndex *idx, bool *selecte
             pxc_mark_reached_entry(e, selected, all_defs, caller_lang, queued, entry_done, work, &n,
                                    total);
             p = bar ? bar + 1 : eq + 1 + qn_len;
+        }
+        /* A C++ type's resolved bases: the modules that declare them, so the
+         * per-file registry holds each base as the shared registry does. */
+        for (const char *p = pxc_cpp_def_has_bases(r) ? r->embedded_types : NULL; p && *p;) {
+            const char *bar = strchr(p, '|');
+            size_t qn_len = bar ? (size_t)(bar - p) : strlen(p);
+            PXC_REACH_WORK(1);
+            const pxc_module_entry_t *e = pxc_module_of_qn(idx, p, qn_len, caller_lang);
+            pxc_mark_reached_entry(e, selected, all_defs, caller_lang, queued, entry_done, work, &n,
+                                   total);
+            p = bar ? bar + 1 : p + qn_len;
         }
     }
     cbm_free(CBM_MEM_CLASS_EXTRACT, work);
@@ -6511,7 +6537,8 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
         pxc_module_entry_t *e = (pxc_module_entry_t *)cbm_ht_get(idx->namespace_ht, namespace_key);
         total += pxc_mark_entry_defs(selected, e, all_defs, caller_lang);
     }
-    if (caller_lang == CBM_LANG_PYTHON || cbm_pxc_wants_identities(caller_lang)) {
+    if (caller_lang == CBM_LANG_PYTHON || cbm_pxc_wants_identities(caller_lang) ||
+        caller_lang == CBM_LANG_CPP || caller_lang == CBM_LANG_CUDA) {
         pxc_mark_reached_targets(idx, selected, all_defs, caller_lang, &total);
     }
 

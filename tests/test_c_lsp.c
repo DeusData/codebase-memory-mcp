@@ -16097,6 +16097,184 @@ TEST(clsp_tier2_shared_registry_readonly_cpp) {
     PASS();
 }
 
+static CBMLSPDef clsp_cpp_type_def(const char *qn, const char *module, const char *bases,
+                                   CBMLanguage lang) {
+    const char *dot = strrchr(qn, '.');
+    CBMLSPDef d = {.qualified_name = qn,
+                   .short_name = dot ? dot + 1 : qn,
+                   .label = "Class",
+                   .def_module_qn = module,
+                   .embedded_types = bases,
+                   .lang = lang};
+    return d;
+}
+
+static CBMLSPDef clsp_cpp_method_def(const char *qn, const char *receiver, const char *module) {
+    const char *dot = strrchr(qn, '.');
+    CBMLSPDef d = {.qualified_name = qn,
+                   .short_name = dot ? dot + 1 : qn,
+                   .label = "Method",
+                   .receiver_type = receiver,
+                   .def_module_qn = module,
+                   .return_types = "int",
+                   .lang = CBM_LANG_CPP};
+    return d;
+}
+
+/* Base i of the registered type qn, or NULL. */
+static const char *clsp_cpp_base(const CBMTypeRegistry *reg, const char *qn, int i) {
+    const CBMRegisteredType *rt = cbm_registry_lookup_type(reg, qn);
+    if (!rt || !rt->embedded_types) {
+        return NULL;
+    }
+    for (int j = 0; j < i; j++) {
+        if (!rt->embedded_types[j]) {
+            return NULL;
+        }
+    }
+    return rt->embedded_types[i];
+}
+
+/* A C++ base is registered as written, so one declared in another file or
+ * written with "::" (`class Memory : public detail::Buffer`) never reached the
+ * base's members. The shared registry resolves each base once, from the
+ * DERIVED class's position: its scopes innermost first, its own file before
+ * the others, and only to the one C++ type a scope names. What it cannot know
+ * stays as written: a using-directive, an include, a bare name at the global
+ * scope, a name two files declare, a C or Python type, the class itself. */
+TEST(clsp_cpp_shared_registry_resolves_bases_from_the_derived_class) {
+    const CBMLanguage cpp = CBM_LANG_CPP;
+    CBMLSPDef defs[] = {
+        clsp_cpp_type_def("p.src.buffer.app.detail.Buffer", "p.src.buffer", NULL, cpp),
+        clsp_cpp_type_def("p.src.other_buffer.other.Buffer", "p.src.other_buffer", NULL, cpp),
+        clsp_cpp_type_def("p.src.memory.app.Memory", "p.src.memory", "detail::Buffer", cpp),
+        clsp_cpp_type_def("p.src.memory.app.Rooted", "p.src.memory", "::other::Buffer", cpp),
+        clsp_cpp_type_def("p.src.memory.app.Both", "p.src.memory", "detail::Buffer|Unknown", cpp),
+        clsp_cpp_type_def("p.src.memory.Pool", "p.src.memory", "Buffer", cpp),
+        clsp_cpp_type_def("p.src.lib.Shape", "p.src.lib", NULL, cpp),
+        clsp_cpp_type_def("p.src.geo.app.Shape", "p.src.geo", NULL, cpp),
+        clsp_cpp_type_def("p.src.lib.app.Circle", "p.src.lib", "Shape", cpp),
+        clsp_cpp_type_def("p.src.lib.app.Square", "p.src.lib", "::Shape", cpp),
+        clsp_cpp_type_def("p.src.outer.app.Outer", "p.src.outer", NULL, cpp),
+        clsp_cpp_type_def("p.src.outer.app.Outer.Sibling", "p.src.outer", NULL, cpp),
+        clsp_cpp_type_def("p.src.outer.app.Outer.Inner", "p.src.outer", "Sibling", cpp),
+        clsp_cpp_type_def("p.src.widget.ui.Base", "p.src.widget", NULL, cpp),
+        clsp_cpp_type_def("p.src.panel.ui.Base", "p.src.panel", NULL, cpp),
+        clsp_cpp_type_def("p.src.widget.ui.Button", "p.src.widget", "Base", cpp),
+        clsp_cpp_type_def("p.src.dialog.ui.Dialog", "p.src.dialog", "Base", cpp),
+        clsp_cpp_type_def("p.test.a_test.Fixture", "p.test.a_test", NULL, cpp),
+        clsp_cpp_type_def("p.test.b_test.Fixture", "p.test.b_test", NULL, cpp),
+        clsp_cpp_type_def("p.test.a_test.ATest", "p.test.a_test", "Fixture", cpp),
+        clsp_cpp_type_def("p.test.c_test.CTest", "p.test.c_test", "Fixture", cpp),
+        clsp_cpp_type_def("p.test.c_test.QTest", "p.test.c_test", "::Fixture", cpp),
+        clsp_cpp_type_def("p.src.cnode.Node", "p.src.cnode", NULL, CBM_LANG_C),
+        clsp_cpp_type_def("p.src.tree.app.Tree", "p.src.tree", "::Node", cpp),
+        clsp_cpp_type_def("p.lib.leaf.Leaf", "p.lib.leaf", NULL, CBM_LANG_PYTHON),
+        clsp_cpp_type_def("p.src.tree.app.Branch", "p.src.tree", "::Leaf", cpp),
+        clsp_cpp_type_def("p.src.kern.gpu.Kernel", "p.src.kern", NULL, CBM_LANG_CUDA),
+        clsp_cpp_type_def("p.src.run.gpu.Runner", "p.src.run", "Kernel", cpp),
+        clsp_cpp_type_def("p.src.loop.app.Loop", "p.src.loop", "Loop", cpp),
+        /* index.h: its definitions are named under the directory. */
+        clsp_cpp_type_def("p.src.app.Gadget", "p.src.index", NULL, cpp),
+        clsp_cpp_type_def("p.src.phone.app.Phone", "p.src.phone", "Gadget", cpp),
+        /* A type whose QN does not carry its module: it might be the one. */
+        clsp_cpp_type_def("x.app.Part", "p.src.part", NULL, cpp),
+        clsp_cpp_type_def("p.src.part2.app.Part", "p.src.part2", NULL, cpp),
+        clsp_cpp_type_def("p.src.engine.app.Engine", "p.src.engine", "Part", cpp),
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg =
+        cbm_c_build_cross_registry(&arena, defs, (int)(sizeof(defs) / sizeof(defs[0])));
+    ASSERT_NOT_NULL(reg);
+    ASSERT_TRUE(reg->read_only);
+    /* Resolved. */
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.memory.app.Memory", 0),
+                  "p.src.buffer.app.detail.Buffer");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.memory.app.Rooted", 0),
+                  "p.src.other_buffer.other.Buffer");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.memory.app.Both", 0), "p.src.buffer.app.detail.Buffer");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.memory.app.Both", 1), "Unknown");
+    ASSERT_NULL(clsp_cpp_base(reg, "p.src.memory.app.Both", 2));
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.lib.app.Circle", 0), "p.src.geo.app.Shape");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.lib.app.Square", 0), "p.src.lib.Shape");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.outer.app.Outer.Inner", 0),
+                  "p.src.outer.app.Outer.Sibling");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.widget.ui.Button", 0), "p.src.widget.ui.Base");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.test.a_test.ATest", 0), "p.test.a_test.Fixture");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.run.gpu.Runner", 0), "p.src.kern.gpu.Kernel");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.phone.app.Phone", 0), "p.src.app.Gadget");
+    /* Left as written. */
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.memory.Pool", 0), "Buffer");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.dialog.ui.Dialog", 0), "Base");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.test.c_test.CTest", 0), "Fixture");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.test.c_test.QTest", 0), "::Fixture");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.tree.app.Tree", 0), "::Node");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.tree.app.Branch", 0), "::Leaf");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.loop.app.Loop", 0), "Loop");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.engine.app.Engine", 0), "Part");
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* A call through such a base binds the base's method, never the namesake
+ * class in another namespace; a diamond binds once, and a call through two
+ * classes that name each other as bases ends at the lookup depth bound (the
+ * run returns). That call's own row, for a method no class declares, is no
+ * edge: the graph finds a C or C++ target by its exact QN only. */
+TEST(clsp_cpp_call_through_resolved_base_binds_the_base_method) {
+    const CBMLanguage cpp = CBM_LANG_CPP;
+    CBMLSPDef defs[] = {
+        clsp_cpp_type_def("p.src.buffer.app.detail.Buffer", "p.src.buffer", NULL, cpp),
+        clsp_cpp_method_def("p.src.buffer.app.detail.Buffer.push", "p.src.buffer.app.detail.Buffer",
+                            "p.src.buffer"),
+        clsp_cpp_type_def("p.src.other_buffer.other.Buffer", "p.src.other_buffer", NULL, cpp),
+        clsp_cpp_method_def("p.src.other_buffer.other.Buffer.push",
+                            "p.src.other_buffer.other.Buffer", "p.src.other_buffer"),
+        clsp_cpp_type_def("p.src.memory.app.Memory", "p.src.memory", "detail::Buffer", cpp),
+        clsp_cpp_type_def("p.src.shapes.app.Top", "p.src.shapes", NULL, cpp),
+        clsp_cpp_method_def("p.src.shapes.app.Top.top_only", "p.src.shapes.app.Top",
+                            "p.src.shapes"),
+        clsp_cpp_type_def("p.src.shapes.app.Left", "p.src.shapes", "Top", cpp),
+        clsp_cpp_type_def("p.src.shapes.app.Right", "p.src.shapes", "Top", cpp),
+        clsp_cpp_type_def("p.src.shapes.app.Bottom", "p.src.shapes", "Left|Right", cpp),
+        clsp_cpp_type_def("p.src.cycle.app.Ping", "p.src.cycle", "Pong", cpp),
+        clsp_cpp_type_def("p.src.cycle.app.Pong", "p.src.cycle", "Ping", cpp),
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg =
+        cbm_c_build_cross_registry(&arena, defs, (int)(sizeof(defs) / sizeof(defs[0])));
+    ASSERT_NOT_NULL(reg);
+    const char *src = "namespace app {\n"
+                      "void fill(Memory &m) { m.push(1); }\n"
+                      "int reach(Bottom &b) { return b.top_only(); }\n"
+                      "void spin(Ping &p) { p.nothing(); }\n"
+                      "}\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_c_lsp_cross_with_registry(&arena, src, (int)strlen(src), "p.src.fill",
+                                      /*cpp_mode=*/true, reg, NULL, NULL, 0, NULL, &out);
+    int base_push = 0;
+    int other_push = 0;
+    int top_only = 0;
+    for (int i = 0; i < out.count; i++) {
+        const CBMResolvedCall *c = &out.items[i];
+        if (!c->callee_qn || c->reason) {
+            continue;
+        }
+        bool base_dispatch = c->strategy && strcmp(c->strategy, "lsp_base_dispatch") == 0;
+        base_push +=
+            strcmp(c->callee_qn, "p.src.buffer.app.detail.Buffer.push") == 0 && base_dispatch;
+        other_push += strcmp(c->callee_qn, "p.src.other_buffer.other.Buffer.push") == 0;
+        top_only += strcmp(c->callee_qn, "p.src.shapes.app.Top.top_only") == 0 && base_dispatch;
+    }
+    cbm_arena_destroy(&arena);
+    ASSERT_EQ(base_push, 1);
+    ASSERT_EQ(other_push, 0);
+    ASSERT_EQ(top_only, 1);
+    PASS();
+}
+
 /* Cross-language check of the same Tier-2 shared-registry read-only invariant for
  * the other languages that build a shared cross-registry (py, c#, ts, go). The
  * registry-level seal (type_registry.c: add_func/_type no-op when reg->read_only)
@@ -17529,6 +17707,8 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_preprocessed_destructor_rewrite_respects_origin_during_rewrite);
     RUN_TEST(clsp_tier2_shared_registry_readonly_c);
     RUN_TEST(clsp_tier2_shared_registry_readonly_cpp);
+    RUN_TEST(clsp_cpp_shared_registry_resolves_bases_from_the_derived_class);
+    RUN_TEST(clsp_cpp_call_through_resolved_base_binds_the_base_method);
     RUN_TEST(seal_py_shared_registry_readonly);
     RUN_TEST(registry_overlay_chain_iterates_and_copies_on_write);
     RUN_TEST(clsp_method_return_refinement_is_copy_on_write);

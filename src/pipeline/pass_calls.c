@@ -1870,10 +1870,18 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
                  itoa_log(resolved), "unresolved", itoa_log(unresolved), "errors",
                  itoa_log(errors));
 
-    /* Additional pattern-based edge passes run after normal call resolution */
-    cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
+    /* The post-resolve step's calls slot, as every other path runs it. */
+    cbm_pipeline_post_resolve_calls(ctx, files, file_count);
 
     return 0;
+}
+
+/* The post-resolve step's calls slot (pipeline_internal.h): the CALLS edges a
+ * file's own content decides after resolve, before the TESTS pass reads every
+ * CALLS edge. Needs ctx->result_cache to hold these files' results. */
+void cbm_pipeline_post_resolve_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                     int file_count) {
+    cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
 }
 
 /* ── FastAPI Depends() tracking ──────────────────────────────────── */
