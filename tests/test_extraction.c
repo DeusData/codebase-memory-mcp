@@ -20234,12 +20234,12 @@ TEST(extract_compact_keeps_every_field_and_shrinks_the_arena) {
         ASSERT_EQ(r->usages.items[i].kind, ref->usages.items[i].kind);
         ASSERT_EQ(r->usages.items[i].site_start_byte, ref->usages.items[i].site_start_byte);
         ASSERT_EQ(r->usages.items[i].is_member_access, ref->usages.items[i].is_member_access);
-        const CBMVbMemberRef *vm_a = r->usages.items[i].vb_member;
-        const CBMVbMemberRef *vm_b = ref->usages.items[i].vb_member;
+        const CBMVbUsageMember *vm_a = cbm_vb_usage_member(r, i);
+        const CBMVbUsageMember *vm_b = cbm_vb_usage_member(ref, i);
         ASSERT_EQ(vm_a != NULL, vm_b != NULL);
         if (vm_a && vm_b) {
-            ASSERT(cmp_str_eq(vm_a->receiver, vm_b->receiver));
-            ASSERT(cmp_str_eq(vm_a->receiver_type, vm_b->receiver_type));
+            ASSERT(cmp_str_eq(vm_a->ref.receiver, vm_b->ref.receiver));
+            ASSERT(cmp_str_eq(vm_a->ref.receiver_type, vm_b->ref.receiver_type));
         }
     }
     ASSERT_EQ(r->imports.count, ref->imports.count);
@@ -20248,6 +20248,15 @@ TEST(extract_compact_keeps_every_field_and_shrinks_the_arena) {
         ASSERT(cmp_str_eq(r->imports.items[i].module_path, ref->imports.items[i].module_path));
     }
     ASSERT_EQ(r->rw.count, ref->rw.count);
+    for (int i = 0; i < r->rw.count; i++) {
+        const CBMVbRwMember *vm_a = cbm_vb_rw_member(r, i);
+        const CBMVbRwMember *vm_b = cbm_vb_rw_member(ref, i);
+        ASSERT_EQ(vm_a != NULL, vm_b != NULL);
+        if (vm_a && vm_b) {
+            ASSERT(cmp_str_eq(vm_a->ref.receiver, vm_b->ref.receiver));
+            ASSERT(cmp_str_eq(vm_a->ref.receiver_type, vm_b->ref.receiver_type));
+        }
+    }
     ASSERT_EQ(r->type_refs.count, ref->type_refs.count);
     ASSERT(cmp_str_eq(r->module_qn, ref->module_qn));
     ASSERT(cmp_list_eq(r->exports, ref->exports));
@@ -20431,7 +20440,7 @@ TEST(extract_js_factory_origin_survives_spill) {
     ASSERT_LTE(CBM_MAX_CALL_ARGS, INT16_MAX);
     if (sizeof(void *) == 8) {
         ASSERT_LTE(sizeof(CBMCall), 88);
-        ASSERT_LTE(sizeof(CBMUsage), 40);
+        ASSERT_LTE(sizeof(CBMUsage), 32);
     }
     CBMFileResult *r =
         extract("export function Outer() {\n"
@@ -22361,8 +22370,8 @@ TEST(vb_escaped_binding_types_reference) {
     PASS();
 }
 
-/* The VB.NET receiver-type evidence of a member READ (the vb_member pair on
- * the usage of the member half): the declared type, or a marker. */
+/* The VB.NET receiver-type evidence of a member READ (the vb_usage_members
+ * side entry of the member half's usage): the declared type, or a marker. */
 static int vb_assert_read_receiver_type(const char *src, const char *member, const char *want) {
     CBMFileResult *r = extract(src, CBM_LANG_VISUALBASIC, "t", "Caller.vb");
     ASSERT_NOT_NULL(r);
@@ -22371,8 +22380,9 @@ static int vb_assert_read_receiver_type(const char *src, const char *member, con
     bool found = false;
     for (int i = 0; i < r->usages.count; i++) {
         const CBMUsage *u = &r->usages.items[i];
-        if (u->ref_name && strcmp(u->ref_name, member) == 0 && u->vb_member) {
-            got = u->vb_member->receiver_type;
+        const CBMVbUsageMember *vb = cbm_vb_usage_member(r, i);
+        if (u->ref_name && strcmp(u->ref_name, member) == 0 && vb) {
+            got = vb->ref.receiver_type;
             found = true;
             break;
         }
@@ -22523,8 +22533,9 @@ TEST(vb_escaped_callees_and_receivers) {
     const char *recv = NULL;
     for (int i = 0; i < r->usages.count; i++) {
         const CBMUsage *u = &r->usages.items[i];
-        if (u->ref_name && strcmp(u->ref_name, "Count") == 0 && u->vb_member) {
-            recv = u->vb_member->receiver;
+        const CBMVbUsageMember *vb = cbm_vb_usage_member(r, i);
+        if (u->ref_name && strcmp(u->ref_name, "Count") == 0 && vb) {
+            recv = vb->ref.receiver;
             break;
         }
     }
@@ -22876,13 +22887,13 @@ TEST(vb_receiver_type_mybase_without_inherits_absent) {
 /* The member half of a VB member-access reference carries the selector shape
  * (is_member_access) and the receiver text: the name alone must never bind a
  * Field by short name (TZ member-access-resolution R1). */
-static const CBMUsage *vb_find_usage(CBMFileResult *r, const char *name) {
+static int vb_find_usage(CBMFileResult *r, const char *name) {
     for (int i = 0; i < r->usages.count; i++) {
         if (r->usages.items[i].ref_name && strcmp(r->usages.items[i].ref_name, name) == 0) {
-            return &r->usages.items[i];
+            return i;
         }
     }
-    return NULL;
+    return -1;
 }
 
 TEST(vb_member_access_usage_marks_member_and_receiver) {
@@ -22895,16 +22906,19 @@ TEST(vb_member_access_usage_marks_member_and_receiver) {
                                CBM_LANG_VISUALBASIC, "t", "C.vb");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
-    const CBMUsage *u = vb_find_usage(r, "Count");
-    ASSERT_NOT_NULL(u);
+    int ui = vb_find_usage(r, "Count");
+    ASSERT(ui >= 0);
+    const CBMUsage *u = &r->usages.items[ui];
     ASSERT_TRUE(u->is_member_access);
-    ASSERT_NOT_NULL(u->vb_member);
-    ASSERT_STR_EQ(u->vb_member->receiver, "list");
+    const CBMVbUsageMember *vb = cbm_vb_usage_member(r, ui);
+    ASSERT_NOT_NULL(vb);
+    ASSERT_STR_EQ(vb->ref.receiver, "list");
     /* A bare identifier is not a member half and carries no receiver. */
-    u = vb_find_usage(r, "Total");
-    ASSERT_NOT_NULL(u);
+    ui = vb_find_usage(r, "Total");
+    ASSERT(ui >= 0);
+    u = &r->usages.items[ui];
     ASSERT_FALSE(u->is_member_access);
-    ASSERT_NULL(u->vb_member);
+    ASSERT_NULL(cbm_vb_usage_member(r, ui));
     cbm_free_result(r);
     PASS();
 }
@@ -22922,15 +22936,18 @@ TEST(vb_member_access_usage_carries_receiver_type) {
                                CBM_LANG_VISUALBASIC, "t", "C.vb");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
-    const CBMUsage *u = vb_find_usage(r, "ChildDevices");
-    ASSERT_NOT_NULL(u);
+    int ui = vb_find_usage(r, "ChildDevices");
+    ASSERT(ui >= 0);
+    const CBMUsage *u = &r->usages.items[ui];
     ASSERT_TRUE(u->is_member_access);
-    ASSERT_NOT_NULL(u->vb_member);
-    ASSERT_STR_EQ(u->vb_member->receiver_type, "DeviceSet");
-    u = vb_find_usage(r, "Checked");
-    ASSERT_NOT_NULL(u);
-    ASSERT_NOT_NULL(u->vb_member);
-    ASSERT_STR_EQ(u->vb_member->receiver_type, "DeviceSet");
+    const CBMVbUsageMember *vb = cbm_vb_usage_member(r, ui);
+    ASSERT_NOT_NULL(vb);
+    ASSERT_STR_EQ(vb->ref.receiver_type, "DeviceSet");
+    ui = vb_find_usage(r, "Checked");
+    ASSERT(ui >= 0);
+    vb = cbm_vb_usage_member(r, ui);
+    ASSERT_NOT_NULL(vb);
+    ASSERT_STR_EQ(vb->ref.receiver_type, "DeviceSet");
     cbm_free_result(r);
     PASS();
 }
@@ -22950,8 +22967,9 @@ TEST(vb_member_access_write_marks_member_and_receiver) {
             found = 1;
             ASSERT_TRUE(r->rw.items[i].is_write);
             ASSERT_TRUE(r->rw.items[i].is_member_access);
-            ASSERT_NOT_NULL(r->rw.items[i].vb_member);
-            ASSERT_STR_EQ(r->rw.items[i].vb_member->receiver, "x");
+            const CBMVbRwMember *vb = cbm_vb_rw_member(r, i);
+            ASSERT_NOT_NULL(vb);
+            ASSERT_STR_EQ(vb->ref.receiver, "x");
         }
     }
     ASSERT_TRUE(found);
