@@ -870,6 +870,66 @@ TEST(rustlsp_shared_registry_types_cross_file_field) {
     PASS();
 }
 
+/* No fixed limit decides which fields the registry knows: the field that types
+ * the receiver comes 70th, after 69 others, and one more field's type is written
+ * in more than 512 characters (an array whose length is a long constant
+ * expression). Both are attached, and the call through the 70th still binds. */
+TEST(rustlsp_shared_registry_keeps_every_field) {
+    CBMArena a;
+    cbm_arena_init(&a);
+
+    char fields[2048];
+    size_t used = 0;
+    for (int i = 0; i < 69; i++) {
+        used += (size_t)snprintf(fields + used, sizeof(fields) - used, "f%d:u32|", i);
+    }
+    used +=
+        (size_t)snprintf(fields + used, sizeof(fields) - used, "session:Session|cells:[Session; ");
+    size_t long_type_start = used - strlen("[Session; ");
+    for (int i = 0; i < 150; i++) {
+        used += (size_t)snprintf(fields + used, sizeof(fields) - used, "1 + ");
+    }
+    used += (size_t)snprintf(fields + used, sizeof(fields) - used, "1]");
+    ASSERT_LT(used, sizeof(fields));
+    ASSERT_GT(used - long_type_start, 512);
+
+    CBMRustLSPDef rust_defs[5];
+    rustlsp_field_receiver_defs(rust_defs, /*with_fields=*/true);
+    rust_defs[0].field_defs = fields;
+    CBMLSPDef defs[5];
+    rustlsp_field_receiver_lspdefs(rust_defs, defs, 5);
+
+    CBMTypeRegistry *reg = cbm_rust_build_cross_registry(&a, defs, 5);
+    ASSERT_NOT_NULL(reg);
+    const CBMRegisteredType *entry = cbm_registry_lookup_type(reg, "p.alpha.lib.Entry");
+    ASSERT_NOT_NULL(entry);
+    ASSERT_TRUE(entry->field_names != NULL);
+    ASSERT_STR_EQ(entry->field_names[0], "f0");
+    ASSERT_STR_EQ(entry->field_names[69], "session");
+    ASSERT_NOT_NULL(entry->field_types[69]);
+    ASSERT_STR_EQ(entry->field_types[69]->data.named.qualified_name, "p.alpha.lib.Session");
+    ASSERT_STR_EQ(entry->field_names[70], "cells");
+    ASSERT_NOT_NULL(entry->field_types[70]);
+    ASSERT_EQ(entry->field_types[70]->kind, CBM_TYPE_SLICE);
+    ASSERT_NOT_NULL(entry->field_types[70]->data.slice.elem);
+    ASSERT_STR_EQ(entry->field_types[70]->data.slice.elem->data.named.qualified_name,
+                  "p.alpha.lib.Session");
+    ASSERT_NULL(entry->field_names[71]);
+
+    const char *imp_names[] = {"Entry"};
+    const char *imp_qns[] = {"p::alpha::lib::Entry"};
+    CBMResolvedCallArray out;
+    memset(&out, 0, sizeof(out));
+    cbm_run_rust_lsp_cross_with_registry(&a, rustlsp_field_receiver_caller,
+                                         (int)strlen(rustlsp_field_receiver_caller), "p.store_ffi",
+                                         reg, imp_names, imp_qns, 1, NULL, NULL, &out, NULL);
+    ASSERT_GTE(rustlsp_array_index(&out, "daily_from_store_at", "Session.push_daily"), 0);
+    ASSERT_EQ(rustlsp_array_count(&out, "daily_from_store_at", "Analytic.push_daily"), 0);
+
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
 TEST(rustlsp_verified_import_replaces_written_path_of_an_alias) {
     const char *caller = "use crate::build::Builder as B;\n"
                          "pub fn run() -> u32 {\n"
@@ -7894,6 +7954,7 @@ void suite_rust_lsp(void) {
     /* #2605: a cross-file struct field types the receiver (both paths) */
     RUN_TEST(rustlsp_crossfile_field_receiver_resolves_inherent_method);
     RUN_TEST(rustlsp_shared_registry_types_cross_file_field);
+    RUN_TEST(rustlsp_shared_registry_keeps_every_field);
     RUN_TEST(rustlsp_field_receiver_without_field_defs_stays_untyped);
     RUN_TEST(rustlsp_verified_import_replaces_written_crate_path);
     RUN_TEST(rustlsp_verified_import_replaces_written_path_of_an_alias);

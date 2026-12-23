@@ -7008,7 +7008,7 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
      * here, so a field `session: Session` in spine_ffi/src/lib.rs names the
      * registered Session of another module at O(1) per field. */
     RustTypeNameIndex type_names;
-    rust_type_name_index_build(&type_names, arena, reg);
+    rust_type_name_index_build(&type_names, &build_scratch, reg);
     for (int i = 0; i < def_count; i++) {
         CBMRustLSPDef *d = &defs[i];
         if (!d->field_defs || !d->field_defs[0] || !d->qualified_name || d->is_rust_impl_relation) {
@@ -7019,26 +7019,35 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
             continue; /* not a registered type, or fields already materialized */
         }
         const char *def_mod = d->def_module_qn ? d->def_module_qn : module_qn;
-        const char **names = NULL;
-        const CBMType **types = NULL;
+        /* One "name:type" pair per '|' segment. The arrays are sized from the
+         * segment count and each pair is read at its own length, so no field is
+         * dropped for how many fields the struct has or how long a type is
+         * written: no fixed limit decides which fields the graph knows. */
+        int segments = 1;
+        for (const char *c = d->field_defs; *c; c++) {
+            segments += *c == '|';
+        }
+        const char **names =
+            (const char **)cbm_arena_alloc(arena, (size_t)(segments + 1) * sizeof(*names));
+        const CBMType **types =
+            (const CBMType **)cbm_arena_alloc(arena, (size_t)(segments + 1) * sizeof(*types));
+        if (!names || !types) {
+            continue;
+        }
         int fc = 0;
-        const char *s = d->field_defs;
-        do {
+        for (const char *s = d->field_defs; s;) {
             const char *pipe = strchr(s, '|');
             size_t seg_len = pipe ? (size_t)(pipe - s) : strlen(s);
-            char pair[512];
-            if (seg_len == 0 || seg_len >= sizeof(pair)) {
-                s = pipe ? pipe + 1 : NULL;
-                continue;
-            }
-            memcpy(pair, s, seg_len);
-            pair[seg_len] = '\0';
-            /* The name never contains ':' — split at the first ':'. */
-            char *colon = strchr(pair, ':');
-            if (colon && fc < 64) {
-                *colon = '\0';
-                const char *type_text = colon + 1;
-                const CBMType *ft = rust_parse_return_type_text(arena, type_text, def_mod);
+            /* The name never contains ':': split at the first one. */
+            const char *colon = seg_len ? memchr(s, ':', seg_len) : NULL;
+            if (colon) {
+                size_t name_len = (size_t)(colon - s);
+                /* The parser copies what it keeps, so the text can live in the
+                 * scratch arena (freed below). */
+                const char *type_text =
+                    cbm_arena_strndup(&build_scratch, colon + 1, seg_len - name_len - 1U);
+                const CBMType *ft =
+                    type_text ? rust_parse_return_type_text(arena, type_text, def_mod) : NULL;
                 if (ft && ft->kind == CBM_TYPE_NAMED &&
                     !cbm_registry_lookup_type(reg, ft->data.named.qualified_name)) {
                     /* The owner's module does not declare the type: a bare
@@ -7052,19 +7061,12 @@ static void rust_populate_cross_registry(CBMTypeRegistry *reg, CBMArena *arena, 
                         ft = cbm_type_named(arena, hit);
                     }
                 }
-                if (fc == 0) {
-                    names = (const char **)cbm_arena_alloc(arena, 65 * sizeof(const char *));
-                    types = (const CBMType **)cbm_arena_alloc(arena, 65 * sizeof(const CBMType *));
-                    if (!names || !types) {
-                        break;
-                    }
-                }
-                names[fc] = cbm_arena_strdup(arena, pair);
+                names[fc] = cbm_arena_strndup(arena, s, name_len);
                 types[fc] = ft;
                 fc++;
             }
             s = pipe ? pipe + 1 : NULL;
-        } while (s);
+        }
         if (fc > 0) {
             names[fc] = NULL;
             types[fc] = NULL;
