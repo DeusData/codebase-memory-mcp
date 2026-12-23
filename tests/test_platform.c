@@ -800,6 +800,7 @@ TEST(platform_mmap_nonexistent) {
 typedef struct {
     const char *home;
     const char *cache;
+    const char *tmpdir;
     atomic_int *ready;
     atomic_int *release;
 } platform_path_thread_result_t;
@@ -808,6 +809,7 @@ static void *platform_capture_path_buffers(void *opaque) {
     platform_path_thread_result_t *result = opaque;
     result->home = cbm_get_home_dir();
     result->cache = cbm_resolve_cache_dir();
+    result->tmpdir = cbm_tmpdir();
     atomic_fetch_add_explicit(result->ready, 1, memory_order_release);
     while (atomic_load_explicit(result->release, memory_order_acquire) == 0) {
         cbm_usleep(1000);
@@ -819,12 +821,20 @@ static void *platform_capture_path_buffers(void *opaque) {
  * retain their historical return-pointer API, but each live thread needs
  * separate storage; process-global mutable buffers are a C data race. */
 TEST(platform_path_helpers_use_per_thread_storage) {
+#ifdef _WIN32
+    const char *tmp_env = "TEMP";
+#else
+    const char *tmp_env = "TMPDIR";
+#endif
     const char *saved_home = getenv("HOME");
     const char *saved_cache = getenv("CBM_CACHE_DIR");
+    const char *saved_tmp = getenv(tmp_env);
     char *saved_home_copy = saved_home ? strdup(saved_home) : NULL;
     char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    char *saved_tmp_copy = saved_tmp ? strdup(saved_tmp) : NULL;
     ASSERT_EQ(cbm_setenv("HOME", "/tmp/cbm-platform-thread-home", 1), 0);
     ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", "/tmp/cbm-platform-thread-cache", 1), 0);
+    ASSERT_EQ(cbm_setenv(tmp_env, "/tmp/cbm-platform-thread-tmp", 1), 0);
 
     atomic_int ready;
     atomic_int release;
@@ -849,6 +859,8 @@ TEST(platform_path_helpers_use_per_thread_storage) {
         both_ready && results[0].home && results[1].home && results[0].home != results[1].home;
     bool separate_cache =
         both_ready && results[0].cache && results[1].cache && results[0].cache != results[1].cache;
+    bool separate_tmp = both_ready && results[0].tmpdir && results[1].tmpdir &&
+                        results[0].tmpdir != results[1].tmpdir;
     atomic_store_explicit(&release, 1, memory_order_release);
     if (started0) {
         (void)cbm_thread_join(&threads[0]);
@@ -867,16 +879,97 @@ TEST(platform_path_helpers_use_per_thread_storage) {
     } else {
         (void)cbm_unsetenv("CBM_CACHE_DIR");
     }
+    if (saved_tmp_copy) {
+        (void)cbm_setenv(tmp_env, saved_tmp_copy, 1);
+    } else {
+        (void)cbm_unsetenv(tmp_env);
+    }
     free(saved_home_copy);
     free(saved_cache_copy);
+    free(saved_tmp_copy);
 
     ASSERT_TRUE(started0);
     ASSERT_TRUE(started1);
     ASSERT_TRUE(both_ready);
     ASSERT_TRUE(separate_home);
     ASSERT_TRUE(separate_cache);
+    ASSERT_TRUE(separate_tmp);
     PASS();
 }
+
+#ifndef _WIN32
+/* cbm_tmpdir() honors $TMPDIR on POSIX when set, non-empty, absolute, and
+ * within path limits, stripping trailing slashes (like macOS's /var/folders/.../T/)
+ * while preserving "/", and falling back to "/tmp" otherwise. */
+TEST(platform_tmpdir_honors_env_and_sanitizes_posix) {
+    const char *saved = getenv("TMPDIR");
+    char *saved_copy = saved ? strdup(saved) : NULL;
+
+    bool unset_ok = false;
+    bool empty_ok = false;
+    bool relative_ok = false;
+    bool absolute_ok = false;
+    bool trailing_ok = false;
+    bool multi_trailing_ok = false;
+    bool root_ok = false;
+    bool multi_root_ok = false;
+    bool oversized_ok = false;
+
+    if (cbm_unsetenv("TMPDIR") == 0) {
+        unset_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
+    }
+    if (cbm_setenv("TMPDIR", "", 1) == 0) {
+        empty_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
+    }
+    if (cbm_setenv("TMPDIR", "relative/tmp", 1) == 0) {
+        relative_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
+    }
+    if (cbm_setenv("TMPDIR", "/var/tmp/cbm-custom", 1) == 0) {
+        absolute_ok = strcmp(cbm_tmpdir(), "/var/tmp/cbm-custom") == 0;
+    }
+    if (cbm_setenv("TMPDIR", "/var/folders/ab/cd/T/", 1) == 0) {
+        trailing_ok = strcmp(cbm_tmpdir(), "/var/folders/ab/cd/T") == 0;
+    }
+    if (cbm_setenv("TMPDIR", "/var/tmp/cbm-custom///", 1) == 0) {
+        multi_trailing_ok = strcmp(cbm_tmpdir(), "/var/tmp/cbm-custom") == 0;
+    }
+    if (cbm_setenv("TMPDIR", "/", 1) == 0) {
+        root_ok = strcmp(cbm_tmpdir(), "/") == 0;
+    }
+    if (cbm_setenv("TMPDIR", "///", 1) == 0) {
+        multi_root_ok = strcmp(cbm_tmpdir(), "/") == 0;
+    }
+    size_t oversized_len = 5000U;
+    char *oversized = malloc(oversized_len + 1U);
+    if (oversized) {
+        memcpy(oversized, "/tmp/", 5U);
+        memset(oversized + 5U, 'x', oversized_len - 5U);
+        oversized[oversized_len] = '\0';
+        if (cbm_setenv("TMPDIR", oversized, 1) == 0) {
+            oversized_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
+        }
+        free(oversized);
+    }
+
+    if (saved_copy) {
+        (void)cbm_setenv("TMPDIR", saved_copy, 1);
+    } else {
+        (void)cbm_unsetenv("TMPDIR");
+    }
+    free(saved_copy);
+
+    ASSERT_TRUE(unset_ok);
+    ASSERT_TRUE(empty_ok);
+    ASSERT_TRUE(relative_ok);
+    ASSERT_TRUE(absolute_ok);
+    ASSERT_TRUE(trailing_ok);
+    ASSERT_TRUE(multi_trailing_ok);
+    ASSERT_TRUE(root_ok);
+    ASSERT_TRUE(multi_root_ok);
+    ASSERT_TRUE(oversized_ok);
+    PASS();
+}
+#endif
 
 /* A configured cache root is an identity boundary. Truncating an oversized
  * value and silently using the prefix would admit/log one root while placing
@@ -1625,6 +1718,9 @@ SUITE(platform) {
     RUN_TEST(platform_mmap);
     RUN_TEST(platform_mmap_nonexistent);
     RUN_TEST(platform_path_helpers_use_per_thread_storage);
+#ifndef _WIN32
+    RUN_TEST(platform_tmpdir_honors_env_and_sanitizes_posix);
+#endif
     RUN_TEST(platform_cache_dir_rejects_truncated_override);
 #ifdef _WIN32
     RUN_TEST(platform_setenv_preserves_utf8_in_wide_environment);
