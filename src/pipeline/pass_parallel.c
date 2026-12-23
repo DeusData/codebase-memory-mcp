@@ -2722,20 +2722,16 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
     }
     snprintf(method, meth_sz, "%s", last_dot + SKIP_ONE);
 
-    /* Extract service name: everything before the last dot, stripped of prefixes/suffixes */
-    size_t prefix_len = (size_t)(last_dot - callee);
-    char raw[CBM_SZ_256];
-    if (prefix_len >= sizeof(raw)) {
-        prefix_len = sizeof(raw) - SKIP_ONE;
+    /* The service is the segment right before the method: a resolved QN carries
+     * the project and package path in front of it (#953), a callee its import
+     * alias. */
+    const char *s = last_dot;
+    while (s > callee && s[-SKIP_ONE] != '.') {
+        s--;
     }
-    memcpy(raw, callee, prefix_len);
-    raw[prefix_len] = '\0';
-
-    /* Strip common prefixes: pb.New, New, pb. */
-    const char *s = raw;
-    if (strncmp(s, "pb.New", CBM_SZ_6) == 0) {
-        s += CBM_SZ_6;
-    } else if (strncmp(s, "pb.", CBM_SZ_3) == 0 || strncmp(s, "New", CBM_SZ_3) == 0) {
+    /* Strip the Go constructor prefix, but keep a name that starts with it
+     * (NewCartServiceClient, not NewsServiceClient). */
+    if (strncmp(s, "New", CBM_SZ_3) == 0 && s[CBM_SZ_3] >= 'A' && s[CBM_SZ_3] <= 'Z') {
         s += CBM_SZ_3;
     }
 
@@ -2752,7 +2748,7 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
      * fallback turned ordinary receiver vars (`_provider.GetGroup`,
      * `_builder.AddSomeService`) into phantom `__grpc__provider/...` Routes
      * that correspond to no .proto anywhere (#294). */
-    snprintf(service, srv_sz, "%s", s);
+    snprintf(service, srv_sz, "%.*s", (int)(last_dot - s), s);
     size_t slen = strlen(service);
     static const char *const suffixes[] = {"BlockingStub", "FutureStub", "AsyncStub",
                                            "AsyncClient",  "Servicer",   "Client",
@@ -3822,6 +3818,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                   memory_order_relaxed);
         _rc_t0 = extract_now_ns();
         const cbm_gbuf_node_t *lsp_target = NULL;
+        /* The LSP answer named the caller itself (see below). */
+        bool lsp_self_target = false;
         /* Mirrors pass_calls.c: a Java call on a JDK/library type is never
          * bound to a project method found by name. */
         bool java_external = cbm_pipeline_java_external_target(lang, lsp);
@@ -3838,6 +3836,14 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                                    lsp->callee_qn, allow_tail)
                              : cbm_pipeline_lsp_target_node(rc->main_gbuf, rc->project_name,
                                                             lsp->callee_qn, allow_tail);
+            /* Mirror pass_calls.c (calls_emit_lsp_target): an LSP match that
+             * lands on the caller itself (e.g. a Rust wrapper delegating to a
+             * same-named function in another module, `launchd::status()`) must
+             * not block the registry/import_map fallback (#3484). */
+            if (lsp_target && lsp_target->id == source_node->id) {
+                lsp_target = NULL;
+                lsp_self_target = true;
+            }
             if (lsp_target) {
                 res.qualified_name = lsp_target->qualified_name;
                 res.strategy = lsp->strategy ? lsp->strategy : "lsp_override";
@@ -3872,7 +3878,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         /* Typed Swift calls must not scan the global name bucket first. */
         const char *candidates[CBM_SZ_256];
         int count = 0;
-        if (lang == CBM_LANG_SWIFT && !lsp_target && !call->requires_lsp_resolution) {
+        /* Not after an LSP answer that named the caller: see pass_calls.c. */
+        if (lang == CBM_LANG_SWIFT && !lsp_target && !lsp_self_target &&
+            !call->requires_lsp_resolution) {
             count = cbm_registry_swift_candidates_in_file(rc->registry, call, result, rc->main_gbuf,
                                                           module_qn, imp_vals, imp_count,
                                                           candidates, CBM_SZ_256);
@@ -3982,6 +3990,18 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
          * vetoed call still reaches route/HTTP classification. */
         if (cbm_registry_name_guess_vetoed(rc->registry, lang, &res)) {
             res = (cbm_resolution_t){0};
+        }
+        /* An LSP answer that named the caller itself stands unless the
+         * answer reached here (the name chain, the VB.NET receiver step, the
+         * hint and the veto above, which pass_calls.c's chain applies before
+         * its own check) is explained by more than the bare name; it is then
+         * dropped below as a self-call. No answer stays empty. MUST match
+         * pass_calls.c. */
+        if (lsp_self_target && res.qualified_name && res.qualified_name[0] &&
+            !cbm_registry_self_target_fallback_explained(res.strategy, call->callee_name)) {
+            res = (cbm_resolution_t){source_node->qualified_name,
+                                     lsp->strategy ? lsp->strategy : "lsp_override",
+                                     (double)lsp->confidence, 1};
         }
         atomic_fetch_add_explicit(&rc->time_ns_rc_hint, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);

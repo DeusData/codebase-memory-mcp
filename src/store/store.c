@@ -1209,6 +1209,63 @@ static bool build_immutable_uri(const char *path, char *out, size_t out_sz) {
  * No SQLITE_OPEN_CREATE on either path — a missing DB must return NULL
  * (no ghost .db for unknown/unindexed projects). Returns false with s->db
  * closed when the DB cannot be opened. */
+enum {
+    /* SQLite WAL header size; any -wal larger than this carries frames. */
+    ST_WAL_HEADER_BYTES = 32,
+    /* Bounded busy_timeout for the initial query-open probe (held under the
+     * process-wide first_access mutex; configure_pragmas sets the full 10 s
+     * per-query timeout immediately afterward). */
+    ST_QUERY_PROBE_BUSY_TIMEOUT_MS = 2000,
+};
+
+/* Whether a failed first read may be retried with immutable=1. Never when
+ * another connection holds the file (BUSY, LOCKED, or PROTOCOL: the WAL lock
+ * race that did not settle). Always when the place is read-only. Any other
+ * error (a damaged file, an I/O error such as a mount without POSIX locks)
+ * only with `allow_damaged`: the index then still opens, and the integrity
+ * check says what is wrong with it instead of "not indexed". */
+static bool store_probe_allows_immutable_fallback(int rc, bool allow_damaged) {
+    switch (rc & 0xFF) {
+    case SQLITE_BUSY:
+    case SQLITE_LOCKED:
+    case SQLITE_PROTOCOL:
+        return false;
+    case SQLITE_CANTOPEN:
+    case SQLITE_READONLY:
+    case SQLITE_PERM:
+        return true;
+    default:
+        return allow_damaged;
+    }
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_store_probe_allows_immutable_for_testing(int rc, bool allow_damaged) {
+    return store_probe_allows_immutable_fallback(rc, allow_damaged);
+}
+#endif
+
+/* #3464: when immutable=1 fallback opens a DB whose -wal sidecar is larger
+ * than the 32-byte WAL header, surface a warning so callers know uncheckpointed
+ * commits still only in -wal may be missing from query results. */
+static void query_warn_if_immutable_skips_wal(const char *db_path) {
+    char wal_path[4096];
+    int n = snprintf(wal_path, sizeof(wal_path), "%s-wal", db_path);
+    if (n <= 0 || (size_t)n >= sizeof(wal_path)) {
+        return;
+    }
+    cbm_path_info_t info;
+    if (cbm_path_info_utf8(wal_path, &info) != CBM_PATH_INFO_OK || !info.is_regular ||
+        info.size <= ST_WAL_HEADER_BYTES) {
+        return;
+    }
+    char wal_bytes[32];
+    (void)snprintf(wal_bytes, sizeof(wal_bytes), "%lld", (long long)info.size);
+    cbm_log_warn("store.query.immutable_wal_skipped", "db", db_path, "wal_bytes", wal_bytes,
+                 "detail",
+                 "immutable=1 fallback ignores -wal; uncheckpointed commits may be missing");
+}
+
 static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
     char open_path[4096];
     if (!cbm_path_for_file_api(db_path, open_path, sizeof(open_path))) {
@@ -1216,17 +1273,25 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
     }
     int rc = sqlite3_open_v2(open_path, &s->db, SQLITE_OPEN_READONLY, NULL);
     if (rc == SQLITE_OK) {
+        /* Set busy_timeout before the first read probe so transient writer
+         * locks wait instead of failing the probe (#3464). */
+        (void)sqlite3_busy_timeout(s->db, ST_QUERY_PROBE_BUSY_TIMEOUT_MS);
         /* Force first DB access so a read-only-FS WAL failure surfaces now. */
-        if (sqlite3_exec(s->db, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL) !=
-            SQLITE_OK) {
+        rc = sqlite3_exec(s->db, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+        if (rc != SQLITE_OK) {
             sqlite3_close(s->db);
             s->db = NULL;
-            rc = SQLITE_CANTOPEN; /* trigger immutable fallback */
         }
     }
     if (rc != SQLITE_OK) {
         sqlite3_close(s->db); /* no-op if already NULL */
         s->db = NULL;
+        /* Fail closed on lock contention so a live writer is never bypassed
+         * via immutable=1. Everything else still opens that way, so read tools
+         * can report a damaged index instead of "not found" (#3464). */
+        if (!store_probe_allows_immutable_fallback(rc, true)) {
+            return false;
+        }
         /* A genuinely missing DB must return NULL without creating anything —
          * only retry with the immutable URI when the file exists but could not
          * be opened (the read-only-filesystem case). This also keeps the
@@ -1245,6 +1310,7 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
             s->db = NULL;
             return false;
         }
+        query_warn_if_immutable_skips_wal(db_path);
     }
     return true;
 }
@@ -1510,7 +1576,7 @@ cbm_store_t *cbm_store_open(const char *project) {
     }
     const char *cdir = cbm_resolve_cache_dir();
     if (!cdir) {
-        cdir = cbm_tmpdir();
+        cdir = cbm_shared_tmpdir();
     }
     char path[CBM_SZ_1K];
     snprintf(path, sizeof(path), "%s/%s.db", cdir, project);
@@ -12693,6 +12759,53 @@ static int adr_read_row(cbm_store_t *s, sqlite3 *adb, const char *project, cbm_a
     return CBM_STORE_OK;
 }
 
+/* Open an existing ADR sidecar read-only. Because the sidecar uses WAL mode
+ * and SQLite opens lazily, a read-only cache directory/filesystem surfaces
+ * SQLITE_CANTOPEN / SQLITE_READONLY / SQLITE_PERM on the first statement when
+ * SQLite cannot create or open the -shm file. Probe with a trivial read and
+ * reuse store_probe_allows_immutable_fallback(..., false) so only read-only /
+ * permission errors fall back to immutable=1 (lock contention and corrupt
+ * sidecars fail closed), and warn via query_warn_if_immutable_skips_wal() if
+ * an uncheckpointed -wal sidecar would be skipped. */
+static int adr_open_readonly(cbm_store_t *s, const char *raw, const char *api, sqlite3 **out_db) {
+    *out_db = NULL;
+    sqlite3 *ro = NULL;
+    int rc = sqlite3_open_v2(api, &ro, SQLITE_OPEN_READONLY, NULL);
+    if (rc == SQLITE_OK) {
+        (void)sqlite3_busy_timeout(ro, 10000);
+        rc = sqlite3_exec(ro, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+    }
+    if (rc == SQLITE_OK) {
+        *out_db = ro;
+        return CBM_STORE_OK;
+    }
+    if (!store_probe_allows_immutable_fallback(rc, false)) {
+        store_set_error_sqlite_on(s, ro, "adr sidecar open (ro)");
+        sqlite3_close_v2(ro);
+        return CBM_STORE_ERR;
+    }
+    sqlite3_close_v2(ro);
+    ro = NULL;
+
+    char uri[ST_QUERY_URI_MAX];
+    if (!build_immutable_uri(raw, uri, sizeof(uri))) {
+        store_set_error(s, "adr sidecar open (ro): immutable URI overflow");
+        return CBM_STORE_ERR;
+    }
+    rc = sqlite3_open_v2(uri, &ro, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_exec(ro, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+    }
+    if (rc != SQLITE_OK) {
+        store_set_error_sqlite_on(s, ro, "adr sidecar open (immutable)");
+        sqlite3_close_v2(ro);
+        return CBM_STORE_ERR;
+    }
+    query_warn_if_immutable_skips_wal(raw);
+    *out_db = ro;
+    return CBM_STORE_OK;
+}
+
 int cbm_store_adr_get(cbm_store_t *s, const char *project, cbm_adr_t *out) {
     if (!s || !s->db || !project || !out) {
         return CBM_STORE_ERR;
@@ -12714,12 +12827,9 @@ int cbm_store_adr_get(cbm_store_t *s, const char *project, cbm_adr_t *out) {
     char api[4096];
     if (adr_sidecar_path(s, raw, sizeof(raw), api, sizeof(api)) && cbm_file_exists(raw)) {
         sqlite3 *ro = NULL;
-        if (sqlite3_open_v2(api, &ro, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-            store_set_error_sqlite_on(s, ro, "adr sidecar open (ro)");
-            sqlite3_close_v2(ro);
+        if (adr_open_readonly(s, raw, api, &ro) != CBM_STORE_OK) {
             return CBM_STORE_ERR;
         }
-        (void)sqlite3_exec(ro, "PRAGMA busy_timeout = 10000;", NULL, NULL, NULL);
         /* A sidecar that exists but was never marked migrated is half-created:
          * the legacy copy did not commit, so the ADR (if any) still lives only
          * in the graph DB. Fall back to the graph row so a partial sidecar never

@@ -8231,6 +8231,87 @@ TEST(html_elements) {
     PASS();
 }
 
+/* --- SQL procedure (CREATE PROCEDURE, #3403) --- */
+TEST(sql_procedure_issue3403) {
+    CBMFileResult *r = extract("CREATE PROCEDURE load_summary(IN p_id INTEGER)\n"
+                               "LANGUAGE plpgsql\n"
+                               "AS $$\n"
+                               "BEGIN\n"
+                               "  INSERT INTO summary SELECT id FROM detail;\n"
+                               "END;\n"
+                               "$$;\n",
+                               CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "load_summary"));
+    cbm_free_result(r);
+
+    CBMFileResult *r2 = extract("CREATE PROCEDURE app.rebuild_cache()\n"
+                                "LANGUAGE sql\n"
+                                "AS $$ SELECT 1; $$;\n",
+                                CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r2);
+    ASSERT_FALSE(r2->has_error);
+    ASSERT(has_def(r2, "Function", "rebuild_cache"));
+    cbm_free_result(r2);
+    PASS();
+}
+
+/* CREATE OR REPLACE PROCEDURE is the same create_procedure node (#3403). */
+TEST(sql_procedure_or_replace_issue3403) {
+    CBMFileResult *r = extract("CREATE OR REPLACE PROCEDURE refresh_totals()\n"
+                               "LANGUAGE plpgsql\n"
+                               "AS $$\n"
+                               "BEGIN\n"
+                               "  DELETE FROM totals;\n"
+                               "END;\n"
+                               "$$;\n",
+                               CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "refresh_totals"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A call inside a procedure body is scoped to the procedure, not to the file
+ * (#3403): the call scope resolves the routine name through
+ * cbm_resolve_func_name. Both bodies are parsed as statements by the grammar:
+ * PL/pgSQL `AS $$ BEGIN ... END; $$` and T-SQL `AS BEGIN ... END`. */
+TEST(sql_procedure_call_scope_issue3403) {
+    static const struct {
+        const char *source;
+        const char *qn;
+    } cases[] = {
+        {"CREATE PROCEDURE archive_orders()\n"
+         "LANGUAGE plpgsql\n"
+         "AS $$\n"
+         "BEGIN\n"
+         "  SELECT audit_log('archive');\n"
+         "END;\n"
+         "$$;\n",
+         "t.procs.archive_orders"},
+        {"CREATE PROCEDURE purge_sessions\n"
+         "AS\n"
+         "BEGIN\n"
+         "  SELECT audit_log('purge')\n"
+         "END\n",
+         "t.procs.purge_sessions"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_SQL, "t", "procs.sql");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        const CBMCall *c = find_call_by_callee(r, "audit_log");
+        ASSERT_NOT_NULL(c);
+        ASSERT_NOT_NULL(c->enclosing_func_qn);
+        ASSERT_STR_EQ(c->enclosing_func_qn, cases[i].qn);
+        ASSERT(has_def_qn(r, cases[i].qn));
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* --- SQL function (CREATE FUNCTION) --- */
 TEST(sql_function) {
     CBMFileResult *r = extract("CREATE FUNCTION get_user_count() RETURNS INTEGER AS $$ SELECT "
@@ -15986,12 +16067,137 @@ TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken) {
     PASS();
 }
 
+/* #3498: C++ class with a standalone macro between #if and #endif before a
+ * constructor loses the class in the raw parse, emitting earlier constructors
+ * and later methods as free Functions. The preprocessed rescue must adopt the
+ * Class and its Methods with exact QNs, supersede every misparsed raw copy
+ * (including multiple constructors), and leave a real same-named free function
+ * (`swap`) and its body calls intact -- both with and without an export macro. */
+TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498) {
+    const char *with_export =
+        "#define FMT_BEGIN_EXPORT\n"
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "namespace core {\n"
+        "constexpr auto is_constant_evaluated(bool v = false) noexcept -> bool { return v; }\n"
+        "}\n"
+        "FMT_BEGIN_EXPORT\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        " public:\n"
+        "  using value_type = Char;\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "  constexpr basic_string_view(const Char* s, size_t n) noexcept : data_(s), size_(n) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !core::is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(core::narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = core::length(s);\n"
+        "  }\n"
+        "  int compare(const basic_string_view& other) const { return compare_helper(); }\n"
+        "  void swap(basic_string_view& other) { member_swap_helper(); }\n"
+        "};\n"
+        "template <typename Char>\n"
+        "void swap(basic_string_view<Char>& a, basic_string_view<Char>& b) {\n"
+        "  free_swap_helper();\n"
+        "}\n";
+
+    const char *no_export =
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "namespace core {\n"
+        "constexpr auto is_constant_evaluated(bool v = false) noexcept -> bool { return v; }\n"
+        "}\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        " public:\n"
+        "  using value_type = Char;\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "  constexpr basic_string_view(const Char* s, size_t n) noexcept : data_(s), size_(n) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !core::is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(core::narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = core::length(s);\n"
+        "  }\n"
+        "  int compare(const basic_string_view& other) const { return compare_helper(); }\n"
+        "  void swap(basic_string_view& other) { member_swap_helper(); }\n"
+        "};\n"
+        "template <typename Char>\n"
+        "void swap(basic_string_view<Char>& a, basic_string_view<Char>& b) {\n"
+        "  free_swap_helper();\n"
+        "}\n";
+
+    const char *cases[2] = {with_export, no_export};
+    for (int c = 0; c < 2; c++) {
+        CBMFileResult *r = extract(cases[c], CBM_LANG_CPP, "t", "view.h");
+        ASSERT_NOT_NULL(r);
+        ASSERT_TRUE(has_def(r, "Class", "basic_string_view"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view"));
+        ASSERT_FALSE(has_def(r, "Function", "basic_string_view"));
+        ASSERT_TRUE(has_def(r, "Method", "basic_string_view"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.basic_string_view"));
+        ASSERT_TRUE(has_def(r, "Method", "compare"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.compare"));
+        ASSERT_FALSE(has_def(r, "Function", "compare"));
+        ASSERT_TRUE(has_def(r, "Method", "swap"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.swap"));
+        ASSERT_TRUE(has_def(r, "Function", "swap"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.swap"));
+
+        bool member_swap_call_ok = false;
+        bool free_swap_call_ok = false;
+        bool free_swap_moved_into_class = false;
+        for (int i = 0; i < r->calls.count; i++) {
+            const CBMCall *call = &r->calls.items[i];
+            if (!call->callee_name || !call->enclosing_func_qn) {
+                continue;
+            }
+            if (strcmp(call->callee_name, "member_swap_helper") == 0 &&
+                strcmp(call->enclosing_func_qn, "t.view.basic_string_view.swap") == 0) {
+                member_swap_call_ok = true;
+            }
+            if (strcmp(call->callee_name, "free_swap_helper") == 0) {
+                if (strcmp(call->enclosing_func_qn, "t.view.swap") == 0) {
+                    free_swap_call_ok = true;
+                } else if (strcmp(call->enclosing_func_qn, "t.view.basic_string_view.swap") == 0) {
+                    free_swap_moved_into_class = true;
+                }
+            }
+        }
+        ASSERT_TRUE(member_swap_call_ok);
+        ASSERT_TRUE(free_swap_call_ok);
+        ASSERT_FALSE(free_swap_moved_into_class);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* #1989: build-system export macros (UE "<MOD>_API", CMake generate_export_header
  * "<lib>_EXPORT") are empty on the real compile line but opaque to tree-sitter,
  * so `class MOD_API Foo` misparses. The preprocessed second pass predefines the
  * conventional export-macro-shaped identifiers found in the file as empty, and
  * the recovery loop adopts the corrected type defs (superseding the raw
  * misparse artifacts). */
+
 TEST(extract_cpp_export_macro_class_recovery_issue1989) {
     CBMFileResult *r = extract("#pragma once\n"
                                "UCLASS()\n"
@@ -23760,6 +23966,9 @@ SUITE(extraction) {
 
     /* Config/Markup */
     RUN_TEST(html_elements);
+    RUN_TEST(sql_procedure_issue3403);
+    RUN_TEST(sql_procedure_or_replace_issue3403);
+    RUN_TEST(sql_procedure_call_scope_issue3403);
     RUN_TEST(sql_function);
     RUN_TEST(sql_ddl_node_labels);
     RUN_TEST(sql_view_lineage_usages);
@@ -24003,6 +24212,7 @@ SUITE(extraction) {
     RUN_TEST(extract_c_misnested_raw_struct_replaced_by_flat_copy);
     RUN_TEST(extract_cpp_preprocessed_rescue_skips_raw_def_on_same_line);
     RUN_TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken);
+    RUN_TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498);
     RUN_TEST(extract_cpp_export_macro_class_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_struct_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_enum_recovery_issue1989);

@@ -105,7 +105,7 @@ static const char *cr_itoa(int v) {
 
 static const char *cr_cache_dir(void) {
     const char *dir = cbm_resolve_cache_dir();
-    return dir ? dir : cbm_tmpdir();
+    return dir ? dir : cbm_shared_tmpdir();
 }
 
 static bool cr_db_path(const char *project, char *buf, size_t bufsz) {

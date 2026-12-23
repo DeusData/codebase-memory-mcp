@@ -2342,7 +2342,33 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      every name gets the type, however long the list (extract_defs.c). An
  *      index built before holds the old targets and types for its unchanged
  *      files, so it rebuilds once on upgrade.
- *  40: TypeScript and TSX: both parsers are regenerated from the shared
+ *  40: gRPC: a client call's Route is keyed by the service its generated
+ *      client names, without the project and package path in front of it, so
+ *      it equals the Route the .proto declares (pass_parallel.c). An index
+ *      built before holds the old keys for its unchanged files, so it
+ *      rebuilds once on upgrade.
+ *  41: Rust: a call through a field typed by a wrapper (`Arc<T>`, `Box<T>`,
+ *      `&T`) binds the method of the inner type, read through the declaring
+ *      imports; a type the module declares shadows a prelude name, and
+ *      RefCell and Cell do not dereference (extract_defs.c, rust_lsp.c,
+ *      pass_lsp_cross.c). SQL: CREATE PROCEDURE is a Function definition and
+ *      the scope of the calls in its body (extract_defs.c). An index built
+ *      before holds the old targets and definitions for its unchanged files,
+ *      so it rebuilds once on upgrade.
+ *  42: C++: a class whose body holds a macro between #if and #endif keeps
+ *      its class and method definitions instead of free functions (cbm.c). A
+ *      method defined outside the folder of the header that declares its
+ *      class is found through the class the caller knows, decided once over
+ *      the whole project (c_lsp.c, pass_lsp_cross.c). An index built before
+ *      holds the old definitions and targets for its unchanged files, so it
+ *      rebuilds once on upgrade.
+ *  43: A call whose first answer names the caller itself reaches another
+ *      target only through an import, a path, the scope rules or the
+ *      receiver's type, never by its bare name, with one worker as with many
+ *      (pass_calls.c, pass_parallel.c, registry.c). An index built before
+ *      holds the old targets for its unchanged files, so it rebuilds once on
+ *      upgrade.
+ *  44: TypeScript and TSX: both parsers are regenerated from the shared
  *      grammar source with three rules: a tagged template with type
  *      arguments (db<Row[]>`...`) is a call of its tag; a call whose type
  *      argument is `typeof import(...)` stays a call
@@ -2351,14 +2377,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (typescript/parser.c, tsx/parser.c). An index built before holds
  *      these files as partial parses that miss the call at the error, so
  *      it rebuilds once on upgrade.
- *  41: JSON, Rust and C++: json is upstream's newer parser, where an
+ *  45: JSON, Rust and C++: json is upstream's newer parser, where an
  *      exponent may carry a plus sign (3.4e+38); rust accepts an attribute
  *      before any tuple element ((a, #[cfg(x)] b)); cpp accepts the explicit
  *      instantiation of a class template (template struct Bar<&f>;)
  *      (json/parser.c, rust/parser.c, cpp/parser.c). An index built before
  *      holds these files as partial parses that miss what the error took,
  *      so it rebuilds once on upgrade.
- *  42: CSS and PowerShell: css accepts a named container query
+ *  46: CSS and PowerShell: css accepts a named container query
  *      (@container sidebar (max-width: 760px)) and Tailwind's
  *      @custom-variant dark (&:is(.dark *)); (css/parser.c, css/scanner.c);
  *      powershell is upstream's v0.26.6 (bare -- and - native arguments,
@@ -2367,7 +2393,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      holds these files as partial parses that miss what the error took,
  *      so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 42 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 46 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

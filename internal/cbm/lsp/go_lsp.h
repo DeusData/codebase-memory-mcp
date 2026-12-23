@@ -153,6 +153,11 @@ typedef struct {
      * generic free function's parameter list, a const parameter as "?" and
      * lifetimes not listed. NULL otherwise. */
     const char *type_params;
+    /* C++/CUDA out-of-line method (#3476): declaring header class QN when this
+     * Method lives in a different module from the uniquely-named class that
+     * declares it and no other module defines this method name on that class.
+     * Decided once project-wide by cbm_c_resolve_out_of_line_methods(). */
+    const char *cpp_decl_owner_qn;
 } CBMLSPDef;
 
 // Parse source, build registry from defs + stdlib, run LSP.

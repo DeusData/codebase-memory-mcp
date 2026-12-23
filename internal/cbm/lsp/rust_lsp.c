@@ -60,6 +60,7 @@ static const CBMRegisteredFunc *rust_lookup_method_in_trait(RustLSPContext *ctx,
 static char *rust_node_text(RustLSPContext *ctx, TSNode node);
 static const char *convert_path_to_qn(CBMArena *arena, const char *path);
 static bool rust_type_derefs_to_first_arg(const char *type_qn);
+static bool rust_type_wraps_first_arg(const char *type_qn);
 static const char *rust_lookup_type_param_bound(RustLSPContext *ctx, const char *name);
 static void rust_collect_bounds_from_text(RustLSPContext *ctx, const char *text);
 static void rust_record_type_param_bound(RustLSPContext *ctx, const char *param_name,
@@ -753,6 +754,13 @@ static const char *rust_resolve_path_expr(RustLSPContext *ctx, const char *path)
             return strncmp(full, "super::", 7) == 0 ? rust_resolve_path_expr(ctx, full)
                                                     : convert_path_to_qn(ctx->arena, full);
         }
+        /* A type the module declares shadows the prelude (`pub struct Box`). */
+        const char *local = ctx->registry && ctx->module_qn
+                                ? cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, path)
+                                : NULL;
+        if (local && cbm_registry_lookup_type(ctx->registry, local)) {
+            return local;
+        }
         /* Prelude name (e.g. `String`, `Vec`)? */
         const char *prelude = rust_lookup_prelude(path);
         if (prelude) {
@@ -779,6 +787,15 @@ static const char *rust_resolve_path_expr(RustLSPContext *ctx, const char *path)
         return cbm_arena_sprintf(ctx->arena, "%s.%s", full_dotted, tail_dotted);
     }
 
+    /* A type the module declares shadows a prelude head (`Box::new` of the
+     * project's own Box). */
+    const char *local_head = ctx->registry && ctx->module_qn
+                                 ? cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, head)
+                                 : NULL;
+    if (local_head && cbm_registry_lookup_type(ctx->registry, local_head)) {
+        return cbm_arena_sprintf(ctx->arena, "%s.%s", local_head,
+                                 convert_path_to_qn(ctx->arena, tail));
+    }
     /* Prelude head: `String::from` → `alloc.string.String.from`. */
     const char *prelude = rust_lookup_prelude(head);
     if (prelude) {
@@ -1884,7 +1901,8 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
                                 /* Smart-pointer wrap: capture first arg
                                  * type into a TEMPLATE so Deref can peel. */
                                 if (strcmp(short_name, "new") == 0 &&
-                                    rust_type_derefs_to_first_arg(head) &&
+                                    (rust_type_derefs_to_first_arg(head) ||
+                                     rust_type_wraps_first_arg(head)) &&
                                     !ts_node_is_null(args_node)) {
                                     uint32_t anc = ts_node_named_child_count(args_node);
                                     if (anc > 0) {
@@ -1919,6 +1937,14 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
                     /* Template Vec<T> method handling */
                     if (base && base->kind == CBM_TYPE_TEMPLATE) {
                         const char *tname = base->data.template_type.template_name;
+                        /* RefCell: borrow()/borrow_mut() hand out the inner
+                         * value (Ref<T>/RefMut<T> dereference to T); RefCell
+                         * itself does not dereference. */
+                        if (rust_type_wraps_first_arg(tname) &&
+                            (strcmp(mname, "borrow") == 0 || strcmp(mname, "borrow_mut") == 0) &&
+                            base->data.template_type.arg_count > 0) {
+                            return base->data.template_type.template_args[0];
+                        }
                         /* Iterator-producing methods on Vec/&[T]/Option/Result/HashMap. */
                         if (strstr(tname, "Vec") || strstr(tname, "VecDeque") ||
                             strstr(tname, "HashSet") || strstr(tname, "BTreeSet")) {
@@ -2595,10 +2621,6 @@ static bool rust_type_derefs_to_first_arg(const char *type_qn) {
                                       "std.rc.Rc",
                                       "alloc.sync.Arc",
                                       "std.sync.Arc",
-                                      "core.cell.RefCell",
-                                      "std.cell.RefCell",
-                                      "core.cell.Cell",
-                                      "std.cell.Cell",
                                       "std.sync.MutexGuard",
                                       "std.sync.RwLockReadGuard",
                                       "std.sync.RwLockWriteGuard",
@@ -2607,6 +2629,19 @@ static bool rust_type_derefs_to_first_arg(const char *type_qn) {
     for (const char **p = derefable; *p; p++) {
         if (strcmp(*p, type_qn) == 0)
             return true;
+    }
+    return false;
+}
+
+/* RefCell<T> holds its first type argument without dereferencing to it:
+ * `RefCell::new(x)` still types as RefCell<typeof x>, so `.borrow()` can hand
+ * out the inner type through its return type. */
+static bool rust_type_wraps_first_arg(const char *type_qn) {
+    static const char *wrappers[] = {"core.cell.RefCell", "std.cell.RefCell", NULL};
+    for (const char **p = wrappers; type_qn && *p; p++) {
+        if (strcmp(*p, type_qn) == 0) {
+            return true;
+        }
     }
     return false;
 }
