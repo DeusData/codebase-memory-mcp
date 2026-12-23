@@ -6295,7 +6295,7 @@ static CppBareMethodObservation observe_cpp_bare_methods(const char *repo_dir,
         return obs;
     }
     obs.store_opened = true;
-    const char *proj = cbm_project_name_from_path(repo_dir);
+    char *proj = cbm_project_name_from_path(repo_dir);
     obs.done_calls_free = store_has_call_edge(st, proj, "Done", "free");
     obs.done_calls_ns_fn = store_has_call_edge(st, proj, "Done", "ns_fn");
     obs.done_multi_calls_free = store_has_call_edge(st, proj, "DoneMulti", "multi_free");
@@ -6307,6 +6307,7 @@ static CppBareMethodObservation observe_cpp_bare_methods(const char *repo_dir,
     obs.derived_calls_base = store_has_call_edge(st, proj, "Run", "base_helper");
     obs.derived_calls_free = store_has_call_edge(st, proj, "Run", "free");
     obs.free_func_calls_free = store_has_call_edge(st, proj, "free_func", "free");
+    free(proj);
     cbm_store_close(st);
     return obs;
 }
