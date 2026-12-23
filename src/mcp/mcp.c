@@ -23322,17 +23322,19 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     bool changed_path_oom = false;
     bool changed_path_malformed = false;
 
+    /* Committed tree-to-tree diff only: worktree changes vs the index are
+     * collected immediately below via `git --no-optional-locks status`, which
+     * avoids `git diff --` calling refresh_index_quietly() and rewriting
+     * `.git/index` on stat-dirty files (#3466). */
     char diff_cmd[CBM_SZ_2K];
 #ifdef _WIN32
     snprintf(diff_cmd, sizeof(diff_cmd),
-             "git -c core.quotePath=false -C \"%s\" diff --name-only -z \"%s\" \"%s\" -- 2>NUL "
-             "&& git -c core.quotePath=false -C \"%s\" diff --name-only -z -- 2>NUL",
-             root_path, merge_base, head_oid, root_path);
+             "git -c core.quotePath=false -C \"%s\" diff --name-only -z \"%s\" \"%s\" -- 2>NUL",
+             root_path, merge_base, head_oid);
 #else
     snprintf(diff_cmd, sizeof(diff_cmd),
-             "git -c core.quotePath=false -C '%s' diff --name-only -z '%s' '%s' -- 2>/dev/null "
-             "&& git -c core.quotePath=false -C '%s' diff --name-only -z -- 2>/dev/null",
-             root_path, merge_base, head_oid, root_path);
+             "git -c core.quotePath=false -C '%s' diff --name-only -z '%s' '%s' -- 2>/dev/null",
+             root_path, merge_base, head_oid);
 #endif
     char diff_output_path[CBM_SZ_2K] = {0};
     cbm_proc_result_t diff_result = {0};
@@ -23588,13 +23590,17 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     if (!seed_rows.failed && (want_symbols || seed_req.list)) {
         char hunk_cmd[CBM_SZ_2K];
         int hunk_len;
+        /* Disable autoRefreshIndex on the worktree hunk diff so git compares
+         * file content without rewriting `.git/index` when stat metadata is
+         * stale (#3466). */
 #ifdef _WIN32
         hunk_len =
             snprintf(hunk_cmd, sizeof(hunk_cmd),
                      "git -C \"%s\" " CBM_TEST_IMPACT_GIT_PINS
                      " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " \"%s\" \"%s\" -- 2>NUL && "
                      "git -C \"%s\" " CBM_TEST_IMPACT_GIT_PINS
-                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " -- 2>NUL",
+                     " -c diff.autoRefreshIndex=false diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS
+                     " -- 2>NUL",
                      root_path, merge_base, head_oid, root_path);
 #else
         hunk_len =
@@ -23602,7 +23608,8 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
                      "git -C '%s' " CBM_TEST_IMPACT_GIT_PINS
                      " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " '%s' '%s' -- 2>/dev/null && "
                      "git -C '%s' " CBM_TEST_IMPACT_GIT_PINS
-                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " -- 2>/dev/null",
+                     " -c diff.autoRefreshIndex=false diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS
+                     " -- 2>/dev/null",
                      root_path, merge_base, head_oid, root_path);
 #endif
         /* A root path long enough to truncate the command would run a cut-off
