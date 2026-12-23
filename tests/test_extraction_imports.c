@@ -1363,6 +1363,25 @@ TEST(es_reexport_names_and_star_survive_compaction) {
     PASS();
 }
 
+/* `export * as ns from './m'` exports one name, `ns` (its `*` sits inside a
+ * namespace_export node, not beside the source): one row naming it, of its
+ * own kind, binding no local name. */
+TEST(es_reexport_namespace_is_one_named_row) {
+    CBMFileResult *r =
+        do_extract("export * as ns from './m.js';\n", CBM_LANG_TYPESCRIPT, "barrel.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMImport *ns = imp_by_local(r, "ns");
+    ASSERT_NOT_NULL(ns);
+    ASSERT_STR_EQ(ns->module_path, "./m.js");
+    ASSERT_EQ(ns->reexport, CBM_REEXPORT_NAMESPACE);
+    ASSERT_TRUE(ns->local_name_synthesized);
+    ASSERT_NULL(ns->member);
+    ASSERT_NULL(imp_by_local(r, "*"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* #1128: a JS/TS import whose statement binds no local name keeps the path's
  * last segment as local_name (the import map still keys on it) but says so, so
  * the same-module bound-receiver guard does not read `require('node:stream')`
@@ -1565,6 +1584,7 @@ SUITE(extraction_imports) {
     /* ES named-import member (call resolution spells calls through it) */
     RUN_TEST(es_named_import_member_survives_compaction);
     RUN_TEST(es_reexport_names_and_star_survive_compaction);
+    RUN_TEST(es_reexport_namespace_is_one_named_row);
 
     /* #1128 binding facts for the same-module bound-receiver guard */
     RUN_TEST(js_import_local_name_synthesized);

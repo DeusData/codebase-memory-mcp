@@ -742,6 +742,41 @@ TEST(ei_typescript_alias_import_spelling_index_targets_index_module) {
     PASS();
 }
 
+/* `export * as ns from './m'` keeps the module dependency: one IMPORTS edge
+ * from the barrel, named `ns`, of the namespace kind (no name of m is walked
+ * through it). */
+TEST(ei_typescript_namespace_reexport_keeps_imports_edge) {
+    static const EILangFile f[] = {
+        {"src/m.ts", "export function one(): number {\n"
+                     "  return 1;\n"
+                     "}\n"},
+        {"src/barrel.ts", "export * as ns from './m';\n"},
+    };
+
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+
+    int64_t barrel_id = ei_node_id_for_file_label(store, lp.project, "src/barrel.ts", "File");
+    ASSERT_GT(barrel_id, 0);
+
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_source_type(store, barrel_id, "IMPORTS", &edges, &edge_count),
+              CBM_STORE_OK);
+    int named = 0;
+    for (int i = 0; i < edge_count; i++) {
+        const char *props = edges[i].properties_json ? edges[i].properties_json : "";
+        bool ns = strstr(props, "\"local_name\":\"ns\"") != NULL;
+        named += ns && strstr(props, "\"reexport\":\"namespace\"") ? 1 : 0;
+    }
+    cbm_store_free_edges(edges, edge_count);
+    ei_cleanup(&lp, store);
+
+    ASSERT_EQ(named, 1);
+    PASS();
+}
+
 /* An import that spells the module extension of a dotted name gets that
  * file, not the shorter file beside it: ~/tokens.css.ts is tokens.css.ts
  * (never tokens.css), and ~/worker.task.mjs.ts is worker.task.mjs.ts (never
@@ -3741,6 +3776,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_typescript_dotted_relative_import_targets_source_module_issue1682);
     RUN_TEST(ei_typescript_dotted_alias_import_targets_source_module);
     RUN_TEST(ei_typescript_alias_import_spelling_index_targets_index_module);
+    RUN_TEST(ei_typescript_namespace_reexport_keeps_imports_edge);
     RUN_TEST(ei_typescript_alias_import_non_js_file_targets_its_module);
     RUN_TEST(ei_typescript_alias_import_spelled_ext_on_dotted_name);
 #ifndef _WIN32

@@ -1978,6 +1978,22 @@ static void process_es_export_statement(CBMExtractCtx *ctx, TSNode node) {
             cbm_imports_push(&ctx->result->imports, a, imp);
             return;
         }
+        if (strcmp(kind, "namespace_export") == 0) {
+            /* `export * as ns from './m'` (the `*` sits inside this node):
+             * one name, `ns`, so the module dependency stays and no name of
+             * the module is re-exported. `ns` may be a string name. */
+            TSNode name = ts_node_named_child(child, 0);
+            const char *ns =
+                ts_node_is_null(name) ? NULL : strip_quotes(a, cbm_node_text(a, name, ctx->source));
+            if (ns && ns[0]) {
+                CBMImport imp = {.local_name = ns,
+                                 .module_path = path,
+                                 .local_name_synthesized = true,
+                                 .reexport = CBM_REEXPORT_NAMESPACE};
+                cbm_imports_push(&ctx->result->imports, a, imp);
+            }
+            return;
+        }
     }
 }
 

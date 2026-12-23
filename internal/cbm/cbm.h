@@ -673,6 +673,9 @@ typedef enum {
     CBM_REEXPORT_NONE = 0,
     CBM_REEXPORT_NAMED,
     CBM_REEXPORT_STAR,
+    /* `export * as ns from './m'`: exports the one name `ns` (the module
+     * object), so a barrel walk never follows it for other names. */
+    CBM_REEXPORT_NAMESPACE,
 } CBMReexportKind;
 
 typedef struct {

@@ -1956,6 +1956,9 @@ static int create_imports_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *re
                 } else if (imp->reexport == CBM_REEXPORT_STAR) {
                     snprintf(imp_props, sizeof(imp_props),
                              "{\"local_name\":\"%s\",\"reexport\":\"star\"}", esc_ln);
+                } else if (imp->reexport == CBM_REEXPORT_NAMESPACE) {
+                    snprintf(imp_props, sizeof(imp_props),
+                             "{\"local_name\":\"%s\",\"reexport\":\"namespace\"}", esc_ln);
                 } else {
                     snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"}", esc_ln);
                 }
