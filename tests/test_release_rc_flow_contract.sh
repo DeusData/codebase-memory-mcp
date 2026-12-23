@@ -193,6 +193,8 @@ step_names = set()
 for path in workflows.glob("*.yml"):
     step_names.update(m.strip().strip("'\"") for m in re.findall(r"^\s+- name: (.+)$", path.read_text(), re.M))
 GITHUB_GENERATED = {"Set up job"}  # created by the runner, never written in YAML
+if any(re.search(r"^    container:", path.read_text(), re.M) for path in workflows.glob("*.yml")):
+    GITHUB_GENERATED.add("Initialize containers")  # only a job with `container:` gets it
 for name in sorted((decide.INFRA_STEPS | decide.GATE_STEPS) - GITHUB_GENERATED):
     if name not in step_names:
         failures.append(f"retry policy names step '{name}', which no workflow defines")
