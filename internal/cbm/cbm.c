@@ -383,7 +383,8 @@ static bool cbm_js_name_is_junk(const char *name) {
      * identifiers — all real definitions. What remains ({…} patterns, numeric
      * literals, parenthesised types, `...rest`) is a token, not a name. */
     bool member_key_start = c == '[' || c == '"' || c == '\'' || c == '\\';
-    return !identifier_start && !member_key_start;
+    /* #3446: the one synthesized name, of an anonymous `module.exports` function. */
+    return !identifier_start && !member_key_start && strcmp(name, CBM_CJS_EXPORTS_NAME) != 0;
 }
 
 void cbm_defs_push(CBMDefArray *arr, CBMArena *a, CBMDefinition def) {
@@ -399,6 +400,36 @@ void cbm_defs_push(CBMDefArray *arr, CBMArena *a, CBMDefinition def) {
 void cbm_calls_push(CBMCallArray *arr, CBMArena *a, CBMCall call) {
     GROW_ARRAY(arr, a);
     arr->items[arr->count++] = call;
+}
+
+void cbm_vb_call_receiver_push(CBMVbCallReceiverArray *arr, CBMArena *a, uint32_t call_index,
+                               const char *receiver_type) {
+    if (!receiver_type) {
+        return;
+    }
+    GROW_ARRAY(arr, a);
+    arr->items[arr->count++] = (CBMVbCallReceiver){call_index, receiver_type};
+}
+
+const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_index) {
+    if (!result || call_index < 0) {
+        return NULL;
+    }
+    int lo = 0;
+    int hi = result->vb_call_receivers.count - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        uint32_t have = result->vb_call_receivers.items[mid].call_index;
+        if (have == (uint32_t)call_index) {
+            return result->vb_call_receivers.items[mid].receiver_type;
+        }
+        if (have < (uint32_t)call_index) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return NULL;
 }
 
 void cbm_imports_push(CBMImportArray *arr, CBMArena *a, CBMImport imp) {
@@ -4387,7 +4418,8 @@ static CBMFileResult *extract_file_ex_body(
                 if (rl >= 5 && strcmp(rel_path + rl - 5, ".d.ts") == 0)
                     dts_mode = true;
             }
-            cbm_run_ts_lsp(a, result, source, source_len, root, js_mode, jsx_mode, dts_mode);
+            cbm_run_ts_lsp(a, result, source, source_len, root, js_mode, jsx_mode, dts_mode,
+                           cbm_fqn_symbol_scope(a, project, rel_path));
         }
         if (language == CBM_LANG_CSHARP) {
             cbm_run_cs_lsp(a, result, source, source_len, root);
@@ -5106,6 +5138,67 @@ void cbm_work_arena_give(CBMArena *from) {
  * 512 KB blocks were never read or written on the Go corpus (waste sanitizer,
  * 2026-09-17). If the block cannot be allocated, the stack's allocation fails
  * and it stops growing, exactly as on any later out-of-memory. */
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Definitions named in this NULL-terminated list leave extraction marked
+ * CBM_PROP_TYPED_ONLY, in any language: the mark an extractor sets on a
+ * definition only typed rules reach, without that extractor. An entry without a
+ * '.' names a short name; one with a '.' names the end of a qualified name at a
+ * '.' boundary ("Base.run" marks that one method, not every `run`). Set before
+ * an index runs and read-only while it does (workers read it). NULL: none. */
+static const char *const *g_test_typed_only_names = NULL;
+
+void cbm_extract_test_mark_typed_only(const char *const *names) {
+    g_test_typed_only_names = names;
+}
+
+static bool test_typed_only_named(const char *name, const char *qn) {
+    for (const char *const *n = g_test_typed_only_names; name && n && *n; n++) {
+        if (!strchr(*n, '.')) {
+            if (strcmp(*n, name) == 0) {
+                return true;
+            }
+            continue;
+        }
+        size_t ql = qn ? strlen(qn) : 0;
+        size_t el = strlen(*n);
+        if (ql >= el && strcmp(qn + ql - el, *n) == 0 && (ql == el || qn[ql - el - 1] == '.')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Append the mark to each named definition's extra_props (copied into the
+ * result's arena; the list stays NULL-terminated). */
+static void test_mark_typed_only(CBMFileResult *result) {
+    if (!result || !g_test_typed_only_names) {
+        return;
+    }
+    for (int i = 0; i < result->defs.count; i++) {
+        CBMDefinition *d = &result->defs.items[i];
+        if (!test_typed_only_named(d->name, d->qualified_name)) {
+            continue;
+        }
+        int n = 0;
+        while (d->extra_props && d->extra_props[n]) {
+            n++;
+        }
+        const char **kv =
+            (const char **)cbm_arena_alloc(&result->arena, (size_t)(n + 3) * sizeof(char *));
+        if (!kv) {
+            continue;
+        }
+        for (int k = 0; k < n; k++) {
+            kv[k] = d->extra_props[k];
+        }
+        kv[n] = CBM_PROP_TYPED_ONLY;
+        kv[n + 1] = CBM_TYPED_ONLY_TRUE;
+        kv[n + 2] = NULL;
+        d->extra_props = kv;
+    }
+}
+#endif
+
 CBMFileResult *cbm_extract_file_ex(const char *source, int source_len, CBMLanguage language,
                                    const char *project, const char *rel_path,
                                    int64_t timeout_micros, const char **extra_defines,
@@ -5183,6 +5276,9 @@ CBMFileResult *cbm_extract_file_ex_with_tests(
         cbm_arena_destroy(&scratch);
     }
     cbm_test_declarations_degrade(result);
+#ifdef CBM_ENABLE_TEST_SEAMS
+    test_mark_typed_only(result);
+#endif
     return result;
 }
 

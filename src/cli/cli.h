@@ -358,6 +358,11 @@ int cbm_install_editor_mcp_with_previous_for_testing(const char *binary_path,
 int cbm_upsert_junie_mcp_with_previous_for_testing(const char *binary_path,
                                                    const char *previous_binary_path,
                                                    const char *config_path);
+int cbm_upsert_opencode_mcp_with_previous_for_testing(const char *binary_path,
+                                                      const char *previous_binary_path,
+                                                      const char *config_path);
+int cbm_upsert_opencode_mcp_top_level_only_for_testing(const char *binary_path,
+                                                       const char *config_path);
 #endif
 
 /* ── Agent MCP config upsert (per agent) ──────────────────────── */

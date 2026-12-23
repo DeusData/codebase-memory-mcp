@@ -499,6 +499,9 @@ static bool push_scope(WalkState *state, uint8_t kind, uint32_t depth, const cha
     f->prev_dart_in_member_body = state->dart_in_member_body;
     f->prev_loop_depth = state->loop_depth;
     f->prev_branch_depth = state->branch_depth;
+    f->prev_vb6_with_other = state->vb6_with_other;
+    f->prev_vb6_with_outer = state->vb6_with_outer;
+    f->prev_vb6_with_value_end = state->vb6_with_value_end;
     switch (kind) {
     case SCOPE_FUNC:
         state->enclosing_func_qn = qn;
@@ -640,6 +643,9 @@ static void pop_expired_scopes(WalkState *state, uint32_t cur_depth) {
         state->dart_in_member_body = f->prev_dart_in_member_body;
         state->loop_depth = f->prev_loop_depth;
         state->branch_depth = f->prev_branch_depth;
+        state->vb6_with_other = f->prev_vb6_with_other;
+        state->vb6_with_outer = f->prev_vb6_with_outer;
+        state->vb6_with_value_end = f->prev_vb6_with_value_end;
         py_param_unwind_to(state, f->prev_py_param_stack_count);
     }
 }
@@ -1259,6 +1265,19 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
         }
     }
 
+    /* F#: a member_defn's scope is the Method the member pass emits (Type.Name). */
+    if (ctx->language == CBM_LANG_FSHARP && strcmp(ts_node_type(node), "member_defn") == 0) {
+        TSNode id = cbm_fsharp_member_name(node, ctx->source);
+        char *mname = ts_node_is_null(id) ? NULL : cbm_node_text(ctx->arena, id, ctx->source);
+        char *tname = cbm_fsharp_member_type_name(ctx->arena, node, ctx->source);
+        if (mname && mname[0] && tname && tname[0]) {
+            const char *type_qn = cbm_fqn_compute_source_lang(ctx->arena, ctx->project,
+                                                              ctx->rel_path, tname, ctx->language);
+            return cbm_arena_sprintf(ctx->arena, "%s.%s", type_qn, mname);
+        }
+        return NULL;
+    }
+
     /* Dart: function_signature / method_signature have no `name` field; the name
      * is an `identifier` child (method_signature wraps a function_signature). The
      * shared resolver doesn't cover them, so resolve here for call-scope so an
@@ -1347,15 +1366,17 @@ static const char *compute_func_qn(CBMExtractCtx *ctx, TSNode node, const CBMLan
     /* C++/CUDA out-of-line method `void Foo::bar() {...}`: the def extractor
      * records this as Method "proj.file.Foo.bar". The call-scope QN must match
      * (be class-qualified) so an in-body call sources to the method, not a bare
-     * "proj.file.bar" that no node carries (#554/#621). The out-of-line def is at
-     * file scope, so enclosing_class_qn is NULL — derive the class from the
-     * qualified declarator instead. */
+     * "proj.file.bar" that no node carries (#554/#621). The class path comes from
+     * the qualified declarator, under the enclosing namespace when the definition
+     * sits in a namespace block. */
     if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
         strcmp(ts_node_type(node), "function_definition") == 0) {
         char *scope_name = cbm_cpp_out_of_line_parent_class(ctx->arena, node, ctx->source);
         if (scope_name && scope_name[0]) {
             const char *class_qn =
-                cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, scope_name);
+                state->enclosing_class_qn
+                    ? cbm_arena_sprintf(ctx->arena, "%s.%s", state->enclosing_class_qn, scope_name)
+                    : cbm_fqn_compute(ctx->arena, ctx->project, ctx->rel_path, scope_name);
             return cbm_arena_sprintf(ctx->arena, "%s.%s", class_qn, name);
         }
     }
@@ -1490,6 +1511,9 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
         name_node = ts_node_child_by_field_name(node, TS_FIELD("type"));
     }
     if (ts_node_is_null(name_node)) {
+        name_node = cbm_ocaml_module_binding_name(ctx->language, node);
+    }
+    if (ts_node_is_null(name_node)) {
         return NULL;
     }
 
@@ -1509,6 +1533,19 @@ static const char *compute_class_qn(CBMExtractCtx *ctx, TSNode node, const WalkS
         }
         if (lt) {
             *lt = '\0';
+        }
+    }
+
+    /* C#: a generic type's QN carries its arity (X`1), as the def walk names
+     * it (extract_defs.c emit_class_def); the two must agree or the type's
+     * calls source to no node. */
+    if (ctx->language == CBM_LANG_CSHARP) {
+        int arity = cbm_csharp_type_arity(node);
+        if (arity > 0) {
+            name = cbm_arena_sprintf(ctx->arena, "%s`%d", name, arity);
+            if (!name) {
+                return NULL;
+            }
         }
     }
 
@@ -2886,6 +2923,33 @@ static bool lexical_boundary_kind(TSNode node, CBMLexicalScopeKind *out_kind) {
     return false;
 }
 
+/* VB6 `With obj ... End With`: a frame that records whether obj is another
+ * object than Me, for the `.Member` calls inside (cbm_walk_vb6_with_member).
+ * The frame starts at the with_statement, whose `value` (obj) is walked
+ * inside it: a `.x` there belongs to the With around this one, so the frame
+ * keeps that one's answer as well, until obj's last byte. */
+static void vb6_enter_with(CBMExtractCtx *ctx, TSNode node, WalkState *state, uint32_t depth) {
+    if (ctx->language != CBM_LANG_VB6 || strcmp(ts_node_type(node), "with_statement") != 0) {
+        return;
+    }
+    bool outer = state->vb6_with_other;
+    if (!push_scope(state, SCOPE_VB6_WITH, depth, NULL)) {
+        return;
+    }
+    TSNode value = ts_node_child_by_field_name(node, TS_FIELD("value"));
+    char *obj = ts_node_is_null(value) ? NULL : cbm_node_text(ctx->arena, value, ctx->source);
+    state->vb6_with_outer = outer;
+    state->vb6_with_other = obj && obj[0] && strcasecmp(obj, "Me") != 0;
+    state->vb6_with_value_end = ts_node_is_null(value) ? 0 : ts_node_end_byte(value);
+}
+
+bool cbm_walk_vb6_with_member(const WalkState *state, uint32_t position) {
+    if (!state) {
+        return false;
+    }
+    return position < state->vb6_with_value_end ? state->vb6_with_outer : state->vb6_with_other;
+}
+
 static bool node_already_has_lexical_scope(const WalkState *state, TSNode node) {
     uint32_t start = ts_node_start_byte(node);
     uint32_t end = ts_node_end_byte(node);
@@ -2901,7 +2965,10 @@ static bool node_already_has_lexical_scope(const WalkState *state, TSNode node) 
 
 static void push_lexical_boundary(TSNode node, WalkState *state, uint32_t depth) {
     CBMLexicalScopeKind kind;
-    if (!node_already_has_lexical_scope(state, node) && lexical_boundary_kind(node, &kind)) {
+    /* VB6: a local (`Dim`, `Static`, `Const`) holds for the whole procedure,
+     * so a block (a With, For, Do, Select Case or If body) opens no scope. */
+    if (!node_already_has_lexical_scope(state, node) && lexical_boundary_kind(node, &kind) &&
+        !(state->language == CBM_LANG_VB6 && kind == CBM_LEXICAL_SCOPE_BLOCK)) {
         (void)push_lexical_scope(state, SCOPE_LEXICAL, depth, NULL, node, kind);
     }
 }
@@ -3391,6 +3458,7 @@ static void push_boundary_scopes(CBMExtractCtx *ctx, TSNode node, const CBMLangS
     } else if (spec->branching_node_types && cbm_kind_in_set(node, spec->branching_node_types)) {
         push_scope(state, SCOPE_BRANCH, depth, NULL);
     }
+    vb6_enter_with(ctx, node, state, depth);
 }
 
 /* ST: the body of a FUNCTION_BLOCK or PROGRAM is the code that runs when the
@@ -3454,7 +3522,12 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
     /* Base walk-state tuple (previously established by the first
      * recompute_state call): module scope, nothing else active. */
     state.enclosing_func_qn = ctx->module_qn;
-    state.enclosing_class_qn = NULL;
+    /* VB6 class modules (.cls/.frm/.ctl/.dsr/.pag) ARE a class but have no
+     * class node to open a SCOPE_CLASS, so the file's class QN is the baseline
+     * every frame saves on push and restores on pop (NULL for every other
+     * language and for .bas standard modules). compute_func_qn then qualifies
+     * each procedure as class.name -- the Method QN extract_func_def mints. */
+    state.enclosing_class_qn = cbm_vb6_file_class_qn(ctx);
     state.enclosing_class_node = (TSNode){0};
     state.invocation_kind = CBM_INVOCATION_NONE;
     state.callee_expr = (TSNode){0};

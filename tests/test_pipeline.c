@@ -16,9 +16,11 @@
 #include "pipeline/worker_pool.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/pipeline_internal.h"
+#include "helpers.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/helm_template.h"
 #include "pipeline/artifact.h"
+#include "pipeline/site_bind.h"
 #include "store/store.h"
 #include "semantic/semantic.h"
 #include "git/git_context.h"
@@ -447,6 +449,212 @@ TEST(pipeline_discovery_limit_returns_exact_violation_without_publishing) {
 
     cbm_pipeline_free(pipeline);
     th_cleanup(repo);
+    PASS();
+}
+
+typedef struct {
+    const char *target_db;
+    cbm_pipeline_storage_checkpoint_t fail_at;
+    cbm_index_resource_t failed_resource;
+    cbm_index_storage_sample_t samples[3];
+    bool sample_set[3];
+    int calls[3];
+    int unexpected_paths;
+} pipeline_storage_probe_fake_t;
+
+static bool pipeline_storage_probe_fake(cbm_pipeline_storage_checkpoint_t checkpoint,
+                                        const char *final_db_path, const char *staging_db_path,
+                                        cbm_index_storage_sample_t *sample,
+                                        cbm_index_resource_t *failed_resource, void *context) {
+    (void)staging_db_path;
+    pipeline_storage_probe_fake_t *fake = (pipeline_storage_probe_fake_t *)context;
+    fake->calls[checkpoint]++;
+    if (fake->target_db && (!final_db_path || strcmp(fake->target_db, final_db_path) != 0)) {
+        fake->unexpected_paths++;
+    }
+    *sample = (cbm_index_storage_sample_t){
+        .current_cache_bytes = 0,
+        .free_disk_bytes = UINT64_MAX,
+    };
+    if (fake->sample_set[checkpoint]) {
+        *sample = fake->samples[checkpoint];
+    }
+    if (fake->failed_resource != CBM_INDEX_RESOURCE_NONE && checkpoint == fake->fail_at &&
+        fake->target_db && final_db_path && strcmp(fake->target_db, final_db_path) == 0) {
+        *failed_resource = fake->failed_resource;
+        return false;
+    }
+    return true;
+}
+
+static int pipeline_stage_artifact_count(const char *directory) {
+    cbm_dir_t *dir = cbm_opendir(directory);
+    if (!dir) {
+        return -1;
+    }
+    int count = 0;
+    cbm_dirent_t *entry;
+    while ((entry = cbm_readdir(dir)) != NULL) {
+        if (strstr(entry->name, ".stage.")) {
+            count++;
+        }
+    }
+    cbm_closedir(dir);
+    return count;
+}
+
+TEST(pipeline_disabled_storage_policy_performs_no_probes) {
+    char *repo = th_mktempdir("cbm_pipeline_storage_off");
+    ASSERT_NOT_NULL(repo);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "main.c"), "int main(void) { return 0; }\n"), 0);
+    char db_path[CBM_SZ_4K];
+    (void)snprintf(db_path, sizeof(db_path), "%s/index.db", repo);
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(pipeline);
+    pipeline_storage_probe_fake_t fake = {.target_db = db_path,
+                                          .fail_at = CBM_PIPELINE_STORAGE_PREFLIGHT,
+                                          .failed_resource = CBM_INDEX_RESOURCE_FREE_DISK_BYTES};
+    cbm_pipeline_set_storage_probe_for_testing(pipeline, pipeline_storage_probe_fake, &fake);
+
+    ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+    ASSERT_EQ(fake.calls[CBM_PIPELINE_STORAGE_PREFLIGHT], 0);
+    ASSERT_EQ(fake.calls[CBM_PIPELINE_STORAGE_GROWTH], 0);
+    ASSERT_EQ(fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH], 0);
+    cbm_pipeline_free(pipeline);
+    th_cleanup(repo);
+    PASS();
+}
+
+TEST(pipeline_storage_probe_failure_preserves_old_db_and_cleans_stage) {
+    char *repo = th_mktempdir("cbm_pipeline_storage_probe");
+    ASSERT_NOT_NULL(repo);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "main.c"), "int original(void) { return 1; }\n"), 0);
+    char db_path[CBM_SZ_4K];
+    (void)snprintf(db_path, sizeof(db_path), "%s/index.db", repo);
+    cbm_pipeline_t *first = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(first);
+    ASSERT_EQ(cbm_pipeline_run(first), 0);
+    const char *project = cbm_pipeline_project_name(first);
+    char *project_copy = project ? strdup(project) : NULL;
+    cbm_pipeline_free(first);
+    ASSERT_NOT_NULL(project_copy);
+
+    cbm_store_t *before = cbm_store_open_path_query(db_path);
+    cbm_project_t before_project = {0};
+    ASSERT_NOT_NULL(before);
+    ASSERT_EQ(cbm_store_get_project(before, project_copy, &before_project), CBM_STORE_OK);
+    char *indexed_at = before_project.indexed_at ? strdup(before_project.indexed_at) : NULL;
+    cbm_project_free_fields(&before_project);
+    cbm_store_close(before);
+    ASSERT_NOT_NULL(indexed_at);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "main.c"), "int changed(void) { return 2; }\n"), 0);
+
+    cbm_pipeline_t *second = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(second);
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.min_free_disk_bytes = (cbm_index_limit_u64_t){.enabled = true, .value = 1};
+    cbm_pipeline_set_resource_policy(second, &policy);
+    pipeline_storage_probe_fake_t fake = {.target_db = db_path,
+                                          .fail_at = CBM_PIPELINE_STORAGE_PREPUBLISH,
+                                          .failed_resource = CBM_INDEX_RESOURCE_FREE_DISK_BYTES};
+    cbm_pipeline_set_storage_probe_for_testing(second, pipeline_storage_probe_fake, &fake);
+    int rc = cbm_pipeline_run(second);
+    cbm_index_resource_violation_t violation = {0};
+    cbm_pipeline_get_resource_violation(second, &violation);
+    cbm_pipeline_free(second);
+
+    cbm_store_t *after = cbm_store_open_path_query(db_path);
+    cbm_project_t after_project = {0};
+    bool preserved = after &&
+                     cbm_store_get_project(after, project_copy, &after_project) == CBM_STORE_OK &&
+                     after_project.indexed_at && strcmp(indexed_at, after_project.indexed_at) == 0;
+    cbm_project_free_fields(&after_project);
+    cbm_store_close(after);
+    int stage_count = pipeline_stage_artifact_count(repo);
+    free(indexed_at);
+    free(project_copy);
+    th_cleanup(repo);
+
+    ASSERT_EQ(rc, CBM_PIPELINE_RESOURCE_LIMIT);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_FREE_DISK_BYTES);
+    ASSERT_TRUE(violation.probe_failed);
+    ASSERT_TRUE(fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH] > 0);
+    ASSERT_TRUE(preserved);
+    ASSERT_EQ(stage_count, 0);
+    PASS();
+}
+
+TEST(pipeline_full_and_incremental_storage_limits_report_identical_failure) {
+    char *full_repo = th_mktempdir("cbm_pipeline_storage_full");
+    char *incremental_repo = th_mktempdir("cbm_pipeline_storage_incremental");
+    ASSERT_NOT_NULL(full_repo);
+    ASSERT_NOT_NULL(incremental_repo);
+    ASSERT_EQ(th_write_file(TH_PATH(full_repo, "main.c"), "int full(void) { return 1; }\n"), 0);
+    ASSERT_EQ(
+        th_write_file(TH_PATH(incremental_repo, "main.c"), "int incremental(void) { return 1; }\n"),
+        0);
+    char full_db[CBM_SZ_4K];
+    char incremental_db[CBM_SZ_4K];
+    (void)snprintf(full_db, sizeof(full_db), "%s/index.db", full_repo);
+    (void)snprintf(incremental_db, sizeof(incremental_db), "%s/index.db", incremental_repo);
+
+    cbm_pipeline_t *seed = cbm_pipeline_new(incremental_repo, incremental_db, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(seed);
+    ASSERT_EQ(cbm_pipeline_run(seed), 0);
+    cbm_pipeline_free(seed);
+    ASSERT_EQ(
+        th_write_file(TH_PATH(incremental_repo, "main.c"), "int incremental(void) { return 2; }\n"),
+        0);
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.max_staging_bytes = (cbm_index_limit_u64_t){.enabled = true, .value = 100};
+    pipeline_storage_probe_fake_t full_fake = {.target_db = full_db};
+    full_fake.sample_set[CBM_PIPELINE_STORAGE_GROWTH] = true;
+    full_fake.samples[CBM_PIPELINE_STORAGE_GROWTH] =
+        (cbm_index_storage_sample_t){.free_disk_bytes = UINT64_MAX, .staging_bytes = 101};
+    pipeline_storage_probe_fake_t incremental_fake = full_fake;
+    incremental_fake.target_db = incremental_db;
+
+    cbm_pipeline_t *full = cbm_pipeline_new(full_repo, full_db, CBM_MODE_FAST);
+    cbm_pipeline_t *incremental = cbm_pipeline_new(incremental_repo, incremental_db, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(full);
+    ASSERT_NOT_NULL(incremental);
+    cbm_pipeline_set_resource_policy(full, &policy);
+    cbm_pipeline_set_resource_policy(incremental, &policy);
+    cbm_pipeline_set_storage_probe_for_testing(full, pipeline_storage_probe_fake, &full_fake);
+    cbm_pipeline_set_storage_probe_for_testing(incremental, pipeline_storage_probe_fake,
+                                               &incremental_fake);
+    int full_rc = cbm_pipeline_run(full);
+    int incremental_rc = cbm_pipeline_run(incremental);
+    cbm_index_resource_violation_t full_violation = {0};
+    cbm_index_resource_violation_t incremental_violation = {0};
+    cbm_pipeline_get_resource_violation(full, &full_violation);
+    cbm_pipeline_get_resource_violation(incremental, &incremental_violation);
+    cbm_pipeline_free(full);
+    cbm_pipeline_free(incremental);
+
+    ASSERT_EQ(full_rc, CBM_PIPELINE_RESOURCE_LIMIT);
+    ASSERT_EQ(incremental_rc, CBM_PIPELINE_RESOURCE_LIMIT);
+    ASSERT_EQ(full_violation.resource, CBM_INDEX_RESOURCE_STAGING_BYTES);
+    ASSERT_EQ(incremental_violation.resource, full_violation.resource);
+    ASSERT_EQ(incremental_violation.observed, full_violation.observed);
+    ASSERT_EQ(incremental_violation.limit, full_violation.limit);
+    ASSERT_STR_EQ(cbm_index_resource_unit(incremental_violation.resource),
+                  cbm_index_resource_unit(full_violation.resource));
+    ASSERT_EQ(full_fake.unexpected_paths, 0);
+    ASSERT_EQ(incremental_fake.unexpected_paths, 0);
+    ASSERT_EQ(full_fake.calls[CBM_PIPELINE_STORAGE_PREFLIGHT], 1);
+    ASSERT_EQ(full_fake.calls[CBM_PIPELINE_STORAGE_GROWTH], 1);
+    ASSERT_EQ(full_fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH], 0);
+    ASSERT_EQ(incremental_fake.calls[CBM_PIPELINE_STORAGE_PREFLIGHT], 1);
+    ASSERT_EQ(incremental_fake.calls[CBM_PIPELINE_STORAGE_GROWTH], 1);
+    ASSERT_EQ(incremental_fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH], 0);
+    ASSERT_EQ(pipeline_stage_artifact_count(full_repo), 0);
+    ASSERT_EQ(pipeline_stage_artifact_count(incremental_repo), 0);
+    th_cleanup(full_repo);
+    th_cleanup(incremental_repo);
     PASS();
 }
 
@@ -2954,6 +3162,65 @@ static int named_edge_to_file_count(cbm_store_t *s, const char *project, const c
     return matches;
 }
 
+/* `import { Svc } from './svc'; Svc.create().run()`: the static call on the
+ * imported class types its result, so the chained instance call resolves
+ * across files as it does when the class is declared in the calling file.
+ * padding > 0 takes the parallel path. */
+static int pipeline_ts_imported_class_static_case(int padding) {
+    char tmp[256] = "/tmp/cbm_ts_import_static_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "svc.ts",
+                    "export class Svc {\n"
+                    "  run(): string { return 'x'; }\n"
+                    "  static create(): Svc { return new Svc(); }\n"
+                    "}\n");
+    write_temp_file(tmp, "main.ts",
+                    "import { Svc } from './svc';\n"
+                    "export function viaLocal(): void {\n"
+                    "  const s = Svc.create();\n"
+                    "  s.run();\n"
+                    "}\n"
+                    "export function viaChain(): void {\n"
+                    "  Svc.create().run();\n"
+                    "}\n");
+    for (int i = 0; i < padding; i++) {
+        char name[64], body[128];
+        snprintf(name, sizeof(name), "pad%d.ts", i);
+        snprintf(body, sizeof(body), "export function pad%d(): number { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    char project[256];
+    snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
+    cbm_pipeline_free(p);
+    cbm_store_t *st = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(st);
+    int local_create =
+        named_edge_to_file_count(st, project, "CALLS", "viaLocal", "create", "svc.ts");
+    int local_run = named_edge_to_file_count(st, project, "CALLS", "viaLocal", "run", "svc.ts");
+    int chain_create =
+        named_edge_to_file_count(st, project, "CALLS", "viaChain", "create", "svc.ts");
+    int chain_run = named_edge_to_file_count(st, project, "CALLS", "viaChain", "run", "svc.ts");
+    cbm_store_close(st);
+    rm_rf(tmp);
+    ASSERT_EQ(local_create, 1);
+    ASSERT_EQ(chain_create, 1);
+    ASSERT_EQ(local_run, 1);
+    ASSERT_EQ(chain_run, 1);
+    PASS();
+}
+
+TEST(pipeline_ts_imported_class_static_call_sequential) {
+    return pipeline_ts_imported_class_static_case(0);
+}
+TEST(pipeline_ts_imported_class_static_call_parallel) {
+    return pipeline_ts_imported_class_static_case(55);
+}
+
 /* Count exact-name nodes without depending on project-prefixed qualified names.
  * Export-XML relationship tests use this as an anti-vacuous guard: the
  * transcoded methods must exist even when their extracted relationships were
@@ -2968,6 +3235,67 @@ static int named_node_count(cbm_store_t *s, const char *project, const char *nam
         cbm_store_free_nodes(nodes, count);
     }
     return count;
+}
+
+/* `import * as M from './svc'`: `M.Svc` as a parameter type, in `new M.Svc()`
+ * and in the static `M.Svc.create()` names the imported class, so the
+ * instance call `run()` resolves across files. padding > 0 takes the
+ * parallel path. */
+static int pipeline_ts_namespace_qualified_class_case(int padding) {
+    char tmp[256] = "/tmp/cbm_ts_ns_class_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "svc.ts",
+                    "export class Svc {\n"
+                    "  run(): string { return 'x'; }\n"
+                    "  static create(): Svc { return new Svc(); }\n"
+                    "}\n");
+    write_temp_file(tmp, "main.ts",
+                    "import * as M from './svc';\n"
+                    "export function viaParam(s: M.Svc): void {\n"
+                    "  s.run();\n"
+                    "}\n"
+                    "export function viaNew(): void {\n"
+                    "  const s = new M.Svc();\n"
+                    "  s.run();\n"
+                    "}\n"
+                    "export function viaStatic(): void {\n"
+                    "  M.Svc.create().run();\n"
+                    "}\n");
+    for (int i = 0; i < padding; i++) {
+        char name[64], body[128];
+        snprintf(name, sizeof(name), "pad%d.ts", i);
+        snprintf(body, sizeof(body), "export function pad%d(): number { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db[512];
+    snprintf(db, sizeof(db), "%s/index.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    char project[256];
+    snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
+    cbm_pipeline_free(p);
+    cbm_store_t *st = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(st);
+    int param_run = named_edge_to_file_count(st, project, "CALLS", "viaParam", "run", "svc.ts");
+    int new_run = named_edge_to_file_count(st, project, "CALLS", "viaNew", "run", "svc.ts");
+    int static_create =
+        named_edge_to_file_count(st, project, "CALLS", "viaStatic", "create", "svc.ts");
+    int static_run = named_edge_to_file_count(st, project, "CALLS", "viaStatic", "run", "svc.ts");
+    cbm_store_close(st);
+    rm_rf(tmp);
+    ASSERT_EQ(static_create, 1);
+    ASSERT_EQ(param_run, 1);
+    ASSERT_EQ(new_run, 1);
+    ASSERT_EQ(static_run, 1);
+    PASS();
+}
+
+TEST(pipeline_ts_namespace_qualified_class_sequential) {
+    return pipeline_ts_namespace_qualified_class_case(0);
+}
+TEST(pipeline_ts_namespace_qualified_class_parallel) {
+    return pipeline_ts_namespace_qualified_class_case(55);
 }
 
 static int fixture_node_count(cbm_store_t *store, const char *project, const char *path,
@@ -3624,6 +3952,1903 @@ TEST(pipeline_js_route_not_bound_to_python_builtin_incremental) {
     ASSERT_EQ(incremental.handles, 1);
     ASSERT_EQ(incremental.js_print, 0);
     ASSERT_EQ(incremental.self_loop, 0);
+    PASS();
+}
+
+/* An index file's own names: a definition in src/routes/index.ts is named
+ * src.routes.limit, while the file's module QN keeps the stem
+ * (src.routes.index). The resolver's same-module step looked under the module
+ * QN, found nothing, and the name fell to ranking, where a same-named sibling
+ * in the directory ties on proximity and the smaller QN
+ * (src.routes.alpha.limit) wins. The TS LSP never resolves a reference and
+ * never sees a Svelte script; .js behaves as .ts; index.php and index.py the
+ * same. The same on both routes and after an incremental run, whether the
+ * index file itself changed (resolved again) or only a file it imports. */
+static const char *const IDX_FILES[][2] = {
+    {"src/routes/index.ts", "import { other } from './alpha';\nexport const limit = 5;\n"
+                            "export function run(): number {\n    return limit + other;\n}\n"},
+    {"src/routes/alpha.ts", "export const limit = 1;\nexport const other = 2;\n"},
+    {"web/index.js", "const quota = 5;\nfunction check() {\n    return quota;\n}\n"
+                     "module.exports = { check };\n"},
+    {"web/alpha.js", "const quota = 1;\nmodule.exports = { quota };\n"},
+    {"src/lib/index.svelte", "<script>\n  function helper() { return 1; }\n"
+                             "  function render() { return helper(); }\n</script>\n"},
+    {"src/lib/alpha.ts", "export function helper() { return 2; }\n"},
+    {"site/index.php", "<?php\nfunction helper() { return 1; }\n"
+                       "function run() { return helper(); }\n"},
+    {"site/alpha.php", "<?php\nfunction helper() { return 2; }\n"},
+    {"tools/index.py", "def helper():\n    return 1\n\n\ndef run():\n    return helper()\n"},
+    {"tools/alpha.py", "def helper():\n    return 2\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int route;     /* the second run's route (incremental case only) */
+    int ts_own;    /* index.ts -[READS|USAGE]-> its own limit */
+    int ts_other;  /* index.ts -[READS|USAGE]-> alpha.ts's limit */
+    int js_own;    /* index.js -[READS|USAGE]-> its own quota */
+    int js_other;  /* index.js -[READS|USAGE]-> alpha.js's quota */
+    int sv_own;    /* index.svelte -[CALLS]-> its own helper */
+    int sv_other;  /* index.svelte -[CALLS]-> alpha.ts's helper */
+    int php_own;   /* index.php -[CALLS]-> its own helper */
+    int php_other; /* index.php -[CALLS]-> alpha.php's helper */
+    int py_own;    /* index.py -[CALLS]-> its own helper */
+    int py_other;  /* index.py -[CALLS]-> alpha.py's helper */
+} IndexScopeObservation;
+
+/* `type` edges into nodes named `name` in `tgt_file` from nodes of
+ * `src_file`, only those whose properties contain `needle` when given. */
+static int idx_edges_with(cbm_store_t *s, const char *project, const char *type,
+                          const char *src_file, const char *name, const char *tgt_file,
+                          const char *needle) {
+    cbm_node_t *tgts = NULL;
+    int tc = 0;
+    if (cbm_store_find_nodes_by_name(s, project, name, &tgts, &tc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < tc; i++) {
+        if (!tgts[i].file_path || strcmp(tgts[i].file_path, tgt_file) != 0) {
+            continue;
+        }
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_target_type(s, tgts[i].id, type, &edges, &ec) != CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            cbm_node_t src = {0};
+            if (cbm_store_find_node_by_id(s, edges[j].source_id, &src) == CBM_STORE_OK) {
+                count += src.file_path && strcmp(src.file_path, src_file) == 0 &&
+                         (!needle ||
+                          (edges[j].properties_json && strstr(edges[j].properties_json, needle)));
+                cbm_node_free_fields(&src);
+            }
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(tgts, tc);
+    return count;
+}
+
+static int idx_edges(cbm_store_t *s, const char *project, const char *type, const char *src_file,
+                     const char *name, const char *tgt_file) {
+    return idx_edges_with(s, project, type, src_file, name, tgt_file, NULL);
+}
+
+static int idx_refs(cbm_store_t *s, const char *project, const char *src_file, const char *name,
+                    const char *tgt_file) {
+    return idx_edges(s, project, "READS", src_file, name, tgt_file) +
+           idx_edges(s, project, "USAGE", src_file, name, tgt_file);
+}
+
+static void idx_observe(const char *db_path, const char *project, IndexScopeObservation *o) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return;
+    }
+    o->ts_own = idx_refs(s, project, "src/routes/index.ts", "limit", "src/routes/index.ts");
+    o->ts_other = idx_refs(s, project, "src/routes/index.ts", "limit", "src/routes/alpha.ts");
+    o->js_own = idx_refs(s, project, "web/index.js", "quota", "web/index.js");
+    o->js_other = idx_refs(s, project, "web/index.js", "quota", "web/alpha.js");
+    o->sv_own =
+        idx_edges(s, project, "CALLS", "src/lib/index.svelte", "helper", "src/lib/index.svelte");
+    o->sv_other =
+        idx_edges(s, project, "CALLS", "src/lib/index.svelte", "helper", "src/lib/alpha.ts");
+    o->php_own = idx_edges(s, project, "CALLS", "site/index.php", "helper", "site/index.php");
+    o->php_other = idx_edges(s, project, "CALLS", "site/index.php", "helper", "site/alpha.php");
+    o->py_own = idx_edges(s, project, "CALLS", "tools/index.py", "helper", "tools/index.py");
+    o->py_other = idx_edges(s, project, "CALLS", "tools/index.py", "helper", "tools/alpha.py");
+    cbm_store_close(s);
+}
+
+/* `touch`: index, append to that one file, index again (incremental). */
+static IndexScopeObservation run_index_scope_case(bool parallel, int pad, const char *touch) {
+    IndexScopeObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxscope_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDX_FILES) / sizeof(IDX_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDX_FILES[i][0]);
+        ok = th_write_file(path, IDX_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/idx_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function idxPad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxscope.db", tmp);
+        char project[256] = "";
+        for (int run = 0; ok && run < (touch ? 2 : 1); run++) {
+            if (run == 1) {
+                snprintf(path, sizeof(path), "%s/%s", tmp, touch);
+                ok = th_append_file(path, "// edited\n") == 0;
+            }
+            cbm_pipeline_t *pipeline = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+            o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+            ok = o.run_rc == 0;
+            if (ok && cbm_pipeline_project_name(pipeline)) {
+                snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(pipeline));
+            }
+            if (run == 1) {
+                o.route = (int)cbm_pipeline_incremental_test_last_route();
+            }
+            cbm_pipeline_free(pipeline);
+        }
+        if (ok && project[0]) {
+            idx_observe(db_path, project, &o);
+        }
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_index_scope(IndexScopeObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.ts_own, 1);
+    ASSERT_EQ(o.ts_other, 0);
+    ASSERT_GTE(o.js_own, 1);
+    ASSERT_EQ(o.js_other, 0);
+    ASSERT_GTE(o.sv_own, 1);
+    ASSERT_EQ(o.sv_other, 0);
+    ASSERT_GTE(o.php_own, 1);
+    ASSERT_EQ(o.php_other, 0);
+    ASSERT_GTE(o.py_own, 1);
+    ASSERT_EQ(o.py_other, 0);
+    PASS();
+}
+
+TEST(pipeline_index_file_binds_own_names_sequential) {
+    return check_index_scope(run_index_scope_case(false, 0, NULL));
+}
+
+TEST(pipeline_index_file_binds_own_names_parallel) {
+    return check_index_scope(run_index_scope_case(true, 60, NULL));
+}
+
+TEST(pipeline_index_file_binds_own_names_incremental) {
+    IndexScopeObservation o = run_index_scope_case(false, 0, "src/routes/index.ts");
+    ASSERT_EQ(o.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    return check_index_scope(o);
+}
+
+/* Only alpha.ts changes (a body change, so no dependent is pulled in): the
+ * index file's own edges survive the closure repair. */
+TEST(pipeline_index_file_keeps_own_names_when_a_sibling_changes) {
+    IndexScopeObservation o = run_index_scope_case(false, 0, "src/routes/alpha.ts");
+    ASSERT_EQ(o.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    return check_index_scope(o);
+}
+
+/* The index scope is the directory: only what the index file made stands
+ * there. Every other candidate goes to the name lookup and its guards
+ * exactly as before the index scope existed:
+ *  - a dotted callee must not find a sibling file's member: `session.load()`
+ *    on a parameter, on an imported package, on `this.session`;
+ *  - a bare name must not find pkg/__init__.py's definition from
+ *    pkg/index.py (`from yaml import load`), nor utils.ts's from
+ *    utils/index.ts (an external import shadows it);
+ *  - a global the name lookup found right (web2/app.js's render) must not be
+ *    lost to a Go package's func of the same name in that directory;
+ *  - an index barrel's named import wins over a same-named definition of the
+ *    directory's `dir.ts`;
+ *  - same-stem files share the module QN: web3/index.html's inline script
+ *    calling setData() of the index.js beside it is not the HTML file's own
+ *    definition, so it is never a same_module answer (the name lookup may
+ *    still bind it, as before);
+ *  - a DEEPER index file's member is not this one's: src/nestN/index.ts
+ *    calling session.load() (parameter, imported package, this.session)
+ *    never binds src/nestN/session/index.ts's load as same_module;
+ *  - SQL lineage from db/index.sql keeps db/schema.sql's table: db/index.ts's
+ *    `users` variable is no definition of the SQL file;
+ *  - two index files of one directory defining one name (web5/index.svelte
+ *    and index.ts, one QN): the Svelte file's own call stands, whichever file
+ *    registered last. */
+static const char *const IDXO_FILES[][2] = {
+    {"src/api/index.ts", "export function run(session: any) {\n    return session.load();\n}\n"},
+    {"src/api/session.ts", "export function load() {\n    return 1;\n}\n"},
+    {"src/auth/index.ts", "import session from 'express-session';\n"
+                          "export function start() {\n    return session.load();\n}\n"},
+    {"src/auth/session.ts", "export function load() {\n    return 2;\n}\n"},
+    {"src/svc/index.ts", "export class Svc {\n    session: any;\n"
+                         "    go() {\n        return this.session.load();\n    }\n}\n"},
+    {"src/svc/session.ts", "export function load() {\n    return 3;\n}\n"},
+    {"pkg/__init__.py", "def load(x):\n    return x\n"},
+    {"pkg/index.py", "from yaml import load\n\n\ndef read(f):\n    return load(f)\n"},
+    {"src/utils.ts", "export function fmt() {\n    return 1;\n}\n"},
+    {"src/utils/index.ts", "import { fmt } from 'external-fmt';\n"
+                           "export function show() {\n    return fmt();\n}\n"},
+    {"web2/index.js", "function main() {\n    return render();\n}\nmodule.exports = { main };\n"},
+    {"web2/app.js", "function render() {\n    return 1;\n}\n"},
+    {"web2/web.go", "package web2\n\nfunc render() int {\n\treturn 1\n}\n"},
+    {"src/lib.ts", "export function boot() {\n    return 0;\n}\n"
+                   "export function load() {\n    return 2;\n}\n"},
+    {"src/lib/index.ts", "import { load } from './loader';\n"
+                         "export function start() {\n    return load();\n}\n"},
+    {"src/lib/loader.ts", "export function load() {\n    return 1;\n}\n"},
+    {"web3/index.html", "<!DOCTYPE html>\n<html><body>\n<script>\nsetData(1);\n</script>\n"
+                        "</body></html>\n"},
+    {"web3/index.js", "function setData(x) {\n    return x;\n}\n"},
+    {"src/nest1/index.ts", "export function run(session: any) {\n    return session.load();\n}\n"},
+    {"src/nest1/session/index.ts", "export function load() {\n    return 1;\n}\n"},
+    {"src/nest2/index.ts", "import session from 'express-session';\n"
+                           "export function start() {\n    return session.load();\n}\n"},
+    {"src/nest2/session/index.ts", "export function load() {\n    return 2;\n}\n"},
+    {"src/nest3/index.ts", "export class Svc {\n    session: any;\n"
+                           "    go() {\n        return this.session.load();\n    }\n}\n"},
+    {"src/nest3/session/index.ts", "export function load() {\n    return 3;\n}\n"},
+    {"db/index.sql", "SELECT * FROM users;\n"},
+    {"db/schema.sql", "CREATE TABLE users (id INT);\n"},
+    {"db/index.ts", "export const users = 1;\n"},
+    {"web5/index.svelte", "<script>\n  function helper() { return 1; }\n"
+                          "  function paint() { return helper(); }\n</script>\n"},
+    {"web5/index.ts", "export function helper() {\n    return 2;\n}\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int param_load;    /* src/api/index.ts -[CALLS]-> src/api/session.ts's load */
+    int import_load;   /* src/auth/index.ts -[CALLS]-> src/auth/session.ts's load */
+    int this_load;     /* src/svc/index.ts -[CALLS]-> src/svc/session.ts's load */
+    int py_init_load;  /* pkg/index.py -[CALLS]-> pkg/__init__.py's load */
+    int utils_fmt;     /* src/utils/index.ts -[CALLS]-> src/utils.ts's fmt */
+    int js_render;     /* web2/index.js -[CALLS]-> web2/app.js's render */
+    int go_render;     /* web2/index.js -[CALLS]-> web2/web.go's render */
+    int barrel_import; /* src/lib/index.ts -[CALLS]-> src/lib/loader.ts's load */
+    int barrel_dir;    /* src/lib/index.ts -[CALLS]-> src/lib.ts's load */
+    int stem_same;     /* web3/index.html -[CALLS same_module]-> web3/index.js's setData */
+    int stem_any;      /* the same, any strategy (reported, not asserted) */
+    int nest_same;     /* src/nestN/index.ts -[CALLS same_module]-> src/nestN/session/index.ts */
+    int nest_any;      /* the same, any strategy */
+    int sql_table;     /* db/index.sql -[READS|USAGE]-> db/schema.sql's users */
+    int sql_ts;        /* db/index.sql -[READS|USAGE]-> db/index.ts's users */
+    int twin_same;     /* web5/index.svelte -[CALLS same_module]-> helper in web5 */
+} IndexOwnerObservation;
+
+static IndexOwnerObservation run_index_owner_case(bool parallel, int pad) {
+    IndexOwnerObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxowner_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDXO_FILES) / sizeof(IDXO_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDXO_FILES[i][0]);
+        ok = th_write_file(path, IDXO_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/idxo_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function idxoPad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxowner.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+        cbm_store_t *s = o.run_rc == 0 && project ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            o.param_load =
+                idx_edges(s, project, "CALLS", "src/api/index.ts", "load", "src/api/session.ts");
+            o.import_load =
+                idx_edges(s, project, "CALLS", "src/auth/index.ts", "load", "src/auth/session.ts");
+            o.this_load =
+                idx_edges(s, project, "CALLS", "src/svc/index.ts", "load", "src/svc/session.ts");
+            o.py_init_load =
+                idx_edges(s, project, "CALLS", "pkg/index.py", "load", "pkg/__init__.py");
+            o.utils_fmt =
+                idx_edges(s, project, "CALLS", "src/utils/index.ts", "fmt", "src/utils.ts");
+            o.js_render = idx_edges(s, project, "CALLS", "web2/index.js", "render", "web2/app.js");
+            o.go_render = idx_edges(s, project, "CALLS", "web2/index.js", "render", "web2/web.go");
+            o.barrel_import =
+                idx_edges(s, project, "CALLS", "src/lib/index.ts", "load", "src/lib/loader.ts");
+            o.barrel_dir = idx_edges(s, project, "CALLS", "src/lib/index.ts", "load", "src/lib.ts");
+            o.stem_same = idx_edges_with(s, project, "CALLS", "web3/index.html", "setData",
+                                         "web3/index.js", "\"strategy\":\"same_module\"");
+            o.stem_any =
+                idx_edges(s, project, "CALLS", "web3/index.html", "setData", "web3/index.js");
+            o.nest_same = 0;
+            o.nest_any = 0;
+            static const char *const nests[] = {"src/nest1", "src/nest2", "src/nest3"};
+            for (size_t n = 0; n < sizeof(nests) / sizeof(nests[0]); n++) {
+                char from[64];
+                char to[64];
+                snprintf(from, sizeof(from), "%s/index.ts", nests[n]);
+                snprintf(to, sizeof(to), "%s/session/index.ts", nests[n]);
+                o.nest_same += idx_edges_with(s, project, "CALLS", from, "load", to,
+                                              "\"strategy\":\"same_module\"");
+                o.nest_any += idx_edges(s, project, "CALLS", from, "load", to);
+            }
+            o.sql_table = idx_refs(s, project, "db/index.sql", "users", "db/schema.sql");
+            o.sql_ts = idx_refs(s, project, "db/index.sql", "users", "db/index.ts");
+            o.twin_same = idx_edges_with(s, project, "CALLS", "web5/index.svelte", "helper",
+                                         "web5/index.svelte", "\"strategy\":\"same_module\"") +
+                          idx_edges_with(s, project, "CALLS", "web5/index.svelte", "helper",
+                                         "web5/index.ts", "\"strategy\":\"same_module\"");
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(pipeline);
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_index_owner(IndexOwnerObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_EQ(o.param_load, 0);
+    ASSERT_EQ(o.import_load, 0);
+    ASSERT_EQ(o.this_load, 0);
+    ASSERT_EQ(o.py_init_load, 0);
+    ASSERT_EQ(o.utils_fmt, 0);
+    ASSERT_GTE(o.js_render, 1);
+    ASSERT_EQ(o.go_render, 0);
+    ASSERT_GTE(o.barrel_import, 1);
+    ASSERT_EQ(o.barrel_dir, 0);
+    ASSERT_EQ(o.stem_same, 0);
+    ASSERT_EQ(o.nest_same, 0);
+    ASSERT_GTE(o.sql_table, 1);
+    ASSERT_EQ(o.sql_ts, 0);
+    ASSERT_GTE(o.twin_same, 1);
+    PASS();
+}
+
+TEST(pipeline_index_scope_takes_only_own_definitions_sequential) {
+    return check_index_owner(run_index_owner_case(false, 0));
+}
+
+TEST(pipeline_index_scope_takes_only_own_definitions_parallel) {
+    return check_index_owner(run_index_owner_case(true, 60));
+}
+
+/* The incremental route answers as the full build: web4/index.html calls
+ * helper() of the index.htm beside it -- two files of ONE language with one
+ * stem, which the owner record cannot tell apart. The node lies in index.htm,
+ * not in the calling file, so the call gets the name lookup's answer: an edge
+ * by name, never a same-module one. When only index.html changes, the
+ * incremental registry holds no owner record of the unchanged index.htm
+ * (registry_visitor), and the answer must not change. */
+typedef struct {
+    int run_rc;
+    int route;
+    int full;        /* index.html -[CALLS]-> index.htm's helper, full build */
+    int full_same;   /* ... of them same_module */
+    int incremental; /* the edges after an incremental run that edited index.html only */
+} IndexSeedObservation;
+
+static int idx_seed_count(const char *db_path, const char *project, const char *needle) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return -1;
+    }
+    int n =
+        idx_edges_with(s, project, "CALLS", "web4/index.html", "helper", "web4/index.htm", needle);
+    cbm_store_close(s);
+    return n;
+}
+
+static IndexSeedObservation run_index_seed_case(void) {
+    IndexSeedObservation o = {-1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxseed_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/web4/index.htm", tmp);
+    bool ok = th_write_file(path, "<html><body>\n<script>\nfunction helper() {\n    return 1;\n}\n"
+                                  "</script>\n</body></html>\n") == 0;
+    snprintf(path, sizeof(path), "%s/web4/index.html", tmp);
+    ok = ok && th_write_file(path, "<html><body>\n<script>\nfunction main() {\n    return "
+                                   "helper();\n}\n</script>\n</body></html>\n") == 0;
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(false);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxseed.db", tmp);
+        char project[256] = "";
+        for (int run = 0; ok && run < 2; run++) {
+            if (run == 1) {
+                ok = th_append_file(path, "<!-- edited -->\n") == 0;
+            }
+            cbm_pipeline_t *pipeline = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+            o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+            ok = o.run_rc == 0;
+            if (ok && cbm_pipeline_project_name(pipeline)) {
+                snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(pipeline));
+            }
+            if (run == 1) {
+                o.route = (int)cbm_pipeline_incremental_test_last_route();
+            }
+            cbm_pipeline_free(pipeline);
+            if (ok && project[0]) {
+                int n = idx_seed_count(db_path, project, NULL);
+                if (run == 0) {
+                    o.full = n;
+                    o.full_same = idx_seed_count(db_path, project, "\"strategy\":\"same_module\"");
+                } else {
+                    o.incremental = n;
+                }
+            }
+        }
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+TEST(pipeline_index_scope_incremental_answers_as_full_build) {
+    IndexSeedObservation o = run_index_seed_case();
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_EQ(o.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_GTE(o.full, 1);
+    ASSERT_EQ(o.full_same, 0);
+    ASSERT_EQ(o.incremental, o.full);
+    PASS();
+}
+
+/* Bare names and own sources under an index file's scope, on both routes:
+ *  - only a bare name looks under an index file's scope: `ws.close()`,
+ *    `watcher.close()`, `this.listen()` and `canvas.toDataURL()` name some
+ *    object's member and go on exactly as before (ws.close keeps ws.ts's close
+ *    by its qualified suffix), while the bare `listen()` and `render()` bind
+ *    the file's own; a non-index file (srv/plain.ts) answers as before;
+ *  - index.html and index.js beside it both call and define text(): the
+ *    shared QN gives them one node, index.html's, so each file's call has its
+ *    edge to it; index.js's is the name lookup's answer, not a same-module one
+ *    (pipeline_index_scope_answer_needs_callers_node_*), sourced from
+ *    index.js's own File node;
+ *  - index.html's `const app = () => login()` is named site.app, the module QN
+ *    of site/app.py: the call is index.html's, never app.py's Module's. */
+static const char *const IDXR_FILES[][2] = {
+    {"srv/index.ts", "function close() {\n    return 0;\n}\nfunction listen() {\n    return 1;\n}\n"
+                     "export function closeServer(ws: any, watcher: any) {\n    ws.close();\n"
+                     "    watcher.close();\n    return listen();\n}\n"
+                     "export class Srv {\n    go() {\n        return this.listen();\n    }\n}\n"},
+    {"srv/ws.ts", "export function close() {\n    return 1;\n}\n"},
+    {"srv/plain.ts", "function close() {\n    return 0;\n}\n"
+                     "export function stop(watcher: any) {\n    return watcher.close();\n}\n"},
+    {"rend/index.ts", "function render(x: any) {\n    return x;\n}\nfunction toDataURL() {\n"
+                      "    return '';\n}\nexport function paint(canvas: any) {\n"
+                      "    canvas.toDataURL();\n    return render(2);\n}\n"},
+    {"env/index.html", "<!DOCTYPE html>\n<html><body>\n<script type=\"module\">\n"
+                       "text('.base', 1);\nfunction text(el, t) {\n    return el + t;\n}\n"
+                       "</script>\n</body></html>\n"},
+    {"env/index.js", "text('.url', 2);\n\nfunction text(el, t) {\n    return t;\n}\n"},
+    {"site/app.py", "\"\"\"Example::\n\n    login()\n\"\"\"\n\n\ndef check():\n    return 1\n"},
+    {"site/index.html", "<!DOCTYPE html>\n<html><body>\n<script>\nconst app = () => {\n"
+                        "    return login();\n};\nfunction login() {\n    return 1;\n}\n"
+                        "</script>\n</body></html>\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int close_same;  /* srv/index.ts -[CALLS same_module]-> its own close (receivers) */
+    int ws_close;    /* srv/index.ts -[CALLS]-> srv/ws.ts's close */
+    int listen_same; /* srv/index.ts -[CALLS same_module]-> its own listen */
+    int plain_same;  /* srv/plain.ts -[CALLS same_module]-> its own close */
+    int todata_same; /* rend/index.ts -[CALLS same_module]-> its own toDataURL */
+    int render_same; /* rend/index.ts -[CALLS same_module]-> its own render */
+    int html_text;   /* env/index.html -[CALLS]-> text */
+    int js_text;     /* env/index.js -[CALLS]-> text */
+    int app_login;   /* site/app.py -[CALLS]-> index.html's login */
+    int html_login;  /* site/index.html -[CALLS]-> its own login */
+} IndexBareNameObservation;
+
+static IndexBareNameObservation run_index_bare_name_case(bool parallel, int pad) {
+    IndexBareNameObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxr_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDXR_FILES) / sizeof(IDXR_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDXR_FILES[i][0]);
+        ok = th_write_file(path, IDXR_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/idxr_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function idxrPad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxr.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+        cbm_store_t *s = o.run_rc == 0 && project ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            static const char same[] = "\"strategy\":\"same_module\"";
+            o.close_same =
+                idx_edges_with(s, project, "CALLS", "srv/index.ts", "close", "srv/index.ts", same);
+            o.ws_close = idx_edges(s, project, "CALLS", "srv/index.ts", "close", "srv/ws.ts");
+            o.listen_same =
+                idx_edges_with(s, project, "CALLS", "srv/index.ts", "listen", "srv/index.ts", same);
+            o.plain_same =
+                idx_edges_with(s, project, "CALLS", "srv/plain.ts", "close", "srv/plain.ts", same);
+            o.todata_same = idx_edges_with(s, project, "CALLS", "rend/index.ts", "toDataURL",
+                                           "rend/index.ts", same);
+            o.render_same = idx_edges_with(s, project, "CALLS", "rend/index.ts", "render",
+                                           "rend/index.ts", same);
+            o.html_text =
+                idx_edges(s, project, "CALLS", "env/index.html", "text", "env/index.html");
+            o.js_text = idx_edges(s, project, "CALLS", "env/index.js", "text", "env/index.html");
+            o.app_login = idx_edges(s, project, "CALLS", "site/app.py", "login", "site/index.html");
+            o.html_login =
+                idx_edges(s, project, "CALLS", "site/index.html", "login", "site/index.html");
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(pipeline);
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_index_bare_name(IndexBareNameObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_EQ(o.close_same, 0);
+    ASSERT_GTE(o.ws_close, 1);
+    ASSERT_EQ(o.listen_same, 1);
+    ASSERT_GTE(o.plain_same, 1);
+    ASSERT_EQ(o.todata_same, 0);
+    ASSERT_GTE(o.render_same, 1);
+    ASSERT_GTE(o.html_text, 1);
+    ASSERT_GTE(o.js_text, 1);
+    ASSERT_EQ(o.app_login, 0);
+    ASSERT_GTE(o.html_login, 1);
+    PASS();
+}
+
+TEST(pipeline_index_scope_bare_names_and_own_sources_sequential) {
+    return check_index_bare_name(run_index_bare_name_case(false, 0));
+}
+
+TEST(pipeline_index_scope_bare_names_and_own_sources_parallel) {
+    return check_index_bare_name(run_index_bare_name_case(true, 60));
+}
+
+/* An answer under an index file's scope stands only when its node lies in
+ * the calling file; otherwise the call gets what the resolver gives without
+ * that step (the name lookup and the later strategies), on every route.
+ *  - env/index.html and env/index.js both define `text`: one QN, one node
+ *    (index.html's). The page's call keeps its same-module edge; index.js's
+ *    call gets the name lookup's answer, the same node, from index.js's own
+ *    File node (a Module source would be the page's: the two share it).
+ *  - dep/index.js's nested `cloneDeep` and dep2/index.js's `cloneDeep` are
+ *    named like the sibling cloneDeep.js's Module node: no same-module edge to
+ *    that Module.
+ *  - idx/index.ts and idx/index.svelte both define `helper` (the node is
+ *    index.svelte's): the svelte call keeps same_module, the ts call keeps
+ *    its edge to that node, found by name.
+ *  - site/index.html's `app()` is named like site/app.py's Module: no
+ *    same-module edge to it.
+ *  - An env access whose enclosing QN is another file's Module (index.js at
+ *    module level, index.html's `app`, dep2's `cloneDeep`) is sourced from
+ *    the accessing file. */
+static const char *const IDXC_FILES[][2] = {
+    {"env/index.html", "<!DOCTYPE html>\n<html><body>\n<script type=\"module\">\n"
+                       "text('.base', 1);\nfunction text(el, t) {\n    return el + t;\n}\n"
+                       "</script>\n<script type=\"module\" src=\"./index.js\"></script>\n"
+                       "</body></html>\n"},
+    {"env/index.js", "text('.url', 2);\n\nfunction text(el, t) {\n    return t;\n}\n"
+                     "const port = process.env.PORT;\n"},
+    {"dep/cloneDeep.js", "'use strict'\n\nfunction cloneDeep(value) {\n    return value;\n}\n"
+                         "module.exports = cloneDeep;\n"},
+    {"dep/index.js", ";(function () {\n  function cloneDeep(value) {\n    const out = {};\n"
+                     "    for (const key in value) {\n      out[key] = cloneDeep(value[key]);\n"
+                     "    }\n    return out;\n  }\n  module.exports = { cloneDeep };\n})();\n"},
+    {"dep2/cloneDeep.js", "function cloneDeep(value) {\n    return value;\n}\n"
+                          "module.exports = cloneDeep;\n"},
+    {"dep2/index.js", "function cloneDeep(value) {\n    const mode = process.env.DEP_MODE;\n"
+                      "    return value || mode;\n}\nexport function useIt(v) {\n"
+                      "    return cloneDeep(v);\n}\n"},
+    {"idx/index.ts", "export function helper() {\n    return 1;\n}\nexport function useTs() {\n"
+                     "    return helper();\n}\n"},
+    {"idx/index.svelte", "<script>\n  function helper() {\n    return 2;\n  }\n"
+                         "  const v = helper();\n</script>\n\n<p>{v}</p>\n"},
+    {"site/app.py", "def check():\n    return 1\n\n\ndef other():\n    return check()\n"},
+    {"site/index.html",
+     "<!DOCTYPE html>\n<html><body>\n<script>\nconst app = () => {\n"
+     "    const key = process.env.SITE_KEY;\n    return login(key);\n};\n"
+     "function login() {\n    return 1;\n}\napp();\n</script>\n</body></html>\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int route;           /* the incremental route of the second run, -1 when none */
+    int js_text;         /* env/index.js -[CALLS]-> text (index.html's node) */
+    int js_text_same;    /* ... with same_module */
+    int html_text_same;  /* env/index.html -[CALLS same_module]-> its own text */
+    int dep_clone_same;  /* dep/index.js -[CALLS same_module]-> dep/cloneDeep.js's Module */
+    int dep2_clone_same; /* dep2/index.js -[CALLS same_module]-> dep2/cloneDeep.js's Module */
+    int ts_helper;       /* idx/index.ts -[CALLS]-> helper (index.svelte's node) */
+    int ts_helper_same;  /* ... with same_module */
+    int sv_helper_same;  /* idx/index.svelte -[CALLS same_module]-> its own helper */
+    int site_app_same;   /* site/index.html -[CALLS same_module]-> site/app.py's Module */
+    int port_js;         /* CONFIGURES PORT from env/index.js */
+    int port_html;       /* CONFIGURES PORT from env/index.html */
+    int key_html;        /* CONFIGURES SITE_KEY from site/index.html */
+    int key_app;         /* CONFIGURES SITE_KEY from site/app.py */
+    int mode_js;         /* CONFIGURES DEP_MODE from dep2/index.js */
+    int mode_clone;      /* CONFIGURES DEP_MODE from dep2/cloneDeep.js */
+} IndexCallerNodeObservation;
+
+/* CONFIGURES edges into the EnvVar `key` from nodes of `src_file`. */
+static int idxc_env_from(cbm_store_t *s, const char *project, const char *key,
+                         const char *src_file) {
+    cbm_node_t *vars = NULL;
+    int vc = 0;
+    if (cbm_store_find_nodes_by_name(s, project, key, &vars, &vc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < vc; i++) {
+        if (!vars[i].label || strcmp(vars[i].label, "EnvVar") != 0) {
+            continue;
+        }
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_target_type(s, vars[i].id, "CONFIGURES", &edges, &ec) !=
+            CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            cbm_node_t src = {0};
+            if (cbm_store_find_node_by_id(s, edges[j].source_id, &src) == CBM_STORE_OK) {
+                count += src.file_path && strcmp(src.file_path, src_file) == 0;
+                cbm_node_free_fields(&src);
+            }
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(vars, vc);
+    return count;
+}
+
+static void idxc_observe(const char *db_path, const char *project, IndexCallerNodeObservation *o) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return;
+    }
+    static const char same[] = "\"strategy\":\"same_module\"";
+    o->js_text = idx_edges(s, project, "CALLS", "env/index.js", "text", "env/index.html");
+    o->js_text_same =
+        idx_edges_with(s, project, "CALLS", "env/index.js", "text", "env/index.html", same);
+    o->html_text_same =
+        idx_edges_with(s, project, "CALLS", "env/index.html", "text", "env/index.html", same);
+    o->dep_clone_same = idx_edges_with(s, project, "CALLS", "dep/index.js", "dep/cloneDeep.js",
+                                       "dep/cloneDeep.js", same);
+    o->dep2_clone_same = idx_edges_with(s, project, "CALLS", "dep2/index.js", "dep2/cloneDeep.js",
+                                        "dep2/cloneDeep.js", same);
+    o->ts_helper = idx_edges(s, project, "CALLS", "idx/index.ts", "helper", "idx/index.svelte");
+    o->ts_helper_same =
+        idx_edges_with(s, project, "CALLS", "idx/index.ts", "helper", "idx/index.svelte", same);
+    o->sv_helper_same =
+        idx_edges_with(s, project, "CALLS", "idx/index.svelte", "helper", "idx/index.svelte", same);
+    o->site_app_same =
+        idx_edges_with(s, project, "CALLS", "site/index.html", "site/app.py", "site/app.py", same);
+    o->port_js = idxc_env_from(s, project, "PORT", "env/index.js");
+    o->port_html = idxc_env_from(s, project, "PORT", "env/index.html");
+    o->key_html = idxc_env_from(s, project, "SITE_KEY", "site/index.html");
+    o->key_app = idxc_env_from(s, project, "SITE_KEY", "site/app.py");
+    o->mode_js = idxc_env_from(s, project, "DEP_MODE", "dep2/index.js");
+    o->mode_clone = idxc_env_from(s, project, "DEP_MODE", "dep2/cloneDeep.js");
+    cbm_store_close(s);
+}
+
+/* `touch`: index, append to that one file, index again (incremental). */
+static IndexCallerNodeObservation run_index_caller_node_case(bool parallel, int pad,
+                                                             const char *touch) {
+    IndexCallerNodeObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1,
+                                    -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDXC_FILES) / sizeof(IDXC_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDXC_FILES[i][0]);
+        ok = th_write_file(path, IDXC_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/idxc_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function idxcPad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxc.db", tmp);
+        char project[256] = "";
+        for (int run = 0; ok && run < (touch ? 2 : 1); run++) {
+            if (run == 1) {
+                snprintf(path, sizeof(path), "%s/%s", tmp, touch);
+                ok = th_append_file(path, "// edited\n") == 0;
+            }
+            cbm_pipeline_t *pipeline = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+            o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+            ok = o.run_rc == 0;
+            if (ok && cbm_pipeline_project_name(pipeline)) {
+                snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(pipeline));
+            }
+            if (run == 1) {
+                o.route = (int)cbm_pipeline_incremental_test_last_route();
+            }
+            cbm_pipeline_free(pipeline);
+        }
+        if (ok && project[0]) {
+            idxc_observe(db_path, project, &o);
+        }
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_index_caller_node(IndexCallerNodeObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.js_text, 1);
+    ASSERT_EQ(o.js_text_same, 0);
+    ASSERT_GTE(o.html_text_same, 1);
+    ASSERT_EQ(o.dep_clone_same, 0);
+    ASSERT_EQ(o.dep2_clone_same, 0);
+    ASSERT_GTE(o.ts_helper, 1);
+    ASSERT_EQ(o.ts_helper_same, 0);
+    ASSERT_GTE(o.sv_helper_same, 1);
+    ASSERT_EQ(o.site_app_same, 0);
+    ASSERT_GTE(o.port_js, 1);
+    ASSERT_EQ(o.port_html, 0);
+    ASSERT_GTE(o.key_html, 1);
+    ASSERT_EQ(o.key_app, 0);
+    ASSERT_GTE(o.mode_js, 1);
+    ASSERT_EQ(o.mode_clone, 0);
+    PASS();
+}
+
+TEST(pipeline_index_scope_answer_needs_callers_node_sequential) {
+    return check_index_caller_node(run_index_caller_node_case(false, 0, NULL));
+}
+
+TEST(pipeline_index_scope_answer_needs_callers_node_parallel) {
+    return check_index_caller_node(run_index_caller_node_case(true, 60, NULL));
+}
+
+TEST(pipeline_index_scope_answer_needs_callers_node_incremental) {
+    IndexCallerNodeObservation o = run_index_caller_node_case(false, 0, "env/index.js");
+    ASSERT_EQ(o.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    return check_index_caller_node(o);
+}
+
+/* The index-scope rule needs no owner record of a file the incremental run
+ * leaves alone: whichever file of the fixture is edited, the incremental graph
+ * equals a full build of the edited tree. Two kinds of edit: a comment, whose
+ * edges must all survive, and, for one file of each language, a body that drops
+ * one call and makes another to a name the fixture already defines (a new name
+ * would send the run to a full rebuild). There the old edge must go and the new
+ * one appear, so a repair that kept stale edges fails. Compared: every edge of
+ * the project, as type, source and target QN and file, and strategy. */
+static const char *const IDXC_EDITS[][2] = {
+    {"env/index.html", "<!DOCTYPE html>\n<html><body>\n<script type=\"module\">\nlogin();\n"
+                       "function text(el, t) {\n    return el + t;\n}\n</script>\n"
+                       "<script type=\"module\" src=\"./index.js\"></script>\n</body></html>\n"},
+    {"env/index.js", "useIt(2);\n\nfunction text(el, t) {\n    return t;\n}\n"
+                     "const port = process.env.PORT;\n"},
+    {"idx/index.ts",
+     "export function helper() {\n    return useTs();\n}\nexport function useTs() {\n"
+     "    return 1;\n}\n"},
+    {"idx/index.svelte", "<script>\n  function helper() {\n    return 2;\n  }\n"
+                         "  const v = useTs();\n</script>\n\n<p>{v}</p>\n"},
+    {"site/app.py", "def check():\n    return other()\n\n\ndef other():\n    return 1\n"},
+};
+
+/* Every edge of `project`, one line each; NULL when a query fails or the
+ * graph has no edge at all (two failed listings never compare equal). */
+static char *idxc_edge_listing(const char *db_path, const char *project) {
+    static const char sql[] =
+        "SELECT e.type||'|'||s.qualified_name||'|'||s.file_path||'|'||t.qualified_name||'|'||"
+        "coalesce(t.file_path,'')||'|'||coalesce(json_extract(e.properties,'$.strategy'),'') "
+        "FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.project=?1 ORDER BY 1";
+    sqlite3 *db = NULL;
+    sqlite3_stmt *stmt = NULL;
+    char *buf = NULL;
+    size_t len = 0;
+    bool ok = sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+              sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(stmt, 1, project, -1, SQLITE_STATIC) == SQLITE_OK;
+    int rc = SQLITE_DONE;
+    while (ok && (rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *row = (const char *)sqlite3_column_text(stmt, 0);
+        size_t n = row ? strlen(row) : 0;
+        char *grown = realloc(buf, len + n + 2);
+        if (!grown) {
+            ok = false;
+            break;
+        }
+        buf = grown;
+        memcpy(buf + len, row ? row : "", n);
+        buf[len + n] = '\n';
+        len += n + 1;
+        buf[len] = '\0';
+    }
+    ok = ok && rc == SQLITE_DONE && len > 0;
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    if (!ok) {
+        free(buf);
+        return NULL;
+    }
+    return buf;
+}
+
+static const char *idxc_comment_text(const char *rel) {
+    const char *dot = strrchr(rel, '.');
+    if (dot && strcmp(dot, ".py") == 0) {
+        return "# edited\n";
+    }
+    if (dot && (strcmp(dot, ".html") == 0 || strcmp(dot, ".svelte") == 0)) {
+        return "<!-- edited -->\n";
+    }
+    return "// edited\n";
+}
+
+typedef struct {
+    int route;    /* the incremental route taken */
+    bool same;    /* incremental graph == full build of the edited tree */
+    bool changed; /* the edit changed the graph (base listing != edited full listing) */
+    bool listed;  /* all three listings were read */
+} IdxcEditResult;
+
+/* Full build, then edit `rel`: append a comment (`content` NULL) or replace the
+ * file with `content`; incremental run; then a full build of the edited tree
+ * into its own database. */
+static IdxcEditResult idxc_edit_and_compare(const char *rel, const char *content) {
+    IdxcEditResult r = {-1, false, false, false};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxe_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return r;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDXC_FILES) / sizeof(IDXC_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDXC_FILES[i][0]);
+        ok = th_write_file(path, IDXC_FILES[i][1]) == 0;
+    }
+    XlangEnvSave save = xlang_env_select(false);
+    char inc_db[512], full_db[512], project[256] = "";
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    cbm_pipeline_t *base = ok ? cbm_pipeline_new(tmp, inc_db, CBM_MODE_FULL) : NULL;
+    ok = base && cbm_pipeline_run(base) == 0;
+    if (ok && cbm_pipeline_project_name(base)) {
+        snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(base));
+    }
+    cbm_pipeline_free(base);
+    char *before = ok && project[0] ? idxc_edge_listing(inc_db, project) : NULL;
+    snprintf(path, sizeof(path), "%s/%s", tmp, rel);
+    ok = ok && (content ? th_write_file(path, content)
+                        : th_append_file(path, idxc_comment_text(rel))) == 0;
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *inc = ok ? cbm_pipeline_new(tmp, inc_db, CBM_MODE_FULL) : NULL;
+    ok = inc && cbm_pipeline_run(inc) == 0;
+    r.route = (int)cbm_pipeline_incremental_test_last_route();
+    cbm_pipeline_free(inc);
+    cbm_pipeline_t *full = ok ? cbm_pipeline_new(tmp, full_db, CBM_MODE_FULL) : NULL;
+    ok = full && cbm_pipeline_run(full) == 0;
+    cbm_pipeline_free(full);
+    xlang_env_restore(&save);
+    char *a = ok && project[0] ? idxc_edge_listing(inc_db, project) : NULL;
+    char *b = ok && project[0] ? idxc_edge_listing(full_db, project) : NULL;
+    r.listed = before && a && b;
+    r.same = r.listed && strcmp(a, b) == 0;
+    r.changed = r.listed && strcmp(before, b) != 0;
+    if (r.listed && !r.same) {
+        printf("  edit %s: incremental\n%s  full\n%s", rel, a, b);
+    }
+    free(before);
+    free(a);
+    free(b);
+    th_rmtree(tmp);
+    return r;
+}
+
+TEST(pipeline_index_scope_incremental_matches_full_for_every_edit) {
+    for (size_t e = 0; e < sizeof(IDXC_FILES) / sizeof(IDXC_FILES[0]); e++) {
+        IdxcEditResult r = idxc_edit_and_compare(IDXC_FILES[e][0], NULL);
+        if (!r.listed || !r.same || r.route != (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR) {
+            printf("  comment in %s: route %d, listed %d, same %d\n", IDXC_FILES[e][0], r.route,
+                   (int)r.listed, (int)r.same);
+        }
+        ASSERT_TRUE(r.listed);
+        ASSERT_EQ(r.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        ASSERT_TRUE(r.same);
+    }
+    for (size_t e = 0; e < sizeof(IDXC_EDITS) / sizeof(IDXC_EDITS[0]); e++) {
+        IdxcEditResult r = idxc_edit_and_compare(IDXC_EDITS[e][0], IDXC_EDITS[e][1]);
+        if (!r.listed || !r.same || !r.changed ||
+            r.route != (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR) {
+            printf("  new body of %s: route %d, listed %d, changed %d, same %d\n", IDXC_EDITS[e][0],
+                   r.route, (int)r.listed, (int)r.changed, (int)r.same);
+        }
+        ASSERT_TRUE(r.listed);
+        ASSERT_EQ(r.route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        ASSERT_TRUE(r.changed);
+        ASSERT_TRUE(r.same);
+    }
+    PASS();
+}
+
+/* FastAPI Depends answers an index file's names under the same rule as calls:
+ * app/index.py's own `get_db` is named app.get_db, the module QN of
+ * app/get_db.py, whose Module node holds that QN. The route's dependency never
+ * binds that Module; it gets the resolver's answer without the index step. */
+static const char *const IDXF_FILES[][2] = {
+    {"app/index.py", "from fastapi import Depends, FastAPI\n\napp = FastAPI()\n\n\n"
+                     "def get_db():\n    return 1\n\n\n@app.get(\"/\")\n"
+                     "def read(db=Depends(get_db)):\n    return db\n"},
+    {"app/get_db.py", "def other():\n    return 2\n"},
+    {"app/alpha.py", "def get_db():\n    return 3\n"},
+};
+
+/* app/index.py -[CALLS fastapi_depends]-> app/get_db.py's Module; -1 when the
+ * run fails. */
+static int run_index_fastapi_case(bool parallel, int pad) {
+    int dep_module = -1;
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxf_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return dep_module;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(IDXF_FILES) / sizeof(IDXF_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, IDXF_FILES[i][0]);
+        ok = th_write_file(path, IDXF_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/idxf_pad_%02d.py", tmp, i);
+        snprintf(source, sizeof(source), "def idxf_pad_%02d():\n    return %d\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/idxf.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        int rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+        cbm_store_t *s = rc == 0 && project ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            dep_module = idx_edges_with(s, project, "CALLS", "app/index.py", "app/get_db.py",
+                                        "app/get_db.py", "\"strategy\":\"fastapi_depends\"");
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(pipeline);
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return dep_module;
+}
+
+TEST(pipeline_index_scope_fastapi_depends_needs_callers_node_sequential) {
+    ASSERT_EQ(run_index_fastapi_case(false, 0), 0);
+    PASS();
+}
+
+TEST(pipeline_index_scope_fastapi_depends_needs_callers_node_parallel) {
+    ASSERT_EQ(run_index_fastapi_case(true, 60), 0);
+    PASS();
+}
+
+/* #3125: a Svelte component's markup reaches only what its own <script>
+ * declares or imports. Card's `{stray}` names nothing Card has, so it must not
+ * bind Other.svelte's `stray` by name; `{model}` (a `$props()` destructuring)
+ * binds Card's own `model`, never Other's, and the imported `{title}` stays a
+ * reference that never binds Other.svelte's `title`. A component in
+ * routes/index.svelte keeps its own `{accent}`: its definitions are named
+ * without the `index` segment its module carries. The same on the sequential
+ * and the parallel route. */
+static const char SVM_CARD[] = "<script lang=\"ts\">\n"
+                               "  import { title } from './labels';\n"
+                               "  let { model } = $props();\n"
+                               "</script>\n"
+                               "<p>{model}{title}{stray}</p>\n";
+static const char SVM_OTHER[] = "<script lang=\"ts\">\n"
+                                "  let model = 1;\n"
+                                "  let stray = 2;\n"
+                                "  let title = 'other';\n"
+                                "</script>\n"
+                                "<p>{model}{stray}{title}</p>\n";
+static const char SVM_LABELS[] = "export const title = 'T';\n";
+static const char SVM_INDEX[] = "<script>\n"
+                                "  export let accent = 'red';\n"
+                                "</script>\n"
+                                "<p>{accent}</p>\n";
+
+typedef struct {
+    int run_rc;
+    int own_model;    /* Card -[USAGE]-> Card.svelte's model */
+    int other_model;  /* Card -[USAGE]-> Other.svelte's model */
+    int other_stray;  /* Card -[USAGE]-> Other.svelte's stray */
+    int other_title;  /* Card -[USAGE]-> Other.svelte's title */
+    int index_accent; /* routes/index.svelte -[USAGE]-> its own accent */
+} SvelteMarkupNames;
+
+/* USAGE edges from a node of `src_file` to a node named `name` in `tgt_file`. */
+static int svm_usage_count(cbm_store_t *s, const char *project, const char *src_file,
+                           const char *name, const char *tgt_file) {
+    cbm_node_t *tgts = NULL;
+    int tc = 0;
+    if (cbm_store_find_nodes_by_name(s, project, name, &tgts, &tc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < tc; i++) {
+        if (!tgts[i].file_path || strcmp(tgts[i].file_path, tgt_file) != 0) {
+            continue;
+        }
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_target_type(s, tgts[i].id, "USAGE", &edges, &ec) !=
+            CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            cbm_node_t src = {0};
+            if (cbm_store_find_node_by_id(s, edges[j].source_id, &src) == CBM_STORE_OK) {
+                count += src.file_path && strcmp(src.file_path, src_file) == 0;
+                cbm_node_free_fields(&src);
+            }
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(tgts, tc);
+    return count;
+}
+
+static int write_svm_fixture(const char *dir, int pad) {
+    static const struct {
+        const char *name;
+        const char *body;
+    } files[] = {{"Card.svelte", SVM_CARD},
+                 {"Other.svelte", SVM_OTHER},
+                 {"labels.ts", SVM_LABELS},
+                 {"routes/index.svelte", SVM_INDEX}};
+    char path[512];
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", dir, files[i].name);
+        if (th_write_file(path, files[i].body) != 0) {
+            return -1;
+        }
+    }
+    for (int i = 0; i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/svm_pad_%02d.ts", dir, i);
+        snprintf(source, sizeof(source), "export function svmPad%02d() { return %d; }\n", i, i);
+        if (th_write_file(path, source) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* pad > MIN_FILES_FOR_PARALLEL selects the parallel route. */
+static SvelteMarkupNames run_svelte_markup_names_case(bool parallel, int pad) {
+    SvelteMarkupNames o = {.run_rc = -1,
+                           .own_model = -1,
+                           .other_model = -1,
+                           .other_stray = -1,
+                           .other_title = -1,
+                           .index_accent = -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_svm_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    if (write_svm_fixture(tmp, pad) == 0) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/svm.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        if (pipeline) {
+            o.run_rc = cbm_pipeline_run(pipeline);
+            const char *project = cbm_pipeline_project_name(pipeline);
+            cbm_store_t *store = cbm_store_open_path(db_path);
+            if (store && project) {
+                o.own_model =
+                    svm_usage_count(store, project, "Card.svelte", "model", "Card.svelte");
+                o.other_model =
+                    svm_usage_count(store, project, "Card.svelte", "model", "Other.svelte");
+                o.other_stray =
+                    svm_usage_count(store, project, "Card.svelte", "stray", "Other.svelte");
+                o.other_title =
+                    svm_usage_count(store, project, "Card.svelte", "title", "Other.svelte");
+                o.index_accent = svm_usage_count(store, project, "routes/index.svelte", "accent",
+                                                 "routes/index.svelte");
+            }
+            if (store) {
+                cbm_store_close(store);
+            }
+            cbm_pipeline_free(pipeline);
+        }
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+TEST(pipeline_svelte_markup_usage_reaches_own_names_sequential_issue3125) {
+    SvelteMarkupNames o = run_svelte_markup_names_case(false, 0);
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.own_model, 1);
+    ASSERT_EQ(o.other_model, 0);
+    ASSERT_EQ(o.other_stray, 0);
+    /* No edge to labels.ts's `title` is expected: a .svelte file binds no USAGE
+     * to a const it imports from a .ts file on main either (a separate gap). */
+    ASSERT_EQ(o.other_title, 0);
+    ASSERT_GTE(o.index_accent, 1);
+    PASS();
+}
+
+TEST(pipeline_svelte_markup_usage_reaches_own_names_parallel_issue3125) {
+    SvelteMarkupNames o = run_svelte_markup_names_case(true, 60);
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.own_model, 1);
+    ASSERT_EQ(o.other_model, 0);
+    ASSERT_EQ(o.other_stray, 0);
+    /* No edge to labels.ts's `title` is expected: a .svelte file binds no USAGE
+     * to a const it imports from a .ts file on main either (a separate gap). */
+    ASSERT_EQ(o.other_title, 0);
+    ASSERT_GTE(o.index_accent, 1);
+    PASS();
+}
+
+/* VB6 references and calls in the graph, on both routes (#721 / #2564):
+ * - across files: Widget.Go writes Module1's `total` (a .bas names no
+ *   language, so the cross-language guard never judges it). A reference into
+ *   a .cls or .frm -- even Widget.Go's own mCount -- is still dropped as a
+ *   reference into an Apex / FORM file by name, as for every language today;
+ *   no VB6 lift in this change;
+ * - `x = items(1)` reads the module array: a USAGE of the Variable, no CALLS;
+ * - two classes with a method named Go: two nodes, and the call inside
+ *   Widget.Go to Helper comes from Widget's Go, never Gadget's;
+ * - `Public names$(10)` is names: `y = names$(1)` reads it (a USAGE);
+ * - a .bas names no language, yet only VB6 is indexed from one: Module2.bas
+ *   reads Module1's `total`, while tool.py's `report` (Python, which has no
+ *   `total` of its own) never references it;
+ * - `gPath$ = "x"` writes and `Load = gPath$` reads Module1's `gPath$`: the
+ *   type character is stripped on both sides. */
+static const char VB6P_WIDGET[] = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+                                  "Attribute VB_Name = \"Widget\"\nOption Explicit\n\n"
+                                  "Private mCount As Long\n\n"
+                                  "Public Sub Go()\n    mCount = mCount + 1\n"
+                                  "    total = mCount\n    Helper\nEnd Sub\n\n"
+                                  "Private Sub Helper()\nEnd Sub\n";
+static const char VB6P_GADGET[] = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+                                  "Attribute VB_Name = \"Gadget\"\nOption Explicit\n\n"
+                                  "Public Sub Go()\nEnd Sub\n";
+static const char VB6P_MODULE[] =
+    "Attribute VB_Name = \"Module1\"\nOption Explicit\n\n"
+    "Public items(10) As Long\nPublic total As Long\nPublic names$(10)\nPublic gPath$\n\n"
+    "Public Sub Run()\n    Dim x As Long\n    x = items(1)\n"
+    "    Dim y As String\n    y = names$(1)\nEnd Sub\n";
+static const char VB6P_MODULE2[] =
+    "Attribute VB_Name = \"Module2\"\nOption Explicit\n\n"
+    "Public Sub Show()\n    Dim t As Long\n    t = total\nEnd Sub\n\n"
+    "Public Sub Save()\n    gPath$ = \"x\"\nEnd Sub\n\n"
+    "Public Function Load() As String\n    Load = gPath$\nEnd Function\n";
+static const char VB6P_TOOL_PY[] = "def report():\n    return total\n";
+
+/* `type` edges from a node named `src` in `src_file` to one named `tgt` in
+ * `tgt_file`. */
+static int vb6p_edges(cbm_store_t *s, const char *project, const char *type, const char *src,
+                      const char *src_file, const char *tgt, const char *tgt_file) {
+    cbm_node_t *tgts = NULL;
+    int tc = 0;
+    if (cbm_store_find_nodes_by_name(s, project, tgt, &tgts, &tc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < tc; i++) {
+        if (!tgts[i].file_path || strcmp(tgts[i].file_path, tgt_file) != 0) {
+            continue;
+        }
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_target_type(s, tgts[i].id, type, &edges, &ec) != CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            cbm_node_t n = {0};
+            if (cbm_store_find_node_by_id(s, edges[j].source_id, &n) == CBM_STORE_OK) {
+                count += n.name && strcmp(n.name, src) == 0 && n.file_path &&
+                         strcmp(n.file_path, src_file) == 0;
+                cbm_node_free_fields(&n);
+            }
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(tgts, tc);
+    return count;
+}
+
+typedef struct {
+    int run_rc;
+    int own_refs;      /* Widget.Go -[READS|WRITES|USAGE]-> Widget.cls mCount (same file) */
+    int cross_writes;  /* Widget.Go -[WRITES]-> Module1's total */
+    int array_usage;   /* Run -[USAGE]-> items */
+    int array_calls;   /* Run -[CALLS]-> items */
+    int go_nodes;      /* Methods named Go */
+    int helper_widget; /* Widget's Go -[CALLS]-> Helper */
+    int helper_gadget; /* Gadget's Go -[CALLS]-> Helper */
+    int suffix_usage;  /* Run -[USAGE]-> names (declared `names$`) */
+    int bas_to_bas;    /* Module2's Show -[READS|USAGE]-> Module1's total */
+    int py_to_bas;     /* tool.py's report -[READS|USAGE|WRITES]-> Module1's total */
+    int suffix_write;  /* Module2's Save -[WRITES]-> Module1's gPath (`gPath$ = "x"`) */
+    int suffix_read;   /* Module2's Load -[READS|USAGE]-> Module1's gPath (`= gPath$`) */
+} Vb6GraphObservation;
+
+static Vb6GraphObservation run_vb6_graph_case(bool parallel, int pad) {
+    Vb6GraphObservation o = {.run_rc = -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb6p_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    static const struct {
+        const char *name;
+        const char *body;
+    } files[] = {{"Widget.cls", VB6P_WIDGET},
+                 {"Gadget.cls", VB6P_GADGET},
+                 {"Module1.bas", VB6P_MODULE},
+                 {"Module2.bas", VB6P_MODULE2},
+                 {"tool.py", VB6P_TOOL_PY}};
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(files) / sizeof(files[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, files[i].name);
+        ok = th_write_file(path, files[i].body) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/Pad%02d.bas", tmp, i);
+        snprintf(source, sizeof(source),
+                 "Attribute VB_Name = \"Pad%02d\"\nPublic Sub Pad%02d()\nEnd Sub\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/vb6p.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        if (pipeline) {
+            o.run_rc = cbm_pipeline_run(pipeline);
+            const char *project = cbm_pipeline_project_name(pipeline);
+            cbm_store_t *s = cbm_store_open_path(db_path);
+            if (s && project) {
+                o.own_refs = 0;
+                static const char *const own_kinds[] = {"READS", "WRITES", "USAGE"};
+                for (size_t k = 0; k < sizeof(own_kinds) / sizeof(own_kinds[0]); k++) {
+                    o.own_refs += vb6p_edges(s, project, own_kinds[k], "Go", "Widget.cls", "mCount",
+                                             "Widget.cls");
+                }
+                o.cross_writes =
+                    vb6p_edges(s, project, "WRITES", "Go", "Widget.cls", "total", "Module1.bas");
+                o.array_usage =
+                    vb6p_edges(s, project, "USAGE", "Run", "Module1.bas", "items", "Module1.bas");
+                o.array_calls =
+                    vb6p_edges(s, project, "CALLS", "Run", "Module1.bas", "items", "Module1.bas");
+                o.helper_widget =
+                    vb6p_edges(s, project, "CALLS", "Go", "Widget.cls", "Helper", "Widget.cls");
+                o.helper_gadget =
+                    vb6p_edges(s, project, "CALLS", "Go", "Gadget.cls", "Helper", "Widget.cls");
+                o.suffix_usage =
+                    vb6p_edges(s, project, "USAGE", "Run", "Module1.bas", "names", "Module1.bas");
+                o.bas_to_bas =
+                    vb6p_edges(s, project, "READS", "Show", "Module2.bas", "total", "Module1.bas") +
+                    vb6p_edges(s, project, "USAGE", "Show", "Module2.bas", "total", "Module1.bas");
+                o.suffix_write =
+                    vb6p_edges(s, project, "WRITES", "Save", "Module2.bas", "gPath", "Module1.bas");
+                o.suffix_read =
+                    vb6p_edges(s, project, "READS", "Load", "Module2.bas", "gPath", "Module1.bas") +
+                    vb6p_edges(s, project, "USAGE", "Load", "Module2.bas", "gPath", "Module1.bas");
+                o.py_to_bas = 0;
+                static const char *const kinds[] = {"READS", "USAGE", "WRITES"};
+                for (size_t k = 0; k < sizeof(kinds) / sizeof(kinds[0]); k++) {
+                    o.py_to_bas += vb6p_edges(s, project, kinds[k], "report", "tool.py", "total",
+                                              "Module1.bas");
+                }
+                cbm_node_t *gos = NULL;
+                int gc = 0;
+                o.go_nodes =
+                    cbm_store_find_nodes_by_name(s, project, "Go", &gos, &gc) == CBM_STORE_OK ? gc
+                                                                                              : -1;
+                cbm_store_free_nodes(gos, gc);
+            }
+            if (s) {
+                cbm_store_close(s);
+            }
+            cbm_pipeline_free(pipeline);
+        }
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_vb6_graph(Vb6GraphObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.cross_writes, 1);
+    ASSERT_GTE(o.own_refs, 1); /* a reference into the caller's own .cls stands */
+    ASSERT_GTE(o.array_usage, 1);
+    ASSERT_EQ(o.array_calls, 0);
+    ASSERT_EQ(o.go_nodes, 2);
+    ASSERT_GTE(o.helper_widget, 1);
+    ASSERT_EQ(o.helper_gadget, 0);
+    ASSERT_GTE(o.suffix_usage, 1);
+    ASSERT_GTE(o.bas_to_bas, 1);
+    ASSERT_EQ(o.py_to_bas, 0);
+    ASSERT_GTE(o.suffix_write, 1);
+    ASSERT_GTE(o.suffix_read, 1);
+    PASS();
+}
+
+TEST(pipeline_vb6_refs_and_calls_sequential) {
+    return check_vb6_graph(run_vb6_graph_case(false, 0));
+}
+
+TEST(pipeline_vb6_refs_and_calls_parallel) {
+    return check_vb6_graph(run_vb6_graph_case(true, 60));
+}
+
+/* #2564, on both routes:
+ *  - a bare name in a class module calls the module's own procedure first,
+ *    and `Me.name` always does: Foo's Init calls Foo's LoadCommon and Refresh,
+ *    never Bar's, and `mItems(1)` reads Foo's own array;
+ *  - a reference into the caller's own .cls stands (the name reads as Apex);
+ *  - a Const, an Enum member and a designer line declare their name, which is
+ *    no reference to itself; a real use in an Enum initialiser stays;
+ *  - `Implements ISubclass` takes the nearest ISubclass.cls (two build trees
+ *    hold one each), and only a class: a nearer procedure of that name in
+ *    std's Cool/Helper.cls is no import target, so INHERITS follows on both
+ *    routes;
+ *  - no field_type_hint guess for a VB6 receiver call (`foo.Run`, with Foo
+ *    and Bar both defining Run). */
+#define VB6E_CLS_HEAD "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+#define VB6E_CTL_HEAD "VERSION 5.00\nBegin VB.UserControl Cool\nEnd\n"
+static const char *const VB6E_FILES[][2] = {
+    {"lib/Foo.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"Foo\"\nOption Explicit\n\n"
+                                  "Private mItems(10) As Long\n\n"
+                                  "Private Sub LoadCommon()\nEnd Sub\n\n"
+                                  "Public Sub Refresh()\nEnd Sub\n\n"
+                                  "Public Sub Run()\nEnd Sub\n\n"
+                                  "Public Sub Init()\n    LoadCommon\n    Me.Refresh\n"
+                                  "    Dim n As Long\n    n = mItems(1)\nEnd Sub\n"},
+    {"lib/Bar.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"Bar\"\nOption Explicit\n\n"
+                                  "Public Sub LoadCommon()\nEnd Sub\n\n"
+                                  "Public Sub Refresh()\nEnd Sub\n\n"
+                                  "Public Sub Run()\nEnd Sub\n"},
+    {"lib/Main.bas", "Attribute VB_Name = \"Main\"\nOption Explicit\n\n"
+                     "Public Sub Go(ByVal foo As Object)\n    foo.Run\nEnd Sub\n"},
+    {"lib/Consts.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"Consts\"\nOption Explicit\n\n"
+                                     "Private Const MAX_ITEMS As Long = 10\n\n"
+                                     "Public Enum Shade\n    Light = 1\n    Dark = Light + 1\n"
+                                     "End Enum\n#If False Then\nPrivate Light, Dark\n#End If\n\n"
+                                     "Public Function Cap() As Long\n    Cap = MAX_ITEMS\n"
+                                     "End Function\n"},
+    {"ax/Builds/ISubclass.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"ISubclass\"\n"
+                                              "Option Explicit\n\n"
+                                              "Public Function Message() As Long\nEnd Function\n"},
+    {"ax/Builds/Cool/Cool.ctl", VB6E_CTL_HEAD "Attribute VB_Name = \"Cool\"\nOption Explicit\n"
+                                              "Implements ISubclass\n\n"
+                                              "Private Function ISubclass_Message() As Long\n"
+                                              "End Function\n"},
+    {"std/Builds/ISubclass.cls", VB6E_CLS_HEAD "Attribute VB_Name = \"ISubclass\"\n"
+                                               "Option Explicit\n\n"
+                                               "Public Function Message() As Long\nEnd Function\n"},
+    {"std/Builds/Cool/Cool.ctl", VB6E_CTL_HEAD "Attribute VB_Name = \"Cool\"\nOption Explicit\n"
+                                               "Implements ISubclass\n\n"
+                                               "Private Function ISubclass_Message() As Long\n"
+                                               "End Function\n"},
+    {"std/Builds/Cool/Helper.cls",
+     VB6E_CLS_HEAD "Attribute VB_Name = \"Helper\"\n"
+                   "Option Explicit\n\n"
+                   "Public Function ISubclass() As Long\nEnd Function\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int own_call;    /* Foo.Init -[CALLS]-> Foo's LoadCommon */
+    int other_call;  /* Foo.Init -[CALLS]-> Bar's LoadCommon or Refresh */
+    int me_call;     /* Foo.Init -[CALLS]-> Foo's Refresh (`Me.Refresh`) */
+    int own_data;    /* Foo.Init -[USAGE]-> Foo's mItems (`mItems(1)`) */
+    int own_ref;     /* Consts.Cap -[USAGE]-> MAX_ITEMS of the same .cls */
+    int decl_refs;   /* Consts' Module -[USAGE]-> MAX_ITEMS / Dark (declarations) */
+    int enum_use;    /* Consts' Module -[USAGE]-> Light (`Dark = Light + 1`) */
+    int designer;    /* Cool.ctl's Module -[USAGE]-> class Cool (`Begin ... Cool`) */
+    int near_ax;     /* ax Cool -[INHERITS]-> ax/Builds/ISubclass.cls */
+    int near_std;    /* std Cool -[INHERITS]-> std/Builds/ISubclass.cls */
+    int other_tree;  /* either Cool -[INHERITS]-> the other tree's ISubclass */
+    int import_std;  /* std Cool.ctl -[IMPORTS]-> std/Builds/ISubclass.cls */
+    int import_proc; /* std Cool.ctl -[IMPORTS]-> Helper.cls's ISubclass procedure */
+    int field_hint;  /* Main.Go's CALLS with strategy field_type_hint */
+} Vb6OwnObservation;
+
+static int vb6e_props_edges(cbm_store_t *s, const char *project, const char *src_file,
+                            const char *needle) {
+    cbm_node_t *nodes = NULL;
+    int nc = 0;
+    if (cbm_store_find_nodes_by_file(s, project, src_file, &nodes, &nc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < nc; i++) {
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_source_type(s, nodes[i].id, "CALLS", &edges, &ec) !=
+            CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            count += edges[j].properties_json && strstr(edges[j].properties_json, needle) != NULL;
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(nodes, nc);
+    return count;
+}
+
+static Vb6OwnObservation run_vb6_own_case(bool parallel, int pad) {
+    Vb6OwnObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb6e_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(VB6E_FILES) / sizeof(VB6E_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, VB6E_FILES[i][0]);
+        ok = th_write_file(path, VB6E_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/vb6e_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function vb6ePad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/vb6e.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+        cbm_store_t *s = o.run_rc == 0 && project ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            const char *foo = "lib/Foo.cls";
+            const char *bar = "lib/Bar.cls";
+            const char *consts = "lib/Consts.cls";
+            o.own_call = vb6p_edges(s, project, "CALLS", "Init", foo, "LoadCommon", foo);
+            o.other_call = vb6p_edges(s, project, "CALLS", "Init", foo, "LoadCommon", bar) +
+                           vb6p_edges(s, project, "CALLS", "Init", foo, "Refresh", bar);
+            o.me_call = vb6p_edges(s, project, "CALLS", "Init", foo, "Refresh", foo);
+            o.own_data = vb6p_edges(s, project, "USAGE", "Init", foo, "mItems", foo);
+            o.own_ref = vb6p_edges(s, project, "USAGE", "Cap", consts, "MAX_ITEMS", consts);
+            o.decl_refs = vb6p_edges(s, project, "USAGE", consts, consts, "MAX_ITEMS", consts) +
+                          vb6p_edges(s, project, "USAGE", consts, consts, "Dark", consts);
+            o.enum_use = vb6p_edges(s, project, "USAGE", consts, consts, "Light", consts);
+            o.designer = vb6p_edges(s, project, "USAGE", "ax/Builds/Cool/Cool.ctl",
+                                    "ax/Builds/Cool/Cool.ctl", "Cool", "ax/Builds/Cool/Cool.ctl");
+            o.near_ax = vb6p_edges(s, project, "INHERITS", "Cool", "ax/Builds/Cool/Cool.ctl",
+                                   "ISubclass", "ax/Builds/ISubclass.cls");
+            o.near_std = vb6p_edges(s, project, "INHERITS", "Cool", "std/Builds/Cool/Cool.ctl",
+                                    "ISubclass", "std/Builds/ISubclass.cls");
+            o.other_tree = vb6p_edges(s, project, "INHERITS", "Cool", "ax/Builds/Cool/Cool.ctl",
+                                      "ISubclass", "std/Builds/ISubclass.cls") +
+                           vb6p_edges(s, project, "INHERITS", "Cool", "std/Builds/Cool/Cool.ctl",
+                                      "ISubclass", "ax/Builds/ISubclass.cls");
+            o.import_std = vb6p_edges(s, project, "IMPORTS", "Cool.ctl", "std/Builds/Cool/Cool.ctl",
+                                      "ISubclass", "std/Builds/ISubclass.cls");
+            o.import_proc =
+                vb6p_edges(s, project, "IMPORTS", "Cool.ctl", "std/Builds/Cool/Cool.ctl",
+                           "ISubclass", "std/Builds/Cool/Helper.cls");
+            o.field_hint =
+                vb6e_props_edges(s, project, "lib/Main.bas", "\"strategy\":\"field_type_hint\"");
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(pipeline);
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_vb6_own(Vb6OwnObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_GTE(o.own_call, 1);
+    ASSERT_EQ(o.other_call, 0);
+    ASSERT_GTE(o.me_call, 1);
+    ASSERT_GTE(o.own_data, 1);
+    ASSERT_GTE(o.own_ref, 1);
+    ASSERT_EQ(o.decl_refs, 0);
+    ASSERT_GTE(o.enum_use, 1);
+    ASSERT_EQ(o.designer, 0);
+    ASSERT_GTE(o.near_ax, 1);
+    ASSERT_GTE(o.near_std, 1);
+    ASSERT_EQ(o.other_tree, 0);
+    ASSERT_GTE(o.import_std, 1);
+    ASSERT_EQ(o.import_proc, 0);
+    ASSERT_EQ(o.field_hint, 0);
+    PASS();
+}
+
+TEST(pipeline_vb6_own_class_and_nearest_sequential) {
+    return check_vb6_own(run_vb6_own_case(false, 0));
+}
+
+TEST(pipeline_vb6_own_class_and_nearest_parallel) {
+    return check_vb6_own(run_vb6_own_case(true, 60));
+}
+
+/* #2564, on both routes:
+ *  - a built-in written with a type character (`Mid$(s, 2)`) calls the
+ *    built-in, never an own Property, even one that takes an index;
+ *  - a plain built-in name called with arguments (`Left(s, 2)`) does not bind
+ *    an own `Property Get Left()` that takes none, nor Other.cls's by name;
+ *  - an own Function named like a built-in (`Trim`) still wins, and so does
+ *    an own Property returning an object (`Tabs(1)` calls Tabs, then the
+ *    collection's default member) or an array (`Bytes(1)`, `As Byte()`);
+ *  - a local array (`Dim DayState() As Long`, `DayState(1)`) is no call;
+ *  - a write to a local (`Dim FontName`) or to a parameter (`Caption`) writes
+ *    no member of that name;
+ *  - `.Add` inside `With mCol` never takes the own-class step onto the own
+ *    Add; inside `With Me` it does. The With cases below check that step (the
+ *    same_module edge) only: a call on another object keeps the ordinary
+ *    name-based answer, which on two large VB6 libraries never landed in the
+ *    caller's own file and was right in every sampled case;
+ *  - `Begin Project1.Ctl Ctl1` in a form keeps its reference to Ctl;
+ *  - a `Static` local and a local `Const` shadow the module's member; a `Dim`
+ *    inside a With block holds after it (a block opens no scope); a local
+ *    shadows whatever its case (`Dim fontSize`, `FontSize = 3`);
+ *  - in nested Withs `.Item(1)` in the inner With's object belongs to the
+ *    outer `With mCol`, `.Go` to the inner object, and `.Add` under a nested
+ *    `With Me` is the own Add; under an outer `With Me`, `.Item(2)` as the
+ *    inner With's object is the own Item while `.Go` stays the inner object's;
+ *  - `As VBA.String` is the scalar `As String`: a plain built-in called with
+ *    arguments (`Right(s, 2)`) does not bind an own
+ *    `Property Get Right() As VBA.String`, which takes none. */
+#define VB6B_CTL_HEAD "VERSION 5.00\nBegin VB.UserControl Ctl\nEnd\n"
+#define VB6B_CLS_HEAD "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+static const char *const VB6B_FILES[][2] = {
+    {"lib/Ctl.ctl", VB6B_CTL_HEAD
+     "Attribute VB_Name = \"Ctl\"\nOption Explicit\n\nPrivate mCol As Collection\n\n"
+     "Public Property Get Left() As Single\nEnd Property\n\n"
+     "Public Property Get Right() As VBA.String\nEnd Property\n\n"
+     "Public Property Get Mid(ByVal Index As Long) As String\nEnd Property\n\n"
+     "Public Property Get DayState(ByVal Index As Long) As Long\nEnd Property\n\n"
+     "Public Property Get FontName() As String\nEnd Property\n"
+     "Public Property Let FontName(ByVal Value As String)\nEnd Property\n\n"
+     "Public Property Get Caption() As String\nEnd Property\n"
+     "Public Property Let Caption(ByVal Value As String)\nEnd Property\n\n"
+     "Public Function Trim(ByVal s As String) As String\nEnd Function\n\n"
+     "Public Property Get Tabs() As Collection\nEnd Property\n\n"
+     "Public Property Get Bytes() As Byte()\nEnd Property\n\n"
+     "Public Sub Add(ByVal x As Long)\nEnd Sub\n\n"
+     "Private Const LIMIT As Long = 9\n\n"
+     "Public Property Get Cnt() As Long\nEnd Property\n"
+     "Public Property Let Cnt(ByVal Value As Long)\nEnd Property\n\n"
+     "Public Property Get Tally() As Long\nEnd Property\n"
+     "Public Property Let Tally(ByVal Value As Long)\nEnd Property\n\n"
+     "Public Property Get FontSize() As Long\nEnd Property\n"
+     "Public Property Let FontSize(ByVal Value As Long)\nEnd Property\n\n"
+     "Public Property Get Item(ByVal Index As Long) As Object\nEnd Property\n\n"
+     "Public Sub Go()\nEnd Sub\n\n"
+     "Public Sub WorkTyped(ByVal Buffer As String)\n    Dim s As String\n"
+     "    s = Mid$(Buffer, 2)\nEnd Sub\n\n"
+     "Public Sub WorkPlain(ByVal Buffer As String)\n    Dim s As String\n"
+     "    s = Left(Buffer, 2)\n    s = Trim(Buffer)\nEnd Sub\n\n"
+     "Public Sub WorkVba(ByVal Buffer As String)\n    Dim s As String\n"
+     "    s = Right(Buffer, 2)\nEnd Sub\n\n"
+     "Public Sub WorkLocals(ByVal Caption As String)\n    Dim n As Long\n"
+     "    Dim DayState() As Long\n    ReDim DayState(5)\n    n = DayState(1)\n"
+     "    Dim FontName As String\n    FontName = \"z\"\n    Caption = \"c\"\nEnd Sub\n\n"
+     "Public Sub UseCol()\n    With mCol\n        .Add 1\n    End With\nEnd Sub\n\n"
+     "Public Sub UseMe()\n    With Me\n        .Add 2\n    End With\nEnd Sub\n\n"
+     "Public Sub UseTabs()\n    Dim t As Variant\n    t = Tabs(1)\n"
+     "    Dim b As Byte\n    b = Bytes(1)\nEnd Sub\n\n"
+     "Public Sub UseStatic()\n    Static Cnt As Long\n    Cnt = Cnt + 1\nEnd Sub\n\n"
+     "Public Sub UseLocalConst()\n    Const LIMIT As Long = 3\n    Dim n As Long\n"
+     "    n = LIMIT\nEnd Sub\n\n"
+     "Public Sub UseNested()\n    With mCol\n        With .Item(1)\n            .Go\n"
+     "        End With\n        With Me\n            .Add 3\n        End With\n"
+     "    End With\nEnd Sub\n\n"
+     "Public Sub UseNestedMe()\n    With Me\n        With .Item(2)\n            .Go\n"
+     "        End With\n    End With\nEnd Sub\n\n"
+     "Public Sub UseBlocks()\n    With mCol\n        Dim Tally As Long\n    End With\n"
+     "    Tally = 5\n    Dim fontSize As Long\n    FontSize = 3\nEnd Sub\n"},
+    {"lib/Other.cls", VB6B_CLS_HEAD "Attribute VB_Name = \"Other\"\nOption Explicit\n\n"
+                                    "Public Property Get Left() As Long\nEnd Property\n\n"
+                                    "Public Sub Add(ByVal x As Long)\nEnd Sub\n"},
+    {"lib/Host.frm", "VERSION 5.00\nBegin VB.Form Host\n   Begin Project1.Ctl Ctl1\n   End\nEnd\n"
+                     "Attribute VB_Name = \"Host\"\nOption Explicit\n"},
+};
+
+typedef struct {
+    int run_rc;
+    int typed_mid;       /* WorkTyped -[CALLS]-> Ctl's Mid (`Mid$(Buffer, 2)`) */
+    int plain_left;      /* WorkPlain -[CALLS]-> any Left (Ctl's or Other's) */
+    int vba_scalar;      /* WorkVba -[CALLS]-> Ctl's Right (`As VBA.String`) */
+    int own_trim;        /* WorkPlain -[CALLS]-> Ctl's Function Trim */
+    int object_prop;     /* UseTabs -[CALLS]-> Ctl's Property Tabs (`Tabs(1)`) */
+    int array_prop;      /* UseTabs -[CALLS]-> Ctl's Property Bytes (`Bytes(1)`) */
+    int static_write;    /* UseStatic -[WRITES]-> Ctl's Cnt (`Static Cnt`) */
+    int const_use;       /* UseLocalConst -[USAGE|READS]-> Ctl's LIMIT (a local Const) */
+    int nested_other;    /* UseNested -[CALLS same_module]-> Ctl's Item or Go */
+    int nested_me;       /* UseNested -[CALLS same_module]-> Ctl's Add (`With Me` inside) */
+    int nested_value_me; /* UseNestedMe -[CALLS same_module]-> Ctl's Item (`With .Item(2)`) */
+    int nested_value_go; /* UseNestedMe -[CALLS same_module]-> Ctl's Go (the inner object's) */
+    int block_dim;       /* UseBlocks -[WRITES]-> Ctl's Tally (Dim in a With block) */
+    int case_local;      /* UseBlocks -[WRITES]-> Ctl's FontSize (`Dim fontSize`) */
+    int local_array;     /* WorkLocals -[CALLS]-> Ctl's DayState */
+    int local_write;     /* WorkLocals -[WRITES]-> Ctl's FontName */
+    int param_write;     /* WorkLocals -[WRITES]-> Ctl's Caption */
+    int with_col;        /* UseCol -[CALLS same_module]-> Ctl's Add */
+    int with_me;         /* UseMe -[CALLS same_module]-> Ctl's Add */
+    int designer;        /* Host.frm -[USAGE]-> class Ctl (`Begin Project1.Ctl Ctl1`) */
+} Vb6BuiltinObservation;
+
+/* CALLS with strategy same_module from `src` in `file` to the node named
+ * `tgt` in the same file. */
+static int vb6b_same_module(cbm_store_t *s, const char *project, const char *src, const char *file,
+                            const char *tgt) {
+    cbm_node_t *tgts = NULL;
+    int tc = 0;
+    if (cbm_store_find_nodes_by_name(s, project, tgt, &tgts, &tc) != CBM_STORE_OK) {
+        return -1;
+    }
+    int count = 0;
+    for (int i = 0; i < tc; i++) {
+        if (!tgts[i].file_path || strcmp(tgts[i].file_path, file) != 0) {
+            continue;
+        }
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_target_type(s, tgts[i].id, "CALLS", &edges, &ec) !=
+            CBM_STORE_OK) {
+            continue;
+        }
+        for (int j = 0; j < ec; j++) {
+            cbm_node_t n = {0};
+            if (cbm_store_find_node_by_id(s, edges[j].source_id, &n) == CBM_STORE_OK) {
+                count += n.name && strcmp(n.name, src) == 0 && edges[j].properties_json &&
+                         strstr(edges[j].properties_json, "\"strategy\":\"same_module\"") != NULL;
+                cbm_node_free_fields(&n);
+            }
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_store_free_nodes(tgts, tc);
+    return count;
+}
+
+static Vb6BuiltinObservation run_vb6_builtin_case(bool parallel, int pad) {
+    Vb6BuiltinObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+                               -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb6b_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    char path[512];
+    bool ok = true;
+    for (size_t i = 0; ok && i < sizeof(VB6B_FILES) / sizeof(VB6B_FILES[0]); i++) {
+        snprintf(path, sizeof(path), "%s/%s", tmp, VB6B_FILES[i][0]);
+        ok = th_write_file(path, VB6B_FILES[i][1]) == 0;
+    }
+    for (int i = 0; ok && i < pad; i++) {
+        char source[128];
+        snprintf(path, sizeof(path), "%s/pad/vb6b_pad_%02d.ts", tmp, i);
+        snprintf(source, sizeof(source), "export function vb6bPad%02d() { return %d; }\n", i, i);
+        ok = th_write_file(path, source) == 0;
+    }
+    if (ok) {
+        XlangEnvSave save = xlang_env_select(parallel);
+        char db_path[512];
+        snprintf(db_path, sizeof(db_path), "%s/vb6b.db", tmp);
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        o.run_rc = pipeline ? cbm_pipeline_run(pipeline) : -1;
+        const char *project = pipeline ? cbm_pipeline_project_name(pipeline) : NULL;
+        cbm_store_t *s = o.run_rc == 0 && project ? cbm_store_open_path(db_path) : NULL;
+        if (s) {
+            const char *ctl = "lib/Ctl.ctl";
+            o.typed_mid = vb6p_edges(s, project, "CALLS", "WorkTyped", ctl, "Mid", ctl);
+            o.plain_left =
+                vb6p_edges(s, project, "CALLS", "WorkPlain", ctl, "Left", ctl) +
+                vb6p_edges(s, project, "CALLS", "WorkPlain", ctl, "Left", "lib/Other.cls");
+            o.vba_scalar = vb6p_edges(s, project, "CALLS", "WorkVba", ctl, "Right", ctl);
+            o.own_trim = vb6p_edges(s, project, "CALLS", "WorkPlain", ctl, "Trim", ctl);
+            o.object_prop = vb6p_edges(s, project, "CALLS", "UseTabs", ctl, "Tabs", ctl);
+            o.array_prop = vb6p_edges(s, project, "CALLS", "UseTabs", ctl, "Bytes", ctl);
+            o.static_write = vb6p_edges(s, project, "WRITES", "UseStatic", ctl, "Cnt", ctl);
+            o.const_use = vb6p_edges(s, project, "USAGE", "UseLocalConst", ctl, "LIMIT", ctl) +
+                          vb6p_edges(s, project, "READS", "UseLocalConst", ctl, "LIMIT", ctl);
+            o.nested_other = vb6b_same_module(s, project, "UseNested", ctl, "Item") +
+                             vb6b_same_module(s, project, "UseNested", ctl, "Go");
+            o.nested_me = vb6b_same_module(s, project, "UseNested", ctl, "Add");
+            o.nested_value_me = vb6b_same_module(s, project, "UseNestedMe", ctl, "Item");
+            o.nested_value_go = vb6b_same_module(s, project, "UseNestedMe", ctl, "Go");
+            o.block_dim = vb6p_edges(s, project, "WRITES", "UseBlocks", ctl, "Tally", ctl);
+            o.case_local = vb6p_edges(s, project, "WRITES", "UseBlocks", ctl, "FontSize", ctl);
+            o.local_array = vb6p_edges(s, project, "CALLS", "WorkLocals", ctl, "DayState", ctl);
+            o.local_write = vb6p_edges(s, project, "WRITES", "WorkLocals", ctl, "FontName", ctl);
+            o.param_write = vb6p_edges(s, project, "WRITES", "WorkLocals", ctl, "Caption", ctl);
+            o.with_col = 0;
+            cbm_node_t *adds = NULL;
+            int ac = 0;
+            if (cbm_store_find_nodes_by_name(s, project, "Add", &adds, &ac) == CBM_STORE_OK) {
+                for (int i = 0; i < ac; i++) {
+                    if (!adds[i].file_path || strcmp(adds[i].file_path, ctl) != 0) {
+                        continue;
+                    }
+                    cbm_edge_t *edges = NULL;
+                    int ec = 0;
+                    if (cbm_store_find_edges_by_target_type(s, adds[i].id, "CALLS", &edges, &ec) !=
+                        CBM_STORE_OK) {
+                        continue;
+                    }
+                    for (int j = 0; j < ec; j++) {
+                        cbm_node_t src = {0};
+                        if (cbm_store_find_node_by_id(s, edges[j].source_id, &src) ==
+                            CBM_STORE_OK) {
+                            o.with_col += src.name && strcmp(src.name, "UseCol") == 0 &&
+                                          edges[j].properties_json &&
+                                          strstr(edges[j].properties_json,
+                                                 "\"strategy\":\"same_module\"") != NULL;
+                            cbm_node_free_fields(&src);
+                        }
+                    }
+                    cbm_store_free_edges(edges, ec);
+                }
+                cbm_store_free_nodes(adds, ac);
+            }
+            o.with_me = vb6b_same_module(s, project, "UseMe", ctl, "Add");
+            o.designer =
+                vb6p_edges(s, project, "USAGE", "lib/Host.frm", "lib/Host.frm", "Ctl", ctl);
+            cbm_store_close(s);
+        }
+        cbm_pipeline_free(pipeline);
+        xlang_env_restore(&save);
+    }
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_vb6_builtin(Vb6BuiltinObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_EQ(o.typed_mid, 0);
+    ASSERT_EQ(o.plain_left, 0);
+    ASSERT_EQ(o.vba_scalar, 0);
+    ASSERT_GTE(o.own_trim, 1);
+    ASSERT_GTE(o.object_prop, 1);
+    ASSERT_GTE(o.array_prop, 1);
+    ASSERT_EQ(o.static_write, 0);
+    ASSERT_EQ(o.const_use, 0);
+    ASSERT_EQ(o.nested_other, 0);
+    ASSERT_GTE(o.nested_me, 1);
+    ASSERT_GTE(o.nested_value_me, 1);
+    ASSERT_EQ(o.nested_value_go, 0);
+    ASSERT_EQ(o.block_dim, 0);
+    ASSERT_EQ(o.case_local, 0);
+    ASSERT_EQ(o.local_array, 0);
+    ASSERT_EQ(o.local_write, 0);
+    ASSERT_EQ(o.param_write, 0);
+    ASSERT_EQ(o.with_col, 0);
+    ASSERT_GTE(o.with_me, 1);
+    ASSERT_GTE(o.designer, 1);
+    PASS();
+}
+
+TEST(pipeline_vb6_builtins_locals_and_with_sequential) {
+    return check_vb6_builtin(run_vb6_builtin_case(false, 0));
+}
+
+TEST(pipeline_vb6_builtins_locals_and_with_parallel) {
+    return check_vb6_builtin(run_vb6_builtin_case(true, 60));
+}
+
+/* An incremental update re-resolves the changed file against the unchanged
+ * files as the index holds them: `Left$(s, 3)` in Caller.bas must not bind
+ * Lib.cls's `Property Get Left()` there either, which the full build refuses
+ * (a built-in written with a type character never names a Property). */
+TEST(pipeline_vb6_builtin_refusal_survives_incremental) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb6inc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/Lib.cls", tmp);
+    ASSERT_EQ(th_write_file(path, VB6B_CLS_HEAD "Attribute VB_Name = \"Lib\"\nOption Explicit\n\n"
+                                                "Public Property Get Left() As Single\n"
+                                                "    Left = 1\n"
+                                                "End Property\n"),
+              0);
+    snprintf(path, sizeof(path), "%s/Caller.bas", tmp);
+    ASSERT_EQ(th_write_file(path, "Attribute VB_Name = \"Caller\"\nOption Explicit\n\n"
+                                  "Public Function Cut(s As String) As String\n"
+                                  "    Cut = Left$(s, 3)\n"
+                                  "End Function\n"),
+              0);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/vb6inc.db", tmp);
+    int edges[2] = {-1, -1};
+    int route = -1;
+    for (int run = 0; run < 2; run++) {
+        if (run == 1) {
+            ASSERT_EQ(th_append_file(path, "' edited\n"), 0);
+        }
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(pipeline);
+        ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+        if (run == 1) {
+            route = (int)cbm_pipeline_incremental_test_last_route();
+        }
+        cbm_store_t *s = cbm_store_open_path(db_path);
+        ASSERT_NOT_NULL(s);
+        edges[run] = vb6p_edges(s, cbm_pipeline_project_name(pipeline), "CALLS", "Cut",
+                                "Caller.bas", "Left", "Lib.cls");
+        cbm_store_close(s);
+        cbm_pipeline_free(pipeline);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(edges[0], 0); /* the full build refuses it */
+    ASSERT_EQ(route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(edges[1], 0); /* and so does the incremental update */
     PASS();
 }
 
@@ -8666,6 +10891,168 @@ static void stem_unlink(const char *tmp, const char *rel) {
     (void)cbm_unlink(path);
 }
 
+static char *stem_card_edges(const char *path) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return NULL;
+    }
+    char *rows = NULL;
+    size_t len = 0;
+    graph_listing_append(
+        db,
+        "SELECT e.type||' '||s.label||':'||s.file_path||' -> '||t.label||':'||t.file_path||"
+        "' '||t.qualified_name FROM edges e JOIN nodes s ON s.id=e.source_id "
+        "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND s.file_path LIKE 'src/%' "
+        "AND (e.type='IMPORTS' OR (e.type='DEFINES' AND s.file_path LIKE 'src/Card.%' "
+        "AND t.label IN ('Module','Function'))) ORDER BY 1",
+        "stem", &rows, &len);
+    sqlite3_close(db);
+    return rows;
+}
+
+TEST(pipeline_script_module_identity) {
+    static const char want[] =
+        "DEFINES File:src/Card.css -> Module:src/Card.css stem.src.Card#css\n"
+        "DEFINES File:src/Card.css.tsx -> Module:src/Card.css.tsx stem.src.Card.css\n"
+        "DEFINES File:src/Card.less -> Module:src/Card.less stem.src.Card#less\n"
+        "DEFINES File:src/Card.module.styl -> Module:src/Card.module.styl "
+        "stem.src.Card.module#styl\n"
+        "DEFINES File:src/Card.module.tsx -> Module:src/Card.module.tsx stem.src.Card.module\n"
+        "DEFINES File:src/Card.sass -> Module:src/Card.sass stem.src.Card#sass\n"
+        "DEFINES File:src/Card.scss -> Module:src/Card.scss stem.src.Card#scss\n"
+        "DEFINES File:src/Card.tsx -> Function:src/Card.tsx stem.src.Card.Card\n"
+        "DEFINES File:src/Card.tsx -> Module:src/Card.tsx stem.src.Card\n"
+        "DEFINES File:src/Card.tsx -> Module:src/Card.tsx stem.src.Card.Meta\n"
+        "IMPORTS File:src/alias-short.tsx -> Module:src/Card.tsx stem.src.Card\n"
+        "IMPORTS File:src/alias.tsx -> Module:src/Card.tsx stem.src.Card\n"
+        "IMPORTS File:src/dotted.tsx -> Module:src/Card.css.tsx stem.src.Card.css\n"
+        "IMPORTS File:src/pages/relative.html -> Module:src/Card.css stem.src.Card#css\n"
+        "IMPORTS File:src/pages/relative.html -> Module:src/pages/main.css "
+        "stem.src.pages.main#css\n"
+        "IMPORTS File:src/pages/zeroJS.html -> Module:src/pages/main.css stem.src.pages.main#css\n"
+        "IMPORTS File:src/paint.ts -> Module:src/Card.css stem.src.Card#css\n"
+        "IMPORTS File:src/paint.ts -> Module:src/Card.less stem.src.Card#less\n"
+        "IMPORTS File:src/paint.ts -> Module:src/Card.module.styl stem.src.Card.module#styl\n"
+        "IMPORTS File:src/paint.ts -> Module:src/Card.sass stem.src.Card#sass\n"
+        "IMPORTS File:src/paint.ts -> Module:src/Card.scss stem.src.Card#scss\n"
+        "IMPORTS File:src/relative.tsx -> Module:src/Card.css stem.src.Card#css\n"
+        "IMPORTS File:src/relative.tsx -> Module:src/Card.tsx stem.src.Card\n"
+        "IMPORTS File:src/short.tsx -> Module:src/Card.tsx stem.src.Card\n";
+    static const int fillers[] = {0, 60};
+    for (int run = 0; run < 2; run++) {
+        char *tmp = th_mktempdir("cbm_style_stem");
+        ASSERT_NOT_NULL(tmp);
+        write_temp_file(
+            tmp, "tsconfig.json",
+            "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@/*\":[\"src/*\"]}}}");
+        write_temp_file(tmp, "src/Card.tsx",
+                        "export function Card() { return <div />; }\n"
+                        "export namespace Meta {}\n");
+        write_temp_file(tmp, "src/Card.css", ".card { color: red; }\n");
+        write_temp_file(tmp, "src/Card.scss", "$ink: red;\n.card { color: $ink; }\n");
+        write_temp_file(tmp, "src/Card.less", "@ink: red;\n.card { color: @ink; }\n");
+        write_temp_file(tmp, "src/Card.sass", ".card\n  color: red\n");
+        write_temp_file(tmp, "src/Card.module.styl", ".card\n  color red\n");
+        write_temp_file(tmp, "src/Card.module.tsx", "export {};\n");
+        write_temp_file(tmp, "src/Card.css.tsx", "export const icon = <div />;\n");
+        write_temp_file(tmp, "src/alias-short.tsx", "import { Card } from '@/Card';\n");
+        write_temp_file(tmp, "src/alias.tsx", "import { Card } from '@/Card.tsx';\n");
+        write_temp_file(tmp, "src/dotted.tsx", "import { icon } from './Card.css.tsx';\n");
+        write_temp_file(tmp, "src/relative.tsx",
+                        "import { Card } from './Card.tsx'; import './Card.css#theme.dark';\n");
+        write_temp_file(tmp, "src/short.tsx", "import { Card } from './Card';\n");
+        write_temp_file(tmp, "src/paint.ts",
+                        "import './Card.css?url'; import '@/Card.scss#theme.dark';\n"
+                        "import './Card.less'; import '@/Card.sass';\n"
+                        "import '@/Card.module.styl';\n");
+        write_temp_file(tmp, "src/pages/main.js", "export const main = 0;\n");
+        write_temp_file(tmp, "src/pages/main.css", "body { color: red; }\n");
+        write_temp_file(tmp, "src/pages/zeroJS.html",
+                        "<!doctype html><link rel=\"stylesheet\" href=\"/main.css\" />\n");
+        write_temp_file(tmp, "src/pages/relative.html",
+                        "<!doctype html><link rel=\"stylesheet\" href=\"main.css\" />\n"
+                        "<script type=\"module\">import \"@/Card.css\";</script>\n");
+        for (int i = 0; i < fillers[run]; i++) {
+            char name[64];
+            snprintf(name, sizeof(name), "fill/mod%d.js", i);
+            write_temp_file(tmp, name, "export const x = 0;\n");
+        }
+        char db[512];
+        write_temp_file(tmp, ".codebase-memory.json",
+                        "{\"extra_extensions\":{\".less\":\"scss\",\".sass\":\"scss\","
+                        "\".module.styl\":\"css\"}}");
+        snprintf(db, sizeof(db), "%s/stem.db", tmp);
+        ASSERT_EQ(stem_index(tmp, db), 0);
+        char *rows = stem_card_edges(db);
+        th_rmtree(tmp);
+        ASSERT_NOT_NULL(rows);
+        ASSERT_STR_EQ(rows, want);
+        free(rows);
+    }
+    PASS();
+}
+
+TEST(incremental_script_module_survivors) {
+    static const char style_only[] =
+        "DEFINES File:src/Card.scss -> Module:src/Card.scss stem.src.Card\n"
+        "IMPORTS File:src/use.tsx -> Module:src/Card.scss stem.src.Card\n";
+    static const char both[] =
+        "DEFINES File:src/Card.scss -> Module:src/Card.scss stem.src.Card#scss\n"
+        "DEFINES File:src/Card.tsx -> Module:src/Card.tsx stem.src.Card\n"
+        "IMPORTS File:src/use.tsx -> Module:src/Card.scss stem.src.Card#scss\n"
+        "IMPORTS File:src/use.tsx -> Module:src/Card.tsx stem.src.Card\n";
+    static const char script_only[] =
+        "DEFINES File:src/Card.tsx -> Module:src/Card.tsx stem.src.Card\n"
+        "IMPORTS File:src/use.tsx -> Module:src/Card.tsx stem.src.Card\n";
+    char *tmp = th_mktempdir("cbm_style_delta");
+    ASSERT_NOT_NULL(tmp);
+    write_temp_file(tmp, "tsconfig.json",
+                    "{\"compilerOptions\":{\"baseUrl\":\".\",\"paths\":{\"@/*\":[\"src/*\"]}}}");
+    write_temp_file(tmp, "src/Card.scss", ".card { color: red; }\n");
+    write_temp_file(tmp, "src/use.tsx", "import '@/Card.scss'; import './Card.tsx';\n");
+    char db[512], clean[512];
+    snprintf(db, sizeof(db), "%s/stem.db", tmp);
+    snprintf(clean, sizeof(clean), "%s/fresh.db", tmp);
+    ASSERT_EQ(stem_index(tmp, db), 0);
+    char *initial = stem_card_edges(db);
+
+    write_temp_file(tmp, "src/Card.tsx", "export {};\n");
+    ASSERT_EQ(stem_index(tmp, db), 0);
+    cbm_incremental_route_t added = cbm_pipeline_incremental_test_last_route();
+    char *actual = stem_card_edges(db);
+    ASSERT_EQ(stem_index(tmp, clean), 0);
+    char *expected = stem_card_edges(clean);
+
+    stem_unlink(tmp, "src/Card.tsx");
+    ASSERT_EQ(stem_index(tmp, db), 0);
+    cbm_incremental_route_t removed_script = cbm_pipeline_incremental_test_last_route();
+    char *after_script = stem_card_edges(db);
+
+    write_temp_file(tmp, "src/Card.tsx", "export {};\n");
+    ASSERT_EQ(stem_index(tmp, db), 0);
+    stem_unlink(tmp, "src/Card.scss");
+    ASSERT_EQ(stem_index(tmp, db), 0);
+    cbm_incremental_route_t removed_style = cbm_pipeline_incremental_test_last_route();
+    char *after_style = stem_card_edges(db);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(added, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_EQ(removed_script, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_EQ(removed_style, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_STR_EQ(initial, style_only);
+    ASSERT_STR_EQ(actual, both);
+    ASSERT_STR_EQ(expected, both);
+    ASSERT_STR_EQ(after_script, style_only);
+    ASSERT_STR_EQ(after_style, script_only);
+    free(initial);
+    free(actual);
+    free(expected);
+    free(after_script);
+    free(after_style);
+    PASS();
+}
+
 /* Every collision shape of cbm_stem_marks_t, plus `fillers` plain scripts. */
 static void stem_repo(const char *tmp, int fillers) {
     write_temp_file(tmp, "genproto.sh", "#!/bin/sh\ngen_all() {\n  echo all\n}\n");
@@ -9730,7 +12117,14 @@ TEST(pipeline_stale_zero_byte_stage_beside_valid_db_routes_incremental_and_is_sw
  * the OOM killer left ~15 GB parked until someone re-indexed the kernel, and
  * indefinitely if nobody ever did. Indexing ANY project now reclaims the
  * orphans of every project sharing that cache directory -- while the lock probe
- * still keeps a LIVE writer's stage, whichever project owns it. */
+ * still keeps a LIVE writer's stage, whichever project owns it.
+ *
+ * A supervised worker's stage carries its attempt's token:
+ * "<db>.stage.<supervisor pid>-<6 chars>.<6 alphanumerics>". With a pid of
+ * 100000 or more the token itself starts with six alphanumerics, and the sweep
+ * used to read it as a short-form stage with an unknown tail, so a killed
+ * worker's stage was never reclaimed. Both pid widths and the short form are
+ * pinned here, dead and live, next to names that only look like a stage. */
 TEST(pipeline_sweep_reclaims_orphans_of_other_projects_and_keeps_their_live_stages) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_stage_sweep_other_XXXXXX");
@@ -9739,35 +12133,89 @@ TEST(pipeline_sweep_reclaims_orphans_of_other_projects_and_keeps_their_live_stag
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/mine.db", tmp);
 
-    /* Two stages of a DIFFERENT project sharing the cache directory: one whose
-     * writer died (nothing holds its lock) and one whose writer is alive. */
-    char other_dead[600];
-    char other_dead_wal[600];
-    char other_live[600];
-    snprintf(other_dead, sizeof(other_dead), "%s/other.db.stage.cccccc", tmp);
-    snprintf(other_dead_wal, sizeof(other_dead_wal), "%s/other.db.stage.cccccc-wal", tmp);
-    snprintf(other_live, sizeof(other_live), "%s/other.db.stage.dddddd", tmp);
-    static const char other_live_bytes[] = "other-project-live-bytes";
-    ASSERT_EQ(th_write_file(other_dead, "other-project-dead-bytes"), 0);
-    ASSERT_EQ(th_write_file(other_dead_wal, "other-project-dead-wal"), 0);
-    ASSERT_EQ(th_write_file(other_live, other_live_bytes), 0);
-    int other_live_fd = cbm_pipeline_stage_lock_hold(other_live);
-    ASSERT_TRUE(other_live_fd >= 0);
+    /* Stages of a DIFFERENT project sharing the cache directory whose writers
+     * died, each with every sidecar a killed writer leaves (its .lock no longer
+     * held): the short in-process form, and worker stages of a six-digit and
+     * of a two-digit supervisor pid. */
+    enum { DEAD_STAGES = 3, DEAD_TAILS = 4, LIVE_STAGES = 2, BYSTANDERS = 3 };
+    static const char *const dead_stages[DEAD_STAGES] = {
+        "other.db.stage.cccccc",
+        "other.db.stage.123456-aB3dE9.Xy12Z3",
+        "other.db.stage.99-aB3dE9.Xy12Z3",
+    };
+    static const char *const dead_tails[DEAD_TAILS] = {"", "-wal", "-shm", ".lock"};
+    char dead[DEAD_STAGES][DEAD_TAILS][600];
+    for (int s = 0; s < DEAD_STAGES; s++) {
+        for (int t = 0; t < DEAD_TAILS; t++) {
+            snprintf(dead[s][t], sizeof(dead[s][t]), "%s/%s%s", tmp, dead_stages[s],
+                     dead_tails[t]);
+            ASSERT_EQ(th_write_file(dead[s][t], "other-project-dead-bytes"), 0);
+        }
+    }
+
+    /* Stages whose writers are alive (the test holds their locks), in both
+     * forms: the sweep must recognise them and still keep them. */
+    static const char *const live_stages[LIVE_STAGES] = {
+        "other.db.stage.dddddd",
+        "other.db.stage.234567-qWeRtY.LiVe01",
+    };
+    static const char live_bytes[] = "other-project-live-bytes";
+    char live[LIVE_STAGES][600];
+    char live_lock[LIVE_STAGES][600];
+    int live_fd[LIVE_STAGES];
+    for (int s = 0; s < LIVE_STAGES; s++) {
+        snprintf(live[s], sizeof(live[s]), "%s/%s", tmp, live_stages[s]);
+        snprintf(live_lock[s], sizeof(live_lock[s]), "%s.lock", live[s]);
+        ASSERT_EQ(th_write_file(live[s], live_bytes), 0);
+        live_fd[s] = cbm_pipeline_stage_lock_hold(live[s]);
+        ASSERT_TRUE(live_fd[s] >= 0);
+    }
+
+    /* Not stages: a stage-shaped name with an unknown tail, and the live
+     * database of a project whose base name ("min") is a prefix of ours. */
+    static const char *const bystanders[BYSTANDERS] = {
+        "other.db.stage.123456-aB3dE9.Xy12Z3.txt",
+        "min.db",
+        "min.db-wal",
+    };
+    static const char bystander_bytes[] = "not-a-stage-bytes";
+    char bystander[BYSTANDERS][600];
+    for (int b = 0; b < BYSTANDERS; b++) {
+        snprintf(bystander[b], sizeof(bystander[b]), "%s/%s", tmp, bystanders[b]);
+        ASSERT_EQ(th_write_file(bystander[b], bystander_bytes), 0);
+    }
 
     cbm_pipeline_incremental_test_reset_faults();
     cbm_pipeline_t *mine = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
     ASSERT_NOT_NULL(mine);
-    ASSERT_EQ(cbm_pipeline_run(mine), 0);
+    int run_rc = cbm_pipeline_run(mine);
     cbm_pipeline_free(mine);
 
-    bool dead_gone = !path_exists(other_dead);
-    bool dead_wal_gone = !path_exists(other_dead_wal);
-    bool live_kept = file_has_content(other_live, other_live_bytes);
-    cbm_pipeline_stage_lock_drop(other_live, other_live_fd);
+    int dead_left[DEAD_STAGES] = {0};
+    for (int s = 0; s < DEAD_STAGES; s++) {
+        for (int t = 0; t < DEAD_TAILS; t++) {
+            dead_left[s] += path_exists(dead[s][t]) ? 1 : 0;
+        }
+    }
+    bool live_kept[LIVE_STAGES];
+    for (int s = 0; s < LIVE_STAGES; s++) {
+        live_kept[s] = file_has_content(live[s], live_bytes) && path_exists(live_lock[s]);
+        cbm_pipeline_stage_lock_drop(live[s], live_fd[s]);
+    }
+    int bystanders_kept = 0;
+    for (int b = 0; b < BYSTANDERS; b++) {
+        bystanders_kept += file_has_content(bystander[b], bystander_bytes) ? 1 : 0;
+    }
+    cbm_pipeline_incremental_test_reset_faults();
+    th_rmtree(tmp);
 
-    ASSERT_TRUE(dead_gone);     /* reclaimed even though it belongs to "other" */
-    ASSERT_TRUE(dead_wal_gone); /* sidecars go with their stage */
-    ASSERT_TRUE(live_kept);     /* another project's LIVE stage is untouched */
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(dead_left[0], 0); /* short form, reclaimed though it belongs to "other" */
+    ASSERT_EQ(dead_left[1], 0); /* six-digit pid token: the form that used to stay */
+    ASSERT_EQ(dead_left[2], 0); /* two-digit pid token */
+    ASSERT_TRUE(live_kept[0]);  /* a LIVE stage is untouched, short form */
+    ASSERT_TRUE(live_kept[1]);  /* and token form */
+    ASSERT_EQ(bystanders_kept, BYSTANDERS);
     PASS();
 }
 
@@ -12609,6 +15057,46 @@ TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916) {
     PASS();
 }
 
+/* Name-strategy exclusion on the client receiver's import: the import map's
+ * value is a spelled name, so a client Variable only typed rules reach (cbm.h
+ * CBM_PROP_TYPED_ONLY) is absent there, as if it were not defined, and the call
+ * composes no client URL. The same Variable unmarked composes /v2/items. */
+static bool typed_only_client_url(bool marked, char *out, size_t out_sz) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("p", "/tmp");
+    const char *props = marked ? "{\"http_client\":\"axios\",\"http_base_url\":\"/v2/\","
+                                 "\"typed_only\":\"true\"}"
+                               : "{\"http_client\":\"axios\",\"http_base_url\":\"/v2/\"}";
+    cbm_gbuf_upsert_node(gb, "Variable", "http", "p.src.nclient.http", "src/nclient.ts", 1, 1,
+                         props);
+    CBMImport imp;
+    memset(&imp, 0, sizeof(imp));
+    imp.local_name = "http";
+    imp.module_path = "./nclient";
+    CBMFileResult result;
+    memset(&result, 0, sizeof(result));
+    result.imports.items = &imp;
+    result.imports.count = 1;
+    CBMCall call;
+    memset(&call, 0, sizeof(call));
+    call.callee_name = "http.post";
+    call.first_string_arg = "/items";
+    const char *keys[] = {"http"};
+    const char *vals[] = {"p.src.nclient.http"};
+    out[0] = '\0';
+    bool hit = cbm_pipeline_http_client_call_url(gb, "p", "src/caller.ts", &result, keys, vals, 1,
+                                                 &call, out, out_sz);
+    cbm_gbuf_free(gb);
+    return hit;
+}
+
+TEST(pipeline_http_client_import_skips_a_typed_only_variable) {
+    char url[256];
+    ASSERT_TRUE(typed_only_client_url(false, url, sizeof(url)));
+    ASSERT_STR_EQ(url, "/v2/items");
+    ASSERT_FALSE(typed_only_client_url(true, url, sizeof(url)));
+    PASS();
+}
+
 /* Issue #1354: a method call on an instance built with `new ImportedClass()`
  * produced no CALLS edge (only the constructor edge), while the identical
  * shape in the class's own file resolved via lsp_ts_method. End to end:
@@ -12754,6 +15242,277 @@ TEST(pipeline_ts_crossfile_field_type_method_call) {
     ASSERT_TRUE(class_field);
     ASSERT_TRUE(nullable_field);
     ASSERT_TRUE(interface_field);
+    PASS();
+}
+
+static bool ts_getter_call_reaches_qn(cbm_store_t *s, const char *project, const char *src_name,
+                                      const char *tgt_qn_sub, const char *strategy_sub) {
+    cbm_node_t *srcs = NULL;
+    int sc = 0;
+    cbm_store_find_nodes_by_name(s, project, src_name, &srcs, &sc);
+    bool found = false;
+    for (int i = 0; i < sc && !found; i++) {
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        cbm_store_find_edges_by_source_type(s, srcs[i].id, "CALLS", &edges, &ec);
+        for (int j = 0; j < ec && !found; j++) {
+            cbm_node_t tgt;
+            memset(&tgt, 0, sizeof(tgt));
+            if (cbm_store_find_node_by_id(s, edges[j].target_id, &tgt) == CBM_STORE_OK &&
+                tgt.qualified_name && strstr(tgt.qualified_name, tgt_qn_sub) &&
+                (!strategy_sub ||
+                 (edges[j].properties_json && strstr(edges[j].properties_json, strategy_sub)))) {
+                found = true;
+            }
+            cbm_node_free_fields(&tgt);
+        }
+        if (edges) {
+            cbm_store_free_edges(edges, ec);
+        }
+    }
+    if (srcs) {
+        cbm_store_free_nodes(srcs, sc);
+    }
+    return found;
+}
+
+static int run_ts_crossfile_getter_fixture(bool parallel_mode) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ts_getters_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    write_temp_file(tmp, "lib/meter.ts",
+                    "export class Meter {\n"
+                    "  readMeterUnique(): void {}\n"
+                    "}\n");
+    write_temp_file(tmp, "lib/other.ts",
+                    "export class OtherClock {\n"
+                    "  toString(): string { return 'other'; }\n"
+                    "  restore(): void {}\n"
+                    "  flush(): void {}\n"
+                    "  read(): void {}\n"
+                    "}\n"
+                    "export class OtherMeter {\n"
+                    "  readMeterUnique(): void {}\n"
+                    "}\n");
+    write_temp_file(tmp, "lib/service.ts",
+                    "import { Meter } from './meter';\n"
+                    "export class Clock {\n"
+                    "  toString(): string { return 'clock'; }\n"
+                    "  restore(): void {}\n"
+                    "  flush(): void {}\n"
+                    "  read(): void {}\n"
+                    "}\n"
+                    "export class Svc {\n"
+                    "  private static shared: Svc = new Svc();\n"
+                    "  static get instance(): Svc { return this.shared; }\n"
+                    "  get clock(): Clock { return new Clock(); }\n"
+                    "  set clock(v: Clock) {}\n"
+                    "  get meter(): Meter { return new Meter(); }\n"
+                    "  tick(): Clock { return new Clock(); }\n"
+                    "  stamp: () => Clock = () => new Clock();\n"
+                    "  runShared(): void {}\n"
+                    "}\n");
+    write_temp_file(tmp, "app/use.ts",
+                    "import { Svc } from '../lib/service';\n"
+                    "export function viaStaticGetter(): void {\n"
+                    "  Svc.instance.runShared();\n"
+                    "}\n"
+                    "export function viaUntypedLocal(): void {\n"
+                    "  const s = Svc.instance;\n"
+                    "  s.runShared();\n"
+                    "}\n"
+                    "export function viaChainedGetters(): void {\n"
+                    "  Svc.instance.clock.read();\n"
+                    "}\n"
+                    "export function viaImportedGetterType(): void {\n"
+                    "  Svc.instance.meter.readMeterUnique();\n"
+                    "}\n"
+                    "export function viaTickCall(): void {\n"
+                    "  Svc.instance.tick().read();\n"
+                    "}\n"
+                    "export function viaMethodToString(): void {\n"
+                    "  Svc.instance.tick.toString();\n"
+                    "}\n"
+                    "export function viaMethodRestore(): void {\n"
+                    "  Svc.instance.tick.restore();\n"
+                    "}\n"
+                    "export function viaFuncFieldFlush(): void {\n"
+                    "  Svc.instance.stamp.flush();\n"
+                    "}\n"
+                    "export function viaPairedDestructure(): void {\n"
+                    "  const { clock } = Svc.instance;\n"
+                    "  clock();\n"
+                    "}\n"
+                    "export function viaPairedValueRef(): void {\n"
+                    "  const use = (v: unknown) => v;\n"
+                    "  use(Svc.instance.clock);\n"
+                    "}\n");
+    if (parallel_mode) {
+        /* Exceed MIN_FILES_FOR_PARALLEL (50) so the parallel pipeline runs. */
+        for (int i = 0; i < 52; i++) {
+            char rel[64];
+            char body[64];
+            int rn = snprintf(rel, sizeof(rel), "pad/pad_%02d.ts", i);
+            int bn = snprintf(body, sizeof(body),
+                              "export function pad_%02d(): number { return %d; }\n", i, i);
+            if (rn <= 0 || (size_t)rn >= sizeof(rel) || bn <= 0 || (size_t)bn >= sizeof(body)) {
+                th_rmtree(tmp);
+                return -2;
+            }
+            write_temp_file(tmp, rel, body);
+        }
+    }
+
+    char db_path[512];
+    int dn = snprintf(db_path, sizeof(db_path), "%s/ts_getters.db", tmp);
+    if (dn <= 0 || (size_t)dn >= sizeof(db_path)) {
+        th_rmtree(tmp);
+        return -3;
+    }
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    if (!p) {
+        th_rmtree(tmp);
+        return -4;
+    }
+    int rc = cbm_pipeline_run(p);
+    if (rc != 0) {
+        cbm_pipeline_free(p);
+        th_rmtree(tmp);
+        return -5;
+    }
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        cbm_pipeline_free(p);
+        th_rmtree(tmp);
+        return -6;
+    }
+
+    bool ok_static = ts_getter_call_reaches_qn(s, project, "viaStaticGetter", ".Svc.runShared",
+                                               "\"strategy\":\"lsp_");
+    bool ok_untyped = ts_getter_call_reaches_qn(s, project, "viaUntypedLocal", ".Svc.runShared",
+                                                "\"strategy\":\"lsp_");
+    bool ok_chained = ts_getter_call_reaches_qn(s, project, "viaChainedGetters", ".Clock.read",
+                                                "\"strategy\":\"lsp_");
+    bool bad_chained =
+        ts_getter_call_reaches_qn(s, project, "viaChainedGetters", ".OtherClock.read", NULL);
+    bool ok_imported = ts_getter_call_reaches_qn(s, project, "viaImportedGetterType",
+                                                 ".Meter.readMeterUnique", "\"strategy\":\"lsp_");
+    bool bad_imported = ts_getter_call_reaches_qn(s, project, "viaImportedGetterType",
+                                                  ".OtherMeter.readMeterUnique", NULL);
+    bool ok_tick_call =
+        ts_getter_call_reaches_qn(s, project, "viaTickCall", ".Clock.read", "\"strategy\":\"lsp_");
+    bool bad_tostring =
+        ts_getter_call_reaches_qn(s, project, "viaMethodToString", ".Clock.toString", NULL) ||
+        ts_getter_call_reaches_qn(s, project, "viaMethodToString", ".OtherClock.toString", NULL);
+    bool bad_restore =
+        ts_getter_call_reaches_qn(s, project, "viaMethodRestore", ".Clock.restore", NULL) ||
+        ts_getter_call_reaches_qn(s, project, "viaMethodRestore", ".OtherClock.restore", NULL);
+    bool bad_flush =
+        ts_getter_call_reaches_qn(s, project, "viaFuncFieldFlush", ".Clock.flush", NULL) ||
+        ts_getter_call_reaches_qn(s, project, "viaFuncFieldFlush", ".OtherClock.flush", NULL);
+    bool bad_paired_destr = ts_getter_call_reaches_qn(
+        s, project, "viaPairedDestructure", ".Svc.clock", "lsp_ts_destructured_member");
+    bool bad_paired_ref = false;
+    {
+        cbm_node_t *srcs = NULL;
+        int sc = 0;
+        cbm_store_find_nodes_by_name(s, project, "viaPairedValueRef", &srcs, &sc);
+        for (int i = 0; i < sc && !bad_paired_ref; i++) {
+            cbm_edge_t *edges = NULL;
+            int ec = 0;
+            cbm_store_find_edges_by_source_type(s, srcs[i].id, "REFERENCES", &edges, &ec);
+            for (int j = 0; j < ec && !bad_paired_ref; j++) {
+                cbm_node_t tgt;
+                memset(&tgt, 0, sizeof(tgt));
+                if (cbm_store_find_node_by_id(s, edges[j].target_id, &tgt) == CBM_STORE_OK &&
+                    tgt.qualified_name && strstr(tgt.qualified_name, ".Svc.clock") &&
+                    edges[j].properties_json &&
+                    strstr(edges[j].properties_json, "lsp_ts_bound_method_value_reference")) {
+                    bad_paired_ref = true;
+                }
+                cbm_node_free_fields(&tgt);
+            }
+            if (edges) {
+                cbm_store_free_edges(edges, ec);
+            }
+        }
+        if (srcs) {
+            cbm_store_free_nodes(srcs, sc);
+        }
+    }
+
+    /* Confirm persisted LSP surface round-trips is_getter and is_setter for lib/service.ts. */
+    bool surface_ok = false;
+    cbm_lsp_surface_row_t *rows = NULL;
+    int row_count = 0;
+    if (cbm_store_get_lsp_surfaces(s, project, &rows, &row_count) == CBM_STORE_OK) {
+        for (int i = 0; i < row_count; i++) {
+            if (rows[i].rel_path && strcmp(rows[i].rel_path, "lib/service.ts") == 0 &&
+                rows[i].defs_json) {
+                CBMArena surf_arena;
+                cbm_arena_init(&surf_arena);
+                CBMLSPDef *decoded = NULL;
+                int nd = cbm_lsp_surface_defs_from_json(&surf_arena, rows[i].defs_json, &decoded);
+                bool got_inst = false, got_clock_get = false, got_clock_set = false,
+                     got_tick = false;
+                for (int d = 0; d < nd; d++) {
+                    if (!decoded[d].qualified_name)
+                        continue;
+                    if (strstr(decoded[d].qualified_name, ".Svc.instance")) {
+                        got_inst = decoded[d].is_getter && !decoded[d].is_setter;
+                    } else if (strstr(decoded[d].qualified_name, ".Svc.clock")) {
+                        if (decoded[d].is_getter && !decoded[d].is_setter) {
+                            got_clock_get = true;
+                        }
+                        if (decoded[d].is_setter && !decoded[d].is_getter) {
+                            got_clock_set = true;
+                        }
+                    } else if (strstr(decoded[d].qualified_name, ".Svc.tick")) {
+                        got_tick = !decoded[d].is_getter && !decoded[d].is_setter;
+                    }
+                }
+                surface_ok = got_inst && got_clock_get && got_clock_set && got_tick;
+                cbm_arena_destroy(&surf_arena);
+            }
+        }
+        cbm_store_free_lsp_surfaces(rows, row_count);
+    }
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    if (!ok_static)
+        return 1;
+    if (!ok_untyped)
+        return 2;
+    if (!ok_chained || bad_chained)
+        return 3;
+    if (!ok_imported || bad_imported)
+        return 4;
+    if (!ok_tick_call)
+        return 5;
+    if (bad_tostring)
+        return 6;
+    if (bad_restore)
+        return 7;
+    if (bad_flush)
+        return 8;
+    if (!surface_ok)
+        return 9;
+    if (bad_paired_destr)
+        return 10;
+    if (bad_paired_ref)
+        return 11;
+    return 0;
+}
+
+TEST(pipeline_ts_crossfile_getter_chain_and_method_negative) {
+    ASSERT_EQ(run_ts_crossfile_getter_fixture(false), 0);
+    ASSERT_EQ(run_ts_crossfile_getter_fixture(true), 0);
     PASS();
 }
 
@@ -13541,6 +16300,103 @@ static int go_calls_between(cbm_store_t *s, const char *project, const char *cal
     return hits;
 }
 
+/* #3319: an F# member call named like a standard .NET member (`n.ToString()`,
+ * `xs.Add(1)`) binds no project type's member by a short-name guess, on both
+ * resolvers: the predicate sits in pass_calls.c AND pass_parallel.c. A project
+ * member with its own name (`b.Describe()`) still binds the same way, so the
+ * zeros are the predicate's; the auto-property is named by its property. */
+static void write_fsharp_dotnet_member_fixture(const char *tmp, int pad_files) {
+    write_temp_file(tmp, "Types.fs",
+                    "module Types\n\n"
+                    "type Bag() =\n"
+                    "    override this.ToString() = \"Bag\"\n"
+                    "    member this.Add(x: int) = x\n"
+                    "    member this.Describe() = \"bag\"\n"
+                    "    member val Count = 0 with get, set\n");
+    write_temp_file(tmp, "Use.fs",
+                    "module Use\n\n"
+                    "let show (n: int) = n.ToString()\n"
+                    "let push (xs: System.Collections.Generic.List<int>) = xs.Add(1)\n"
+                    "let describe (b: Types.Bag) = b.Describe()\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "pad/Filler%d.fs", i);
+        snprintf(body, sizeof(body), "module Filler%d\n\nlet filler%d () = %d\n", i, i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+static int assert_fsharp_dotnet_member_edges(cbm_store_t *s, const char *project) {
+    /* The targets exist, so a zero below is the predicate's refusal. */
+    static const char *const targets[] = {"ToString", "Add", "Describe", "Count"};
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        cbm_node_t *nodes = NULL;
+        int nc = 0;
+        cbm_store_find_nodes_by_name(s, project, targets[i], &nodes, &nc);
+        cbm_store_free_nodes(nodes, nc);
+        ASSERT_EQ(nc, 1);
+    }
+    cbm_node_t *val_nodes = NULL;
+    int val_count = 0;
+    cbm_store_find_nodes_by_name(s, project, "val", &val_nodes, &val_count);
+    cbm_store_free_nodes(val_nodes, val_count);
+    ASSERT_EQ(val_count, 0);
+    ASSERT_EQ(go_calls_between(s, project, ".Use.show", ".Bag.ToString", NULL), 0);
+    ASSERT_EQ(go_calls_between(s, project, ".Use.push", ".Bag.Add", NULL), 0);
+    /* CONTROL: the same guess binds a member with a project name. */
+    ASSERT_GTE(go_calls_between(s, project, ".Use.describe", ".Bag.Describe", NULL), 1);
+    return 0;
+}
+
+static int run_fsharp_dotnet_member_check(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_fs_dotnet_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_fsharp_dotnet_member_fixture(tmp, pad_files);
+    char *old_workers = pad_files > 0 ? getenv("CBM_WORKERS") : NULL;
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    if (pad_files > 0) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/fs_dotnet.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    int run_rc = cbm_pipeline_run(p);
+    cbm_store_t *s = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    int check_rc =
+        (s != NULL) ? assert_fsharp_dotnet_member_edges(s, cbm_pipeline_project_name(p)) : 1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    if (pad_files > 0) {
+        if (saved) {
+            cbm_setenv("CBM_WORKERS", saved, 1);
+            free(saved);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(check_rc, 0);
+    return 0;
+}
+
+TEST(pipeline_fsharp_dotnet_member_guess_refused) {
+    ASSERT_EQ(run_fsharp_dotnet_member_check(0), 0);
+    PASS();
+}
+
+TEST(pipeline_fsharp_dotnet_member_guess_refused_parallel) {
+    ASSERT_EQ(run_fsharp_dotnet_member_check(52), 0);
+    PASS();
+}
+
 TEST(pipeline_go_method_caller_keeps_lsp_join) {
     /* #1909: receiver-qualifying method QNs moves the def/textual-call QN to
      * package.Type.method — go_lsp's enclosing-function QN must move with it
@@ -14215,6 +17071,157 @@ TEST(pipeline_go_bare_init_binds_nothing_parallel) {
     PASS();
 }
 
+static bool go_path_ends_with_test(const char *path) {
+    if (!path) {
+        return false;
+    }
+    const size_t sl = strlen("_test.go");
+    size_t pl = strlen(path);
+    return pl >= sl && strcmp(path + pl - sl, "_test.go") == 0;
+}
+
+static void write_go_non_test_to_test_fixture(const char *tmp, int pad_files) {
+    write_temp_file(tmp, "go.mod", "module example.com/fxnontest\n\ngo 1.22\n");
+    write_temp_file(tmp, "pkg/prod.go",
+                    "package pkg\n\nfunc Prod(x ExtClient) {\n"
+                    "\tx.TestHelper()\n\tx.MockOnly()\n\tx.ScopedTestTarget()\n\tRealFn()\n}\n");
+    write_temp_file(tmp, "pkg/real.go", "package pkg\n\nfunc RealFn() {}\n");
+    write_temp_file(tmp, "decoy/real.go",
+                    "package decoy\n\nfunc RealFn() {}\n\nfunc OtherProd() {}\n");
+    write_temp_file(tmp, "pkg/prod_test.go",
+                    "package pkg\n\nfunc TestHelper() {}\n\nfunc ScopedTestTarget() {}\n\n"
+                    "type fake struct{}\n\nfunc (*fake) MockOnly() {}\n");
+    write_temp_file(tmp, "pkg/other_test.go",
+                    "package pkg\n\nfunc TestConsumer(x ExtClient) {\n"
+                    "\tTestHelper()\n\t(&fake{}).MockOnly()\n\tx.ScopedTestTarget()\n}\n");
+    write_temp_file(tmp, "other/other.go", "package other\n\nfunc OtherProd() {}\n");
+    write_temp_file(tmp, "other/other_test.go", "package other\n\nfunc OtherTestOnly() {}\n");
+    write_temp_file(tmp, "pkg/cross.go",
+                    "package pkg\n\nimport \"example.com/fxnontest/other\"\n\n"
+                    "func CrossProd(x ExtClient) {\n"
+                    "\tx.OtherTestOnly()\n\tother.OtherProd()\n}\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "pad/filler%d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc filler%d() int { return %d }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+static int assert_go_non_test_to_test_edges(cbm_store_t *s, const char *project) {
+    /* Verify _test.go target nodes exist so zero edges proves suppression. */
+    static const char *const targets[] = {"TestHelper", "MockOnly", "ScopedTestTarget",
+                                          "OtherTestOnly"};
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        cbm_node_t *nodes = NULL;
+        int nc = 0;
+        cbm_store_find_nodes_by_name(s, project, targets[i], &nodes, &nc);
+        cbm_store_free_nodes(nodes, nc);
+        ASSERT_EQ(nc, 1);
+    }
+
+    /* POSITIVE (suppression): zero CALLS edges from non-_test.go into _test.go,
+     * including a proven answer forced through the shared scope layer. */
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    cbm_store_find_edges_by_type(s, project, "CALLS", &edges, &edge_count);
+    int bad_edges = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK &&
+            !go_path_ends_with_test(src.file_path) && go_path_ends_with_test(tgt.file_path)) {
+            printf(
+                "  non-test->test CALLS: %s (%s) -> %s (%s) props=%s\n",
+                src.qualified_name ? src.qualified_name : "?", src.file_path ? src.file_path : "?",
+                tgt.qualified_name ? tgt.qualified_name : "?", tgt.file_path ? tgt.file_path : "?",
+                edges[i].properties_json ? edges[i].properties_json : "{}");
+            bad_edges++;
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (edges) {
+        cbm_store_free_edges(edges, edge_count);
+    }
+    ASSERT_EQ(bad_edges, 0);
+
+    /* NEGATIVE/CONTROL: _test.go -> _test.go (including the proven scope mark)
+     * and non-test -> non-test keep resolving, and competing decoys do not win. */
+    ASSERT_GTE(go_calls_between(s, project, ".pkg.TestConsumer", ".pkg.TestHelper", NULL), 1);
+    ASSERT_GTE(go_calls_between(s, project, ".pkg.TestConsumer", ".pkg.fake.MockOnly", NULL), 1);
+    ASSERT_GTE(
+        go_calls_between(s, project, ".pkg.TestConsumer", ".pkg.ScopedTestTarget", "include_scope"),
+        1);
+    ASSERT_GTE(go_calls_between(s, project, ".pkg.Prod", ".pkg.RealFn", NULL), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".pkg.Prod", ".decoy.RealFn", NULL), 0);
+    ASSERT_GTE(go_calls_between(s, project, ".pkg.CrossProd", ".other.OtherProd", NULL), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".pkg.CrossProd", ".decoy.OtherProd", NULL), 0);
+    return 0;
+}
+
+static int run_go_non_test_to_test_check(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_nontest_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_go_non_test_to_test_fixture(tmp, pad_files);
+
+    char *old_workers = pad_files > 0 ? getenv("CBM_WORKERS") : NULL;
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    if (pad_files > 0) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go_nontest.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    /* Force a proven shared-scope answer into a _test.go target: must be
+     * refused from pkg/prod.go and allowed from pkg/other_test.go on both
+     * sequential and parallel routes. Go QNs are directory-based (<proj>.pkg.<Sym>). */
+    char scoped_qn[512];
+    int sqn = snprintf(scoped_qn, sizeof(scoped_qn), "%s.pkg.ScopedTestTarget",
+                       cbm_pipeline_project_name(p));
+    ASSERT_TRUE(sqn > 0 && (size_t)sqn < sizeof(scoped_qn));
+    cbm_pipeline_site_bind_test_mark("x.ScopedTestTarget", scoped_qn, CBM_SITE_PROVEN);
+    int run_rc = cbm_pipeline_run(p);
+    cbm_pipeline_site_bind_test_mark(NULL, NULL, CBM_SITE_NO_ANSWER);
+    cbm_store_t *s = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    int check_rc =
+        (s != NULL) ? assert_go_non_test_to_test_edges(s, cbm_pipeline_project_name(p)) : 1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    if (pad_files > 0) {
+        if (saved) {
+            cbm_setenv("CBM_WORKERS", saved, 1);
+            free(saved);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(check_rc, 0);
+    return 0;
+}
+
+/* #2037: non-_test.go files never emit CALLS edges into _test.go definitions. */
+TEST(pipeline_go_non_test_never_calls_test) {
+    ASSERT_EQ(run_go_non_test_to_test_check(0), 0);
+    PASS();
+}
+
+TEST(pipeline_go_non_test_never_calls_test_parallel) {
+    ASSERT_EQ(run_go_non_test_to_test_check(52), 0);
+    PASS();
+}
+
 TEST(pipeline_go_parallel_field_hint_requires_owner_segment) {
     /* #1927: try_field_type_hint (parallel resolver only) matched the hinted
      * type name as a raw SUBSTRING of the candidate QN. A single-letter
@@ -14337,6 +17344,10 @@ TEST(pipeline_go_parallel_field_hint_requires_owner_segment) {
 static int count_calls_with(cbm_store_t *s, const char *project, const char *caller_suffix,
                             const char *callee_suffix, const char *fragment);
 
+/* Edges of any type whose endpoints' QNs end with the given suffixes. */
+static int count_edges_qn(cbm_store_t *s, const char *project, const char *edge_type,
+                          const char *src_suffix, const char *tgt_suffix);
+
 TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
     /* #1927, non-Go twin. Go no longer runs try_field_type_hint (e554a2ab),
      * but every other language on the parallel path still does, and C# is the
@@ -14427,6 +17438,1843 @@ TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
     cbm_store_close(s);
     cbm_pipeline_free(p);
     th_rmtree(tmp);
+    PASS();
+}
+
+/* ── VB.NET receiver-type call resolution ──────────────────────────
+ * The 3E generated-code audit (BUG-cbm-vbnet-call-resolution): a VB.NET
+ * member call binds by its bare method name, so a call on a typed variable
+ * lands on a same-named method of an unrelated class (P1), a framework
+ * receiver lands on a test double (P2) and System.String.Format lands on a
+ * project DisplayFormatter.Format (P3). Extraction records the receiver's
+ * declared type (the vb_call_receivers side array); the resolve paths bind
+ * the owner
+ * that type names or refuse the name-only guess. Sequential and parallel
+ * twins keep pass_calls.c / pass_parallel.c in parity. */
+
+static void vb_write_pad_files(const char *tmp, int count) {
+    for (int i = 0; i < count; i++) {
+        char name[64];
+        char body[192];
+        snprintf(name, sizeof(name), "pad/Pad%d.vb", i);
+        snprintf(body, sizeof(body),
+                 "Public Class Pad%d\n    Public Function Get%d() As Integer\n        Return %d\n"
+                 "    End Function\nEnd Class\n",
+                 i, i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+static cbm_store_t *vb_run_fixture(const char *tmp, char *db_path, size_t db_path_cap,
+                                   const char **project_out, cbm_pipeline_t **pipe_out,
+                                   bool parallel) {
+    if (parallel) {
+        vb_write_pad_files(tmp, 56);
+    }
+    snprintf(db_path, db_path_cap, "%s/vb.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return NULL;
+    }
+    if (cbm_pipeline_run(p) != 0) {
+        cbm_pipeline_free(p);
+        return NULL;
+    }
+    *project_out = cbm_pipeline_project_name(p);
+    *pipe_out = p;
+    return cbm_store_open_path(db_path);
+}
+
+static int vb_assert_receiver_repro(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_recv_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* The acceptance repro: two classes with a same-named method, the caller
+     * declares its receiver As HelperB. The edge must name HelperB.Run. */
+    write_temp_file(tmp, "FileA.vb",
+                    "Public Class HelperA\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileB.vb",
+                    "Public Class HelperB\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileC.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim h As HelperB = New HelperB()\n"
+                    "        h.Run(1)\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".HelperB.Run", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".HelperA.Run", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_receiver_type_binds_declared_owner) {
+    ASSERT_EQ(vb_assert_receiver_repro(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel) {
+    ASSERT_EQ(vb_assert_receiver_repro(true), 0);
+    PASS();
+}
+
+/* The declared type alone is not enough: `Dim d As DerivedHelper` + `d.Run()`
+ * with Run declared in BaseHelper must still bind, through the declared
+ * type's Inherits closure. */
+static int vb_assert_inherited_receiver(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_inh_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Helpers.vb",
+                    "Public Class BaseHelper\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class DerivedHelper\n    Inherits BaseHelper\nEnd Class\n"
+                    "Public Class OtherHelper\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileC.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim d As DerivedHelper = New DerivedHelper()\n"
+                    "        d.Run(1)\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".BaseHelper.Run", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".OtherHelper.Run", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_receiver_type_binds_inherited_member) {
+    ASSERT_EQ(vb_assert_inherited_receiver(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel) {
+    ASSERT_EQ(vb_assert_inherited_receiver(true), 0);
+    PASS();
+}
+
+
+static int vb_assert_me_chain_refuses_name_guess(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_me_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* P2: Me.LogMgr.Debug(...) — LogMgr is a framework type (unindexed), the
+     * class declares no such member. Two project Debug methods exist, one a
+     * test double: NO Debug edge may be written, unresolved beats wrong.
+     * Imports System makes the file's import map non-empty, the shape that
+     * took the resolve_multi_with_imports path in the live graph. */
+    write_temp_file(tmp, "Tests/Fakes.vb",
+                    "Public Class FakeLogMgr\n    Public Sub Debug(msg As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Other/OtherLogger.vb",
+                    "Public Class OtherLogger\n    Public Sub Debug(msg As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Worker.vb",
+                    "Imports System\n"
+                    "Public Class Worker\n    Public Sub Go()\n"
+                    "        Me.LogMgr.Debug(\"x\")\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".FakeLogMgr.Debug", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".OtherLogger.Debug", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess) {
+    ASSERT_EQ(vb_assert_me_chain_refuses_name_guess(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel) {
+    ASSERT_EQ(vb_assert_me_chain_refuses_name_guess(true), 0);
+    PASS();
+}
+
+static int vb_assert_type_root_refuses_name_guess(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tyroot_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* P3: String.Format(...) — the root names System.String, not a project
+     * class. Two project Format methods exist: the call must stay unresolved
+     * rather than bind whichever Format the name pick ranks first. Imports
+     * System reproduces the import-reachable fallback of the live graph. */
+    write_temp_file(tmp, "Fmt/DisplayFormatter.vb",
+                    "Public Class DisplayFormatter\n"
+                    "    Public Shared Function Format(value As String) As String\n"
+                    "        Return value\n    End Function\nEnd Class\n");
+    write_temp_file(tmp, "Fmt2/OtherFormatter.vb",
+                    "Public Class OtherFormatter\n"
+                    "    Public Shared Function Format(value As Integer) As String\n"
+                    "        Return \"\"\n    End Function\nEnd Class\n");
+    write_temp_file(tmp, "App.vb",
+                    "Imports System\n"
+                    "Public Class App\n    Public Sub Go()\n"
+                    "        Dim s As String = String.Format(\"x\")\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".App.Go", ".DisplayFormatter.Format", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".App.Go", ".OtherFormatter.Format", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_type_root_refuses_name_guess) {
+    ASSERT_EQ(vb_assert_type_root_refuses_name_guess(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_type_root_refuses_name_guess_parallel) {
+    ASSERT_EQ(vb_assert_type_root_refuses_name_guess(true), 0);
+    PASS();
+}
+
+/* ── VB.NET member-access never binds a Field by name (R1–R5) ──────────
+ * TZ member-access-resolution: `CmHomeConstBase.ADD` collected 6,115 bogus
+ * USAGE edges because `list.Add(x)` / `x.Count` member halves resolved to a
+ * project Field by bare name. The fixture pins every rule: R1 member-access
+ * call/ref never binds a Field by name, R2 a qualified receiver (direct or
+ * through Inherits) keeps its bind, R3 a bare const reference keeps its
+ * bind, R4 bare indexing of a Field keeps its USAGE. */
+
+static int count_usages_with(cbm_store_t *s, const char *project, const char *src_suffix,
+                             const char *tgt_suffix) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    cbm_store_find_edges_by_type(s, project, "USAGE", &edges, &edge_count);
+    int hits = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK) {
+            size_t sl = strlen(src.qualified_name);
+            size_t tl = strlen(tgt.qualified_name);
+            size_t ss = strlen(src_suffix);
+            size_t ts = strlen(tgt_suffix);
+            if (sl >= ss && tl >= ts && strcmp(src.qualified_name + sl - ss, src_suffix) == 0 &&
+                strcmp(tgt.qualified_name + tl - ts, tgt_suffix) == 0) {
+                hits++;
+            }
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (edges)
+        cbm_store_free_edges(edges, edge_count);
+    return hits;
+}
+
+static int vb_assert_member_access_rules(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_member_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Const/ModConst.vb",
+                    "Public Class ModConst\n"
+                    "    Public Const ADD As String = \"Add \"\n"
+                    "    Public Const COUNT As String = \"Count \"\n"
+                    "End Class\n"
+                    "Public Class DerivedConst\n"
+                    "    Inherits ModConst\n"
+                    "End Class\n");
+    /* One sub per rule form: USAGE edges dedupe by (source, target), so the
+     * forms share one caller only through separate subs. */
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public items(2) As String\n"
+                    "    Public Sub GoBare()\n"
+                    "        Dim s = ADD & \"y\"\n"
+                    "        items(0) = \"z\"\n"
+                    "    End Sub\n"
+                    "    Public Sub GoQualified()\n"
+                    "        Dim q = ModConst.ADD\n"
+                    "    End Sub\n"
+                    "    Public Sub GoDerived()\n"
+                    "        Dim d = DerivedConst.ADD\n"
+                    "    End Sub\n"
+                    "    Public Sub GoPhantoms()\n"
+                    "        Dim list As New List(Of String)\n"
+                    "        list.Add(\"x\")\n"
+                    "        Dim n = list.Count\n"
+                    "        Me.Add(\"y\")\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+
+    /* R1: no member-access USAGE onto a Field by name. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoPhantoms", ".ModConst.COUNT"), 0);
+    ASSERT_EQ(count_usages_with(s, project, ".GoPhantoms", ".ModConst.ADD"), 0);
+    /* R3: a bare Const reference in an expression keeps its bind. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoBare", ".ModConst.ADD"), 1);
+    /* R2: qualified receivers keep theirs — directly and through Inherits. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoQualified", ".ModConst.ADD"), 1);
+    ASSERT_EQ(count_usages_with(s, project, ".GoDerived", ".ModConst.ADD"), 1);
+    /* R4: bare indexing of the caller's own Field keeps its USAGE. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoBare", ".Caller.items"), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_member_access_never_binds_field_by_name) {
+    ASSERT_EQ(vb_assert_member_access_rules(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_never_binds_field_by_name_parallel) {
+    ASSERT_EQ(vb_assert_member_access_rules(true), 0);
+    PASS();
+}
+
+/* The nearest owner in the Inherits chain wins: a nearer Shadows member
+ * hides every same-named member further up (3E fan-in sinks: hundreds of
+ * MyBase.Add calls bound the alphabetically-first ancestor's Add instead
+ * of the nearest one). The fixture names the FAR ancestor Alpha* and the
+ * NEAR one Zeta*, so an alphabetical or import-distance pick between the
+ * two owned candidates picks the wrong one. */
+static int vb_assert_nearest_owner(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_near_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Colls.vb",
+                    "Public Class AlphaColl\n"
+                    "    Public Const TAG As String = \"a\"\n"
+                    "    Public Shadows Function Add(x As Object) As Object\n"
+                    "        Return x\n"
+                    "    End Function\n"
+                    "End Class\n"
+                    "Public Class ZetaColl\n"
+                    "    Inherits AlphaColl\n"
+                    "    Public Const TAG As String = \"z\"\n"
+                    "    Public Shadows Function Add(x As Object) As Object\n"
+                    "        Return x\n"
+                    "    End Function\n"
+                    "End Class\n"
+                    "Public Class LeafColl\n"
+                    "    Inherits ZetaColl\n"
+                    "    Public Shadows Function Add(x As Object) As Object\n"
+                    "        Return MyBase.Add(x)\n"
+                    "    End Function\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Go()\n"
+                    "        Dim c As New LeafColl()\n"
+                    "        c.Add(Nothing)\n"
+                    "        Dim v = LeafColl.TAG\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* MyBase.Add inside LeafColl.Add binds the NEAREST base Add (ZetaColl),
+     * never the far ancestor's. */
+    ASSERT_EQ(count_calls_with(s, project, ".LeafColl.Add", ".ZetaColl.Add", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".LeafColl.Add", ".AlphaColl.Add", NULL), 0);
+    /* A call on the variable binds the most-derived declaration. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".LeafColl.Add", NULL), 1);
+    /* A member reference through the class binds the nearest Const too. */
+    ASSERT_EQ(count_usages_with(s, project, ".Caller.Go", ".ZetaColl.TAG"), 1);
+    ASSERT_EQ(count_usages_with(s, project, ".Caller.Go", ".AlphaColl.TAG"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_receiver_type_binds_nearest_owner) {
+    ASSERT_EQ(vb_assert_nearest_owner(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_receiver_type_binds_nearest_owner_parallel) {
+    ASSERT_EQ(vb_assert_nearest_owner(true), 0);
+    PASS();
+}
+
+/* A foreign deep chain (`My.Settings.Save()`, `System.IO.File.Exists(x)`)
+ * is known-external: it must NOT bind the same-named project method by a
+ * weak pick (review #3402). */
+static int vb_assert_external_receiver(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_ext_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Saver.vb",
+                    "Public Class Saver\n    Public Sub Save()\n    End Sub\nEnd Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        My.Settings.Save()\n"
+                    "        System.IO.File.Exists(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".Saver.Save", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".Saver", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_external_receiver_refuses_weak_pick) {
+    ASSERT_EQ(vb_assert_external_receiver(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_external_receiver_refuses_weak_pick_parallel) {
+    ASSERT_EQ(vb_assert_external_receiver(true), 0);
+    PASS();
+}
+
+/* A deeper chain through a typed root (`Dim o As OrderColl` +
+ * `o.Items.Add(x)`) goes through a member OF OrderColl: it must not bind
+ * OrderColl's own Add, while `o.Add(x)` still binds it (review #3402). */
+static int vb_assert_typed_deep_chain(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tdc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Colls.vb",
+                    "Public Class OrderColl\n"
+                    "    Public Items(9) As String\n"
+                    "    Public Sub Add(x As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim o As OrderColl = New OrderColl()\n"
+                    "        o.Items.Add(\"x\")\n"
+                    "        o.Add(\"y\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* Two Add calls in Go: the direct one binds, the deep-chain one must
+     * not — exactly one edge onto OrderColl.Add. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".OrderColl.Add", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_typed_root_deep_chain_is_external) {
+    ASSERT_EQ(vb_assert_typed_deep_chain(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_typed_root_deep_chain_is_external_parallel) {
+    ASSERT_EQ(vb_assert_typed_deep_chain(true), 0);
+    PASS();
+}
+
+/* The parameter form of the same shape (`Public Sub Go(o As OrderColl)`):
+ * a typed parameter root follows the Dim rule — `o.Add` binds,
+ * `o.Items.Add` does not (review #3402). */
+static int vb_assert_typed_param_deep_chain(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tpc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Colls.vb",
+                    "Public Class OrderColl\n"
+                    "    Public Items(9) As String\n"
+                    "    Public Sub Add(x As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go(o As OrderColl)\n"
+                    "        o.Items.Add(\"x\")\n"
+                    "        o.Add(\"y\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".OrderColl.Add", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_typed_param_deep_chain_is_external) {
+    ASSERT_EQ(vb_assert_typed_param_deep_chain(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_typed_param_deep_chain_is_external_parallel) {
+    ASSERT_EQ(vb_assert_typed_param_deep_chain(true), 0);
+    PASS();
+}
+
+/* A one-hop chain through a typed root resolves the member's declared type
+ * from the graph and binds the call there (review #3402: staxrip's
+ * `form.Doc.WriteTips` with `Dim form As New HelpForm`, 45 sites). The
+ * same-named member of an unrelated class must not answer. */
+static int vb_assert_chain_binds_member_type(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_chm_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Docs.vb",
+                    "Public Class DocWriter\n"
+                    "    Public Sub WriteTips(x As String)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class OtherWriter\n"
+                    "    Public Sub WriteTips(x As String)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class HelpForm\n"
+                    "    Public ReadOnly Property Doc As DocWriter\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim form As New HelpForm()\n"
+                    "        form.Doc.WriteTips(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Incremental phase (review #3402): these binds read graph properties
+     * (member declared types, extension markers) gathered when the index was
+     * built, so they must survive a touch-and-reindex of the caller. */
+    char caller_path[512];
+    snprintf(caller_path, sizeof(caller_path), "%s/Caller.vb", tmp);
+    ASSERT_EQ(th_append_file(caller_path, "\n' incremental marker\n"), 0);
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".DocWriter.WriteTips", NULL), 1);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".OtherWriter.WriteTips", NULL), 0);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_chain_binds_member_type) {
+    ASSERT_EQ(vb_assert_chain_binds_member_type(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_chain_binds_member_type_parallel) {
+    ASSERT_EQ(vb_assert_chain_binds_member_type(true), 0);
+    PASS();
+}
+
+/* A chain rooted at the project's own class (`Application.Log.AddException`,
+ * 95 sites in Display Driver Uninstaller): the root names the class, the
+ * Shared property's declared type carries the chain. */
+static int vb_assert_class_root_chain(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_crc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "AppLog.vb",
+                    "Public Class AppLog\n"
+                    "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class Application\n"
+                    "    Public Shared ReadOnly Property Log As AppLog\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Application.Log.AddException(Nothing)\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Incremental phase (review #3402): these binds read graph properties
+     * (member declared types, extension markers) gathered when the index was
+     * built, so they must survive a touch-and-reindex of the caller. */
+    char caller_path[512];
+    snprintf(caller_path, sizeof(caller_path), "%s/Caller.vb", tmp);
+    ASSERT_EQ(th_append_file(caller_path, "\n' incremental marker\n"), 0);
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".AppLog.AddException", NULL), 1);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_class_root_chain_binds) {
+    ASSERT_EQ(vb_assert_class_root_chain(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_class_root_chain_binds_parallel) {
+    ASSERT_EQ(vb_assert_class_root_chain(true), 0);
+    PASS();
+}
+
+/* Extension methods (review #3402: staxrip's *Extensions modules): a call
+ * no instance member answers binds the project's <Extension()> method —
+ * on a framework receiver by name (String is outside the index), on a
+ * project receiver only when the extension's first parameter type sits in
+ * the receiver's ownership closure. */
+static int vb_assert_extension_binds(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_ext_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module StringExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Function RightLast(value As String, n As Integer) As String\n"
+                    "        Return value\n"
+                    "    End Function\n"
+                    "    <Extension()>\n"
+                    "    Public Sub SaveAll(o As OrderColl)\n"
+                    "    End Sub\n"
+                    "End Module\n"
+                    "Public Class OrderColl\n"
+                    "    Public Sub Add(x As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim value As String = \"abc\"\n"
+                    "        Dim r = value.RightLast(2)\n"
+                    "        Dim o As New OrderColl()\n"
+                    "        o.SaveAll()\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Incremental phase (review #3402): these binds read graph properties
+     * (member declared types, extension markers) gathered when the index was
+     * built, so they must survive a touch-and-reindex of the caller. */
+    char caller_path[512];
+    snprintf(caller_path, sizeof(caller_path), "%s/Caller.vb", tmp);
+    ASSERT_EQ(th_append_file(caller_path, "\n' incremental marker\n"), 0);
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".StringExtensions.RightLast", NULL),
+              1);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".StringExtensions.SaveAll", NULL), 1);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_extension_binds) {
+    ASSERT_EQ(vb_assert_extension_binds(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_binds_parallel) {
+    ASSERT_EQ(vb_assert_extension_binds(true), 0);
+    PASS();
+}
+
+/* A bare receiver nothing in the caller's file binds may name a module
+ * global declared in another file (review #3402: staxrip's Misc.vb holds
+ * `Public p As New Project`; the `p.SourceFile`-shaped reads were the
+ * largest lost group). The global's declared type carries the read to the
+ * Field its type owns — never the same-named Field of another class. */
+static int vb_assert_module_global_binds(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mg_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n"
+                    "Public Class Unrelated\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Public p As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim s = p.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Unrelated.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Incremental phase (review #3402): the module-globals index reads the
+     * vb_module mark the seeded proxies carry, so the bind must survive a
+     * touch-and-reindex of the caller on the delta route. */
+    char caller_path[512];
+    snprintf(caller_path, sizeof(caller_path), "%s/Caller.vb", tmp);
+    ASSERT_EQ(th_append_file(caller_path, "\n' incremental marker\n"), 0);
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_edges_qn(s2, project2, "USAGE", ".Caller.Go", ".Project.SourceFile"), 1);
+    ASSERT_EQ(count_edges_qn(s2, project2, "USAGE", ".Caller.Go", ".Unrelated.SourceFile"), 0);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_module_global_binds) {
+    ASSERT_EQ(vb_assert_module_global_binds(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_module_global_binds_parallel) {
+    ASSERT_EQ(vb_assert_module_global_binds(true), 0);
+    PASS();
+}
+
+/* A bare type-name call is static: no <Extension()> candidate may answer
+ * (review #3402: `String.Join` bound the project's Join extension by
+ * name). */
+static int vb_assert_bare_type_binds_no_extension(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_bt_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module StringExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Function Join(value As String, sep As String) As String\n"
+                    "        Return value\n"
+                    "    End Function\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim s = String.Join(\",\", \"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".StringExtensions.Join", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_bare_type_binds_no_extension) {
+    ASSERT_EQ(vb_assert_bare_type_binds_no_extension(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_bare_type_binds_no_extension_parallel) {
+    ASSERT_EQ(vb_assert_bare_type_binds_no_extension(true), 0);
+    PASS();
+}
+
+/* An unknown instance with no type evidence binds no extension by name
+ * (review #3402: `Log.Write(...)` landed on RegistryKeyExtensions.Write;
+ * no edge is better than a guess). */
+static int vb_assert_unknown_instance_binds_no_extension(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_ui_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module RegistryKeyExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Write(r As RegistryKey, m As String)\n"
+                    "    End Sub\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Log.Write(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".RegistryKeyExtensions.Write", NULL),
+              0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_unknown_instance_binds_no_extension) {
+    ASSERT_EQ(vb_assert_unknown_instance_binds_no_extension(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_unknown_instance_binds_no_extension_parallel) {
+    ASSERT_EQ(vb_assert_unknown_instance_binds_no_extension(true), 0);
+    PASS();
+}
+
+/* An instance whose declared type — or a stated base of it — lies outside
+ * the index has an unreadable hierarchy: the closure can neither prove nor
+ * disprove an <Extension()> candidate's receiver type, so the name match
+ * answers (review #3402 census: `List(Of String).Join`,
+ * `form.ScaleClientSize` with the extension taking Control). Where the
+ * hierarchy IS readable the evidence rule still holds. */
+static int vb_assert_extension_unreadable_hierarchy(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_eh_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module ControlExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Sub ScaleClientSize(c As Control)\n"
+                    "    End Sub\n"
+                    "    <Extension()>\n"
+                    "    Public Function Join(values As IEnumerable(Of String)) As String\n"
+                    "        Return \"\"\n"
+                    "    End Function\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Write(r As RegistryKey, m As String)\n"
+                    "    End Sub\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Forms.vb",
+                    "Public Class MyForm\n"
+                    "    Inherits Form\n"
+                    "End Class\n"
+                    "Public Class AppLog\n"
+                    "    Public Sub Write(m As String)\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim form As New MyForm()\n"
+                    "        form.ScaleClientSize()\n"
+                    "        Dim names As New List(Of String)\n"
+                    "        Dim s = names.Join()\n"
+                    "        Dim log As New AppLog()\n"
+                    "        log.Write(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* MyForm : Form (framework) — the hierarchy is unreadable past Form, so
+     * the Control extension answers by name. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ControlExtensions.ScaleClientSize",
+                               NULL),
+              1);
+    /* List is a framework type: the IEnumerable(Of String) extension answers
+     * by name. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ControlExtensions.Join", NULL), 1);
+    /* AppLog's hierarchy is fully readable and declares no Write mismatch…
+     * the RegistryKey extension must NOT answer by name — but AppLog's own
+     * instance Write does. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ControlExtensions.Write", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".AppLog.Write", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_extension_unreadable_hierarchy_binds) {
+    ASSERT_EQ(vb_assert_extension_unreadable_hierarchy(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_unreadable_hierarchy_binds_parallel) {
+    ASSERT_EQ(vb_assert_extension_unreadable_hierarchy(true), 0);
+    PASS();
+}
+
+/* Where the name match may stand in for the receiver type, and where not:
+ * a fully readable project class without the member never reaches an
+ * extension stated for another type; a framework-typed instance and a module
+ * global of a framework type reach an extension stated for a framework type
+ * (the closure cannot tell), but never one stated for a project type: no
+ * framework type derives from a project type. */
+static int vb_assert_extension_relaxation_bounds(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_erb_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module ShapeExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Write(r As RegistryKey, m As String)\n"
+                    "    End Sub\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Frob(p As Plain)\n"
+                    "    End Sub\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Glow(c As Control)\n"
+                    "    End Sub\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Types.vb",
+                    "Public Class Plain\n"
+                    "End Class\n"
+                    "Public Module Globals\n"
+                    "    Public G As Regex\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub GoPlain()\n"
+                    "        Dim p As New Plain()\n"
+                    "        p.Write(\"x\")\n"
+                    "    End Sub\n"
+                    "    Public Sub GoFramework()\n"
+                    "        Dim rx As New Regex(\"a\")\n"
+                    "        rx.Frob()\n"
+                    "        rx.Glow()\n"
+                    "    End Sub\n"
+                    "    Public Sub GoGlobal()\n"
+                    "        G.Frob()\n"
+                    "        G.Glow()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* Plain's hierarchy is readable and complete: the RegistryKey extension
+     * must not answer `p.Write`. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoPlain", ".ShapeExtensions.Write", NULL), 0);
+    /* Regex is a framework type, as an instance and as a module global: the
+     * Control extension answers by name, the Plain one never. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoFramework", ".ShapeExtensions.Glow", NULL),
+              1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoFramework", ".ShapeExtensions.Frob", NULL),
+              0);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoGlobal", ".ShapeExtensions.Glow", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoGlobal", ".ShapeExtensions.Frob", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_extension_relaxation_bounds) {
+    ASSERT_EQ(vb_assert_extension_relaxation_bounds(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_relaxation_bounds_parallel) {
+    ASSERT_EQ(vb_assert_extension_relaxation_bounds(true), 0);
+    PASS();
+}
+
+/* A call written with brackets binds the definition stored under the bare
+ * word: bare, through Me, and through a typed member. Other declares the
+ * same names, so a name-only guess would show. */
+static int vb_assert_escaped_calls_bind(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_escc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Worker.vb",
+                    "Public Class Worker\n"
+                    "    Public Sub [Stop]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Option]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Next]()\n"
+                    "    End Sub\n"
+                    "    Public Sub Go(a As Worker)\n"
+                    "        [Stop]()\n"
+                    "        Me.[Option]()\n"
+                    "        a.[Next]()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Other.vb",
+                    "Public Class Other\n"
+                    "    Public Sub [Stop]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Option]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Next]()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Worker.Stop", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Worker.Option", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Worker.Next", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Other.Stop", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Other.Option", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Other.Next", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_escaped_calls_bind) {
+    ASSERT_EQ(vb_assert_escaped_calls_bind(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_escaped_calls_bind_parallel) {
+    ASSERT_EQ(vb_assert_escaped_calls_bind(true), 0);
+    PASS();
+}
+
+/* Two Modules declaring the same global with different types: the answer
+ * must not depend on build order — the receiver refuses both (review
+ * #3402). */
+static int vb_assert_module_global_conflict_refuses(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mgc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n"
+                    "Public Class Other\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "MiscA.vb",
+                    "Public Module MiscA\n"
+                    "    Public p As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "MiscB.vb",
+                    "Public Module MiscB\n"
+                    "    Public p As New Other\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim s = p.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 0);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Other.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_module_global_conflict_refuses) {
+    ASSERT_EQ(vb_assert_module_global_conflict_refuses(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_module_global_conflict_refuses_parallel) {
+    ASSERT_EQ(vb_assert_module_global_conflict_refuses(true), 0);
+    PASS();
+}
+
+/* A Private member or a bare Dim in a Module is invisible to other files:
+ * it must not type a bare receiver there (review #3402). */
+static int vb_assert_module_global_private_refuses(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mgp_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Private q As New Project\n"
+                    "    Dim w As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim a = q.SourceFile\n"
+                    "        Dim b = w.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_module_global_private_refuses) {
+    ASSERT_EQ(vb_assert_module_global_private_refuses(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_module_global_private_refuses_parallel) {
+    ASSERT_EQ(vb_assert_module_global_private_refuses(true), 0);
+    PASS();
+}
+
+/* A receiver the file declares without a type shadows the module global of
+ * the name: VB takes the local first, so the read must not type through
+ * the other file's Module (review #3402). */
+static int vb_assert_untyped_local_shadows_module_global(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mgs_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Public p As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim p\n"
+                    "        Dim s = p.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_untyped_local_shadows_module_global) {
+    ASSERT_EQ(vb_assert_untyped_local_shadows_module_global(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_untyped_local_shadows_module_global_parallel) {
+    ASSERT_EQ(vb_assert_untyped_local_shadows_module_global(true), 0);
+    PASS();
+}
+
+/* A local declared without As: a cast initializer types it (`Dim m =
+ * TryCast(o, MkvMuxer)` reads MkvMuxer's Title, not Other's), and one whose
+ * initializer writes no type keeps the receiver-name lookup main had
+ * (`Dim panel = h.Panel`: panel.Caption is Panel's) while it still never
+ * reaches a module global. */
+static int vb_assert_inferred_local_reads(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_inf_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Types.vb",
+                    "Public Class MkvMuxer\n"
+                    "    Public Title As String\n"
+                    "End Class\n"
+                    "Public Class Panel\n"
+                    "    Public Caption As String\n"
+                    "End Class\n"
+                    "Public Class Other\n"
+                    "    Public Title As String\n"
+                    "    Public Caption As String\n"
+                    "End Class\n"
+                    "Public Class Host\n"
+                    "    Public Panel As Panel\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Cast(o As Object)\n"
+                    "        Dim m = TryCast(o, MkvMuxer)\n"
+                    "        Dim t = m.Title\n"
+                    "    End Sub\n"
+                    "    Public Sub Inferred(h As Host)\n"
+                    "        Dim panel = h.Panel\n"
+                    "        Dim c = panel.Caption\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Cast", ".MkvMuxer.Title"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Cast", ".Other.Title"), 0);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Inferred", ".Panel.Caption"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Inferred", ".Other.Caption"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_inferred_local_reads) {
+    ASSERT_EQ(vb_assert_inferred_local_reads(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_inferred_local_reads_parallel) {
+    ASSERT_EQ(vb_assert_inferred_local_reads(true), 0);
+    PASS();
+}
+
+/* A project holding a VB.NET and a VB6 class of one name: a VB.NET receiver
+ * typed Widget never reaches the VB6 Widget.cls (another language), neither
+ * for a call nor for a member read or write, when the VB.NET Widget lacks the
+ * member; the VB6 caller still reaches its own Widget. Other.vb also declares
+ * Caption, so the name pick lands on a VB.NET member and the receiver step,
+ * not the file-name language guard, decides the read and the write. */
+static int vb_assert_vb6_class_not_a_vbnet_target(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mix_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/net", tmp);
+    cbm_mkdir_p(path, 0755);
+    snprintf(path, sizeof(path), "%s/legacy", tmp);
+    cbm_mkdir_p(path, 0755);
+    write_temp_file(tmp, "net/Widget.vb",
+                    "Public Class Widget\n"
+                    "    Public Sub Draw()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Other.vb",
+                    "Public Class Other\n"
+                    "    Public Caption As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Go()\n"
+                    "        Dim w As New Widget()\n"
+                    "        w.Refresh()\n"
+                    "        Dim c = w.Caption\n"
+                    "        w.Caption = \"x\"\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "legacy/Widget.cls",
+                    "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+                    "Attribute VB_Name = \"Widget\"\nOption Explicit\n\n"
+                    "Public Caption As String\n\n"
+                    "Public Sub Refresh()\nEnd Sub\n");
+    write_temp_file(tmp, "legacy/Main.bas",
+                    "Attribute VB_Name = \"Main\"\nOption Explicit\n\n"
+                    "Public Sub Show()\n"
+                    "    Dim w As New Widget\n"
+                    "    w.Refresh\n"
+                    "End Sub\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(
+        vb6p_edges(s, project, "CALLS", "Go", "net/Caller.vb", "Refresh", "legacy/Widget.cls"), 0);
+    int reads =
+        vb6p_edges(s, project, "READS", "Go", "net/Caller.vb", "Caption", "legacy/Widget.cls") +
+        vb6p_edges(s, project, "USAGE", "Go", "net/Caller.vb", "Caption", "legacy/Widget.cls");
+    ASSERT_EQ(reads, 0);
+    ASSERT_EQ(
+        vb6p_edges(s, project, "WRITES", "Go", "net/Caller.vb", "Caption", "legacy/Widget.cls"), 0);
+    /* The VB6 side is untouched. */
+    ASSERT_EQ(
+        vb6p_edges(s, project, "CALLS", "Show", "legacy/Main.bas", "Refresh", "legacy/Widget.cls"),
+        1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_vb6_class_not_a_vbnet_target) {
+    ASSERT_EQ(vb_assert_vb6_class_not_a_vbnet_target(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_vb6_class_not_a_vbnet_target_parallel) {
+    ASSERT_EQ(vb_assert_vb6_class_not_a_vbnet_target(true), 0);
+    PASS();
+}
+
+/* The same rule for any language VB.NET cannot call: a Java class of the
+ * name is no VB.NET target either, while the Java caller keeps its own. */
+static int vb_assert_java_class_not_a_vbnet_target(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mixj_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/net", tmp);
+    cbm_mkdir_p(path, 0755);
+    snprintf(path, sizeof(path), "%s/legacy", tmp);
+    cbm_mkdir_p(path, 0755);
+    write_temp_file(tmp, "net/Widget.vb",
+                    "Public Class Widget\n"
+                    "    Public Sub Draw()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Other.vb",
+                    "Public Class Other\n"
+                    "    Public Caption As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Go()\n"
+                    "        Dim w As New Widget()\n"
+                    "        w.Refresh()\n"
+                    "        Dim c = w.Caption\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "legacy/Widget.java",
+                    "package legacy;\n\n"
+                    "public class Widget {\n"
+                    "    public String Caption;\n"
+                    "    public void Refresh() {}\n"
+                    "}\n");
+    write_temp_file(tmp, "legacy/Main.java",
+                    "package legacy;\n\n"
+                    "public class Main {\n"
+                    "    void show() {\n"
+                    "        Widget w = new Widget();\n"
+                    "        w.Refresh();\n"
+                    "    }\n"
+                    "}\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(
+        vb6p_edges(s, project, "CALLS", "Go", "net/Caller.vb", "Refresh", "legacy/Widget.java"), 0);
+    int reads =
+        vb6p_edges(s, project, "READS", "Go", "net/Caller.vb", "Caption", "legacy/Widget.java") +
+        vb6p_edges(s, project, "USAGE", "Go", "net/Caller.vb", "Caption", "legacy/Widget.java");
+    ASSERT_EQ(reads, 0);
+    ASSERT_EQ(vb6p_edges(s, project, "CALLS", "show", "legacy/Main.java", "Refresh",
+                         "legacy/Widget.java"),
+              1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_java_class_not_a_vbnet_target) {
+    ASSERT_EQ(vb_assert_java_class_not_a_vbnet_target(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_java_class_not_a_vbnet_target_parallel) {
+    ASSERT_EQ(vb_assert_java_class_not_a_vbnet_target(true), 0);
+    PASS();
+}
+
+/* A keyword-escaped enum name is declared and referenced bare:
+ * `Errors.FILE_NOT_FOUND` reaches the member of `Enum [Errors]` (review
+ * #3402: 47 reads of DDU's Errors enum bound nothing). */
+static int vb_assert_escaped_enum_binds(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_esc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Public Enum [Errors]\n"
+                    "        FILE_NOT_FOUND\n"
+                    "        ACCESS_DENIED\n"
+                    "    End Enum\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim e = Errors.FILE_NOT_FOUND\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Errors.FILE_NOT_FOUND"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Errors.ACCESS_DENIED"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_escaped_enum_binds) {
+    ASSERT_EQ(vb_assert_escaped_enum_binds(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_escaped_enum_binds_parallel) {
+    ASSERT_EQ(vb_assert_escaped_enum_binds(true), 0);
+    PASS();
+}
+
+/* Changing a VB member's declared type declines the closure repair: the
+ * callers that bound through the old type are not the file's edge
+ * dependents, so only a full rebuild re-resolves them (review #3402: DDU's
+ * `Property Log As AppLog` -> `As LogEntry` kept 223 stale calls). */
+TEST(pipeline_vb_type_change_declines_repair) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tcd_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Application.Log.AddException(Nothing)\n"
+                    "    End Sub\nEnd Class\n");
+    write_temp_file(tmp, "AppLog.vb",
+                    "Public Class AppLog\n"
+                    "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class LogEntry\n"
+                    "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class Application\n"
+                    "    Public Shared ReadOnly Property Log As AppLog\n"
+                    "End Class\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/vb.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".AppLog.AddException", NULL), 1);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Change the property's declared type: the repair route cannot
+     * re-resolve the caller (no edge into AppLog.vb names it), so the plan
+     * must decline and the full rebuild must move the edge. */
+    char applog_path[512];
+    snprintf(applog_path, sizeof(applog_path), "%s/AppLog.vb", tmp);
+    ASSERT_EQ(th_write_file(applog_path,
+                            "Public Class AppLog\n"
+                            "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                            "End Class\n"
+                            "Public Class LogEntry\n"
+                            "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                            "End Class\n"
+                            "Public Class Application\n"
+                            "    Public Shared ReadOnly Property Log As LogEntry\n"
+                            "End Class\n"),
+              0);
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+    ASSERT_NOT_NULL(plan.decline);
+    ASSERT_STR_EQ(plan.decline, "vb_declared_type_changed");
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".LogEntry.AddException", NULL), 1);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".AppLog.AddException", NULL), 0);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
+    PASS();
+}
+
+/* The negative half of the extension rule, run alone so the unbound
+ * `o.RightLast(1)` is the only call of that name: a project-typed receiver
+ * whose closure does not hold the extension's parameter type binds nothing. */
+static int vb_assert_extension_param_mismatch_refused(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_exn_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module StringExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Function RightLast(value As String, n As Integer) As String\n"
+                    "        Return value\n"
+                    "    End Function\n"
+                    "End Module\n"
+                    "Public Class OrderColl\n"
+                    "    Public Sub Add(x As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim o As New OrderColl()\n"
+                    "        o.RightLast(1)\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".StringExtensions.RightLast", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+
+/* An <external> receiver (two or more unread hops: System.IO.File.Exists,
+ * My.Settings.Save) knows nothing of the receiver — not even that it is an
+ * instance — so no candidate answers by name, an <Extension()> one included
+ * (review #3402). Before the guard the empty ownership closure fell through
+ * to the extension name match. */
+static int vb_assert_external_chain_binds_no_extension(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_exx_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module PathExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Function Exists(p As String) As Boolean\n"
+                    "        Return False\n"
+                    "    End Function\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim ok = System.IO.File.Exists(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".PathExtensions.Exists", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_external_chain_binds_no_extension) {
+    ASSERT_EQ(vb_assert_external_chain_binds_no_extension(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_external_chain_binds_no_extension_parallel) {
+    ASSERT_EQ(vb_assert_external_chain_binds_no_extension(true), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_param_mismatch_refused) {
+    ASSERT_EQ(vb_assert_extension_param_mismatch_refused(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_param_mismatch_refused_parallel) {
+    ASSERT_EQ(vb_assert_extension_param_mismatch_refused(true), 0);
+    PASS();
+}
+
+/* A Field read through a typed receiver binds the Field the receiver's type
+ * owns (review #3402: `npu.ChildDevices`, `ptrDevInfo.Ptr`). */
+static int vb_assert_typed_receiver_field_read(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_trf_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Device.vb",
+                    "Public Class DeviceSet\n"
+                    "    Public ChildDevices As List(Of DeviceSet)\n"
+                    "End Class\n"
+                    "Public Class OtherSet\n"
+                    "    Public ChildDevices As List(Of DeviceSet)\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Function Go() As Object\n"
+                    "        Dim npu As New DeviceSet()\n"
+                    "        Return npu.ChildDevices\n"
+                    "    End Function\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_usages_with(s, project, ".Caller.Go", ".DeviceSet.ChildDevices"), 1);
+    ASSERT_EQ(count_usages_with(s, project, ".Caller.Go", ".OtherSet.ChildDevices"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_typed_receiver_field_read) {
+    ASSERT_EQ(vb_assert_typed_receiver_field_read(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_typed_receiver_field_read_parallel) {
+    ASSERT_EQ(vb_assert_typed_receiver_field_read(true), 0);
+    PASS();
+}
+
+/* A fake Inherits cycle marks the closure truncated and fails open: the
+ * true owner still binds (review #3402). */
+static int vb_assert_cycle_fails_open(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_cyc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cycle.vb",
+                    "Public Class CycA\n    Inherits CycB\nEnd Class\n"
+                    "Public Class CycB\n    Inherits CycA\n"
+                    "    Public Sub Run()\n    End Sub\nEnd Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim d As New CycA()\n"
+                    "        d.Run()\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".CycB.Run", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_inherits_cycle_fails_open) {
+    ASSERT_EQ(vb_assert_cycle_fails_open(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_inherits_cycle_fails_open_parallel) {
+    ASSERT_EQ(vb_assert_cycle_fails_open(true), 0);
+    PASS();
+}
+
+/* The ownership closure is memoized per class before resolve: an Inherits
+ * chain deeper than the old per-reference walk cap (8) still binds, and a
+ * chain past the precomputed walk depth (32) marks the closure truncated,
+ * which must fail OPEN — a partial closure keeps the binding instead of
+ * suppressing it. */
+static void vb_write_inherits_chain(const char *tmp, const char *rel, const char *prefix,
+                                    int depth) {
+    char src[8192]; /* depth <= 40 fits with room */
+    size_t pos = (size_t)snprintf(src, sizeof(src),
+                                  "Public Class %s0\n    Public Const TAG As String = \"t\"\n"
+                                  "End Class\n",
+                                  prefix);
+    for (int i = 1; i <= depth; i++) {
+        pos += (size_t)snprintf(src + pos, sizeof(src) - pos,
+                                "Public Class %s%d\n    Inherits %s%d\nEnd Class\n", prefix, i,
+                                prefix, i - 1);
+    }
+    write_temp_file(tmp, rel, src);
+}
+
+static int vb_assert_deep_chain(bool parallel, int depth) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_deep_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    vb_write_inherits_chain(tmp, "Deep.vb", "D", depth);
+    char caller[256];
+    snprintf(caller, sizeof(caller),
+             "Public Class Caller\n    Public Sub Go()\n        Dim v = D%d.TAG\n    End Sub\n"
+             "End Class\n",
+             depth);
+    write_temp_file(tmp, "Caller.vb", caller);
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_usages_with(s, project, ".Go", ".D0.TAG"), 1);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_member_access_deep_inherits_chain) {
+    ASSERT_EQ(vb_assert_deep_chain(false, 10), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_deep_inherits_chain_parallel) {
+    ASSERT_EQ(vb_assert_deep_chain(true, 10), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_truncated_closure_fails_open) {
+    ASSERT_EQ(vb_assert_deep_chain(false, 40), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_truncated_closure_fails_open_parallel) {
+    ASSERT_EQ(vb_assert_deep_chain(true, 40), 0);
     PASS();
 }
 
@@ -14783,6 +19631,183 @@ TEST(pipeline_go_crossfile_type_alias_method) {
 
 TEST(pipeline_go_crossfile_type_alias_method_parallel) {
     return go_crossfile_type_alias_case(52);
+}
+
+/* #2032: a local variable whose name equals an imported package name shadows
+ * the package from the point of declaration onward (never on the RHS of its
+ * own initializer, and never after leaving an if/for/switch init scope).
+ * Exercises the exact Kubernetes shape (`meta, err := meta.Accessor(obj);
+ * meta.SetNamespace("ns")`), if-init + post-if restoration, multi-return `=`,
+ * callable-value alias, local-struct shadow with same-name package function
+ * decoy, and an unshadowed sibling control function in both sequential and
+ * parallel modes. */
+static int go_local_shadows_import_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_shadow_imp_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/fx\n\ngo 1.22\n");
+    write_temp_file(tmp, "pkg/metav1/object.go",
+                    "package metav1\n"
+                    "\n"
+                    "type Object interface {\n"
+                    "\tSetNamespace(ns string)\n"
+                    "}\n");
+    write_temp_file(tmp, "pkg/meta/meta.go",
+                    "package meta\n"
+                    "\n"
+                    "import \"example.com/fx/pkg/metav1\"\n"
+                    "\n"
+                    "type MetadataAccessor interface {\n"
+                    "\tSetNamespace(obj any, ns string)\n"
+                    "}\n"
+                    "\n"
+                    "func Accessor(obj any) (metav1.Object, error) {\n"
+                    "\treturn nil, nil\n"
+                    "}\n"
+                    "\n"
+                    "func Other() {}\n"
+                    "\n"
+                    "func Helper() {}\n");
+    write_temp_file(tmp, "pkg/pkg/pkg.go",
+                    "package pkg\n"
+                    "\n"
+                    "func Do() {}\n");
+    write_temp_file(tmp, "cmd/app/other.go",
+                    "package app\n"
+                    "\n"
+                    "type Other struct{}\n"
+                    "\n"
+                    "func (o *Other) Do() {}\n");
+    write_temp_file(tmp, "cmd/app/app.go",
+                    "package app\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"example.com/fx/pkg/meta\"\n"
+                    "\tapimeta \"example.com/fx/pkg/meta\"\n"
+                    "\t\"example.com/fx/pkg/pkg\"\n"
+                    ")\n"
+                    "\n"
+                    "func SetObjectMeta(obj any) {\n"
+                    "\tmeta, err := meta.Accessor(obj)\n"
+                    "\t_ = err\n"
+                    "\tmeta.SetNamespace(\"ns\")\n"
+                    "}\n"
+                    "\n"
+                    "func IfInitShadow(obj any) {\n"
+                    "\tif meta, err := meta.Accessor(obj); err == nil {\n"
+                    "\t\tmeta.SetNamespace(\"ns\")\n"
+                    "\t}\n"
+                    "\tmeta.Other()\n"
+                    "}\n"
+                    "\n"
+                    "func ReassignTuple(obj any) {\n"
+                    "\tvar meta any\n"
+                    "\tvar err error\n"
+                    "\tmeta, err = apimeta.Accessor(obj)\n"
+                    "\t_ = err\n"
+                    "\tmeta.SetNamespace(\"ns\")\n"
+                    "}\n"
+                    "\n"
+                    "func CallableRef(obj any) {\n"
+                    "\tmeta, err := meta.Accessor(obj)\n"
+                    "\t_ = err\n"
+                    "\tfn := meta.SetNamespace\n"
+                    "\tfn(\"ns\")\n"
+                    "}\n"
+                    "\n"
+                    "func StructShadow() {\n"
+                    "\tpkg := &Other{}\n"
+                    "\tpkg.Do()\n"
+                    "}\n"
+                    "\n"
+                    "func UsePackageMeta(obj any) {\n"
+                    "\t_, _ = meta.Accessor(obj)\n"
+                    "\tmeta.Helper()\n"
+                    "\tpkg.Do()\n"
+                    "}\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler/filler%d.go", i);
+        snprintf(body, sizeof(body), "package filler\n\nfunc Filler%d() int { return %d }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char *saved = NULL;
+    if (pad_files > 0) {
+        char *old_workers = getenv("CBM_WORKERS");
+        saved = old_workers ? strdup(old_workers) : NULL;
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go_shadow_imp.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    if (pad_files > 0) {
+        if (saved) {
+            cbm_setenv("CBM_WORKERS", saved, 1);
+            free(saved);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+    }
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(rc, 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    static const struct {
+        const char *caller;
+        const char *callee;
+        const char *want_file;
+        const char *decoy_file;
+    } cases[] = {
+        {"SetObjectMeta", "Accessor", "pkg/meta/meta.go", NULL},
+        {"SetObjectMeta", "SetNamespace", "pkg/metav1/object.go", "pkg/meta/meta.go"},
+        {"IfInitShadow", "Accessor", "pkg/meta/meta.go", NULL},
+        {"IfInitShadow", "SetNamespace", "pkg/metav1/object.go", "pkg/meta/meta.go"},
+        {"IfInitShadow", "Other", "pkg/meta/meta.go", NULL},
+        {"ReassignTuple", "Accessor", "pkg/meta/meta.go", NULL},
+        {"ReassignTuple", "SetNamespace", "pkg/metav1/object.go", "pkg/meta/meta.go"},
+        {"CallableRef", "Accessor", "pkg/meta/meta.go", NULL},
+        {"CallableRef", "SetNamespace", "pkg/metav1/object.go", "pkg/meta/meta.go"},
+        {"StructShadow", "Do", "cmd/app/other.go", "pkg/pkg/pkg.go"},
+        {"UsePackageMeta", "Accessor", "pkg/meta/meta.go", NULL},
+        {"UsePackageMeta", "Helper", "pkg/meta/meta.go", NULL},
+        {"UsePackageMeta", "Do", "pkg/pkg/pkg.go", "cmd/app/other.go"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int right = named_edge_to_file_count(s, project, "CALLS", cases[i].caller, cases[i].callee,
+                                             cases[i].want_file);
+        int decoy = cases[i].decoy_file
+                        ? named_edge_to_file_count(s, project, "CALLS", cases[i].caller,
+                                                   cases[i].callee, cases[i].decoy_file)
+                        : 0;
+        if (right != 1 || decoy != 0) {
+            printf("  [pad=%d] %s -> %s: right=%d (%s) decoy=%d (%s)\n", pad_files, cases[i].caller,
+                   cases[i].callee, right, cases[i].want_file, decoy,
+                   cases[i].decoy_file ? cases[i].decoy_file : "-");
+            cbm_store_close(s);
+            cbm_pipeline_free(p);
+            th_rmtree(tmp);
+            FAIL("local shadowing imported package name resolved wrongly");
+        }
+    }
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_local_shadows_import) {
+    return go_local_shadows_import_case(0);
+}
+
+TEST(pipeline_go_local_shadows_import_parallel) {
+    return go_local_shadows_import_case(52);
 }
 
 TEST(pipeline_go_rw_usage_never_cross_into_c) {
@@ -15744,238 +20769,6 @@ TEST(pipeline_rust_use_never_targets_a_method) {
 
 TEST(pipeline_rust_use_never_targets_a_method_parallel) {
     return rust_use_never_targets_a_method_case(52);
-}
-
-/* Snapshot of one caller's outgoing CALLS edges (sorted by target QN,
- * strategy) into a fixed buffer, so sequential and parallel runs can assert
- * exact edge parity without hard-coding non-target strategies. Returns 0 on
- * success, -1 on SQLite or truncation error. */
-static int rust_caller_calls_signature(cbm_store_t *s, const char *project, const char *caller_name,
-                                       char *out, size_t out_cap) {
-    static const char sql[] =
-        "SELECT t.file_path, t.name, coalesce(json_extract(e.properties,'$.strategy'),'') "
-        "FROM edges e JOIN nodes f ON f.id=e.source_id JOIN nodes t ON t.id=e.target_id "
-        "WHERE e.project=?1 AND e.type='CALLS' AND f.name=?2 "
-        "ORDER BY t.file_path, t.name, json_extract(e.properties,'$.strategy')";
-    sqlite3 *db = cbm_store_get_db(s);
-    sqlite3_stmt *st = NULL;
-    if (!db || !out || out_cap == 0 || sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
-        sqlite3_finalize(st);
-        return -1;
-    }
-    out[0] = '\0';
-    size_t pos = 0;
-    int rc = 0;
-    if (sqlite3_bind_text(st, 1, project, -1, SQLITE_TRANSIENT) != SQLITE_OK ||
-        sqlite3_bind_text(st, 2, caller_name, -1, SQLITE_TRANSIENT) != SQLITE_OK) {
-        sqlite3_finalize(st);
-        return -1;
-    }
-    while (sqlite3_step(st) == SQLITE_ROW) {
-        const char *fp = (const char *)sqlite3_column_text(st, 0);
-        const char *nm = (const char *)sqlite3_column_text(st, 1);
-        const char *strat = (const char *)sqlite3_column_text(st, 2);
-        int wrote = snprintf(out + pos, out_cap - pos, "%s%s:%s:%s", pos > 0 ? ";" : "",
-                             fp ? fp : "", nm ? nm : "", strat ? strat : "");
-        if (wrote < 0 || (size_t)wrote >= out_cap - pos) {
-            rc = -1;
-            break;
-        }
-        pos += (size_t)wrote;
-    }
-    sqlite3_finalize(st);
-    return rc;
-}
-
-static void write_rust_no_field_type_hint_fixture(const char *tmp) {
-    write_temp_file(tmp, "Cargo.toml",
-                    "[package]\nname = \"repro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n"
-                    "[dependencies]\nextcrate = \"1\"\n");
-    write_temp_file(tmp, "src/lib.rs",
-                    "pub mod ext_only;\npub mod record;\npub mod series;\npub mod source;\n"
-                    "pub mod source_user;\npub mod target;\npub mod user;\n");
-    write_temp_file(tmp, "src/series.rs",
-                    "pub enum Series {\n"
-                    "    Bars(u32),\n"
-                    "}\n\n"
-                    "impl Series {\n"
-                    "    pub fn key(&self) -> u32 {\n"
-                    "        match self {\n"
-                    "            Self::Bars(n) => *n,\n"
-                    "        }\n"
-                    "    }\n"
-                    "}\n");
-    write_temp_file(tmp, "src/source.rs",
-                    "pub struct Source(pub u32);\n\n"
-                    "impl Source {\n"
-                    "    pub fn key(&self) -> u32 {\n"
-                    "        self.0\n"
-                    "    }\n"
-                    "}\n");
-    write_temp_file(tmp, "src/record.rs",
-                    "pub struct Record(pub u32);\n\n"
-                    "impl Record {\n"
-                    "    pub fn tag(&self) -> u32 {\n"
-                    "        self.0\n"
-                    "    }\n"
-                    "}\n");
-    write_temp_file(tmp, "src/target.rs",
-                    "pub struct Target(pub u32);\n\n"
-                    "impl Target {\n"
-                    "    pub fn tag(&self) -> u32 {\n"
-                    "        self.0\n"
-                    "    }\n"
-                    "}\n");
-    write_temp_file(tmp, "src/user.rs",
-                    "use crate::record::Record;\n"
-                    "use crate::series::Series;\n"
-                    "use extcrate::Bar;\n\n"
-                    "pub fn declared_project_type(source: &Series) -> u32 {\n"
-                    "    source.key()\n"
-                    "}\n\n"
-                    "pub fn declared_struct_type(target: &Record) -> u32 {\n"
-                    "    target.tag()\n"
-                    "}\n\n"
-                    "pub fn declared_external_type(source: Bar) -> u32 {\n"
-                    "    source.key()\n"
-                    "}\n");
-    write_temp_file(tmp, "src/ext_only.rs",
-                    "use extcrate::Bar;\n\n"
-                    "pub fn external_only_type(source: Bar) -> u32 {\n"
-                    "    source.key()\n"
-                    "}\n");
-    write_temp_file(tmp, "src/source_user.rs",
-                    "use crate::source::Source;\n\n"
-                    "pub fn declared_source_type(source: &Source) -> u32 {\n"
-                    "    source.key()\n"
-                    "}\n");
-}
-
-/* #3006: Rust must not run parallel try_field_type_hint, which capitalizes
- * the receiver variable name (`source` -> `Source`) and binds a decoy type at
- * 0.85 regardless of the receiver's declared type (`&Series`, `extcrate::Bar`).
- * pad_files > 0 crosses MIN_FILES_FOR_PARALLEL (50). */
-static int rust_skip_field_type_hint_case(int pad_files) {
-    char tmp[256];
-    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_fth_XXXXXX");
-    if (!cbm_mkdtemp(tmp)) {
-        FAIL("tmpdir");
-    }
-    write_rust_no_field_type_hint_fixture(tmp);
-
-    cbm_pipeline_t *p = NULL;
-    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_fth.db", &p);
-    ASSERT_NOT_NULL(s);
-    const char *project = cbm_pipeline_project_name(p);
-
-    /* Positive: declared project types resolve to Series.key / Record.tag /
-     * Source.key, never to decoys, and never via field_type_hint. */
-    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_project_type", "key",
-                                       "src/series.rs"),
-              1);
-    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_project_type", "key",
-                                       "src/source.rs"),
-              0);
-    ASSERT_EQ(
-        rust_calls_by_strategy_count(s, project, "declared_project_type", "key", "field_type_hint"),
-        0);
-
-    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_struct_type", "tag",
-                                       "src/record.rs"),
-              1);
-    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_struct_type", "tag",
-                                       "src/target.rs"),
-              0);
-    ASSERT_EQ(
-        rust_calls_by_strategy_count(s, project, "declared_struct_type", "tag", "field_type_hint"),
-        0);
-
-    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_source_type", "key",
-                                       "src/source.rs"),
-              1);
-    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_source_type", "key",
-                                       "src/series.rs"),
-              0);
-    ASSERT_EQ(
-        rust_calls_by_strategy_count(s, project, "declared_source_type", "key", "field_type_hint"),
-        0);
-
-    /* Negative: an external receiver variable named `source` must never trigger
-     * field_type_hint or bind the decoy Source.key. */
-    ASSERT_EQ(rust_calls_by_strategy_count(s, project, "declared_external_type", "key",
-                                           "field_type_hint"),
-              0);
-    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "declared_external_type", "key",
-                                       "src/source.rs"),
-              0);
-    ASSERT_EQ(
-        rust_calls_by_strategy_count(s, project, "external_only_type", "key", "field_type_hint"),
-        0);
-    ASSERT_EQ(
-        named_edge_to_file_count(s, project, "CALLS", "external_only_type", "key", "src/source.rs"),
-        0);
-    ASSERT_EQ(
-        named_edge_to_file_count(s, project, "CALLS", "external_only_type", "key", "src/series.rs"),
-        0);
-
-    cbm_store_close(s);
-    cbm_pipeline_free(p);
-    th_rmtree(tmp);
-    PASS();
-}
-
-TEST(pipeline_rust_skip_field_type_hint_issue3006) {
-    return rust_skip_field_type_hint_case(0);
-}
-
-TEST(pipeline_rust_skip_field_type_hint_parallel_issue3006) {
-    return rust_skip_field_type_hint_case(55);
-}
-
-TEST(pipeline_rust_skip_field_type_hint_parity_issue3006) {
-    char tmp_seq[256];
-    char tmp_par[256];
-    snprintf(tmp_seq, sizeof(tmp_seq), "/tmp/cbm_rust_fth_seq_XXXXXX");
-    snprintf(tmp_par, sizeof(tmp_par), "/tmp/cbm_rust_fth_par_XXXXXX");
-    if (!cbm_mkdtemp(tmp_seq)) {
-        FAIL("tmpdir seq");
-    }
-    if (!cbm_mkdtemp(tmp_par)) {
-        th_rmtree(tmp_seq);
-        FAIL("tmpdir par");
-    }
-    write_rust_no_field_type_hint_fixture(tmp_seq);
-    write_rust_no_field_type_hint_fixture(tmp_par);
-
-    cbm_pipeline_t *p_seq = NULL;
-    cbm_pipeline_t *p_par = NULL;
-    cbm_store_t *s_seq = rust_fixture_run(tmp_seq, 0, "rust_fth_seq.db", &p_seq);
-    cbm_store_t *s_par = rust_fixture_run(tmp_par, 55, "rust_fth_par.db", &p_par);
-    ASSERT_NOT_NULL(s_seq);
-    ASSERT_NOT_NULL(s_par);
-    const char *proj_seq = cbm_pipeline_project_name(p_seq);
-    const char *proj_par = cbm_pipeline_project_name(p_par);
-
-    static const char *const callers[] = {"declared_project_type", "declared_struct_type",
-                                          "declared_source_type", "declared_external_type",
-                                          "external_only_type"};
-    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
-        char seq_sig[256];
-        char par_sig[256];
-        ASSERT_EQ(
-            rust_caller_calls_signature(s_seq, proj_seq, callers[i], seq_sig, sizeof(seq_sig)), 0);
-        ASSERT_EQ(
-            rust_caller_calls_signature(s_par, proj_par, callers[i], par_sig, sizeof(par_sig)), 0);
-        ASSERT_STR_EQ(seq_sig, par_sig);
-    }
-
-    cbm_store_close(s_seq);
-    cbm_store_close(s_par);
-    cbm_pipeline_free(p_seq);
-    cbm_pipeline_free(p_par);
-    th_rmtree(tmp_seq);
-    th_rmtree(tmp_par);
-    PASS();
 }
 
 static int count_nodes_named(cbm_store_t *s, const char *project, const char *name);
@@ -17477,6 +22270,19 @@ static int check_same_module_bound_receiver(bool parallel) {
                     "function getObject(key) { return key; }\n"
                     "function cjsCall(key) { return db.getObject(key); }\n"
                     "function exportsCall(key) { return exports.getObject(key); }\n");
+    /* #3445: no instance-independent definition of keyFor. */
+    write_temp_file(tmp, "src/box.js",
+                    "class Box {\n"
+                    "  constructor(opts) { Object.assign(this, {keyFor: x => x}, opts); }\n"
+                    "  own() { return 7; }\n"
+                    "  read(x) { this.own(); return this.keyFor(x); }\n"
+                    "}\n"
+                    "module.exports = Box;\n");
+    write_temp_file(tmp, "src/example.js",
+                    "const Box = require('./box');\n"
+                    "const plain = new Box();\n"
+                    "plain.keyFor('a');\n"
+                    "const other = new Box({keyFor: x => x.id});\n");
     write_temp_file(tmp, "src/smr_amd.js",
                     "define('forum/smr', ['api', 'exports'], function (api, exports) {\n"
                     "  function get(url) { return url; }\n"
@@ -17521,6 +22327,10 @@ static int check_same_module_bound_receiver(bool parallel) {
     int cjs_callers = -1;
     int cjs = -1;
     int cjs_exports = -1;
+    int option_defs = -1;
+    int from_self = -1;
+    int from_plain = -1;
+    int own_method = -1;
     int amd_callers = -1;
     int amd = -1;
     int amd_exports = -1;
@@ -17548,6 +22358,10 @@ static int check_same_module_bound_receiver(bool parallel) {
         cjs_callers = fixture_node_count(s, project, "src/smr_cjs.js", "cjsCall", "Function");
         cjs = smr_calls(s, project, "smr_cjs.cjsCall", "smr_cjs.getObject");
         cjs_exports = smr_calls(s, project, "smr_cjs.exportsCall", "smr_cjs.getObject");
+        option_defs = fixture_node_count(s, project, "src/example.js", "keyFor", "Function");
+        from_self = smr_calls(s, project, "box.Box.read", "example.keyFor");
+        from_plain = smr_calls(s, project, "example", "example.keyFor");
+        own_method = smr_calls(s, project, "box.Box.read", "box.Box.own");
         amd_callers = fixture_node_count(s, project, "src/smr_amd.js", "amdCall", "Function");
         amd = smr_calls(s, project, "smr_amd.amdCall", "smr_amd.get");
         amd_exports = smr_calls(s, project, "smr_amd.amdExports", "smr_amd.get");
@@ -17586,6 +22400,10 @@ static int check_same_module_bound_receiver(bool parallel) {
     ASSERT_EQ(cjs_callers, 1);
     ASSERT_EQ(cjs, 0);         /* db.getObject(): CommonJS require receiver, no edge */
     ASSERT_EQ(cjs_exports, 1); /* exports.getObject(): this module, kept */
+    ASSERT_EQ(option_defs, 1);
+    ASSERT_EQ(from_self, 0);  /* this.keyFor: no unique_name guess */
+    ASSERT_EQ(from_plain, 0); /* plain.keyFor: no same_module guess */
+    ASSERT_EQ(own_method, 1);
     ASSERT_EQ(amd_callers, 1);
     ASSERT_EQ(amd, 0);         /* api.get(): AMD dependency receiver, no edge */
     ASSERT_EQ(amd_exports, 1); /* exports.get(): the AMD `exports` pseudo-dependency, kept */
@@ -22225,6 +27043,174 @@ TEST(pipeline_local_fetch_shadow_not_classified_as_http) {
     PASS();
 }
 
+/* Issue #1611: literal `method:` inside JS/TS `fetch(url, { method })` and
+ * `axios({ url, method })` options objects must produce method-typed routes
+ * (__route__POST__..., __route__PUT__...) in both sequential and parallel
+ * resolvers, while missing/dynamic/unknown verbs stay __route__ANY__ and
+ * explicit callee verbs (axios.post) still take precedence over payload fields. */
+static int js_fetch_options_method_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_fetch_method_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+
+    write_temp_file(tmp, "src/client.js",
+                    "import axios from 'axios';\n"
+                    "export function createOrder() {\n"
+                    "  return fetch('http://svc/api/orders', { method: 'POST' });\n"
+                    "}\n"
+                    "export function createOrderLower() {\n"
+                    "  return fetch('/api/orders', { method: 'post' });\n"
+                    "}\n"
+                    "export function deleteOrder() {\n"
+                    "  return fetch('/api/orders/1', { method: \"DELETE\" });\n"
+                    "}\n"
+                    "export function patchOrderTpl() {\n"
+                    "  return fetch('/api/orders/2', { method: `patch` });\n"
+                    "}\n"
+                    "export function headHealth() {\n"
+                    "  return fetch('/api/health', { 'method': 'HEAD' });\n"
+                    "}\n"
+                    "export function updateOrderAxios() {\n"
+                    "  return axios({ url: '/api/orders', method: 'PUT' });\n"
+                    "}\n"
+                    "export function axiosExplicitVerbWins() {\n"
+                    "  return axios.post('/api/payments', { method: 'GET' });\n"
+                    "}\n"
+                    "export function listOrdersNoOpts() {\n"
+                    "  return fetch('/api/list');\n"
+                    "}\n"
+                    "export function dynamicMethod(dyn) {\n"
+                    "  return fetch('/api/dyn', { method: dyn });\n"
+                    "}\n"
+                    "export function bogusMethod() {\n"
+                    "  return fetch('/api/bogus', { method: 'BOGUS' });\n"
+                    "}\n"
+                    "export function interpMethod(v) {\n"
+                    "  return fetch('/api/interp', { method: `${v}` });\n"
+                    "}\n");
+    write_temp_file(tmp, "src/client_ts.ts",
+                    "export function tsOptions(): Promise<Response> {\n"
+                    "  return fetch('/api/ts-opts', { method: 'OPTIONS' });\n"
+                    "}\n"
+                    "export function tsAsConst(): Promise<Response> {\n"
+                    "  return fetch('/api/ts-const', { method: 'POST' as const });\n"
+                    "}\n");
+
+    if (parallel) {
+        for (int i = 0; i < 52; i++) {
+            char name[64];
+            char body[128];
+            snprintf(name, sizeof(name), "src/filler%d.ts", i);
+            snprintf(body, sizeof(body), "export function filler%d(): number { return %d; }\n", i,
+                     i);
+            write_temp_file(tmp, name, body);
+        }
+    }
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    if (parallel) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/fetch_method.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    /* Positive cases: exact typed routes, no ANY fallback. */
+    ASSERT_EQ(
+        http_calls_to_route(s, project, "createOrder", "__route__POST__http://svc/api/orders"), 1);
+    ASSERT_EQ(http_calls_to_route(s, project, "createOrder", "__route__ANY__"), 0);
+    ASSERT_EQ(http_calls_to_route(s, project, "createOrderLower", "__route__POST__/api/orders"), 1);
+    ASSERT_EQ(http_calls_to_route(s, project, "createOrderLower", "__route__ANY__"), 0);
+    ASSERT_EQ(http_calls_to_route(s, project, "deleteOrder", "__route__DELETE__/api/orders/1"), 1);
+    ASSERT_EQ(http_calls_to_route(s, project, "deleteOrder", "__route__ANY__"), 0);
+    ASSERT_EQ(http_calls_to_route(s, project, "patchOrderTpl", "__route__PATCH__/api/orders/2"), 1);
+    ASSERT_EQ(http_calls_to_route(s, project, "headHealth", "__route__HEAD__/api/health"), 1);
+    ASSERT_EQ(http_calls_to_route(s, project, "updateOrderAxios", "__route__PUT__/api/orders"), 1);
+    ASSERT_EQ(http_calls_to_route(s, project, "updateOrderAxios", "__route__ANY__"), 0);
+    ASSERT_EQ(http_calls_to_route(s, project, "tsOptions", "__route__OPTIONS__/api/ts-opts"), 1);
+    ASSERT_EQ(http_calls_to_route(s, project, "tsAsConst", "__route__POST__/api/ts-const"), 1);
+
+    /* Explicit callee verb (axios.post) takes precedence over payload `method`. */
+    ASSERT_EQ(
+        http_calls_to_route(s, project, "axiosExplicitVerbWins", "__route__POST__/api/payments"),
+        1);
+    ASSERT_EQ(http_calls_to_route(s, project, "axiosExplicitVerbWins", "__route__GET__"), 0);
+
+    /* Negative controls: missing, dynamic, interpolated, or unknown verbs stay ANY. */
+    ASSERT_EQ(http_calls_to_route(s, project, "listOrdersNoOpts", "__route__ANY__/api/list"), 1);
+    ASSERT_EQ(http_calls_to_route(s, project, "dynamicMethod", "__route__ANY__/api/dyn"), 1);
+    ASSERT_EQ(http_calls_to_route(s, project, "bogusMethod", "__route__ANY__/api/bogus"), 1);
+    ASSERT_EQ(http_calls_to_route(s, project, "bogusMethod", "__route__BOGUS__"), 0);
+    ASSERT_EQ(http_calls_to_route(s, project, "interpMethod", "__route__ANY__/api/interp"), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    if (parallel) {
+        if (saved) {
+            cbm_setenv("CBM_WORKERS", saved, 1);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+    }
+    free(saved);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_js_fetch_axios_options_method_issue1611) {
+    return js_fetch_options_method_case(false);
+}
+
+TEST(pipeline_js_fetch_axios_options_method_parallel_issue1611) {
+    return js_fetch_options_method_case(true);
+}
+
+/* Issue #1611 control: a local `fetch(u, o)` function must still resolve
+ * locally with zero HTTP_CALLS edges even when called with `{ method: 'POST' }`. */
+TEST(pipeline_local_fetch_with_options_method_resolves_locally_issue1611) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_local_fetch_opt_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+
+    write_temp_file(tmp, "src/local.js",
+                    "function fetch(u, o) {\n"
+                    "  return u + String(o);\n"
+                    "}\n"
+                    "export function submitLocal() {\n"
+                    "  return fetch('/api/orders', { method: 'POST' });\n"
+                    "}\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/local_fetch_opt.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HTTP_CALLS"), 0);
+    ASSERT_TRUE(cross_file_call_exists(s, project, "submitLocal", "fetch"));
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
 /* A call the HTTP service patterns classify (axios, an axios.create instance)
  * gets exactly ONE HTTP_CALLS edge, typed with the verb its callee names. The
  * arg-URL heuristic (detect_url_in_args, via=arg_url) exists for calls the
@@ -23649,6 +28635,629 @@ TEST(testdetect_is_test_function) {
     ASSERT_FALSE(cbm_is_test_func_name("process"));
 
     PASS();
+}
+
+TEST(testdetect_jvm_is_test_path_issue1556) {
+    /* JVM test suffixes: Test, Tests, and [a-z]IT match by filename anywhere;
+     * Spec matches only inside a test directory/source set so production *Spec
+     * classes (PodSpec.java, RetrySpec.kt) stay non-test files. Both
+     * cbm_is_test_path() and cbm_is_test_file() must agree on every case. */
+    ASSERT_TRUE(cbm_is_test_path("OrderServiceTest.java"));
+    ASSERT_TRUE(cbm_is_test_file("OrderServiceTest.java", CBM_LANG_JAVA));
+    ASSERT_TRUE(cbm_is_test_path("OrderServiceTests.java"));
+    ASSERT_TRUE(cbm_is_test_file("OrderServiceTests.java", CBM_LANG_JAVA));
+    ASSERT_TRUE(cbm_is_test_path("OrderServiceIT.java"));
+    ASSERT_TRUE(cbm_is_test_file("OrderServiceIT.java", CBM_LANG_JAVA));
+    ASSERT_TRUE(cbm_is_test_path("AgendarUseCaseTest.kt"));
+    ASSERT_TRUE(cbm_is_test_file("AgendarUseCaseTest.kt", CBM_LANG_KOTLIN));
+    ASSERT_TRUE(cbm_is_test_path("AgendarUseCaseTests.kt"));
+    ASSERT_TRUE(cbm_is_test_file("AgendarUseCaseTests.kt", CBM_LANG_KOTLIN));
+    ASSERT_TRUE(cbm_is_test_path("JooqCompromissoRepositoryIT.kt"));
+    ASSERT_TRUE(cbm_is_test_file("JooqCompromissoRepositoryIT.kt", CBM_LANG_KOTLIN));
+    ASSERT_TRUE(cbm_is_test_path("src/test/java/com/app/OrderServiceSpec.java"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/java/com/app/OrderServiceSpec.java", CBM_LANG_JAVA));
+    ASSERT_TRUE(cbm_is_test_path("src/test/kotlin/com/app/AgendarUseCaseSpec.kt"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/kotlin/com/app/AgendarUseCaseSpec.kt", CBM_LANG_KOTLIN));
+    ASSERT_TRUE(cbm_is_test_path("src/integrationTest/kotlin/com/app/SyncWorkerSpec.kt"));
+    ASSERT_TRUE(
+        cbm_is_test_file("src/integrationTest/kotlin/com/app/SyncWorkerSpec.kt", CBM_LANG_KOTLIN));
+    ASSERT_TRUE(cbm_is_test_path("src/test/kotlin/com/app/AgendarUseCaseTest.kt"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/kotlin/com/app/AgendarUseCaseTest.kt", CBM_LANG_KOTLIN));
+    ASSERT_TRUE(cbm_is_test_path("backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt"));
+    ASSERT_TRUE(cbm_is_test_file("backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt",
+                                 CBM_LANG_KOTLIN));
+    ASSERT_TRUE(cbm_is_test_path("src/integrationTest/kotlin/com/app/SyncWorkerIT.kt"));
+    ASSERT_TRUE(
+        cbm_is_test_file("src/integrationTest/kotlin/com/app/SyncWorkerIT.kt", CBM_LANG_KOTLIN));
+    ASSERT_TRUE(cbm_is_test_path("src/test/java/com/app/spec/SpecPodSpec.java"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/java/com/app/spec/SpecPodSpec.java", CBM_LANG_JAVA));
+    ASSERT_TRUE(cbm_is_test_path("tests/fixtures/app/src/main/java/com/app/Foo.java"));
+    ASSERT_TRUE(
+        cbm_is_test_file("tests/fixtures/app/src/main/java/com/app/Foo.java", CBM_LANG_JAVA));
+    ASSERT_TRUE(cbm_is_test_path("pkg/FooTest.kt"));
+    ASSERT_TRUE(cbm_is_test_file("pkg/FooTest.kt", CBM_LANG_KOTLIN));
+    ASSERT_TRUE(cbm_is_test_path("pkg/FooIT.kt"));
+    ASSERT_TRUE(cbm_is_test_file("pkg/FooIT.kt", CBM_LANG_KOTLIN));
+
+    /* Production *Spec classes outside test directories must NOT match */
+    ASSERT_FALSE(cbm_is_test_path("OrderServiceSpec.java"));
+    ASSERT_FALSE(cbm_is_test_file("OrderServiceSpec.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("AgendarUseCaseSpec.kt"));
+    ASSERT_FALSE(cbm_is_test_file("AgendarUseCaseSpec.kt", CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/PodSpec.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/PodSpec.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/RetrySpec.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/RetrySpec.kt", CBM_LANG_KOTLIN));
+
+    /* Production subpackages named spec/test/tests inside src/main/ must NOT match */
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/spec/SpecPod.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/spec/SpecPod.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/spec/SpecPodSpec.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/spec/SpecPodSpec.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/test/PkgOrder.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/test/PkgOrder.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/test/PkgOrderSpec.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/test/PkgOrderSpec.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("backend/src/main/kotlin/com/app/tests/Helper.kt"));
+    ASSERT_FALSE(
+        cbm_is_test_file("backend/src/main/kotlin/com/app/tests/Helper.kt", CBM_LANG_KOTLIN));
+
+    /* Bare filenames inside /test/ still match the directory rule */
+    ASSERT_TRUE(cbm_is_test_path("src/test/kotlin/com/app/Test.kt"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/kotlin/com/app/Test.kt", CBM_LANG_KOTLIN));
+    ASSERT_TRUE(cbm_is_test_path("src/test/java/com/app/IT.java"));
+    ASSERT_TRUE(cbm_is_test_file("src/test/java/com/app/IT.java", CBM_LANG_JAVA));
+
+    /* All-caps production names ending in IT must NOT false-positive */
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/AUDIT.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/AUDIT.kt", CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/COMMIT.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/COMMIT.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/UNIT.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/UNIT.kt", CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/EDIT.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/EDIT.kt", CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/SPLIT.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/SPLIT.java", CBM_LANG_JAVA));
+
+    /* Bare empty-stem names outside test directories must NOT match */
+    ASSERT_FALSE(cbm_is_test_path("IT.kt"));
+    ASSERT_FALSE(cbm_is_test_file("IT.kt", CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_is_test_path("IT.java"));
+    ASSERT_FALSE(cbm_is_test_file("IT.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/IT.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/IT.kt", CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/IT.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/IT.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("Test.kt"));
+    ASSERT_FALSE(cbm_is_test_file("Test.kt", CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_is_test_path("Tests.kt"));
+    ASSERT_FALSE(cbm_is_test_file("Tests.kt", CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_is_test_path("Spec.kt"));
+    ASSERT_FALSE(cbm_is_test_file("Spec.kt", CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_is_test_path("Test.java"));
+    ASSERT_FALSE(cbm_is_test_file("Test.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("Tests.java"));
+    ASSERT_FALSE(cbm_is_test_file("Tests.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("Spec.java"));
+    ASSERT_FALSE(cbm_is_test_file("Spec.java", CBM_LANG_JAVA));
+    ASSERT_FALSE(cbm_is_test_path("src/main/kotlin/com/app/Test.kt"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/kotlin/com/app/Test.kt", CBM_LANG_KOTLIN));
+    ASSERT_FALSE(cbm_is_test_path("src/main/java/com/app/Spec.java"));
+    ASSERT_FALSE(cbm_is_test_file("src/main/java/com/app/Spec.java", CBM_LANG_JAVA));
+
+    PASS();
+}
+
+static int jvm_edge_count_between_files(cbm_store_t *s, const char *project, const char *edge_type,
+                                        const char *src_path, const char *tgt_path) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    if (cbm_store_find_edges_by_type(s, project, edge_type, &edges, &edge_count) != CBM_STORE_OK) {
+        return -1;
+    }
+
+    int matches = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t source = {0};
+        cbm_node_t target = {0};
+        int src_ok = cbm_store_find_node_by_id(s, edges[i].source_id, &source) == CBM_STORE_OK;
+        int tgt_ok = cbm_store_find_node_by_id(s, edges[i].target_id, &target) == CBM_STORE_OK;
+        if (src_ok && tgt_ok && source.file_path && target.file_path &&
+            strcmp(source.file_path, src_path) == 0 &&
+            (!tgt_path || strcmp(target.file_path, tgt_path) == 0)) {
+            matches++;
+        }
+        cbm_node_free_fields(&source);
+        cbm_node_free_fields(&target);
+    }
+    if (edges) {
+        cbm_store_free_edges(edges, edge_count);
+    }
+    return matches;
+}
+
+static int jvm_tests_file_edge_count(cbm_store_t *s, const char *project, const char *src_path,
+                                     const char *tgt_path) {
+    return jvm_edge_count_between_files(s, project, "TESTS_FILE", src_path, tgt_path);
+}
+
+static int jvm_file_node_exists(cbm_store_t *s, const char *project, const char *rel_path) {
+    char *qn = cbm_pipeline_fqn_compute(project, rel_path, "__file__");
+    if (!qn) {
+        return 0;
+    }
+    cbm_node_t node = {0};
+    int found = cbm_store_find_node_by_qn(s, project, qn, &node) == CBM_STORE_OK && node.label &&
+                strcmp(node.label, "File") == 0;
+    cbm_node_free_fields(&node);
+    free(qn);
+    return found;
+}
+
+static int jvm_method_is_test_flag(cbm_store_t *s, const char *project, const char *rel_path,
+                                   const char *method_name) {
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    if (cbm_store_find_nodes_by_name(s, project, method_name, &nodes, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    int found = -1;
+    for (int i = 0; i < count; i++) {
+        if (nodes[i].label && strcmp(nodes[i].label, "Method") == 0 && nodes[i].file_path &&
+            strcmp(nodes[i].file_path, rel_path) == 0) {
+            found = (nodes[i].properties_json &&
+                     strstr(nodes[i].properties_json, "\"is_test\":true") != NULL)
+                        ? 1
+                        : 0;
+            break;
+        }
+    }
+    if (nodes) {
+        cbm_store_free_nodes(nodes, count);
+    }
+    return found;
+}
+
+static int jvm_tests_edge_to_method_count(cbm_store_t *s, const char *project, const char *src_path,
+                                          const char *tgt_path, const char *method_name) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    if (cbm_store_find_edges_by_type(s, project, "TESTS", &edges, &edge_count) != CBM_STORE_OK) {
+        return -1;
+    }
+    int matches = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t source = {0};
+        cbm_node_t target = {0};
+        int src_ok = cbm_store_find_node_by_id(s, edges[i].source_id, &source) == CBM_STORE_OK;
+        int tgt_ok = cbm_store_find_node_by_id(s, edges[i].target_id, &target) == CBM_STORE_OK;
+        if (src_ok && tgt_ok && source.file_path && target.file_path && target.label &&
+            target.name && strcmp(source.file_path, src_path) == 0 &&
+            strcmp(target.file_path, tgt_path) == 0 && strcmp(target.label, "Method") == 0 &&
+            strcmp(target.name, method_name) == 0) {
+            matches++;
+        }
+        cbm_node_free_fields(&source);
+        cbm_node_free_fields(&target);
+    }
+    if (edges) {
+        cbm_store_free_edges(edges, edge_count);
+    }
+    return matches;
+}
+
+static int jvm_tests_file_case(int fillers) {
+    char tmp[256];
+    int n = snprintf(tmp, sizeof(tmp), "/tmp/cbm_jvm_tests_file_XXXXXX");
+    ASSERT_TRUE(n > 0 && (size_t)n < sizeof(tmp));
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+
+    char db_path[512];
+    int dn = snprintf(db_path, sizeof(db_path), "%s/jvm_tests_file.db", tmp);
+    if (dn <= 0 || (size_t)dn >= sizeof(db_path)) {
+        th_rmtree(tmp);
+        FAIL("db_path truncated");
+    }
+
+    /* Production JVM files + competing same-named decoys in other packages */
+    write_temp_file(tmp, "src/main/kotlin/com/app/AgendarUseCase.kt",
+                    "package com.app\nclass AgendarUseCase { fun execute(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/kotlin/com/other/AgendarUseCase.kt",
+                    "package com.other\nclass AgendarUseCase { fun execute(): Int = 2 }\n");
+    write_temp_file(tmp, "backend/src/main/kotlin/com/app/JooqCompromissoRepository.kt",
+                    "package com.app\nclass JooqCompromissoRepository { fun find(): Int = 1 }\n");
+    write_temp_file(tmp, "backend/src/main/kotlin/com/other/JooqCompromissoRepository.kt",
+                    "package com.other\nclass JooqCompromissoRepository { fun find(): Int = 2 }\n");
+    write_temp_file(
+        tmp, "src/main/java/com/app/OrderService.java",
+        "package com.app;\npublic class OrderService { public int run() { return 1; } }\n");
+    write_temp_file(
+        tmp, "src/main/java/com/other/OrderService.java",
+        "package com.other;\npublic class OrderService { public int run() { return 2; } }\n");
+    write_temp_file(tmp, "src/main/kotlin/com/app/OrderService.kt",
+                    "package com.app\nclass OrderService { fun run(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/kotlin/com/app/SyncWorker.kt",
+                    "package com.app\nclass SyncWorker { fun sync(): Int = 1 }\n");
+    write_temp_file(tmp, "backend/src/main/kotlin/com/app/BatchRunner.kt",
+                    "package com.app\nclass BatchRunner { fun run(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/DirectRoot.kt", "class DirectRoot { fun ok(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/DirectJob.kt", "class DirectJob { fun ok(): Int = 1 }\n");
+    write_temp_file(tmp, "RootSvc.kt", "class RootSvc { fun ok(): Int = 1 }\n");
+    write_temp_file(tmp, "pkg/Foo.kt", "package pkg\nclass Foo { fun bar(): Int = 1 }\n");
+
+    /* Decoy prod files for negative controls */
+    write_temp_file(tmp, "src/main/kotlin/com/app/AUD.kt",
+                    "package com.app\nclass AUD { fun code(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/kotlin/com/app/AUDIT.kt",
+                    "package com.app\nclass AUDIT { fun check(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/java/com/app/COMMIT.java",
+                    "package com.app;\npublic class COMMIT { public int ok() { return 1; } }\n");
+    write_temp_file(tmp, "my_src/main/kotlin/com/app/NonStandard.kt",
+                    "package com.app\nclass NonStandard { fun run(): Int = 1 }\n");
+
+    /* JVM test files (positive cases) */
+    write_temp_file(tmp, "src/test/kotlin/com/app/AgendarUseCaseTest.kt",
+                    "package com.app\nclass AgendarUseCaseTest { fun testExecute() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/AgendarUseCaseTests.kt",
+                    "package com.app\nclass AgendarUseCaseTests { fun testExecute() {} }\n");
+    write_temp_file(tmp, "backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt",
+                    "package com.app\nclass JooqCompromissoRepositoryIT { fun testFind() {} }\n");
+    write_temp_file(
+        tmp, "src/test/java/com/app/OrderServiceTest.java",
+        "package com.app;\npublic class OrderServiceTest { public void testRun() {} }\n");
+    write_temp_file(
+        tmp, "src/test/java/com/app/OrderServiceTests.java",
+        "package com.app;\npublic class OrderServiceTests { public void testRun() {} }\n");
+    write_temp_file(
+        tmp, "src/test/java/com/app/OrderServiceSpec.java",
+        "package com.app;\npublic class OrderServiceSpec { public void testRun() {} }\n");
+    write_temp_file(tmp, "src/test/java/com/app/OrderServiceIT.java",
+                    "package com.app;\npublic class OrderServiceIT { public void testRun() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/OrderServiceSpec.kt",
+                    "package com.app\nclass OrderServiceSpec { fun testRun() {} }\n");
+    write_temp_file(tmp, "src/integrationTest/kotlin/com/app/SyncWorkerIT.kt",
+                    "package com.app\n"
+                    "class SyncWorkerIT {\n"
+                    "    fun testSync() {}\n"
+                    "    fun runSyncHelper() {}\n"
+                    "}\n");
+    write_temp_file(tmp, "backend/src/integrationTest/kotlin/com/app/BatchRunnerIT.kt",
+                    "package com.app\nclass BatchRunnerIT { fun testRun() {} }\n");
+    write_temp_file(tmp, "src/test/DirectRootTest.kt",
+                    "class DirectRootTest { fun testOk() {} }\n");
+    write_temp_file(tmp, "src/integrationTest/DirectJobIT.kt",
+                    "class DirectJobIT { fun testOk() {} }\n");
+    write_temp_file(tmp, "RootSvcTest.kt", "class RootSvcTest { fun testOk() {} }\n");
+    write_temp_file(tmp, "pkg/FooTest.kt", "package pkg\nclass FooTest { fun testBar() {} }\n");
+
+    /* JVM test files (negative/control cases) */
+    write_temp_file(tmp, "src/test/kotlin/com/app/MissingTest.kt",
+                    "package com.app\nclass MissingTest { fun testNone() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/Test.kt",
+                    "package com.app\nclass Test { fun testBare() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/Tests.kt",
+                    "package com.app\nclass Tests { fun testBare() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/Spec.kt",
+                    "package com.app\nclass Spec { fun testBare() {} }\n");
+    write_temp_file(tmp, "src/test/java/com/app/IT.java",
+                    "package com.app;\npublic class IT { public void testBare() {} }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/AUDIT.kt",
+                    "package com.app\nclass AUDIT { fun testAudit() {} }\n");
+    write_temp_file(tmp, "my_src/test/kotlin/com/app/NonStandardTest.kt",
+                    "package com.app\nclass NonStandardTest { fun testRun() {} }\n");
+
+    /* Production *Spec controls: PodSpec.java beside Pod.java and RetrySpec.kt
+     * beside Retry.kt must stay non-test production files with 0 TESTS_FILE edges,
+     * and a real test calling PodSpec must keep its TESTS edge. */
+    write_temp_file(tmp, "src/main/java/com/app/Pod.java",
+                    "package com.app;\npublic class Pod { public int id() { return 1; } }\n");
+    write_temp_file(
+        tmp, "src/main/java/com/app/PodSpec.java",
+        "package com.app;\npublic class PodSpec { public int validate() { return 1; } }\n");
+    write_temp_file(tmp, "src/test/java/com/app/PodSpecTest.java",
+                    "package com.app;\npublic class PodSpecTest {\n"
+                    "    public void testValidate() {\n"
+                    "        PodSpec spec = new PodSpec();\n"
+                    "        spec.validate();\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/main/kotlin/com/app/Retry.kt",
+                    "package com.app\nclass Retry { fun run(): Int = 1 }\n");
+    write_temp_file(tmp, "src/main/kotlin/com/app/RetrySpec.kt",
+                    "package com.app\nclass RetrySpec { fun maxAttempts(): Int = 3 }\n");
+    write_temp_file(tmp, "src/test/kotlin/com/app/RetrySpecTest.kt",
+                    "package com.app\nclass RetrySpecTest {\n"
+                    "    fun testMaxAttempts() {\n"
+                    "        val spec = RetrySpec()\n"
+                    "        spec.maxAttempts()\n"
+                    "    }\n"
+                    "}\n");
+
+    /* Production packages literally named `spec` or `test` under `src/main/`
+     * must stay non-test production code with 0 TESTS_FILE edges, while
+     * `src/test/.../spec/SpecPodSpec.java` still mirrors to `src/main/`. */
+    write_temp_file(tmp, "src/main/java/com/app/spec/SpecPod.java",
+                    "package com.app.spec;\n"
+                    "public class SpecPod { public int id() { return 1; } }\n");
+    write_temp_file(tmp, "src/main/java/com/app/spec/SpecPodSpec.java",
+                    "package com.app.spec;\n"
+                    "public class SpecPodSpec { public int checkSpecPod() { return 1; } }\n");
+    write_temp_file(tmp, "src/test/java/com/app/spec/SpecPodSpec.java",
+                    "package com.app.spec;\n"
+                    "public class SpecPodSpec { public void testSpecPod() {} }\n");
+    write_temp_file(tmp, "src/main/java/com/app/test/PkgOrder.java",
+                    "package com.app.test;\n"
+                    "public class PkgOrder { public int id() { return 1; } }\n");
+    write_temp_file(tmp, "src/main/java/com/app/test/PkgOrderSpec.java",
+                    "package com.app.test;\n"
+                    "public class PkgOrderSpec { public int checkPkgOrder() { return 1; } }\n");
+
+    /* Existing Go/Python/TS TESTS_FILE regression controls */
+    write_temp_file(tmp, "web/calc.ts", "export function add(a: number): number { return a; }\n");
+    write_temp_file(tmp, "web/calc.test.ts",
+                    "import { add } from './calc';\ntest('add', () => add(1));\n");
+    write_temp_file(tmp, "go_pkg/math.go", "package go_pkg\nfunc Add(a int) int { return a }\n");
+    write_temp_file(tmp, "go_pkg/math_test.go", "package go_pkg\nfunc TestAdd() { Add(1) }\n");
+    write_temp_file(tmp, "py_pkg/util.py", "def helper():\n    return 1\n");
+    write_temp_file(tmp, "py_pkg/test_util.py",
+                    "from util import helper\ndef test_helper():\n    return helper()\n");
+
+    for (int i = 0; i < fillers; i++) {
+        char name[96];
+        char body[128];
+        int nn = snprintf(name, sizeof(name), "src/main/kotlin/com/filler/Filler%d.kt", i);
+        int nb = snprintf(body, sizeof(body),
+                          "package com.filler\nclass Filler%d { fun v(): Int = %d }\n", i, i);
+        if (nn <= 0 || (size_t)nn >= sizeof(name) || nb <= 0 || (size_t)nb >= sizeof(body)) {
+            th_rmtree(tmp);
+            FAIL("filler buffer truncated");
+        }
+        write_temp_file(tmp, name, body);
+    }
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    if (fillers > 0) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    const char *project = p ? cbm_pipeline_project_name(p) : NULL;
+
+    int kt_usecase_test = -1;
+    int kt_usecase_test_decoy = -1;
+    int kt_usecase_tests = -1;
+    int kt_repo_it = -1;
+    int kt_repo_it_decoy = -1;
+    int java_order_test = -1;
+    int java_order_test_decoy = -1;
+    int java_order_tests = -1;
+    int java_order_spec = -1;
+    int java_order_it = -1;
+    int kt_order_spec = -1;
+    int kt_sync_it = -1;
+    int kt_batch_it = -1;
+    int kt_direct_root = -1;
+    int kt_direct_job = -1;
+    int kt_repo_root = -1;
+    int kt_colocated = -1;
+    int orphan_edges = -1;
+    int bare_test_kt_edges = -1;
+    int bare_tests_kt_edges = -1;
+    int bare_spec_kt_edges = -1;
+    int bare_it_java_edges = -1;
+    int audit_in_test_edges = -1;
+    int audit_in_main_edges = -1;
+    int commit_in_main_edges = -1;
+    int nonstandard_dir_edges = -1;
+    int pod_spec_tests_file_edges = -1;
+    int retry_spec_tests_file_edges = -1;
+    int pod_spec_test_to_podspec_file = -1;
+    int pod_spec_test_to_podspec_tests = -1;
+    int pod_spec_validate_is_test = -1;
+    int pod_spec_test_to_validate_method = -1;
+    int retry_spec_max_is_test = -1;
+    int retry_spec_test_to_max_method = -1;
+    int sync_worker_it_is_test = -1;
+    int main_spec_pkg_edges = -1;
+    int main_test_pkg_edges = -1;
+    int main_spec_pkg_is_test = -1;
+    int main_test_pkg_is_test = -1;
+    int test_spec_pkg_edges = -1;
+    int ts_edges = -1;
+    int go_edges = -1;
+    int py_edges = -1;
+    int decoy_exists = 0;
+    int aud_exists = 0;
+
+    if (s && project) {
+        decoy_exists =
+            jvm_file_node_exists(s, project, "src/main/kotlin/com/other/AgendarUseCase.kt") &&
+            jvm_file_node_exists(s, project, "src/main/java/com/other/OrderService.java");
+        aud_exists = jvm_file_node_exists(s, project, "src/main/kotlin/com/app/AUD.kt");
+
+        kt_usecase_test =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/AgendarUseCaseTest.kt",
+                                      "src/main/kotlin/com/app/AgendarUseCase.kt");
+        kt_usecase_test_decoy =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/AgendarUseCaseTest.kt",
+                                      "src/main/kotlin/com/other/AgendarUseCase.kt");
+        kt_usecase_tests =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/AgendarUseCaseTests.kt",
+                                      "src/main/kotlin/com/app/AgendarUseCase.kt");
+        kt_repo_it = jvm_tests_file_edge_count(
+            s, project, "backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt",
+            "backend/src/main/kotlin/com/app/JooqCompromissoRepository.kt");
+        kt_repo_it_decoy = jvm_tests_file_edge_count(
+            s, project, "backend/src/test/kotlin/com/app/JooqCompromissoRepositoryIT.kt",
+            "backend/src/main/kotlin/com/other/JooqCompromissoRepository.kt");
+        java_order_test =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/OrderServiceTest.java",
+                                      "src/main/java/com/app/OrderService.java");
+        java_order_test_decoy =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/OrderServiceTest.java",
+                                      "src/main/java/com/other/OrderService.java");
+        java_order_tests =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/OrderServiceTests.java",
+                                      "src/main/java/com/app/OrderService.java");
+        java_order_spec =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/OrderServiceSpec.java",
+                                      "src/main/java/com/app/OrderService.java");
+        java_order_it =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/OrderServiceIT.java",
+                                      "src/main/java/com/app/OrderService.java");
+        kt_order_spec =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/OrderServiceSpec.kt",
+                                      "src/main/kotlin/com/app/OrderService.kt");
+        kt_sync_it = jvm_tests_file_edge_count(s, project,
+                                               "src/integrationTest/kotlin/com/app/SyncWorkerIT.kt",
+                                               "src/main/kotlin/com/app/SyncWorker.kt");
+        kt_batch_it = jvm_tests_file_edge_count(
+            s, project, "backend/src/integrationTest/kotlin/com/app/BatchRunnerIT.kt",
+            "backend/src/main/kotlin/com/app/BatchRunner.kt");
+        kt_direct_root = jvm_tests_file_edge_count(s, project, "src/test/DirectRootTest.kt",
+                                                   "src/main/DirectRoot.kt");
+        kt_direct_job = jvm_tests_file_edge_count(s, project, "src/integrationTest/DirectJobIT.kt",
+                                                  "src/main/DirectJob.kt");
+        kt_repo_root = jvm_tests_file_edge_count(s, project, "RootSvcTest.kt", "RootSvc.kt");
+        kt_colocated = jvm_tests_file_edge_count(s, project, "pkg/FooTest.kt", "pkg/Foo.kt");
+
+        orphan_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/MissingTest.kt", NULL);
+        bare_test_kt_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/Test.kt", NULL);
+        bare_tests_kt_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/Tests.kt", NULL);
+        bare_spec_kt_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/Spec.kt", NULL);
+        bare_it_java_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/IT.java", NULL);
+        audit_in_test_edges =
+            jvm_tests_file_edge_count(s, project, "src/test/kotlin/com/app/AUDIT.kt", NULL);
+        audit_in_main_edges =
+            jvm_tests_file_edge_count(s, project, "src/main/kotlin/com/app/AUDIT.kt", NULL);
+        commit_in_main_edges =
+            jvm_tests_file_edge_count(s, project, "src/main/java/com/app/COMMIT.java", NULL);
+        nonstandard_dir_edges = jvm_tests_file_edge_count(
+            s, project, "my_src/test/kotlin/com/app/NonStandardTest.kt", NULL);
+        pod_spec_tests_file_edges =
+            jvm_tests_file_edge_count(s, project, "src/main/java/com/app/PodSpec.java", NULL);
+        retry_spec_tests_file_edges =
+            jvm_tests_file_edge_count(s, project, "src/main/kotlin/com/app/RetrySpec.kt", NULL);
+        pod_spec_test_to_podspec_file =
+            jvm_tests_file_edge_count(s, project, "src/test/java/com/app/PodSpecTest.java",
+                                      "src/main/java/com/app/PodSpec.java");
+        pod_spec_test_to_podspec_tests = jvm_edge_count_between_files(
+            s, project, "TESTS", "src/test/java/com/app/PodSpecTest.java",
+            "src/main/java/com/app/PodSpec.java");
+        pod_spec_validate_is_test =
+            jvm_method_is_test_flag(s, project, "src/main/java/com/app/PodSpec.java", "validate");
+        pod_spec_test_to_validate_method = jvm_tests_edge_to_method_count(
+            s, project, "src/test/java/com/app/PodSpecTest.java",
+            "src/main/java/com/app/PodSpec.java", "validate");
+        retry_spec_max_is_test = jvm_method_is_test_flag(
+            s, project, "src/main/kotlin/com/app/RetrySpec.kt", "maxAttempts");
+        retry_spec_test_to_max_method = jvm_tests_edge_to_method_count(
+            s, project, "src/test/kotlin/com/app/RetrySpecTest.kt",
+            "src/main/kotlin/com/app/RetrySpec.kt", "maxAttempts");
+        sync_worker_it_is_test = jvm_method_is_test_flag(
+            s, project, "src/integrationTest/kotlin/com/app/SyncWorkerIT.kt", "runSyncHelper");
+        main_spec_pkg_edges = jvm_tests_file_edge_count(
+            s, project, "src/main/java/com/app/spec/SpecPodSpec.java", NULL);
+        main_test_pkg_edges = jvm_tests_file_edge_count(
+            s, project, "src/main/java/com/app/test/PkgOrderSpec.java", NULL);
+        main_spec_pkg_is_test = jvm_method_is_test_flag(
+            s, project, "src/main/java/com/app/spec/SpecPodSpec.java", "checkSpecPod");
+        main_test_pkg_is_test = jvm_method_is_test_flag(
+            s, project, "src/main/java/com/app/test/PkgOrderSpec.java", "checkPkgOrder");
+        test_spec_pkg_edges = jvm_tests_file_edge_count(
+            s, project, "src/test/java/com/app/spec/SpecPodSpec.java",
+            "src/main/java/com/app/spec/SpecPod.java");
+
+        ts_edges = jvm_tests_file_edge_count(s, project, "web/calc.test.ts", "web/calc.ts");
+        go_edges = jvm_tests_file_edge_count(s, project, "go_pkg/math_test.go", "go_pkg/math.go");
+        py_edges = jvm_tests_file_edge_count(s, project, "py_pkg/test_util.py", "py_pkg/util.py");
+
+        cbm_store_close(s);
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(decoy_exists, 1);
+    ASSERT_EQ(aud_exists, 1);
+
+    /* Positive JVM TESTS_FILE edges */
+    ASSERT_EQ(kt_usecase_test, 1);
+    ASSERT_EQ(kt_usecase_test_decoy, 0);
+    ASSERT_EQ(kt_usecase_tests, 1);
+    ASSERT_EQ(kt_repo_it, 1);
+    ASSERT_EQ(kt_repo_it_decoy, 0);
+    ASSERT_EQ(java_order_test, 1);
+    ASSERT_EQ(java_order_test_decoy, 0);
+    ASSERT_EQ(java_order_tests, 1);
+    ASSERT_EQ(java_order_spec, 1);
+    ASSERT_EQ(java_order_it, 1);
+    ASSERT_EQ(kt_order_spec, 1);
+    ASSERT_EQ(kt_sync_it, 1);
+    ASSERT_EQ(kt_batch_it, 1);
+    ASSERT_EQ(kt_direct_root, 1);
+    ASSERT_EQ(kt_direct_job, 1);
+    ASSERT_EQ(kt_repo_root, 1);
+    ASSERT_EQ(kt_colocated, 1);
+
+    /* Negative / control cases */
+    ASSERT_EQ(orphan_edges, 0);
+    ASSERT_EQ(bare_test_kt_edges, 0);
+    ASSERT_EQ(bare_tests_kt_edges, 0);
+    ASSERT_EQ(bare_spec_kt_edges, 0);
+    ASSERT_EQ(bare_it_java_edges, 0);
+    ASSERT_EQ(audit_in_test_edges, 0);
+    ASSERT_EQ(audit_in_main_edges, 0);
+    ASSERT_EQ(commit_in_main_edges, 0);
+    ASSERT_EQ(nonstandard_dir_edges, 0);
+    ASSERT_EQ(pod_spec_tests_file_edges, 0);
+    ASSERT_EQ(retry_spec_tests_file_edges, 0);
+    ASSERT_EQ(pod_spec_test_to_podspec_file, 1);
+    ASSERT_GTE(pod_spec_test_to_podspec_tests, 1);
+    ASSERT_EQ(pod_spec_validate_is_test, 0);
+    ASSERT_GTE(pod_spec_test_to_validate_method, 1);
+    ASSERT_EQ(retry_spec_max_is_test, 0);
+    ASSERT_GTE(retry_spec_test_to_max_method, 1);
+    ASSERT_EQ(sync_worker_it_is_test, 1);
+    ASSERT_EQ(main_spec_pkg_edges, 0);
+    ASSERT_EQ(main_test_pkg_edges, 0);
+    ASSERT_EQ(main_spec_pkg_is_test, 0);
+    ASSERT_EQ(main_test_pkg_is_test, 0);
+    ASSERT_EQ(test_spec_pkg_edges, 1);
+
+    /* Existing Go/Python/TS TESTS_FILE edges stay intact */
+    ASSERT_EQ(ts_edges, 1);
+    ASSERT_EQ(go_edges, 1);
+    ASSERT_EQ(py_edges, 1);
+
+    PASS();
+}
+
+TEST(pipeline_jvm_tests_file_edges_sequential_issue1556) {
+    return jvm_tests_file_case(0);
+}
+
+TEST(pipeline_jvm_tests_file_edges_parallel_issue1556) {
+    return jvm_tests_file_case(55);
 }
 
 /* ── Implements pass tests (graph buffer based) ────────────────── */
@@ -25136,6 +30745,34 @@ static int count_calls_with(cbm_store_t *s, const char *project, const char *cal
     return hits;
 }
 
+static int count_edges_qn(cbm_store_t *s, const char *project, const char *edge_type,
+                          const char *src_suffix, const char *tgt_suffix) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    cbm_store_find_edges_by_type(s, project, edge_type, &edges, &edge_count);
+    int hits = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK) {
+            size_t sl = strlen(src.qualified_name);
+            size_t tl = strlen(tgt.qualified_name);
+            size_t cs = strlen(src_suffix);
+            size_t ts = strlen(tgt_suffix);
+            if (sl >= cs && tl >= ts && strcmp(src.qualified_name + sl - cs, src_suffix) == 0 &&
+                strcmp(tgt.qualified_name + tl - ts, tgt_suffix) == 0) {
+                hits++;
+            }
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (edges)
+        cbm_store_free_edges(edges, edge_count);
+    return hits;
+}
+
 static int check_python_crossfile_typed_field_calls_issue1277(bool parallel) {
     const char *contracts = "class Contract:\n"
                             "    def process_batch(self) -> None:\n"
@@ -25345,6 +30982,475 @@ TEST(python_type_checking_typed_field_issue1277) {
 
 TEST(python_type_checking_typed_field_issue1277_parallel) {
     return check_python_type_checking_typed_field_issue1277(true);
+}
+
+/* #2285: a class imported inside a def types its constructor result there, so
+ * `store = Store(); store.load_local(1)` resolves to Store.load_local exactly
+ * as with the module-level import (the control). The import stays a local of
+ * its def: a sibling def without it gets no edge, an unrelated class with the
+ * same method name gets none, and a local import that shadows a module-level
+ * name keeps the module-level class out of that def only. */
+static int check_python_function_local_import_issue2285(bool parallel) {
+    const char *store = "class Store:\n"
+                        "    def load_top(self, key):\n"
+                        "        return key\n\n"
+                        "    def load_local(self, key):\n"
+                        "        return key\n\n"
+                        "    def load_local_try(self, key):\n"
+                        "        return key\n";
+    const char *other = "class Other:\n"
+                        "    def load_local(self, key):\n"
+                        "        return key\n";
+    const char *top = "from store import Store\n\n"
+                      "def use_top():\n"
+                      "    store = Store()\n"
+                      "    return store.load_top(1)\n";
+    const char *local = "def use_local():\n"
+                        "    from store import Store\n\n"
+                        "    store = Store()\n"
+                        "    return store.load_local(1)\n\n"
+                        "def use_local_try():\n"
+                        "    try:\n"
+                        "        from store import Store\n\n"
+                        "        store = Store()\n"
+                        "        items = store.load_local_try(1)\n"
+                        "    except Exception:\n"
+                        "        return None\n"
+                        "    return items\n\n"
+                        "def no_local_import():\n"
+                        "    store = Store()\n"
+                        "    return store.load_local(1)\n";
+    const char *shadow = "from other import Other\n\n"
+                         "def module_level():\n"
+                         "    return Other().load_local(1)\n\n"
+                         "def shadowed():\n"
+                         "    from store import Store as Other\n"
+                         "    return Other().load_local(1)\n";
+    if (setup_usages_repo("store.py", store, "other.py", other) != 0) {
+        FAIL("failed to create temp dir");
+    }
+    const char *names[] = {"top.py", "local.py", "shadow.py"};
+    const char *bodies[] = {top, local, shadow};
+    char path[512];
+    for (int i = 0; i < 3; i++) {
+        snprintf(path, sizeof(path), "%s/%s", g_usages_tmpdir, names[i]);
+        if (th_write_file(path, bodies[i]) != 0) {
+            teardown_usages_repo();
+            FAIL("failed to write fixture");
+        }
+    }
+    if (parallel) {
+        for (int i = 0; i < 50; i++) {
+            snprintf(path, sizeof(path), "%s/fl_pad_%02d.py", g_usages_tmpdir, i);
+            if (th_write_file(path, "fl_padding = 0\n") != 0) {
+                teardown_usages_repo();
+                FAIL("failed to write parallel-selection fixture");
+            }
+        }
+    }
+
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    const char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+    if ((old_workers && !saved_workers) || (old_single && !saved_single)) {
+        free(saved_workers);
+        free(saved_single);
+        teardown_usages_repo();
+        FAIL("failed to save pipeline environment");
+    }
+    int pin_workers_rc = parallel ? cbm_setenv("CBM_WORKERS", "4", 1) : 0;
+    int pin_single_rc = parallel ? cbm_unsetenv("CBM_INDEX_SINGLE_THREAD") : 0;
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/test_2285.db", g_usages_tmpdir);
+    cbm_pipeline_t *p = pin_workers_rc == 0 && pin_single_rc == 0
+                            ? cbm_pipeline_new(g_usages_tmpdir, db_path, CBM_MODE_FULL)
+                            : NULL;
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    bool store_opened = s != NULL;
+    int top_ok = -1, local_ok = -1, try_ok = -1, unrelated = -1, leaked = -1;
+    int module_ok = -1, shadow_kept = -1, shadow_ctor = -1;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        top_ok = count_lsp_calls(s, project, "top.use_top", "store.Store.load_top");
+        local_ok = count_lsp_calls(s, project, "local.use_local", "store.Store.load_local");
+        try_ok = count_lsp_calls(s, project, "local.use_local_try", "store.Store.load_local_try");
+        unrelated = count_calls_with(s, project, "local.use_local", "other.Other.load_local", NULL);
+        leaked =
+            count_calls_with(s, project, "local.no_local_import", "store.Store.load_local", NULL);
+        module_ok = count_lsp_calls(s, project, "shadow.module_level", "other.Other.load_local");
+        shadow_kept =
+            count_calls_with(s, project, "shadow.shadowed", "other.Other.load_local", NULL);
+        shadow_ctor = count_calls_with(s, project, "shadow.shadowed", "other.Other", NULL);
+        cbm_store_close(s);
+    }
+
+    cbm_pipeline_free(p);
+    int restore_workers_rc =
+        saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    int restore_single_rc = saved_single ? cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1)
+                                         : cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    free(saved_workers);
+    free(saved_single);
+    teardown_usages_repo();
+
+    ASSERT_EQ(pin_workers_rc, 0);
+    ASSERT_EQ(pin_single_rc, 0);
+    ASSERT_EQ(restore_workers_rc, 0);
+    ASSERT_EQ(restore_single_rc, 0);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_TRUE(store_opened);
+    ASSERT_EQ(top_ok, 1);      /* control: module-level import */
+    ASSERT_EQ(local_ok, 1);    /* import inside the def */
+    ASSERT_EQ(try_ok, 1);      /* import inside a try block of the def */
+    ASSERT_EQ(unrelated, 0);   /* same method name, unrelated class */
+    ASSERT_EQ(leaked, 0);      /* a sibling def does not see the import */
+    ASSERT_EQ(module_ok, 1);   /* control: module-level binding */
+    ASSERT_EQ(shadow_kept, 0); /* the local import shadows it in its own def */
+    /* Fail closed holds for member calls only: the bare constructor call still
+     * binds the module-level class through the file-wide import map. */
+    ASSERT_EQ(shadow_ctor, 1);
+    PASS();
+}
+
+TEST(python_function_local_import_issue2285) {
+    return check_python_function_local_import_issue2285(false);
+}
+
+TEST(python_function_local_import_issue2285_parallel) {
+    return check_python_function_local_import_issue2285(true);
+}
+
+/* One indexed fixture of the #2285 def-import tests: files[i] = {path, body}. */
+typedef struct {
+    char tmp[256];
+    py_workers_pin_t pin;
+    cbm_pipeline_t *p;
+    cbm_store_t *s;
+    int run_rc;
+} py_def_import_run_t;
+
+static void py_def_import_open(py_def_import_run_t *r, const char *const (*files)[2], int n,
+                               bool parallel) {
+    memset(r, 0, sizeof(*r));
+    r->run_rc = -1;
+    snprintf(r->tmp, sizeof(r->tmp), "/tmp/cbm_py_2285_XXXXXX");
+    if (!cbm_mkdtemp(r->tmp)) {
+        r->tmp[0] = '\0';
+        return;
+    }
+    for (int i = 0; i < n; i++) {
+        write_temp_file(r->tmp, files[i][0], files[i][1]);
+    }
+    py_write_padding(r->tmp, "defimp_pad", parallel);
+    r->pin = py_pin_workers(parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/defimp.db", r->tmp);
+    r->p = r->pin.rc == 0 ? cbm_pipeline_new(r->tmp, db_path, CBM_MODE_FULL) : NULL;
+    r->run_rc = r->p ? cbm_pipeline_run(r->p) : -1;
+    r->s = r->run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+}
+
+/* Closes everything; returns the unpin rc. */
+static int py_def_import_close(py_def_import_run_t *r, bool parallel) {
+    if (r->s) {
+        cbm_store_close(r->s);
+    }
+    cbm_pipeline_free(r->p);
+    int rc = py_unpin_workers(parallel, &r->pin);
+    if (r->tmp[0]) {
+        th_rmtree(r->tmp);
+    }
+    return rc;
+}
+
+/* #2285 review: a def's own import of a project name the LSP cannot type (a
+ * decorated function) keeps the name-based fallback. The import never enters
+ * the file-wide import map, which the external-import guard must not read as
+ * "this import resolved outside the project". */
+static int check_python_def_import_name_fallback_issue2285(bool parallel) {
+    static const char *const files[][2] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/outcomes.py", "def _with_exception(t):\n"
+                            "    def decorate(func):\n"
+                            "        func.Exception = t\n"
+                            "        return func\n"
+                            "    return decorate\n\n"
+                            "@_with_exception(RuntimeError)\n"
+                            "def fail(reason=\"\"):\n"
+                            "    raise RuntimeError(reason)\n"},
+        {"pkg/compat.py", "def getfuncargnames(function):\n"
+                          "    try:\n"
+                          "        return function.__code__.co_varnames\n"
+                          "    except AttributeError:\n"
+                          "        from pkg.outcomes import fail\n"
+                          "        fail(\"no code object\")\n"},
+    };
+    py_def_import_run_t r;
+    py_def_import_open(&r, files, 3, parallel);
+    int fallback = -1;
+    if (r.s) {
+        fallback = count_calls_with(r.s, cbm_pipeline_project_name(r.p),
+                                    "pkg.compat.getfuncargnames", "pkg.outcomes.fail", NULL);
+    }
+    bool opened = r.s != NULL;
+    int unpin_rc = py_def_import_close(&r, parallel);
+    ASSERT_EQ(unpin_rc, 0);
+    ASSERT_EQ(r.run_rc, 0);
+    ASSERT_TRUE(opened);
+    ASSERT_EQ(fallback, 1); /* decorated: no LSP type, the name fallback binds it */
+    PASS();
+}
+
+TEST(python_def_import_name_fallback_issue2285) {
+    return check_python_def_import_name_fallback_issue2285(false);
+}
+
+TEST(python_def_import_name_fallback_issue2285_parallel) {
+    return check_python_def_import_name_fallback_issue2285(true);
+}
+
+/* #2285 review: a re-exported name (`from pkg.forms import CharField`, which
+ * pkg/forms/__init__.py re-exports) binds its definition in every def that
+ * imports it, after the module or an earlier def already replayed the same
+ * import. A same-named class elsewhere never gets the call. */
+static int check_python_def_import_reexport_issue2285(bool parallel) {
+    static const char char_field[] = "class CharField:\n"
+                                     "    def __init__(self, max_length):\n"
+                                     "        self.max_length = max_length\n\n"
+                                     "    def clean(self, value):\n"
+                                     "        return value\n";
+    static const char *const files[][2] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/models/__init__.py", ""},
+        {"pkg/forms/fields.py", char_field},
+        {"pkg/models/fields.py", char_field},
+        {"pkg/forms/__init__.py", "from pkg.forms.fields import CharField\n"},
+        {"pkg/use.py", "from pkg.forms import CharField\n\n"
+                       "def reimported_in_def():\n"
+                       "    from pkg.forms import CharField\n"
+                       "    field = CharField(20)\n"
+                       "    return field.clean(2)\n"},
+        {"pkg/use3.py", "def first_def():\n"
+                        "    from pkg.forms import CharField\n"
+                        "    return CharField(40).clean(4)\n\n"
+                        "def second_def():\n"
+                        "    from pkg.forms import CharField\n"
+                        "    return CharField(50).clean(5)\n"},
+    };
+    py_def_import_run_t r;
+    py_def_import_open(&r, files, 7, parallel);
+    int re_init = -1, re_clean = -1, re_wrong = -1, first = -1, second = -1, second_wrong = -1;
+    if (r.s) {
+        const char *project = cbm_pipeline_project_name(r.p);
+        re_init = count_lsp_calls(r.s, project, "pkg.use.reimported_in_def",
+                                  "pkg.forms.fields.CharField.__init__");
+        re_clean = count_lsp_calls(r.s, project, "pkg.use.reimported_in_def",
+                                   "pkg.forms.fields.CharField.clean");
+        re_wrong = count_calls_with(r.s, project, "pkg.use.reimported_in_def",
+                                    "pkg.models.fields.CharField", NULL);
+        first =
+            count_lsp_calls(r.s, project, "pkg.use3.first_def", "pkg.forms.fields.CharField.clean");
+        second = count_lsp_calls(r.s, project, "pkg.use3.second_def",
+                                 "pkg.forms.fields.CharField.clean");
+        second_wrong = count_calls_with(r.s, project, "pkg.use3.second_def",
+                                        "pkg.models.fields.CharField.clean", NULL);
+    }
+    bool opened = r.s != NULL;
+    int unpin_rc = py_def_import_close(&r, parallel);
+    ASSERT_EQ(unpin_rc, 0);
+    ASSERT_EQ(r.run_rc, 0);
+    ASSERT_TRUE(opened);
+    ASSERT_EQ(re_init, 1);  /* after the module-level import of the same name */
+    ASSERT_EQ(re_clean, 1); /* typed by the re-exported class */
+    ASSERT_EQ(re_wrong, 0); /* never the same-named class elsewhere */
+    ASSERT_EQ(first, 1);    /* the first def importing it */
+    ASSERT_EQ(second, 1);   /* a later def importing it again */
+    ASSERT_EQ(second_wrong, 0);
+    PASS();
+}
+
+TEST(python_def_import_reexport_issue2285) {
+    return check_python_def_import_reexport_issue2285(false);
+}
+
+TEST(python_def_import_reexport_issue2285_parallel) {
+    return check_python_def_import_reexport_issue2285(true);
+}
+
+/* #2285 review: `import p.config` inside a method, then
+ * `p.config.create_writer(...)`, keeps its one CALLS edge to the submodule's
+ * function: with the def import only, when the module also imports the root
+ * (`import p`) or a name from it (`from p import helper`), and in a src layout
+ * with a decorated method. The Python LSP does not type an unaliased dotted
+ * import here even at module level (the control), on main as on this branch,
+ * so the edge is a name-based one; this pins that the def's own import never
+ * drops the call. */
+static int check_python_def_dotted_import_issue2285(bool parallel) {
+    static const char *const files[][2] = {
+        {"p/__init__.py", "def helper():\n    return 0\n"},
+        {"p/config/__init__.py", "def create_writer(arg):\n    return arg\n"},
+        {"p/only_def.py", "class Debugger:\n"
+                          "    def init_pdb(self):\n"
+                          "        import p.config\n"
+                          "        return p.config.create_writer(1)\n"},
+        {"p/module_level.py", "import p.config\n\n"
+                              "class Debugger:\n"
+                              "    def init_pdb(self):\n"
+                              "        return p.config.create_writer(0)\n"},
+        {"p/root_import.py", "import p\n\n"
+                             "class Debugger:\n"
+                             "    def init_pdb(self):\n"
+                             "        import p.config\n"
+                             "        return p.config.create_writer(2)\n"},
+        {"p/from_root.py", "from p import helper\n\n"
+                           "class Debugger:\n"
+                           "    def init_pdb(self):\n"
+                           "        import p.config\n"
+                           "        return p.config.create_writer(3)\n"},
+        /* The reported shape: src layout, a decorated method, the module
+         * importing a name from the same submodule. */
+        {"src/q/__init__.py", ""},
+        {"src/q/config/__init__.py", "class Config:\n"
+                                     "    pass\n\n"
+                                     "def create_writer(arg):\n"
+                                     "    return arg\n"},
+        {"src/q/debugging.py", "from q.config import Config\n\n"
+                               "class Debugger:\n"
+                               "    @classmethod\n"
+                               "    def init_pdb(cls):\n"
+                               "        import q.config\n"
+                               "        return q.config.create_writer(4)\n"},
+    };
+    static const char *const callers[][2] = {
+        {"p.module_level.Debugger.init_pdb", "p.config.create_writer"},
+        {"p.only_def.Debugger.init_pdb", "p.config.create_writer"},
+        {"p.root_import.Debugger.init_pdb", "p.config.create_writer"},
+        {"p.from_root.Debugger.init_pdb", "p.config.create_writer"},
+        {"q.debugging.Debugger.init_pdb", "q.config.create_writer"},
+    };
+    py_def_import_run_t r;
+    py_def_import_open(&r, files, 9, parallel);
+    int edges[5] = {-1, -1, -1, -1, -1};
+    for (int i = 0; r.s && i < 5; i++) {
+        edges[i] = count_calls_with(r.s, cbm_pipeline_project_name(r.p), callers[i][0],
+                                    callers[i][1], NULL);
+    }
+    bool opened = r.s != NULL;
+    int unpin_rc = py_def_import_close(&r, parallel);
+    ASSERT_EQ(unpin_rc, 0);
+    ASSERT_EQ(r.run_rc, 0);
+    ASSERT_TRUE(opened);
+    ASSERT_EQ(edges[0], 1); /* control: module-level import p.config */
+    ASSERT_EQ(edges[1], 1); /* the def's import only */
+    ASSERT_EQ(edges[2], 1); /* the module also imports the root */
+    ASSERT_EQ(edges[3], 1); /* the module imports a name from the root */
+    ASSERT_EQ(edges[4], 1); /* src layout, decorated method */
+    PASS();
+}
+
+TEST(python_def_dotted_import_issue2285) {
+    return check_python_def_dotted_import_issue2285(false);
+}
+
+TEST(python_def_dotted_import_issue2285_parallel) {
+    return check_python_def_dotted_import_issue2285(true);
+}
+
+/* The target QN of the one INHERITS edge whose source QN ends in src_suffix:
+ * "" when there is none, "<several>" when there are more. Caller frees. */
+static char *py_inherits_target(cbm_store_t *s, const char *project, const char *src_suffix) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    cbm_store_find_edges_by_type(s, project, "INHERITS", &edges, &edge_count);
+    char *found = NULL;
+    size_t ss = strlen(src_suffix);
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK) {
+            size_t sl = strlen(src.qualified_name);
+            if (sl >= ss && strcmp(src.qualified_name + sl - ss, src_suffix) == 0) {
+                free(found);
+                found = strdup(found ? "<several>" : tgt.qualified_name);
+            }
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (edges)
+        cbm_store_free_edges(edges, edge_count);
+    return found ? found : strdup("");
+}
+
+/* #2285 review: sequential and parallel indexing resolve the base of a class
+ * nested in a def the same way. Neither driver's file-wide import map binds a
+ * def's own import, so the base name never resolves through it in one driver
+ * and by a name guess in the other. */
+TEST(python_def_import_nested_base_driver_parity_issue2285) {
+    static const char wrapper[] = "class Wrapper:\n"
+                                  "    def ping(self):\n"
+                                  "        return 1\n";
+    static const char *const files[][2] = {
+        {"pkg/__init__.py", ""},
+        {"pkg/base_a.py", wrapper},
+        {"pkg/base_b.py", wrapper},
+        {"pkg/def_only.py", "def build_one():\n"
+                            "    from pkg.base_b import Wrapper\n\n"
+                            "    class CustomOne(Wrapper):\n"
+                            "        pass\n"
+                            "    return CustomOne\n"},
+        {"pkg/both.py", "from pkg.base_a import Wrapper\n\n"
+                        "def build_two():\n"
+                        "    from pkg.base_b import Wrapper as Base\n\n"
+                        "    class CustomTwo(Base):\n"
+                        "        pass\n"
+                        "    return CustomTwo\n\n"
+                        "def build_three():\n"
+                        "    from pkg.base_b import Wrapper\n\n"
+                        "    class CustomThree(Wrapper):\n"
+                        "        pass\n"
+                        "    return CustomThree\n"},
+    };
+    static const char *const nested[] = {".CustomOne", ".CustomTwo", ".CustomThree"};
+    char *base[2][3] = {{NULL}};
+    int run_rc[2] = {-1, -1};
+    int unpin_rc[2] = {-1, -1};
+    for (int mode = 0; mode < 2; mode++) {
+        py_def_import_run_t r;
+        py_def_import_open(&r, files, 5, mode == 1);
+        run_rc[mode] = r.s ? r.run_rc : -1;
+        for (int i = 0; r.s && i < 3; i++) {
+            base[mode][i] = py_inherits_target(r.s, cbm_pipeline_project_name(r.p), nested[i]);
+        }
+        unpin_rc[mode] = py_def_import_close(&r, mode == 1);
+    }
+    bool agree = true;
+    for (int i = 0; i < 3; i++) {
+        /* The project name is the temp dir's, so compare from the package on. */
+        const char *seq = base[0][i] ? strstr(base[0][i], "pkg.") : NULL;
+        const char *par = base[1][i] ? strstr(base[1][i], "pkg.") : NULL;
+        if (!base[0][i] || !base[1][i] || (seq == NULL) != (par == NULL) ||
+            (seq && strcmp(seq, par) != 0)) {
+            printf("  %s: sequential=\"%s\" parallel=\"%s\"\n", nested[i] + 1,
+                   base[0][i] ? base[0][i] : "(not run)", base[1][i] ? base[1][i] : "(not run)");
+            agree = false;
+        }
+    }
+    for (int m = 0; m < 2; m++) {
+        for (int i = 0; i < 3; i++) {
+            free(base[m][i]);
+        }
+    }
+    ASSERT_EQ(run_rc[0], 0);
+    ASSERT_EQ(run_rc[1], 0);
+    ASSERT_EQ(unpin_rc[0], 0);
+    ASSERT_EQ(unpin_rc[1], 0);
+    ASSERT_TRUE(agree);
+    PASS();
 }
 
 /* A base class spelled through a root-binding import (`import pkg.mod.nodes`
@@ -27425,6 +33531,284 @@ TEST(pipeline_python_local_def_shadows_module_def_parallel_issue1548) {
     return pyn_run_shadowing(52);
 }
 
+/* OCaml: a bare call names the nearest binding outward from the caller's
+ * module. Two modules each define and call their own `g`, a third calls `g`
+ * without defining one, and the file has a top-level `g`; `let g x = g x`
+ * without `rec` names the outer g, not itself; and only a binding written
+ * before the call is visible (order.ml). Run serially and with the parallel
+ * pass, which resolve calls on separate paths. */
+static const char mlm_scopes_ml[] = "let g x = x + 1\n"
+                                    "module A = struct\n"
+                                    "  let g x = x * 2\n"
+                                    "  let f x = g x\n"
+                                    "end\n"
+                                    "module B = struct\n"
+                                    "  let g x = g x - 1\n"
+                                    "  let make x = g x\n"
+                                    "end\n"
+                                    "module C = struct\n"
+                                    "  let h x = g x\n"
+                                    "end\n";
+
+/* merlin_config.ml: a bare `create` in DB.get, before DB's own `let create`,
+ * names the file's create; DB.reset, after it, names DB.create. */
+static const char mlm_order_ml[] = "let create () = 0\n"
+                                   "module DB = struct\n"
+                                   "  let get () = create ()\n"
+                                   "  let create () = 1\n"
+                                   "  let reset () = create ()\n"
+                                   "end\n";
+
+/* rules.ml: M binds f twice and h calls the first one (the graph keeps the
+ * later f's line); N is one line, so f starts on k's call line; R's `let rec
+ * g` calls itself. The file has a top-level f and g, which a missed binding
+ * falls out to. */
+static const char mlm_rules_ml[] = "let g x = x + 1\n"
+                                   "let f () = 0\n"
+                                   "module M = struct\n"
+                                   "  let f () = 1\n"
+                                   "  let h () = f ()\n"
+                                   "  let f () = 2\n"
+                                   "end\n"
+                                   "module N = struct let f x = x let k x = f x end\n"
+                                   "module R = struct\n"
+                                   "  let rec g x = if x = 0 then 0 else g (x - 1)\n"
+                                   "end\n";
+
+static int mlm_assert_scopes(cbm_store_t *s, const char *project) {
+    ASSERT_TRUE(pyn_edge(s, project, "scopes.A.f", "scopes.A.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.A.f", "scopes.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.A.f", "scopes.B.g", "CALLS"));
+    ASSERT_TRUE(pyn_edge(s, project, "scopes.B.make", "scopes.B.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.B.make", "scopes.A.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.B.make", "scopes.g", "CALLS"));
+    ASSERT_TRUE(pyn_edge(s, project, "scopes.C.h", "scopes.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.C.h", "scopes.A.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.C.h", "scopes.B.g", "CALLS"));
+    ASSERT_TRUE(pyn_edge(s, project, "scopes.B.g", "scopes.g", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "scopes.B.g", "scopes.B.g", "CALLS"));
+    /* Source order: only a binding written before the call is visible. */
+    ASSERT_TRUE(pyn_edge(s, project, "order.DB.get", "order.create", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "order.DB.get", "order.DB.create", "CALLS"));
+    ASSERT_TRUE(pyn_edge(s, project, "order.DB.reset", "order.DB.create", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "order.DB.reset", "order.create", "CALLS"));
+    /* The earliest same-QN binding, a same-line binding, and `let rec`: R.g's
+     * call binds R.g itself, which the graph keeps as no CALLS edge (a
+     * self-call never is one; recursion is the node's self_recursive), so the
+     * edge to the file's g that a skipped self produced is gone. */
+    ASSERT_TRUE(pyn_edge(s, project, "rules.M.h", "rules.M.f", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "rules.M.h", "rules.f", "CALLS"));
+    ASSERT_TRUE(pyn_edge(s, project, "rules.N.k", "rules.N.f", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "rules.N.k", "rules.f", "CALLS"));
+    ASSERT_FALSE(pyn_edge(s, project, "rules.R.g", "rules.g", "CALLS"));
+    return 0;
+}
+
+static int mlm_run_scopes(int fillers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ml_scopes_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "scopes.ml", mlm_scopes_ml);
+    write_temp_file(tmp, "order.ml", mlm_order_ml);
+    write_temp_file(tmp, "rules.ml", mlm_rules_ml);
+    for (int i = 0; i < fillers; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.ml", i);
+        snprintf(body, sizeof(body), "let filler%d () = %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    if (fillers > 0) {
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/scopes.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    int verdict = s ? mlm_assert_scopes(s, cbm_pipeline_project_name(p)) : 1;
+    if (s) {
+        cbm_store_close(s);
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    return verdict;
+}
+
+TEST(pipeline_ocaml_bare_call_binds_enclosing_module) {
+    return mlm_run_scopes(0);
+}
+
+TEST(pipeline_ocaml_bare_call_binds_enclosing_module_parallel) {
+    return mlm_run_scopes(52);
+}
+
+/* OCaml `IO.flush ()` names a module path, never a typed receiver: both routes
+ * resolve it alike. a.ml and b.ml each define `module IO`; a.ml's own call
+ * binds a.IO.flush, and c.ml's (no IO of its own) gets the same answer on the
+ * sequential and the parallel route. The parallel-only field-type hint matched
+ * the capitalized module name in b.ml's QN and bound c's call there alone
+ * (irmin: 28 sequential-only and 31 parallel-only CALLS). */
+static int mlm_io_edges(bool parallel, bool out[4]) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ml_io_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    write_temp_file(tmp, "a.ml",
+                    "module IO = struct\n  let flush () = ()\nend\n"
+                    "let run () = IO.flush ()\n");
+    write_temp_file(tmp, "b.ml", "module IO = struct\n  let flush () = ()\nend\n");
+    write_temp_file(tmp, "c.ml", "let client () = IO.flush ()\n");
+    for (int i = 0; i < 52; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "filler%d.ml", i);
+        snprintf(body, sizeof(body), "let filler%d () = %d\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/io.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        out[0] = pyn_edge(s, project, "a.run", "a.IO.flush", "CALLS");
+        out[1] = pyn_edge(s, project, "a.run", "b.IO.flush", "CALLS");
+        out[2] = pyn_edge(s, project, "c.client", "a.IO.flush", "CALLS");
+        out[3] = pyn_edge(s, project, "c.client", "b.IO.flush", "CALLS");
+        cbm_store_close(s);
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    return s ? 0 : -1;
+}
+
+TEST(pipeline_ocaml_module_path_call_same_on_both_routes) {
+    bool seq[4] = {false, false, false, false};
+    bool par[4] = {false, false, false, false};
+    ASSERT_EQ(mlm_io_edges(false, seq), 0);
+    ASSERT_EQ(mlm_io_edges(true, par), 0);
+    if (memcmp(seq, par, sizeof(seq)) != 0) {
+        printf("  OCaml module-path diagnostic: seq %d%d%d%d par %d%d%d%d\n", seq[0], seq[1],
+               seq[2], seq[3], par[0], par[1], par[2], par[3]);
+    }
+    ASSERT_TRUE(seq[0]);
+    ASSERT_FALSE(seq[1]);
+    ASSERT_TRUE(par[0]);
+    ASSERT_FALSE(par[1]);
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(seq[i], par[i]);
+    }
+    PASS();
+}
+
+/* F#: `IO.Flush()` names a type, never a typed receiver: both routes resolve it
+ * alike. A.fs and B.fs each define `type IO` with a static Flush; A.fs's own
+ * call binds A.IO.Flush, and C.fs's (no IO of its own) gets the same answer on
+ * the sequential and the parallel route (the parallel-only field-type hint
+ * matched the type name in B.fs's QN: fantomas, 14 and 14 CALLS). A `let`
+ * helper inside a member keeps its definition, and the member's call to it is
+ * a CALLS edge. */
+static int fsq_edges(bool parallel, bool out[5]) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_fs_route_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    write_temp_file(tmp, "A.fs",
+                    "module A\n\ntype IO() =\n    static member Flush() = ()\n\n"
+                    "let run () = IO.Flush()\n");
+    write_temp_file(tmp, "B.fs", "module B\n\ntype IO() =\n    static member Flush() = ()\n");
+    write_temp_file(tmp, "C.fs", "module C\n\nlet client () = IO.Flush()\n");
+    write_temp_file(tmp, "D.fs",
+                    "module D\n\ntype Daemon() =\n    member _.Configuration() : string =\n"
+                    "        let jsonString (value: string) : string = value + \"!\"\n"
+                    "        jsonString \"x\"\n");
+    for (int i = 0; i < 52; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "Filler%d.fs", i);
+        snprintf(body, sizeof(body), "module Filler%d\n\nlet filler%d () = %d\n", i, i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/fs.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        out[0] = pyn_edge(s, project, "A.run", "A.IO.Flush", "CALLS");
+        out[1] = pyn_edge(s, project, "A.run", "B.IO.Flush", "CALLS");
+        out[2] = pyn_edge(s, project, "C.client", "A.IO.Flush", "CALLS");
+        out[3] = pyn_edge(s, project, "C.client", "B.IO.Flush", "CALLS");
+        out[4] = pyn_edge(s, project, "D.Daemon.Configuration", "D.jsonString", "CALLS");
+        cbm_store_close(s);
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    return s ? 0 : -1;
+}
+
+TEST(pipeline_fsharp_qualified_call_same_on_both_routes) {
+    bool seq[5] = {false, false, false, false, false};
+    bool par[5] = {false, false, false, false, false};
+    ASSERT_EQ(fsq_edges(false, seq), 0);
+    ASSERT_EQ(fsq_edges(true, par), 0);
+    if (memcmp(seq, par, sizeof(seq)) != 0 || !seq[4]) {
+        printf("  F# route diagnostic: seq %d%d%d%d%d par %d%d%d%d%d\n", seq[0], seq[1], seq[2],
+               seq[3], seq[4], par[0], par[1], par[2], par[3], par[4]);
+    }
+    ASSERT_TRUE(seq[0]);
+    ASSERT_FALSE(seq[1]);
+    ASSERT_TRUE(par[0]);
+    ASSERT_FALSE(par[1]);
+    /* The local helper keeps its definition and its caller. */
+    ASSERT_TRUE(seq[4]);
+    ASSERT_TRUE(par[4]);
+    for (int i = 0; i < 5; i++) {
+        ASSERT_EQ(seq[i], par[i]);
+    }
+    PASS();
+}
+
 /* ── super() follows the C3 method resolution order ──────────────── */
 
 /* The home-assistant radarr shape: RadarrCalendarEntity(RadarrEntity,
@@ -28590,6 +34974,95 @@ TEST(pipeline_python_old_codec_surface_not_reused) {
     ASSERT_TRUE(same);
     ASSERT_TRUE(use_edge);
     ASSERT_TRUE(use2_edge);
+    PASS();
+}
+
+/* The delta repair saves the edges INTO the files it re-parses that come from
+ * files OUTSIDE them, and re-links them after the repair. "Outside" means
+ * outside the whole repaired set: the targets are bound a chunk of paths at a
+ * time, and an exclusion per chunk let an edge from a repaired file of another
+ * chunk through, so an edge the edit had removed came back. One path per chunk
+ * (the test seam) puts a.py and b.py into different chunks. The edit removes
+ * a.f -> b.g (its target in the other chunk) and b.h -> a.f (the other
+ * direction); c.k -> b.g comes from an unchanged file and must stay. The
+ * repair must equal a fresh full index of the edited tree, edge for edge. */
+static int dsi_index(const char *repo, const char *db) {
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return -1;
+    }
+    (void)cbm_pipeline_set_project_name(p, "dsinc");
+    cbm_pipeline_set_persistence(p, false);
+    int rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    return rc;
+}
+
+static bool dsi_has(const char *sig, const char *line) {
+    return sig && strstr(sig, line) != NULL;
+}
+
+#define DSI_A_TO_B "CALLS dsinc.app.a.f -> dsinc.app.b.g "
+#define DSI_B_TO_A "CALLS dsinc.app.b.h -> dsinc.app.a.f "
+#define DSI_C_TO_B "CALLS dsinc.app.c.k -> dsinc.app.b.g "
+
+TEST(incremental_repair_restores_no_edge_between_repaired_chunks) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_dsinc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char repo[512];
+    char inc_db[512];
+    char full_db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    write_temp_file(repo, "app/__init__.py", "");
+    write_temp_file(repo, "app/a.py", "from app.b import g\n\n\ndef f():\n    return g()\n");
+    write_temp_file(repo, "app/b.py",
+                    "from app.a import f\n\n\ndef g():\n    return 2\n\n\n"
+                    "def h():\n    return f()\n");
+    write_temp_file(repo, "app/c.py", "from app.b import g\n\n\ndef k():\n    return g()\n");
+
+    int rc_base = dsi_index(repo, inc_db);
+    char *base_sig = rc_base == 0 ? pyb_signature(inc_db, "dsinc") : NULL;
+    /* Both edits keep the modules' names (the imports stay), so the repair
+     * runs and re-parses exactly a.py and b.py. */
+    write_temp_file(repo, "app/a.py", "from app.b import g\n\n\ndef f():\n    return 1\n");
+    write_temp_file(repo, "app/b.py",
+                    "from app.a import f\n\n\ndef g():\n    return 2\n\n\n"
+                    "def h():\n    return 3\n");
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_delta_test_set_in_chunk(1);
+    int rc_repair = dsi_index(repo, inc_db);
+    cbm_delta_test_set_in_chunk(0);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    char *repair_sig = rc_repair == 0 ? pyb_signature(inc_db, "dsinc") : NULL;
+    int rc_full = dsi_index(repo, full_db);
+    char *full_sig = rc_full == 0 ? pyb_signature(full_db, "dsinc") : NULL;
+    bool same = repair_sig && full_sig && strcmp(repair_sig, full_sig) == 0;
+    if (!same) {
+        printf("  repair:\n%s  full:\n%s", repair_sig ? repair_sig : "(none)\n",
+               full_sig ? full_sig : "(none)\n");
+    }
+    bool base_ok = dsi_has(base_sig, DSI_A_TO_B) && dsi_has(base_sig, DSI_B_TO_A) &&
+                   dsi_has(base_sig, DSI_C_TO_B);
+    bool removed = !dsi_has(repair_sig, DSI_A_TO_B) && !dsi_has(repair_sig, DSI_B_TO_A);
+    bool kept = dsi_has(repair_sig, DSI_C_TO_B);
+    free(base_sig);
+    free(repair_sig);
+    free(full_sig);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(rc_base, 0);
+    ASSERT_TRUE(base_ok); /* the three edges exist before the edit, or nothing is tested */
+    ASSERT_EQ(rc_repair, 0);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_TRUE(removed);
+    ASSERT_TRUE(kept);
+    ASSERT_TRUE(same);
     PASS();
 }
 
@@ -30676,6 +37149,127 @@ TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
     PASS();
 }
 
+/* The semantic index version from which a Kotlin file's declared types
+ * resolve through the declared-type step: set with the change's number. */
+enum { KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION = 28 };
+
+/* The engine CALLS edges of the fixture, one line each, sorted. */
+static char *kotlin_engine_calls(const char *db_path) {
+    sqlite3 *db = NULL;
+    sqlite3_stmt *st = NULL;
+    char *out = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK &&
+        sqlite3_prepare_v2(db,
+                           "SELECT group_concat(x, char(10)) FROM (SELECT s.qualified_name || ' -> ' "
+                           "|| t.qualified_name || ' ' || json_extract(e.properties,'$.strategy') "
+                           "AS x FROM edges e JOIN nodes s ON s.id = e.source_id JOIN nodes t ON "
+                           "t.id = e.target_id WHERE e.type = 'CALLS' AND "
+                           "json_extract(e.properties,'$.strategy') LIKE 'lsp%' ORDER BY x)",
+                           -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        const unsigned char *text = sqlite3_column_text(st, 0);
+        out = strdup(text ? (const char *)text : "");
+    }
+    sqlite3_finalize(st);
+    sqlite3_close(db);
+    return out;
+}
+
+/* An index the version before KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION wrote
+ * holds no engine edge through a Kotlin declared type: Caller.kt's
+ * `Box().get().name()` is typed by Box.get()'s declared return type Widget,
+ * imported from another package, and binds kd.Widget.name through its
+ * identity now; the version before typed nothing there. The published index
+ * is put back to that (its stamp, no engine edge); with nothing in the tree
+ * changed the next index rebuilds in full, its engine edges are a fresh
+ * index's, and the one after it is a no-op. */
+TEST(pipeline_kotlin_declared_types_semantic_upgrade) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_ktdup_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "src/main/kotlin/kd/Widget.kt",
+                    "package kd\n\nclass Widget {\n"
+                    "    fun name(): String = \"kd.Widget.name\"\n}\n");
+    write_temp_file(tmp, "src/main/kotlin/ke/Box.kt",
+                    "package ke\n\nimport kd.Widget\n\nclass Box {\n"
+                    "    fun get(): Widget = Widget()\n}\n");
+    write_temp_file(tmp, "src/main/kotlin/kc/Caller.kt",
+                    "package kc\n\nimport ke.Box\n\nclass Caller {\n"
+                    "    fun g2(): String = Box().get().name()\n}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ktdup.db", tmp);
+    static const char engine_calls[] = "SELECT COUNT(*) FROM edges WHERE type='CALLS' AND "
+                                       "json_extract(properties,'$.strategy') LIKE 'lsp%'";
+
+    int rc_full = k8s_inc_index(tmp, db_path);
+    char *fresh = kotlin_engine_calls(db_path);
+    int engine_full = k8s_inc_count(db_path, engine_calls);
+    bool binds_widget = fresh && strstr(fresh, "kd.Widget.Widget.name") != NULL;
+
+    /* Put the published index back to what the version before wrote. */
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_row_t *coverage_rows = NULL;
+    int coverage_count = 0;
+    ASSERT_EQ(cbm_store_coverage_get(store, "k8sinc", &coverage_rows, &coverage_count),
+              CBM_STORE_OK);
+    cbm_coverage_meta_t meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &meta), CBM_STORE_OK);
+    cbm_coverage_meta_t old_meta = meta;
+    old_meta.coverage_version = KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION - 1;
+    ASSERT_EQ(
+        cbm_store_coverage_replace_ex(store, "k8sinc", coverage_rows, coverage_count, &old_meta),
+        CBM_STORE_OK);
+    cbm_store_free_coverage(coverage_rows, coverage_count);
+    cbm_store_coverage_meta_clear(&meta);
+    ASSERT_EQ(cbm_store_exec(store, "DELETE FROM edges WHERE type='CALLS' AND "
+                                    "json_extract(properties,'$.strategy') LIKE 'lsp%';"),
+              CBM_STORE_OK);
+    cbm_store_close(store);
+    int engine_old = k8s_inc_count(db_path, engine_calls);
+
+    /* Nothing in the tree changed: only the version says the index is stale. */
+    int rc_upgrade = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t upgrade_route = cbm_pipeline_incremental_test_last_route();
+    char *upgraded = kotlin_engine_calls(db_path);
+    store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_coverage_meta_t new_meta = {0};
+    ASSERT_EQ(cbm_store_coverage_meta_get(store, "k8sinc", &new_meta), CBM_STORE_OK);
+    int stored_version = new_meta.coverage_version;
+    cbm_store_coverage_meta_clear(&new_meta);
+    cbm_store_close(store);
+    int rc_again = k8s_inc_index(tmp, db_path);
+    cbm_incremental_route_t again_route = cbm_pipeline_incremental_test_last_route();
+    char *again = kotlin_engine_calls(db_path);
+    th_rmtree(tmp);
+
+    bool same_upgrade = fresh && upgraded && strcmp(fresh, upgraded) == 0;
+    bool same_again = fresh && again && strcmp(fresh, again) == 0;
+    if (!binds_widget || !same_upgrade) {
+        printf("\n  fresh:\n%s\n  after the upgrade:\n%s\n", fresh ? fresh : "(none)",
+               upgraded ? upgraded : "(none)");
+    }
+    free(fresh);
+    free(upgraded);
+    free(again);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_TRUE(binds_widget);
+    ASSERT_GTE(engine_full, 1);
+    ASSERT_EQ(engine_old, 0);
+    ASSERT_EQ(rc_upgrade, 0);
+    ASSERT_EQ(upgrade_route, CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    ASSERT_TRUE(same_upgrade);
+    ASSERT_EQ(stored_version, CBM_SEMANTIC_INDEX_VERSION);
+    ASSERT_EQ(rc_again, 0);
+    ASSERT_EQ(again_route, CBM_INCREMENTAL_ROUTE_NOOP);
+    ASSERT_TRUE(same_again);
+    ASSERT_GTE(CBM_SEMANTIC_INDEX_VERSION, KOTLIN_DECLARED_TYPES_SEMANTIC_VERSION);
+    PASS();
+}
+
 /* CBM_SEMANTIC_INDEX_VERSION 13 (#759): an index version 12 wrote has no route
  * metadata, Route or HANDLES for a Next.js route file, and an unchanged tree
  * is otherwise a no-op, so the version is what makes the new binary rebuild
@@ -31717,6 +38311,423 @@ TEST(pipeline_csharp_modern) {
     cbm_store_close(s);
     cbm_pipeline_free(p);
     teardown_lang_repo();
+    PASS();
+}
+
+/* An edge of `type` from `<project>.<src>` to `<project>.<tgt>`. */
+static bool cs_arity_edge(cbm_store_t *s, const char *proj, const char *src, const char *tgt,
+                          const char *type) {
+    char src_qn[512];
+    char tgt_qn[512];
+    snprintf(src_qn, sizeof(src_qn), "%s.%s", proj, src);
+    snprintf(tgt_qn, sizeof(tgt_qn), "%s.%s", proj, tgt);
+    cbm_node_t a = {0};
+    cbm_node_t b = {0};
+    bool found = false;
+    if (cbm_store_find_node_by_qn(s, proj, src_qn, &a) == CBM_STORE_OK &&
+        cbm_store_find_node_by_qn(s, proj, tgt_qn, &b) == CBM_STORE_OK) {
+        cbm_edge_t *edges = NULL;
+        int n = 0;
+        cbm_store_find_edges_by_source_type(s, a.id, type, &edges, &n);
+        for (int i = 0; i < n && !found; i++) {
+            found = edges[i].target_id == b.id;
+        }
+        cbm_store_free_edges(edges, n);
+    }
+    cbm_node_free_fields(&a);
+    cbm_node_free_fields(&b);
+    return found;
+}
+
+/* `class Box` and `class Box<T>` in one file are two types. A generic type's QN
+ * carries its arity (Box`1); its members, its bases, the calls on it and its
+ * own calls follow. */
+TEST(pipeline_csharp_generic_arity_types_are_distinct) {
+    const char *files[] = {"Box.cs", "Derived.cs", "Svc.cs"};
+    const char *contents[] = {"namespace Demo\n"
+                              "{\n"
+                              "    public class Box\n"
+                              "    {\n"
+                              "        public void Put() { }\n"
+                              "        public void Shared() { }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Box<T> : Box\n"
+                              "    {\n"
+                              "        public void Take() { }\n"
+                              "        public new void Shared() { }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Use\n"
+                              "    {\n"
+                              "        public void Run(Box b, Box<int> g)\n"
+                              "        {\n"
+                              "            b.Put();\n"
+                              "            g.Take();\n"
+                              "            g.Shared();\n"
+                              "            b.Shared();\n"
+                              "        }\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class Derived : Box<string>\n"
+                              "    {\n"
+                              "    }\n"
+                              "\n"
+                              "    public class User2\n"
+                              "    {\n"
+                              "        public void Q(Derived d)\n"
+                              "        {\n"
+                              "            d.Take();\n"
+                              "            var made = new Box<int>();\n"
+                              "            made.Take();\n"
+                              "        }\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class Svc<TContext>\n"
+                              "    {\n"
+                              "        public void Mark() { Update(); }\n"
+                              "        private void Update() { }\n"
+                              "    }\n"
+                              "}\n"};
+
+    if (setup_lang_repo(files, contents, 3) != 0)
+        FAIL("tmpdir");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *proj = cbm_pipeline_project_name(p);
+
+    bool generic_inherits = cs_arity_edge(s, proj, "Box.Box`1", "Box.Box", "INHERITS");
+    bool derived_inherits = cs_arity_edge(s, proj, "Derived.Derived", "Box.Box`1", "INHERITS");
+    bool shared_overrides =
+        cs_arity_edge(s, proj, "Box.Box`1.Shared", "Box.Box.Shared", "OVERRIDE");
+    bool take = cs_arity_edge(s, proj, "Box.Use.Run", "Box.Box`1.Take", "CALLS");
+    bool generic_shared = cs_arity_edge(s, proj, "Box.Use.Run", "Box.Box`1.Shared", "CALLS");
+    bool plain_shared = cs_arity_edge(s, proj, "Box.Use.Run", "Box.Box.Shared", "CALLS");
+    bool made_take = cs_arity_edge(s, proj, "Derived.User2.Q", "Box.Box`1.Take", "CALLS");
+    bool self_call = cs_arity_edge(s, proj, "Svc.Svc`1.Mark", "Svc.Svc`1.Update", "CALLS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+
+    ASSERT_TRUE(generic_inherits);
+    ASSERT_TRUE(derived_inherits);
+    ASSERT_TRUE(shared_overrides);
+    ASSERT_TRUE(take);
+    ASSERT_TRUE(generic_shared);
+    ASSERT_TRUE(plain_shared);
+    ASSERT_TRUE(made_take);
+    ASSERT_TRUE(self_call);
+    PASS();
+}
+
+/* A type nested in a generic type carries the outer arity in its QN, and its
+ * own when it is generic itself: `Outer<T>.Inner<U>` is Outer`1.Inner`1 and
+ * `Outer<T>.Plain` is Outer`1.Plain. The definition walk names the nodes, the
+ * scope walk names the callers of the calls made inside them: both must agree,
+ * or those calls source to no node. */
+TEST(pipeline_csharp_generic_arity_nested_types_agree) {
+    const char *files[] = {"Nest.cs"};
+    const char *contents[] = {"namespace Demo\n"
+                              "{\n"
+                              "    public class Outer<T>\n"
+                              "    {\n"
+                              "        public class Inner<U>\n"
+                              "        {\n"
+                              "            public void M() { N(); }\n"
+                              "            private void N() { }\n"
+                              "        }\n"
+                              "\n"
+                              "        public class Plain\n"
+                              "        {\n"
+                              "            public void P() { Q(); }\n"
+                              "            private void Q() { }\n"
+                              "        }\n"
+                              "    }\n"
+                              "}\n"};
+
+    if (setup_lang_repo(files, contents, 1) != 0)
+        FAIL("tmpdir");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+
+    cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+
+    cbm_store_t *s = cbm_store_open_path(db);
+    ASSERT_NOT_NULL(s);
+    const char *proj = cbm_pipeline_project_name(p);
+
+    char inner_qn[512];
+    snprintf(inner_qn, sizeof(inner_qn), "%s.Nest.Outer`1.Inner`1", proj);
+    cbm_node_t inner = {0};
+    bool inner_node = cbm_store_find_node_by_qn(s, proj, inner_qn, &inner) == CBM_STORE_OK &&
+                      inner.label && strcmp(inner.label, "Class") == 0;
+    cbm_node_free_fields(&inner);
+    bool inner_call =
+        cs_arity_edge(s, proj, "Nest.Outer`1.Inner`1.M", "Nest.Outer`1.Inner`1.N", "CALLS");
+    bool plain_call =
+        cs_arity_edge(s, proj, "Nest.Outer`1.Plain.P", "Nest.Outer`1.Plain.Q", "CALLS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    teardown_lang_repo();
+
+    ASSERT_TRUE(inner_node);
+    ASSERT_TRUE(inner_call);
+    ASSERT_TRUE(plain_call);
+    PASS();
+}
+
+/* Reads one fact set out of an indexed C# fixture into `out`. */
+typedef void (*cs_route_probe_t)(cbm_store_t *s, const char *proj, bool *out);
+
+/* Index `files` on one route and let `probe` read the graph: the sequential
+ * route (one worker), or the parallel one (52 filler files, four workers), which
+ * resolve bases and calls on separate paths. */
+static int cs_index_on_route(const char *const *files, const char *const *contents, int n,
+                             bool parallel, cs_route_probe_t probe, bool *out) {
+    enum { CS_FILLERS = 52, CS_MAX_FILES = 4 };
+    static char names[CS_FILLERS][32];
+    static char bodies[CS_FILLERS][96];
+    const char *all_files[CS_FILLERS + CS_MAX_FILES];
+    const char *all_contents[CS_FILLERS + CS_MAX_FILES];
+    int count = 0;
+    for (int i = 0; i < n && i < CS_MAX_FILES; i++) {
+        all_files[count] = files[i];
+        all_contents[count] = contents[i];
+        count++;
+    }
+    for (int i = 0; parallel && i < CS_FILLERS; i++) {
+        snprintf(names[i], sizeof(names[i]), "Filler%d.cs", i);
+        snprintf(bodies[i], sizeof(bodies[i]),
+                 "namespace Demo\n{\n    public class Filler%d\n    {\n    }\n}\n", i);
+        all_files[count] = names[i];
+        all_contents[count] = bodies[i];
+        count++;
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    int rc = -1;
+    if (setup_lang_repo(all_files, all_contents, count) == 0) {
+        char db[512];
+        snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+        cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+        if (p && cbm_pipeline_run(p) == 0) {
+            cbm_store_t *s = cbm_store_open_path(db);
+            if (s) {
+                probe(s, cbm_pipeline_project_name(p), out);
+                cbm_store_close(s);
+                rc = 0;
+            }
+        }
+        if (p) {
+            cbm_pipeline_free(p);
+        }
+        teardown_lang_repo();
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    return rc;
+}
+
+static void cs_probe_plain_base(cbm_store_t *s, const char *proj, bool *out) {
+    out[0] = cs_arity_edge(s, proj, "Orders.Orders", "Repo.Repo", "INHERITS");
+    out[1] = cs_arity_edge(s, proj, "Orders.Orders.Q", "Repo.Repo.Find", "CALLS");
+}
+
+/* The arity is part of a C# type's identity: `Orders : Repo<int>` with only a
+ * non-generic `class Repo` in the project names no project type, so Orders
+ * INHERITS nothing and no call binds through it, on both routes. */
+static int cs_plain_base_inherits(bool parallel, bool *out) {
+    const char *files[] = {"Repo.cs", "Orders.cs", "Other.cs"};
+    const char *contents[] = {
+        "namespace Demo\n{\n    public class Repo\n    {\n        public void Find() { }\n"
+        "    }\n}\n",
+        "namespace Demo\n{\n    public class Orders : Repo<int>\n    {\n"
+        "        public void Q() { Find(); }\n    }\n}\n",
+        "namespace Demo\n{\n    public class Other\n    {\n        public void Find() { }\n"
+        "    }\n}\n"};
+    return cs_index_on_route(files, contents, 3, parallel, cs_probe_plain_base, out);
+}
+
+TEST(pipeline_csharp_generic_base_never_binds_plain_project_type) {
+    bool seq[2] = {false, false};
+    bool par[2] = {false, false};
+    ASSERT_EQ(cs_plain_base_inherits(false, seq), 0);
+    ASSERT_EQ(cs_plain_base_inherits(true, par), 0);
+    if (seq[0] || seq[1] || par[0] || par[1]) {
+        printf("  C# Repo<int> bound Repo: seq inherits=%d call=%d; par inherits=%d call=%d\n",
+               seq[0], seq[1], par[0], par[1]);
+    }
+    ASSERT_FALSE(seq[0]);
+    ASSERT_FALSE(seq[1]);
+    ASSERT_FALSE(par[0]);
+    ASSERT_FALSE(par[1]);
+    PASS();
+}
+
+static void cs_probe_segment_arity(cbm_store_t *s, const char *proj, bool *out) {
+    out[0] = cs_arity_edge(s, proj, "Users.A", "Shapes.Outer`1.Inner", "INHERITS");
+    out[1] = cs_arity_edge(s, proj, "Users.B", "Shapes.Outer2`2.Inner`1", "INHERITS");
+    out[2] = cs_arity_edge(s, proj, "Users.C", "Shapes.Outer.Inner`1", "INHERITS");
+    out[3] = cs_arity_edge(s, proj, "Users.User.Run", "Shapes.Outer`1.Inner.M", "CALLS");
+    /* Never the generic Inner<T> of the non-generic Outer. */
+    out[4] = cs_arity_edge(s, proj, "Users.A", "Shapes.Outer.Inner`1", "INHERITS");
+    out[5] = cs_arity_edge(s, proj, "Users.User.Run", "Shapes.Outer.Inner`1.M", "CALLS");
+    /* An inherited call in A binds through its base: Outer`1.Inner's M. */
+    out[6] = cs_arity_edge(s, proj, "Users.A.Q", "Shapes.Outer`1.Inner.M", "CALLS");
+    out[7] = cs_arity_edge(s, proj, "Users.A.Q", "Shapes.Outer.Inner`1.M", "CALLS");
+}
+
+/* A type reference carries the arity per path segment: `Outer<int>.Inner` is
+ * Outer`1.Inner, `Outer2<int, string>.Inner<bool>` is Outer2`2.Inner`1, and
+ * `Demo.Outer.Inner<int>` is Outer.Inner`1, as bases and as a typed local, on
+ * both routes. `Outer<int>.Inner` never binds the generic Inner<T> nested in
+ * the non-generic Outer (a whole-name arity named it Outer.Inner`1). */
+TEST(pipeline_csharp_generic_arity_per_path_segment) {
+    const char *files[] = {"Shapes.cs", "Users.cs"};
+    const char *contents[] = {"namespace Demo\n"
+                              "{\n"
+                              "    public class Outer<T>\n"
+                              "    {\n"
+                              "        public class Inner { public void M() { } }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Outer\n"
+                              "    {\n"
+                              "        public class Inner<T> { public void M() { } }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Outer2<T, U>\n"
+                              "    {\n"
+                              "        public class Inner<V> { public void N() { } }\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class A : Outer<int>.Inner\n"
+                              "    {\n"
+                              "        public void Q() { M(); }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class B : Outer2<int, string>.Inner<bool> { }\n"
+                              "\n"
+                              "    public class C : Demo.Outer.Inner<int> { }\n"
+                              "\n"
+                              "    public class User\n"
+                              "    {\n"
+                              "        public void Run()\n"
+                              "        {\n"
+                              "            Outer<int>.Inner x = new Outer<int>.Inner();\n"
+                              "            x.M();\n"
+                              "        }\n"
+                              "    }\n"
+                              "}\n"};
+    bool seq[8] = {false};
+    bool par[8] = {false};
+    ASSERT_EQ(cs_index_on_route(files, contents, 2, false, cs_probe_segment_arity, seq), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, 2, true, cs_probe_segment_arity, par), 0);
+    printf("  C# segment arity: seq %d%d%d%d%d not %d%d%d; par %d%d%d%d%d not %d%d%d\n", seq[0],
+           seq[1], seq[2], seq[3], seq[6], seq[4], seq[5], seq[7], par[0], par[1], par[2], par[3],
+           par[6], par[4], par[5], par[7]);
+    const int want[] = {0, 1, 2, 3, 6};
+    const int never[] = {4, 5, 7};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        ASSERT_TRUE(seq[want[i]]);
+        ASSERT_TRUE(par[want[i]]);
+    }
+    for (size_t i = 0; i < sizeof(never) / sizeof(never[0]); i++) {
+        ASSERT_FALSE(seq[never[i]]);
+        ASSERT_FALSE(par[never[i]]);
+    }
+    PASS();
+}
+
+static void cs_probe_generic_base_calls(cbm_store_t *s, const char *proj, bool *out) {
+    out[0] = cs_arity_edge(s, proj, "Derived.BookService.MergeData",
+                           "Base.MetadataService`2.MergeData", "CALLS");
+    out[1] = cs_arity_edge(s, proj, "Derived.BookService.MergeData",
+                           "Base.MetadataService`2.Refresh", "CALLS");
+    out[2] =
+        cs_arity_edge(s, proj, "Derived.BookService.MergeData", "Other.Other.Refresh", "CALLS");
+}
+
+/* Calls through a generic base declared in another file: `base.MergeData()`
+ * and the inherited `Refresh()` in `BookService : MetadataService<Book, int>`
+ * bind MetadataService`2's methods, on both routes. The type walk resolves a
+ * base with its type arguments, arity first; stripped, it named the plain
+ * MetadataService, which is no type once the QN carries the arity, and both
+ * calls were lost. A second Refresh keeps the name from being unique. */
+TEST(pipeline_csharp_calls_through_generic_base_bind) {
+    const char *files[] = {"Base.cs", "Derived.cs", "Other.cs"};
+    const char *contents[] = {"namespace Demo\n"
+                              "{\n"
+                              "    public abstract class MetadataService<TItem, TId>\n"
+                              "    {\n"
+                              "        protected virtual void MergeData(TItem a, TItem b) { }\n"
+                              "        public void Refresh() { }\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class BookService : MetadataService<Book, int>\n"
+                              "    {\n"
+                              "        protected override void MergeData(Book a, Book b)\n"
+                              "        {\n"
+                              "            base.MergeData(a, b);\n"
+                              "            Refresh();\n"
+                              "        }\n"
+                              "    }\n"
+                              "\n"
+                              "    public class Book\n"
+                              "    {\n"
+                              "    }\n"
+                              "}\n",
+
+                              "namespace Demo\n"
+                              "{\n"
+                              "    public class Other\n"
+                              "    {\n"
+                              "        public void Refresh() { }\n"
+                              "    }\n"
+                              "}\n"};
+    bool seq[3] = {false, false, false};
+    bool par[3] = {false, false, false};
+    ASSERT_EQ(cs_index_on_route(files, contents, 3, false, cs_probe_generic_base_calls, seq), 0);
+    ASSERT_EQ(cs_index_on_route(files, contents, 3, true, cs_probe_generic_base_calls, par), 0);
+    if (!seq[0] || !seq[1] || seq[2] || !par[0] || !par[1] || par[2]) {
+        printf("  C# generic-base calls: seq base=%d inherited=%d wrong=%d; "
+               "par base=%d inherited=%d wrong=%d\n",
+               seq[0], seq[1], seq[2], par[0], par[1], par[2]);
+    }
+    ASSERT_TRUE(seq[0]);
+    ASSERT_TRUE(seq[1]);
+    ASSERT_FALSE(seq[2]);
+    ASSERT_TRUE(par[0]);
+    ASSERT_TRUE(par[1]);
+    ASSERT_FALSE(par[2]);
     PASS();
 }
 
@@ -34089,6 +41100,479 @@ TEST(registry_receiver_chain_ignores_bare_name_issue1893) {
     PASS();
 }
 
+TEST(registry_receiver_chain_refuses_cpp_scope_missing_from_ancestry) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "move", "proj.common.helper.duckdb.move", "Function", false);
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "std::move", "proj.test.calls", NULL,
+                                                        NULL, 0, CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+
+    cbm_registry_add(reg, "move", "proj.common.other.duckdb.move", "Function", false);
+    r = cbm_registry_resolve_call_lang(reg, "std::move", "proj.test.calls", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+
+    cbm_registry_add(reg, "Maximum", "proj.icu.duckdb_icu.NumericLimits.Maximum", "Function",
+                     false);
+    r = cbm_registry_resolve_call_lang(reg, "NumericLimits<uint64_t>::Maximum", "proj.core.math",
+                                       NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_keeps_cpp_scope_found_in_ancestry) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add_lang_in_module(reg, "move", "proj.common.helper.duckdb.move", "Function",
+                                    CBM_LANG_CPP, strlen("proj.common.helper"), false);
+    cbm_registry_add_lang_in_module(reg, "swap", "proj.util.std.swap", "Function", CBM_LANG_CPP,
+                                    strlen("proj.util"), false);
+    cbm_registry_add_lang_in_module(reg, "printf", "proj.io.printf", "Function", CBM_LANG_CPP,
+                                    strlen("proj.io"), false);
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "duckdb::move", "proj.test.calls",
+                                                        NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.common.helper.duckdb.move");
+    r = cbm_registry_resolve_call_lang(reg, "std::swap", "proj.test.calls", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.util.std.swap");
+    r = cbm_registry_resolve_call_lang(reg, "::printf", "proj.test.calls", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.io.printf");
+
+    cbm_registry_add_lang_in_module(reg, "WithCapacity",
+                                    "proj.common.vector.duckdb.vector.WithCapacity", "Function",
+                                    CBM_LANG_CPP, strlen("proj.common.vector"), false);
+    cbm_registry_add_lang_in_module(reg, "TryToHugeint",
+                                    "proj.types.DecimalHelper<bignum_t>.TryToHugeint", "Function",
+                                    CBM_LANG_CPP, strlen("proj.types"), false);
+    r = cbm_registry_resolve_call_lang(reg, "vector<LogicalType>::WithCapacity", "proj.test.calls",
+                                       NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.common.vector.duckdb.vector.WithCapacity");
+    r = cbm_registry_resolve_call_lang(reg, "duckdb::DecimalHelper<duckdb::bignum_t>::TryToHugeint",
+                                       "proj.test.calls", NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.types.DecimalHelper<bignum_t>.TryToHugeint");
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_keeps_cpp_member_chains_and_template_parameters) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "read_virt", "proj.thrift.TVirtualTransport.read_virt", "Function",
+                     false);
+    cbm_registry_add(reg, "Assign", "proj.agg.ArgMinMaxValueAssign.Assign", "Function", false);
+    cbm_registry_add(reg, "move", "proj.common.helper.duckdb.move", "Function", false);
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "this->TTransport::read_virt",
+                                                        "proj.thrift", NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.thrift.TVirtualTransport.read_virt");
+    r = cbm_registry_resolve_call_lang(reg, "VAL_TYPE::Assign", "proj.agg", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.agg.ArgMinMaxValueAssign.Assign");
+    r = cbm_registry_resolve_call_lang(reg, "::std::move", "proj.test.calls", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_checks_std_scope_on_every_path) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "swap", "proj.queue.swap", "Function", false);
+    cbm_registry_add(reg, "close_socket", "proj.http.close_socket", "Function", false);
+    cbm_registry_add(reg, "to_string", "proj.catch.Catch.to_string", "Function", false);
+    cbm_registry_add(reg, "to_string", "proj.util.to_string", "Function", false);
+    const char *keys[] = {"catch"};
+    const char *vals[] = {"proj.catch"};
+
+    cbm_resolution_t r =
+        cbm_registry_resolve_call_lang(reg, "std::swap", "proj.queue", NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+    r = cbm_registry_resolve_call_lang(reg, "detail::close_socket", "proj.http", NULL, NULL, 0,
+                                       CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.http.close_socket");
+    r = cbm_registry_resolve_call_lang(reg, "std::to_string", "proj.bench", keys, vals, 1,
+                                       CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_std_scope_binds_only_matching_specializations) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "min", "proj.common.std.numeric_limits<duckdb::CheckedInteger<T, E>>.min",
+                     "Function", false);
+    cbm_registry_add(reg, "epsilon",
+                     "proj.common.std.numeric_limits<duckdb::CheckedInteger<T, E>>.epsilon",
+                     "Function", false);
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "std::min", "proj.test.calls", NULL,
+                                                        NULL, 0, CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+    r = cbm_registry_resolve_call_lang(reg, "std::numeric_limits<double>::epsilon",
+                                       "proj.test.calls", NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_NULL(r.qualified_name);
+    r = cbm_registry_resolve_call_lang(reg, "std::numeric_limits<CheckedInteger<T, E>>::epsilon",
+                                       "proj.test.calls", NULL, NULL, 0, CBM_LANG_CPP);
+    ASSERT_STR_EQ(r.qualified_name,
+                  "proj.common.std.numeric_limits<duckdb::CheckedInteger<T, E>>.epsilon");
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_receiver_chain_judges_a_scope_only_as_a_namespace_with_a_scoped_candidate) {
+    cbm_registry_t *reg = cbm_registry_new();
+    const struct {
+        const char *name;
+        const char *qn;
+        const char *label;
+        const char *module;
+    } defs[] = {
+        {"Visit", "proj.types.visitor.duckdb.TypeVisitor.Visit", "Method", "proj.types.visitor"},
+        {"Contains", "proj.catalog.deps.LogicalDependencyList.Contains", "Method", "proj.catalog.deps"},
+        {"pad", "proj.other.lib.other.shared.pad", "Function", "proj.other.lib"},
+        {"fill_n", "proj.fmt.format.fill_n", "Function", "proj.fmt.format"},
+        {"binary_format", "proj.ff.fast_float.duckdb_fast_float.binary_format", "Class",
+         "proj.ff.fast_float"},
+        {"smallest", "proj.ff.fast_float.duckdb_fast_float.smallest", "Function", "proj.ff.fast_float"},
+        {"GetEntryIndex", "proj.validity.mask.duckdb.TemplatedValidityMask.GetEntryIndex", "Method",
+         "proj.validity.mask"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(reg, defs[i].name, defs[i].qn, defs[i].label, CBM_LANG_CPP,
+                                        strlen(defs[i].module), false);
+    }
+    const struct {
+        const char *callee;
+        const char *expected;
+    } calls[] = {
+        {"duckdb::TypeVisitor::Contains", NULL},
+        {"shared::fill_n", "proj.fmt.format.fill_n"},
+        {"binary_format<double>::smallest", "proj.ff.fast_float.duckdb_fast_float.smallest"},
+        {"occupied_mask::GetEntryIndex", "proj.validity.mask.duckdb.TemplatedValidityMask.GetEntryIndex"},
+        {"duckdb::TypeVisitor::Visit", "proj.types.visitor.duckdb.TypeVisitor.Visit"},
+        {"duckdb::TypeVisitor<int>::Visit", "proj.types.visitor.duckdb.TypeVisitor.Visit"},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, "proj.app.main", NULL,
+                                                            NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_cpp_same_file_single_candidate_keeps_a_scope_its_name_lost) {
+    cbm_registry_t *reg = cbm_registry_new();
+    const struct {
+        const char *name;
+        const char *qn;
+        const char *label;
+        const char *module;
+    } defs[] = {
+        {"Known", "proj.gtest.port.testing.internal.Known", "Function", "proj.gtest.port"},
+        {"MatcherBindSecond", "proj.gmock.gmock.testing.MatcherBindSecond", "Function",
+         "proj.gmock.gmock"},
+        {"isfinite", "proj.fmt.chrono.fmt.detail.isfinite", "Function", "proj.fmt.chrono"},
+        {"AssertHeld", "proj.gmock.gmock.testing.MutexBase.AssertHeld", "Method", "proj.gmock.gmock"},
+        {"Kill", "proj.gtest.port.testing.posix.Kill", "Function", "proj.gtest.port"},
+        {"Abort", "proj.gtest.all.testing.DeathTestImpl.Abort", "Method", "proj.gtest.all"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(reg, defs[i].name, defs[i].qn, defs[i].label, CBM_LANG_CPP,
+                                        strlen(defs[i].module), false);
+    }
+    const struct {
+        const char *callee;
+        const char *module;
+        const char *expected;
+    } calls[] = {
+        {"internal::MatcherBindSecond", "proj.gmock.gmock",
+         "proj.gmock.gmock.testing.MatcherBindSecond"},
+        {"internal::MatcherBindSecond", "proj.app.main", NULL},
+        {"std::isfinite", "proj.fmt.chrono", NULL},
+        {"Other::AssertHeld", "proj.gmock.gmock", NULL},
+        {"posix::Abort", "proj.gtest.all", NULL},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, calls[i].module,
+                                                            NULL, NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+    cbm_registry_free(reg);
+    PASS();
+}
+
+/* The same-file trust holds for one candidate in the caller's own file only.
+ * A second candidate elsewhere keeps the lower-case scope judged, and so does
+ * a file in a subdirectory named like the caller's file stem (its QN continues
+ * the caller's module QN with a path segment). The caller's stem-paired header
+ * shares the module QN and stays trusted. */
+TEST(registry_cpp_same_file_trust_needs_one_candidate_in_the_callers_own_file) {
+    cbm_registry_t *reg = cbm_registry_new();
+    const struct {
+        const char *name;
+        const char *qn;
+        const char *module;
+    } defs[] = {
+        {"Known", "proj.base.port.testing.internal.Known", "proj.base.port"},
+        {"BindTwice", "proj.gmock.gmock.testing.BindTwice", "proj.gmock.gmock"},
+        {"BindTwice", "proj.other.lib.testing.BindTwice", "proj.other.lib"},
+        {"Join", "proj.src.util.strings.text.Join", "proj.src.util.strings"},
+        {"Split", "proj.src.util.text.Split", "proj.src.util"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(reg, defs[i].name, defs[i].qn, "Function", CBM_LANG_CPP,
+                                        strlen(defs[i].module), false);
+    }
+    const struct {
+        const char *callee;
+        const char *module;
+        const char *expected;
+    } calls[] = {
+        {"internal::BindTwice", "proj.gmock.gmock", NULL},
+        {"internal::Join", "proj.src.util", NULL},
+        {"internal::Split", "proj.src.util", "proj.src.util.text.Split"},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, calls[i].module,
+                                                            NULL, NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+    cbm_registry_free(reg);
+    PASS();
+}
+
+/* The same-file trust on both routes: Use calls internal::MatcherBindSecond,
+ * defined above it in the same file inside a namespace that a macro from a
+ * header opens, so the stored name lacks the written scope (a macro defined in
+ * the same file would be expanded), and `internal` is a namespace the project
+ * declares in another file. Indexed sequentially (three files) and in parallel
+ * (52 fillers, four workers). */
+static NamedEdgeObservation cpp_macro_inner_scope_edge(int fillers) {
+    NamedEdgeObservation seen = {.run_rc = -1, .edge_count = -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_macro_inner_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return seen;
+    }
+    bool written =
+        th_write_file(TH_PATH(tmp, "gm_port.h"), "#define GM_BEGIN_INTERNAL namespace internal {\n"
+                                                 "#define GM_END_INTERNAL }\n") == 0 &&
+        th_write_file(TH_PATH(tmp, "gm.cc"),
+                      "#include \"gm_port.h\"\n"
+                      "namespace testing {\n"
+                      "GM_BEGIN_INTERNAL\n"
+                      "int MatcherBindSecond(int x) { return x; }\n"
+                      "GM_END_INTERNAL\n"
+                      "int Use(int x) { return internal::MatcherBindSecond(x); }\n"
+                      "}\n") == 0 &&
+        th_write_file(TH_PATH(tmp, "port.cc"), "namespace testing {\n"
+                                               "namespace internal {\n"
+                                               "int Known() { return 0; }\n"
+                                               "}\n"
+                                               "}\n") == 0;
+    for (int i = 0; written && i < fillers; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "filler%d.cc", i);
+        snprintf(body, sizeof(body), "int filler%d() { return %d; }\n", i, i);
+        written = th_write_file(TH_PATH(tmp, name), body) == 0;
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", fillers > 0 ? "4" : "1", 1);
+    if (written) {
+        seen = observe_named_edge(tmp, "macro-inner.db", "CALLS", "Use", "MatcherBindSecond");
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    return seen;
+}
+
+TEST(pipeline_cpp_same_file_trust_keeps_the_edge_on_both_routes) {
+    NamedEdgeObservation seq = cpp_macro_inner_scope_edge(0);
+    NamedEdgeObservation par = cpp_macro_inner_scope_edge(52);
+    ASSERT_EQ(seq.run_rc, 0);
+    ASSERT_EQ(par.run_rc, 0);
+    ASSERT_EQ(seq.edge_count, 1);
+    ASSERT_EQ(par.edge_count, 1);
+    PASS();
+}
+
+TEST(registry_receiver_chain_admits_std_inline_namespaces_and_namespaced_objects) {
+    cbm_registry_t *reg = cbm_registry_new();
+    const struct {
+        const char *name;
+        const char *qn;
+        const char *label;
+        const char *module;
+    } defs[] = {
+        {"fill_fn", "proj.cxx.algo.std.__1.fill_fn", "Function", "proj.cxx.algo"},
+        {"ranges_fn", "proj.cxx.rng.std.ranges.ranges_fn", "Function", "proj.cxx.rng"},
+        {"_Tree", "proj.cxx.tree.std.__1._Tree", "Class", "proj.cxx.tree"},
+        {"tree_fn", "proj.cxx.tree.std.__1._Tree.tree_fn", "Method", "proj.cxx.tree"},
+        {"AssertHeld", "proj.gtest.port.testing.MutexBase.AssertHeld", "Method", "proj.gtest.port"},
+        {"Touch", "proj.gtest.port.testing.sync.Touch", "Function", "proj.gtest.port"},
+        {"flush", "proj.io.writer.duckdb.Writer.flush", "Method", "proj.io.writer"},
+        {"Value", "proj.cxx.value.cxx.Value", "Class", "proj.cxx.value"},
+        {"Create", "proj.cxx.value.cxx.Value.Create", "Method", "proj.cxx.value"},
+        {"ToText", "proj.tools.cpp.LogicalType.ToText", "Method", "proj.tools.cpp"},
+    };
+    for (size_t i = 0; i < sizeof(defs) / sizeof(defs[0]); i++) {
+        cbm_registry_add_lang_in_module(reg, defs[i].name, defs[i].qn, defs[i].label, CBM_LANG_CPP,
+                                        strlen(defs[i].module), false);
+    }
+    const struct {
+        const char *callee;
+        const char *expected;
+    } calls[] = {
+        {"std::fill_fn", "proj.cxx.algo.std.__1.fill_fn"},
+        {"std::__1::fill_fn", "proj.cxx.algo.std.__1.fill_fn"},
+        {"std::ranges_fn", NULL},
+        {"std::tree_fn", NULL},
+        {"sync::g_gmock_mutex.AssertHeld", "proj.gtest.port.testing.MutexBase.AssertHeld"},
+        {"sync::Other::AssertHeld", NULL},
+        {"std::cout.flush", NULL},
+        {"cxx::Value::Create(factory).ToText", NULL},
+        {"cxx::make_value(factory).ToText", NULL},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, "proj.app.main",
+                                                            NULL, NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(pipeline_cpp_std_inline_namespace_and_namespaced_object_calls_keep_their_edges) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_std_inline_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    const char *files[][2] = {
+        {"algo.hpp", "namespace std {\n"
+                     "inline namespace __1 {\n"
+                     "inline int fill_fn(int x) { return x; }\n"
+                     "}\n"
+                     "}\n"},
+        {"port.hpp", "namespace testing {\n"
+                     "class MutexBase {\n"
+                     " public:\n"
+                     "  void AssertHeld() const {}\n"
+                     "};\n"
+                     "namespace sync {\n"
+                     "inline void Touch() {}\n"
+                     "}\n"
+                     "}\n"},
+        {"use.cpp", "#include \"algo.hpp\"\n"
+                    "#include \"port.hpp\"\n"
+                    "int run_fill(int x) { return std::fill_fn(x); }\n"
+                    "namespace testing {\n"
+                    "void Use() { sync::g_gmock_mutex.AssertHeld(); }\n"
+                    "}\n"},
+    };
+    bool written = true;
+    for (size_t i = 0; written && i < sizeof(files) / sizeof(files[0]); i++) {
+        written = th_write_file(TH_PATH(tmp, files[i][0]), files[i][1]) == 0;
+    }
+    NamedEdgeObservation inline_ns = {.run_rc = -1, .edge_count = -1};
+    NamedEdgeObservation object = {.run_rc = -1, .edge_count = -1};
+    if (written) {
+        inline_ns = observe_named_edge(tmp, "std-inline.db", "CALLS", "run_fill", "fill_fn");
+        object = observe_named_edge(tmp, "ns-object.db", "CALLS", "Use", "AssertHeld");
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(written);
+    ASSERT_EQ(inline_ns.run_rc, 0);
+    ASSERT_EQ(inline_ns.edge_count, 1);
+    ASSERT_EQ(object.run_rc, 0);
+    ASSERT_EQ(object.edge_count, 1);
+    PASS();
+}
+
+TEST(pipeline_cpp_macro_hidden_namespace_call_keeps_its_edge) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_macro_ns_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    const char *files[][2] = {
+        {"core.h", "#define FMT_BEGIN_SHARED namespace shared {\n"
+                   "#define FMT_END_SHARED }\n"},
+        {"format.cpp", "#include \"core.h\"\n"
+                       "FMT_BEGIN_SHARED\n"
+                       "int fill_n(int count) { return count; }\n"
+                       "FMT_END_SHARED\n"},
+        {"write.cpp", "#include \"core.h\"\n"
+                      "int write_padded(int count) { return shared::fill_n(count); }\n"},
+        {"other.cpp", "namespace other {\n"
+                      "namespace shared {\n"
+                      "int pad(int x) { return x; }\n"
+                      "}\n"
+                      "}\n"},
+    };
+    bool written = true;
+    for (size_t i = 0; written && i < sizeof(files) / sizeof(files[0]); i++) {
+        written = th_write_file(TH_PATH(tmp, files[i][0]), files[i][1]) == 0;
+    }
+    NamedEdgeObservation seen = {.run_rc = -1, .edge_count = -1};
+    if (written) {
+        seen = observe_named_edge(tmp, "macro-ns.db", "CALLS", "write_padded", "fill_n");
+    }
+    th_rmtree(tmp);
+    ASSERT_TRUE(written);
+    ASSERT_EQ(seen.run_rc, 0);
+    ASSERT_EQ(seen.edge_count, 1);
+    PASS();
+}
+
+TEST(registry_receiver_chain_keeps_keyword_scope_roots_outside_c_family) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "helper", "proj.util.helper", "Function", false);
+
+    cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, "self::helper", "proj.app", NULL, NULL,
+                                                        0, CBM_LANG_RUST);
+    ASSERT_STR_EQ(r.qualified_name, "proj.util.helper");
+    r = cbm_registry_resolve_call_lang(reg, "parent::helper", "proj.app", NULL, NULL, 0,
+                                       CBM_LANG_PHP);
+    ASSERT_STR_EQ(r.qualified_name, "proj.util.helper");
+
+    cbm_registry_free(reg);
+    PASS();
+}
+
 TEST(registry_fuzzy_confidence_single) {
     cbm_registry_t *reg = cbm_registry_new();
     cbm_registry_add(reg, "Handler", "proj.svc.Handler", "Function", false);
@@ -34162,6 +41646,616 @@ TEST(registry_fuzzy_no_import_map_passthrough) {
 
     cbm_registry_free(reg);
     PASS();
+}
+
+TEST(registry_cpp_type_name_call_never_binds_a_conversion_operator) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "operator std::string", "proj.re.GroupMatch.operator std::string",
+                     "Method", false);
+    cbm_registry_add(reg, "operator std::string_view",
+                     "proj.re.Blob.operator std::string_view", "Method", false);
+    const struct {
+        const char *callee;
+        const char *expected;
+    } calls[] = {
+        {"std::string", NULL},
+        {"string", NULL},
+        {"std::string_view", NULL},
+        {"m.operator std::string", "proj.re.GroupMatch.operator std::string"},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, "proj.re", NULL,
+                                                            NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(registry_cpp_member_call_never_binds_a_free_function) {
+    cbm_registry_t *reg = cbm_registry_new();
+    cbm_registry_add(reg, "size", "proj.fmt.core.size", "Function", false);
+    cbm_registry_add(reg, "size", "proj.util.vec.Vec.size", "Method", false);
+    cbm_registry_add(reg, "isOk", "proj.catch.Catch.isOk", "Function", false);
+    cbm_registry_add(reg, "data", "proj.fmt.core.data", "Function", false);
+    const struct {
+        const char *callee;
+        const char *module;
+        const char *expected;
+    } calls[] = {
+        {"v.size", "proj.util.vec", "proj.util.vec.Vec.size"},
+        {"result.isOk", "proj.app.main", NULL},
+        {"s.data", "proj.fmt.core", NULL},
+        {"isOk", "proj.app.main", "proj.catch.Catch.isOk"},
+        {"Catch::isOk", "proj.app.main", "proj.catch.Catch.isOk"},
+    };
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        cbm_resolution_t r = cbm_registry_resolve_call_lang(reg, calls[i].callee, calls[i].module,
+                                                            NULL, NULL, 0, CBM_LANG_CPP);
+        if (calls[i].expected) {
+            ASSERT_STR_EQ(r.qualified_name, calls[i].expected);
+        } else {
+            ASSERT_NULL(r.qualified_name);
+        }
+    }
+    cbm_registry_free(reg);
+    PASS();
+}
+
+TEST(pipeline_cpp_field_call_binds_only_from_its_own_class) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppfield_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/guard.hpp"), "struct Guard {\n"
+                                                 "    void (*handle)(int);\n"
+                                                 "    void run();\n"
+                                                 "};\n"
+                                                 "struct Literal {\n"
+                                                 "    unsigned number;\n"
+                                                 "    const char *string;\n"
+                                                 "};\n");
+    th_write_file(TH_PATH(tmp, "src/guard.cpp"),
+                  "#include \"guard.hpp\"\nvoid Guard::run() { handle(1); }\n");
+    th_write_file(TH_PATH(tmp, "src/use.cpp"),
+                  "#include \"guard.hpp\"\n"
+                  "#include <string>\n"
+                  "int open_handle() { handle(2); return 0; }\n"
+                  "int make_text() { return (int)std::string(\"x\").size(); }\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppfield.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int own = labeled_edge_count(store, project, "CALLS", "run", "handle", "Field");
+    int outside = labeled_edge_count(store, project, "CALLS", "open_handle", "handle", "Field");
+    int type_name = labeled_edge_count(store, project, "CALLS", "make_text", "string", "Field");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(own, 1);
+    ASSERT_EQ(outside, 0);
+    ASSERT_EQ(type_name, 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_system_include_never_targets_a_project_symbol) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppsysinc_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/kids.hpp"), "namespace proj {\n"
+                                                "class Children {\n"
+                                                "public:\n"
+                                                "    class iterator {\n"
+                                                "    public:\n"
+                                                "        int x;\n"
+                                                "    };\n"
+                                                "    iterator last();\n"
+                                                "};\n"
+                                                "}\n");
+    th_write_file(TH_PATH(tmp, "src/kids.cpp"),
+                  "#include \"kids.hpp\"\n"
+                  "namespace proj {\n"
+                  "Children::iterator Children::last() { return iterator(); }\n"
+                  "}\n");
+    th_write_file(TH_PATH(tmp, "src/thing.hpp"), "struct Thing;\nThing &get_thing();\n");
+    th_write_file(TH_PATH(tmp, "src/use.cpp"),
+                  "#include <iterator>\n"
+                  "#include \"thing.hpp\"\n"
+                  "int use_last() { auto &t = get_thing(); return t.last().x; }\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppsysinc.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int header = labeled_edge_count(store, project, "IMPORTS", "use.cpp", "thing.hpp", "File");
+    int system = labeled_edge_count(store, project, "IMPORTS", "use.cpp", "iterator", "Class");
+    int guessed = labeled_edge_count(store, project, "CALLS", "use_last", "last", "Method");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(header, 1);
+    ASSERT_EQ(system, 0);
+    ASSERT_EQ(guessed, 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_member_call_through_value_or_pointer_never_binds_a_free_function) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppmember_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/use.cpp"), "int size(int x) { return x; }\n"
+                                               "struct Opaque;\n"
+                                               "int use_value(Opaque &v) { return v.size(); }\n"
+                                               "int use_pointer(Opaque *p) { return p->size(); }\n"
+                                               "int use_free() { return size(1); }\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppmember.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int free_call = labeled_edge_count(store, project, "CALLS", "use_free", "size", "Function");
+    int value_call = labeled_edge_count(store, project, "CALLS", "use_value", "size", "Function");
+    int pointer_call =
+        labeled_edge_count(store, project, "CALLS", "use_pointer", "size", "Function");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(free_call, 1);
+    ASSERT_EQ(value_call, 0);
+    ASSERT_EQ(pointer_call, 0);
+    PASS();
+}
+
+TEST(pipeline_c_include_targets_the_named_file_whatever_its_extension) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_csrcinc_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/alpha.c"), "int alpha_value(void) { return 1; }\n");
+    th_write_file(TH_PATH(tmp, "src/beta.c"), "int beta_value(void) { return 2; }\n");
+    th_write_file(TH_PATH(tmp, "src/one.c"),
+                  "#include \"alpha.c\"\n"
+                  "#include \"beta.c\"\n"
+                  "int all_values(void) { return alpha_value() + beta_value(); }\n");
+    th_write_file(TH_PATH(tmp, "src/part.cpp"), "int part_value() { return 3; }\n");
+    th_write_file(TH_PATH(tmp, "src/unity.cpp"),
+                  "#include \"part.cpp\"\nint unity_value() { return part_value(); }\n");
+    th_write_file(TH_PATH(tmp, "src/kernel.cuh"), "int kernel_value(void) { return 4; }\n");
+    th_write_file(TH_PATH(tmp, "src/host.cpp"),
+                  "#include \"kernel.cuh\"\nint host_value() { return kernel_value(); }\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/csrcinc.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int alpha = labeled_edge_count(store, project, "IMPORTS", "one.c", "alpha.c", "File");
+    int beta = labeled_edge_count(store, project, "IMPORTS", "one.c", "beta.c", "File");
+    int part = labeled_edge_count(store, project, "IMPORTS", "unity.cpp", "part.cpp", "File");
+    int kernel = labeled_edge_count(store, project, "IMPORTS", "host.cpp", "kernel.cuh", "File");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(alpha, 1);
+    ASSERT_EQ(beta, 1);
+    ASSERT_EQ(part, 1);
+    ASSERT_EQ(kernel, 1);
+    PASS();
+}
+
+TEST(pipeline_cpp_call_through_optional_pointer_reaches_the_out_of_line_method) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppoptptr_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/optional_ptr.hpp"), "namespace lib {\n"
+                                                       "template <class T>\n"
+                                                       "class optional_ptr {\n"
+                                                       "public:\n"
+                                                       "    optional_ptr(T *p) : ptr(p) {}\n"
+                                                       "    T *operator->() const { return ptr; }\n"
+                                                       "private:\n"
+                                                       "    T *ptr;\n"
+                                                       "};\n"
+                                                       "}\n");
+    th_write_file(TH_PATH(tmp, "src/pool.hpp"), "namespace lib {\n"
+                                               "class Pool {\n"
+                                               "public:\n"
+                                               "    bool Holds(const char *p) const;\n"
+                                               "};\n"
+                                               "}\n");
+    th_write_file(TH_PATH(tmp, "src/cache.cpp"),
+                  "#include \"optional_ptr.hpp\"\n"
+                  "#include \"pool.hpp\"\n"
+                  "namespace lib {\n"
+                  "class Cache {\n"
+                  "public:\n"
+                  "    bool Contains(const char *p, int size) const {\n"
+                  "        auto pool = Find(size);\n"
+                  "        return pool->Holds(p);\n"
+                  "    }\n"
+                  "private:\n"
+                  "    optional_ptr<Pool> Find(int size) const { return nullptr; }\n"
+                  "};\n"
+                  "bool Pool::Holds(const char *p) const { return p != nullptr; }\n"
+                  "}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppoptptr.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int holds = labeled_edge_count(store, project, "CALLS", "Contains", "Holds", "Method");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(holds, 1);
+    PASS();
+}
+
+TEST(pipeline_cpp_signature_type_resolves_to_the_class_of_its_own_module) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cpporigin_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/api.hpp"), "namespace lib {\n"
+                                              "namespace cxx {\n"
+                                              "class Option {\n"
+                                              "public:\n"
+                                              "    const char *Name() const;\n"
+                                              "};\n"
+                                              "class Config {\n"
+                                              "public:\n"
+                                              "    Option Describe() const;\n"
+                                              "};\n"
+                                              "}\n"
+                                              "}\n");
+    th_write_file(TH_PATH(tmp, "src/api.cpp"), "#include \"api.hpp\"\n"
+                                              "namespace lib {\n"
+                                              "namespace cxx {\n"
+                                              "const char *Option::Name() const { return \"n\"; }\n"
+                                              "Option Config::Describe() const { return Option(); }\n"
+                                              "}\n"
+                                              "}\n");
+    th_write_file(TH_PATH(tmp, "src/zone.hpp"), "namespace api {\n"
+                                               "class Option {\n"
+                                               "public:\n"
+                                               "    const char *Name() const { return \"z\"; }\n"
+                                               "};\n"
+                                               "}\n");
+    th_write_file(TH_PATH(tmp, "src/use.cpp"),
+                  "#include \"api.hpp\"\n"
+                  "int use_option(const lib::cxx::Config &cfg) {\n"
+                  "    auto option = cfg.Describe();\n"
+                  "    return option.Name() != nullptr;\n"
+                  "}\n");
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cpporigin.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int own = named_edge_to_file_count(store, project, "CALLS", "use_option", "Name", "src/api.cpp");
+    int other =
+        named_edge_to_file_count(store, project, "CALLS", "use_option", "Name", "src/zone.hpp");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(own, 1);
+    ASSERT_EQ(other, 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_header_class_with_out_of_line_methods_dispatches_as_one_type) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppstatic_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "src/unit.hpp"), "namespace testing {\n"
+                                               "template <class T> class holder {\n"
+                                               "public:\n"
+                                               "    T *operator->() const { return ptr; }\n"
+                                               "private:\n"
+                                               "    T *ptr;\n"
+                                               "};\n"
+                                               "class UnitTest {\n"
+                                               "public:\n"
+                                               "    static UnitTest *GetInstance();\n"
+                                               "    static holder<UnitTest> Make();\n"
+                                               "    int Reset();\n"
+                                               "    int Count() const;\n"
+                                               "    int Total() const;\n"
+                                               "    int *Slot() { return slot_; }\n"
+                                               "    const int *Slot() const { return slot_; }\n"
+                                               "private:\n"
+                                               "    int *slot_;\n"
+                                               "};\n"
+                                               "}\n");
+    th_write_file(TH_PATH(tmp, "src/unit_store.cpp"),
+                  "#include \"unit.hpp\"\n"
+                  "namespace testing {\n"
+                  "UnitTest *UnitTest::GetInstance() { static UnitTest u; return &u; }\n"
+                  "int UnitTest::Count() const { return 1; }\n"
+                  "int UnitTest::Reset() { auto made = UnitTest::Make(); return made->Count(); }\n"
+                  "}\n"
+                  "namespace testing::report {\n"
+                  "int TotalCount() { return UnitTest::GetInstance()->Count() + *UnitTest::GetInstance()->Slot(); }\n"
+                  "}\n");
+    th_write_file(TH_PATH(tmp, "src/unit_make.cpp"),
+                  "#include \"unit.hpp\"\n"
+                  "namespace testing {\n"
+                  "holder<UnitTest> UnitTest::Make() { return holder<UnitTest>(); }\n"
+                  "int Tally() { UnitTest unit; return unit.Total(); }\n"
+                  "}\n");
+    th_write_file(TH_PATH(tmp, "src/unit.cpp"), "#include \"unit.hpp\"\n"
+                                               "namespace testing {\n"
+                                               "int UnitTest::Total() const { return 2; }\n"
+                                               "}\n");
+    py_write_padding(tmp, "cpad", true);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppstatic.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int count = labeled_edge_count(store, project, "CALLS", "TotalCount", "Count", "Method");
+    int slot = labeled_edge_count(store, project, "CALLS", "TotalCount", "Slot", "Method");
+    bool typed = cross_file_call_has_strategy(store, project, "TotalCount", "Count",
+                                              "lsp_type_dispatch");
+    int reset = labeled_edge_count(store, project, "CALLS", "Reset", "Count", "Method");
+    bool tally = cross_file_call_has_strategy(store, project, "Tally", "Total", "lsp_type_dispatch");
+    cbm_store_close(store);
+    cbm_pipeline_free(p);
+    th_cleanup(tmp);
+    ASSERT_EQ(count, 1);
+    ASSERT_EQ(slot, 1);
+    ASSERT_TRUE(typed);
+    ASSERT_EQ(reset, 1);
+    ASSERT_TRUE(tally);
+    PASS();
+}
+
+/* A C++ base written with its namespace path and declared in another file
+ * (memory.h: `class Memory : public detail::Buffer`, Buffer in buffer.h)
+ * reaches the base's members: the shared C/C++ registry resolves the base from
+ * the derived class's namespace on every route that builds it -- the
+ * sequential and the parallel full build, and an incremental run whose
+ * registry comes from the stored surfaces of the files it did not parse. The
+ * Buffer of another namespace, with the same method, never answers. */
+typedef struct {
+    int run_rc;
+    int base_full;  /* fill -> app::detail::Buffer::push by lsp_base_dispatch */
+    int decoy_full; /* fill -> other::Buffer::push */
+    int route;      /* the incremental route of the run after the edit */
+    int base_incr;
+    int decoy_incr;
+} CppBaseObservation;
+
+static void cpp_base_observe(const char *db_path, const char *project, int *base, int *decoy) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return;
+    }
+    *base = count_calls_between_prop(s, project, "app.fill", "app.detail.Buffer.push",
+                                     "lsp_base_dispatch");
+    *decoy = count_calls_between(s, project, "app.fill", "other.Buffer.push");
+    cbm_store_close(s);
+}
+
+static CppBaseObservation run_cpp_base_case(bool parallel) {
+    CppBaseObservation o = {-1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppbase_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    write_temp_file(tmp, "src/buffer.h",
+                    "#pragma once\n"
+                    "namespace app {\n"
+                    "namespace detail {\n"
+                    "class Buffer {\n"
+                    "public:\n"
+                    "    void push(int v) { size_ += v; }\n"
+                    "private:\n"
+                    "    int size_ = 0;\n"
+                    "};\n"
+                    "}  // namespace detail\n"
+                    "}  // namespace app\n");
+    write_temp_file(tmp, "src/other_buffer.h",
+                    "#pragma once\n"
+                    "namespace other {\n"
+                    "class Buffer {\n"
+                    "public:\n"
+                    "    void push(int v) { last_ = v; }\n"
+                    "private:\n"
+                    "    int last_ = 0;\n"
+                    "};\n"
+                    "}  // namespace other\n");
+    write_temp_file(tmp, "src/memory.h",
+                    "#pragma once\n"
+                    "#include \"buffer.h\"\n"
+                    "namespace app {\n"
+                    "class Memory : public detail::Buffer {\n"
+                    "public:\n"
+                    "    void reserve(int n) { cap_ = n; }\n"
+                    "private:\n"
+                    "    int cap_ = 0;\n"
+                    "};\n"
+                    "}  // namespace app\n");
+    write_temp_file(tmp, "src/fill.cpp",
+                    "#include \"memory.h\"\n"
+                    "namespace app {\n"
+                    "void fill(Memory &m) { m.push(1); }\n"
+                    "}  // namespace app\n");
+    py_write_padding(tmp, "cbpad", parallel);
+    XlangEnvSave save = xlang_env_select(parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppbase.db", tmp);
+    char project[256] = "";
+    bool ok = true;
+    for (int run = 0; ok && run < 2; run++) {
+        if (run == 1) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/src/fill.cpp", tmp);
+            ok = th_append_file(path, "// edited\n") == 0;
+        }
+        cbm_pipeline_t *p = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+        o.run_rc = p ? cbm_pipeline_run(p) : -1;
+        ok = o.run_rc == 0;
+        if (ok && cbm_pipeline_project_name(p)) {
+            snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
+        }
+        if (run == 1) {
+            o.route = (int)cbm_pipeline_incremental_test_last_route();
+        }
+        cbm_pipeline_free(p);
+        if (ok && run == 0) {
+            cpp_base_observe(db_path, project, &o.base_full, &o.decoy_full);
+        } else if (ok) {
+            cpp_base_observe(db_path, project, &o.base_incr, &o.decoy_incr);
+        }
+    }
+    xlang_env_restore(&save);
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_cpp_base_case(CppBaseObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_EQ(o.base_full, 1);
+    ASSERT_EQ(o.decoy_full, 0);
+    ASSERT_TRUE(o.route == (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR ||
+                o.route == (int)CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
+    ASSERT_EQ(o.base_incr, 1);
+    ASSERT_EQ(o.decoy_incr, 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_call_through_qualified_base_in_another_file_seq) {
+    return check_cpp_base_case(run_cpp_base_case(false));
+}
+
+TEST(pipeline_cpp_call_through_qualified_base_in_another_file_par) {
+    return check_cpp_base_case(run_cpp_base_case(true));
+}
+
+/* Two namesakes, app::Base in lib/a and in lib/b: a full build resolves a
+ * base only to the one type the project has, so `Derived : Base` stays as
+ * written and d.ping() gets no edge through it. The edited file includes only
+ * lib/a's header, so its own view (the per-file registry of a small update)
+ * holds exactly one app::Base. The update must still give the project's
+ * answer: the same CALLS from go as the full build, never a link its view
+ * alone would make. */
+typedef struct {
+    int run_rc;
+    int route;
+    int full_base; /* go -> ping by lsp_base_dispatch, full build */
+    int incr_base; /* the same after the edit */
+    int full_a;    /* go -> lib/a's ping, any strategy */
+    int incr_a;
+    int full_b; /* go -> lib/b's ping, any strategy */
+    int incr_b;
+} CppNamesakeObservation;
+
+static void cpp_namesake_observe(const char *db_path, const char *project, int *base, int *a,
+                                 int *b) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return;
+    }
+    *base = count_calls_between_prop(s, project, "app.go", ".ping", "lsp_base_dispatch");
+    *a = count_calls_between(s, project, "app.go", "lib.a.base.app.Base.ping");
+    *b = count_calls_between(s, project, "app.go", "lib.b.base.app.Base.ping");
+    cbm_store_close(s);
+}
+
+static CppNamesakeObservation run_cpp_namesake_base_case(bool parallel) {
+    CppNamesakeObservation o = {-1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnamesake_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    write_temp_file(tmp, "lib/a/base.h",
+                    "#pragma once\nnamespace app {\nclass Base {\npublic:\n"
+                    "    int ping() { return 1; }\n};\n}  // namespace app\n");
+    write_temp_file(tmp, "lib/b/base.h",
+                    "#pragma once\nnamespace app {\nclass Base {\npublic:\n"
+                    "    int ping() { return 2; }\n};\n}  // namespace app\n");
+    write_temp_file(tmp, "src/derived.h",
+                    "#pragma once\n#include \"../lib/a/base.h\"\nnamespace app {\n"
+                    "class Derived : public Base {\npublic:\n"
+                    "    int own() { return 3; }\n};\n}  // namespace app\n");
+    write_temp_file(tmp, "src/use.cpp",
+                    "#include \"../lib/a/base.h\"\n#include \"derived.h\"\nnamespace app {\n"
+                    "int go(Derived &d) { return d.ping(); }\n}  // namespace app\n");
+    py_write_padding(tmp, "nspad", parallel);
+    XlangEnvSave save = xlang_env_select(parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppnamesake.db", tmp);
+    char project[256] = "";
+    bool ok = true;
+    for (int run = 0; ok && run < 2; run++) {
+        if (run == 1) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/src/use.cpp", tmp);
+            ok = th_append_file(path, "// edited\n") == 0;
+        }
+        cbm_pipeline_t *p = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+        o.run_rc = p ? cbm_pipeline_run(p) : -1;
+        ok = o.run_rc == 0;
+        if (ok && cbm_pipeline_project_name(p)) {
+            snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
+        }
+        if (run == 1) {
+            o.route = (int)cbm_pipeline_incremental_test_last_route();
+        }
+        cbm_pipeline_free(p);
+        if (ok && run == 0) {
+            cpp_namesake_observe(db_path, project, &o.full_base, &o.full_a, &o.full_b);
+        } else if (ok) {
+            cpp_namesake_observe(db_path, project, &o.incr_base, &o.incr_a, &o.incr_b);
+        }
+    }
+    xlang_env_restore(&save);
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_cpp_namesake_base_case(CppNamesakeObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_TRUE(o.route == (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR ||
+                o.route == (int)CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
+    ASSERT_EQ(o.full_base, 0); /* the project has two app::Base: no base */
+    ASSERT_EQ(o.incr_base, o.full_base);
+    ASSERT_EQ(o.incr_a, o.full_a);
+    ASSERT_EQ(o.incr_b, o.full_b);
+    PASS();
+}
+
+TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_seq) {
+    return check_cpp_namesake_base_case(run_cpp_namesake_base_case(false));
+}
+
+TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_par) {
+    return check_cpp_namesake_base_case(run_cpp_namesake_base_case(true));
 }
 
 TEST(registry_find_by_name) {
@@ -35373,6 +43467,1040 @@ TEST(pipeline_fastapi_depends_edges) {
     cbm_store_close(s);
     cbm_pipeline_free(p);
     teardown_lang_repo();
+    PASS();
+}
+
+/* Depends() edges across an edit. The incremental repair re-parses the edited
+ * files (and the consumers of a changed surface) after purging every edge out
+ * of them, so it must emit their Depends edges again: each case indexes a small
+ * FastAPI project, applies one edit, indexes again (the repair), and compares
+ * every CALLS and INHERITS edge with a fresh full index of the edited tree. The
+ * databases live outside the repository, so the repair sees only the edit. */
+static const char FDI_DATABASE_PY[] = "def get_db():\n    yield None\n";
+static const char FDI_DEPS_PY[] = "def other():\n    return 1\n";
+static const char FDI_ITEMS_PY[] = "from fastapi import APIRouter, Depends\n"
+                                   "from app.database import get_db\n\n"
+                                   "router = APIRouter()\n\n\n"
+                                   "@router.get('/items')\n"
+                                   "def list_items(db=Depends(get_db)):\n"
+                                   "    return []\n";
+
+typedef struct {
+    const char *rel;
+    const char *content;
+} fdi_edit_t;
+
+static int fdi_index(const char *repo, const char *db) {
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return -1;
+    }
+    (void)cbm_pipeline_set_project_name(p, "fdinc");
+    cbm_pipeline_set_persistence(p, false);
+    int rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    return rc;
+}
+
+/* Whether `sig` (pyb_signature) holds the endpoint's Depends edge onto get_db. */
+static bool fdi_has_depends(const char *sig) {
+    for (const char *line = sig; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
+        if (strncmp(buf, "CALLS ", 6) == 0 && strstr(buf, ".list_items -> ") &&
+            strstr(buf, ".get_db fastapi_depends")) {
+            return true;
+        }
+        line = end ? end + 1 : NULL;
+    }
+    return false;
+}
+
+/* 0 when the second index took `want_route` and equals the fresh full index
+ * edge for edge, and the Depends edge is present after the edit exactly when
+ * `want_depends` is 1 (absent when 0; -1 leaves it to the comparison). Any
+ * other value names the first check that failed. */
+static int fdi_run(const char *name, const fdi_edit_t *edits, int n_edits,
+                   cbm_incremental_route_t want_route, int want_depends) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_fdinc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return 1;
+    }
+    char repo[512];
+    char inc_db[512];
+    char full_db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    write_temp_file(repo, "app/__init__.py", "");
+    write_temp_file(repo, "app/database.py", FDI_DATABASE_PY);
+    write_temp_file(repo, "app/deps.py", FDI_DEPS_PY);
+    write_temp_file(repo, "app/routers/__init__.py", "");
+    write_temp_file(repo, "app/routers/items.py", FDI_ITEMS_PY);
+
+    int rc_base = fdi_index(repo, inc_db);
+    char *base_sig = rc_base == 0 ? pyb_signature(inc_db, "fdinc") : NULL;
+    for (int i = 0; i < n_edits; i++) {
+        write_temp_file(repo, edits[i].rel, edits[i].content);
+    }
+    cbm_pipeline_incremental_test_reset_faults(); /* no route left from an earlier run */
+    int rc_repair = fdi_index(repo, inc_db);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+    char *repair_sig = rc_repair == 0 ? pyb_signature(inc_db, "fdinc") : NULL;
+    int rc_full = fdi_index(repo, full_db);
+    char *full_sig = rc_full == 0 ? pyb_signature(full_db, "fdinc") : NULL;
+
+    int verdict = 0;
+    if (!base_sig || !repair_sig || !full_sig) {
+        verdict = 2;
+    } else if (!fdi_has_depends(base_sig)) {
+        verdict = 3; /* the base index must hold the edge, or nothing is tested */
+    } else if (route != want_route) {
+        verdict = 4;
+    } else if (strcmp(repair_sig, full_sig) != 0) {
+        verdict = 5;
+    } else if (want_depends >= 0 && fdi_has_depends(repair_sig) != (want_depends == 1)) {
+        verdict = 6;
+    }
+    if (verdict != 0) {
+        printf("  %s: verdict %d (route %d, plan files %d dependents %d decline %s)\n"
+               "  repair:\n%s  full:\n%s",
+               name, verdict, (int)route, plan.files, plan.dependents,
+               plan.decline ? plan.decline : "-", repair_sig ? repair_sig : "(none)\n",
+               full_sig ? full_sig : "(none)\n");
+    }
+    free(base_sig);
+    free(repair_sig);
+    free(full_sig);
+    th_rmtree(tmp);
+    return verdict;
+}
+
+/* An edit of the endpoint's body: the router file is re-parsed, and its
+ * Depends edge must come back with it. */
+TEST(incremental_fastapi_depends_router_body_edit) {
+    static const char items[] = "from fastapi import APIRouter, Depends\n"
+                                "from app.database import get_db\n\n"
+                                "router = APIRouter()\n\n\n"
+                                "@router.get('/items')\n"
+                                "def list_items(db=Depends(get_db)):\n"
+                                "    return [1]\n";
+    const fdi_edit_t edits[] = {{"app/routers/items.py", items}};
+    ASSERT_EQ(fdi_run("router body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 1), 0);
+    PASS();
+}
+
+/* An edit of the dependency's body: database.py is re-parsed, the router is
+ * not. The router's Depends edge into the re-created get_db comes back with
+ * the inbound snapshot, once: the repair emits Depends edges only out of the
+ * files it re-parsed. */
+TEST(incremental_fastapi_depends_dependency_body_edit) {
+    const fdi_edit_t edits[] = {
+        {"app/database.py", "def get_db():\n    db = None\n    yield db\n"}};
+    ASSERT_EQ(fdi_run("dependency body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 1),
+              0);
+    PASS();
+}
+
+/* The router and its dependency are edited together: the repair re-parses
+ * both, so the Depends edge comes from the re-emitted router alone (the
+ * snapshot saves no edge whose source is repaired), once. */
+TEST(incremental_fastapi_depends_router_and_dependency_edited) {
+    static const char items[] = "from fastapi import APIRouter, Depends\n"
+                                "from app.database import get_db\n\n"
+                                "router = APIRouter()\n\n\n"
+                                "@router.get('/items')\n"
+                                "def list_items(db=Depends(get_db)):\n"
+                                "    return [2]\n";
+    const fdi_edit_t edits[] = {
+        {"app/routers/items.py", items},
+        {"app/database.py", "def get_db():\n    db = None\n    yield db\n"}};
+    ASSERT_EQ(
+        fdi_run("router and dependency edited", edits, 2, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 1),
+        0);
+    PASS();
+}
+
+/* The edit removes the Depends and keeps the module's names (both imports
+ * stay), so the repair runs: it must not keep the old edge. */
+TEST(incremental_fastapi_depends_removed) {
+    static const char items[] = "from fastapi import APIRouter, Depends\n"
+                                "from app.database import get_db\n\n"
+                                "router = APIRouter()\n\n\n"
+                                "@router.get('/items')\n"
+                                "def list_items(db=None):\n"
+                                "    return []\n";
+    const fdi_edit_t edits[] = {{"app/routers/items.py", items}};
+    ASSERT_EQ(fdi_run("depends removed", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, 0), 0);
+    PASS();
+}
+
+/* Edits that change a Python module's names or signatures decline the repair
+ * (python_namespace_changed) and rebuild in full today. The three cases below
+ * pin that route and the result: should the planner ever admit such an edit,
+ * the route check fails first, and the case must then be re-checked on the
+ * repair (the dependency's file re-parsed, the unchanged router's Depends
+ * either re-linked from the snapshot or re-emitted with the router). */
+TEST(incremental_fastapi_depends_dependency_signature_change) {
+    const fdi_edit_t edits[] = {{"app/database.py", "def get_db(limit=None):\n    yield None\n"}};
+    ASSERT_EQ(
+        fdi_run("dependency signature change", edits, 1, CBM_INCREMENTAL_ROUTE_FORCED_FULL, 1), 0);
+    PASS();
+}
+
+/* The router is NOT edited, its dependency is renamed: whatever the unchanged
+ * Depends(get_db) resolves to now, the result equals a full index. */
+TEST(incremental_fastapi_depends_dependency_renamed_endpoint_unchanged) {
+    const fdi_edit_t edits[] = {{"app/database.py", "def get_session():\n    yield None\n"}};
+    ASSERT_EQ(fdi_run("dependency renamed", edits, 1, CBM_INCREMENTAL_ROUTE_FORCED_FULL, -1), 0);
+    PASS();
+}
+
+/* The dependency moves to another existing module while the router still
+ * imports it from the old one. */
+TEST(incremental_fastapi_depends_dependency_moved_endpoint_unchanged) {
+    const fdi_edit_t edits[] = {
+        {"app/database.py", "def get_session():\n    yield None\n"},
+        {"app/deps.py", "def other():\n    return 1\n\n\ndef get_db():\n    yield None\n"}};
+    ASSERT_EQ(fdi_run("dependency moved", edits, 2, CBM_INCREMENTAL_ROUTE_FORCED_FULL, -1), 0);
+    PASS();
+}
+
+/* gRPC and SvelteKit Routes across an edit: the post-resolve step's routes
+ * slot. A full build makes a Route + HANDLES for each rpc of a .proto service
+ * and for each handler a SvelteKit server file exports. The incremental repair
+ * purges the re-parsed files' rows, so it must make them again for those
+ * files, and only for those. Each case indexes a small project, applies one
+ * edit or deletion, indexes again, and compares the HANDLES, HTTP_CALLS,
+ * ASYNC_CALLS, DATA_FLOWS, CALLS, DEFINES and DEFINES_METHOD edges and every
+ * Route node with a fresh full index of the edited tree. Same repository path
+ * and project name both times, so every QN matches. */
+static const char RTI_API_TS[] = "export async function loadItems() {\n"
+                                 "  const response = await fetch(\"/api/items\");\n"
+                                 "  return response.json();\n"
+                                 "}\n";
+static const char RTI_OTHER_TS[] = "export function other() {\n  return 1;\n}\n";
+static const char RTI_SERVER_TS[] = "export async function GET() {\n"
+                                    "  return new Response(\"[]\");\n"
+                                    "}\n";
+static const char RTI_ITEMS_PROTO[] = "syntax = \"proto3\";\n\npackage items;\n\n"
+                                      "message ListRequest {}\n\n"
+                                      "message ListReply {\n  repeated string names = 1;\n}\n\n"
+                                      "service Items {\n"
+                                      "  rpc List (ListRequest) returns (ListReply);\n"
+                                      "}\n";
+static const char RTI_OTHER_PROTO[] = "syntax = \"proto3\";\n\npackage other;\n\n"
+                                      "message Note {\n  string text = 1;\n}\n";
+static const char RTI_SERVER_REL[] = "src/routes/api/items/+server.ts";
+static const char RTI_ITEMS_PROTO_REL[] = "proto/items.proto";
+static const char RTI_SVELTE_GET[] = "__route__GET__/api/items";
+static const char RTI_GRPC_LIST[] = "__grpc__Items/List";
+
+static void rti_write_project(const char *repo, int fillers) {
+    write_temp_file(repo, "package.json",
+                    "{\"name\":\"kit-case\",\"private\":true,\"type\":\"module\","
+                    "\"devDependencies\":{\"@sveltejs/kit\":\"^2.0.0\"}}\n");
+    write_temp_file(repo, "src/lib/api.ts", RTI_API_TS);
+    write_temp_file(repo, "src/lib/other.ts", RTI_OTHER_TS);
+    write_temp_file(repo, RTI_SERVER_REL, RTI_SERVER_TS);
+    write_temp_file(repo, RTI_ITEMS_PROTO_REL, RTI_ITEMS_PROTO);
+    write_temp_file(repo, "proto/other.proto", RTI_OTHER_PROTO);
+    for (int i = 0; i < fillers; i++) {
+        char rel[64];
+        char body[96];
+        snprintf(rel, sizeof(rel), "src/lib/filler%d.ts", i);
+        snprintf(body, sizeof(body), "export function filler%d() {\n  return %d;\n}\n", i, i);
+        write_temp_file(repo, rel, body);
+    }
+}
+
+/* Every edge of the compared types (HANDLES with its properties, the others
+ * with their strategy; with `all_props` the HTTP_CALLS, ASYNC_CALLS and
+ * DATA_FLOWS edges keep their whole properties too) and every Route node,
+ * one sorted line each. */
+static char *rti_signature_ex(const char *db, const char *project, bool all_props) {
+    cbm_store_t *s = cbm_store_open_path(db);
+    if (!s) {
+        return NULL;
+    }
+    static const char *const types[] = {"HANDLES", "HTTP_CALLS", "ASYNC_CALLS",   "DATA_FLOWS",
+                                        "CALLS",   "DEFINES",    "DEFINES_METHOD"};
+    enum { RTI_TYPES = (int)(sizeof(types) / sizeof(types[0])), RTI_ROUTE_TYPES = 4 };
+    char **lines = NULL;
+    int n = 0;
+    size_t total = 1;
+    bool ok = true;
+    for (int t = 0; t < RTI_TYPES && ok; t++) {
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        ok = cbm_store_find_edges_by_type(s, project, types[t], &edges, &ec) == CBM_STORE_OK;
+        char **grown = ok ? (char **)realloc(lines, (size_t)(n + ec + 1) * sizeof(char *)) : NULL;
+        ok = ok && grown;
+        lines = grown ? grown : lines;
+        for (int i = 0; ok && i < ec; i++) {
+            cbm_node_t src = {0};
+            cbm_node_t tgt = {0};
+            cbm_store_find_node_by_id(s, edges[i].source_id, &src);
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt);
+            const char *props = edges[i].properties_json ? edges[i].properties_json : "";
+            const char *shown = props;
+            int shown_len = (int)strlen(props);
+            /* HANDLES keeps its whole properties, and with all_props so do
+             * the next three types (the edges a Route's flows are made of) */
+            if (t >= (all_props ? RTI_ROUTE_TYPES : 1)) {
+                const char *st = strstr(props, "\"strategy\":\"");
+                shown = "";
+                shown_len = 0;
+                if (st) {
+                    shown = st + strlen("\"strategy\":\"");
+                    const char *q = strchr(shown, '"');
+                    shown_len = q ? (int)(q - shown) : 0;
+                }
+            }
+            char line[1024];
+            snprintf(line, sizeof(line), "%s %s -> %s %.*s", types[t],
+                     src.qualified_name ? src.qualified_name : "?",
+                     tgt.qualified_name ? tgt.qualified_name : "?", shown_len, shown);
+            lines[n] = strdup(line);
+            ok = lines[n] != NULL;
+            total += ok ? strlen(line) + 1 : 0;
+            n += ok;
+            cbm_node_free_fields(&src);
+            cbm_node_free_fields(&tgt);
+        }
+        if (edges) {
+            cbm_store_free_edges(edges, ec);
+        }
+    }
+    cbm_node_t *routes = NULL;
+    int rc_count = 0;
+    if (ok &&
+        cbm_store_find_nodes_by_label(s, project, "Route", &routes, &rc_count) == CBM_STORE_OK) {
+        char **grown = (char **)realloc(lines, (size_t)(n + rc_count + 1) * sizeof(char *));
+        ok = grown != NULL;
+        lines = grown ? grown : lines;
+        for (int i = 0; ok && i < rc_count; i++) {
+            char line[1024];
+            snprintf(line, sizeof(line), "Route %s file=%s lines=%d-%d",
+                     routes[i].qualified_name ? routes[i].qualified_name : "?",
+                     routes[i].file_path ? routes[i].file_path : "", routes[i].start_line,
+                     routes[i].end_line);
+            lines[n] = strdup(line);
+            ok = lines[n] != NULL;
+            total += ok ? strlen(line) + 1 : 0;
+            n += ok;
+        }
+        cbm_store_free_nodes(routes, rc_count);
+    } else {
+        ok = false;
+    }
+    cbm_store_close(s);
+    char *out = ok ? (char *)malloc(total) : NULL;
+    if (out) {
+        qsort(lines, (size_t)n, sizeof(char *), pyb_cmp_line);
+        size_t at = 0;
+        for (int i = 0; i < n; i++) {
+            size_t l = strlen(lines[i]);
+            memcpy(out + at, lines[i], l);
+            out[at + l] = '\n';
+            at += l + 1;
+        }
+        out[at] = '\0';
+    }
+    for (int i = 0; i < n; i++) {
+        free(lines[i]);
+    }
+    free(lines);
+    return out;
+}
+
+static char *rti_signature(const char *db, const char *project) {
+    return rti_signature_ex(db, project, false);
+}
+
+/* Whether `sig` holds the Route `qn` and a HANDLES edge onto it. */
+static bool rti_has_route(const char *sig, const char *qn) {
+    char route_line[256];
+    char handles_tail[256];
+    snprintf(route_line, sizeof(route_line), "Route %s file=", qn);
+    snprintf(handles_tail, sizeof(handles_tail), " -> %s ", qn);
+    bool route = false;
+    bool handles = false;
+    for (const char *line = sig; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
+        route = route || strncmp(buf, route_line, strlen(route_line)) == 0;
+        handles = handles || (strncmp(buf, "HANDLES ", 8) == 0 && strstr(buf, handles_tail));
+        line = end ? end + 1 : NULL;
+    }
+    return route && handles;
+}
+
+typedef struct {
+    const char *rel;
+    const char *content; /* NULL: delete the file */
+} rti_edit_t;
+
+enum { RTI_ANY_ROUTE = -1 };
+
+/* Rows of a signature that start with `prefix` (one line per row). */
+static int rti_count_rows(const char *sig, const char *prefix) {
+    int n = 0;
+    for (const char *line = sig; line && *line;) {
+        n += strncmp(line, prefix, strlen(prefix)) == 0;
+        const char *end = strchr(line, '\n');
+        line = end ? end + 1 : NULL;
+    }
+    return n;
+}
+
+/* HANDLES rows in a signature. */
+static int rti_count_handles(const char *sig) {
+    return rti_count_rows(sig, "HANDLES ");
+}
+
+/* Write each file, or delete it when its content is NULL. */
+static void rti_apply(const char *repo, const rti_edit_t *edits, int n) {
+    for (int i = 0; i < n; i++) {
+        if (edits[i].content) {
+            write_temp_file(repo, edits[i].rel, edits[i].content);
+        } else {
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/%s", repo, edits[i].rel);
+            (void)cbm_unlink(path);
+        }
+    }
+}
+
+/* One case: the project (plus `extra` files) is indexed, `edits` applied and
+ * indexed again, on the legacy partial route when `legacy`. */
+typedef struct {
+    const char *name;
+    const rti_edit_t *extra;
+    int n_extra;
+    const rti_edit_t *edits;
+    int n_edits;
+    int want_route; /* RTI_ANY_ROUTE: either */
+    const char *base_qn;
+    const char *after_qn;
+    bool after_present;
+    bool legacy;
+    bool all_props;   /* compare the route edges' whole properties (rti_signature_ex) */
+    bool check_flows; /* the base and the second index hold these many DATA_FLOWS */
+    int base_flows;
+    int flows;
+} rti_case_t;
+
+/* 0 when the base index holds `base_qn`'s Route, the second index took
+ * `want_route`, holds as many HANDLES rows as the fresh full index of the
+ * edited tree and equals it (every compared edge, every Route with its file
+ * and lines), and holds `after_qn`'s Route exactly when `after_present`.
+ * *handles_out, when given, gets the second index's HANDLES row count. Any
+ * other value names the first check that failed. */
+static int rti_run_case(const rti_case_t *c, int *handles_out) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rtinc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return 1;
+    }
+    char repo[512];
+    char inc_db[512];
+    char full_db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    rti_write_project(repo, 0);
+    rti_apply(repo, c->extra, c->n_extra);
+
+    int rc_base = fdi_index(repo, inc_db);
+    char *base_sig = rc_base == 0 ? rti_signature_ex(inc_db, "fdinc", c->all_props) : NULL;
+    rti_apply(repo, c->edits, c->n_edits);
+    cbm_pipeline_incremental_test_reset_faults(); /* no route left from an earlier run */
+    if (c->legacy) {
+        cbm_pipeline_incremental_test_force_legacy_partial_once();
+    }
+    int rc_repair = fdi_index(repo, inc_db);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    char *repair_sig = rc_repair == 0 ? rti_signature_ex(inc_db, "fdinc", c->all_props) : NULL;
+    int rc_full = fdi_index(repo, full_db);
+    char *full_sig = rc_full == 0 ? rti_signature_ex(full_db, "fdinc", c->all_props) : NULL;
+    int repair_handles = rti_count_handles(repair_sig);
+    int full_handles = rti_count_handles(full_sig);
+    if (handles_out) {
+        *handles_out = repair_handles;
+    }
+
+    int verdict = 0;
+    if (!base_sig || !repair_sig || !full_sig) {
+        verdict = 2;
+    } else if (!rti_has_route(base_sig, c->base_qn)) {
+        verdict = 3; /* the base index must hold the Route, or nothing is tested */
+    } else if (c->want_route != RTI_ANY_ROUTE && (int)route != c->want_route) {
+        verdict = 4;
+    } else if (repair_handles != full_handles) {
+        verdict = 8;
+    } else if (strcmp(repair_sig, full_sig) != 0) {
+        verdict = 5;
+    } else if (rti_has_route(repair_sig, c->after_qn) != c->after_present) {
+        verdict = 6;
+    } else if (c->check_flows && rti_count_rows(base_sig, "DATA_FLOWS ") != c->base_flows) {
+        verdict = 10; /* the base index must hold the flows, or nothing is tested */
+    } else if (c->check_flows && rti_count_rows(repair_sig, "DATA_FLOWS ") != c->flows) {
+        verdict = 11;
+    }
+    if (verdict != 0) {
+        printf("  %s: verdict %d (route %d, HANDLES %d vs %d)\n  repair:\n%s  full:\n%s", c->name,
+               verdict, (int)route, repair_handles, full_handles,
+               repair_sig ? repair_sig : "(none)\n", full_sig ? full_sig : "(none)\n");
+    }
+    free(base_sig);
+    free(repair_sig);
+    free(full_sig);
+    th_rmtree(tmp);
+    return verdict;
+}
+
+static int rti_run(const char *name, const rti_edit_t *edits, int n_edits, int want_route,
+                   const char *base_qn, const char *after_qn, bool after_present) {
+    const rti_case_t c = {.name = name,
+                          .edits = edits,
+                          .n_edits = n_edits,
+                          .want_route = want_route,
+                          .base_qn = base_qn,
+                          .after_qn = after_qn,
+                          .after_present = after_present};
+    return rti_run_case(&c, NULL);
+}
+
+/* The same case on the legacy partial route, which runs the routes slot in
+ * its post passes too. */
+static int rti_run_legacy(const char *name, const rti_edit_t *edits, int n_edits, const char *qn) {
+    const rti_case_t c = {.name = name,
+                          .edits = edits,
+                          .n_edits = n_edits,
+                          .want_route = CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL,
+                          .base_qn = qn,
+                          .after_qn = qn,
+                          .after_present = true,
+                          .legacy = true};
+    return rti_run_case(&c, NULL);
+}
+
+/* Both full builds run the routes slot: the sequential one (few files) and
+ * the parallel one (past MIN_FILES_FOR_PARALLEL with fillers, 4 workers). */
+static int rti_full_build(bool parallel) {
+    XlangEnvSave env = xlang_env_select(parallel);
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rtfull_XXXXXX");
+    int verdict = 0;
+    if (!cbm_mkdtemp(tmp)) {
+        verdict = 1;
+    } else {
+        char repo[512];
+        char db[512];
+        snprintf(repo, sizeof(repo), "%s/repo", tmp);
+        snprintf(db, sizeof(db), "%s/full.db", tmp);
+        rti_write_project(repo, parallel ? 60 : 0);
+        char *sig = fdi_index(repo, db) == 0 ? rti_signature(db, "fdinc") : NULL;
+        if (!sig) {
+            verdict = 2;
+        } else if (!rti_has_route(sig, RTI_SVELTE_GET)) {
+            verdict = 3;
+        } else if (!rti_has_route(sig, RTI_GRPC_LIST)) {
+            verdict = 4;
+        }
+        if (verdict != 0) {
+            printf("  full build (%s): verdict %d\n%s", parallel ? "parallel" : "sequential",
+                   verdict, sig ? sig : "(none)\n");
+        }
+        free(sig);
+        th_rmtree(tmp);
+    }
+    xlang_env_restore(&env);
+    return verdict;
+}
+
+TEST(incremental_routes_full_build_sequential) {
+    ASSERT_EQ(rti_full_build(false), 0);
+    PASS();
+}
+
+TEST(incremental_routes_full_build_parallel) {
+    ASSERT_EQ(rti_full_build(true), 0);
+    PASS();
+}
+
+/* An edit of a file that is neither: both Routes stay, nothing doubles. */
+TEST(incremental_routes_unrelated_ts_edit) {
+    const rti_edit_t edits[] = {
+        {"src/lib/other.ts", "export function other() {\n  return 2;\n}\n"}};
+    ASSERT_EQ(rti_run("unrelated ts edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      RTI_SVELTE_GET, RTI_SVELTE_GET, true),
+              0);
+    PASS();
+}
+
+TEST(incremental_routes_unrelated_proto_edit) {
+    const rti_edit_t edits[] = {
+        {"proto/other.proto",
+         "syntax = \"proto3\";\n\npackage other;\n\n// A note.\nmessage Note {\n"
+         "  string text = 1;\n}\n"}};
+    ASSERT_EQ(rti_run("unrelated proto edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      RTI_GRPC_LIST, RTI_GRPC_LIST, true),
+              0);
+    PASS();
+}
+
+/* The route file itself is edited (a handler body): the repair re-parses it
+ * and must make its Route and HANDLES again. */
+TEST(incremental_routes_sveltekit_route_body_edit) {
+    const rti_edit_t edits[] = {{RTI_SERVER_REL, "export async function GET() {\n"
+                                                 "  const body = \"[]\";\n"
+                                                 "  return new Response(body);\n"
+                                                 "}\n"}};
+    ASSERT_EQ(rti_run("sveltekit route body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      RTI_SVELTE_GET, RTI_SVELTE_GET, true),
+              0);
+    PASS();
+}
+
+TEST(incremental_routes_grpc_proto_comment_edit) {
+    const rti_edit_t edits[] = {{RTI_ITEMS_PROTO_REL,
+                                 "syntax = \"proto3\";\n\npackage items;\n\n"
+                                 "message ListRequest {}\n\n"
+                                 "// The names of every item.\n"
+                                 "message ListReply {\n  repeated string names = 1;\n}\n\n"
+                                 "service Items {\n"
+                                 "  rpc List (ListRequest) returns (ListReply);\n"
+                                 "}\n"}};
+    ASSERT_EQ(rti_run("grpc proto comment edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      RTI_GRPC_LIST, RTI_GRPC_LIST, true),
+              0);
+    PASS();
+}
+
+/* The same two edits on the legacy partial route, whose post passes run the
+ * routes slot as well. */
+TEST(incremental_routes_sveltekit_route_body_edit_legacy) {
+    const rti_edit_t edits[] = {{RTI_SERVER_REL, "export async function GET() {\n"
+                                                 "  const body = \"[]\";\n"
+                                                 "  return new Response(body);\n"
+                                                 "}\n"}};
+    ASSERT_EQ(rti_run_legacy("sveltekit route body edit (legacy)", edits, 1, RTI_SVELTE_GET), 0);
+    PASS();
+}
+
+TEST(incremental_routes_grpc_proto_comment_edit_legacy) {
+    const rti_edit_t edits[] = {{RTI_ITEMS_PROTO_REL,
+                                 "syntax = \"proto3\";\n\npackage items;\n\n"
+                                 "message ListRequest {}\n\n"
+                                 "// The names of every item.\n"
+                                 "message ListReply {\n  repeated string names = 1;\n}\n\n"
+                                 "service Items {\n"
+                                 "  rpc List (ListRequest) returns (ListReply);\n"
+                                 "}\n"}};
+    ASSERT_EQ(rti_run_legacy("grpc proto comment edit (legacy)", edits, 1, RTI_GRPC_LIST), 0);
+    PASS();
+}
+
+/* One service and rpc name in two .proto files of different packages share
+ * one Route (its name has no package): a full build keeps it in the file
+ * with the smaller path (graph_buffer.c's canonical pick), with a HANDLES
+ * from each rpc. An edit of either file alone must leave that Route, its
+ * file and lines and both HANDLES as a fresh full build has them: an edit of
+ * the owner purges and re-makes the Route (the other rpc's HANDLES comes back
+ * by name with the inbound edges), an edit of the other file re-makes only
+ * its HANDLES onto the Route on disk. */
+#define RTI_CATALOG_BODY                                 \
+    "message FindRequest {}\n\nmessage FindReply {}\n\n" \
+    "service Catalog {\n"                                \
+    "  rpc Find (FindRequest) returns (FindReply);\n"    \
+    "}\n"
+static const char RTI_CATALOG_V1[] =
+    "syntax = \"proto3\";\n\npackage catalog.v1;\n\n" RTI_CATALOG_BODY;
+static const char RTI_CATALOG_V2[] =
+    "syntax = \"proto3\";\n\npackage catalog.v2;\n\n" RTI_CATALOG_BODY;
+/* A comment above the messages: the rpc and the service move down a line. */
+static const char RTI_CATALOG_V1_EDITED[] = "syntax = \"proto3\";\n\npackage catalog.v1;\n\n"
+                                            "// What a search asks for.\n" RTI_CATALOG_BODY;
+static const char RTI_CATALOG_V2_EDITED[] = "syntax = \"proto3\";\n\npackage catalog.v2;\n\n"
+                                            "// What a search asks for.\n" RTI_CATALOG_BODY;
+static const char RTI_GRPC_FIND[] = "__grpc__Catalog/Find";
+
+static int rti_run_catalog_edit(const char *name, const char *rel, const char *edited) {
+    const rti_edit_t extra[] = {{"proto/v1/catalog.proto", RTI_CATALOG_V1},
+                                {"proto/v2/catalog.proto", RTI_CATALOG_V2}};
+    const rti_edit_t edits[] = {{rel, edited}};
+    const rti_case_t c = {.name = name,
+                          .extra = extra,
+                          .n_extra = 2,
+                          .edits = edits,
+                          .n_edits = 1,
+                          .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                          .base_qn = RTI_GRPC_FIND,
+                          .after_qn = RTI_GRPC_FIND,
+                          .after_present = true};
+    int handles = -1;
+    int verdict = rti_run_case(&c, &handles);
+    /* GET /api/items, Items/List, and Catalog/Find from each of the two */
+    return verdict != 0 ? verdict : handles == 4 ? 0 : 9;
+}
+
+TEST(incremental_routes_shared_grpc_route_owner_edit) {
+    ASSERT_EQ(rti_run_catalog_edit("shared grpc route, owner edit", "proto/v1/catalog.proto",
+                                   RTI_CATALOG_V1_EDITED),
+              0);
+    PASS();
+}
+
+TEST(incremental_routes_shared_grpc_route_other_edit) {
+    ASSERT_EQ(rti_run_catalog_edit("shared grpc route, other edit", "proto/v2/catalog.proto",
+                                   RTI_CATALOG_V2_EDITED),
+              0);
+    PASS();
+}
+
+/* The edit adds a handler / an rpc: its new Route appears, the old one stays.
+ * Both take a full rebuild today (the planner declines an added definition
+ * name), so they guard that route only. */
+TEST(incremental_routes_sveltekit_handler_added) {
+    const rti_edit_t edits[] = {{RTI_SERVER_REL, "export async function GET() {\n"
+                                                 "  return new Response(\"[]\");\n"
+                                                 "}\n\n"
+                                                 "export async function POST() {\n"
+                                                 "  return new Response(\"{}\");\n"
+                                                 "}\n"}};
+    ASSERT_EQ(rti_run("sveltekit handler added", edits, 1, RTI_ANY_ROUTE, RTI_SVELTE_GET,
+                      "__route__POST__/api/items", true),
+              0);
+    PASS();
+}
+
+TEST(incremental_routes_grpc_rpc_added) {
+    const rti_edit_t edits[] = {{RTI_ITEMS_PROTO_REL,
+                                 "syntax = \"proto3\";\n\npackage items;\n\n"
+                                 "message ListRequest {}\n\n"
+                                 "message ListReply {\n  repeated string names = 1;\n}\n\n"
+                                 "service Items {\n"
+                                 "  rpc List (ListRequest) returns (ListReply);\n"
+                                 "  rpc Count (ListRequest) returns (ListReply);\n"
+                                 "}\n"}};
+    ASSERT_EQ(rti_run("grpc rpc added", edits, 1, RTI_ANY_ROUTE, RTI_GRPC_LIST,
+                      "__grpc__Items/Count", true),
+              0);
+    PASS();
+}
+
+/* The route file is deleted: no Route and no HANDLES remain, as in a fresh
+ * full index (the file-less SvelteKit Route is dropped once edgeless). Like
+ * every deletion test below it takes a full rebuild today (the planner
+ * declines these deletions), so it guards that route only. */
+TEST(incremental_routes_sveltekit_route_deleted) {
+    const rti_edit_t edits[] = {{RTI_SERVER_REL, NULL}};
+    ASSERT_EQ(rti_run("sveltekit route deleted", edits, 1, RTI_ANY_ROUTE, RTI_SVELTE_GET,
+                      RTI_SVELTE_GET, false),
+              0);
+    PASS();
+}
+
+/* An update that only deletes a file nothing refers to: both Routes stay,
+ * with exactly the two HANDLES rows a fresh full index has. A repair of such
+ * an update would re-parse no file, and its routes slot would get no list
+ * (NULL, 0), which must mean "nothing", never "every file"; that contract is
+ * pinned by incremental_routes_slot_without_files_makes_no_route. The planner
+ * declines every such deletion today (a TypeScript or JavaScript file takes
+ * its doc-link scope along; a .proto changes a semantic input), so this case
+ * takes a full rebuild. */
+TEST(incremental_routes_unrelated_file_deleted_only) {
+    const rti_edit_t edits[] = {{"proto/other.proto", NULL}};
+    const rti_case_t c = {.name = "unrelated file deleted only",
+                          .edits = edits,
+                          .n_edits = 1,
+                          .want_route = RTI_ANY_ROUTE,
+                          .base_qn = RTI_GRPC_LIST,
+                          .after_qn = RTI_GRPC_LIST,
+                          .after_present = true};
+    int handles = -1;
+    ASSERT_EQ(rti_run_case(&c, &handles), 0);
+    ASSERT_EQ(handles, 2); /* GET /api/items and Items/List, once each */
+    PASS();
+}
+
+static int rti_route_count(const cbm_gbuf_t *gb) {
+    const cbm_gbuf_node_t **routes = NULL;
+    int count = 0;
+    return cbm_gbuf_find_by_label(gb, "Route", &routes, &count) == 0 ? count : -1;
+}
+
+/* The routes slot's own contract, apart from the planner: no file list and an
+ * empty one make no Route, though the buffer holds a .proto service whose rpc
+ * becomes a Route as soon as its file is listed. */
+TEST(incremental_routes_slot_without_files_makes_no_route) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("rts", "/tmp/rts");
+    ASSERT_NOT_NULL(gb);
+    cbm_gbuf_upsert_node(gb, "Class", "Items", "rts.proto.items.Items", RTI_ITEMS_PROTO_REL, 9, 11,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "List", "rts.proto.items.Items.List", RTI_ITEMS_PROTO_REL,
+                         10, 10, "{}");
+    cbm_file_info_t files[1] = {{.rel_path = (char *)RTI_ITEMS_PROTO_REL}};
+    int rc_null = cbm_pipeline_post_resolve_routes(gb, NULL, 0);
+    int after_null = rti_route_count(gb);
+    int rc_empty = cbm_pipeline_post_resolve_routes(gb, files, 0);
+    int after_empty = rti_route_count(gb);
+    int rc_listed = cbm_pipeline_post_resolve_routes(gb, files, 1);
+    int after_listed = rti_route_count(gb);
+    cbm_gbuf_free(gb);
+    ASSERT_EQ(rc_null, 0);
+    ASSERT_EQ(after_null, 0);
+    ASSERT_EQ(rc_empty, 0);
+    ASSERT_EQ(after_empty, 0);
+    ASSERT_EQ(rc_listed, 0);
+    ASSERT_EQ(after_listed, 1); /* __grpc__Items/List: the buffer is enough */
+    PASS();
+}
+
+/* The .proto with the service is deleted: its Route and HANDLES go. A full
+ * rebuild today (the planner declines a .proto deletion), so it guards that
+ * route only. */
+TEST(incremental_routes_grpc_proto_deleted) {
+    const rti_edit_t edits[] = {{RTI_ITEMS_PROTO_REL, NULL}};
+    ASSERT_EQ(
+        rti_run("grpc proto deleted", edits, 1, RTI_ANY_ROUTE, RTI_GRPC_LIST, RTI_GRPC_LIST, false),
+        0);
+    PASS();
+}
+
+/* DATA_FLOWS across an edit. The route pass's phase 3 links each caller of a
+ * Route (HTTP_CALLS) with each handler (HANDLES), unless the caller already
+ * calls the handler or the pair crosses the test-file boundary. The repair
+ * purges every flow with an end in a re-parsed file, so after the patch it
+ * makes those again (cbm_delta_data_flows), and only those: a flow between
+ * two unchanged ends stays on disk. Same comparison as above, with the route
+ * edges' whole properties. On top of the project above: a Flask handler
+ * list_items behind /items; two callers in other files (fetch_items with an
+ * argument, fetch_report); one that also calls the handler directly (both)
+ * and a test that requests it (test_items), neither of which gets a flow;
+ * and a SvelteKit fallback handler on the Route a Python caller requests
+ * (/api/x, method ANY on both sides), which a full build never pairs because
+ * the SvelteKit HANDLES come after phase 3. */
+static const char DFI_API_PY[] = "from flask import Flask\n\napp = Flask(__name__)\n\n\n"
+                                 "@app.route(\"/items\")\ndef list_items(limit=10):\n"
+                                 "    return {\"items\": [], \"limit\": limit}\n";
+static const char DFI_CLIENT_PY[] = "def requests_get(url, params=None):\n"
+                                    "    return {\"url\": url}\n\n\n"
+                                    "def fetch_items():\n"
+                                    "    return requests_get(\"/items\", params={\"limit\": 5})\n";
+static const char DFI_REPORT_PY[] = "from app.api import list_items\n\n\n"
+                                    "def requests_get(url, params=None):\n"
+                                    "    return {\"url\": url}\n\n\n"
+                                    "def fetch_report():\n    return requests_get(\"/items\")\n\n\n"
+                                    "def both():\n    list_items(1)\n"
+                                    "    return requests_get(\"/items\")\n";
+static const char DFI_TEST_PY[] = "def requests_get(url, params=None):\n"
+                                  "    return {\"url\": url}\n\n\n"
+                                  "def test_items():\n    return requests_get(\"/items\")\n";
+static const char DFI_KIT_CLIENT_PY[] = "def requests_get(url, params=None):\n"
+                                        "    return {\"url\": url}\n\n\n"
+                                        "def kit_call():\n    return requests_get(\"/api/x\")\n";
+static const char DFI_KIT_SERVER_TS[] = "export async function fallback() {\n"
+                                        "  return new Response(\"x\");\n"
+                                        "}\n";
+static const char DFI_KIT_SERVER_REL[] = "src/routes/api/x/+server.ts";
+static const char DFI_ITEMS_ROUTE[] = "__route__ANY__/items";
+static const char DFI_KIT_ROUTE[] = "__route__ANY__/api/x";
+static const rti_edit_t DFI_FILES[] = {
+    {"app/__init__.py", ""},
+    {"app/api.py", DFI_API_PY},
+    {"app/client.py", DFI_CLIENT_PY},
+    {"app/report.py", DFI_REPORT_PY},
+    {"app/other.py", "def other():\n    return 1\n"},
+    {"app/kit_client.py", DFI_KIT_CLIENT_PY},
+    {"tests/test_client.py", DFI_TEST_PY},
+    {DFI_KIT_SERVER_REL, DFI_KIT_SERVER_TS},
+};
+enum { DFI_BASE_FLOWS = 2 }; /* fetch_items and fetch_report -> list_items */
+static const char DFI_API_EDITED_PY[] = "from flask import Flask\n\napp = Flask(__name__)\n\n\n"
+                                        "@app.route(\"/items\")\ndef list_items(limit=10):\n"
+                                        "    items = []\n"
+                                        "    return {\"items\": items, \"limit\": limit}\n";
+static const char DFI_CLIENT_EDITED_PY[] = "def requests_get(url, params=None):\n"
+                                           "    return {\"url\": url}\n\n\n"
+                                           "def fetch_items():\n"
+                                           "    query = {\"limit\": 5}\n"
+                                           "    return requests_get(\"/items\", params=query)\n";
+static const char DFI_CLIENT_ORDERS_PY[] =
+    "def requests_get(url, params=None):\n"
+    "    return {\"url\": url}\n\n\n"
+    "def fetch_items():\n"
+    "    return requests_get(\"/orders\", params={\"limit\": 5})\n";
+
+static int dfi_run(const char *name, const rti_edit_t *edits, int n_edits, int want_route,
+                   const char *qn, int flows, bool legacy) {
+    const rti_case_t c = {.name = name,
+                          .extra = DFI_FILES,
+                          .n_extra = (int)(sizeof(DFI_FILES) / sizeof(DFI_FILES[0])),
+                          .edits = edits,
+                          .n_edits = n_edits,
+                          .want_route = want_route,
+                          .base_qn = qn,
+                          .after_qn = qn,
+                          .after_present = true,
+                          .legacy = legacy,
+                          .all_props = true,
+                          .check_flows = true,
+                          .base_flows = DFI_BASE_FLOWS,
+                          .flows = flows};
+    return rti_run_case(&c, NULL);
+}
+
+/* The handler's file is re-parsed: both unchanged callers get their flows
+ * back, while both and test_items, which the scoped pairing meets too, still
+ * get none. */
+TEST(incremental_data_flows_handler_body_edit) {
+    const rti_edit_t edits[] = {{"app/api.py", DFI_API_EDITED_PY}};
+    ASSERT_EQ(dfi_run("handler body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      DFI_ITEMS_ROUTE, DFI_BASE_FLOWS, false),
+              0);
+    PASS();
+}
+
+/* A caller's file is re-parsed: its flow comes back with the new argument
+ * text, the other caller's flow stays. */
+TEST(incremental_data_flows_caller_body_edit) {
+    const rti_edit_t edits[] = {{"app/client.py", DFI_CLIENT_EDITED_PY}};
+    ASSERT_EQ(dfi_run("caller body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      DFI_ITEMS_ROUTE, DFI_BASE_FLOWS, false),
+              0);
+    PASS();
+}
+
+/* The caller now requests a path no handler serves: its flow goes, the other
+ * stays. Either route, as the planner decides for a changed literal. A guard
+ * only, it does not bind the repair: the flow that stays has neither end in
+ * the re-parsed file, so the purge never drops it, and the case passes with
+ * the repair removed too. */
+TEST(incremental_data_flows_caller_url_changed) {
+    const rti_edit_t edits[] = {{"app/client.py", DFI_CLIENT_ORDERS_PY}};
+    ASSERT_EQ(dfi_run("caller url changed", edits, 1, RTI_ANY_ROUTE, DFI_ITEMS_ROUTE, 1, false), 0);
+    PASS();
+}
+
+/* A file that is neither: the flows on disk stay, none doubles. */
+TEST(incremental_data_flows_unrelated_edit) {
+    const rti_edit_t edits[] = {{"app/other.py", "def other():\n    return 2\n"}};
+    ASSERT_EQ(dfi_run("unrelated edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      DFI_ITEMS_ROUTE, DFI_BASE_FLOWS, false),
+              0);
+    PASS();
+}
+
+/* The full build's order, from both ends: re-parsing the SvelteKit server
+ * file, or the file of the Python caller on its Route, makes no flow to the
+ * fallback handler, as a full build makes none. */
+TEST(incremental_data_flows_sveltekit_handler_edit) {
+    const rti_edit_t edits[] = {{DFI_KIT_SERVER_REL, "export async function fallback() {\n"
+                                                     "  const body = \"x\";\n"
+                                                     "  return new Response(body);\n"
+                                                     "}\n"}};
+    ASSERT_EQ(dfi_run("sveltekit handler edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      DFI_KIT_ROUTE, DFI_BASE_FLOWS, false),
+              0);
+    PASS();
+}
+
+TEST(incremental_data_flows_sveltekit_caller_edit) {
+    const rti_edit_t edits[] = {{"app/kit_client.py", "def requests_get(url, params=None):\n"
+                                                      "    return {\"url\": url}\n\n\n"
+                                                      "def kit_call():\n"
+                                                      "    path = \"/api/x\"\n"
+                                                      "    return requests_get(\"/api/x\")\n"}};
+    ASSERT_EQ(dfi_run("sveltekit caller edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      DFI_KIT_ROUTE, DFI_BASE_FLOWS, false),
+              0);
+    PASS();
+}
+
+/* The handler edit on the legacy partial route, whose buffer holds the whole
+ * graph: the scoped phase 3 runs on it directly, after the inbound re-link.
+ * Run before it, `both` (unchanged, it CALLS the re-parsed handler) got a
+ * flow a full build does not make, its CALLS edge not yet restored. */
+TEST(incremental_data_flows_handler_body_edit_legacy) {
+    const rti_edit_t edits[] = {{"app/api.py", DFI_API_EDITED_PY}};
+    ASSERT_EQ(dfi_run("handler body edit (legacy)", edits, 1, CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL,
+                      DFI_ITEMS_ROUTE, DFI_BASE_FLOWS, true),
+              0);
+    PASS();
+}
+
+static int dfi_flows_between(const cbm_gbuf_t *gb, int64_t src, int64_t tgt) {
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    int n = 0;
+    if (cbm_gbuf_find_edges_by_source_type(gb, src, "DATA_FLOWS", &edges, &count) == 0) {
+        for (int i = 0; i < count; i++) {
+            n += edges[i]->target_id == tgt;
+        }
+    }
+    return n;
+}
+
+/* The scoped phase 3's own contract, apart from the planner: a pair is made
+ * only where an end lies in a listed file, never through a SvelteKit HANDLES
+ * or a gRPC Route (a full build pairs before both exist), and no list makes
+ * nothing. ASYNC_CALLS callers, which phase 3 takes as they are. */
+TEST(incremental_data_flows_scoped_contract) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("dfs", "/tmp/dfs");
+    ASSERT_NOT_NULL(gb);
+    int64_t route =
+        cbm_gbuf_upsert_node(gb, "Route", "orders", "__route__async__orders", "", 0, 0, "{}");
+    int64_t grpc = cbm_gbuf_upsert_node(gb, "Route", "List", "__grpc__Items/List",
+                                        "proto/items.proto", 9, 9, "{}");
+    int64_t caller = cbm_gbuf_upsert_node(gb, "Function", "send", "dfs.a.send", "a.py", 1, 2, "{}");
+    int64_t other =
+        cbm_gbuf_upsert_node(gb, "Function", "resend", "dfs.c.resend", "c.py", 1, 2, "{}");
+    int64_t handler =
+        cbm_gbuf_upsert_node(gb, "Function", "on_order", "dfs.b.on_order", "b.py", 1, 2, "{}");
+    int64_t kit = cbm_gbuf_upsert_node(gb, "Function", "fallback", "dfs.k.fallback",
+                                       "src/routes/x/+server.ts", 1, 2, "{}");
+    static const char async_props[] = "{\"callee\":\"publish\",\"url_path\":\"orders\"}";
+    cbm_gbuf_insert_edge(gb, caller, route, "ASYNC_CALLS", async_props);
+    cbm_gbuf_insert_edge(gb, other, route, "ASYNC_CALLS", async_props);
+    cbm_gbuf_insert_edge(gb, handler, route, "HANDLES", "{\"handler\":\"dfs.b.on_order\"}");
+    cbm_gbuf_insert_edge(gb, kit, route, "HANDLES",
+                         "{\"handler\":\"dfs.k.fallback\",\"framework\":\"sveltekit\"}");
+    cbm_gbuf_insert_edge(gb, caller, grpc, "ASYNC_CALLS", async_props);
+    cbm_gbuf_insert_edge(gb, handler, grpc, "HANDLES", "{\"via\":\"proto_rpc\"}");
+    cbm_file_info_t caller_file[1] = {{.rel_path = (char *)"a.py"}};
+    cbm_file_info_t handler_file[1] = {{.rel_path = (char *)"b.py"}};
+
+    int rc_null = cbm_pipeline_route_data_flows_scoped(gb, NULL, 0);
+    int rc_empty = cbm_pipeline_route_data_flows_scoped(gb, caller_file, 0);
+    int none_yet = dfi_flows_between(gb, caller, handler);
+    int rc_caller = cbm_pipeline_route_data_flows_scoped(gb, caller_file, 1);
+    int caller_handler = dfi_flows_between(gb, caller, handler);
+    int other_before = dfi_flows_between(gb, other, handler); /* neither end listed */
+    int rc_handler = cbm_pipeline_route_data_flows_scoped(gb, handler_file, 1);
+    int other_after = dfi_flows_between(gb, other, handler);
+    int caller_again = dfi_flows_between(gb, caller, handler); /* one edge, not two */
+    int to_kit = dfi_flows_between(gb, caller, kit) + dfi_flows_between(gb, other, kit);
+    cbm_gbuf_free(gb);
+
+    ASSERT_EQ(rc_null, 0);
+    ASSERT_EQ(rc_empty, 0);
+    ASSERT_EQ(none_yet, 0);
+    ASSERT_EQ(rc_caller, 1); /* send -> on_order; not through __grpc__Items/List */
+    ASSERT_EQ(caller_handler, 1);
+    ASSERT_EQ(other_before, 0);
+    ASSERT_TRUE(rc_handler >= 1);
+    ASSERT_EQ(other_after, 1);
+    ASSERT_EQ(caller_again, 1);
+    ASSERT_EQ(to_kit, 0); /* the SvelteKit HANDLES never pairs */
     PASS();
 }
 
@@ -37084,6 +46212,147 @@ static unsigned char *read_file_bytes(const char *path, size_t *len_out) {
     return buf;
 }
 
+/* An archive's unrelated definitions must not size C#/JVM scratch copies.
+ * Keep the same matching defs and compare the real arena capacity, rather
+ * than relying on RSS or a machine being short of memory. */
+TEST(pipeline_cross_registry_ignores_unrelated_allocation_size) {
+    enum { NOISE = 50000, MATCHES = 3 };
+    CBMLSPDef *defs = calloc(NOISE + MATCHES, sizeof(*defs));
+    ASSERT_NOT_NULL(defs);
+    for (int i = 0; i < NOISE; i++) {
+        defs[i] = (CBMLSPDef){.lang = CBM_LANG_JSON,
+                              .qualified_name = "archive.entry",
+                              .short_name = "entry",
+                              .label = "Variable"};
+    }
+    const CBMLanguage langs[] = {CBM_LANG_CSHARP, CBM_LANG_JAVA};
+    size_t matching_only[2] = {0}, mixed[2] = {0};
+    bool valid = true;
+    for (int li = 0; li < 2; li++) {
+        /* A method before its type also exercises the stable type-first split. */
+        defs[NOISE] = (CBMLSPDef){.lang = langs[li],
+                                  .label = "Method",
+                                  .qualified_name = "example.Widget.run",
+                                  .short_name = "run",
+                                  .receiver_type = "example.Widget"};
+        defs[NOISE + 1] = (CBMLSPDef){.lang = langs[li],
+                                      .label = "Class",
+                                      .qualified_name = "example.Widget",
+                                      .short_name = "Widget"};
+        defs[NOISE + 2] = (CBMLSPDef){.lang = CBM_LANG_KOTLIN,
+                                      .label = "Class",
+                                      .qualified_name = "example.KWidget",
+                                      .short_name = "KWidget"};
+        for (int big = 0; big < 2; big++) {
+            CBMArena arena;
+            cbm_arena_init(&arena);
+            CBMLSPDef *slice = big ? defs : defs + NOISE;
+            int count = big ? NOISE + MATCHES : MATCHES;
+            CBMTypeRegistry *reg = li == 0 ? cbm_cs_build_cross_registry(&arena, slice, count)
+                                           : cbm_java_build_cross_registry(&arena, slice, count);
+            valid = valid && reg && cbm_registry_lookup_type(reg, "example.Widget");
+            if (li == 1) {
+                valid = valid && reg && cbm_registry_lookup_type(reg, "example.KWidget");
+            }
+            if (big) {
+                mixed[li] = cbm_arena_capacity(&arena);
+            } else {
+                matching_only[li] = cbm_arena_capacity(&arena);
+            }
+            cbm_arena_destroy(&arena);
+        }
+    }
+    free(defs);
+    ASSERT_TRUE(valid);
+    ASSERT_EQ(mixed[0], matching_only[0]);
+    ASSERT_EQ(mixed[1], matching_only[1]);
+    PASS();
+}
+
+TEST(pipeline_cross_collect_refuses_oversized_array_before_reading_defs) {
+    /* No backing definition array: an attempted copy would crash under ASan.
+     * Metadata alone proves the proposed array cannot fit the remaining budget. */
+    CBMFileResult result = {0};
+    result.defs.count = 1000000;
+    CBMFileResult *cache[] = {&result};
+    cbm_file_info_t files[] = {{.rel_path = "archive.json", .language = CBM_LANG_JSON}};
+    char *modules[] = {NULL};
+    int starts[] = {7, 9};
+    int count = 0;
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    size_t saved = cbm_mem_budget();
+    cbm_mem_set_budget_for_tests(1024 * 1024);
+    cbm_mem_set_charged_for_tests(512 * 1024);
+    CBMLSPDef *defs =
+        cbm_pxc_collect_all_defs(NULL, &arena, cache, files, 1, "budget", modules, &count, starts);
+    cbm_mem_set_charged_for_tests(0);
+    cbm_mem_set_budget_for_tests(saved);
+    free(defs);
+    cbm_arena_destroy(&arena);
+    free(modules[0]);
+    ASSERT_NULL(defs);
+    ASSERT_EQ(count, CBM_PXC_DEFS_OVER_BUDGET);
+    ASSERT_EQ(starts[0], 0);
+    ASSERT_EQ(starts[1], 0);
+    PASS();
+}
+
+TEST(pipeline_cross_prepare_budget_preserves_serving_generation) {
+    if (!write_backpressure_fixture()) {
+        FAIL("failed to create fixture");
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cross-budget.db", g_tmpdir);
+    cbm_pipeline_t *p = cbm_pipeline_new(g_tmpdir, db_path, CBM_MODE_FAST);
+    int first = p ? cbm_pipeline_run(p) : -1;
+    cbm_pipeline_free(p);
+    size_t before_len = 0;
+    unsigned char *before = read_file_bytes(db_path, &before_len);
+    bool written = true;
+    for (int i = 0; i < 64; i++) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/f%02d.go", g_tmpdir, i);
+        FILE *f = fopen(path, "w");
+        if (!f) {
+            written = false;
+            break;
+        }
+        fprintf(f, "package main\n");
+        for (int j = 0; j < 256; j++) {
+            fprintf(f, "func F%02d_%03d() int { return %d }\n", i, j, j);
+        }
+        fclose(f);
+    }
+    /* Extraction sees charge below budget, so its backpressure gate cannot
+     * cause this refusal. The cross-def array exceeds the remaining 1 MiB. */
+    size_t saved = cbm_mem_budget();
+    cbm_mem_set_budget_for_tests(16 * 1024 * 1024);
+    cbm_mem_set_charged_for_tests(15 * 1024 * 1024);
+    cbm_pp_bp_nap_cycles_reset();
+    p = cbm_pipeline_new(g_tmpdir, db_path, CBM_MODE_FAST);
+    int second = p ? cbm_pipeline_run(p) : -1;
+    long cycles = cbm_pp_bp_nap_cycles();
+    cbm_mem_set_charged_for_tests(0);
+    cbm_mem_set_budget_for_tests(saved);
+    cbm_pipeline_free(p);
+    size_t after_len = 0;
+    unsigned char *after = read_file_bytes(db_path, &after_len);
+    bool same =
+        before && after && before_len == after_len && memcmp(before, after, before_len) == 0;
+    int stages = count_generation_stage_artifacts(g_tmpdir, "cross-budget.db");
+    free(before);
+    free(after);
+    teardown_test_repo();
+    ASSERT_EQ(first, 0);
+    ASSERT_TRUE(written);
+    ASSERT_EQ(second, CBM_PIPELINE_ABORT_OVER_BUDGET);
+    ASSERT_EQ(cycles, 0);
+    ASSERT_TRUE(same);
+    ASSERT_EQ(stages, 0);
+    PASS();
+}
+
 TEST(pipeline_backpressure_futile_nap_disengages) {
     /* 64 tiny files: > MIN_FILES_FOR_PARALLEL (50) so the parallel path (and its
      * back-pressure gate) actually runs; old-code cycles (~64) >> the bound. */
@@ -37395,7 +46664,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":8,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":12,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -37526,24 +46795,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":8,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":8,\"v\":8,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":12,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":12,\"v\":12,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -37563,7 +46832,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":8,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -37591,7 +46860,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":8,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":12,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -37681,10 +46950,10 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
         ASSERT_TRUE(row_a->surface_sha && row_a->surface_sha[0]);
         if (round == 0) {
             snprintf(sha_baseline, sizeof(sha_baseline), "%s", row_a->surface_sha);
-            /* The row is the versioned codec envelope (codec version 8) with
+            /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":8") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":12") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -40157,6 +49426,145 @@ TEST(pipeline_cpp_unresolvable_receiver_stays_unbound_issue1153) {
     PASS();
 }
 
+typedef struct {
+    const char *name;
+    const char *text;
+} CppFixtureFile;
+
+/* Index `files` on the sequential route, or with 52 padding files and four
+ * workers on the parallel one. False (after cleanup) when the run fails or a
+ * `required` node (QN below the project) is missing. */
+static bool cpp_fixture_open(CppRecvRun *r, bool parallel, const CppFixtureFile *files,
+                             size_t file_count, const char *const *required,
+                             size_t required_count) {
+    memset(r, 0, sizeof(*r));
+    snprintf(r->tmp, sizeof(r->tmp), "/tmp/cbm_cpp_fixture_XXXXXX");
+    if (!cbm_mkdtemp(r->tmp)) {
+        r->tmp[0] = '\0';
+        return false;
+    }
+    for (size_t i = 0; i < file_count; i++) {
+        cpp_recv_write(r->tmp, files[i].name, files[i].text);
+    }
+    for (int i = 0; parallel && i < 52; i++) {
+        char name[64];
+        char pad[128];
+        snprintf(name, sizeof(name), "pad/cpp_pad_%02d.cpp", i);
+        snprintf(pad, sizeof(pad), "int cpp_pad_%02d() { return %d; }\n", i, i);
+        write_temp_file(r->tmp, name, pad);
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    r->saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    snprintf(r->db, sizeof(r->db), "%s/cpp_fixture.db", r->tmp);
+    r->p = cbm_pipeline_new(r->tmp, r->db, CBM_MODE_FULL);
+    if (!r->p || cbm_pipeline_run(r->p) != 0) {
+        cpp_recv_close(r);
+        return false;
+    }
+    r->s = cbm_store_open_path(r->db);
+    r->project = cbm_pipeline_project_name(r->p);
+    bool all = r->s && r->project;
+    for (size_t i = 0; all && i < required_count; i++) {
+        char qn[512];
+        snprintf(qn, sizeof(qn), "%s.%s", r->project, required[i]);
+        cbm_node_t n;
+        memset(&n, 0, sizeof(n));
+        if (cbm_store_find_node_by_qn(r->s, r->project, qn, &n) != CBM_STORE_OK) {
+            printf("  fixture node missing: %s\n", qn);
+            all = false;
+        }
+        cbm_node_free_fields(&n);
+    }
+    if (!all) {
+        cpp_recv_close(r);
+    }
+    return all;
+}
+
+/* Widget is declared in a header and defined in another file; Panel::draw
+ * shares the method name. */
+static const char CPP_SHAPES_H[] = "struct Widget {\n"
+                                   "    explicit Widget(int size);\n"
+                                   "    void draw();\n"
+                                   "};\n\n"
+                                   "struct Panel {\n"
+                                   "    void draw();\n"
+                                   "};\n";
+static const char CPP_SHAPES_CPP[] = "#include \"shapes.h\"\n\n"
+                                     "Widget::Widget(int size) {}\n"
+                                     "void Widget::draw() {}\n"
+                                     "void Panel::draw() {}\n";
+
+/* `Widget w(3);` names its constructor although it is a declaration, not a
+ * call. In a file whose only call is `w.draw()` that row must not count as the
+ * call's resolution: then the parallel route would skip the cross-file run and
+ * leave `w.draw()` without an edge, while the sequential route binds it. Keep
+ * use.cpp this small: one more unresolved call would hide the difference. */
+TEST(pipeline_cpp_constructor_arguments_same_on_both_routes) {
+    static const CppFixtureFile files[] = {
+        {"shapes.h", CPP_SHAPES_H},
+        {"shapes.cpp", CPP_SHAPES_CPP},
+        {"use.cpp", "#include \"shapes.h\"\n\n"
+                    "void literal() {\n"
+                    "    Widget w(3);\n"
+                    "    w.draw();\n"
+                    "}\n"},
+    };
+    static const char *const required[] = {"use.literal", "shapes.Widget.draw",
+                                           "shapes.Panel.draw"};
+    for (int mode = 0; mode < 2; mode++) {
+        bool parallel = mode == 1;
+        CppRecvRun r;
+        ASSERT_TRUE(cpp_fixture_open(&r, parallel, files, sizeof(files) / sizeof(files[0]),
+                                     required, sizeof(required) / sizeof(required[0])));
+        int draw = cpp_recv_edge_kind(&r, parallel, "use.literal", "shapes.Widget.draw");
+        char *wrong = cpp_recv_calls(&r, "use.literal", "shapes.Panel.draw");
+        cpp_recv_close(&r);
+        bool no_wrong = wrong == NULL;
+        free(wrong);
+        ASSERT_EQ(draw, 1);    /* RED on the parallel route: no edge */
+        ASSERT_TRUE(no_wrong); /* never the same-named Panel method */
+    }
+    PASS();
+}
+
+/* Issue #3477: `Widget w(size);` constructs a Widget from a variable, so
+ * `w.draw()` is Widget::draw. */
+TEST(pipeline_cpp_constructed_from_variable_issue3477) {
+    static const CppFixtureFile files[] = {
+        {"shapes.h", CPP_SHAPES_H},
+        {"shapes.cpp", CPP_SHAPES_CPP},
+        {"use.cpp", "#include \"shapes.h\"\n\n"
+                    "void literal() {\n"
+                    "    Widget w(3);\n"
+                    "    w.draw();\n"
+                    "}\n\n"
+                    "void variable(int size) {\n"
+                    "    Widget w(size);\n"
+                    "    w.draw();\n"
+                    "}\n"},
+    };
+    static const char *const required[] = {"use.literal", "use.variable", "shapes.Widget.draw",
+                                           "shapes.Panel.draw"};
+    for (int mode = 0; mode < 2; mode++) {
+        bool parallel = mode == 1;
+        CppRecvRun r;
+        ASSERT_TRUE(cpp_fixture_open(&r, parallel, files, sizeof(files) / sizeof(files[0]),
+                                     required, sizeof(required) / sizeof(required[0])));
+        int literal = cpp_recv_edge_kind(&r, parallel, "use.literal", "shapes.Widget.draw");
+        int variable = cpp_recv_edge_kind(&r, parallel, "use.variable", "shapes.Widget.draw");
+        char *wrong = cpp_recv_calls(&r, "use.variable", "shapes.Panel.draw");
+        cpp_recv_close(&r);
+        bool no_wrong = wrong == NULL;
+        free(wrong);
+        ASSERT_EQ(literal, 1);  /* control: a literal argument already worked */
+        ASSERT_EQ(variable, 1); /* the reported call */
+        ASSERT_TRUE(no_wrong);  /* never the same-named Panel method */
+    }
+    PASS();
+}
+
 /* GoogleTest bodies: the CALLS edges of a call written in a TEST or TEST_F
  * body start at the test's own node (TEST_Suite_Case, #1266), not at the File
  * node. local_helper is bound by the C/C++ engine in the file's own pass, so
@@ -40789,6 +50197,133 @@ static int calls_args_overlong_probe(void) {
         }
     }
     return 0;
+}
+
+static void write_cpp_member_template_user(const char *tmp, const char *extra) {
+    char body[1024];
+    snprintf(body, sizeof(body),
+             "#include \"../include/db/op.h\"\n"
+             "namespace db {\n"
+             "void UseAuto(LogicalOperator *op) {\n"
+             "%s"
+             "    auto &get = op->Cast<LogicalGet>();\n"
+             "    get.function.ToSql();\n"
+             "}\n"
+             "void UseAs(Foo foo) {\n"
+             "    Box<Bar> b;\n"
+             "    auto x = b.as(foo);\n"
+             "    x.run();\n"
+             "}\n"
+             "}\n",
+             extra);
+    write_temp_file(tmp, "src/use.cc", body);
+}
+
+static void write_cpp_member_template_fixture(const char *tmp, int pad_files) {
+    write_temp_file(tmp, "include/db/op.h",
+                    "namespace db {\n"
+                    "struct FunctionData {\n"
+                    "    void ToSql() {}\n"
+                    "};\n"
+                    "struct Other {\n"
+                    "    void ToSql() {}\n"
+                    "};\n"
+                    "struct LogicalGet {\n"
+                    "    FunctionData function;\n"
+                    "};\n"
+                    "struct LogicalOperator {\n"
+                    "    template <class TARGET>\n"
+                    "    TARGET &Cast() { return *(TARGET *)this; }\n"
+                    "};\n"
+                    "struct Foo {\n"
+                    "    void run() {}\n"
+                    "};\n"
+                    "struct Bar {\n"
+                    "    void run() {}\n"
+                    "};\n"
+                    "template <class T>\n"
+                    "struct Box {\n"
+                    "    template <class U>\n"
+                    "    U as(U v) { return v; }\n"
+                    "};\n"
+                    "}\n");
+    write_cpp_member_template_user(tmp, "");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "pad/filler%d.cc", i);
+        snprintf(body, sizeof(body), "int filler%d() { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+TEST(pipeline_cpp_auto_from_member_template_is_typed_across_files) {
+    static const char lsp[] = "\"strategy\":\"lsp_";
+    int typed[2][2] = {{-1, -1}, {-1, -1}};
+    int cast[2][2] = {{-1, -1}, {-1, -1}};
+    int wrong[2][2] = {{-1, -1}, {-1, -1}};
+    int member_template[2][2] = {{-1, -1}, {-1, -1}};
+    int routes[2] = {-1, -1};
+    for (int mode = 0; mode < 2; mode++) {
+        bool parallel = mode == 1;
+        char tmp[256];
+        char dbs[256];
+        snprintf(tmp, sizeof(tmp), "/tmp/cbm_cpp_mtpl_XXXXXX");
+        snprintf(dbs, sizeof(dbs), "/tmp/cbm_cpp_mtpl_db_XXXXXX");
+        if (!cbm_mkdtemp(tmp) || !cbm_mkdtemp(dbs)) {
+            FAIL("tmpdir");
+        }
+        write_cpp_member_template_fixture(tmp, parallel ? 52 : 0);
+        const char *old_workers = getenv("CBM_WORKERS");
+        char *saved = old_workers ? strdup(old_workers) : NULL;
+        cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+        char db[512];
+        snprintf(db, sizeof(db), "%s/mtpl.db", dbs);
+        for (int phase = 0; phase < 2; phase++) {
+            if (phase == 1) {
+                write_cpp_member_template_user(tmp, "    (void)op;\n");
+            }
+            cbm_pipeline_t *p = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+            int run = p ? cbm_pipeline_run(p) : -1;
+            if (phase == 1) {
+                routes[mode] = (int)cbm_pipeline_incremental_test_last_route();
+            }
+            const char *proj = p ? cbm_pipeline_project_name(p) : NULL;
+            cbm_store_t *s = run == 0 ? cbm_store_open_path(db) : NULL;
+            if (s) {
+                typed[mode][phase] =
+                    go_calls_between(s, proj, ".UseAuto", ".FunctionData.ToSql", lsp);
+                cast[mode][phase] =
+                    go_calls_between(s, proj, ".UseAuto", ".LogicalOperator.Cast", lsp);
+                wrong[mode][phase] = go_calls_between(s, proj, ".UseAuto", ".Other.ToSql", NULL);
+                /* Box<Bar>'s Bar is the class's T, never the member template's
+                 * U: `b.as(foo)` is a Foo, so x.run() is no Bar.run call. */
+                member_template[mode][phase] =
+                    go_calls_between(s, proj, ".UseAs", ".Bar.run", NULL);
+                cbm_store_close(s);
+            }
+            cbm_pipeline_free(p);
+        }
+        if (saved) {
+            cbm_setenv("CBM_WORKERS", saved, 1);
+            free(saved);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+        th_rmtree(tmp);
+        th_rmtree(dbs);
+    }
+    for (int mode = 0; mode < 2; mode++) {
+        ASSERT_TRUE(routes[mode] == CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL ||
+                    routes[mode] == CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        for (int phase = 0; phase < 2; phase++) {
+            ASSERT_EQ(typed[mode][phase], 1);
+            ASSERT_EQ(cast[mode][phase], 1);
+            ASSERT_EQ(wrong[mode][phase], 0);
+            ASSERT_EQ(member_template[mode][phase], 0);
+        }
+    }
+    PASS();
 }
 
 TEST(pipeline_calls_args_overlong_argument_stops_cleanly) {
@@ -41726,8 +51261,8 @@ TEST(pipeline_lsp_index_empty_leaf_row_keeps_the_index_complete) {
 /* PHP's check for a receiver typed as a class the index does not hold read
  * every row of the file for every call it was asked about. It now reads the
  * per-file index. php_receiver_check_work counts index lookups plus rows read
- * by a scan (counted inside the scan) for one PHP method of `n` calls on such a receiver, each of which
- * the name resolver would bind to the one project method of that name. */
+ * by a scan (counted inside the scan) for one PHP method of `n` calls on such a receiver, each of
+ * which the name resolver would bind to the one project method of that name. */
 static uint64_t php_receiver_check_work(int n, int *edges_to_project_method) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_php_check_XXXXXX");
@@ -41904,6 +51439,440 @@ TEST(pipeline_lsp_index_php_receiver_check_agrees_with_the_scan) {
     PASS();
 }
 
+/* #2883: axum `.route("/v1/responses", post(api::responses::handle))` and
+ * `get(crate::api::chat::handle)` emit HANDLES edges from their respective
+ * handlers, while an unimported root `get(axum_extra::handler::ping)` abstains
+ * even when an unrelated nested module `compat::axum_extra::handler` defines
+ * `ping` (so the qualifier check alone would not reject it; the Rust root rule
+ * must). */
+TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_axum_qual_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"srv\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/api/mod.rs", "pub mod responses;\npub mod chat;\n");
+    write_temp_file(tmp, "src/api/responses.rs",
+                    "pub async fn handle() -> &'static str { \"ok\" }\n");
+    write_temp_file(tmp, "src/api/chat.rs",
+                    "pub async fn handle() -> &'static str { \"chat\" }\n");
+    write_temp_file(tmp, "src/compat/mod.rs", "pub mod axum_extra;\n");
+    write_temp_file(tmp, "src/compat/axum_extra/mod.rs", "pub mod handler;\n");
+    write_temp_file(tmp, "src/compat/axum_extra/handler.rs",
+                    "pub async fn ping() -> &'static str { \"pong\" }\n");
+    write_temp_file(tmp, "src/main.rs",
+                    "mod api;\n"
+                    "mod compat;\n"
+                    "use axum::{routing::{get, post}, Router};\n"
+                    "fn app() -> Router {\n"
+                    "    Router::new()\n"
+                    "        .route(\"/v1/responses\", post(api::responses::handle))\n"
+                    "        .route(\"/v1/chat\", get(crate::api::chat::handle))\n"
+                    "        .route(\"/ping\", get(axum_extra::handler::ping))\n"
+                    "}\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/axum.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "handle", "/v1/responses"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "handle", "/v1/chat"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "ping", "/ping"), 0);
+    cbm_node_t *nodes = NULL;
+    int node_count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_name(s, project, "handle", &nodes, &node_count), CBM_STORE_OK);
+    ASSERT_EQ(node_count, 2);
+    int64_t resp_id = 0;
+    int64_t chat_id = 0;
+    for (int i = 0; i < node_count; i++) {
+        if (nodes[i].file_path && strcmp(nodes[i].file_path, "src/api/responses.rs") == 0) {
+            resp_id = nodes[i].id;
+        } else if (nodes[i].file_path && strcmp(nodes[i].file_path, "src/api/chat.rs") == 0) {
+            chat_id = nodes[i].id;
+        }
+    }
+    ASSERT_TRUE(resp_id > 0);
+    ASSERT_TRUE(chat_id > 0);
+    cbm_node_t resp_route = {0};
+    cbm_node_t chat_route = {0};
+    ASSERT_EQ(cbm_store_find_node_by_qn(s, project, "__route__ANY__/v1/responses", &resp_route),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_find_node_by_qn(s, project, "__route__ANY__/v1/chat", &chat_route),
+              CBM_STORE_OK);
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_type(s, project, "HANDLES", &edges, &edge_count),
+              CBM_STORE_OK);
+    ASSERT_EQ(edge_count, 2);
+    int matched = 0;
+    for (int i = 0; i < edge_count; i++) {
+        if (edges[i].target_id == resp_route.id && edges[i].source_id == resp_id) {
+            matched |= 1;
+        } else if (edges[i].target_id == chat_route.id && edges[i].source_id == chat_id) {
+            matched |= 2;
+        }
+    }
+    ASSERT_EQ(matched, 3);
+    cbm_node_free_fields(&resp_route);
+    cbm_node_free_fields(&chat_route);
+    cbm_store_free_edges(edges, edge_count);
+    cbm_store_free_nodes(nodes, node_count);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+/* #2883: Go call-in-handler-position rules (identical across sequential and parallel):
+ * - single factory call resolving to project code (`adminAccountsList(d)`,
+ *   `ctrl.Create(d)`) binds that factory function/method;
+ * - plain handlers with prefix-concatenated paths (`g.HandleFunc(baseUrl+"/cart", ctrl.ViewCart)`)
+ *   still bind their handler;
+ * - external package call (`promhttp.Handler()`) abstains even when the project
+ *   defines a same-named `LoggingMiddleware.Handler` method;
+ * - wrapper calls (`api.ready(api.searchLabelNames)`, `wrap(api.targetMetadata)`,
+ *   `withAuth(secretUsers)`) bind the wrapped handler even when the repo also
+ *   defines an unrelated `Store.Get` method;
+ * - 2-arg non-literal first args (`cli.Get(b.key+"/waiters", WithPrefix())`) and
+ *   multi-call Echo args (`e.GET("/echo-multi", listUsers(d), mw.Logger())`)
+ *   leave HANDLES unbound. */
+static int go_factory_handler_pipeline_case_issue2883(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_factory_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/srv\n\ngo 1.22\n");
+    write_temp_file(
+        tmp, "mw/logging.go",
+        "package mw\n"
+        "import \"net/http\"\n"
+        "type Store struct{}\n"
+        "func (s *Store) Get(k string) string { return k }\n"
+        "type LoggingMiddleware struct{}\n"
+        "func (l *LoggingMiddleware) Handler() http.Handler { return nil }\n"
+        "type Unrelated struct{}\n"
+        "func (u *Unrelated) ready() {}\n"
+        "func Logger() {}\n");
+    write_temp_file(
+        tmp, "ingress/admin.go",
+        "package ingress\n"
+        "import (\n"
+        "    \"net/http\"\n"
+        "    \"github.com/gin-gonic/gin\"\n"
+        "    \"github.com/labstack/echo/v4/middleware\"\n"
+        "    \"github.com/prometheus/client_golang/prometheus/promhttp\"\n"
+        "    \"go.etcd.io/etcd/client/v3\"\n"
+        ")\n"
+        "type Deps struct{}\n"
+        "type Ctrl struct{}\n"
+        "func (c *Ctrl) Create(d *Deps) gin.HandlerFunc { return nil }\n"
+        "func (c *Ctrl) ViewCart(w http.ResponseWriter, r *http.Request) {}\n"
+        "type Decoy struct{}\n"
+        "func (o *Decoy) Create(d *Deps) gin.HandlerFunc { return nil }\n"
+        "type API struct{}\n"
+        "func (a *API) ready(f http.HandlerFunc) http.HandlerFunc { return f }\n"
+        "func (a *API) searchLabelNames(w http.ResponseWriter, r *http.Request) {}\n"
+        "func (a *API) targetMetadata(w http.ResponseWriter, r *http.Request) {}\n"
+        "func adminAccountsList(d *Deps) gin.HandlerFunc { return nil }\n"
+        "func listUsers(d *Deps) gin.HandlerFunc { return nil }\n"
+        "func withAuth(next http.HandlerFunc) http.HandlerFunc { return next }\n"
+        "func secretUsers(w http.ResponseWriter, r *http.Request) {}\n"
+        "func WithPrefix() {}\n"
+        "func register(g *gin.RouterGroup, d *Deps, ctrl *Ctrl, api *API, paramH http.HandlerFunc, baseUrl string) {\n"
+        "    wrap := func(f http.HandlerFunc) http.HandlerFunc { return f }\n"
+        "    g.GET(\"/accounts\", adminAccountsList(d))\n"
+        "    g.POST(\"/orders\", ctrl.Create(d))\n"
+        "    g.HandleFunc(baseUrl+\"/cart\", ctrl.ViewCart)\n"
+        "    g.Handle(\"/metrics\", promhttp.Handler())\n"
+        "    g.Get(\"/search/label_names\", api.ready(api.searchLabelNames))\n"
+        "    g.Get(\"/targets/metadata\", wrap(api.targetMetadata))\n"
+        "    g.Get(\"/secret\", withAuth(secretUsers))\n"
+        "    g.Get(\"/secret-param\", withAuth(paramH))\n"
+        "    g.Get(\"/secret-ext\", withAuth(promhttp.Handler))\n"
+        "    g.GET(\"/echo-multi\", listUsers(d), middleware.Logger())\n"
+        "}\n"
+        "type EtcdBarrier struct{ key string }\n"
+        "func readWaiters(cli *clientv3.Client, b *EtcdBarrier) {\n"
+        "    cli.Get(b.key+\"/waiters\", WithPrefix())\n"
+        "}\n");
+    for (int i = 0; parallel && i < 52; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "adminAccountsList", "/accounts"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "Create", "/orders"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "ViewCart", "/cart"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "searchLabelNames", "/search/label_names"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "ready", "/search/label_names"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "targetMetadata", "/targets/metadata"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "secretUsers", "/secret"), 1);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "withAuth", "/secret"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "withAuth", "/secret-param"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "withAuth", "/secret-ext"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "Handler", "/metrics"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "Logger", "/echo-multi"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "listUsers", "/echo-multi"), 0);
+    ASSERT_EQ(named_edge_count(s, project, "HANDLES", "WithPrefix", "/waiters"), 0);
+
+    /* Total HANDLES count must be exactly the 6 valid routes, and `/orders`
+     * must come from `Ctrl.Create` (not `Decoy.Create`). */
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_type(s, project, "HANDLES", &edges, &edge_count),
+              CBM_STORE_OK);
+    ASSERT_EQ(edge_count, 6);
+    cbm_node_t ctrl_create = {0};
+    char ctrl_qn[256];
+    snprintf(ctrl_qn, sizeof(ctrl_qn), "%s.ingress.admin.Ctrl.Create", project);
+    if (cbm_store_find_node_by_qn(s, project, ctrl_qn, &ctrl_create) != CBM_STORE_OK) {
+        snprintf(ctrl_qn, sizeof(ctrl_qn), "%s.ingress.Ctrl.Create", project);
+        ASSERT_EQ(cbm_store_find_node_by_qn(s, project, ctrl_qn, &ctrl_create), CBM_STORE_OK);
+    }
+    cbm_node_t orders_route = {0};
+    ASSERT_EQ(cbm_store_find_node_by_qn(s, project, "__route__POST__/orders", &orders_route),
+              CBM_STORE_OK);
+    bool found_ctrl_orders = false;
+    for (int i = 0; i < edge_count; i++) {
+        if (edges[i].target_id == orders_route.id && edges[i].source_id == ctrl_create.id) {
+            found_ctrl_orders = true;
+        }
+    }
+    ASSERT_TRUE(found_ctrl_orders);
+    cbm_node_free_fields(&ctrl_create);
+    cbm_node_free_fields(&orders_route);
+    cbm_store_free_edges(edges, edge_count);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_factory_handler_handles_edge_issue2883) {
+    return go_factory_handler_pipeline_case_issue2883(false);
+}
+
+TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883) {
+    return go_factory_handler_pipeline_case_issue2883(true);
+}
+
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+/* #1172: legacy partial incremental purge must scan the loaded graph buffer
+ * ONCE for the whole batch of changed + deleted files, not once per file. */
+TEST(pipeline_incremental_legacy_purge_single_pass_issue1172) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_incr_purge1172_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/index.db", tmp);
+
+    /* Create 12 Go files with cross-file calls so both nodes and edges exist. */
+    enum { TOTAL_FILES = 12, MODIFIED_FILES = 5, DELETED_FILES = 2 };
+    for (int i = 0; i < TOTAL_FILES; i++) {
+        char rel[64];
+        char body[512];
+        snprintf(rel, sizeof(rel), "pkg/f%02d.go", i);
+        snprintf(body, sizeof(body),
+                 "package pkg\n\n"
+                 "func Helper%02d() int { return %d }\n"
+                 "func Caller%02d() int { return Helper%02d() }\n",
+                 i, i, i, (i + 1) % TOTAL_FILES);
+        write_temp_file(tmp, rel, body);
+    }
+
+    cbm_pipeline_t *first = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(first);
+    ASSERT_EQ(cbm_pipeline_run(first), 0);
+    char project[256];
+    snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(first));
+    cbm_pipeline_free(first);
+
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    int nodes_before = cbm_store_count_nodes(store, project);
+    int edges_before = cbm_store_count_edges(store, project);
+    cbm_store_close(store);
+    ASSERT_GT(nodes_before, TOTAL_FILES * 2);
+    ASSERT_GT(edges_before, 0);
+
+    /* Modify 5 files and delete 2 files (7 stale files total). */
+    for (int i = 0; i < MODIFIED_FILES; i++) {
+        char rel[64];
+        char abs_path[512];
+        char body[512];
+        snprintf(rel, sizeof(rel), "pkg/f%02d.go", i);
+        snprintf(abs_path, sizeof(abs_path), "%s/%s", tmp, rel);
+        snprintf(body, sizeof(body),
+                 "package pkg\n\n"
+                 "func Helper%02d() int { return %d }\n"
+                 "func Caller%02d() int { return Helper%02d() + 1 }\n",
+                 i, i + 100, i, (i + 1) % (TOTAL_FILES - DELETED_FILES));
+        write_temp_file(tmp, rel, body);
+        ASSERT_EQ(pipeline_test_set_mtime(abs_path, 2000000100, 0), 0);
+    }
+    for (int i = TOTAL_FILES - DELETED_FILES; i < TOTAL_FILES; i++) {
+        char abs_path[512];
+        snprintf(abs_path, sizeof(abs_path), "%s/pkg/f%02d.go", tmp, i);
+        ASSERT_EQ(unlink(abs_path), 0);
+    }
+
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_incremental_test_force_legacy_partial_once();
+
+    uint64_t node_scans_0 = atomic_load_explicit(&g_gbuf_delete_node_scans, memory_order_relaxed);
+    uint64_t edge_scans_0 = atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed);
+
+    cbm_pipeline_t *incr = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(incr);
+    ASSERT_EQ(cbm_pipeline_run(incr), 0);
+    ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
+    cbm_pipeline_free(incr);
+    cbm_pipeline_incremental_test_reset_faults();
+
+    uint64_t node_scans =
+        atomic_load_explicit(&g_gbuf_delete_node_scans, memory_order_relaxed) - node_scans_0;
+    uint64_t edge_scans =
+        atomic_load_explicit(&g_gbuf_delete_edge_scans, memory_order_relaxed) - edge_scans_0;
+
+    /* Single pass over loaded nodes and single cascade pass over loaded edges
+     * for all 7 stale files (not 7 * nodes_before / 7 * edges_before). */
+    ASSERT_EQ(node_scans, (uint64_t)nodes_before);
+    ASSERT_EQ(edge_scans, (uint64_t)edges_before);
+
+    /* Functional check: deleted file symbols are gone, modified & untouched remain. */
+    store = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(store);
+    cbm_node_t *found = NULL;
+    int found_count = -1;
+    ASSERT_EQ(cbm_store_find_nodes_by_name(store, project, "Helper11", &found, &found_count),
+              CBM_STORE_OK);
+    ASSERT_EQ(found_count, 0);
+    cbm_store_free_nodes(found, found_count);
+
+    found = NULL;
+    found_count = -1;
+    ASSERT_EQ(cbm_store_find_nodes_by_name(store, project, "Helper00", &found, &found_count),
+              CBM_STORE_OK);
+    ASSERT_EQ(found_count, 1);
+    cbm_store_free_nodes(found, found_count);
+
+    found = NULL;
+    found_count = -1;
+    ASSERT_EQ(cbm_store_find_nodes_by_name(store, project, "Helper06", &found, &found_count),
+              CBM_STORE_OK);
+    ASSERT_EQ(found_count, 1);
+    cbm_store_free_nodes(found, found_count);
+    cbm_store_close(store);
+
+    th_rmtree(tmp);
+    PASS();
+}
+#endif
+
+/* A wrapped Go handler (`api.ready(api.searchLabelNames)`) binds the sibling
+ * method whose qualified name is composed from the outer method's owner and
+ * the member name. That composed name is a name guess, so a method only typed
+ * rules reach (CBM_PROP_TYPED_ONLY, set here through the test seam
+ * cbm_extract_test_mark_typed_only) does not answer it, while an unmarked
+ * sibling of the same shape binds. Sequential and parallel. */
+static const char *const GO_WRAPPED_TYPED_ONLY_MARK[] = {"API.searchLabelNames", NULL};
+
+static int go_wrapped_handler_typed_only_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_wrapped_typed_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/srv\n\ngo 1.22\n");
+    write_temp_file(tmp, "ingress/api.go",
+                    "package ingress\n"
+                    "import (\n"
+                    "    \"net/http\"\n"
+                    "    \"github.com/gin-gonic/gin\"\n"
+                    ")\n"
+                    "type API struct{}\n"
+                    "func (a *API) ready(f http.HandlerFunc) http.HandlerFunc { return f }\n"
+                    "func (a *API) searchLabelNames(w http.ResponseWriter, r *http.Request) {}\n"
+                    "func (a *API) listTargets(w http.ResponseWriter, r *http.Request) {}\n"
+                    "func register(g *gin.RouterGroup, api *API) {\n"
+                    "    g.Get(\"/search/label_names\", api.ready(api.searchLabelNames))\n"
+                    "    g.Get(\"/targets\", api.ready(api.listTargets))\n"
+                    "}\n");
+    for (int i = 0; parallel && i < 52; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "2" : "1", 1);
+    cbm_pipeline_worker_count_test_reset();
+    cbm_extract_test_mark_typed_only(GO_WRAPPED_TYPED_ONLY_MARK);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/go.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_extract_test_mark_typed_only(NULL);
+    int workers = cbm_pipeline_worker_count_test_last();
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+
+    int marked = -1;
+    int unmarked = -1;
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        marked = named_edge_count(s, project, "HANDLES", "searchLabelNames", "/search/label_names");
+        unmarked = named_edge_count(s, project, "HANDLES", "listTargets", "/targets");
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+
+    ASSERT_EQ(rc, 0);
+    if (parallel) {
+        /* The parallel resolver runs only past one worker and the 50-file
+         * floor; a run that stays sequential proves nothing about it. */
+        ASSERT_GT(workers, 1);
+    }
+    ASSERT_EQ(marked, 0);
+    ASSERT_EQ(unmarked, 1);
+    PASS();
+}
+
+TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound) {
+    return go_wrapped_handler_typed_only_case(false);
+}
+
+TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel) {
+    return go_wrapped_handler_typed_only_case(true);
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
@@ -41977,8 +51946,14 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cancel_null);
     RUN_TEST(pipeline_run_null);
     RUN_TEST(pipeline_discovery_limit_returns_exact_violation_without_publishing);
+    RUN_TEST(pipeline_disabled_storage_policy_performs_no_probes);
+    RUN_TEST(pipeline_storage_probe_failure_preserves_old_db_and_cleans_stage);
+    RUN_TEST(pipeline_full_and_incremental_storage_limits_report_identical_failure);
     RUN_TEST(pipeline_late_source_limit_preserves_previous_generation);
     /* Extraction back-pressure */
+    RUN_TEST(pipeline_cross_registry_ignores_unrelated_allocation_size);
+    RUN_TEST(pipeline_cross_collect_refuses_oversized_array_before_reading_defs);
+    RUN_TEST(pipeline_cross_prepare_budget_preserves_serving_generation);
     RUN_TEST(pipeline_backpressure_futile_nap_disengages);
     RUN_TEST(pipeline_over_budget_after_futility_fails_whole_and_preserves_db);
     /* Sequential cross-LSP shared registry (ms-typescript quadratic) */
@@ -41993,6 +51968,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_spill_resolves_namespace_imports_like_memory);
     RUN_TEST(pipeline_structure_nodes);
     RUN_TEST(pipeline_stem_folder_collision_keeps_both_nodes);
+    RUN_TEST(pipeline_script_module_identity);
     RUN_TEST(pipeline_kustomize_entry_beside_same_stem_file);
     RUN_TEST(pipeline_d_dep_info_leaves_no_nodes);
     RUN_TEST(pipeline_committed_counts_match_persisted);
@@ -42002,7 +51978,11 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_unresolved_review_sequential);
     RUN_TEST(pipeline_unresolved_capture_bounds_count_and_json_bytes);
     RUN_TEST(pipeline_unresolved_review_parallel);
+    RUN_TEST(pipeline_ts_imported_class_static_call_sequential);
+    RUN_TEST(pipeline_ts_imported_class_static_call_parallel);
     RUN_TEST(pipeline_unresolved_review_spill);
+    RUN_TEST(pipeline_ts_namespace_qualified_class_sequential);
+    RUN_TEST(pipeline_ts_namespace_qualified_class_parallel);
     RUN_TEST(pipeline_structure_edges);
     RUN_TEST(pipeline_branch_root_structure);
     RUN_TEST(pipeline_project_name_derived);
@@ -42033,6 +52013,30 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_js_route_not_bound_to_python_builtin_sequential);
     RUN_TEST(pipeline_js_route_not_bound_to_python_builtin_parallel);
     RUN_TEST(pipeline_js_route_not_bound_to_python_builtin_incremental);
+    RUN_TEST(pipeline_index_file_binds_own_names_sequential);
+    RUN_TEST(pipeline_index_file_binds_own_names_parallel);
+    RUN_TEST(pipeline_index_file_binds_own_names_incremental);
+    RUN_TEST(pipeline_index_file_keeps_own_names_when_a_sibling_changes);
+    RUN_TEST(pipeline_index_scope_takes_only_own_definitions_sequential);
+    RUN_TEST(pipeline_index_scope_takes_only_own_definitions_parallel);
+    RUN_TEST(pipeline_index_scope_incremental_answers_as_full_build);
+    RUN_TEST(pipeline_index_scope_bare_names_and_own_sources_sequential);
+    RUN_TEST(pipeline_index_scope_bare_names_and_own_sources_parallel);
+    RUN_TEST(pipeline_index_scope_answer_needs_callers_node_sequential);
+    RUN_TEST(pipeline_index_scope_answer_needs_callers_node_parallel);
+    RUN_TEST(pipeline_index_scope_answer_needs_callers_node_incremental);
+    RUN_TEST(pipeline_index_scope_incremental_matches_full_for_every_edit);
+    RUN_TEST(pipeline_index_scope_fastapi_depends_needs_callers_node_sequential);
+    RUN_TEST(pipeline_index_scope_fastapi_depends_needs_callers_node_parallel);
+    RUN_TEST(pipeline_svelte_markup_usage_reaches_own_names_sequential_issue3125);
+    RUN_TEST(pipeline_svelte_markup_usage_reaches_own_names_parallel_issue3125);
+    RUN_TEST(pipeline_vb6_refs_and_calls_sequential);
+    RUN_TEST(pipeline_vb6_refs_and_calls_parallel);
+    RUN_TEST(pipeline_vb6_own_class_and_nearest_sequential);
+    RUN_TEST(pipeline_vb6_own_class_and_nearest_parallel);
+    RUN_TEST(pipeline_vb6_builtins_locals_and_with_sequential);
+    RUN_TEST(pipeline_vb6_builtins_locals_and_with_parallel);
+    RUN_TEST(pipeline_vb6_builtin_refusal_survives_incremental);
     RUN_TEST(pipeline_sequential_lsp_lookup_work_grows_linearly);
     RUN_TEST(pipeline_jvm_tail_lookup_work_grows_linearly);
     RUN_TEST(pipeline_needs_engine_lookup_work_grows_linearly);
@@ -42072,8 +52076,10 @@ SUITE(pipeline_d) {
 #endif
     RUN_TEST(pipeline_tsjs_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916);
+    RUN_TEST(pipeline_http_client_import_skips_a_typed_only_variable);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
     RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
+    RUN_TEST(pipeline_ts_crossfile_getter_chain_and_method_negative);
     RUN_TEST(pipeline_ts_renamed_import_call_issue2297);
     RUN_TEST(pipeline_ts_param_property_injection_issue514);
     RUN_TEST(pipeline_python_receiver_suppresses_weak_method_edge);
@@ -42083,18 +52089,87 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_html_embedded_member_call_stays_unbound);
     RUN_TEST(pipeline_go_method_caller_keeps_lsp_join);
     RUN_TEST(pipeline_go_receiver_suppresses_weak_method_edge);
+    RUN_TEST(pipeline_fsharp_dotnet_member_guess_refused);
+    RUN_TEST(pipeline_fsharp_dotnet_member_guess_refused_parallel);
     RUN_TEST(pipeline_go_receiver_parallel_suppresses_weak_method_edge);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed_parallel);
     RUN_TEST(pipeline_go_parallel_field_hint_requires_owner_segment);
+    RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner);
+    RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member);
+    RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel);
+    RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner);
+    RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner_parallel);
+    RUN_TEST(pipeline_vb_external_receiver_refuses_weak_pick);
+    RUN_TEST(pipeline_vb_external_receiver_refuses_weak_pick_parallel);
+    RUN_TEST(pipeline_vb_typed_root_deep_chain_is_external);
+    RUN_TEST(pipeline_vb_typed_root_deep_chain_is_external_parallel);
+    RUN_TEST(pipeline_vb_typed_param_deep_chain_is_external);
+    RUN_TEST(pipeline_vb_typed_param_deep_chain_is_external_parallel);
+    RUN_TEST(pipeline_vb_chain_binds_member_type);
+    RUN_TEST(pipeline_vb_chain_binds_member_type_parallel);
+    RUN_TEST(pipeline_vb_class_root_chain_binds);
+    RUN_TEST(pipeline_vb_class_root_chain_binds_parallel);
+    RUN_TEST(pipeline_vb_extension_binds);
+    RUN_TEST(pipeline_vb_extension_binds_parallel);
+    RUN_TEST(pipeline_vb_module_global_binds);
+    RUN_TEST(pipeline_vb_module_global_binds_parallel);
+    RUN_TEST(pipeline_vb_bare_type_binds_no_extension);
+    RUN_TEST(pipeline_vb_bare_type_binds_no_extension_parallel);
+    RUN_TEST(pipeline_vb_unknown_instance_binds_no_extension);
+    RUN_TEST(pipeline_vb_unknown_instance_binds_no_extension_parallel);
+    RUN_TEST(pipeline_vb_extension_unreadable_hierarchy_binds);
+    RUN_TEST(pipeline_vb_extension_unreadable_hierarchy_binds_parallel);
+    RUN_TEST(pipeline_vb_extension_relaxation_bounds);
+    RUN_TEST(pipeline_vb_extension_relaxation_bounds_parallel);
+    RUN_TEST(pipeline_vb_escaped_calls_bind);
+    RUN_TEST(pipeline_vb_escaped_calls_bind_parallel);
+    RUN_TEST(pipeline_vb_module_global_conflict_refuses);
+    RUN_TEST(pipeline_vb_module_global_conflict_refuses_parallel);
+    RUN_TEST(pipeline_vb_module_global_private_refuses);
+    RUN_TEST(pipeline_vb_module_global_private_refuses_parallel);
+    RUN_TEST(pipeline_vb_untyped_local_shadows_module_global);
+    RUN_TEST(pipeline_vb_untyped_local_shadows_module_global_parallel);
+    RUN_TEST(pipeline_vb_inferred_local_reads);
+    RUN_TEST(pipeline_vb_inferred_local_reads_parallel);
+    RUN_TEST(pipeline_vb_vb6_class_not_a_vbnet_target);
+    RUN_TEST(pipeline_vb_vb6_class_not_a_vbnet_target_parallel);
+    RUN_TEST(pipeline_vb_java_class_not_a_vbnet_target);
+    RUN_TEST(pipeline_vb_java_class_not_a_vbnet_target_parallel);
+    RUN_TEST(pipeline_vb_escaped_enum_binds);
+    RUN_TEST(pipeline_vb_escaped_enum_binds_parallel);
+    RUN_TEST(pipeline_vb_type_change_declines_repair);
+    RUN_TEST(pipeline_vb_external_chain_binds_no_extension);
+    RUN_TEST(pipeline_vb_external_chain_binds_no_extension_parallel);
+    RUN_TEST(pipeline_vb_extension_param_mismatch_refused);
+    RUN_TEST(pipeline_vb_extension_param_mismatch_refused_parallel);
+    RUN_TEST(pipeline_vb_typed_receiver_field_read);
+    RUN_TEST(pipeline_vb_typed_receiver_field_read_parallel);
+    RUN_TEST(pipeline_vb_inherits_cycle_fails_open);
+    RUN_TEST(pipeline_vb_inherits_cycle_fails_open_parallel);
+    RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel);
+    RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess);
+    RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel);
+    RUN_TEST(pipeline_vb_type_root_refuses_name_guess);
+    RUN_TEST(pipeline_vb_type_root_refuses_name_guess_parallel);
+    RUN_TEST(pipeline_vb_member_access_never_binds_field_by_name);
+    RUN_TEST(pipeline_vb_member_access_never_binds_field_by_name_parallel);
+    RUN_TEST(pipeline_vb_member_access_deep_inherits_chain);
+    RUN_TEST(pipeline_vb_member_access_deep_inherits_chain_parallel);
+    RUN_TEST(pipeline_vb_member_access_truncated_closure_fails_open);
+    RUN_TEST(pipeline_vb_member_access_truncated_closure_fails_open_parallel);
     RUN_TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment);
     RUN_TEST(pipeline_go_multi_init_nodes_survive);
     RUN_TEST(pipeline_go_init_lsp_edges_per_file);
     RUN_TEST(pipeline_go_init_lsp_edges_per_file_parallel);
     RUN_TEST(pipeline_go_bare_init_binds_nothing);
     RUN_TEST(pipeline_go_bare_init_binds_nothing_parallel);
+    RUN_TEST(pipeline_go_non_test_never_calls_test);
+    RUN_TEST(pipeline_go_non_test_never_calls_test_parallel);
     RUN_TEST(pipeline_go_crossfile_type_alias_method);
     RUN_TEST(pipeline_go_crossfile_type_alias_method_parallel);
+    RUN_TEST(pipeline_go_local_shadows_import);
+    RUN_TEST(pipeline_go_local_shadows_import_parallel);
     RUN_TEST(pipeline_go_rw_usage_never_cross_into_c);
     RUN_TEST(pipeline_go_rw_usage_never_cross_into_c_parallel);
     RUN_TEST(pipeline_rust_call_never_binds_another_language);
@@ -42113,9 +52188,6 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_reexport_of_two_candidates_is_no_import_target_parallel);
     RUN_TEST(pipeline_rust_use_never_targets_a_method);
     RUN_TEST(pipeline_rust_use_never_targets_a_method_parallel);
-    RUN_TEST(pipeline_rust_skip_field_type_hint_issue3006);
-    RUN_TEST(pipeline_rust_skip_field_type_hint_parallel_issue3006);
-    RUN_TEST(pipeline_rust_skip_field_type_hint_parity_issue3006);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field_parallel);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);
@@ -42156,6 +52228,11 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_arg_url_rejects_document_file_paths);
     RUN_TEST(pipeline_native_fetch_classified_as_http_calls);
     RUN_TEST(pipeline_native_fetch_template_base_url_makes_route);
+    RUN_TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883);
+    RUN_TEST(pipeline_go_factory_handler_handles_edge_issue2883);
+    RUN_TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883);
+    RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound);
+    RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel);
 }
 
 /* The pipeline suite runs as two suites so each fits the parallel runner's
@@ -42196,6 +52273,9 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_go_servemux_method_patterns_issue2537);
     RUN_TEST(pipeline_native_fetch_parallel_classified_as_http_calls);
     RUN_TEST(pipeline_local_fetch_shadow_not_classified_as_http);
+    RUN_TEST(pipeline_js_fetch_axios_options_method_issue1611);
+    RUN_TEST(pipeline_js_fetch_axios_options_method_parallel_issue1611);
+    RUN_TEST(pipeline_local_fetch_with_options_method_resolves_locally_issue1611);
     RUN_TEST(pipeline_typed_http_call_has_no_arg_url_twin);
     RUN_TEST(pipeline_typed_http_call_has_no_arg_url_twin_sequential);
     RUN_TEST(pipeline_angular_http_client_typed_parallel);
@@ -42222,6 +52302,9 @@ SUITE(pipeline_b) {
     /* Test detection */
     RUN_TEST(testdetect_is_test_file);
     RUN_TEST(testdetect_is_test_function);
+    RUN_TEST(testdetect_jvm_is_test_path_issue1556);
+    RUN_TEST(pipeline_jvm_tests_file_edges_sequential_issue1556);
+    RUN_TEST(pipeline_jvm_tests_file_edges_parallel_issue1556);
     /* Implements pass (graph buffer based) */
     RUN_TEST(implements_creates_override);
     RUN_TEST(implements_no_match);
@@ -42232,6 +52315,15 @@ SUITE(pipeline_b) {
     RUN_TEST(python_crossfile_typed_field_calls_issue1277_parallel);
     RUN_TEST(python_type_checking_typed_field_issue1277);
     RUN_TEST(python_type_checking_typed_field_issue1277_parallel);
+    RUN_TEST(python_function_local_import_issue2285);
+    RUN_TEST(python_function_local_import_issue2285_parallel);
+    RUN_TEST(python_def_import_name_fallback_issue2285);
+    RUN_TEST(python_def_import_name_fallback_issue2285_parallel);
+    RUN_TEST(python_def_import_reexport_issue2285);
+    RUN_TEST(python_def_import_reexport_issue2285_parallel);
+    RUN_TEST(python_def_dotted_import_issue2285);
+    RUN_TEST(python_def_dotted_import_issue2285_parallel);
+    RUN_TEST(python_def_import_nested_base_driver_parity_issue2285);
     RUN_TEST(python_dotted_base_inheritance);
     RUN_TEST(python_dotted_base_inheritance_parallel);
     RUN_TEST(pipeline_python_package_reexports_resolve_by_lsp);
@@ -42269,6 +52361,10 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_java_record_accessors_generated_qn_only_after_incremental);
     RUN_TEST(pipeline_python_local_def_shadows_module_def_issue1548);
     RUN_TEST(pipeline_python_local_def_shadows_module_def_parallel_issue1548);
+    RUN_TEST(pipeline_ocaml_bare_call_binds_enclosing_module);
+    RUN_TEST(pipeline_ocaml_bare_call_binds_enclosing_module_parallel);
+    RUN_TEST(pipeline_ocaml_module_path_call_same_on_both_routes);
+    RUN_TEST(pipeline_fsharp_qualified_call_same_on_both_routes);
     RUN_TEST(pipeline_python_super_follows_c3_mro);
     RUN_TEST(pipeline_python_super_follows_c3_mro_parallel);
     RUN_TEST(pipeline_python_base_reads_binding_at_class_statement);
@@ -42298,6 +52394,7 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_python_class_under_base_without_order_answers_nothing_parallel);
     RUN_TEST(pipeline_python_annotated_fields_base_work_is_linear);
     RUN_TEST(pipeline_python_old_codec_surface_not_reused);
+    RUN_TEST(incremental_repair_restores_no_edge_between_repaired_chunks);
     RUN_TEST(pipeline_python_base_import_not_in_index);
     RUN_TEST(pipeline_python_base_import_not_in_index_parallel);
     RUN_TEST(pipeline_python_base_rebound_in_try_is_a_stated_limit);
@@ -42331,6 +52428,11 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_kotlin_project);
     RUN_TEST(pipeline_lua_anonymous_functions);
     RUN_TEST(pipeline_csharp_modern);
+    RUN_TEST(pipeline_csharp_generic_arity_types_are_distinct);
+    RUN_TEST(pipeline_csharp_generic_arity_nested_types_agree);
+    RUN_TEST(pipeline_csharp_generic_base_never_binds_plain_project_type);
+    RUN_TEST(pipeline_csharp_generic_arity_per_path_segment);
+    RUN_TEST(pipeline_csharp_calls_through_generic_base_bind);
     RUN_TEST(pipeline_base_with_constructor_inherits_sequential_issue2874);
     RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
     RUN_TEST(pipeline_rust_past_cap_import_root_sequential_issue2924);
@@ -42442,6 +52544,19 @@ SUITE(pipeline_c) {
     RUN_TEST(registry_receiver_chain_keyword_list_gated_to_csharp_issue2121);
     RUN_TEST(registry_receiver_chain_csharp_dynamic_variable_still_binds_issue2121);
     RUN_TEST(registry_receiver_chain_ignores_bare_name_issue1893);
+    RUN_TEST(registry_receiver_chain_refuses_cpp_scope_missing_from_ancestry);
+    RUN_TEST(registry_receiver_chain_keeps_cpp_scope_found_in_ancestry);
+    RUN_TEST(registry_receiver_chain_keeps_keyword_scope_roots_outside_c_family);
+    RUN_TEST(registry_receiver_chain_judges_a_scope_only_as_a_namespace_with_a_scoped_candidate);
+    RUN_TEST(pipeline_cpp_macro_hidden_namespace_call_keeps_its_edge);
+    RUN_TEST(registry_receiver_chain_admits_std_inline_namespaces_and_namespaced_objects);
+    RUN_TEST(registry_cpp_same_file_single_candidate_keeps_a_scope_its_name_lost);
+    RUN_TEST(registry_cpp_same_file_trust_needs_one_candidate_in_the_callers_own_file);
+    RUN_TEST(pipeline_cpp_same_file_trust_keeps_the_edge_on_both_routes);
+    RUN_TEST(pipeline_cpp_std_inline_namespace_and_namespaced_object_calls_keep_their_edges);
+    RUN_TEST(registry_receiver_chain_keeps_cpp_member_chains_and_template_parameters);
+    RUN_TEST(registry_receiver_chain_checks_std_scope_on_every_path);
+    RUN_TEST(registry_receiver_chain_std_scope_binds_only_matching_specializations);
     RUN_TEST(registry_fuzzy_confidence_single);
     RUN_TEST(registry_fuzzy_confidence_distance);
     RUN_TEST(registry_negative_import_rejects);
@@ -42459,6 +52574,37 @@ SUITE(pipeline_c) {
     /* Incremental reindex */
     /* FastAPI Depends edge tracking (PR #66 port) */
     RUN_TEST(pipeline_fastapi_depends_edges);
+    RUN_TEST(incremental_fastapi_depends_router_body_edit);
+    RUN_TEST(incremental_fastapi_depends_dependency_body_edit);
+    RUN_TEST(incremental_fastapi_depends_router_and_dependency_edited);
+    RUN_TEST(incremental_fastapi_depends_removed);
+    RUN_TEST(incremental_fastapi_depends_dependency_signature_change);
+    RUN_TEST(incremental_fastapi_depends_dependency_renamed_endpoint_unchanged);
+    RUN_TEST(incremental_fastapi_depends_dependency_moved_endpoint_unchanged);
+    RUN_TEST(incremental_routes_full_build_sequential);
+    RUN_TEST(incremental_routes_full_build_parallel);
+    RUN_TEST(incremental_routes_unrelated_ts_edit);
+    RUN_TEST(incremental_routes_unrelated_proto_edit);
+    RUN_TEST(incremental_routes_sveltekit_route_body_edit);
+    RUN_TEST(incremental_routes_grpc_proto_comment_edit);
+    RUN_TEST(incremental_routes_sveltekit_route_body_edit_legacy);
+    RUN_TEST(incremental_routes_grpc_proto_comment_edit_legacy);
+    RUN_TEST(incremental_routes_shared_grpc_route_owner_edit);
+    RUN_TEST(incremental_routes_shared_grpc_route_other_edit);
+    RUN_TEST(incremental_routes_sveltekit_handler_added);
+    RUN_TEST(incremental_routes_grpc_rpc_added);
+    RUN_TEST(incremental_routes_sveltekit_route_deleted);
+    RUN_TEST(incremental_routes_unrelated_file_deleted_only);
+    RUN_TEST(incremental_routes_slot_without_files_makes_no_route);
+    RUN_TEST(incremental_routes_grpc_proto_deleted);
+    RUN_TEST(incremental_data_flows_handler_body_edit);
+    RUN_TEST(incremental_data_flows_caller_body_edit);
+    RUN_TEST(incremental_data_flows_caller_url_changed);
+    RUN_TEST(incremental_data_flows_unrelated_edit);
+    RUN_TEST(incremental_data_flows_sveltekit_handler_edit);
+    RUN_TEST(incremental_data_flows_sveltekit_caller_edit);
+    RUN_TEST(incremental_data_flows_handler_body_edit_legacy);
+    RUN_TEST(incremental_data_flows_scoped_contract);
     /* Incremental */
     RUN_TEST(incremental_full_then_noop);
     RUN_TEST(incremental_detects_changed_file);
@@ -42561,8 +52707,11 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_cpp_static_factory_unique_ptr_receiver_issue1153);
     RUN_TEST(pipeline_cpp_static_factory_shared_ptr_receiver_issue1153);
     RUN_TEST(pipeline_cpp_unresolvable_receiver_stays_unbound_issue1153);
+    RUN_TEST(pipeline_cpp_constructor_arguments_same_on_both_routes);
+    RUN_TEST(pipeline_cpp_constructed_from_variable_issue3477);
     RUN_TEST(pipeline_cpp_gtest_body_calls_start_at_test_node);
     RUN_TEST(pipeline_cpp_gtest_caller_incremental_matches_full);
+    RUN_TEST(pipeline_cpp_auto_from_member_template_is_typed_across_files);
     RUN_TEST(pipeline_cpp_gtest_preprocessed_view_one_source);
     RUN_TEST(pipeline_cpp_gtest_view_guard_local_class_method);
     RUN_TEST(pipeline_cpp_gtest_view_guard_helper_on_test_line);
@@ -42570,6 +52719,19 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_calls_args_overlong_argument_stops_cleanly);
     /* The base-binding front against a full index, on its own inputs. */
     RUN_TEST(pipeline_python_base_front_never_disagrees);
+    RUN_TEST(registry_cpp_member_call_never_binds_a_free_function);
+    RUN_TEST(registry_cpp_type_name_call_never_binds_a_conversion_operator);
+    RUN_TEST(pipeline_cpp_member_call_through_value_or_pointer_never_binds_a_free_function);
+    RUN_TEST(pipeline_cpp_system_include_never_targets_a_project_symbol);
+    RUN_TEST(pipeline_cpp_field_call_binds_only_from_its_own_class);
+    RUN_TEST(pipeline_c_include_targets_the_named_file_whatever_its_extension);
+    RUN_TEST(pipeline_cpp_call_through_optional_pointer_reaches_the_out_of_line_method);
+    RUN_TEST(pipeline_cpp_signature_type_resolves_to_the_class_of_its_own_module);
+    RUN_TEST(pipeline_cpp_header_class_with_out_of_line_methods_dispatches_as_one_type);
+    RUN_TEST(pipeline_cpp_call_through_qualified_base_in_another_file_seq);
+    RUN_TEST(pipeline_cpp_call_through_qualified_base_in_another_file_par);
+    RUN_TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_seq);
+    RUN_TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_par);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the
@@ -42578,6 +52740,7 @@ SUITE(pipeline_c) {
 SUITE(pipeline_semantic_manifest_repro) {
     RUN_TEST(pipeline_java_nested_interface_import);
     RUN_TEST(pipeline_java_on_demand_imports_semantic_upgrade);
+    RUN_TEST(pipeline_kotlin_declared_types_semantic_upgrade);
     RUN_TEST(incremental_downgrade_preserves_scope_and_artifact_across_change_noop_delete);
     RUN_TEST(pipeline_incremental_repoints_call_reference_without_stale_edge);
     RUN_TEST(pipeline_staged_publish_commits_below_full_sync_issue1419);
@@ -42668,6 +52831,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_closure_repair_added_name_declines_to_full);
     RUN_TEST(pipeline_closure_repair_new_file_declines_to_full);
     RUN_TEST(incremental_stem_mark_deletion_rebuilds);
+    RUN_TEST(incremental_script_module_survivors);
     RUN_TEST(incremental_env_join_repair_keeps_unchanged_pairs);
     RUN_TEST(pipeline_closure_repair_budget_declines_to_full);
     RUN_TEST(pipeline_incremental_tsconfig_alias_change_matches_fresh_full);
@@ -42721,5 +52885,6 @@ SUITE(pipeline_semantic_manifest_repro_b) {
 #endif
     RUN_TEST(pipeline_full_reindex_quarantines_corrupt_destination_without_overwrite);
     RUN_TEST(pipeline_full_reindex_replaces_legacy_schema_without_quarantine);
+    RUN_TEST(pipeline_incremental_legacy_purge_single_pass_issue1172);
 #endif
 }

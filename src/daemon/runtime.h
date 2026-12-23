@@ -55,6 +55,10 @@
 #define CBM_DAEMON_CONTROL_REQUEST_SIZE 65U
 #define CBM_DAEMON_CONTROL_CLIENT_CAP 8U
 #define CBM_DAEMON_STATUS_RESPONSE_SIZE 121U
+#define CBM_DAEMON_STATUS_CACHE_PATH_SIZE 4096U
+/* Separate operation: the frozen STATUS response remains exactly 121 bytes. */
+#define CBM_DAEMON_STATUS_DETAILS_RESPONSE_SIZE \
+    (CBM_DAEMON_STATUS_RESPONSE_SIZE + CBM_DAEMON_STATUS_CACHE_PATH_SIZE)
 #define CBM_DAEMON_STOP_RESPONSE_SIZE 40U
 #define CBM_DAEMON_RUNTIME_PROJECT_KEY_MAX 4096U
 #define CBM_DAEMON_RUNTIME_APPLICATION_PAYLOAD_MAX (CBM_DAEMON_MAX_FRAME_SIZE - 16U)
@@ -94,6 +98,12 @@ typedef enum {
      * admitted on the claim. A daemon that predates this op closes the
      * connection without an answer. */
     CBM_DAEMON_RUNTIME_OP_HELLO_UNPROVEN = 12,
+    /* Empty response frame sent when an idle session is evicted. Requests
+     * received after selection are not dispatched on that session. */
+    CBM_DAEMON_RUNTIME_OP_EVICTED = 13,
+    /* Authenticated read-only STATUS plus a NUL-terminated canonical cache
+     * path in a fixed 4096-byte suffix. Empty means unavailable. */
+    CBM_DAEMON_RUNTIME_OP_STATUS_DETAILS = 14,
 } cbm_daemon_runtime_operation_t;
 
 typedef enum {
@@ -130,6 +140,8 @@ typedef enum {
     CBM_DAEMON_RUNTIME_APPLICATION_REJECTED = 4,
     CBM_DAEMON_RUNTIME_APPLICATION_HANDLER_ERROR = 5,
     CBM_DAEMON_RUNTIME_APPLICATION_CANCELLED = 6,
+    /* The session was evicted before the daemon dispatched this request. */
+    CBM_DAEMON_RUNTIME_APPLICATION_EVICTED = 7,
 } cbm_daemon_runtime_application_status_t;
 
 typedef uint64_t cbm_daemon_runtime_application_token_t;
@@ -187,11 +199,14 @@ typedef struct {
 typedef struct {
     const cbm_daemon_ipc_endpoint_t *endpoint;
     cbm_daemon_build_identity_t identity;
+    /* Optional canonical path, copied at startup; never persisted in logs. */
+    const char *cache_directory;
     const char *conflict_log_path;
     size_t conflict_log_cap_bytes;
-    /* Hard cap on accepted connection threads, including sockets that have not
-     * completed HELLO. request_timeout_ms bounds every unauthenticated slot
-     * and therefore must be finite, not CBM_DAEMON_IPC_WAIT_FOREVER. */
+    /* Maximum connections in the ordinary client pool, including connections
+     * that have not completed HELLO. reserve_control_connection adds one slot
+     * for daemon control requests. request_timeout_ms bounds unauthenticated
+     * slots and must be finite. */
     uint32_t max_clients;
     uint64_t lease_timeout_ms;
     uint32_t request_timeout_ms;
@@ -206,6 +221,10 @@ typedef struct {
      * last committed client disconnects; only the stop/drain ops or an
      * explicit process kill end it. */
     bool permanent;
+    /* Allow one extra connection to handle control requests at capacity. */
+    bool reserve_control_connection;
+    /* Use that extra connection to admit a client after evicting an idle one. */
+    bool evict_idle_on_capacity;
 } cbm_daemon_runtime_service_config_t;
 
 typedef enum {
@@ -289,6 +308,11 @@ typedef struct {
 } cbm_daemon_runtime_status_t;
 
 typedef struct {
+    cbm_daemon_runtime_status_t status;
+    char cache_directory[CBM_DAEMON_STATUS_CACHE_PATH_SIZE];
+} cbm_daemon_runtime_status_details_t;
+
+typedef struct {
     bool accepted; /* stopping was initiated */
     bool busy;     /* refused: committed clients hold the daemon */
     uint16_t committed_clients;
@@ -302,6 +326,13 @@ bool cbm_daemon_runtime_request_status(const cbm_daemon_ipc_endpoint_t *endpoint
                                        const cbm_daemon_build_identity_t *identity,
                                        uint32_t timeout_ms,
                                        cbm_daemon_runtime_status_t *status_out);
+
+/* Prefer STATUS_DETAILS, then fall back to legacy STATUS within one timeout.
+ * A successful legacy reply leaves cache_directory empty. */
+bool cbm_daemon_runtime_request_status_details(const cbm_daemon_ipc_endpoint_t *endpoint,
+                                               const cbm_daemon_build_identity_t *identity,
+                                               uint32_t timeout_ms,
+                                               cbm_daemon_runtime_status_details_t *details_out);
 
 /* One-shot authenticated stop request. Refuses while committed clients exist
  * (result_out lists their pids); otherwise begins the stopping sequence, for
@@ -347,8 +378,8 @@ size_t cbm_daemon_runtime_service_active_clients(cbm_daemon_runtime_service_t *s
  * Use for "has any client ever connected" decisions — the live count above
  * can read zero between two short-lived sessions. */
 uint64_t cbm_daemon_runtime_service_clients_admitted_total(cbm_daemon_runtime_service_t *service);
-/* Includes accepted connections still waiting for HELLO. Never exceeds the
- * configured max_clients; over-cap peers receive REJECTED before close. */
+/* Includes connections still waiting for their first frame and the optional
+ * control connection (in addition to max_clients). */
 size_t cbm_daemon_runtime_service_active_connections(cbm_daemon_runtime_service_t *service);
 
 /* Re-evaluate an ephemeral generation that is lingering after its last committed
@@ -357,11 +388,11 @@ size_t cbm_daemon_runtime_service_active_connections(cbm_daemon_runtime_service_
  * an unbounded idle hang. The host lifetime loop calls this every tick; it is a
  * no-op unless a last-committed-client linger is armed. */
 void cbm_daemon_runtime_service_reconcile_lifetime(cbm_daemon_runtime_service_t *service);
-/* #2178 heartbeat over the listener's runtime artifacts, plus the participant
- * guard the service owns when it started itself; see
- * cbm_daemon_ipc_listener_touch for the 1/0/-1 result. Call only from the
- * thread that stops and frees the service, which is the only thread that
- * closes the listener. */
+/* #2178/#3188 heartbeat over the listener's runtime artifacts, including the
+ * published rendezvous socket, plus the participant guard the service owns
+ * when it started itself; see cbm_daemon_ipc_listener_touch for the 1/0/-1
+ * result. Call only from the thread that stops and frees the service, which
+ * is the only thread that closes the listener. */
 int cbm_daemon_runtime_service_touch_listener(cbm_daemon_runtime_service_t *service);
 size_t cbm_daemon_runtime_service_job_subscribers(cbm_daemon_runtime_service_t *service,
                                                   const char *project_key);
@@ -411,6 +442,11 @@ cbm_daemon_runtime_client_t *cbm_daemon_runtime_client_connect_unproven(
 
 cbm_daemon_client_id_t cbm_daemon_runtime_client_id(const cbm_daemon_runtime_client_t *client);
 uint64_t cbm_daemon_runtime_client_process_id(const cbm_daemon_runtime_client_t *client);
+
+/* Poll an idle client connection for its eviction notice without sending a
+ * request. A valid notice marks the client unusable. The caller remains
+ * responsible for closing the client. */
+bool cbm_daemon_runtime_client_poll_evicted(cbm_daemon_runtime_client_t *client);
 
 cbm_daemon_subscription_result_t cbm_daemon_runtime_client_job_subscribe(
     cbm_daemon_runtime_client_t *client, const char *project_key,
@@ -483,6 +519,10 @@ void cbm_daemon_runtime_force_peer_image_mismatch_for_testing(bool force);
  * HELLO path has computed in this process. */
 void cbm_daemon_runtime_force_peer_image_distinct_copy_for_testing(bool force);
 uint64_t cbm_daemon_runtime_peer_image_hashes_for_testing(void);
+/* Fail the post-hash identity re-check of every fingerprinting image
+ * acquisition after its digest was computed (the in-process peer's re-check
+ * otherwise always holds). */
+void cbm_daemon_runtime_fail_image_recheck_after_hash_for_testing(bool fail);
 /* #2683 test seam: shape the answer to HELLO_UNPROVEN only, so the daemon's
  * own control and readiness HELLOs stay real. UNVERIFIABLE drives the hook's
  * PROOF_REQUIRED fallback, MISMATCH a rejected image, and SLOW a proof that
@@ -511,6 +551,9 @@ void cbm_daemon_runtime_set_containment_hook_for_testing(
  * in test time. UINT32_MAX restores the production constant; any other value
  * (0 = expire immediately) overrides. Process-global; reset it after use. */
 void cbm_daemon_runtime_service_set_ephemeral_linger_timeout_for_testing(uint32_t timeout_ms);
+/* Set the worker's final-response drain deadline to zero. Process-global;
+ * reset it after use. Parked eviction notices outlive this deadline. */
+void cbm_daemon_runtime_skip_worker_drain_for_testing(bool skip);
 /* Connection-cap seams (flaky-ledger item 12). While held, the two bounded
  * waits on a peer in the connection-cap path end only on that peer: a
  * connection that has not sent its first frame keeps its worker slot until it
@@ -519,16 +562,15 @@ void cbm_daemon_runtime_service_set_ephemeral_linger_timeout_for_testing(uint32_
  * closes instead of 250 ms. A "slow hello" becomes a state the test releases,
  * not a window it races. Process-global; reset it after use. */
 void cbm_daemon_runtime_hold_peer_waits_for_testing(bool hold);
-/* The four points that order a HELLO against an inline accept-loop rejection.
- * The hook runs on the client thread for the CLIENT_* points and on the accept
- * thread for the DAEMON_* points (never under the service mutex), so a test can
- * pin either order: daemon answers after the HELLO is on the wire, or the
- * daemon has answered and closed before the HELLO is sent. NULL removes it. */
+/* The hook runs on the client thread, the accept thread for inline rejection,
+ * or the overflow worker before interrupting a victim. None of these points
+ * hold the service mutex. NULL removes the hook. */
 typedef enum {
     CBM_DAEMON_RUNTIME_HELLO_POINT_CLIENT_CONNECTED = 0, /* transport up, HELLO not sent */
     CBM_DAEMON_RUNTIME_HELLO_POINT_CLIENT_SENT,          /* HELLO send attempted */
     CBM_DAEMON_RUNTIME_HELLO_POINT_DAEMON_REJECTING,     /* inline rejection not yet written */
     CBM_DAEMON_RUNTIME_HELLO_POINT_DAEMON_REJECTED,      /* inline rejection written + closed */
+    CBM_DAEMON_RUNTIME_HELLO_POINT_DAEMON_EVICTING,      /* victim selected, read not interrupted */
 } cbm_daemon_runtime_hello_point_t;
 typedef void (*cbm_daemon_runtime_hello_hook_t)(cbm_daemon_runtime_hello_point_t point);
 void cbm_daemon_runtime_set_hello_hook_for_testing(cbm_daemon_runtime_hello_hook_t hook);

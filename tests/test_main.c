@@ -12,6 +12,7 @@ int tf_deselected_count = 0;
 #include "test_framework.h"
 #include "test_helpers.h"
 #include "test_image_probe.h"
+#include "crash_dump_mode.h"           /* which runner process WER may see crash */
 #include "foundation/compat.h"         /* cbm_setenv — #845 supervisor kill switch */
 #include "foundation/compat_fs.h"      /* cbm_fopen — worker response file */
 #include "foundation/constants.h"      /* CBM_SZ_4K — forced stderr buffer */
@@ -403,7 +404,7 @@ static int tf_maybe_run_index_worker(int argc, char **argv) {
     free(worker_repo_path);
     cbm_index_set_worker_role_options(true, invocation.response_out, invocation.single_thread,
                                       invocation.marker_file, invocation.quarantine_file,
-                                      invocation.memory_budget_bytes);
+                                      invocation.memory_budget_bytes, invocation.stage_token);
     cbm_index_set_worker_publish_fence(invocation.publish_fence_file);
     cbm_mem_init_with_cap(0.5, invocation.memory_budget_bytes);
     cbm_log_init_for_process(false, true);
@@ -1614,6 +1615,8 @@ extern void suite_java_type_scope(void);
 extern void suite_java_type_scope_b(void);
 extern void suite_kotlin_lsp(void);
 extern void suite_kotlin_typed_calls(void);
+extern void suite_kotlin_type_scope(void);
+extern void suite_kotlin_growth(void);
 extern void suite_rust_lsp(void);
 extern void suite_store_arch(void);
 extern void suite_architecture_projection(void);
@@ -2071,6 +2074,25 @@ static int tf_role_userns_secure_probe(int argc, char **argv) {
     return -1;
 }
 
+static int tf_role_macos_seatbelt_secure_probe(int argc, char **argv) {
+#if defined(__APPLE__) && defined(CBM_ENABLE_TEST_SEAMS)
+    if (argc == 4) {
+        int probe_fd = open(argv[2], O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (probe_fd >= 0) {
+            (void)close(probe_fd);
+            _exit(3);
+        }
+        if (errno != EPERM) {
+            _exit(3);
+        }
+        _exit(cbm_daemon_ipc_private_directory_secure(argv[3]) ? 0 : 1);
+    }
+#endif
+    (void)argc;
+    (void)argv;
+    return -1;
+}
+
 /* The runner's subprocess roles: a test spawns this binary with argv[1] = the
  * literal, and main hands over to the handler at the entry's phase. A handler
  * returns the process's exit code, or -1 to let main continue.
@@ -2112,6 +2134,7 @@ static const tf_role_t tf_roles[] = {
     TF_ROLE(TF_PHASE_INSTALL, "--version", tf_role_version),
     TF_ROLE(TF_PHASE_INSTALL, "--build-config", tf_role_build_config),
     TF_ROLE(TF_PHASE_SEAMED, "--userns-secure-probe", tf_role_userns_secure_probe),
+    TF_ROLE(TF_PHASE_SEAMED, "--macos-seatbelt-secure-probe", tf_role_macos_seatbelt_secure_probe),
     TF_ROLE(TF_PHASE_SEAMED, "__cbm_mcp_idxfailclosed_probe", tf_maybe_run_mcp_idxfailclosed_probe),
     TF_ROLE(TF_PHASE_SEAMED, "__cbm_runtime_image_holder", tf_role_image_probe),
     TF_ROLE(TF_PHASE_PROBE, "__cbm_runtime_serve", tf_role_image_probe),
@@ -2206,6 +2229,10 @@ static void tf_msan_mi_output(const char *msg, void *arg) {
 #endif
 
 int main(int argc, char **argv) {
+    /* First thing in every runner process, re-executed children included: a
+     * child that crashes on purpose must not wait on Windows Error Reporting
+     * (crash_dump_mode.h). Only the suite process may clear this, below. */
+    cbm_crash_dump_mode_default();
 #ifdef TF_MSAN_MIMALLOC_OUTPUT
     mi_register_output(tf_msan_mi_output, NULL);
     tf_msan_mi_output_live = true;
@@ -2281,6 +2308,10 @@ int main(int argc, char **argv) {
     if (role_rc >= 0) {
         return role_rc;
     }
+    /* Every role has returned above: this process runs suites. On the CI job
+     * that keeps crash dumps (CBM_CRASH_DUMP_DIR set), let Windows Error
+     * Reporting see its own crash, and only its own (crash_dump_mode.h). */
+    cbm_crash_dump_mode_suite();
 
     /* #845 belt-and-suspenders: this binary EMBEDS cbm_mcp_handle_tool. The
      * supervisor gate already ignores unmarked hosts, but pin the kill switch
@@ -2501,6 +2532,8 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(py_lsp);
     RUN_SELECTED_SUITE(kotlin_lsp);
     RUN_SELECTED_SUITE(kotlin_typed_calls);
+    RUN_SELECTED_SUITE(kotlin_type_scope);
+    RUN_SELECTED_SUITE(kotlin_growth);
     RUN_SELECTED_SUITE(rust_lsp);
     RUN_SELECTED_SUITE_PERF(py_lsp_bench);
     RUN_SELECTED_SUITE(py_lsp_stress);

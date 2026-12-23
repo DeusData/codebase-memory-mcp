@@ -28,6 +28,15 @@
  * Returns CBM_LANG_COUNT if unknown. */
 CBMLanguage cbm_language_for_filename(const char *filename);
 
+/* The language of a file the graph holds, judged by its name: as
+ * cbm_language_for_filename, and Visual Basic 6 for a .bas/.ctl/.dsr/.pag name
+ * no row claims -- discovery indexes such a file as VB6 on the evidence of its
+ * head (#721), and only a rare shebang script otherwise, which this answer
+ * calls VB6 too. For checks on nodes already in the graph (the cross-language
+ * guards, Markdown code references), never for discovery or for paths the
+ * graph may not hold. */
+CBMLanguage cbm_language_for_indexed_filename(const char *filename);
+
 /* Detect language from a file extension (including the dot, e.g. ".go").
  * Returns CBM_LANG_COUNT if unknown. */
 CBMLanguage cbm_language_for_extension(const char *ext);
@@ -43,12 +52,12 @@ CBMLanguage cbm_disambiguate_m(const char *path);
 
 /* Disambiguate .cls files by reading first 4KB of content.
  * Returns CBM_LANG_OBJECTSCRIPT_UDL if a line starts with "Class <Uppercase>",
- * CBM_LANG_COUNT (unsupported) for a Visual Basic 6 class module (#721),
+ * CBM_LANG_VB6 for a Visual Basic 6 class module (#721),
  * otherwise CBM_LANG_APEX. On read failure, defaults to CBM_LANG_APEX. */
 CBMLanguage cbm_disambiguate_cls(const char *path);
 
 /* Disambiguate .frm files by reading first 4KB of content (#721).
- * Returns CBM_LANG_COUNT (unsupported) for a Visual Basic 6 form, otherwise
+ * Returns CBM_LANG_VB6 for a Visual Basic 6 form, otherwise
  * CBM_LANG_FORM. On read failure, defaults to CBM_LANG_FORM. */
 CBMLanguage cbm_disambiguate_frm(const char *path);
 
@@ -231,6 +240,11 @@ typedef enum {
     CBM_DISCOVER_OK = 0,
     CBM_DISCOVER_LIMIT_EXCEEDED = 1,
 } cbm_discover_status_t;
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+typedef uint64_t (*cbm_discover_now_ms_fn)(void *context);
+void cbm_discover_set_now_ms_for_testing(cbm_discover_now_ms_fn now_ms, void *context);
+#endif
 
 /* Walk a repository directory tree and discover all source files.
  * Applies hardcoded filters, gitignore patterns, and language detection.

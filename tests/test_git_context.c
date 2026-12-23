@@ -30,6 +30,7 @@
 #include "test_helpers.h"
 #include "git/git_context.h"
 #include "foundation/compat.h"
+#include "foundation/compat_fs.h"
 #include "foundation/git_env.h"
 #include "pipeline/pipeline_internal.h"
 
@@ -37,6 +38,12 @@
 
 #include <stdio.h>
 #include <string.h>
+
+#ifdef _WIN32
+#include <sys/utime.h>
+#else
+#include <utime.h>
+#endif
 
 #ifndef _WIN32
 #include <limits.h>
@@ -75,16 +82,22 @@ static int git_run(const char *dir, const char *args) {
 
 /* Create a minimal git repo at dir (init + empty commit so HEAD exists). */
 static int make_git_repo(const char *dir) {
-    if (th_mkdir_p(dir) != 0) return -1;
-    if (git_run(dir, "init -q") != 0) return -1;
-    if (git_run(dir, "config user.email test@example.com") != 0) return -1;
-    if (git_run(dir, "config user.name Test") != 0) return -1;
+    if (th_mkdir_p(dir) != 0)
+        return -1;
+    if (git_run(dir, "init -q") != 0)
+        return -1;
+    if (git_run(dir, "config user.email test@example.com") != 0)
+        return -1;
+    if (git_run(dir, "config user.name Test") != 0)
+        return -1;
     /* Create a file so HEAD points to a real commit. */
     char path[1024];
     snprintf(path, sizeof(path), "%s/.keep", dir);
     th_write_file(path, "");
-    if (git_run(dir, "add .keep") != 0) return -1;
-    if (git_run(dir, "commit -q -m init") != 0) return -1;
+    if (git_run(dir, "add .keep") != 0)
+        return -1;
+    if (git_run(dir, "commit -q -m init") != 0)
+        return -1;
     return 0;
 }
 #endif /* _WIN32 */
@@ -184,7 +197,8 @@ TEST(canonical_root_repo_root) {
     SKIP_PLATFORM("git-based canonical_root test not supported on Windows CI");
 #else
     char *tmp = th_mktempdir("cbm_gitctx");
-    if (!tmp) FAIL("th_mktempdir returned NULL");
+    if (!tmp)
+        FAIL("th_mktempdir returned NULL");
 
     if (make_git_repo(tmp) != 0) {
         th_rmtree(tmp);
@@ -225,7 +239,8 @@ TEST(canonical_root_subdir) {
     SKIP_PLATFORM("git-based canonical_root test not supported on Windows CI");
 #else
     char *tmp = th_mktempdir("cbm_gitctx");
-    if (!tmp) FAIL("th_mktempdir returned NULL");
+    if (!tmp)
+        FAIL("th_mktempdir returned NULL");
 
     if (make_git_repo(tmp) != 0) {
         th_rmtree(tmp);
@@ -284,13 +299,15 @@ TEST(canonical_root_linked_worktree) {
     /* th_mktempdir() returns a static buffer — copy before the second call. */
     char main_tmp[256];
     char *raw = th_mktempdir("cbm_main");
-    if (!raw) FAIL("th_mktempdir returned NULL");
+    if (!raw)
+        FAIL("th_mktempdir returned NULL");
     strncpy(main_tmp, raw, sizeof(main_tmp) - 1);
     main_tmp[sizeof(main_tmp) - 1] = '\0';
 
     char wt_tmp[256];
     raw = th_mktempdir("cbm_worktree");
-    if (!raw) FAIL("th_mktempdir returned NULL");
+    if (!raw)
+        FAIL("th_mktempdir returned NULL");
     strncpy(wt_tmp, raw, sizeof(wt_tmp) - 1);
     wt_tmp[sizeof(wt_tmp) - 1] = '\0';
 
@@ -619,10 +636,12 @@ TEST(git_branch_resolve_matches_full_context) {
 #else
     char plain[512];
     char *tmp = th_mktempdir("cbm_gitbranch_plain");
-    if (!tmp) FAIL("th_mktempdir returned NULL");
+    if (!tmp)
+        FAIL("th_mktempdir returned NULL");
     snprintf(plain, sizeof(plain), "%s", tmp);
     tmp = th_mktempdir("cbm_gitbranch");
-    if (!tmp) FAIL("th_mktempdir returned NULL");
+    if (!tmp)
+        FAIL("th_mktempdir returned NULL");
     if (make_git_repo(tmp) != 0) {
         th_rmtree(tmp);
         th_rmtree(plain);
@@ -954,6 +973,123 @@ TEST(worktree_status_unavailable_non_repo) {
     PASS();
 }
 
+/* Read <repo>/.git/index whole into buf: its length, or -1. */
+static long status_read_index(const char *repo, unsigned char *buf, size_t cap) {
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/.git/index", repo);
+    FILE *f = cbm_fopen(path, "rb");
+    if (!f) {
+        return -1;
+    }
+    size_t n = fread(buf, 1, cap, f);
+    bool whole = n < cap && feof(f);
+    (void)fclose(f);
+    return whole ? (long)n : -1;
+}
+
+/* Back-date a file to a fixed instant (2001-01-01): its content is unchanged,
+ * but the stat data git recorded for it no longer matches. */
+static bool status_age_file(const char *path) {
+#ifdef _WIN32
+    struct _utimbuf times = {(time_t)978307200, (time_t)978307200};
+    return _utime(path, &times) == 0;
+#else
+    struct utimbuf times = {(time_t)978307200, (time_t)978307200};
+    return utime(path, &times) == 0;
+#endif
+}
+
+/* A status probe is a read. Plain `git status` refreshes stale stat data and
+ * writes the index back whenever it can take .git/index.lock: a repository
+ * write on every freshness check, and a lock a user's own git command can run
+ * into. With --no-optional-locks the refresh stays in memory, so the answer is
+ * the same and the index is byte-identical afterwards. The tracked file is
+ * back-dated to a fixed instant, so the stat data is stale by construction,
+ * not by timing; the closing plain `git status` is the control that shows the
+ * fixture really was stale. */
+TEST(worktree_status_never_writes_the_index) {
+    char *tmp = th_mktempdir("cbm_wtstatus");
+    if (!tmp) {
+        FAIL("th_mktempdir returned NULL");
+    }
+
+    if (status_make_repo(tmp) != 0) {
+        th_rmtree(tmp);
+        SKIP_PLATFORM("git not available to init a repo");
+    }
+    char keep[1024];
+    snprintf(keep, sizeof(keep), "%s/.keep", tmp);
+    /* The control needs git's default optional locking. */
+    const char *inherited = getenv("GIT_OPTIONAL_LOCKS");
+    char saved[16] = {0};
+    bool had_inherited = inherited != NULL;
+    if (had_inherited) {
+        snprintf(saved, sizeof(saved), "%s", inherited);
+        (void)cbm_unsetenv("GIT_OPTIONAL_LOCKS");
+    }
+
+    unsigned char before[4096];
+    unsigned char after[4096];
+    unsigned char control[4096];
+    bool aged = status_age_file(keep);
+    long before_len = status_read_index(tmp, before, sizeof(before));
+    cbm_worktree_status_t st = {0};
+    int rc = cbm_git_worktree_status(tmp, 8, &st);
+    bool available = rc == 0 && st.available;
+    int tracked = st.tracked_count;
+    int untracked = st.untracked_count;
+    cbm_git_worktree_status_free(&st);
+    long after_len = status_read_index(tmp, after, sizeof(after));
+    int control_rc = status_git_run(tmp, "status --porcelain");
+    long control_len = status_read_index(tmp, control, sizeof(control));
+    if (had_inherited) {
+        (void)cbm_setenv("GIT_OPTIONAL_LOCKS", saved, 1);
+    }
+    th_rmtree(tmp);
+
+    ASSERT_TRUE(aged);
+    ASSERT_TRUE(before_len > 0);
+    ASSERT_TRUE(available);
+    ASSERT_EQ(tracked, 0); /* same content: clean, however stale the stat data */
+    ASSERT_EQ(untracked, 0);
+    ASSERT_TRUE(after_len == before_len && memcmp(before, after, (size_t)before_len) == 0);
+    ASSERT_EQ(control_rc, 0);
+    ASSERT_TRUE(control_len != before_len || memcmp(before, control, (size_t)before_len) != 0);
+    PASS();
+}
+
+TEST(git_snapshot_reports_head_and_dirty_state_read_only) {
+#ifdef _WIN32
+    SKIP_PLATFORM("git snapshot test not supported on Windows CI");
+#else
+    char *tmp = th_mktempdir("cbm_git_snapshot");
+    ASSERT_NOT_NULL(tmp);
+    if (make_git_repo(tmp) != 0) {
+        th_rmtree(tmp);
+        SKIP_PLATFORM("git not available to init a repo");
+    }
+
+    cbm_git_snapshot_t clean = {0};
+    ASSERT_EQ(cbm_git_snapshot_read(tmp, &clean), 0);
+    ASSERT_TRUE(clean.available);
+    ASSERT_NOT_NULL(clean.head_sha);
+    ASSERT_EQ(strlen(clean.head_sha), 40);
+    ASSERT_FALSE(clean.dirty);
+
+    ASSERT_EQ(th_write_file(TH_PATH(tmp, "untracked.c"), "int untracked;\n"), 0);
+    cbm_git_snapshot_t dirty = {0};
+    ASSERT_EQ(cbm_git_snapshot_read(tmp, &dirty), 0);
+    ASSERT_TRUE(dirty.available);
+    ASSERT_STR_EQ(dirty.head_sha, clean.head_sha);
+    ASSERT_TRUE(dirty.dirty);
+
+    cbm_git_snapshot_free(&dirty);
+    cbm_git_snapshot_free(&clean);
+    th_rmtree(tmp);
+    PASS();
+#endif
+}
+
 /* ── Suite ──────────────────────────────────────────────────────── */
 
 SUITE(git_context) {
@@ -974,4 +1110,6 @@ SUITE(git_context) {
     RUN_TEST(worktree_status_sample_cap_truncates);
     RUN_TEST(worktree_status_mixed_tracked_and_untracked);
     RUN_TEST(worktree_status_unavailable_non_repo);
+    RUN_TEST(worktree_status_never_writes_the_index);
+    RUN_TEST(git_snapshot_reports_head_and_dirty_state_read_only);
 }

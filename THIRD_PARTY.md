@@ -77,7 +77,7 @@ License summary:
   smart-coin language, written for this project because no usable public
   grammar exists; its source and corpus tests live in
   `tools/tree-sitter-chialisp/`.
-- Fifteen further grammars (`arkts`, `assembly`, `cfml`, `cfscript`, `dotenv`,
+- Sixteen further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `dotenv`,
   `haskell`, `java`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `vba`, `vbnet`) are
   self-maintained forks that retain their original upstream authors' licenses —
   see the manifest for per-grammar provenance. `arkts` is a first-party derivative of
@@ -85,7 +85,11 @@ License summary:
   (MIT, (c) 2017 Max Brunsfeld; on the
   [tree-sitter-javascript](https://github.com/tree-sitter/tree-sitter-javascript)
   base, MIT, (c) 2014 Max Brunsfeld) with (c) 2026 DeusData ArkTS additions;
-  its grammar source lives in `tools/tree-sitter-arkts/`. `java`
+  its grammar source lives in `tools/tree-sitter-arkts/`. `bash`
+  ([tree-sitter/tree-sitter-bash](https://github.com/tree-sitter/tree-sitter-bash),
+  MIT, (c) 2017 Max Brunsfeld) is the upstream grammar with one (c) 2026 DeusData
+  patch to its external scanner, so that a heredoc ends only on a line that is
+  exactly its delimiter; the patch lives in `tools/tree-sitter-bash/patches/`. `java`
   ([tree-sitter/tree-sitter-java](https://github.com/tree-sitter/tree-sitter-java),
   MIT, (c) 2017 Ayman Nadeem) includes a (c) 2026 DeusData patch to accept
   `final` on record pattern components in `tools/tree-sitter-java/`. `javascript`
@@ -125,8 +129,8 @@ License summary:
   upstream) and the regeneration recipe live in `tools/tree-sitter-vba/`, and
   the parser is generated in this repository with tree-sitter-cli 0.25.10.
   Upstream's `THIRD_PARTY_LICENSE.md` covers only its test fixtures, none of
-  which is carried here. The grammar is vendored ahead of VB6/VBA extraction
-  (#2564); provenance hashes are in
+  which is carried here. VB6/VBA extraction (#2564) uses it as
+  `CBM_LANG_VB6`; provenance hashes are in
   `internal/cbm/vendored/grammars/MANIFEST.md`.
 
 ### tree-sitter-vbnet (with CodeGraph's real-world VB.NET patch)

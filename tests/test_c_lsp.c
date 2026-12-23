@@ -243,6 +243,114 @@ TEST(clsp_explicit_this) {
     PASS();
 }
 
+TEST(clsp_class_template_out_of_line_method_resolves_its_members) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "template <typename T> class Vec {\n"
+                                   "public:\n"
+                                   "    void push(T v);\n"
+                                   "    void grow();\n"
+                                   "};\n"
+                                   "template <typename T> void Vec<T>::grow() {}\n"
+                                   "template <typename T> void Vec<T>::push(T v) { grow(); }\n");
+    ASSERT_NOT_NULL(r);
+    const char *class_qn = NULL;
+    for (int d = 0; d < r->defs.count; d++) {
+        if (strcmp(r->defs.items[d].label, "Class") == 0 &&
+            strcmp(r->defs.items[d].name, "Vec") == 0) {
+            class_qn = r->defs.items[d].qualified_name;
+        }
+    }
+    ASSERT_NOT_NULL(class_qn);
+    const char *push_qn = NULL;
+    int linked = 0;
+    for (int d = 0; d < r->defs.count; d++) {
+        const CBMDefinition *def = &r->defs.items[d];
+        if (strcmp(def->label, "Method") == 0 && def->parent_class &&
+            strcmp(def->parent_class, class_qn) == 0) {
+            linked++;
+            push_qn = strcmp(def->name, "push") == 0 ? def->qualified_name : push_qn;
+        }
+    }
+    ASSERT_EQ(linked, 2);
+    ASSERT_NOT_NULL(push_qn);
+    int i = find_resolved(r, "push", "grow");
+    ASSERT_GTE(i, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[i].caller_qn, push_qn);
+    ASSERT_STR_EQ(r->resolved_calls.items[i].strategy, "lsp_implicit_this");
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(clsp_scoped_nested_type_resolves_its_own_class) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "namespace m {\n"
+                                   "class Table {\n"
+                                   "public:\n"
+                                   "    class ExecInput {\n"
+                                   "    public:\n"
+                                   "        int GetCount() const { return 1; }\n"
+                                   "    };\n"
+                                   "};\n"
+                                   "class Scalar {\n"
+                                   "public:\n"
+                                   "    class ExecInput {\n"
+                                   "    public:\n"
+                                   "        int GetCount() const { return 2; }\n"
+                                   "    };\n"
+                                   "};\n"
+                                   "}\n"
+                                   "using namespace m;\n"
+                                   "int count_scalar_rows(Scalar::ExecInput &input) { return input.GetCount(); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "count_scalar_rows", "Scalar.ExecInput.GetCount"), 0);
+    ASSERT_EQ(find_resolved(r, "count_scalar_rows", "Table.ExecInput.GetCount"), -1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(clsp_qualified_out_of_line_definitions_join_their_def_qn) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "int helper(int x) { return x; }\n"
+                                   "namespace ns2 {\n"
+                                   "template <typename T> class Box {\n"
+                                   "public:\n"
+                                   "    void put(T v);\n"
+                                   "    void clear();\n"
+                                   "};\n"
+                                   "struct S { void m(); void n(); };\n"
+                                   "void S::m() { n(); }\n"
+                                   "}\n"
+                                   "template <typename T> void ns2::Box<T>::clear() {}\n"
+                                   "template <typename T> void ns2::Box<T>::put(T v) { clear(); }\n"
+                                   "namespace ns { void g(); }\n"
+                                   "void ns::g() { helper(1); }\n");
+    ASSERT_NOT_NULL(r);
+    const struct {
+        const char *caller;
+        const char *callee;
+    } cases[] = {{"put", "clear"}, {"m", "n"}, {"g", "helper"}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const char *caller_qn = NULL;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->name, cases[c].caller) == 0 &&
+                (strcmp(def->label, "Method") == 0 || strcmp(def->label, "Function") == 0)) {
+                caller_qn = def->qualified_name;
+            }
+        }
+        ASSERT_NOT_NULL(caller_qn);
+        int joined = 0;
+        for (int i = 0; i < r->resolved_calls.count; i++) {
+            const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+            joined += rc->caller_qn && strcmp(rc->caller_qn, caller_qn) == 0 && rc->callee_qn &&
+                      strstr(rc->callee_qn, cases[c].callee) != NULL;
+        }
+        ASSERT_GT(joined, 0);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(clsp_type_alias) {
     CBMFileResult *r = extract_cpp("\n"
                                    "class Foo {\n"
@@ -6090,6 +6198,111 @@ TEST(clsp_call_gap_constructor_from_parens) {
     PASS();
 }
 
+/* `Widget w(size);` has the syntax of a prototype; the argument decides. */
+TEST(clsp_call_gap_constructor_from_variables) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "struct Widget {\n"
+                                   "    explicit Widget(int size) {}\n"
+                                   "    void draw() {}\n"
+                                   "};\n"
+                                   "struct Panel {\n"
+                                   "    int width;\n"
+                                   "    void from_member();\n"
+                                   "};\n"
+                                   "\n"
+                                   "void from_parameter(int size) {\n"
+                                   "    Widget w(size);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "void from_local() {\n"
+                                   "    int a = 1, b = 2;\n"
+                                   "    Widget w(a * b);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "void Panel::from_member() {\n"
+                                   "    Widget w(width);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "from_parameter", "Widget.Widget"), 0);
+    ASSERT_GTE(find_resolved(r, "from_parameter", "Widget.draw"), 0);
+    ASSERT_GTE(find_resolved(r, "from_local", "Widget.draw"), 0);
+    ASSERT_GTE(find_resolved(r, "from_member", "Widget.draw"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A prototype in a function body names types only: nothing is constructed. */
+TEST(clsp_call_gap_local_prototype_is_not_a_variable) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "struct Size {};\n"
+                                   "struct Widget {\n"
+                                   "    explicit Widget(Size size) {}\n"
+                                   "    void draw() {}\n"
+                                   "};\n"
+                                   "\n"
+                                   "void test(int count) {\n"
+                                   "    using Length = int;\n"
+                                   "    Widget known(Size);\n"
+                                   "    Widget aliased(Length);\n"
+                                   "    Widget unseen(Handle);\n"
+                                   "    Widget named(Size count);\n"
+                                   "}\n"
+                                   "");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_resolved(r, "test", "Widget"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* In a template the argument is a parameter of the template's own type: still
+ * a value, so `w` is a variable. */
+TEST(clsp_call_gap_constructor_from_template_parameter) {
+    CBMFileResult *r = extract_cpp("\n"
+                                   "struct Widget {\n"
+                                   "    explicit Widget(int size) {}\n"
+                                   "    void draw() {}\n"
+                                   "};\n"
+                                   "\n"
+                                   "template <class T> void from_template(T a) {\n"
+                                   "    Widget w(a);\n"
+                                   "    w.draw();\n"
+                                   "}\n"
+                                   "");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(find_resolved(r, "from_template", "Widget.draw"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The same text in C is a prototype: the rule is C++ only. In C++ `w` is a
+ * variable and `w.size` reads Widget's field; in C nothing is bound. */
+static const char *const CLSP_CONSTRUCTED_C_AND_CPP = "\n"
+                                                      "typedef struct Widget {\n"
+                                                      "    int size;\n"
+                                                      "} Widget;\n"
+                                                      "\n"
+                                                      "int read_size(int size) {\n"
+                                                      "    Widget w(size);\n"
+                                                      "    return w.size;\n"
+                                                      "}\n"
+                                                      "";
+
+TEST(clsp_call_gap_constructed_variable_is_cpp_only) {
+    CBMFileResult *cpp = extract_cpp(CLSP_CONSTRUCTED_C_AND_CPP);
+    ASSERT_NOT_NULL(cpp);
+    int in_cpp = find_resolved(cpp, "read_size", "Widget.size");
+    cbm_free_result(cpp);
+    CBMFileResult *c = extract_c(CLSP_CONSTRUCTED_C_AND_CPP);
+    ASSERT_NOT_NULL(c);
+    int in_c = count_resolved(c, "read_size", "Widget.size");
+    cbm_free_result(c);
+    ASSERT_GTE(in_cpp, 0); /* the C++ control: the field read is typed */
+    ASSERT_EQ(in_c, 0);
+    PASS();
+}
+
 TEST(clsp_call_gap_copy_constructor_emission) {
     CBMFileResult *r = extract_cpp("\n"
                                    "struct Widget {\n"
@@ -6931,6 +7144,135 @@ TEST(clsp_call_edge_base_class_method_via_using) {
                                    "");
     ASSERT_NOT_NULL(r);
     ASSERT_GTE(find_resolved(r, "own_method", "shared_method"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(clsp_auto_from_member_template_explicit_args_is_typed) {
+    CBMFileResult *r = extract_cpp("namespace db {\n"
+                                   "struct FunctionData {\n"
+                                   "    void ToSql() {}\n"
+                                   "};\n"
+                                   "struct LogicalGet {\n"
+                                   "    FunctionData function;\n"
+                                   "};\n"
+                                   "struct LogicalOperator {\n"
+                                   "    template <class TARGET>\n"
+                                   "    TARGET &Cast() { return *(TARGET *)this; }\n"
+                                   "};\n"
+                                   "inline void ByType(LogicalOperator *op) {\n"
+                                   "    LogicalGet &get = op->Cast<LogicalGet>();\n"
+                                   "    get.function.ToSql();\n"
+                                   "}\n"
+                                   "inline void ByAuto(LogicalOperator *op) {\n"
+                                   "    auto &get = op->Cast<LogicalGet>();\n"
+                                   "    get.function.ToSql();\n"
+                                   "}\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    static const char *const callers[] = {"ByType", "ByAuto"};
+    static const char *const callees[] = {"FunctionData.ToSql", "LogicalOperator.Cast"};
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        for (size_t j = 0; j < sizeof(callees) / sizeof(callees[0]); j++) {
+            ASSERT_GTE(find_resolved(r, callers[i], callees[j]), 0);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type) {
+    CBMFileResult *r = extract_cpp("struct Foo {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "struct Bar {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "template <class = Foo>\n"
+                                   "Foo *make() { return nullptr; }\n"
+                                   "template <class = Foo>\n"
+                                   "struct Box {\n"
+                                   "    Foo *get() { return nullptr; }\n"
+                                   "};\n"
+                                   "void UseMake() {\n"
+                                   "    make<Bar>()->run();\n"
+                                   "}\n"
+                                   "void UseBox() {\n"
+                                   "    Box<Bar> box;\n"
+                                   "    box.get()->run();\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    static const char *const callers[] = {"UseMake", "UseBox"};
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        ASSERT_GTE(find_resolved(r, callers[i], "Foo.run"), 0);
+        ASSERT_LT(find_resolved(r, callers[i], "Bar.run"), 0);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A receiver's template arguments are its class's. A member template's own
+ * parameter (`template <class U> U as(U)`) is not the class's T: Box<Bar>
+ * binds T, so b.as(foo) is no Bar and x.run() no Bar.run call. An out-of-line
+ * member template (`template <class T> template <class... A>`) keeps the
+ * class's T: b.emplace(1, 2) is a Bar &. Known limit: a member template's own
+ * return parameter (U) stays untyped, so x.run() binds nothing. */
+TEST(clsp_member_template_receiver_binds_class_params) {
+    CBMFileResult *r = extract_cpp("struct Foo {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "struct Bar {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "template <class T>\n"
+                                   "struct Box {\n"
+                                   "    template <class U>\n"
+                                   "    U as(U v) { return v; }\n"
+                                   "    template <class... A>\n"
+                                   "    T &emplace(A &&...args);\n"
+                                   "};\n"
+                                   "template <class T>\n"
+                                   "template <class... A>\n"
+                                   "T &Box<T>::emplace(A &&...args) { return *(T *)nullptr; }\n"
+                                   "void UseAs(Foo foo) {\n"
+                                   "    Box<Bar> b;\n"
+                                   "    auto x = b.as(foo);\n"
+                                   "    x.run();\n"
+                                   "}\n"
+                                   "void UseEmplace() {\n"
+                                   "    Box<Bar> b;\n"
+                                   "    b.emplace(1, 2).run();\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "UseAs", "Bar.run"), 0);
+    ASSERT_GTE(find_resolved(r, "UseEmplace", "Bar.run"), 0);
+    ASSERT_LT(find_resolved(r, "UseEmplace", "Foo.run"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A member call's explicit template arguments are its own template's: with no
+ * parameter names registered for the member, they bind nothing, never the
+ * class's T by position. Box<Bar>'s with<Foo>(1) is the class's T, a Bar &, so
+ * .run() is Bar.run and never Foo.run. */
+TEST(clsp_member_explicit_args_never_bind_class_params) {
+    CBMFileResult *r = extract_cpp("struct Foo {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "struct Bar {\n"
+                                   "    void run() {}\n"
+                                   "};\n"
+                                   "template <class T>\n"
+                                   "struct Box {\n"
+                                   "    T &with(int x);\n"
+                                   "};\n"
+                                   "void UseWith() {\n"
+                                   "    Box<Bar> b;\n"
+                                   "    b.with<Foo>(1).run();\n"
+                                   "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "UseWith", "Foo.run"), 0);
+    ASSERT_GTE(find_resolved(r, "UseWith", "Bar.run"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -15755,6 +16097,184 @@ TEST(clsp_tier2_shared_registry_readonly_cpp) {
     PASS();
 }
 
+static CBMLSPDef clsp_cpp_type_def(const char *qn, const char *module, const char *bases,
+                                   CBMLanguage lang) {
+    const char *dot = strrchr(qn, '.');
+    CBMLSPDef d = {.qualified_name = qn,
+                   .short_name = dot ? dot + 1 : qn,
+                   .label = "Class",
+                   .def_module_qn = module,
+                   .embedded_types = bases,
+                   .lang = lang};
+    return d;
+}
+
+static CBMLSPDef clsp_cpp_method_def(const char *qn, const char *receiver, const char *module) {
+    const char *dot = strrchr(qn, '.');
+    CBMLSPDef d = {.qualified_name = qn,
+                   .short_name = dot ? dot + 1 : qn,
+                   .label = "Method",
+                   .receiver_type = receiver,
+                   .def_module_qn = module,
+                   .return_types = "int",
+                   .lang = CBM_LANG_CPP};
+    return d;
+}
+
+/* Base i of the registered type qn, or NULL. */
+static const char *clsp_cpp_base(const CBMTypeRegistry *reg, const char *qn, int i) {
+    const CBMRegisteredType *rt = cbm_registry_lookup_type(reg, qn);
+    if (!rt || !rt->embedded_types) {
+        return NULL;
+    }
+    for (int j = 0; j < i; j++) {
+        if (!rt->embedded_types[j]) {
+            return NULL;
+        }
+    }
+    return rt->embedded_types[i];
+}
+
+/* A C++ base is registered as written, so one declared in another file or
+ * written with "::" (`class Memory : public detail::Buffer`) never reached the
+ * base's members. The shared registry resolves each base once, from the
+ * DERIVED class's position: its scopes innermost first, its own file before
+ * the others, and only to the one C++ type a scope names. What it cannot know
+ * stays as written: a using-directive, an include, a bare name at the global
+ * scope, a name two files declare, a C or Python type, the class itself. */
+TEST(clsp_cpp_shared_registry_resolves_bases_from_the_derived_class) {
+    const CBMLanguage cpp = CBM_LANG_CPP;
+    CBMLSPDef defs[] = {
+        clsp_cpp_type_def("p.src.buffer.app.detail.Buffer", "p.src.buffer", NULL, cpp),
+        clsp_cpp_type_def("p.src.other_buffer.other.Buffer", "p.src.other_buffer", NULL, cpp),
+        clsp_cpp_type_def("p.src.memory.app.Memory", "p.src.memory", "detail::Buffer", cpp),
+        clsp_cpp_type_def("p.src.memory.app.Rooted", "p.src.memory", "::other::Buffer", cpp),
+        clsp_cpp_type_def("p.src.memory.app.Both", "p.src.memory", "detail::Buffer|Unknown", cpp),
+        clsp_cpp_type_def("p.src.memory.Pool", "p.src.memory", "Buffer", cpp),
+        clsp_cpp_type_def("p.src.lib.Shape", "p.src.lib", NULL, cpp),
+        clsp_cpp_type_def("p.src.geo.app.Shape", "p.src.geo", NULL, cpp),
+        clsp_cpp_type_def("p.src.lib.app.Circle", "p.src.lib", "Shape", cpp),
+        clsp_cpp_type_def("p.src.lib.app.Square", "p.src.lib", "::Shape", cpp),
+        clsp_cpp_type_def("p.src.outer.app.Outer", "p.src.outer", NULL, cpp),
+        clsp_cpp_type_def("p.src.outer.app.Outer.Sibling", "p.src.outer", NULL, cpp),
+        clsp_cpp_type_def("p.src.outer.app.Outer.Inner", "p.src.outer", "Sibling", cpp),
+        clsp_cpp_type_def("p.src.widget.ui.Base", "p.src.widget", NULL, cpp),
+        clsp_cpp_type_def("p.src.panel.ui.Base", "p.src.panel", NULL, cpp),
+        clsp_cpp_type_def("p.src.widget.ui.Button", "p.src.widget", "Base", cpp),
+        clsp_cpp_type_def("p.src.dialog.ui.Dialog", "p.src.dialog", "Base", cpp),
+        clsp_cpp_type_def("p.test.a_test.Fixture", "p.test.a_test", NULL, cpp),
+        clsp_cpp_type_def("p.test.b_test.Fixture", "p.test.b_test", NULL, cpp),
+        clsp_cpp_type_def("p.test.a_test.ATest", "p.test.a_test", "Fixture", cpp),
+        clsp_cpp_type_def("p.test.c_test.CTest", "p.test.c_test", "Fixture", cpp),
+        clsp_cpp_type_def("p.test.c_test.QTest", "p.test.c_test", "::Fixture", cpp),
+        clsp_cpp_type_def("p.src.cnode.Node", "p.src.cnode", NULL, CBM_LANG_C),
+        clsp_cpp_type_def("p.src.tree.app.Tree", "p.src.tree", "::Node", cpp),
+        clsp_cpp_type_def("p.lib.leaf.Leaf", "p.lib.leaf", NULL, CBM_LANG_PYTHON),
+        clsp_cpp_type_def("p.src.tree.app.Branch", "p.src.tree", "::Leaf", cpp),
+        clsp_cpp_type_def("p.src.kern.gpu.Kernel", "p.src.kern", NULL, CBM_LANG_CUDA),
+        clsp_cpp_type_def("p.src.run.gpu.Runner", "p.src.run", "Kernel", cpp),
+        clsp_cpp_type_def("p.src.loop.app.Loop", "p.src.loop", "Loop", cpp),
+        /* index.h: its definitions are named under the directory. */
+        clsp_cpp_type_def("p.src.app.Gadget", "p.src.index", NULL, cpp),
+        clsp_cpp_type_def("p.src.phone.app.Phone", "p.src.phone", "Gadget", cpp),
+        /* A type whose QN does not carry its module: it might be the one. */
+        clsp_cpp_type_def("x.app.Part", "p.src.part", NULL, cpp),
+        clsp_cpp_type_def("p.src.part2.app.Part", "p.src.part2", NULL, cpp),
+        clsp_cpp_type_def("p.src.engine.app.Engine", "p.src.engine", "Part", cpp),
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg =
+        cbm_c_build_cross_registry(&arena, defs, (int)(sizeof(defs) / sizeof(defs[0])));
+    ASSERT_NOT_NULL(reg);
+    ASSERT_TRUE(reg->read_only);
+    /* Resolved. */
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.memory.app.Memory", 0),
+                  "p.src.buffer.app.detail.Buffer");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.memory.app.Rooted", 0),
+                  "p.src.other_buffer.other.Buffer");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.memory.app.Both", 0), "p.src.buffer.app.detail.Buffer");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.memory.app.Both", 1), "Unknown");
+    ASSERT_NULL(clsp_cpp_base(reg, "p.src.memory.app.Both", 2));
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.lib.app.Circle", 0), "p.src.geo.app.Shape");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.lib.app.Square", 0), "p.src.lib.Shape");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.outer.app.Outer.Inner", 0),
+                  "p.src.outer.app.Outer.Sibling");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.widget.ui.Button", 0), "p.src.widget.ui.Base");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.test.a_test.ATest", 0), "p.test.a_test.Fixture");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.run.gpu.Runner", 0), "p.src.kern.gpu.Kernel");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.phone.app.Phone", 0), "p.src.app.Gadget");
+    /* Left as written. */
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.memory.Pool", 0), "Buffer");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.dialog.ui.Dialog", 0), "Base");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.test.c_test.CTest", 0), "Fixture");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.test.c_test.QTest", 0), "::Fixture");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.tree.app.Tree", 0), "::Node");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.tree.app.Branch", 0), "::Leaf");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.loop.app.Loop", 0), "Loop");
+    ASSERT_STR_EQ(clsp_cpp_base(reg, "p.src.engine.app.Engine", 0), "Part");
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
+/* A call through such a base binds the base's method, never the namesake
+ * class in another namespace; a diamond binds once, and a call through two
+ * classes that name each other as bases ends at the lookup depth bound (the
+ * run returns). That call's own row, for a method no class declares, is no
+ * edge: the graph finds a C or C++ target by its exact QN only. */
+TEST(clsp_cpp_call_through_resolved_base_binds_the_base_method) {
+    const CBMLanguage cpp = CBM_LANG_CPP;
+    CBMLSPDef defs[] = {
+        clsp_cpp_type_def("p.src.buffer.app.detail.Buffer", "p.src.buffer", NULL, cpp),
+        clsp_cpp_method_def("p.src.buffer.app.detail.Buffer.push", "p.src.buffer.app.detail.Buffer",
+                            "p.src.buffer"),
+        clsp_cpp_type_def("p.src.other_buffer.other.Buffer", "p.src.other_buffer", NULL, cpp),
+        clsp_cpp_method_def("p.src.other_buffer.other.Buffer.push",
+                            "p.src.other_buffer.other.Buffer", "p.src.other_buffer"),
+        clsp_cpp_type_def("p.src.memory.app.Memory", "p.src.memory", "detail::Buffer", cpp),
+        clsp_cpp_type_def("p.src.shapes.app.Top", "p.src.shapes", NULL, cpp),
+        clsp_cpp_method_def("p.src.shapes.app.Top.top_only", "p.src.shapes.app.Top",
+                            "p.src.shapes"),
+        clsp_cpp_type_def("p.src.shapes.app.Left", "p.src.shapes", "Top", cpp),
+        clsp_cpp_type_def("p.src.shapes.app.Right", "p.src.shapes", "Top", cpp),
+        clsp_cpp_type_def("p.src.shapes.app.Bottom", "p.src.shapes", "Left|Right", cpp),
+        clsp_cpp_type_def("p.src.cycle.app.Ping", "p.src.cycle", "Pong", cpp),
+        clsp_cpp_type_def("p.src.cycle.app.Pong", "p.src.cycle", "Ping", cpp),
+    };
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMTypeRegistry *reg =
+        cbm_c_build_cross_registry(&arena, defs, (int)(sizeof(defs) / sizeof(defs[0])));
+    ASSERT_NOT_NULL(reg);
+    const char *src = "namespace app {\n"
+                      "void fill(Memory &m) { m.push(1); }\n"
+                      "int reach(Bottom &b) { return b.top_only(); }\n"
+                      "void spin(Ping &p) { p.nothing(); }\n"
+                      "}\n";
+    CBMResolvedCallArray out = {0};
+    cbm_run_c_lsp_cross_with_registry(&arena, src, (int)strlen(src), "p.src.fill",
+                                      /*cpp_mode=*/true, reg, NULL, NULL, 0, NULL, &out);
+    int base_push = 0;
+    int other_push = 0;
+    int top_only = 0;
+    for (int i = 0; i < out.count; i++) {
+        const CBMResolvedCall *c = &out.items[i];
+        if (!c->callee_qn || c->reason) {
+            continue;
+        }
+        bool base_dispatch = c->strategy && strcmp(c->strategy, "lsp_base_dispatch") == 0;
+        base_push +=
+            strcmp(c->callee_qn, "p.src.buffer.app.detail.Buffer.push") == 0 && base_dispatch;
+        other_push += strcmp(c->callee_qn, "p.src.other_buffer.other.Buffer.push") == 0;
+        top_only += strcmp(c->callee_qn, "p.src.shapes.app.Top.top_only") == 0 && base_dispatch;
+    }
+    cbm_arena_destroy(&arena);
+    ASSERT_EQ(base_push, 1);
+    ASSERT_EQ(other_push, 0);
+    ASSERT_EQ(top_only, 1);
+    PASS();
+}
+
 /* Cross-language check of the same Tier-2 shared-registry read-only invariant for
  * the other languages that build a shared cross-registry (py, c#, ts, go). The
  * registry-level seal (type_registry.c: add_func/_type no-op when reg->read_only)
@@ -17187,6 +17707,8 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_preprocessed_destructor_rewrite_respects_origin_during_rewrite);
     RUN_TEST(clsp_tier2_shared_registry_readonly_c);
     RUN_TEST(clsp_tier2_shared_registry_readonly_cpp);
+    RUN_TEST(clsp_cpp_shared_registry_resolves_bases_from_the_derived_class);
+    RUN_TEST(clsp_cpp_call_through_resolved_base_binds_the_base_method);
     RUN_TEST(seal_py_shared_registry_readonly);
     RUN_TEST(registry_overlay_chain_iterates_and_copies_on_write);
     RUN_TEST(clsp_method_return_refinement_is_copy_on_write);
@@ -17204,6 +17726,9 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_constructor);
     RUN_TEST(clsp_new_delete);
     RUN_TEST(clsp_implicit_this);
+    RUN_TEST(clsp_class_template_out_of_line_method_resolves_its_members);
+    RUN_TEST(clsp_qualified_out_of_line_definitions_join_their_def_qn);
+    RUN_TEST(clsp_scoped_nested_type_resolves_its_own_class);
     RUN_TEST(clsp_explicit_this);
     RUN_TEST(clsp_type_alias);
     RUN_TEST(clsp_typedef);
@@ -17485,6 +18010,10 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_call_gap_delete_destructor_emission);
     RUN_TEST(clsp_call_gap_constructor_from_init_list);
     RUN_TEST(clsp_call_gap_constructor_from_parens);
+    RUN_TEST(clsp_call_gap_constructor_from_variables);
+    RUN_TEST(clsp_call_gap_local_prototype_is_not_a_variable);
+    RUN_TEST(clsp_call_gap_constructor_from_template_parameter);
+    RUN_TEST(clsp_call_gap_constructed_variable_is_cpp_only);
     RUN_TEST(clsp_call_gap_copy_constructor_emission);
     RUN_TEST(clsp_call_gap_conversion_operator_in_if);
     RUN_TEST(clsp_call_gap_functor_call_emission);
@@ -17528,6 +18057,10 @@ SUITE(c_lsp_b) {
     RUN_TEST(clsp_call_edge_method_call_on_this);
     RUN_TEST(clsp_call_edge_base_class_method_via_using);
     RUN_TEST(clsp_call_edge_template_method_explicit_args);
+    RUN_TEST(clsp_auto_from_member_template_explicit_args_is_typed);
+    RUN_TEST(clsp_unnamed_defaulted_template_param_keeps_declared_type);
+    RUN_TEST(clsp_member_template_receiver_binds_class_params);
+    RUN_TEST(clsp_member_explicit_args_never_bind_class_params);
     RUN_TEST(clsp_call_edge_recursive_mutual_call);
     RUN_TEST(clsp_call_edge_overloaded_func_diff_arg_count);
     RUN_TEST(clsp_call_edge_global_func_from_method);

@@ -22,6 +22,7 @@
 #include "foundation/log.h"
 #include "foundation/mem.h"
 #include "foundation/slab_alloc.h"
+#include "foundation/str_util.h"
 #include "cbm.h"
 #include "helpers.h" /* cbm_kind_in_set_free_cache */
 #include "result_spill.h"
@@ -2269,6 +2270,80 @@ TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_lin
 }
 
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+extern uint64_t cbm_js_walk_test_take(uint64_t *roots);
+
+static int check_js_wide_body(bool tsx) {
+    const char *path = tsx ? "wide.tsx" : "wide.js";
+    uint64_t prev = 0;
+    for (int n = 1024; n <= 4096; n *= 2) {
+        const int capacity = 512 + n * 96;
+        char *src = malloc(capacity);
+        ASSERT_NOT_NULL(src);
+        int len = 0;
+        CBM_SNPRINTF_APPEND(
+            src, capacity, len,
+            "function run(){ function load(){ function invoke(cb){ cb(); } function cb(){} ");
+        for (int i = 0; i < n; i++)
+            CBM_SNPRINTF_APPEND(src, capacity, len, "plain(); %s invoke(cb)\n",
+                                tsx ? "<Widget />;" : "new C();");
+        CBM_SNPRINTF_APPEND(src, capacity, len,
+                            "return require('./source'); } const {open}=load(); open(); "
+                            "function small(){return require('./source');} ");
+        for (int i = 0; i < n; i++)
+            CBM_SNPRINTF_APPEND(src, capacity, len, "const {f%d}=small(); f%d(); ", i, i);
+        CBM_SNPRINTF_APPEND(
+            src, capacity, len,
+            "function make(){const end=()=>1; return end;} const end=make(); end(); }");
+        ASSERT_LTE(len, capacity - 2);
+        uint64_t roots;
+        cbm_js_walk_test_take(&roots);
+        CBMFileResult *r = cbm_extract_file(src, len, tsx ? CBM_LANG_TSX : CBM_LANG_JAVASCRIPT,
+                                            "test", path, 0, NULL, NULL);
+        uint64_t work = cbm_js_walk_test_take(&roots);
+        ASSERT_NOT_NULL(r);
+        int callbacks = 0, ends = 0, invokes = 0, loads = 0, sites = 0;
+        for (int i = 0; i < r->calls.count; i++) {
+            const CBMCall *c = &r->calls.items[i];
+            if (!c->callee_name)
+                continue;
+            if (!strcmp(c->callee_name, tsx ? "Widget" : "C"))
+                sites++;
+            if (!strcmp(c->callee_name, "invoke"))
+                invokes++;
+            if (!strcmp(c->callee_name, "cb") && c->js_local_target)
+                callbacks++;
+            if (!strcmp(c->callee_name, "end") && c->js_local_target)
+                ends++;
+            if (c->js_loader && c->js_producer_call < 0)
+                loads++;
+        }
+        cbm_free_result(r);
+        free(src);
+        printf("JS wide %s n=%d work=%llu roots=%llu callbacks=%d ends=%d loads=%d sites=%d\n",
+               path, n, (unsigned long long)work, (unsigned long long)roots, callbacks, ends, loads,
+               sites);
+        ASSERT_EQ(sites, n);
+        ASSERT_EQ(invokes, n);
+        ASSERT_EQ(callbacks, 1);
+        ASSERT_EQ(ends, 1);
+        ASSERT_EQ(loads, n + 1);
+        ASSERT_LTE(roots, 16);
+        ASSERT_LTE(2 * n, work);
+        if (prev)
+            ASSERT_LTE(work * 10, prev * 23);
+        prev = work;
+    }
+    PASS();
+}
+
+TEST(parallel_js_wide_body_work) {
+    return check_js_wide_body(false);
+}
+
+TEST(parallel_tsx_wide_body_work) {
+    return check_js_wide_body(true);
+}
+
 enum { CALL_REFERENCE_SCALE_OCCURRENCES = 128 };
 
 typedef struct {
@@ -2415,6 +2490,160 @@ TEST(parallel_call_reference_lookup_rows_grow_linearly) {
     PASS();
 }
 #endif
+
+/* Keep the hook's real member and the unshadowed import in both resolvers. */
+TEST(parallel_tsx_lexical_calls_issue3213) {
+    static const struct {
+        char *file;
+        CBMLanguage lang;
+        const char *source;
+    } inputs[] = {
+        {"origins.ts", CBM_LANG_TYPESCRIPT,
+         "function builder(){ const emit = () => 1; return emit; }\n"
+         "function invoke(done: () => void){ done(); }\n"
+         "function done() {}\n"
+         "function load(){return require('./source');}\n"
+         "function reload(){const p = require.resolve('./source'); return require(p);}\n"
+         "function hidden(){let exports; run(() => {const exports = require('./source');}); return "
+         "exports;}\n"
+         "function indirect(){let exports; run(() => { exports = require('./source'); }); return "
+         "exports;}\n"
+         "export function Run(){ const emit = builder(); emit(); invoke(done);\n"
+         " const {open, stray} = load(); open(); stray();\n"
+         " const {close} = reload(); close(); const {reset} = indirect(); reset(); }\n"
+         "export function Hidden(){ const {open} = hidden(); open(); }\n"
+         "export function Shadow(done: () => void){const emit = other(); emit(); done();}\n"},
+        {"source.js", CBM_LANG_JAVASCRIPT,
+         "exports.open = function open() {}; exports.close = function close() {};\n"
+         "exports.reset = function reset() {};\n"},
+        {"unrelated.js", CBM_LANG_JAVASCRIPT, "function stray() {} function outsider() {}\n"},
+        {"consumer.js", CBM_LANG_JAVASCRIPT,
+         "function use(){const outsider = require('outsider'); outsider();}\n"},
+        {"helpers.js", CBM_LANG_JAVASCRIPT,
+         "function build(){ function tick() {} return {tick}; } module.exports.build = build;\n"},
+        {"use.js", CBM_LANG_JAVASCRIPT,
+         "const {build} = require('./helpers');\n"
+         "function consume(){ const {tick} = build(); tick(); }\n"},
+        {"factory.ts", CBM_LANG_TYPESCRIPT,
+         "const createApp = () => { return function destroy() {} };\n"
+         "function makeClass() { class Gateway {} return Gateway; }\n"
+         "function unrelated() { function wrong() {} return () => 1; }\n"
+         "export function Run() { const destroy = createApp(); destroy();\n"
+         "  const Gateway = makeClass(); new Gateway();\n"
+         "  const wrong = unrelated(); wrong(); }\n"
+         "function finish(x: number, resolve: () => void) { resolve(); }\n"
+         "function ignore(resolve: () => void) { resolve(); }\n"
+         "export function Send() { const resolve = () => {}; finish(1, resolve);\n"
+         "  ignore(() => {}); }\n"},
+        {"loader.ts", CBM_LANG_TYPESCRIPT,
+         "export function Load() { const { Service } = loadPackageCached('service');\n"
+         "  new Service(); const { fake } = makeResult(); fake(); }\n"},
+        {"service.ts", CBM_LANG_TYPESCRIPT, "export class Service {} export function fake() {}\n"},
+        {"client.js", CBM_LANG_JAVASCRIPT,
+         "function Connect() { var Daemon = require('./Daemon.js'); new Daemon({}); }\n"},
+        {"Daemon.js", CBM_LANG_JAVASCRIPT, "function Daemon() {} module.exports = Daemon;\n"},
+        {"hooks.ts", CBM_LANG_TYPESCRIPT,
+         "import {useCallback} from 'react';\n"
+         "export function useToggle(){const setMode=useCallback((x:string)=>x,[]);\n"
+         "  return {setMode, reset:()=>true};}\n"},
+        {"widget.tsx", CBM_LANG_TSX,
+         "import {useCallback} from 'react';\n"
+         "import {useToggle as useMode} from './hooks';\n"
+         "import {save} from './other';\n"
+         "export function Widget(){const {setMode,reset}=useMode();\n"
+         "  const change=useCallback((x:string)=>{setMode(x);reset()},[setMode]);\n"
+         "  return <button onClick={()=>change('on')}/>;}\n"
+         "export function Free(){save();}\n"
+         "export function Local(){const save=useCallback(()=>true,[]);save();}\n"},
+        {"other.tsx", CBM_LANG_TSX,
+         "export function save(){return false;}\n"
+         "export function Other(){const change=(x:string)=>x; return change('x');}\n"
+         "export const service={setMode(x:string){return x;}};\n"
+         "export function Panel(){return <aside/>;}\n"},
+        {"missing.tsx", CBM_LANG_TSX,
+         "import {Card} from './absent';\n"
+         "export function Missing(){return <Card/>;}\n"
+         "export function Sibling(){const Card=()=> <span/>; return <Card/>;}\n"},
+        {"component.tsx", CBM_LANG_TSX, "export function Panel(){return <div/>;}\n"},
+        {"view.tsx", CBM_LANG_TSX,
+         "import {Panel} from './component';\n"
+         "export function View(){return <Panel/>;}\n"
+         "export function Shadow(){const Panel=()=> <span/>; return <Panel/>;}\n"},
+    };
+    static const struct {
+        const char *from;
+        const char *to;
+        int expected;
+    } edges[] = {
+        {"app.origins.Run", "app.origins.emit", 1},
+        {"app.origins.invoke", "app.origins.done", 1},
+        {"app.origins.Shadow", "app.origins.emit", 0},
+        {"app.origins.Shadow", "app.origins.done", 0},
+        {"app.origins.Run", "app.source.open", 1},
+        {"app.origins.Hidden", "app.source.open", 0},
+        {"app.origins.Run", "app.source.close", 1},
+        {"app.origins.Run", "app.source.reset", 1},
+        {"app.origins.Run", "app.unrelated.stray", 0},
+        {"app.consumer.use", "app.unrelated.outsider", 0},
+        {"app.use.consume", "app.helpers.tick", 1},
+        {"app.factory.Run", "app.factory.destroy", 1},
+        {"app.factory.Run", "app.factory.Gateway", 1},
+        {"app.factory.Run", "app.factory.wrong", 0},
+        {"app.factory.finish", "app.factory.resolve", 1},
+        {"app.factory.ignore", "app.factory.resolve", 0},
+        {"app.loader.Load", "app.service.Service", 1},
+        {"app.loader.Load", "app.service.fake", 0},
+        {"app.client.Connect", "app.Daemon.Daemon", 1},
+        {"app.widget.Widget", "app.hooks.useToggle", 1},
+        {"app.widget.Widget", "app.hooks.reset", 1},
+        {"app.widget.Widget", "app.other.setMode", 0},
+        {"app.widget.Widget", "app.other.change", 0},
+        {"app.widget.Free", "app.other.save", 1},
+        {"app.widget.Local", "app.other.save", 0},
+        {"app.missing.Missing", "app.missing.Card", 0},
+        {"app.view.View", "app.component.Panel", 1},
+        {"app.view.View", "app.view.Panel", 0},
+        {"app.view.Shadow", "app.component.Panel", 0},
+        {"app.view.Shadow", "app.other.Panel", 0},
+    };
+    char *dir = th_mktempdir("cbm_tsx_3213");
+    ASSERT_NOT_NULL(dir);
+    enum { N = sizeof(inputs) / sizeof(inputs[0]) };
+    char paths[N][512];
+    cbm_file_info_t files[N] = {0};
+    for (int i = 0; i < N; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", dir, inputs[i].file);
+        if (th_write_file(paths[i], inputs[i].source) != 0) {
+            th_rmtree(dir);
+            FAIL("cannot write TSX fixture");
+        }
+        files[i].path = paths[i];
+        files[i].rel_path = inputs[i].file;
+        files[i].language = inputs[i].lang;
+    }
+    cbm_gbuf_t *graphs[] = {
+        run_sequential_with_lsp_cross_and_mutator("app", dir, files, N, NULL, NULL, true),
+        run_parallel_with_extract_opts_and_mutator("app", dir, files, N, 1, NULL, NULL, NULL, true),
+    };
+    bool ok = true;
+    for (int g = 0; g < 2; g++) {
+        cbm_gbuf_t *graph = graphs[g];
+        for (size_t i = 0; graph && i < sizeof(edges) / sizeof(edges[0]); i++) {
+            int count = count_edges_between_nodes(graph, cbm_gbuf_find_by_qn(graph, edges[i].from),
+                                                  cbm_gbuf_find_by_qn(graph, edges[i].to), "CALLS");
+            if (count != edges[i].expected) {
+                printf("  %s: %s -> %s expected %d, got %d\n", g ? "parallel" : "sequential",
+                       edges[i].from, edges[i].to, edges[i].expected, count);
+                ok = false;
+            }
+        }
+        ok = ok && graph != NULL;
+        cbm_gbuf_free(graph);
+    }
+    th_rmtree(dir);
+    ASSERT_TRUE(ok);
+    PASS();
+}
 
 /* A lexical callable named like a module component owns the JSX occurrence.
  * Keep a direct component call as a positive control, and require both graph
@@ -2887,6 +3116,125 @@ TEST(parallel_tsx_import_namespace_exact_parity) {
         ASSERT_EQ(observation.edge_counts[route][TS_EXACT_NAMESPACE_INNER_CALL], 1);
         ASSERT_EQ(observation.edge_counts[route][TS_EXACT_NAMESPACE_CONSTRUCTOR_CALL], 1);
     }
+    PASS();
+}
+
+static int count_outgoing_edges(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                const char *edge_type) {
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (!gbuf || !source ||
+        cbm_gbuf_find_edges_by_source_type(gbuf, source->id, edge_type, &edges, &count) != 0) {
+        return -1;
+    }
+    return count;
+}
+
+/* #3406: both pipelines bind a flat destructured relative require by the
+ * exported member name, and only to the module that defines it. This harness
+ * runs no imports pass, so the IMPORTS edge stays with the contract test. */
+enum {
+    CJS_RUN_LIFT = 0,
+    CJS_RUN_SCALE,
+    CJS_RUN_TOTAL,
+    CJS_FILE_SCALE,
+    CJS_FILE_TOTAL,
+    CJS_ABSENT_TOTAL,
+    CJS_SHADOW_TOTAL,
+    CJS_DECOY,
+    CJS_COUNT
+};
+
+TEST(parallel_cjs_destructured_require_exact_parity) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_cjs_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmpdir));
+    char paths[3][512];
+    static const char *const names[3] = {"entry.js", "lib.js", "other.js"};
+    static const char *const sources[3] = {
+        "const { lift, scale: triple } = require('./lib.js');\n"
+        "const { missing: wrong } = require('./lib.js');\n"
+        "triple(1);\n"
+        "function run(n) { return triple(lift(n)); }\n"
+        "function callAbsent() { return wrong(); }\n"
+        "function withCallback(lift) { return lift(1); }\n"
+        "function withAlias(triple) { return triple(1); }\n"
+        "module.exports = { run, callAbsent, withCallback, withAlias };\n",
+        "function lift(n) { return n + 1; }\n"
+        "function scale(n) { return 3 * n; }\n"
+        "function triple(n) { return 0; }\n"
+        "function wrong(n) { return 1; }\n"
+        "module.exports = { lift, scale, triple, wrong };\n",
+        "function lift() { return 99; }\nfunction triple() { return 123; }\n"
+        "function missing() { return 0; }\n"
+        "module.exports = { lift, triple, missing };\n"};
+    cbm_file_info_t files[3] = {0};
+    for (int i = 0; i < 3; i++) {
+        snprintf(paths[i], sizeof(paths[i]), "%s/%s", tmpdir, names[i]);
+        ASSERT_EQ(th_write_file(paths[i], sources[i]), 0);
+        files[i].path = paths[i];
+        files[i].rel_path = (char *)names[i];
+        files[i].language = CBM_LANG_JAVASCRIPT;
+    }
+
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cjs", tmpdir, files, 3, NULL, NULL, true),
+        run_parallel_with_extract_opts_and_mutator("cjs", tmpdir, files, 3, 2, NULL, NULL, NULL,
+                                                   true),
+    };
+    int got[2][CJS_COUNT];
+    for (int route = 0; route < 2; route++) {
+        cbm_gbuf_t *g = graphs[route];
+        for (int k = 0; k < CJS_COUNT; k++) {
+            got[route][k] = -1;
+        }
+        if (!g) {
+            continue;
+        }
+        const cbm_gbuf_node_t *run = cbm_gbuf_find_by_qn(g, "cjs.entry.run");
+        const cbm_gbuf_node_t *lift = cbm_gbuf_find_by_qn(g, "cjs.lib.lift");
+        const cbm_gbuf_node_t *scale = cbm_gbuf_find_by_qn(g, "cjs.lib.scale");
+        const cbm_gbuf_node_t *entry = cbm_gbuf_find_by_qn(g, "cjs.entry");
+        const cbm_gbuf_node_t *absent = cbm_gbuf_find_by_qn(g, "cjs.entry.callAbsent");
+        const cbm_gbuf_node_t *with_cb = cbm_gbuf_find_by_qn(g, "cjs.entry.withCallback");
+        const cbm_gbuf_node_t *with_alias = cbm_gbuf_find_by_qn(g, "cjs.entry.withAlias");
+        const cbm_gbuf_node_t *other_lift = cbm_gbuf_find_by_qn(g, "cjs.other.lift");
+        const cbm_gbuf_node_t *other_triple = cbm_gbuf_find_by_qn(g, "cjs.other.triple");
+        const cbm_gbuf_node_t *lib_triple = cbm_gbuf_find_by_qn(g, "cjs.lib.triple");
+        const cbm_gbuf_node_t *lib_wrong = cbm_gbuf_find_by_qn(g, "cjs.lib.wrong");
+        if (!run || !lift || !scale || !entry || !absent || !with_cb || !with_alias ||
+            !other_lift || !other_triple || !lib_triple || !lib_wrong) {
+            continue;
+        }
+        got[route][CJS_RUN_LIFT] = count_edges_between_nodes(g, run, lift, "CALLS");
+        got[route][CJS_RUN_SCALE] = count_edges_between_nodes(g, run, scale, "CALLS");
+        got[route][CJS_RUN_TOTAL] = count_outgoing_edges(g, run, "CALLS");
+        got[route][CJS_FILE_SCALE] = count_edges_between_nodes(g, entry, scale, "CALLS");
+        got[route][CJS_FILE_TOTAL] = count_outgoing_edges(g, entry, "CALLS");
+        got[route][CJS_ABSENT_TOTAL] = count_outgoing_edges(g, absent, "CALLS");
+        got[route][CJS_SHADOW_TOTAL] = count_outgoing_edges(g, with_cb, "CALLS") +
+                                       count_outgoing_edges(g, with_alias, "CALLS");
+        got[route][CJS_DECOY] = count_edges_between_nodes(g, run, other_lift, "CALLS") +
+                                count_edges_between_nodes(g, run, other_triple, "CALLS") +
+                                count_edges_between_nodes(g, run, lib_triple, "CALLS") +
+                                count_edges_between_nodes(g, entry, lib_triple, "CALLS") +
+                                count_edges_between_nodes(g, absent, lib_wrong, "CALLS");
+    }
+    static const int want[CJS_COUNT] = {1, 1, 2, 1, 1, 0, 0, 0};
+    bool ok = true;
+    for (int route = 0; route < 2; route++) {
+        for (int k = 0; k < CJS_COUNT; k++) {
+            if (got[route][k] != want[k]) {
+                printf("  CJS route=%d metric=%d got=%d want=%d\n", route, k, got[route][k],
+                       want[k]);
+                ok = false;
+            }
+        }
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(ok);
     PASS();
 }
 
@@ -3718,22 +4066,26 @@ TEST(parallel_kotlin_nonbinary_operator_carriers_reach_graph) {
                                           "app/Main.kt", 0, NULL, NULL);
     ASSERT_NOT_NULL(raw);
     ASSERT_FALSE(raw->has_error || raw->parse_incomplete);
+    /* The file's own run names a method of a class the file declares by the
+     * graph's QN: the file module, then Class.method. */
+#define KT_NONBINARY_MODULE "cbm_kt_nonbinary_operators.app.Main"
     kotlin_implicit_probe_t unary = probe_kotlin_implicit_site(
-        raw, "negate", "unaryMinus", "app.UnaryBox.unaryMinus", "lsp_kt_operator");
+        raw, "negate", "unaryMinus", KT_NONBINARY_MODULE ".UnaryBox.unaryMinus", "lsp_kt_operator");
     kotlin_implicit_probe_t contains = probe_kotlin_implicit_site(
-        raw, "hasValue", "contains", "app.Bag.contains", "lsp_kt_operator");
+        raw, "hasValue", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t not_contains = probe_kotlin_implicit_site(
-        raw, "lacksValue", "contains", "app.Bag.contains", "lsp_kt_operator");
+        raw, "lacksValue", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t index =
-        probe_kotlin_implicit_site(raw, "lookup", "get", "app.Slots.get", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "lookup", "get", KT_NONBINARY_MODULE ".Slots.get", "lsp_kt_operator");
     kotlin_implicit_probe_t increment =
-        probe_kotlin_implicit_site(raw, "increment", "inc", "app.Counter.inc", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "increment", "inc", KT_NONBINARY_MODULE ".Counter.inc", "lsp_kt_operator");
     kotlin_implicit_probe_t decrement =
-        probe_kotlin_implicit_site(raw, "decrement", "dec", "app.Counter.dec", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "decrement", "dec", KT_NONBINARY_MODULE ".Counter.dec", "lsp_kt_operator");
     kotlin_implicit_probe_t is_negative =
-        probe_kotlin_implicit_site(raw, "isBag", "contains", "app.Bag.contains", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "isBag", "contains", KT_NONBINARY_MODULE ".Bag.contains", "lsp_kt_operator");
     kotlin_implicit_probe_t assignment_negative =
-        probe_kotlin_implicit_site(raw, "assign", "get", "app.Slots.get", "lsp_kt_operator");
+        probe_kotlin_implicit_site(raw, "assign", "get", KT_NONBINARY_MODULE ".Slots.get", "lsp_kt_operator");
+#undef KT_NONBINARY_MODULE
     cbm_free_result(raw);
 
     char tmpdir[256];
@@ -4388,6 +4740,472 @@ TEST(parallel_rust_external_target_contract) {
     ASSERT_FALSE(cbm_pipeline_rust_external_target(CBM_LANG_RUST, NULL, "std.x", proj));
     ASSERT_FALSE(cbm_pipeline_rust_external_target(CBM_LANG_RUST, "lsp_direct", "std.x", NULL));
     ASSERT_FALSE(cbm_pipeline_rust_external_target(CBM_LANG_RUST, "lsp_direct", "", proj));
+    PASS();
+}
+
+/* Contract for cbm_pipeline_rust_external_call_path: only a Rust call whose raw
+ * path root is a std crate is external; crate/self/super and project roots keep
+ * the #1085 registry fallback. */
+TEST(parallel_rust_external_call_path_contract) {
+    ASSERT_TRUE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "std::path::absolute", NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::fmt::write", NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "alloc::string::String::from",
+                                                     NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "proc_macro::x::y", NULL, 0));
+    ASSERT_FALSE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "crate::helper::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "self::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "super::absolute", NULL, 0));
+    ASSERT_FALSE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "myproj::helper::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "stdx::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::absolute", NULL, 0));
+    /* One leading `::` means "external crate" (Rust 2018+); more is garbage. */
+    ASSERT_TRUE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::std::path::absolute", NULL, 0));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::core::fmt::write", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::::std::x", NULL, 0));
+    ASSERT_FALSE(
+        cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::crate::helper::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_GO, "std::path::absolute", NULL, 0));
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, NULL, NULL, 0));
+    /* #3404: a head the file's use map binds to a project node (`use
+     * crate::core;`) is that binding, not the std crate. Another key leaves the
+     * std reading alone, and a leading `::` still names the crate. */
+    const char *core_bound[] = {"helper", "core"};
+    const char *other_bound[] = {"helper"};
+    ASSERT_FALSE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::run", core_bound, 2));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::run", other_bound, 1));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "::core::run", core_bound, 2));
+    ASSERT_TRUE(cbm_pipeline_rust_external_call_path(CBM_LANG_RUST, "core::run", core_bound, 1));
+    PASS();
+}
+
+/* End-to-end proof that cbm_pipeline_rust_external_call_path is wired into BOTH
+ * registry resolvers (pass_calls.c sequential, pass_parallel.c parallel): a
+ * `std::path::absolute(p)` call must not bind to a project function that only
+ * shares the last path segment, while the real bare `absolute(p)` caller keeps
+ * its single CALLS edge. */
+TEST(parallel_rust_std_path_call_never_binds_same_named_local_fn) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_std_path_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char helper_path[512];
+    char other_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(helper_path, sizeof(helper_path), "%s/src/helper.rs", tmpdir);
+    snprintf(other_path, sizeof(other_path), "%s/src/other.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod helper;\npub mod other;\n") != 0 ||
+        th_write_file(helper_path, "use std::path::Path;\n\n"
+                                   "pub(crate) fn absolute(path: &Path) -> String {\n"
+                                   "    path.display().to_string()\n}\n\n"
+                                   "pub fn one_real_caller(path: &Path) -> String {\n"
+                                   "    absolute(path)\n}\n") != 0 ||
+        th_write_file(
+            other_path,
+            "use std::path::{Path, PathBuf};\n\n"
+            "pub fn not_a_caller(path: &Path) -> PathBuf {\n"
+            "    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())\n}\n\n"
+            "pub fn also_not_a_caller(path: &Path) -> PathBuf {\n"
+            "    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[3] = {0};
+    files[0].path = lib_path;
+    files[0].rel_path = (char *)"src/lib.rs";
+    files[0].language = CBM_LANG_RUST;
+    files[1].path = helper_path;
+    files[1].rel_path = (char *)"src/helper.rs";
+    files[1].language = CBM_LANG_RUST;
+    files[2].path = other_path;
+    files[2].rel_path = (char *)"src/other.rs";
+    files[2].language = CBM_LANG_RUST;
+
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cbm_rust_std_path", tmpdir, files, 3, NULL, NULL,
+                                                  true),
+        run_parallel_with_extract_opts_and_mutator("cbm_rust_std_path", tmpdir, files, 3, 2, NULL,
+                                                   NULL, NULL, true),
+    };
+    int incoming[2] = {-1, -1};
+    bool from_real_caller[2] = {false, false};
+    for (int route = 0; route < 2; route++) {
+        if (!graphs[route]) {
+            continue;
+        }
+        incoming[route] = count_calls_edges_to_tail(graphs[route], "helper.absolute");
+        const cbm_gbuf_node_t *target =
+            find_unique_callable_node_by_tail(graphs[route], "helper.absolute");
+        from_real_caller[route] = has_edge_from_callable_to_node(
+            graphs[route], "helper.one_real_caller", target, "CALLS");
+    }
+    if (incoming[0] != 1 || incoming[1] != 1 || !from_real_caller[0] || !from_real_caller[1]) {
+        printf("  Rust std-path diagnostic: incoming seq=%d par=%d real_caller seq=%d par=%d\n",
+               incoming[0], incoming[1], from_real_caller[0], from_real_caller[1]);
+    }
+    cbm_gbuf_free(graphs[0]);
+    cbm_gbuf_free(graphs[1]);
+    th_rmtree(tmpdir);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(from_real_caller[0]);
+    ASSERT_TRUE(from_real_caller[1]);
+    PASS();
+}
+
+/* #3404: run a Rust fixture through both resolvers (sequential, parallel) and
+ * report per route whether `source_tail` CALLS `target_tail`, how many CALLS
+ * edges reach the target, whether the `wrong_tail` node exists (a negative on a
+ * missing node proves nothing), and whether `source_tail` CALLS it. */
+static void rust_fixture_calls_both_routes(const char *project, const char *dir,
+                                           cbm_file_info_t *files, int file_count,
+                                           const char *source_tail, const char *target_tail,
+                                           const char *wrong_tail, bool hit[2], int incoming[2],
+                                           bool wrong_node[2], bool wrong[2]) {
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator(project, dir, files, file_count, NULL, NULL,
+                                                  true),
+        run_parallel_with_extract_opts_and_mutator(project, dir, files, file_count, 2, NULL, NULL,
+                                                   NULL, true),
+    };
+    for (int route = 0; route < 2; route++) {
+        hit[route] = false;
+        incoming[route] = -1;
+        wrong_node[route] = false;
+        wrong[route] = false;
+        if (!graphs[route]) {
+            continue;
+        }
+        const cbm_gbuf_node_t *target =
+            find_unique_callable_node_by_tail(graphs[route], target_tail);
+        hit[route] = has_edge_from_callable_to_node(graphs[route], source_tail, target, "CALLS");
+        incoming[route] = count_calls_edges_to_tail(graphs[route], target_tail);
+        const cbm_gbuf_node_t *other = find_unique_callable_node_by_tail(graphs[route], wrong_tail);
+        wrong_node[route] = other != NULL;
+        wrong[route] = has_edge_from_callable_to_node(graphs[route], source_tail, other, "CALLS");
+        cbm_gbuf_free(graphs[route]);
+    }
+}
+
+/* #3404 (cargo's src/bin/cargo/commands/package.rs): `use cargo::ops;` binds
+ * `ops` to the package's own library, which cargo's root manifest also
+ * declares as `cargo = { path = "" }`. Neither makes the path external, so
+ * `ops::package(n)` keeps the unique free-function fallback in both routes
+ * and never lands on the same-named method. */
+TEST(parallel_rust_own_crate_path_keeps_short_name_fallback) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_own_crate_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char bin_dir[512];
+    char lib_path[512];
+    char ops_path[512];
+    char types_path[512];
+    char run_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(bin_dir, sizeof(bin_dir), "%s/src/bin/app", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(ops_path, sizeof(ops_path), "%s/src/ops.rs", tmpdir);
+    snprintf(types_path, sizeof(types_path), "%s/src/types.rs", tmpdir);
+    snprintf(run_path, sizeof(run_path), "%s/src/bin/app/run.rs", tmpdir);
+    (void)th_mkdir_p(bin_dir);
+    if (th_write_file(cargo_path, "[workspace.dependencies]\napp = { path = \"\" }\n\n"
+                                  "[package]\nname = \"app\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod ops;\npub mod types;\n") != 0 ||
+        th_write_file(ops_path, "pub fn package(n: u32) -> u32 {\n    n + 1\n}\n") != 0 ||
+        th_write_file(types_path,
+                      "pub struct Workspace;\n\nimpl Workspace {\n"
+                      "    pub fn package(&self) -> u32 {\n        0\n    }\n}\n") != 0 ||
+        th_write_file(run_path, "use app::ops;\n\npub fn exec(n: u32) -> u32 {\n"
+                                "    ops::package(n)\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[4] = {0};
+    const char *paths[4] = {lib_path, ops_path, types_path, run_path};
+    const char *rels[4] = {"src/lib.rs", "src/ops.rs", "src/types.rs", "src/bin/app/run.rs"};
+    for (int i = 0; i < 4; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    bool hit[2];
+    int incoming[2];
+    bool wrong_node[2];
+    bool wrong[2];
+    rust_fixture_calls_both_routes("cbm_rust_own_crate", tmpdir, files, 4, "run.exec",
+                                   "ops.package", "Workspace.package", hit, incoming, wrong_node,
+                                   wrong);
+    if (!hit[0] || !hit[1] || incoming[0] != 1 || incoming[1] != 1 || !wrong_node[0] ||
+        !wrong_node[1] || wrong[0] || wrong[1]) {
+        printf("  Rust own-crate diagnostic: hit seq=%d par=%d incoming seq=%d par=%d "
+               "wrong node seq=%d par=%d wrong seq=%d par=%d\n",
+               hit[0], hit[1], incoming[0], incoming[1], wrong_node[0], wrong_node[1], wrong[0],
+               wrong[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(hit[0]);
+    ASSERT_TRUE(hit[1]);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(wrong_node[0]);
+    ASSERT_TRUE(wrong_node[1]);
+    ASSERT_FALSE(wrong[0]);
+    ASSERT_FALSE(wrong[1]);
+    PASS();
+}
+
+/* #3404 (tokio's src/fs/file.rs): `std::os::unix::io::AsRawFd::as_raw_fd(self)`
+ * names a std trait, but `self` is the project's `File`, so the call reaches
+ * `impl AsRawFd for File` in both routes, never another type's impl of the
+ * same trait. */
+TEST(parallel_rust_std_trait_ufcs_binds_receiver_impl) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_std_ufcs_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char file_path[512];
+    char socket_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(file_path, sizeof(file_path), "%s/src/file.rs", tmpdir);
+    snprintf(socket_path, sizeof(socket_path), "%s/src/socket.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod file;\npub mod socket;\n") != 0 ||
+        th_write_file(file_path, "pub struct File {\n    fd: i32,\n}\n\n"
+                                 "impl std::os::unix::io::AsRawFd for File {\n"
+                                 "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                 "        self.fd\n    }\n}\n\n"
+                                 "impl std::os::unix::io::AsFd for File {\n"
+                                 "    fn as_fd(&self) -> std::os::unix::io::BorrowedFd<'_> {\n"
+                                 "        unsafe {\n"
+                                 "            std::os::unix::io::BorrowedFd::borrow_raw("
+                                 "std::os::unix::io::AsRawFd::as_raw_fd(self))\n"
+                                 "        }\n    }\n}\n") != 0 ||
+        th_write_file(socket_path, "pub struct Socket;\n\n"
+                                   "impl std::os::unix::io::AsRawFd for Socket {\n"
+                                   "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                   "        0\n    }\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[3] = {0};
+    const char *paths[3] = {lib_path, file_path, socket_path};
+    const char *rels[3] = {"src/lib.rs", "src/file.rs", "src/socket.rs"};
+    for (int i = 0; i < 3; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    bool hit[2];
+    int incoming[2];
+    bool wrong_node[2];
+    bool wrong[2];
+    rust_fixture_calls_both_routes("cbm_rust_std_ufcs", tmpdir, files, 3, "File.as_fd",
+                                   "File.as_raw_fd", "Socket.as_raw_fd", hit, incoming, wrong_node,
+                                   wrong);
+    if (!hit[0] || !hit[1] || incoming[0] != 1 || incoming[1] != 1 || !wrong_node[0] ||
+        !wrong_node[1] || wrong[0] || wrong[1]) {
+        printf("  Rust std-trait UFCS diagnostic: hit seq=%d par=%d incoming seq=%d par=%d "
+               "wrong node seq=%d par=%d wrong seq=%d par=%d\n",
+               hit[0], hit[1], incoming[0], incoming[1], wrong_node[0], wrong_node[1], wrong[0],
+               wrong[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(hit[0]);
+    ASSERT_TRUE(hit[1]);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(wrong_node[0]);
+    ASSERT_TRUE(wrong_node[1]);
+    ASSERT_FALSE(wrong[0]);
+    ASSERT_FALSE(wrong[1]);
+    PASS();
+}
+
+/* #3404: the same std-trait UFCS from ANOTHER file. `fd.rs` sees `File` only
+ * through the cross-file registry, so the impl's trait leaf must be kept
+ * there too: `AsRawFd::as_raw_fd(f)` on a `&File` reaches `impl AsRawFd for
+ * File` in both routes, never Socket's impl of the same trait. */
+TEST(parallel_rust_std_trait_ufcs_cross_file_binds_receiver_impl) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_std_ufcs_xf_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char file_path[512];
+    char socket_path[512];
+    char fd_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(file_path, sizeof(file_path), "%s/src/file.rs", tmpdir);
+    snprintf(socket_path, sizeof(socket_path), "%s/src/socket.rs", tmpdir);
+    snprintf(fd_path, sizeof(fd_path), "%s/src/fd.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n") != 0 ||
+        th_write_file(lib_path, "pub mod fd;\npub mod file;\npub mod socket;\n") != 0 ||
+        th_write_file(file_path, "pub struct File {\n    fd: i32,\n}\n\n"
+                                 "impl std::os::unix::io::AsRawFd for File {\n"
+                                 "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                 "        self.fd\n    }\n}\n") != 0 ||
+        th_write_file(socket_path, "pub struct Socket;\n\n"
+                                   "impl std::os::unix::io::AsRawFd for Socket {\n"
+                                   "    fn as_raw_fd(&self) -> std::os::unix::io::RawFd {\n"
+                                   "        0\n    }\n}\n") != 0 ||
+        th_write_file(fd_path, "use crate::file::File;\n\n"
+                               "pub fn fd_of(f: &File) -> std::os::unix::io::RawFd {\n"
+                               "    std::os::unix::io::AsRawFd::as_raw_fd(f)\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[4] = {0};
+    const char *paths[4] = {lib_path, fd_path, file_path, socket_path};
+    const char *rels[4] = {"src/lib.rs", "src/fd.rs", "src/file.rs", "src/socket.rs"};
+    for (int i = 0; i < 4; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    bool hit[2];
+    int incoming[2];
+    bool wrong_node[2];
+    bool wrong[2];
+    rust_fixture_calls_both_routes("cbm_rust_std_ufcs_xf", tmpdir, files, 4, "fd.fd_of",
+                                   "File.as_raw_fd", "Socket.as_raw_fd", hit, incoming, wrong_node,
+                                   wrong);
+    if (!hit[0] || !hit[1] || incoming[0] != 1 || incoming[1] != 1 || !wrong_node[0] ||
+        !wrong_node[1] || wrong[0] || wrong[1]) {
+        printf("  Rust cross-file std-trait UFCS diagnostic: hit seq=%d par=%d incoming seq=%d "
+               "par=%d wrong node seq=%d par=%d wrong seq=%d par=%d\n",
+               hit[0], hit[1], incoming[0], incoming[1], wrong_node[0], wrong_node[1], wrong[0],
+               wrong[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(hit[0]);
+    ASSERT_TRUE(hit[1]);
+    ASSERT_EQ(incoming[0], 1);
+    ASSERT_EQ(incoming[1], 1);
+    ASSERT_TRUE(wrong_node[0]);
+    ASSERT_TRUE(wrong_node[1]);
+    ASSERT_FALSE(wrong[0]);
+    ASSERT_FALSE(wrong[1]);
+    PASS();
+}
+
+/* #3404: `impl Encode for X` cannot be canonicalized when the project declares
+ * `Encode` in two modules (a.rs, b.rs). That is ambiguity, not an
+ * unregistered trait, so the impl keeps no trait leaf and the dependency's
+ * `parity_scale_codec::Encode::encode(x)` never reaches X's impl of one of the
+ * project's own traits through the external-trait UFCS route (lsp_trait_ufcs),
+ * in either route. The textual registry still adds a suffix_match edge
+ * d.pack -> X.encode (confidence 0.55, 3 candidates) on both routes: that
+ * fallback for a dependency path predates #3404 and is not asserted here. */
+TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf) {
+    char tmpdir[256];
+    snprintf(tmpdir, sizeof(tmpdir), "/tmp/cbm_par_rust_amb_trait_XXXXXX");
+    if (!cbm_mkdtemp(tmpdir)) {
+        FAIL("mkdtemp failed");
+    }
+    char cargo_path[512];
+    char src_dir[512];
+    char lib_path[512];
+    char a_path[512];
+    char b_path[512];
+    char c_path[512];
+    char d_path[512];
+    snprintf(cargo_path, sizeof(cargo_path), "%s/Cargo.toml", tmpdir);
+    snprintf(src_dir, sizeof(src_dir), "%s/src", tmpdir);
+    snprintf(lib_path, sizeof(lib_path), "%s/src/lib.rs", tmpdir);
+    snprintf(a_path, sizeof(a_path), "%s/src/a.rs", tmpdir);
+    snprintf(b_path, sizeof(b_path), "%s/src/b.rs", tmpdir);
+    snprintf(c_path, sizeof(c_path), "%s/src/c.rs", tmpdir);
+    snprintf(d_path, sizeof(d_path), "%s/src/d.rs", tmpdir);
+    cbm_mkdir(src_dir);
+    const char *trait_src = "pub trait Encode {\n    fn encode(&self) -> u32;\n}\n";
+    if (th_write_file(cargo_path, "[package]\nname = \"repro\"\nversion = \"0.1.0\"\n"
+                                  "edition = \"2021\"\n\n[dependencies]\n"
+                                  "parity_scale_codec = \"3\"\n") != 0 ||
+        th_write_file(lib_path, "pub mod a;\npub mod b;\npub mod c;\npub mod d;\n") != 0 ||
+        th_write_file(a_path, trait_src) != 0 || th_write_file(b_path, trait_src) != 0 ||
+        th_write_file(c_path, "use crate::a::Encode;\n\npub struct X;\n\n"
+                              "impl Encode for X {\n"
+                              "    fn encode(&self) -> u32 {\n        0\n    }\n}\n") != 0 ||
+        th_write_file(d_path, "use crate::c::X;\n\npub fn pack(x: &X) -> u32 {\n"
+                              "    parity_scale_codec::Encode::encode(x)\n}\n") != 0) {
+        th_rmtree(tmpdir);
+        FAIL("fixture write failed");
+    }
+
+    cbm_file_info_t files[5] = {0};
+    const char *paths[5] = {lib_path, a_path, b_path, c_path, d_path};
+    const char *rels[5] = {"src/lib.rs", "src/a.rs", "src/b.rs", "src/c.rs", "src/d.rs"};
+    for (int i = 0; i < 5; i++) {
+        files[i].path = (char *)paths[i];
+        files[i].rel_path = (char *)rels[i];
+        files[i].language = CBM_LANG_RUST;
+    }
+    cbm_gbuf_t *graphs[2] = {
+        run_sequential_with_lsp_cross_and_mutator("cbm_rust_amb_trait", tmpdir, files, 5, NULL,
+                                                  NULL, true),
+        run_parallel_with_extract_opts_and_mutator("cbm_rust_amb_trait", tmpdir, files, 5, 2, NULL,
+                                                   NULL, NULL, true),
+    };
+    bool node[2] = {false, false};
+    bool ufcs[2] = {false, false};
+    for (int route = 0; route < 2; route++) {
+        if (!graphs[route]) {
+            continue;
+        }
+        node[route] = find_unique_callable_node_by_tail(graphs[route], "X.encode") != NULL;
+        const cbm_gbuf_edge_t *edge = find_calls_edge_by_tails(graphs[route], "d.pack", "X.encode");
+        ufcs[route] = edge && edge->properties_json &&
+                      strstr(edge->properties_json, "\"strategy\":\"lsp_trait_ufcs\"") != NULL;
+        cbm_gbuf_free(graphs[route]);
+    }
+    if (!node[0] || !node[1] || ufcs[0] || ufcs[1]) {
+        printf("  Rust ambiguous-trait diagnostic: node seq=%d par=%d lsp_trait_ufcs seq=%d "
+               "par=%d\n",
+               node[0], node[1], ufcs[0], ufcs[1]);
+    }
+    th_rmtree(tmpdir);
+    ASSERT_TRUE(node[0]);
+    ASSERT_TRUE(node[1]);
+    ASSERT_FALSE(ufcs[0]);
+    ASSERT_FALSE(ufcs[1]);
     PASS();
 }
 
@@ -6863,13 +7681,17 @@ SUITE(parallel) {
     RUN_TEST(parallel_lsp_long_exact_key_never_yields_legacy_target);
     RUN_TEST(parallel_lsp_exact_index_handles_repeated_synthetic_occurrences_without_linear_scan);
 #if defined(CBM_CALL_REFERENCE_LOOKUP_TEST_API) && CBM_CALL_REFERENCE_LOOKUP_TEST_API
+    RUN_TEST(parallel_js_wide_body_work);
+    RUN_TEST(parallel_tsx_wide_body_work);
     RUN_TEST(parallel_call_reference_lookup_rows_grow_linearly);
 #endif
+    RUN_TEST(parallel_tsx_lexical_calls_issue3213);
     RUN_TEST(parallel_tsx_local_component_shadow_has_no_false_call);
     RUN_TEST(parallel_exact_semantic_noncallable_target_stays_usage);
     RUN_TEST(parallel_typescript_module_value_usage_respects_lexical_shadows);
     RUN_TEST(parallel_typescript_import_namespace_exact_parity);
     RUN_TEST(parallel_tsx_import_namespace_exact_parity);
+    RUN_TEST(parallel_cjs_destructured_require_exact_parity);
     RUN_TEST(parallel_csharp_same_name_class_binds_by_namespace);
     RUN_TEST(parallel_csharp_nested_type_and_global_namespace_binding);
     RUN_TEST(parallel_csharp_parse_damaged_namespace_is_not_global);
@@ -6890,6 +7712,12 @@ SUITE(parallel) {
     RUN_TEST(parallel_java_nested_interface_import);
     RUN_TEST(parallel_java_kotlin_lsp_override_cross_file_emits_lsp_strategy_edges);
     RUN_TEST(parallel_rust_external_target_contract);
+    RUN_TEST(parallel_rust_external_call_path_contract);
+    RUN_TEST(parallel_rust_std_path_call_never_binds_same_named_local_fn);
+    RUN_TEST(parallel_rust_own_crate_path_keeps_short_name_fallback);
+    RUN_TEST(parallel_rust_std_trait_ufcs_binds_receiver_impl);
+    RUN_TEST(parallel_rust_std_trait_ufcs_cross_file_binds_receiver_impl);
+    RUN_TEST(parallel_rust_ambiguous_project_trait_keeps_no_leaf);
     RUN_TEST(parallel_java_external_target_contract);
     RUN_TEST(parallel_lsp_tail_match_fallbacks_gated_to_jvm);
     RUN_TEST(parallel_calls_parity);
