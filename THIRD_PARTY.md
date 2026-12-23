@@ -77,9 +77,9 @@ License summary:
   smart-coin language, written for this project because no usable public
   grammar exists; its source and corpus tests live in
   `tools/tree-sitter-chialisp/`.
-- Nineteen further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `cpp`,
-  `dotenv`, `haskell`, `java`, `javascript`, `pascal`, `pine`, `qml`, `rust`, `sql`, `tsx`,
-  `typescript`, `vba`, `vbnet`) are
+- Twenty-one further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `cpp`,
+  `css`, `dotenv`, `haskell`, `java`, `javascript`, `pascal`, `pine`, `powershell`, `qml`,
+  `rust`, `sql`, `tsx`, `typescript`, `vba`, `vbnet`) are
   self-maintained forks that retain their original upstream authors' licenses —
   see the manifest for per-grammar provenance. `arkts` is a first-party derivative of
   [tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)
@@ -118,6 +118,17 @@ License summary:
   with one (c) 2026 DeusData rule for the explicit instantiation of a class
   template. Both rules were contributed by Kiborgik;
   their grammar sources live in `tools/tree-sitter-rust/` and `tools/tree-sitter-cpp/`.
+  `css` ([tree-sitter/tree-sitter-css](https://github.com/tree-sitter/tree-sitter-css),
+  MIT, (c) 2018 Max Brunsfeld) is the upstream grammar with two (c) 2026 DeusData rules,
+  for named container queries and Tailwind's `@custom-variant`, and four lines in its
+  external scanner; the scanner marker follows spencer-thompson's idea in
+  tree-sitter/tree-sitter-css#106. `powershell`
+  ([airbus-cert/tree-sitter-powershell](https://github.com/airbus-cert/tree-sitter-powershell),
+  MIT, (c) 2023 Airbus CERT) is upstream's v0.26.6 with one (c) 2026 DeusData rule that
+  adds the -cin, -cnotin, -iin and -inotin operators, the first two also proposed by
+  Abica in airbus-cert/tree-sitter-powershell#69. Both were contributed by Kiborgik;
+  their grammar sources live in `tools/tree-sitter-css/` and
+  `tools/tree-sitter-powershell/`.
   `pascal`
   ([Isopod/tree-sitter-pascal](https://github.com/Isopod/tree-sitter-pascal),
   MIT, (c) 2018 Benjamin Gray) is the upstream grammar with one (c) 2026

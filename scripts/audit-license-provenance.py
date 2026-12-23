@@ -47,6 +47,9 @@ FORKS = {  # self-maintained forks: vendored LICENSE must match the original ups
     # cpp: our class-instantiation fork (#3233) of the pin we vendored before; same
     # routing rule as arkts -- upstream's MIT verbatim, byte-verified.
     "cpp": ("tree-sitter/tree-sitter-cpp", "8b5b49eb196bec7040441bee33b2c9a4838d6967"),
+    # css: our named-query and custom-variant fork (#3234) of the pin we vendored before;
+    # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
+    "css": ("tree-sitter/tree-sitter-css", "dda5cfc5722c429eaba1c910ca32c2c0c5bb1a3f"),
     # dotenv: not a fork; routed here by its license row (MANIFEST.md has no pin
     # column for it). Compared at the commit we vendored, where parser.c,
     # scanner.c and LICENSE are byte-identical; upstream's later year bump
@@ -65,6 +68,10 @@ FORKS = {  # self-maintained forks: vendored LICENSE must match the original ups
     # pascal: our Unicode-identifier fork (#2211) of the pin we vendored before;
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
     "pascal": ("Isopod/tree-sitter-pascal", "042119eca2e18a60e56317fb06ee3ba5c32cb447"),
+    # powershell: upstream's v0.26.6 with our case-sensitive set operators (#3236);
+    # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
+    "powershell": ("airbus-cert/tree-sitter-powershell",
+                   "65ea6919e816a7ac142acec7ee72757f89db8439"),
     "qml": ("yuja/tree-sitter-qmljs", "606a66b96a13ef30ed5c7ec7e5adc20a9a40157a"),
     # rust: our tuple-element attribute fork (#3237) of the pin we vendored before;
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.

@@ -2358,8 +2358,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (json/parser.c, rust/parser.c, cpp/parser.c). An index built before
  *      holds these files as partial parses that miss what the error took,
  *      so it rebuilds once on upgrade.
+ *  42: CSS and PowerShell: css accepts a named container query
+ *      (@container sidebar (max-width: 760px)) and Tailwind's
+ *      @custom-variant dark (&:is(.dark *)); (css/parser.c, css/scanner.c);
+ *      powershell is upstream's v0.26.6 (bare -- and - native arguments,
+ *      --opt=value, comma lists) plus -cin, -cnotin, -iin and -inotin
+ *      (powershell/parser.c, powershell/scanner.c). An index built before
+ *      holds these files as partial parses that miss what the error took,
+ *      so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 41 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 42 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
