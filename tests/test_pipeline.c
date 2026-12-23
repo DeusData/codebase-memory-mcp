@@ -20771,6 +20771,79 @@ TEST(pipeline_rust_use_never_targets_a_method_parallel) {
     return rust_use_never_targets_a_method_case(52);
 }
 
+/* #3006: a multi-candidate Rust member call `pool.spawn()` whose receiver has
+ * no type evidence is re-picked by the field-type hint: the receiver's name,
+ * capitalized, names the owner (`Pool.spawn`). The parallel resolver always
+ * ran that step; the sequential one did not, so the same call bound to a
+ * same-named method of another type (`Handle.spawn`, a suffix_match guess)
+ * depending only on the file count. Both routes now pick `Pool.spawn`.
+ * `worker.spawn()` has no `Worker` owner among the candidates: the hint does
+ * not fire, and neither route reports a field_type_hint edge for it.
+ * pad_files > 0 forces the parallel resolver. */
+static int rust_field_type_hint_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_fth_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"fth\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod handle;\npub mod pool;\npub mod queue;\n");
+    write_temp_file(tmp, "src/handle.rs",
+                    "pub struct Handle(pub u32);\n\nimpl Handle {\n"
+                    "    pub fn spawn(&self) -> u32 {\n        self.0\n    }\n}\n");
+    write_temp_file(tmp, "src/pool.rs",
+                    "pub struct Pool(pub u32);\n\nimpl Pool {\n"
+                    "    pub fn spawn(&self) -> u32 {\n        self.0 + 1\n    }\n}\n");
+    write_temp_file(tmp, "src/queue.rs",
+                    "use crate::handle::Handle;\n\n"
+                    "pub struct Queue(pub u32);\n\nimpl Queue {\n"
+                    "    pub fn spawn(&self) -> u32 {\n        self.0 + 2\n    }\n\n"
+                    "    pub fn spawn_untyped(&self, worker: &Worker) -> u32 {\n"
+                    "        worker.spawn()\n    }\n}\n\n"
+                    "pub fn run_pool(make: fn() -> u32) -> u32 {\n"
+                    "    let call = |pool| pool.spawn();\n"
+                    "    call(make())\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_fth.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char handle_rs[] = "src/handle.rs";
+    static const char pool_rs[] = "src/pool.rs";
+    static const char queue_rs[] = "src/queue.rs";
+
+    /* The receiver's name picks Pool.spawn: exactly one edge, by the hint. */
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "run_pool", "spawn", pool_rs), 1);
+    ASSERT_EQ(rust_calls_into_file_by_strategy_count(s, project, "run_pool", "spawn", pool_rs,
+                                                     "field_type_hint"),
+              1);
+    /* The decoys: the other `spawn` methods, the caller's own file included. */
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "run_pool", "spawn", handle_rs), 0);
+    ASSERT_EQ(named_edge_to_file_count(s, project, "CALLS", "run_pool", "spawn", queue_rs), 0);
+    /* No `Worker` owner exists: the hint never fires for `worker.spawn()`. */
+    ASSERT_EQ(rust_calls_into_file_by_strategy_count(s, project, "spawn_untyped", "spawn",
+                                                     handle_rs, "field_type_hint"),
+              0);
+    ASSERT_EQ(rust_calls_into_file_by_strategy_count(s, project, "spawn_untyped", "spawn", pool_rs,
+                                                     "field_type_hint"),
+              0);
+    ASSERT_EQ(rust_calls_into_file_by_strategy_count(s, project, "spawn_untyped", "spawn", queue_rs,
+                                                     "field_type_hint"),
+              0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_rust_field_type_hint_sequential_issue3006) {
+    return rust_field_type_hint_case(0);
+}
+
+TEST(pipeline_rust_field_type_hint_parallel_issue3006) {
+    return rust_field_type_hint_case(52);
+}
+
 static int count_nodes_named(cbm_store_t *s, const char *project, const char *name);
 
 /* Fixture for the #1942 bare-reference-vs-Field probes: a Go struct field
@@ -52188,6 +52261,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_reexport_of_two_candidates_is_no_import_target_parallel);
     RUN_TEST(pipeline_rust_use_never_targets_a_method);
     RUN_TEST(pipeline_rust_use_never_targets_a_method_parallel);
+    RUN_TEST(pipeline_rust_field_type_hint_sequential_issue3006);
+    RUN_TEST(pipeline_rust_field_type_hint_parallel_issue3006);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field);
     RUN_TEST(pipeline_go_bare_ref_never_binds_field_parallel);
     RUN_TEST(pipeline_c_bare_ref_never_binds_field);
