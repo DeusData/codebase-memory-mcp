@@ -6258,7 +6258,7 @@ static RustShadowCallObservation observe_rust_shadow_calls(const char *repo_dir,
     }
     obs.store_opened = true;
 
-    const char *proj = cbm_project_name_from_path(repo_dir);
+    char *proj = cbm_project_name_from_path(repo_dir);
     cbm_node_t *nodes = NULL;
     int node_count = 0;
     if (cbm_store_find_nodes_by_name(st, proj, "status", &nodes, &node_count) == CBM_STORE_OK) {
@@ -6304,6 +6304,7 @@ static RustShadowCallObservation observe_rust_shadow_calls(const char *repo_dir,
         cbm_store_free_nodes(nodes, node_count);
     }
 
+    free(proj);
     cbm_store_close(st);
     return obs;
 }
