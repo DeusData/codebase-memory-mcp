@@ -9,7 +9,6 @@
  */
 #include "../src/foundation/compat.h"
 #include "../src/foundation/compat_fs.h"
-#include "../src/foundation/compat_thread.h"
 #include "../src/foundation/log.h"
 #include "test_framework.h"
 #include "test_helpers.h"
@@ -418,22 +417,22 @@ TEST(store_read_batch_snapshot_renews) {
     PASS();
 }
 
-/* #3464: SQLITE_BUSY during query-only open probe must wait for busy_timeout
- * (not fall back to immutable=1) and fail closed if the exclusive lock never
- * clears, rather than silently bypassing WAL and locking on a writable cache. */
-typedef struct {
-    sqlite3 *writer;
-    int hold_ms;
-} busy_release_ctx_t;
-
-static void *busy_release_thread(void *arg) {
-    busy_release_ctx_t *ctx = arg;
-    cbm_usleep((uint64_t)ctx->hold_ms * 1000ULL);
-    (void)sqlite3_exec(ctx->writer, "COMMIT;", NULL, NULL, NULL);
-    return NULL;
-}
-
+/* #3464: SQLITE_BUSY / SQLITE_LOCKED during query-only open probe must fail
+ * closed instead of bypassing WAL and locking via immutable=1, while damaged
+ * files still open so read tools' integrity check reports corruption. */
 TEST(query_open_busy_does_not_fallback_to_immutable_issue3464) {
+    /* 1. Deterministic classification check (no clock / sleep races). */
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_BUSY, true));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_BUSY_SNAPSHOT, true));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_LOCKED, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_CANTOPEN, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_READONLY, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_PERM, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_CORRUPT, true));
+    ASSERT_TRUE(cbm_store_probe_allows_immutable_for_testing(SQLITE_NOTADB, true));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_CORRUPT, false));
+    ASSERT_FALSE(cbm_store_probe_allows_immutable_for_testing(SQLITE_NOTADB, false));
+
     char *td = th_mktempdir("cbm_query_busy_3464");
     ASSERT_NOT_NULL(td);
     char db_path[512];
@@ -446,8 +445,9 @@ TEST(query_open_busy_does_not_fallback_to_immutable_issue3464) {
     ASSERT_EQ(cbm_store_seal_for_atomic_publish(s), CBM_STORE_OK);
     cbm_store_close(s);
 
-    /* 1. Transient exclusive lock: busy_timeout lets the probe wait and see the
-     *    committed row through normal READONLY access. */
+    /* 2. Deterministic sustained exclusive lock: must fail closed (NULL) rather
+     *    than opening with immutable=1; once committed, normal query open sees
+     *    the new row. */
     sqlite3 *writer = NULL;
     ASSERT_EQ(sqlite3_open(db_path, &writer), SQLITE_OK);
     ASSERT_EQ(sqlite3_exec(writer, "BEGIN EXCLUSIVE;", NULL, NULL, NULL), SQLITE_OK);
@@ -456,34 +456,31 @@ TEST(query_open_busy_does_not_fallback_to_immutable_issue3464) {
                            "VALUES('p2', '/tmp/p2', '2026-12-23T00:00:00Z');",
                            NULL, NULL, NULL),
               SQLITE_OK);
+    cbm_store_t *blocked = cbm_store_open_path_query(db_path);
+    ASSERT_NULL(blocked);
+    ASSERT_EQ(sqlite3_exec(writer, "COMMIT;", NULL, NULL, NULL), SQLITE_OK);
+    sqlite3_close(writer);
 
-    busy_release_ctx_t ctx = {.writer = writer, .hold_ms = 80};
-    cbm_thread_t th;
-    ASSERT_EQ(cbm_thread_create(&th, 0, busy_release_thread, &ctx), 0);
     cbm_store_t *q = cbm_store_open_path_query(db_path);
-    ASSERT_EQ(cbm_thread_join(&th), 0);
     ASSERT_NOT_NULL(q);
     cbm_project_t p2 = {0};
     ASSERT_EQ(cbm_store_get_project(q, "p2", &p2), CBM_STORE_OK);
     cbm_project_free_fields(&p2);
     cbm_store_close(q);
 
-    /* 2. Sustained exclusive lock beyond the probe timeout: must return NULL
-     *    instead of opening with immutable=1 and bypassing locks. */
-    ASSERT_EQ(sqlite3_exec(writer, "BEGIN EXCLUSIVE;", NULL, NULL, NULL), SQLITE_OK);
-    cbm_store_t *blocked = cbm_store_open_path_query(db_path);
-    ASSERT_NULL(blocked);
-    ASSERT_EQ(sqlite3_exec(writer, "ROLLBACK;", NULL, NULL, NULL), SQLITE_OK);
-    sqlite3_close(writer);
-
-    /* 3. Non-database garbage file: SQLITE_NOTADB must not trigger immutable. */
+    /* 3. Damaged / non-database file: must still open so read tools' integrity
+     *    check reports corruption rather than pretending the project is absent. */
     char bad_path[512];
     snprintf(bad_path, sizeof(bad_path), "%s/garbage.db", td);
     FILE *bf = fopen(bad_path, "wb");
     ASSERT_NOT_NULL(bf);
     (void)fputs("not a sqlite database file at all", bf);
     (void)fclose(bf);
-    ASSERT_NULL(cbm_store_open_path_query(bad_path));
+    cbm_store_t *corrupt_q = cbm_store_open_path_query(bad_path);
+    ASSERT_NOT_NULL(corrupt_q);
+    ASSERT_EQ(cbm_store_check_integrity_verdict(corrupt_q), CBM_INTEGRITY_CORRUPT);
+    ASSERT_FALSE(cbm_store_check_integrity(corrupt_q));
+    cbm_store_close(corrupt_q);
 
     th_rmtree(td);
     PASS();

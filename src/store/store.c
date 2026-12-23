@@ -1218,10 +1218,22 @@ enum {
     ST_QUERY_PROBE_BUSY_TIMEOUT_MS = 2000,
 };
 
-static bool query_probe_allows_immutable_fallback(int rc) {
+static bool store_probe_allows_immutable_fallback(int rc, bool allow_damaged) {
     int primary = rc & 0xFF;
-    return primary == SQLITE_CANTOPEN || primary == SQLITE_READONLY || primary == SQLITE_PERM;
+    if (primary == SQLITE_BUSY || primary == SQLITE_LOCKED) {
+        return false;
+    }
+    if (primary == SQLITE_CANTOPEN || primary == SQLITE_READONLY || primary == SQLITE_PERM) {
+        return true;
+    }
+    return allow_damaged && (primary == SQLITE_CORRUPT || primary == SQLITE_NOTADB);
 }
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_store_probe_allows_immutable_for_testing(int rc, bool allow_damaged) {
+    return store_probe_allows_immutable_fallback(rc, allow_damaged);
+}
+#endif
 
 /* #3464: when immutable=1 fallback opens a DB whose -wal sidecar is larger
  * than the 32-byte WAL header, surface a warning so callers know uncheckpointed
@@ -1264,11 +1276,12 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
     if (rc != SQLITE_OK) {
         sqlite3_close(s->db); /* no-op if already NULL */
         s->db = NULL;
-        /* Only fall back to immutable=1 on read-only / cannot-open failures
-         * (e.g. a read-only filesystem where -shm cannot be created). Lock
-         * contention (SQLITE_BUSY/SQLITE_LOCKED) or corruption must never
-         * bypass WAL and locking on a writable cache (#3464). */
-        if (!query_probe_allows_immutable_fallback(rc)) {
+        /* Fail closed on lock contention (SQLITE_BUSY/SQLITE_LOCKED) so a live
+         * writer is never bypassed via immutable=1. Read-only/permission errors
+         * and damaged files (SQLITE_CORRUPT/SQLITE_NOTADB) still open via
+         * immutable=1 so read tools can report corruption instead of "not found"
+         * (#3464). */
+        if (!store_probe_allows_immutable_fallback(rc, true)) {
             return false;
         }
         /* A genuinely missing DB must return NULL without creating anything —
