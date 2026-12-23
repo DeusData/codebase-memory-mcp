@@ -490,12 +490,14 @@ TEST(query_open_busy_does_not_fallback_to_immutable_issue3464) {
     PASS();
 }
 
+#ifndef _WIN32
 static bool g_immutable_wal_warn_seen;
 static void capture_immutable_wal_warn(const char *line) {
     if (line && strstr(line, "store.query.immutable_wal_skipped") != NULL) {
         g_immutable_wal_warn_seen = true;
     }
 }
+#endif
 
 /* #3464: when read-only / cantopen forces the immutable=1 fallback on a DB
  * with a non-empty -wal file (>32-byte header), log a visible warning. */
