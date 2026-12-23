@@ -215,17 +215,21 @@ export default grammar({
 
     comparison_operator: ($) =>
       choice(
+        // cbm (#3236, as Kiborgik proposed in #3259): -cin, -cnotin, -iin and
+        // -inotin, the case-sensitive and -insensitive forms of -in and -notin.
         reservedWord('-as'),
         reservedWord('-ccontains'),
         reservedWord('-ceq'),
         reservedWord('-cge'),
         reservedWord('-cgt'),
+        reservedWord('-cin'),
         reservedWord('-cle'),
         reservedWord('-clike'),
         reservedWord('-clt'),
         reservedWord('-cmatch'),
         reservedWord('-cne'),
         reservedWord('-cnotcontains'),
+        reservedWord('-cnotin'),
         reservedWord('-cnotlike'),
         reservedWord('-cnotmatch'),
         reservedWord('-contains'),
@@ -238,6 +242,7 @@ export default grammar({
         reservedWord('-ieq'),
         reservedWord('-ige'),
         reservedWord('-igt'),
+        reservedWord('-iin'),
         reservedWord('-ile'),
         reservedWord('-ilike'),
         reservedWord('-ilt'),
@@ -245,6 +250,7 @@ export default grammar({
         reservedWord('-in'),
         reservedWord('-ine'),
         reservedWord('-inotcontains'),
+        reservedWord('-inotin'),
         reservedWord('-inotlike'),
         reservedWord('-inotmatch'),
         reservedWord('-ireplace'),

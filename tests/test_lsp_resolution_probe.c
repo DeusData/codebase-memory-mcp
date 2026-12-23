@@ -2272,6 +2272,34 @@ TEST(lrp_powershell_native_arguments_keep_calls_issue3236) {
     PASS();
 }
 
+/* #3236: a function that tests with -cin, -cnotin, -iin and -inotin keeps its
+ * call to the helper. */
+TEST(lrp_powershell_case_set_operators_keep_calls_issue3236) {
+    const LRP_File f[] = {
+        {"scripts/check.ps1", "function Invoke-Helper {\n"
+                              "    param($x)\n"
+                              "    return $x\n"
+                              "}\n"
+                              "function Test-Case {\n"
+                              "    param($names)\n"
+                              "    if (\"Bob\" -cin $names) { Invoke-Helper 1 }\n"
+                              "    if (\"x\" -cnotin $names) { Invoke-Helper 2 }\n"
+                              "    if (\"ALICE\" -iin $names) { Invoke-Helper 3 }\n"
+                              "    if (\"eve\" -inotin $names) { Invoke-Helper 4 }\n"
+                              "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    int calls = lrp_calls_named(store, lp.project, "Test-Case", "Invoke-Helper");
+    printf("  [ps/3236 operators] parse_partial=%d Test-Case->Invoke-Helper=%d\n", partial, calls);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    ASSERT_EQ(calls, 1);
+    PASS();
+}
+
 /* Python: ClassName() with a user __init__ is an exact CALLS edge to that
  * method. The Class node no longer receives the instantiation edge. */
 TEST(lrp_python_usage_instantiation) {
@@ -2546,6 +2574,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_css_named_container_not_partial_issue3234);
     RUN_TEST(lrp_css_custom_variant_not_partial_issue3234);
     RUN_TEST(lrp_powershell_native_arguments_keep_calls_issue3236);
+    RUN_TEST(lrp_powershell_case_set_operators_keep_calls_issue3236);
     RUN_TEST(lrp_tsx_usage_import_type_with_decoy);
     RUN_TEST(lrp_python_usage_instantiation);
     RUN_TEST(lrp_python_subclass_constructor_own_init_only);

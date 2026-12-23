@@ -1964,6 +1964,26 @@ TEST(powershell_native_arguments_and_comma_list_parse_issue3236) {
     PASS();
 }
 
+/* #3236: -cin, -cnotin, -iin and -inotin, the case-sensitive and -insensitive
+ * forms of -in and -notin, were ERROR nodes. */
+TEST(powershell_case_set_operators_parse_issue3236) {
+    static const char *const defs[] = {"Invoke-Helper", "Test-Case", NULL};
+    static const char *const calls[] = {"Invoke-Helper", NULL};
+    const char *src = "function Invoke-Helper {\n"
+                      "    param($x)\n"
+                      "    return $x\n"
+                      "}\n"
+                      "function Test-Case {\n"
+                      "    param($names)\n"
+                      "    if (\"Bob\" -cin $names) { Invoke-Helper 1 }\n"
+                      "    if (\"x\" -cnotin $names) { Invoke-Helper 2 }\n"
+                      "    if (\"ALICE\" -iin $names) { Invoke-Helper 3 }\n"
+                      "    if (\"eve\" -inotin $names) { Invoke-Helper 4 }\n"
+                      "}\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_POWERSHELL, "scripts/check.ps1", src, defs, calls), 0);
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -3368,6 +3388,7 @@ SUITE(parse_coverage) {
     RUN_TEST(css_custom_variant_selector_parses_issue3234);
     RUN_TEST(css_block_declarations_and_pseudo_classes_unchanged_issue3234);
     RUN_TEST(powershell_native_arguments_and_comma_list_parse_issue3236);
+    RUN_TEST(powershell_case_set_operators_parse_issue3236);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);
