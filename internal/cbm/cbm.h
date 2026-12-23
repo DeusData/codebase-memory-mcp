@@ -671,8 +671,10 @@ typedef enum {
 
 /* #3446: the name of the Function an anonymous `module.exports = function…` or
  * `= (…) => …` at the top of a JS/TS file defines. A call through a whole-module
- * `require` of that file binds it under any local name. */
-#define CBM_CJS_EXPORTS_NAME "<module.exports>"
+ * `require` of that file binds it under any local name. It holds no `.`: a QN
+ * segment never does, and whatever splits a QN at its dots (parent and owner
+ * derivation, the UI tree) would otherwise see a `<module` container. */
+#define CBM_CJS_EXPORTS_NAME "<module_exports>"
 
 typedef struct {
     /* JS/TS: the statement binds no local name (side-effect `import './x'`,

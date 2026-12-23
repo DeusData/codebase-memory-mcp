@@ -2113,37 +2113,73 @@ TEST(contract_edge_commonjs_destructured_require_resolves_issue3406) {
 }
 
 /* #3446: a function assigned anonymously to `module.exports` is a Function named
- * `<module.exports>` in its own file, and a bare call through a module-level
- * relative `require` of that file joins it under any local name. Neither the
- * require itself nor a call through a parameter of the same name is a call. */
-TEST(contract_edge_commonjs_anonymous_module_exports_issue3446) {
+ * `<module_exports>` in its own file (no `.` inside one QN segment), and a bare
+ * call through a module-level relative `require` of that file joins it under any
+ * local name. Neither the require itself nor a call through a parameter of the
+ * same name is a call, and no other left side (`module.exports.foo =`, a bare
+ * `exports =`) takes the name. Both pipeline routes give the same: `parallel`
+ * adds the pad files that cross MIN_FILES_FOR_PARALLEL. */
+static cbm_store_t *index_parallel_fixture(LangProj *lp, const LangFile *meaningful, int n_mean);
+
+static int cjs_module_exports_case(bool parallel) {
     LangProj lp;
     static const LangFile f[] = {
         {"src/wrap.js", "module.exports = x => [x];\n"},
         {"src/wrapfn.js", "module.exports = function (x) {\n  return x;\n};\n"},
+        {"src/member.js", "module.exports.foo = function (x) {\n  return x;\n};\n"},
+        {"src/bare.js", "exports = function (x) {\n  return x;\n};\n"},
         {"src/caller.js", "const convert = require('./wrap');\n"
                           "const apply = require('./wrapfn');\n"
                           "function run(x) { return convert(x); }\n"
                           "function runFn(x) { return apply(x); }\n"
                           "function shadow(convert) { return convert(1); }\n"}};
-    cbm_store_t *store = lang_index_files(&lp, f, 3);
+    int nf = (int)(sizeof(f) / sizeof(f[0]));
+    cbm_store_t *store =
+        parallel ? index_parallel_fixture(&lp, f, nf) : lang_index_files(&lp, f, nf);
     ASSERT_TRUE(store != NULL);
     int arrow = calls_pair_count(store, lp.project, ".caller.run", "Function",
-                                 ".src.wrap.<module.exports>");
+                                 ".src.wrap.<module_exports>");
     int fn = calls_pair_count(store, lp.project, ".caller.runFn", "Function",
-                              ".src.wrapfn.<module.exports>");
+                              ".src.wrapfn.<module_exports>");
     int shadowed = calls_pair_count(store, lp.project, ".caller.shadow", "Function", NULL);
     int file_level = calls_pair_count(store, lp.project, ".src.caller", "Function", NULL);
-    if (arrow != 1 || fn != 1 || shadowed != 0 || file_level != 0) {
-        fprintf(stderr, "  [3446] FAIL arrow=%d fn=%d shadowed=%d file_level=%d\n", arrow, fn,
-                shadowed, file_level);
+    cbm_node_t *named = NULL;
+    int named_count = 0;
+    int found =
+        cbm_store_find_nodes_by_name(store, lp.project, "<module_exports>", &named, &named_count);
+    int elsewhere = 0; /* the name on a node outside wrap.js and wrapfn.js */
+    for (int i = 0; found == CBM_STORE_OK && i < named_count; i++) {
+        const char *path = named[i].file_path ? named[i].file_path : "";
+        elsewhere += strcmp(path, "src/wrap.js") != 0 && strcmp(path, "src/wrapfn.js") != 0;
     }
+    if (found == CBM_STORE_OK && named) {
+        cbm_store_free_nodes(named, named_count);
+    }
+    lang_cleanup(&lp, store);
+    if (arrow != 1 || fn != 1 || shadowed != 0 || file_level != 0 || named_count != 2 ||
+        elsewhere != 0) {
+        fprintf(stderr,
+                "  [3446 %s] FAIL arrow=%d fn=%d shadowed=%d file_level=%d named=%d "
+                "elsewhere=%d\n",
+                parallel ? "parallel" : "sequential", arrow, fn, shadowed, file_level, named_count,
+                elsewhere);
+    }
+    ASSERT_EQ(found, CBM_STORE_OK);
     ASSERT_EQ(arrow, 1);
     ASSERT_EQ(fn, 1);
     ASSERT_EQ(shadowed, 0);
     ASSERT_EQ(file_level, 0);
-    lang_cleanup(&lp, store);
+    ASSERT_EQ(named_count, 2); /* wrap.js and wrapfn.js, one each */
+    ASSERT_EQ(elsewhere, 0);   /* member.js and bare.js stay unnamed */
     PASS();
+}
+
+TEST(contract_edge_commonjs_anonymous_module_exports_issue3446) {
+    return cjs_module_exports_case(false);
+}
+
+TEST(contract_edge_commonjs_anonymous_module_exports_parallel_issue3446) {
+    return cjs_module_exports_case(true);
 }
 
 /* DEPENDS_ON — Helm Chart.yaml `dependencies:` -> per-dependency Chart node.
@@ -2389,6 +2425,7 @@ SUITE(lang_contract) {
     RUN_TEST(contract_edge_commonjs_require_call_resolves_issue871);
     RUN_TEST(contract_edge_commonjs_destructured_require_resolves_issue3406);
     RUN_TEST(contract_edge_commonjs_anonymous_module_exports_issue3446);
+    RUN_TEST(contract_edge_commonjs_anonymous_module_exports_parallel_issue3446);
     RUN_TEST(contract_edge_depends_on);
     RUN_TEST(contract_edge_parallel_service_edges);
     RUN_TEST(contract_edge_file_changes_with);

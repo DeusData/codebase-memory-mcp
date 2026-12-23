@@ -871,9 +871,10 @@ static TSNode resolve_toplevel_arrow_name(TSNode node, const char *kind) {
 
 /* #3446: an anonymous function written directly as the value of a top-level
  * `module.exports = ...` statement is named by the assignment's left side.
- * cbm_func_name_node_text spells it `<module.exports>`, for the definition and
- * the call scope alike. The lengths keep every other `a.b = function` unnamed
- * here, as before; the text check is in cbm_func_name_node_text. */
+ * cbm_func_name_node_text spells it CBM_CJS_EXPORTS_NAME (`<module_exports>`),
+ * for the definition and the call scope alike. The lengths keep every other
+ * `a.b = function` unnamed here, as before; the text check is in
+ * cbm_func_name_node_text. */
 static TSNode resolve_cjs_module_exports_name(TSNode node, const char *kind) {
     TSNode null_node = {0};
     if (strcmp(kind, "arrow_function") != 0 && strcmp(kind, "function_expression") != 0) {
