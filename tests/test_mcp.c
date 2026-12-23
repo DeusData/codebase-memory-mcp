@@ -10152,6 +10152,53 @@ TEST(index_attempt_watcher_mark_on_finished_attempt_carries_forward) {
     PASS();
 }
 
+/* The attempt record lives in the cache, and the cache can sit below a path
+ * that is not ASCII -- a Windows user profile, for one. The record must read
+ * back there like anywhere else: through the narrow C runtime calls a
+ * Windows cache like this one never found its own record, so every
+ * transition after begin failed and index_status showed no attempt. Runs on
+ * every platform; the non-ASCII part of the path is the point. */
+TEST(index_attempt_record_reads_back_under_non_ascii_cache_path) {
+    char *base = th_mktempdir("cbm_attempt_utf8");
+    ASSERT_NOT_NULL(base);
+    char cache[1024];
+    (void)snprintf(cache, sizeof(cache), "%s/cach\xc3\xa9-\xe7\xbc\x93\xe5\xad\x98", base);
+    ASSERT_TRUE(cbm_mkdir_p(cache, 0700));
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_copy = saved_cache ? strdup(saved_cache) : NULL;
+    ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", cache, 1), 0);
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    char attempt_id[33];
+    bool begun = cbm_mcp_index_attempt_begin("Utf8CacheFixture", base, "explicit", &policy, false,
+                                             attempt_id);
+    bool running = begun && cbm_mcp_index_attempt_transition("Utf8CacheFixture", base, attempt_id,
+                                                             "running", NULL, NULL, false);
+    bool failed =
+        running && cbm_mcp_index_attempt_transition("Utf8CacheFixture", base, attempt_id, "failed",
+                                                    "index_failed", NULL, false);
+    char *status = attempt_status_json("Utf8CacheFixture");
+    bool visible = status && strstr(status, "\"state\":\"failed\"") &&
+                   strstr(status, "\"failure_code\":\"index_failed\"");
+    free(status);
+    bool removed = cbm_mcp_index_attempt_remove("Utf8CacheFixture");
+    char *after = attempt_status_json("Utf8CacheFixture");
+    bool gone = after && !strstr(after, "last_index_attempt");
+    free(after);
+
+    restore_cache_dir(saved_copy);
+    free(saved_copy);
+    th_cleanup(base);
+    ASSERT_TRUE(begun);
+    ASSERT_TRUE(running);
+    ASSERT_TRUE(failed);
+    ASSERT_TRUE(visible);
+    ASSERT_TRUE(removed);
+    ASSERT_TRUE(gone);
+    PASS();
+}
+
 TEST(index_attempt_status_omits_freshness_string) {
     char *cache_created = th_mktempdir("cbm_attempt_fresh_cache");
     char *cache = cache_created ? strdup(cache_created) : NULL;
@@ -33185,6 +33232,7 @@ SUITE(mcp) {
     RUN_TEST(tool_index_status_freshness_sample_cap_truncates);
     RUN_TEST(index_attempt_record_rejects_stale_transition_and_recovers_abandoned_job);
     RUN_TEST(index_attempt_watcher_mark_on_finished_attempt_carries_forward);
+    RUN_TEST(index_attempt_record_reads_back_under_non_ascii_cache_path);
     RUN_TEST(index_attempt_status_omits_freshness_string);
     RUN_TEST(index_attempt_only_project_can_be_deleted);
 

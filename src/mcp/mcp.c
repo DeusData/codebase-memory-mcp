@@ -8274,6 +8274,47 @@ void cbm_mcp_index_attempt_lock_release_for_testing(void *held) {
 }
 #endif
 
+/* A record cbm writes is well under a kilobyte; a file larger than this is
+ * not one, and it is never read whole into memory or into an answer. */
+enum { INDEX_ATTEMPT_RECORD_MAX_BYTES = 64 * 1024 };
+
+/* The record file's bytes, read through the UTF-8 path helpers so a cache
+ * below a non-ASCII path (a Windows user profile, for one) reads back like
+ * any other. NULL when absent, not a regular file, unreadable or larger than
+ * INDEX_ATTEMPT_RECORD_MAX_BYTES; *exists_out tells absent from the rest. */
+static char *index_attempt_read_bytes(const char *record, size_t *length_out, bool *exists_out) {
+    *length_out = 0;
+    *exists_out = false;
+    cbm_path_info_t info;
+    int status = cbm_path_info_utf8(record, &info);
+    if (status == CBM_PATH_INFO_ABSENT) {
+        return NULL;
+    }
+    *exists_out = true;
+    if (status != CBM_PATH_INFO_OK || !info.is_regular || info.is_symlink || info.size < 0 ||
+        info.size > INDEX_ATTEMPT_RECORD_MAX_BYTES) {
+        return NULL;
+    }
+    FILE *file = cbm_fopen(record, "rb");
+    if (!file) {
+        return NULL;
+    }
+    /* One byte of headroom shows a file that grew past the cap since the
+     * size check: it is rejected, never parsed as a truncated prefix. */
+    char *bytes = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)INDEX_ATTEMPT_RECORD_MAX_BYTES + 1U);
+    size_t length = bytes ? fread(bytes, 1, (size_t)INDEX_ATTEMPT_RECORD_MAX_BYTES + 1U, file) : 0;
+    bool whole = bytes && !ferror(file) && length <= (size_t)INDEX_ATTEMPT_RECORD_MAX_BYTES;
+    (void)fclose(file);
+    if (!whole) {
+        if (bytes) {
+            cbm_free(CBM_MEM_CLASS_OTHER, bytes);
+        }
+        return NULL;
+    }
+    *length_out = length;
+    return bytes;
+}
+
 static yyjson_doc *index_attempt_read(const char *project, bool *exists_out) {
     if (exists_out) {
         *exists_out = false;
@@ -8284,13 +8325,17 @@ static yyjson_doc *index_attempt_read(const char *project, bool *exists_out) {
                              sizeof(record))) {
         return NULL;
     }
-    if (access(record, F_OK) != 0) {
+    bool exists = false;
+    size_t length = 0;
+    char *bytes = index_attempt_read_bytes(record, &length, &exists);
+    if (exists_out) {
+        *exists_out = exists;
+    }
+    if (!bytes) {
         return NULL;
     }
-    if (exists_out) {
-        *exists_out = true;
-    }
-    yyjson_doc *document = yyjson_read_file(record, 0, NULL, NULL);
+    yyjson_doc *document = yyjson_read(bytes, length, 0);
+    cbm_free(CBM_MEM_CLASS_OTHER, bytes);
     yyjson_val *root = document ? yyjson_doc_get_root(document) : NULL;
     yyjson_val *schema =
         root && yyjson_is_obj(root) ? yyjson_obj_get(root, "schema_version") : NULL;
@@ -8859,7 +8904,9 @@ bool cbm_mcp_index_attempt_remove(const char *project) {
         index_attempt_lock_release(&lock);
         return false;
     }
-    bool removed = access(record, F_OK) != 0 || cbm_unlink(record) == 0;
+    cbm_path_info_t info;
+    bool removed =
+        cbm_path_info_utf8(record, &info) == CBM_PATH_INFO_ABSENT || cbm_unlink(record) == 0;
     index_attempt_lock_release(&lock);
     return removed;
 }
