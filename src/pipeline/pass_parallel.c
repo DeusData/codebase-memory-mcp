@@ -2115,7 +2115,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     cbm_pipeline_set_nsmap(namespace_map);
     /* Every IMPORTS edge exists: answer each barrel request once; the
      * resolve workers only read the answers. */
-    cbm_pxc_ts_barrels_resolve(barrels, ctx->gbuf, ctx->project_name);
+    cbm_pxc_ts_barrels_resolve(barrels, ctx->gbuf, ctx->project_name, ctx->ts_barrel_store);
     cbm_pxc_ts_barrels_publish(barrels);
 
     cbm_registry_build_swift_owners(ctx->registry, ctx->gbuf, ctx->repo_path, ctx->excluded_dirs,

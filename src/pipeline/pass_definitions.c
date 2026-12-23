@@ -1289,7 +1289,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         cbm_pipeline_set_nsmap(namespace_map);
         /* Every IMPORTS edge exists: answer each barrel request once; the
          * later passes only read the answers. */
-        cbm_pxc_ts_barrels_resolve(barrels, ctx->gbuf, ctx->project_name);
+        cbm_pxc_ts_barrels_resolve(barrels, ctx->gbuf, ctx->project_name, ctx->ts_barrel_store);
         cbm_pxc_ts_barrels_publish(barrels);
         if (owns_local_cache) {
             for (int i = 0; i < file_count; i++) {

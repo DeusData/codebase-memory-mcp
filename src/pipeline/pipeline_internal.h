@@ -583,6 +583,8 @@ typedef struct cbm_tf_release {
     char *values;  /* owned (cbm_free); NULL: unknown */
 } cbm_tf_release_t;
 
+struct CBMTsBarrelStore; /* pass_lsp_cross.h */
+
 /* Shared context passed to each pass function.
  * Derived from cbm_pipeline_t fields during run. */
 typedef struct {
@@ -649,6 +651,11 @@ typedef struct {
     /* An incremental repair: the env join's inputs held by the unchanged
      * files (pass_envjoin.c). Borrowed; NULL in a full run. */
     const cbm_envjoin_base_t *envjoin_base;
+
+    /* A closure repair: the stored edges its proxy graph lacks, for the JS/TS
+     * barrel walk (pass_lsp_cross.h CBMTsBarrelStore). Borrowed; NULL on
+     * every other route, whose graph holds every edge. */
+    const struct CBMTsBarrelStore *ts_barrel_store;
 
     /* Sequential cross-LSP registry arena. The lsp_cross pass builds its
      * shared per-language registries here; resolved_calls entries may BORROW
@@ -2385,6 +2392,17 @@ int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char 
  * on failure. cbm_envjoin_base_free releases it. */
 int cbm_delta_envjoin_base(cbm_store_t *store, const char *project, cbm_envjoin_base_t *out);
 void cbm_envjoin_base_free(cbm_envjoin_base_t *b);
+/* The JS/TS barrel walk's stored edges for a closure repair
+ * (ctx->ts_barrel_store): the edges of the unchanged files, read from
+ * `store` as the walk reaches each node, and the inbound snapshot's
+ * re-export IMPORTS rows, whose targets the purge removed and the re-parse
+ * made again in `gbuf` under the same QN. `store`, `gbuf` and `snapshot`
+ * must outlive it. NULL on an allocation or SQL failure. */
+struct CBMTsBarrelStore *cbm_delta_barrel_store_new(cbm_store_t *store, const char *project,
+                                                    const cbm_gbuf_t *gbuf,
+                                                    const cbm_delta_saved_edge_t *snapshot,
+                                                    int snapshot_count);
+void cbm_delta_barrel_store_free(struct CBMTsBarrelStore *stored);
 /* 1 when a stored image copies one of `paths` (a deletion then changes
  * which context the Dockerfile's sources resolve in), 0 when none, -1 on
  * failure. */

@@ -202,9 +202,29 @@ void cbm_pxc_ts_barrels_free(CBMTsBarrels *barrels);
  * languages, are ignored. NULL barrels is a no-op. */
 void cbm_pxc_ts_barrels_request(CBMTsBarrels *barrels, const char *rel_path, const CBMImport *imp,
                                 const cbm_gbuf_node_t *target);
-/* Answer every recorded request from the graph's re-export IMPORTS edges. */
+/* One stored edge out of a node: its target (a database id) and properties. */
+typedef struct CBMStoredEdge {
+    int64_t target_id;
+    const char *properties_json;
+} CBMStoredEdge;
+
+/* The edges a closure repair's graph lacks. That repair resolves against
+ * proxies of the unchanged files' nodes, which carry their database ids but
+ * no edges, so a barrel walk from a re-parsed importer reads the re-export
+ * IMPORTS and the DEFINES of the unchanged files here, one node at a time as
+ * it reaches them. `edges` writes the `type` edges out of `source_id` into
+ * *out (allocated in `arena`, strings too) and returns their count, -1 on a
+ * failure. NULL on every other route: there the graph holds every edge. */
+typedef struct CBMTsBarrelStore {
+    int (*edges)(void *ud, int64_t source_id, const char *type, CBMArena *arena,
+                 const CBMStoredEdge **out);
+    void *ud;
+} CBMTsBarrelStore;
+
+/* Answer every recorded request from the re-export IMPORTS edges: the
+ * graph's, and those of `stored` (NULL: the graph holds them all). */
 void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *barrels, const cbm_gbuf_t *gbuf,
-                                const char *project_name);
+                                const char *project_name, const CBMTsBarrelStore *stored);
 /* Make `barrels` the registry the import-map builders read (takes ownership
  * and frees the previous one). */
 void cbm_pxc_ts_barrels_publish(CBMTsBarrels *barrels);

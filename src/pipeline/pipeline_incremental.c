@@ -4286,6 +4286,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_arena_init_lazy(&decl_arena, CBM_SZ_4K);
     const char **decl_files = NULL;
     int decl_count = 0;
+    struct CBMTsBarrelStore *barrel_store = NULL; /* the barrel walk's stored edges */
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_stage_clone(db_path, &stage) != 0) {
@@ -4492,6 +4493,12 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         goto out;
     }
     include_universe = cbm_include_universe_new(files, file_count);
+    /* The proxies carry no edges: a barrel walk from a re-parsed importer
+     * reads those of the unchanged files from the store. */
+    barrel_store = cbm_delta_barrel_store_new(staging, project, gbuf, snapshot, snapshot_count);
+    if (!barrel_store) {
+        goto out;
+    }
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
         .project_name = project,
@@ -4517,6 +4524,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .build_decl_count = decl_count,
         .stem_marks = &stem_marks,
         .envjoin_base = &envjoin_base,
+        .ts_barrel_store = barrel_store,
     };
     for (int i = 0; i < ci; i++) {
         char *file_qn = cbm_pipeline_fqn_compute(project, changed_files[i].rel_path, "__file__");
@@ -4534,6 +4542,10 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int phase_rc = run_extract_resolve(&ctx, changed_files, ci, &cr);
+    /* Its only reader, the barrel walk, ran inside the resolve. */
+    cbm_delta_barrel_store_free(barrel_store);
+    barrel_store = NULL;
+    ctx.ts_barrel_store = NULL;
     if (phase_rc == 0) {
         phase_rc = cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
     }
@@ -4798,6 +4810,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_log_info("incremental.done_delta", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
 
 out:
+    cbm_delta_barrel_store_free(barrel_store); /* before the store it reads closes */
     if (staging) {
         cbm_store_close(staging);
     }

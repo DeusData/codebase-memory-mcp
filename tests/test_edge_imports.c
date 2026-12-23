@@ -2038,6 +2038,184 @@ TEST(ei_scala_incremental_reindex_keeps_imports_into_unchanged_packages) {
     PASS();
 }
 
+/* Rewrite every file of `files` and index the same repository again, closing
+ * `store` first: one update holds all of them. Returns the reopened store. */
+static cbm_store_t *ei_rewrite_files_and_reindex(EILangProj *lp, cbm_store_t *store,
+                                                 const EILangFile *files, int nfiles) {
+    cbm_store_close(store);
+    for (int i = 0; i < nfiles; i++) {
+        if (th_write_file(TH_PATH(lp->tmpdir, files[i].name), files[i].content) != 0) {
+            return NULL;
+        }
+    }
+    char args[700];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", lp->tmpdir);
+    char *resp = cbm_mcp_handle_tool(lp->srv, "index_repository", args);
+    free(resp);
+    return cbm_store_open_path(lp->dbpath);
+}
+
+static bool ei_ends_with(const char *s, const char *suffix) {
+    size_t n = s ? strlen(s) : 0;
+    size_t m = strlen(suffix);
+    return n >= m && strcmp(s + n - m, suffix) == 0;
+}
+
+/* One call of the barrel fixture below: the caller, the QN suffix of the
+ * definition its import names through the barrels, and that of a decoy with
+ * the same public name. */
+typedef struct {
+    const char *caller;
+    const char *def;
+    const char *decoy;
+} ei_barrel_call_t;
+
+/* How many of `c->caller`'s CALLS reach the definition and how many the
+ * decoy; the strategy of the last edge onto the definition goes to
+ * `strategy`. False when the store cannot be read. */
+static bool ei_barrel_call_read(cbm_store_t *store, const char *project, const ei_barrel_call_t *c,
+                                int *right, int *decoy, char *strategy, size_t strategy_sz) {
+    *right = 0;
+    *decoy = 0;
+    strategy[0] = '\0';
+    cbm_node_t *callers = NULL;
+    int caller_count = 0;
+    if (cbm_store_find_nodes_by_name(store, project, c->caller, &callers, &caller_count) !=
+        CBM_STORE_OK) {
+        return false;
+    }
+    bool ok = true;
+    for (int i = 0; ok && i < caller_count; i++) {
+        cbm_edge_t *calls = NULL;
+        int call_count = 0;
+        if (cbm_store_find_edges_by_source_type(store, callers[i].id, "CALLS", &calls,
+                                                &call_count) != CBM_STORE_OK) {
+            ok = false;
+            break;
+        }
+        for (int j = 0; j < call_count; j++) {
+            cbm_node_t target = {0};
+            if (cbm_store_find_node_by_id(store, calls[j].target_id, &target) != CBM_STORE_OK) {
+                continue;
+            }
+            if (ei_ends_with(target.qualified_name, c->def)) {
+                (*right)++;
+                const char *props = calls[j].properties_json ? calls[j].properties_json : "";
+                const char *st = strstr(props, "\"strategy\":\"");
+                const char *from = st ? st + strlen("\"strategy\":\"") : NULL;
+                const char *end = from ? strchr(from, '"') : NULL;
+                snprintf(strategy, strategy_sz, "%.*s", end ? (int)(end - from) : 0,
+                         from ? from : "");
+            } else if (ei_ends_with(target.qualified_name, c->decoy)) {
+                (*decoy)++;
+            }
+            cbm_node_free_fields(&target);
+        }
+        cbm_store_free_edges(calls, call_count);
+    }
+    cbm_store_free_nodes(callers, caller_count);
+    return ok;
+}
+
+/* A barrel import keeps its target across an incremental update. The closure
+ * repair resolves a re-parsed importer against proxies of the unchanged
+ * files' nodes, which carry no edges, so its barrel walk found no re-export of
+ * an unchanged barrel, and the import fell to the name fallback: onto a decoy
+ * of the same public name here. It reads those edges from the store now
+ * (cbm_delta_barrel_store_new): a named re-export; a named one into a star
+ * barrel over a plain module, whose definitions are stored too; and a named
+ * one into a file the same update re-parses, whose edge the purge removed and
+ * the inbound snapshot keeps. Every call must reach the same definition with
+ * the same strategy as in the full index, on the closure route and on the
+ * legacy route, each proven by the route probe. Every re-export renames, so
+ * the TypeScript resolver's own `export *` chase cannot bind a call, and no
+ * barrel sits in a folder above its definitions. */
+TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
+    static const EILangFile f[] = {
+        {"src/lib/impl.ts", "export function helper(): number { return 1; }\n"},
+        {"src/lib/stars.ts", "export function viaStar(): number { return 2; }\n"},
+        {"src/lib/late.ts", "export function lateFn(): number { return 3; }\n"},
+        {"src/mid/index.ts", "export * from '../lib/stars';\n"},
+        {"src/api/index.ts", "export { helper as apiHelper } from '../lib/impl';\n"
+                             "export { viaStar as apiStar } from '../mid';\n"
+                             "export { lateFn as apiLate } from '../lib/late';\n"},
+        {"src/other/decoy.ts", "export function apiHelper(): number { return 7; }\n"
+                               "export function apiStar(): number { return 8; }\n"
+                               "export function apiLate(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "export function useHelper(): number { return apiHelper(); }\n"
+                            "export function useStar(): number { return apiStar(); }\n"
+                            "export function useLate(): number { return apiLate(); }\n"},
+    };
+    /* Body-only edits, of the importer and of the module behind the last
+     * re-export (a new definition name would decline the closure route). */
+    static const EILangFile edit1[] = {
+        {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "export function useHelper(): number { return apiHelper() * 1; }\n"
+                            "export function useStar(): number { return apiStar() * 1; }\n"
+                            "export function useLate(): number { return apiLate() * 1; }\n"},
+        {"src/lib/late.ts", "export function lateFn(): number { return 3 + 1; }\n"},
+    };
+    static const EILangFile edit2[] = {
+        {"src/app/main.ts", "import { apiHelper, apiStar, apiLate } from '../api';\n"
+                            "export function useHelper(): number { return apiHelper() * 2; }\n"
+                            "export function useStar(): number { return apiStar() * 2; }\n"
+                            "export function useLate(): number { return apiLate() * 2; }\n"},
+        {"src/lib/late.ts", "export function lateFn(): number { return 3 + 2; }\n"},
+    };
+    static const ei_barrel_call_t calls[] = {
+        {"useHelper", "lib.impl.helper", "other.decoy.apiHelper"},
+        {"useStar", "lib.stars.viaStar", "other.decoy.apiStar"},
+        {"useLate", "lib.late.lateFn", "other.decoy.apiLate"},
+    };
+    enum { EI_BARREL_CALLS = (int)(sizeof(calls) / sizeof(calls[0])) };
+    char full[EI_BARREL_CALLS][64];
+
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    /* The full index binds every call through its barrels: else nothing is
+     * tested below. */
+    for (int i = 0; i < EI_BARREL_CALLS; i++) {
+        int right = 0;
+        int decoy = 0;
+        ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &calls[i], &right, &decoy, full[i],
+                                        sizeof(full[i])));
+        printf("  [ts/barrel-incr] full %s: def=%d decoy=%d strategy=%s\n", calls[i].caller, right,
+               decoy, full[i]);
+        ASSERT_EQ(right, 1);
+        ASSERT_EQ(decoy, 0);
+        ASSERT_TRUE(full[i][0] != '\0');
+    }
+
+    for (int round = 0; round < 2; round++) {
+        bool legacy = round == 1;
+        if (legacy) {
+            cbm_pipeline_incremental_test_force_legacy_partial_once();
+        }
+        store = ei_rewrite_files_and_reindex(&lp, store, legacy ? edit2 : edit1, 2);
+        ASSERT_NOT_NULL(store);
+        ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+                  legacy ? (int)CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL
+                         : (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        for (int i = 0; i < EI_BARREL_CALLS; i++) {
+            int right = 0;
+            int decoy = 0;
+            char strategy[64];
+            ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &calls[i], &right, &decoy, strategy,
+                                            sizeof(strategy)));
+            printf("  [ts/barrel-incr] %s %s: def=%d decoy=%d strategy=%s\n",
+                   legacy ? "legacy" : "closure", calls[i].caller, right, decoy, strategy);
+            ASSERT_EQ(right, 1);
+            ASSERT_EQ(decoy, 0);
+            ASSERT_STR_EQ(strategy, full[i]);
+        }
+    }
+
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * RED REPRODUCTION — Rust
  *
@@ -3815,6 +3993,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_scala_chained_package_clauses_resolve);
     RUN_TEST(ei_scala_import_ignores_java_nested_type_of_same_name);
     RUN_TEST(ei_scala_incremental_reindex_keeps_imports_into_unchanged_packages);
+    RUN_TEST(ei_ts_barrel_incremental_reindex_keeps_targets);
 
     /* ── RED REPRODUCTIONS — Rust (expected to FAIL until pipeline fixed) ── */
     RUN_TEST(ei_rust_mod_plus_use);
