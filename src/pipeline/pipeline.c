@@ -3257,9 +3257,10 @@ cross_lsp_cleanup:
     }
     cbm_pipeline_sync_next_id(p->gbuf, &shared_ids);
     if (rc == 0) {
-        /* Issue #2945 fix: run FastAPI Depends() pass on the parallel pipeline path too */
+        /* The post-resolve step's calls slot, as the sequential path and the
+         * incremental repair run it (#2945: Depends() on this path too). */
         ctx->result_cache = cache;
-        cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
+        cbm_pipeline_post_resolve_calls(ctx, files, file_count);
         ctx->result_cache = NULL;
         cbm_pipeline_extract_infra_routes(ctx, p->gbuf, files, cache, file_count);
         cbm_pipeline_process_infra_bindings(ctx, p->gbuf, files, cache, file_count);

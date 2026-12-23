@@ -1539,8 +1539,41 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
 
 /* Post-merge: create Route nodes for HTTP_CALLS/ASYNC_CALLS edges that
  * have url_path in properties but point to library functions instead of routes.
- * Re-targets these edges to Route nodes for cross-service traversal. */
+ * Re-targets these edges to Route nodes for cross-service traversal. Ends with
+ * cbm_pipeline_post_resolve_routes_all. */
 void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
+
+/* -- Post-resolve file step --
+ * The edges and Route nodes that one file's own content decides once its calls
+ * are resolved. Every path that resolves files runs this step for exactly those
+ * files: the full builds, sequential and parallel, for every file, and the
+ * incremental repair for the files it re-parsed (whose old rows the repair
+ * purged). A producer added here reaches all of them.
+ *
+ * The step has two slots, because the full build's pass order fixes where each
+ * output may first appear, and moving one would change what a full build
+ * produces:
+ *   calls  - right after resolve, before the TESTS pass reads every CALLS
+ *            edge: FastAPI Depends() CALLS edges;
+ *   routes - inside the route pass, after its cross-file phases (HTTP
+ *            retargeting, decorator, prefix and infra routes, DATA_FLOWS),
+ *            which never see these Routes: gRPC rpc Routes and SvelteKit
+ *            filesystem Routes, each with its HANDLES edges.
+ * The incremental repair calls the routes slot at the same point of its own
+ * post passes (after doclinks, before similarity).
+ *
+ * The routes slot has two entries, so no list value can mean "everything":
+ * cbm_pipeline_post_resolve_routes_all covers every file in the buffer and is
+ * the full build's (cbm_pipeline_create_route_nodes calls it);
+ * cbm_pipeline_post_resolve_routes covers exactly the listed files, and an
+ * empty or NULL list covers none (an update that only deletes files). A repair
+ * touches only its re-parsed files and costs nothing when none of them is a
+ * .proto or SvelteKit server file. Returns 0, or CBM_NOT_FOUND when memory runs
+ * out, so the repair fails over to a full rebuild rather than lose routes. */
+void cbm_pipeline_post_resolve_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                                     int file_count);
+void cbm_pipeline_post_resolve_routes_all(cbm_gbuf_t *gb);
+int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *files, int file_count);
 
 /* ── Pass function prototypes ────────────────────────────────────── */
 
