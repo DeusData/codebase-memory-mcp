@@ -6231,6 +6231,208 @@ TEST(pipeline_env_access_configures_sequential_parallel_parity) {
     PASS();
 }
 
+typedef struct {
+    int run_rc;
+    bool store_opened;
+    bool done_calls_free;
+    bool done_calls_ns_fn;
+    bool done_multi_calls_free;
+    bool qual_calls_free;
+    bool self_calls_done;
+    bool make_calls_ctor;
+    bool inner_calls_self;
+    bool inner_calls_free;
+    bool derived_calls_base;
+    bool derived_calls_free;
+    bool free_func_calls_free;
+} CppBareMethodObservation;
+
+static bool store_has_call_edge(cbm_store_t *st, const char *proj, const char *caller_name,
+                                const char *target_name) {
+    cbm_node_t *ns = NULL;
+    int nc = 0;
+    bool found = false;
+    if (cbm_store_find_nodes_by_name(st, proj, caller_name, &ns, &nc) != CBM_STORE_OK) {
+        return false;
+    }
+    for (int i = 0; i < nc && !found; i++) {
+        cbm_edge_t *es = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_source_type(st, ns[i].id, "CALLS", &es, &ec) == CBM_STORE_OK) {
+            for (int k = 0; k < ec; k++) {
+                cbm_node_t tgt;
+                if (cbm_store_find_node_by_id(st, es[k].target_id, &tgt) == CBM_STORE_OK) {
+                    if (tgt.name && strcmp(tgt.name, target_name) == 0) {
+                        found = true;
+                    }
+                    cbm_node_free_fields(&tgt);
+                    if (found) {
+                        break;
+                    }
+                }
+            }
+            cbm_store_free_edges(es, ec);
+        }
+    }
+    cbm_store_free_nodes(ns, nc);
+    return found;
+}
+
+static CppBareMethodObservation observe_cpp_bare_methods(const char *repo_dir,
+                                                         const char *db_path) {
+    CppBareMethodObservation obs = {.run_rc = -1};
+    cbm_pipeline_t *p = cbm_pipeline_new(repo_dir, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return obs;
+    }
+    obs.run_rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    if (obs.run_rc != 0) {
+        return obs;
+    }
+    cbm_store_t *st = cbm_store_open_path(db_path);
+    if (!st) {
+        return obs;
+    }
+    obs.store_opened = true;
+    const char *proj = cbm_project_name_from_path(repo_dir);
+    obs.done_calls_free = store_has_call_edge(st, proj, "Done", "free");
+    obs.done_calls_ns_fn = store_has_call_edge(st, proj, "Done", "ns_fn");
+    obs.done_multi_calls_free = store_has_call_edge(st, proj, "DoneMulti", "multi_free");
+    obs.qual_calls_free = store_has_call_edge(st, proj, "Qual", "free");
+    obs.self_calls_done = store_has_call_edge(st, proj, "Self", "Done");
+    obs.make_calls_ctor = store_has_call_edge(st, proj, "Make", "Reader");
+    obs.inner_calls_self = store_has_call_edge(st, proj, "InDone", "Self");
+    obs.inner_calls_free = store_has_call_edge(st, proj, "InDone", "free");
+    obs.derived_calls_base = store_has_call_edge(st, proj, "Run", "base_helper");
+    obs.derived_calls_free = store_has_call_edge(st, proj, "Run", "free");
+    obs.free_func_calls_free = store_has_call_edge(st, proj, "free_func", "free");
+    cbm_store_close(st);
+    return obs;
+}
+
+/* C++ bare calls resolved by name alone (unique_name / suffix_match) must not
+ * bind methods of unrelated classes (#3475), while keeping same-class,
+ * nested-class, derived-class, constructor, qualified, and namespace-as-method
+ * (#3474) calls identically in sequential and parallel modes. */
+TEST(pipeline_cpp_bare_call_unrelated_method_seq_par_parity_issue3475) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_cpp_bare_3475_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_cpp_bare_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+
+    write_temp_file(tmp, "traits.h",
+                    "struct QueueTraits {\n"
+                    "    static void free(void *p) {}\n"
+                    "    static void multi_free(void *p) {}\n"
+                    "};\n"
+                    "struct OtherTraits {\n"
+                    "    static void multi_free(void *p) {}\n"
+                    "};\n");
+    write_temp_file(tmp, "base.h",
+                    "struct Base {\n"
+                    "    void base_helper() {}\n"
+                    "};\n"
+                    "struct Mid : public Base {};\n");
+    write_temp_file(tmp, "reader.h",
+                    "#include \"base.h\"\n"
+                    "struct Reader {\n"
+                    "    Reader(int x) {}\n"
+                    "    void Done(void *p);\n"
+                    "    void DoneMulti(void *p);\n"
+                    "    void Qual(void *p);\n"
+                    "    void Self();\n"
+                    "    void Make();\n"
+                    "    struct Inner {\n"
+                    "        void InDone();\n"
+                    "    };\n"
+                    "};\n"
+                    "struct Derived : Mid {\n"
+                    "    void Run();\n"
+                    "};\n"
+                    "namespace myns {\n"
+                    "    void ns_fn();\n"
+                    "}\n");
+    write_temp_file(tmp, "reader.cpp",
+                    "#include <stdlib.h>\n"
+                    "#include \"traits.h\"\n"
+                    "#include \"reader.h\"\n"
+                    "void myns::ns_fn() {}\n"
+                    "void Reader::Done(void *p) { free(p); ns_fn(); }\n"
+                    "void Reader::DoneMulti(void *p) { multi_free(p); }\n"
+                    "void Reader::Qual(void *p) { QueueTraits::free(p); }\n"
+                    "void Reader::Self() { Done(0); }\n"
+                    "void Reader::Make() { Reader(1); }\n"
+                    "void Reader::Inner::InDone() { Self(); free(0); }\n"
+                    "void Derived::Run() { base_helper(); free(0); }\n"
+                    "void free_func(void *p) { free(p); }\n");
+    for (int i = 0; i < 56; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad_%02d.cpp", i);
+        snprintf(body, sizeof(body), "int pad_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    char seq_db[512];
+    char par_db[512];
+    snprintf(seq_db, sizeof(seq_db), "%s/seq.db", db_tmp);
+    snprintf(par_db, sizeof(par_db), "%s/par.db", db_tmp);
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    CppBareMethodObservation seq = observe_cpp_bare_methods(tmp, seq_db);
+
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    CppBareMethodObservation par = observe_cpp_bare_methods(tmp, par_db);
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+
+    CppBareMethodObservation runs[2] = {seq, par};
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(runs[i].run_rc, 0);
+        ASSERT_TRUE(runs[i].store_opened);
+        ASSERT_FALSE(runs[i].done_calls_free);
+        ASSERT_TRUE(runs[i].done_calls_ns_fn);
+        ASSERT_FALSE(runs[i].done_multi_calls_free);
+        ASSERT_TRUE(runs[i].qual_calls_free);
+        ASSERT_TRUE(runs[i].self_calls_done);
+        ASSERT_TRUE(runs[i].make_calls_ctor);
+        ASSERT_TRUE(runs[i].inner_calls_self);
+        ASSERT_FALSE(runs[i].inner_calls_free);
+        ASSERT_TRUE(runs[i].derived_calls_base);
+        ASSERT_FALSE(runs[i].derived_calls_free);
+        ASSERT_FALSE(runs[i].free_func_calls_free);
+    }
+    PASS();
+}
+
 /* Sequential and fused-parallel resolution must materialize the same precise
  * CALL_REFERENCE edge set.  The table covers each independently implemented
  * resolver family involved in callable-value/reference semantics; sibling
@@ -53116,6 +53318,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_objectscript_export_range_join_keeps_one_trailing_marker);
 #endif
     RUN_TEST(pipeline_env_access_configures_sequential_parallel_parity);
+    RUN_TEST(pipeline_cpp_bare_call_unrelated_method_seq_par_parity_issue3475);
     RUN_TEST(pipeline_call_reference_sequential_parallel_edge_set_parity);
     RUN_TEST(pipeline_complexity_props_independent_of_worker_order);
     RUN_TEST(pipeline_incremental_cross_file_call_reference_matches_fresh_full);

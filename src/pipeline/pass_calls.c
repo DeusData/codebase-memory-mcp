@@ -1598,6 +1598,13 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     if (!target_node) {
         return 0;
     }
+    /* C++ bare call resolved by name alone onto an unrelated class Method
+     * (#3475). MUST match pass_parallel.c exactly. */
+    if (cbm_cpp_suppress_bare_method_call(ctx->gbuf, lang, module_qn, call->callee_name,
+                                          target_node->label, source_node->qualified_name,
+                                          target_node->qualified_name, res.strategy)) {
+        return 0;
+    }
     /* #725: suffix_match is language-agnostic and will attach a Python
      * Store.commit() call to a JS function named commit (or a Bash main
      * to a Python main). Drop that weak cross-language edge. */

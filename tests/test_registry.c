@@ -5362,6 +5362,79 @@ TEST(typed_only_mark_reached_by_a_possible_scope_answer) {
     PASS();
 }
 
+/* C++ bare calls found by name alone (unique_name / suffix_match) must not
+ * bind a Method of an unrelated class (#3475), while keeping same-class,
+ * nested-class, derived-class, constructor, qualified, LSP-resolved, and
+ * namespace-as-method (#3474) calls. */
+TEST(cpp_bare_method_call_policy_issue3475) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/repo");
+    ASSERT_NOT_NULL(gb);
+    cbm_gbuf_upsert_node(gb, "Class", "QueueTraits", "proj.traits.QueueTraits", "traits.h", 1, 3,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Reader", "proj.reader.Reader", "reader.h", 1, 10, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Inner", "proj.reader.Reader.Inner", "reader.h", 5, 8, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Base", "proj.base.Base", "base.h", 1, 4, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Mid", "proj.base.Mid", "base.h", 5, 6,
+                         "{\"base_classes\":[\"public Base<int>\"]}");
+    cbm_gbuf_upsert_node(gb, "Class", "Derived", "proj.reader.Derived", "reader.h", 11, 14,
+                         "{\"base_classes\":[\"ns::Mid\"]}");
+
+    /* Unrelated class method via unique_name or suffix_match -> drop */
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "free", "Method", "proj.reader.Reader.Done",
+        "proj.traits.QueueTraits.free", "unique_name"));
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "free", "Method", "proj.reader.Reader.Done",
+        "proj.traits.QueueTraits.free", "suffix_match"));
+    /* Free function calling unrelated class method -> drop */
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "free", "Method", "proj.reader.free_func",
+        "proj.traits.QueueTraits.free", "unique_name"));
+
+    /* Same class -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "Done", "Method", "proj.reader.Reader.Self",
+        "proj.reader.Reader.Done", "unique_name"));
+    /* Nested class reaching outer class -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "Self", "Method", "proj.reader.Reader.Inner.InDone",
+        "proj.reader.Reader.Self", "unique_name"));
+    /* Transitive derived class (Derived -> ns::Mid -> public Base<int>) -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "base_helper", "Method", "proj.reader.Derived.Run",
+        "proj.base.Base.base_helper", "unique_name"));
+
+    /* Constructor call -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.other", "Reader", "Method", "proj.other.Other.Make",
+        "proj.reader.Reader.Reader", "unique_name"));
+    /* Qualified / member calls -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "QueueTraits::free", "Method", "proj.reader.Reader.Qual",
+        "proj.traits.QueueTraits.free", "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "q.free", "Method", "proj.reader.Reader.Qual",
+        "proj.traits.QueueTraits.free", "unique_name"));
+    /* LSP-resolved edge -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "free", "Method", "proj.reader.Reader.Done",
+        "proj.traits.QueueTraits.free", "lsp_override"));
+    /* Namespace function stored as Method (#3474: no type-like node named myns) -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "ns_fn", "Method", "proj.reader.Reader.Done",
+        "proj.reader.myns.ns_fn", "unique_name"));
+    /* Non-Method target or non-C++ language -> keep */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.reader", "free", "Function", "proj.reader.Reader.Done",
+        "proj.traits.QueueTraits.free", "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_JAVA, "proj.reader", "free",
+                                                   "Method", "proj.reader.Reader.Done",
+                                                   "proj.traits.QueueTraits.free", "unique_name"));
+
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
 SUITE(registry) {
     RUN_TEST(python_symbol_scope_len_preserves_file_identity);
     RUN_TEST(registry_python_package_scope_is_explicit);
@@ -5547,4 +5620,5 @@ SUITE(registry) {
     RUN_TEST(registry_fsharp_dotnet_member_guess_suppressed);
     RUN_TEST(registry_resolve_ocaml_enclosing_modules);
     RUN_TEST(fqn_symbol_prefix_len_matches_fqn_compute);
+    RUN_TEST(cpp_bare_method_call_policy_issue3475);
 }

@@ -1983,6 +1983,220 @@ cbm_field_call_policy_t cbm_call_onto_field_policy_from(
     return owner_len > 0 ? CBM_FIELD_CALL_DROP : CBM_FIELD_CALL_KEEP;
 }
 
+/* Normalize a C++ base-class spelling (`ns::Base<T>`, `public Base`) to its
+ * bare type name (`Base`). Returns length copied (0 if empty or too long). */
+static size_t cpp_base_leaf_name(const char *raw, char *out, size_t out_cap) {
+    if (!raw || !out || out_cap == 0) {
+        return 0;
+    }
+    const char *end = strchr(raw, '<');
+    size_t len = end ? (size_t)(end - raw) : strlen(raw);
+    while (len > 0 && (raw[len - 1] == ' ' || raw[len - 1] == '\t' || raw[len - 1] == '\r' ||
+                       raw[len - 1] == '\n')) {
+        len--;
+    }
+    const char *start = raw;
+    for (size_t i = 0; i < len; i++) {
+        if (raw[i] == ':' && i + 1 < len && raw[i + 1] == ':') {
+            start = raw + i + 2;
+            i++;
+        } else if (raw[i] == '.' || raw[i] == ' ' || raw[i] == '\t') {
+            start = raw + i + 1;
+        }
+    }
+    size_t leaf_len = (size_t)((raw + len) - start);
+    if (leaf_len == 0 || leaf_len >= out_cap) {
+        return 0;
+    }
+    memcpy(out, start, leaf_len);
+    out[leaf_len] = '\0';
+    return leaf_len;
+}
+
+static bool cpp_gbuf_has_type_named(const cbm_gbuf_t *gbuf, const char *name) {
+    const cbm_gbuf_node_t **nodes = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_by_name(gbuf, name, &nodes, &count) != 0) {
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        if (nodes[i] && cbm_label_is_type_like(nodes[i]->label)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_cpp_suppress_bare_method_call(const cbm_gbuf_t *gbuf, CBMLanguage caller_lang,
+                                       const char *module_qn, const char *callee_text,
+                                       const char *target_label, const char *caller_qn,
+                                       const char *target_qn, const char *strategy) {
+    enum {
+        CPP_OWNER_NAME_CAP = 128,
+        CPP_BASE_QUEUE_CAP = 64,
+        CPP_BASE_MAX_DEPTH = 8,
+    };
+    if (!gbuf || caller_lang != CBM_LANG_CPP || !callee_text || !target_label || !target_qn ||
+        !strategy) {
+        return false;
+    }
+    if (strcmp(target_label, "Method") != 0) {
+        return false;
+    }
+    if (strcmp(strategy, "unique_name") != 0 && strcmp(strategy, "suffix_match") != 0) {
+        return false;
+    }
+    if (strchr(callee_text, '.') || strstr(callee_text, "->") || strstr(callee_text, "::")) {
+        return false;
+    }
+
+    /* Extract immediate owner segment from target_qn (`...Owner.method`). */
+    const char *name_dot = strrchr(target_qn, '.');
+    if (!name_dot) {
+        return false;
+    }
+    const char *owner = name_dot;
+    while (owner > target_qn && owner[-1] != '.') {
+        owner--;
+    }
+    size_t owner_len = (size_t)(name_dot - owner);
+    if (owner_len == 0 || owner_len >= CPP_OWNER_NAME_CAP) {
+        return false;
+    }
+    char owner_buf[CPP_OWNER_NAME_CAP];
+    memcpy(owner_buf, owner, owner_len);
+    owner_buf[owner_len] = '\0';
+
+    /* Keep constructor calls (`Reader(...)` -> `...Reader.Reader`). */
+    if (strcmp(owner_buf, name_dot + SKIP_ONE) == 0) {
+        return false;
+    }
+    /* Keep namespace functions currently stored as Method (#3474): only treat
+     * the owner segment as a class when a type-like node with that name exists
+     * in the graph. */
+    if (!cpp_gbuf_has_type_named(gbuf, owner_buf)) {
+        return false;
+    }
+
+    if (!caller_qn) {
+        return true;
+    }
+    const char *scope = caller_qn;
+    if (module_qn) {
+        size_t mod_len = strlen(module_qn);
+        if (strncmp(caller_qn, module_qn, mod_len) == 0 && caller_qn[mod_len] == '.') {
+            scope = caller_qn + mod_len + SKIP_ONE;
+        }
+    }
+    const char *caller_last_dot = strrchr(scope, '.');
+    if (!caller_last_dot) {
+        /* Top-level free function outside any class scope. */
+        return true;
+    }
+
+    /* Seed BFS with enclosing class segments of the caller (handles same class,
+     * nested classes, and derived classes). */
+    char queue[CPP_BASE_QUEUE_CAP][CPP_OWNER_NAME_CAP];
+    int depths[CPP_BASE_QUEUE_CAP];
+    int head = 0;
+    int tail = 0;
+    bool truncated = false;
+
+    for (const char *seg = scope; seg < caller_last_dot;) {
+        const char *sep = seg;
+        while (sep < caller_last_dot && *sep != '.') {
+            sep++;
+        }
+        size_t slen = (size_t)(sep - seg);
+        if (slen == owner_len && strncmp(seg, owner_buf, owner_len) == 0) {
+            return false;
+        }
+        if (slen > 0 && slen < CPP_OWNER_NAME_CAP) {
+            char seg_buf[CPP_OWNER_NAME_CAP];
+            memcpy(seg_buf, seg, slen);
+            seg_buf[slen] = '\0';
+            if (cpp_gbuf_has_type_named(gbuf, seg_buf)) {
+                bool seen = false;
+                for (int i = 0; i < tail; i++) {
+                    if (strcmp(queue[i], seg_buf) == 0) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    if (tail < CPP_BASE_QUEUE_CAP) {
+                        memcpy(queue[tail], seg_buf, slen + SKIP_ONE);
+                        depths[tail++] = 0;
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+        }
+        seg = sep < caller_last_dot ? sep + SKIP_ONE : caller_last_dot;
+    }
+
+    while (head < tail) {
+        const char *cur = queue[head];
+        int cur_depth = depths[head];
+        head++;
+        if (cur_depth >= CPP_BASE_MAX_DEPTH) {
+            truncated = true;
+            continue;
+        }
+        const cbm_gbuf_node_t **nodes = NULL;
+        int ncount = 0;
+        if (cbm_gbuf_find_by_name(gbuf, cur, &nodes, &ncount) != 0) {
+            continue;
+        }
+        for (int n = 0; n < ncount; n++) {
+            const cbm_gbuf_node_t *node = nodes[n];
+            if (!node || !cbm_label_is_type_like(node->label) || !node->properties_json ||
+                !strstr(node->properties_json, "base_classes")) {
+                continue;
+            }
+            yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+            if (!doc) {
+                continue;
+            }
+            yyjson_val *bases = yyjson_obj_get(yyjson_doc_get_root(doc), "base_classes");
+            size_t bi;
+            size_t bmax;
+            yyjson_val *bval;
+            yyjson_arr_foreach(bases, bi, bmax, bval) {
+                const char *braw = yyjson_get_str(bval);
+                char bleaf[CPP_OWNER_NAME_CAP];
+                if (cpp_base_leaf_name(braw, bleaf, sizeof(bleaf)) == 0) {
+                    continue;
+                }
+                if (strcmp(bleaf, owner_buf) == 0) {
+                    yyjson_doc_free(doc);
+                    return false;
+                }
+                bool seen = false;
+                for (int q = 0; q < tail; q++) {
+                    if (strcmp(queue[q], bleaf) == 0) {
+                        seen = true;
+                        break;
+                    }
+                }
+                if (!seen) {
+                    if (tail < CPP_BASE_QUEUE_CAP) {
+                        size_t blen = strlen(bleaf);
+                        memcpy(queue[tail], bleaf, blen + SKIP_ONE);
+                        depths[tail++] = cur_depth + SKIP_ONE;
+                    } else {
+                        truncated = true;
+                    }
+                }
+            }
+            yyjson_doc_free(doc);
+        }
+    }
+
+    return truncated ? false : true;
+}
+
 bool cbm_c_arrow_member_call(CBMLanguage caller_lang, const char *callee_text) {
     if (caller_lang != CBM_LANG_C && caller_lang != CBM_LANG_CPP) {
         return false;

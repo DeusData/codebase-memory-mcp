@@ -4328,6 +4328,14 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 }
             }
         }
+        /* C++ bare call resolved by name alone onto an unrelated class Method
+         * (#3475). MUST match pass_calls.c exactly. */
+        if (target_node && source_node->id != target_node->id &&
+            cbm_cpp_suppress_bare_method_call(rc->main_gbuf, lang, module_qn, call->callee_name,
+                                              target_node->label, source_node->qualified_name,
+                                              target_node->qualified_name, res.strategy)) {
+            continue;
+        }
         if (target_node && source_node->id != target_node->id &&
             cbm_suppress_cross_language_suffix_match(lang, target_node->file_path, res.strategy)) {
             /* #725: same guard as pass_calls.c — do not emit a suffix_match
