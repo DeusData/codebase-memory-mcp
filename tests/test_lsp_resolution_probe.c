@@ -1443,6 +1443,41 @@ TEST(lrp_ts_barrel_alias_binds_member_not_alias) {
     PASS();
 }
 
+/* A value exported through a barrel binds its defining module, as an import
+ * from that module would: `svc.run()` then reaches Service.run among that
+ * module's members. Standing for the value itself, the import named no
+ * member of any module, and the call fell to the weak name fallback, where
+ * the decoy beside the caller wins or nothing binds. The barrel sits outside
+ * the defining module's folder, so its own folder cannot reach Service. */
+TEST(lrp_ts_barrel_value_binds_defining_module) {
+    static const LRP_File f[] = {
+        {"src/lib/impl.ts", "export class Service {\n"
+                            "  run(): number { return 1; }\n"
+                            "}\n"
+                            "export const svc = new Service();\n"},
+        {"src/api/index.ts", "export * from '../lib/impl';\n"},
+        {"src/app/other.ts", "export class Other {\n"
+                             "  run(): number { return 2; }\n"
+                             "}\n"},
+        {"src/app/main.ts", "import { svc } from '../api';\n"
+                            "export function go(): number {\n"
+                            "  return svc.run();\n"
+                            "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int def =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.go", "impl.Service.run");
+    int decoy =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.go", "other.Other.run");
+    printf("  [ts/barrel-value] def=%d decoy=%d\n", def, decoy);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(def, 1);
+    ASSERT_EQ(decoy, 0);
+    PASS();
+}
+
 /* Star re-exports that form a cycle (a -> b -> a) share one answer: what b
  * re-exports from d under a new name is what a, and c above a, export too,
  * whichever importer asks first. The search for viaB at a returns to a while a
@@ -2410,6 +2445,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_reexport_member_calls);
     RUN_TEST(lrp_ts_barrel_star_and_renamed_same_module);
     RUN_TEST(lrp_ts_barrel_alias_binds_member_not_alias);
+    RUN_TEST(lrp_ts_barrel_value_binds_defining_module);
     RUN_TEST(lrp_ts_barrel_star_cycle_shares_answer);
     RUN_TEST(lrp_ts_barrel_long_rename_chain_binds_definition);
     RUN_TEST(lrp_ts_reexport_binds_no_local_name);

@@ -3440,10 +3440,12 @@ void cbm_pxc_ts_barrels_publish(CBMTsBarrels *b) {
 }
 
 /* The definition the importing file's binding of `local` reaches through the
- * barrel `target`, else NULL. The walk searches the member the import binds
- * (`helper` for `import { helper as format }`), never the local alias. */
+ * barrel `target`, else NULL; *member is the member the import binds. The
+ * walk searches that member (`helper` for `import { helper as format }`),
+ * never the local alias. */
 static const cbm_gbuf_node_t *pxc_ts_barrel_def(const cbm_gbuf_t *gbuf, const CBMFileResult *result,
-                                                const char *local, const cbm_gbuf_node_t *target) {
+                                                const char *local, const cbm_gbuf_node_t *target,
+                                                const char **member) {
     const CBMTsBarrels *b = g_pxc_ts_barrels;
     if (!b || !result || !local || !target) {
         return NULL;
@@ -3465,7 +3467,43 @@ static const cbm_gbuf_node_t *pxc_ts_barrel_def(const cbm_gbuf_t *gbuf, const CB
         return NULL;
     }
     const pxc_barrel_req_t *r = (const pxc_barrel_req_t *)cbm_ht_get(b->requests, key);
+    *member = imp->member;
     return r && r->def_id ? cbm_gbuf_find_by_id(gbuf, r->def_id) : NULL;
+}
+
+/* The node an import through a barrel stands for, else NULL (the import
+ * keeps its target). A Function or Class answer is the definition itself.
+ * Any other answer (a value such as `export const svc = new Service()`, an
+ * interface, an enum) binds the module that defines it, as an import from
+ * that module would, and every reader then takes the member from that module
+ * as it does there. That is the same definition only when the answer is
+ * defined under the name the import binds: a value renamed on the way
+ * (`export { svc as service }`) would read as another member of its module,
+ * so it keeps the barrel target. */
+static const cbm_gbuf_node_t *pxc_ts_barrel_value(const cbm_gbuf_t *gbuf,
+                                                  const CBMFileResult *result, const char *local,
+                                                  const cbm_gbuf_node_t *target) {
+    const char *member = NULL;
+    const cbm_gbuf_node_t *def = pxc_ts_barrel_def(gbuf, result, local, target, &member);
+    if (!def || !def->qualified_name || !def->label) {
+        return NULL;
+    }
+    if (strcmp(def->label, "Function") == 0 || strcmp(def->label, "Class") == 0) {
+        return def;
+    }
+    const char *dot = strrchr(def->qualified_name, '.');
+    if (!dot || dot == def->qualified_name || !member || !def->name ||
+        strcmp(def->name, member) != 0 || strcmp(dot + SKIP_ONE, member) != 0) {
+        return NULL;
+    }
+    size_t len = (size_t)(dot - def->qualified_name);
+    char module_qn[CBM_SZ_1K];
+    if (len >= sizeof(module_qn)) {
+        return NULL;
+    }
+    memcpy(module_qn, def->qualified_name, len);
+    module_qn[len] = '\0';
+    return cbm_gbuf_find_by_qn(gbuf, module_qn);
 }
 
 static bool pxc_import_map_has_local(const char *const *keys, int count, const char *local_name) {
@@ -3616,13 +3654,14 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
         bool binds = include_type_only ||
                      cbm_imports_local_binds_runtime_name(result ? &result->imports : NULL, local);
         /* JS/TS: a Module that defines the member keeps its own QN; a barrel
-         * that only re-exports it stands for the definition it reaches. The
-         * answer was computed once for the pass (cbm_pxc_ts_barrels_resolve). */
+         * that only re-exports it stands for the definition it reaches, or
+         * for that definition's module (pxc_ts_barrel_value). The answer was
+         * computed once for the pass (cbm_pxc_ts_barrels_resolve). */
         const cbm_gbuf_node_t *value_node = target;
         if (binds && pxc_is_js_family(lang)) {
-            const cbm_gbuf_node_t *def = pxc_ts_barrel_def(gbuf, result, local, target);
-            if (def) {
-                value_node = def;
+            const cbm_gbuf_node_t *through = pxc_ts_barrel_value(gbuf, result, local, target);
+            if (through) {
+                value_node = through;
             }
         }
         char *value = binds ? pxc_import_value_qn(lang, result, local, value_node) : NULL;
