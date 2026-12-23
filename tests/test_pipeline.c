@@ -20502,11 +20502,10 @@ static int rust_calls_by_strategy_count(cbm_store_t *s, const char *project, con
 /* A generic free function in a sibling module spells its map type through
  * an alias import of its own file (`HashMap as Table`). The call binds the
  * Option payload, so `session.flush()` dispatches to Session::flush, never
- * to the decoy's; the caller names its map through a nested use list alias
- * (`use std::{collections::{HashMap as Records}, ...}`). A repeated type
- * variable with a conflicting argument, or another map constructor, supplies
- * no payload. pick.rs imports `Table` twice, under cfg, with different paths:
- * the type is undecided there, so `pick_value` supplies no payload either. */
+ * to the decoy's. A repeated type variable with a conflicting argument, or
+ * another map constructor, supplies no payload. pick.rs imports `Table`
+ * twice, under cfg, with different paths: the type is undecided there, so
+ * `pick_value` supplies no payload either. */
 static const char RUST_GENERIC_LOOKUP[] =
     "use std::collections::HashMap as Table;\n"
     "use std::hash::Hash;\n"
@@ -20524,22 +20523,22 @@ static const char RUST_GENERIC_PICK[] =
     "    map.get(&key).copied()\n"
     "}\n";
 static const char RUST_GENERIC_APP[] =
-    "use std::{collections::{HashMap as Records}, marker::PhantomData};\n"
+    "use std::collections::HashMap;\n"
     "use super::lookup;\n"
     "use super::pick;\n"
     "#[derive(Clone, Copy)]\n"
     "pub struct Session;\n"
     "impl Session { fn flush(&mut self) {} }\n"
-    "pub fn handle_session(records: Records<u64, Session>, key: u64) {\n"
+    "pub fn handle_session(records: HashMap<u64, Session>, key: u64) {\n"
     "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
     "    session.flush();\n"
     "}\n"
-    "pub fn handle_pick(records: Records<u64, Session>, key: u64) {\n"
+    "pub fn handle_pick(records: HashMap<u64, Session>, key: u64) {\n"
     "    let Some(mut session) = pick::pick_value(&records, key) else { return };\n"
     "    session.flush();\n"
     "}\n"
     "#[cfg(any())]\n"
-    "fn conflicting_key(records: Records<u64, Session>, key: bool) {\n"
+    "fn conflicting_key(records: HashMap<u64, Session>, key: bool) {\n"
     "    let Some(mut session) = lookup::map_value(&records, key) else { return };\n"
     "    session.flush();\n"
     "}\n"
