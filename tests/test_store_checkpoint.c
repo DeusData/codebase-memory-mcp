@@ -491,6 +491,7 @@ TEST(store_query_first_access_is_one_process_section) {
     PASS();
 }
 
+#ifndef _WIN32
 static bool g_adr_immutable_wal_warn_seen;
 static void capture_adr_immutable_wal_warn(const char *line) {
     if (line && strstr(line, "store.query.immutable_wal_skipped") != NULL &&
@@ -498,6 +499,7 @@ static void capture_adr_immutable_wal_warn(const char *line) {
         g_adr_immutable_wal_warn_seen = true;
     }
 }
+#endif
 
 TEST(adr_get_succeeds_on_readonly_cache_dir_issue3463) {
 #ifdef _WIN32
