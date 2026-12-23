@@ -2261,13 +2261,13 @@ __attribute__((no_sanitize("address"), noinline)) static void tf_commit_main_sta
 #endif
 
 int main(int argc, char **argv) {
-#ifdef _WIN32
-    tf_commit_main_stack(); /* before anything can go deep */
-#endif
     /* First thing in every runner process, re-executed children included: a
      * child that crashes on purpose must not wait on Windows Error Reporting
      * (crash_dump_mode.h). Only the suite process may clear this, below. */
     cbm_crash_dump_mode_default();
+#ifdef _WIN32
+    tf_commit_main_stack(); /* before anything can go deep */
+#endif
 #ifdef TF_MSAN_MIMALLOC_OUTPUT
     mi_register_output(tf_msan_mi_output, NULL);
     tf_msan_mi_output_live = true;
