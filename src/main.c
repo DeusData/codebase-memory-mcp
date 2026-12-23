@@ -2141,8 +2141,7 @@ static char *main_local_cli_daemon_execute(const char *tool_name, const char *ar
                 cbm_daemon_ipc_endpoint_free(endpoint);
                 return result;
             }
-            free(result);
-            result = NULL;
+            /* EVICTED never populates result (*result_out stays NULL). */
         } else if (unproven_connect.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED) {
             /* The daemon examined our image and proved its bytes differ from
              * the active daemon: fail closed instead of bypassing mismatch. */
