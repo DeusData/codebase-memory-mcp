@@ -2316,8 +2316,20 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      pass_parallel.c, pass_calls.c, registry.c, py_lsp.c). An index built
  *      before holds the old targets for its unchanged files, so it rebuilds
  *      once on upgrade.
+ *  37: VB.NET: a call on a well-known framework type (List, Dictionary,
+ *      HashSet, Queue, Stack) that names one of that type's own members no
+ *      longer binds a project extension of the same name (registry.c). An
+ *      index built before holds the old targets for its unchanged files, so
+ *      it rebuilds once on upgrade.
+ *  38: Rust: a struct field's type is resolved through the imports of the
+ *      file that declares it, so a call through the field binds the method
+ *      of that type in another module or crate; a generic function's return
+ *      type is inferred from the call's arguments, its signature read
+ *      through the declaring file's imports (extract_defs.c, rust_lsp.c,
+ *      pass_lsp_cross.c, pass_pkgmap.c). An index built before holds the old
+ *      targets for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 36 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 38 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
