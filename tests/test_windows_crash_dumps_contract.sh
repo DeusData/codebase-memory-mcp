@@ -12,7 +12,13 @@
 #     printed line and exit 0 (the job's verdict stays the tests' verdict);
 #     the report runs the debugger once per dump, at most 20 times, and
 #     resolves test-runner.exe frames with llvm-symbolizer --relative-address;
-#     a wrong command line exits 2.
+#     a wrong command line exits 2;
+#   - the error mode: an MSYS2 shell hands its children SEM_NOGPFAULTERRORBOX,
+#     with which Windows never calls WER. The Test step sets CBM_CRASH_DUMP_DIR
+#     where dumps are armed; test-runner sets the bit first thing in every
+#     process and clears it only in the suite process, and only that bit
+#     (tests/crash_dump_mode.h); the arm probe is started from the same shell
+#     with that variable and runs the same two calls.
 # The Windows tools are replaced by stubs, so this runs on every venue.
 set -euo pipefail
 
@@ -91,6 +97,11 @@ if all(n in by_name for n in ("Arm crash dumps", "Crash dump report", "Crash dum
     for name, step in (("Arm crash dumps", arm), ("Crash dump report", report), ("Crash dumps", upload)):
         require("secrets." not in step, f"{name} must not read secrets")
         require("permissions" not in step, f"{name} must not change permissions")
+    test_step = by_name["Test"]
+    require(f"CBM_CRASH_DUMP_DIR: ${{{{ {GUARD} && format('{{0}}/cbm-crash-dumps', runner.temp) || '' }}}}"
+            in test_step,
+            "the Test step must set CBM_CRASH_DUMP_DIR to the shared dump folder exactly where "
+            "dumps are armed, and to nothing elsewhere")
 
 for path in sorted(workflows.glob("*.yml")):
     text = path.read_text()
@@ -106,6 +117,36 @@ for path in sorted(workflows.glob("*.yml")):
 script = (root / "scripts" / "ci" / "windows-crash-dumps.sh").read_text()
 require(re.search(r"(?m)^DUMP_COUNT=20\b", script), "at most 20 dumps are kept")
 require(re.search(r"(?m)^DUMP_TYPE=1\b", script), "dumps are minidumps (DumpType 1)")
+
+# The error mode: which runner process Windows Error Reporting may see crash.
+header = (root / "tests" / "crash_dump_mode.h").read_text()
+default_fn = re.search(r"(?s)static inline void cbm_crash_dump_mode_default\(void\) \{(.*?)\n\}", header)
+suite_fn = re.search(r"(?s)static inline void cbm_crash_dump_mode_suite\(void\) \{(.*?)\n\}", header)
+require(default_fn and "SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX)" in default_fn.group(1),
+        "cbm_crash_dump_mode_default must set SEM_NOGPFAULTERRORBOX and keep the other bits")
+require(suite_fn and 'getenv("CBM_CRASH_DUMP_DIR")' in suite_fn.group(1)
+        and "SetErrorMode(GetErrorMode() & ~(UINT)SEM_NOGPFAULTERRORBOX)" in suite_fn.group(1),
+        "cbm_crash_dump_mode_suite must clear SEM_NOGPFAULTERRORBOX alone, and only under "
+        "CBM_CRASH_DUMP_DIR")
+require(not re.search(r"SetErrorMode\(\s*0\s*\)", header),
+        "the header must never reset the whole error mode (SEM_FAILCRITICALERRORS stays)")
+runner_main = (root / "tests" / "test_main.c").read_text()
+require('#include "crash_dump_mode.h"' in runner_main, "test_main.c must include crash_dump_mode.h")
+main_body = re.search(r"(?s)\nint main\(int argc, char \*\*argv\) \{\n(.*)", runner_main)
+main_body = main_body.group(1) if main_body else ""
+first_statement = re.sub(r"(?s)^(\s*/\*.*?\*/)*\s*", "", main_body).split("\n", 1)[0]
+require(first_statement == "cbm_crash_dump_mode_default();",
+        "every runner process must set the bit first thing in main, children included")
+require(runner_main.count("cbm_crash_dump_mode_default();") == 1
+        and runner_main.count("cbm_crash_dump_mode_suite();") == 1,
+        "test_main.c calls each error-mode function exactly once")
+dispatches = [m.end() for m in re.finditer(r"tf_role_dispatch\(TF_PHASE_\w+, argc, argv\);", main_body)]
+suite_at = main_body.find("cbm_crash_dump_mode_suite();")
+require(dispatches and suite_at > max(dispatches),
+        "only the suite process clears the bit: after the last role dispatch in main")
+require(re.search(r"cbm_crash_dump_mode_default\(\);'\s*'\s*cbm_crash_dump_mode_suite\(\);'", script)
+        and "crash_dump_mode.h" in script,
+        "the arm probe must run the runner's two error-mode calls, in the runner's order")
 
 if failures:
     print("Windows crash dumps contract FAILED (wiring):")
@@ -167,14 +208,20 @@ exit 0
 EOF
 cat >"$STUBS/cc.sh" <<'EOF'
 #!/usr/bin/env bash
+printf '%s\n' "$*" >>"$STUB_LOG/cc.log"
 [ "${CC_FAIL:-0}" = 1 ] && exit 1
 out=""
 while [ $# -gt 0 ]; do
-    [ "$1" = -o ] && out="$2"
+    case "$1" in
+    -o) out="$2" ;;
+    *.c) cp "$1" "$STUB_LOG/probe.c" ;;
+    esac
     shift
 done
 {
     echo '#!/usr/bin/env bash'
+    echo 'printf "%s\n" "${CBM_CRASH_DUMP_DIR-<unset>}" >>"$STUB_LOG/probe-env.log"'
+    echo 'echo "error mode 0x3 -> 0x1"'
     [ "${PROBE_DUMPS:-1}" = 1 ] && echo ': >probe.dmp'
     echo 'exit 5'
 } >"$out"
@@ -245,9 +292,20 @@ for want in \
     printf '%s\n' "$reg_log" | grep -F -q -- "$want" || fail "reg.exe was not called with: $want"
 done
 case "$LAST_OUT" in
-*"WerSvc STOPPED -> RUNNING (start DEMAND_START)"*"WER Disabled=0x0, policy Disabled=unset"*"probe: dump written (probe exit 5)"*) ;;
+*"WerSvc STOPPED -> RUNNING (start DEMAND_START)"*"WER Disabled=0x0, policy Disabled=unset"*"probe: dump written (probe exit 5, error mode 0x3 -> 0x1)"*) ;;
 *) fail "arm summary lacks the WerSvc, WER or probe facts: $LAST_OUT" ;;
 esac
+# The probe takes test-runner.exe's path: the runner's error-mode code, in the
+# runner's order, started with the variable the Test step gives the runner.
+grep -F -q -- "-I $ROOT/tests " "$WORK/log/cc.log" ||
+    fail "the probe must compile against tests/crash_dump_mode.h: $(cat "$WORK/log/cc.log")"
+grep -F -q '#include "crash_dump_mode.h"' "$WORK/log/probe.c" ||
+    fail "the probe must include crash_dump_mode.h"
+probe_calls="$(grep -o -E 'cbm_crash_dump_mode_(default|suite)\(\)' "$WORK/log/probe.c" | tr '\n' ' ' || true)"
+[ "$probe_calls" = "cbm_crash_dump_mode_default() cbm_crash_dump_mode_suite() " ] ||
+    fail "the probe must call default, then suite, as the runner does: $probe_calls"
+[ "$(cat "$WORK/log/probe-env.log")" = "$dumps_w" ] ||
+    fail "the probe must run with CBM_CRASH_DUMP_DIR set to the dump folder: $(cat "$WORK/log/probe-env.log")"
 check_arm "armed, but the probe left no dump" PROBE_DUMPS=0
 check_arm "armed, not proven" CC_FAIL=1
 check_arm "not armed (reg.exe refused a value)" REG_FAIL=1

@@ -12,6 +12,7 @@ int tf_deselected_count = 0;
 #include "test_framework.h"
 #include "test_helpers.h"
 #include "test_image_probe.h"
+#include "crash_dump_mode.h"           /* which runner process WER may see crash */
 #include "foundation/compat.h"         /* cbm_setenv — #845 supervisor kill switch */
 #include "foundation/compat_fs.h"      /* cbm_fopen — worker response file */
 #include "foundation/constants.h"      /* CBM_SZ_4K — forced stderr buffer */
@@ -2228,6 +2229,10 @@ static void tf_msan_mi_output(const char *msg, void *arg) {
 #endif
 
 int main(int argc, char **argv) {
+    /* First thing in every runner process, re-executed children included: a
+     * child that crashes on purpose must not wait on Windows Error Reporting
+     * (crash_dump_mode.h). Only the suite process may clear this, below. */
+    cbm_crash_dump_mode_default();
 #ifdef TF_MSAN_MIMALLOC_OUTPUT
     mi_register_output(tf_msan_mi_output, NULL);
     tf_msan_mi_output_live = true;
@@ -2303,6 +2308,10 @@ int main(int argc, char **argv) {
     if (role_rc >= 0) {
         return role_rc;
     }
+    /* Every role has returned above: this process runs suites. On the CI job
+     * that keeps crash dumps (CBM_CRASH_DUMP_DIR set), let Windows Error
+     * Reporting see its own crash, and only its own (crash_dump_mode.h). */
+    cbm_crash_dump_mode_suite();
 
     /* #845 belt-and-suspenders: this binary EMBEDS cbm_mcp_handle_tool. The
      * supervisor gate already ignores unmarked hosts, but pin the kill switch

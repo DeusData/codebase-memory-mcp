@@ -12,7 +12,10 @@
 #                      is replaced), written to <dump-dir>. Then check once
 #                      whether dumps work on this runner (WER not disabled,
 #                      WerSvc able to start, a probe that crashes on purpose
-#                      leaves a dump) and print one "crash dumps:" line.
+#                      leaves a dump) and print one "crash dumps:" line. The
+#                      probe is started as test.sh starts test-runner.exe and
+#                      runs its error-mode code (tests/crash_dump_mode.h); the
+#                      Test step sets CBM_CRASH_DUMP_DIR for test-runner.exe.
 # report <dump-dir> <test-runner.exe>
 #                      For each dump: the exception record, the stack of the
 #                      faulting thread (cdb from the Windows SDK) and its
@@ -22,7 +25,8 @@
 # Never fails on what it finds: every outcome is printed and the exit status
 # is 0. Only a wrong command line exits 2. The contract test
 # (tests/test_windows_crash_dumps_contract.sh) swaps the Windows tools through
-# CBM_CRASH_DUMPS_REG, _SC, _CC, _CDB, _SYMBOLIZER and _PROBE.
+# CBM_CRASH_DUMPS_REG, _SC, _CC, _CDB, _SYMBOLIZER and _PROBE, and the header's
+# directory through CBM_CRASH_DUMPS_TESTS.
 set -u
 
 DUMP_TYPE=1   # 1 = minidump: thread stacks, modules, exception record
@@ -38,6 +42,8 @@ SC="${CBM_CRASH_DUMPS_SC:-sc.exe}"
 PROBE_CC="${CBM_CRASH_DUMPS_CC:-clang}"
 SYMBOLIZER="${CBM_CRASH_DUMPS_SYMBOLIZER:-llvm-symbolizer}"
 PROBE="${CBM_CRASH_DUMPS_PROBE:-cbm-crash-probe.exe}"
+# The directory of tests/crash_dump_mode.h, which the probe includes.
+TESTS_DIR="${CBM_CRASH_DUMPS_TESTS:-$(cd "$(dirname "$0")/../../tests" 2>/dev/null && pwd)}"
 
 usage() {
     awk 'NR == 1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
@@ -94,15 +100,25 @@ dump_files() {
 # Crash a tiny program on purpose under its own local-dump key and report
 # whether WER wrote its dump. Without this, a crash that leaves no dump would
 # say nothing; with it, no dump means the exception never reached WER.
+#
+# The probe takes the path a test-runner crash takes: it is started from this
+# MSYS2 shell, as test.sh starts test-runner.exe, with CBM_CRASH_DUMP_DIR set,
+# and it runs the same error-mode code (tests/crash_dump_mode.h). An MSYS2
+# shell hands its children SEM_NOGPFAULTERRORBOX, with which Windows never
+# calls WER at all; the header clears it for the suite process only.
 probe_dump() {
-    local tmp key rc found
+    local dump_dir="$1" tmp key rc found out mode
     tmp=$(mktemp -d 2>/dev/null) || {
         echo "not run (no temporary directory)"
         return 0
     }
-    printf '%s\n' 'int main(void) {' '    volatile int *p = 0;' '    *p = 1;' \
-        '    return 0;' '}' >"$tmp/probe.c"
-    if ! "$PROBE_CC" -O0 -o "$tmp/$PROBE" "$tmp/probe.c" >/dev/null 2>&1; then
+    printf '%s\n' '#include <stdio.h>' '#include "crash_dump_mode.h"' 'int main(void) {' \
+        '    unsigned inherited = (unsigned)GetErrorMode();' \
+        '    cbm_crash_dump_mode_default();' '    cbm_crash_dump_mode_suite();' \
+        '    printf("error mode 0x%x -> 0x%x\n", inherited, (unsigned)GetErrorMode());' \
+        '    fflush(stdout);' '    volatile int *p = 0;' '    *p = 1;' '    return 0;' \
+        '}' >"$tmp/probe.c"
+    if ! "$PROBE_CC" -O0 -I "$TESTS_DIR" -o "$tmp/$PROBE" "$tmp/probe.c" >/dev/null 2>&1; then
         rm -rf "$tmp"
         echo "not run (the probe did not compile)"
         return 0
@@ -112,14 +128,15 @@ probe_dump() {
     reg_set "$key" DumpType REG_DWORD "$DUMP_TYPE"
     reg_set "$key" DumpCount REG_DWORD 1
     rc=0
-    (cd "$tmp" && "./$PROBE") >/dev/null 2>&1 || rc=$?
+    out=$( (cd "$tmp" && CBM_CRASH_DUMP_DIR="$dump_dir" "./$PROBE") 2>/dev/null) || rc=$?
+    mode=$(printf '%s\n' "$out" | tr -d '\r' | sed -n 's/^error mode //p' | head -n 1)
     found=$(dump_files "$tmp" | wc -l | tr -d ' ')
     reg_run delete "$key" /f >/dev/null 2>&1
     rm -rf "$tmp"
     if [ "$found" -gt 0 ]; then
-        echo "dump written (probe exit $rc)"
+        echo "dump written (probe exit $rc, error mode ${mode:-unknown})"
     else
-        echo "no dump (probe exit $rc)"
+        echo "no dump (probe exit $rc, error mode ${mode:-unknown})"
     fi
 }
 
@@ -142,9 +159,12 @@ arm() {
     policy=$(reg_value "$WER_POLICY_KEY" Disabled)
     start=$(service_field qc START_TYPE)
     before=$(service_field query STATE)
+    # WER starts WerSvc itself when it handles a crash: a stopped service still
+    # gets the dump written, so nothing here waits for RUNNING. The start only
+    # shows in the line below whether the service can start on this runner.
     "$SC" start WerSvc >/dev/null 2>&1 # demand start; already running is fine
     after=$(service_field query STATE)
-    probe=$(probe_dump)
+    probe=$(probe_dump "$dir_w")
     if [ "$armed" = no ]; then
         verdict="not armed (reg.exe refused a value)"
     else

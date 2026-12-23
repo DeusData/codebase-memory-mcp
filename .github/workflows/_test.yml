@@ -798,8 +798,11 @@ jobs:
       # sometimes dies with 0xC0000005 in its first test and no sanitizer
       # report. Windows Error Reporting keeps a minidump of any test-runner.exe
       # it sees crash (at most 20); the step also prints once whether dumps
-      # work on this runner. Never fails the job. Remove these three steps and
-      # scripts/ci/windows-crash-dumps.sh once the cause is known.
+      # work on this runner. Never fails the job. The MSYS2 shell hands every
+      # process it starts SEM_NOGPFAULTERRORBOX, with which Windows never calls
+      # WER: CBM_CRASH_DUMP_DIR on the Test step tells the suite process to
+      # clear it for itself (tests/crash_dump_mode.h). Remove these steps, that
+      # variable and scripts/ci/windows-crash-dumps.sh once the cause is known.
       - name: Arm crash dumps
         if: ${{ matrix.pkg == 'x86_64' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') }}
         continue-on-error: true
@@ -834,6 +837,8 @@ jobs:
         env:
           CBM_TEST_SHARD: ${{ matrix.shard }}
           CBM_TEST_LEG: ${{ matrix.os }}-${{ matrix.msystem }}
+          # Set only where crash dumps are armed (see "Arm crash dumps").
+          CBM_CRASH_DUMP_DIR: ${{ matrix.pkg == 'x86_64' && (github.event_name == 'pull_request' || github.ref == 'refs/heads/main') && format('{0}/cbm-crash-dumps', runner.temp) || '' }}
           CBM_SKIP_PERF: ${{ inputs.skip_perf && '1' || '' }}
           # The portable view, as on test-unix's arm64 and macOS legs.
           CBM_TEST_SELECTION_DIR: ${{ inputs.test_selection != '' && inputs.test_selection_portable && format('{0}/test-selection/portable', runner.temp) || '' }}
