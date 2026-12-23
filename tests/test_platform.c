@@ -1576,7 +1576,28 @@ TEST(platform_lower_cpu_priority_nices_the_process) {
 #endif
 }
 
+#ifdef _WIN32
+/* The suites run on the main thread, whose stack main() commits up front
+ * (tf_commit_main_stack in test_main.c): only the last 64 KiB and the guard
+ * page may still be missing. Without that, Windows has committed little more
+ * than the pages used so far. */
+TEST(platform_windows_runner_main_stack_is_committed) {
+    const NT_TIB *tib = (const NT_TIB *)NtCurrentTeb();
+    MEMORY_BASIC_INFORMATION info;
+    ASSERT_TRUE(VirtualQuery((LPCVOID)tib->StackLimit, &info, sizeof(info)) != 0);
+    uintptr_t reserved_low = (uintptr_t)info.AllocationBase;
+    uintptr_t committed_low = (uintptr_t)tib->StackLimit;
+    ASSERT_TRUE(committed_low >= reserved_low);
+    ASSERT_TRUE(committed_low - reserved_low <= (uintptr_t)128 * 1024);
+    ASSERT_TRUE((uintptr_t)tib->StackBase - reserved_low >= (uintptr_t)1024 * 1024);
+    PASS();
+}
+#endif
+
 SUITE(platform) {
+#ifdef _WIN32
+    RUN_TEST(platform_windows_runner_main_stack_is_committed);
+#endif
     RUN_TEST(platform_file_apis_survive_max_path_overflow);
     RUN_TEST(platform_mkdir_p_follows_own_symlink_only_when_opted_in);
     RUN_TEST(platform_mkdir_p_symlink_trust_is_bounded_by_owner_and_mode);
