@@ -135,8 +135,10 @@ static const cbm_gbuf_node_t *find_enclosing_node(cbm_pipeline_ctx_t *ctx, const
         node = cbm_gbuf_find_by_qn(ctx->gbuf, func_qn);
         /* A class-level reference in a directory-module language carries the
          * DIRECTORY module QN, which hits the shared Folder/Project node —
-         * attribute to this file's File node instead (#787). */
-        if (cbm_pipeline_node_is_dir_container(node)) {
+         * attribute to this file's File node instead (#787). An index
+         * file's definition can carry a sibling's module QN: not its source. */
+        if (cbm_pipeline_node_is_dir_container(node) ||
+            cbm_pipeline_node_is_foreign_module(node, rel_path)) {
             node = NULL;
         }
     }
@@ -167,6 +169,8 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
     cbm_pipeline_site_bind_begin(&site, ctx, ctx->gbuf, rel, lang, result, site_memo, NULL);
     for (int u = 0; u < result->usages.count; u++) {
         CBMUsage *usage = &result->usages.items[u];
+        const char *vb_receiver = usage->vb_member ? usage->vb_member->receiver : NULL;
+        const char *vb_receiver_type = usage->vb_member ? usage->vb_member->receiver_type : NULL;
         if (!usage->ref_name) {
             continue;
         }
@@ -206,7 +210,8 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                 const char *only = cbm_registry_unique_field_qn(ctx->registry, usage->ref_name);
                 const cbm_gbuf_node_t *field = only ? cbm_gbuf_find_by_qn(ctx->gbuf, only) : NULL;
                 if (field && field->id != src->id &&
-                    !cbm_suppress_cross_language_ref(lang, field->file_path)) {
+                    (!cbm_suppress_cross_language_ref(lang, field->file_path) ||
+                     cbm_vb6_same_file_ref(lang, rel, field->file_path))) {
                     cbm_gbuf_insert_edge(ctx->gbuf, src->id, field->id, "USAGE", member_props);
                     resolved++;
                 }
@@ -295,13 +300,42 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
             /* #1928: the registry fallback is a bare-name guess — never let it
              * bind a reference across a language boundary (the LSP-backed
              * semantic branch above is not affected). */
-            if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
+            if (tgt && cbm_suppress_cross_language_ref(lang, tgt->file_path) &&
+                !cbm_vb6_same_file_ref(lang, rel, tgt->file_path)) {
                 continue;
             }
             /* #1942/#1962/#2666: a bare Go or C reference can never denote
              * a struct field; the member half of a selector may. */
             if (tgt && cbm_suppress_bare_field_ref(lang, usage->is_member_access, tgt->label)) {
                 continue;
+            }
+            /* VB member-access ref (`x.Count`): a weak name-only pick onto a
+             * Field is a phantom — the member is the receiver type's business
+             * (TZ member-access-resolution R1). The candidate the receiver
+             * owns is the binding instead (A2); a receiver naming no owner
+             * keeps the suppression. MUST match pass_parallel.c. */
+            if (lang == CBM_LANG_VISUALBASIC && usage->is_member_access && vb_receiver) {
+                char caller_class[CBM_SZ_256];
+                cbm_vb_caller_class(usage->enclosing_func_qn, caller_class, sizeof(caller_class));
+                cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
+                    ctx->registry, ctx->gbuf, usage->ref_name, vb_receiver, vb_receiver_type,
+                    caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
+                    cbm_pipeline_caller_is_test(src, rel, lang));
+                if (owned.qualified_name && owned.qualified_name[0]) {
+                    const cbm_gbuf_node_t *otgt =
+                        cbm_gbuf_find_by_qn(ctx->gbuf, owned.qualified_name);
+                    if (otgt && otgt->id != src->id) {
+                        res = owned;
+                        tgt = otgt;
+                    }
+                }
+                if (tgt && cbm_vb_suppress_member_field_ref(
+                               true, tgt->label, res.strategy,
+                               cbm_vb_receiver_owns_candidate(
+                                   ctx->registry, ctx->gbuf, vb_receiver, vb_receiver_type,
+                                   tgt->qualified_name, caller_class[0] ? caller_class : NULL))) {
+                    continue;
+                }
             }
             /* A bare Go `init` names a local, never a package init or an init
              * method (cbm_go_suppress_bare_init_bind). Mirrors pass_parallel.c. */
@@ -328,6 +362,17 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
         char uprops[CBM_SZ_512];
         if (scoped.verdict == CBM_SITE_PROVEN) {
             cbm_pipeline_site_usage_props(uprops, sizeof(uprops), usage, CBM_SITE_PROVEN);
+        } else if (usage->is_member_access && vb_receiver) {
+            /* Evidence for member-access references (TZ member-access-
+             * resolution 3.3): the receiver text next to the name. MUST match
+             * pass_parallel.c. */
+            char esc_ref[CBM_SZ_256];
+            char esc_recv[CBM_SZ_256];
+            cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);
+            cbm_json_escape(esc_recv, sizeof(esc_recv), vb_receiver);
+            snprintf(uprops, sizeof(uprops),
+                     "{\"callee\":\"%s\",\"member_access\":true,\"receiver\":\"%s\"}", esc_ref,
+                     esc_recv);
         } else {
             char esc_ref[CBM_SZ_256];
             cbm_json_escape(esc_ref, sizeof(esc_ref), usage->ref_name);
@@ -391,7 +436,8 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
         cbm_pipeline_lsp_field_index_build(&result->resolved_calls, &field_index);
     for (int r = 0; r < result->rw.count; r++) {
         CBMReadWrite *rw = &result->rw.items[r];
-        if (!rw->var_name) {
+        /* a VB6 local or parameter holds the name: no module member is meant */
+        if (!rw->var_name || rw->local_shadow) {
             continue;
         }
 
@@ -422,7 +468,8 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
                 const char *only = cbm_registry_unique_field_qn(ctx->registry, rw->var_name);
                 const cbm_gbuf_node_t *field = only ? cbm_gbuf_find_by_qn(ctx->gbuf, only) : NULL;
                 if (field && field->id != src->id &&
-                    !cbm_suppress_cross_language_ref(lang, field->file_path)) {
+                    (!cbm_suppress_cross_language_ref(lang, field->file_path) ||
+                     cbm_vb6_same_file_ref(lang, rel, field->file_path))) {
                     cbm_gbuf_insert_edge(ctx->gbuf, src->id, field->id, member_edge, "{}");
                     resolved++;
                 }
@@ -444,13 +491,41 @@ static int resolve_rw_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result
         }
         /* #1928: every resolution here is a bare-name registry guess — never
          * let it bind a read/write across a language boundary. */
-        if (cbm_suppress_cross_language_ref(lang, tgt->file_path)) {
+        if (cbm_suppress_cross_language_ref(lang, tgt->file_path) &&
+            !cbm_vb6_same_file_ref(lang, rel, tgt->file_path)) {
             continue;
         }
         /* #1942/#1962/#2666: a bare Go or C reference can never denote a
          * struct field; a selector-LHS write (`t.err = x`) may bind it. */
         if (cbm_suppress_bare_field_ref(lang, rw->is_member_access, tgt->label)) {
             continue;
+        }
+        /* VB member-access write/read (`x.Count = …`): as for the USAGE path
+         * above (TZ member-access-resolution R1/A2). MUST match
+         * pass_parallel.c. */
+        const char *rw_receiver = rw->vb_member ? rw->vb_member->receiver : NULL;
+        const char *rw_receiver_type = rw->vb_member ? rw->vb_member->receiver_type : NULL;
+        if (lang == CBM_LANG_VISUALBASIC && rw->is_member_access && rw_receiver) {
+            char caller_class[CBM_SZ_256];
+            cbm_vb_caller_class(rw->enclosing_func_qn, caller_class, sizeof(caller_class));
+            cbm_resolution_t owned = cbm_registry_resolve_vb_member_ref(
+                ctx->registry, ctx->gbuf, rw->var_name, rw_receiver, rw_receiver_type,
+                caller_class[0] ? caller_class : NULL, module_qn, imp_vals, imp_count,
+                cbm_pipeline_caller_is_test(src, rel, lang));
+            if (owned.qualified_name && owned.qualified_name[0]) {
+                const cbm_gbuf_node_t *otgt = cbm_gbuf_find_by_qn(ctx->gbuf, owned.qualified_name);
+                if (otgt && otgt->id != src->id) {
+                    res = owned;
+                    tgt = otgt;
+                }
+            }
+            if (cbm_vb_suppress_member_field_ref(
+                    true, tgt->label, res.strategy,
+                    cbm_vb_receiver_owns_candidate(ctx->registry, ctx->gbuf, rw_receiver,
+                                                   rw_receiver_type, tgt->qualified_name,
+                                                   caller_class[0] ? caller_class : NULL))) {
+                continue;
+            }
         }
         /* `init := func(...)`: a bare Go `init` names a local, never a package
          * init or an init method (cbm_go_suppress_bare_init_bind). Mirrors
@@ -554,12 +629,14 @@ static int pass_usages_files(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *fil
         char *module_qn = cbm_pipeline_fqn_module_dir(ctx->project_name, rel,
                                                       pu_module_is_dir(files[i].language));
 
+        cbm_registry_caller_file_begin(ctx->gbuf, rel);
         usage_resolved += resolve_usage_edges(ctx, result, rel, module_qn, imp_keys, imp_vals,
                                               imp_count, files[i].language, site_memo);
         throw_resolved += resolve_throw_edges(ctx, result, rel, module_qn, imp_keys, imp_vals,
                                               imp_count, files[i].language);
         rw_resolved += resolve_rw_edges(ctx, result, rel, module_qn, imp_keys, imp_vals, imp_count,
                                         files[i].language);
+        cbm_registry_caller_file_end();
 
         free(module_qn);
         free_import_map(imp_keys, imp_vals, imp_count);

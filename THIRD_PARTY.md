@@ -37,7 +37,7 @@ The core runtime headers in `internal/cbm/vendored/common/tree_sitter/`
 
 ## Tree-sitter Grammars
 
-164 pre-generated parsers are vendored in `internal/cbm/vendored/grammars/<lang>/`
+165 pre-generated parsers are vendored in `internal/cbm/vendored/grammars/<lang>/`
 (generated `parser.c` plus `scanner.c` where applicable, compiled statically).
 Each grammar is the work of its upstream authors and each grammar directory
 contains the upstream `LICENSE` file.
@@ -77,15 +77,22 @@ License summary:
   smart-coin language, written for this project because no usable public
   grammar exists; its source and corpus tests live in
   `tools/tree-sitter-chialisp/`.
-- Fourteen further grammars (`arkts`, `assembly`, `cfml`, `cfscript`, `dotenv`,
-  `haskell`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `vba`, `vbnet`) are
+- Sixteen further grammars (`arkts`, `assembly`, `bash`, `cfml`, `cfscript`, `dotenv`,
+  `haskell`, `java`, `javascript`, `pascal`, `pine`, `qml`, `sql`, `tsx`, `vba`, `vbnet`) are
   self-maintained forks that retain their original upstream authors' licenses —
   see the manifest for per-grammar provenance. `arkts` is a first-party derivative of
   [tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)
   (MIT, (c) 2017 Max Brunsfeld; on the
   [tree-sitter-javascript](https://github.com/tree-sitter/tree-sitter-javascript)
   base, MIT, (c) 2014 Max Brunsfeld) with (c) 2026 DeusData ArkTS additions;
-  its grammar source lives in `tools/tree-sitter-arkts/`. `javascript`
+  its grammar source lives in `tools/tree-sitter-arkts/`. `bash`
+  ([tree-sitter/tree-sitter-bash](https://github.com/tree-sitter/tree-sitter-bash),
+  MIT, (c) 2017 Max Brunsfeld) is the upstream grammar with one (c) 2026 DeusData
+  patch to its external scanner, so that a heredoc ends only on a line that is
+  exactly its delimiter; the patch lives in `tools/tree-sitter-bash/patches/`. `java`
+  ([tree-sitter/tree-sitter-java](https://github.com/tree-sitter/tree-sitter-java),
+  MIT, (c) 2017 Ayman Nadeem) includes a (c) 2026 DeusData patch to accept
+  `final` on record pattern components in `tools/tree-sitter-java/`. `javascript`
   ([tree-sitter/tree-sitter-javascript](https://github.com/tree-sitter/tree-sitter-javascript),
   MIT, (c) 2014 Max Brunsfeld) and `tsx`
   ([tree-sitter/tree-sitter-typescript](https://github.com/tree-sitter/tree-sitter-typescript)'s
@@ -122,8 +129,8 @@ License summary:
   upstream) and the regeneration recipe live in `tools/tree-sitter-vba/`, and
   the parser is generated in this repository with tree-sitter-cli 0.25.10.
   Upstream's `THIRD_PARTY_LICENSE.md` covers only its test fixtures, none of
-  which is carried here. The grammar is vendored ahead of VB6/VBA extraction
-  (#2564); provenance hashes are in
+  which is carried here. VB6/VBA extraction (#2564) uses it as
+  `CBM_LANG_VB6`; provenance hashes are in
   `internal/cbm/vendored/grammars/MANIFEST.md`.
 
 ### tree-sitter-vbnet (with CodeGraph's real-world VB.NET patch)
@@ -161,6 +168,17 @@ License summary:
   other vendored grammar, as documented in
   `internal/cbm/vendored/grammars/MANIFEST.md`. PL/SQL support was originally
   contributed in PR #1033 by Oğuz (@ouzsrcm).
+
+### tree-sitter-iec61131-3-st
+
+- **Project:** [HeytalePazguato/tree-sitter-iec61131-3-st](https://github.com/HeytalePazguato/tree-sitter-iec61131-3-st)
+- **License:** MIT
+- **Copyright:** (c) 2026 Jorge Centeno
+- **Vendored at:** `internal/cbm/vendored/grammars/st/`
+- **Pinned commit:** `00e24f50f8de`
+- **Notes:** Community-maintained grammar for IEC 61131-3 Structured Text; not in
+  the nvim-treesitter or Helix registries (`community-niche` in the manifest).
+  Ships `parser.c` plus an external `scanner.c`. No local patches.
 
 ### tree-sitter-objectscript (UDL + routine)
 

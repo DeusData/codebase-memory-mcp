@@ -229,8 +229,8 @@ export class RpcIntelligenceClient {
     }
 
     /** Tabellarische Abfrage, schon als ein Objekt je Zeile. */
-    async queryRows(project: string, query: string): Promise<Record<string, string>[]> {
-        const result = await this.queryGraph(project, query);
+    async queryRows(project: string, query: string, budget?: { maxRows?: number; maxOutputTokens?: number }): Promise<Record<string, string>[]> {
+        const result = await this.queryGraph(project, query, undefined, budget);
         const rows = [...result.rows];
         let page = result;
         const cursors = new Set<string>();
@@ -241,7 +241,7 @@ export class RpcIntelligenceClient {
             if (page.nextOffset !== undefined && page.nextOffset !== rows.length)
                 throw new EngineError('query_graph', 'Query continuation does not follow the returned rows.');
             cursors.add(page.nextCursor);
-            page = await this.queryGraph(project, query, page.nextCursor);
+            page = await this.queryGraph(project, query, page.nextCursor, budget);
             if (page.offset !== rows.length || page.total !== result.total
                 || JSON.stringify(page.columns) !== JSON.stringify(result.columns) || page.rows.length === 0)
                 throw new EngineError('query_graph', 'Query pages disagree about their result snapshot.');

@@ -13,6 +13,7 @@
 
 #include "foundation/constants.h"
 #include "graph_buffer/graph_buffer.h" /* the module check of a target */
+#include "lsp/java_lsp.h"              /* cbm_java_lang_type (the Java row) */
 
 #include <stdatomic.h>
 #include <stdint.h>
@@ -27,6 +28,10 @@
 static const char *const go_labels[] = {"Struct", "Interface", "Type", "Class", "Enum", NULL};
 /* Python: what py_register_lsp_defs registers as a type. */
 static const char *const py_labels[] = {"Class", "Interface", "Protocol", "Type", NULL};
+/* Java: what cbm_java_register_lsp_defs registers as a type. */
+static const char *const java_labels[] = {"Class", "Interface", "Enum", "Type", NULL};
+/* Kotlin: what kt_register_cross_def registers as a type. */
+static const char *const kotlin_labels[] = {"Class", "Interface", "Enum", "Type", NULL};
 
 /* One row per language whose engine reads identities. A row states every
  * field; a further language plugs in by appending its row. */
@@ -61,6 +66,53 @@ static const cbm_type_scope_lang_t type_scope_langs[] = {
      .param_types = true,
      .field_types = false, /* folded as resolved QNs (pass_lsp_cross.c) */
      .embedded_types = false /* bases arrive as resolved QNs */},
+    /* Java: its import map is built from its own import rows over the run's
+     * packages (the engine row's scope_imports_from_rows); its registry keys
+     * namespace QNs, so every identity is stored (the collector rewrites them
+     * into that form with the defs). */
+    {.lang = CBM_LANG_JAVA,
+     .scope_source = CBM_TYPE_SCOPE_MODULE_IMPORTS,
+     .quoted_names = false,
+     .colon_paths = false,
+     .labels = java_labels,
+     .engine_qualifies_own_module = false,
+     .imports_bind_modules = false, /* `import a.B;` binds the type B */
+     .lexical_scopes = false,
+     .open_imports = true, /* `import a.*;` and `import static a.B.*;` */
+     .implicit_external = cbm_java_lang_type,
+     .nested_types = true,
+     .types_own_namespace = true, /* JLS 6.5; javac: test_java_type_scope.c 37, 38 */
+     .type_params_shadow = true,  /* `class Box<Item>`: Item is no project class */
+     .return_types = true,
+     .param_types = true,
+     .field_types = true,
+     .embedded_types = true},
+    /* Kotlin: the JVM pattern of the Java row (import map from its own import
+     * rows over the run's packages, the own package open, identities in the
+     * registry's namespace form). Its default imports (kotlin.*,
+     * kotlin.collections.*, ..., java.lang.*) rank below every project
+     * binding the step reads (explicit imports, the own package, star
+     * imports), so a name only they bind gets no identity, and no implicit
+     * scope is needed for that. A property's type is its Variable def's
+     * return text (the registrar's field map), so no field_defs texts. */
+    {.lang = CBM_LANG_KOTLIN,
+     .scope_source = CBM_TYPE_SCOPE_MODULE_IMPORTS,
+     .quoted_names = false,
+     .colon_paths = false,
+     .labels = kotlin_labels,
+     .engine_qualifies_own_module = false,
+     .imports_bind_modules = false, /* `import a.B` binds the type B */
+     .lexical_scopes = false,
+     .open_imports = true, /* `import a.*` */
+     .implicit_external = NULL,
+     .nested_types = true,
+     .types_own_namespace = true, /* kotlinc: test_kotlin_type_scope.c 11 */
+     .qualified_names = true,     /* kotlinc: test_kotlin_type_scope.c 12 */
+     .type_params_shadow = true,  /* `class Box<Item>`, `fun <Item> f()` */
+     .return_types = true,
+     .param_types = true,
+     .field_types = false,
+     .embedded_types = true},
 };
 
 const cbm_type_scope_lang_t *cbm_type_scope_lang(CBMLanguage lang) {
@@ -138,6 +190,10 @@ struct cbm_type_scope_file {
      * TYPE_SCOPE_MISS). */
     CBMHashTable *nest_memo;
     const char *nest_start; /* the def being attached: its innermost enclosing scope */
+    /* types_own_namespace: the QNs of the file's own definitions of a type
+     * label (scope.file_defs), built on the first need (type_scope_own_type) */
+    CBMHashTable *own_types;
+    bool own_types_built;
     /* the calling-file table (cbm_type_scope_file_imports), built once */
     const char **fi_locals;
     const char **fi_qns;
@@ -313,6 +369,20 @@ static void type_scope_compare_overloads(cbm_type_scope_file_t *f) {
     }
 }
 
+/* One definition's type parameter names into f->tparams. */
+static void type_scope_index_type_params(cbm_type_scope_file_t *f, const CBMDefinition *d) {
+    for (const char *p = d->type_facts ? d->type_facts->type_params : NULL; p && *p;) {
+        const char *bar = strchr(p, '|');
+        size_t len = bar ? (size_t)(bar - p) : strlen(p);
+        char *name = len ? cbm_arena_strndup(&f->keys, p, len) : NULL;
+        TYPE_SCOPE_WORK(len + 1);
+        if (name && !cbm_ht_get(f->tparams, name)) {
+            cbm_ht_set(f->tparams, name, name);
+        }
+        p = bar ? bar + 1 : p + len;
+    }
+}
+
 /* Hash the file's own definitions, its type parameter names and the names
  * its class bodies bind. */
 static bool type_scope_index_file_defs(cbm_type_scope_file_t *f) {
@@ -337,16 +407,7 @@ static bool type_scope_index_file_defs(cbm_type_scope_file_t *f) {
         type_scope_index_class_bindings(f, d);
         type_scope_index_global_names(f, d);
         type_scope_index_overload(f, d);
-        for (const char *p = d->type_facts ? d->type_facts->type_params : NULL; p && *p;) {
-            const char *bar = strchr(p, '|');
-            size_t len = bar ? (size_t)(bar - p) : strlen(p);
-            char *name = len ? cbm_arena_strndup(&f->keys, p, len) : NULL;
-            TYPE_SCOPE_WORK(len + 1);
-            if (name && !cbm_ht_get(f->tparams, name)) {
-                cbm_ht_set(f->tparams, name, name);
-            }
-            p = bar ? bar + 1 : p + len;
-        }
+        type_scope_index_type_params(f, d);
     }
     type_scope_compare_overloads(f);
     return true;
@@ -378,6 +439,16 @@ cbm_type_scope_file_t *cbm_type_scope_file_begin(const cbm_type_scope_lang_t *la
         (lang->lexical_scopes && !type_scope_index_file_defs(f))) {
         cbm_type_scope_file_end(f);
         return NULL;
+    }
+    if (lang->type_params_shadow && !lang->lexical_scopes) {
+        f->tparams = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 8);
+        if (!f->tparams) {
+            cbm_type_scope_file_end(f);
+            return NULL;
+        }
+        for (int i = 0; i < scope->file_def_count && scope->file_defs; i++) {
+            type_scope_index_type_params(f, &scope->file_defs[i]);
+        }
     }
     for (int i = 0; i < scope->imp_count; i++) {
         const char *key = scope->imp_keys ? scope->imp_keys[i] : NULL;
@@ -420,6 +491,7 @@ void cbm_type_scope_file_end(cbm_type_scope_file_t *file) {
     cbm_ht_free(file->nesting);
     cbm_ht_free(file->bindings);
     cbm_ht_free(file->nest_memo);
+    cbm_ht_free(file->own_types);
     cbm_arena_destroy(&file->keys);
     cbm_free(CBM_MEM_CLASS_EXTRACT, file);
 }
@@ -494,11 +566,18 @@ static const char *type_scope_via_import(cbm_type_scope_file_t *f, const char *d
     return direct ? direct : member;
 }
 
+static bool type_scope_own_binds(cbm_type_scope_file_t *f, const char *head_qn);
+
 /* open_imports / implicit_external: the one target `<package>.<dotted>` names
  * across the file's open packages, for a name the own module and the named
- * imports leave unbound. A head the own module declares (any label) shadows
- * the open imports; a head the implicit external scope declares, and two
- * different targets, are no answer. */
+ * imports leave unbound. A head the own module binds (type_scope_own_binds)
+ * shadows the open imports; a head the implicit external scope declares, and
+ * two different targets, are no answer. A head the own module defines as no
+ * type (types_own_namespace: a function, a property) leaves the own package
+ * (CBM_TYPE_SCOPE_OWN_PACKAGE) answering, but an open import's package that
+ * has the name is no answer: the own package's class of that name can share
+ * its QN with a function of its file (one node, the later definition's label),
+ * where the step cannot see it. */
 static const char *type_scope_via_open(cbm_type_scope_file_t *f, const char *dotted,
                                        size_t head_len) {
     const char *mod = f->scope.module_qn;
@@ -506,15 +585,102 @@ static const char *type_scope_via_open(cbm_type_scope_file_t *f, const char *dot
     const char *head_qn =
         cbm_arena_sprintf(&f->keys, "%.*s.%.*s", scope_len, mod, (int)head_len, dotted);
     TYPE_SCOPE_WORK(1);
-    if (!head_qn || cbm_registry_exists(f->scope.reg, head_qn)) {
+    if (!head_qn || type_scope_own_binds(f, head_qn)) {
         return NULL;
     }
+    /* Past type_scope_own_binds, a definition at the head is no type. */
+    TYPE_SCOPE_WORK(1);
+    bool own_other = cbm_registry_exists(f->scope.reg, head_qn);
     if (f->lang->implicit_external && f->lang->implicit_external(dotted, head_len)) {
         return NULL;
     }
     const char *found = NULL;
     for (int i = 0; i < f->open_count; i++) {
-        const char *qn = cbm_arena_sprintf(&f->keys, "%s.%s", f->open[i], dotted);
+        const char *qn = NULL;
+        bool own_package = f->open[i][0] == CBM_TYPE_SCOPE_OWN_PACKAGE;
+        if (own_package || f->open[i][0] == CBM_TYPE_SCOPE_OPEN_PACKAGE) {
+            /* A package: one lookup, however many modules declare it. */
+            bool two = false;
+            qn = f->scope.open_package
+                     ? f->scope.open_package(f->scope.open_package_ud, f->open[i] + 1, dotted, &two)
+                     : NULL;
+            if (two) {
+                return NULL;
+            }
+        } else {
+            qn = cbm_arena_sprintf(&f->keys, "%s.%s", f->open[i], dotted);
+        }
+        const char *hit = qn ? type_scope_target(f, qn) : NULL;
+        if (hit && own_other && !own_package) {
+            return NULL;
+        }
+        if (hit && found && strcmp(hit, found) != 0) {
+            return NULL;
+        }
+        found = hit ? hit : found;
+    }
+    return found;
+}
+
+/* Whether an open package of the file (the own package's other modules, an
+ * open import's package or type) holds a type named like `dotted`'s head
+ * (head_len bytes), or two do: kotlinc reads such a head as that classifier,
+ * never as a package. */
+static bool type_scope_open_holds(cbm_type_scope_file_t *f, const char *dotted, size_t head_len) {
+    const char *head = f->open_count > 0 ? cbm_arena_strndup(&f->keys, dotted, head_len) : NULL;
+    for (int i = 0; head && i < f->open_count; i++) {
+        const char *qn = NULL;
+        bool two = false;
+        TYPE_SCOPE_WORK(1);
+        if (f->open[i][0] == CBM_TYPE_SCOPE_OWN_PACKAGE ||
+            f->open[i][0] == CBM_TYPE_SCOPE_OPEN_PACKAGE) {
+            qn = f->scope.open_package
+                     ? f->scope.open_package(f->scope.open_package_ud, f->open[i] + 1, head, &two)
+                     : NULL;
+        } else {
+            qn = cbm_arena_sprintf(&f->keys, "%s.%s", f->open[i], head);
+        }
+        if (two || (qn && type_scope_target(f, qn))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* qualified_names: `a.b.Foo` (len bytes) whose head the file binds to
+ * nothing (no import, the own module, an open package: the caller tried
+ * those, and no open package holds a type of the head's name,
+ * type_scope_open_holds), read as `<package>.<rest>` at each '.' after the
+ * head: the one split whose package declares the rest, or none when two
+ * splits or two modules do. */
+static const char *type_scope_via_packages(cbm_type_scope_file_t *f, const char *dotted, size_t len,
+                                           size_t head_len) {
+    if (head_len >= len || !f->scope.open_package) {
+        return NULL;
+    }
+    const char *mod = f->scope.module_qn;
+    int scope_len = (int)f->scope_len;
+    const char *head_qn =
+        cbm_arena_sprintf(&f->keys, "%.*s.%.*s", scope_len, mod, (int)head_len, dotted);
+    TYPE_SCOPE_WORK(1);
+    if (!head_qn || type_scope_own_binds(f, head_qn) ||
+        type_scope_open_holds(f, dotted, head_len)) {
+        return NULL;
+    }
+    const char *found = NULL;
+    for (size_t at = head_len; at < len; at++) {
+        if (dotted[at] != '.') {
+            continue;
+        }
+        char *package = cbm_arena_strndup(&f->keys, dotted, at);
+        TYPE_SCOPE_WORK(1);
+        bool two = false;
+        const char *qn = package ? f->scope.open_package(f->scope.open_package_ud, package,
+                                                         dotted + at + 1, &two)
+                                 : NULL;
+        if (two) {
+            return NULL;
+        }
         const char *hit = qn ? type_scope_target(f, qn) : NULL;
         if (hit && found && strcmp(hit, found) != 0) {
             return NULL;
@@ -543,12 +709,77 @@ static const char *type_scope_via_visible(cbm_type_scope_file_t *f, const char *
     return qn ? type_scope_target(f, qn) : NULL;
 }
 
+/* Whether one of the file's own definitions (scope.file_defs) is of a type
+ * label of the row at `qn`. The set is built once per file, on the first
+ * call. */
+static bool type_scope_own_type(cbm_type_scope_file_t *f, const char *qn) {
+    if (!f->own_types_built) {
+        f->own_types_built = true;
+        f->own_types = cbm_ht_create_in(CBM_MEM_CLASS_EXTRACT, 16);
+        for (int i = 0; f->own_types && f->scope.file_defs && i < f->scope.file_def_count; i++) {
+            const CBMDefinition *d = &f->scope.file_defs[i];
+            TYPE_SCOPE_WORK(1);
+            for (const char *const *l = f->lang->labels; d->qualified_name && d->label && *l; l++) {
+                if (strcmp(*l, d->label) == 0) {
+                    cbm_ht_set(f->own_types, d->qualified_name, (void *)d->qualified_name);
+                    break;
+                }
+            }
+        }
+    }
+    TYPE_SCOPE_WORK(1);
+    return f->own_types && cbm_ht_get(f->own_types, qn) != NULL;
+}
+
+/* Whether "<scope>.<head>" (`qn`) declares the name for the nested walk: a
+ * definition of any label, or, in a row whose types have a namespace of their
+ * own (types_own_namespace), only a definition of a type label, so a
+ * constructor or method named like its class (`Foo.Foo`) leaves `Foo` written
+ * inside the class naming the class. The registry keeps one label per QN, so
+ * a member type whose QN a method or field of the same class shares (`X X()`
+ * beside `class X`) is found among the file's own definitions. */
+static bool type_scope_declares(cbm_type_scope_file_t *f, const char *qn) {
+    if (f->lang->types_own_namespace) {
+        return type_scope_target(f, qn) != NULL ||
+               (cbm_registry_exists(f->scope.reg, qn) && type_scope_own_type(f, qn));
+    }
+    return cbm_registry_exists(f->scope.reg, qn);
+}
+
+/* Whether the own module binds `head_qn` (`<module>.<head>`) so that the head
+ * names that definition rather than what an import, the own package or a
+ * package split binds: any definition of it, or, in a row whose types have a
+ * namespace of their own (types_own_namespace), only one that
+ * type_scope_declares (a type label, or the file's own type at that QN: a
+ * class written after a function of its name keeps the function's label in
+ * the registry). kotlinc: a top-level function or property named like a type
+ * leaves the name, written in a type position, to the imports and the
+ * packages (test_kotlin_type_scope.c part 2). Every answer of this step is
+ * read as a type position, the calling file's import table's as well. */
+static bool type_scope_own_binds(cbm_type_scope_file_t *f, const char *head_qn) {
+    if (f->lang->types_own_namespace) {
+        return type_scope_declares(f, head_qn);
+    }
+    TYPE_SCOPE_WORK(1);
+    return cbm_registry_exists(f->scope.reg, head_qn);
+}
+
+/* type_scope_target, or, in a row whose types have a namespace of their own,
+ * the file's own member type at `qn` whose QN a method or field shares. */
+static const char *type_scope_member_target(cbm_type_scope_file_t *f, const char *qn) {
+    const char *t = type_scope_target(f, qn);
+    if (!t && f->lang->types_own_namespace && cbm_registry_exists(f->scope.reg, qn) &&
+        type_scope_own_type(f, qn)) {
+        t = qn;
+    }
+    return t;
+}
+
 /* Nested scopes (nested_types, lexical nesting): the innermost scope, from
  * `start` outward through its QN prefixes no shorter than `min_len` bytes,
- * that declares `head` ("<scope>.<head>" names a project definition of any
- * label), or NULL. Memoized per (scope, head) for every scope the walk passes,
- * so a name written at nesting depth d costs at most d probes once per
- * file. */
+ * that declares `head` (type_scope_declares), or NULL. Memoized per (scope,
+ * head) for every scope the walk passes, so a name written at nesting depth d
+ * costs at most d probes once per file. */
 static const char *type_scope_declaring_scope(cbm_type_scope_file_t *f, const char *start,
                                               size_t min_len, const char *head, size_t head_len) {
     const char **passed = NULL; /* memo keys walked through, not yet answered */
@@ -570,7 +801,7 @@ static const char *type_scope_declaring_scope(cbm_type_scope_file_t *f, const ch
         }
         char *qn =
             cbm_arena_sprintf(&f->keys, "%.*s.%.*s", (int)cur_len, start, (int)head_len, head);
-        if (qn && cbm_registry_exists(f->scope.reg, qn)) {
+        if (qn && type_scope_declares(f, qn)) {
             answer = cbm_arena_strndup(&f->keys, start, cur_len);
             cbm_ht_set(f->nest_memo, key, answer ? (void *)answer : TYPE_SCOPE_MISS);
             break;
@@ -694,18 +925,22 @@ const char *cbm_type_scope_resolve(cbm_type_scope_file_t *f, const char *spellin
     const char *own = own_qn ? type_scope_target(f, own_qn) : NULL;
     if (bound && !ambiguous) {
         /* The import decides, unless the own module binds the head as well
-         * (any definition of that name: a class, a function, a TypeVar
-         * variable): two bindings of one name, whose winner is source order. */
+         * (type_scope_own_binds: any definition of that name, a class, a
+         * function, a TypeVar variable; with types_own_namespace a type
+         * only): two bindings of one name, no answer. */
         const char *head_qn =
             cbm_arena_sprintf(&f->keys, "%.*s.%.*s", scope_len, mod, (int)head_len, dotted);
         TYPE_SCOPE_WORK(1);
-        bool own_binds = head_qn && cbm_registry_exists(f->scope.reg, head_qn);
+        bool own_binds = head_qn && type_scope_own_binds(f, head_qn);
         bool same = via_import && own && strcmp(own, via_import) == 0;
         result = own_binds && !same ? NULL : via_import;
     } else if (!bound) {
         result = own;
         if (!result && (f->open_count > 0 || f->lang->implicit_external)) {
             result = type_scope_via_open(f, dotted, head_len);
+        }
+        if (!result && f->lang->qualified_names) {
+            result = type_scope_via_packages(f, dotted, dotted_len, head_len);
         }
     }
     cbm_ht_set(f->memo, key, result ? (void *)result : TYPE_SCOPE_MISS);
@@ -960,7 +1195,7 @@ static const char *type_scope_nested(cbm_type_scope_file_t *f, const char *name,
     }
     *decided = true;
     const char *qn = cbm_arena_sprintf(&f->keys, "%s.%s", scope, dotted);
-    return qn ? type_scope_target(f, qn) : NULL;
+    return qn ? type_scope_member_target(f, qn) : NULL;
 }
 
 static void type_scope_on_name(const char *name, size_t len, void *ud) {
@@ -970,6 +1205,15 @@ static void type_scope_on_name(const char *name, size_t len, void *ud) {
     }
     if (b->file->lang->lexical_scopes && type_scope_shadowed(b->file, name, len)) {
         return;
+    }
+    if (b->file->lang->type_params_shadow && b->file->tparams) {
+        char head[CBM_SZ_256];
+        size_t head_len = type_scope_head_len(name, len);
+        TYPE_SCOPE_WORK(1);
+        if (!type_scope_key(name, head_len, head, sizeof(head)) ||
+            cbm_ht_get(b->file->tparams, head)) {
+            return; /* a type parameter of the file: no identity */
+        }
     }
     bool decided = false;
     const char *qn = b->file->nest_memo ? type_scope_nested(b->file, name, len, &decided) : NULL;

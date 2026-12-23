@@ -1751,7 +1751,7 @@ static void dk_image_set(dk_t *d) {
             d->a, "%.*s%s\"image_context\":\"%s\",\"image_files\":%s],\"image_ignore\":%s]}",
             (int)(pl - SKIP_ONE), props, empty ? "" : ",", cesc, files.json, ignore.json);
         if (out) {
-            (void)cbm_gbuf_node_set_properties_json(mod, out);
+            (void)cbm_gbuf_node_set_properties_json(d->ctx->gbuf, mod, out);
         }
     }
     if (files.seen) {

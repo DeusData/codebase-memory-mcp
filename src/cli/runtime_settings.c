@@ -5,6 +5,9 @@
 #include "foundation/platform.h"
 #include "foundation/log.h"
 #include "foundation/compat_fs.h"
+#ifdef _WIN32
+#include "foundation/win_utf8.h"
+#endif
 #include "daemon/ipc.h"
 #include "ui/config.h"
 #include <sqlite3.h>
@@ -241,6 +244,34 @@ static bool canonical_cache_path(const char *cache, char out[SETTINGS_PATH_CAP],
     return cbm_daemon_ipc_private_directory_secure(out);
 }
 
+/* For a cache this process may only read: never created and never hardened,
+ * only verified (cbm_daemon_ipc_private_directory_verify). */
+static bool verified_cache_path(const char *cache, char out[SETTINGS_PATH_CAP]) {
+    if (!cache || !cache[0] || !cbm_canonical_path(cache, out, SETTINGS_PATH_CAP) ||
+        !cbm_is_dir(out))
+        return false;
+    cbm_normalize_path_sep(out);
+    return cbm_daemon_ipc_private_directory_verify(out);
+}
+
+int cbm_runtime_settings_open_db(const char *path, sqlite3 **db, int flags) {
+#ifdef _WIN32
+    *db = NULL;
+    wchar_t *wide = cbm_path_to_wide_in(CBM_MEM_CLASS_OTHER, path);
+    if (!wide)
+        return SQLITE_NOMEM;
+    char extended[SETTINGS_PATH_CAP + 8];
+    int converted = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, wide, -1, extended,
+                                        sizeof(extended), NULL, NULL);
+    cbm_free(CBM_MEM_CLASS_OTHER, wide);
+    if (!converted)
+        return SQLITE_CANTOPEN;
+    return sqlite3_open_v2(extended, db, flags, "win32-longpath");
+#else
+    return sqlite3_open_v2(path, db, flags, NULL);
+#endif
+}
+
 static sqlite3 *settings_open(const char *cache) {
     if (!cache || !cache[0] || strlen(cache) + 12 >= SETTINGS_PATH_CAP)
         return NULL;
@@ -255,7 +286,8 @@ static sqlite3 *settings_open(const char *cache) {
     if (snprintf(path, sizeof(path), "%s/_config.db", canonical) >= (int)sizeof(path))
         return NULL;
     sqlite3 *db = NULL;
-    if (sqlite3_open(path, &db) != SQLITE_OK) {
+    if (cbm_runtime_settings_open_db(path, &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE) !=
+        SQLITE_OK) {
         if (db)
             sqlite3_close(db);
         return NULL;
@@ -477,7 +509,7 @@ void cbm_runtime_settings_reset_for_tests(void) {
  * progress; a live writer takes the busy path instead. */
 static bool settings_recover_hot_journal(const char *path) {
     sqlite3 *db = NULL;
-    bool recovered = sqlite3_open_v2(path, &db, SQLITE_OPEN_READWRITE, NULL) == SQLITE_OK;
+    bool recovered = cbm_runtime_settings_open_db(path, &db, SQLITE_OPEN_READWRITE) == SQLITE_OK;
     if (recovered) {
         cbm_runtime_settings_wait_for_writers(db);
         recovered =
@@ -505,7 +537,7 @@ static bool settings_recover_hot_journal(const char *path) {
 static sqlite3 *settings_open_snapshot(const char *path, bool *hot_journal) {
     *hot_journal = false;
     sqlite3 *db = NULL;
-    if (sqlite3_open_v2(path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+    if (cbm_runtime_settings_open_db(path, &db, SQLITE_OPEN_READONLY) != SQLITE_OK) {
         if (db)
             sqlite3_close(db);
         return NULL;
@@ -519,17 +551,23 @@ static sqlite3 *settings_open_snapshot(const char *path, bool *hot_journal) {
     return NULL;
 }
 
-static sqlite3 *settings_read_snapshot(const char *path) {
+static sqlite3 *settings_read_snapshot(const char *path, bool recover) {
     bool hot_journal = false;
     sqlite3 *db = settings_open_snapshot(path, &hot_journal);
-    if (!db && hot_journal && settings_recover_hot_journal(path))
+    if (!db && hot_journal && !recover)
+        /* The rollback is a write, which a read-only process must not make. */
+        cbm_log_error("config_db.hot_journal_read_only", "path", path, "hint",
+                      "an interrupted settings write must be rolled back by a read-write start "
+                      "first");
+    else if (!db && hot_journal && settings_recover_hot_journal(path))
         db = settings_open_snapshot(path, &hot_journal);
     return db;
 }
 
-bool cbm_runtime_settings_init(const char *cache) {
+static bool runtime_settings_init(const char *cache, bool read_only) {
     char canonical[SETTINGS_PATH_CAP];
-    if (!canonical_cache_path(cache, canonical, true))
+    if (read_only ? !verified_cache_path(cache, canonical)
+                  : !canonical_cache_path(cache, canonical, true))
         return false;
     if (initialized)
         return strcmp(canonical, initial_cache) == 0;
@@ -541,7 +579,7 @@ bool cbm_runtime_settings_init(const char *cache) {
         /* The snapshot read happens before individual optional tables are
          * queried; failing here exits the whole process. Hook clients skip
          * this init. */
-        db = settings_read_snapshot(path);
+        db = settings_read_snapshot(path, !read_only);
         if (!db)
             return false;
     }
@@ -566,6 +604,14 @@ bool cbm_runtime_settings_init(const char *cache) {
     cbm_set_environment_resolver(resolve_environment);
     initialized = true;
     return true;
+}
+
+bool cbm_runtime_settings_init(const char *cache) {
+    return runtime_settings_init(cache, false);
+}
+
+bool cbm_runtime_settings_init_read_only(const char *cache) {
+    return runtime_settings_init(cache, true);
 }
 
 static void json_string(yyjson_mut_doc *doc, yyjson_mut_val *object, const char *key,
@@ -842,7 +888,7 @@ void cbm_runtime_settings_load_ui(bool *enabled, int *port) {
     /* Without the wait and the hot-journal recovery, a concurrent commit or an
      * interrupted write made every read fail and the caller silently kept its
      * defaults. */
-    sqlite3 *db = settings_read_snapshot(path);
+    sqlite3 *db = settings_read_snapshot(path, true);
     if (!db)
         return;
     for (size_t i = 0; i < SETTINGS_COUNT; i++)
