@@ -1980,6 +1980,46 @@ TEST(lrp_ts_typeof_import_type_argument_keeps_call_issue3248) {
     PASS();
 }
 
+/* #2576: the reporter's file. `import('./types').Order[]` in the type argument
+ * of the last generic call flagged the file, and orders lost its CALLS edge
+ * to request. */
+TEST(lrp_ts_import_type_array_keeps_call_issue2576) {
+    for (size_t x = 0; x < sizeof(LRP_TS_REFRESH_EXTS) / sizeof(LRP_TS_REFRESH_EXTS[0]); x++) {
+        char repro[32];
+        char types[32];
+        snprintf(repro, sizeof(repro), "repro.%s", LRP_TS_REFRESH_EXTS[x]);
+        snprintf(types, sizeof(types), "types.%s", LRP_TS_REFRESH_EXTS[x]);
+        const LRP_File f[] = {
+            {repro, "async function request<T>(\n"
+                    "): Promise<T> {\n"
+                    "}\n"
+                    "export const api = {\n"
+                    "  login: (user: string, pass: string) =>\n"
+                    "    request<{ token: string; user: import('./types').User }>(\n"
+                    "    ),\n"
+                    "  changePass: (oldPass: string, newPass: string) =>\n"
+                    "    request<{ message: string }>('/auth/change', {\n"
+                    "    }),\n"
+                    "  orders: () =>\n"
+                    "    request<{ data: import('./types').Order[] }>('/orders'),\n"
+                    "};\n"},
+            {types, "export interface User {\n  id: string;\n}\n"
+                    "export interface Order {\n  id: string;\n}\n"},
+        };
+        LRP_Proj lp;
+        cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+        ASSERT_NOT_NULL(store);
+        int partial = lrp_parse_partial_count(store, lp.project);
+        int calls = lrp_calls_named(store, lp.project, "orders", "request");
+        printf("  [ts/2576 .%s] parse_partial=%d orders->request=%d\n", LRP_TS_REFRESH_EXTS[x],
+               partial, calls);
+        lrp_cleanup(&lp, store);
+        ASSERT_EQ(partial, 0);
+        ASSERT_EQ(calls, 1);
+    }
+    PASS();
+}
+
 /* Python: ClassName() with a user __init__ is an exact CALLS edge to that
  * method. The Class node no longer receives the instantiation edge. */
 TEST(lrp_python_usage_instantiation) {
@@ -2247,6 +2287,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_usage_import_type_with_decoy);
     RUN_TEST(lrp_ts_generic_tagged_template_calls_tag_issue1975);
     RUN_TEST(lrp_ts_typeof_import_type_argument_keeps_call_issue3248);
+    RUN_TEST(lrp_ts_import_type_array_keeps_call_issue2576);
     RUN_TEST(lrp_tsx_usage_import_type_with_decoy);
     RUN_TEST(lrp_python_usage_instantiation);
     RUN_TEST(lrp_python_subclass_constructor_own_init_only);

@@ -1690,6 +1690,78 @@ TEST(ts_typeof_import_type_argument_parses_issue3248) {
     PASS();
 }
 
+/* #2576: an import type array, import('./types').Order[], in a generic call's
+ * type argument. In the reporter's file it flagged the file and cost orders
+ * its call to request; alone in a call it flagged the file and lost the
+ * call. #2594 listed the shapes its recovery carve-out left uncovered: a
+ * Unicode identifier, spaces between the tokens, a comment inside import(),
+ * and more properties. */
+TEST(ts_import_type_array_in_type_argument_parses_issue2576) {
+    static const ts_refresh_case_t cases[] = {
+        {"#2576 the reporter's file",
+         "async function request<T>(\n"
+         "): Promise<T> {\n"
+         "}\n"
+         "export const api = {\n"
+         "  login: (user: string, pass: string) =>\n"
+         "    request<{ token: string; user: import('./types').User }>(\n"
+         "    ),\n"
+         "  changePass: (oldPass: string, newPass: string) =>\n"
+         "    request<{ message: string }>('/auth/change', {\n"
+         "    }),\n"
+         "  orders: () =>\n"
+         "    request<{ data: import('./types').Order[] }>('/orders'),\n"
+         "};\n",
+         "request"},
+        {"#2576 alone in a generic call",
+         "export function load() {\n"
+         "  return request<import('./types').Order[]>('/o');\n"
+         "}\n",
+         "request"},
+        {"#2594 Unicode identifier",
+         "export function load() {\n"
+         "  return request<import('./tipos').Pedido_\xc3\xb1[]>('/pedidos');\n"
+         "}\n",
+         "request"},
+        {"#2594 spaces between tokens",
+         "export function load() {\n"
+         "  return request< import ( './types' ) . Order [ ] >('/o');\n"
+         "}\n",
+         "request"},
+        {"#2594 comment inside import()",
+         "export function load() {\n"
+         "  return request<import(/* types */ './types').Order[]>('/o');\n"
+         "}\n",
+         "request"},
+        {"#2594 more properties",
+         "export function load() {\n"
+         "  return request<import('./types').ns.Order[]>('/o');\n"
+         "}\n",
+         "request"},
+    };
+    ASSERT_EQ(ts_refresh_failures(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
+/* GUARD against an inert test: a broken import type array in the same
+ * position is still flagged in both dialects, so the greens above are the
+ * grammar reading the valid shapes, not the signal being switched off. */
+TEST(ts_import_type_array_broken_still_parse_partial_issue2576) {
+    size_t nl = sizeof(TS_REFRESH_LANGS) / sizeof(TS_REFRESH_LANGS[0]);
+    for (size_t l = 0; l < nl; l++) {
+        const char *src = "export function load() {\n"
+                          "  return request<import('./types').Order[>('/o');\n"
+                          "}\n"
+                          "export function after() {\n  return 1;\n}\n";
+        CBMFileResult *r = do_extract(src, TS_REFRESH_LANGS[l].lang, TS_REFRESH_LANGS[l].path);
+        ASSERT_NOT_NULL(r);
+        bool flagged = r->parse_incomplete;
+        cbm_free_result(r);
+        ASSERT_TRUE(flagged);
+    }
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -3084,6 +3156,8 @@ SUITE(parse_coverage) {
     RUN_TEST(jsx_broken_markup_still_parse_partial_issue1736);
     RUN_TEST(ts_generic_tagged_template_parses_issue1975);
     RUN_TEST(ts_typeof_import_type_argument_parses_issue3248);
+    RUN_TEST(ts_import_type_array_in_type_argument_parses_issue2576);
+    RUN_TEST(ts_import_type_array_broken_still_parse_partial_issue2576);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);
