@@ -834,7 +834,13 @@ TEST(platform_path_helpers_use_per_thread_storage) {
     char *saved_tmp_copy = saved_tmp ? strdup(saved_tmp) : NULL;
     ASSERT_EQ(cbm_setenv("HOME", "/tmp/cbm-platform-thread-home", 1), 0);
     ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", "/tmp/cbm-platform-thread-cache", 1), 0);
+#ifdef _WIN32
     ASSERT_EQ(cbm_setenv(tmp_env, "/tmp/cbm-platform-thread-tmp", 1), 0);
+#else
+    char tmp_thread_dir[256] = "/tmp/cbm-platform-thread-tmp-XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp_thread_dir));
+    ASSERT_EQ(cbm_setenv(tmp_env, tmp_thread_dir, 1), 0);
+#endif
 
     atomic_int ready;
     atomic_int release;
@@ -884,6 +890,9 @@ TEST(platform_path_helpers_use_per_thread_storage) {
     } else {
         (void)cbm_unsetenv(tmp_env);
     }
+#ifndef _WIN32
+    (void)cbm_rmdir(tmp_thread_dir);
+#endif
     free(saved_home_copy);
     free(saved_cache_copy);
     free(saved_tmp_copy);
@@ -905,10 +914,27 @@ TEST(platform_tmpdir_honors_env_and_sanitizes_posix) {
     const char *saved = getenv("TMPDIR");
     char *saved_copy = saved ? strdup(saved) : NULL;
 
+    char real_dir[256] = "/tmp/cbm-tmpdir-test-XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(real_dir));
+    char reg_file[320];
+    snprintf(reg_file, sizeof(reg_file), "%s/not-a-dir", real_dir);
+    FILE *rf = fopen(reg_file, "wb");
+    ASSERT_NOT_NULL(rf);
+    (void)fclose(rf);
+    char nonexistent[320];
+    snprintf(nonexistent, sizeof(nonexistent), "%s/does-not-exist", real_dir);
+    char with_slash[320];
+    snprintf(with_slash, sizeof(with_slash), "%s/", real_dir);
+    char with_slashes[320];
+    snprintf(with_slashes, sizeof(with_slashes), "%s///", real_dir);
+
     bool unset_ok = false;
     bool empty_ok = false;
     bool relative_ok = false;
+    bool nonexistent_ok = false;
+    bool regular_file_ok = false;
     bool absolute_ok = false;
+    bool shared_stays_fixed_ok = false;
     bool trailing_ok = false;
     bool multi_trailing_ok = false;
     bool root_ok = false;
@@ -924,14 +950,21 @@ TEST(platform_tmpdir_honors_env_and_sanitizes_posix) {
     if (cbm_setenv("TMPDIR", "relative/tmp", 1) == 0) {
         relative_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
     }
-    if (cbm_setenv("TMPDIR", "/var/tmp/cbm-custom", 1) == 0) {
-        absolute_ok = strcmp(cbm_tmpdir(), "/var/tmp/cbm-custom") == 0;
+    if (cbm_setenv("TMPDIR", nonexistent, 1) == 0) {
+        nonexistent_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
     }
-    if (cbm_setenv("TMPDIR", "/var/folders/ab/cd/T/", 1) == 0) {
-        trailing_ok = strcmp(cbm_tmpdir(), "/var/folders/ab/cd/T") == 0;
+    if (cbm_setenv("TMPDIR", reg_file, 1) == 0) {
+        regular_file_ok = strcmp(cbm_tmpdir(), "/tmp") == 0;
     }
-    if (cbm_setenv("TMPDIR", "/var/tmp/cbm-custom///", 1) == 0) {
-        multi_trailing_ok = strcmp(cbm_tmpdir(), "/var/tmp/cbm-custom") == 0;
+    if (cbm_setenv("TMPDIR", real_dir, 1) == 0) {
+        absolute_ok = strcmp(cbm_tmpdir(), real_dir) == 0;
+        shared_stays_fixed_ok = strcmp(cbm_shared_tmpdir(), "/tmp") == 0;
+    }
+    if (cbm_setenv("TMPDIR", with_slash, 1) == 0) {
+        trailing_ok = strcmp(cbm_tmpdir(), real_dir) == 0;
+    }
+    if (cbm_setenv("TMPDIR", with_slashes, 1) == 0) {
+        multi_trailing_ok = strcmp(cbm_tmpdir(), real_dir) == 0;
     }
     if (cbm_setenv("TMPDIR", "/", 1) == 0) {
         root_ok = strcmp(cbm_tmpdir(), "/") == 0;
@@ -957,11 +990,16 @@ TEST(platform_tmpdir_honors_env_and_sanitizes_posix) {
         (void)cbm_unsetenv("TMPDIR");
     }
     free(saved_copy);
+    (void)unlink(reg_file);
+    (void)cbm_rmdir(real_dir);
 
     ASSERT_TRUE(unset_ok);
     ASSERT_TRUE(empty_ok);
     ASSERT_TRUE(relative_ok);
+    ASSERT_TRUE(nonexistent_ok);
+    ASSERT_TRUE(regular_file_ok);
     ASSERT_TRUE(absolute_ok);
+    ASSERT_TRUE(shared_stays_fixed_ok);
     ASSERT_TRUE(trailing_ok);
     ASSERT_TRUE(multi_trailing_ok);
     ASSERT_TRUE(root_ok);

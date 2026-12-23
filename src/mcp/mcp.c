@@ -2361,7 +2361,7 @@ void cbm_mcp_server_set_project_scan_test_hook(cbm_mcp_server_t *srv,
 static const char *cache_dir(char *buf, size_t bufsz) {
     const char *dir = cbm_resolve_cache_dir();
     if (!dir) {
-        dir = cbm_tmpdir();
+        dir = cbm_shared_tmpdir();
     }
     snprintf(buf, bufsz, "%s", dir);
     return buf;

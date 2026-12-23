@@ -212,13 +212,19 @@ static inline int cbm_unsetenv(const char *name) {
 #define cbm_pipe(fds) pipe(fds)
 #endif
 
-/* ── Temp directory helper ───────────────────────────────────── */
+/* ── Temp directory helpers ──────────────────────────────────── */
 /* Resolve the process temp directory using per-thread storage when reading
  * environment overrides:
  * - Windows: %TEMP%, then %TMP%, falling back to ".".
- * - POSIX:   $TMPDIR when set, non-empty, absolute, and within path limits
- *            (trailing slashes stripped while preserving "/"), else "/tmp". */
+ * - POSIX:   $TMPDIR when set, non-empty, absolute, within path limits, and
+ *            naming an existing directory (trailing slashes stripped while
+ *            preserving "/"), else "/tmp". */
 const char *cbm_tmpdir(void);
+
+/* Fixed cross-process temp directory for shared cache/config fallbacks when no
+ * home or cache directory can be resolved: "/tmp" on POSIX (never per-session
+ * $TMPDIR) and cbm_tmpdir() on Windows. */
+const char *cbm_shared_tmpdir(void);
 
 /* ── Signal handling ──────────────────────────────────────────── */
 /* Windows doesn't have sigaction; provide macro to select signal API. */

@@ -754,7 +754,18 @@ const char *cbm_tmpdir(void) {
     while (len > 1 && buf[len - 1] == '/') {
         buf[--len] = '\0';
     }
+    if (!cbm_is_dir(buf)) {
+        return "/tmp";
+    }
     return buf;
+#endif
+}
+
+const char *cbm_shared_tmpdir(void) {
+#ifdef _WIN32
+    return cbm_tmpdir();
+#else
+    return "/tmp";
 #endif
 }
 
