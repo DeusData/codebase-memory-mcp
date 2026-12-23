@@ -185,6 +185,14 @@ struct cbm_daemon_application_job {
      * before the first attempt, folded over every attempt (mcp_internal.h). */
     bool request_facts_begun;
     cbm_mcp_index_request_facts_t request_facts;
+    /* The attempt record (mcp_internal.h). Written and read by the job thread
+     * only: record I/O waits for a per-project file lock, so it never happens
+     * under application->mutex. */
+    bool attempt_recorded;
+    char attempt_id[33];
+    /* A watcher request joined this job and its mark is not written yet.
+     * Guarded by application->mutex; the job thread writes the mark. */
+    bool watcher_mark_pending;
     cbm_daemon_application_job_t *next;
 };
 
@@ -270,6 +278,7 @@ static char *application_auto_index_args(cbm_daemon_application_t *application, 
 static cbm_daemon_application_job_t *application_job_subscribe_locked(
     cbm_daemon_application_t *application, const char *project_key, const char *root_path,
     const char *args_json, application_job_subscribe_status_t *status_out);
+static const char *application_index_origin(const char *args_json);
 
 static atomic_bool g_application_fail_next_job_thread_start_for_test = ATOMIC_VAR_INIT(false);
 
@@ -305,6 +314,18 @@ int cbm_daemon_application_busy_queue_waits_for_test(void) {
 void cbm_daemon_application_hold_job_before_start_for_test(bool hold) {
     atomic_store_explicit(&g_application_hold_job_before_start_for_test, hold,
                           memory_order_release);
+}
+
+/* Runs on the job thread right after the terminal attempt record is written,
+ * before the job turns terminal under application->mutex: the one window in
+ * which a watcher request can still join a job whose record is finished. */
+static cbm_daemon_application_attempt_hook_fn g_application_after_attempt_terminal_for_test;
+static void *g_application_after_attempt_terminal_context_for_test;
+
+void cbm_daemon_application_after_attempt_terminal_for_test(
+    cbm_daemon_application_attempt_hook_fn hook, void *context) {
+    g_application_after_attempt_terminal_for_test = hook;
+    g_application_after_attempt_terminal_context_for_test = context;
 }
 
 static int application_job_thread_create(cbm_thread_t *thread, void *context) {
@@ -1765,6 +1786,63 @@ static void application_record_cancelled(cbm_index_worker_result_t *last_result,
     last_log[0] = '\0';
 }
 
+static cbm_index_resource_t application_resource_from_name(const char *name) {
+    for (int resource = CBM_INDEX_RESOURCE_FILES;
+         resource <= CBM_INDEX_RESOURCE_DISCOVERY_DURATION_MS; resource++) {
+        if (name && strcmp(name, cbm_index_resource_name((cbm_index_resource_t)resource)) == 0) {
+            return (cbm_index_resource_t)resource;
+        }
+    }
+    return CBM_INDEX_RESOURCE_NONE;
+}
+
+static bool application_response_error_metadata(const char *response, char *code, size_t code_size,
+                                                cbm_index_resource_violation_t *violation) {
+    if (code && code_size > 0) {
+        code[0] = '\0';
+    }
+    if (violation) {
+        *violation = (cbm_index_resource_violation_t){0};
+    }
+    yyjson_doc *outer = response ? yyjson_read(response, strlen(response), 0) : NULL;
+    yyjson_val *outer_root = outer ? yyjson_doc_get_root(outer) : NULL;
+    yyjson_val *is_error =
+        outer_root && yyjson_is_obj(outer_root) ? yyjson_obj_get(outer_root, "isError") : NULL;
+    yyjson_val *content =
+        outer_root && yyjson_is_obj(outer_root) ? yyjson_obj_get(outer_root, "content") : NULL;
+    yyjson_val *first = content && yyjson_is_arr(content) ? yyjson_arr_get_first(content) : NULL;
+    yyjson_val *text = first && yyjson_is_obj(first) ? yyjson_obj_get(first, "text") : NULL;
+    yyjson_doc *inner = text && yyjson_is_str(text)
+                            ? yyjson_read(yyjson_get_str(text), yyjson_get_len(text), 0)
+                            : NULL;
+    yyjson_val *inner_root = inner ? yyjson_doc_get_root(inner) : NULL;
+    yyjson_val *inner_status =
+        inner_root && yyjson_is_obj(inner_root) ? yyjson_obj_get(inner_root, "status") : NULL;
+    bool failed = (is_error && yyjson_is_bool(is_error) && yyjson_get_bool(is_error)) ||
+                  (inner_status && yyjson_is_str(inner_status) &&
+                   strcmp(yyjson_get_str(inner_status), "error") == 0);
+    if (failed && inner_root && yyjson_is_obj(inner_root)) {
+        yyjson_val *failure_code = yyjson_obj_get(inner_root, "code");
+        if (code && code_size > 0 && failure_code && yyjson_is_str(failure_code)) {
+            (void)snprintf(code, code_size, "%s", yyjson_get_str(failure_code));
+        }
+        yyjson_val *resource = yyjson_obj_get(inner_root, "resource");
+        yyjson_val *observed = yyjson_obj_get(inner_root, "observed");
+        yyjson_val *limit = yyjson_obj_get(inner_root, "limit");
+        if (violation && resource && yyjson_is_str(resource)) {
+            violation->resource = application_resource_from_name(yyjson_get_str(resource));
+            violation->probe_failed = code && strcmp(code, "resource_probe_failed") == 0;
+            if (observed && yyjson_is_uint(observed) && limit && yyjson_is_uint(limit)) {
+                violation->observed = yyjson_get_uint(observed);
+                violation->limit = yyjson_get_uint(limit);
+            }
+        }
+    }
+    yyjson_doc_free(inner);
+    yyjson_doc_free(outer);
+    return failed;
+}
+
 static bool application_result_is_attributable_failure(
     const application_attempt_t *attempt, cbm_mcp_supervised_result_disposition_t disposition) {
     return disposition == CBM_MCP_SUPERVISED_RESULT_CONTAINED_FAILURE && attempt->has_result &&
@@ -1780,6 +1858,7 @@ typedef enum {
 typedef struct {
     char *response;
     bool successful;
+    bool response_is_error;
     bool unsafe_terminal;
     bool supervision_failed;
     cbm_index_worker_result_t last_result;
@@ -1827,12 +1906,16 @@ static application_attempt_decision_t application_consume_attempt(
         execution->response = attempt->result.response;
         attempt->result.response = NULL;
         execution->successful = application_index_response_succeeded(execution->response);
+        execution->response_is_error =
+            execution->response &&
+            application_response_error_metadata(execution->response, NULL, 0, NULL);
         application_attempt_free(attempt);
         return APPLICATION_ATTEMPT_DECISION_SUCCESS;
     }
     if (disposition == CBM_MCP_SUPERVISED_RESULT_RESOURCE_FAILURE) {
         execution->response = cbm_mcp_index_worker_resource_response(
             job->args_json, &attempt->result, &job->request_facts);
+        execution->response_is_error = execution->response != NULL;
         application_attempt_free(attempt);
         return APPLICATION_ATTEMPT_DECISION_STOP;
     }
@@ -2042,6 +2125,41 @@ static void application_auto_index_retry_pending_locked(cbm_daemon_application_t
     }
 }
 
+/* Begin the attempt record. On the job thread, never under application->mutex:
+ * begin waits for the project's record lock and writes the record, and a
+ * request for any other project must not wait behind that. A job whose
+ * thread never starts therefore records no attempt: its request was refused
+ * before anything ran, and the caller retries. */
+static void application_job_attempt_begin(cbm_daemon_application_job_t *job) {
+    const char *origin = application_index_origin(job->args_json);
+    cbm_index_resource_policy_t policy;
+    char policy_error[CBM_SZ_256] = {0};
+    if (cbm_mcp_index_policy_from_internal_args(job->args_json, &policy, policy_error,
+                                                sizeof(policy_error))) {
+        job->attempt_recorded =
+            cbm_mcp_index_attempt_begin(job->project_key, job->root_path, origin, &policy,
+                                        strcmp(origin, "watcher") == 0, job->attempt_id);
+    }
+    if (!job->attempt_recorded) {
+        cbm_log_warn("daemon.index.attempt_record", "project", job->project_key, "state",
+                     "unavailable");
+    }
+}
+
+/* Take the pending watcher mark under the mutex, write it outside. */
+static void application_job_flush_watcher_mark(cbm_daemon_application_job_t *job) {
+    cbm_daemon_application_t *application = job->application;
+    cbm_mutex_lock(&application->mutex);
+    bool pending = job->watcher_mark_pending;
+    job->watcher_mark_pending = false;
+    cbm_mutex_unlock(&application->mutex);
+    if (pending && job->attempt_recorded &&
+        !cbm_mcp_index_attempt_mark_watcher_change(job->project_key, job->attempt_id)) {
+        cbm_log_warn("daemon.index.attempt_record", "project", job->project_key, "state",
+                     "watcher_mark_write_failed");
+    }
+}
+
 static void application_job_publish(cbm_daemon_application_job_t *job,
                                     application_job_execution_t *execution) {
     if (!execution->response) {
@@ -2058,8 +2176,59 @@ static void application_job_publish(cbm_daemon_application_job_t *job,
             : cancelled           ? "cancelled"
                                   : "failed",
             NULL);
+    /* Marks that arrived while the attempt ran go in before its terminal
+     * state, so a failed or cancelled record keeps them (a completed attempt
+     * clears the flag, as it already did). */
+    application_job_flush_watcher_mark(job);
+    if (job->attempt_recorded) {
+        bool attempt_completed = execution->successful && !execution->response_is_error;
+        const char *state = attempt_completed ? "completed" : cancelled ? "cancelled" : "failed";
+        const char *failure_code = NULL;
+        const cbm_index_resource_violation_t *violation = NULL;
+        char response_failure_code[CBM_SZ_128] = {0};
+        cbm_index_resource_violation_t response_violation = {0};
+        if (!attempt_completed && !cancelled) {
+            if (application_response_error_metadata(execution->response, response_failure_code,
+                                                    sizeof(response_failure_code),
+                                                    &response_violation)) {
+                failure_code = response_failure_code[0] ? response_failure_code : "index_failed";
+                if (response_violation.resource != CBM_INDEX_RESOURCE_NONE) {
+                    violation = &response_violation;
+                }
+            } else if (execution->have_last_result &&
+                       execution->last_result.resource_violation.resource !=
+                           CBM_INDEX_RESOURCE_NONE) {
+                violation = &execution->last_result.resource_violation;
+                failure_code =
+                    violation->probe_failed ? "resource_probe_failed" : "resource_limit_exceeded";
+            } else if (execution->supervision_failed || execution->unsafe_terminal) {
+                failure_code = "supervision_failed";
+            } else if (!execution->have_last_result ||
+                       execution->last_result.outcome == CBM_PROC_SPAWN_FAILED) {
+                failure_code = "worker_start_failed";
+            } else {
+                failure_code = "index_failed";
+            }
+        } else if (cancelled) {
+            failure_code = "cancelled";
+        }
+        if (!cbm_mcp_index_attempt_transition(job->project_key, job->root_path, job->attempt_id,
+                                              state, failure_code, violation, attempt_completed)) {
+            cbm_log_warn("daemon.index.attempt_record", "project", job->project_key, "state",
+                         "terminal_write_failed");
+        }
+    }
     cbm_daemon_application_t *application = job->application;
+    if (g_application_after_attempt_terminal_for_test) {
+        g_application_after_attempt_terminal_for_test(
+            application, job->project_key, g_application_after_attempt_terminal_context_for_test);
+    }
     cbm_mutex_lock(&application->mutex);
+    /* A watcher request that joined after the terminal record was written.
+     * Once job->terminal is set below no later request can join this job (a
+     * new one starts its own attempt), so this is the last mark it can get. */
+    bool late_watcher_mark = job->watcher_mark_pending;
+    job->watcher_mark_pending = false;
     job->response = execution->response;
     job->successful = execution->successful;
     job->cancelled = execution->have_last_result && execution->last_result.cancellation_requested;
@@ -2090,6 +2259,14 @@ static void application_job_publish(cbm_daemon_application_job_t *job,
     application_auto_index_retry_pending_locked(application);
     cbm_mem_class_flush_thread();
     cbm_mutex_unlock(&application->mutex);
+    /* Written onto the finished record: the flag only, the state stays
+     * terminal, and the next attempt's begin carries it. Safe after the
+     * unlock: a terminal job is freed only after this thread is joined. */
+    if (late_watcher_mark && job->attempt_recorded &&
+        !cbm_mcp_index_attempt_mark_watcher_change(job->project_key, job->attempt_id)) {
+        cbm_log_warn("daemon.index.attempt_record", "project", job->project_key, "state",
+                     "watcher_mark_write_failed");
+    }
 }
 
 static void *application_job_thread(void *opaque) {
@@ -2105,6 +2282,8 @@ static void *application_job_thread(void *opaque) {
         atomic_load_explicit(&g_application_hold_job_before_start_for_test, memory_order_acquire)) {
         cbm_usleep(1000);
     }
+    application_job_attempt_begin(job);
+    application_job_flush_watcher_mark(job);
 
     /* The linked non-terminal job is the daemon-internal reservation: it
      * coalesces identical requests and blocks same-project daemon mutations.
@@ -2113,6 +2292,12 @@ static void *application_job_thread(void *opaque) {
     if (!application_job_wait_for_mutations(job)) {
         application_job_execution_cancel(&execution);
     } else {
+        if (job->attempt_recorded &&
+            !cbm_mcp_index_attempt_transition(job->project_key, job->root_path, job->attempt_id,
+                                              "running", NULL, NULL, false)) {
+            cbm_log_warn("daemon.index.attempt_record", "project", job->project_key, "state",
+                         "running_write_failed");
+        }
         application_attempt_t attempt;
         application_attempt_status_t status =
             application_job_run_attempt(job, NULL, NULL, &attempt);
@@ -2154,6 +2339,29 @@ static cbm_daemon_application_job_t *application_find_active_job_locked(
     return NULL;
 }
 
+/* A watcher request joined this non-terminal job. Memory only: the job thread
+ * writes the mark (application_job_flush_watcher_mark, or after the terminal
+ * record in application_job_publish), so no record I/O happens here under
+ * application->mutex. */
+static void application_job_note_watcher_locked(cbm_daemon_application_job_t *job) {
+    job->watcher_mark_pending = true;
+}
+
+bool cbm_daemon_application_note_watcher_change_for_test(cbm_daemon_application_t *application,
+                                                         const char *project_key) {
+    if (!application || !project_key) {
+        return false;
+    }
+    cbm_mutex_lock(&application->mutex);
+    cbm_daemon_application_job_t *job =
+        application_find_active_job_locked(application, project_key);
+    if (job) {
+        application_job_note_watcher_locked(job);
+    }
+    cbm_mutex_unlock(&application->mutex);
+    return job != NULL;
+}
+
 static char *application_index_project_key(const char *root_path, const char *args_json) {
     yyjson_doc *doc = yyjson_read_opts((char *)args_json, strlen(args_json), 0,
                                        cbm_json_writer_allocator(), NULL);
@@ -2161,6 +2369,21 @@ static char *application_index_project_key(const char *root_path, const char *ar
     char *key = cbm_project_name_from_path(override && override[0] ? override : root_path);
     yyjson_doc_free(doc);
     return key;
+}
+
+static const char *application_index_origin(const char *args_json) {
+    yyjson_doc *doc = args_json ? yyjson_read_opts((char *)args_json, strlen(args_json), 0,
+                                                   cbm_json_writer_allocator(), NULL)
+                                : NULL;
+    const char *raw = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "_cbm_index_origin"));
+    const char *origin = "explicit";
+    if (raw && strcmp(raw, "auto") == 0) {
+        origin = "auto";
+    } else if (raw && strcmp(raw, "watcher") == 0) {
+        origin = "watcher";
+    }
+    yyjson_doc_free(doc);
+    return origin;
 }
 
 static size_t application_active_job_count_locked(cbm_daemon_application_t *application) {
@@ -2228,6 +2451,7 @@ static bool application_index_args_normalize_defaults(yyjson_mut_val *root) {
     /* Automatic jobs carry _cbm_background, which picks the worker count and
      * never what is indexed, so an explicit request joins them. */
     (void)yyjson_mut_obj_remove_key(root, "_cbm_background");
+    (void)yyjson_mut_obj_remove_key(root, "_cbm_index_origin");
     return true;
 }
 
@@ -2293,6 +2517,8 @@ static cbm_daemon_application_job_t *application_job_subscribe_locked(
     if (application->stopping) {
         return NULL;
     }
+    const char *origin = application_index_origin(args_json);
+    bool watcher_request = strcmp(origin, "watcher") == 0;
     cbm_daemon_application_job_t *job =
         application_find_active_job_locked(application, project_key);
     if (job) {
@@ -2305,6 +2531,9 @@ static cbm_daemon_application_job_t *application_job_subscribe_locked(
             return NULL;
         }
         job->subscribers++;
+        if (watcher_request) {
+            application_job_note_watcher_locked(job);
+        }
         *status_out = APPLICATION_JOB_SUBSCRIBE_OK;
         return job;
     }
@@ -2330,6 +2559,7 @@ static cbm_daemon_application_job_t *application_job_subscribe_locked(
     }
     job->application = application;
     job->subscribers = 1;
+    /* The attempt record is begun by the job thread (application_job_attempt_begin). */
     job->next = application->jobs;
     application->jobs = job;
     if (application_job_thread_create(&job->thread, job) == 0) {
@@ -2674,6 +2904,7 @@ static char *application_auto_index_args(cbm_daemon_application_t *application, 
     }
     yyjson_mut_doc_set_root(document, root);
     bool encoded = yyjson_mut_obj_add_strcpy(document, root, "repo_path", root_path) &&
+                   yyjson_mut_obj_add_str(document, root, "_cbm_index_origin", "auto") &&
                    application_index_args_add_policy(application, mutex_held, document, root) &&
                    yyjson_mut_obj_add_bool(document, root, "_cbm_background", true);
     char *args = encoded ? yyjson_mut_write(document, 0, NULL) : NULL;
@@ -3967,6 +4198,7 @@ cbm_daemon_application_t *cbm_daemon_application_new(
             application->watcher, application_watcher_mutation_begin,
             application_watcher_mutation_end, application_watcher_project_pruned, application);
     }
+    cbm_mcp_index_attempt_recover_abandoned();
     return application;
 }
 
@@ -4552,6 +4784,8 @@ static int application_background_index(cbm_daemon_application_t *application,
     }
     yyjson_mut_doc_set_root(document, root);
     bool encoded = yyjson_mut_obj_add_strcpy(document, root, "repo_path", canonical_root) &&
+                   yyjson_mut_obj_add_str(document, root, "_cbm_index_origin",
+                                          require_live_watch ? "watcher" : "explicit") &&
                    application_index_args_add_policy(application, false, document, root) &&
                    yyjson_mut_obj_add_bool(document, root, "_cbm_background", true);
     char *default_project = cbm_project_name_from_path(canonical_root);

@@ -118,6 +118,38 @@ char *cbm_mcp_index_worker_resource_response(const char *args,
 bool cbm_mcp_index_doc_candidates_add_to_args(yyjson_mut_doc *doc, yyjson_mut_val *root,
                                               struct cbm_config *config);
 
+typedef enum {
+    CBM_INDEX_ATTEMPT_NONE = 0,
+    CBM_INDEX_ATTEMPT_AVAILABLE,
+    CBM_INDEX_ATTEMPT_CORRUPT,
+} cbm_index_attempt_read_status_t;
+
+bool cbm_mcp_index_attempt_begin(const char *project, const char *repo_path, const char *origin,
+                                 const cbm_index_resource_policy_t *policy,
+                                 bool watcher_observed_change, char attempt_id[33]);
+bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path,
+                                      const char *attempt_id, const char *state,
+                                      const char *failure_code,
+                                      const cbm_index_resource_violation_t *violation,
+                                      bool generation_completed);
+bool cbm_mcp_index_attempt_mark_watcher_change(const char *project, const char *attempt_id);
+cbm_index_attempt_read_status_t cbm_mcp_index_attempt_add_status(yyjson_mut_doc *document,
+                                                                 yyjson_mut_val *root,
+                                                                 const char *project);
+bool cbm_mcp_index_attempt_remove(const char *project);
+void cbm_mcp_index_attempt_recover_abandoned(void);
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Called when a caller finds a project's record lock held and is about to
+ * wait for it. */
+typedef void (*cbm_index_attempt_lock_wait_hook_fn)(const char *project, void *context);
+void cbm_mcp_index_attempt_set_lock_wait_hook_for_testing(cbm_index_attempt_lock_wait_hook_fn hook,
+                                                          void *context);
+/* Hold a project's record lock as a writer would; NULL on failure. */
+void *cbm_mcp_index_attempt_lock_hold_for_testing(const char *project);
+void cbm_mcp_index_attempt_lock_release_for_testing(void *held);
+#endif
+
 enum { CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50000 };
 
 /* Count indexable files with the pipeline's native full-mode discovery policy,

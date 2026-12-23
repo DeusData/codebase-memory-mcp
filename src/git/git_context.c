@@ -460,6 +460,43 @@ void cbm_git_context_free(cbm_git_context_t *ctx) {
     memset(ctx, 0, sizeof(*ctx));
 }
 
+int cbm_git_snapshot_read(const char *path, cbm_git_snapshot_t *out) {
+    if (!out) {
+        return CBM_NOT_FOUND;
+    }
+    memset(out, 0, sizeof(*out));
+    char head_buf[GIT_OUTPUT_MAX];
+    int status = git_capture_into(path, "rev-parse --verify HEAD", head_buf, sizeof(head_buf));
+    if (status != 0 || !head_buf[0]) {
+        return status == 0 ? CBM_NOT_FOUND : status;
+    }
+    /* The same bounded status probe index_status uses: it spawns through
+     * cbm_popen_git(), so an inherited GIT_DIR/GIT_WORK_TREE cannot point it
+     * at another repository. Counts only, no samples. */
+    cbm_worktree_status_t status = {0};
+    if (cbm_git_worktree_status(path, 0, &status) != 0 || !status.available) {
+        cbm_git_worktree_status_free(&status);
+        return CBM_NOT_FOUND;
+    }
+    bool dirty = status.tracked_count > 0 || status.untracked_count > 0;
+    cbm_git_worktree_status_free(&status);
+    out->head_sha = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, head_buf);
+    if (!out->head_sha) {
+        return CBM_NOT_FOUND;
+    }
+    out->available = true;
+    out->dirty = dirty;
+    return 0;
+}
+
+void cbm_git_snapshot_free(cbm_git_snapshot_t *snapshot) {
+    if (!snapshot) {
+        return;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, snapshot->head_sha);
+    memset(snapshot, 0, sizeof(*snapshot));
+}
+
 int cbm_git_context_resolve(const char *path, cbm_git_context_t *out) {
     if (!out) {
         return CBM_NOT_FOUND;
@@ -804,9 +841,15 @@ int cbm_git_worktree_status(const char *validated_root, int max_samples,
 #else
     const char *null_dev = "/dev/null";
 #endif
-    int n = snprintf(cmd, sizeof(cmd),
-                     "git -C \"%s\" status --porcelain=v1 -z --untracked-files=all 2>%s",
-                     validated_root, null_dev);
+    /* --no-optional-locks: a status probe is a read. Plain `git status`
+     * refreshes stale stat data and writes the index back whenever it can
+     * take .git/index.lock, so a user's own git command running at that
+     * moment fails on our lock. The refresh still happens in memory, so the
+     * answer is the same; only the write-back is skipped. */
+    int n = snprintf(
+        cmd, sizeof(cmd),
+        "git --no-optional-locks -C \"%s\" status --porcelain=v1 -z --untracked-files=all 2>%s",
+        validated_root, null_dev);
     if (n < 0 || n >= (int)sizeof(cmd)) {
         return CBM_NOT_FOUND;
     }

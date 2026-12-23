@@ -211,6 +211,21 @@ Both cases preserve the old serving database. Staging files created by a
 terminated supervised worker are tagged with a private task token and removed
 after its process tree is quiescent; cleanup cannot match another attempt.
 
+## Attempt visibility
+
+The latest physical attempt for each project is atomically stored in an
+owner-private file below `${CBM_CACHE_DIR}/status/`. It records the
+`explicit`, `auto`, or `watcher` origin; `queued`, `running`, `completed`,
+`failed`, or `cancelled` state; effective profile source; timestamps; and
+stable resource failure details when applicable. Daemon startup changes
+abandoned `queued` or `running` records to `failed` with
+`failure_code=worker_lost`.
+
+After a record exists, `index_status` returns `last_index_attempt` and does
+not add a `freshness` string. A dirty tree is never treated as evidence of
+freshness or staleness. Projects with no attempt record retain the previous
+response shape.
+
 ## Trust and compatibility
 
 Limits are read from the CLI-managed `_config.db`; they are not MCP request
