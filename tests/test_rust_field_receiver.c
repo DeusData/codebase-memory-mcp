@@ -36,15 +36,19 @@
  * six repro files cross it. */
 #define RF_PAD_FILES 56
 
-static const char *RF_CARGO = "[package]\n"
-                              "name = \"alpha\"\n"
-                              "version = \"0.1.0\"\n"
-                              "edition = \"2021\"\n"
-                              "\n"
-                              "[workspace]\n"
+/* A virtual workspace with one member. The member needs its own manifest: it
+ * makes crates/alpha/src the crate root, and so decides what `crate::entry`
+ * means. Without it Cargo rejects the workspace, and no `use crate::...` of
+ * the member resolves. */
+static const char *RF_CARGO = "[workspace]\n"
                               "members = [\"crates/alpha\"]\n";
 
-/* The crate root re-exports the two names. The caller below imports each type
+static const char *RF_MEMBER_CARGO = "[package]\n"
+                                     "name = \"alpha\"\n"
+                                     "version = \"0.1.0\"\n"
+                                     "edition = \"2021\"\n";
+
+/* The crate root re-exports the two names. The caller below imports Entry
  * from the module that declares it and not through this re-export: a braced
  * `use crate::{Entry, Session};` would resolve to a crate-rooted spelling that
  * is not the registered QN, and the resolver binds only the registered form. */
@@ -77,18 +81,16 @@ static const char *RF_ENTRY = "use crate::session::Session;\n"
                               "    pub session: Session,\n"
                               "}\n";
 
-/* The caller: a field receiver whose type the file does not define. Each type
- * is imported from its declaring module, so the use map yields the registered
- * QN directly and no short-name fallback is involved. */
+/* The caller: a field receiver whose type the file neither defines nor names.
+ * It imports only Entry, so the one way to Session is the type of Entry's
+ * field. With an import of Session here the registry would bind push_daily as
+ * the only method the imports reach, and the test would pass without the
+ * field step it is about. */
 static const char *RF_STORE = "use crate::entry::Entry;\n"
-                              "use crate::session::Session;\n"
                               "\n"
                               "pub fn daily_from_store_at(entry: &mut Entry) {\n"
                               "    entry.session.push_daily();\n"
-                              "}\n"
-                              "\n"
-                              "#[allow(dead_code)]\n"
-                              "fn touch(_: Session) {}\n";
+                              "}\n";
 
 static int rf_write(const char *root, const char *rel, const char *text) {
     return th_write_file(TH_PATH(root, rel), text);
@@ -98,6 +100,7 @@ static int rf_write(const char *root, const char *rel, const char *text) {
  * threshold. Returns 0 on success. */
 static int rf_build_fixture(const char *root) {
     if (rf_write(root, "Cargo.toml", RF_CARGO) != 0 ||
+        rf_write(root, "crates/alpha/Cargo.toml", RF_MEMBER_CARGO) != 0 ||
         rf_write(root, "crates/alpha/src/lib.rs", RF_LIB) != 0 ||
         rf_write(root, "crates/alpha/src/session.rs", RF_SESSION) != 0 ||
         rf_write(root, "crates/alpha/src/analytic.rs", RF_ANALYTIC) != 0 ||
