@@ -17707,6 +17707,29 @@ TEST(mcp_command_output_sweep_runs_once_at_the_first_server) {
     PASS();
 }
 
+/* A read-only cache (CBM_IN_PROCESS) is never written, so its server sweeps
+ * nothing there; the test above is the read-write control. */
+TEST(mcp_command_output_sweep_leaves_a_read_only_cache_alone) {
+    char *made = th_mktempdir("cbm_cmd_sweep_ro");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    int64_t old = (int64_t)time(NULL) - 2 * 86400;
+    ASSERT_TRUE(mcp_owned_touch(dir, ".mcp-command-RdOnly") &&
+                mcp_owned_set_mtime(dir, ".mcp-command-RdOnly", old));
+    cbm_set_cache_dir_read_only(true);
+    cbm_mcp_set_command_sweep_dir_for_test(dir);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    bool kept = mcp_owned_exists(dir, ".mcp-command-RdOnly");
+    cbm_mcp_server_free(srv);
+    cbm_set_cache_dir_read_only(false);
+    cbm_mcp_set_command_sweep_dir_for_test("");
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_TRUE(kept);
+    PASS();
+}
+
 /* A scratch folder the close cannot remove stays with the server and is
  * retried at the next search_code until it goes; a stray entry keeps it. */
 TEST(search_scratch_close_keeps_a_folder_for_the_next_search) {
@@ -26134,7 +26157,10 @@ TEST(tool_underscore_projects_visible_in_cache_scans) {
                   issue704_make_db(cache, "_renamed.db", "uscore-drift", "uscore_drift_fn") &&
                   issue704_make_db(cache, "_config-extra.db", "_config-extra", "uscore_extra_fn") &&
                   issue704_make_db(cache, CBM_CONFIG_DB_FILENAME, "hidden-config", "hidden_fn") &&
-                  issue704_make_db(cache, CBM_CROSS_REPO_DB_FILENAME, "hidden-cross", "hidden_fn");
+                  issue704_make_db(cache, CBM_CROSS_REPO_DB_FILENAME, "hidden-cross",
+                                   "hidden_fn") &&
+                  issue704_make_db(cache, CBM_ACTIVITY_DB_FILENAME, "hidden-activity",
+                                   "hidden_fn");
     cbm_mcp_server_t *srv = seeded ? cbm_mcp_server_new(NULL) : NULL;
     bool server_created = srv != NULL;
     bool listed = false;
@@ -26181,7 +26207,7 @@ TEST(tool_underscore_projects_visible_in_cache_scans) {
         hinted = response && strstr(response, "project not found") &&
                  strstr(response, "__w-org-uscorerepo") && strstr(response, "uscore-drift") &&
                  strstr(response, "_config-extra") && !strstr(response, "hidden-config") &&
-                 !strstr(response, "hidden-cross");
+                 !strstr(response, "hidden-cross") && !strstr(response, "hidden-activity");
         free(response);
         response = cbm_mcp_handle_tool(
             srv, "search_graph", "{\"project\":\"hidden-config\",\"name_pattern\":\"hidden_fn\"}");
@@ -33035,6 +33061,7 @@ SUITE(mcp_supervisor) {
     RUN_TEST(search_code_scan_live_child_deadline_is_bounded_and_fails_closed);
     RUN_TEST(mcp_command_output_sweep_takes_only_old_files_of_our_shape);
     RUN_TEST(mcp_command_output_sweep_runs_once_at_the_first_server);
+    RUN_TEST(mcp_command_output_sweep_leaves_a_read_only_cache_alone);
     RUN_TEST(search_scratch_close_keeps_a_folder_for_the_next_search);
     RUN_TEST(search_scratch_close_retries_a_kept_folder_at_free);
     RUN_TEST(search_scratch_retry_leaves_a_link_and_its_target_alone);

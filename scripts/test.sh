@@ -532,7 +532,7 @@ echo "=== Step 5: parent-death watchdog regression (#406/#407) ==="
 make -j"$NPROC" -f Makefile.cbm cbm TEST_SEAMS=1 ${MAKE_ARGS[@]+"${MAKE_ARGS[@]}"}
 WATCHDOG_BINARY="$ROOT/$BUILD_DIR/codebase-memory-mcp"
 
-# Steps 5, 5-alloc, 5a, 5b, 5c, 5c2, 5e, 5f, 6 are independent read-only-binary
+# Steps 5, 5-alloc, 5a, 5b, 5c, 5c2, 5e, 5f, 5g, 6 are independent read-only-binary
 # regression guards (each isolates its cache/runtime via cbm_test_runtime_init
 # or mktemp). Running them concurrently across $NPROC workers (LPT-ordered,
 # Step 5e first) cuts ~1m of serial tail on macOS/LSan/Intel while preserving
@@ -580,6 +580,11 @@ GUARDS = [
      [bash_bin, f"{root}/tests/test_watcher_disabled.sh"], {"CBM_TEST_BINARY": binary}, 60),
     ("Step 5f: worker request-scope regression",
      [bash_bin, f"{root}/tests/test_worker_session_scope.sh"], {"CBM_TEST_BINARY": binary}, 10),
+    # CBM_IN_PROCESS (#2072) is a read-only, daemon-free stdio session. Next to
+    # a live private daemon it must write no shared state: no rendezvous,
+    # cohort or lifetime lock, and no byte of the daemon's index.
+    ("Step 5g: CBM_IN_PROCESS writes no shared state (#2072)",
+     [bash_bin, f"{root}/tests/test_in_process_mcp.sh"], {"CBM_TEST_BINARY": binary}, 20),
     ("Step 6: security-strings allow-list regression",
      [bash_bin, "-ec",
       'bash "$1/tests/test_security_strings_allowlist.sh" && bash "$1/tests/test_destructive_ordering_contract.sh"',

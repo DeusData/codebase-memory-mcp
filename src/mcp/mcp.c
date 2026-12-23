@@ -18969,6 +18969,11 @@ static char mcp_command_sweep_dir_for_test[CBM_SZ_1K];
 /* Once per process, at the first server: the private cache's logs folder, if a
  * cache folder resolves. No request is running yet, so no deadline is spent. */
 static void mcp_sweep_command_outputs_once(void) {
+    /* A read-only cache (CBM_IN_PROCESS) is never written, and this process
+     * stages its own outputs under TEMP (mcp_command_output_path). */
+    if (cbm_cache_dir_read_only()) {
+        return;
+    }
     bool expected = false;
     if (!atomic_compare_exchange_strong(&mcp_command_outputs_swept, &expected, true)) {
         return;
@@ -20238,7 +20243,9 @@ static bool mcp_command_output_path(char out[CBM_SZ_2K]) {
     char directory[CBM_SZ_1K];
     const char *cache = cbm_resolve_cache_dir();
     int written;
-    if (cache && cache[0]) {
+    /* A read-only cache (CBM_IN_PROCESS) may be a read-only mount: staging
+     * there would fail, and would be a write into shared cache state if not. */
+    if (cache && cache[0] && !cbm_cache_dir_read_only()) {
         written = snprintf(directory, sizeof(directory), "%s/logs", cache);
         if (written <= 0 || written >= (int)sizeof(directory) ||
             !cbm_mkdir_p_ex(directory, 0700, CBM_MKDIR_FOLLOW_OWNED)) {
@@ -21672,7 +21679,13 @@ static char *detect_test_impact(const char *args, const char *root_path, const c
         }
     }
     char work[CBM_SZ_4K];
-    snprintf(work, sizeof(work), "%s/test-impact", cbm_resolve_cache_dir());
+    /* The per-request ti-XXXXXX work tree is private (mkdtemp) and removed
+     * afterwards, so a read-only cache can place it under the temp dir. */
+    if (cbm_cache_dir_read_only()) {
+        snprintf(work, sizeof(work), "%s", cbm_tmpdir());
+    } else {
+        snprintf(work, sizeof(work), "%s/test-impact", cbm_resolve_cache_dir());
+    }
     if (!cbm_mkdir_p(work, 0700)) {
         return cbm_mcp_text_result("test_impact_failed: no private work directory", true);
     }
