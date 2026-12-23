@@ -1,0 +1,114 @@
+================================================================================
+Custom variants with a selector (#3234, Tailwind v4)
+================================================================================
+
+@custom-variant dark (&:is(.dark *));
+@custom-variant theme-midnight (&:where([data-theme=midnight] *));
+
+--------------------------------------------------------------------------------
+
+(stylesheet
+  (at_rule
+    (at_keyword)
+    (keyword_query)
+    (selectors
+      (pseudo_class_selector
+        (nesting_selector)
+        (class_name)
+        (arguments
+          (descendant_selector
+            (class_selector
+              (class_name
+                (identifier)))
+            (universal_selector))))))
+  (at_rule
+    (at_keyword)
+    (keyword_query)
+    (selectors
+      (pseudo_class_selector
+        (nesting_selector)
+        (class_name)
+        (arguments
+          (descendant_selector
+            (attribute_selector
+              (attribute_name)
+              (plain_value))
+            (universal_selector)))))))
+
+================================================================================
+Control: a custom variant with a block
+================================================================================
+
+@custom-variant dark {
+  &:where(.dark, .dark *) {
+    @slot;
+  }
+}
+
+--------------------------------------------------------------------------------
+
+(stylesheet
+  (at_rule
+    (at_keyword)
+    (keyword_query)
+    (block
+      (rule_set
+        (selectors
+          (pseudo_class_selector
+            (nesting_selector)
+            (class_name)
+            (arguments
+              (class_selector
+                (class_name
+                  (identifier)))
+              (descendant_selector
+                (class_selector
+                  (class_name
+                    (identifier)))
+                (universal_selector)))))
+        (block
+          (at_rule
+            (at_keyword)))))))
+
+================================================================================
+Control: declarations and nested pseudo-class rules in a block
+================================================================================
+
+.card {
+  color: red;
+  &:hover { color: blue; }
+  a:focus-visible { outline: none; }
+}
+
+--------------------------------------------------------------------------------
+
+(stylesheet
+  (rule_set
+    (selectors
+      (class_selector
+        (class_name
+          (identifier))))
+    (block
+      (declaration
+        (property_name)
+        (plain_value))
+      (rule_set
+        (selectors
+          (pseudo_class_selector
+            (nesting_selector)
+            (class_name
+              (identifier))))
+        (block
+          (declaration
+            (property_name)
+            (plain_value))))
+      (rule_set
+        (selectors
+          (pseudo_class_selector
+            (tag_name)
+            (class_name
+              (identifier))))
+        (block
+          (declaration
+            (property_name)
+            (plain_value)))))))

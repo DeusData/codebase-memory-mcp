@@ -1912,6 +1912,32 @@ TEST(css_named_container_query_parses_issue3234) {
     PASS();
 }
 
+/* #3234: Tailwind v4's `@custom-variant dark (&:is(.dark *));` was an ERROR
+ * node: the pseudo-class colon is only taken before a `{`. */
+TEST(css_custom_variant_selector_parses_issue3234) {
+    static const char *const calls[] = {"calc", NULL};
+    const char *src = "@custom-variant dark (&:is(.dark *));\n"
+                      "@custom-variant theme-midnight (&:where([data-theme=midnight] *));\n"
+                      ".after { width: calc(100% - 2rem); }\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_CSS, "src/theme.css", src, NULL, calls), 0);
+    PASS();
+}
+
+/* GUARD (#3234): the scanner's new early return sits in the pseudo-class path.
+ * In a block, where a declaration can follow, `a:b;` stays a declaration and
+ * `&:hover { }` / `li:first-child { }` stay nested rules, as before. */
+TEST(css_block_declarations_and_pseudo_classes_unchanged_issue3234) {
+    static const char *const calls[] = {"var", "calc", NULL};
+    const char *src = ".card {\n"
+                      "  color: red;\n"
+                      "  &:hover { color: var(--hover); }\n"
+                      "  a:b;\n"
+                      "  li:first-child { margin: calc(1rem + 2px); }\n"
+                      "}\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_CSS, "src/card.css", src, NULL, calls), 0);
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -3313,6 +3339,8 @@ SUITE(parse_coverage) {
     RUN_TEST(cpp_class_explicit_instantiation_parses_issue3233);
     RUN_TEST(cpp_godot_gdclass_line_stays_flagged_issue3233);
     RUN_TEST(css_named_container_query_parses_issue3234);
+    RUN_TEST(css_custom_variant_selector_parses_issue3234);
+    RUN_TEST(css_block_declarations_and_pseudo_classes_unchanged_issue3234);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);

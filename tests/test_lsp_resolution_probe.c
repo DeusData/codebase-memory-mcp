@@ -2217,6 +2217,22 @@ TEST(lrp_css_named_container_not_partial_issue3234) {
     PASS();
 }
 
+/* #3234: a stylesheet with Tailwind v4 custom variants is no longer partial. */
+TEST(lrp_css_custom_variant_not_partial_issue3234) {
+    const LRP_File f[] = {
+        {"src/theme.css", "@custom-variant dark (&:is(.dark *));\n"
+                          ".after { width: calc(100% - 2rem); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    printf("  [css/3234 custom-variant] parse_partial=%d\n", partial);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    PASS();
+}
+
 /* Python: ClassName() with a user __init__ is an exact CALLS edge to that
  * method. The Class node no longer receives the instantiation edge. */
 TEST(lrp_python_usage_instantiation) {
@@ -2489,6 +2505,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_rust_tuple_element_attribute_keeps_references_issue3237);
     RUN_TEST(lrp_cpp_class_explicit_instantiation_one_class_node_issue3233);
     RUN_TEST(lrp_css_named_container_not_partial_issue3234);
+    RUN_TEST(lrp_css_custom_variant_not_partial_issue3234);
     RUN_TEST(lrp_tsx_usage_import_type_with_decoy);
     RUN_TEST(lrp_python_usage_instantiation);
     RUN_TEST(lrp_python_subclass_constructor_own_init_only);

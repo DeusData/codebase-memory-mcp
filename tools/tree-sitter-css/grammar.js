@@ -37,6 +37,9 @@ export default grammar({
     $._descendant_operator,
     $._pseudo_class_selector_colon,
     $.__error_recovery,
+    // cbm (#3234): never emitted; valid only where a declaration's colon may
+    // follow, so the scanner knows when a `:` can only start a pseudo-class.
+    $.__declaration_colon,
   ],
 
   inline: $ => [
@@ -136,10 +139,20 @@ export default grammar({
 
     // cbm (#3234, as Kiborgik proposed in #3262): a query may be named,
     // `@container sidebar (max-width: 760px)`: the name, then its condition.
-    at_rule: $ => seq(
-      $.at_keyword,
-      sep(',', choice($._query, seq(alias($.identifier, $.keyword_query), $._named_condition))),
-      choice(';', $.block),
+    at_rule: $ => choice(
+      seq(
+        $.at_keyword,
+        sep(',', choice($._query, seq(alias($.identifier, $.keyword_query), $._named_condition))),
+        choice(';', $.block),
+      ),
+      // cbm (#3234, after tree-sitter/tree-sitter-css#106 by spencer-thompson):
+      // Tailwind v4's `@custom-variant dark (&:is(.dark *));` names a selector.
+      // The keyword is its own token, so its block form is taken here as well.
+      seq(
+        alias('@custom-variant', $.at_keyword),
+        alias($.identifier, $.keyword_query),
+        choice(seq('(', $.selectors, ')', ';'), $.block),
+      ),
     ),
 
     // Rule sets
@@ -316,7 +329,7 @@ export default grammar({
 
     declaration: $ => seq(
       alias($.identifier, $.property_name),
-      ':',
+      choice(':', $.__declaration_colon),
       $._value,
       repeat(seq(
         optional(','),
@@ -328,7 +341,7 @@ export default grammar({
 
     last_declaration: $ => prec(1, seq(
       alias($.identifier, $.property_name),
-      ':',
+      choice(':', $.__declaration_colon),
       $._value,
       repeat(seq(
         optional(','),
