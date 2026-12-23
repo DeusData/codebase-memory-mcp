@@ -2304,8 +2304,17 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      pass_calls.c). An index built before holds no such node and credits
  *      those calls to the Module for its unchanged files, so it rebuilds once
  *      on upgrade.
+ *  36: Python: the parallel route resolves calls with the sequential
+ *      route's import reach; a bare call never binds a method by a name
+ *      guess; a local imported twice binds its runtime import on both
+ *      routes; an IRIS class call binds only a method of the class it
+ *      names. The definitions of an index file (index.py, index.cls,
+ *      index.vb) bind their own class members (pass_lsp_cross.c,
+ *      pass_parallel.c, pass_calls.c, registry.c, py_lsp.c). An index built
+ *      before holds the old targets for its unchanged files, so it rebuilds
+ *      once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 35 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 36 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
