@@ -15992,6 +15992,86 @@ TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken) {
  * conventional export-macro-shaped identifiers found in the file as empty, and
  * the recovery loop adopts the corrected type defs (superseding the raw
  * misparse artifacts). */
+/* #3498: C++ class with a standalone macro between #if and #endif before a
+ * constructor loses the class in the raw parse, emitting the default ctor and
+ * later methods as free Functions. The preprocessed rescue must adopt the Class
+ * and its Methods while superseding the misparsed free Functions — both with
+ * and without an export macro before the class. */
+TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498) {
+    const char *with_export =
+        "#define FMT_BEGIN_EXPORT\n"
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "namespace core {\n"
+        "constexpr auto is_constant_evaluated(bool v = false) noexcept -> bool { return v; }\n"
+        "}\n"
+        "FMT_BEGIN_EXPORT\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        " public:\n"
+        "  using value_type = Char;\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !core::is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(core::narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = core::length(s);\n"
+        "  }\n"
+        "  int compare(const basic_string_view& other) const { return 0; }\n"
+        "};\n";
+
+    const char *no_export =
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "namespace core {\n"
+        "constexpr auto is_constant_evaluated(bool v = false) noexcept -> bool { return v; }\n"
+        "}\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        " public:\n"
+        "  using value_type = Char;\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !core::is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(core::narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = core::length(s);\n"
+        "  }\n"
+        "  int compare(const basic_string_view& other) const { return 0; }\n"
+        "};\n";
+
+    const char *cases[2] = {with_export, no_export};
+    for (int c = 0; c < 2; c++) {
+        CBMFileResult *r = extract(cases[c], CBM_LANG_CPP, "t", "view.h");
+        ASSERT_NOT_NULL(r);
+        ASSERT_TRUE(has_def(r, "Class", "basic_string_view"));
+        ASSERT_FALSE(has_def(r, "Function", "basic_string_view"));
+        ASSERT_TRUE(has_def(r, "Method", "basic_string_view"));
+        ASSERT_TRUE(has_def(r, "Method", "compare"));
+        ASSERT_FALSE(has_def(r, "Function", "compare"));
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 TEST(extract_cpp_export_macro_class_recovery_issue1989) {
     CBMFileResult *r = extract("#pragma once\n"
                                "UCLASS()\n"
@@ -23921,6 +24001,7 @@ SUITE(extraction) {
     RUN_TEST(extract_c_misnested_raw_struct_replaced_by_flat_copy);
     RUN_TEST(extract_cpp_preprocessed_rescue_skips_raw_def_on_same_line);
     RUN_TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken);
+    RUN_TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498);
     RUN_TEST(extract_cpp_export_macro_class_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_struct_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_enum_recovery_issue1989);

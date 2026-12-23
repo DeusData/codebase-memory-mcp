@@ -4648,7 +4648,7 @@ static CBMFileResult *extract_file_ex_body(
                             cbm_extract_definitions(&pp_ctx);
                             int w = defs_before;
                             char *superseded = NULL;
-                            if (export_cand_count > 0 && defs_before > 0) {
+                            if (defs_before > 0) {
                                 superseded =
                                     (char *)cbm_calloc(CBM_MEM_CLASS_EXTRACT, (size_t)defs_before);
                             }
@@ -4686,6 +4686,7 @@ static CBMFileResult *extract_file_ex_body(
                             struct {
                                 uint32_t start;
                                 uint32_t end;
+                                bool is_type;
                             } rescued_spans[64];
                             int rescued_count = 0;
                             for (int i = defs_before; i < result->defs.count; i++) {
@@ -4743,19 +4744,19 @@ static CBMFileResult *extract_file_ex_body(
                                                 }
                                             }
                                         }
-                                        /* Nested rescue (#1989): a def nested inside
-                                         * an already-adopted def's span — the inline
-                                         * method of a rescued class, dropped by the
-                                         * raw pass because the class parsed as a
-                                         * function body. The same validation gates
-                                         * (name-on-line, shape, QN dedup) still run
-                                         * below before it lands. */
-                                        if (!adopt && rescued_count > 0) {
-                                            for (int k = 0; k < rescued_count && !adopt; k++) {
-                                                if (d->start_line >= rescued_spans[k].start &&
-                                                    d->end_line <= rescued_spans[k].end) {
-                                                    adopt = true;
-                                                }
+                                    }
+                                    /* Nested rescue (#1989/#3498): a def nested inside
+                                     * an already-adopted def's span — an inline method
+                                     * of a rescued class, dropped or misparsed as a
+                                     * free function when the raw pass lost the class.
+                                     * Runs even without export-macro candidates so
+                                     * error-region class rescues recover their methods
+                                     * too. Validation gates still run below. */
+                                    if (!adopt && rescued_count > 0) {
+                                        for (int k = 0; k < rescued_count && !adopt; k++) {
+                                            if (d->start_line >= rescued_spans[k].start &&
+                                                d->end_line <= rescued_spans[k].end) {
+                                                adopt = true;
                                             }
                                         }
                                     }
@@ -4771,32 +4772,59 @@ static CBMFileResult *extract_file_ex_body(
                                                                   d->end_line, d->name)))) {
                                     adopt = false;
                                 }
+                                int qn_supersede_j = -1;
+                                int method_supersede_j = -1;
+                                bool inside_rescued_type = false;
+                                uint32_t rescued_type_start = 0;
+                                if (adopt && d->label && strcmp(d->label, "Method") == 0) {
+                                    for (int k = 0; k < rescued_count; k++) {
+                                        if (rescued_spans[k].is_type &&
+                                            d->start_line >= rescued_spans[k].start &&
+                                            d->end_line <= rescued_spans[k].end) {
+                                            inside_rescued_type = true;
+                                            rescued_type_start = rescued_spans[k].start;
+                                            break;
+                                        }
+                                    }
+                                }
                                 for (int j = 0; j < defs_before && adopt; j++) {
                                     if (j == supersede_j || (superseded && superseded[j])) {
                                         continue; // being replaced by this very def
                                     }
-                                    const char *q = result->defs.items[j].qualified_name;
+                                    CBMDefinition *r = &result->defs.items[j];
+                                    const char *q = r->qualified_name;
                                     if (q && d->qualified_name &&
                                         strcmp(q, d->qualified_name) == 0) {
-                                        /* #1989: a raw def holding the same QN is
-                                         * usually a reject — unless it is the
-                                         * misparse artifact this very def came to
-                                         * replace (raw "Function FCalc" from the
-                                         * broken `class MOD_API FCalc` shape vs the
-                                         * rescued "Class FCalc"). Same name, same
-                                         * span, raw label is not a type: supersede
-                                         * instead of dropping the correction. */
-                                        CBMDefinition *r = &result->defs.items[j];
+                                        /* #1989/#3498: a raw def holding the same QN is
+                                         * usually a reject — unless it is a non-type raw
+                                         * artifact inside this rescued type's lines (e.g.
+                                         * `class MOD_API FCalc` parsed as Function FCalc,
+                                         * or a constructor emitted as a free Function when
+                                         * an `#if` macro broke the enclosing class). */
                                         if (d->label && cbm_def_label_is_type(d->label) &&
                                             r->label && r->name && d->name &&
                                             strcmp(r->name, d->name) == 0 &&
                                             !cbm_def_label_is_type(r->label) &&
-                                            r->start_line == d->start_line &&
-                                            r->end_line == d->end_line && superseded) {
-                                            superseded[j] = 1;
+                                            r->start_line >= d->start_line &&
+                                            r->end_line <= d->end_line && superseded) {
+                                            qn_supersede_j = j;
                                             continue;
                                         }
                                         adopt = false;
+                                    }
+                                    /* #3498: a method inside a rescued class whose raw
+                                     * copy fell out as a free Function ending on the
+                                     * same line inside the class (its start line may
+                                     * have swallowed the broken class's template head). */
+                                    if (adopt && inside_rescued_type && method_supersede_j < 0 &&
+                                        superseded && r->label &&
+                                        strcmp(r->label, "Function") == 0 && r->name && d->name &&
+                                        strcmp(r->name, d->name) == 0 &&
+                                        r->start_line >= rescued_type_start &&
+                                        r->start_line <= d->start_line &&
+                                        r->end_line == d->end_line) {
+                                        method_supersede_j = j;
+                                        continue;
                                     }
                                     /* Same site, different QN: one definition the
                                      * two parses scoped differently. The raw copy
@@ -4821,6 +4849,18 @@ static CBMFileResult *extract_file_ex_body(
                                     if (supersede_j >= 0 && supersede_j < defs_before &&
                                         superseded) {
                                         superseded[supersede_j] = 1;
+                                    }
+                                    if (qn_supersede_j >= 0 && qn_supersede_j < defs_before &&
+                                        superseded) {
+                                        superseded[qn_supersede_j] = 1;
+                                    }
+                                    if (method_supersede_j >= 0 &&
+                                        method_supersede_j < defs_before && superseded) {
+                                        superseded[method_supersede_j] = 1;
+                                        cbm_requalify_push(
+                                            &requalify, &requalify_count, pp_count,
+                                            result->defs.items[method_supersede_j].qualified_name,
+                                            d->qualified_name, false);
                                     }
                                     /* The flat copy replaces its mis-nested raw
                                      * twin; what sat under the twin's QN moves
@@ -4866,6 +4906,8 @@ static CBMFileResult *extract_file_ex_body(
                                     if (rescued_count < 64) {
                                         rescued_spans[rescued_count].start = d->start_line;
                                         rescued_spans[rescued_count].end = d->end_line;
+                                        rescued_spans[rescued_count].is_type =
+                                            d->label != NULL && cbm_def_label_is_type(d->label);
                                         rescued_count++;
                                     }
                                     result->defs.items[w++] = *d;
