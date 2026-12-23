@@ -6231,6 +6231,173 @@ TEST(pipeline_env_access_configures_sequential_parallel_parity) {
     PASS();
 }
 
+typedef struct {
+    int run_rc;
+    bool store_opened;
+    bool plain_calls_launchd;
+    bool alias_calls_launchd;
+    bool any_self_edge;
+} RustShadowCallObservation;
+
+static RustShadowCallObservation observe_rust_shadow_calls(const char *repo_dir,
+                                                           const char *db_path) {
+    RustShadowCallObservation obs = {.run_rc = -1};
+    cbm_pipeline_t *p = cbm_pipeline_new(repo_dir, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return obs;
+    }
+    obs.run_rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    if (obs.run_rc != 0) {
+        return obs;
+    }
+
+    cbm_store_t *st = cbm_store_open_path(db_path);
+    if (!st) {
+        return obs;
+    }
+    obs.store_opened = true;
+
+    const char *proj = cbm_project_name_from_path(repo_dir);
+    cbm_node_t *nodes = NULL;
+    int node_count = 0;
+    if (cbm_store_find_nodes_by_name(st, proj, "status", &nodes, &node_count) == CBM_STORE_OK) {
+        int64_t launchd_id = 0;
+        int64_t plain_id = 0;
+        int64_t alias_id = 0;
+        for (int i = 0; i < node_count; i++) {
+            if (!nodes[i].file_path) {
+                continue;
+            }
+            if (strstr(nodes[i].file_path, "launchd.rs")) {
+                launchd_id = nodes[i].id;
+            } else if (strstr(nodes[i].file_path, "shadow_plain.rs")) {
+                plain_id = nodes[i].id;
+            } else if (strstr(nodes[i].file_path, "shadow_alias.rs")) {
+                alias_id = nodes[i].id;
+            }
+        }
+        int64_t callers[2] = {plain_id, alias_id};
+        for (int c = 0; c < 2; c++) {
+            if (callers[c] == 0) {
+                continue;
+            }
+            cbm_edge_t *edges = NULL;
+            int edge_count = 0;
+            if (cbm_store_find_edges_by_source_type(st, callers[c], "CALLS", &edges, &edge_count) ==
+                CBM_STORE_OK) {
+                for (int e = 0; e < edge_count; e++) {
+                    if (edges[e].target_id == callers[c]) {
+                        obs.any_self_edge = true;
+                    }
+                    if (launchd_id != 0 && edges[e].target_id == launchd_id) {
+                        if (c == 0) {
+                            obs.plain_calls_launchd = true;
+                        } else {
+                            obs.alias_calls_launchd = true;
+                        }
+                    }
+                }
+                cbm_store_free_edges(edges, edge_count);
+            }
+        }
+        cbm_store_free_nodes(nodes, node_count);
+    }
+
+    cbm_store_close(st);
+    return obs;
+}
+
+/* Parallel call resolution must match sequential resolution when a Rust caller
+ * shares its short name with a module-qualified callee in another module
+ * (e.g. `pub fn status()` calling `launchd::status()` or `svc::status()`).
+ * Before the fix (#3484), pass_parallel.c accepted a self-matching LSP target
+ * instead of falling through to the import-map registry fallback, then dropped
+ * the resulting self-edge. */
+TEST(pipeline_rust_shadowed_module_call_seq_par_parity_issue3484) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_rust_shadow_3484_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_rust_shadow_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+
+    write_temp_file(
+        tmp, "Cargo.toml",
+        "[package]\nname = \"shadow_repro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod launchd;\npub mod shadow_plain;\npub mod shadow_alias;\n");
+    write_temp_file(tmp, "src/launchd.rs", "pub fn status() -> i32 {\n    42\n}\n");
+    write_temp_file(tmp, "src/shadow_plain.rs",
+                    "use crate::launchd;\n\n"
+                    "pub fn status() -> i32 {\n"
+                    "    launchd::status()\n"
+                    "}\n");
+    write_temp_file(tmp, "src/shadow_alias.rs",
+                    "use crate::launchd as svc;\n\n"
+                    "pub fn status() -> i32 {\n"
+                    "    svc::status()\n"
+                    "}\n");
+    for (int i = 0; i < 56; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "src/pad/f%02d.rs", i);
+        snprintf(body, sizeof(body), "pub fn pad_%02d() -> i32 { %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    char seq_db[512];
+    char par_db[512];
+    snprintf(seq_db, sizeof(seq_db), "%s/seq.db", db_tmp);
+    snprintf(par_db, sizeof(par_db), "%s/par.db", db_tmp);
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    RustShadowCallObservation sequential = observe_rust_shadow_calls(tmp, seq_db);
+
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    RustShadowCallObservation parallel = observe_rust_shadow_calls(tmp, par_db);
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+
+    ASSERT_EQ(sequential.run_rc, 0);
+    ASSERT_TRUE(sequential.store_opened);
+    ASSERT_TRUE(sequential.plain_calls_launchd);
+    ASSERT_TRUE(sequential.alias_calls_launchd);
+    ASSERT_FALSE(sequential.any_self_edge);
+
+    ASSERT_EQ(parallel.run_rc, 0);
+    ASSERT_TRUE(parallel.store_opened);
+    ASSERT_TRUE(parallel.plain_calls_launchd);
+    ASSERT_TRUE(parallel.alias_calls_launchd);
+    ASSERT_FALSE(parallel.any_self_edge);
+    PASS();
+}
+
 /* Sequential and fused-parallel resolution must materialize the same precise
  * CALL_REFERENCE edge set.  The table covers each independently implemented
  * resolver family involved in callable-value/reference semantics; sibling
@@ -53116,6 +53283,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_objectscript_export_range_join_keeps_one_trailing_marker);
 #endif
     RUN_TEST(pipeline_env_access_configures_sequential_parallel_parity);
+    RUN_TEST(pipeline_rust_shadowed_module_call_seq_par_parity_issue3484);
     RUN_TEST(pipeline_call_reference_sequential_parallel_edge_set_parity);
     RUN_TEST(pipeline_complexity_props_independent_of_worker_order);
     RUN_TEST(pipeline_incremental_cross_file_call_reference_matches_fresh_full);

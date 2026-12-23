@@ -3918,6 +3918,13 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                                    lsp->callee_qn, allow_tail)
                              : cbm_pipeline_lsp_target_node(rc->main_gbuf, rc->project_name,
                                                             lsp->callee_qn, allow_tail);
+            /* Mirror pass_calls.c (calls_emit_lsp_target): an LSP match that
+             * lands on the caller itself (e.g. a Rust wrapper delegating to a
+             * same-named function in another module, `launchd::status()`) must
+             * not block the registry/import_map fallback (#3484). */
+            if (lsp_target && lsp_target->id == source_node->id) {
+                lsp_target = NULL;
+            }
             if (lsp_target) {
                 res.qualified_name = lsp_target->qualified_name;
                 res.strategy = lsp->strategy ? lsp->strategy : "lsp_override";
