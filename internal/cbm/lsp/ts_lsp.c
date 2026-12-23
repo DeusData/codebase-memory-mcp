@@ -3576,6 +3576,12 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
     const char *member = imported ? ts_import_export_name(ctx, tag_name) : tag_name;
     const CBMRegisteredFunc *f =
         module ? cbm_registry_lookup_symbol(ctx->registry, module, member) : NULL;
+    if (!f && imported && module) {
+        const char *source = cbm_registry_lookup_export(ctx->registry, module, member);
+        const char *qn = cbm_registry_lookup_export(ctx->registry, source, "default");
+        if (qn)
+            f = cbm_registry_lookup_func(ctx->registry, qn);
+    }
     if (!f) {
         ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
     } else if (member != tag_name) {
@@ -6630,6 +6636,38 @@ static void ts_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
  * (filters by lang). Shared READ-ONLY *base* across resolve workers.
  * Per-file overlays (built by cbm_run_ts_lsp_cross_with_registry)
  * chain to this via the registry fallback pointer. */
+static int ts_export_compare(const void *a, const void *b) {
+    const CBMLSPDef *const *left = a;
+    const CBMLSPDef *const *right = b;
+    return strcmp((*left)->qualified_name, (*right)->qualified_name);
+}
+
+static void ts_index_exports(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDef *defs, int n) {
+    int count = 0;
+    for (int i = 0; i < n; i++)
+        if (defs[i].label && strcmp(defs[i].label, "TsExport") == 0)
+            count++;
+    if (!count)
+        return;
+    const CBMLSPDef **rows = cbm_arena_alloc(arena, (size_t)count * sizeof(*rows));
+    reg->export_keys = cbm_arena_alloc(arena, (size_t)count * sizeof(*reg->export_keys));
+    reg->export_targets = cbm_arena_alloc(arena, (size_t)count * sizeof(*reg->export_targets));
+    if (!rows || !reg->export_keys || !reg->export_targets)
+        return;
+    int k = 0;
+    for (int i = 0; i < n; i++)
+        if (defs[i].label && strcmp(defs[i].label, "TsExport") == 0)
+            rows[k++] = &defs[i];
+    qsort(rows, (size_t)count, sizeof(*rows), ts_export_compare);
+    for (int i = 0; i < count; i++) {
+        if ((i && ts_export_compare(&rows[i - 1], &rows[i]) == 0) ||
+            (i + 1 < count && ts_export_compare(&rows[i], &rows[i + 1]) == 0))
+            continue;
+        reg->export_keys[reg->export_count] = rows[i]->qualified_name;
+        reg->export_targets[reg->export_count++] = rows[i]->receiver_type;
+    }
+}
+
 CBMTypeRegistry *cbm_ts_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, int def_count) {
     if (!arena)
         return NULL;
@@ -6648,6 +6686,7 @@ CBMTypeRegistry *cbm_ts_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, i
         }
         ts_register_lsp_defs(arena, reg, d, 1);
     }
+    ts_index_exports(arena, reg, defs, def_count);
     cbm_registry_finalize(reg);
     reg->read_only = true; /* seal: shared Tier-2 registry is read-only during resolve */
     return reg;
