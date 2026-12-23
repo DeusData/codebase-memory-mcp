@@ -473,13 +473,13 @@ int cbm_git_snapshot_read(const char *path, cbm_git_snapshot_t *out) {
     /* The same bounded status probe index_status uses: it spawns through
      * cbm_popen_git(), so an inherited GIT_DIR/GIT_WORK_TREE cannot point it
      * at another repository. Counts only, no samples. */
-    cbm_worktree_status_t status = {0};
-    if (cbm_git_worktree_status(path, 0, &status) != 0 || !status.available) {
-        cbm_git_worktree_status_free(&status);
+    cbm_worktree_status_t tree = {0};
+    if (cbm_git_worktree_status(path, 0, &tree) != 0 || !tree.available) {
+        cbm_git_worktree_status_free(&tree);
         return CBM_NOT_FOUND;
     }
-    bool dirty = status.tracked_count > 0 || status.untracked_count > 0;
-    cbm_git_worktree_status_free(&status);
+    bool dirty = tree.tracked_count > 0 || tree.untracked_count > 0;
+    cbm_git_worktree_status_free(&tree);
     out->head_sha = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, head_buf);
     if (!out->head_sha) {
         return CBM_NOT_FOUND;
