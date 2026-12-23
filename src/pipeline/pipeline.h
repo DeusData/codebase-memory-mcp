@@ -108,6 +108,21 @@ int cbm_pipeline_worker_count_test_last(void);
  * cbm_pipeline_free(). Returns "" for NULL p. */
 const char *cbm_pipeline_export_error(const cbm_pipeline_t *p);
 
+typedef enum {
+    CBM_PIPELINE_STORAGE_PREFLIGHT = 0,
+    CBM_PIPELINE_STORAGE_GROWTH,
+    CBM_PIPELINE_STORAGE_PREPUBLISH,
+} cbm_pipeline_storage_checkpoint_t;
+#ifdef CBM_ENABLE_TEST_SEAMS
+typedef bool (*cbm_pipeline_storage_probe_fn)(cbm_pipeline_storage_checkpoint_t checkpoint,
+                                              const char *final_db_path,
+                                              const char *staging_db_path,
+                                              cbm_index_storage_sample_t *sample,
+                                              cbm_index_resource_t *failed_resource, void *context);
+void cbm_pipeline_set_storage_probe_for_testing(cbm_pipeline_t *p,
+                                                cbm_pipeline_storage_probe_fn probe, void *context);
+#endif
+
 /* Free a pipeline and all its internal state. NULL-safe. */
 void cbm_pipeline_free(cbm_pipeline_t *p);
 
@@ -782,5 +797,13 @@ typedef struct {
  * end_line) entries — end_line is the last new-side line the hunk touches.
  * Returns count written to out (capped at max_out). */
 int cbm_parse_hunks(const char *output, cbm_changed_hunk_t *out, int max_out);
+
+/* ── Test-path classifier (pass_tests.c) ──────────────────────────
+ * Public (unlike the rest of pipeline_internal.h) because trace_path
+ * (src/mcp/mcp.c) hides and marks test nodes with the same rule that TESTS
+ * edges and importance use. */
+
+/* Check if a file path looks like a test file (language-agnostic). */
+bool cbm_is_test_path(const char *path);
 
 #endif /* CBM_PIPELINE_H */

@@ -2,6 +2,8 @@
 #include "lsp_node_iter.h"
 #include "lsp_work.h"
 #include "../helpers.h"
+#include "../../../src/foundation/hash_table.h" /* C++ base resolution */
+#include "../../../src/foundation/mem_core.h"
 #include "../../../src/foundation/str_util.h"
 #include <string.h>
 #include <stdio.h>
@@ -7384,6 +7386,310 @@ static void c_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, const cha
     }
 }
 
+/* -- C++ base resolution (Tier 2) --
+ *
+ * A base is registered as written ("Base", "detail::buffer"), and the member
+ * and field walks try that text as a type QN, then with the CALLER's module in
+ * front. That misses every base declared in another file and every base
+ * written with "::". So each C++ base entry is resolved here, once per
+ * registry and before finalize builds the indexes, to the QN of the C++ type
+ * the spelling names from the DERIVED class's position, the way C++ looks a
+ * qualified name up: at each enclosing scope of the derived class, innermost
+ * first ("ns.Outer", "ns", then the global scope; only the global scope for a
+ * spelling that starts with "::"), the spelling under that scope is tried
+ *   (a) in the derived class's own file, as an exact QN (its module QN, which
+ *       a header and its source file share), then
+ *   (b) across files, as a scoped name (a QN without its file's module part),
+ *       which exactly one C++ type must carry. Two or more is ambiguous and the
+ *       base stays as written: no guess between them. At the global scope a
+ *       bare spelling ("Base" alone) is not tried across files.
+ * What is not known here also leaves the base as written, as before: `using
+ * namespace` directives and namespace aliases (they live in the files, not in
+ * the defs), the headers a file includes, and types of C or other languages
+ * (only C++ and CUDA type defs are candidates). A base never resolves to its
+ * own derived class, and the walks through bases keep their depth bounds
+ * (CBM_LSP_MAX_LOOKUP_DEPTH, the field walks' own), so a diamond or a cycle
+ * cannot loop. The answer is the project's: cbm_c_resolve_def_bases runs over
+ * every def, for the shared registry and for an update that registers only
+ * one file's view (its per-file registry), so both name the same base.
+ * Memory: a class with a resolved base gets a new `|`-joined base list in the
+ * arena (the QNs copied, so roughly the length of its bases' QNs); three
+ * tables over the C++ type defs are transient. A project without a C++ class
+ * with bases builds none of them. */
+typedef struct {
+    const char *qn;    /* a C++ type with this scoped name */
+    const char *other; /* a second, distinct one */
+    bool more;         /* and a third */
+} c_base_slot_t;
+
+typedef struct {
+    CBMHashTable *types;    /* C++/CUDA type QN -> that QN (the def's string) */
+    CBMHashTable *scoped;   /* scoped name ("ns.Outer.B") -> c_base_slot_t */
+    CBMHashTable *unplaced; /* short name of a type with no known scope -> itself */
+} c_base_index_t;
+
+enum { C_BASE_UNRESOLVED = 0, C_BASE_FOUND = 1, C_BASE_AMBIGUOUS = 2 };
+enum { C_BASE_SPELLING_CAP = 512, C_BASE_QN_CAP = 1024 };
+
+static bool c_base_def_is_cpp_type(const CBMLSPDef *d) {
+    return (d->lang == CBM_LANG_CPP || d->lang == CBM_LANG_CUDA) && d->qualified_name &&
+           d->short_name && d->label &&
+           (strcmp(d->label, "Class") == 0 || strcmp(d->label, "Type") == 0 ||
+            strcmp(d->label, "Interface") == 0);
+}
+
+static bool c_base_def_has_bases(const CBMLSPDef *d) {
+    return d->embedded_types && d->embedded_types[0] && c_base_def_is_cpp_type(d);
+}
+
+/* Where d's scoped name ("ns.Outer.B") starts in its QN: after the module
+ * prefix its file's definitions carry (cbm_fqn_module_symbol_scope_len, whole
+ * module QN first). false when that prefix is not there. */
+static bool c_base_scope_at(const CBMLSPDef *d, size_t *at) {
+    const char *qn = d->qualified_name;
+    const char *mod = d->def_module_qn;
+    size_t len = mod ? strlen(mod) : 0;
+    if (len == 0) {
+        return false;
+    }
+    if (strncmp(qn, mod, len) != 0 || qn[len] != '.' || qn[len + 1] == '\0') {
+        len = cbm_fqn_module_symbol_scope_len(mod, d->lang);
+        if (len == 0 || strncmp(qn, mod, len) != 0 || qn[len] != '.' || qn[len + 1] == '\0') {
+            return false;
+        }
+    }
+    *at = len + 1;
+    return true;
+}
+
+/* "::detail::buffer" -> "detail.buffer" in out; *rooted for the leading "::",
+ * *qualified for any "::". false when the spelling holds anything but
+ * identifier characters and "::" (it is left as written). */
+static bool c_base_normalize(const char *spelled, char *out, size_t cap, bool *rooted,
+                             bool *qualified) {
+    const char *p = spelled;
+    *rooted = p[0] == ':' && p[1] == ':';
+    *qualified = *rooted;
+    if (*rooted) {
+        p += 2;
+    }
+    size_t n = 0;
+    while (*p) {
+        if (p[0] == ':' && p[1] == ':') {
+            if (n == 0 || n + 1 >= cap || out[n - 1] == '.') {
+                return false;
+            }
+            out[n++] = '.';
+            p += 2;
+            *qualified = true;
+        } else if (isalnum((unsigned char)*p) || *p == '_') {
+            if (n + 1 >= cap) {
+                return false;
+            }
+            out[n++] = *p++;
+        } else {
+            return false;
+        }
+    }
+    if (n == 0 || out[n - 1] == '.') {
+        return false;
+    }
+    out[n] = '\0';
+    return true;
+}
+
+/* The one QN in s other than self: C_BASE_FOUND with *out set, else
+ * C_BASE_AMBIGUOUS or C_BASE_UNRESOLVED. */
+static int c_base_slot_pick(const c_base_slot_t *s, const char *self, const char **out) {
+    const char *a = strcmp(s->qn, self) != 0 ? s->qn : NULL;
+    const char *b = s->other && strcmp(s->other, self) != 0 ? s->other : NULL;
+    if (s->more || (a && b)) {
+        return C_BASE_AMBIGUOUS;
+    }
+    *out = a ? a : b;
+    return *out ? C_BASE_FOUND : C_BASE_UNRESOLVED;
+}
+
+/* The QN `spelled` names as a base of d, whose scoped name starts at `at` in
+ * its QN; NULL leaves the base as written. */
+static const char *c_base_resolve(const c_base_index_t *ix, const CBMLSPDef *d, size_t at,
+                                  const char *spelled) {
+    char norm[C_BASE_SPELLING_CAP];
+    bool rooted = false;
+    bool qualified = false;
+    if (!c_base_normalize(spelled, norm, sizeof(norm), &rooted, &qualified)) {
+        return NULL;
+    }
+    const char *self = d->qualified_name;
+    const char *scope = self + at; /* "ns.Outer.D" */
+    const char *own = strrchr(scope, '.');
+    size_t k = own && !rooted ? (size_t)(own - scope) : 0; /* scope[0..k): "ns.Outer" */
+    const char *short_name = strrchr(norm, '.');
+    short_name = short_name ? short_name + 1 : norm;
+    bool unplaced = cbm_ht_get(ix->unplaced, short_name) != NULL;
+    char cand[C_BASE_QN_CAP];
+    for (;;) {
+        CBM_LSP_WORK(1);
+        /* "<module>.<scope[0..k)>.<norm>"; its scoped part starts at `at`. */
+        int w = k > 0 ? snprintf(cand, sizeof(cand), "%.*s.%s", (int)(at + k), self, norm)
+                      : snprintf(cand, sizeof(cand), "%.*s%s", (int)at, self, norm);
+        if (w > 0 && (size_t)w < sizeof(cand)) {
+            const char *hit = cbm_ht_get(ix->types, cand);
+            if (hit && strcmp(hit, self) != 0) {
+                return hit; /* (a) the derived class's own file */
+            }
+            const c_base_slot_t *s = k > 0 || qualified ? cbm_ht_get(ix->scoped, cand + at) : NULL;
+            int r = s ? c_base_slot_pick(s, self, &hit) : C_BASE_UNRESOLVED;
+            if (r == C_BASE_AMBIGUOUS || (r == C_BASE_FOUND && unplaced)) {
+                return NULL; /* (b) more than one candidate: no edge */
+            }
+            if (r == C_BASE_FOUND) {
+                return hit;
+            }
+        }
+        if (k == 0) {
+            return NULL;
+        }
+        while (k > 0 && scope[k - 1] != '.') {
+            k--;
+        }
+        k = k > 0 ? k - 1 : 0;
+    }
+}
+
+/* cbm_ht_set of a new key; false when the table could not take it. */
+static bool c_base_ht_add(CBMHashTable *ht, const char *key, void *value) {
+    uint32_t before = cbm_ht_count(ht);
+    cbm_ht_set(ht, key, value);
+    return cbm_ht_count(ht) == before + 1;
+}
+
+/* Index d if it is a C++ type. false on an allocation failure. */
+static bool c_base_index_add(c_base_index_t *ix, CBMArena *tmp, const CBMLSPDef *d) {
+    if (!c_base_def_is_cpp_type(d) || cbm_ht_get(ix->types, d->qualified_name)) {
+        return true;
+    }
+    if (!c_base_ht_add(ix->types, d->qualified_name, (void *)d->qualified_name)) {
+        return false;
+    }
+    size_t at = 0;
+    if (!c_base_scope_at(d, &at)) {
+        return cbm_ht_get(ix->unplaced, d->short_name) ||
+               c_base_ht_add(ix->unplaced, d->short_name, (void *)d->short_name);
+    }
+    const char *key = d->qualified_name + at;
+    c_base_slot_t *s = cbm_ht_get(ix->scoped, key);
+    if (s) { /* a distinct QN: `types` holds each one once */
+        if (s->other) {
+            s->more = true;
+        } else {
+            s->other = d->qualified_name;
+        }
+        return true;
+    }
+    s = (c_base_slot_t *)cbm_arena_calloc(tmp, sizeof(*s));
+    if (!s) {
+        return false;
+    }
+    s->qn = d->qualified_name;
+    return c_base_ht_add(ix->scoped, key, s);
+}
+
+/* The bases of d, a C++ type def with bases, with each one the resolver names
+ * replaced by its QN: a new `|`-joined list in `arena`, or NULL when none
+ * changed (the list stays as written). */
+static const char *c_base_resolve_def(CBMArena *arena, CBMArena *tmp, const c_base_index_t *ix,
+                                      const CBMLSPDef *d) {
+    size_t at = 0;
+    if (!c_base_scope_at(d, &at)) {
+        return NULL;
+    }
+    const char *src = d->embedded_types;
+    int n = 1;
+    for (const char *p = src; *p; p++) {
+        n += *p == '|';
+    }
+    const char **hit = (const char **)cbm_arena_calloc(tmp, (size_t)n * sizeof(*hit));
+    if (!hit) {
+        return NULL;
+    }
+    size_t total = 0;
+    bool changed = false;
+    const char *p = src;
+    for (int i = 0; i < n; i++) {
+        const char *sep = strchr(p, '|');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        char spelled[C_BASE_SPELLING_CAP];
+        if (len > 0 && len < sizeof(spelled)) {
+            memcpy(spelled, p, len);
+            spelled[len] = '\0';
+            hit[i] = c_base_resolve(ix, d, at, spelled);
+            changed = changed || hit[i];
+        }
+        total += (hit[i] ? strlen(hit[i]) : len) + 1;
+        p = sep ? sep + 1 : p + len;
+    }
+    char *out = changed ? (char *)cbm_arena_alloc(arena, total) : NULL;
+    if (!out) {
+        return NULL;
+    }
+    size_t w = 0;
+    p = src;
+    for (int i = 0; i < n; i++) {
+        const char *sep = strchr(p, '|');
+        size_t len = sep ? (size_t)(sep - p) : strlen(p);
+        size_t piece = hit[i] ? strlen(hit[i]) : len;
+        if (i > 0) {
+            out[w++] = '|';
+        }
+        memcpy(out + w, hit[i] ? hit[i] : p, piece);
+        w += piece;
+        p = sep ? sep + 1 : p + len;
+    }
+    out[w] = '\0';
+    return out;
+}
+
+/* Resolve the bases of every C++ type def in `defs`, against all of them: the
+ * project-wide answer, whatever later registers a subset of these defs (the
+ * per-file registry of an update that builds no shared one). Rewrites each
+ * changed def's embedded_types to a list in `arena`; the old string is left
+ * alone. Idempotent: a resolved QN names nothing further. Call it after the
+ * surface rows are built from these defs: a stored surface keeps the bases
+ * as written, so it depends on its own file only. An allocation failure
+ * leaves every base as written: an incomplete index could make an ambiguous
+ * name look unique. */
+void cbm_c_resolve_def_bases(CBMArena *arena, CBMLSPDef *defs, int def_count) {
+    int with_bases = 0;
+    for (int i = 0; i < def_count; i++) {
+        with_bases += c_base_def_has_bases(&defs[i]);
+    }
+    if (!arena || with_bases == 0) {
+        return; /* a project without such a type builds nothing */
+    }
+    c_base_index_t ix = {cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0),
+                         cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0),
+                         cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0)};
+    CBMArena tmp;
+    cbm_arena_init(&tmp);
+    bool ok = ix.types && ix.scoped && ix.unplaced;
+    for (int i = 0; ok && i < def_count; i++) {
+        ok = c_base_index_add(&ix, &tmp, &defs[i]);
+    }
+    for (int i = 0; ok && i < def_count; i++) {
+        if (c_base_def_has_bases(&defs[i])) {
+            const char *resolved = c_base_resolve_def(arena, &tmp, &ix, &defs[i]);
+            if (resolved) {
+                defs[i].embedded_types = resolved;
+            }
+        }
+    }
+    cbm_ht_free(ix.types);
+    cbm_ht_free(ix.scoped);
+    cbm_ht_free(ix.unplaced);
+    cbm_arena_destroy(&tmp);
+}
+
 /* Tier 2: build a project-wide C/C++/CUDA registry ONCE from all defs.
  * Registers both C and C++ stdlibs (C is a subset; harmless overlap)
  * and all C-family defs. Shared READ-ONLY across resolve workers.
@@ -7398,6 +7704,9 @@ CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, in
     cbm_registry_init(reg, arena);
     cbm_c_stdlib_register(reg, arena);
     cbm_cpp_stdlib_register(reg, arena);
+    /* Bases resolved project-wide before any type is registered, so every
+     * index finalize builds sees the result. */
+    cbm_c_resolve_def_bases(arena, defs, def_count);
     for (int i = 0; i < def_count; i++) {
         CBMLSPDef *d = &defs[i];
         if (d->lang != CBM_LANG_C && d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) {

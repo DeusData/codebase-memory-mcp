@@ -452,6 +452,212 @@ TEST(pipeline_discovery_limit_returns_exact_violation_without_publishing) {
     PASS();
 }
 
+typedef struct {
+    const char *target_db;
+    cbm_pipeline_storage_checkpoint_t fail_at;
+    cbm_index_resource_t failed_resource;
+    cbm_index_storage_sample_t samples[3];
+    bool sample_set[3];
+    int calls[3];
+    int unexpected_paths;
+} pipeline_storage_probe_fake_t;
+
+static bool pipeline_storage_probe_fake(cbm_pipeline_storage_checkpoint_t checkpoint,
+                                        const char *final_db_path, const char *staging_db_path,
+                                        cbm_index_storage_sample_t *sample,
+                                        cbm_index_resource_t *failed_resource, void *context) {
+    (void)staging_db_path;
+    pipeline_storage_probe_fake_t *fake = (pipeline_storage_probe_fake_t *)context;
+    fake->calls[checkpoint]++;
+    if (fake->target_db && (!final_db_path || strcmp(fake->target_db, final_db_path) != 0)) {
+        fake->unexpected_paths++;
+    }
+    *sample = (cbm_index_storage_sample_t){
+        .current_cache_bytes = 0,
+        .free_disk_bytes = UINT64_MAX,
+    };
+    if (fake->sample_set[checkpoint]) {
+        *sample = fake->samples[checkpoint];
+    }
+    if (fake->failed_resource != CBM_INDEX_RESOURCE_NONE && checkpoint == fake->fail_at &&
+        fake->target_db && final_db_path && strcmp(fake->target_db, final_db_path) == 0) {
+        *failed_resource = fake->failed_resource;
+        return false;
+    }
+    return true;
+}
+
+static int pipeline_stage_artifact_count(const char *directory) {
+    cbm_dir_t *dir = cbm_opendir(directory);
+    if (!dir) {
+        return -1;
+    }
+    int count = 0;
+    cbm_dirent_t *entry;
+    while ((entry = cbm_readdir(dir)) != NULL) {
+        if (strstr(entry->name, ".stage.")) {
+            count++;
+        }
+    }
+    cbm_closedir(dir);
+    return count;
+}
+
+TEST(pipeline_disabled_storage_policy_performs_no_probes) {
+    char *repo = th_mktempdir("cbm_pipeline_storage_off");
+    ASSERT_NOT_NULL(repo);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "main.c"), "int main(void) { return 0; }\n"), 0);
+    char db_path[CBM_SZ_4K];
+    (void)snprintf(db_path, sizeof(db_path), "%s/index.db", repo);
+    cbm_pipeline_t *pipeline = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(pipeline);
+    pipeline_storage_probe_fake_t fake = {.target_db = db_path,
+                                          .fail_at = CBM_PIPELINE_STORAGE_PREFLIGHT,
+                                          .failed_resource = CBM_INDEX_RESOURCE_FREE_DISK_BYTES};
+    cbm_pipeline_set_storage_probe_for_testing(pipeline, pipeline_storage_probe_fake, &fake);
+
+    ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+    ASSERT_EQ(fake.calls[CBM_PIPELINE_STORAGE_PREFLIGHT], 0);
+    ASSERT_EQ(fake.calls[CBM_PIPELINE_STORAGE_GROWTH], 0);
+    ASSERT_EQ(fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH], 0);
+    cbm_pipeline_free(pipeline);
+    th_cleanup(repo);
+    PASS();
+}
+
+TEST(pipeline_storage_probe_failure_preserves_old_db_and_cleans_stage) {
+    char *repo = th_mktempdir("cbm_pipeline_storage_probe");
+    ASSERT_NOT_NULL(repo);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "main.c"), "int original(void) { return 1; }\n"), 0);
+    char db_path[CBM_SZ_4K];
+    (void)snprintf(db_path, sizeof(db_path), "%s/index.db", repo);
+    cbm_pipeline_t *first = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(first);
+    ASSERT_EQ(cbm_pipeline_run(first), 0);
+    const char *project = cbm_pipeline_project_name(first);
+    char *project_copy = project ? strdup(project) : NULL;
+    cbm_pipeline_free(first);
+    ASSERT_NOT_NULL(project_copy);
+
+    cbm_store_t *before = cbm_store_open_path_query(db_path);
+    cbm_project_t before_project = {0};
+    ASSERT_NOT_NULL(before);
+    ASSERT_EQ(cbm_store_get_project(before, project_copy, &before_project), CBM_STORE_OK);
+    char *indexed_at = before_project.indexed_at ? strdup(before_project.indexed_at) : NULL;
+    cbm_project_free_fields(&before_project);
+    cbm_store_close(before);
+    ASSERT_NOT_NULL(indexed_at);
+    ASSERT_EQ(th_write_file(TH_PATH(repo, "main.c"), "int changed(void) { return 2; }\n"), 0);
+
+    cbm_pipeline_t *second = cbm_pipeline_new(repo, db_path, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(second);
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.min_free_disk_bytes = (cbm_index_limit_u64_t){.enabled = true, .value = 1};
+    cbm_pipeline_set_resource_policy(second, &policy);
+    pipeline_storage_probe_fake_t fake = {.target_db = db_path,
+                                          .fail_at = CBM_PIPELINE_STORAGE_PREPUBLISH,
+                                          .failed_resource = CBM_INDEX_RESOURCE_FREE_DISK_BYTES};
+    cbm_pipeline_set_storage_probe_for_testing(second, pipeline_storage_probe_fake, &fake);
+    int rc = cbm_pipeline_run(second);
+    cbm_index_resource_violation_t violation = {0};
+    cbm_pipeline_get_resource_violation(second, &violation);
+    cbm_pipeline_free(second);
+
+    cbm_store_t *after = cbm_store_open_path_query(db_path);
+    cbm_project_t after_project = {0};
+    bool preserved = after &&
+                     cbm_store_get_project(after, project_copy, &after_project) == CBM_STORE_OK &&
+                     after_project.indexed_at && strcmp(indexed_at, after_project.indexed_at) == 0;
+    cbm_project_free_fields(&after_project);
+    cbm_store_close(after);
+    int stage_count = pipeline_stage_artifact_count(repo);
+    free(indexed_at);
+    free(project_copy);
+    th_cleanup(repo);
+
+    ASSERT_EQ(rc, CBM_PIPELINE_RESOURCE_LIMIT);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_FREE_DISK_BYTES);
+    ASSERT_TRUE(violation.probe_failed);
+    ASSERT_TRUE(fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH] > 0);
+    ASSERT_TRUE(preserved);
+    ASSERT_EQ(stage_count, 0);
+    PASS();
+}
+
+TEST(pipeline_full_and_incremental_storage_limits_report_identical_failure) {
+    char *full_repo = th_mktempdir("cbm_pipeline_storage_full");
+    char *incremental_repo = th_mktempdir("cbm_pipeline_storage_incremental");
+    ASSERT_NOT_NULL(full_repo);
+    ASSERT_NOT_NULL(incremental_repo);
+    ASSERT_EQ(th_write_file(TH_PATH(full_repo, "main.c"), "int full(void) { return 1; }\n"), 0);
+    ASSERT_EQ(
+        th_write_file(TH_PATH(incremental_repo, "main.c"), "int incremental(void) { return 1; }\n"),
+        0);
+    char full_db[CBM_SZ_4K];
+    char incremental_db[CBM_SZ_4K];
+    (void)snprintf(full_db, sizeof(full_db), "%s/index.db", full_repo);
+    (void)snprintf(incremental_db, sizeof(incremental_db), "%s/index.db", incremental_repo);
+
+    cbm_pipeline_t *seed = cbm_pipeline_new(incremental_repo, incremental_db, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(seed);
+    ASSERT_EQ(cbm_pipeline_run(seed), 0);
+    cbm_pipeline_free(seed);
+    ASSERT_EQ(
+        th_write_file(TH_PATH(incremental_repo, "main.c"), "int incremental(void) { return 2; }\n"),
+        0);
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.max_staging_bytes = (cbm_index_limit_u64_t){.enabled = true, .value = 100};
+    pipeline_storage_probe_fake_t full_fake = {.target_db = full_db};
+    full_fake.sample_set[CBM_PIPELINE_STORAGE_GROWTH] = true;
+    full_fake.samples[CBM_PIPELINE_STORAGE_GROWTH] =
+        (cbm_index_storage_sample_t){.free_disk_bytes = UINT64_MAX, .staging_bytes = 101};
+    pipeline_storage_probe_fake_t incremental_fake = full_fake;
+    incremental_fake.target_db = incremental_db;
+
+    cbm_pipeline_t *full = cbm_pipeline_new(full_repo, full_db, CBM_MODE_FAST);
+    cbm_pipeline_t *incremental = cbm_pipeline_new(incremental_repo, incremental_db, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(full);
+    ASSERT_NOT_NULL(incremental);
+    cbm_pipeline_set_resource_policy(full, &policy);
+    cbm_pipeline_set_resource_policy(incremental, &policy);
+    cbm_pipeline_set_storage_probe_for_testing(full, pipeline_storage_probe_fake, &full_fake);
+    cbm_pipeline_set_storage_probe_for_testing(incremental, pipeline_storage_probe_fake,
+                                               &incremental_fake);
+    int full_rc = cbm_pipeline_run(full);
+    int incremental_rc = cbm_pipeline_run(incremental);
+    cbm_index_resource_violation_t full_violation = {0};
+    cbm_index_resource_violation_t incremental_violation = {0};
+    cbm_pipeline_get_resource_violation(full, &full_violation);
+    cbm_pipeline_get_resource_violation(incremental, &incremental_violation);
+    cbm_pipeline_free(full);
+    cbm_pipeline_free(incremental);
+
+    ASSERT_EQ(full_rc, CBM_PIPELINE_RESOURCE_LIMIT);
+    ASSERT_EQ(incremental_rc, CBM_PIPELINE_RESOURCE_LIMIT);
+    ASSERT_EQ(full_violation.resource, CBM_INDEX_RESOURCE_STAGING_BYTES);
+    ASSERT_EQ(incremental_violation.resource, full_violation.resource);
+    ASSERT_EQ(incremental_violation.observed, full_violation.observed);
+    ASSERT_EQ(incremental_violation.limit, full_violation.limit);
+    ASSERT_STR_EQ(cbm_index_resource_unit(incremental_violation.resource),
+                  cbm_index_resource_unit(full_violation.resource));
+    ASSERT_EQ(full_fake.unexpected_paths, 0);
+    ASSERT_EQ(incremental_fake.unexpected_paths, 0);
+    ASSERT_EQ(full_fake.calls[CBM_PIPELINE_STORAGE_PREFLIGHT], 1);
+    ASSERT_EQ(full_fake.calls[CBM_PIPELINE_STORAGE_GROWTH], 1);
+    ASSERT_EQ(full_fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH], 0);
+    ASSERT_EQ(incremental_fake.calls[CBM_PIPELINE_STORAGE_PREFLIGHT], 1);
+    ASSERT_EQ(incremental_fake.calls[CBM_PIPELINE_STORAGE_GROWTH], 1);
+    ASSERT_EQ(incremental_fake.calls[CBM_PIPELINE_STORAGE_PREPUBLISH], 0);
+    ASSERT_EQ(pipeline_stage_artifact_count(full_repo), 0);
+    ASSERT_EQ(pipeline_stage_artifact_count(incremental_repo), 0);
+    th_cleanup(full_repo);
+    th_cleanup(incremental_repo);
+    PASS();
+}
+
 /* ── Focused: file-backed store persistence ─────────────────────── */
 
 TEST(store_file_persistence) {
@@ -11911,7 +12117,14 @@ TEST(pipeline_stale_zero_byte_stage_beside_valid_db_routes_incremental_and_is_sw
  * the OOM killer left ~15 GB parked until someone re-indexed the kernel, and
  * indefinitely if nobody ever did. Indexing ANY project now reclaims the
  * orphans of every project sharing that cache directory -- while the lock probe
- * still keeps a LIVE writer's stage, whichever project owns it. */
+ * still keeps a LIVE writer's stage, whichever project owns it.
+ *
+ * A supervised worker's stage carries its attempt's token:
+ * "<db>.stage.<supervisor pid>-<6 chars>.<6 alphanumerics>". With a pid of
+ * 100000 or more the token itself starts with six alphanumerics, and the sweep
+ * used to read it as a short-form stage with an unknown tail, so a killed
+ * worker's stage was never reclaimed. Both pid widths and the short form are
+ * pinned here, dead and live, next to names that only look like a stage. */
 TEST(pipeline_sweep_reclaims_orphans_of_other_projects_and_keeps_their_live_stages) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_stage_sweep_other_XXXXXX");
@@ -11920,35 +12133,89 @@ TEST(pipeline_sweep_reclaims_orphans_of_other_projects_and_keeps_their_live_stag
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/mine.db", tmp);
 
-    /* Two stages of a DIFFERENT project sharing the cache directory: one whose
-     * writer died (nothing holds its lock) and one whose writer is alive. */
-    char other_dead[600];
-    char other_dead_wal[600];
-    char other_live[600];
-    snprintf(other_dead, sizeof(other_dead), "%s/other.db.stage.cccccc", tmp);
-    snprintf(other_dead_wal, sizeof(other_dead_wal), "%s/other.db.stage.cccccc-wal", tmp);
-    snprintf(other_live, sizeof(other_live), "%s/other.db.stage.dddddd", tmp);
-    static const char other_live_bytes[] = "other-project-live-bytes";
-    ASSERT_EQ(th_write_file(other_dead, "other-project-dead-bytes"), 0);
-    ASSERT_EQ(th_write_file(other_dead_wal, "other-project-dead-wal"), 0);
-    ASSERT_EQ(th_write_file(other_live, other_live_bytes), 0);
-    int other_live_fd = cbm_pipeline_stage_lock_hold(other_live);
-    ASSERT_TRUE(other_live_fd >= 0);
+    /* Stages of a DIFFERENT project sharing the cache directory whose writers
+     * died, each with every sidecar a killed writer leaves (its .lock no longer
+     * held): the short in-process form, and worker stages of a six-digit and
+     * of a two-digit supervisor pid. */
+    enum { DEAD_STAGES = 3, DEAD_TAILS = 4, LIVE_STAGES = 2, BYSTANDERS = 3 };
+    static const char *const dead_stages[DEAD_STAGES] = {
+        "other.db.stage.cccccc",
+        "other.db.stage.123456-aB3dE9.Xy12Z3",
+        "other.db.stage.99-aB3dE9.Xy12Z3",
+    };
+    static const char *const dead_tails[DEAD_TAILS] = {"", "-wal", "-shm", ".lock"};
+    char dead[DEAD_STAGES][DEAD_TAILS][600];
+    for (int s = 0; s < DEAD_STAGES; s++) {
+        for (int t = 0; t < DEAD_TAILS; t++) {
+            snprintf(dead[s][t], sizeof(dead[s][t]), "%s/%s%s", tmp, dead_stages[s],
+                     dead_tails[t]);
+            ASSERT_EQ(th_write_file(dead[s][t], "other-project-dead-bytes"), 0);
+        }
+    }
+
+    /* Stages whose writers are alive (the test holds their locks), in both
+     * forms: the sweep must recognise them and still keep them. */
+    static const char *const live_stages[LIVE_STAGES] = {
+        "other.db.stage.dddddd",
+        "other.db.stage.234567-qWeRtY.LiVe01",
+    };
+    static const char live_bytes[] = "other-project-live-bytes";
+    char live[LIVE_STAGES][600];
+    char live_lock[LIVE_STAGES][600];
+    int live_fd[LIVE_STAGES];
+    for (int s = 0; s < LIVE_STAGES; s++) {
+        snprintf(live[s], sizeof(live[s]), "%s/%s", tmp, live_stages[s]);
+        snprintf(live_lock[s], sizeof(live_lock[s]), "%s.lock", live[s]);
+        ASSERT_EQ(th_write_file(live[s], live_bytes), 0);
+        live_fd[s] = cbm_pipeline_stage_lock_hold(live[s]);
+        ASSERT_TRUE(live_fd[s] >= 0);
+    }
+
+    /* Not stages: a stage-shaped name with an unknown tail, and the live
+     * database of a project whose base name ("min") is a prefix of ours. */
+    static const char *const bystanders[BYSTANDERS] = {
+        "other.db.stage.123456-aB3dE9.Xy12Z3.txt",
+        "min.db",
+        "min.db-wal",
+    };
+    static const char bystander_bytes[] = "not-a-stage-bytes";
+    char bystander[BYSTANDERS][600];
+    for (int b = 0; b < BYSTANDERS; b++) {
+        snprintf(bystander[b], sizeof(bystander[b]), "%s/%s", tmp, bystanders[b]);
+        ASSERT_EQ(th_write_file(bystander[b], bystander_bytes), 0);
+    }
 
     cbm_pipeline_incremental_test_reset_faults();
     cbm_pipeline_t *mine = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
     ASSERT_NOT_NULL(mine);
-    ASSERT_EQ(cbm_pipeline_run(mine), 0);
+    int run_rc = cbm_pipeline_run(mine);
     cbm_pipeline_free(mine);
 
-    bool dead_gone = !path_exists(other_dead);
-    bool dead_wal_gone = !path_exists(other_dead_wal);
-    bool live_kept = file_has_content(other_live, other_live_bytes);
-    cbm_pipeline_stage_lock_drop(other_live, other_live_fd);
+    int dead_left[DEAD_STAGES] = {0};
+    for (int s = 0; s < DEAD_STAGES; s++) {
+        for (int t = 0; t < DEAD_TAILS; t++) {
+            dead_left[s] += path_exists(dead[s][t]) ? 1 : 0;
+        }
+    }
+    bool live_kept[LIVE_STAGES];
+    for (int s = 0; s < LIVE_STAGES; s++) {
+        live_kept[s] = file_has_content(live[s], live_bytes) && path_exists(live_lock[s]);
+        cbm_pipeline_stage_lock_drop(live[s], live_fd[s]);
+    }
+    int bystanders_kept = 0;
+    for (int b = 0; b < BYSTANDERS; b++) {
+        bystanders_kept += file_has_content(bystander[b], bystander_bytes) ? 1 : 0;
+    }
+    cbm_pipeline_incremental_test_reset_faults();
+    th_rmtree(tmp);
 
-    ASSERT_TRUE(dead_gone);     /* reclaimed even though it belongs to "other" */
-    ASSERT_TRUE(dead_wal_gone); /* sidecars go with their stage */
-    ASSERT_TRUE(live_kept);     /* another project's LIVE stage is untouched */
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_EQ(dead_left[0], 0); /* short form, reclaimed though it belongs to "other" */
+    ASSERT_EQ(dead_left[1], 0); /* six-digit pid token: the form that used to stay */
+    ASSERT_EQ(dead_left[2], 0); /* two-digit pid token */
+    ASSERT_TRUE(live_kept[0]);  /* a LIVE stage is untouched, short form */
+    ASSERT_TRUE(live_kept[1]);  /* and token form */
+    ASSERT_EQ(bystanders_kept, BYSTANDERS);
     PASS();
 }
 
@@ -41765,6 +42032,232 @@ TEST(pipeline_cpp_header_class_with_out_of_line_methods_dispatches_as_one_type) 
     PASS();
 }
 
+/* A C++ base written with its namespace path and declared in another file
+ * (memory.h: `class Memory : public detail::Buffer`, Buffer in buffer.h)
+ * reaches the base's members: the shared C/C++ registry resolves the base from
+ * the derived class's namespace on every route that builds it -- the
+ * sequential and the parallel full build, and an incremental run whose
+ * registry comes from the stored surfaces of the files it did not parse. The
+ * Buffer of another namespace, with the same method, never answers. */
+typedef struct {
+    int run_rc;
+    int base_full;  /* fill -> app::detail::Buffer::push by lsp_base_dispatch */
+    int decoy_full; /* fill -> other::Buffer::push */
+    int route;      /* the incremental route of the run after the edit */
+    int base_incr;
+    int decoy_incr;
+} CppBaseObservation;
+
+static void cpp_base_observe(const char *db_path, const char *project, int *base, int *decoy) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return;
+    }
+    *base = count_calls_between_prop(s, project, "app.fill", "app.detail.Buffer.push",
+                                     "lsp_base_dispatch");
+    *decoy = count_calls_between(s, project, "app.fill", "other.Buffer.push");
+    cbm_store_close(s);
+}
+
+static CppBaseObservation run_cpp_base_case(bool parallel) {
+    CppBaseObservation o = {-1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppbase_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    write_temp_file(tmp, "src/buffer.h",
+                    "#pragma once\n"
+                    "namespace app {\n"
+                    "namespace detail {\n"
+                    "class Buffer {\n"
+                    "public:\n"
+                    "    void push(int v) { size_ += v; }\n"
+                    "private:\n"
+                    "    int size_ = 0;\n"
+                    "};\n"
+                    "}  // namespace detail\n"
+                    "}  // namespace app\n");
+    write_temp_file(tmp, "src/other_buffer.h",
+                    "#pragma once\n"
+                    "namespace other {\n"
+                    "class Buffer {\n"
+                    "public:\n"
+                    "    void push(int v) { last_ = v; }\n"
+                    "private:\n"
+                    "    int last_ = 0;\n"
+                    "};\n"
+                    "}  // namespace other\n");
+    write_temp_file(tmp, "src/memory.h",
+                    "#pragma once\n"
+                    "#include \"buffer.h\"\n"
+                    "namespace app {\n"
+                    "class Memory : public detail::Buffer {\n"
+                    "public:\n"
+                    "    void reserve(int n) { cap_ = n; }\n"
+                    "private:\n"
+                    "    int cap_ = 0;\n"
+                    "};\n"
+                    "}  // namespace app\n");
+    write_temp_file(tmp, "src/fill.cpp",
+                    "#include \"memory.h\"\n"
+                    "namespace app {\n"
+                    "void fill(Memory &m) { m.push(1); }\n"
+                    "}  // namespace app\n");
+    py_write_padding(tmp, "cbpad", parallel);
+    XlangEnvSave save = xlang_env_select(parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppbase.db", tmp);
+    char project[256] = "";
+    bool ok = true;
+    for (int run = 0; ok && run < 2; run++) {
+        if (run == 1) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/src/fill.cpp", tmp);
+            ok = th_append_file(path, "// edited\n") == 0;
+        }
+        cbm_pipeline_t *p = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+        o.run_rc = p ? cbm_pipeline_run(p) : -1;
+        ok = o.run_rc == 0;
+        if (ok && cbm_pipeline_project_name(p)) {
+            snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
+        }
+        if (run == 1) {
+            o.route = (int)cbm_pipeline_incremental_test_last_route();
+        }
+        cbm_pipeline_free(p);
+        if (ok && run == 0) {
+            cpp_base_observe(db_path, project, &o.base_full, &o.decoy_full);
+        } else if (ok) {
+            cpp_base_observe(db_path, project, &o.base_incr, &o.decoy_incr);
+        }
+    }
+    xlang_env_restore(&save);
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_cpp_base_case(CppBaseObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_EQ(o.base_full, 1);
+    ASSERT_EQ(o.decoy_full, 0);
+    ASSERT_TRUE(o.route == (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR ||
+                o.route == (int)CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
+    ASSERT_EQ(o.base_incr, 1);
+    ASSERT_EQ(o.decoy_incr, 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_call_through_qualified_base_in_another_file_seq) {
+    return check_cpp_base_case(run_cpp_base_case(false));
+}
+
+TEST(pipeline_cpp_call_through_qualified_base_in_another_file_par) {
+    return check_cpp_base_case(run_cpp_base_case(true));
+}
+
+/* Two namesakes, app::Base in lib/a and in lib/b: a full build resolves a
+ * base only to the one type the project has, so `Derived : Base` stays as
+ * written and d.ping() gets no edge through it. The edited file includes only
+ * lib/a's header, so its own view (the per-file registry of a small update)
+ * holds exactly one app::Base. The update must still give the project's
+ * answer: the same CALLS from go as the full build, never a link its view
+ * alone would make. */
+typedef struct {
+    int run_rc;
+    int route;
+    int full_base; /* go -> ping by lsp_base_dispatch, full build */
+    int incr_base; /* the same after the edit */
+    int full_a;    /* go -> lib/a's ping, any strategy */
+    int incr_a;
+    int full_b; /* go -> lib/b's ping, any strategy */
+    int incr_b;
+} CppNamesakeObservation;
+
+static void cpp_namesake_observe(const char *db_path, const char *project, int *base, int *a,
+                                 int *b) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    if (!s) {
+        return;
+    }
+    *base = count_calls_between_prop(s, project, "app.go", ".ping", "lsp_base_dispatch");
+    *a = count_calls_between(s, project, "app.go", "lib.a.base.app.Base.ping");
+    *b = count_calls_between(s, project, "app.go", "lib.b.base.app.Base.ping");
+    cbm_store_close(s);
+}
+
+static CppNamesakeObservation run_cpp_namesake_base_case(bool parallel) {
+    CppNamesakeObservation o = {-1, -1, -1, -1, -1, -1, -1, -1};
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnamesake_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return o;
+    }
+    write_temp_file(tmp, "lib/a/base.h",
+                    "#pragma once\nnamespace app {\nclass Base {\npublic:\n"
+                    "    int ping() { return 1; }\n};\n}  // namespace app\n");
+    write_temp_file(tmp, "lib/b/base.h",
+                    "#pragma once\nnamespace app {\nclass Base {\npublic:\n"
+                    "    int ping() { return 2; }\n};\n}  // namespace app\n");
+    write_temp_file(tmp, "src/derived.h",
+                    "#pragma once\n#include \"../lib/a/base.h\"\nnamespace app {\n"
+                    "class Derived : public Base {\npublic:\n"
+                    "    int own() { return 3; }\n};\n}  // namespace app\n");
+    write_temp_file(tmp, "src/use.cpp",
+                    "#include \"../lib/a/base.h\"\n#include \"derived.h\"\nnamespace app {\n"
+                    "int go(Derived &d) { return d.ping(); }\n}  // namespace app\n");
+    py_write_padding(tmp, "nspad", parallel);
+    XlangEnvSave save = xlang_env_select(parallel);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cppnamesake.db", tmp);
+    char project[256] = "";
+    bool ok = true;
+    for (int run = 0; ok && run < 2; run++) {
+        if (run == 1) {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/src/use.cpp", tmp);
+            ok = th_append_file(path, "// edited\n") == 0;
+        }
+        cbm_pipeline_t *p = ok ? cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL) : NULL;
+        o.run_rc = p ? cbm_pipeline_run(p) : -1;
+        ok = o.run_rc == 0;
+        if (ok && cbm_pipeline_project_name(p)) {
+            snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(p));
+        }
+        if (run == 1) {
+            o.route = (int)cbm_pipeline_incremental_test_last_route();
+        }
+        cbm_pipeline_free(p);
+        if (ok && run == 0) {
+            cpp_namesake_observe(db_path, project, &o.full_base, &o.full_a, &o.full_b);
+        } else if (ok) {
+            cpp_namesake_observe(db_path, project, &o.incr_base, &o.incr_a, &o.incr_b);
+        }
+    }
+    xlang_env_restore(&save);
+    th_rmtree(tmp);
+    return o;
+}
+
+static int check_cpp_namesake_base_case(CppNamesakeObservation o) {
+    ASSERT_EQ(o.run_rc, 0);
+    ASSERT_TRUE(o.route == (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR ||
+                o.route == (int)CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
+    ASSERT_EQ(o.full_base, 0); /* the project has two app::Base: no base */
+    ASSERT_EQ(o.incr_base, o.full_base);
+    ASSERT_EQ(o.incr_a, o.full_a);
+    ASSERT_EQ(o.incr_b, o.full_b);
+    PASS();
+}
+
+TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_seq) {
+    return check_cpp_namesake_base_case(run_cpp_namesake_base_case(false));
+}
+
+TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_par) {
+    return check_cpp_namesake_base_case(run_cpp_namesake_base_case(true));
+}
+
 TEST(registry_find_by_name) {
     cbm_registry_t *reg = cbm_registry_new();
     cbm_registry_add(reg, "Foo", "proj.pkg.Foo", "Function", false);
@@ -43174,6 +43667,591 @@ TEST(incremental_fastapi_depends_dependency_moved_endpoint_unchanged) {
         {"app/database.py", "def get_session():\n    yield None\n"},
         {"app/deps.py", "def other():\n    return 1\n\n\ndef get_db():\n    yield None\n"}};
     ASSERT_EQ(fdi_run("dependency moved", edits, 2, CBM_INCREMENTAL_ROUTE_FORCED_FULL, -1), 0);
+    PASS();
+}
+
+/* gRPC and SvelteKit Routes across an edit: the post-resolve step's routes
+ * slot. A full build makes a Route + HANDLES for each rpc of a .proto service
+ * and for each handler a SvelteKit server file exports. The incremental repair
+ * purges the re-parsed files' rows, so it must make them again for those
+ * files, and only for those. Each case indexes a small project, applies one
+ * edit or deletion, indexes again, and compares the HANDLES, HTTP_CALLS,
+ * ASYNC_CALLS, DATA_FLOWS, CALLS, DEFINES and DEFINES_METHOD edges and every
+ * Route node with a fresh full index of the edited tree. Same repository path
+ * and project name both times, so every QN matches. */
+static const char RTI_API_TS[] = "export async function loadItems() {\n"
+                                 "  const response = await fetch(\"/api/items\");\n"
+                                 "  return response.json();\n"
+                                 "}\n";
+static const char RTI_OTHER_TS[] = "export function other() {\n  return 1;\n}\n";
+static const char RTI_SERVER_TS[] = "export async function GET() {\n"
+                                    "  return new Response(\"[]\");\n"
+                                    "}\n";
+static const char RTI_ITEMS_PROTO[] = "syntax = \"proto3\";\n\npackage items;\n\n"
+                                      "message ListRequest {}\n\n"
+                                      "message ListReply {\n  repeated string names = 1;\n}\n\n"
+                                      "service Items {\n"
+                                      "  rpc List (ListRequest) returns (ListReply);\n"
+                                      "}\n";
+static const char RTI_OTHER_PROTO[] = "syntax = \"proto3\";\n\npackage other;\n\n"
+                                      "message Note {\n  string text = 1;\n}\n";
+static const char RTI_SERVER_REL[] = "src/routes/api/items/+server.ts";
+static const char RTI_ITEMS_PROTO_REL[] = "proto/items.proto";
+static const char RTI_SVELTE_GET[] = "__route__GET__/api/items";
+static const char RTI_GRPC_LIST[] = "__grpc__Items/List";
+
+static void rti_write_project(const char *repo, int fillers) {
+    write_temp_file(repo, "package.json",
+                    "{\"name\":\"kit-case\",\"private\":true,\"type\":\"module\","
+                    "\"devDependencies\":{\"@sveltejs/kit\":\"^2.0.0\"}}\n");
+    write_temp_file(repo, "src/lib/api.ts", RTI_API_TS);
+    write_temp_file(repo, "src/lib/other.ts", RTI_OTHER_TS);
+    write_temp_file(repo, RTI_SERVER_REL, RTI_SERVER_TS);
+    write_temp_file(repo, RTI_ITEMS_PROTO_REL, RTI_ITEMS_PROTO);
+    write_temp_file(repo, "proto/other.proto", RTI_OTHER_PROTO);
+    for (int i = 0; i < fillers; i++) {
+        char rel[64];
+        char body[96];
+        snprintf(rel, sizeof(rel), "src/lib/filler%d.ts", i);
+        snprintf(body, sizeof(body), "export function filler%d() {\n  return %d;\n}\n", i, i);
+        write_temp_file(repo, rel, body);
+    }
+}
+
+/* Every edge of the compared types (HANDLES with its properties, the others
+ * with their strategy) and every Route node, one sorted line each. */
+static char *rti_signature(const char *db, const char *project) {
+    cbm_store_t *s = cbm_store_open_path(db);
+    if (!s) {
+        return NULL;
+    }
+    static const char *const types[] = {"HANDLES", "HTTP_CALLS", "ASYNC_CALLS",   "DATA_FLOWS",
+                                        "CALLS",   "DEFINES",    "DEFINES_METHOD"};
+    enum { RTI_TYPES = (int)(sizeof(types) / sizeof(types[0])) };
+    char **lines = NULL;
+    int n = 0;
+    size_t total = 1;
+    bool ok = true;
+    for (int t = 0; t < RTI_TYPES && ok; t++) {
+        cbm_edge_t *edges = NULL;
+        int ec = 0;
+        ok = cbm_store_find_edges_by_type(s, project, types[t], &edges, &ec) == CBM_STORE_OK;
+        char **grown = ok ? (char **)realloc(lines, (size_t)(n + ec + 1) * sizeof(char *)) : NULL;
+        ok = ok && grown;
+        lines = grown ? grown : lines;
+        for (int i = 0; ok && i < ec; i++) {
+            cbm_node_t src = {0};
+            cbm_node_t tgt = {0};
+            cbm_store_find_node_by_id(s, edges[i].source_id, &src);
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt);
+            const char *props = edges[i].properties_json ? edges[i].properties_json : "";
+            const char *shown = props;
+            int shown_len = (int)strlen(props);
+            if (t > 0) { /* only HANDLES keeps its whole properties */
+                const char *st = strstr(props, "\"strategy\":\"");
+                shown = "";
+                shown_len = 0;
+                if (st) {
+                    shown = st + strlen("\"strategy\":\"");
+                    const char *q = strchr(shown, '"');
+                    shown_len = q ? (int)(q - shown) : 0;
+                }
+            }
+            char line[1024];
+            snprintf(line, sizeof(line), "%s %s -> %s %.*s", types[t],
+                     src.qualified_name ? src.qualified_name : "?",
+                     tgt.qualified_name ? tgt.qualified_name : "?", shown_len, shown);
+            lines[n] = strdup(line);
+            ok = lines[n] != NULL;
+            total += ok ? strlen(line) + 1 : 0;
+            n += ok;
+            cbm_node_free_fields(&src);
+            cbm_node_free_fields(&tgt);
+        }
+        if (edges) {
+            cbm_store_free_edges(edges, ec);
+        }
+    }
+    cbm_node_t *routes = NULL;
+    int rc_count = 0;
+    if (ok &&
+        cbm_store_find_nodes_by_label(s, project, "Route", &routes, &rc_count) == CBM_STORE_OK) {
+        char **grown = (char **)realloc(lines, (size_t)(n + rc_count + 1) * sizeof(char *));
+        ok = grown != NULL;
+        lines = grown ? grown : lines;
+        for (int i = 0; ok && i < rc_count; i++) {
+            char line[1024];
+            snprintf(line, sizeof(line), "Route %s file=%s lines=%d-%d",
+                     routes[i].qualified_name ? routes[i].qualified_name : "?",
+                     routes[i].file_path ? routes[i].file_path : "", routes[i].start_line,
+                     routes[i].end_line);
+            lines[n] = strdup(line);
+            ok = lines[n] != NULL;
+            total += ok ? strlen(line) + 1 : 0;
+            n += ok;
+        }
+        cbm_store_free_nodes(routes, rc_count);
+    } else {
+        ok = false;
+    }
+    cbm_store_close(s);
+    char *out = ok ? (char *)malloc(total) : NULL;
+    if (out) {
+        qsort(lines, (size_t)n, sizeof(char *), pyb_cmp_line);
+        size_t at = 0;
+        for (int i = 0; i < n; i++) {
+            size_t l = strlen(lines[i]);
+            memcpy(out + at, lines[i], l);
+            out[at + l] = '\n';
+            at += l + 1;
+        }
+        out[at] = '\0';
+    }
+    for (int i = 0; i < n; i++) {
+        free(lines[i]);
+    }
+    free(lines);
+    return out;
+}
+
+/* Whether `sig` holds the Route `qn` and a HANDLES edge onto it. */
+static bool rti_has_route(const char *sig, const char *qn) {
+    char route_line[256];
+    char handles_tail[256];
+    snprintf(route_line, sizeof(route_line), "Route %s file=", qn);
+    snprintf(handles_tail, sizeof(handles_tail), " -> %s ", qn);
+    bool route = false;
+    bool handles = false;
+    for (const char *line = sig; line && *line;) {
+        const char *end = strchr(line, '\n');
+        size_t len = end ? (size_t)(end - line) : strlen(line);
+        char buf[1024];
+        snprintf(buf, sizeof(buf), "%.*s", (int)len, line);
+        route = route || strncmp(buf, route_line, strlen(route_line)) == 0;
+        handles = handles || (strncmp(buf, "HANDLES ", 8) == 0 && strstr(buf, handles_tail));
+        line = end ? end + 1 : NULL;
+    }
+    return route && handles;
+}
+
+typedef struct {
+    const char *rel;
+    const char *content; /* NULL: delete the file */
+} rti_edit_t;
+
+enum { RTI_ANY_ROUTE = -1 };
+
+/* HANDLES rows in a signature (one line per row). */
+static int rti_count_handles(const char *sig) {
+    int n = 0;
+    for (const char *line = sig; line && *line;) {
+        n += strncmp(line, "HANDLES ", 8) == 0;
+        const char *end = strchr(line, '\n');
+        line = end ? end + 1 : NULL;
+    }
+    return n;
+}
+
+/* Write each file, or delete it when its content is NULL. */
+static void rti_apply(const char *repo, const rti_edit_t *edits, int n) {
+    for (int i = 0; i < n; i++) {
+        if (edits[i].content) {
+            write_temp_file(repo, edits[i].rel, edits[i].content);
+        } else {
+            char path[1024];
+            snprintf(path, sizeof(path), "%s/%s", repo, edits[i].rel);
+            (void)cbm_unlink(path);
+        }
+    }
+}
+
+/* One case: the project (plus `extra` files) is indexed, `edits` applied and
+ * indexed again, on the legacy partial route when `legacy`. */
+typedef struct {
+    const char *name;
+    const rti_edit_t *extra;
+    int n_extra;
+    const rti_edit_t *edits;
+    int n_edits;
+    int want_route; /* RTI_ANY_ROUTE: either */
+    const char *base_qn;
+    const char *after_qn;
+    bool after_present;
+    bool legacy;
+} rti_case_t;
+
+/* 0 when the base index holds `base_qn`'s Route, the second index took
+ * `want_route`, holds as many HANDLES rows as the fresh full index of the
+ * edited tree and equals it (every compared edge, every Route with its file
+ * and lines), and holds `after_qn`'s Route exactly when `after_present`.
+ * *handles_out, when given, gets the second index's HANDLES row count. Any
+ * other value names the first check that failed. */
+static int rti_run_case(const rti_case_t *c, int *handles_out) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rtinc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        return 1;
+    }
+    char repo[512];
+    char inc_db[512];
+    char full_db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
+    rti_write_project(repo, 0);
+    rti_apply(repo, c->extra, c->n_extra);
+
+    int rc_base = fdi_index(repo, inc_db);
+    char *base_sig = rc_base == 0 ? rti_signature(inc_db, "fdinc") : NULL;
+    rti_apply(repo, c->edits, c->n_edits);
+    cbm_pipeline_incremental_test_reset_faults(); /* no route left from an earlier run */
+    if (c->legacy) {
+        cbm_pipeline_incremental_test_force_legacy_partial_once();
+    }
+    int rc_repair = fdi_index(repo, inc_db);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    char *repair_sig = rc_repair == 0 ? rti_signature(inc_db, "fdinc") : NULL;
+    int rc_full = fdi_index(repo, full_db);
+    char *full_sig = rc_full == 0 ? rti_signature(full_db, "fdinc") : NULL;
+    int repair_handles = rti_count_handles(repair_sig);
+    int full_handles = rti_count_handles(full_sig);
+    if (handles_out) {
+        *handles_out = repair_handles;
+    }
+
+    int verdict = 0;
+    if (!base_sig || !repair_sig || !full_sig) {
+        verdict = 2;
+    } else if (!rti_has_route(base_sig, c->base_qn)) {
+        verdict = 3; /* the base index must hold the Route, or nothing is tested */
+    } else if (c->want_route != RTI_ANY_ROUTE && (int)route != c->want_route) {
+        verdict = 4;
+    } else if (repair_handles != full_handles) {
+        verdict = 8;
+    } else if (strcmp(repair_sig, full_sig) != 0) {
+        verdict = 5;
+    } else if (rti_has_route(repair_sig, c->after_qn) != c->after_present) {
+        verdict = 6;
+    }
+    if (verdict != 0) {
+        printf("  %s: verdict %d (route %d, HANDLES %d vs %d)\n  repair:\n%s  full:\n%s", c->name,
+               verdict, (int)route, repair_handles, full_handles,
+               repair_sig ? repair_sig : "(none)\n", full_sig ? full_sig : "(none)\n");
+    }
+    free(base_sig);
+    free(repair_sig);
+    free(full_sig);
+    th_rmtree(tmp);
+    return verdict;
+}
+
+static int rti_run(const char *name, const rti_edit_t *edits, int n_edits, int want_route,
+                   const char *base_qn, const char *after_qn, bool after_present) {
+    const rti_case_t c = {.name = name,
+                          .edits = edits,
+                          .n_edits = n_edits,
+                          .want_route = want_route,
+                          .base_qn = base_qn,
+                          .after_qn = after_qn,
+                          .after_present = after_present};
+    return rti_run_case(&c, NULL);
+}
+
+/* The same case on the legacy partial route, which runs the routes slot in
+ * its post passes too. */
+static int rti_run_legacy(const char *name, const rti_edit_t *edits, int n_edits, const char *qn) {
+    const rti_case_t c = {.name = name,
+                          .edits = edits,
+                          .n_edits = n_edits,
+                          .want_route = CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL,
+                          .base_qn = qn,
+                          .after_qn = qn,
+                          .after_present = true,
+                          .legacy = true};
+    return rti_run_case(&c, NULL);
+}
+
+/* Both full builds run the routes slot: the sequential one (few files) and
+ * the parallel one (past MIN_FILES_FOR_PARALLEL with fillers, 4 workers). */
+static int rti_full_build(bool parallel) {
+    XlangEnvSave env = xlang_env_select(parallel);
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rtfull_XXXXXX");
+    int verdict = 0;
+    if (!cbm_mkdtemp(tmp)) {
+        verdict = 1;
+    } else {
+        char repo[512];
+        char db[512];
+        snprintf(repo, sizeof(repo), "%s/repo", tmp);
+        snprintf(db, sizeof(db), "%s/full.db", tmp);
+        rti_write_project(repo, parallel ? 60 : 0);
+        char *sig = fdi_index(repo, db) == 0 ? rti_signature(db, "fdinc") : NULL;
+        if (!sig) {
+            verdict = 2;
+        } else if (!rti_has_route(sig, RTI_SVELTE_GET)) {
+            verdict = 3;
+        } else if (!rti_has_route(sig, RTI_GRPC_LIST)) {
+            verdict = 4;
+        }
+        if (verdict != 0) {
+            printf("  full build (%s): verdict %d\n%s", parallel ? "parallel" : "sequential",
+                   verdict, sig ? sig : "(none)\n");
+        }
+        free(sig);
+        th_rmtree(tmp);
+    }
+    xlang_env_restore(&env);
+    return verdict;
+}
+
+TEST(incremental_routes_full_build_sequential) {
+    ASSERT_EQ(rti_full_build(false), 0);
+    PASS();
+}
+
+TEST(incremental_routes_full_build_parallel) {
+    ASSERT_EQ(rti_full_build(true), 0);
+    PASS();
+}
+
+/* An edit of a file that is neither: both Routes stay, nothing doubles. */
+TEST(incremental_routes_unrelated_ts_edit) {
+    const rti_edit_t edits[] = {
+        {"src/lib/other.ts", "export function other() {\n  return 2;\n}\n"}};
+    ASSERT_EQ(rti_run("unrelated ts edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      RTI_SVELTE_GET, RTI_SVELTE_GET, true),
+              0);
+    PASS();
+}
+
+TEST(incremental_routes_unrelated_proto_edit) {
+    const rti_edit_t edits[] = {
+        {"proto/other.proto",
+         "syntax = \"proto3\";\n\npackage other;\n\n// A note.\nmessage Note {\n"
+         "  string text = 1;\n}\n"}};
+    ASSERT_EQ(rti_run("unrelated proto edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      RTI_GRPC_LIST, RTI_GRPC_LIST, true),
+              0);
+    PASS();
+}
+
+/* The route file itself is edited (a handler body): the repair re-parses it
+ * and must make its Route and HANDLES again. */
+TEST(incremental_routes_sveltekit_route_body_edit) {
+    const rti_edit_t edits[] = {{RTI_SERVER_REL, "export async function GET() {\n"
+                                                 "  const body = \"[]\";\n"
+                                                 "  return new Response(body);\n"
+                                                 "}\n"}};
+    ASSERT_EQ(rti_run("sveltekit route body edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      RTI_SVELTE_GET, RTI_SVELTE_GET, true),
+              0);
+    PASS();
+}
+
+TEST(incremental_routes_grpc_proto_comment_edit) {
+    const rti_edit_t edits[] = {{RTI_ITEMS_PROTO_REL,
+                                 "syntax = \"proto3\";\n\npackage items;\n\n"
+                                 "message ListRequest {}\n\n"
+                                 "// The names of every item.\n"
+                                 "message ListReply {\n  repeated string names = 1;\n}\n\n"
+                                 "service Items {\n"
+                                 "  rpc List (ListRequest) returns (ListReply);\n"
+                                 "}\n"}};
+    ASSERT_EQ(rti_run("grpc proto comment edit", edits, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                      RTI_GRPC_LIST, RTI_GRPC_LIST, true),
+              0);
+    PASS();
+}
+
+/* The same two edits on the legacy partial route, whose post passes run the
+ * routes slot as well. */
+TEST(incremental_routes_sveltekit_route_body_edit_legacy) {
+    const rti_edit_t edits[] = {{RTI_SERVER_REL, "export async function GET() {\n"
+                                                 "  const body = \"[]\";\n"
+                                                 "  return new Response(body);\n"
+                                                 "}\n"}};
+    ASSERT_EQ(rti_run_legacy("sveltekit route body edit (legacy)", edits, 1, RTI_SVELTE_GET), 0);
+    PASS();
+}
+
+TEST(incremental_routes_grpc_proto_comment_edit_legacy) {
+    const rti_edit_t edits[] = {{RTI_ITEMS_PROTO_REL,
+                                 "syntax = \"proto3\";\n\npackage items;\n\n"
+                                 "message ListRequest {}\n\n"
+                                 "// The names of every item.\n"
+                                 "message ListReply {\n  repeated string names = 1;\n}\n\n"
+                                 "service Items {\n"
+                                 "  rpc List (ListRequest) returns (ListReply);\n"
+                                 "}\n"}};
+    ASSERT_EQ(rti_run_legacy("grpc proto comment edit (legacy)", edits, 1, RTI_GRPC_LIST), 0);
+    PASS();
+}
+
+/* One service and rpc name in two .proto files of different packages share
+ * one Route (its name has no package): a full build keeps it in the file
+ * with the smaller path (graph_buffer.c's canonical pick), with a HANDLES
+ * from each rpc. An edit of either file alone must leave that Route, its
+ * file and lines and both HANDLES as a fresh full build has them: an edit of
+ * the owner purges and re-makes the Route (the other rpc's HANDLES comes back
+ * by name with the inbound edges), an edit of the other file re-makes only
+ * its HANDLES onto the Route on disk. */
+#define RTI_CATALOG_BODY                                 \
+    "message FindRequest {}\n\nmessage FindReply {}\n\n" \
+    "service Catalog {\n"                                \
+    "  rpc Find (FindRequest) returns (FindReply);\n"    \
+    "}\n"
+static const char RTI_CATALOG_V1[] =
+    "syntax = \"proto3\";\n\npackage catalog.v1;\n\n" RTI_CATALOG_BODY;
+static const char RTI_CATALOG_V2[] =
+    "syntax = \"proto3\";\n\npackage catalog.v2;\n\n" RTI_CATALOG_BODY;
+/* A comment above the messages: the rpc and the service move down a line. */
+static const char RTI_CATALOG_V1_EDITED[] = "syntax = \"proto3\";\n\npackage catalog.v1;\n\n"
+                                            "// What a search asks for.\n" RTI_CATALOG_BODY;
+static const char RTI_CATALOG_V2_EDITED[] = "syntax = \"proto3\";\n\npackage catalog.v2;\n\n"
+                                            "// What a search asks for.\n" RTI_CATALOG_BODY;
+static const char RTI_GRPC_FIND[] = "__grpc__Catalog/Find";
+
+static int rti_run_catalog_edit(const char *name, const char *rel, const char *edited) {
+    const rti_edit_t extra[] = {{"proto/v1/catalog.proto", RTI_CATALOG_V1},
+                                {"proto/v2/catalog.proto", RTI_CATALOG_V2}};
+    const rti_edit_t edits[] = {{rel, edited}};
+    const rti_case_t c = {.name = name,
+                          .extra = extra,
+                          .n_extra = 2,
+                          .edits = edits,
+                          .n_edits = 1,
+                          .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                          .base_qn = RTI_GRPC_FIND,
+                          .after_qn = RTI_GRPC_FIND,
+                          .after_present = true};
+    int handles = -1;
+    int verdict = rti_run_case(&c, &handles);
+    /* GET /api/items, Items/List, and Catalog/Find from each of the two */
+    return verdict != 0 ? verdict : handles == 4 ? 0 : 9;
+}
+
+TEST(incremental_routes_shared_grpc_route_owner_edit) {
+    ASSERT_EQ(rti_run_catalog_edit("shared grpc route, owner edit", "proto/v1/catalog.proto",
+                                   RTI_CATALOG_V1_EDITED),
+              0);
+    PASS();
+}
+
+TEST(incremental_routes_shared_grpc_route_other_edit) {
+    ASSERT_EQ(rti_run_catalog_edit("shared grpc route, other edit", "proto/v2/catalog.proto",
+                                   RTI_CATALOG_V2_EDITED),
+              0);
+    PASS();
+}
+
+/* The edit adds a handler / an rpc: its new Route appears, the old one stays.
+ * Both take a full rebuild today (the planner declines an added definition
+ * name), so they guard that route only. */
+TEST(incremental_routes_sveltekit_handler_added) {
+    const rti_edit_t edits[] = {{RTI_SERVER_REL, "export async function GET() {\n"
+                                                 "  return new Response(\"[]\");\n"
+                                                 "}\n\n"
+                                                 "export async function POST() {\n"
+                                                 "  return new Response(\"{}\");\n"
+                                                 "}\n"}};
+    ASSERT_EQ(rti_run("sveltekit handler added", edits, 1, RTI_ANY_ROUTE, RTI_SVELTE_GET,
+                      "__route__POST__/api/items", true),
+              0);
+    PASS();
+}
+
+TEST(incremental_routes_grpc_rpc_added) {
+    const rti_edit_t edits[] = {{RTI_ITEMS_PROTO_REL,
+                                 "syntax = \"proto3\";\n\npackage items;\n\n"
+                                 "message ListRequest {}\n\n"
+                                 "message ListReply {\n  repeated string names = 1;\n}\n\n"
+                                 "service Items {\n"
+                                 "  rpc List (ListRequest) returns (ListReply);\n"
+                                 "  rpc Count (ListRequest) returns (ListReply);\n"
+                                 "}\n"}};
+    ASSERT_EQ(rti_run("grpc rpc added", edits, 1, RTI_ANY_ROUTE, RTI_GRPC_LIST,
+                      "__grpc__Items/Count", true),
+              0);
+    PASS();
+}
+
+/* The route file is deleted: no Route and no HANDLES remain, as in a fresh
+ * full index (the file-less SvelteKit Route is dropped once edgeless). Like
+ * every deletion test below it takes a full rebuild today (the planner
+ * declines these deletions), so it guards that route only. */
+TEST(incremental_routes_sveltekit_route_deleted) {
+    const rti_edit_t edits[] = {{RTI_SERVER_REL, NULL}};
+    ASSERT_EQ(rti_run("sveltekit route deleted", edits, 1, RTI_ANY_ROUTE, RTI_SVELTE_GET,
+                      RTI_SVELTE_GET, false),
+              0);
+    PASS();
+}
+
+/* An update that only deletes a file nothing refers to: both Routes stay,
+ * with exactly the two HANDLES rows a fresh full index has. A repair of such
+ * an update would re-parse no file, and its routes slot would get no list
+ * (NULL, 0), which must mean "nothing", never "every file"; that contract is
+ * pinned by incremental_routes_slot_without_files_makes_no_route. The planner
+ * declines every such deletion today (a TypeScript or JavaScript file takes
+ * its doc-link scope along; a .proto changes a semantic input), so this case
+ * takes a full rebuild. */
+TEST(incremental_routes_unrelated_file_deleted_only) {
+    const rti_edit_t edits[] = {{"proto/other.proto", NULL}};
+    const rti_case_t c = {.name = "unrelated file deleted only",
+                          .edits = edits,
+                          .n_edits = 1,
+                          .want_route = RTI_ANY_ROUTE,
+                          .base_qn = RTI_GRPC_LIST,
+                          .after_qn = RTI_GRPC_LIST,
+                          .after_present = true};
+    int handles = -1;
+    ASSERT_EQ(rti_run_case(&c, &handles), 0);
+    ASSERT_EQ(handles, 2); /* GET /api/items and Items/List, once each */
+    PASS();
+}
+
+static int rti_route_count(const cbm_gbuf_t *gb) {
+    const cbm_gbuf_node_t **routes = NULL;
+    int count = 0;
+    return cbm_gbuf_find_by_label(gb, "Route", &routes, &count) == 0 ? count : -1;
+}
+
+/* The routes slot's own contract, apart from the planner: no file list and an
+ * empty one make no Route, though the buffer holds a .proto service whose rpc
+ * becomes a Route as soon as its file is listed. */
+TEST(incremental_routes_slot_without_files_makes_no_route) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("rts", "/tmp/rts");
+    ASSERT_NOT_NULL(gb);
+    cbm_gbuf_upsert_node(gb, "Class", "Items", "rts.proto.items.Items", RTI_ITEMS_PROTO_REL, 9, 11,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "List", "rts.proto.items.Items.List", RTI_ITEMS_PROTO_REL,
+                         10, 10, "{}");
+    cbm_file_info_t files[1] = {{.rel_path = (char *)RTI_ITEMS_PROTO_REL}};
+    int rc_null = cbm_pipeline_post_resolve_routes(gb, NULL, 0);
+    int after_null = rti_route_count(gb);
+    int rc_empty = cbm_pipeline_post_resolve_routes(gb, files, 0);
+    int after_empty = rti_route_count(gb);
+    int rc_listed = cbm_pipeline_post_resolve_routes(gb, files, 1);
+    int after_listed = rti_route_count(gb);
+    cbm_gbuf_free(gb);
+    ASSERT_EQ(rc_null, 0);
+    ASSERT_EQ(after_null, 0);
+    ASSERT_EQ(rc_empty, 0);
+    ASSERT_EQ(after_empty, 0);
+    ASSERT_EQ(rc_listed, 0);
+    ASSERT_EQ(after_listed, 1); /* __grpc__Items/List: the buffer is enough */
+    PASS();
+}
+
+/* The .proto with the service is deleted: its Route and HANDLES go. A full
+ * rebuild today (the planner declines a .proto deletion), so it guards that
+ * route only. */
+TEST(incremental_routes_grpc_proto_deleted) {
+    const rti_edit_t edits[] = {{RTI_ITEMS_PROTO_REL, NULL}};
+    ASSERT_EQ(
+        rti_run("grpc proto deleted", edits, 1, RTI_ANY_ROUTE, RTI_GRPC_LIST, RTI_GRPC_LIST, false),
+        0);
     PASS();
 }
 
@@ -50619,6 +51697,9 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cancel_null);
     RUN_TEST(pipeline_run_null);
     RUN_TEST(pipeline_discovery_limit_returns_exact_violation_without_publishing);
+    RUN_TEST(pipeline_disabled_storage_policy_performs_no_probes);
+    RUN_TEST(pipeline_storage_probe_failure_preserves_old_db_and_cleans_stage);
+    RUN_TEST(pipeline_full_and_incremental_storage_limits_report_identical_failure);
     RUN_TEST(pipeline_late_source_limit_preserves_previous_generation);
     /* Extraction back-pressure */
     RUN_TEST(pipeline_cross_registry_ignores_unrelated_allocation_size);
@@ -51251,6 +52332,22 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_fastapi_depends_dependency_signature_change);
     RUN_TEST(incremental_fastapi_depends_dependency_renamed_endpoint_unchanged);
     RUN_TEST(incremental_fastapi_depends_dependency_moved_endpoint_unchanged);
+    RUN_TEST(incremental_routes_full_build_sequential);
+    RUN_TEST(incremental_routes_full_build_parallel);
+    RUN_TEST(incremental_routes_unrelated_ts_edit);
+    RUN_TEST(incremental_routes_unrelated_proto_edit);
+    RUN_TEST(incremental_routes_sveltekit_route_body_edit);
+    RUN_TEST(incremental_routes_grpc_proto_comment_edit);
+    RUN_TEST(incremental_routes_sveltekit_route_body_edit_legacy);
+    RUN_TEST(incremental_routes_grpc_proto_comment_edit_legacy);
+    RUN_TEST(incremental_routes_shared_grpc_route_owner_edit);
+    RUN_TEST(incremental_routes_shared_grpc_route_other_edit);
+    RUN_TEST(incremental_routes_sveltekit_handler_added);
+    RUN_TEST(incremental_routes_grpc_rpc_added);
+    RUN_TEST(incremental_routes_sveltekit_route_deleted);
+    RUN_TEST(incremental_routes_unrelated_file_deleted_only);
+    RUN_TEST(incremental_routes_slot_without_files_makes_no_route);
+    RUN_TEST(incremental_routes_grpc_proto_deleted);
     /* Incremental */
     RUN_TEST(incremental_full_then_noop);
     RUN_TEST(incremental_detects_changed_file);
@@ -51374,6 +52471,10 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_cpp_call_through_optional_pointer_reaches_the_out_of_line_method);
     RUN_TEST(pipeline_cpp_signature_type_resolves_to_the_class_of_its_own_module);
     RUN_TEST(pipeline_cpp_header_class_with_out_of_line_methods_dispatches_as_one_type);
+    RUN_TEST(pipeline_cpp_call_through_qualified_base_in_another_file_seq);
+    RUN_TEST(pipeline_cpp_call_through_qualified_base_in_another_file_par);
+    RUN_TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_seq);
+    RUN_TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_par);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the

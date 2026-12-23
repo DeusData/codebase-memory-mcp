@@ -3993,6 +3993,221 @@ TEST(tool_trace_totals_respect_test_filter_tests_root_subtree_issue1294) {
     PASS();
 }
 
+TEST(tool_trace_test_classification_issue1593) {
+    static const struct {
+        const char *path;
+        const char *properties;
+        bool is_test;
+    } cases[] = {
+        {"e2e/module.spec.ts", NULL, true},
+        {"e2e/function.spec.ts", NULL, true},
+        {"e2e/method.spec.ts", NULL, true},
+        {"src/core.test.ts", NULL, true},
+        {"tests/root.ts", NULL, true},
+        {"test/root.ts", NULL, true},
+        {"spec/root.ts", NULL, true},
+        {"__tests__/root.ts", NULL, true},
+        {"app/tests/nested.ts", NULL, true},
+        {"app/test/nested.ts", NULL, true},
+        {"app/spec/nested.ts", NULL, true},
+        {"app/__tests__/nested.ts", NULL, true},
+        {"src/test_core.py", NULL, true},
+        {"src/FooTest.java", NULL, true},
+        {"lib/user_spec.rb", NULL, true},
+        {"src/main.ts", NULL, false},
+        {"src/testimonials.ts", NULL, false},
+        {"src/test_helpers/main.ts", NULL, false},
+        {"src/contest.ts", NULL, false},
+        {"src/inline.rs", "{\"is_test\":true}", true},
+        {"src/inline.rs", "{ \"is_test\" : true }", true},
+        {NULL, "{\"is_test\":true}", true},
+        {"src/main.ts", "{\"is_test\":false}", false},
+        {"e2e/legacy.spec.ts", "{\"is_test\":false}", true},
+        {"src/main.ts", "{\"is_test\":\"true\"}", false},
+        {"src/main.ts", "{\"is_test\":1}", false},
+        {"src/main.ts", "{\"nested\":{\"is_test\":true}}", false},
+        {"src/main.ts", "null", false},
+        {"src/main.ts", "{broken", false},
+        {"e2e/broken.spec.ts", "{broken", true},
+        {NULL, NULL, false},
+        {"", "", false},
+    };
+    static const char *const labels[] = {"Module", "Function", "Method"};
+    static const char *const directions[] = {"outbound", "inbound", "both"};
+    static const char *const formats[] = {"json", "tree"};
+    static const struct {
+        const char *args;
+        bool risk;
+    } views[] = {{"", false},
+                 {",\"risk_labels\":true", true},
+                 {",\"mode\":\"data_flow\"", false},
+                 {",\"mode\":\"data_flow\",\"risk_labels\":true,\"include_evidence\":true", true}};
+    const size_t count = sizeof(cases) / sizeof(cases[0]);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    const char *project = "trace-test-kinds";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/trace-test-kinds"), CBM_STORE_OK);
+    cbm_node_t hub = {.project = project,
+                      .label = "Function",
+                      .name = "hub",
+                      .qualified_name = "trace-test-kinds.hub",
+                      .file_path = "src/hub.ts"};
+    int64_t hub_id = cbm_store_upsert_node(store, &hub);
+    ASSERT_GT(hub_id, 0);
+    size_t production_count = 0;
+    for (size_t i = 0; i < count; i++) {
+        char name[32], qn[64];
+        snprintf(name, sizeof(name), "case_%02zu", i);
+        snprintf(qn, sizeof(qn), "%s.%s", project, name);
+        cbm_node_t node = {.project = project,
+                           .label = labels[i % 3],
+                           .name = name,
+                           .qualified_name = qn,
+                           .file_path = cases[i].path,
+                           .properties_json = cases[i].properties};
+        int64_t id = cbm_store_upsert_node(store, &node);
+        ASSERT_GT(id, 0);
+        for (int inbound = 0; inbound < 2; inbound++) {
+            cbm_edge_t edge = {.project = project,
+                               .source_id = inbound ? id : hub_id,
+                               .target_id = inbound ? hub_id : id,
+                               .type = "CALLS",
+                               .properties_json =
+                                   "{\"strategy\":\"unique_name\",\"confidence\":0.75,"
+                                   "\"args\":[{\"i\":0,\"e\":\"value\"}]}"};
+            ASSERT_GT(cbm_store_insert_edge(store, &edge), 0);
+        }
+        production_count += !cases[i].is_test;
+    }
+
+    bool ok = true;
+    for (size_t d = 0; d < 3; d++) {
+        for (size_t f = 0; f < 2; f++) {
+            for (size_t v = 0; v < sizeof(views) / sizeof(views[0]); v++) {
+                for (int include_tests = 0; include_tests < 2; include_tests++) {
+                    char args[512];
+                    snprintf(args, sizeof(args),
+                             "{\"project\":\"%s\",\"function_name\":\"hub\",\"direction\":\"%s\","
+                             "\"depth\":1,\"limit\":100,\"max_output_tokens\":16000,"
+                             "\"format\":\"%s\",\"include_tests\":%s%s}",
+                             project, directions[d], formats[f], include_tests ? "true" : "false",
+                             views[v].args);
+                    char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+                    char *inner = response ? extract_text_content(response) : NULL;
+                    yyjson_doc *doc = inner && f == 0 ? yyjson_read(inner, strlen(inner), 0) : NULL;
+                    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+                    bool matches = inner && (f != 0 || doc);
+                    size_t expected = include_tests ? count : production_count;
+                    for (int inbound = 0; matches && inbound < 2; inbound++) {
+                        if ((d == 0 && inbound) || (d == 1 && !inbound)) {
+                            continue;
+                        }
+                        const char *leg = inbound ? "callers" : "callees";
+                        char total[64];
+                        snprintf(total, sizeof(total), "%s_total", leg);
+                        yyjson_val *table = root ? yyjson_obj_get(root, leg) : NULL;
+                        if (f == 0) {
+                            yyjson_val *value = yyjson_obj_get(root, total);
+                            matches = yyjson_is_int(value) && yyjson_get_uint(value) == expected;
+                        } else {
+                            snprintf(total, sizeof(total), "%s_total: %zu\n", leg, expected);
+                            matches = strstr(inner, total) != NULL;
+                        }
+                        for (size_t i = 0; matches && i < count; i++) {
+                            char name[32];
+                            snprintf(name, sizeof(name), "case_%02zu", i);
+                            bool visible = include_tests || !cases[i].is_test;
+                            if (f == 0) {
+                                yyjson_val *row = trace_grouped_row_named(table, name, NULL);
+                                matches = (row != NULL) == visible;
+                                if (matches && visible && include_tests) {
+                                    yyjson_val *test = yyjson_arr_get(row, views[v].risk ? 3 : 2);
+                                    matches = yyjson_is_bool(test) &&
+                                              yyjson_get_bool(test) == cases[i].is_test;
+                                }
+                            } else {
+                                matches = (strstr(inner, name) != NULL) == visible;
+                                if (matches && visible && include_tests) {
+                                    char row[96];
+                                    snprintf(row, sizeof(row), "%s 1 %s%s", name,
+                                             views[v].risk ? "CRITICAL " : "",
+                                             cases[i].is_test ? "true" : "false");
+                                    matches = strstr(inner, row) != NULL;
+                                }
+                            }
+                        }
+                    }
+                    if (!matches && ok) {
+                        fprintf(stderr, "trace classification mismatch: %s/%s view=%zu tests=%d\n",
+                                directions[d], formats[f], v, include_tests);
+                    }
+                    ok = ok && matches;
+                    yyjson_doc_free(doc);
+                    free(inner);
+                    free(response);
+                }
+            }
+        }
+    }
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(tool_trace_test_filter_preserves_walk_issue1593) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    const char *project = "trace-test-walk";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/trace-test-walk"), CBM_STORE_OK);
+    const char *names[] = {"hub", "hidden", "visible"};
+    const char *paths[] = {"src/hub.ts", "e2e/login.spec.ts", "src/visible.ts"};
+    int64_t ids[3];
+    for (int i = 0; i < 3; i++) {
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = names[i],
+                           .qualified_name = names[i],
+                           .file_path = paths[i]};
+        ids[i] = cbm_store_upsert_node(store, &node);
+        ASSERT_GT(ids[i], 0);
+        if (i > 0) {
+            cbm_edge_t edge = {
+                .project = project, .source_id = ids[i - 1], .target_id = ids[i], .type = "CALLS"};
+            ASSERT_GT(cbm_store_insert_edge(store, &edge), 0);
+        }
+    }
+    bool ok = true;
+    for (int depth = 1; depth <= 2; depth++) {
+        char args[256];
+        snprintf(args, sizeof(args),
+                 "{\"project\":\"%s\",\"function_name\":\"hub\",\"direction\":\"outbound\","
+                 "\"depth\":%d,\"limit\":1,\"format\":\"json\"}",
+                 project, depth);
+        char *response = cbm_mcp_handle_tool(srv, "trace_path", args);
+        char *inner = response ? extract_text_content(response) : NULL;
+        yyjson_doc *doc = inner ? yyjson_read(inner, strlen(inner), 0) : NULL;
+        yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+        yyjson_val *leg = root ? yyjson_obj_get(root, "callees") : NULL;
+        yyjson_val *row = trace_grouped_row_named(leg, "visible", NULL);
+        ok = ok && doc && yyjson_is_obj(leg) &&
+             yyjson_is_int(yyjson_obj_get(root, "callees_total")) &&
+             yyjson_get_int(yyjson_obj_get(root, "callees_total")) == depth - 1 &&
+             !yyjson_obj_get(root, "next_cursor") &&
+             !trace_grouped_row_named(leg, "hidden", NULL) &&
+             (depth == 1 ? row == NULL : row && yyjson_get_int(yyjson_arr_get(row, 1)) == 2);
+        yyjson_doc_free(doc);
+        free(inner);
+        free(response);
+    }
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
 /* SCC condensation (get_architecture aspect "cycles"): a 3-function CALLS
  * cycle A->B->C->A must be reported as one circular dependency of size 3 with
  * all three members; a separate acyclic chain (D->E) must NOT appear. The
@@ -10590,7 +10805,7 @@ TEST(tool_trace_paging_filters_before_window_and_hashes_effective_args) {
                          .label = "Function",
                          .name = "hidden_test",
                          .qualified_name = "trace-visible-page.hidden_test",
-                         .file_path = "tests/hidden_test.c",
+                         .file_path = "e2e/hidden.spec.ts",
                          .start_line = 1,
                          .end_line = 3};
     cbm_node_t callee = {.project = project,
@@ -17489,6 +17704,29 @@ TEST(mcp_command_output_sweep_runs_once_at_the_first_server) {
     ASSERT_EQ(th_rmtree(dir), 0);
     ASSERT_TRUE(swept);
     ASSERT_TRUE(once);
+    PASS();
+}
+
+/* A read-only cache (CBM_IN_PROCESS) is never written, so its server sweeps
+ * nothing there; the test above is the read-write control. */
+TEST(mcp_command_output_sweep_leaves_a_read_only_cache_alone) {
+    char *made = th_mktempdir("cbm_cmd_sweep_ro");
+    ASSERT_NOT_NULL(made);
+    char dir[CBM_SZ_512];
+    snprintf(dir, sizeof(dir), "%s", made);
+    int64_t old = (int64_t)time(NULL) - 2 * 86400;
+    ASSERT_TRUE(mcp_owned_touch(dir, ".mcp-command-RdOnly") &&
+                mcp_owned_set_mtime(dir, ".mcp-command-RdOnly", old));
+    cbm_set_cache_dir_read_only(true);
+    cbm_mcp_set_command_sweep_dir_for_test(dir);
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    bool kept = mcp_owned_exists(dir, ".mcp-command-RdOnly");
+    cbm_mcp_server_free(srv);
+    cbm_set_cache_dir_read_only(false);
+    cbm_mcp_set_command_sweep_dir_for_test("");
+
+    ASSERT_EQ(th_rmtree(dir), 0);
+    ASSERT_TRUE(kept);
     PASS();
 }
 
@@ -25919,7 +26157,10 @@ TEST(tool_underscore_projects_visible_in_cache_scans) {
                   issue704_make_db(cache, "_renamed.db", "uscore-drift", "uscore_drift_fn") &&
                   issue704_make_db(cache, "_config-extra.db", "_config-extra", "uscore_extra_fn") &&
                   issue704_make_db(cache, CBM_CONFIG_DB_FILENAME, "hidden-config", "hidden_fn") &&
-                  issue704_make_db(cache, CBM_CROSS_REPO_DB_FILENAME, "hidden-cross", "hidden_fn");
+                  issue704_make_db(cache, CBM_CROSS_REPO_DB_FILENAME, "hidden-cross",
+                                   "hidden_fn") &&
+                  issue704_make_db(cache, CBM_ACTIVITY_DB_FILENAME, "hidden-activity",
+                                   "hidden_fn");
     cbm_mcp_server_t *srv = seeded ? cbm_mcp_server_new(NULL) : NULL;
     bool server_created = srv != NULL;
     bool listed = false;
@@ -25966,7 +26207,7 @@ TEST(tool_underscore_projects_visible_in_cache_scans) {
         hinted = response && strstr(response, "project not found") &&
                  strstr(response, "__w-org-uscorerepo") && strstr(response, "uscore-drift") &&
                  strstr(response, "_config-extra") && !strstr(response, "hidden-config") &&
-                 !strstr(response, "hidden-cross");
+                 !strstr(response, "hidden-cross") && !strstr(response, "hidden-activity");
         free(response);
         response = cbm_mcp_handle_tool(
             srv, "search_graph", "{\"project\":\"hidden-config\",\"name_pattern\":\"hidden_fn\"}");
@@ -26975,6 +27216,17 @@ TEST(index_supervisor_unsafe_clean_is_never_fallback_or_recovery) {
               CBM_MCP_SUPERVISED_RESULT_UNSAFE_TERMINAL);
 
     result.supervision_failed = false;
+    result.tree_quiesced = true;
+    result.outcome = CBM_PROC_KILLED;
+    result.resource_violation = (cbm_index_resource_violation_t){
+        .resource = CBM_INDEX_RESOURCE_TASK_TEMP_BYTES, .observed = 2048, .limit = 1024};
+    ASSERT_EQ(cbm_mcp_supervised_result_disposition(0, &result),
+              CBM_MCP_SUPERVISED_RESULT_RESOURCE_FAILURE);
+    result.tree_quiesced = false;
+    ASSERT_EQ(cbm_mcp_supervised_result_disposition(0, &result),
+              CBM_MCP_SUPERVISED_RESULT_UNSAFE_TERMINAL);
+    result.resource_violation = (cbm_index_resource_violation_t){0};
+    result.tree_quiesced = true;
     result.outcome = CBM_PROC_CRASH;
     result.response = NULL;
     ASSERT_EQ(cbm_mcp_supervised_result_disposition(0, &result),
@@ -27400,6 +27652,26 @@ TEST(index_worker_resource_response_reports_preservation_for_the_request) {
     ASSERT_TRUE(earlier_ok);
     ASSERT_TRUE(appeared_ok);
     ASSERT_TRUE(no_facts_ok);
+    PASS();
+}
+
+TEST(index_supervisor_resource_probe_failure_response_is_structured) {
+    cbm_index_worker_result_t worker_result = {
+        .resource_violation =
+            {
+                .resource = CBM_INDEX_RESOURCE_CACHE_BYTES,
+                .limit = 1024,
+                .probe_failed = true,
+            },
+    };
+    char *response = cbm_mcp_index_worker_resource_response("{\"repo_path\":\"/tmp/missing\"}",
+                                                            &worker_result, NULL);
+    ASSERT_NOT_NULL(response);
+    ASSERT_NOT_NULL(strstr(response, "\"code\":\"resource_probe_failed\""));
+    ASSERT_NOT_NULL(strstr(response, "\"stage\":\"storage\""));
+    ASSERT_NOT_NULL(strstr(response, "\"resource\":\"cache_bytes\""));
+    ASSERT_NOT_NULL(strstr(response, "\"retryable\":true"));
+    free(response);
     PASS();
 }
 
@@ -29069,6 +29341,57 @@ TEST(mcp_ignore_worktrees_default_off_auto_index_reaches_count) {
 #endif /* _WIN32 */
 }
 #endif /* CBM_ENABLE_TEST_SEAMS */
+
+TEST(mcp_inprocess_autoindex_inherits_resource_policy) {
+    char *root = th_mktempdir("cbm-autoindex-policy-root");
+    char *cache = th_mktempdir("cbm-autoindex-policy-cache");
+    ASSERT_NOT_NULL(root);
+    ASSERT_NOT_NULL(cache);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "first.c"), "int first(void) { return 1; }\n"), 0);
+    ASSERT_EQ(th_write_file(TH_PATH(root, "second.c"), "int second(void) { return 2; }\n"), 0);
+
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    char saved_cwd[CBM_SZ_4K];
+    bool cwd_saved = cbm_getcwd(saved_cwd, sizeof(saved_cwd)) != NULL;
+    bool environment_ready =
+        cwd_saved && cbm_setenv("CBM_CACHE_DIR", cache, 1) == 0 && cbm_chdir(root) == 0;
+    cbm_config_t *config = environment_ready ? cbm_config_open(cache) : NULL;
+    bool configured = config && cbm_config_set(config, CBM_CONFIG_AUTO_INDEX, "true") == 0 &&
+                      cbm_config_set(config, CBM_CONFIG_AUTO_WATCH, "false") == 0 &&
+                      cbm_config_set(config, CBM_INDEX_CONFIG_MAX_FILES, "1") == 0;
+    char *project = configured ? cbm_project_name_from_path(root) : NULL;
+    char db_path[CBM_SZ_4K] = {0};
+    if (project) {
+        (void)snprintf(db_path, sizeof(db_path), "%s/%s.db", cache, project);
+    }
+
+    cbm_mcp_server_t *server = configured && project ? cbm_mcp_server_new(NULL) : NULL;
+    if (server) {
+        cbm_mcp_server_set_config(server, config);
+        char *response = cbm_mcp_server_handle(
+            server, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}");
+        free(response);
+        cbm_mcp_server_free(server); /* joins the in-process auto-index thread */
+    }
+    bool limit_preserved_no_index = project && !cbm_file_exists(db_path);
+
+    cbm_config_close(config);
+    if (cwd_saved) {
+        (void)cbm_chdir(saved_cwd);
+    }
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    free(project);
+    th_cleanup(root);
+    th_cleanup(cache);
+
+    ASSERT_TRUE(environment_ready);
+    ASSERT_TRUE(configured);
+    ASSERT_NOT_NULL(server);
+    ASSERT_TRUE(limit_preserved_no_index);
+    PASS();
+}
 
 /* ══════════════════════════════════════════════════════════════════
  *  #1466 / #713 — the auto_index_limit guard
@@ -32380,6 +32703,8 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_lists_marked_nodes);
     RUN_TEST(tool_trace_totals_respect_test_filter);
     RUN_TEST(tool_trace_totals_respect_test_filter_tests_root_subtree_issue1294);
+    RUN_TEST(tool_trace_test_classification_issue1593);
+    RUN_TEST(tool_trace_test_filter_preserves_walk_issue1593);
     RUN_TEST(tool_get_architecture_cycles_detects_scc);
     RUN_TEST(tool_get_code_snippet_clips_whole_file_node);
     RUN_TEST(tool_get_code_snippet_file_node_uses_actual_line_count_issue2791);
@@ -32736,6 +33061,7 @@ SUITE(mcp_supervisor) {
     RUN_TEST(search_code_scan_live_child_deadline_is_bounded_and_fails_closed);
     RUN_TEST(mcp_command_output_sweep_takes_only_old_files_of_our_shape);
     RUN_TEST(mcp_command_output_sweep_runs_once_at_the_first_server);
+    RUN_TEST(mcp_command_output_sweep_leaves_a_read_only_cache_alone);
     RUN_TEST(search_scratch_close_keeps_a_folder_for_the_next_search);
     RUN_TEST(search_scratch_close_retries_a_kept_folder_at_free);
     RUN_TEST(search_scratch_retry_leaves_a_link_and_its_target_alone);
@@ -32750,6 +33076,7 @@ SUITE(mcp_supervisor) {
     RUN_TEST(search_code_scan_hook_rejection_is_contained_and_cleans_up);
     RUN_TEST(index_repository_supervisor_uses_canonical_session_path);
     RUN_TEST(index_supervisor_unsafe_clean_is_never_fallback_or_recovery);
+    RUN_TEST(index_supervisor_resource_probe_failure_response_is_structured);
     RUN_TEST(index_supervisor_gate_requires_marked_host_issue845);
     RUN_TEST(index_supervisor_start_failure_is_fail_closed_in_real_host);
     RUN_TEST(index_supervisor_clean_exit_without_response_response_issue1300);
@@ -32765,6 +33092,7 @@ SUITE(mcp_supervisor) {
     RUN_TEST(index_recovery_parallel_quarantines_crasher);
     RUN_TEST(index_recovery_quarantines_exit_nonzero);
     RUN_TEST(index_recovery_systemic_exit_nonzero_gives_up);
+    RUN_TEST(mcp_inprocess_autoindex_inherits_resource_policy);
     RUN_TEST(mcp_auto_watch_false_skips_supervised_autoindex_issue853);
 #ifndef _WIN32
     RUN_TEST(mcp_server_run_rapid_messages);

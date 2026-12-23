@@ -30,6 +30,8 @@ concurrency:
 
 jobs:
   deploy:
+    # A fork usually has no Pages site, so configure-pages fails there; skip it.
+    if: github.event.repository.fork == false
     runs-on: ubuntu-latest
     environment:
       name: github-pages
