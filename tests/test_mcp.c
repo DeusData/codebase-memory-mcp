@@ -10091,6 +10091,67 @@ TEST(index_attempt_record_rejects_stale_transition_and_recovers_abandoned_job) {
     PASS();
 }
 
+/* Read the attempt record of `project` as index_status shows it; caller frees. */
+static char *attempt_status_json(const char *project) {
+    yyjson_mut_doc *document = yyjson_mut_doc_new(NULL);
+    yyjson_mut_val *root = document ? yyjson_mut_obj(document) : NULL;
+    if (!root) {
+        yyjson_mut_doc_free(document);
+        return NULL;
+    }
+    yyjson_mut_doc_set_root(document, root);
+    (void)cbm_mcp_index_attempt_add_status(document, root, project);
+    char *json = yyjson_mut_write(document, 0, NULL);
+    yyjson_mut_doc_free(document);
+    return json;
+}
+
+/* A watcher mark can land on an attempt that has already finished (the daemon
+ * writes a mark that arrives after the terminal record onto that record). It
+ * only sets the flag: the record stays completed, and the next attempt's
+ * begin carries the mark forward, because no completed generation covers it. */
+TEST(index_attempt_watcher_mark_on_finished_attempt_carries_forward) {
+    char *cache = th_mktempdir("cbm_attempt_late_mark");
+    ASSERT_NOT_NULL(cache);
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_copy = saved_cache ? strdup(saved_cache) : NULL;
+    ASSERT_EQ(cbm_setenv("CBM_CACHE_DIR", cache, 1), 0);
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    char finished_id[33];
+    ASSERT_TRUE(cbm_mcp_index_attempt_begin("LateMarkUnit", cache, "explicit", &policy, false,
+                                            finished_id));
+    ASSERT_TRUE(cbm_mcp_index_attempt_transition("LateMarkUnit", cache, finished_id, "running",
+                                                 NULL, NULL, false));
+    ASSERT_TRUE(cbm_mcp_index_attempt_transition("LateMarkUnit", cache, finished_id, "completed",
+                                                 NULL, NULL, false));
+    ASSERT_TRUE(cbm_mcp_index_attempt_mark_watcher_change("LateMarkUnit", finished_id));
+    char *finished = attempt_status_json("LateMarkUnit");
+    ASSERT_NOT_NULL(finished);
+    bool finished_kept = strstr(finished, "\"state\":\"completed\"") &&
+                         strstr(finished, "\"finished_at\":") &&
+                         strstr(finished, "\"watcher_observed_change\":true");
+    free(finished);
+
+    char next_id[33];
+    ASSERT_TRUE(
+        cbm_mcp_index_attempt_begin("LateMarkUnit", cache, "explicit", &policy, false, next_id));
+    char *next = attempt_status_json("LateMarkUnit");
+    ASSERT_NOT_NULL(next);
+    bool carried =
+        strstr(next, "\"state\":\"queued\"") && strstr(next, "\"watcher_observed_change\":true");
+    free(next);
+
+    ASSERT_TRUE(cbm_mcp_index_attempt_remove("LateMarkUnit"));
+    restore_cache_dir(saved_copy);
+    free(saved_copy);
+    th_cleanup(cache);
+    ASSERT_TRUE(finished_kept);
+    ASSERT_TRUE(carried);
+    PASS();
+}
+
 TEST(index_attempt_status_omits_freshness_string) {
     char *cache_created = th_mktempdir("cbm_attempt_fresh_cache");
     char *cache = cache_created ? strdup(cache_created) : NULL;
@@ -33123,6 +33184,7 @@ SUITE(mcp) {
     RUN_TEST(tool_index_status_freshness_status_unavailable_non_git);
     RUN_TEST(tool_index_status_freshness_sample_cap_truncates);
     RUN_TEST(index_attempt_record_rejects_stale_transition_and_recovers_abandoned_job);
+    RUN_TEST(index_attempt_watcher_mark_on_finished_attempt_carries_forward);
     RUN_TEST(index_attempt_status_omits_freshness_string);
     RUN_TEST(index_attempt_only_project_can_be_deleted);
 

@@ -139,6 +139,17 @@ cbm_index_attempt_read_status_t cbm_mcp_index_attempt_add_status(yyjson_mut_doc 
 bool cbm_mcp_index_attempt_remove(const char *project);
 void cbm_mcp_index_attempt_recover_abandoned(void);
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Called when a caller finds a project's record lock held and is about to
+ * wait for it. */
+typedef void (*cbm_index_attempt_lock_wait_hook_fn)(const char *project, void *context);
+void cbm_mcp_index_attempt_set_lock_wait_hook_for_testing(cbm_index_attempt_lock_wait_hook_fn hook,
+                                                          void *context);
+/* Hold a project's record lock as a writer would; NULL on failure. */
+void *cbm_mcp_index_attempt_lock_hold_for_testing(const char *project);
+void cbm_mcp_index_attempt_lock_release_for_testing(void *held);
+#endif
+
 enum { CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50000 };
 
 /* Count indexable files with the pipeline's native full-mode discovery policy,

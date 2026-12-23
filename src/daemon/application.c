@@ -185,8 +185,14 @@ struct cbm_daemon_application_job {
      * before the first attempt, folded over every attempt (mcp_internal.h). */
     bool request_facts_begun;
     cbm_mcp_index_request_facts_t request_facts;
+    /* The attempt record (mcp_internal.h). Written and read by the job thread
+     * only: record I/O waits for a per-project file lock, so it never happens
+     * under application->mutex. */
     bool attempt_recorded;
     char attempt_id[33];
+    /* A watcher request joined this job and its mark is not written yet.
+     * Guarded by application->mutex; the job thread writes the mark. */
+    bool watcher_mark_pending;
     cbm_daemon_application_job_t *next;
 };
 
@@ -272,6 +278,7 @@ static char *application_auto_index_args(cbm_daemon_application_t *application, 
 static cbm_daemon_application_job_t *application_job_subscribe_locked(
     cbm_daemon_application_t *application, const char *project_key, const char *root_path,
     const char *args_json, application_job_subscribe_status_t *status_out);
+static const char *application_index_origin(const char *args_json);
 
 static atomic_bool g_application_fail_next_job_thread_start_for_test = ATOMIC_VAR_INIT(false);
 
@@ -307,6 +314,18 @@ int cbm_daemon_application_busy_queue_waits_for_test(void) {
 void cbm_daemon_application_hold_job_before_start_for_test(bool hold) {
     atomic_store_explicit(&g_application_hold_job_before_start_for_test, hold,
                           memory_order_release);
+}
+
+/* Runs on the job thread right after the terminal attempt record is written,
+ * before the job turns terminal under application->mutex: the one window in
+ * which a watcher request can still join a job whose record is finished. */
+static cbm_daemon_application_attempt_hook_fn g_application_after_attempt_terminal_for_test;
+static void *g_application_after_attempt_terminal_context_for_test;
+
+void cbm_daemon_application_after_attempt_terminal_for_test(
+    cbm_daemon_application_attempt_hook_fn hook, void *context) {
+    g_application_after_attempt_terminal_for_test = hook;
+    g_application_after_attempt_terminal_context_for_test = context;
 }
 
 static int application_job_thread_create(cbm_thread_t *thread, void *context) {
@@ -2106,6 +2125,41 @@ static void application_auto_index_retry_pending_locked(cbm_daemon_application_t
     }
 }
 
+/* Begin the attempt record. On the job thread, never under application->mutex:
+ * begin waits for the project's record lock and writes the record, and a
+ * request for any other project must not wait behind that. A job whose
+ * thread never starts therefore records no attempt: its request was refused
+ * before anything ran, and the caller retries. */
+static void application_job_attempt_begin(cbm_daemon_application_job_t *job) {
+    const char *origin = application_index_origin(job->args_json);
+    cbm_index_resource_policy_t policy;
+    char policy_error[CBM_SZ_256] = {0};
+    if (cbm_mcp_index_policy_from_internal_args(job->args_json, &policy, policy_error,
+                                                sizeof(policy_error))) {
+        job->attempt_recorded =
+            cbm_mcp_index_attempt_begin(job->project_key, job->root_path, origin, &policy,
+                                        strcmp(origin, "watcher") == 0, job->attempt_id);
+    }
+    if (!job->attempt_recorded) {
+        cbm_log_warn("daemon.index.attempt_record", "project", job->project_key, "state",
+                     "unavailable");
+    }
+}
+
+/* Take the pending watcher mark under the mutex, write it outside. */
+static void application_job_flush_watcher_mark(cbm_daemon_application_job_t *job) {
+    cbm_daemon_application_t *application = job->application;
+    cbm_mutex_lock(&application->mutex);
+    bool pending = job->watcher_mark_pending;
+    job->watcher_mark_pending = false;
+    cbm_mutex_unlock(&application->mutex);
+    if (pending && job->attempt_recorded &&
+        !cbm_mcp_index_attempt_mark_watcher_change(job->project_key, job->attempt_id)) {
+        cbm_log_warn("daemon.index.attempt_record", "project", job->project_key, "state",
+                     "watcher_mark_write_failed");
+    }
+}
+
 static void application_job_publish(cbm_daemon_application_job_t *job,
                                     application_job_execution_t *execution) {
     if (!execution->response) {
@@ -2122,6 +2176,10 @@ static void application_job_publish(cbm_daemon_application_job_t *job,
             : cancelled           ? "cancelled"
                                   : "failed",
             NULL);
+    /* Marks that arrived while the attempt ran go in before its terminal
+     * state, so a failed or cancelled record keeps them (a completed attempt
+     * clears the flag, as it already did). */
+    application_job_flush_watcher_mark(job);
     if (job->attempt_recorded) {
         bool attempt_completed = execution->successful && !execution->response_is_error;
         const char *state = attempt_completed ? "completed" : cancelled ? "cancelled" : "failed";
@@ -2161,7 +2219,16 @@ static void application_job_publish(cbm_daemon_application_job_t *job,
         }
     }
     cbm_daemon_application_t *application = job->application;
+    if (g_application_after_attempt_terminal_for_test) {
+        g_application_after_attempt_terminal_for_test(
+            application, job->project_key, g_application_after_attempt_terminal_context_for_test);
+    }
     cbm_mutex_lock(&application->mutex);
+    /* A watcher request that joined after the terminal record was written.
+     * Once job->terminal is set below no later request can join this job (a
+     * new one starts its own attempt), so this is the last mark it can get. */
+    bool late_watcher_mark = job->watcher_mark_pending;
+    job->watcher_mark_pending = false;
     job->response = execution->response;
     job->successful = execution->successful;
     job->cancelled = execution->have_last_result && execution->last_result.cancellation_requested;
@@ -2192,6 +2259,14 @@ static void application_job_publish(cbm_daemon_application_job_t *job,
     application_auto_index_retry_pending_locked(application);
     cbm_mem_class_flush_thread();
     cbm_mutex_unlock(&application->mutex);
+    /* Written onto the finished record: the flag only, the state stays
+     * terminal, and the next attempt's begin carries it. Safe after the
+     * unlock: a terminal job is freed only after this thread is joined. */
+    if (late_watcher_mark && job->attempt_recorded &&
+        !cbm_mcp_index_attempt_mark_watcher_change(job->project_key, job->attempt_id)) {
+        cbm_log_warn("daemon.index.attempt_record", "project", job->project_key, "state",
+                     "watcher_mark_write_failed");
+    }
 }
 
 static void *application_job_thread(void *opaque) {
@@ -2207,6 +2282,8 @@ static void *application_job_thread(void *opaque) {
         atomic_load_explicit(&g_application_hold_job_before_start_for_test, memory_order_acquire)) {
         cbm_usleep(1000);
     }
+    application_job_attempt_begin(job);
+    application_job_flush_watcher_mark(job);
 
     /* The linked non-terminal job is the daemon-internal reservation: it
      * coalesces identical requests and blocks same-project daemon mutations.
@@ -2260,6 +2337,29 @@ static cbm_daemon_application_job_t *application_find_active_job_locked(
         }
     }
     return NULL;
+}
+
+/* A watcher request joined this non-terminal job. Memory only: the job thread
+ * writes the mark (application_job_flush_watcher_mark, or after the terminal
+ * record in application_job_publish), so no record I/O happens here under
+ * application->mutex. */
+static void application_job_note_watcher_locked(cbm_daemon_application_job_t *job) {
+    job->watcher_mark_pending = true;
+}
+
+bool cbm_daemon_application_note_watcher_change_for_test(cbm_daemon_application_t *application,
+                                                         const char *project_key) {
+    if (!application || !project_key) {
+        return false;
+    }
+    cbm_mutex_lock(&application->mutex);
+    cbm_daemon_application_job_t *job =
+        application_find_active_job_locked(application, project_key);
+    if (job) {
+        application_job_note_watcher_locked(job);
+    }
+    cbm_mutex_unlock(&application->mutex);
+    return job != NULL;
 }
 
 static char *application_index_project_key(const char *root_path, const char *args_json) {
@@ -2431,8 +2531,8 @@ static cbm_daemon_application_job_t *application_job_subscribe_locked(
             return NULL;
         }
         job->subscribers++;
-        if (watcher_request && job->attempt_recorded) {
-            (void)cbm_mcp_index_attempt_mark_watcher_change(job->project_key, job->attempt_id);
+        if (watcher_request) {
+            application_job_note_watcher_locked(job);
         }
         *status_out = APPLICATION_JOB_SUBSCRIBE_OK;
         return job;
@@ -2459,16 +2559,7 @@ static cbm_daemon_application_job_t *application_job_subscribe_locked(
     }
     job->application = application;
     job->subscribers = 1;
-    cbm_index_resource_policy_t policy;
-    char policy_error[CBM_SZ_256] = {0};
-    if (cbm_mcp_index_policy_from_internal_args(args_json, &policy, policy_error,
-                                                sizeof(policy_error))) {
-        job->attempt_recorded = cbm_mcp_index_attempt_begin(project_key, root_path, origin, &policy,
-                                                            watcher_request, job->attempt_id);
-    }
-    if (!job->attempt_recorded) {
-        cbm_log_warn("daemon.index.attempt_record", "project", project_key, "state", "unavailable");
-    }
+    /* The attempt record is begun by the job thread (application_job_attempt_begin). */
     job->next = application->jobs;
     application->jobs = job;
     if (application_job_thread_create(&job->thread, job) == 0) {
@@ -2481,11 +2572,6 @@ static cbm_daemon_application_job_t *application_job_subscribe_locked(
          * reservation back synchronously and let background callers retry. */
         application->jobs = job->next;
         job->next = NULL;
-        if (job->attempt_recorded) {
-            (void)cbm_mcp_index_attempt_transition(job->project_key, job->root_path,
-                                                   job->attempt_id, "failed", "worker_start_failed",
-                                                   NULL, false);
-        }
         application_job_free(job);
         *status_out = APPLICATION_JOB_SUBSCRIBE_UNAVAILABLE;
         cbm_log_warn("daemon.index.thread_start_failed", "action", "retry");

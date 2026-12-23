@@ -28,6 +28,20 @@ void cbm_daemon_application_fail_next_job_thread_start_for_test(void);
  * assert the worker was never started and its ops were never invoked. */
 void cbm_daemon_application_hold_job_before_start_for_test(bool hold);
 
+/* Called on the job thread right after a job's terminal attempt record is
+ * written, before the job turns terminal: the window in which a watcher
+ * request can still join a job whose record is finished. NULL clears. */
+typedef void (*cbm_daemon_application_attempt_hook_fn)(cbm_daemon_application_t *application,
+                                                       const char *project_key, void *context);
+void cbm_daemon_application_after_attempt_terminal_for_test(
+    cbm_daemon_application_attempt_hook_fn hook, void *context);
+
+/* What a watcher request does when it joins the project's non-terminal job:
+ * note a watcher change for the job thread to record. False when the project
+ * has no such job. */
+bool cbm_daemon_application_note_watcher_change_for_test(cbm_daemon_application_t *application,
+                                                         const char *project_key);
+
 /* Completed background-initialize passes (auto-index admission tail).
  * Waiting for a delta here replaces sleep-then-assert negatives. */
 int cbm_daemon_application_background_initializes_for_test(void);

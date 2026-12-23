@@ -8132,6 +8132,13 @@ static bool index_attempt_paths(const char *project, bool create_directory, char
     return record_length > 0 && (size_t)record_length < record_size;
 }
 
+/* Lock order. The per-project record lock is a leaf: while it is held nothing
+ * else is acquired -- no git process runs, no store is opened, no second
+ * record lock is taken -- and it is never waited for under the daemon's
+ * application->mutex (daemon/application.c does all record I/O on the job
+ * thread). It covers one read and one atomic replace of one record, so a
+ * waiter waits for that small read and write, never for a whole-tree
+ * `git status`: transitions gather git and store facts before taking it. */
 typedef struct {
 #ifdef _WIN32
     HANDLE handle;
@@ -8140,6 +8147,28 @@ typedef struct {
     int descriptor;
 #endif
 } index_attempt_lock_t;
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+static cbm_index_attempt_lock_wait_hook_fn g_index_attempt_lock_wait_hook;
+static void *g_index_attempt_lock_wait_hook_context;
+
+void cbm_mcp_index_attempt_set_lock_wait_hook_for_testing(cbm_index_attempt_lock_wait_hook_fn hook,
+                                                          void *context) {
+    g_index_attempt_lock_wait_hook = hook;
+    g_index_attempt_lock_wait_hook_context = context;
+}
+#endif
+
+/* The record lock is held by someone else and this caller is about to wait. */
+static void index_attempt_lock_contended(const char *project) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    if (g_index_attempt_lock_wait_hook) {
+        g_index_attempt_lock_wait_hook(project, g_index_attempt_lock_wait_hook_context);
+    }
+#else
+    (void)project;
+#endif
+}
 
 static bool index_attempt_lock_acquire(index_attempt_lock_t *lock, const char *project) {
     if (!lock || !project) {
@@ -8170,10 +8199,14 @@ static bool index_attempt_lock_acquire(index_attempt_lock_t *lock, const char *p
         lock->handle = NULL;
         return false;
     }
-    if (!LockFileEx(lock->handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &lock->overlapped)) {
-        (void)CloseHandle(lock->handle);
-        lock->handle = NULL;
-        return false;
+    if (!LockFileEx(lock->handle, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, 1, 0,
+                    &lock->overlapped)) {
+        index_attempt_lock_contended(project);
+        if (!LockFileEx(lock->handle, LOCKFILE_EXCLUSIVE_LOCK, 0, 1, 0, &lock->overlapped)) {
+            (void)CloseHandle(lock->handle);
+            lock->handle = NULL;
+            return false;
+        }
     }
     return true;
 #else
@@ -8189,10 +8222,13 @@ static bool index_attempt_lock_acquire(index_attempt_lock_t *lock, const char *p
         return false;
     }
     (void)fchmod(lock->descriptor, 0600);
-    if (flock(lock->descriptor, LOCK_EX) != 0) {
-        (void)close(lock->descriptor);
-        lock->descriptor = -1;
-        return false;
+    if (flock(lock->descriptor, LOCK_EX | LOCK_NB) != 0) {
+        index_attempt_lock_contended(project);
+        if (flock(lock->descriptor, LOCK_EX) != 0) {
+            (void)close(lock->descriptor);
+            lock->descriptor = -1;
+            return false;
+        }
     }
     return true;
 #endif
@@ -8216,6 +8252,27 @@ static void index_attempt_lock_release(index_attempt_lock_t *lock) {
     }
 #endif
 }
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+void *cbm_mcp_index_attempt_lock_hold_for_testing(const char *project) {
+    index_attempt_lock_t *lock = cbm_alloc(CBM_MEM_CLASS_OTHER, sizeof(*lock));
+    if (!lock) {
+        return NULL;
+    }
+    if (!index_attempt_lock_acquire(lock, project)) {
+        cbm_free(CBM_MEM_CLASS_OTHER, lock);
+        return NULL;
+    }
+    return lock;
+}
+
+void cbm_mcp_index_attempt_lock_release_for_testing(void *held) {
+    if (held) {
+        index_attempt_lock_release((index_attempt_lock_t *)held);
+        cbm_free(CBM_MEM_CLASS_OTHER, held);
+    }
+}
+#endif
 
 static yyjson_doc *index_attempt_read(const char *project, bool *exists_out) {
     if (exists_out) {
@@ -8460,15 +8517,14 @@ bool cbm_mcp_index_attempt_begin(const char *project, const char *repo_path, con
     }
     yyjson_doc *previous_document = index_attempt_read(project, NULL);
     yyjson_val *previous = previous_document ? yyjson_doc_get_root(previous_document) : NULL;
+    /* A watcher change no completed generation has covered carries into this
+     * attempt: one seen by a failed or cancelled attempt, or one marked after
+     * its attempt had already finished (completion itself clears the flag). */
     yyjson_val *previous_watcher = previous && yyjson_is_obj(previous)
                                        ? yyjson_obj_get(previous, "watcher_observed_change")
                                        : NULL;
-    yyjson_val *previous_state =
-        previous && yyjson_is_obj(previous) ? yyjson_obj_get(previous, "state") : NULL;
-    bool unresolved_watcher_change = previous_watcher && yyjson_is_bool(previous_watcher) &&
-                                     yyjson_get_bool(previous_watcher) && previous_state &&
-                                     yyjson_is_str(previous_state) &&
-                                     strcmp(yyjson_get_str(previous_state), "completed") != 0;
+    bool unresolved_watcher_change =
+        previous_watcher && yyjson_is_bool(previous_watcher) && yyjson_get_bool(previous_watcher);
 
     char queued_at[32];
     uint64_t owner_pid = (uint64_t)getpid();
@@ -8520,59 +8576,84 @@ static bool index_attempt_transition_allowed(const char *from, const char *to) {
             strcmp(to, "cancelled") == 0);
 }
 
+/* What a transition reads from git and from the published store. Gathered
+ * BEFORE the record lock (see the lock order note above), so the lock never
+ * spans a git process or a store open. */
+typedef struct {
+    cbm_git_snapshot_t start;     /* "running": the tree the attempt starts from */
+    cbm_git_snapshot_t completed; /* generation_completed: the tree it finished on */
+    cbm_project_t stored;         /* generation_completed: the published project row */
+    bool serviceable;
+} index_attempt_facts_t;
+
+static void index_attempt_facts_gather(index_attempt_facts_t *facts, const char *project,
+                                       const char *repo_path, bool running,
+                                       bool generation_completed) {
+    memset(facts, 0, sizeof(*facts));
+    if (running && repo_path) {
+        (void)cbm_git_snapshot_read(repo_path, &facts->start);
+    }
+    if (!generation_completed) {
+        return;
+    }
+    if (repo_path) {
+        (void)cbm_git_snapshot_read(repo_path, &facts->completed);
+    }
+    char database_path[CBM_SZ_1K];
+    project_db_path(project, database_path, sizeof(database_path));
+    cbm_store_t *store = database_path[0] ? cbm_store_open_path_query(database_path) : NULL;
+    facts->serviceable = store &&
+                         cbm_store_get_project(store, project, &facts->stored) == CBM_STORE_OK &&
+                         facts->stored.indexed_at;
+    if (store) {
+        cbm_store_close(store);
+    }
+}
+
+static void index_attempt_facts_free(index_attempt_facts_t *facts) {
+    cbm_git_snapshot_free(&facts->start);
+    cbm_git_snapshot_free(&facts->completed);
+    cbm_project_free_fields(&facts->stored);
+}
+
 static bool index_attempt_capture_start_snapshot(yyjson_mut_doc *document, yyjson_mut_val *root,
-                                                 const char *repo_path) {
-    cbm_git_snapshot_t snapshot = {0};
-    bool snapshot_available =
-        cbm_git_snapshot_read(repo_path, &snapshot) == 0 && snapshot.available;
+                                                 const cbm_git_snapshot_t *snapshot) {
+    bool snapshot_available = snapshot->available && snapshot->head_sha;
     bool valid =
         index_attempt_put_bool(document, root, "attempt_snapshot_available", snapshot_available);
     if (valid && snapshot_available) {
-        valid = index_attempt_put_string(document, root, "attempt_commit", snapshot.head_sha) &&
-                index_attempt_put_bool(document, root, "attempt_dirty", snapshot.dirty);
+        valid = index_attempt_put_string(document, root, "attempt_commit", snapshot->head_sha) &&
+                index_attempt_put_bool(document, root, "attempt_dirty", snapshot->dirty);
     }
-    cbm_git_snapshot_free(&snapshot);
     return valid;
 }
 
 static bool index_attempt_capture_generation(yyjson_mut_doc *document, yyjson_mut_val *root,
-                                             const char *project, const char *repo_path) {
+                                             const index_attempt_facts_t *facts) {
     yyjson_mut_val *attempt_available = yyjson_mut_obj_get(root, "attempt_snapshot_available");
     yyjson_mut_val *attempt_commit = yyjson_mut_obj_get(root, "attempt_commit");
     yyjson_mut_val *attempt_dirty = yyjson_mut_obj_get(root, "attempt_dirty");
-    cbm_git_snapshot_t completed = {0};
-    bool completed_available =
-        cbm_git_snapshot_read(repo_path, &completed) == 0 && completed.available;
-    char database_path[CBM_SZ_1K];
-    project_db_path(project, database_path, sizeof(database_path));
-    cbm_store_t *store = database_path[0] ? cbm_store_open_path_query(database_path) : NULL;
-    cbm_project_t stored = {0};
-    bool serviceable = store && cbm_store_get_project(store, project, &stored) == CBM_STORE_OK &&
-                       stored.indexed_at;
+    const cbm_git_snapshot_t *completed = &facts->completed;
+    bool completed_available = completed->available && completed->head_sha;
     bool available = attempt_available && yyjson_mut_is_bool(attempt_available) &&
                      yyjson_mut_get_bool(attempt_available) && attempt_commit &&
                      yyjson_mut_is_str(attempt_commit) && attempt_dirty &&
                      yyjson_mut_is_bool(attempt_dirty) && !yyjson_mut_get_bool(attempt_dirty) &&
-                     completed_available && !completed.dirty && serviceable &&
-                     strcmp(yyjson_mut_get_str(attempt_commit), completed.head_sha) == 0;
+                     completed_available && !completed->dirty && facts->serviceable &&
+                     strcmp(yyjson_mut_get_str(attempt_commit), completed->head_sha) == 0;
     bool valid = index_attempt_put_bool(document, root, "generation_snapshot_available", available);
     if (available) {
-        valid = valid &&
-                index_attempt_put_string(document, root, "generation_commit", completed.head_sha) &&
-                index_attempt_put_bool(document, root, "generation_dirty", false);
+        valid =
+            valid &&
+            index_attempt_put_string(document, root, "generation_commit", completed->head_sha) &&
+            index_attempt_put_bool(document, root, "generation_dirty", false);
     } else {
         (void)yyjson_mut_obj_remove_key(root, "generation_commit");
         (void)yyjson_mut_obj_remove_key(root, "generation_dirty");
     }
-    cbm_git_snapshot_free(&completed);
-
-    if (serviceable) {
+    if (facts->serviceable) {
         valid = valid && index_attempt_put_string(document, root, "serviceable_generation",
-                                                  stored.indexed_at);
-    }
-    cbm_project_free_fields(&stored);
-    if (store) {
-        cbm_store_close(store);
+                                                  facts->stored.indexed_at);
     }
     return valid && index_attempt_put_bool(document, root, "watcher_observed_change", false);
 }
@@ -8582,8 +8663,15 @@ bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path
                                       const char *failure_code,
                                       const cbm_index_resource_violation_t *violation,
                                       bool generation_completed) {
+    if (!state || !cbm_validate_project_name(project)) {
+        return false;
+    }
+    index_attempt_facts_t facts;
+    index_attempt_facts_gather(&facts, project, repo_path, strcmp(state, "running") == 0,
+                               generation_completed);
     index_attempt_lock_t lock;
     if (!index_attempt_lock_acquire(&lock, project)) {
+        index_attempt_facts_free(&facts);
         return false;
     }
     yyjson_doc *source = index_attempt_read(project, NULL);
@@ -8599,6 +8687,7 @@ bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path
         !index_attempt_transition_allowed(yyjson_get_str(stored_state), state)) {
         yyjson_doc_free(source);
         index_attempt_lock_release(&lock);
+        index_attempt_facts_free(&facts);
         return false;
     }
 
@@ -8611,7 +8700,7 @@ bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path
                  index_attempt_put_string(document, root, "state", state);
     if (valid && strcmp(state, "running") == 0) {
         valid = index_attempt_put_string(document, root, "started_at", timestamp) &&
-                index_attempt_capture_start_snapshot(document, root, repo_path);
+                index_attempt_capture_start_snapshot(document, root, &facts.start);
     } else if (valid && terminal) {
         valid = index_attempt_put_string(document, root, "finished_at", timestamp);
     }
@@ -8637,7 +8726,7 @@ bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path
         }
     }
     if (valid && generation_completed) {
-        valid = index_attempt_capture_generation(document, root, project, repo_path);
+        valid = index_attempt_capture_generation(document, root, &facts);
     }
     if (valid) {
         valid = index_attempt_write(project, document);
@@ -8645,9 +8734,14 @@ bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path
     yyjson_mut_doc_free(document);
     yyjson_doc_free(source);
     index_attempt_lock_release(&lock);
+    index_attempt_facts_free(&facts);
     return valid;
 }
 
+/* Record that the watcher saw a change while this attempt was current. Only
+ * the flag changes, never the state: a mark that arrives after the attempt
+ * finished stays on the finished record, unreopened, and begin carries it
+ * into the next attempt. */
 bool cbm_mcp_index_attempt_mark_watcher_change(const char *project, const char *attempt_id) {
     index_attempt_lock_t lock;
     if (!index_attempt_lock_acquire(&lock, project)) {
