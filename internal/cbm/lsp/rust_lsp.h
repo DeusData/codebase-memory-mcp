@@ -327,6 +327,7 @@ typedef struct {
     bool is_interface;            /* true for traits                          */
     bool is_rust_impl_relation;   /* independent type-level impl record       */
     bool is_abstract;             /* required trait declaration (no default)  */
+    const char *type_params;      /* CBMLSPDef.type_params: '|'-joined, "?" = const */
 } CBMRustLSPDef;
 
 /* Run cross-file resolution on a single file. */

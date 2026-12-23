@@ -46,6 +46,7 @@
 #include "foundation/compat.h"        /* CBM_TLS */
 #include "foundation/compat_thread.h" /* cbm_mutex_t (the Kotlin reach memo) */
 
+#include <ctype.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <limits.h>
@@ -1830,7 +1831,8 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
                             ? cbm_arena_strdup(arena, src->alias_target)
                             : NULL;
     bool cpp_family = lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA;
-    const char *tparams = cpp_family && facts ? facts->type_params : NULL;
+    const char *tparams =
+        (cpp_family || lang == CBM_LANG_RUST) && facts ? facts->type_params : NULL;
     dst->type_params = tparams ? cbm_arena_strdup(arena, tparams) : NULL;
     dst->decorators = NULL;
     if (src->decorators) {
@@ -2412,6 +2414,112 @@ static int pxc_build_py_namespace_records(CBMArena *arena, const CBMFileResult *
     return written;
 }
 
+/* Whether `name` (len bytes) is one of a Rust function's type parameters
+ * (CBMLSPDef.type_params; "?" names none). */
+static bool pxc_rust_type_param(const char *params, const char *name, size_t len) {
+    for (const char *p = params; p && *p;) {
+        const char *bar = strchr(p, '|');
+        size_t n = bar ? (size_t)(bar - p) : strlen(p);
+        if (n == len && strncmp(p, name, len) == 0) {
+            return true;
+        }
+        p = bar ? bar + 1 : p + n;
+    }
+    return false;
+}
+
+static bool pxc_rust_has_type_param(const char *params) {
+    for (const char *p = params; p && *p;) {
+        const char *bar = strchr(p, '|');
+        size_t n = bar ? (size_t)(bar - p) : strlen(p);
+        if (n > 0 && !(n == 1 && p[0] == '?')) {
+            return true;
+        }
+        p = bar ? bar + 1 : p + n;
+    }
+    return false;
+}
+
+/* The path the file's imports give the name `head` (len bytes): NULL when
+ * none binds it, "_" when two bind it differently. */
+static const char *pxc_rust_import_head(const CBMImportArray *imports, const char *head,
+                                        size_t len) {
+    const char *path = NULL;
+    for (int i = 0; i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (!imp->local_name || !imp->module_path || strlen(imp->local_name) != len ||
+            strncmp(imp->local_name, head, len) != 0) {
+            continue;
+        }
+        if (path && strcmp(path, imp->module_path) != 0) {
+            return "_";
+        }
+        path = imp->module_path;
+    }
+    return path;
+}
+
+static bool pxc_rust_ident_char(char c) {
+    return isalnum((unsigned char)c) || c == '_';
+}
+
+/* One type text with the head of every path in it resolved through the
+ * file's imports: `&Table<K, V>` under `use std::collections::HashMap as
+ * Table` reads `&std::collections::HashMap<K, V>`. A segment after `::`, a
+ * lifetime and a type parameter are never import names. Returns `text`
+ * itself when nothing changes. */
+static const char *pxc_rust_signature_text(CBMArena *arena, const char *text, const char *params,
+                                           const CBMImportArray *imports) {
+    if (!text || !text[0]) {
+        return text;
+    }
+    const char *out = NULL;
+    size_t copied = 0;
+    for (size_t i = 0; text[i];) {
+        char prev = i ? text[i - 1] : ' ';
+        bool head = (isalpha((unsigned char)text[i]) || text[i] == '_') &&
+                    !pxc_rust_ident_char(prev) && prev != ':' && prev != '\'';
+        if (!head) {
+            i++;
+            continue;
+        }
+        size_t len = 0;
+        while (pxc_rust_ident_char(text[i + len])) {
+            len++;
+        }
+        const char *path = pxc_rust_type_param(params, text + i, len)
+                               ? NULL
+                               : pxc_rust_import_head(imports, text + i, len);
+        if (path) {
+            out = cbm_arena_sprintf(arena, "%s%.*s%s", out ? out : "", (int)(i - copied),
+                                    text + copied, path);
+            if (!out) {
+                return text;
+            }
+            copied = i + len;
+        }
+        i += len;
+    }
+    return out ? cbm_arena_sprintf(arena, "%s%s", out, text + copied) : text;
+}
+
+/* Rust: a generic free function's signature is read where the shared
+ * registry is built, away from its file, so the names in it are resolved
+ * here through the declaring file's own imports. The resolved texts are the
+ * ones the surface stores ("ret", "spt"), so an incremental run reads what a
+ * full one reads, and an import edit changes the file's surface. */
+static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d,
+                                       const CBMImportArray *imports) {
+    if (!imports || imports->count == 0 || !pxc_rust_has_type_param(d->type_params)) {
+        return;
+    }
+    d->return_types = pxc_rust_signature_text(arena, d->return_types, d->type_params, imports);
+    for (int i = 0; d->signature_param_types && i < d->signature_param_count; i++) {
+        d->signature_param_types[i] =
+            pxc_rust_signature_text(arena, d->signature_param_types[i], d->type_params, imports);
+    }
+}
+
 /* Collect a project-wide CBMLSPDef[] from all cached results. Returns a
  * malloc'd array (caller frees) of length *out_count. String fields are
  * borrowed from cache[i]->arena and from def_modules[i] (also borrowed).
@@ -2582,6 +2690,9 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
             const CBMDefinition *src = &fr->defs.items[di];
             if (pxc_build_lsp_def(arena, src, def_modules[fi], namespace_name, files[fi].language,
                                   &defs[idx], bs.reg ? &bs : NULL) == 0) {
+                if (files[fi].language == CBM_LANG_RUST) {
+                    pxc_rust_resolve_signature(arena, &defs[idx], &fr->imports);
+                }
                 /* A Kotlin type whose declaration the parser broke (a class
                  * recovered from an ERROR region, or one around it) lists
                  * no reliable member types: the walk meets it as unseen. */
@@ -3503,6 +3614,7 @@ static CBMRustLSPDef *pxc_lspdefs_to_rust(CBMArena *arena, const CBMLSPDef *defs
         out[n].method_names_str = defs[i].method_names_str;
         out[n].signature_param_types = defs[i].signature_param_types;
         out[n].signature_param_count = defs[i].signature_param_count;
+        out[n].type_params = defs[i].type_params;
         out[n].trait_qn = defs[i].trait_qn;
         out[n].is_interface = defs[i].is_interface;
         out[n].is_rust_impl_relation = defs[i].is_rust_impl_relation;
