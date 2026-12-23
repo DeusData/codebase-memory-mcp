@@ -134,9 +134,11 @@ export default grammar({
       ';',
     )),
 
+    // cbm (#3234, as Kiborgik proposed in #3262): a query may be named,
+    // `@container sidebar (max-width: 760px)`: the name, then its condition.
     at_rule: $ => seq(
       $.at_keyword,
-      sep(',', $._query),
+      sep(',', choice($._query, seq(alias($.identifier, $.keyword_query), $._named_condition))),
       choice(';', $.block),
     ),
 
@@ -347,6 +349,21 @@ export default grammar({
       $.selector_query,
       $.parenthesized_query,
     ),
+
+    // cbm (#3234): the condition after a query's name. A bare keyword is left
+    // out, so `@apply a b c;` stays a list of values.
+    _named_condition: $ => choice(
+      $.feature_query,
+      $.parenthesized_query,
+      $.unary_query,
+      alias($._named_binary_query, $.binary_query),
+    ),
+
+    _named_binary_query: $ => prec.left(seq(
+      $._named_condition,
+      choice('and', 'or'),
+      $._query,
+    )),
 
     feature_query: $ => seq(
       '(',

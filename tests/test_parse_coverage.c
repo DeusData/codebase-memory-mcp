@@ -1865,6 +1865,53 @@ TEST(cpp_godot_gdclass_line_stays_flagged_issue3233) {
     PASS();
 }
 
+/* ── CSS and PowerShell: valid shapes the vendored parsers misread ───────────
+ * css is built from tools/ with two rules and a four-line scanner change;
+ * powershell is upstream's v0.26.6 plus one rule. Each case must parse
+ * completely and keep its definitions and the calls after the shape. */
+static int g2_parse_failures(CBMLanguage lang, const char *path, const char *src,
+                             const char *const *defs, const char *const *calls) {
+    CBMFileResult *r = do_extract(src, lang, path);
+    if (!r) {
+        return 1;
+    }
+    int failures = 0;
+    if (r->parse_incomplete || r->error_region_count != 0) {
+        fprintf(stderr, "  %s: flagged=%d ranges=%s\n", path, (int)r->parse_incomplete,
+                r->error_ranges ? r->error_ranges : "(none)");
+        failures++;
+    }
+    for (size_t i = 0; defs && defs[i]; i++) {
+        if (!has_def(r, defs[i])) {
+            fprintf(stderr, "  %s: no definition %s\n", path, defs[i]);
+            failures++;
+        }
+    }
+    for (size_t i = 0; calls && calls[i]; i++) {
+        if (!has_call_named(r, calls[i])) {
+            fprintf(stderr, "  %s: no call %s\n", path, calls[i]);
+            failures++;
+        }
+    }
+    cbm_free_result(r);
+    return failures;
+}
+
+/* #3234: a named container query, `@container sidebar (max-width: 760px)`, was
+ * an ERROR node; the calls inside it and after it must be read. */
+TEST(css_named_container_query_parses_issue3234) {
+    static const char *const calls[] = {"var", "calc", "min", NULL};
+    const char *src = "@container sidebar (max-width: 760px) {\n"
+                      "  .card { color: var(--brand); }\n"
+                      "}\n"
+                      "@container card (min-width: 400px) and (max-width: 800px) {\n"
+                      "  .title { font-size: min(2rem, 5vw); }\n"
+                      "}\n"
+                      ".after { width: calc(100% - 2rem); }\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_CSS, "src/layout.css", src, NULL, calls), 0);
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -3265,6 +3312,7 @@ SUITE(parse_coverage) {
     RUN_TEST(rust_attribute_on_tuple_element_parses_issue3237);
     RUN_TEST(cpp_class_explicit_instantiation_parses_issue3233);
     RUN_TEST(cpp_godot_gdclass_line_stays_flagged_issue3233);
+    RUN_TEST(css_named_container_query_parses_issue3234);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);
