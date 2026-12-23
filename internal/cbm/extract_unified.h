@@ -13,11 +13,13 @@
 #define SCOPE_BRANCH 6
 #define SCOPE_LEXICAL 7
 #define SCOPE_NAMESPACE 8
+#define SCOPE_VB6_WITH 9
 
 #define MAX_SCOPES 64
 #define INLINE_LEXICAL_SCOPES 64
 #define INLINE_LEXICAL_BINDINGS 64
 #define INLINE_PYTHON_DIRECTIVES 16
+#define CBM_NS_ALIAS_MAX 16
 #define INLINE_PY_PARAM_SLOTS 64
 #define INLINE_PY_PARAM_STACK 64
 #define FLAT_LOOKBACK_LEVELS 4
@@ -91,8 +93,12 @@ typedef struct {
     TSNode prev_callee_expr;
     TSNode prev_callee_leaf;
     bool prev_inside_import;
+    bool prev_dart_in_member_body;
     int prev_loop_depth;
     int prev_branch_depth;
+    bool prev_vb6_with_other;
+    bool prev_vb6_with_outer;
+    uint32_t prev_vb6_with_value_end;
     /* #1912: py_param_stack height on entry. Pop unwinds back to it, so a
      * frame unbinds exactly the parameters it bound and nothing else. */
     int prev_py_param_stack_count;
@@ -123,8 +129,57 @@ typedef struct {
     uint32_t scope_id;
     uint32_t active_start;
     uint32_t active_end;
+    /* JS family only: a parameter, a local whose initializer clearly makes a
+     * value (`const save = useCallback(...)`), or an array-pattern element
+     * (`const [open, setOpen] = useState()`). No project definition carries
+     * the name through this binding, so a bare call of it cannot be placed by
+     * short name. Before `name`, it sits in the padding after active_end. */
+    bool names_no_definition;
+    bool js_local_target : 1;
+    bool js_loader : 1;
+    /* What the binding hides: a plain read of its name, and the name of a
+     * member access. Both for every language but Dart, whose member accesses
+     * are hidden only by the bindings that hid them before its local names
+     * were bound (record_lexical_binding). */
+    bool hides_reads;
+    bool hides_members;
+    uint32_t js_name_byte; /* one-based source position, zero for non-JS */
     const char *name;
 } CBMLexicalBinding;
+
+/* Dart: a bare call as the walk met it, for the end of the walk to set its
+ * locally-bound flag once every binding is known: the call's index in the
+ * file's calls, the lexical scope and byte position of its name. */
+typedef struct {
+    int call_index;
+    uint32_t scope_id;
+    uint32_t position;
+    const char *name;
+} CBMDartCallSite;
+
+/* Dart: a class-like definition of the file by QN (the definition pass ran
+ * before the walk), for the enclosing-class fact of each call. */
+typedef struct {
+    const char *qn;
+    int index;
+} CBMDartClassDef;
+
+/* A split signature whose body has not come yet: its scope and its bytes. */
+typedef struct {
+    uint32_t scope_id;
+    uint32_t start_byte;
+    uint32_t end_byte;
+    const char *qn;
+} CBMPendingSplit;
+
+/* How many pending split signatures nested ones may set aside. For Dart the
+ * compiler accepts it is one at most: only a constructor's initialiser list
+ * holds code inside a signature, and each local function there has taken its
+ * body before the next one starts. More are set aside only in source the
+ * compiler rejects and the indexer still reads: a parameter's default value
+ * holding a closure with a local function, whose own default holds the next.
+ * A deeper nesting fails closed (lexical_binding_tracking_failed). */
+#define CBM_SPLIT_STACK_MAX 16
 
 typedef enum {
     CBM_PYTHON_DIRECTIVE_GLOBAL = 1,
@@ -147,7 +202,7 @@ typedef struct {
 // Replaces parent-chain walks for enclosing_func_qn, import context, etc.
 typedef struct {
     const char *enclosing_func_qn;      // current function QN (module_qn at top level)
-    const char *enclosing_class_qn;     // current class QN (NULL outside class)
+    const char *enclosing_class_qn;     // current class QN; NULL outside class (VB6: file class)
     TSNode enclosing_class_node;        // that class scope's node (null when not known)
     const TSTreeCursor *current_cursor; // unified walk cursor at the current node
     TSTreeCursor *occurrence_cursor;    // reusable parent-preserving classifier cursor
@@ -161,6 +216,19 @@ typedef struct {
     bool inside_import;                 // within an import_node_types subtree
     int loop_depth;                     // count of enclosing loop scopes (for bottleneck metrics)
     int branch_depth;                   // count of enclosing branch scopes
+    /* Dart: the walk is inside a member's body (the body after a
+     * method_signature), where the parameters and locals around a call are
+     * modelled; class-level code (a field initialiser, a constructor's
+     * initialiser list, a parameter's default) is not. Saved per frame. */
+    bool dart_in_member_body;
+    /* VB6: the innermost `With obj` around the walk names an object other than
+     * Me (a `.Member` call there is obj's, never the module's own), and the
+     * same for the With around that one, which a `.x` inside this With's own
+     * object expression (before vb6_with_value_end) belongs to. Saved per
+     * frame (SCOPE_VB6_WITH), so a call reads it in constant time. */
+    bool vb6_with_other;
+    bool vb6_with_outer;
+    uint32_t vb6_with_value_end;
 
     CBMArena *arena;
     CBMWalkScope *scopes;
@@ -177,6 +245,10 @@ typedef struct {
     uint32_t split_signature_start_byte;
     uint32_t split_signature_end_byte;
     const char *split_function_qn;
+    /* Pending split signatures that a nested one started inside of, each
+     * pending again once the nested function's body has taken its own. */
+    CBMPendingSplit split_stack[CBM_SPLIT_STACK_MAX];
+    int split_stack_count;
     uint32_t flat_function_scope_id;
     uint32_t flat_anchor_start_byte;
     uint32_t flat_anchor_end_byte;
@@ -189,11 +261,27 @@ typedef struct {
     int lexical_binding_capacity;
     int lexical_binding_count;
     int usage_start_index;
+    int call_start_index;
     bool lexical_binding_tracking_failed;
+    /* Dart: the bare calls of this walk (CBMDartCallSite), and the file's
+     * class-like definitions sorted by QN with the last QN looked up and its
+     * fact (CBMCall.enclosing_class), built at the first call in a class. */
+    CBMDartCallSite *dart_call_sites;
+    int dart_call_site_count;
+    int dart_call_site_capacity;
+    CBMDartClassDef *dart_class_defs;
+    int dart_class_def_count;
+    bool dart_class_defs_built;
+    const char *dart_last_class_qn;
+    uint16_t dart_last_class_fact;
     CBMPythonDirective *python_directives;
     CBMPythonDirective inline_python_directives[INLINE_PYTHON_DIRECTIVES];
     int python_directive_capacity;
     int python_directive_count;
+    const char *ns_alias_names[CBM_NS_ALIAS_MAX];
+    const char *ns_alias_targets[CBM_NS_ALIAS_MAX];
+    uint32_t ns_alias_scope_end[CBM_NS_ALIAS_MAX];
+    int ns_alias_count;
     /* #1912 -- Python bare-call shadowing. A name bound as a parameter by ANY
      * enclosing function or lambda shadows every project function, so a bare
      * `run()` under `def outer(run)` cannot honestly resolve by short name.
@@ -234,6 +322,9 @@ typedef struct {
     os_type_map_t os_type_map; // ObjectScript variable → type mapping
 } WalkState;
 
+const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const char *name,
+                                uint32_t at);
+
 /* #1912: is `name` bound as a parameter by a Python function or lambda scope
  * currently open on the walk stack? O(1). Answers false on any failure, so a
  * caller can only ever lose a suppression, never a true edge. */
@@ -264,5 +355,10 @@ void handle_type_assigns(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spe
 // functions for calls/usages/throws/readwrites/type_refs/env_accesses/type_assigns.
 // Definitions and imports stay as separate passes (different recursion patterns).
 void cbm_extract_unified(CBMExtractCtx *ctx);
+
+/* VB6: whether a `.Member` call at `position` sits in a `With obj` whose obj
+ * is not Me (the obj's member, never the module's own; CBMCall.vb6_with_member).
+ * Constant time: the walk keeps the answer per With frame. */
+bool cbm_walk_vb6_with_member(const WalkState *state, uint32_t position);
 
 #endif // CBM_EXTRACT_UNIFIED_H

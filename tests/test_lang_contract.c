@@ -1062,6 +1062,13 @@ static const CallCase CALL_CASES[] = {
     {"chialisp", "a.clsp",
      "(mod ()\n  (defun helper (x)\n    (* x 2))\n  (defun run ()\n    (helper 21))\n)\n", true,
      NULL},
+    /* VB6 class module: the header markers route the .cls to VB6 in discover; the
+     * caller must be the Method the class synthesis promotes Run to. */
+    {"vb6-cls", "Widget.cls",
+     "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\nAttribute VB_Name = \"Widget\"\n"
+     "Option Explicit\n\nPrivate Function Helper() As Long\n    Helper = 42\nEnd Function\n\n"
+     "Public Sub Run()\n    Helper\nEnd Sub\n",
+     true, NULL},
     {"clojure", "a.clj", "(defn helper [] 42)\n\n(defn run [] (helper))\n", false,
      "lisp: call is a list_lit whose head is a sym_lit (not a field, not a first-child "
      "'identifier'); no lisp branch in extract_callee_name"},
@@ -1133,6 +1140,11 @@ static const CallCase CALL_CASES[] = {
      "local function helper(x: number): number\n   return x + 1\nend\n\nlocal function run(): "
      "number\n   return helper(41)\nend\n",
      true, NULL},
+    {"vb6", "a.bas",
+     "Attribute VB_Name = \"ModA\"\nOption Explicit\n\nPrivate Function Helper() As Long\n"
+     "    Helper = 42\nEnd Function\n\nPublic Sub Run()\n    Dim v As Long\n    v = Helper()\n"
+     "    Helper\nEnd Sub\n",
+     true, NULL},
     {"vimscript", "a.vim",
      "function! Helper() abort\n  return 1\nendfunction\n\nfunction! Run() abort\n  call "
      "Helper()\nendfunction\n",
@@ -1144,6 +1156,68 @@ static const CallCase CALL_CASES[] = {
     {"zsh", "a.zsh", "function helper {\n  print \"helping\"\n}\n\nfunction run {\n  helper\n}\n",
      true, NULL},
 };
+
+/* VB6 class module (#721): the file IS the class, so the pipeline must model it
+ * as Class + Methods and hang every in-body CALLS edge off the Method that
+ * contains the call -- never off the Module. Widget.cls carries the header
+ * markers discover uses to route a .cls to VB6 rather than Apex. */
+static const char *VB6_CLS_SRC = "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+                                 "Attribute VB_Name = \"Widget\"\nOption Explicit\n\n"
+                                 "Private mCount As Long\n\n"
+                                 "Public Sub Go()\n    Helper\nEnd Sub\n\n"
+                                 "Private Function Helper() As Long\n    Helper = mCount\n"
+                                 "End Function\n";
+
+TEST(contract_vb6_class_module_calls_source_from_method) {
+    LangProj lp;
+    cbm_store_t *store = lang_index(&lp, "Widget.cls", VB6_CLS_SRC);
+    ASSERT_TRUE(store != NULL);
+    int classes = count_label(store, lp.project, "Class");
+    int methods = count_label(store, lp.project, "Method");
+    int functions = count_label(store, lp.project, "Function");
+    int calls = cbm_store_count_edges_by_type(store, lp.project, "CALLS");
+    /* Who calls Helper? Only the Method Go may. A Module-sourced edge would
+     * surface the module's name here instead. */
+    cbm_node_t *nodes = NULL;
+    int ncount = 0;
+    int saw_go = 0;
+    int saw_other_caller = 0;
+    if (cbm_store_find_nodes_by_name(store, lp.project, "Helper", &nodes, &ncount) ==
+        CBM_STORE_OK) {
+        for (int n = 0; n < ncount; n++) {
+            char **callers = NULL;
+            char **callees = NULL;
+            int n_callers = 0;
+            int n_callees = 0;
+            if (cbm_store_node_neighbor_names(store, nodes[n].id, 32, &callers, &n_callers,
+                                              &callees, &n_callees) != 0) {
+                continue;
+            }
+            for (int i = 0; i < n_callers; i++) {
+                if (callers[i] && strcmp(callers[i], "Go") == 0) {
+                    saw_go = 1;
+                } else {
+                    saw_other_caller = 1;
+                }
+                free(callers[i]);
+            }
+            for (int i = 0; i < n_callees; i++) {
+                free(callees[i]);
+            }
+            free(callers);
+            free(callees);
+        }
+        cbm_store_free_nodes(nodes, ncount);
+    }
+    lang_cleanup(&lp, store);
+    ASSERT_EQ(classes, 1);   /* the file itself */
+    ASSERT_EQ(methods, 2);   /* Go + Helper */
+    ASSERT_EQ(functions, 0); /* nothing left behind as a free Function */
+    ASSERT_TRUE(calls >= 1);
+    ASSERT_TRUE(saw_go);
+    ASSERT_FALSE(saw_other_caller);
+    PASS();
+}
 
 TEST(contract_calls_breadth) {
     /* EVERY language must resolve a same-file caller->callee into a CALLS edge.
@@ -1896,6 +1970,218 @@ TEST(contract_edge_commonjs_require_call_resolves_issue871) {
     PASS();
 }
 
+static bool ends_with(const char *s, const char *suffix) {
+    size_t sl = strlen(s);
+    size_t xl = strlen(suffix);
+    return sl >= xl && strcmp(s + sl - xl, suffix) == 0;
+}
+
+/* Number of CALLS edges whose source QN ends in `src_suffix` and whose target
+ * is a `label` node with a QN ending in `tgt_suffix`. A NULL `tgt_suffix`
+ * matches any target (every CALLS edge leaving the source). */
+static int calls_pair_count(cbm_store_t *store, const char *project, const char *src_suffix,
+                            const char *label, const char *tgt_suffix) {
+    cbm_edge_t *edges = NULL;
+    int n = 0;
+    if (cbm_store_find_edges_by_type(store, project, "CALLS", &edges, &n) != CBM_STORE_OK) {
+        return 0;
+    }
+    int count = 0;
+    for (int i = 0; i < n; i++) {
+        cbm_node_t src;
+        cbm_node_t tgt;
+        if (cbm_store_find_node_by_id(store, edges[i].source_id, &src) != CBM_STORE_OK) {
+            continue;
+        }
+        if (cbm_store_find_node_by_id(store, edges[i].target_id, &tgt) == CBM_STORE_OK) {
+            bool src_ok = src.qualified_name && ends_with(src.qualified_name, src_suffix);
+            bool tgt_ok =
+                !tgt_suffix || (tgt.qualified_name && tgt.label && strcmp(tgt.label, label) == 0 &&
+                                ends_with(tgt.qualified_name, tgt_suffix));
+            count += (src_ok && tgt_ok) ? 1 : 0;
+            cbm_node_free_fields(&tgt);
+        }
+        cbm_node_free_fields(&src);
+    }
+    cbm_store_free_edges(edges, n);
+    return count;
+}
+
+/* #3406: a flat destructured relative require binds the members it names.
+ * `const { lift, scale: triple } = require('./lib')` must join `lift(...)` and
+ * the renamed `triple(...)` to lib's `lift` and `scale` (not to a same-named
+ * function in another module and not to a local Variable), keep the module
+ * IMPORTS edge, and leave a member the module does not define unlinked even
+ * though another file defines a function of that name. */
+static void cjs_destructure_case(const char *ext, const char *dir, int *failures) {
+    char entry[64];
+    char lib[64];
+    char other[64];
+    char entry_src[640];
+    char lib_src[200];
+    snprintf(entry, sizeof(entry), "%s/entry.%s", dir, ext);
+    snprintf(lib, sizeof(lib), "%s/lib.%s", dir, ext);
+    snprintf(other, sizeof(other), "%s/other.%s", dir, ext);
+    snprintf(entry_src, sizeof(entry_src),
+             "const { lift, scale: triple } = require('./lib.%s');\n"
+             "const { missing: wrong } = require('./lib.%s');\n"
+             "triple(1);\n"
+             "function run(n) { return triple(lift(n)); }\n"
+             "function callAbsent() { return wrong(); }\n"
+             "function withCallback(lift) { return lift(1); }\n"
+             "function withAlias(triple) { return triple(1); }\n"
+             "module.exports = { run, callAbsent, withCallback, withAlias };\n",
+             ext, ext);
+    snprintf(lib_src, sizeof(lib_src),
+             "function lift(n) { return n + 1; }\n"
+             "function scale(n) { return 3 * n; }\n"
+             "function triple(n) { return 0; }\n"
+             "function wrong(n) { return 1; }\n"
+             "module.exports = { lift, scale, triple, wrong };\n");
+    LangFile f[] = {{entry, entry_src},
+                    {lib, lib_src},
+                    {other, "function lift() { return 99; }\nfunction triple() { return 123; }\n"
+                            "function missing() { return 0; }\n"
+                            "module.exports = { lift, triple, missing };\n"}};
+    LangProj lp;
+    cbm_store_t *store = lang_index_files(&lp, f, 3);
+    if (!store) {
+        (*failures)++;
+        return;
+    }
+    char sfx_run[64];
+    char sfx_lift[64];
+    char sfx_scale[64];
+    char sfx_olift[64];
+    char sfx_otriple[64];
+    snprintf(sfx_run, sizeof(sfx_run), ".%s.entry.run", dir);
+    snprintf(sfx_lift, sizeof(sfx_lift), ".%s.lib.lift", dir);
+    snprintf(sfx_scale, sizeof(sfx_scale), ".%s.lib.scale", dir);
+    snprintf(sfx_olift, sizeof(sfx_olift), ".%s.other.lift", dir);
+    snprintf(sfx_otriple, sizeof(sfx_otriple), ".%s.other.triple", dir);
+    int to_lift = calls_pair_count(store, lp.project, sfx_run, "Function", sfx_lift);
+    int to_scale = calls_pair_count(store, lp.project, sfx_run, "Function", sfx_scale);
+    int run_total = calls_pair_count(store, lp.project, sfx_run, "Function", NULL);
+    int decoy = calls_pair_count(store, lp.project, sfx_run, "Function", sfx_olift) +
+                calls_pair_count(store, lp.project, sfx_run, "Function", sfx_otriple);
+    int absent_total = calls_pair_count(store, lp.project, ".callAbsent", "Function", NULL);
+    /* Hidden by a parameter, the binding is not the import; at file scope it is
+     * the renamed member, not lib's own `triple`. */
+    int shadowed = calls_pair_count(store, lp.project, ".withCallback", "Function", NULL) +
+                   calls_pair_count(store, lp.project, ".withAlias", "Function", NULL);
+    char sfx_file[64];
+    snprintf(sfx_file, sizeof(sfx_file), ".%s.entry", dir); /* module-level caller */
+    int file_scale = calls_pair_count(store, lp.project, sfx_file, "Function", sfx_scale);
+    int file_total = calls_pair_count(store, lp.project, sfx_file, "Function", NULL);
+    bool imported = false;
+    cbm_edge_t *edges = NULL;
+    int n = 0;
+    if (cbm_store_find_edges_by_type(store, lp.project, "IMPORTS", &edges, &n) == CBM_STORE_OK) {
+        for (int i = 0; i < n; i++) {
+            cbm_node_t s;
+            cbm_node_t t;
+            if (cbm_store_find_node_by_id(store, edges[i].source_id, &s) == CBM_STORE_OK) {
+                if (cbm_store_find_node_by_id(store, edges[i].target_id, &t) == CBM_STORE_OK) {
+                    imported = imported ||
+                               (s.file_path && t.file_path && strcmp(s.file_path, entry) == 0 &&
+                                strcmp(t.file_path, lib) == 0);
+                    cbm_node_free_fields(&t);
+                }
+                cbm_node_free_fields(&s);
+            }
+        }
+        cbm_store_free_edges(edges, n);
+    }
+    if (to_lift != 1 || to_scale != 1 || run_total != 2 || decoy != 0 || absent_total != 0 ||
+        shadowed != 0 || file_scale != 1 || file_total != 1 || !imported) {
+        fprintf(stderr,
+                "  [3406 .%s] FAIL lift=%d scale=%d run_total=%d decoy=%d absent=%d "
+                "shadowed=%d file_scale=%d file_total=%d imported=%d\n",
+                ext, to_lift, to_scale, run_total, decoy, absent_total, shadowed, file_scale,
+                file_total, (int)imported);
+        (*failures)++;
+    }
+    lang_cleanup(&lp, store);
+}
+
+TEST(contract_edge_commonjs_destructured_require_resolves_issue3406) {
+    int failures = 0;
+    cjs_destructure_case("cjs", "a", &failures);
+    cjs_destructure_case("js", "b", &failures);
+    ASSERT_EQ(failures, 0);
+    PASS();
+}
+
+/* #3446: a function assigned anonymously to `module.exports` is a Function named
+ * `<module_exports>` in its own file (no `.` inside one QN segment), and a bare
+ * call through a module-level relative `require` of that file joins it under any
+ * local name. Neither the require itself nor a call through a parameter of the
+ * same name is a call, and no other left side (`module.exports.foo =`, a bare
+ * `exports =`) takes the name. Both pipeline routes give the same: `parallel`
+ * adds the pad files that cross MIN_FILES_FOR_PARALLEL. */
+static cbm_store_t *index_parallel_fixture(LangProj *lp, const LangFile *meaningful, int n_mean);
+
+static int cjs_module_exports_case(bool parallel) {
+    LangProj lp;
+    static const LangFile f[] = {
+        {"src/wrap.js", "module.exports = x => [x];\n"},
+        {"src/wrapfn.js", "module.exports = function (x) {\n  return x;\n};\n"},
+        {"src/member.js", "module.exports.foo = function (x) {\n  return x;\n};\n"},
+        {"src/bare.js", "exports = function (x) {\n  return x;\n};\n"},
+        {"src/caller.js", "const convert = require('./wrap');\n"
+                          "const apply = require('./wrapfn');\n"
+                          "function run(x) { return convert(x); }\n"
+                          "function runFn(x) { return apply(x); }\n"
+                          "function shadow(convert) { return convert(1); }\n"}};
+    int nf = (int)(sizeof(f) / sizeof(f[0]));
+    cbm_store_t *store =
+        parallel ? index_parallel_fixture(&lp, f, nf) : lang_index_files(&lp, f, nf);
+    ASSERT_TRUE(store != NULL);
+    int arrow = calls_pair_count(store, lp.project, ".caller.run", "Function",
+                                 ".src.wrap.<module_exports>");
+    int fn = calls_pair_count(store, lp.project, ".caller.runFn", "Function",
+                              ".src.wrapfn.<module_exports>");
+    int shadowed = calls_pair_count(store, lp.project, ".caller.shadow", "Function", NULL);
+    int file_level = calls_pair_count(store, lp.project, ".src.caller", "Function", NULL);
+    cbm_node_t *named = NULL;
+    int named_count = 0;
+    int found =
+        cbm_store_find_nodes_by_name(store, lp.project, "<module_exports>", &named, &named_count);
+    int elsewhere = 0; /* the name on a node outside wrap.js and wrapfn.js */
+    for (int i = 0; found == CBM_STORE_OK && i < named_count; i++) {
+        const char *path = named[i].file_path ? named[i].file_path : "";
+        elsewhere += strcmp(path, "src/wrap.js") != 0 && strcmp(path, "src/wrapfn.js") != 0;
+    }
+    if (found == CBM_STORE_OK && named) {
+        cbm_store_free_nodes(named, named_count);
+    }
+    lang_cleanup(&lp, store);
+    if (arrow != 1 || fn != 1 || shadowed != 0 || file_level != 0 || named_count != 2 ||
+        elsewhere != 0) {
+        fprintf(stderr,
+                "  [3446 %s] FAIL arrow=%d fn=%d shadowed=%d file_level=%d named=%d "
+                "elsewhere=%d\n",
+                parallel ? "parallel" : "sequential", arrow, fn, shadowed, file_level, named_count,
+                elsewhere);
+    }
+    ASSERT_EQ(found, CBM_STORE_OK);
+    ASSERT_EQ(arrow, 1);
+    ASSERT_EQ(fn, 1);
+    ASSERT_EQ(shadowed, 0);
+    ASSERT_EQ(file_level, 0);
+    ASSERT_EQ(named_count, 2); /* wrap.js and wrapfn.js, one each */
+    ASSERT_EQ(elsewhere, 0);   /* member.js and bare.js stay unnamed */
+    PASS();
+}
+
+TEST(contract_edge_commonjs_anonymous_module_exports_issue3446) {
+    return cjs_module_exports_case(false);
+}
+
+TEST(contract_edge_commonjs_anonymous_module_exports_parallel_issue3446) {
+    return cjs_module_exports_case(true);
+}
+
 /* DEPENDS_ON — Helm Chart.yaml `dependencies:` -> per-dependency Chart node.
  * Basename must be exactly "Chart.yaml"; pass_k8s runs in both pipeline paths. */
 TEST(contract_edge_depends_on) {
@@ -2105,6 +2391,7 @@ SUITE(lang_contract) {
 
     /* CALLS-edge breadth across non-LSP languages (P5). */
     RUN_TEST(contract_calls_breadth);
+    RUN_TEST(contract_vb6_class_module_calls_source_from_method);
 
     /* Cross-cutting / semantic edge-type presence (P6). Each asserts the
      * pipeline still emits that edge type; a RED here is a real regression. */
@@ -2136,6 +2423,9 @@ SUITE(lang_contract) {
     RUN_TEST(contract_edge_no_infra_routes_from_reference_links);
     RUN_TEST(contract_edge_infra_routes_from_endpoint_key_spellings);
     RUN_TEST(contract_edge_commonjs_require_call_resolves_issue871);
+    RUN_TEST(contract_edge_commonjs_destructured_require_resolves_issue3406);
+    RUN_TEST(contract_edge_commonjs_anonymous_module_exports_issue3446);
+    RUN_TEST(contract_edge_commonjs_anonymous_module_exports_parallel_issue3446);
     RUN_TEST(contract_edge_depends_on);
     RUN_TEST(contract_edge_parallel_service_edges);
     RUN_TEST(contract_edge_file_changes_with);

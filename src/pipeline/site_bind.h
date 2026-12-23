@@ -26,10 +26,31 @@
  *             stays alone and the disagreement is counted.
  *   NO_ANSWER main's chain, unchanged. A proven absence is counted only.
  *
- * Rows: the scope rows of scope_closure.h (Protobuf). A usage is answered
- * only at the last name of a type reference the scope facts recorded (a
- * QREF event ending where the usage ends), read as written. Calls of a row
- * language are not answered yet (Protobuf has none).
+ * Rows: the scope rows of scope_closure.h.
+ *   Protobuf: a usage is answered only at the last name of a type reference
+ *   the scope facts recorded (a QREF event ending where the usage ends), read
+ *   as written (strategies include_scope / include_scope_may).
+ *   Scala: a call `f(..)` or `Q.m(..)` (Q one name) is answered by Scala's
+ *   binding precedence (strategies import_scope / import_scope_may):
+ *   enclosing templates' own members, innermost first; the file's own
+ *   definitions; explicit imports; wildcard imports; the package's members
+ *   from other files (each package of a clause chain, innermost first); the
+ *   prelude never beats a project definition and is never proven. A binding
+ *   the facts do not read (a parameter, a local, a pattern, an import inside
+ *   a body) is no answer; a supertype, an export or a self type makes
+ *   inherited members possible, so what lies further out is at most
+ *   possible. `Q.m` takes Q's answer and m among Q's own static members
+ *   (an object's, a companion's; never inherited ones). Usages, and longer
+ *   paths, are not answered (Scala's usage records do not say whether a name
+ *   is the member half of a selection).
+ *
+ * Dart calls: one step of the language's lexical lookup, read from the
+ * calling file's own facts. A bare call that no local binding hides, inside
+ * a class-like declaration with a definition that declares a Method of the
+ * callee's name, is proven to that Method (strategy `import_scope`, a name
+ * bound by the language's scope rules). Every other Dart call has no
+ * answer, and so has every call of a file with a parse error and every call
+ * record without the enclosing-class fact.
  *
  * The run's scope (cbm_site_scope_t) is built once after IMPORTS, on one
  * thread, before any resolver starts, and is read only afterwards. Each
@@ -68,6 +89,7 @@ typedef struct cbm_site_memo cbm_site_memo_t;
 void cbm_pipeline_site_memo_free(cbm_site_memo_t *m);
 
 typedef struct sb_pending sb_pending_t;
+typedef struct sb_dart_method sb_dart_method_t;
 
 /* One file's state, on the resolver's stack between begin and end. */
 typedef struct {
@@ -77,6 +99,8 @@ typedef struct {
     const char *rel;
     CBMLanguage lang;
     bool active;                     /* false: no row covers this file, every site is NO_ANSWER */
+    bool symbol;                     /* a symbol-import row (Scala): import_scope strategies */
+    struct sb_lex *lex;              /* symbol rows: the file's lexical facts, made on first use */
     int file;                        /* the file in the run's scope (active only) */
     cbm_site_memo_t **memo;          /* the thread's memo slot */
     const CBMCallEvidence *evidence; /* per call: what main emitted (calls), or NULL */
@@ -86,6 +110,12 @@ typedef struct {
     int proven;
     int possible;
     int absent;
+    /* Dart: the file's Method definitions by class and name, made when a
+     * call first needs them and freed by the end step. State 0: not made,
+     * 1: made, -1: could not be made (no Dart call of the file is answered). */
+    sb_dart_method_t *dart_methods;
+    int dart_method_count;
+    int dart_methods_state;
 } cbm_site_file_t;
 
 /* Build the run's scope from every discovered file of a row language: its
@@ -143,6 +173,17 @@ void cbm_pipeline_site_bind_end(cbm_site_file_t *sf, cbm_gbuf_t *edges);
  * them. Set only while no index runs. */
 void cbm_pipeline_site_bind_test_mark(const char *name, const char *target_qn,
                                       cbm_site_verdict_t verdict);
+
+/* The Dart answers' work since the last reset: one unit for each Method
+ * definition taken into a file's table, one for each call looked up in it. */
+void cbm_pipeline_site_bind_test_dart_steps_reset(void);
+uint64_t cbm_pipeline_site_bind_test_dart_steps(void);
+/* Counted work of every symbol-row (Scala) lookup since the process started:
+ * each lookup and extent link followed, each search once. */
+uint64_t cbm_pipeline_site_bind_test_lookup_steps(void);
+/* Counted work of the Scala ancestry since the process started: each step of
+ * resolving a written parent and of the closure's ancestry seal. */
+uint64_t cbm_pipeline_site_bind_test_ancestry_steps(void);
 #endif
 
 #endif /* CBM_SITE_BIND_H */

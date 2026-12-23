@@ -310,6 +310,11 @@ static int collect_decorated_nodes(cbm_gbuf_t *gbuf, tagged_node_t **out_nodes,
         }
 
         for (int i = 0; i < fc; i++) {
+            /* Word frequencies decide every node's tags: a node only typed
+             * rules reach takes no part (cbm.h CBM_PROP_TYPED_ONLY). */
+            if (!cbm_gbuf_node_name_lookup(found[i])) {
+                continue;
+            }
             char **words = NULL;
             int wc = extract_decorator_words(found[i]->properties_json, &words);
             if (wc <= 0) {

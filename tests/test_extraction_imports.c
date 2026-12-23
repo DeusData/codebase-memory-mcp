@@ -1237,6 +1237,35 @@ TEST(java_local_name_last_segment) {
     PASS();
 }
 
+/* The local name of the import row with this module path, or "". */
+static const char *imp_local_at(const CBMFileResult *r, const char *module_path) {
+    for (int i = 0; i < r->imports.count; i++) {
+        const CBMImport *imp = &r->imports.items[i];
+        if (imp->module_path && strcmp(imp->module_path, module_path) == 0) {
+            return imp->local_name ? imp->local_name : "";
+        }
+    }
+    return "";
+}
+
+/* An on-demand import (`import a.b.*;`, `import static a.B.*;`) binds no name:
+ * it is an open import, local "*" with the package or type as its path (the
+ * declared-type step's open-import key). A single-type import beside it keeps
+ * its last segment. */
+TEST(java_on_demand_import_is_open) {
+    CBMFileResult *r = do_extract("import com.acme.model.*;\nimport static org.junit.Assert.*;\n"
+                                  "import com.acme.svc.Billing;\npublic class A {}\n",
+                                  CBM_LANG_JAVA, "A.java");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->imports.count, 3);
+    ASSERT_STR_EQ(imp_local_at(r, "com.acme.model"), "*");
+    ASSERT_STR_EQ(imp_local_at(r, "org.junit.Assert"), "*");
+    ASSERT_STR_EQ(imp_local_at(r, "com.acme.svc.Billing"), "Billing");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * C#: local_name field spot-check
  * ═══════════════════════════════════════════════════════════════════════════ */
@@ -1366,6 +1395,45 @@ TEST(js_import_local_name_synthesized) {
     PASS();
 }
 
+/* #3406: only a flat identifier pattern over a relative string require binds
+ * members. Every other shape keeps the ordinary module row and no member row,
+ * and a plain identifier next to a refused entry is not partially bound. */
+TEST(js_require_pattern_refused_shapes_bind_no_members) {
+    static const struct {
+        const char *src;
+        const char *path;
+    } cases[] = {
+        {"const { a, b: { c } } = require('./m');\n", "./m"},
+        {"const { a, ...rest } = require('./m');\n", "./m"},
+        {"const { a, b = 1 } = require('./m');\n", "./m"},
+        {"const { a } = require(`./m`);\n", "`./m`"}, /* extractor keeps the backticks */
+        {"const { a, b: c } = require('lodash');\n", "lodash"},
+        {"function f() { const { a, b: c } = require('./m'); }\n", "./m"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = do_extract(cases[i].src, CBM_LANG_JAVASCRIPT, "refused.js");
+        ASSERT_NOT_NULL(r);
+        int module_rows = 0;
+        int member_rows = 0;
+        for (int j = 0; j < r->imports.count; j++) {
+            const CBMImport *imp = &r->imports.items[j];
+            member_rows += imp->kind == CBM_IMPORT_KIND_REQUIRE_MEMBER ? 1 : 0;
+            module_rows += (imp->module_path && strcmp(imp->module_path, cases[i].path) == 0 &&
+                            imp->kind == CBM_IMPORT_KIND_DEFAULT && !imp->member)
+                               ? 1
+                               : 0;
+        }
+        if (module_rows != 1 || member_rows != 0) {
+            printf("  FAIL [case %zu]: module_rows=%d member_rows=%d\n", i, module_rows,
+                   member_rows);
+        }
+        ASSERT_EQ(module_rows, 1);
+        ASSERT_EQ(member_rows, 0);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* #1128: an AMD factory binds each parameter to the dependency at the same
  * position (`exports`/`module`/`require` are the module itself or the loader),
  * for the factory's body only. The fact rides the call (no IMPORTS edge). */
@@ -1467,6 +1535,7 @@ SUITE(extraction_imports) {
     /* Local-name field spot-checks */
     RUN_TEST(rust_local_name_last_segment);
     RUN_TEST(java_local_name_last_segment);
+    RUN_TEST(java_on_demand_import_is_open);
     RUN_TEST(csharp_local_name_last_segment);
 
     /* ES named-import member (call resolution spells calls through it) */
@@ -1474,5 +1543,6 @@ SUITE(extraction_imports) {
 
     /* #1128 binding facts for the same-module bound-receiver guard */
     RUN_TEST(js_import_local_name_synthesized);
+    RUN_TEST(js_require_pattern_refused_shapes_bind_no_members);
     RUN_TEST(js_amd_dependency_receiver_flag);
 }

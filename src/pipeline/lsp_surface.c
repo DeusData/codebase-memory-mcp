@@ -53,8 +53,59 @@
  * (the shared member lookup, PHP); a version-5 surface has neither and must be
  * re-extracted. Both are inputs of the def itself, compared like its other
  * fields. In version 6, "ns" of a PHP type is the type's own namespace (a file
- * may hold several), not the file's first one. */
-enum { SURFACE_CODEC_VERSION = 6 };
+ * may hold several), not the file's first one.
+ * 7: "emb" of a Python class holds its bases as
+ * the base-binding rule reads them (cbm_py_base_binding): a base bound to
+ * typing's Generic or Protocol is "typing.Generic" / "typing.Protocol", and a
+ * bare base is the binding in force at the class statement (the import, the
+ * module's own class, or no identity: the raw name). An older surface holds
+ * the previous spellings (the bare "Generic", the module's later class): a
+ * dependent re-resolved against it would read an order a full index does not
+ * give, and lose engine answers; it must be re-extracted.
+ * 8: Java defs carry their declared types' identities in "ty" (the Java row of
+ * type_scope.c), and "emb" of a Java type whose `extends` or `implements` list
+ * names a type qualified (`extends a.I1`) holds that name (`a.I1`), not the raw
+ * text ("extends a.I1"), which a list of several names lost. A version-7
+ * surface has neither: a dependent re-resolved against it would lose the
+ * engine answers a full index gives through the identities of that file's
+ * Java declarations, and read such a supertype as the raw text or not at all;
+ * it must be re-extracted.
+ * 9: Kotlin defs carry their declared types' identities in "ty" (the Kotlin
+ * row of type_scope.c); "ret" holds a Kotlin function's declared return type,
+ * "spt" a nullable parameter's user type (`t: Foo?`: Foo, not "?"), and "emb"
+ * every segment of a supertype (`: a.b.Base()`: a.b.Base, not "a"); "rt" of a
+ * Kotlin member type is the type whose body declares it, and "mu" marks a
+ * Kotlin type whose declaration meets a region its file did not parse (its
+ * member types are not all listed). A
+ * version-8 surface holds a Kotlin file's defs without them: a dependent
+ * re-resolved against it would lose the engine answers a full index gives
+ * through that file's declared types; it must be re-extracted.
+ * 10: every def carries "gt" and "st", true for a JavaScript or TypeScript
+ * `get` or `set` accessor. A version-9 surface has neither: a dependent
+ * re-resolved against it would take that file's getters for ordinary methods
+ * and register its setters, and lose the calls a full index resolves through
+ * a typed getter (`this.a.b()`); it must be re-extracted.
+ * 11: a C or C++ def carries "tp", its template header's parameter names
+ * ('|'-joined, "?" for an unnamed or non-type one). A version-10 surface has
+ * none: a dependent re-resolved against it would lose the type a full index
+ * gives a call with explicit template arguments (`op->Cast<LogicalGet>()`);
+ * it must be re-extracted.
+ * 12: a VB.NET row carries "vb" — the Field/Property declared types and the
+ * <Extension()> receiver types the cross-file receiver resolution reads
+ * (review #3402). A version-11 surface has none: a change to either was
+ * invisible to the early-cutoff hash and left stale edges in the files that
+ * bound through the member's declared type; it must be re-extracted. A
+ * Field/Property entry also carries "m" when the member is a PUBLIC module
+ * global: a visibility edit (Public -> Private) changes which files may type
+ * a bare receiver through it, so it must change the surface like a type
+ * change. A v12 row written before "m" existed simply mismatches on the
+ * first comparison and declines the repair — the safe direction.
+ * 13: a Rust struct def carries its fields in "fd", each type resolved through
+ * the declaring file's imports (pxc_rust_field_type). A version-12 surface
+ * has none for Rust: a field receiver re-resolved against it in an unchanged
+ * file loses the method dispatch a full index gives (`a.field.method()`
+ * through a field typed by another crate); it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 13 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -408,6 +459,22 @@ static bool surface_rows_equal_without_identities(yyjson_val *a, yyjson_val *b) 
     }
 }
 
+int cbm_lsp_surface_vb_types_changed(const char *old_json, const char *new_json) {
+    yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
+    yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
+    if (!old_doc || !new_doc) {
+        yyjson_doc_free(old_doc);
+        yyjson_doc_free(new_doc);
+        return -1;
+    }
+    yyjson_val *ov = yyjson_obj_get(yyjson_doc_get_root(old_doc), "vb");
+    yyjson_val *nv = yyjson_obj_get(yyjson_doc_get_root(new_doc), "vb");
+    int changed = (ov == NULL || nv == NULL) ? (ov != nv) : !yyjson_equals(ov, nv);
+    yyjson_doc_free(old_doc);
+    yyjson_doc_free(new_doc);
+    return changed;
+}
+
 int cbm_lsp_surface_python_change(const char *old_json, const char *new_json) {
     if (!old_json) {
         return -1;
@@ -620,8 +687,11 @@ const char *cbm_lsp_surface_identity_decline(const char *const *old_rows,
  * where rank orders the stored events by position (equal positions share a
  * rank): an edit that moves bytes but keeps the facts keeps the stored bytes,
  * and so the surface hash. Per kind: DEF [.., name, qualified name, qual],
- * INCLUDE [.., index into "im"], ASSIGN [.., name], OPAQUE [..]. QREF events
- * are not stored: a reference is read where its own file is re-extracted.
+ * INCLUDE [.., index into "im", local name when it has one], ASSIGN [.., name,
+ * qual when it has one], PACKAGE [.., name], PARENT, MEMBER and ACCESS [.., name
+ * or null, qual], OPAQUE [..]. QREF, BODY and SHADOW events are not stored: they are read
+ * where their own file is re-extracted (an older reader takes a row with
+ * PACKAGE as malformed, so its repair declines to a full index).
  * Written only for a language with a scope row, so every other file's bytes
  * stay as they were. A row of such a language written by an older binary has
  * no "is": a reader must take its facts as unknown, never as empty. */
@@ -636,7 +706,12 @@ static bool surface_scope_stored(const CBMFileResult *r, const CBMScopeEvent *e)
         return e->index >= 0 && e->index < r->defs.count && e->name &&
                r->defs.items[e->index].qualified_name;
     case CBM_SCOPE_ASSIGN:
+    case CBM_SCOPE_PACKAGE:
         return e->name != NULL;
+    case CBM_SCOPE_PARENT:
+    case CBM_SCOPE_MEMBER:
+    case CBM_SCOPE_ACCESS:
+        return e->qual != NULL;
     case CBM_SCOPE_OPAQUE:
         return true;
     default:
@@ -659,6 +734,15 @@ static bool surface_scope_event(yyjson_mut_doc *doc, yyjson_mut_val *ev, yyjson_
     case CBM_SCOPE_INCLUDE:
         ok = ok && yyjson_mut_arr_add_strcpy(doc, im, r->imports.items[e->index].module_path) &&
              yyjson_mut_arr_add_int(doc, a, (*nim)++);
+        if (e->name) { /* a named import's local name (symbol-import rows only) */
+            ok = ok && yyjson_mut_arr_add_strcpy(doc, a, e->name);
+        }
+        break;
+    case CBM_SCOPE_PARENT:
+    case CBM_SCOPE_MEMBER:
+    case CBM_SCOPE_ACCESS:
+        ok = ok && surface_arr_add_str_or_null(doc, a, e->name) &&
+             yyjson_mut_arr_add_strcpy(doc, a, e->qual);
         break;
     case CBM_SCOPE_DEF:
         ok = ok && yyjson_mut_arr_add_strcpy(doc, a, e->name) &&
@@ -666,7 +750,11 @@ static bool surface_scope_event(yyjson_mut_doc *doc, yyjson_mut_val *ev, yyjson_
              surface_arr_add_str_or_null(doc, a, e->qual);
         break;
     case CBM_SCOPE_ASSIGN:
+    case CBM_SCOPE_PACKAGE:
         ok = ok && yyjson_mut_arr_add_strcpy(doc, a, e->name);
+        if (e->kind == CBM_SCOPE_ASSIGN && e->qual) { /* a full name (Scala) */
+            ok = ok && yyjson_mut_arr_add_strcpy(doc, a, e->qual);
+        }
         break;
     default:
         break;
@@ -734,7 +822,16 @@ static bool surface_scope_event_parse(CBMArena *a, yyjson_val *item, size_t nim,
     switch (e->kind) {
     case CBM_SCOPE_INCLUDE:
         e->index = (int32_t)yyjson_get_int(x);
+        if (yyjson_is_str(yyjson_arr_get(item, 4))) { /* a named import's local name */
+            e->name = surface_json_strdup(a, yyjson_arr_get(item, 4));
+        }
         return yyjson_is_int(x) && e->index >= 0 && (size_t)e->index < nim;
+    case CBM_SCOPE_PARENT:
+    case CBM_SCOPE_MEMBER:
+    case CBM_SCOPE_ACCESS:
+        e->name = yyjson_is_str(x) ? surface_json_strdup(a, x) : NULL;
+        e->qual = surface_json_strdup(a, yyjson_arr_get(item, 4));
+        return e->qual != NULL;
     case CBM_SCOPE_DEF: {
         CBMDefinition *d = &defs[*ndefs];
         memset(d, 0, sizeof(*d));
@@ -746,7 +843,11 @@ static bool surface_scope_event_parse(CBMArena *a, yyjson_val *item, size_t nim,
         return e->name && d->qualified_name;
     }
     case CBM_SCOPE_ASSIGN:
+    case CBM_SCOPE_PACKAGE:
         e->name = surface_json_strdup(a, x);
+        if (e->kind == CBM_SCOPE_ASSIGN && yyjson_is_str(yyjson_arr_get(item, 4))) {
+            e->qual = surface_json_strdup(a, yyjson_arr_get(item, 4)); /* its full name */
+        }
         return e->name != NULL;
     case CBM_SCOPE_OPAQUE:
         return true;
@@ -844,6 +945,11 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "fd", d->field_defs);
         add_str_or_null(doc, o, "mn", d->method_names_str);
         add_str_array_or_null(doc, o, "spt", d->signature_param_types, d->signature_param_count);
+        /* Kotlin's parameter marks, only where a definition has one: every
+         * other row stays as before. */
+        if (d->signature_param_marks) {
+            yyjson_mut_obj_add_str(doc, o, "spm", d->signature_param_marks);
+        }
         yyjson_mut_obj_add_bool(doc, o, "ii", d->is_interface);
         yyjson_mut_obj_add_int(doc, o, "lg", (int)d->lang);
         add_str_or_null(doc, o, "ns", d->namespace_name);
@@ -855,7 +961,20 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         add_str_or_null(doc, o, "sk", d->supertype_kinds);
         add_str_or_null(doc, o, "mr", d->member_rules);
         yyjson_mut_obj_add_bool(doc, o, "sg", d->is_singleton);
+        if (d->members_unread) {
+            yyjson_mut_obj_add_bool(doc, o, "mu", true);
+        }
+        /* Kotlin's `override`, only where a definition carries it: every
+         * other row stays as before. */
+        if (d->is_override) {
+            yyjson_mut_obj_add_bool(doc, o, "ov", true);
+        }
         add_str_or_null(doc, o, "mx", d->mixin_refs);
+        yyjson_mut_obj_add_bool(doc, o, "gt", d->is_getter);
+        yyjson_mut_obj_add_bool(doc, o, "st", d->is_setter);
+        if (d->type_params) {
+            yyjson_mut_obj_add_str(doc, o, "tp", d->type_params);
+        }
         /* Stored for the routes that resolve against this row without
          * re-extracting it; never hashed (see SURFACE_CODEC_VERSION). */
         if (identities && d->type_scope) {
@@ -880,6 +999,64 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         }
     }
     yyjson_mut_obj_add_val(doc, root, "reg", reg);
+
+    /* VB.NET declared types the cross-file receiver resolution reads
+     * (review #3402): Field/Property return types and <Extension()>
+     * receiver types. A change in either must change the surface, or
+     * callers that bound through the member's declared type keep stale
+     * edges — the closure planner declines the repair when these differ
+     * (cbm_lsp_surface_vb_types_changed). Written only for .vb files with
+     * such defs: every other file's surface bytes — and so its sha — stay
+     * exactly what they were. The decoder ignores this key; it feeds the
+     * early-cutoff hash and the comparison only. */
+    if (language == CBM_LANG_VISUALBASIC) {
+        yyjson_mut_val *vb = NULL;
+        for (int i = 0; result && i < result->defs.count; i++) {
+            const CBMDefinition *d = &result->defs.items[i];
+            if (!d->label || !d->qualified_name) {
+                continue;
+            }
+            bool member = (strcmp(d->label, "Field") == 0 || strcmp(d->label, "Property") == 0) &&
+                          d->return_type && d->return_type[0];
+            bool ext = false;
+            const char *recv = NULL;
+            if (!member && (strcmp(d->label, "Method") == 0 || strcmp(d->label, "Function") == 0)) {
+                for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+                    if (strcmp(kv[0], "extension") == 0 && strcmp(kv[1], "true") == 0) {
+                        ext = true;
+                    } else if (strcmp(kv[0], "extension_recv") == 0) {
+                        recv = kv[1];
+                    }
+                }
+            }
+            if (!member && !ext) {
+                continue;
+            }
+            if (!vb) {
+                vb = yyjson_mut_arr(doc);
+            }
+            yyjson_mut_val *o = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, o, "q", d->qualified_name);
+            if (member) {
+                yyjson_mut_obj_add_str(doc, o, "t", d->return_type);
+                /* A module global's visibility decides whether other files
+                 * may type a bare receiver through it; a Public -> Private
+                 * edit must change the surface like a type change does. */
+                for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+                    if (strcmp(kv[0], "vb_module") == 0 && strcmp(kv[1], "true") == 0) {
+                        yyjson_mut_obj_add_int(doc, o, "m", 1);
+                        break;
+                    }
+                }
+            } else {
+                yyjson_mut_obj_add_str(doc, o, "e", recv ? recv : "");
+            }
+            yyjson_mut_arr_add_val(vb, o);
+        }
+        if (vb) {
+            yyjson_mut_obj_add_val(doc, root, "vb", vb);
+        }
+    }
 
     yyjson_mut_val *swift = NULL;
     for (int i = 0; result && i < result->defs.count; i++) {
@@ -1262,6 +1439,9 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->method_names_str = arena_str_or_null(arena, yyjson_obj_get(o, "mn"));
         d->signature_param_types =
             arena_str_array(arena, yyjson_obj_get(o, "spt"), false, &d->signature_param_count);
+        /* Read as stored: marks that are not one per entry leave the shape
+         * unknown to the registrar (kotlin_lsp.c kt_apply_param_marks). */
+        d->signature_param_marks = arena_str_or_null(arena, yyjson_obj_get(o, "spm"));
         d->is_interface = yyjson_get_bool(yyjson_obj_get(o, "ii"));
         d->lang = (CBMLanguage)yyjson_get_int(yyjson_obj_get(o, "lg"));
         d->namespace_name = arena_str_or_null(arena, yyjson_obj_get(o, "ns"));
@@ -1272,10 +1452,15 @@ int cbm_lsp_surface_defs_from_json(CBMArena *arena, const char *defs_json, CBMLS
         d->decorators = arena_str_array(arena, yyjson_obj_get(o, "dec"), true, &dec_count);
         d->alias_target = arena_str_or_null(arena, yyjson_obj_get(o, "al"));
         d->is_singleton = yyjson_get_bool(yyjson_obj_get(o, "sg"));
+        d->members_unread = yyjson_get_bool(yyjson_obj_get(o, "mu"));
+        d->is_override = yyjson_get_bool(yyjson_obj_get(o, "ov"));
         d->mixin_refs = arena_str_or_null(arena, yyjson_obj_get(o, "mx"));
+        d->type_params = arena_str_or_null(arena, yyjson_obj_get(o, "tp"));
         d->type_scope = arena_str_or_null(arena, yyjson_obj_get(o, "ty"));
         d->supertype_kinds = arena_str_or_null(arena, yyjson_obj_get(o, "sk"));
         d->member_rules = arena_str_or_null(arena, yyjson_obj_get(o, "mr"));
+        d->is_getter = yyjson_get_bool(yyjson_obj_get(o, "gt"));
+        d->is_setter = yyjson_get_bool(yyjson_obj_get(o, "st"));
         if (!d->qualified_name || !d->short_name || !d->label) {
             /* A def the writer could not have produced: qn/sn/label are
              * unconditionally present in build_lsp_def output. Corrupt row. */

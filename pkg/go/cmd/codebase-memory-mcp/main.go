@@ -44,7 +44,7 @@ import (
 
 const (
 	repo              = "DeusData/codebase-memory-mcp"
-	version           = "0.12.1"
+	version           = "0.13.0"
 	windowsBinaryName = "codebase-memory-mcp.exe"
 
 	maxRedirects          = 5

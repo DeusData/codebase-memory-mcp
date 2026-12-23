@@ -2109,6 +2109,61 @@ TEST(pascal_broken_source_still_flagged_issue2211) {
     PASS();
 }
 
+TEST(java_final_record_pattern_instanceof_issue1409) {
+    const char *src = "import java.util.Arrays;\n"
+                      "record Bazz(byte[] content) {\n"
+                      "  @Override public boolean equals(final Object o) {\n"
+                      "    if (!(o instanceof Bazz(final byte[] otherContent))) return false;\n"
+                      "    return Arrays.equals(content, otherContent);\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Bazz.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool method = has_def(r, "equals");
+    bool call = has_call_named(r, "equals");
+    cbm_free_result(r);
+    ASSERT_FALSE(partial);
+    ASSERT_TRUE(method);
+    ASSERT_TRUE(call);
+    PASS();
+}
+
+TEST(java_final_record_pattern_switch_issue1409) {
+    const char *src = "record Point(int x, int y) {}\n"
+                      "record Box(Point p) {\n"
+                      "  int sum(Object o) {\n"
+                      "    return switch (o) {\n"
+                      "      case Box(Point(\n"
+                      "          int x, final var y)) -> x + y;\n"
+                      "      default -> 0;\n"
+                      "    };\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Box.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool method = has_def(r, "sum");
+    cbm_free_result(r);
+    ASSERT_FALSE(partial);
+    ASSERT_TRUE(method);
+    PASS();
+}
+
+TEST(java_final_record_pattern_missing_binding_issue1409) {
+    const char *src = "record Bazz(byte[] content) {\n"
+                      "  boolean test(Object o) { return o instanceof Bazz(final byte[]); }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Bazz.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool has_ranges = r->error_ranges != NULL;
+    cbm_free_result(r);
+    ASSERT_TRUE(partial);
+    ASSERT_TRUE(has_ranges);
+    PASS();
+}
+
 /* ── VB.NET: the vendored grammar parses real VB.NET (#1178, #1179) ────────
  * tools/tree-sitter-vbnet (tree-sitter-vbnet + CodeGraph's real-world patch)
  * is vendored ahead of VB.NET extraction: no CBMLanguage routes to it yet, so
@@ -2237,6 +2292,68 @@ TEST(vbnet_vendored_grammar_parses_real_vb_clean) {
     PASS();
 }
 
+TEST(vbnet_vendored_grammar_parses_repeated_target_assembly_block) {
+    static const char src[] =
+        "<Assembly: System.Reflection.AssemblyVersionAttribute(\"2.9.0.0\"),  _\n"
+        " Assembly: System.Reflection.AssemblyFileVersionAttribute(\"2.8.0.16\"),  _\n"
+        " Assembly: System.Reflection.AssemblyInformationalVersionAttribute(\"2.9.0.0\")>\n"
+        "\n"
+        "Namespace Repro\n"
+        "    Public Class Thing\n"
+        "        Public Function Describe() As String\n"
+        "            Return \"ok\"\n"
+        "        End Function\n"
+        "    End Class\n"
+        "End Namespace\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+TEST(vbnet_vendored_grammar_parses_generated_code_quirks) {
+    static const char src[] =
+        "Module Quirks\n"
+        "    Sub Work()\n"
+        "        PostTask(\"Bill\", 10, invoiceIndex: = invoiceIndex)\n"
+        "        taxRateTotal + = tax.Data.Rate.Value\n"
+        "    End Sub\n"
+        "    Public ReadOnly Default Property Instance(name As String) As Object\n"
+        "        Get\n"
+        "            Return Nothing\n"
+        "        End Get\n"
+        "    End Property\n"
+        "    Public Property Cache() As Object\n"
+        "        Set(ByVal value As Object)\n"
+        "            _cache = value\n"
+        "        End Set\n"
+        "        Get\n"
+        "            Return _cache\n"
+        "        End Get\n"
+        "    End Property\n"
+        "    Sub WithNbspIndent()\n"
+        "        Dim a = 1\n"
+        "\xC2\xA0\xC2\xA0\xC2\xA0 Dim b = 2\n"
+        "    End Sub\n"
+        "End Module\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
 TEST(vbnet_vendored_grammar_still_flags_broken_source) {
     static const char broken[] = "Public Class Broken\n    Public Sub (\nEnd Class\n";
     TSParser *parser = ts_parser_new();
@@ -2245,6 +2362,89 @@ TEST(vbnet_vendored_grammar_still_flags_broken_source) {
     TSTree *tree = ts_parser_parse_string(parser, NULL, broken, (uint32_t)strlen(broken));
     ASSERT_NOT_NULL(tree);
     ASSERT_TRUE(ts_node_has_error(ts_tree_root_node(tree)));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+/* Generated-code statement forms from the 3E corpus (2026-12-14 audit): a
+ * column-0 `Return` (the REM comment extra used to merge the newline into an
+ * R-initial word), a REM line itself, `ReDim Preserve` of a member, a
+ * null-conditional `?` split from its `.` by a line continuation, `Group By`
+ * without an element list, `Group ... Into` followed by `Select`, the
+ * contextual keyword Aggregate used as a plain called method, a contextual
+ * keyword as an ordinary variable (`Dim x = From.UOMClass`, `From = addr`),
+ * and a relational operator split by whitespace (`< =`). */
+TEST(vbnet_vendored_grammar_parses_statement_and_query_forms) {
+    static const char src[] =
+        "Public Class C\n"
+        "    Public Sub M()\n"
+        "        ReDim Preserve calcSrc.seg(9)\n"
+        "        Dim y = xs.Where(Function(o) o.X = 1) _\n"
+        "            .FirstOrDefault()? _\n"
+        "            .Foo\n"
+        "        REM legacy comment\n"
+        "Return\n"
+        "    End Sub\n"
+        "    Public Sub New(Aggregates As Integer)\n"
+        "        Aggregate(Aggregates)\n"
+        "    End Sub\n"
+        "    Public Sub Q(items As List(Of Integer))\n"
+        "        Dim a = From m In items\n"
+        "                Group By m\n"
+        "                Into Items = Group\n"
+        "        Dim b = From m In items\n"
+        "                Group m By K = m\n"
+        "                Into Items = Group\n"
+        "                Select Items.Count()\n"
+        "    End Sub\n"
+        "    Public Sub R()\n"
+        "        Dim x = From.UOMClass\n"
+        "        From = addr\n"
+        "        f(From, other)\n"
+        "        If 1 < = 2 Then\n"
+        "        End If\n"
+        "    End Sub\n"
+        "End Class\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+/* REM is a comment, valid everywhere a `'` comment is: at the top of a file,
+ * between two methods of a class, and between Case clauses of a Select — not
+ * only where a statement is allowed. */
+TEST(vbnet_vendored_grammar_parses_rem_comment_positions) {
+    static const char src[] =
+        "REM top of file\n"
+        "Public Class C\n"
+        "    Public Sub A()\n"
+        "    End Sub\n"
+        "REM between methods\n"
+        "    Public Sub M(x As Integer)\n"
+        "        Select Case x\n"
+        "            Case 1\n"
+        "                Foo()\n"
+        "REM between cases\n"
+        "            Case 2\n"
+        "                Bar()\n"
+        "        End Select\n"
+        "    End Sub\n"
+        "End Class\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
     ts_tree_delete(tree);
     ts_parser_delete(parser);
     PASS();
@@ -2815,7 +3015,16 @@ SUITE(parse_coverage) {
     RUN_TEST(pascal_cyrillic_procedure_name_extracted_issue2211);
     RUN_TEST(pascal_ascii_control_still_clean_issue2211);
     RUN_TEST(pascal_broken_source_still_flagged_issue2211);
+
+    RUN_TEST(java_final_record_pattern_instanceof_issue1409);
+    RUN_TEST(java_final_record_pattern_switch_issue1409);
+    RUN_TEST(java_final_record_pattern_missing_binding_issue1409);
+
     RUN_TEST(vbnet_vendored_grammar_parses_real_vb_clean);
+    RUN_TEST(vbnet_vendored_grammar_parses_repeated_target_assembly_block);
+    RUN_TEST(vbnet_vendored_grammar_parses_generated_code_quirks);
+    RUN_TEST(vbnet_vendored_grammar_parses_statement_and_query_forms);
+    RUN_TEST(vbnet_vendored_grammar_parses_rem_comment_positions);
     RUN_TEST(vbnet_vendored_grammar_still_flags_broken_source);
     RUN_TEST(vba_vendored_grammar_parses_dual_target_vb6_class_clean);
     RUN_TEST(vba_vendored_grammar_parses_vb6_form_clean);
