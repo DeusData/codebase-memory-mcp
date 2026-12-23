@@ -375,11 +375,19 @@ bool cbm_registry_resolve_require_member(const cbm_registry_t *r, const CBMCall 
                                          CBMLanguage lang, const CBMImportArray *imports,
                                          const char **import_map_keys, const char **import_map_vals,
                                          int import_map_count, cbm_resolution_t *res);
+/* JS/TS #3446: a bare callee a whole-module import (`const c = require('./x')`)
+ * binds is x's CBM_CJS_EXPORTS_NAME Function when x defines one. True, with the
+ * answer in `res`, only then; false for a callee a parameter shadows. */
+bool cbm_registry_resolve_require_exports(const cbm_registry_t *r, const CBMCall *call,
+                                          CBMLanguage lang, const CBMImportArray *imports,
+                                          const char **import_map_keys,
+                                          const char **import_map_vals, int import_map_count,
+                                          cbm_resolution_t *res);
 /* The one binding-precedence choice of BOTH call resolvers, before generic name
- * resolution: the require-member answer when it claims the call, then for OCaml
- * the enclosing modules' binding written before the call (`gb` holds the
- * candidates' lines), otherwise cbm_registry_resolve_call_scoped on the call's
- * callee and enclosing scope. */
+ * resolution: the require-member answer when it claims the call, then the
+ * require-exports one, then for OCaml the enclosing modules' binding written
+ * before the call (`gb` holds the candidates' lines), otherwise
+ * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope. */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
@@ -1575,6 +1583,19 @@ void cbm_pipeline_post_resolve_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_inf
 void cbm_pipeline_post_resolve_routes_all(cbm_gbuf_t *gb);
 int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *files, int file_count);
 
+/* DATA_FLOWS after an incremental update: the route pass's phase 3 for the
+ * pairs with an end in one of `files` (the re-parsed files), through every
+ * Route such an end calls or handles, directly or behind an INFRA_MAPS hop.
+ * The repair purged those pairs' flows, and nothing else re-makes them; a
+ * pair with both ends elsewhere keeps the flow on disk. A full build pairs
+ * before the gRPC, SvelteKit and ensemble Routes and HANDLES exist, so this
+ * skips them. `gb` must hold each such Route with its callers, handlers,
+ * INFRA_MAPS hops and the CALLS between them: the legacy partial route's
+ * whole graph, or the closure route's cbm_delta_data_flows load. Returns the
+ * flows made, or CBM_NOT_FOUND when memory runs out. */
+int cbm_pipeline_route_data_flows_scoped(cbm_gbuf_t *gb, const cbm_file_info_t *files,
+                                         int file_count);
+
 /* ── Pass function prototypes ────────────────────────────────────── */
 
 int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
@@ -2264,8 +2285,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      global scope, a C type and a name only a `using` brings in stay as
  *      written (c_lsp.c). An index built before holds the old targets for
  *      its unchanged C++ files, so it rebuilds once on upgrade.
+ *  35: JavaScript and TypeScript: a function or arrow assigned anonymously to
+ *      `module.exports` at the top of a file is a Function named
+ *      <module_exports> in that file, which owns the calls in its body, and a
+ *      bare call through a whole-module `require` (or default import) of that
+ *      file binds it (extract_defs.c, helpers.c, cbm.c, registry.c,
+ *      pass_calls.c). An index built before holds no such node and credits
+ *      those calls to the Module for its unchanged files, so it rebuilds once
+ *      on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 34 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 35 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2367,6 +2396,15 @@ int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const c
  * any type touches (a Route whose last caller and handler were purged);
  * returns how many, or -1 on failure. */
 int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char *label);
+/* The DATA_FLOWS of the Routes an update touched, on the patched staging
+ * graph (the closure route's proxy buffer holds no edges of the unchanged
+ * files): the Routes a node of one of `files` calls or handles, and those
+ * mapping onto them through INFRA_MAPS, are loaded with their callers,
+ * handlers, hops and the CALLS between them into a scratch buffer under their
+ * database ids, cbm_pipeline_route_data_flows_scoped pairs them, and the new
+ * flows are written. Returns how many, or -1 on failure. */
+int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *repo_path,
+                         const cbm_file_info_t *files, int file_count);
 /* An Image's build edges (Image -DEPENDS_ON {via:build}-> Dockerfile,
  * pass_docker.c) belong to the build configuration declaring them, not to
  * either end: every run recomputes them whole from all build files, the

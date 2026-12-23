@@ -360,6 +360,414 @@ int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const c
     return delta_delete_nodes(db, sql, project, label, edge_types, t);
 }
 
+/* -- DATA_FLOWS of the Routes an update touched ---------------------------
+ *
+ * The route pass's phase 3 pairs every caller of a Route (HTTP_CALLS,
+ * ASYNC_CALLS) with every handler (HANDLES, also behind an INFRA_MAPS hop).
+ * The purge dropped the flows of the re-parsed files' nodes and the snapshot
+ * does not restore them (incr_edge_type_is_recomputed), so they are made
+ * again here, on the patched graph, where the unchanged ends are. Only the
+ * Routes a re-parsed node calls or handles take part, with those mapping onto
+ * them, and only pairs with an end in a re-parsed file: every other pair's
+ * flow is on disk. The work is proportional to those Routes' callers and
+ * handlers, each read through an (id, type) index, not to the project. */
+
+/* A growable id list; sorted and without repeats after delta_ids_unique. */
+typedef struct {
+    int64_t *items;
+    int count;
+    int cap;
+    bool failed;
+} delta_ids_t;
+
+static void delta_ids_add(delta_ids_t *v, int64_t id) {
+    if (v->failed) {
+        return;
+    }
+    if (v->count >= v->cap) {
+        int ncap = v->cap ? v->cap * 2 : 64;
+        int64_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, v->items, (size_t)ncap * sizeof(*v->items));
+        if (!grown) {
+            v->failed = true;
+            return;
+        }
+        v->items = grown;
+        v->cap = ncap;
+    }
+    v->items[v->count++] = id;
+}
+
+static int delta_cmp_id(const void *a, const void *b) {
+    int64_t x = *(const int64_t *)a;
+    int64_t y = *(const int64_t *)b;
+    return (x > y) - (x < y);
+}
+
+static void delta_ids_unique(delta_ids_t *v) {
+    if (v->count == 0) {
+        return;
+    }
+    qsort(v->items, (size_t)v->count, sizeof(*v->items), delta_cmp_id);
+    int kept = 1;
+    for (int i = 1; i < v->count; i++) {
+        if (v->items[i] != v->items[kept - 1]) {
+            v->items[kept++] = v->items[i];
+        }
+    }
+    v->count = kept;
+}
+
+/* `v` sorted (delta_ids_unique). */
+static bool delta_ids_has(const delta_ids_t *v, int64_t id) {
+    return v->count > 0 &&
+           bsearch(&id, v->items, (size_t)v->count, sizeof(*v->items), delta_cmp_id) != NULL;
+}
+
+/* One stored edge for the scratch buffer; `type` is a literal, `props` owned. */
+typedef struct {
+    int64_t source_id;
+    int64_t target_id;
+    const char *type;
+    char *props;
+} delta_flow_edge_t;
+
+typedef struct {
+    sqlite3 *db;
+    const char *project;
+    delta_ids_t routes;   /* the touched Routes */
+    delta_ids_t callers;  /* sources of their HTTP_CALLS / ASYNC_CALLS */
+    delta_ids_t handlers; /* sources of HANDLES onto them and onto their hops */
+    delta_ids_t nodes;    /* every node the scratch buffer needs */
+    delta_flow_edge_t *edges;
+    int edge_count;
+    int edge_cap;
+    bool failed;
+} delta_flows_t;
+
+/* The literal for a stored edge type this step reads (NULL for any other). */
+static const char *delta_flow_type(const unsigned char *type) {
+    static const char *const types[] = {"HTTP_CALLS", "ASYNC_CALLS", "HANDLES", "INFRA_MAPS",
+                                        "CALLS"};
+    for (size_t i = 0; type && i < sizeof(types) / sizeof(types[0]); i++) {
+        if (strcmp((const char *)type, types[i]) == 0) {
+            return types[i];
+        }
+    }
+    return NULL;
+}
+
+static void delta_flows_edge(delta_flows_t *df, int64_t source_id, int64_t target_id,
+                             const char *type, const unsigned char *props) {
+    if (df->failed || !type) {
+        return;
+    }
+    if (df->edge_count >= df->edge_cap) {
+        int ncap = df->edge_cap ? df->edge_cap * 2 : 64;
+        delta_flow_edge_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, df->edges, (size_t)ncap * sizeof(*df->edges));
+        if (!grown) {
+            df->failed = true;
+            return;
+        }
+        df->edges = grown;
+        df->edge_cap = ncap;
+    }
+    char *copy = props ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, (const char *)props) : NULL;
+    if (props && !copy) {
+        df->failed = true;
+        return;
+    }
+    df->edges[df->edge_count++] = (delta_flow_edge_t){
+        .source_id = source_id, .target_id = target_id, .type = type, .props = copy};
+}
+
+static void delta_flows_free(delta_flows_t *df) {
+    for (int i = 0; i < df->edge_count; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, df->edges[i].props);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, df->edges);
+    cbm_free(CBM_MEM_CLASS_OTHER, df->routes.items);
+    cbm_free(CBM_MEM_CLASS_OTHER, df->callers.items);
+    cbm_free(CBM_MEM_CLASS_OTHER, df->handlers.items);
+    cbm_free(CBM_MEM_CLASS_OTHER, df->nodes.items);
+}
+
+static bool delta_flows_prepare(delta_flows_t *df, const char *sql, sqlite3_stmt **out) {
+    *out = NULL;
+    return sqlite3_prepare_v2(df->db, sql, CBM_NOT_FOUND, out, NULL) == SQLITE_OK;
+}
+
+/* Bind ?1 = the project, ?2 = an id. */
+static void delta_flows_bind_id(delta_flows_t *df, sqlite3_stmt *stmt, int64_t id) {
+    sqlite3_reset(stmt);
+    sqlite3_bind_text(stmt, DELTA_BIND_1, df->project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, DELTA_BIND_2, id);
+}
+
+/* The Routes a node of one of `files` calls or handles, then those mapping
+ * onto one of them through INFRA_MAPS (their callers pair with its handlers). */
+static bool delta_flows_touched(delta_flows_t *df, const cbm_file_info_t *files, int file_count) {
+    sqlite3_stmt *direct = NULL;
+    if (!delta_flows_prepare(df,
+                             "SELECT DISTINCT e.target_id FROM nodes n"
+                             " JOIN edges e ON e.source_id = n.id"
+                             " AND e.type IN ('HTTP_CALLS','ASYNC_CALLS','HANDLES')"
+                             " JOIN nodes r ON r.id = e.target_id AND r.label = 'Route'"
+                             " WHERE n.project = ?1 AND n.file_path = ?2",
+                             &direct)) {
+        return false;
+    }
+    bool ok = true;
+    for (int i = 0; i < file_count && ok; i++) {
+        if (!files[i].rel_path) {
+            continue;
+        }
+        sqlite3_reset(direct);
+        sqlite3_bind_text(direct, DELTA_BIND_1, df->project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+        sqlite3_bind_text(direct, DELTA_BIND_2, files[i].rel_path, CBM_NOT_FOUND,
+                          DELTA_SQLITE_TRANSIENT);
+        int rc;
+        while ((rc = sqlite3_step(direct)) == SQLITE_ROW) {
+            delta_ids_add(&df->routes, sqlite3_column_int64(direct, 0));
+        }
+        ok = rc == SQLITE_DONE;
+    }
+    sqlite3_finalize(direct);
+    delta_ids_unique(&df->routes);
+    sqlite3_stmt *hop = NULL;
+    if (!ok || df->routes.failed ||
+        !delta_flows_prepare(df,
+                             "SELECT source_id FROM edges WHERE project = ?1"
+                             " AND target_id = ?2 AND type = 'INFRA_MAPS'",
+                             &hop)) {
+        return false;
+    }
+    int direct_count = df->routes.count;
+    for (int i = 0; i < direct_count && ok; i++) {
+        delta_flows_bind_id(df, hop, df->routes.items[i]);
+        int rc;
+        while ((rc = sqlite3_step(hop)) == SQLITE_ROW) {
+            delta_ids_add(&df->routes, sqlite3_column_int64(hop, 0));
+        }
+        ok = rc == SQLITE_DONE;
+    }
+    sqlite3_finalize(hop);
+    delta_ids_unique(&df->routes);
+    return ok && !df->routes.failed;
+}
+
+/* Each touched Route's callers and handlers, its INFRA_MAPS hops and their
+ * handlers, then the CALLS from a caller to a handler (phase 3 makes no flow
+ * where the caller already calls the handler). */
+static bool delta_flows_read_edges(delta_flows_t *df) {
+    sqlite3_stmt *in = NULL;
+    sqlite3_stmt *hops = NULL;
+    sqlite3_stmt *ep = NULL;
+    sqlite3_stmt *calls = NULL;
+    bool ok = delta_flows_prepare(
+                  df,
+                  "SELECT source_id, type, properties FROM edges WHERE project = ?1"
+                  " AND target_id = ?2 AND type IN ('HTTP_CALLS','ASYNC_CALLS','HANDLES')",
+                  &in) &&
+              delta_flows_prepare(df,
+                                  "SELECT target_id, properties FROM edges WHERE project = ?1"
+                                  " AND source_id = ?2 AND type = 'INFRA_MAPS'",
+                                  &hops) &&
+              delta_flows_prepare(df,
+                                  "SELECT source_id, properties FROM edges WHERE project = ?1"
+                                  " AND target_id = ?2 AND type = 'HANDLES'",
+                                  &ep) &&
+              delta_flows_prepare(df,
+                                  "SELECT target_id FROM edges WHERE project = ?1"
+                                  " AND source_id = ?2 AND type = 'CALLS'",
+                                  &calls);
+    for (int i = 0; ok && i < df->routes.count; i++) {
+        int64_t route = df->routes.items[i];
+        delta_ids_add(&df->nodes, route);
+        delta_flows_bind_id(df, in, route);
+        int rc;
+        while ((rc = sqlite3_step(in)) == SQLITE_ROW) {
+            int64_t src = sqlite3_column_int64(in, 0);
+            const char *type = delta_flow_type(sqlite3_column_text(in, 1));
+            delta_flows_edge(df, src, route, type, sqlite3_column_text(in, 2));
+            delta_ids_add(&df->nodes, src);
+            delta_ids_add(type && strcmp(type, "HANDLES") == 0 ? &df->handlers : &df->callers, src);
+        }
+        ok = rc == SQLITE_DONE;
+        delta_flows_bind_id(df, hops, route);
+        while (ok && (rc = sqlite3_step(hops)) == SQLITE_ROW) {
+            int64_t endpoint = sqlite3_column_int64(hops, 0);
+            delta_flows_edge(df, route, endpoint, "INFRA_MAPS", sqlite3_column_text(hops, 1));
+            delta_ids_add(&df->nodes, endpoint);
+            delta_flows_bind_id(df, ep, endpoint);
+            int erc;
+            while ((erc = sqlite3_step(ep)) == SQLITE_ROW) {
+                int64_t handler = sqlite3_column_int64(ep, 0);
+                delta_flows_edge(df, handler, endpoint, "HANDLES", sqlite3_column_text(ep, 1));
+                delta_ids_add(&df->nodes, handler);
+                delta_ids_add(&df->handlers, handler);
+            }
+            ok = erc == SQLITE_DONE;
+        }
+        ok = ok && rc == SQLITE_DONE;
+    }
+    delta_ids_unique(&df->callers);
+    delta_ids_unique(&df->handlers);
+    for (int i = 0; ok && i < df->callers.count; i++) {
+        int64_t caller = df->callers.items[i];
+        delta_flows_bind_id(df, calls, caller);
+        int rc;
+        while ((rc = sqlite3_step(calls)) == SQLITE_ROW) {
+            int64_t target = sqlite3_column_int64(calls, 0);
+            if (delta_ids_has(&df->handlers, target)) {
+                delta_flows_edge(df, caller, target, "CALLS", NULL);
+            }
+        }
+        ok = rc == SQLITE_DONE;
+    }
+    sqlite3_finalize(in);
+    sqlite3_finalize(hops);
+    sqlite3_finalize(ep);
+    sqlite3_finalize(calls);
+    delta_ids_unique(&df->nodes);
+    return ok && !df->failed && !df->routes.failed && !df->callers.failed && !df->handlers.failed &&
+           !df->nodes.failed;
+}
+
+/* The scratch buffer: every needed node under its database id (ascending, as
+ * cbm_delta_preseed pins them), then the edges read. */
+static bool delta_flows_load(delta_flows_t *df, cbm_gbuf_t *gb) {
+    sqlite3_stmt *node = NULL;
+    if (!delta_flows_prepare(df,
+                             "SELECT label, name, qualified_name, file_path, start_line,"
+                             " end_line, properties FROM nodes WHERE id = ?1",
+                             &node)) {
+        return false;
+    }
+    bool ok = true;
+    for (int i = 0; ok && i < df->nodes.count; i++) {
+        int64_t id = df->nodes.items[i];
+        sqlite3_reset(node);
+        sqlite3_bind_int64(node, DELTA_BIND_1, id);
+        ok = sqlite3_step(node) == SQLITE_ROW;
+        if (ok) {
+            const char *fp = (const char *)sqlite3_column_text(node, 3);
+            const char *props = (const char *)sqlite3_column_text(node, 6);
+            cbm_gbuf_set_next_id(gb, id);
+            int64_t got = cbm_gbuf_upsert_node(gb, (const char *)sqlite3_column_text(node, 0),
+                                               (const char *)sqlite3_column_text(node, 1),
+                                               (const char *)sqlite3_column_text(node, 2),
+                                               fp ? fp : "", sqlite3_column_int(node, 4),
+                                               sqlite3_column_int(node, 5), props ? props : "{}");
+            ok = got == id; /* a split identity would pair the wrong rows */
+        }
+    }
+    sqlite3_finalize(node);
+    if (!ok) {
+        return false;
+    }
+    if (df->nodes.count > 0) {
+        cbm_gbuf_set_next_id(gb, df->nodes.items[df->nodes.count - 1] + 1);
+    }
+    for (int i = 0; ok && i < df->edge_count; i++) {
+        const delta_flow_edge_t *e = &df->edges[i];
+        ok = cbm_gbuf_insert_edge(gb, e->source_id, e->target_id, e->type, e->props) != 0;
+    }
+    return ok;
+}
+
+typedef struct {
+    sqlite3_stmt *stmt;
+    const char *project;
+    int written;
+    bool failed;
+} delta_flow_write_t;
+
+static void delta_write_flow(const cbm_gbuf_edge_t *edge, void *userdata) {
+    delta_flow_write_t *w = (delta_flow_write_t *)userdata;
+    if (w->failed || !edge->type || strcmp(edge->type, "DATA_FLOWS") != 0) {
+        return;
+    }
+    sqlite3_reset(w->stmt);
+    sqlite3_bind_text(w->stmt, DELTA_BIND_1, w->project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_int64(w->stmt, DELTA_BIND_2, edge->source_id);
+    sqlite3_bind_int64(w->stmt, DELTA_BIND_3, edge->target_id);
+    sqlite3_bind_text(w->stmt, DELTA_BIND_4, edge->properties_json ? edge->properties_json : "{}",
+                      CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    if (sqlite3_step(w->stmt) != SQLITE_DONE) {
+        w->failed = true;
+        return;
+    }
+    w->written++;
+}
+
+/* The scratch buffer's flows into the store, in one transaction. */
+static int delta_flows_write(cbm_store_t *store, const char *project, const cbm_gbuf_t *gb) {
+    sqlite3 *db = cbm_store_get_db(store);
+    if (cbm_store_begin(store) != CBM_STORE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    delta_flow_write_t w = {.project = project};
+    if (sqlite3_prepare_v2(db,
+                           "INSERT OR IGNORE INTO edges (project, source_id, target_id, type,"
+                           " properties) VALUES (?1, ?2, ?3, 'DATA_FLOWS', ?4)",
+                           CBM_NOT_FOUND, &w.stmt, NULL) != SQLITE_OK) {
+        cbm_store_rollback(store);
+        return CBM_NOT_FOUND;
+    }
+    cbm_gbuf_foreach_edge(gb, delta_write_flow, &w);
+    sqlite3_finalize(w.stmt);
+    if (w.failed) {
+        cbm_store_rollback(store);
+        return CBM_NOT_FOUND;
+    }
+    return cbm_store_commit(store) == CBM_STORE_OK ? w.written : CBM_NOT_FOUND;
+}
+
+int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *repo_path,
+                         const cbm_file_info_t *files, int file_count) {
+    sqlite3 *db = cbm_store_get_db(store);
+    if (!db || !project) {
+        return CBM_NOT_FOUND;
+    }
+    if (!files || file_count <= 0) {
+        return 0; /* an update that only deletes: no end of a new pair */
+    }
+    delta_flows_t df = {.db = db, .project = project};
+    int rc = CBM_NOT_FOUND;
+    cbm_gbuf_t *gb = NULL;
+    if (!delta_flows_touched(&df, files, file_count)) {
+        goto done;
+    }
+    if (df.routes.count == 0) {
+        rc = 0; /* no re-parsed node calls or handles a Route */
+        goto done;
+    }
+    if (!delta_flows_read_edges(&df)) {
+        goto done;
+    }
+    gb = cbm_gbuf_new(project, repo_path ? repo_path : "");
+    if (!gb || !delta_flows_load(&df, gb)) {
+        goto done;
+    }
+    if (cbm_pipeline_route_data_flows_scoped(gb, files, file_count) < 0) {
+        goto done;
+    }
+    rc = delta_flows_write(store, project, gb);
+    {
+        char routes_buf[CBM_SZ_32];
+        char flows_buf[CBM_SZ_32];
+        snprintf(routes_buf, sizeof(routes_buf), "%d", df.routes.count);
+        snprintf(flows_buf, sizeof(flows_buf), "%d", rc);
+        cbm_log_info("delta.data_flows", "routes", routes_buf, "flows", flows_buf);
+    }
+done:
+    cbm_gbuf_free(gb);
+    delta_flows_free(&df);
+    return rc;
+}
+
 /* The first column of `sql` (?1 = the project) as arena strings in *out. */
 static int delta_query_strings(cbm_store_t *store, const char *project, const char *sql,
                                CBMArena *a, const char ***out) {

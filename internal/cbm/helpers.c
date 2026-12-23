@@ -1788,6 +1788,16 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
     }
 
     char *text = cbm_node_text(a, name_node, source);
+    /* #3446: in the JS family only `module.exports = <anonymous function>` names
+     * a function by a member_expression (cbm_resolve_func_name); any other
+     * left side stays unnamed. */
+    if (text &&
+        (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX ||
+         lang == CBM_LANG_ARKTS) &&
+        strcmp(ts_node_type(name_node), "member_expression") == 0) {
+        return strcmp(text, "module.exports") == 0 ? cbm_arena_strdup(a, CBM_CJS_EXPORTS_NAME)
+                                                   : NULL;
+    }
     if (text && lang == CBM_LANG_VB6) {
         cbm_vb6_strip_type_suffix(text); /* `Function GetText$()` is GetText */
     }

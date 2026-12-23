@@ -20,6 +20,12 @@ typedef struct {
     char *base_sha;
 } cbm_git_context_t;
 
+typedef struct {
+    bool available;
+    bool dirty;
+    char *head_sha;
+} cbm_git_snapshot_t;
+
 /* True when path is a LINKED git worktree (`git worktree add`) or a
  * subdirectory of one.
  *
@@ -49,6 +55,8 @@ int cbm_git_branch_resolve(const char *path, bool *is_git, char *branch, size_t 
 void cbm_git_context_free(cbm_git_context_t *ctx);
 char *cbm_git_context_branch_qn(const char *project_name, const cbm_git_context_t *ctx);
 int cbm_git_context_props_json(const cbm_git_context_t *ctx, char *buf, int buf_size);
+int cbm_git_snapshot_read(const char *path, cbm_git_snapshot_t *out);
+void cbm_git_snapshot_free(cbm_git_snapshot_t *snapshot);
 
 /* Bounded snapshot of the git worktree status for one validated repo root.
  *
@@ -57,7 +65,8 @@ int cbm_git_context_props_json(const cbm_git_context_t *ctx, char *buf, int buf_
  * shell-unsafe path, spawn failure, nonzero exit, malformed/oversized record,
  * trailing partial record — leaves available=false with zero counts and no
  * samples. Callers MUST treat !available as "status unavailable", never as a
- * clean worktree.
+ * clean worktree. The probe runs with --no-optional-locks, so it never takes
+ * .git/index.lock and never writes the index back.
  *
  * The entire stream is counted, but only max_samples paths per class (tracked
  * / untracked) are ever retained, in stream order; exceeding the cap sets the
