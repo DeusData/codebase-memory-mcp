@@ -4159,6 +4159,37 @@ static void candidates_without(const cbm_registry_t *r, const qn_array_t *arr, b
         .items = items, .count = n, .cap = n, .is_test = is_test, .is_test_cap = n, .lang = lang};
 }
 
+/* The same-name candidates a bare Python call may reach, in
+ * `view` as candidates_without builds it: every candidate but the Methods. A
+ * bare name never calls a method -- that takes a receiver (`self.m()`,
+ * `obj.m()`, `Cls.m()`). The one legal case, a class body naming a method
+ * defined earlier in that body, is answered before any name guess (the Python
+ * LSP, else the lexical step), and so is everything same_module finds. On
+ * django and celery, the 22 same-file Methods a name guess bound this way
+ * were all builtins (open, all, setattr, ...) or local variables. Filtering
+ * the candidates, not the answer: a Function or Class of the name left over
+ * is chosen among the rest by the usual steps (celery `group(...)`: the class
+ * celery.canvas.group, not the method celery.canvas.chunks.group). */
+static void py_bare_call_candidates(const cbm_registry_t *r, const qn_array_t *arr,
+                                    qn_array_t *view, char **items, uint8_t *is_test,
+                                    uint8_t *lang) {
+    const uint8_t *flags = qn_test_flags(arr);
+    const uint8_t *langs = qn_lang_flags(arr);
+    int n = 0;
+    for (int i = 0; i < arr->count; i++) {
+        const char *label = cbm_registry_label_of(r, arr->items[i]);
+        if (label && strcmp(label, "Method") == 0) {
+            continue;
+        }
+        items[n] = arr->items[i];
+        is_test[n] = flags[i];
+        lang[n] = langs[i];
+        n++;
+    }
+    *view = (qn_array_t){
+        .items = items, .count = n, .cap = n, .is_test = is_test, .is_test_cap = n, .lang = lang};
+}
+
 /* ── Scala, Strategy 4 with an import map (#2360 follow-up) ──────────
  * Since Scala imports resolve (#2360), almost every Scala file reaches
  * Strategy 4 with an import map, and resolve_multi_with_imports keeps only
@@ -4412,6 +4443,22 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
         return empty_result(); /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
     }
     bool member_call = (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && strchr(callee_name, '.');
+    /* A bare Python CALL (lang is the call's language only on
+     * the CALLS path) never binds a Method by a name guess. */
+    if (lang == CBM_LANG_PYTHON && !strpbrk(callee_name, ".:")) {
+        qn_array_t view;
+        char *view_items[REG_MAX_CANDIDATES];
+        uint8_t view_test[REG_MAX_CANDIDATES];
+        uint8_t view_lang[REG_MAX_CANDIDATES];
+        py_bare_call_candidates(r, arr, &view, view_items, view_test, view_lang);
+        if (view.count == 0) {
+            return empty_result();
+        }
+        if (view.count < arr->count) {
+            return resolve_name_candidates(r, &view, callee_name, module_qn, import_vals,
+                                           import_count, lang, caller_test);
+        }
+    }
     if (skip_members || member_call) {
         qn_array_t view;
         char *view_items[REG_MAX_CANDIDATES];

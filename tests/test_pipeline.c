@@ -52020,6 +52020,135 @@ TEST(pipeline_python_calls_import_reach_on_both_routes) {
     PASS();
 }
 
+/* Index `files` (plus 52 filler modules on the parallel route,
+ * four workers) and write the target of `caller`'s CALLS to a node named
+ * `name`, without the project prefix, to `out` (empty: no such edge). */
+static int py_fixture_call_target(bool parallel, const char **files, const char **contents, int n,
+                                  const char *caller, const char *name, char *out, size_t outsz) {
+    enum { PY_FILLERS = 52, PY_MAX_FILES = 8 };
+    static char names[PY_FILLERS][32];
+    static char bodies[PY_FILLERS][48];
+    const char *all_files[PY_MAX_FILES + PY_FILLERS];
+    const char *all_contents[PY_MAX_FILES + PY_FILLERS];
+    int count = 0;
+    for (int i = 0; i < n && i < PY_MAX_FILES; i++, count++) {
+        all_files[count] = files[i];
+        all_contents[count] = contents[i];
+    }
+    for (int i = 0; parallel && i < PY_FILLERS; i++, count++) {
+        snprintf(names[i], sizeof(names[i]), "fill/f%d.py", i);
+        snprintf(bodies[i], sizeof(bodies[i]), "def filler_%d():\n    return %d\n", i, i);
+        all_files[count] = names[i];
+        all_contents[count] = bodies[i];
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", parallel ? "4" : "1", 1);
+    int rc = -1;
+    out[0] = '\0';
+    if (setup_lang_repo(all_files, all_contents, count) == 0) {
+        char db[512];
+        snprintf(db, sizeof(db), "%s/test.db", g_lang_tmpdir);
+        cbm_pipeline_t *p = cbm_pipeline_new(g_lang_tmpdir, db, CBM_MODE_FULL);
+        cbm_store_t *s = p && cbm_pipeline_run(p) == 0 ? cbm_store_open_path(db) : NULL;
+        if (s) {
+            const char *proj = cbm_pipeline_project_name(p);
+            char caller_qn[512];
+            snprintf(caller_qn, sizeof(caller_qn), "%s.%s", proj, caller);
+            cbm_node_t src = {0};
+            cbm_edge_t *edges = NULL;
+            int ne = 0;
+            if (cbm_store_find_node_by_qn(s, proj, caller_qn, &src) == CBM_STORE_OK) {
+                cbm_store_find_edges_by_source_type(s, src.id, "CALLS", &edges, &ne);
+            }
+            for (int i = 0; i < ne; i++) {
+                cbm_node_t t = {0};
+                if (cbm_store_find_node_by_id(s, edges[i].target_id, &t) == CBM_STORE_OK &&
+                    t.name && strcmp(t.name, name) == 0 && t.qualified_name) {
+                    size_t plen = strlen(proj);
+                    const char *tail = strncmp(t.qualified_name, proj, plen) == 0
+                                           ? t.qualified_name + plen
+                                           : t.qualified_name;
+                    snprintf(out, outsz, "%s", tail);
+                }
+                cbm_node_free_fields(&t);
+            }
+            cbm_store_free_edges(edges, ne);
+            cbm_node_free_fields(&src);
+            cbm_store_close(s);
+            rc = 0;
+        }
+        if (p) {
+            cbm_pipeline_free(p);
+        }
+        teardown_lang_repo();
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    return rc;
+}
+
+/* A bare Python call never binds a Method by a name guess.
+ * celery's shape: `from pkg import group`, where pkg/__init__.py
+ * re-exports lazily (a module __getattr__), so the import names the package,
+ * nothing there defines group, and only a name guess binds the call. Its
+ * candidates are the class pkg.canvas.group and the method chunks.group;
+ * the method is dropped from them and the class wins on both routes
+ * (celery: 119 `group(...)` calls bound chunks.group). */
+static const char PY_GROUP_INIT[] = "import importlib\n\n\ndef __getattr__(name):\n"
+                                    "    return getattr(importlib.import_module(\"pkg.canvas\"), name)\n";
+static const char PY_GROUP_CANVAS[] =
+    "class group:\n    def __init__(self, *tasks):\n        self.tasks = tasks\n\n\n"
+    "class chunks:\n    def group(self):\n        return 1\n";
+static const char *const PY_GROUP_FILES[] = {"pkg/__init__.py", "pkg/canvas.py", "user.py"};
+static const char *const PY_GROUP_CONTENTS[] = {
+    PY_GROUP_INIT, PY_GROUP_CANVAS,
+    "from pkg import group\n\n\ndef go():\n    return group(1, 2)\n"};
+
+TEST(pipeline_python_bare_call_skips_method_guess) {
+    char seq[256];
+    char par[256];
+    const char **f = (const char **)PY_GROUP_FILES;
+    const char **c = (const char **)PY_GROUP_CONTENTS;
+    ASSERT_EQ(py_fixture_call_target(false, f, c, 3, "user.go", "group", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_fixture_call_target(true, f, c, 3, "user.go", "group", par, sizeof(par)), 0);
+    if (strcmp(seq, ".pkg.canvas.group") != 0 || strcmp(par, seq) != 0) {
+        printf("  python bare group: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, ".pkg.canvas.group");
+    ASSERT_STR_EQ(par, seq);
+    PASS();
+}
+
+/* A class-body bare call to a method defined earlier in that body is legal
+ * Python and keeps its link on both routes, though that rule drops every
+ * Method from a bare name guess. A guard: the Python LSP answers it
+ * (lsp_callable_alias), and without the LSP the lexical step would, both
+ * before any name guess, so the rule never meets it. */
+static const char *const PY_CLASS_BODY_FILES[] = {"mod.py", "other.py"};
+static const char *const PY_CLASS_BODY_CONTENTS[] = {
+    "class Settings:\n    def helper():\n        return 1\n\n    value = helper()\n",
+    "class Other:\n    def helper(self):\n        return 2\n"};
+
+TEST(pipeline_python_class_body_call_keeps_sibling_method) {
+    char seq[256];
+    char par[256];
+    const char **f = (const char **)PY_CLASS_BODY_FILES;
+    const char **c = (const char **)PY_CLASS_BODY_CONTENTS;
+    ASSERT_EQ(py_fixture_call_target(false, f, c, 2, "mod", "helper", seq, sizeof(seq)), 0);
+    ASSERT_EQ(py_fixture_call_target(true, f, c, 2, "mod", "helper", par, sizeof(par)), 0);
+    if (strcmp(seq, ".mod.Settings.helper") != 0 || strcmp(par, seq) != 0) {
+        printf("  python class body helper: seq=%s par=%s\n", seq, par);
+    }
+    ASSERT_STR_EQ(seq, ".mod.Settings.helper");
+    ASSERT_STR_EQ(par, seq);
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
@@ -52030,6 +52159,8 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_python_module_callers_sequential);
     RUN_TEST(pipeline_python_module_callers_parallel);
     RUN_TEST(pipeline_python_calls_import_reach_on_both_routes);
+    RUN_TEST(pipeline_python_bare_call_skips_method_guess);
+    RUN_TEST(pipeline_python_class_body_call_keeps_sibling_method);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound);
     RUN_TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel);
     RUN_TEST(pipeline_python_class_body_calls_sequential);
