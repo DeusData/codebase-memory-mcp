@@ -1010,11 +1010,19 @@ static int calls_emit_unresolved_service(cbm_pipeline_ctx_t *ctx, const CBMCall 
 }
 
 void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
-                                        const cbm_gbuf_node_t *field, const CBMCall *call) {
+                                        const cbm_gbuf_node_t *field, const CBMCall *call,
+                                        const char *vb_receiver_type) {
     char esc_ref[CBM_SZ_256];
     cbm_json_escape(esc_ref, sizeof(esc_ref), call->callee_name);
     char props[CBM_SZ_512];
-    snprintf(props, sizeof(props), "{\"callee\":\"%s\"}", esc_ref);
+    /* Evidence for the Field read (TZ member-access-resolution 3.3): the
+     * occurrence's shape (member-access or bare) and its line. */
+    /* member_access: a dotted receiver, or a Me.X() self-call reduced to the
+     * bare member name (its empty marker in the VB side array). */
+    bool member_access = (call->callee_name && strchr(call->callee_name, '.')) ||
+                         (vb_receiver_type && vb_receiver_type[0] == '\0');
+    snprintf(props, sizeof(props), "{\"callee\":\"%s\",\"member_access\":%s,\"line\":%d}", esc_ref,
+             member_access ? "true" : "false", call->start_line);
     cbm_gbuf_insert_edge(gbuf, source->id, field->id, "USAGE", props);
 }
 
@@ -1024,14 +1032,16 @@ static const cbm_gbuf_node_t *calls_field_target(cbm_pipeline_ctx_t *ctx, const 
                                                  CBMLanguage lang, const char *rel,
                                                  const cbm_gbuf_node_t *source_node,
                                                  const cbm_gbuf_node_t *target_node,
-                                                 bool arrow_bound, cbm_resolution_t *res) {
+                                                 bool arrow_bound, cbm_resolution_t *res,
+                                                 const char *vb_receiver_type) {
     switch (cbm_call_onto_field_policy_from(lang, rel, call->callee_name, target_node->label,
                                             target_node->file_path, source_node->qualified_name,
-                                            target_node->qualified_name)) {
+                                            target_node->qualified_name, res->strategy)) {
     case CBM_FIELD_CALL_DROP:
         return NULL;
     case CBM_FIELD_CALL_AS_USAGE:
-        cbm_pipeline_emit_field_call_usage(ctx->gbuf, source_node, target_node, call);
+        cbm_pipeline_emit_field_call_usage(ctx->gbuf, source_node, target_node, call,
+                                           vb_receiver_type);
         return NULL;
     case CBM_FIELD_CALL_BY_OWNER:
         /* An arrow call was already bound this way by registry resolution. */
@@ -1136,13 +1146,11 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
  * parallel resolver. `caller_test`: cbm_pipeline_caller_is_test of the
  * calling definition. `scoped`: the shared layer's answer at this site
  * (site_bind.h); a proven one takes the place of the name chain. */
-static cbm_resolution_t calls_registry_resolution(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
-                                                  const char *module_qn, const char **imp_keys,
-                                                  const char **imp_vals, int imp_count,
-                                                  CBMLanguage lang, bool rust_external,
-                                                  bool php_vendor_call, bool java_external,
-                                                  bool caller_test, const cbm_site_answer_t *scoped,
-                                                  const CBMImportArray *imports) {
+static cbm_resolution_t calls_registry_resolution(
+    cbm_pipeline_ctx_t *ctx, const CBMCall *call, const char *module_qn, const char **imp_keys,
+    const char **imp_vals, int imp_count, CBMLanguage lang, bool rust_external,
+    bool php_vendor_call, bool java_external, bool caller_test, const cbm_site_answer_t *scoped,
+    const CBMImportArray *imports, const char *vb_receiver_type) {
     cbm_resolution_t res = {0};
     if (!rust_external && !php_vendor_call && !java_external) {
         /* MUST match pass_parallel.c. */
@@ -1159,6 +1167,47 @@ static cbm_resolution_t calls_registry_resolution(cbm_pipeline_ctx_t *ctx, const
          * MUST match pass_parallel.c. */
         if (cbm_registry_name_guess_vetoed(ctx->registry, lang, &res)) {
             res = (cbm_resolution_t){0};
+        }
+        /* VB.NET member call with receiver-type evidence (the file
+         * result's vb_call_receivers side array, extract_calls.c): bind the
+         * declared owner, or refuse the weak name-only pick — a same-named
+         * method of an unrelated class or test double must not answer.
+         * MUST match pass_parallel.c. */
+        if (lang == CBM_LANG_VISUALBASIC && vb_receiver_type) {
+            if (vb_receiver_type[0]) {
+                cbm_resolution_t typed = cbm_registry_resolve_vb_receiver(
+                    ctx->registry, call->callee_name, vb_receiver_type, module_qn, imp_vals,
+                    imp_count, caller_test);
+                if (typed.qualified_name) {
+                    res = typed;
+                } else if (cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                    res = (cbm_resolution_t){0};
+                }
+            } else {
+                /* "" marks a self-rooted call (Me.X() / MyClass.X() reduced
+                 * to the bare member, or a Me.F.M chain whose F the class
+                 * does not declare): the member belongs to the caller's own
+                 * class when it declares one (R2); a weak short-name pick
+                 * onto anything else (an unrelated Field/Const) is refused. */
+                bool self_bound = false;
+                char caller_class[CBM_SZ_256];
+                cbm_vb_caller_class(call->enclosing_func_qn, caller_class, sizeof(caller_class));
+                if (caller_class[0] && module_qn) {
+                    const char *leaf = strrchr(call->callee_name, '.');
+                    leaf = leaf ? leaf + SKIP_ONE : call->callee_name;
+                    char self_qn[CBM_SZ_512];
+                    snprintf(self_qn, sizeof(self_qn), "%s.%s.%s", module_qn, caller_class, leaf);
+                    const cbm_gbuf_node_t *self_node = cbm_gbuf_find_by_qn(ctx->gbuf, self_qn);
+                    if (self_node) {
+                        res = (cbm_resolution_t){self_node->qualified_name, "vb_self_member", 0.90,
+                                                 1};
+                        self_bound = true;
+                    }
+                }
+                if (!self_bound && cbm_suppress_weak_member_match(true, true, res.strategy)) {
+                    res = (cbm_resolution_t){0};
+                }
+            }
         }
     }
     return res;
@@ -1200,6 +1249,12 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                const cbm_pipeline_lsp_index_t *lsp_index, CBMCallEvidence *evidence,
                                cbm_site_file_t *site) {
     const CBMResolvedCallArray *lsp_calls = &result->resolved_calls;
+    /* VB.NET receiver-type evidence lives in the file result's side array,
+     * keyed by the call's index (review #3402: CBMCall keeps main's size). */
+    const char *vb_receiver_type =
+        lang == CBM_LANG_VISUALBASIC
+            ? cbm_vb_call_receiver_type(result, (int)(call - result->calls.items))
+            : NULL;
     const cbm_gbuf_node_t *source_node = calls_find_source(ctx, rel, call->enclosing_func_qn);
     if (!source_node) {
         return 0;
@@ -1333,7 +1388,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         res = calls_registry_resolution(ctx, call, module_qn, imp_keys, imp_vals, imp_count, lang,
                                         rust_external, php_vendor_call, java_external,
                                         cbm_pipeline_caller_is_test(source_node, rel, lang),
-                                        &scoped, imports);
+                                        &scoped, imports, vb_receiver_type);
     }
     /* `p->open(fd)`: the registry does not split a callee on the arrow, and a
      * member is not a name it could resolve anyway. The object's type decides,
@@ -1521,7 +1576,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
      * for a bare C call; a C/C++ member call takes the Field its object's type
      * names instead of the one the member name happened to find. */
     target_node = calls_field_target(ctx, call, lsp_calls, lang, rel, source_node, target_node,
-                                     arrow_bound, &res);
+                                     arrow_bound, &res, vb_receiver_type);
     if (!target_node) {
         return 0;
     }

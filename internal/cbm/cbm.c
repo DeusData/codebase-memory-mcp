@@ -401,6 +401,36 @@ void cbm_calls_push(CBMCallArray *arr, CBMArena *a, CBMCall call) {
     arr->items[arr->count++] = call;
 }
 
+void cbm_vb_call_receiver_push(CBMVbCallReceiverArray *arr, CBMArena *a, uint32_t call_index,
+                               const char *receiver_type) {
+    if (!receiver_type) {
+        return;
+    }
+    GROW_ARRAY(arr, a);
+    arr->items[arr->count++] = (CBMVbCallReceiver){call_index, receiver_type};
+}
+
+const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_index) {
+    if (!result || call_index < 0) {
+        return NULL;
+    }
+    int lo = 0;
+    int hi = result->vb_call_receivers.count - 1;
+    while (lo <= hi) {
+        int mid = lo + (hi - lo) / 2;
+        uint32_t have = result->vb_call_receivers.items[mid].call_index;
+        if (have == (uint32_t)call_index) {
+            return result->vb_call_receivers.items[mid].receiver_type;
+        }
+        if (have < (uint32_t)call_index) {
+            lo = mid + 1;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    return NULL;
+}
+
 void cbm_imports_push(CBMImportArray *arr, CBMArena *a, CBMImport imp) {
     GROW_ARRAY(arr, a);
     arr->items[arr->count++] = imp;

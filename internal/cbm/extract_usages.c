@@ -4052,6 +4052,11 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
     }
 
     char *name = reference_name(ctx, node);
+    /* VB keyword-escaped reference (`[Errors].FILE_NOT_FOUND`): the brackets
+     * are lexical, the declared name is the bare word (review #3402). */
+    if (name && ctx->language == CBM_LANG_VISUALBASIC) {
+        cbm_vb_strip_escape_brackets(name);
+    }
     if (name && name[0] && !cbm_is_keyword(name, ctx->language)) {
         CBMUsage usage = {0};
         usage.ref_name = name;
@@ -4063,6 +4068,38 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
          * the identifier of a `.x`, `?.x` or `..x` selector. */
         usage.is_member_access = strcmp(ts_node_type(node), "field_identifier") == 0 ||
                                  is_dart_member_half(ctx, state, node);
+        /* VB.NET: the member half of a member_access_expression
+         * (`x.Count`, `list.Add`) — with the receiver's source text, so the
+         * resolve passes can keep qualified references (`RMHomeConst.ADD`)
+         * and self receivers while refusing the weak short-name Field bind
+         * (TZ member-access-resolution R1/R2). The receiver's declared type
+         * goes along when the file states it (review #3402: `npu.ChildDevices`
+         * with `Dim npu As X` binds X's field). */
+        if (ctx->language == CBM_LANG_VISUALBASIC && !usage.is_member_access) {
+            TSNode parent = ts_node_parent(node);
+            if (!ts_node_is_null(parent) &&
+                strcmp(ts_node_type(parent), "member_access_expression") == 0) {
+                TSNode member = ts_node_child_by_field_name(parent, TS_FIELD("member"));
+                if (!ts_node_is_null(member) && ts_node_eq(member, node)) {
+                    usage.is_member_access = true;
+                    /* One arena pair per member access keeps CBMUsage at
+                     * main's packing (review #3402). */
+                    CBMVbMemberRef *vb = cbm_arena_alloc(ctx->arena, sizeof(*vb));
+                    if (vb) {
+                        vb->receiver = NULL;
+                        vb->receiver_type = NULL;
+                        TSNode object = ts_node_child_by_field_name(parent, TS_FIELD("object"));
+                        if (!ts_node_is_null(object)) {
+                            char *recv = cbm_node_text(ctx->arena, object, ctx->source);
+                            cbm_vb_strip_escape_brackets(recv);
+                            vb->receiver = recv;
+                        }
+                        vb->receiver_type = cbm_vb_access_receiver_type(ctx, parent, true);
+                        usage.vb_member = vb;
+                    }
+                }
+            }
+        }
         stamp_usage_site(ctx, &usage, node, name, state);
         cbm_usages_push(&ctx->result->usages, ctx->arena, usage);
     }

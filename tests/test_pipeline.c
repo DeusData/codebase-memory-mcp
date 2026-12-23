@@ -5595,6 +5595,57 @@ TEST(pipeline_vb6_builtins_locals_and_with_parallel) {
     return check_vb6_builtin(run_vb6_builtin_case(true, 60));
 }
 
+/* An incremental update re-resolves the changed file against the unchanged
+ * files as the index holds them: `Left$(s, 3)` in Caller.bas must not bind
+ * Lib.cls's `Property Get Left()` there either, which the full build refuses
+ * (a built-in written with a type character never names a Property). */
+TEST(pipeline_vb6_builtin_refusal_survives_incremental) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb6inc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/Lib.cls", tmp);
+    ASSERT_EQ(th_write_file(path, VB6B_CLS_HEAD "Attribute VB_Name = \"Lib\"\nOption Explicit\n\n"
+                                                "Public Property Get Left() As Single\n"
+                                                "    Left = 1\n"
+                                                "End Property\n"),
+              0);
+    snprintf(path, sizeof(path), "%s/Caller.bas", tmp);
+    ASSERT_EQ(th_write_file(path, "Attribute VB_Name = \"Caller\"\nOption Explicit\n\n"
+                                  "Public Function Cut(s As String) As String\n"
+                                  "    Cut = Left$(s, 3)\n"
+                                  "End Function\n"),
+              0);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/vb6inc.db", tmp);
+    int edges[2] = {-1, -1};
+    int route = -1;
+    for (int run = 0; run < 2; run++) {
+        if (run == 1) {
+            ASSERT_EQ(th_append_file(path, "' edited\n"), 0);
+        }
+        cbm_pipeline_t *pipeline = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(pipeline);
+        ASSERT_EQ(cbm_pipeline_run(pipeline), 0);
+        if (run == 1) {
+            route = (int)cbm_pipeline_incremental_test_last_route();
+        }
+        cbm_store_t *s = cbm_store_open_path(db_path);
+        ASSERT_NOT_NULL(s);
+        edges[run] = vb6p_edges(s, cbm_pipeline_project_name(pipeline), "CALLS", "Cut",
+                                "Caller.bas", "Left", "Lib.cls");
+        cbm_store_close(s);
+        cbm_pipeline_free(pipeline);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(edges[0], 0); /* the full build refuses it */
+    ASSERT_EQ(route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(edges[1], 0); /* and so does the incremental update */
+    PASS();
+}
+
 /* FD1: a method defined in another file than its type must get its
  * DEFINES_METHOD edge on every venue. The sequential definitions pass linked
  * the edge while it was still registering files, so a method whose type lived
@@ -17026,6 +17077,10 @@ TEST(pipeline_go_parallel_field_hint_requires_owner_segment) {
 static int count_calls_with(cbm_store_t *s, const char *project, const char *caller_suffix,
                             const char *callee_suffix, const char *fragment);
 
+/* Edges of any type whose endpoints' QNs end with the given suffixes. */
+static int count_edges_qn(cbm_store_t *s, const char *project, const char *edge_type,
+                          const char *src_suffix, const char *tgt_suffix);
+
 TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
     /* #1927, non-Go twin. Go no longer runs try_field_type_hint (e554a2ab),
      * but every other language on the parallel path still does, and C# is the
@@ -17116,6 +17171,1843 @@ TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment) {
     cbm_store_close(s);
     cbm_pipeline_free(p);
     th_rmtree(tmp);
+    PASS();
+}
+
+/* ── VB.NET receiver-type call resolution ──────────────────────────
+ * The 3E generated-code audit (BUG-cbm-vbnet-call-resolution): a VB.NET
+ * member call binds by its bare method name, so a call on a typed variable
+ * lands on a same-named method of an unrelated class (P1), a framework
+ * receiver lands on a test double (P2) and System.String.Format lands on a
+ * project DisplayFormatter.Format (P3). Extraction records the receiver's
+ * declared type (the vb_call_receivers side array); the resolve paths bind
+ * the owner
+ * that type names or refuse the name-only guess. Sequential and parallel
+ * twins keep pass_calls.c / pass_parallel.c in parity. */
+
+static void vb_write_pad_files(const char *tmp, int count) {
+    for (int i = 0; i < count; i++) {
+        char name[64];
+        char body[192];
+        snprintf(name, sizeof(name), "pad/Pad%d.vb", i);
+        snprintf(body, sizeof(body),
+                 "Public Class Pad%d\n    Public Function Get%d() As Integer\n        Return %d\n"
+                 "    End Function\nEnd Class\n",
+                 i, i, i);
+        write_temp_file(tmp, name, body);
+    }
+}
+
+static cbm_store_t *vb_run_fixture(const char *tmp, char *db_path, size_t db_path_cap,
+                                   const char **project_out, cbm_pipeline_t **pipe_out,
+                                   bool parallel) {
+    if (parallel) {
+        vb_write_pad_files(tmp, 56);
+    }
+    snprintf(db_path, db_path_cap, "%s/vb.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return NULL;
+    }
+    if (cbm_pipeline_run(p) != 0) {
+        cbm_pipeline_free(p);
+        return NULL;
+    }
+    *project_out = cbm_pipeline_project_name(p);
+    *pipe_out = p;
+    return cbm_store_open_path(db_path);
+}
+
+static int vb_assert_receiver_repro(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_recv_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* The acceptance repro: two classes with a same-named method, the caller
+     * declares its receiver As HelperB. The edge must name HelperB.Run. */
+    write_temp_file(tmp, "FileA.vb",
+                    "Public Class HelperA\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileB.vb",
+                    "Public Class HelperB\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileC.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim h As HelperB = New HelperB()\n"
+                    "        h.Run(1)\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".HelperB.Run", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".HelperA.Run", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_receiver_type_binds_declared_owner) {
+    ASSERT_EQ(vb_assert_receiver_repro(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel) {
+    ASSERT_EQ(vb_assert_receiver_repro(true), 0);
+    PASS();
+}
+
+/* The declared type alone is not enough: `Dim d As DerivedHelper` + `d.Run()`
+ * with Run declared in BaseHelper must still bind, through the declared
+ * type's Inherits closure. */
+static int vb_assert_inherited_receiver(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_inh_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Helpers.vb",
+                    "Public Class BaseHelper\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class DerivedHelper\n    Inherits BaseHelper\nEnd Class\n"
+                    "Public Class OtherHelper\n    Public Sub Run(x As Integer)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "FileC.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim d As DerivedHelper = New DerivedHelper()\n"
+                    "        d.Run(1)\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".BaseHelper.Run", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".OtherHelper.Run", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_receiver_type_binds_inherited_member) {
+    ASSERT_EQ(vb_assert_inherited_receiver(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel) {
+    ASSERT_EQ(vb_assert_inherited_receiver(true), 0);
+    PASS();
+}
+
+
+static int vb_assert_me_chain_refuses_name_guess(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_me_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* P2: Me.LogMgr.Debug(...) — LogMgr is a framework type (unindexed), the
+     * class declares no such member. Two project Debug methods exist, one a
+     * test double: NO Debug edge may be written, unresolved beats wrong.
+     * Imports System makes the file's import map non-empty, the shape that
+     * took the resolve_multi_with_imports path in the live graph. */
+    write_temp_file(tmp, "Tests/Fakes.vb",
+                    "Public Class FakeLogMgr\n    Public Sub Debug(msg As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Other/OtherLogger.vb",
+                    "Public Class OtherLogger\n    Public Sub Debug(msg As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Worker.vb",
+                    "Imports System\n"
+                    "Public Class Worker\n    Public Sub Go()\n"
+                    "        Me.LogMgr.Debug(\"x\")\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".FakeLogMgr.Debug", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".OtherLogger.Debug", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess) {
+    ASSERT_EQ(vb_assert_me_chain_refuses_name_guess(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel) {
+    ASSERT_EQ(vb_assert_me_chain_refuses_name_guess(true), 0);
+    PASS();
+}
+
+static int vb_assert_type_root_refuses_name_guess(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tyroot_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    /* P3: String.Format(...) — the root names System.String, not a project
+     * class. Two project Format methods exist: the call must stay unresolved
+     * rather than bind whichever Format the name pick ranks first. Imports
+     * System reproduces the import-reachable fallback of the live graph. */
+    write_temp_file(tmp, "Fmt/DisplayFormatter.vb",
+                    "Public Class DisplayFormatter\n"
+                    "    Public Shared Function Format(value As String) As String\n"
+                    "        Return value\n    End Function\nEnd Class\n");
+    write_temp_file(tmp, "Fmt2/OtherFormatter.vb",
+                    "Public Class OtherFormatter\n"
+                    "    Public Shared Function Format(value As Integer) As String\n"
+                    "        Return \"\"\n    End Function\nEnd Class\n");
+    write_temp_file(tmp, "App.vb",
+                    "Imports System\n"
+                    "Public Class App\n    Public Sub Go()\n"
+                    "        Dim s As String = String.Format(\"x\")\n    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".App.Go", ".DisplayFormatter.Format", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".App.Go", ".OtherFormatter.Format", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_type_root_refuses_name_guess) {
+    ASSERT_EQ(vb_assert_type_root_refuses_name_guess(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_type_root_refuses_name_guess_parallel) {
+    ASSERT_EQ(vb_assert_type_root_refuses_name_guess(true), 0);
+    PASS();
+}
+
+/* ── VB.NET member-access never binds a Field by name (R1–R5) ──────────
+ * TZ member-access-resolution: `CmHomeConstBase.ADD` collected 6,115 bogus
+ * USAGE edges because `list.Add(x)` / `x.Count` member halves resolved to a
+ * project Field by bare name. The fixture pins every rule: R1 member-access
+ * call/ref never binds a Field by name, R2 a qualified receiver (direct or
+ * through Inherits) keeps its bind, R3 a bare const reference keeps its
+ * bind, R4 bare indexing of a Field keeps its USAGE. */
+
+static int count_usages_with(cbm_store_t *s, const char *project, const char *src_suffix,
+                             const char *tgt_suffix) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    cbm_store_find_edges_by_type(s, project, "USAGE", &edges, &edge_count);
+    int hits = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK) {
+            size_t sl = strlen(src.qualified_name);
+            size_t tl = strlen(tgt.qualified_name);
+            size_t ss = strlen(src_suffix);
+            size_t ts = strlen(tgt_suffix);
+            if (sl >= ss && tl >= ts && strcmp(src.qualified_name + sl - ss, src_suffix) == 0 &&
+                strcmp(tgt.qualified_name + tl - ts, tgt_suffix) == 0) {
+                hits++;
+            }
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (edges)
+        cbm_store_free_edges(edges, edge_count);
+    return hits;
+}
+
+static int vb_assert_member_access_rules(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_member_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Const/ModConst.vb",
+                    "Public Class ModConst\n"
+                    "    Public Const ADD As String = \"Add \"\n"
+                    "    Public Const COUNT As String = \"Count \"\n"
+                    "End Class\n"
+                    "Public Class DerivedConst\n"
+                    "    Inherits ModConst\n"
+                    "End Class\n");
+    /* One sub per rule form: USAGE edges dedupe by (source, target), so the
+     * forms share one caller only through separate subs. */
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public items(2) As String\n"
+                    "    Public Sub GoBare()\n"
+                    "        Dim s = ADD & \"y\"\n"
+                    "        items(0) = \"z\"\n"
+                    "    End Sub\n"
+                    "    Public Sub GoQualified()\n"
+                    "        Dim q = ModConst.ADD\n"
+                    "    End Sub\n"
+                    "    Public Sub GoDerived()\n"
+                    "        Dim d = DerivedConst.ADD\n"
+                    "    End Sub\n"
+                    "    Public Sub GoPhantoms()\n"
+                    "        Dim list As New List(Of String)\n"
+                    "        list.Add(\"x\")\n"
+                    "        Dim n = list.Count\n"
+                    "        Me.Add(\"y\")\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+
+    /* R1: no member-access USAGE onto a Field by name. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoPhantoms", ".ModConst.COUNT"), 0);
+    ASSERT_EQ(count_usages_with(s, project, ".GoPhantoms", ".ModConst.ADD"), 0);
+    /* R3: a bare Const reference in an expression keeps its bind. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoBare", ".ModConst.ADD"), 1);
+    /* R2: qualified receivers keep theirs — directly and through Inherits. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoQualified", ".ModConst.ADD"), 1);
+    ASSERT_EQ(count_usages_with(s, project, ".GoDerived", ".ModConst.ADD"), 1);
+    /* R4: bare indexing of the caller's own Field keeps its USAGE. */
+    ASSERT_EQ(count_usages_with(s, project, ".GoBare", ".Caller.items"), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_member_access_never_binds_field_by_name) {
+    ASSERT_EQ(vb_assert_member_access_rules(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_never_binds_field_by_name_parallel) {
+    ASSERT_EQ(vb_assert_member_access_rules(true), 0);
+    PASS();
+}
+
+/* The nearest owner in the Inherits chain wins: a nearer Shadows member
+ * hides every same-named member further up (3E fan-in sinks: hundreds of
+ * MyBase.Add calls bound the alphabetically-first ancestor's Add instead
+ * of the nearest one). The fixture names the FAR ancestor Alpha* and the
+ * NEAR one Zeta*, so an alphabetical or import-distance pick between the
+ * two owned candidates picks the wrong one. */
+static int vb_assert_nearest_owner(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_near_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Colls.vb",
+                    "Public Class AlphaColl\n"
+                    "    Public Const TAG As String = \"a\"\n"
+                    "    Public Shadows Function Add(x As Object) As Object\n"
+                    "        Return x\n"
+                    "    End Function\n"
+                    "End Class\n"
+                    "Public Class ZetaColl\n"
+                    "    Inherits AlphaColl\n"
+                    "    Public Const TAG As String = \"z\"\n"
+                    "    Public Shadows Function Add(x As Object) As Object\n"
+                    "        Return x\n"
+                    "    End Function\n"
+                    "End Class\n"
+                    "Public Class LeafColl\n"
+                    "    Inherits ZetaColl\n"
+                    "    Public Shadows Function Add(x As Object) As Object\n"
+                    "        Return MyBase.Add(x)\n"
+                    "    End Function\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Go()\n"
+                    "        Dim c As New LeafColl()\n"
+                    "        c.Add(Nothing)\n"
+                    "        Dim v = LeafColl.TAG\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* MyBase.Add inside LeafColl.Add binds the NEAREST base Add (ZetaColl),
+     * never the far ancestor's. */
+    ASSERT_EQ(count_calls_with(s, project, ".LeafColl.Add", ".ZetaColl.Add", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".LeafColl.Add", ".AlphaColl.Add", NULL), 0);
+    /* A call on the variable binds the most-derived declaration. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".LeafColl.Add", NULL), 1);
+    /* A member reference through the class binds the nearest Const too. */
+    ASSERT_EQ(count_usages_with(s, project, ".Caller.Go", ".ZetaColl.TAG"), 1);
+    ASSERT_EQ(count_usages_with(s, project, ".Caller.Go", ".AlphaColl.TAG"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_receiver_type_binds_nearest_owner) {
+    ASSERT_EQ(vb_assert_nearest_owner(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_receiver_type_binds_nearest_owner_parallel) {
+    ASSERT_EQ(vb_assert_nearest_owner(true), 0);
+    PASS();
+}
+
+/* A foreign deep chain (`My.Settings.Save()`, `System.IO.File.Exists(x)`)
+ * is known-external: it must NOT bind the same-named project method by a
+ * weak pick (review #3402). */
+static int vb_assert_external_receiver(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_ext_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Saver.vb",
+                    "Public Class Saver\n    Public Sub Save()\n    End Sub\nEnd Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        My.Settings.Save()\n"
+                    "        System.IO.File.Exists(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".Saver.Save", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".Saver", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_external_receiver_refuses_weak_pick) {
+    ASSERT_EQ(vb_assert_external_receiver(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_external_receiver_refuses_weak_pick_parallel) {
+    ASSERT_EQ(vb_assert_external_receiver(true), 0);
+    PASS();
+}
+
+/* A deeper chain through a typed root (`Dim o As OrderColl` +
+ * `o.Items.Add(x)`) goes through a member OF OrderColl: it must not bind
+ * OrderColl's own Add, while `o.Add(x)` still binds it (review #3402). */
+static int vb_assert_typed_deep_chain(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tdc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Colls.vb",
+                    "Public Class OrderColl\n"
+                    "    Public Items(9) As String\n"
+                    "    Public Sub Add(x As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim o As OrderColl = New OrderColl()\n"
+                    "        o.Items.Add(\"x\")\n"
+                    "        o.Add(\"y\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* Two Add calls in Go: the direct one binds, the deep-chain one must
+     * not — exactly one edge onto OrderColl.Add. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".OrderColl.Add", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_typed_root_deep_chain_is_external) {
+    ASSERT_EQ(vb_assert_typed_deep_chain(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_typed_root_deep_chain_is_external_parallel) {
+    ASSERT_EQ(vb_assert_typed_deep_chain(true), 0);
+    PASS();
+}
+
+/* The parameter form of the same shape (`Public Sub Go(o As OrderColl)`):
+ * a typed parameter root follows the Dim rule — `o.Add` binds,
+ * `o.Items.Add` does not (review #3402). */
+static int vb_assert_typed_param_deep_chain(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tpc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Colls.vb",
+                    "Public Class OrderColl\n"
+                    "    Public Items(9) As String\n"
+                    "    Public Sub Add(x As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go(o As OrderColl)\n"
+                    "        o.Items.Add(\"x\")\n"
+                    "        o.Add(\"y\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".OrderColl.Add", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_typed_param_deep_chain_is_external) {
+    ASSERT_EQ(vb_assert_typed_param_deep_chain(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_typed_param_deep_chain_is_external_parallel) {
+    ASSERT_EQ(vb_assert_typed_param_deep_chain(true), 0);
+    PASS();
+}
+
+/* A one-hop chain through a typed root resolves the member's declared type
+ * from the graph and binds the call there (review #3402: staxrip's
+ * `form.Doc.WriteTips` with `Dim form As New HelpForm`, 45 sites). The
+ * same-named member of an unrelated class must not answer. */
+static int vb_assert_chain_binds_member_type(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_chm_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Docs.vb",
+                    "Public Class DocWriter\n"
+                    "    Public Sub WriteTips(x As String)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class OtherWriter\n"
+                    "    Public Sub WriteTips(x As String)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class HelpForm\n"
+                    "    Public ReadOnly Property Doc As DocWriter\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim form As New HelpForm()\n"
+                    "        form.Doc.WriteTips(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Incremental phase (review #3402): these binds read graph properties
+     * (member declared types, extension markers) gathered when the index was
+     * built, so they must survive a touch-and-reindex of the caller. */
+    char caller_path[512];
+    snprintf(caller_path, sizeof(caller_path), "%s/Caller.vb", tmp);
+    ASSERT_EQ(th_append_file(caller_path, "\n' incremental marker\n"), 0);
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".DocWriter.WriteTips", NULL), 1);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".OtherWriter.WriteTips", NULL), 0);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_chain_binds_member_type) {
+    ASSERT_EQ(vb_assert_chain_binds_member_type(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_chain_binds_member_type_parallel) {
+    ASSERT_EQ(vb_assert_chain_binds_member_type(true), 0);
+    PASS();
+}
+
+/* A chain rooted at the project's own class (`Application.Log.AddException`,
+ * 95 sites in Display Driver Uninstaller): the root names the class, the
+ * Shared property's declared type carries the chain. */
+static int vb_assert_class_root_chain(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_crc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "AppLog.vb",
+                    "Public Class AppLog\n"
+                    "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class Application\n"
+                    "    Public Shared ReadOnly Property Log As AppLog\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Application.Log.AddException(Nothing)\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Incremental phase (review #3402): these binds read graph properties
+     * (member declared types, extension markers) gathered when the index was
+     * built, so they must survive a touch-and-reindex of the caller. */
+    char caller_path[512];
+    snprintf(caller_path, sizeof(caller_path), "%s/Caller.vb", tmp);
+    ASSERT_EQ(th_append_file(caller_path, "\n' incremental marker\n"), 0);
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".AppLog.AddException", NULL), 1);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_class_root_chain_binds) {
+    ASSERT_EQ(vb_assert_class_root_chain(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_class_root_chain_binds_parallel) {
+    ASSERT_EQ(vb_assert_class_root_chain(true), 0);
+    PASS();
+}
+
+/* Extension methods (review #3402: staxrip's *Extensions modules): a call
+ * no instance member answers binds the project's <Extension()> method —
+ * on a framework receiver by name (String is outside the index), on a
+ * project receiver only when the extension's first parameter type sits in
+ * the receiver's ownership closure. */
+static int vb_assert_extension_binds(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_ext_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module StringExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Function RightLast(value As String, n As Integer) As String\n"
+                    "        Return value\n"
+                    "    End Function\n"
+                    "    <Extension()>\n"
+                    "    Public Sub SaveAll(o As OrderColl)\n"
+                    "    End Sub\n"
+                    "End Module\n"
+                    "Public Class OrderColl\n"
+                    "    Public Sub Add(x As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim value As String = \"abc\"\n"
+                    "        Dim r = value.RightLast(2)\n"
+                    "        Dim o As New OrderColl()\n"
+                    "        o.SaveAll()\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Incremental phase (review #3402): these binds read graph properties
+     * (member declared types, extension markers) gathered when the index was
+     * built, so they must survive a touch-and-reindex of the caller. */
+    char caller_path[512];
+    snprintf(caller_path, sizeof(caller_path), "%s/Caller.vb", tmp);
+    ASSERT_EQ(th_append_file(caller_path, "\n' incremental marker\n"), 0);
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".StringExtensions.RightLast", NULL),
+              1);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".StringExtensions.SaveAll", NULL), 1);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_extension_binds) {
+    ASSERT_EQ(vb_assert_extension_binds(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_binds_parallel) {
+    ASSERT_EQ(vb_assert_extension_binds(true), 0);
+    PASS();
+}
+
+/* A bare receiver nothing in the caller's file binds may name a module
+ * global declared in another file (review #3402: staxrip's Misc.vb holds
+ * `Public p As New Project`; the `p.SourceFile`-shaped reads were the
+ * largest lost group). The global's declared type carries the read to the
+ * Field its type owns — never the same-named Field of another class. */
+static int vb_assert_module_global_binds(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mg_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n"
+                    "Public Class Unrelated\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Public p As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim s = p.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Unrelated.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Incremental phase (review #3402): the module-globals index reads the
+     * vb_module mark the seeded proxies carry, so the bind must survive a
+     * touch-and-reindex of the caller on the delta route. */
+    char caller_path[512];
+    snprintf(caller_path, sizeof(caller_path), "%s/Caller.vb", tmp);
+    ASSERT_EQ(th_append_file(caller_path, "\n' incremental marker\n"), 0);
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_edges_qn(s2, project2, "USAGE", ".Caller.Go", ".Project.SourceFile"), 1);
+    ASSERT_EQ(count_edges_qn(s2, project2, "USAGE", ".Caller.Go", ".Unrelated.SourceFile"), 0);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_module_global_binds) {
+    ASSERT_EQ(vb_assert_module_global_binds(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_module_global_binds_parallel) {
+    ASSERT_EQ(vb_assert_module_global_binds(true), 0);
+    PASS();
+}
+
+/* A bare type-name call is static: no <Extension()> candidate may answer
+ * (review #3402: `String.Join` bound the project's Join extension by
+ * name). */
+static int vb_assert_bare_type_binds_no_extension(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_bt_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module StringExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Function Join(value As String, sep As String) As String\n"
+                    "        Return value\n"
+                    "    End Function\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim s = String.Join(\",\", \"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".StringExtensions.Join", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_bare_type_binds_no_extension) {
+    ASSERT_EQ(vb_assert_bare_type_binds_no_extension(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_bare_type_binds_no_extension_parallel) {
+    ASSERT_EQ(vb_assert_bare_type_binds_no_extension(true), 0);
+    PASS();
+}
+
+/* An unknown instance with no type evidence binds no extension by name
+ * (review #3402: `Log.Write(...)` landed on RegistryKeyExtensions.Write;
+ * no edge is better than a guess). */
+static int vb_assert_unknown_instance_binds_no_extension(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_ui_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module RegistryKeyExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Write(r As RegistryKey, m As String)\n"
+                    "    End Sub\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Log.Write(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".RegistryKeyExtensions.Write", NULL),
+              0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_unknown_instance_binds_no_extension) {
+    ASSERT_EQ(vb_assert_unknown_instance_binds_no_extension(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_unknown_instance_binds_no_extension_parallel) {
+    ASSERT_EQ(vb_assert_unknown_instance_binds_no_extension(true), 0);
+    PASS();
+}
+
+/* An instance whose declared type — or a stated base of it — lies outside
+ * the index has an unreadable hierarchy: the closure can neither prove nor
+ * disprove an <Extension()> candidate's receiver type, so the name match
+ * answers (review #3402 census: `List(Of String).Join`,
+ * `form.ScaleClientSize` with the extension taking Control). Where the
+ * hierarchy IS readable the evidence rule still holds. */
+static int vb_assert_extension_unreadable_hierarchy(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_eh_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module ControlExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Sub ScaleClientSize(c As Control)\n"
+                    "    End Sub\n"
+                    "    <Extension()>\n"
+                    "    Public Function Join(values As IEnumerable(Of String)) As String\n"
+                    "        Return \"\"\n"
+                    "    End Function\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Write(r As RegistryKey, m As String)\n"
+                    "    End Sub\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Forms.vb",
+                    "Public Class MyForm\n"
+                    "    Inherits Form\n"
+                    "End Class\n"
+                    "Public Class AppLog\n"
+                    "    Public Sub Write(m As String)\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim form As New MyForm()\n"
+                    "        form.ScaleClientSize()\n"
+                    "        Dim names As New List(Of String)\n"
+                    "        Dim s = names.Join()\n"
+                    "        Dim log As New AppLog()\n"
+                    "        log.Write(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* MyForm : Form (framework) — the hierarchy is unreadable past Form, so
+     * the Control extension answers by name. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ControlExtensions.ScaleClientSize",
+                               NULL),
+              1);
+    /* List is a framework type: the IEnumerable(Of String) extension answers
+     * by name. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ControlExtensions.Join", NULL), 1);
+    /* AppLog's hierarchy is fully readable and declares no Write mismatch…
+     * the RegistryKey extension must NOT answer by name — but AppLog's own
+     * instance Write does. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".ControlExtensions.Write", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".AppLog.Write", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_extension_unreadable_hierarchy_binds) {
+    ASSERT_EQ(vb_assert_extension_unreadable_hierarchy(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_unreadable_hierarchy_binds_parallel) {
+    ASSERT_EQ(vb_assert_extension_unreadable_hierarchy(true), 0);
+    PASS();
+}
+
+/* Where the name match may stand in for the receiver type, and where not:
+ * a fully readable project class without the member never reaches an
+ * extension stated for another type; a framework-typed instance and a module
+ * global of a framework type reach an extension stated for a framework type
+ * (the closure cannot tell), but never one stated for a project type: no
+ * framework type derives from a project type. */
+static int vb_assert_extension_relaxation_bounds(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_erb_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module ShapeExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Write(r As RegistryKey, m As String)\n"
+                    "    End Sub\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Frob(p As Plain)\n"
+                    "    End Sub\n"
+                    "    <Extension()>\n"
+                    "    Public Sub Glow(c As Control)\n"
+                    "    End Sub\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Types.vb",
+                    "Public Class Plain\n"
+                    "End Class\n"
+                    "Public Module Globals\n"
+                    "    Public G As Regex\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub GoPlain()\n"
+                    "        Dim p As New Plain()\n"
+                    "        p.Write(\"x\")\n"
+                    "    End Sub\n"
+                    "    Public Sub GoFramework()\n"
+                    "        Dim rx As New Regex(\"a\")\n"
+                    "        rx.Frob()\n"
+                    "        rx.Glow()\n"
+                    "    End Sub\n"
+                    "    Public Sub GoGlobal()\n"
+                    "        G.Frob()\n"
+                    "        G.Glow()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    /* Plain's hierarchy is readable and complete: the RegistryKey extension
+     * must not answer `p.Write`. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoPlain", ".ShapeExtensions.Write", NULL), 0);
+    /* Regex is a framework type, as an instance and as a module global: the
+     * Control extension answers by name, the Plain one never. */
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoFramework", ".ShapeExtensions.Glow", NULL),
+              1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoFramework", ".ShapeExtensions.Frob", NULL),
+              0);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoGlobal", ".ShapeExtensions.Glow", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.GoGlobal", ".ShapeExtensions.Frob", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_extension_relaxation_bounds) {
+    ASSERT_EQ(vb_assert_extension_relaxation_bounds(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_relaxation_bounds_parallel) {
+    ASSERT_EQ(vb_assert_extension_relaxation_bounds(true), 0);
+    PASS();
+}
+
+/* A call written with brackets binds the definition stored under the bare
+ * word: bare, through Me, and through a typed member. Other declares the
+ * same names, so a name-only guess would show. */
+static int vb_assert_escaped_calls_bind(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_escc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Worker.vb",
+                    "Public Class Worker\n"
+                    "    Public Sub [Stop]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Option]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Next]()\n"
+                    "    End Sub\n"
+                    "    Public Sub Go(a As Worker)\n"
+                    "        [Stop]()\n"
+                    "        Me.[Option]()\n"
+                    "        a.[Next]()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Other.vb",
+                    "Public Class Other\n"
+                    "    Public Sub [Stop]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Option]()\n"
+                    "    End Sub\n"
+                    "    Public Sub [Next]()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Worker.Stop", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Worker.Option", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Worker.Next", NULL), 1);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Other.Stop", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Other.Option", NULL), 0);
+    ASSERT_EQ(count_calls_with(s, project, ".Worker.Go", ".Other.Next", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_escaped_calls_bind) {
+    ASSERT_EQ(vb_assert_escaped_calls_bind(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_escaped_calls_bind_parallel) {
+    ASSERT_EQ(vb_assert_escaped_calls_bind(true), 0);
+    PASS();
+}
+
+/* Two Modules declaring the same global with different types: the answer
+ * must not depend on build order — the receiver refuses both (review
+ * #3402). */
+static int vb_assert_module_global_conflict_refuses(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mgc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n"
+                    "Public Class Other\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "MiscA.vb",
+                    "Public Module MiscA\n"
+                    "    Public p As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "MiscB.vb",
+                    "Public Module MiscB\n"
+                    "    Public p As New Other\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim s = p.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 0);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Other.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_module_global_conflict_refuses) {
+    ASSERT_EQ(vb_assert_module_global_conflict_refuses(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_module_global_conflict_refuses_parallel) {
+    ASSERT_EQ(vb_assert_module_global_conflict_refuses(true), 0);
+    PASS();
+}
+
+/* A Private member or a bare Dim in a Module is invisible to other files:
+ * it must not type a bare receiver there (review #3402). */
+static int vb_assert_module_global_private_refuses(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mgp_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Private q As New Project\n"
+                    "    Dim w As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim a = q.SourceFile\n"
+                    "        Dim b = w.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_module_global_private_refuses) {
+    ASSERT_EQ(vb_assert_module_global_private_refuses(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_module_global_private_refuses_parallel) {
+    ASSERT_EQ(vb_assert_module_global_private_refuses(true), 0);
+    PASS();
+}
+
+/* A receiver the file declares without a type shadows the module global of
+ * the name: VB takes the local first, so the read must not type through
+ * the other file's Module (review #3402). */
+static int vb_assert_untyped_local_shadows_module_global(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mgs_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Project.vb",
+                    "Public Class Project\n"
+                    "    Public SourceFile As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Public p As New Project\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim p\n"
+                    "        Dim s = p.SourceFile\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Project.SourceFile"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_untyped_local_shadows_module_global) {
+    ASSERT_EQ(vb_assert_untyped_local_shadows_module_global(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_untyped_local_shadows_module_global_parallel) {
+    ASSERT_EQ(vb_assert_untyped_local_shadows_module_global(true), 0);
+    PASS();
+}
+
+/* A local declared without As: a cast initializer types it (`Dim m =
+ * TryCast(o, MkvMuxer)` reads MkvMuxer's Title, not Other's), and one whose
+ * initializer writes no type keeps the receiver-name lookup main had
+ * (`Dim panel = h.Panel`: panel.Caption is Panel's) while it still never
+ * reaches a module global. */
+static int vb_assert_inferred_local_reads(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_inf_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Types.vb",
+                    "Public Class MkvMuxer\n"
+                    "    Public Title As String\n"
+                    "End Class\n"
+                    "Public Class Panel\n"
+                    "    Public Caption As String\n"
+                    "End Class\n"
+                    "Public Class Other\n"
+                    "    Public Title As String\n"
+                    "    Public Caption As String\n"
+                    "End Class\n"
+                    "Public Class Host\n"
+                    "    Public Panel As Panel\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Cast(o As Object)\n"
+                    "        Dim m = TryCast(o, MkvMuxer)\n"
+                    "        Dim t = m.Title\n"
+                    "    End Sub\n"
+                    "    Public Sub Inferred(h As Host)\n"
+                    "        Dim panel = h.Panel\n"
+                    "        Dim c = panel.Caption\n"
+                    "    End Sub\n"
+                    "End Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Cast", ".MkvMuxer.Title"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Cast", ".Other.Title"), 0);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Inferred", ".Panel.Caption"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Inferred", ".Other.Caption"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_inferred_local_reads) {
+    ASSERT_EQ(vb_assert_inferred_local_reads(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_inferred_local_reads_parallel) {
+    ASSERT_EQ(vb_assert_inferred_local_reads(true), 0);
+    PASS();
+}
+
+/* A project holding a VB.NET and a VB6 class of one name: a VB.NET receiver
+ * typed Widget never reaches the VB6 Widget.cls (another language), neither
+ * for a call nor for a member read or write, when the VB.NET Widget lacks the
+ * member; the VB6 caller still reaches its own Widget. Other.vb also declares
+ * Caption, so the name pick lands on a VB.NET member and the receiver step,
+ * not the file-name language guard, decides the read and the write. */
+static int vb_assert_vb6_class_not_a_vbnet_target(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mix_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/net", tmp);
+    cbm_mkdir_p(path, 0755);
+    snprintf(path, sizeof(path), "%s/legacy", tmp);
+    cbm_mkdir_p(path, 0755);
+    write_temp_file(tmp, "net/Widget.vb",
+                    "Public Class Widget\n"
+                    "    Public Sub Draw()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Other.vb",
+                    "Public Class Other\n"
+                    "    Public Caption As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Go()\n"
+                    "        Dim w As New Widget()\n"
+                    "        w.Refresh()\n"
+                    "        Dim c = w.Caption\n"
+                    "        w.Caption = \"x\"\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "legacy/Widget.cls",
+                    "VERSION 1.0 CLASS\nBEGIN\n  MultiUse = -1  'True\nEND\n"
+                    "Attribute VB_Name = \"Widget\"\nOption Explicit\n\n"
+                    "Public Caption As String\n\n"
+                    "Public Sub Refresh()\nEnd Sub\n");
+    write_temp_file(tmp, "legacy/Main.bas",
+                    "Attribute VB_Name = \"Main\"\nOption Explicit\n\n"
+                    "Public Sub Show()\n"
+                    "    Dim w As New Widget\n"
+                    "    w.Refresh\n"
+                    "End Sub\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(
+        vb6p_edges(s, project, "CALLS", "Go", "net/Caller.vb", "Refresh", "legacy/Widget.cls"), 0);
+    int reads =
+        vb6p_edges(s, project, "READS", "Go", "net/Caller.vb", "Caption", "legacy/Widget.cls") +
+        vb6p_edges(s, project, "USAGE", "Go", "net/Caller.vb", "Caption", "legacy/Widget.cls");
+    ASSERT_EQ(reads, 0);
+    ASSERT_EQ(
+        vb6p_edges(s, project, "WRITES", "Go", "net/Caller.vb", "Caption", "legacy/Widget.cls"), 0);
+    /* The VB6 side is untouched. */
+    ASSERT_EQ(
+        vb6p_edges(s, project, "CALLS", "Show", "legacy/Main.bas", "Refresh", "legacy/Widget.cls"),
+        1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_vb6_class_not_a_vbnet_target) {
+    ASSERT_EQ(vb_assert_vb6_class_not_a_vbnet_target(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_vb6_class_not_a_vbnet_target_parallel) {
+    ASSERT_EQ(vb_assert_vb6_class_not_a_vbnet_target(true), 0);
+    PASS();
+}
+
+/* The same rule for any language VB.NET cannot call: a Java class of the
+ * name is no VB.NET target either, while the Java caller keeps its own. */
+static int vb_assert_java_class_not_a_vbnet_target(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_mixj_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/net", tmp);
+    cbm_mkdir_p(path, 0755);
+    snprintf(path, sizeof(path), "%s/legacy", tmp);
+    cbm_mkdir_p(path, 0755);
+    write_temp_file(tmp, "net/Widget.vb",
+                    "Public Class Widget\n"
+                    "    Public Sub Draw()\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Other.vb",
+                    "Public Class Other\n"
+                    "    Public Caption As String\n"
+                    "End Class\n");
+    write_temp_file(tmp, "net/Caller.vb",
+                    "Public Class Caller\n"
+                    "    Public Sub Go()\n"
+                    "        Dim w As New Widget()\n"
+                    "        w.Refresh()\n"
+                    "        Dim c = w.Caption\n"
+                    "    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "legacy/Widget.java",
+                    "package legacy;\n\n"
+                    "public class Widget {\n"
+                    "    public String Caption;\n"
+                    "    public void Refresh() {}\n"
+                    "}\n");
+    write_temp_file(tmp, "legacy/Main.java",
+                    "package legacy;\n\n"
+                    "public class Main {\n"
+                    "    void show() {\n"
+                    "        Widget w = new Widget();\n"
+                    "        w.Refresh();\n"
+                    "    }\n"
+                    "}\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(
+        vb6p_edges(s, project, "CALLS", "Go", "net/Caller.vb", "Refresh", "legacy/Widget.java"), 0);
+    int reads =
+        vb6p_edges(s, project, "READS", "Go", "net/Caller.vb", "Caption", "legacy/Widget.java") +
+        vb6p_edges(s, project, "USAGE", "Go", "net/Caller.vb", "Caption", "legacy/Widget.java");
+    ASSERT_EQ(reads, 0);
+    ASSERT_EQ(vb6p_edges(s, project, "CALLS", "show", "legacy/Main.java", "Refresh",
+                         "legacy/Widget.java"),
+              1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_java_class_not_a_vbnet_target) {
+    ASSERT_EQ(vb_assert_java_class_not_a_vbnet_target(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_java_class_not_a_vbnet_target_parallel) {
+    ASSERT_EQ(vb_assert_java_class_not_a_vbnet_target(true), 0);
+    PASS();
+}
+
+/* A keyword-escaped enum name is declared and referenced bare:
+ * `Errors.FILE_NOT_FOUND` reaches the member of `Enum [Errors]` (review
+ * #3402: 47 reads of DDU's Errors enum bound nothing). */
+static int vb_assert_escaped_enum_binds(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_esc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Misc.vb",
+                    "Public Module Misc\n"
+                    "    Public Enum [Errors]\n"
+                    "        FILE_NOT_FOUND\n"
+                    "        ACCESS_DENIED\n"
+                    "    End Enum\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim e = Errors.FILE_NOT_FOUND\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Errors.FILE_NOT_FOUND"), 1);
+    ASSERT_EQ(count_edges_qn(s, project, "USAGE", ".Caller.Go", ".Errors.ACCESS_DENIED"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_escaped_enum_binds) {
+    ASSERT_EQ(vb_assert_escaped_enum_binds(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_escaped_enum_binds_parallel) {
+    ASSERT_EQ(vb_assert_escaped_enum_binds(true), 0);
+    PASS();
+}
+
+/* Changing a VB member's declared type declines the closure repair: the
+ * callers that bound through the old type are not the file's edge
+ * dependents, so only a full rebuild re-resolves them (review #3402: DDU's
+ * `Property Log As AppLog` -> `As LogEntry` kept 223 stale calls). */
+TEST(pipeline_vb_type_change_declines_repair) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_tcd_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Application.Log.AddException(Nothing)\n"
+                    "    End Sub\nEnd Class\n");
+    write_temp_file(tmp, "AppLog.vb",
+                    "Public Class AppLog\n"
+                    "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class LogEntry\n"
+                    "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                    "End Class\n"
+                    "Public Class Application\n"
+                    "    Public Shared ReadOnly Property Log As AppLog\n"
+                    "End Class\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/vb.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".AppLog.AddException", NULL), 1);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    /* Change the property's declared type: the repair route cannot
+     * re-resolve the caller (no edge into AppLog.vb names it), so the plan
+     * must decline and the full rebuild must move the edge. */
+    char applog_path[512];
+    snprintf(applog_path, sizeof(applog_path), "%s/AppLog.vb", tmp);
+    ASSERT_EQ(th_write_file(applog_path,
+                            "Public Class AppLog\n"
+                            "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                            "End Class\n"
+                            "Public Class LogEntry\n"
+                            "    Public Sub AddException(x As Exception)\n    End Sub\n"
+                            "End Class\n"
+                            "Public Class Application\n"
+                            "    Public Shared ReadOnly Property Log As LogEntry\n"
+                            "End Class\n"),
+              0);
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *p2 = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p2);
+    ASSERT_EQ(cbm_pipeline_run(p2), 0);
+    const char *project2 = cbm_pipeline_project_name(p2);
+    cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+    ASSERT_NOT_NULL(plan.decline);
+    ASSERT_STR_EQ(plan.decline, "vb_declared_type_changed");
+    cbm_store_t *s2 = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s2);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".LogEntry.AddException", NULL), 1);
+    ASSERT_EQ(count_calls_with(s2, project2, ".Caller.Go", ".AppLog.AddException", NULL), 0);
+
+    cbm_store_close(s2);
+    cbm_pipeline_free(p2);
+    th_rmtree(tmp);
+    PASS();
+}
+
+/* The negative half of the extension rule, run alone so the unbound
+ * `o.RightLast(1)` is the only call of that name: a project-typed receiver
+ * whose closure does not hold the extension's parameter type binds nothing. */
+static int vb_assert_extension_param_mismatch_refused(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_exn_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module StringExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Function RightLast(value As String, n As Integer) As String\n"
+                    "        Return value\n"
+                    "    End Function\n"
+                    "End Module\n"
+                    "Public Class OrderColl\n"
+                    "    Public Sub Add(x As String)\n    End Sub\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim o As New OrderColl()\n"
+                    "        o.RightLast(1)\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".StringExtensions.RightLast", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+
+/* An <external> receiver (two or more unread hops: System.IO.File.Exists,
+ * My.Settings.Save) knows nothing of the receiver — not even that it is an
+ * instance — so no candidate answers by name, an <Extension()> one included
+ * (review #3402). Before the guard the empty ownership closure fell through
+ * to the extension name match. */
+static int vb_assert_external_chain_binds_no_extension(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_exx_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Extensions.vb",
+                    "Public Module PathExtensions\n"
+                    "    <Extension()>\n"
+                    "    Public Function Exists(p As String) As Boolean\n"
+                    "        Return False\n"
+                    "    End Function\n"
+                    "End Module\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim ok = System.IO.File.Exists(\"x\")\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".PathExtensions.Exists", NULL), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_external_chain_binds_no_extension) {
+    ASSERT_EQ(vb_assert_external_chain_binds_no_extension(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_external_chain_binds_no_extension_parallel) {
+    ASSERT_EQ(vb_assert_external_chain_binds_no_extension(true), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_param_mismatch_refused) {
+    ASSERT_EQ(vb_assert_extension_param_mismatch_refused(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_extension_param_mismatch_refused_parallel) {
+    ASSERT_EQ(vb_assert_extension_param_mismatch_refused(true), 0);
+    PASS();
+}
+
+/* A Field read through a typed receiver binds the Field the receiver's type
+ * owns (review #3402: `npu.ChildDevices`, `ptrDevInfo.Ptr`). */
+static int vb_assert_typed_receiver_field_read(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_trf_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Device.vb",
+                    "Public Class DeviceSet\n"
+                    "    Public ChildDevices As List(Of DeviceSet)\n"
+                    "End Class\n"
+                    "Public Class OtherSet\n"
+                    "    Public ChildDevices As List(Of DeviceSet)\n"
+                    "End Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Function Go() As Object\n"
+                    "        Dim npu As New DeviceSet()\n"
+                    "        Return npu.ChildDevices\n"
+                    "    End Function\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_usages_with(s, project, ".Caller.Go", ".DeviceSet.ChildDevices"), 1);
+    ASSERT_EQ(count_usages_with(s, project, ".Caller.Go", ".OtherSet.ChildDevices"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_typed_receiver_field_read) {
+    ASSERT_EQ(vb_assert_typed_receiver_field_read(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_typed_receiver_field_read_parallel) {
+    ASSERT_EQ(vb_assert_typed_receiver_field_read(true), 0);
+    PASS();
+}
+
+/* A fake Inherits cycle marks the closure truncated and fails open: the
+ * true owner still binds (review #3402). */
+static int vb_assert_cycle_fails_open(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_cyc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cycle.vb",
+                    "Public Class CycA\n    Inherits CycB\nEnd Class\n"
+                    "Public Class CycB\n    Inherits CycA\n"
+                    "    Public Sub Run()\n    End Sub\nEnd Class\n");
+    write_temp_file(tmp, "Caller.vb",
+                    "Public Class Caller\n    Public Sub Go()\n"
+                    "        Dim d As New CycA()\n"
+                    "        d.Run()\n"
+                    "    End Sub\nEnd Class\n");
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_calls_with(s, project, ".Caller.Go", ".CycB.Run", NULL), 1);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_inherits_cycle_fails_open) {
+    ASSERT_EQ(vb_assert_cycle_fails_open(false), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_inherits_cycle_fails_open_parallel) {
+    ASSERT_EQ(vb_assert_cycle_fails_open(true), 0);
+    PASS();
+}
+
+/* The ownership closure is memoized per class before resolve: an Inherits
+ * chain deeper than the old per-reference walk cap (8) still binds, and a
+ * chain past the precomputed walk depth (32) marks the closure truncated,
+ * which must fail OPEN — a partial closure keeps the binding instead of
+ * suppressing it. */
+static void vb_write_inherits_chain(const char *tmp, const char *rel, const char *prefix,
+                                    int depth) {
+    char src[8192]; /* depth <= 40 fits with room */
+    size_t pos = (size_t)snprintf(src, sizeof(src),
+                                  "Public Class %s0\n    Public Const TAG As String = \"t\"\n"
+                                  "End Class\n",
+                                  prefix);
+    for (int i = 1; i <= depth; i++) {
+        pos += (size_t)snprintf(src + pos, sizeof(src) - pos,
+                                "Public Class %s%d\n    Inherits %s%d\nEnd Class\n", prefix, i,
+                                prefix, i - 1);
+    }
+    write_temp_file(tmp, rel, src);
+}
+
+static int vb_assert_deep_chain(bool parallel, int depth) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_vb_deep_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    vb_write_inherits_chain(tmp, "Deep.vb", "D", depth);
+    char caller[256];
+    snprintf(caller, sizeof(caller),
+             "Public Class Caller\n    Public Sub Go()\n        Dim v = D%d.TAG\n    End Sub\n"
+             "End Class\n",
+             depth);
+    write_temp_file(tmp, "Caller.vb", caller);
+
+    char db_path[512];
+    const char *project = NULL;
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = vb_run_fixture(tmp, db_path, sizeof(db_path), &project, &p, parallel);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(count_usages_with(s, project, ".Go", ".D0.TAG"), 1);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return 0;
+}
+
+TEST(pipeline_vb_member_access_deep_inherits_chain) {
+    ASSERT_EQ(vb_assert_deep_chain(false, 10), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_deep_inherits_chain_parallel) {
+    ASSERT_EQ(vb_assert_deep_chain(true, 10), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_truncated_closure_fails_open) {
+    ASSERT_EQ(vb_assert_deep_chain(false, 40), 0);
+    PASS();
+}
+
+TEST(pipeline_vb_member_access_truncated_closure_fails_open_parallel) {
+    ASSERT_EQ(vb_assert_deep_chain(true, 40), 0);
     PASS();
 }
 
@@ -28575,6 +30467,34 @@ static int count_calls_with(cbm_store_t *s, const char *project, const char *cal
                 strcmp(tgt.qualified_name + tl - ts, callee_suffix) == 0 &&
                 (!fragment ||
                  (edges[i].properties_json && strstr(edges[i].properties_json, fragment)))) {
+                hits++;
+            }
+        }
+        cbm_node_free_fields(&src);
+        cbm_node_free_fields(&tgt);
+    }
+    if (edges)
+        cbm_store_free_edges(edges, edge_count);
+    return hits;
+}
+
+static int count_edges_qn(cbm_store_t *s, const char *project, const char *edge_type,
+                          const char *src_suffix, const char *tgt_suffix) {
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    cbm_store_find_edges_by_type(s, project, edge_type, &edges, &edge_count);
+    int hits = 0;
+    for (int i = 0; i < edge_count; i++) {
+        cbm_node_t src = {0};
+        cbm_node_t tgt = {0};
+        if (cbm_store_find_node_by_id(s, edges[i].source_id, &src) == CBM_STORE_OK &&
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt) == CBM_STORE_OK) {
+            size_t sl = strlen(src.qualified_name);
+            size_t tl = strlen(tgt.qualified_name);
+            size_t cs = strlen(src_suffix);
+            size_t ts = strlen(tgt_suffix);
+            if (sl >= cs && tl >= ts && strcmp(src.qualified_name + sl - cs, src_suffix) == 0 &&
+                strcmp(tgt.qualified_name + tl - ts, tgt_suffix) == 0) {
                 hits++;
             }
         }
@@ -43417,7 +45337,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":11,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":12,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -43548,24 +45468,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":11,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":11,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":11,\"v\":11,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":12,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":12,\"v\":12,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":11,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -43585,7 +45505,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":11,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":12,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -43613,7 +45533,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":11,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":12,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -43706,7 +45626,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":11") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":12") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -48014,8 +49934,8 @@ TEST(pipeline_lsp_index_empty_leaf_row_keeps_the_index_complete) {
 /* PHP's check for a receiver typed as a class the index does not hold read
  * every row of the file for every call it was asked about. It now reads the
  * per-file index. php_receiver_check_work counts index lookups plus rows read
- * by a scan (counted inside the scan) for one PHP method of `n` calls on such a receiver, each of which
- * the name resolver would bind to the one project method of that name. */
+ * by a scan (counted inside the scan) for one PHP method of `n` calls on such a receiver, each of
+ * which the name resolver would bind to the one project method of that name. */
 static uint64_t php_receiver_check_work(int n, int *edges_to_project_method) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_php_check_XXXXXX");
@@ -48786,6 +50706,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_vb6_own_class_and_nearest_parallel);
     RUN_TEST(pipeline_vb6_builtins_locals_and_with_sequential);
     RUN_TEST(pipeline_vb6_builtins_locals_and_with_parallel);
+    RUN_TEST(pipeline_vb6_builtin_refusal_survives_incremental);
     RUN_TEST(pipeline_sequential_lsp_lookup_work_grows_linearly);
     RUN_TEST(pipeline_jvm_tail_lookup_work_grows_linearly);
     RUN_TEST(pipeline_needs_engine_lookup_work_grows_linearly);
@@ -48844,6 +50765,69 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed_parallel);
     RUN_TEST(pipeline_go_parallel_field_hint_requires_owner_segment);
+    RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner);
+    RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member);
+    RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member_parallel);
+    RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner);
+    RUN_TEST(pipeline_vb_receiver_type_binds_nearest_owner_parallel);
+    RUN_TEST(pipeline_vb_external_receiver_refuses_weak_pick);
+    RUN_TEST(pipeline_vb_external_receiver_refuses_weak_pick_parallel);
+    RUN_TEST(pipeline_vb_typed_root_deep_chain_is_external);
+    RUN_TEST(pipeline_vb_typed_root_deep_chain_is_external_parallel);
+    RUN_TEST(pipeline_vb_typed_param_deep_chain_is_external);
+    RUN_TEST(pipeline_vb_typed_param_deep_chain_is_external_parallel);
+    RUN_TEST(pipeline_vb_chain_binds_member_type);
+    RUN_TEST(pipeline_vb_chain_binds_member_type_parallel);
+    RUN_TEST(pipeline_vb_class_root_chain_binds);
+    RUN_TEST(pipeline_vb_class_root_chain_binds_parallel);
+    RUN_TEST(pipeline_vb_extension_binds);
+    RUN_TEST(pipeline_vb_extension_binds_parallel);
+    RUN_TEST(pipeline_vb_module_global_binds);
+    RUN_TEST(pipeline_vb_module_global_binds_parallel);
+    RUN_TEST(pipeline_vb_bare_type_binds_no_extension);
+    RUN_TEST(pipeline_vb_bare_type_binds_no_extension_parallel);
+    RUN_TEST(pipeline_vb_unknown_instance_binds_no_extension);
+    RUN_TEST(pipeline_vb_unknown_instance_binds_no_extension_parallel);
+    RUN_TEST(pipeline_vb_extension_unreadable_hierarchy_binds);
+    RUN_TEST(pipeline_vb_extension_unreadable_hierarchy_binds_parallel);
+    RUN_TEST(pipeline_vb_extension_relaxation_bounds);
+    RUN_TEST(pipeline_vb_extension_relaxation_bounds_parallel);
+    RUN_TEST(pipeline_vb_escaped_calls_bind);
+    RUN_TEST(pipeline_vb_escaped_calls_bind_parallel);
+    RUN_TEST(pipeline_vb_module_global_conflict_refuses);
+    RUN_TEST(pipeline_vb_module_global_conflict_refuses_parallel);
+    RUN_TEST(pipeline_vb_module_global_private_refuses);
+    RUN_TEST(pipeline_vb_module_global_private_refuses_parallel);
+    RUN_TEST(pipeline_vb_untyped_local_shadows_module_global);
+    RUN_TEST(pipeline_vb_untyped_local_shadows_module_global_parallel);
+    RUN_TEST(pipeline_vb_inferred_local_reads);
+    RUN_TEST(pipeline_vb_inferred_local_reads_parallel);
+    RUN_TEST(pipeline_vb_vb6_class_not_a_vbnet_target);
+    RUN_TEST(pipeline_vb_vb6_class_not_a_vbnet_target_parallel);
+    RUN_TEST(pipeline_vb_java_class_not_a_vbnet_target);
+    RUN_TEST(pipeline_vb_java_class_not_a_vbnet_target_parallel);
+    RUN_TEST(pipeline_vb_escaped_enum_binds);
+    RUN_TEST(pipeline_vb_escaped_enum_binds_parallel);
+    RUN_TEST(pipeline_vb_type_change_declines_repair);
+    RUN_TEST(pipeline_vb_external_chain_binds_no_extension);
+    RUN_TEST(pipeline_vb_external_chain_binds_no_extension_parallel);
+    RUN_TEST(pipeline_vb_extension_param_mismatch_refused);
+    RUN_TEST(pipeline_vb_extension_param_mismatch_refused_parallel);
+    RUN_TEST(pipeline_vb_typed_receiver_field_read);
+    RUN_TEST(pipeline_vb_typed_receiver_field_read_parallel);
+    RUN_TEST(pipeline_vb_inherits_cycle_fails_open);
+    RUN_TEST(pipeline_vb_inherits_cycle_fails_open_parallel);
+    RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner_parallel);
+    RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess);
+    RUN_TEST(pipeline_vb_me_chain_unknown_member_refuses_name_guess_parallel);
+    RUN_TEST(pipeline_vb_type_root_refuses_name_guess);
+    RUN_TEST(pipeline_vb_type_root_refuses_name_guess_parallel);
+    RUN_TEST(pipeline_vb_member_access_never_binds_field_by_name);
+    RUN_TEST(pipeline_vb_member_access_never_binds_field_by_name_parallel);
+    RUN_TEST(pipeline_vb_member_access_deep_inherits_chain);
+    RUN_TEST(pipeline_vb_member_access_deep_inherits_chain_parallel);
+    RUN_TEST(pipeline_vb_member_access_truncated_closure_fails_open);
+    RUN_TEST(pipeline_vb_member_access_truncated_closure_fails_open_parallel);
     RUN_TEST(pipeline_csharp_parallel_field_hint_requires_owner_segment);
     RUN_TEST(pipeline_go_multi_init_nodes_survive);
     RUN_TEST(pipeline_go_init_lsp_edges_per_file);

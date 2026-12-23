@@ -657,17 +657,32 @@ typedef enum {
     CBM_FIELD_CALL_BY_OWNER, /* C/C++ member call: the object's type names the Field */
     CBM_FIELD_CALL_AS_USAGE, /* VB.NET indexing written like a call: a USAGE of the Field */
 } cbm_field_call_policy_t;
+/* `strategy`: the resolution strategy that produced the Field target — a
+ * VB.NET member-access call keeps a USAGE only for receiver/module-aware
+ * strategies (R2: `Me.Cache(key)` bound same-module); a weak name-only pick
+ * is dropped (R1). */
 cbm_field_call_policy_t cbm_call_onto_field_policy(CBMLanguage caller_lang, const char *callee_text,
                                                    const char *target_label,
                                                    const char *target_file_path,
-                                                   const char *caller_qn, const char *target_qn);
+                                                   const char *caller_qn, const char *target_qn,
+                                                   const char *strategy);
 /* As cbm_call_onto_field_policy, with the calling file's path (`caller_rel`,
  * NULL when unknown): VB6 data of the caller's own file stands whatever the
  * file's name says (cbm_vb6_same_file_ref). */
 cbm_field_call_policy_t cbm_call_onto_field_policy_from(
     CBMLanguage caller_lang, const char *caller_rel, const char *callee_text,
     const char *target_label, const char *target_file_path, const char *caller_qn,
-    const char *target_qn);
+    const char *target_qn, const char *strategy);
+
+/* VB.NET member-access reference (`x.Count`, `list.Add(...)` member half)
+ * onto a Field: suppressed when the name-only strategy cannot know the
+ * receiver's type and the receiver text does not name the candidate's owner.
+ * The pipeline passes the owner verdict (receiver_owns_candidate, computed
+ * with the graph's INHERITS chain); a self receiver (Me/MyClass/MyBase) keeps
+ * only receiver/module-aware strategies. Pure; unit-tested in
+ * test_registry.c. */
+bool cbm_vb_suppress_member_field_ref(bool is_member_access, const char *target_label,
+                                      const char *strategy, bool receiver_owns_candidate);
 
 /* True for a C/C++ call spelled through an arrow (`p->open(fd)`). The
  * short-name registry splits a callee on `.` and `::` only, so such a call
