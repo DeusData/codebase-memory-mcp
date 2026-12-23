@@ -8231,6 +8231,32 @@ TEST(html_elements) {
     PASS();
 }
 
+/* --- SQL procedure (CREATE PROCEDURE, #3403) --- */
+TEST(sql_procedure_issue3403) {
+    CBMFileResult *r = extract("CREATE PROCEDURE load_summary(IN p_id INTEGER)\n"
+                               "LANGUAGE plpgsql\n"
+                               "AS $$\n"
+                               "BEGIN\n"
+                               "  INSERT INTO summary SELECT id FROM detail;\n"
+                               "END;\n"
+                               "$$;\n",
+                               CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "load_summary"));
+    cbm_free_result(r);
+
+    CBMFileResult *r2 = extract("CREATE PROCEDURE app.rebuild_cache()\n"
+                                "LANGUAGE sql\n"
+                                "AS $$ SELECT 1; $$;\n",
+                                CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r2);
+    ASSERT_FALSE(r2->has_error);
+    ASSERT(has_def(r2, "Function", "rebuild_cache"));
+    cbm_free_result(r2);
+    PASS();
+}
+
 /* --- SQL function (CREATE FUNCTION) --- */
 TEST(sql_function) {
     CBMFileResult *r = extract("CREATE FUNCTION get_user_count() RETURNS INTEGER AS $$ SELECT "
@@ -23678,6 +23704,7 @@ SUITE(extraction) {
 
     /* Config/Markup */
     RUN_TEST(html_elements);
+    RUN_TEST(sql_procedure_issue3403);
     RUN_TEST(sql_function);
     RUN_TEST(sql_ddl_node_labels);
     RUN_TEST(sql_view_lineage_usages);
