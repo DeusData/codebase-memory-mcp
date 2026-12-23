@@ -1209,6 +1209,41 @@ static bool build_immutable_uri(const char *path, char *out, size_t out_sz) {
  * No SQLITE_OPEN_CREATE on either path — a missing DB must return NULL
  * (no ghost .db for unknown/unindexed projects). Returns false with s->db
  * closed when the DB cannot be opened. */
+enum {
+    /* SQLite WAL header size; any -wal larger than this carries frames. */
+    ST_WAL_HEADER_BYTES = 32,
+    /* Bounded busy_timeout for the initial query-open probe (held under the
+     * process-wide first_access mutex; configure_pragmas sets the full 10 s
+     * per-query timeout immediately afterward). */
+    ST_QUERY_PROBE_BUSY_TIMEOUT_MS = 2000,
+};
+
+static bool query_probe_allows_immutable_fallback(int rc) {
+    int primary = rc & 0xFF;
+    return primary == SQLITE_CANTOPEN || primary == SQLITE_READONLY || primary == SQLITE_PERM;
+}
+
+/* #3464: when immutable=1 fallback opens a DB whose -wal sidecar is larger
+ * than the 32-byte WAL header, surface a warning so callers know uncheckpointed
+ * commits still only in -wal may be missing from query results. */
+static void query_warn_if_immutable_skips_wal(const char *db_path) {
+    char wal_path[4096];
+    int n = snprintf(wal_path, sizeof(wal_path), "%s-wal", db_path);
+    if (n <= 0 || (size_t)n >= sizeof(wal_path)) {
+        return;
+    }
+    cbm_path_info_t info;
+    if (cbm_path_info_utf8(wal_path, &info) != CBM_PATH_INFO_OK || !info.is_regular ||
+        info.size <= ST_WAL_HEADER_BYTES) {
+        return;
+    }
+    char wal_bytes[32];
+    (void)snprintf(wal_bytes, sizeof(wal_bytes), "%lld", (long long)info.size);
+    cbm_log_warn("store.query.immutable_wal_skipped", "db", db_path, "wal_bytes", wal_bytes,
+                 "detail",
+                 "immutable=1 fallback ignores -wal; uncheckpointed commits may be missing");
+}
+
 static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
     char open_path[4096];
     if (!cbm_path_for_file_api(db_path, open_path, sizeof(open_path))) {
@@ -1216,17 +1251,26 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
     }
     int rc = sqlite3_open_v2(open_path, &s->db, SQLITE_OPEN_READONLY, NULL);
     if (rc == SQLITE_OK) {
+        /* Set busy_timeout before the first read probe so transient writer
+         * locks wait instead of failing the probe (#3464). */
+        (void)sqlite3_busy_timeout(s->db, ST_QUERY_PROBE_BUSY_TIMEOUT_MS);
         /* Force first DB access so a read-only-FS WAL failure surfaces now. */
-        if (sqlite3_exec(s->db, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL) !=
-            SQLITE_OK) {
+        rc = sqlite3_exec(s->db, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+        if (rc != SQLITE_OK) {
             sqlite3_close(s->db);
             s->db = NULL;
-            rc = SQLITE_CANTOPEN; /* trigger immutable fallback */
         }
     }
     if (rc != SQLITE_OK) {
         sqlite3_close(s->db); /* no-op if already NULL */
         s->db = NULL;
+        /* Only fall back to immutable=1 on read-only / cannot-open failures
+         * (e.g. a read-only filesystem where -shm cannot be created). Lock
+         * contention (SQLITE_BUSY/SQLITE_LOCKED) or corruption must never
+         * bypass WAL and locking on a writable cache (#3464). */
+        if (!query_probe_allows_immutable_fallback(rc)) {
+            return false;
+        }
         /* A genuinely missing DB must return NULL without creating anything —
          * only retry with the immutable URI when the file exists but could not
          * be opened (the read-only-filesystem case). This also keeps the
@@ -1245,6 +1289,7 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
             s->db = NULL;
             return false;
         }
+        query_warn_if_immutable_skips_wal(db_path);
     }
     return true;
 }
