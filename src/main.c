@@ -831,8 +831,18 @@ static bool cli_first_nonspace_is_brace(const char *s) {
     return *s == '{';
 }
 
+/* #2834: carries an unproven cohort-adopted build identity from local-CLI
+ * startup into main_local_cli_daemon_execute so one-shot `cli <tool>` commands
+ * prove their image through the daemon (HELLO_UNPROVEN) instead of hashing the
+ * ~300 MB executable on every call. */
+typedef struct {
+    bool unproven;
+    cbm_daemon_build_identity_t adopted_identity;
+} main_cli_unproven_identity_t;
+
 static char *main_local_cli_daemon_execute(const char *tool_name, const char *args_json,
-                                           bool quiet_requested);
+                                           bool quiet_requested,
+                                           const main_cli_unproven_identity_t *unproven);
 
 /* A supervised worker runs in the DAEMON's environment, not the requesting
  * client's. The daemon admitted this request under the client's session policy
@@ -865,7 +875,8 @@ static const char *main_index_worker_scope_request(cbm_mcp_server_t *srv, const 
 }
 
 static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_locks,
-                   main_local_maintenance_context_t *maintenance_context) {
+                   main_local_maintenance_context_t *maintenance_context,
+                   const main_cli_unproven_identity_t *cli_unproven) {
     cbm_cli_output_flags_t output_flags;
     char output_error[CBM_SZ_512] = {0};
     if (!cbm_cli_output_flags_parse(&argc, argv, &output_flags, output_error,
@@ -1024,7 +1035,8 @@ static int run_cli(int argc, char **argv, cbm_project_lock_manager_t *project_lo
     bool maintenance_cancelled = false;
     const char *worker_scope_refused = NULL;
     if (!index_worker) {
-        result = main_local_cli_daemon_execute(tool_name, args_json, output_flags.quiet_requested);
+        result = main_local_cli_daemon_execute(tool_name, args_json, output_flags.quiet_requested,
+                                               cli_unproven);
     } else {
         srv = cbm_mcp_server_new(NULL);
         if (srv) {
@@ -1304,7 +1316,8 @@ static int main_run_allow_root(int argc, char **argv) {
 }
 
 static int handle_subcommand(int argc, char **argv, cbm_project_lock_manager_t *project_locks,
-                             main_local_maintenance_context_t *maintenance_context) {
+                             main_local_maintenance_context_t *maintenance_context,
+                             const main_cli_unproven_identity_t *cli_unproven) {
     /* First scan: global flags */
     for (int i = SKIP_ONE; i < argc; i++) {
         if (strcmp(argv[i], "--profile") == 0) {
@@ -1327,7 +1340,7 @@ static int handle_subcommand(int argc, char **argv, cbm_project_lock_manager_t *
             cbm_mem_init_with_cap(cbm_mem_ram_fraction_for_total(cbm_system_info().total_ram),
                                   cbm_index_worker_memory_budget_bytes());
             return run_cli(argc - i - SKIP_ONE, argv + i + SKIP_ONE, project_locks,
-                           maintenance_context);
+                           maintenance_context, cli_unproven);
         }
         if (strcmp(argv[i], "hook-augment") == 0) {
             cbm_mem_init(cbm_mem_ram_fraction_for_total(cbm_system_info().total_ram));
@@ -1571,6 +1584,21 @@ static bool main_cli_flag_present(int argc, char **argv, const char *flag) {
     for (int index = 1; index < argc; index++) {
         if (argv[index] && strcmp(argv[index], flag) == 0) {
             return true;
+        }
+    }
+    return false;
+}
+
+static bool main_local_cli_is_cli_subcommand(int argc, char **argv) {
+    for (int i = SKIP_ONE; i < argc; i++) {
+        if (!argv[i]) {
+            continue;
+        }
+        if (strcmp(argv[i], "cli") == 0) {
+            return true;
+        }
+        if (strcmp(argv[i], "config") == 0) {
+            return false;
         }
     }
     return false;
@@ -2026,17 +2054,111 @@ static cbm_daemon_bootstrap_status_t main_client_bootstrap_with_upgrade(
     return status;
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* #2834 test seam: at exit a one-shot CLI client writes how many
+ * executable-image bytes it hashed and whether a daemon admitted it, so a
+ * process-level test asserts the work count instead of timing the CLI. */
+static bool main_cli_admitted_seam;
+static void main_cli_report_image_work(void) {
+    char path[MAIN_PATH_CAP] = {0};
+    if (!cbm_safe_getenv("CBM_TEST_CLI_IMAGE_WORK_FILE", path, sizeof(path), NULL) || !path[0]) {
+        return;
+    }
+    FILE *report = cbm_fopen(path, "wb");
+    if (report) {
+        (void)fprintf(report, "bytes=%llu admitted=%d\n",
+                      (unsigned long long)cbm_daemon_image_bytes_hashed_for_testing(),
+                      main_cli_admitted_seam ? 1 : 0);
+        (void)fclose(report);
+    }
+}
+#endif
+
+static cbm_daemon_runtime_application_status_t main_local_cli_execute_on_client(
+    cbm_daemon_runtime_client_t *client, const char *tool_name, const char *args_json,
+    char **result_out) {
+    *result_out = NULL;
+    char session_root[MAIN_PATH_CAP];
+    char allowed_root[MAIN_PATH_CAP];
+    const char *allowed_root_ptr = NULL;
+    uint8_t *response = NULL;
+    uint32_t response_length = 0;
+    cbm_daemon_runtime_application_status_t request_status =
+        CBM_DAEMON_RUNTIME_APPLICATION_REJECTED;
+    if (main_session_context(NULL, session_root, allowed_root, &allowed_root_ptr)) {
+        request_status = cbm_daemon_application_client_set_context(
+            client, session_root, allowed_root_ptr, CBM_MCP_TOOL_PROFILE_ALL, NULL, NULL,
+            MAIN_CONNECT_TIMEOUT_MS);
+    }
+    if (request_status == CBM_DAEMON_RUNTIME_APPLICATION_OK) {
+        request_status = cbm_daemon_application_client_tool(
+            client, tool_name, args_json, &response, &response_length, MAIN_REQUEST_TIMEOUT_MS);
+    }
+    if (request_status == CBM_DAEMON_RUNTIME_APPLICATION_OK && response && response_length > 0) {
+        char *copy = malloc((size_t)response_length + 1U);
+        if (copy) {
+            memcpy(copy, response, response_length);
+            copy[response_length] = '\0';
+            *result_out = copy;
+        }
+    }
+    free(response);
+    return request_status;
+}
+
 /* One-shot CLI commands execute through the shared daemon, exactly like MCP
  * sessions and hooks: an active daemon (any starter) is recycled, an absent
  * one is spawned for this command — with a hint that `daemon start` removes
  * that per-command cost. Only supervised index workers stay in-process. */
 static char *main_local_cli_daemon_execute(const char *tool_name, const char *args_json,
-                                           bool quiet_requested) {
+                                           bool quiet_requested,
+                                           const main_cli_unproven_identity_t *unproven) {
     cbm_daemon_ipc_endpoint_t *endpoint = main_daemon_endpoint_new();
+    if (!endpoint) {
+        (void)fprintf(stderr, "error: daemon-backed CLI coordination could not be prepared\n");
+        return NULL;
+    }
+    char *result = NULL;
+    if (unproven && unproven->unproven) {
+        /* #2834: prove our image on the running daemon (HELLO_UNPROVEN) before
+         * hashing the ~300 MB executable ourselves. Same-file clients are
+         * admitted without hashing; PROOF_REQUIRED or a mid-race disconnect
+         * falls through to the proven self-hash bootstrap below. */
+        cbm_daemon_runtime_connect_result_t unproven_connect;
+        cbm_daemon_runtime_client_t *unproven_client = cbm_daemon_runtime_client_connect_unproven(
+            endpoint, &unproven->adopted_identity, MAIN_CONNECT_TIMEOUT_MS, &unproven_connect);
+        if (unproven_client) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+            main_cli_admitted_seam = true;
+#endif
+            cbm_daemon_runtime_application_status_t request_status =
+                main_local_cli_execute_on_client(unproven_client, tool_name, args_json, &result);
+            (void)cbm_daemon_runtime_client_close(unproven_client, MAIN_CLOSE_TIMEOUT_MS);
+            if (request_status != CBM_DAEMON_RUNTIME_APPLICATION_EVICTED) {
+                if (!result) {
+                    (void)fprintf(stderr, "error: daemon-backed CLI execution failed\n");
+                }
+                cbm_daemon_ipc_endpoint_free(endpoint);
+                return result;
+            }
+            free(result);
+            result = NULL;
+        } else if (unproven_connect.status == CBM_DAEMON_RUNTIME_CONNECT_REJECTED) {
+            /* The daemon examined our image and proved its bytes differ from
+             * the active daemon: fail closed instead of bypassing mismatch. */
+            (void)fprintf(stderr, "error: %s\n",
+                          unproven_connect.message[0]
+                              ? unproven_connect.message
+                              : "active CBM daemon rejected this CLI binary");
+            (void)fprintf(stderr, "hint: run `codebase-memory-mcp daemon stop`, then retry\n");
+            cbm_daemon_ipc_endpoint_free(endpoint);
+            return NULL;
+        }
+    }
+
     char executable_path[MAIN_PATH_CAP] = {0};
     cbm_daemon_build_identity_t identity;
     bool prepared =
-        endpoint &&
         cbm_http_server_resolve_binary_path(NULL, executable_path, sizeof(executable_path)) &&
         main_build_identity(&identity) == MAIN_BUILD_IDENTITY_OK;
     if (!prepared) {
@@ -2052,7 +2174,6 @@ static char *main_local_cli_daemon_execute(const char *tool_name, const char *ar
         .connect_timeout_ms = MAIN_CONNECT_TIMEOUT_MS,
         .startup_timeout_ms = main_startup_timeout_ms(),
     };
-    char *result = NULL;
     for (int attempt = 0; attempt < 2; attempt++) {
         cbm_daemon_bootstrap_result_t bootstrap;
         cbm_daemon_bootstrap_status_t status =
@@ -2067,6 +2188,9 @@ static char *main_local_cli_daemon_execute(const char *tool_name, const char *ar
             cbm_daemon_ipc_endpoint_free(endpoint);
             return NULL;
         }
+#ifdef CBM_ENABLE_TEST_SEAMS
+        main_cli_admitted_seam = true;
+#endif
         if (bootstrap.daemon_spawned && cbm_log_get_level() <= CBM_LOG_INFO) {
             /* Routine cold-start advice is informational. Default one-shot CLI
              * output stays pipe-clean; `cli --verbose ...` (or CBM_LOG_LEVEL=info)
@@ -2079,32 +2203,8 @@ static char *main_local_cli_daemon_execute(const char *tool_name, const char *ar
                           "startup cost from every CLI command.\n");
         }
 
-        char session_root[MAIN_PATH_CAP];
-        char allowed_root[MAIN_PATH_CAP];
-        const char *allowed_root_ptr = NULL;
-        uint8_t *response = NULL;
-        uint32_t response_length = 0;
         cbm_daemon_runtime_application_status_t request_status =
-            CBM_DAEMON_RUNTIME_APPLICATION_REJECTED;
-        if (main_session_context(NULL, session_root, allowed_root, &allowed_root_ptr)) {
-            request_status = cbm_daemon_application_client_set_context(
-                bootstrap.client, session_root, allowed_root_ptr, CBM_MCP_TOOL_PROFILE_ALL, NULL,
-                NULL, MAIN_CONNECT_TIMEOUT_MS);
-        }
-        if (request_status == CBM_DAEMON_RUNTIME_APPLICATION_OK) {
-            request_status = cbm_daemon_application_client_tool(
-                bootstrap.client, tool_name, args_json, &response, &response_length,
-                MAIN_REQUEST_TIMEOUT_MS);
-        }
-        if (request_status == CBM_DAEMON_RUNTIME_APPLICATION_OK && response &&
-            response_length > 0) {
-            result = malloc((size_t)response_length + 1U);
-            if (result) {
-                memcpy(result, response, response_length);
-                result[response_length] = '\0';
-            }
-        }
-        free(response);
+            main_local_cli_execute_on_client(bootstrap.client, tool_name, args_json, &result);
         (void)cbm_daemon_runtime_client_close(bootstrap.client, MAIN_CLOSE_TIMEOUT_MS);
         /* Retry after a confirmed eviction before dispatch. */
         if (request_status != CBM_DAEMON_RUNTIME_APPLICATION_EVICTED) {
@@ -3283,11 +3383,17 @@ int main(int argc, char **argv) {
     }
 
     if (role == CBM_DAEMON_PROCESS_STATELESS) {
-        int result = handle_subcommand(argc, argv, NULL, NULL);
+        int result = handle_subcommand(argc, argv, NULL, NULL, NULL);
         return result >= 0 ? result : EXIT_FAILURE;
     }
 
     if (role == CBM_DAEMON_PROCESS_LOCAL_CLI) {
+        bool is_cli_subcommand = main_local_cli_is_cli_subcommand(argc, argv);
+#ifdef CBM_ENABLE_TEST_SEAMS
+        if (is_cli_subcommand) {
+            (void)atexit(main_cli_report_image_work);
+        }
+#endif
         bool feedback_enabled = main_local_cli_feedback_enabled(argc, argv);
         FILE *feedback = feedback_enabled ? stderr : NULL;
         if (feedback) {
@@ -3297,6 +3403,8 @@ int main(int argc, char **argv) {
         cbm_daemon_ipc_endpoint_t *local_endpoint = main_daemon_endpoint_new();
         char local_executable[MAIN_PATH_CAP];
         cbm_daemon_build_identity_t local_identity;
+        static char cli_adopted_build[CBM_DAEMON_BUILD_FINGERPRINT_SIZE];
+        main_cli_unproven_identity_t cli_unproven = {0};
         cbm_project_lock_manager_t *project_locks =
             local_endpoint ? cbm_project_lock_manager_new(local_endpoint) : NULL;
         cbm_version_cohort_manager_t *cohort_manager =
@@ -3321,8 +3429,8 @@ int main(int argc, char **argv) {
             coordination_failure = "version-cohort";
         } else if (!main_resolve_executable(argv[0], local_executable)) {
             coordination_failure = "executable-path";
-        } else if ((local_identity_status = main_build_identity(&local_identity)) !=
-                   MAIN_BUILD_IDENTITY_OK) {
+        } else if ((local_identity_status = main_build_identity_ex(
+                        &local_identity, !is_cli_subcommand)) != MAIN_BUILD_IDENTITY_OK) {
             coordination_failure = main_build_identity_status_name(local_identity_status);
         }
         if (coordination_failure) {
@@ -3346,9 +3454,40 @@ int main(int argc, char **argv) {
         }
         cbm_http_server_set_binary_path(local_executable);
 
-        cohort_status = cbm_version_cohort_acquire(cohort_manager, &local_identity,
-                                                   main_deadline_after(MAIN_STARTUP_TIMEOUT_MS),
-                                                   &cohort_lease, &cohort_conflict);
+        if (is_cli_subcommand) {
+            /* #2834: join an active cohort without hashing our ~300 MB
+             * executable; main_local_cli_daemon_execute proves our image to the
+             * running daemon via HELLO_UNPROVEN. Fall back to self-hashing +
+             * acquire whenever no cohort is active or a version/cache/ABI
+             * conflict needs proven reporting. */
+            cohort_status = cbm_version_cohort_join_active(
+                cohort_manager, &local_identity, main_deadline_after(MAIN_STARTUP_TIMEOUT_MS),
+                &cohort_lease, &cohort_conflict, cli_adopted_build);
+            if (cohort_status == CBM_VERSION_COHORT_OK) {
+                local_identity.build_fingerprint = cli_adopted_build;
+                cli_unproven.unproven = true;
+                cli_unproven.adopted_identity = local_identity;
+            } else if (cohort_status == CBM_VERSION_COHORT_ABSENT ||
+                       cohort_status == CBM_VERSION_COHORT_CONFLICT) {
+                local_identity_status = main_build_identity(&local_identity);
+                if (local_identity_status != MAIN_BUILD_IDENTITY_OK) {
+                    const char *why = cbm_daemon_ipc_validation_detail();
+                    (void)fprintf(stderr,
+                                  "codebase-memory-mcp: secure CLI coordination could not be "
+                                  "created (%s)%s%s\n",
+                                  main_build_identity_status_name(local_identity_status),
+                                  (why && why[0]) ? ": " : "", (why && why[0]) ? why : "");
+                    goto local_cli_cleanup;
+                }
+                cohort_status = cbm_version_cohort_acquire(
+                    cohort_manager, &local_identity, main_deadline_after(MAIN_STARTUP_TIMEOUT_MS),
+                    &cohort_lease, &cohort_conflict);
+            }
+        } else {
+            cohort_status = cbm_version_cohort_acquire(cohort_manager, &local_identity,
+                                                       main_deadline_after(MAIN_STARTUP_TIMEOUT_MS),
+                                                       &cohort_lease, &cohort_conflict);
+        }
         if (cohort_status != CBM_VERSION_COHORT_OK) {
             main_report_cohort_failure(local_endpoint, &local_identity, cohort_status,
                                        &cohort_conflict,
@@ -3426,7 +3565,7 @@ int main(int argc, char **argv) {
             goto local_cli_cleanup;
         }
 
-        result = handle_subcommand(argc, argv, project_locks, &maintenance_context);
+        result = handle_subcommand(argc, argv, project_locks, &maintenance_context, &cli_unproven);
         exit_code = result >= 0 ? result : EXIT_FAILURE;
 
     local_cli_cleanup:
@@ -3664,7 +3803,8 @@ int main(int argc, char **argv) {
         }
 #endif
         cbm_index_supervisor_mark_host();
-        result = handle_subcommand(argc, argv, worker_project_locks, &worker_maintenance_context);
+        result =
+            handle_subcommand(argc, argv, worker_project_locks, &worker_maintenance_context, NULL);
 
     worker_cleanup:
         main_local_maintenance_finish(&worker_maintenance_monitor, &worker_maintenance_context,
