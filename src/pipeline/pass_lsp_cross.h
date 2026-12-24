@@ -279,6 +279,11 @@ void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_co
  * C++ bases (cbm_c_resolve_def_bases). Call after the surface rows are built
  * from these defs, over all of them. */
 void cbm_pxc_prepare_subset_defs(CBMArena *arena, CBMLSPDef *defs, int def_count);
+/* Reconcile C++/CUDA CBMLSPDefs after cbm_pipeline_label_cpp_namespace_functions:
+ * a Method relabelled to Function in `gbuf` loses its Method label and synthetic
+ * receiver_type here before cross-LSP registries read it. Call after surface rows
+ * are built so surface hashes remain pure per-file content (#3474). */
+void cbm_pxc_reconcile_cpp_namespace_defs(const cbm_gbuf_t *gbuf, CBMLSPDef *defs, int def_count);
 /* The pre-built registry of the engine serving `lang`, or NULL if none was
  * built (or the language has no engine; r may be NULL). */
 CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang);

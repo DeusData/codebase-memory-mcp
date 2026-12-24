@@ -3495,6 +3495,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
                 dst->site_start_byte = src->site_start_byte;
                 dst->site_end_byte = src->site_end_byte;
                 dst->source_origin = src->source_origin;
+                dst->pointer_receiver = src->pointer_receiver;
             }
             continue;
         }
@@ -3508,6 +3509,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
         dst.site_start_byte = src->site_start_byte;
         dst.site_end_byte = src->site_end_byte;
         dst.source_origin = src->source_origin;
+        dst.pointer_receiver = src->pointer_receiver;
         cbm_resolvedcall_push(dst_calls, dst_arena, dst);
         if (k) {
             cbm_ht_set(seen, k, (void *)(uintptr_t)dst_calls->count);
@@ -3851,7 +3853,8 @@ static bool pxc_c_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     }
     CBMLSPStatus status = cbm_run_c_lsp_cross_with_registry_status(
         w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys,
-        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, f->result->cpp_test_macro_names);
+        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, f->result->cpp_test_macro_names,
+        &f->result->scope_moves);
     if (status != CBM_LSP_COMPLETE)
         cbm_c_lsp_record_failure(f->result, status);
     return true;
@@ -3875,7 +3878,8 @@ static bool pxc_c_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     }
     CBMLSPStatus status = cbm_run_c_lsp_cross_status(
         w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->defs, w->def_count, NULL,
-        NULL, 0, f->result->cached_tree, w->out, f->result->cpp_test_macro_names);
+        NULL, 0, f->result->cached_tree, w->out, f->result->cpp_test_macro_names,
+        &f->result->scope_moves);
     if (status != CBM_LSP_COMPLETE)
         cbm_c_lsp_record_failure(f->result, status);
     return true;
@@ -4543,6 +4547,24 @@ void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_co
 void cbm_pxc_prepare_subset_defs(CBMArena *arena, CBMLSPDef *defs, int def_count) {
     cbm_c_resolve_def_bases(arena, defs, def_count);
     cbm_c_resolve_out_of_line_methods(defs, def_count);
+}
+
+void cbm_pxc_reconcile_cpp_namespace_defs(const cbm_gbuf_t *gbuf, CBMLSPDef *defs, int def_count) {
+    if (!gbuf || !defs || def_count <= 0) {
+        return;
+    }
+    for (int i = 0; i < def_count; i++) {
+        CBMLSPDef *d = &defs[i];
+        if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->label ||
+            strcmp(d->label, "Method") != 0 || !d->qualified_name) {
+            continue;
+        }
+        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gbuf, d->qualified_name);
+        if (n && n->label && strcmp(n->label, "Function") == 0) {
+            d->label = "Function";
+            d->receiver_type = NULL;
+        }
+    }
 }
 
 CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang) {
@@ -5406,6 +5428,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         }
     }
     cbm_free(CBM_MEM_CLASS_EXTRACT, def_starts);
+    cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, def_count);
 
     /* Shared prepare (mirrors run_parallel_pipeline): inverted module-def
      * index + per-language shared registries, built ONCE for the whole pass.

@@ -305,7 +305,8 @@ static bool has_preprocessor_work(const char *source, int source_len) {
 // ERROR regions entirely). To mirror the real compile line, the preprocessed
 // second pass predefines the conventional export-macro-shaped identifiers found
 // in the file as empty. The shape is deliberately narrow — ALL_CAPS identifier
-// ending in a known export suffix, with a non-trivial prefix — and the list is
+// ending in a known export suffix, with a non-trivial prefix and at most one
+// trailing underscore (googletest's GTEST_API_, #3335) — and the list is
 // capped, so ordinary all-caps identifiers cannot be swept in wholesale.
 static const char *kExportMacroSuffixes[] = {"_API",       "_EXPORT",     "_IMPORT",
                                              "_DLLEXPORT", "_DEPRECATED", NULL};
@@ -321,6 +322,9 @@ static bool is_export_macro_shape(const char *id, size_t len) {
         if (!upper && !digit && c != '_') {
             return false;
         }
+    }
+    if (id[len - 1] == '_') {
+        len--;
     }
     for (int s = 0; kExportMacroSuffixes[s]; s++) {
         size_t slen = strlen(kExportMacroSuffixes[s]);

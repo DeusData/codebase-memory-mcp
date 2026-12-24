@@ -17684,11 +17684,12 @@ TEST(clsp_issue1527_depth_failure_reports_all_entry_points) {
             correct = !cbm_batch_c_lsp_cross(&arena, &file, 1, &out) && correct;
         } else {
             CBMLSPStatus status =
-                mode == 0 ? cbm_run_c_lsp_cross_status(&arena, src, (int)strlen(src), "test", true,
-                                                       defs, 2, NULL, NULL, 0, NULL, &out, true)
-                          : cbm_run_c_lsp_cross_with_registry_status(&arena, src, (int)strlen(src),
-                                                                     "test", true, &overlay, NULL,
-                                                                     NULL, 0, NULL, &out, true);
+                mode == 0
+                    ? cbm_run_c_lsp_cross_status(&arena, src, (int)strlen(src), "test", true, defs,
+                                                 2, NULL, NULL, 0, NULL, &out, true, NULL)
+                    : cbm_run_c_lsp_cross_with_registry_status(&arena, src, (int)strlen(src),
+                                                               "test", true, &overlay, NULL, NULL,
+                                                               0, NULL, &out, true, NULL);
             correct = correct && status == CBM_LSP_DEPTH_EXCEEDED;
         }
         correct = correct && out.count == 0;
