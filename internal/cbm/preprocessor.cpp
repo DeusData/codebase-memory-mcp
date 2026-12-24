@@ -678,6 +678,21 @@ static std::string stringify_source_spacing(const simplecpp::TokenList &tokens,
         if (tok->location.fileIndex >= first_header_file) {
             continue;
         }
+        // A `//` comment inside a macro's arguments carries the line of the
+        // macro's use, like the rest of the expansion that follows it there, so
+        // written out it would hide that rest: fmt's two-line
+        // `FMT_ENABLE_IF(a&&  //` + `b)` lost `b), int> = 0` and broke the class
+        // around it (#3498). A real preprocessor turns comments into spaces
+        // before expanding; drop one that other tokens follow on its line.
+        if (tok->comment && tok->str().compare(0, 2, "//") == 0) {
+            const simplecpp::Token *next = tok->next;
+            while (next && next->location.fileIndex >= first_header_file) {
+                next = next->next;
+            }
+            if (next && next->location.sameline(tok->location)) {
+                continue;
+            }
+        }
         if (tok->location.line < loc.line || tok->location.fileIndex != loc.fileIndex) {
             ret << "\n#line " << tok->location.line << " \"" << tokens.file(tok->location)
                 << "\"\n";
