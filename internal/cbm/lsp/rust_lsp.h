@@ -135,6 +135,9 @@ typedef struct {
     /* The active function's first line, and the innermost block being walked. */
     uint32_t enclosing_line;
     CBMRustBlock *block;
+    /* The type of the value the innermost match being walked matches, set once
+     * at its match_expression for all of its arms; NULL outside a match. */
+    const CBMType *match_value_type;
 
     /* `Self` resolution: when inside `impl T { ... }` or
      * `impl Trait for T { ... }`, `self_type_qn` is `T`'s QN. NULL outside

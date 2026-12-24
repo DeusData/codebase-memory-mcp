@@ -5668,19 +5668,22 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
         }
     }
     /* match_expression: per-arm scope handled when we descend. */
+    /* match_expression: the matched value's type, evaluated once for all of
+     * its arms (a match of many arms, or matches nested in one another, stay
+     * linear) and restored when the match is left. */
+    const CBMType *saved_match_type = ctx->match_value_type;
+    if (strcmp(kind, "match_expression") == 0) {
+        TSNode value = ts_node_child_by_field_name(node, "value", 5);
+        ctx->match_value_type = ts_node_is_null(value) ? NULL : rust_eval_expr_type(ctx, value);
+    }
     if (strcmp(kind, "match_arm") == 0) {
         /* The arm's pattern binds for its guard and its body, with the type of
-         * the matched value (match_expression > match_block > match_arm), as
-         * an `if let` binds with its value's: `s if s.parse()..` keeps `&str`. */
+         * the matched value, as an `if let` binds with its value's:
+         * `s if s.parse()..` keeps `&str`. */
         TSNode mp = ts_node_child_by_field_name(node, "pattern", 7);
         if (!ts_node_is_null(mp) && strcmp(ts_node_type(mp), "match_pattern") == 0 &&
             ts_node_named_child_count(mp) > 0) {
-            TSNode block = ts_node_parent(node);
-            TSNode match = ts_node_is_null(block) ? block : ts_node_parent(block);
-            TSNode value =
-                ts_node_is_null(match) ? match : ts_node_child_by_field_name(match, "value", 5);
-            const CBMType *vt =
-                ts_node_is_null(value) ? cbm_type_unknown() : rust_eval_expr_type(ctx, value);
+            const CBMType *vt = ctx->match_value_type;
             rust_bind_pattern(ctx, ts_node_named_child(mp, 0), vt ? vt : cbm_type_unknown());
         }
     }
@@ -5758,6 +5761,7 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
     }
 
     ctx->block = saved_block;
+    ctx->match_value_type = saved_match_type;
     if (push_scope) {
         ctx->current_scope = saved;
     }
