@@ -42,13 +42,9 @@ typedef struct {
      * index + 1 (the entry's own index + 1 for the head itself); 0 in a
      * per-file table. */
     int group_head;
-    /* Shared table only: the package root this declaration sits in ("" when
-     * it has none; see ruby_package_root), and, on a head, the next head
-     * (table index + 1) with the same constant path in another root. Two
-     * packages of one repository can each declare their own `Topic`; the
-     * merged record is per (root, path) so they are never pooled. */
-    const char *root;
-    int path_next;
+    const char *root;    /* package root, or "" for a single-package repository */
+    bool multiple_roots; /* on the by_pp entry, several roots declare this path */
+    int defining_head;   /* unique group with a superclass, 0 if absent, -1 if ambiguous */
     /* Head entries only: this constant's include/prepend/extend records, a
      * range of the registry's `mixins` array (all reopenings, in declaring-QN
      * then source order). */
@@ -228,7 +224,7 @@ typedef struct CBMRubyCrossRegistry {
      * empty slot): by QN, and by dotted constant path (group head only). */
     int *by_qn;
     int *by_path; /* (package root, path) -> group head */
-    int *by_pp;   /* path alone -> first head; the rest chain via path_next */
+    int *by_pp;   /* path alone -> first package head */
     unsigned slot_mask;
     RubyMixinInfo *mixins; /* owner_qn = the merged record's QN; grouped by head */
     int mixin_count;
