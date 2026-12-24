@@ -48742,6 +48742,37 @@ TEST(incremental_routes_go_grpc_server_issue953) {
     PASS();
 }
 
+/* The server's generated base tells its package; the client is generated in
+ * another module, so its call has the short key. No .proto declares the service:
+ * the short Route gets its HANDLES from the server, by the name both share. An
+ * update makes that edge again, like a full build. */
+TEST(incremental_routes_go_grpc_server_of_a_short_route_issue953) {
+    const rti_edit_t extra[] = {
+        {"go.mod", "module example.com/m\n\ngo 1.22\n"},
+        {"web/server.go", RTI_GO_SERVER("\tcartpb.UnimplementedCartServiceServer\n")},
+        {"web/cart.go", RTI_GO_RPC("nil")},
+        {RTI_GO_CLIENT_REL, RTI_GO_BASE("cart.v1", RTI_GO_BASE_GET)},
+        {"web/handler.go", RTI_GO_HANDLER("Cart")},
+        {"web/page.go", RTI_GO_FIELD_CALL("a")}};
+    const rti_edit_t edits[] = {{"web/page.go", RTI_GO_FIELD_CALL("b")},
+                                {"web/cart.go", RTI_GO_RPC("&cartpb.Resp{}")}};
+    for (int i = 0; i < 2; i++) {
+        const rti_case_t c = {.name = i ? "short route, server edit" : "short route, client edit",
+                              .extra = extra,
+                              .n_extra = 6,
+                              .edits = &edits[i],
+                              .n_edits = 1,
+                              .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                              .base_qn = RTI_GRPC_SHORT,
+                              .after_qn = RTI_GRPC_SHORT,
+                              .after_present = true,
+                              .base_call = RTI_GO_FIELD_EDGE("Cart"),
+                              .after_call = RTI_GO_FIELD_EDGE("Cart")};
+        ASSERT_EQ(rti_run_case(&c, NULL), 0);
+    }
+    PASS();
+}
+
 /* The edit adds a handler / an rpc: its new Route appears, the old one stays.
  * Both take a full rebuild today (the planner declines an added definition
  * name), so they guard that route only. */
@@ -58010,6 +58041,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_grpc_client_of_another_module_issue953);
     RUN_TEST(incremental_routes_grpc_service_without_package_issue953);
     RUN_TEST(incremental_routes_go_grpc_server_issue953);
+    RUN_TEST(incremental_routes_go_grpc_server_of_a_short_route_issue953);
     RUN_TEST(incremental_routes_go_kit_client_issue3537);
     RUN_TEST(incremental_routes_go_kit_constant_changed_issue3537);
     RUN_TEST(incremental_routes_sveltekit_handler_added);

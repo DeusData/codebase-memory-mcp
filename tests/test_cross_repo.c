@@ -2304,6 +2304,14 @@ TEST(go_grpc_server_methods_handle_their_rpcs_issue953) {
              "(*emptypb.Empty, error) {\n\treturn nil, nil\n}\n\n"
              "func (h *Handler) Put(ctx context.Context, c *cartpb.Cart) error {\n"
              "\treturn nil\n}\n\n"
+             /* each of these three lacks one thing, the error or the context */
+             "func (h *Handler) Find(ctx context.Context, r *cartpb.FindRequest) "
+             "(*cartpb.Cart, bool) {\n\treturn nil, false\n}\n\n"
+             "func (h *Handler) Follow("
+             "s grpc.BidiStreamingServer[cartpb.SyncRequest, cartpb.SyncResponse]) bool {\n"
+             "\treturn false\n}\n\n"
+             "func (h *Handler) Merge(c *cartpb.Cart, r *cartpb.MergeRequest) "
+             "(*cartpb.Cart, error) {\n\treturn nil, nil\n}\n\n"
              "func (h *Handler) fill(ctx context.Context, r *cartpb.Cart) "
              "(*cartpb.Cart, error) {\n\treturn nil, nil\n}\n\n"
              "func (h *Handler) Close() error {\n\treturn nil\n}\n",
@@ -2340,8 +2348,15 @@ TEST(go_grpc_server_methods_handle_their_rpcs_issue953) {
              "type Handler struct {\n\tcartpb.UnimplementedCartServiceServer\n}\n\n"
              "func (h *Handler) %s",
              HEAD, RPC);
-    ok = ok && th_write_file(TH_PATH(dir, "mocks/cart.go"), body) == 0 &&
-         th_write_file(TH_PATH(dir, "cart/server_test.go"), body) == 0;
+    ok = ok && th_write_file(TH_PATH(dir, "mocks/cart.go"), body) == 0;
+    /* The test's type has a name of its own: a second cart.Handler would be the
+     * same node as the real one, whose edge would hide the test's. */
+    snprintf(body, sizeof(body),
+             "package cart\n\n%s"
+             "type stubHandler struct {\n\tcartpb.UnimplementedCartServiceServer\n}\n\n"
+             "func (h *stubHandler) %s",
+             HEAD, RPC);
+    ok = ok && th_write_file(TH_PATH(dir, "cart/server_test.go"), body) == 0;
 
     /* The generated code is in the project: it lists the rpcs and names the
      * package, so a helper with the signature of an rpc is told apart. */
