@@ -1098,13 +1098,123 @@ static bool lookup_node_qn(struct sqlite3 *db, int64_t node_id, char *out, size_
     return found;
 }
 
+/* The gRPC services a set of projects declares, by short Route key
+ * (__grpc__<Service>/<Method>): the one full key behind it, or "" when several
+ * services share the name. */
+typedef struct {
+    CBMArena arena;
+    CBMHashTable *full_by_short;
+} cr_grpc_names_t;
+
+static void cr_grpc_names_free(cr_grpc_names_t *names) {
+    if (names->full_by_short) {
+        cbm_ht_free(names->full_by_short);
+        cbm_arena_destroy(&names->arena);
+    }
+    names->full_by_short = NULL;
+}
+
+/* Add the services `store` declares; false on a query or memory failure. */
+static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store) {
+    if (!names->full_by_short) {
+        cbm_arena_init(&names->arena);
+        names->full_by_short = cbm_ht_create(CBM_SZ_64);
+        if (!names->full_by_short) {
+            cbm_arena_destroy(&names->arena);
+            return false;
+        }
+    }
+    struct sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *s = NULL;
+    /* A service without a package has no short key of its own: it is one. */
+    if (!db || sqlite3_prepare_v2(db,
+                                  "SELECT DISTINCT r.qualified_name, COALESCE(json_extract("
+                                  "e.properties, '$.short'), r.qualified_name) FROM edges e "
+                                  "JOIN nodes r ON r.id = e.target_id WHERE e.type = 'HANDLES' "
+                                  "AND instr(e.properties, '\"via\":\"proto_rpc\"') > 0",
+                                  CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+        return false;
+    }
+    int step_rc;
+    bool ok = true;
+    while (ok && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+        const char *full = (const char *)sqlite3_column_text(s, 0);
+        const char *key = (const char *)sqlite3_column_text(s, SKIP_ONE);
+        if (!full || !key) {
+            continue;
+        }
+        const char *known = cbm_ht_get(names->full_by_short, key);
+        if (known) {
+            if (strcmp(known, full) != 0) {
+                cbm_ht_set(names->full_by_short, cbm_ht_get_key(names->full_by_short, key),
+                           (void *)"");
+            }
+            continue;
+        }
+        char *own_key = cbm_arena_strdup(&names->arena, key);
+        char *own_full = cbm_arena_strdup(&names->arena, full);
+        ok = own_key && own_full;
+        if (ok) {
+            cbm_ht_set(names->full_by_short, own_key, own_full);
+        }
+    }
+    ok = ok && step_rc == SQLITE_DONE;
+    return sqlite3_finalize(s) == SQLITE_OK && ok;
+}
+
+/* The services a call without a proto package may mean: the source project's
+ * own .proto files answer first, then every target of the run together, so the
+ * answer does not depend on which target is matched. */
+typedef struct {
+    cr_grpc_names_t own;
+    cr_grpc_names_t targets;
+} cr_grpc_scope_t;
+
+static bool cr_grpc_scope_load(cr_grpc_scope_t *scope, cbm_store_t *src_store, const char *project,
+                               char *const *targets, int target_count, cr_run_context_t *ctx) {
+    if (cbm_store_count_edges_by_type(src_store, project, "GRPC_CALLS") <= 0) {
+        return true; /* no call to resolve */
+    }
+    bool ok = cr_grpc_names_add(&scope->own, src_store);
+    for (int i = 0; ok && i < target_count && !cr_cancel_requested(ctx); i++) {
+        if (strcmp(targets[i], project) == 0) {
+            continue;
+        }
+        cbm_store_t *store = cr_open_existing_project(targets[i]);
+        ok = store && cr_grpc_names_add(&scope->targets, store);
+        cbm_store_close(store);
+    }
+    return ok;
+}
+
+/* Replace a gRPC Route key without a package by the full key of the one
+ * service it can mean; false when there is none or more than one. */
+static bool cr_grpc_full_key(const cr_grpc_scope_t *scope, char *route_qn, size_t size) {
+    const char *slash = strchr(route_qn, '/');
+    const char *dot = strchr(route_qn, '.');
+    if (dot && slash && dot < slash) {
+        return true; /* the package is in the key */
+    }
+    const char *full =
+        scope->own.full_by_short ? cbm_ht_get(scope->own.full_by_short, route_qn) : NULL;
+    if (!full && scope->targets.full_by_short) {
+        full = cbm_ht_get(scope->targets.full_by_short, route_qn);
+    }
+    if (!full || !full[0]) {
+        return false;
+    }
+    snprintf(route_qn, size, "%s", full);
+    return true;
+}
+
 /* Match edges of a given type against Route nodes with a given QN prefix.
- * Reuses the same infrastructure as HTTP/async matching. */
+ * Reuses the same infrastructure as HTTP/async matching. `grpc` is the scope
+ * of a gRPC run, NULL for the other types. */
 static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *src_project,
                                             cbm_store_t *tgt_store, const char *tgt_project,
                                             const char *edge_type, const char *svc_key,
                                             const char *method_key, const char *cross_edge_type,
-                                            cr_run_context_t *ctx) {
+                                            const cr_grpc_scope_t *grpc, cr_run_context_t *ctx) {
     struct sqlite3 *src_db = cbm_store_get_db(src_store);
     if (!src_db) {
         return cr_match_finish(ctx, 0, true);
@@ -1151,6 +1261,9 @@ static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *
                 failed = true;
                 break;
             }
+            continue;
+        }
+        if (grpc && !cr_grpc_full_key(grpc, route_qn, sizeof(route_qn))) {
             continue;
         }
 
@@ -1906,8 +2019,13 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
         return result;
     }
 
+    cr_grpc_scope_t grpc = {0};
+    if (!cr_grpc_scope_load(&grpc, src_store, project, resolved, resolved_count, &run)) {
+        result.failed = true;
+    }
+
     /* Match against each target */
-    for (int i = 0; i < resolved_count; i++) {
+    for (int i = 0; !result.failed && i < resolved_count; i++) {
         if (cr_cancel_requested(&run)) {
             result.cancelled = true;
             result.partial_results = run.mutated;
@@ -1948,22 +2066,22 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
                 &result.channel_edges, match_channels(src_store, project, tgt_store, tgt, &run));
         }
         if (match_status == CR_RUN_OK) {
-            match_status =
-                add_match_count(&result.grpc_edges,
-                                match_typed_routes(src_store, project, tgt_store, tgt, "GRPC_CALLS",
-                                                   "service", "method", "CROSS_GRPC_CALLS", &run));
+            match_status = add_match_count(&result.grpc_edges,
+                                           match_typed_routes(src_store, project, tgt_store, tgt,
+                                                              "GRPC_CALLS", "service", "method",
+                                                              "CROSS_GRPC_CALLS", &grpc, &run));
         }
         if (match_status == CR_RUN_OK) {
             match_status = add_match_count(
                 &result.graphql_edges,
                 match_typed_routes(src_store, project, tgt_store, tgt, "GRAPHQL_CALLS", "operation",
-                                   "operation", "CROSS_GRAPHQL_CALLS", &run));
+                                   "operation", "CROSS_GRAPHQL_CALLS", NULL, &run));
         }
         if (match_status == CR_RUN_OK) {
             match_status = add_match_count(
                 &result.trpc_edges,
                 match_typed_routes(src_store, project, tgt_store, tgt, "TRPC_CALLS", "procedure",
-                                   "procedure", "CROSS_TRPC_CALLS", &run));
+                                   "procedure", "CROSS_TRPC_CALLS", NULL, &run));
         }
         /* Both directions, as for HTTP: the importing side may be either. */
         if (match_status == CR_RUN_OK) {
@@ -1990,6 +2108,8 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
         result.projects_scanned++;
     }
 
+    cr_grpc_names_free(&grpc.own);
+    cr_grpc_names_free(&grpc.targets);
     cr_record_last_run(src_store, project, target_projects, target_count, &result);
     cbm_store_close(src_store);
 

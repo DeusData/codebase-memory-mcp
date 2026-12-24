@@ -21222,6 +21222,116 @@ TEST(pipeline_go_multi_return_receiver_is_typed_parallel) {
     return go_multi_return_case(52);
 }
 
+/* A Go selector call on a type or package of another module is not a call of
+ * the one project definition with that name. The binding stays where the engine
+ * does not know the type, or cannot rule the project out. With `go_mod` false
+ * only a package.json says which packages are the project's. pad_files > 0
+ * forces the parallel resolver. */
+static int go_foreign_receiver_case(bool go_mod, int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_foreign_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    if (go_mod) {
+        write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    } else {
+        write_temp_file(tmp, "web/package.json", "{\"name\":\"web\",\"version\":\"1.0.0\"}\n");
+    }
+    write_temp_file(tmp, "lib/refs/refs.go",
+                    "package refs\n\n"
+                    "type Ref[T any] struct{ v T }\n\n"
+                    "func (r *Ref[T]) Release() {}\n\n"
+                    "func OpenRefs() int { return 1 }\n");
+    /* No project import in these two: with one, the guess is already weak. */
+    write_temp_file(tmp, "svc/handler.go",
+                    "package svc\n\n"
+                    "import \"example.com/cart-client/gen/cartpb\"\n\n"
+                    "type Handler struct{ carts cartpb.CartClient }\n\n"
+                    "func (h *Handler) GetCart(id string) string { return id }\n\n"
+                    "func TakeCart() {}\n\n"
+                    "func (h *Handler) FieldCall() { h.carts.GetCart(\"1\") }\n");
+    write_temp_file(tmp, "svc/calls.go",
+                    "package svc\n\n"
+                    "import \"example.com/cart-client/gen/cartpb\"\n\n"
+                    "func (h *Handler) OtherFileField() { h.carts.GetCart(\"1\") }\n\n"
+                    "func ParamCall(c cartpb.CartClient) { c.GetCart(\"1\") }\n\n"
+                    "func PackageCall() { cartpb.TakeCart() }\n\n"
+                    "func OwnCall(h *Handler) { h.GetCart(\"1\") }\n\n"
+                    "func UnknownCall() {\n"
+                    "\tc := cartpb.NewCartClient()\n"
+                    "\tc.GetCart(\"1\")\n"
+                    "}\n");
+    write_temp_file(tmp, "svc/refs.go",
+                    "package svc\n\n"
+                    "import (\n"
+                    "\t\"example.com/cart-client/gen/cartpb\"\n"
+                    "\t\"example.com/shop/lib/refs\"\n"
+                    ")\n\n"
+                    "type holder struct{ ref *refs.Ref[cartpb.Cart] }\n\n"
+                    "func (h *holder) GenericField() { h.ref.Release() }\n\n"
+                    "func ProjectPackage() { refs.OpenRefs() }\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "pad/filler%d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc filler%d() int { return %d }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/test.db", tmp);
+    XlangEnvSave save = xlang_env_select(pad_files > 0);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    xlang_env_restore(&save);
+    ASSERT_EQ(rc, 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    static const struct {
+        const char *caller;
+        const char *callee;
+        int edges;
+    } want[] = {
+        {".FieldCall", ".GetCart", 0},    {".OtherFileField", ".GetCart", 0},
+        {".ParamCall", ".GetCart", 0},    {".PackageCall", ".TakeCart", 0},
+        {".OwnCall", ".GetCart", 1},      {".UnknownCall", ".GetCart", 1},
+        {".GenericField", ".Release", 1}, {".ProjectPackage", ".OpenRefs", 1},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        int got = count_edges_qn(s, cbm_pipeline_project_name(p), "CALLS", want[i].caller,
+                                 want[i].callee);
+        if (got != want[i].edges) {
+            printf("  %s -> %s: got=%d want=%d\n", want[i].caller, want[i].callee, got,
+                   want[i].edges);
+            wrong++;
+        }
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_go_foreign_receiver_not_bound_by_name) {
+    return go_foreign_receiver_case(true, 0);
+}
+
+TEST(pipeline_go_foreign_receiver_not_bound_by_name_parallel) {
+    return go_foreign_receiver_case(true, 52);
+}
+
+TEST(pipeline_go_foreign_receiver_without_go_mod) {
+    return go_foreign_receiver_case(false, 0);
+}
+
+TEST(pipeline_go_foreign_receiver_without_go_mod_parallel) {
+    return go_foreign_receiver_case(false, 52);
+}
+
 /* #2033: an identity alias declared in one file is followed from another file
  * of the same package. `type FeatureSet = bitmap` (featureset.go), the method
  * `bitmap.Set` (bitmap.go) and the call `reqs.Set(3)` (framework.go) are three
@@ -27778,7 +27888,8 @@ TEST(pipeline_proto_http_route_handles_issue3118) {
 
     int create = handles_to_route(s, project, "CreateTarget", "__route__POST__/v2/actions/targets");
     int get = handles_to_route(s, project, "GetTarget", "__route__GET__/v2/actions/targets/{}");
-    int grpc = handles_to_route(s, project, "CreateTarget", "__grpc__ActionService/CreateTarget");
+    int grpc = handles_to_route(s, project, "CreateTarget",
+                                "__grpc__example.action.v2.ActionService/CreateTarget");
     int handles = cbm_store_count_edges_by_type(s, project, "HANDLES");
 
     cbm_store_close(s);
@@ -46612,7 +46723,7 @@ TEST(incremental_fastapi_depends_dependency_moved_endpoint_unchanged) {
  * purges the re-parsed files' rows, so it must make them again for those
  * files, and only for those. Each case indexes a small project, applies one
  * edit or deletion, indexes again, and compares the HANDLES, HTTP_CALLS,
- * ASYNC_CALLS, DATA_FLOWS, CALLS, DEFINES and DEFINES_METHOD edges and every
+ * ASYNC_CALLS, DATA_FLOWS, CALLS, DEFINES, DEFINES_METHOD and GRPC_CALLS edges and every
  * Route node with a fresh full index of the edited tree. Same repository path
  * and project name both times, so every QN matches. */
 static const char RTI_API_TS[] = "export async function loadItems() {\n"
@@ -46634,7 +46745,7 @@ static const char RTI_OTHER_PROTO[] = "syntax = \"proto3\";\n\npackage other;\n\
 static const char RTI_SERVER_REL[] = "src/routes/api/items/+server.ts";
 static const char RTI_ITEMS_PROTO_REL[] = "proto/items.proto";
 static const char RTI_SVELTE_GET[] = "__route__GET__/api/items";
-static const char RTI_GRPC_LIST[] = "__grpc__Items/List";
+static const char RTI_GRPC_LIST[] = "__grpc__items.Items/List";
 
 static void rti_write_project(const char *repo, int fillers) {
     write_temp_file(repo, "package.json",
@@ -46663,8 +46774,8 @@ static char *rti_signature_ex(const char *db, const char *project, bool all_prop
     if (!s) {
         return NULL;
     }
-    static const char *const types[] = {"HANDLES", "HTTP_CALLS", "ASYNC_CALLS",   "DATA_FLOWS",
-                                        "CALLS",   "DEFINES",    "DEFINES_METHOD"};
+    static const char *const types[] = {"HANDLES", "HTTP_CALLS", "ASYNC_CALLS",    "DATA_FLOWS",
+                                        "CALLS",   "DEFINES",    "DEFINES_METHOD", "GRPC_CALLS"};
     enum { RTI_TYPES = (int)(sizeof(types) / sizeof(types[0])), RTI_ROUTE_TYPES = 4 };
     char **lines = NULL;
     int n = 0;
@@ -46818,6 +46929,7 @@ static void rti_apply(const char *repo, const rti_edit_t *edits, int n) {
  * indexed again, on the legacy partial route when `legacy`. */
 typedef struct {
     const char *name;
+    int fillers; /* rti_write_project */
     const rti_edit_t *extra;
     int n_extra;
     const rti_edit_t *edits;
@@ -46831,6 +46943,8 @@ typedef struct {
     bool check_flows; /* the base and the second index hold these many DATA_FLOWS */
     int base_flows;
     int flows;
+    const char *base_call;  /* a GRPC_CALLS row the base index holds; NULL: not checked */
+    const char *after_call; /* and one the second index holds */
 } rti_case_t;
 
 /* 0 when the base index holds `base_qn`'s Route, the second index took
@@ -46851,7 +46965,7 @@ static int rti_run_case(const rti_case_t *c, int *handles_out) {
     snprintf(repo, sizeof(repo), "%s/repo", tmp);
     snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
     snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
-    rti_write_project(repo, 0);
+    rti_write_project(repo, c->fillers);
     rti_apply(repo, c->extra, c->n_extra);
 
     int rc_base = fdi_index(repo, inc_db);
@@ -46889,6 +47003,10 @@ static int rti_run_case(const rti_case_t *c, int *handles_out) {
         verdict = 10; /* the base index must hold the flows, or nothing is tested */
     } else if (c->check_flows && rti_count_rows(repair_sig, "DATA_FLOWS ") != c->flows) {
         verdict = 11;
+    } else if (c->base_call && rti_count_rows(base_sig, c->base_call) != 1) {
+        verdict = 12; /* the base index must hold the call, or nothing is tested */
+    } else if (c->after_call && rti_count_rows(repair_sig, c->after_call) != 1) {
+        verdict = 13;
     }
     if (verdict != 0) {
         printf("  %s: verdict %d (route %d, HANDLES %d vs %d)\n  repair:\n%s  full:\n%s", c->name,
@@ -47045,8 +47163,8 @@ TEST(incremental_routes_grpc_proto_comment_edit_legacy) {
     PASS();
 }
 
-/* One service and rpc name in two .proto files of different packages share
- * one Route (its name has no package): a full build keeps it in the file
+/* One service and rpc name in two .proto files of the same package (a vendored
+ * copy) share one Route: a full build keeps it in the file
  * with the smaller path (graph_buffer.c's canonical pick), with a HANDLES
  * from each rpc. An edit of either file alone must leave that Route, its
  * file and lines and both HANDLES as a fresh full build has them: an edit of
@@ -47058,20 +47176,15 @@ TEST(incremental_routes_grpc_proto_comment_edit_legacy) {
     "service Catalog {\n"                                \
     "  rpc Find (FindRequest) returns (FindReply);\n"    \
     "}\n"
-static const char RTI_CATALOG_V1[] =
-    "syntax = \"proto3\";\n\npackage catalog.v1;\n\n" RTI_CATALOG_BODY;
-static const char RTI_CATALOG_V2[] =
-    "syntax = \"proto3\";\n\npackage catalog.v2;\n\n" RTI_CATALOG_BODY;
+static const char RTI_CATALOG[] = "syntax = \"proto3\";\n\npackage catalog;\n\n" RTI_CATALOG_BODY;
 /* A comment above the messages: the rpc and the service move down a line. */
-static const char RTI_CATALOG_V1_EDITED[] = "syntax = \"proto3\";\n\npackage catalog.v1;\n\n"
-                                            "// What a search asks for.\n" RTI_CATALOG_BODY;
-static const char RTI_CATALOG_V2_EDITED[] = "syntax = \"proto3\";\n\npackage catalog.v2;\n\n"
-                                            "// What a search asks for.\n" RTI_CATALOG_BODY;
-static const char RTI_GRPC_FIND[] = "__grpc__Catalog/Find";
+static const char RTI_CATALOG_EDITED[] = "syntax = \"proto3\";\n\npackage catalog;\n\n"
+                                         "// What a search asks for.\n" RTI_CATALOG_BODY;
+static const char RTI_GRPC_FIND[] = "__grpc__catalog.Catalog/Find";
 
 static int rti_run_catalog_edit(const char *name, const char *rel, const char *edited) {
-    const rti_edit_t extra[] = {{"proto/v1/catalog.proto", RTI_CATALOG_V1},
-                                {"proto/v2/catalog.proto", RTI_CATALOG_V2}};
+    const rti_edit_t extra[] = {{"proto/v1/catalog.proto", RTI_CATALOG},
+                                {"proto/v2/catalog.proto", RTI_CATALOG}};
     const rti_edit_t edits[] = {{rel, edited}};
     const rti_case_t c = {.name = name,
                           .extra = extra,
@@ -47090,15 +47203,186 @@ static int rti_run_catalog_edit(const char *name, const char *rel, const char *e
 
 TEST(incremental_routes_shared_grpc_route_owner_edit) {
     ASSERT_EQ(rti_run_catalog_edit("shared grpc route, owner edit", "proto/v1/catalog.proto",
-                                   RTI_CATALOG_V1_EDITED),
+                                   RTI_CATALOG_EDITED),
               0);
     PASS();
 }
 
 TEST(incremental_routes_shared_grpc_route_other_edit) {
     ASSERT_EQ(rti_run_catalog_edit("shared grpc route, other edit", "proto/v2/catalog.proto",
-                                   RTI_CATALOG_V2_EDITED),
+                                   RTI_CATALOG_EDITED),
               0);
+    PASS();
+}
+
+/* Edges of `type` into the node `qn`, optionally only those with `props`. */
+static int grpc_edges_into(const cbm_gbuf_t *gb, const char *type, const char *qn,
+                           const char *props) {
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, qn);
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    int n = 0;
+    if (node && cbm_gbuf_find_edges_by_target_type(gb, node->id, type, &edges, &count) == 0) {
+        for (int i = 0; i < count; i++) {
+            n += !props || strstr(edges[i]->properties_json, props) != NULL;
+        }
+    }
+    return n;
+}
+
+/* One .proto rpc Cart/Get of `package` ("" for none), as extraction leaves it. */
+static void grpc_add_proto(cbm_gbuf_t *gb, const char *file, const char *package) {
+    char qn[256];
+    char props[256] = "{}";
+    if (package[0]) {
+        snprintf(props, sizeof(props), "{\"grpc_service\":\"%s.Cart\"}", package);
+    }
+    snprintf(qn, sizeof(qn), "g.%s.Cart", file);
+    cbm_gbuf_upsert_node(gb, "Class", "Cart", qn, file, 3, 5, props);
+    snprintf(qn, sizeof(qn), "g.%s.Get", file);
+    cbm_gbuf_upsert_node(gb, "Function", "Get", qn, file, 4, 4, "{}");
+}
+
+/* issue #953: a call that does not know its proto package reaches the rpc only
+ * when one service has the name, whichever packages the project declares. */
+static int grpc_short_route_handlers(const char *const *packages, int count) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("g", "/tmp/g");
+    for (int i = 0; i < count; i++) {
+        char file[32];
+        snprintf(file, sizeof(file), "p%d.proto", i);
+        grpc_add_proto(gb, file, packages[i]);
+    }
+    int64_t caller = cbm_gbuf_upsert_node(gb, "Function", "f", "g.a.f", "a.py", 1, 2, "{}");
+    int64_t route = cbm_gbuf_upsert_node(gb, "Route", "Cart/Get", "__grpc__Cart/Get", "", 0, 0,
+                                         "{\"source\":\"grpc\"}");
+    cbm_gbuf_insert_edge(gb, caller, route, "GRPC_CALLS", "{}");
+    cbm_pipeline_post_resolve_routes_all(gb);
+    int handlers = grpc_edges_into(gb, "HANDLES", "__grpc__Cart/Get", NULL);
+    /* Dropped and made again, as an update does: the same edges. */
+    cbm_pipeline_unlink_grpc_short_routes(gb);
+    cbm_pipeline_link_grpc_short_routes(gb);
+    int again = grpc_edges_into(gb, "HANDLES", "__grpc__Cart/Get", NULL);
+    cbm_gbuf_free(gb);
+    return handlers == again ? handlers : -1;
+}
+
+TEST(grpc_short_route_links_only_to_one_service_issue953) {
+    const char *const one[] = {"cart.public.v1"};
+    const char *const two[] = {"cart.public.v1", "cart.private.v1"};
+    const char *const copies[] = {"cart.public.v1", "cart.public.v1"};
+    const char *const bare[] = {""};
+    const char *const bare_and_packaged[] = {"", "cart.public.v1"};
+    ASSERT_EQ(grpc_short_route_handlers(one, 1), 1);
+    ASSERT_EQ(grpc_short_route_handlers(two, 2), 0);
+    ASSERT_EQ(grpc_short_route_handlers(copies, 2), 2); /* one service, two files */
+    ASSERT_EQ(grpc_short_route_handlers(bare, 1), 1);
+    /* The short key is the packageless service's own. */
+    ASSERT_EQ(grpc_short_route_handlers(bare_and_packaged, 2), 1);
+    PASS();
+}
+
+/* The same service name in two packages: a Route and one handler each. */
+TEST(grpc_routes_of_two_packages_stay_apart_issue953) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("g", "/tmp/g");
+    grpc_add_proto(gb, "a.proto", "cart.public.v1");
+    grpc_add_proto(gb, "b.proto", "cart.private.v1");
+    cbm_pipeline_post_resolve_routes_all(gb);
+    int pub = grpc_edges_into(gb, "HANDLES", "__grpc__cart.public.v1.Cart/Get", "proto_rpc");
+    int priv = grpc_edges_into(gb, "HANDLES", "__grpc__cart.private.v1.Cart/Get", "proto_rpc");
+    bool short_route = cbm_gbuf_find_by_qn(gb, "__grpc__Cart/Get") != NULL;
+    cbm_gbuf_free(gb);
+    ASSERT_EQ(pub, 1);
+    ASSERT_EQ(priv, 1);
+    ASSERT_FALSE(short_route);
+    PASS();
+}
+
+/* A Go caller of CartService through a generated client, which names the proto
+ * package when `tells` is RTI_GO_CONST. The name ends in Service because only a
+ * ...ServiceClient is taken for a gRPC client, and the method is not a bare Get,
+ * which is taken for a route registration (emit_service_edge). */
+#define RTI_CART_PROTO(package)                        \
+    "syntax = \"proto3\";\n\npackage " package ";\n\n" \
+    "message Req {}\n\nmessage Resp {}\n\n"            \
+    "service CartService {\n"                          \
+    "  rpc GetCart (Req) returns (Resp);\n"            \
+    "}\n"
+#define RTI_GO_CONST(package) \
+    "const CartService_GetCart_FullMethodName = \"/" package ".CartService/GetCart\"\n\n"
+#define RTI_GO_CLIENT(tells)                                                                \
+    "package cartpb\n\nimport \"context\"\n\n" tells "type CartServiceClient interface {\n" \
+    "\tGetCart(ctx context.Context, id string) (string, error)\n"                           \
+    "}\n\n"                                                                                 \
+    "func NewCartServiceClient(cc any) CartServiceClient { return nil }\n"
+#define RTI_GO_CALLER(id)                                                             \
+    "package web\n\nimport (\n\t\"context\"\n\n\t\"example.com/m/gen/cartpb\"\n)\n\n" \
+    "func Show(ctx context.Context, conn any) {\n"                                    \
+    "\tclient := cartpb.NewCartServiceClient(conn)\n"                                 \
+    "\tclient.GetCart(ctx, \"" id "\")\n"                                             \
+    "}\n"
+#define RTI_GO_CLIENT_REL "gen/cartpb/cart_grpc.pb.go"
+#define RTI_GO_CALL(route) "GRPC_CALLS fdinc.web.Show -> " route " "
+
+static const char RTI_GRPC_SHORT[] = "__grpc__CartService/GetCart";
+static const char RTI_GRPC_V1[] = "__grpc__cart.v1.CartService/GetCart";
+static const char RTI_CALL_SHORT[] = RTI_GO_CALL("__grpc__CartService/GetCart");
+
+/* `c` over a project with cart.v1.CartService, the generated `client` and its
+ * caller. Only the parallel route makes GRPC_CALLS: workers and fillers. */
+static int rti_run_go_grpc(rti_case_t c, const char *client) {
+    const rti_edit_t extra[] = {{"go.mod", "module example.com/m\n\ngo 1.22\n"},
+                                {"proto/v1/cart.proto", RTI_CART_PROTO("cart.v1")},
+                                {RTI_GO_CLIENT_REL, client},
+                                {"web/page.go", RTI_GO_CALLER("a")}};
+    c.fillers = 60;
+    c.extra = extra;
+    c.n_extra = 4;
+    c.n_edits = 1;
+    XlangEnvSave env = xlang_env_select(true);
+    int verdict = rti_run_case(&c, NULL);
+    xlang_env_restore(&env);
+    return verdict;
+}
+
+/* The caller does not know the package. Its Route keeps the link to the one
+ * CartService after an edit of the caller, and loses it to a second one. */
+TEST(incremental_routes_grpc_short_route_issue953) {
+    const rti_edit_t caller = {"web/page.go", RTI_GO_CALLER("b")};
+    const rti_edit_t second = {"proto/v2/cart.proto", RTI_CART_PROTO("cart.v2")};
+    const rti_case_t edited = {.name = "short route, caller edit",
+                               .edits = &caller,
+                               .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                               .base_qn = RTI_GRPC_SHORT,
+                               .after_qn = RTI_GRPC_SHORT,
+                               .after_present = true,
+                               .base_call = RTI_CALL_SHORT,
+                               .after_call = RTI_CALL_SHORT};
+    const rti_case_t added = {.name = "short route, second package",
+                              .edits = &second,
+                              .want_route = RTI_ANY_ROUTE,
+                              .base_qn = RTI_GRPC_SHORT,
+                              .after_qn = RTI_GRPC_SHORT,
+                              .after_present = false,
+                              .base_call = RTI_CALL_SHORT,
+                              .after_call = RTI_CALL_SHORT};
+    ASSERT_EQ(rti_run_go_grpc(edited, RTI_GO_CLIENT("")), 0);
+    ASSERT_EQ(rti_run_go_grpc(added, RTI_GO_CLIENT("")), 0);
+    PASS();
+}
+
+/* The generated file changes the package it calls: the call of the other file,
+ * which stays as it was, follows to the new Route. */
+TEST(incremental_routes_grpc_client_package_changed_issue953) {
+    const rti_edit_t client = {RTI_GO_CLIENT_REL, RTI_GO_CLIENT(RTI_GO_CONST("cart.v1"))};
+    const rti_case_t c = {.name = "client package changed",
+                          .edits = &client,
+                          .want_route = RTI_ANY_ROUTE,
+                          .base_qn = RTI_GRPC_V1,
+                          .after_qn = RTI_GRPC_V1,
+                          .after_present = true,
+                          .base_call = RTI_GO_CALL("__grpc__cart.v0.CartService/GetCart"),
+                          .after_call = RTI_GO_CALL("__grpc__cart.v1.CartService/GetCart")};
+    ASSERT_EQ(rti_run_go_grpc(c, RTI_GO_CLIENT(RTI_GO_CONST("cart.v0"))), 0);
     PASS();
 }
 
@@ -47128,7 +47412,7 @@ TEST(incremental_routes_grpc_rpc_added) {
                                  "  rpc Count (ListRequest) returns (ListReply);\n"
                                  "}\n"}};
     ASSERT_EQ(rti_run("grpc rpc added", edits, 1, RTI_ANY_ROUTE, RTI_GRPC_LIST,
-                      "__grpc__Items/Count", true),
+                      "__grpc__items.Items/Count", true),
               0);
     PASS();
 }
@@ -47197,7 +47481,7 @@ TEST(incremental_routes_slot_without_files_makes_no_route) {
     ASSERT_EQ(rc_empty, 0);
     ASSERT_EQ(after_empty, 0);
     ASSERT_EQ(rc_listed, 0);
-    ASSERT_EQ(after_listed, 1); /* __grpc__Items/List: the buffer is enough */
+    ASSERT_EQ(after_listed, 1); /* RTI_GRPC_LIST: the buffer is enough */
     PASS();
 }
 
@@ -55375,6 +55659,10 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_receiver_parallel_suppresses_weak_method_edge);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed_parallel);
+    RUN_TEST(pipeline_go_foreign_receiver_not_bound_by_name);
+    RUN_TEST(pipeline_go_foreign_receiver_not_bound_by_name_parallel);
+    RUN_TEST(pipeline_go_foreign_receiver_without_go_mod);
+    RUN_TEST(pipeline_go_foreign_receiver_without_go_mod_parallel);
     RUN_TEST(pipeline_go_parallel_field_hint_requires_owner_segment);
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner);
     RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member);
@@ -55897,6 +56185,10 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_grpc_proto_comment_edit_legacy);
     RUN_TEST(incremental_routes_shared_grpc_route_owner_edit);
     RUN_TEST(incremental_routes_shared_grpc_route_other_edit);
+    RUN_TEST(grpc_short_route_links_only_to_one_service_issue953);
+    RUN_TEST(grpc_routes_of_two_packages_stay_apart_issue953);
+    RUN_TEST(incremental_routes_grpc_short_route_issue953);
+    RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
     RUN_TEST(incremental_routes_sveltekit_handler_added);
     RUN_TEST(incremental_routes_grpc_rpc_added);
     RUN_TEST(incremental_routes_sveltekit_route_deleted);

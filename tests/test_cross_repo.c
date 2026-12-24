@@ -1580,21 +1580,28 @@ TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611) {
 
 /* Write a Go repo that calls CartService/GetCart and WishlistService/GetCart
  * through generated clients. The fillers take it past MIN_FILES_FOR_PARALLEL
- * (50): only the parallel route emits GRPC_CALLS. */
-static bool cross_repo_write_grpc_client(const char *dir) {
+ * (50): only the parallel route emits GRPC_CALLS. `cart_package` is the proto
+ * package the CartService client names, NULL when it names none. */
+static bool cross_repo_write_grpc_client(const char *dir, const char *cart_package) {
     static const char *const services[] = {"Cart", "Wishlist"};
     for (int i = 0; i < 2; i++) {
         char rel[64];
         char body[1024];
+        char full_name[128] = "";
+        if (cart_package && i == 0) {
+            snprintf(full_name, sizeof(full_name),
+                     "const CartService_GetCart_FullMethodName = \"/%s.CartService/GetCart\"\n\n",
+                     cart_package);
+        }
         snprintf(rel, sizeof(rel), "gen/shoppb/%s_grpc.pb.go", services[i]);
         snprintf(body, sizeof(body),
                  "package shoppb\n\n"
-                 "import \"context\"\n\n"
+                 "import \"context\"\n\n%s"
                  "type %sServiceClient interface {\n"
                  "\tGetCart(ctx context.Context, id string) (string, error)\n"
                  "}\n\n"
                  "func New%sServiceClient(cc any) %sServiceClient { return nil }\n",
-                 services[i], services[i], services[i]);
+                 full_name, services[i], services[i], services[i]);
         if (th_write_file(TH_PATH(dir, rel), body) != 0) {
             return false;
         }
@@ -1654,7 +1661,7 @@ TEST(cross_repo_grpc_client_matches_proto_service_issue953) {
     char server[256] = {0};
     bool have_client = cbm_mkdtemp(client_dir) != NULL;
     bool have_server = cbm_mkdtemp(server_dir) != NULL;
-    bool indexed = have_client && have_server && cross_repo_write_grpc_client(client_dir) &&
+    bool indexed = have_client && have_server && cross_repo_write_grpc_client(client_dir, NULL) &&
                    th_write_file(TH_PATH(server_dir, "proto/cart.proto"),
                                  "syntax = \"proto3\";\npackage shop.v1;\n\n"
                                  "message GetCartRequest { string id = 1; }\n"
@@ -1989,6 +1996,87 @@ TEST(cross_repo_go_testdata_is_no_module_and_no_import_issue969) {
     PASS();
 }
 
+/* Index a client whose CartService client names `cart_package` and one server
+ * per entry of `packages`, match the client against all of them, and put the
+ * number of links each server got into `links`. */
+static bool cross_repo_grpc_links(const char *cart_package, const char *const *packages,
+                                  int server_count, int *links) {
+    enum { MAX_SERVERS = 2 };
+    cross_repo_fixture_t fixture;
+    if (server_count > MAX_SERVERS || !cross_repo_fixture_begin(&fixture)) {
+        return false;
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+
+    char client_dir[256] = "/tmp/cbm_cr953p_cli_XXXXXX";
+    char client[256] = {0};
+    char servers[MAX_SERVERS][256] = {{0}};
+    const char *targets[MAX_SERVERS] = {servers[0], servers[1]};
+    bool ok = cbm_mkdtemp(client_dir) != NULL;
+    ok = ok && cross_repo_write_grpc_client(client_dir, cart_package) &&
+         cross_repo_index(client_dir, client, sizeof(client));
+    for (int i = 0; ok && i < server_count; i++) {
+        char dir[256] = "/tmp/cbm_cr953p_srv_XXXXXX";
+        char proto[512];
+        snprintf(proto, sizeof(proto),
+                 "syntax = \"proto3\";\npackage %s;\n\n"
+                 "message GetCartRequest { string id = 1; }\n"
+                 "message GetCartResponse { string id = 1; }\n\n"
+                 "service CartService {\n"
+                 "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+                 "}\n",
+                 packages[i]);
+        ok = cbm_mkdtemp(dir) != NULL;
+        if (ok) {
+            ok = th_write_file(TH_PATH(dir, "proto/cart.proto"), proto) == 0 &&
+                 cross_repo_index(dir, servers[i], sizeof(servers[i]));
+            th_rmtree(dir);
+        }
+    }
+    if (ok) {
+        cbm_cross_repo_result_t result = cbm_cross_repo_match(client, targets, server_count);
+        ok = !result.failed;
+        cbm_cross_repo_result_free(&result);
+    }
+    for (int i = 0; ok && i < server_count; i++) {
+        links[i] = cross_repo_count_edges(&fixture, servers[i], "CROSS_GRPC_CALLS");
+    }
+
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    th_rmtree(client_dir);
+    cross_repo_fixture_end(&fixture);
+    return ok;
+}
+
+/* issue #953: two projects declare a CartService in different packages. The
+ * client that names its package reaches that one alone. */
+TEST(cross_repo_grpc_package_picks_the_service_issue953) {
+    const char *const packages[] = {"cart.private.v1", "cart.public.v1"};
+    int links[2] = {-1, -1};
+    ASSERT_TRUE(cross_repo_grpc_links("cart.public.v1", packages, 2, links));
+    ASSERT_EQ(links[0], 0);
+    ASSERT_EQ(links[1], 1);
+    PASS();
+}
+
+/* A client that names no package reaches neither of two services, and both
+ * projects when they hold the same one. */
+TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953) {
+    const char *const two[] = {"cart.private.v1", "cart.public.v1"};
+    const char *const same[] = {"cart.public.v1", "cart.public.v1"};
+    int links[2] = {-1, -1};
+    ASSERT_TRUE(cross_repo_grpc_links(NULL, two, 2, links));
+    ASSERT_EQ(links[0], 0);
+    ASSERT_EQ(links[1], 0);
+    ASSERT_TRUE(cross_repo_grpc_links(NULL, same, 2, links));
+    ASSERT_EQ(links[0], 1);
+    ASSERT_EQ(links[1], 1);
+    PASS();
+}
+
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
     RUN_TEST(cross_repo_grpc_client_matches_proto_service_issue953);
@@ -2000,6 +2088,8 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_go_work_limits_modules_issue969);
     RUN_TEST(cross_repo_go_work_of_one_repository_keeps_links_issue969);
     RUN_TEST(cross_repo_go_testdata_is_no_module_and_no_import_issue969);
+    RUN_TEST(cross_repo_grpc_package_picks_the_service_issue953);
+    RUN_TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
     RUN_TEST(cross_repo_escapes_handler_and_caller_names_issue3266);
     RUN_TEST(cross_repo_long_channel_name_props_issue3266);

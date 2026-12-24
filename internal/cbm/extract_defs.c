@@ -12107,6 +12107,14 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     if (ctx->language == CBM_LANG_PHP) {
         extract_php_member_bases(ctx, a, node, &def);
     }
+    if (ctx->language == CBM_LANG_PROTOBUF && strcmp(kind, "service") == 0) {
+        TSNode pkg = cbm_find_child_by_kind(ts_node_parent(node), "package");
+        if (!ts_node_is_null(pkg) && ts_node_named_child_count(pkg) > 0) {
+            const char *pkg_name = cbm_node_text(a, ts_node_named_child(pkg, 0), ctx->source);
+            def.extra_props = cbm_props_with_pair(a, def.extra_props, CBM_PROP_GRPC_SERVICE,
+                                                  cbm_arena_sprintf(a, "%s.%s", pkg_name, name));
+        }
+    }
     if (ctx->language == CBM_LANG_RUBY) {
         def.mixin_refs = ruby_class_mixin_refs(a, node, ctx->source);
     }
