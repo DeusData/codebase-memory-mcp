@@ -891,7 +891,7 @@ static bool handles_seen_by_phase3(const cbm_gbuf_edge_t *handles) {
     }
     const char *via = json_extract(handles->properties_json, "via", buf, sizeof(buf));
     return !via || (strcmp(via, "proto_rpc") != 0 && strcmp(via, CBM_GRPC_VIA_NAME) != 0 &&
-                    strcmp(via, CBM_GRPC_VIA_SERVER) != 0);
+                    strcmp(via, CBM_GRPC_VIA_PATH) != 0 && strcmp(via, CBM_GRPC_VIA_SERVER) != 0);
 }
 
 static void route_flow_add(route_flows_t *rf, const cbm_gbuf_edge_t *caller, int64_t handler_id,
@@ -1380,6 +1380,145 @@ static void create_go_grpc_handles(cbm_gbuf_t *gb, const route_scope_t *scope) {
     }
 }
 
+/* An rpc of a .proto file, in the list of those with its short key. */
+typedef struct grpc_proto_rpc {
+    const char *route_qn;
+    const char *path;
+    struct grpc_proto_rpc *next;
+} grpc_proto_rpc_t;
+
+static const char GRPC_MODULE_SUFFIX[] = "_pb2_grpc";
+enum { GRPC_MODULE_SUFFIX_LEN = sizeof(GRPC_MODULE_SUFFIX) - 1 };
+
+/* Split a module key: the module without its suffix, and the rest,
+ * "<Service>/<Method>". False for any other key. */
+static bool grpc_module_key_split(const char *route_qn, const char **module, size_t *len,
+                                  const char **rest) {
+    size_t prefix = strlen(CBM_GRPC_ROUTE_PREFIX);
+    const char *slash = strrchr(route_qn, '/');
+    if (!slash || strncmp(route_qn, CBM_GRPC_ROUTE_PREFIX, prefix) != 0) {
+        return false;
+    }
+    const char *dot = slash;
+    while (dot > route_qn && *dot != '.') {
+        dot--;
+    }
+    *module = route_qn + prefix;
+    if (dot <= *module || (size_t)(dot - *module) <= GRPC_MODULE_SUFFIX_LEN ||
+        memcmp(dot - GRPC_MODULE_SUFFIX_LEN, GRPC_MODULE_SUFFIX, GRPC_MODULE_SUFFIX_LEN) != 0) {
+        return false;
+    }
+    *len = (size_t)(dot - *module) - GRPC_MODULE_SUFFIX_LEN;
+    *rest = dot + SKIP_ONE;
+    return true;
+}
+
+bool cbm_grpc_module_key(const char *route_qn) {
+    const char *module;
+    const char *rest;
+    size_t len;
+    return grpc_module_key_split(route_qn, &module, &len, &rest);
+}
+
+/* Whether protoc makes the module `module` from the .proto of `rpc` (see
+ * CBM_GRPC_VIA_PATH). It turns '/' into '.' and '-' into '_'. */
+static bool grpc_module_fits(const char *module, size_t len, const grpc_proto_rpc_t *rpc) {
+    size_t path_len = strlen(rpc->path);
+    size_t extension = strlen(".proto");
+    if (path_len <= extension || strcmp(rpc->path + path_len - extension, ".proto") != 0) {
+        return false;
+    }
+    path_len -= extension;
+    size_t same = 0; /* the common end, in whole names */
+    for (size_t i = 1;; i++) {
+        bool module_ends = i > len || module[len - i] == '.';
+        bool path_ends = i > path_len || rpc->path[path_len - i] == '/';
+        if (module_ends && path_ends) {
+            same = i - SKIP_ONE;
+        }
+        if (i > len || i > path_len || module_ends != path_ends) {
+            break;
+        }
+        char c = rpc->path[path_len - i];
+        if (!module_ends && module[len - i] != (c == '-' ? '_' : c)) {
+            break;
+        }
+    }
+    if (same == len) {
+        return true;
+    }
+    /* `package`, a dot and the file's own name */
+    const char *package = rpc->route_qn + strlen(CBM_GRPC_ROUTE_PREFIX);
+    const char *slash = strrchr(package, '/');
+    const char *service = slash;
+    while (service && service > package && *service != '.') {
+        service--;
+    }
+    size_t package_len = service ? (size_t)(service - package) : 0;
+    const char *name = module + len;
+    while (name > module && name[-SKIP_ONE] != '.') {
+        name--;
+    }
+    size_t own = package_len + SKIP_ONE + (size_t)(module + len - name);
+    return package_len > 0 && own <= same && (own == len || module[len - own - SKIP_ONE] == '.') &&
+           memcmp(module + len - own, package, package_len) == 0 &&
+           module[len - own + package_len] == '.';
+}
+
+bool cbm_grpc_protos_add(cbm_grpc_protos_t *protos, const char *short_qn, const char *route_qn,
+                         const char *proto_path) {
+    if (!protos->by_short) {
+        cbm_arena_init(&protos->arena);
+        protos->by_short = cbm_ht_create(CBM_SZ_64);
+        if (!protos->by_short) {
+            cbm_arena_destroy(&protos->arena);
+            return false;
+        }
+    }
+    grpc_proto_rpc_t *first = cbm_ht_get(protos->by_short, short_qn);
+    grpc_proto_rpc_t *rpc = cbm_arena_alloc(&protos->arena, sizeof(*rpc));
+    const char *key = first ? cbm_ht_get_key(protos->by_short, short_qn)
+                            : cbm_arena_strdup(&protos->arena, short_qn);
+    if (!rpc || !key) {
+        return false;
+    }
+    *rpc = (grpc_proto_rpc_t){.route_qn = cbm_arena_strdup(&protos->arena, route_qn),
+                              .path = cbm_arena_strdup(&protos->arena, proto_path),
+                              .next = first};
+    cbm_ht_set(protos->by_short, key, rpc);
+    return rpc->route_qn && rpc->path;
+}
+
+const char *cbm_grpc_protos_find(const cbm_grpc_protos_t *protos, const char *route_qn) {
+    const char *module;
+    const char *rest;
+    size_t len;
+    if (!protos->by_short || !grpc_module_key_split(route_qn, &module, &len, &rest)) {
+        return NULL;
+    }
+    char key[CBM_ROUTE_QN_SIZE];
+    snprintf(key, sizeof(key), CBM_GRPC_ROUTE_PREFIX "%s", rest);
+    const char *found = NULL;
+    for (const grpc_proto_rpc_t *rpc = cbm_ht_get(protos->by_short, key); rpc; rpc = rpc->next) {
+        if (!grpc_module_fits(module, len, rpc)) {
+            continue;
+        }
+        if (found && strcmp(found, rpc->route_qn) != 0) {
+            return "";
+        }
+        found = rpc->route_qn; /* the same service in two files is one service */
+    }
+    return found;
+}
+
+void cbm_grpc_protos_free(cbm_grpc_protos_t *protos) {
+    if (protos->by_short) {
+        cbm_ht_free(protos->by_short);
+        cbm_arena_destroy(&protos->arena);
+    }
+    protos->by_short = NULL;
+}
+
 void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb) {
     const cbm_gbuf_edge_t **handles = NULL;
     int count = 0;
@@ -1391,7 +1530,7 @@ void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb) {
     for (int i = 0; drop && i < count; i++) {
         char via[CBM_SZ_32];
         if (json_extract(handles[i]->properties_json, "via", via, sizeof(via)) &&
-            strcmp(via, CBM_GRPC_VIA_NAME) == 0) {
+            (strcmp(via, CBM_GRPC_VIA_NAME) == 0 || strcmp(via, CBM_GRPC_VIA_PATH) == 0)) {
             drop[n++] = handles[i];
         }
     }
@@ -1415,6 +1554,64 @@ static int grpc_short_link_cmp(const void *a, const void *b) {
         return x->short_route < y->short_route ? -1 : 1;
     }
     return (x->full_route > y->full_route) - (x->full_route < y->full_route);
+}
+
+/* The HANDLES half of a module key: the edges on the service's own Route. */
+static void link_grpc_module_route(cbm_gbuf_t *gb, int64_t route_id, const char *full_qn) {
+    const cbm_gbuf_node_t *full = cbm_gbuf_find_by_qn(gb, full_qn);
+    const cbm_gbuf_edge_t **handles = NULL;
+    int count = 0;
+    if (!full ||
+        cbm_gbuf_find_edges_by_target_type(gb, full->id, "HANDLES", &handles, &count) != 0) {
+        return;
+    }
+    int64_t *rpcs = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)(count + SKIP_ONE) * sizeof(*rpcs));
+    for (int i = 0; rpcs && i < count; i++) {
+        rpcs[i] = handles[i]->source_id; /* an insert may move the array */
+    }
+    for (int i = 0; rpcs && i < count; i++) {
+        cbm_gbuf_insert_edge(gb, rpcs[i], route_id, "HANDLES",
+                             "{\"via\":\"" CBM_GRPC_VIA_PATH "\"}");
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, rpcs);
+}
+
+/* Link the Routes that have a module key. */
+static void link_grpc_module_routes(cbm_gbuf_t *gb) {
+    const cbm_gbuf_node_t **routes = NULL;
+    const cbm_gbuf_edge_t **handles = NULL;
+    int route_count = 0;
+    int count = 0;
+    bool any = false;
+    if (cbm_gbuf_find_by_label(gb, "Route", &routes, &route_count) != 0) {
+        return;
+    }
+    for (int i = 0; !any && i < route_count; i++) {
+        any = cbm_grpc_module_key(routes[i]->qualified_name);
+    }
+    if (!any || cbm_gbuf_find_edges_by_type(gb, "HANDLES", &handles, &count) != 0) {
+        return;
+    }
+    cbm_grpc_protos_t protos = {0};
+    bool ok = true;
+    for (int i = 0; ok && i < count; i++) {
+        char via[CBM_SZ_32];
+        char key[CBM_ROUTE_QN_SIZE];
+        const char *json = handles[i]->properties_json;
+        const cbm_gbuf_node_t *rpc = cbm_gbuf_find_by_id(gb, handles[i]->source_id);
+        const cbm_gbuf_node_t *route = cbm_gbuf_find_by_id(gb, handles[i]->target_id);
+        if (rpc && rpc->file_path && route && json_extract(json, "via", via, sizeof(via)) &&
+            strcmp(via, "proto_rpc") == 0 && json_extract(json, "short", key, sizeof(key))) {
+            ok = cbm_grpc_protos_add(&protos, key, route->qualified_name, rpc->file_path);
+        }
+    }
+    for (int i = 0; ok && i < route_count; i++) {
+        const char *full = cbm_grpc_protos_find(&protos, routes[i]->qualified_name);
+        if (full && full[0]) {
+            link_grpc_module_route(gb, routes[i]->id, full);
+        }
+    }
+    cbm_grpc_protos_free(&protos);
 }
 
 void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb) {
@@ -1451,6 +1648,7 @@ void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb) {
         }
     }
     cbm_free(CBM_MEM_CLASS_OTHER, links);
+    link_grpc_module_routes(gb);
 }
 
 static void log_data_flow_stats(const char *event, const data_flow_stats_t *st) {

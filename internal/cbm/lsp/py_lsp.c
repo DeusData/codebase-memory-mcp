@@ -250,6 +250,8 @@ static const CBMRegisteredFunc *py_lookup_attribute(PyLSPContext *ctx, const cha
 static void py_emit_resolved_call(PyLSPContext *ctx, const char *callee_qn, const char *strategy,
                                   float confidence, TSNode site);
 static const CBMType *py_resolve_annotation(PyLSPContext *ctx, const char *ann);
+static const char *py_grpc_stub_class(PyLSPContext *ctx, const char *qn);
+static const CBMType *py_grpc_stub_made_by(PyLSPContext *ctx, const char *module, const char *name);
 static const CBMType *py_iterable_element_type(PyLSPContext *ctx, const CBMType *iter_type);
 static const CBMType *py_lookup_field(PyLSPContext *ctx, const char *type_qn,
                                       const char *field_name);
@@ -1399,6 +1401,123 @@ static const char *py_exact_callable_target_ex(PyLSPContext *ctx, TSNode node,
     return NULL;
 }
 
+static bool py_ends_with(const char *text, size_t len, const char *suffix) {
+    size_t suffix_len = strlen(suffix);
+    return len >= suffix_len && memcmp(text + len - suffix_len, suffix, suffix_len) == 0;
+}
+
+/* The QN of a gRPC client class, <module>_pb2_grpc.<Service>Stub, or NULL for
+ * any other type. protoc's Python plugin writes both names, so they identify
+ * the class even when the generated file is not in the project. An annotation
+ * keeps the import's local name (`api.CartStub`); the import tells the module. */
+static const char *py_grpc_stub_class(PyLSPContext *ctx, const char *qn) {
+    const char *dot = qn ? strrchr(qn, '.') : NULL;
+    if (!dot || strlen(dot) <= sizeof(".Stub") - 1 || !py_ends_with(dot, strlen(dot), "Stub"))
+        return NULL;
+    size_t module_len = (size_t)(dot - qn);
+    if (py_ends_with(qn, module_len, "_pb2_grpc"))
+        return qn;
+    if (memchr(qn, '.', module_len))
+        return NULL;
+    const char *local = cbm_arena_strndup(ctx->arena, qn, module_len);
+    const CBMType *bound = local ? cbm_scope_lookup(ctx->current_scope, local) : NULL;
+    if (local && cbm_type_is_unknown(bound) && ctx->annotation_scope)
+        bound = cbm_scope_lookup(ctx->annotation_scope, local);
+    const char *module = !bound                           ? NULL
+                         : bound->kind == CBM_TYPE_NAMED  ? bound->data.named.qualified_name
+                         : bound->kind == CBM_TYPE_MODULE ? bound->data.module.module_qn
+                                                          : NULL;
+    return module && py_ends_with(module, strlen(module), "_pb2_grpc")
+               ? cbm_arena_sprintf(ctx->arena, "%s%s", module, dot)
+               : NULL;
+}
+
+/* The class of a call `<module>.<name>(...)` when that is a gRPC client. */
+static const CBMType *py_grpc_stub_made_by(PyLSPContext *ctx, const char *module,
+                                           const char *name) {
+    if (!module || !py_ends_with(name, strlen(name), "Stub"))
+        return NULL;
+    const char *qn = py_grpc_stub_class(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", module, name));
+    return qn ? cbm_type_named(ctx->arena, qn) : NULL;
+}
+
+/* The QN `<stub class>.<member>` when `receiver` is certainly a gRPC client: in
+ * a union every member but None is that one class. */
+static const char *py_grpc_stub_method(PyLSPContext *ctx, const CBMType *receiver,
+                                       const char *member) {
+    receiver = receiver ? cbm_type_resolve_alias(receiver) : NULL;
+    if (!receiver || !member || member[0] == '_')
+        return NULL;
+    const CBMType *const *types = &receiver;
+    int count = 1;
+    if (receiver->kind == CBM_TYPE_UNION) {
+        types = receiver->data.union_type.members;
+        count = receiver->data.union_type.count;
+    }
+    const char *stub = NULL;
+    for (int i = 0; i < count; i++) {
+        const CBMType *type = types[i];
+        if (type && type->kind == CBM_TYPE_BUILTIN && type->data.builtin.name &&
+            strcmp(type->data.builtin.name, "None") == 0)
+            continue;
+        const char *qn = type && type->kind == CBM_TYPE_NAMED
+                             ? py_grpc_stub_class(ctx, type->data.named.qualified_name)
+                             : NULL;
+        if (!qn || (stub && strcmp(stub, qn) != 0))
+            return NULL;
+        stub = qn;
+    }
+    return stub ? cbm_arena_sprintf(ctx->arena, "%s.%s", stub, member) : NULL;
+}
+
+/* The rpc the attribute node `callable` names, as py_grpc_stub_method has it:
+ * `stub.GetCart`, or `stub.GetCart.with_call` and `.future`, the two other ways
+ * grpc has to make one. `written` gets the last name when it is not the rpc's. */
+static const char *py_grpc_rpc(PyLSPContext *ctx, TSNode callable, const char **written) {
+    TSNode object = ts_node_child_by_field_name(callable, "object", 6);
+    const char *member = py_node_text(ctx, ts_node_child_by_field_name(callable, "attribute", 9));
+    *written = NULL;
+    if (!member || ts_node_is_null(object))
+        return NULL;
+    if ((strcmp(member, "with_call") == 0 || strcmp(member, "future") == 0) &&
+        strcmp(ts_node_type(object), "attribute") == 0) {
+        *written = member;
+        member = py_node_text(ctx, ts_node_child_by_field_name(object, "attribute", 9));
+        object = ts_node_child_by_field_name(object, "object", 6);
+    }
+    return py_grpc_stub_method(ctx, py_eval_expr_type(ctx, object), member);
+}
+
+/* Whether a call only looks at the callable it is given, or replaces it:
+ * isinstance(stub.GetCart, ...), print(stub.GetCart), patch.object(...). */
+static bool py_call_inspects_argument(PyLSPContext *ctx, TSNode call) {
+    static const char *const inspectors[] = {"isinstance",
+                                             "callable",
+                                             "type",
+                                             "id",
+                                             "hash",
+                                             "repr",
+                                             "str",
+                                             "print",
+                                             "getattr",
+                                             "hasattr",
+                                             "setattr",
+                                             "delattr",
+                                             "iscoroutinefunction",
+                                             NULL};
+    char *name = py_node_text(ctx, ts_node_child_by_field_name(call, "function", 8));
+    if (!name)
+        return true;
+    const char *leaf = strrchr(name, '.');
+    leaf = leaf ? leaf + 1 : name;
+    for (int i = 0; inspectors[i]; i++) {
+        if (strcmp(leaf, inspectors[i]) == 0)
+            return true;
+    }
+    return strncmp(leaf, "assert", 6) == 0 || strstr(name, "patch") || strstr(name, "mock") ||
+           strstr(name, "Mock") || strstr(name, "autospec");
+}
+
 static void py_resolve_value_references_at(PyLSPContext *ctx, TSNode call) {
     if (!ctx || ctx->callable_value_proof_disabled)
         return;
@@ -1427,6 +1546,15 @@ static void py_resolve_value_references_at(PyLSPContext *ctx, TSNode call) {
                                        lexical_alias ? "lsp_callable_alias"
                                                      : "lsp_callable_value_reference");
             continue;
+        }
+        /* `self._call(self._stub.GetCart, request)`: the callee makes the rpc. */
+        if (strcmp(kind, "attribute") == 0 && !py_call_inspects_argument(ctx, call)) {
+            const char *written = NULL;
+            const char *rpc = py_grpc_rpc(ctx, arg, &written);
+            if (rpc) {
+                py_emit_resolved_reference(ctx, rpc, written, arg, CBM_LSP_GRPC_STUB);
+                continue;
+            }
         }
         const char *candidate = strcmp(kind, "identifier") == 0
                                     ? py_exact_imported_reference_candidate(ctx, source_name)
@@ -2641,7 +2769,7 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                 if (in_scope->kind == CBM_TYPE_NAMED) {
                     const CBMRegisteredType *rt = cbm_registry_lookup_type(
                         ctx->registry, in_scope->data.named.qualified_name);
-                    if (rt)
+                    if (rt || py_grpc_stub_class(ctx, in_scope->data.named.qualified_name))
                         return in_scope; // NAMED(ClassName) = instance type
                 }
                 // CALLABLE in scope -> calling it returns its return type.
@@ -2714,6 +2842,9 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                     return py_func_return_type(ctx, mm.func->qualified_name);
                 if (mm.type) // `mod.Class()` constructs an instance
                     return cbm_type_named(ctx->arena, mm.type->qualified_name);
+                const CBMType *stub = py_grpc_stub_made_by(ctx, mod, attr_name);
+                if (stub)
+                    return stub;
             }
             if (obj_type->kind == CBM_TYPE_NAMED) {
                 const CBMRegisteredFunc *f =
@@ -2721,6 +2852,11 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                 if (f)
                     return py_func_return_type_recv(ctx, f->qualified_name,
                                                     obj_type->data.named.qualified_name);
+                // `from gen import cart_pb2_grpc`, a module outside the project
+                const CBMType *stub =
+                    py_grpc_stub_made_by(ctx, obj_type->data.named.qualified_name, attr_name);
+                if (stub)
+                    return stub;
             }
         }
         return cbm_type_unknown();
@@ -3857,6 +3993,10 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                 return;
             }
         }
+        const char *written = NULL;
+        const char *rpc = py_grpc_rpc(ctx, fn, &written);
+        if (rpc)
+            py_emit_resolved_call_reason(ctx, rpc, CBM_LSP_GRPC_STUB, 0.9f, written, call_node);
         return;
     }
 }

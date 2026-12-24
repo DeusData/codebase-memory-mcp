@@ -3444,12 +3444,15 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
      * table. This preserves distinct same-named calls at other spans while
      * preventing the stale local result from out-ranking manifest evidence.
      * PHP external-receiver evidence likewise supersedes a speculative local
-     * row at that exact occurrence after complete typed import classification. */
+     * row at that exact occurrence after complete typed import classification.
+     * A gRPC client's module is spelled as the import in the per-file row and
+     * by its place in the project here: two rows for one client. */
     for (int j = 0; j < src_out->count; j++) {
         const CBMResolvedCall *src = &src_out->items[j];
         if (!src->strategy ||
             (strcmp(src->strategy, "lsp_cross_crate") != 0 &&
-             strcmp(src->strategy, "php_external_receiver") != 0) ||
+             strcmp(src->strategy, "php_external_receiver") != 0 &&
+             strcmp(src->strategy, CBM_LSP_GRPC_STUB) != 0) ||
             !src->caller_qn || !src->callee_qn || src->site_end_byte <= src->site_start_byte) {
             continue;
         }

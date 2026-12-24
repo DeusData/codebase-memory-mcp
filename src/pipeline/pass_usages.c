@@ -234,6 +234,12 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
                 !cbm_pipeline_usage_allows_semantic_reference(usage, semantic_reference)) {
                 semantic_reference = NULL;
             }
+            if (cbm_pipeline_emit_grpc_stub(ctx->gbuf, src, semantic_reference, usage->ref_name,
+                                            cbm_pipeline_caller_is_test(src, rel, lang), ctx->gbuf,
+                                            ctx->project_name)) {
+                resolved++;
+                continue;
+            }
             if (semantic_reference) {
                 tgt = cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name,
                                                    semantic_reference->callee_qn, allow_tail);

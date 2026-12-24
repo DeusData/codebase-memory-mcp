@@ -395,6 +395,7 @@ static inline bool cbm_pipeline_invocation_reason_join_strategy(const char *stra
             strcmp(strategy, "lsp_dict_dispatch") == 0 ||
             strcmp(strategy, "lsp_import_alias") == 0 || strcmp(strategy, "lsp_reexport") == 0 ||
             strcmp(strategy, "lsp_constructor_init") == 0 ||
+            strcmp(strategy, CBM_LSP_GRPC_STUB) == 0 ||
             strcmp(strategy, "cs_ctor_synthetic") == 0 ||
             strcmp(strategy, "php_method_dynamic") == 0);
 }
@@ -659,6 +660,7 @@ static inline bool cbm_pipeline_reference_reason_matches(const CBMResolvedCall *
                                 strcmp(resolved->strategy, "lsp_callable_alias") == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value") == 0 ||
                                 strcmp(resolved->strategy, "lsp_reexport") == 0 ||
+                                strcmp(resolved->strategy, CBM_LSP_GRPC_STUB) == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value_reference") == 0;
     return reason_join_strategy &&
            strcmp(cbm_lsp_bare_segment(resolved->reason), reference_leaf) == 0;

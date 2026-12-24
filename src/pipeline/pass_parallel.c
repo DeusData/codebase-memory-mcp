@@ -42,7 +42,10 @@ enum {
 #define PP_HALF_CONF 0.5
 static const double PP_SWIFT_SINGLE_CONF = 0.90;
 static const double PP_SWIFT_AMBIGUOUS_CONF = 0.55;
-static const double PP_GO_GRPC_TYPE_CONF = 0.85; /* a client known by its type's name */
+static const double PP_GO_GRPC_TYPE_CONF = 0.85;  /* a client known by its type's name */
+static const double PP_GRPC_ARGUMENT_CONF = 0.80; /* below a direct call of the same rpc */
+
+#define SLEN(s) (sizeof(s) - 1)
 
 /* Absolute source-retention ceilings for the parallel extract pipeline.
  *
@@ -2795,10 +2798,11 @@ static bool grpc_qualify_service(const cbm_gbuf_t *main_gbuf, const char *method
 
 /* The GRPC_CALLS edge to the Route of `service`/`method`. `full`: `service` is
  * the full proto name (grpc_qualify_service); otherwise the package is not known
- * and the Route has the short key. */
+ * and `service` is the key, a short one or that of a module. `more` is appended
+ * to the edge's properties. */
 static void emit_grpc_route_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
-                                 const CBMCall *call, const char *service, const char *method,
-                                 bool full, double confidence) {
+                                 const char *callee, const char *service, const char *method,
+                                 bool full, double confidence, const char *more) {
     char route_qn[CBM_ROUTE_QN_SIZE];
     if (full) {
         cbm_pipeline_grpc_route_qn(route_qn, sizeof(route_qn), service, method);
@@ -2813,12 +2817,56 @@ static void emit_grpc_route_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source
                                             "{\"source\":\"grpc\"}");
 
     char esc_c[CBM_SZ_256];
-    cbm_json_escape(esc_c, sizeof(esc_c), call->callee_name);
-    char props[CBM_SZ_1K];
+    cbm_json_escape(esc_c, sizeof(esc_c), callee);
+    char props[CBM_SZ_2K];
     snprintf(props, sizeof(props),
-             "{\"callee\":\"%s\",\"service\":\"%s\",\"method\":\"%s\",\"confidence\":%.2f}", esc_c,
-             service, method, confidence);
+             "{\"callee\":\"%s\",\"service\":\"%s\",\"method\":\"%s\",\"confidence\":%.2f%s}",
+             esc_c, service, method, confidence, more);
     cbm_gbuf_insert_edge(gbuf, source->id, route_id, "GRPC_CALLS", props);
+}
+
+bool cbm_pipeline_emit_grpc_stub(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                 const CBMResolvedCall *row, const char *callee, bool in_test,
+                                 const cbm_gbuf_t *main_gbuf, const char *project_name) {
+    if (!row || !row->strategy || strcmp(row->strategy, CBM_LSP_GRPC_STUB) != 0) {
+        return false;
+    }
+    bool argument = row->kind == CBM_RESOLVED_CALL_REFERENCE;
+    char stub_qn[CBM_SZ_1K];
+    const char *dot = strrchr(row->callee_qn, '.');
+    if (!dot || (argument && in_test) ||
+        snprintf(stub_qn, sizeof(stub_qn), "%.*s", (int)(dot - row->callee_qn), row->callee_qn) >=
+            (int)sizeof(stub_qn)) {
+        return true; /* the row owns the site: no name fallback for it */
+    }
+    /* A generated file of the project tells the proto package. Elsewhere the key
+     * holds the module of the client, which tells its .proto (cbm_grpc_protos_t).
+     * Type stubs also call the class <Service>AsyncStub. */
+    char service[CBM_SZ_512];
+    bool full = cbm_pipeline_grpc_service(
+        cbm_pipeline_lsp_target_node(main_gbuf, project_name, stub_qn, false), service,
+        sizeof(service));
+    size_t len = strlen(stub_qn) - SLEN("Stub");
+    if (!full && len > SLEN("Async") &&
+        strncmp(stub_qn + len - SLEN("Async"), "Async", SLEN("Async")) == 0) {
+        len -= SLEN("Async");
+        snprintf(stub_qn + len, sizeof(stub_qn) - len, "Stub");
+        full = cbm_pipeline_grpc_service(
+            cbm_pipeline_lsp_target_node(main_gbuf, project_name, stub_qn, false), service,
+            sizeof(service));
+    }
+    if (!full) {
+        /* The cross-file run spells an external module below the project. */
+        size_t project_len = strlen(project_name);
+        bool below =
+            strncmp(stub_qn, project_name, project_len) == 0 && stub_qn[project_len] == '.';
+        const char *module = below ? stub_qn + project_len + SKIP_ONE : stub_qn;
+        snprintf(service, sizeof(service), "%.*s", (int)(len - (size_t)(module - stub_qn)), module);
+    }
+    emit_grpc_route_edge(gbuf, source, callee, service, dot + SKIP_ONE, full,
+                         argument ? PP_GRPC_ARGUMENT_CONF : (double)row->confidence,
+                         argument ? ",\"via\":\"argument\"" : "");
+    return true;
 }
 
 /* Emit GRPC_CALLS edge via gRPC Route node. */
@@ -2839,7 +2887,8 @@ static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
     }
 
     bool full = grpc_qualify_service(main_gbuf, res->qualified_name, service, sizeof(service));
-    emit_grpc_route_edge(gbuf, source, call, service, method, full, res->confidence);
+    emit_grpc_route_edge(gbuf, source, call->callee_name, service, method, full, res->confidence,
+                         "");
 }
 
 /* Emit GRAPHQL_CALLS edge. The Route is keyed by the operation NAME only
@@ -3801,9 +3850,9 @@ bool cbm_pipeline_emit_go_grpc_client(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *s
     }
     client[strlen(client) - (sizeof("Client") - SKIP_ONE)] = '\0';
     /* the client of another module does not tell the package: the short key */
-    emit_grpc_route_edge(gbuf, source, call, client,
+    emit_grpc_route_edge(gbuf, source, call->callee_name, client,
                          cbm_pipeline_call_callee_leaf(call->callee_name), false,
-                         PP_GO_GRPC_TYPE_CONF);
+                         PP_GO_GRPC_TYPE_CONF, "");
     return true;
 }
 
@@ -4025,6 +4074,13 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             &lsp_index, &result->resolved_calls, call, allow_tail, rc->main_gbuf, rc->project_name);
         atomic_fetch_add_explicit(&rc->time_ns_rc_lsp_lookup, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
+        /* Before the service patterns, which read a method named Get as a
+         * route verb. MUST match pass_calls.c. */
+        if (cbm_pipeline_emit_grpc_stub(ws->local_edge_buf, source_node, lsp, call->callee_name,
+                                        false, rc->main_gbuf, rc->project_name)) {
+            ws->calls_resolved++;
+            continue;
+        }
         _rc_t0 = extract_now_ns();
         const cbm_gbuf_node_t *lsp_target = NULL;
         /* The LSP answer named the caller itself (see below). */
@@ -4654,6 +4710,12 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
             if (semantic_reference &&
                 !cbm_pipeline_usage_allows_semantic_reference(usage, semantic_reference)) {
                 semantic_reference = NULL;
+            }
+            if (cbm_pipeline_emit_grpc_stub(
+                    ws->local_edge_buf, src, semantic_reference, usage->ref_name,
+                    cbm_pipeline_caller_is_test(src, rel, lang), rc->main_gbuf, rc->project_name)) {
+                ws->usages_resolved++;
+                continue;
             }
             if (semantic_reference) {
                 tgt = cbm_pipeline_lsp_target_node(rc->main_gbuf, rc->project_name,

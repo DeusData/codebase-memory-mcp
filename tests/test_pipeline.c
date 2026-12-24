@@ -48397,6 +48397,43 @@ static int rti_run_go_grpc(rti_case_t c, const char *client) {
 
 /* The gRPC, GraphQL and tRPC calls of one project with their properties and its
  * plain calls with their strategy, one sorted line each; NULL on failure. */
+static char *rpc_calls_in(const rti_edit_t *files, int n_files, bool parallel, int fillers) {
+    char tmp[256] = "/tmp/cbm_rpcw_XXXXXX";
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    char repo[512];
+    char db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(db, sizeof(db), "%s/full.db", tmp);
+    rti_write_project(repo, fillers);
+    rti_apply(repo, files, n_files);
+    XlangEnvSave env = xlang_env_select(parallel);
+    int rc = fdi_index(repo, db);
+    xlang_env_restore(&env);
+    cbm_store_t *store = rc == 0 ? cbm_store_open_path(db) : NULL;
+    sqlite3_stmt *stmt = NULL;
+    char *out = NULL;
+    if (store &&
+        sqlite3_prepare_v2(cbm_store_get_db(store),
+                           "SELECT group_concat(line, char(10)) FROM (SELECT e.type || ' ' ||"
+                           " s.qualified_name || ' -> ' || t.qualified_name || ' ' ||"
+                           " iif(e.type = 'CALLS', e.properties ->> 'strategy', e.properties)"
+                           " AS line FROM edges e JOIN nodes s ON s.id = e.source_id"
+                           " JOIN nodes t ON t.id = e.target_id WHERE e.type IN"
+                           " ('GRPC_CALLS', 'GRAPHQL_CALLS', 'TRPC_CALLS', 'CALLS')"
+                           " ORDER BY line)",
+                           -1, &stmt, NULL) == SQLITE_OK) {
+        const char *text =
+            sqlite3_step(stmt) == SQLITE_ROW ? (const char *)sqlite3_column_text(stmt, 0) : NULL;
+        out = strdup(text ? text : "");
+    }
+    sqlite3_finalize(stmt);
+    cbm_store_close(store);
+    th_rmtree(tmp);
+    return out;
+}
+
 static char *rpc_calls_of(bool parallel, int fillers) {
     static const rti_edit_t files[] = {
         {"go.mod", "module example.com/m\n\ngo 1.22\n"},
@@ -48445,40 +48482,7 @@ static char *rpc_calls_of(bool parallel, int fillers) {
         {"api/users.ts", "import { createTRPCProxyClient } from '../trpc/client';\n\n"
                          "export function getUser(): any {\n"
                          "  return createTRPCProxyClient();\n}\n"}};
-    char tmp[256] = "/tmp/cbm_rpcw_XXXXXX";
-    if (!cbm_mkdtemp(tmp)) {
-        return NULL;
-    }
-    char repo[512];
-    char db[512];
-    snprintf(repo, sizeof(repo), "%s/repo", tmp);
-    snprintf(db, sizeof(db), "%s/full.db", tmp);
-    rti_write_project(repo, fillers);
-    rti_apply(repo, files, (int)(sizeof(files) / sizeof(files[0])));
-    XlangEnvSave env = xlang_env_select(parallel);
-    int rc = fdi_index(repo, db);
-    xlang_env_restore(&env);
-    cbm_store_t *store = rc == 0 ? cbm_store_open_path(db) : NULL;
-    sqlite3_stmt *stmt = NULL;
-    char *out = NULL;
-    if (store &&
-        sqlite3_prepare_v2(cbm_store_get_db(store),
-                           "SELECT group_concat(line, char(10)) FROM (SELECT e.type || ' ' ||"
-                           " s.qualified_name || ' -> ' || t.qualified_name || ' ' ||"
-                           " iif(e.type = 'CALLS', e.properties ->> 'strategy', e.properties)"
-                           " AS line FROM edges e JOIN nodes s ON s.id = e.source_id"
-                           " JOIN nodes t ON t.id = e.target_id WHERE e.type IN"
-                           " ('GRPC_CALLS', 'GRAPHQL_CALLS', 'TRPC_CALLS', 'CALLS')"
-                           " ORDER BY line)",
-                           -1, &stmt, NULL) == SQLITE_OK) {
-        const char *text =
-            sqlite3_step(stmt) == SQLITE_ROW ? (const char *)sqlite3_column_text(stmt, 0) : NULL;
-        out = strdup(text ? text : "");
-    }
-    sqlite3_finalize(stmt);
-    cbm_store_close(store);
-    th_rmtree(tmp);
-    return out;
+    return rpc_calls_in(files, (int)(sizeof(files) / sizeof(files[0])), parallel, fillers);
 }
 
 /* One worker, a small project and several workers give the same calls (#3510).
@@ -48531,6 +48535,359 @@ TEST(python_grpc_servicer_is_no_client) {
         free(edges);
     }
     ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A Python client of CartService, whose generated file is in an installed
+ * package, and of StockService, whose generated file is in the project. */
+static const rti_edit_t RTI_PY_GRPC[] = {
+    {"gen/stock_pb2_grpc.py", "class StockServiceStub(object):\n"
+                              "    def __init__(self, channel):\n"
+                              "        self.GetStock = channel.unary_unary(\n"
+                              "                '/stock.v1.StockService/GetStock',\n"
+                              "                )\n"},
+    {"shop/fake.py", "class FakeCart:\n"
+                     "    def GetCart(self, request):\n"
+                     "        return request\n"
+                     "\n"
+                     "\n"
+                     "class PaperStub:\n"
+                     "    def __init__(self, channel):\n"
+                     "        self._channel = channel\n"
+                     "\n"
+                     "    def Print(self, request):\n"
+                     "        return request\n"},
+    {"shop/client.py", "import functools\n"
+                       "\n"
+                       "from cartpb import cart_pb2_grpc\n"
+                       "from cartpb import cart_pb2_grpc as carts\n"
+                       "from cartpb.cart_pb2_grpc import CartServiceStub\n"
+                       "from gen import stock_pb2_grpc\n"
+                       "from shop.fake import FakeCart, PaperStub\n"
+                       "\n"
+                       "\n"
+                       "class Client:\n"
+                       "    _typed: \"carts.CartServiceAsyncStub\"\n"
+                       "\n"
+                       "    def __init__(self, channel):\n"
+                       "        self._stub = cart_pb2_grpc.CartServiceStub(channel)\n"
+                       "        self._stock = stock_pb2_grpc.StockServiceStub(channel)\n"
+                       "\n"
+                       "    def _call(self, rpc, request):\n"
+                       "        return rpc(request, timeout=1)\n"
+                       "\n"
+                       "    def field(self, request):\n"
+                       "        return self._stub.GetCart(request)\n"
+                       "\n"
+                       "    def typed_field(self, request):\n"
+                       "        return self._typed.GetCart(request)\n"
+                       "\n"
+                       "    def handed(self, request):\n"
+                       "        return self._call(self._stub.GetCart, request)\n"
+                       "\n"
+                       "    def handed_by_name(self, request):\n"
+                       "        return functools.partial(func=self._stub.GetCart)(request)\n"
+                       "\n"
+                       "    def both(self, request):\n"
+                       "        self._call(self._stub.GetCart, request)\n"
+                       "        return self._stub.GetCart(request)\n"
+                       "\n"
+                       "    def with_call(self, request):\n"
+                       "        return self._stub.GetCart.with_call(request)\n"
+                       "\n"
+                       "    def handed_with_call(self, request):\n"
+                       "        return self._call(self._stub.GetCart.with_call, request)\n"
+                       "\n"
+                       "    def package_known(self, request):\n"
+                       "        return self._stock.GetStock(request)\n"
+                       "\n"
+                       "    def no_keeps(self):\n"
+                       "        rpc = self._stub.GetCart\n"
+                       "        return rpc\n"
+                       "\n"
+                       "    def no_replaces(self, patch):\n"
+                       "        return patch.object(self._stub.GetCart, \"retry\")\n"
+                       "\n"
+                       "    def no_compares(self, other):\n"
+                       "        return self._stub.GetCart == other\n"
+                       "\n"
+                       "    def no_inspects(self):\n"
+                       "        return isinstance(self._stub.GetCart, object)\n"
+                       "\n"
+                       "\n"
+                       "def direct(channel, request):\n"
+                       "    return CartServiceStub(channel).GetCart(request)\n"
+                       "\n"
+                       "\n"
+                       "def variable(channel, request):\n"
+                       "    stub = carts.CartServiceStub(channel)\n"
+                       "    return stub.GetCart(request)\n"
+                       "\n"
+                       "\n"
+                       "def parameter(stub: CartServiceStub | None, request):\n"
+                       "    return stub.GetCart(request)\n"
+                       "\n"
+                       "\n"
+                       "def no_type(stub, request):\n"
+                       "    return stub.GetCart(request)\n"
+                       "\n"
+                       "\n"
+                       "def no_one_type(channel, request, fake):\n"
+                       "    stub = FakeCart() if fake else CartServiceStub(channel)\n"
+                       "    return stub.GetCart(request)\n"
+                       "\n"
+                       "\n"
+                       "def no_generated(channel, request):\n"
+                       "    return PaperStub(channel).Print(request)\n"},
+    {"tests/test_client.py",
+     "from unittest.mock import patch\n"
+     "\n"
+     "from cartpb.cart_pb2_grpc import CartServiceStub\n"
+     "\n"
+     "\n"
+     "def sent(rpc):\n"
+     "    return rpc.call_args\n"
+     "\n"
+     "\n"
+     "def test_replaced(channel):\n"
+     "    stub = CartServiceStub(channel)\n"
+     "    with patch.object(stub, \"GetCart\"), patch.object(stub.GetCart, \"retry\"):\n"
+     "        assert sent(stub.GetCart)\n"
+     "\n"
+     "\n"
+     "def test_called(channel):\n"
+     "    assert CartServiceStub(channel).GetCart(\"a\")\n"}};
+
+/* Every form of a call that names its client's type, and nothing else: neither
+ * an unknown receiver, nor a hand-written Stub, nor a method that is stored,
+ * compared or inspected, nor one a test hands over to look at a mock. */
+TEST(python_grpc_client_calls) {
+#define CART "cartpb.cart_pb2_grpc.CartService"
+    static const struct {
+        const char *caller, *callee;
+        bool argument;
+        const char *service, *method;
+    } want[] = {
+        {"shop.client.Client.both", "self._stub.GetCart", false, CART, "GetCart"},
+        {"shop.client.Client.field", "self._stub.GetCart", false, CART, "GetCart"},
+        {"shop.client.Client.handed", "GetCart", true, CART, "GetCart"},
+        {"shop.client.Client.handed_by_name", "GetCart", true, CART, "GetCart"},
+        {"shop.client.Client.handed_with_call", "with_call", true, CART, "GetCart"},
+        {"shop.client.Client.package_known", "self._stock.GetStock", false, "stock.v1.StockService",
+         "GetStock"},
+        {"shop.client.Client.typed_field", "self._typed.GetCart", false, CART, "GetCart"},
+        {"shop.client.Client.with_call", "self._stub.GetCart.with_call", false, CART, "GetCart"},
+        {"shop.client.direct", "CartServiceStub(channel).GetCart", false, CART, "GetCart"},
+        {"shop.client.parameter", "stub.GetCart", false, CART, "GetCart"},
+        {"shop.client.variable", "stub.GetCart", false, CART, "GetCart"},
+        {"tests.test_client.test_called", "CartServiceStub(channel).GetCart", false, CART,
+         "GetCart"}};
+    enum { WANT = sizeof(want) / sizeof(want[0]) };
+    static const int fillers[] = {60, 0}; /* the parallel passes, the sequential ones */
+    int wrong = 0;
+    for (int i = 0; i < 2; i++) {
+        char *edges = rpc_calls_in(RTI_PY_GRPC, 4, true, fillers[i]);
+        int rows = 0;
+        for (const char *p = edges; p && (p = strstr(p, "GRPC_CALLS ")) != NULL; p++) {
+            rows++;
+        }
+        bool ok = rows == WANT;
+        for (int k = 0; ok && k < WANT; k++) {
+            char line[1024];
+            snprintf(line, sizeof(line),
+                     "GRPC_CALLS fdinc.%s -> __grpc__%s/%s {\"callee\":\"%s\",\"service\":\"%s\","
+                     "\"method\":\"%s\",\"confidence\":%s}",
+                     want[k].caller, want[k].service, want[k].method, want[k].callee,
+                     want[k].service, want[k].method,
+                     want[k].argument ? "0.80,\"via\":\"argument\"" : "0.90");
+            ok = strstr(edges, line) != NULL;
+        }
+        if (!ok) {
+            printf("  %d fillers:\n%s\n", fillers[i], edges ? edges : "(none)");
+            wrong++;
+        }
+        free(edges);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+#undef CART
+
+/* Which .proto a generated module comes from: its path tells, a name does not. */
+TEST(python_grpc_module_key_needs_the_path_of_the_proto) {
+    static const struct {
+        const char *path, *service;
+    } protos[] = {{"proto/auth/private/v1/auth.proto", "auth.private.v1.Auth"},
+                  {"contracts/authpb/auth.proto", "authpb.Auth"},
+                  {"gen/shop/authpb/auth.proto", "authpb.Auth"},
+                  {"common-protos/client/card.proto", "common.client.Auth"},
+                  {"protos/demo.proto", "hipster.Auth"},
+                  {"a/v1/twin.proto", "a.v1.Auth"},
+                  {"b/v1/twin.proto", "b.v1.Auth"},
+                  {"plain/bare.proto", ".Auth"}};
+    static const struct {
+        const char *module, *want; /* NULL: no service, "": several */
+    } cases[] = {{"shop.gen.auth.private.v1.auth_pb2_grpc", "auth.private.v1.Auth"},
+                 {"vendor.authpb.auth_pb2_grpc", "authpb.Auth"}, /* two files, one service */
+                 {"authpb.auth_pb2_grpc", "authpb.Auth"},
+                 {"common_protos.client.card_pb2_grpc", "common.client.Auth"},
+                 {"demo_pb2_grpc", "hipster.Auth"},
+                 {"plain.bare_pb2_grpc", ".Auth"},
+                 {"other.auth_pb2_grpc", NULL},
+                 {"gen.v1.auth_pb2_grpc", NULL}, /* only the end fits, and not the package */
+                 {"myauthpb.auth_pb2_grpc", NULL},
+                 {"gen.client.card_pb2_grpc", NULL},
+                 {"gen.plain.bare_pb2_grpc", NULL},
+                 {"authpb.oauth_pb2_grpc", NULL},
+                 {"auth_pb2_grpc", ""},
+                 {"v1.twin_pb2_grpc", ""},
+                 {"authpb.auth", NULL}};
+    cbm_grpc_protos_t table = {0};
+    bool ok = true;
+    char route[512];
+    for (size_t i = 0; i < sizeof(protos) / sizeof(protos[0]); i++) {
+        snprintf(route, sizeof(route), "__grpc__%s/Get", protos[i].service);
+        ok = ok && cbm_grpc_protos_add(&table, "__grpc__Auth/Get", route, protos[i].path);
+    }
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char want[512] = "";
+        if (cases[i].want && cases[i].want[0]) {
+            snprintf(want, sizeof(want), "__grpc__%s/Get", cases[i].want);
+        }
+        snprintf(route, sizeof(route), "__grpc__%s.Auth/Get", cases[i].module);
+        const char *got = cbm_grpc_protos_find(&table, route);
+        if (!got != !cases[i].want || (got && strcmp(got, want) != 0)) {
+            printf("  %s: %s\n", cases[i].module, got ? got : "(none)");
+            wrong++;
+        }
+    }
+    snprintf(route, sizeof(route), "__grpc__authpb.auth_pb2_grpc.Auth/Other");
+    const char *other = cbm_grpc_protos_find(&table, route);
+    cbm_grpc_protos_free(&table);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_TRUE(other == NULL);
+    PASS();
+}
+
+/* The project declares one AuthService and calls another one of an installed
+ * package: that call does not end at the .proto at hand. Edits of the caller and
+ * of the .proto end where a full index does. */
+TEST(incremental_routes_python_grpc_module_key) {
+#define PY_AUTH_PROTO(package)                         \
+    "syntax = \"proto3\";\n\npackage " package ";\n\n" \
+    "message Req {}\n\nservice AuthService {\n"        \
+    "  rpc GetPublicKey (Req) returns (Req);\n}\n"
+#define PY_AUTH_CALL(module, argument)                           \
+    "from " module ".auth_pb2_grpc import AuthServiceStub\n\n\n" \
+    "def key(channel):\n"                                        \
+    "    return AuthServiceStub(channel).GetPublicKey(" argument ")\n"
+    static const char OWN[] = "__grpc__gen.auth.private.v1.auth_pb2_grpc.AuthService/GetPublicKey";
+    static const char OTHER[] = "__grpc__contracts.authpb.auth_pb2_grpc.AuthService/GetPublicKey";
+    const rti_edit_t extra[] = {
+        {"proto/auth/private/v1/auth.proto", PY_AUTH_PROTO("auth.private.v1")},
+        {"shop/own.py", PY_AUTH_CALL("gen.auth.private.v1", "'a'")},
+        {"shop/other.py", PY_AUTH_CALL("contracts.authpb", "'a'")}};
+    const rti_edit_t caller = {"shop/own.py", PY_AUTH_CALL("gen.auth.private.v1", "'b'")};
+    const rti_edit_t package = {"proto/auth/private/v1/auth.proto", PY_AUTH_PROTO("auth.v2")};
+    const rti_edit_t gone = {"proto/auth/private/v1/auth.proto", NULL};
+    const rti_edit_t second = {"contracts/authpb/auth.proto", PY_AUTH_PROTO("authpb")};
+    const struct {
+        const char *name;
+        const rti_edit_t *edit;
+        int route;
+        const char *after;
+        bool present;
+    } cases[] = {
+        {"module key, caller edit", &caller, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, OWN, true},
+        {"module key, the other service", &caller, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, OTHER,
+         false},
+        {"module key, package changed", &package, RTI_ANY_ROUTE, OWN, false},
+        {"module key, .proto removed", &gone, RTI_ANY_ROUTE, OWN, false},
+        {"module key, .proto added", &second, RTI_ANY_ROUTE, OTHER, true}};
+#undef PY_AUTH_CALL
+#undef PY_AUTH_PROTO
+    int verdict = 0;
+    for (size_t i = 0; verdict == 0 && i < 2 * sizeof(cases) / sizeof(cases[0]); i++) {
+        const size_t k = i / 2;
+        const rti_case_t c = {.name = cases[k].name,
+                              .fillers = i % 2 ? 60 : 0,
+                              .extra = extra,
+                              .n_extra = 3,
+                              .edits = cases[k].edit,
+                              .n_edits = 1,
+                              .want_route = cases[k].route,
+                              .base_qn = OWN,
+                              .after_qn = cases[k].after,
+                              .after_present = cases[k].present};
+        verdict = rti_run_case(&c, NULL);
+    }
+    ASSERT_EQ(verdict, 0);
+    PASS();
+}
+
+/* An edit of the caller, and one of the generated file that changes the package
+ * it calls: both end where a full index does, in a small project and a large one. */
+TEST(incremental_routes_python_grpc_client) {
+#define PY_STOCK_PROTO(package)                        \
+    "syntax = \"proto3\";\n\npackage " package ";\n\n" \
+    "message Req {}\n\nservice StockService {\n"       \
+    "  rpc GetStock (Req) returns (Req);\n}\n"
+#define PY_STOCK(package)                                     \
+    "class StockServiceStub(object):\n"                       \
+    "    def __init__(self, channel):\n"                      \
+    "        self.GetStock = channel.unary_unary(\n"          \
+    "                '/" package ".StockService/GetStock',\n" \
+    "                )\n"
+#define PY_STOCK_CALL(argument)                                         \
+    "from gen import stock_pb2_grpc\n\n\n"                              \
+    "class Client:\n"                                                   \
+    "    def __init__(self, channel):\n"                                \
+    "        self._stub = stock_pb2_grpc.StockServiceStub(channel)\n\n" \
+    "    def show(self, call):\n"                                       \
+    "        return " argument "\n"
+#define PY_STOCK_EDGE(package) \
+    "GRPC_CALLS fdinc.shop.stock.Client.show -> __grpc__" package ".StockService/GetStock "
+    const rti_edit_t extra[] = {{"proto/v0/stock.proto", PY_STOCK_PROTO("stock.v0")},
+                                {"proto/v1/stock.proto", PY_STOCK_PROTO("stock.v1")},
+                                {"gen/stock_pb2_grpc.py", PY_STOCK("stock.v0")},
+                                {"shop/stock.py", PY_STOCK_CALL("self._stub.GetStock('a')")}};
+    const rti_edit_t caller = {"shop/stock.py", PY_STOCK_CALL("call(self._stub.GetStock, 'a')")};
+    const rti_edit_t client = {"gen/stock_pb2_grpc.py", PY_STOCK("stock.v1")};
+    rti_case_t cases[] = {{.name = "python stub, caller edit",
+                           .edits = &caller,
+                           .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                           .base_qn = "__grpc__stock.v0.StockService/GetStock",
+                           .after_qn = "__grpc__stock.v0.StockService/GetStock",
+                           .after_present = true,
+                           .base_call = PY_STOCK_EDGE("stock.v0"),
+                           .after_call = PY_STOCK_EDGE("stock.v0")},
+                          {.name = "python stub, package changed",
+                           .edits = &client,
+                           .want_route = RTI_ANY_ROUTE,
+                           .base_qn = "__grpc__stock.v0.StockService/GetStock",
+                           .after_qn = "__grpc__stock.v1.StockService/GetStock",
+                           .after_present = true,
+                           .base_call = PY_STOCK_EDGE("stock.v0"),
+                           .after_call = PY_STOCK_EDGE("stock.v1")}};
+#undef PY_STOCK_EDGE
+#undef PY_STOCK_CALL
+#undef PY_STOCK
+#undef PY_STOCK_PROTO
+    XlangEnvSave env = xlang_env_select(true);
+    int verdict = 0;
+    for (int i = 0; i < 4 && verdict == 0; i++) {
+        rti_case_t c = cases[i / 2];
+        c.extra = extra;
+        c.n_extra = 4;
+        c.n_edits = 1;
+        c.fillers = i % 2 ? 60 : 0;
+        verdict = rti_run_case(&c, NULL);
+    }
+    xlang_env_restore(&env);
+    ASSERT_EQ(verdict, 0);
     PASS();
 }
 
@@ -58045,6 +58402,10 @@ SUITE(pipeline_c) {
     RUN_TEST(grpc_routes_of_two_packages_stay_apart_issue953);
     RUN_TEST(rpc_calls_do_not_depend_on_the_worker_count_issue3510);
     RUN_TEST(python_grpc_servicer_is_no_client);
+    RUN_TEST(python_grpc_client_calls);
+    RUN_TEST(python_grpc_module_key_needs_the_path_of_the_proto);
+    RUN_TEST(incremental_routes_python_grpc_module_key);
+    RUN_TEST(incremental_routes_python_grpc_client);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
     RUN_TEST(incremental_routes_grpc_client_of_another_module_issue953);

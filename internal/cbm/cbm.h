@@ -452,11 +452,11 @@ typedef struct CBMDefTypeFacts {
 #define CBM_TYPED_ONLY_TRUE "true"
 
 /* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
- * on a .proto service that has a package and on what generated Go code declares
- * for one: the client interface and Unimplemented<X>Server. It keys the
- * service's Routes, so two services that share a name in different packages stay
- * apart. Also on a Go constant that is spelled like one ("shop.v1.Cart"), for the
- * clients that take the name as a string (CBMCall.go_kit_grpc_client). */
+ * on a .proto service that has a package and on what generated code declares for
+ * one: in Go the client interface and Unimplemented<X>Server, in Python the
+ * client class <X>Stub. It keys the service's Routes, so two services that share a name in
+ * different packages stay apart. Also on a Go constant that is spelled like one ("shop.v1.Cart"),
+ * for the clients that take the name as a string (CBMCall.go_kit_grpc_client). */
 #define CBM_PROP_GRPC_SERVICE "grpc_service"
 
 /* extra_props key, on a Go struct, of the gRPC services it serves: those whose
@@ -1049,6 +1049,11 @@ typedef enum {
      * span: the join is by enclosing function and member name. */
     CBM_RESOLVED_FIELD_REFERENCE,
 } CBMResolvedKind;
+
+/* Strategy of a row whose callee_qn is a method of a Python gRPC client,
+ * "...cart_pb2_grpc.CartServiceStub.GetCart". No node has that QN: the row
+ * becomes a GRPC_CALLS edge (cbm_pipeline_emit_grpc_stub). */
+#define CBM_LSP_GRPC_STUB "lsp_grpc_stub"
 
 // LSP-resolved invocation/reference: high-confidence type-aware resolution.
 typedef struct {

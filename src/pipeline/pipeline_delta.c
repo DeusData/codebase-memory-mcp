@@ -358,13 +358,82 @@ static int delta_exec_project(cbm_store_t *store, const char *project, const cha
 int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project) {
     return delta_exec_project(store, project,
                               "DELETE FROM edges WHERE project = ?1 AND type = 'HANDLES'"
-                              " AND instr(properties, '\"via\":\"" CBM_GRPC_VIA_NAME "\"') > 0");
+                              " AND (instr(properties, '\"via\":\"" CBM_GRPC_VIA_NAME "\"') > 0"
+                              " OR instr(properties, '\"via\":\"" CBM_GRPC_VIA_PATH "\"') > 0)");
+}
+
+bool cbm_grpc_protos_load(cbm_grpc_protos_t *protos, cbm_store_t *store, const char *project) {
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *stmt = NULL;
+    if (!db ||
+        sqlite3_prepare_v2(db,
+                           "SELECT json_extract(e.properties, '$.short'), r.qualified_name,"
+                           " rpc.file_path FROM edges e JOIN nodes r ON r.id = e.target_id"
+                           " JOIN nodes rpc ON rpc.id = e.source_id WHERE e.project = ?1"
+                           " AND e.type = 'HANDLES'"
+                           " AND instr(e.properties, '\"via\":\"proto_rpc\",\"short\":') > 0",
+                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    bool ok = true;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW && ok) {
+        const char *key = (const char *)sqlite3_column_text(stmt, 0);
+        const char *route = (const char *)sqlite3_column_text(stmt, 1);
+        const char *path = (const char *)sqlite3_column_text(stmt, 2);
+        ok = !key || !route || !path || cbm_grpc_protos_add(protos, key, route, path);
+    }
+    sqlite3_finalize(stmt);
+    return ok && rc == SQLITE_DONE;
+}
+
+/* The twin of link_grpc_module_routes. */
+static int delta_link_grpc_module_routes(cbm_store_t *store, const char *project) {
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *routes = NULL;
+    sqlite3_stmt *link = NULL;
+    cbm_grpc_protos_t protos = {0};
+    bool loaded = false;
+    bool ok = sqlite3_prepare_v2(db,
+                                 "SELECT id, qualified_name FROM nodes WHERE project = ?1"
+                                 " AND label = 'Route' AND instr(qualified_name, '_pb2_grpc.') > 0",
+                                 CBM_NOT_FOUND, &routes, NULL) == SQLITE_OK &&
+              sqlite3_prepare_v2(
+                  db,
+                  "INSERT OR IGNORE INTO edges (project, source_id, target_id, type, properties)"
+                  " SELECT ?1, e.source_id, ?2, 'HANDLES', '{\"via\":\"" CBM_GRPC_VIA_PATH "\"}'"
+                  " FROM nodes r JOIN edges e ON e.target_id = r.id AND e.type = 'HANDLES'"
+                  " WHERE r.project = ?1 AND r.qualified_name = ?3",
+                  CBM_NOT_FOUND, &link, NULL) == SQLITE_OK;
+    int rc = SQLITE_DONE;
+    if (ok) {
+        sqlite3_bind_text(routes, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+        sqlite3_bind_text(link, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    }
+    while (ok && (rc = sqlite3_step(routes)) == SQLITE_ROW) {
+        if (!loaded) {
+            loaded = ok = cbm_grpc_protos_load(&protos, store, project);
+        }
+        const char *full =
+            ok ? cbm_grpc_protos_find(&protos, (const char *)sqlite3_column_text(routes, 1)) : NULL;
+        if (full && full[0]) {
+            sqlite3_bind_int64(link, 2, sqlite3_column_int64(routes, 0));
+            sqlite3_bind_text(link, 3, full, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+            ok = sqlite3_step(link) == SQLITE_DONE;
+            sqlite3_reset(link);
+        }
+    }
+    sqlite3_finalize(routes);
+    sqlite3_finalize(link);
+    cbm_grpc_protos_free(&protos);
+    return ok && rc == SQLITE_DONE ? 0 : CBM_NOT_FOUND;
 }
 
 int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project) {
     /* The SQL twin of cbm_pipeline_link_grpc_short_routes. `one` holds the
      * short names exactly one full Route has. */
-    return delta_exec_project(
+    int rc = delta_exec_project(
         store, project,
         "WITH rpc AS MATERIALIZED (SELECT source_id, target_id,"
         " json_extract(properties, '$.short') AS short FROM edges"
@@ -377,6 +446,7 @@ int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project) {
         " SELECT ?1, rpc.source_id, r.id, 'HANDLES', '{\"via\":\"" CBM_GRPC_VIA_NAME "\"}'"
         " FROM one JOIN rpc ON rpc.short = one.short"
         " JOIN nodes r ON r.project = ?1 AND r.qualified_name = one.short");
+    return rc < 0 ? rc : delta_link_grpc_module_routes(store, project);
 }
 
 int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const char *label,
