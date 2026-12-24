@@ -2381,8 +2381,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      the class and their lines parsed clean (cbm.c, extract_defs.c,
  *      registry.c). An index built before holds the old definitions and
  *      targets for its unchanged files, so it rebuilds once on upgrade.
+ *  46: Go: a selector call on a type or package outside the project is no
+ *      longer bound to a project definition by its name alone
+ *      (cbm_pipeline_go_name_guess_foreign). An index built before keeps such
+ *      CALLS edges for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 45 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 46 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2700,6 +2704,16 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
                                                    const CBMResolvedCallArray *arr,
                                                    const CBMCall *call,
                                                    const cbm_registry_t *registry);
+/* Go: a selector call bound by name alone (unique_name, same_module) whose
+ * receiver type or package the engine rows of this call place outside the
+ * project: `c.carts.GetCart()` on another module's client is not this project's
+ * GetCart. False when the type is unknown or any row names a project package. */
+bool cbm_pipeline_go_name_guess_foreign(const cbm_pipeline_lsp_index_t *idx,
+                                        const CBMResolvedCallArray *arr, const CBMCall *call,
+                                        const char *strategy, const CBMImportArray *imports,
+                                        const char **imp_keys, int imp_count,
+                                        const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
+                                        const char *project_name);
 void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx);
 
 #if defined(CBM_COVERAGE_MARKER_TEST_API) && CBM_COVERAGE_MARKER_TEST_API
