@@ -77,6 +77,7 @@ static const double PP_SWIFT_AMBIGUOUS_CONF = 0.55;
 #include "pipeline/pass_lsp_cross.h" /* cbm_pxc_* helpers for fused cross-file LSP */
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/laravel_routing.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/site_bind.h"
 #include "lsp/rust_cargo.h"
 #include "lsp/c_lsp.h"
@@ -2748,20 +2749,16 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
     }
     snprintf(method, meth_sz, "%s", last_dot + SKIP_ONE);
 
-    /* Extract service name: everything before the last dot, stripped of prefixes/suffixes */
-    size_t prefix_len = (size_t)(last_dot - callee);
-    char raw[CBM_SZ_256];
-    if (prefix_len >= sizeof(raw)) {
-        prefix_len = sizeof(raw) - SKIP_ONE;
+    /* The service is the segment right before the method: a resolved QN carries
+     * the project and package path in front of it (#953), a callee its import
+     * alias. */
+    const char *s = last_dot;
+    while (s > callee && s[-SKIP_ONE] != '.') {
+        s--;
     }
-    memcpy(raw, callee, prefix_len);
-    raw[prefix_len] = '\0';
-
-    /* Strip common prefixes: pb.New, New, pb. */
-    const char *s = raw;
-    if (strncmp(s, "pb.New", CBM_SZ_6) == 0) {
-        s += CBM_SZ_6;
-    } else if (strncmp(s, "pb.", CBM_SZ_3) == 0 || strncmp(s, "New", CBM_SZ_3) == 0) {
+    /* Strip the Go constructor prefix, but keep a name that starts with it
+     * (NewCartServiceClient, not NewsServiceClient). */
+    if (strncmp(s, "New", CBM_SZ_3) == 0 && s[CBM_SZ_3] >= 'A' && s[CBM_SZ_3] <= 'Z') {
         s += CBM_SZ_3;
     }
 
@@ -2778,7 +2775,7 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
      * fallback turned ordinary receiver vars (`_provider.GetGroup`,
      * `_builder.AddSomeService`) into phantom `__grpc__provider/...` Routes
      * that correspond to no .proto anywhere (#294). */
-    snprintf(service, srv_sz, "%s", s);
+    snprintf(service, srv_sz, "%.*s", (int)(last_dot - s), s);
     size_t slen = strlen(service);
     static const char *const suffixes[] = {"BlockingStub", "FutureStub", "AsyncStub",
                                            "AsyncClient",  "Servicer",   "Client",
@@ -2796,9 +2793,29 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
     return stripped && service[0] && method[0];
 }
 
+/* Put the proto package in front of `service` when the client type the call
+ * resolved to (the segment before the method in `method_qn`) declares it. */
+static void grpc_qualify_service(const cbm_gbuf_t *main_gbuf, const char *method_qn, char *service,
+                                 size_t srv_sz) {
+    const char *dot = method_qn ? strrchr(method_qn, '.') : NULL;
+    char client_qn[CBM_SZ_1K];
+    if (!dot || (size_t)(dot - method_qn) >= sizeof(client_qn)) {
+        return;
+    }
+    snprintf(client_qn, sizeof(client_qn), "%.*s", (int)(dot - method_qn), method_qn);
+    char full[CBM_SZ_256];
+    if (!cbm_pipeline_grpc_service(cbm_gbuf_find_by_qn(main_gbuf, client_qn), full, sizeof(full))) {
+        return;
+    }
+    const char *last = strrchr(full, '.');
+    if (strcmp(last ? last + SKIP_ONE : full, service) == 0) {
+        snprintf(service, srv_sz, "%s", full);
+    }
+}
+
 /* Emit GRPC_CALLS edge via gRPC Route node. */
 static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, const CBMCall *call,
-                           const cbm_resolution_t *res) {
+                           const cbm_resolution_t *res, const cbm_gbuf_t *main_gbuf) {
     char service[CBM_SZ_256];
     char method[CBM_SZ_256];
     /* Try callee_name first (e.g., "pb.NewCartServiceClient.GetCart") */
@@ -2815,10 +2832,12 @@ static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
         }
     }
 
-    char route_qn[CBM_SZ_512];
-    snprintf(route_qn, sizeof(route_qn), "__grpc__%s/%s", service, method);
+    grpc_qualify_service(main_gbuf, res->qualified_name, service, sizeof(service));
 
-    char route_name[CBM_SZ_256];
+    char route_qn[CBM_ROUTE_QN_SIZE];
+    snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", service, method);
+
+    char route_name[CBM_SZ_512];
     snprintf(route_name, sizeof(route_name), "%s/%s", service, method);
 
     int64_t route_id = cbm_gbuf_upsert_node(gbuf, "Route", route_name, route_qn, "", 0, 0,
@@ -2971,7 +2990,7 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
         emit_http_async_service_edge(gbuf, source, call, res, svc, arg);
         http_edge_emitted = svc == CBM_SVC_HTTP;
     } else if (svc == CBM_SVC_GRPC) {
-        emit_grpc_edge(gbuf, source, call, res);
+        emit_grpc_edge(gbuf, source, call, res, main_gbuf);
     } else if (svc == CBM_SVC_GRAPHQL) {
         emit_graphql_edge(gbuf, source, call, res);
     } else if (svc == CBM_SVC_TRPC) {
@@ -3243,15 +3262,23 @@ static int lsp_idx_site_row_cmp(const void *lhs, const void *rhs) {
     return a->row < b->row ? -1 : (a->row > b->row ? 1 : 0);
 }
 
-/* Every row that can rank at an exact occurrence, sorted so that the rows of
+/* Rows with a span that can answer a call, and the unresolved ones, which say
+ * what the engine knew of the receiver (cbm_pipeline_go_name_guess_foreign). */
+static bool lsp_idx_has_site(const CBMResolvedCall *rc) {
+    bool unresolved = rc->kind == CBM_RESOLVED_INVOCATION && rc->caller_qn && rc->callee_qn &&
+                      rc->strategy && strcmp(rc->strategy, "lsp_unresolved") == 0;
+    return (unresolved || cbm_pipeline_invocation_row(rc)) &&
+           cbm_pipeline_source_site_present(rc->site_start_byte, rc->site_end_byte);
+}
+
+/* Every such row, sorted so that the rows of
  * one occurrence are neighbours in array order. */
 static void lsp_idx_build_site_rows(cbm_pipeline_lsp_index_t *idx,
                                     const CBMResolvedCallArray *arr) {
     int count = 0;
     for (int i = 0; i < arr->count; i++) {
         const CBMResolvedCall *rc = &arr->items[i];
-        if (cbm_pipeline_invocation_row(rc) &&
-            cbm_pipeline_source_site_present(rc->site_start_byte, rc->site_end_byte)) {
+        if (lsp_idx_has_site(rc)) {
             count++;
         }
     }
@@ -3267,8 +3294,7 @@ static void lsp_idx_build_site_rows(cbm_pipeline_lsp_index_t *idx,
     int filled = 0;
     for (int i = 0; i < arr->count; i++) {
         const CBMResolvedCall *rc = &arr->items[i];
-        if (cbm_pipeline_invocation_row(rc) &&
-            cbm_pipeline_source_site_present(rc->site_start_byte, rc->site_end_byte)) {
+        if (lsp_idx_has_site(rc)) {
             rows[filled].start = rc->site_start_byte;
             rows[filled].end = rc->site_end_byte;
             rows[filled].origin = (uint32_t)rc->source_origin;
@@ -3326,7 +3352,7 @@ static const CBMResolvedCall *lsp_idx_site_choice(const cbm_pipeline_lsp_index_t
     for (int i = first; i < first + count; i++) {
         const CBMResolvedCall *rc = &arr->items[idx->site_rows[i].row];
         int site_rank = cbm_pipeline_invocation_site_rank(rc, call);
-        if (site_rank != 2) {
+        if (site_rank != 2 || !cbm_pipeline_invocation_row(rc)) {
             continue;
         }
         bool caller_matches =
@@ -3642,6 +3668,91 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
     return cbm_pipeline_php_receiver_type_unindexed(arr, call, registry);
 }
 
+/* Splits the package off the QN an engine row gives the call: the callee without
+ * its name, and for a method without the receiver type, left in `type`. False
+ * for a row that names no package: an unknown receiver, or a type the engine
+ * kept as source text ("cache.Ref[T]", "func(a A) (*b.B"). */
+static bool go_row_package(const CBMResolvedCall *rc, char *package, size_t size,
+                           const char **type) {
+    bool unresolved = rc->strategy && strcmp(rc->strategy, "lsp_unresolved") == 0;
+    const char *how = unresolved ? rc->reason : rc->strategy;
+    bool method = how && strcmp(how, unresolved ? "method_not_found" : "lsp_type_dispatch") == 0;
+    if (!how ||
+        (!method && strcmp(how, unresolved ? "symbol_not_in_registry" : "lsp_direct") != 0) ||
+        strlen(rc->callee_qn) >= size || strpbrk(rc->callee_qn, "[](){}* ")) {
+        return false;
+    }
+    snprintf(package, size, "%s", rc->callee_qn);
+    *type = NULL;
+    for (int cut = method ? 2 : 1; cut > 0; cut--) {
+        char *dot = strrchr(package, '.');
+        if (!dot || strchr(dot, '/')) {
+            return false;
+        }
+        *dot = '\0';
+        *type = dot + SKIP_ONE;
+    }
+    return true;
+}
+
+/* Whether an import path ends in a directory of the project: without a go.mod
+ * nothing else tells that "example.com/shop/lib/store" is its lib/store. */
+static bool go_path_ends_in_project_dir(const char *path, const cbm_gbuf_t *gbuf,
+                                        const char *project_name) {
+    for (const char *slash = strchr(path, '/'); slash; slash = strchr(slash + SKIP_ONE, '/')) {
+        char buf[CBM_SZ_1K];
+        const char *qn =
+            cbm_stem_marks_folder_qn(NULL, project_name, slash + SKIP_ONE, buf, sizeof(buf));
+        if (qn && cbm_gbuf_find_by_qn(gbuf, qn)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_pipeline_go_name_guess_foreign(const cbm_pipeline_lsp_index_t *idx,
+                                        const CBMResolvedCallArray *arr, const CBMCall *call,
+                                        const char *strategy, const CBMImportArray *imports,
+                                        const char **imp_keys, int imp_count,
+                                        const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
+                                        const char *project_name) {
+    if (!idx || !arr || !call->is_method || !call->enclosing_func_qn || !strategy ||
+        (strcmp(strategy, "unique_name") != 0 && strcmp(strategy, "same_module") != 0)) {
+        return false;
+    }
+    size_t project_len = strlen(project_name);
+    bool foreign = false;
+    int first = 0;
+    int count = lsp_idx_site_range(idx, call, &first);
+    for (int i = first; i < first + count; i++) {
+        const CBMResolvedCall *rc = &arr->items[idx->site_rows[i].row];
+        char package[CBM_SZ_1K];
+        const char *type = NULL;
+        if (strcmp(rc->caller_qn, call->enclosing_func_qn) != 0 ||
+            !cbm_pipeline_invocation_leaf_matches(rc, call, 2) ||
+            !go_row_package(rc, package, sizeof(package), &type)) {
+            continue;
+        }
+        if (strncmp(package, project_name, project_len) == 0 &&
+            (package[project_len] == '.' || package[project_len] == '\0')) {
+            /* A type of this project, or one another file of it names through an
+             * import, spelled "<that file's package>.<alias>.<Type>": the alias
+             * may lead to a project package, so the type's name decides. */
+            if (cbm_gbuf_find_by_qn(gbuf, package) || cbm_registry_has_type_named(registry, type)) {
+                return false;
+            }
+        } else {
+            const char *path = cbm_go_external_import_path(package, imports, imp_keys, imp_count,
+                                                           cbm_pipeline_get_pkgmap());
+            if (!path || go_path_ends_in_project_dir(path, gbuf, project_name)) {
+                return false;
+            }
+        }
+        foreign = true;
+    }
+    return foreign;
+}
+
 /* The matcher's answer by its scan of every row, where the index may not hold
  * the answer. */
 static const CBMResolvedCall *lsp_idx_scan(const CBMResolvedCallArray *arr, const CBMCall *call,
@@ -3848,6 +3959,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                   memory_order_relaxed);
         _rc_t0 = extract_now_ns();
         const cbm_gbuf_node_t *lsp_target = NULL;
+        /* The LSP answer named the caller itself (see below). */
+        bool lsp_self_target = false;
         /* Mirrors pass_calls.c: a Java call on a JDK/library type is never
          * bound to a project method found by name. */
         bool java_external = cbm_pipeline_java_external_target(lang, lsp);
@@ -3864,6 +3977,14 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                                                    lsp->callee_qn, allow_tail)
                              : cbm_pipeline_lsp_target_node(rc->main_gbuf, rc->project_name,
                                                             lsp->callee_qn, allow_tail);
+            /* Mirror pass_calls.c (calls_emit_lsp_target): an LSP match that
+             * lands on the caller itself (e.g. a Rust wrapper delegating to a
+             * same-named function in another module, `launchd::status()`) must
+             * not block the registry/import_map fallback (#3484). */
+            if (lsp_target && lsp_target->id == source_node->id) {
+                lsp_target = NULL;
+                lsp_self_target = true;
+            }
             if (lsp_target) {
                 res.qualified_name = lsp_target->qualified_name;
                 res.strategy = lsp->strategy ? lsp->strategy : "lsp_override";
@@ -3898,7 +4019,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         /* Typed Swift calls must not scan the global name bucket first. */
         const char *candidates[CBM_SZ_256];
         int count = 0;
-        if (lang == CBM_LANG_SWIFT && !lsp_target && !call->requires_lsp_resolution) {
+        /* Not after an LSP answer that named the caller: see pass_calls.c. */
+        if (lang == CBM_LANG_SWIFT && !lsp_target && !lsp_self_target &&
+            !call->requires_lsp_resolution) {
             count = cbm_registry_swift_candidates_in_file(rc->registry, call, result, rc->main_gbuf,
                                                           module_qn, imp_vals, imp_count,
                                                           candidates, CBM_SZ_256);
@@ -4009,6 +4132,18 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         if (cbm_registry_name_guess_vetoed(rc->registry, lang, &res)) {
             res = (cbm_resolution_t){0};
         }
+        /* An LSP answer that named the caller itself stands unless the
+         * answer reached here (the name chain, the VB.NET receiver step, the
+         * hint and the veto above, which pass_calls.c's chain applies before
+         * its own check) is explained by more than the bare name; it is then
+         * dropped below as a self-call. No answer stays empty. MUST match
+         * pass_calls.c. */
+        if (lsp_self_target && res.qualified_name && res.qualified_name[0] &&
+            !cbm_registry_self_target_fallback_explained(res.strategy, call->callee_name)) {
+            res = (cbm_resolution_t){source_node->qualified_name,
+                                     lsp->strategy ? lsp->strategy : "lsp_override",
+                                     (double)lsp->confidence, 1};
+        }
         atomic_fetch_add_explicit(&rc->time_ns_rc_hint, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
 
@@ -4073,6 +4208,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                                        imp_keys, imp_vals, imp_count) ||
             cbm_go_suppress_weak_method_match(lang == CBM_LANG_GO, call->is_method, res.strategy,
                                               res.confidence) ||
+            /* MUST match pass_calls.c exactly. */
+            (lang == CBM_LANG_GO &&
+             cbm_pipeline_go_name_guess_foreign(&lsp_index, &result->resolved_calls, call,
+                                                res.strategy, &result->imports, imp_keys, imp_count,
+                                                rc->registry, rc->main_gbuf, rc->project_name)) ||
             /* Import-binding suppression (#2127) — see pass_calls.c; this gate
              * MUST stay identical to the one there. */
             (lang == CBM_LANG_PYTHON &&
@@ -4275,6 +4415,14 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 }
             }
         }
+        /* C++ bare call resolved by name alone onto an unrelated class Method
+         * (#3475). MUST match pass_calls.c exactly. */
+        if (target_node && source_node->id != target_node->id &&
+            cbm_cpp_suppress_bare_method_call(rc->main_gbuf, lang, module_qn, call->callee_name,
+                                              target_node->label, source_node->qualified_name,
+                                              target_node->qualified_name, res.strategy)) {
+            continue;
+        }
         if (target_node && source_node->id != target_node->id &&
             cbm_suppress_cross_language_suffix_match(lang, target_node->file_path, res.strategy)) {
             /* #725: same guard as pass_calls.c — do not emit a suffix_match
@@ -4447,6 +4595,14 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
         cbm_site_answer_t scoped = {.verdict = CBM_SITE_NO_ANSWER};
         if (!tgt && !semantic_reference && !property_read) {
             scoped = cbm_pipeline_site_bind_usage(&site, usage, src);
+        }
+        /* #3497: a function's path through another module's `use` item names what
+         * that item leads to, and nothing by name (rust_scope.h). MUST match
+         * pass_usages.c. */
+        if (lang == CBM_LANG_RUST && rc->pctx && !tgt && !semantic_reference &&
+            cbm_rust_scope_usage(rc->pctx->rust_scope, rc->main_gbuf, src, usage, &tgt) ==
+                CBM_RUST_USE_REFUSED) {
+            continue;
         }
         if (scoped.verdict == CBM_SITE_PROVEN) {
             tgt = scoped.target;
@@ -5117,8 +5273,14 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
          * a mixed-source-root Java↔Kotlin site remains unresolved, so JVM
          * callers run whenever either kind of site exists. */
         bool jvm_cross_lsp = (lang == CBM_LANG_JAVA || lang == CBM_LANG_KOTLIN);
-        bool rust_workspace_cross_lsp =
-            (lang == CBM_LANG_RUST && rc->rust_manifest && rc->rust_manifest->member_count > 0);
+        /* Rust: another crate's function, or one behind another file's `use`
+         * item, can be answered wrong, not only left open, by the per-file
+         * pass, so the count of its answers says nothing. Without a re-export
+         * in the project it says as much as before. */
+        bool rust_scope_cross_lsp =
+            lang == CBM_LANG_RUST &&
+            ((rc->rust_manifest && rc->rust_manifest->member_count > 0) ||
+             (rc->pctx && cbm_rust_scope_has_reexports(rc->pctx->rust_scope)));
         int call_reference_sites = pp_call_reference_site_count(result, lang);
         int semantic_sites = result->calls.count + call_reference_sites;
         int qualified_lsp_sites = pp_qualified_lsp_site_count(result, lang);
@@ -5127,7 +5289,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         bool cross_lsp_eligible =
             (rc->all_defs && rc->def_count > 0 && cbm_pxc_has_cross_lsp(lang) &&
              (((semantic_sites > 0 || pending_lsp_site) &&
-               (jvm_cross_lsp || rust_workspace_cross_lsp || pending_lsp_site ||
+               (jvm_cross_lsp || rust_scope_cross_lsp || pending_lsp_site ||
                 qualified_lsp_sites < semantic_sites)) ||
               unowned_c_member) &&
              !is_generated) ||

@@ -25,6 +25,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "cbm.h"
 #include "helpers.h" /* cbm_fqn_module */
 #include "pipeline/doc_links.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/scope_closure.h"
 #include "pipeline/site_bind.h"
 #include "store/store.h"
@@ -2018,6 +2019,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         }
         cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
 
+        cbm_rust_scope_begin(ctx, changed_files, ci, cache);
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
         rc = cbm_build_registry_from_cache(ctx, changed_files, ci, cache);
         if (rc == 0) {
@@ -2026,6 +2028,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         cbm_log_info("pass.timing", "pass", "incr_registry", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
         if (rc != 0) {
+            cbm_rust_scope_end(ctx);
             free_incremental_result_cache(cache, ci);
             return rc;
         }
@@ -2125,7 +2128,6 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                     memcpy(all_defs + closure->base_def_count, fresh_defs,
                            (size_t)fresh_count * sizeof(CBMLSPDef));
                 }
-                module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
                 /* Tier-2 shared registries are an amortization: the full
                  * pipeline pays one build over all defs to make 85k per-file
                  * resolves O(1). A floor-sized closure resolves a handful of
@@ -2145,11 +2147,14 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 } else {
                     /* A per-file registry sees one file's view; what the
                      * shared registry decides from every def (a C++ base's
-                     * one type in the project) is decided here, once, over
-                     * all of them, so the update names what a full build
-                     * names. Linear, as the module index above. */
+                     * one type in the project, and out-of-line method owners)
+                     * is decided here, once, over all of them BEFORE the
+                     * module index is built, so the filter pulls in exactly
+                     * the resolved out-of-line methods and the update names
+                     * what a full build names. */
                     cbm_pxc_prepare_subset_defs(&closure->arena, all_defs, all_def_count);
                 }
+                module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
             } else {
                 all_def_count = 0;
             }
@@ -2197,6 +2202,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
     cross_resolve_cleanup:
         cbm_pipeline_site_scope_free(ctx->site_scope);
         ctx->site_scope = NULL;
+        cbm_rust_scope_end(ctx);
         if (module_def_index) {
             cbm_pxc_free_module_def_index(module_def_index);
         }
@@ -2284,6 +2290,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         /* the definitions pass built the shared layer's scope */
         cbm_pipeline_site_scope_free(ctx->site_scope);
         ctx->site_scope = NULL;
+        cbm_rust_scope_end(ctx);
         if (owns_cache) {
             free_incremental_result_cache(cache, ci);
             ctx->result_cache = prior_cache;
@@ -3296,7 +3303,7 @@ static bool closure_vb_types_decline(const char *rel_path, const char *stored_js
     if (n < 3 || strcasecmp(rel_path + n - 3, ".vb") != 0) {
         return false;
     }
-    return cbm_lsp_surface_vb_types_changed(stored_json, fresh_json) != 0;
+    return cbm_lsp_surface_key_changed(stored_json, fresh_json, "vb") != 0;
 }
 
 static bool closure_is_swift_manifest(const char *path) {
@@ -3950,6 +3957,11 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         } else if (closure_vb_types_decline(changed_paths[i], stored_row->defs_json,
                                             fresh_row->defs_json)) {
             why = "vb_declared_type_changed";
+        } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
+                                               "grpc") != 0) {
+            /* A gRPC call's edge ends at a Route, not in the client's file, so
+             * the callers whose Route key follows it are not its dependents. */
+            why = "grpc_service_changed";
         } else {
             n_surface_changed++;
             dep_targets[dep_target_count++] = changed_paths[i];
@@ -4620,7 +4632,9 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
      * Route no caller or handler is left on. */
     if (cbm_delta_drop_unreferenced(staging, project, "Process", SH_PROCESS_EDGES) < 0 ||
         cbm_delta_drop_unreferenced(staging, project, "Image", DK_IMAGE_EDGES) < 0 ||
-        cbm_delta_drop_edgeless(staging, project, "Route") < 0) {
+        cbm_delta_unlink_grpc_short_routes(staging, project) < 0 ||
+        cbm_delta_drop_edgeless(staging, project, "Route") < 0 ||
+        cbm_delta_link_grpc_short_routes(staging, project) < 0) {
         goto out;
     }
 
@@ -5375,8 +5389,10 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
          * holds the whole graph. */
         (void)cbm_gbuf_delete_unreferenced(existing, "Process", SH_PROCESS_EDGES);
         (void)cbm_gbuf_delete_unreferenced(existing, "Image", DK_IMAGE_EDGES);
+        cbm_pipeline_unlink_grpc_short_routes(existing);
         (void)cbm_gbuf_delete_edgeless(existing, "Route");
         phase_rc = run_postpasses(&ctx, changed_files, ci, project, true);
+        cbm_pipeline_link_grpc_short_routes(existing);
     }
 
     /* Free ObjectScript tables built by pass_calls during run_extract_resolve. */

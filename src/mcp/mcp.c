@@ -543,6 +543,13 @@ typedef struct {
     const char *input_schema; /* JSON string */
 } tool_def_t;
 
+/* `project` of a read tool: a call without it uses the indexed project that
+ * holds the session's working folder (cbm_mcp_handle_tool), and the answer
+ * names it. Write tools keep `project` required. */
+#define MCP_READ_PROJECT_PROP                                                             \
+    "\"project\":{\"type\":\"string\",\"description\":\"Defaults to the indexed project " \
+    "holding the working folder.\"}"
+
 static const tool_def_t TOOLS[] = {
     {"index_repository",
      "Index a repository. full/moderate add semantics; fast omits them; cross-repo-intelligence "
@@ -582,7 +589,7 @@ static const tool_def_t TOOLS[] = {
      "Find symbols via BM25 query, regex name/qn filters, or semantic_query. Rows keep "
      "qn/file/lines and in/out over CALLS/USAGE/CALL_REFERENCE/INHERITS/IMPLEMENTS. "
      "Known name, no label: omit query, use anchored name_pattern ^Name$.",
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ","
      "\"query\":{\"type\":\"string\",\"description\":\"BM25 full-text. Without label, Variable, "
      "File, Folder, Project are excluded.\"},"
      "\"label\":{\"type\":\"string\"},"
@@ -609,8 +616,7 @@ static const tool_def_t TOOLS[] = {
      "\"maximum\":1000000},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"},"
      "\"fields\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},"
-     "\"detail\":{\"type\":\"string\",\"enum\":[\"ids\",\"default\"],\"default\":\"default\"}},"
-     "\"required\":[\"project\"]}"},
+     "\"detail\":{\"type\":\"string\",\"enum\":[\"ids\",\"default\"],\"default\":\"default\"}}}"},
 
     {"query_graph",
      "Read-only Cypher for multi-hop, aggregation, complexity, or cross-service analysis. "
@@ -619,7 +625,7 @@ static const tool_def_t TOOLS[] = {
      "graph=missed is a file tree of flagged coverage gaps; absence is not proof of completeness. "
      "Use get_graph_schema(diagnostics=full) for properties.",
      "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"Cypher "
-     "query\"},\"project\":{\"type\":\"string\"},"
+     "query\"}," MCP_READ_PROJECT_PROP ","
      "\"graph\":{\"type\":\"string\",\"enum\":[\"code\",\"missed\"],\"default\":\"code\","
      "\"description\":\"code graph (default) or missed coverage-gap file tree.\"},"
      "\"max_rows\":{\"type\":\"integer\","
@@ -634,13 +640,14 @@ static const tool_def_t TOOLS[] = {
      "\"description\":\"Sizing hint; hard ceiling is 4 UTF-8 bytes/token. Rows stay whole.\"},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\","
      "\"description\":\"tree may use local @N+suffix prefix refs; json uses direct strings.\"}},"
-     "\"required\":[\"query\",\"project\"]}"},
+     "\"required\":[\"query\"]}"},
 
     {"trace_path",
      "Trace callers/callees, data flow, or cross-service paths. Defaults exclude tests and "
      "resolver evidence. Rows keep qn/hop with explicit totals, relations, and continuations.",
-     "{\"type\":\"object\",\"properties\":{\"function_name\":{\"type\":\"string\"},\"project\":{"
-     "\"type\":\"string\"},\"direction\":{\"type\":\"string\",\"enum\":[\"inbound\",\"outbound\","
+     "{\"type\":\"object\",\"properties\":{\"function_name\":{\"type\":\"string\"}"
+     "," MCP_READ_PROJECT_PROP
+     ",\"direction\":{\"type\":\"string\",\"enum\":[\"inbound\",\"outbound\","
      "\"both\"],\"default\":\"both\"},\"depth\":{\"type\":\"integer\",\"default\":3,"
      "\"minimum\":1,\"maximum\":15},"
      "\"limit\":{\"type\":\"integer\",\"default\":100,\"minimum\":1,\"maximum\":5000,"
@@ -670,14 +677,14 @@ static const tool_def_t TOOLS[] = {
      "grouped tables.\"},"
      "\"include_evidence\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"Add resolver class and confidence.\"}},"
-     "\"required\":[\"function_name\",\"project\"]}"},
+     "\"required\":[\"function_name\"]}"},
 
     {"get_code_snippet",
      "Read a search_graph symbol. auto bounds source and outlines large containers; full "
      "restores up to 500 lines. Source/outline pages continue; coverage_note marks gaps.",
      "{\"type\":\"object\",\"properties\":{\"qualified_name\":{\"type\":\"string\",\"description\":"
-     "\"search_graph qn, or short name.\"},\"project\":{"
-     "\"type\":\"string\"},\"include_neighbors\":{"
+     "\"search_graph qn, or short name.\"}," MCP_READ_PROJECT_PROP ","
+     "\"include_neighbors\":{"
      "\"type\":\"boolean\",\"default\":false},"
      "\"source_mode\":{\"type\":\"string\",\"enum\":[\"auto\",\"full\",\"outline\"],"
      "\"default\":\"auto\",\"description\":\"auto outlines 200+ line containers; full returns "
@@ -691,12 +698,12 @@ static const tool_def_t TOOLS[] = {
      "\"maximum\":1000000,\"description\":\"auto/outline sizing hint (default 2500), hard "
      "ceiling 4 UTF-8 bytes/token. Lines stay whole; explicit full is uncapped unless set.\"},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":[\"qualified_name\",\"project\"]}"},
+     "\"required\":[\"qualified_name\"]}"},
 
     {"get_file_outline",
      "Declaration outline of one exact repository-relative file: optional exact label filter, "
      "source order, exact total/offset/limit paging; file/folder/container nodes excluded.",
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ","
      "\"file_path\":{\"type\":\"string\",\"description\":\"Exact repository-relative "
      "file path\"},\"labels\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},"
      "\"maxItems\":16,\"description\":\"Optional exact node-label filter\"},"
@@ -704,16 +711,15 @@ static const tool_def_t TOOLS[] = {
      "\"offset\":{\"type\":\"integer\",\"minimum\":0,\"default\":0},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],"
      "\"default\":\"tree\"}},\"additionalProperties\":false,"
-     "\"required\":[\"project\",\"file_path\"]}"},
+     "\"required\":[\"file_path\"]}"},
 
     {"get_graph_schema",
      "Get node-label and edge-type counts. diagnostics=full also lists queryable properties.",
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ","
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"},"
      "\"diagnostics\":{\"type\":\"string\",\"enum\":[\"none\",\"full\"],\"default\":\"none\"},"
      "\"limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":1,\"maximum\":500},"
-     "\"offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0}},\"required\":["
-     "\"project\"]}"},
+     "\"offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0}}}"},
 
     {"compare_graphs",
      "Compare two indexed snapshots: deterministic target-only additions and base-only "
@@ -732,7 +738,7 @@ static const tool_def_t TOOLS[] = {
      "indexed call arguments, parameter declarations and return types; not full dataflow or "
      "runtime traces.",
      /* The aspects enum mirrors VALID_ASPECTS (see aspect_is_valid) — update both together. */
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"path\":{\"type\":"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ",\"path\":{\"type\":"
      "\"string\",\"description\":\"Directory prefix.\"},"
      "\"aspects\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"all\","
      "\"overview\",\"structure\",\"dependencies\",\"routes\",\"languages\",\"packages\","
@@ -748,13 +754,12 @@ static const tool_def_t TOOLS[] = {
      "\"description\":\"Optional stale guard.\"},"
      "\"include_behavior_evidence\":{\"type\":\"boolean\",\"default\":false,"
      "\"description\":\"system_structure only.\"},"
-     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":[\"project\"]}"},
+     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}}}"},
 
     {"search_code",
      "Graph-ranked text search: compact symbols, full bounded source, or file paths.",
-     "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"},\"project\":{\"type\":"
-     "\"string\"},\"file_pattern\":{\"type\":\"string\",\"description\":\"Glob on file name; "
+     "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\"}," MCP_READ_PROJECT_PROP
+     ",\"file_pattern\":{\"type\":\"string\",\"description\":\"Glob on file name; "
      "with '/', on repo-relative path (** = any dirs).\"},"
      "\"path_filter\":{\"type\":\"string\",\"description\":\"Regex on repo-relative path.\"},"
      "\"mode\":{\"type\":\"string\","
@@ -780,7 +785,7 @@ static const tool_def_t TOOLS[] = {
      "\"maximum\":200},"
      "\"max_output_tokens\":{\"type\":\"integer\",\"minimum\":128,\"maximum\":1000000},"
      "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":[\"pattern\",\"project\"]}"},
+     "\"required\":[\"pattern\"]}"},
 
     {"list_projects", "List projects with stable paging. Identity is lean; stats adds graph sizes.",
      "{\"type\":\"object\",\"properties\":{"
@@ -802,21 +807,18 @@ static const tool_def_t TOOLS[] = {
      "Project readiness, counts, root, watch state, coverage gaps, and doc_links (doc-comment "
      "references: MENTIONS edges, unresolved by reason). diagnostics adds coverage rows; verbose "
      "adds Git paths. Best-effort only; verify cited paths with check_index_coverage.",
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ","
      "\"verbose\":{\"type\":\"boolean\",\"default\":false,\"description\":\"Add worktree/"
      "shadow Git paths for index-location debugging.\"},"
      "\"diagnostics\":{\"type\":\"string\",\"enum\":[\"none\",\"summary\",\"full\"],"
      "\"default\":\"none\",\"description\":\"Coverage rows: counts, five samples, or up to "
      "500.\"},"
-     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":["
-     "\"project\"]}"},
+     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}}}"},
 
     {"check_index_coverage",
      "Best-effort exact-path/scope coverage and freshness; needs paths/scopes. full diagnostics "
      "adds raw detail. Clean is not proof of completeness.",
-     "{\"type\":\"object\",\"properties\":{"
-     "\"project\":{\"type\":\"string\"},"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ","
      "\"paths\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"maxItems\":128},"
      "\"path_limit\":{\"type\":\"integer\",\"default\":20,\"minimum\":1,\"maximum\":128},"
      "\"path_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
@@ -824,12 +826,10 @@ static const tool_def_t TOOLS[] = {
      "\"scope_limit\":{\"type\":\"integer\",\"default\":20,\"minimum\":1,\"maximum\":1000},"
      "\"scope_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0},"
      "\"diagnostics\":{\"type\":\"string\",\"enum\":[\"none\",\"full\"],\"default\":\"none\"},"
-     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":[\"project\"]"
-     "}"},
+     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}}}"},
 
     {"detect_changes", "Map a Git diff to files and impact. Page with snapshot cursors.",
-     "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"scope\":{\"type\":"
+     "{\"type\":\"object\",\"properties\":{" MCP_READ_PROJECT_PROP ",\"scope\":{\"type\":"
      "\"string\",\"enum\":[\"files\",\"impact\",\"tests\"],\"default\":\"impact\"},"
      "\"direction\":{\"type\":\"string\",\"enum\":[\"inbound\",\"outbound\",\"both\"],\"default\":"
      "\"inbound\",\"description\":\"inbound=callers; outbound=dependencies; both=union.\"},"
@@ -861,9 +861,7 @@ static const tool_def_t TOOLS[] = {
      "\"maximum\":1000000,\"description\":\"Sizing hint; hard ceiling is 4 UTF-8 bytes/token.\"},"
      "\"base_branch\":{\"type\":\"string\",\"description\":\"Default: origin/HEAD, else "
      "main, else master, else the upstream.\"},\"since\":{\"type\":\"string\"},"
-     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}},"
-     "\"required\":"
-     "[\"project\"]}"},
+     "\"format\":{\"type\":\"string\",\"enum\":[\"tree\",\"json\"],\"default\":\"tree\"}}}"},
 
     {"manage_adr", "Outline an ADR by default; get reads it; update replaces it",
      "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"},\"mode\":{\"type\":"
@@ -1800,18 +1798,17 @@ static char *resolve_project_tail(char *project) {
  * "project_name" is the usual guess; "project_id" / "projectName" are accepted
  * too. NOT bare "name" — index_repository uses "name" for an explicit
  * project-name override. Caller must free() the result. */
+static char *named_project_arg(const char *args_json) {
+    static const char *const keys[] = {"project", "project_name", "project_id", "projectName"};
+    char *p = NULL;
+    for (size_t i = 0; !p && i < sizeof(keys) / sizeof(keys[0]); i++) {
+        p = cbm_mcp_get_string_arg(args_json, keys[i]);
+    }
+    return p;
+}
+
 static char *get_project_arg(const char *args_json) {
-    char *p = cbm_mcp_get_string_arg(args_json, "project");
-    if (!p) {
-        p = cbm_mcp_get_string_arg(args_json, "project_name");
-    }
-    if (!p) {
-        p = cbm_mcp_get_string_arg(args_json, "project_id");
-    }
-    if (!p) {
-        p = cbm_mcp_get_string_arg(args_json, "projectName");
-    }
-    return resolve_project_tail(normalize_project_arg(p));
+    return resolve_project_tail(normalize_project_arg(named_project_arg(args_json)));
 }
 
 int cbm_mcp_get_int_arg(const char *args_json, const char *key, int default_val) {
@@ -2361,7 +2358,7 @@ void cbm_mcp_server_set_project_scan_test_hook(cbm_mcp_server_t *srv,
 static const char *cache_dir(char *buf, size_t bufsz) {
     const char *dir = cbm_resolve_cache_dir();
     if (!dir) {
-        dir = cbm_tmpdir();
+        dir = cbm_shared_tmpdir();
     }
     snprintf(buf, bufsz, "%s", dir);
     return buf;
@@ -23391,17 +23388,19 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     bool changed_path_oom = false;
     bool changed_path_malformed = false;
 
+    /* Committed tree-to-tree diff only: worktree changes vs the index are
+     * collected immediately below via `git --no-optional-locks status`, which
+     * avoids `git diff --` calling refresh_index_quietly() and rewriting
+     * `.git/index` on stat-dirty files (#3466). */
     char diff_cmd[CBM_SZ_2K];
 #ifdef _WIN32
     snprintf(diff_cmd, sizeof(diff_cmd),
-             "git -c core.quotePath=false -C \"%s\" diff --name-only -z \"%s\" \"%s\" -- 2>NUL "
-             "&& git -c core.quotePath=false -C \"%s\" diff --name-only -z -- 2>NUL",
-             root_path, merge_base, head_oid, root_path);
+             "git -c core.quotePath=false -C \"%s\" diff --name-only -z \"%s\" \"%s\" -- 2>NUL",
+             root_path, merge_base, head_oid);
 #else
     snprintf(diff_cmd, sizeof(diff_cmd),
-             "git -c core.quotePath=false -C '%s' diff --name-only -z '%s' '%s' -- 2>/dev/null "
-             "&& git -c core.quotePath=false -C '%s' diff --name-only -z -- 2>/dev/null",
-             root_path, merge_base, head_oid, root_path);
+             "git -c core.quotePath=false -C '%s' diff --name-only -z '%s' '%s' -- 2>/dev/null",
+             root_path, merge_base, head_oid);
 #endif
     char diff_output_path[CBM_SZ_2K] = {0};
     cbm_proc_result_t diff_result = {0};
@@ -23657,13 +23656,17 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
     if (!seed_rows.failed && (want_symbols || seed_req.list)) {
         char hunk_cmd[CBM_SZ_2K];
         int hunk_len;
+        /* Disable autoRefreshIndex on the worktree hunk diff so git compares
+         * file content without rewriting `.git/index` when stat metadata is
+         * stale (#3466). */
 #ifdef _WIN32
         hunk_len =
             snprintf(hunk_cmd, sizeof(hunk_cmd),
                      "git -C \"%s\" " CBM_TEST_IMPACT_GIT_PINS
                      " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " \"%s\" \"%s\" -- 2>NUL && "
                      "git -C \"%s\" " CBM_TEST_IMPACT_GIT_PINS
-                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " -- 2>NUL",
+                     " -c diff.autoRefreshIndex=false diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS
+                     " -- 2>NUL",
                      root_path, merge_base, head_oid, root_path);
 #else
         hunk_len =
@@ -23671,7 +23674,8 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
                      "git -C '%s' " CBM_TEST_IMPACT_GIT_PINS
                      " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " '%s' '%s' -- 2>/dev/null && "
                      "git -C '%s' " CBM_TEST_IMPACT_GIT_PINS
-                     " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " -- 2>/dev/null",
+                     " -c diff.autoRefreshIndex=false diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS
+                     " -- 2>/dev/null",
                      root_path, merge_base, head_oid, root_path);
 #endif
         /* A root path long enough to truncate the command would run a cut-off
@@ -25174,6 +25178,10 @@ release_request:
 
 /* ── Tool dispatch ────────────────────────────────────────────── */
 
+static const char *mcp_canonical_tool_name(const char *tool_name) {
+    return tool_name && strcmp(tool_name, "trace_call_path") == 0 ? "trace_path" : tool_name;
+}
+
 static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const char *args_json) {
     if (!tool_name) {
         return cbm_mcp_text_result("missing tool name", true);
@@ -25209,7 +25217,7 @@ static char *dispatch_tool(cbm_mcp_server_t *srv, const char *tool_name, const c
     if (strcmp(tool_name, "delete_project") == 0) {
         return handle_delete_project(srv, args_json);
     }
-    if (strcmp(tool_name, "trace_path") == 0 || strcmp(tool_name, "trace_call_path") == 0) {
+    if (strcmp(mcp_canonical_tool_name(tool_name), "trace_path") == 0) {
         return handle_trace_call_path(srv, args_json);
     }
     if (strcmp(tool_name, "get_architecture") == 0) {
@@ -25283,13 +25291,29 @@ static void release_request_store(cbm_mcp_server_t *srv) {
     cbm_mem_collect();
 }
 
-/* Attach one failed-attempt notice to a finished tool result. A JSON payload
- * gains a `last_index_attempt_failed` field so the signal survives structured
- * parsing; text and tree payloads gain a trailing content block instead. The
- * first content item is never displaced, because hook_augment and the smoke
- * tests read it as the payload. The notice says the last rebuild failed; it
- * does not claim the published graph is stale. */
-static void mcp_result_attach_failed_attempt(char **result_io, const char *warning) {
+static bool mcp_tool_reads_project(const char *tool_name) {
+    const char *name = mcp_canonical_tool_name(tool_name);
+    const tool_annotation_def_t *def = name ? mcp_tool_annotations(name) : NULL;
+    for (int i = 0; def && def->read_only && i < TOOL_COUNT; i++) {
+        if (strcmp(TOOLS[i].name, name) == 0) {
+            yyjson_doc *schema =
+                yyjson_read(TOOLS[i].input_schema, strlen(TOOLS[i].input_schema), 0);
+            yyjson_val *properties = yyjson_obj_get(yyjson_doc_get_root(schema), "properties");
+            bool reads = yyjson_obj_get(properties, "project") != NULL;
+            yyjson_doc_free(schema);
+            return reads;
+        }
+    }
+    return false;
+}
+
+/* Attach one note to a finished tool result: a JSON payload gains the field
+ * `key` so the note survives structured parsing; text and tree payloads gain a
+ * trailing content block instead. The first content item is never displaced,
+ * because hook_augment and the smoke tests read it as the payload. An error
+ * result gets the note only when `on_errors` is set. */
+static void mcp_result_attach_note(char **result_io, const char *key, const char *note,
+                                   bool on_errors) {
     yyjson_doc *parsed = yyjson_read(*result_io, strlen(*result_io), 0);
     yyjson_mut_doc *document = parsed ? yyjson_mut_doc_new(NULL) : NULL;
     yyjson_mut_val *root =
@@ -25300,7 +25324,7 @@ static void mcp_result_attach_failed_attempt(char **result_io, const char *warni
     yyjson_mut_val *content =
         root && yyjson_mut_is_obj(root) ? yyjson_mut_obj_get(root, "content") : NULL;
     if (!content || !yyjson_mut_is_arr(content) ||
-        (failed && yyjson_mut_is_bool(failed) && yyjson_mut_get_bool(failed))) {
+        (!on_errors && failed && yyjson_mut_is_bool(failed) && yyjson_mut_get_bool(failed))) {
         yyjson_mut_doc_free(document);
         return;
     }
@@ -25316,8 +25340,7 @@ static void mcp_result_attach_failed_attempt(char **result_io, const char *warni
         yyjson_mut_doc *rewritten = yyjson_doc_mut_copy(payload_document, NULL);
         yyjson_mut_val *rewritten_root = rewritten ? yyjson_mut_doc_get_root(rewritten) : NULL;
         char *rendered =
-            rewritten_root && yyjson_mut_obj_add_strcpy(rewritten, rewritten_root,
-                                                        "last_index_attempt_failed", warning)
+            rewritten_root && yyjson_mut_obj_add_strcpy(rewritten, rewritten_root, key, note)
                 ? yyjson_mut_write(rewritten, YYJSON_WRITE_ALLOW_INVALID_UNICODE, NULL)
                 : NULL;
         yyjson_mut_doc_free(rewritten);
@@ -25326,15 +25349,14 @@ static void mcp_result_attach_failed_attempt(char **result_io, const char *warni
             attached = yyjson_mut_obj_add_strcpy(document, item, "text", rendered);
             yyjson_mut_val *structured = yyjson_mut_obj_get(root, "structuredContent");
             if (attached && structured && yyjson_mut_is_obj(structured)) {
-                attached = yyjson_mut_obj_add_strcpy(document, structured,
-                                                     "last_index_attempt_failed", warning);
+                attached = yyjson_mut_obj_add_strcpy(document, structured, key, note);
             }
             safe_free(rendered);
         }
     } else {
         yyjson_mut_val *extra = yyjson_mut_obj(document);
         attached = extra && yyjson_mut_obj_add_str(document, extra, "type", "text") &&
-                   yyjson_mut_obj_add_strcpy(document, extra, "text", warning) &&
+                   yyjson_mut_obj_add_strcpy(document, extra, "text", note) &&
                    yyjson_mut_arr_append(content, extra);
     }
     yyjson_doc_free(payload_document);
@@ -25366,6 +25388,45 @@ static bool mcp_tool_answers_from_graph(const char *tool_name) {
     return false;
 }
 
+static char *mcp_session_project(const cbm_mcp_server_t *srv, const char *tool_name,
+                                 const char *args_json) {
+    if (!srv || !srv->session_root[0] || !args_json || !mcp_tool_reads_project(tool_name)) {
+        return NULL;
+    }
+    char *named = named_project_arg(args_json);
+    if (named) {
+        safe_free(named);
+        return NULL;
+    }
+    char *project = normalize_project_arg(heap_strdup(srv->session_root));
+    char db_path[CBM_SZ_1K] = "";
+    if (project) {
+        project_db_path(project, db_path, sizeof(db_path));
+    }
+    if (!db_path[0] || !cbm_file_exists(db_path)) {
+        safe_free(project);
+        return NULL;
+    }
+    return project;
+}
+
+static char *mcp_args_with_project(const char *args_json, const char *project) {
+    yyjson_doc *doc = yyjson_read(args_json, strlen(args_json), 0);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_mut_doc *edited = yyjson_is_obj(root) ? yyjson_mut_doc_new(NULL) : NULL;
+    yyjson_mut_val *copy = edited ? yyjson_val_mut_copy(edited, root) : NULL;
+    char *out = NULL;
+    if (copy) {
+        yyjson_mut_doc_set_root(edited, copy);
+        if (yyjson_mut_obj_add_strcpy(edited, copy, "project", project)) {
+            out = yyjson_mut_write(edited, 0, NULL);
+        }
+    }
+    yyjson_mut_doc_free(edited);
+    yyjson_doc_free(doc);
+    return out;
+}
+
 /* A background rebuild that fails only reaches the logs and index_status,
  * which leaves a caller querying an older graph with no visible signal. Say so
  * on the next answer served from that graph. Every failure here is silent:
@@ -25378,7 +25439,8 @@ static void mcp_result_note_failed_attempt(const char *tool_name, const char *ar
     char *project = get_project_arg(args_json);
     char warning[CBM_SZ_1K];
     if (project && index_attempt_failure_notice(project, warning, sizeof(warning))) {
-        mcp_result_attach_failed_attempt(result_io, warning);
+        /* It says the last rebuild failed, not that the published graph is stale. */
+        mcp_result_attach_note(result_io, "last_index_attempt_failed", warning, false);
     }
     safe_free(project);
 }
@@ -25399,13 +25461,27 @@ char *cbm_mcp_handle_tool(cbm_mcp_server_t *srv, const char *tool_name, const ch
     if (srv) {
         srv->read_batch_tool = mcp_tool_reads_in_batch(tool_name);
     }
-    char *result = dispatch_tool(srv, tool_name, args_json);
+    /* A read tool called without `project` answers for the indexed project
+     * holding the working folder, and every such answer says so, errors
+     * included: an agent in the wrong folder must be able to notice. */
+    char *session_project = mcp_session_project(srv, tool_name, args_json);
+    char *session_args = session_project ? mcp_args_with_project(args_json, session_project) : NULL;
+    const char *call_args = session_args ? session_args : args_json;
+    char *result = dispatch_tool(srv, tool_name, call_args);
+    if (session_args && result) {
+        char note[CBM_SZ_512];
+        snprintf(note, sizeof(note), "project: %s (taken from the working folder)",
+                 session_project);
+        mcp_result_attach_note(&result, "project_note", note, true);
+    }
     if (srv) {
         /* An embedded store outlives the request: end its batch here. */
         srv->read_batch_tool = false;
         cbm_store_read_batch_end(srv->store);
     }
-    mcp_result_note_failed_attempt(tool_name, args_json, &result);
+    mcp_result_note_failed_attempt(tool_name, call_args, &result);
+    safe_free(session_args);
+    safe_free(session_project);
     cbm_mem_phase_mark("request.scope_end");
     if (srv) {
         cbm_mcp_server_request_scope_end(srv);

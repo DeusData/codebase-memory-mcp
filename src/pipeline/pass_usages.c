@@ -18,6 +18,7 @@
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/pass_lsp_cross.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/site_bind.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
@@ -253,6 +254,14 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
         cbm_site_answer_t scoped = {.verdict = CBM_SITE_NO_ANSWER};
         if (!tgt && !semantic_reference && !property_read) {
             scoped = cbm_pipeline_site_bind_usage(&site, usage, src);
+        }
+        /* #3497: a function's path through another module's `use` item names what
+         * that item leads to, and nothing by name (rust_scope.h). MUST match
+         * pass_parallel.c. */
+        if (lang == CBM_LANG_RUST && !tgt && !semantic_reference &&
+            cbm_rust_scope_usage(ctx->rust_scope, ctx->gbuf, src, usage, &tgt) ==
+                CBM_RUST_USE_REFUSED) {
+            continue;
         }
 
         /* A syntactically explicit reference remains useful when exact semantic

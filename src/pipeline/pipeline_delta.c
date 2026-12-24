@@ -487,6 +487,45 @@ int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char 
     return delta_delete_nodes(db, SQL, project, label, NULL, 0);
 }
 
+/* Run `sql` binding ?1 = project; 0, or CBM_NOT_FOUND. */
+static int delta_exec_project(cbm_store_t *store, const char *project, const char *sql) {
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *stmt = NULL;
+    if (!db || sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? 0 : CBM_NOT_FOUND;
+}
+
+int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project) {
+    return delta_exec_project(store, project,
+                              "DELETE FROM edges WHERE project = ?1 AND type = 'HANDLES'"
+                              " AND instr(properties, '\"via\":\"" CBM_GRPC_VIA_NAME "\"') > 0");
+}
+
+int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project) {
+    /* The SQL twin of cbm_pipeline_link_grpc_short_routes. `one` holds the
+     * short names exactly one full Route has; a short Route that is handled
+     * already is a service without a package, a second candidate. */
+    return delta_exec_project(
+        store, project,
+        "WITH rpc AS MATERIALIZED (SELECT source_id, target_id,"
+        " json_extract(properties, '$.short') AS short FROM edges"
+        " WHERE project = ?1 AND type = 'HANDLES'"
+        " AND instr(properties, '\"via\":\"proto_rpc\",\"short\":') > 0),"
+        " one AS MATERIALIZED (SELECT short FROM rpc GROUP BY short"
+        " HAVING COUNT(DISTINCT target_id) = 1)"
+        " INSERT OR IGNORE INTO edges (project, source_id, target_id, type, properties)"
+        " SELECT ?1, rpc.source_id, r.id, 'HANDLES', '{\"via\":\"" CBM_GRPC_VIA_NAME "\"}'"
+        " FROM one JOIN rpc ON rpc.short = one.short"
+        " JOIN nodes r ON r.project = ?1 AND r.qualified_name = one.short"
+        " WHERE NOT EXISTS (SELECT 1 FROM edges h WHERE h.target_id = r.id"
+        " AND h.type = 'HANDLES')");
+}
+
 int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const char *label,
                                 const char *const *edge_types) {
     sqlite3 *db = cbm_store_get_db(store);
@@ -1357,7 +1396,10 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * And a VB6 member's kind (CBM_PROP_VB6_MEMBER, #2564): the VB6 call
      * check (vb6_call_fits) reads it to refuse `Left$(s, 3)` an unchanged
      * file's `Property Get Left()`, as a full build does; only VB6 rows carry
-     * the key, so no other proxy changes. */
+     * the key, so no other proxy changes.
+     *
+     * And the proto service of a generated Go client (CBM_PROP_GRPC_SERVICE):
+     * a re-resolved call keys its Route by it (emit_grpc_edge). */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
@@ -1381,6 +1423,10 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " WHEN instr(properties, '\"extension_recv\"') > 0"
             " THEN json_object('extension', json_extract(properties, '$.extension'),"
             " 'extension_recv', json_extract(properties, '$.extension_recv'))"
+            " WHEN instr(properties, '\"" CBM_PROP_GRPC_SERVICE "\"') > 0"
+            " THEN json_object('" CBM_PROP_GRPC_SERVICE "',"
+            " json_extract(properties, '$." CBM_PROP_GRPC_SERVICE "'),"
+            " 'base_classes', json_extract(properties, '$.base_classes'))"
             " WHEN instr(properties, '\"base_classes\"') > 0"
             " THEN json_object('base_classes', json_extract(properties, '$.base_classes'))"
             " WHEN label IN ('Field','Variable','Property') AND file_path LIKE '%.vb'"

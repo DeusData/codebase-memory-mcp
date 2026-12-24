@@ -14,6 +14,7 @@
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/include_path.h"
 #include "pipeline/pass_lsp_cross.h"
+#include "pipeline/rust_scope.h"
 #include "discover/discover.h"
 #include "cbm.h"
 #include "helpers.h" /* cbm_fqn_module_source_lang */
@@ -3655,7 +3656,8 @@ static rust_pick_t rust_use_pick(const cbm_pipeline_ctx_t *ctx, const char *sour
  *
  * A submodule item is taken only when it is the one definition of the name at
  * its depth. Which of two the module re-exports is written in its `pub use`
- * lines, which this does not read: `sync::Semaphore` can be
+ * lines. For a function they were read before this is asked (rust_reexport);
+ * for any other item they are not: `sync::Semaphore` can be
  * `sync/semaphore.rs`'s while the smallest QN names a private type of that
  * name in `sync/batch_semaphore.rs`. Two candidates are no target. */
 static const cbm_gbuf_node_t *rust_use_resolve(const cbm_pipeline_ctx_t *ctx,
@@ -3779,6 +3781,19 @@ static bool direct_module_path_decides(const cbm_pipeline_ctx_t *ctx, const char
     return true;
 }
 
+/* A Rust `use` of a function through another module's `use` item: true when
+ * those items decide it, with the function in *out, or NULL when they close
+ * the path (rust_scope.h). */
+static bool rust_reexport_decides(const cbm_pipeline_ctx_t *ctx, const char *source_rel,
+                                  const CBMImport *imp, const cbm_gbuf_node_t **out) {
+    char path[PKGMAP_PATH_BUF];
+    if (!ctx->rust_scope || !rust_path_text(imp->module_path, path, sizeof(path))) {
+        return false;
+    }
+    return cbm_rust_scope_import(ctx->rust_scope, ctx->gbuf, source_rel, imp->local_name, path,
+                                 out) != CBM_RUST_USE_NONE;
+}
+
 /* Language-generic strategies retain their ordering. PHP name imports with
  * no namespace information (and global uses) restrict candidates before any
  * winner is selected, so a non-PHP collision cannot hide a later PHP hit.
@@ -3799,6 +3814,9 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
      * path's segments with dots: `a.b.mk` would reach a/b.mk). */
     const cbm_gbuf_node_t *by_path = NULL;
     if (cbm_include_path_decides(ctx, source_rel, src_lang, imp, &by_path)) {
+        return by_path;
+    }
+    if (src_lang == CBM_LANG_RUST && rust_reexport_decides(ctx, source_rel, imp, &by_path)) {
         return by_path;
     }
     const cbm_gbuf_node_t *t = NULL;

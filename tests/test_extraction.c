@@ -8231,6 +8231,87 @@ TEST(html_elements) {
     PASS();
 }
 
+/* --- SQL procedure (CREATE PROCEDURE, #3403) --- */
+TEST(sql_procedure_issue3403) {
+    CBMFileResult *r = extract("CREATE PROCEDURE load_summary(IN p_id INTEGER)\n"
+                               "LANGUAGE plpgsql\n"
+                               "AS $$\n"
+                               "BEGIN\n"
+                               "  INSERT INTO summary SELECT id FROM detail;\n"
+                               "END;\n"
+                               "$$;\n",
+                               CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "load_summary"));
+    cbm_free_result(r);
+
+    CBMFileResult *r2 = extract("CREATE PROCEDURE app.rebuild_cache()\n"
+                                "LANGUAGE sql\n"
+                                "AS $$ SELECT 1; $$;\n",
+                                CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r2);
+    ASSERT_FALSE(r2->has_error);
+    ASSERT(has_def(r2, "Function", "rebuild_cache"));
+    cbm_free_result(r2);
+    PASS();
+}
+
+/* CREATE OR REPLACE PROCEDURE is the same create_procedure node (#3403). */
+TEST(sql_procedure_or_replace_issue3403) {
+    CBMFileResult *r = extract("CREATE OR REPLACE PROCEDURE refresh_totals()\n"
+                               "LANGUAGE plpgsql\n"
+                               "AS $$\n"
+                               "BEGIN\n"
+                               "  DELETE FROM totals;\n"
+                               "END;\n"
+                               "$$;\n",
+                               CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "refresh_totals"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A call inside a procedure body is scoped to the procedure, not to the file
+ * (#3403): the call scope resolves the routine name through
+ * cbm_resolve_func_name. Both bodies are parsed as statements by the grammar:
+ * PL/pgSQL `AS $$ BEGIN ... END; $$` and T-SQL `AS BEGIN ... END`. */
+TEST(sql_procedure_call_scope_issue3403) {
+    static const struct {
+        const char *source;
+        const char *qn;
+    } cases[] = {
+        {"CREATE PROCEDURE archive_orders()\n"
+         "LANGUAGE plpgsql\n"
+         "AS $$\n"
+         "BEGIN\n"
+         "  SELECT audit_log('archive');\n"
+         "END;\n"
+         "$$;\n",
+         "t.procs.archive_orders"},
+        {"CREATE PROCEDURE purge_sessions\n"
+         "AS\n"
+         "BEGIN\n"
+         "  SELECT audit_log('purge')\n"
+         "END\n",
+         "t.procs.purge_sessions"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_SQL, "t", "procs.sql");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        const CBMCall *c = find_call_by_callee(r, "audit_log");
+        ASSERT_NOT_NULL(c);
+        ASSERT_NOT_NULL(c->enclosing_func_qn);
+        ASSERT_STR_EQ(c->enclosing_func_qn, cases[i].qn);
+        ASSERT(has_def_qn(r, cases[i].qn));
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* --- SQL function (CREATE FUNCTION) --- */
 TEST(sql_function) {
     CBMFileResult *r = extract("CREATE FUNCTION get_user_count() RETURNS INTEGER AS $$ SELECT "
@@ -9015,6 +9096,105 @@ TEST(cpp_namespace_qualified_definition_stays_a_function) {
         }
     }
     ASSERT_EQ(attributed, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3517: 1 when the `label` definition named `name` carries
+ * CBM_PROP_PARSE_UNCERTAIN, 0 when it does not, -1 when there is none. */
+static int cpp_def_parse_uncertain(const CBMFileResult *r, const char *label, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (!d->label || !d->name || strcmp(d->label, label) != 0 || strcmp(d->name, name) != 0) {
+            continue;
+        }
+        for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+            if (strcmp(kv[0], CBM_PROP_PARSE_UNCERTAIN) == 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return -1;
+}
+
+/* #3517: only the definitions whose lines overlap the raw parse error are
+ * uncertain; a class after it in the same file stays clean. */
+TEST(cpp_parse_uncertain_marks_only_the_definitions_at_a_parse_error) {
+    const char *src = "namespace lib {\n"
+                      "class Broken {\n"
+                      " public:\n"
+                      "  void h() { int x = ; }\n"
+                      "};\n"
+                      "class Fine {\n"
+                      " public:\n"
+                      "  void k() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "broken.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Broken"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "h"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Fine"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "k"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3517: the raw parse cannot read `class LIB_EXPORT Exported`, so the class
+ * overlaps a parse error and is uncertain, and so is everything inside it,
+ * nested types included; a plain class of the same file stays clean. */
+TEST(cpp_parse_uncertain_marks_an_export_macro_class_and_its_contents) {
+    const char *src = "#define LIB_EXPORT\n"
+                      "namespace lib {\n"
+                      "class LIB_EXPORT Exported {\n"
+                      " public:\n"
+                      "  void f() {}\n"
+                      "  struct Inner {\n"
+                      "    void x() {}\n"
+                      "  };\n"
+                      "};\n"
+                      "class Clean {\n"
+                      " public:\n"
+                      "  void g() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "exported.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Exported"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "f"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Inner"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "x"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Clean"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "g"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3517: a type nested in a class that the parse error marks is uncertain
+ * although its own lines are clean, and so is its method; the next class
+ * stays clean. */
+TEST(cpp_parse_uncertain_marks_a_type_nested_in_a_marked_class) {
+    const char *src = "namespace lib {\n"
+                      "class Broken {\n"
+                      " public:\n"
+                      "  void h() { int x = ; }\n"
+                      "  struct Deep {\n"
+                      "    void y() {}\n"
+                      "  };\n"
+                      "};\n"
+                      "class Fine {\n"
+                      " public:\n"
+                      "  void k() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "nested.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Broken"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Deep"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "y"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Fine"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "k"), 0);
     cbm_free_result(r);
     PASS();
 }
@@ -15986,12 +16166,200 @@ TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken) {
     PASS();
 }
 
+/* #3498: C++ class with a standalone macro between #if and #endif before a
+ * constructor loses the class in the raw parse, emitting earlier constructors
+ * and later methods as free Functions. The preprocessed rescue must adopt the
+ * Class and its Methods with exact QNs, supersede every misparsed raw copy
+ * (including multiple constructors), and leave a real same-named free function
+ * (`swap`) and its body calls intact -- both with and without an export macro. */
+TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498) {
+    const char *with_export =
+        "#define FMT_BEGIN_EXPORT\n"
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "namespace core {\n"
+        "constexpr auto is_constant_evaluated(bool v = false) noexcept -> bool { return v; }\n"
+        "}\n"
+        "FMT_BEGIN_EXPORT\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        " public:\n"
+        "  using value_type = Char;\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "  constexpr basic_string_view(const Char* s, size_t n) noexcept : data_(s), size_(n) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !core::is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(core::narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = core::length(s);\n"
+        "  }\n"
+        "  int compare(const basic_string_view& other) const { return compare_helper(); }\n"
+        "  void swap(basic_string_view& other) { member_swap_helper(); }\n"
+        "};\n"
+        "template <typename Char>\n"
+        "void swap(basic_string_view<Char>& a, basic_string_view<Char>& b) {\n"
+        "  free_swap_helper();\n"
+        "}\n";
+
+    const char *no_export =
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "namespace core {\n"
+        "constexpr auto is_constant_evaluated(bool v = false) noexcept -> bool { return v; }\n"
+        "}\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        " public:\n"
+        "  using value_type = Char;\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "  constexpr basic_string_view(const Char* s, size_t n) noexcept : data_(s), size_(n) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !core::is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(core::narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = core::length(s);\n"
+        "  }\n"
+        "  int compare(const basic_string_view& other) const { return compare_helper(); }\n"
+        "  void swap(basic_string_view& other) { member_swap_helper(); }\n"
+        "};\n"
+        "template <typename Char>\n"
+        "void swap(basic_string_view<Char>& a, basic_string_view<Char>& b) {\n"
+        "  free_swap_helper();\n"
+        "}\n";
+
+    const char *cases[2] = {with_export, no_export};
+    for (int c = 0; c < 2; c++) {
+        CBMFileResult *r = extract(cases[c], CBM_LANG_CPP, "t", "view.h");
+        ASSERT_NOT_NULL(r);
+        ASSERT_TRUE(has_def(r, "Class", "basic_string_view"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view"));
+        ASSERT_FALSE(has_def(r, "Function", "basic_string_view"));
+        ASSERT_TRUE(has_def(r, "Method", "basic_string_view"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.basic_string_view"));
+        ASSERT_TRUE(has_def(r, "Method", "compare"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.compare"));
+        ASSERT_FALSE(has_def(r, "Function", "compare"));
+        ASSERT_TRUE(has_def(r, "Method", "swap"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.swap"));
+        ASSERT_TRUE(has_def(r, "Function", "swap"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.swap"));
+
+        bool member_swap_call_ok = false;
+        bool free_swap_call_ok = false;
+        bool free_swap_moved_into_class = false;
+        for (int i = 0; i < r->calls.count; i++) {
+            const CBMCall *call = &r->calls.items[i];
+            if (!call->callee_name || !call->enclosing_func_qn) {
+                continue;
+            }
+            if (strcmp(call->callee_name, "member_swap_helper") == 0 &&
+                strcmp(call->enclosing_func_qn, "t.view.basic_string_view.swap") == 0) {
+                member_swap_call_ok = true;
+            }
+            if (strcmp(call->callee_name, "free_swap_helper") == 0) {
+                if (strcmp(call->enclosing_func_qn, "t.view.swap") == 0) {
+                    free_swap_call_ok = true;
+                } else if (strcmp(call->enclosing_func_qn, "t.view.basic_string_view.swap") == 0) {
+                    free_swap_moved_into_class = true;
+                }
+            }
+        }
+        ASSERT_TRUE(member_swap_call_ok);
+        ASSERT_TRUE(free_swap_call_ok);
+        ASSERT_FALSE(free_swap_moved_into_class);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+/* #3498: fmt's basic_string_view also has a constructor whose FMT_ENABLE_IF(...)
+ * call spans two lines, the first ending in a `//` comment. The expansion puts
+ * the whole call on one line; a comment kept from the argument there hides the
+ * rest of the call, so the preprocessed parse lost the class's later members
+ * too: the template constructor was missing and `compare` stayed a free
+ * Function. */
+TEST(cpp_class_rescued_with_comment_in_multiline_macro_call_issue3498) {
+    const char *src =
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "#define FMT_ENABLE_IF(...) enable_if_t<(__VA_ARGS__), int> = 0\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        "\n"
+        " public:\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = length(s);\n"
+        "  }\n"
+        "  template <\n"
+        "      typename S,\n"
+        "      FMT_ENABLE_IF(is_std_string_like<S>::value&&  //\n"
+        "                        std::is_same<typename S::value_type, Char>::value)>\n"
+        "  constexpr basic_string_view(const S& s) noexcept\n"
+        "      : data_(s.data()), size_(s.size()) {}\n"
+        "  FMT_CONSTEXPR auto compare(basic_string_view other) const -> int {\n"
+        "    return compare_helper(other);\n"
+        "  }\n"
+        "};\n";
+
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "view.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(has_def(r, "Class", "basic_string_view"));
+    ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view"));
+    ASSERT_TRUE(has_def(r, "Method", "compare"));
+    ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.compare"));
+    ASSERT_FALSE(has_def(r, "Function", "compare"));
+    bool template_ctor = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->label && strcmp(d->label, "Method") == 0 && d->qualified_name &&
+            strcmp(d->qualified_name, "t.view.basic_string_view.basic_string_view") == 0 &&
+            d->start_line == 28 && d->end_line == 29) {
+            template_ctor = true;
+        }
+    }
+    ASSERT_TRUE(template_ctor);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* #1989: build-system export macros (UE "<MOD>_API", CMake generate_export_header
  * "<lib>_EXPORT") are empty on the real compile line but opaque to tree-sitter,
  * so `class MOD_API Foo` misparses. The preprocessed second pass predefines the
  * conventional export-macro-shaped identifiers found in the file as empty, and
  * the recovery loop adopts the corrected type defs (superseding the raw
  * misparse artifacts). */
+
 TEST(extract_cpp_export_macro_class_recovery_issue1989) {
     CBMFileResult *r = extract("#pragma once\n"
                                "UCLASS()\n"
@@ -23326,7 +23694,76 @@ TEST(vb_test_file_names) {
     PASS();
 }
 
+/* The full proto name extraction puts on the definition `name`, "" when none. */
+static const char *grpc_service_of(const CBMFileResult *r, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        for (const char **kv = def->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+            if (strcmp(def->name, name) == 0 && strcmp(kv[0], CBM_PROP_GRPC_SERVICE) == 0) {
+                return kv[1];
+            }
+        }
+    }
+    return "";
+}
+
+TEST(grpc_proto_service_carries_its_package_issue953) {
+    CBMFileResult *r = extract("syntax = \"proto3\";\npackage cart.public.v1;\n"
+                               "message Req {}\n"
+                               "service Cart { rpc Get (Req) returns (Req); }\n",
+                               CBM_LANG_PROTOBUF, "t", "cart.proto");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "Cart"), "cart.public.v1.Cart");
+    ASSERT_STR_EQ(grpc_service_of(r, "Req"), "");
+    cbm_free_result(r);
+
+    r = extract("syntax = \"proto3\";\nmessage Req {}\n"
+                "service Cart { rpc Get (Req) returns (Req); }\n",
+                CBM_LANG_PROTOBUF, "t", "cart.proto");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "Cart"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The service a generated Go client calls is spelled in its file: in the
+ * *_FullMethodName constants, or in Invoke's argument in older output. */
+TEST(grpc_go_client_carries_its_service_issue953) {
+    CBMFileResult *r = extract("package cartpb\n\n"
+                               "const Cart_Get_FullMethodName = \"/cart.public.v1.Cart/Get\"\n\n"
+                               "type CartClient interface {\n\tGet() error\n}\n\n"
+                               "type HttpClient interface {\n\tDo() error\n}\n",
+                               CBM_LANG_GO, "t", "cart_grpc.pb.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "CartClient"), "cart.public.v1.Cart");
+    ASSERT_STR_EQ(grpc_service_of(r, "HttpClient"), "");
+    cbm_free_result(r);
+
+    /* MiniCart is another service, not Cart in a package. */
+    r = extract("package cartpb\n\n"
+                "type CartClient interface {\n\tGet() error\n}\n\n"
+                "type cartClient struct{ cc conn }\n\n"
+                "func (c *cartClient) Get() error {\n"
+                "\treturn c.cc.Invoke(\"/cart.v1.MiniCart/Get\", \"/cart.v1.Cart/Get\")\n}\n",
+                CBM_LANG_GO, "t", "cart.pb.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "CartClient"), "cart.v1.Cart");
+    cbm_free_result(r);
+
+    /* Two packages in one file: which one the client calls is not known. */
+    r = extract("package cartpb\n\n"
+                "const a = \"/cart.v1.Cart/Get\"\nconst b = \"/cart.v2.Cart/Get\"\n\n"
+                "type CartClient interface {\n\tGet() error\n}\n",
+                CBM_LANG_GO, "t", "cart.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "CartClient"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(extraction) {
+    RUN_TEST(grpc_proto_service_carries_its_package_issue953);
+    RUN_TEST(grpc_go_client_carries_its_service_issue953);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif
@@ -23760,6 +24197,9 @@ SUITE(extraction) {
 
     /* Config/Markup */
     RUN_TEST(html_elements);
+    RUN_TEST(sql_procedure_issue3403);
+    RUN_TEST(sql_procedure_or_replace_issue3403);
+    RUN_TEST(sql_procedure_call_scope_issue3403);
     RUN_TEST(sql_function);
     RUN_TEST(sql_ddl_node_labels);
     RUN_TEST(sql_view_lineage_usages);
@@ -23807,6 +24247,9 @@ SUITE(extraction) {
     RUN_TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class);
     RUN_TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function);
     RUN_TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function);
+    RUN_TEST(cpp_parse_uncertain_marks_only_the_definitions_at_a_parse_error);
+    RUN_TEST(cpp_parse_uncertain_marks_an_export_macro_class_and_its_contents);
+    RUN_TEST(cpp_parse_uncertain_marks_a_type_nested_in_a_marked_class);
     RUN_TEST(wolfram_parse);
     RUN_TEST(wolfram_import);
     RUN_TEST(wolfram_nested_def);
@@ -24003,6 +24446,8 @@ SUITE(extraction) {
     RUN_TEST(extract_c_misnested_raw_struct_replaced_by_flat_copy);
     RUN_TEST(extract_cpp_preprocessed_rescue_skips_raw_def_on_same_line);
     RUN_TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken);
+    RUN_TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498);
+    RUN_TEST(cpp_class_rescued_with_comment_in_multiline_macro_call_issue3498);
     RUN_TEST(extract_cpp_export_macro_class_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_struct_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_enum_recovery_issue1989);

@@ -6231,6 +6231,1589 @@ TEST(pipeline_env_access_configures_sequential_parallel_parity) {
     PASS();
 }
 
+typedef struct {
+    int run_rc;
+    bool store_opened;
+    bool done_calls_free;
+    bool done_calls_ns_fn;
+    bool done_multi_calls_free;
+    bool qual_calls_free;
+    bool self_calls_done;
+    bool make_calls_ctor;
+    bool inner_calls_self;
+    bool inner_calls_free;
+    bool derived_calls_base;
+    bool derived_calls_free;
+    bool free_func_calls_free;
+} CppBareMethodObservation;
+
+static bool store_has_call_edge(cbm_store_t *st, const char *proj, const char *caller_name,
+                                const char *target_name) {
+    cbm_node_t *ns = NULL;
+    int nc = 0;
+    bool found = false;
+    if (cbm_store_find_nodes_by_name(st, proj, caller_name, &ns, &nc) != CBM_STORE_OK) {
+        return false;
+    }
+    for (int i = 0; i < nc && !found; i++) {
+        cbm_edge_t *es = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_source_type(st, ns[i].id, "CALLS", &es, &ec) == CBM_STORE_OK) {
+            for (int k = 0; k < ec; k++) {
+                cbm_node_t tgt;
+                if (cbm_store_find_node_by_id(st, es[k].target_id, &tgt) == CBM_STORE_OK) {
+                    if (tgt.name && strcmp(tgt.name, target_name) == 0) {
+                        found = true;
+                    }
+                    cbm_node_free_fields(&tgt);
+                    if (found) {
+                        break;
+                    }
+                }
+            }
+            cbm_store_free_edges(es, ec);
+        }
+    }
+    cbm_store_free_nodes(ns, nc);
+    return found;
+}
+
+static CppBareMethodObservation observe_cpp_bare_methods(const char *repo_dir,
+                                                         const char *db_path) {
+    CppBareMethodObservation obs = {.run_rc = -1};
+    cbm_pipeline_t *p = cbm_pipeline_new(repo_dir, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return obs;
+    }
+    obs.run_rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    if (obs.run_rc != 0) {
+        return obs;
+    }
+    cbm_store_t *st = cbm_store_open_path(db_path);
+    if (!st) {
+        return obs;
+    }
+    obs.store_opened = true;
+    char *proj = cbm_project_name_from_path(repo_dir);
+    obs.done_calls_free = store_has_call_edge(st, proj, "Done", "free");
+    obs.done_calls_ns_fn = store_has_call_edge(st, proj, "Done", "ns_fn");
+    obs.done_multi_calls_free = store_has_call_edge(st, proj, "DoneMulti", "multi_free");
+    obs.qual_calls_free = store_has_call_edge(st, proj, "Qual", "free");
+    obs.self_calls_done = store_has_call_edge(st, proj, "Self", "Done");
+    obs.make_calls_ctor = store_has_call_edge(st, proj, "Make", "Reader");
+    obs.inner_calls_self = store_has_call_edge(st, proj, "InDone", "Self");
+    obs.inner_calls_free = store_has_call_edge(st, proj, "InDone", "free");
+    obs.derived_calls_base = store_has_call_edge(st, proj, "Run", "base_helper");
+    obs.derived_calls_free = store_has_call_edge(st, proj, "Run", "free");
+    obs.free_func_calls_free = store_has_call_edge(st, proj, "free_func", "free");
+    free(proj);
+    cbm_store_close(st);
+    return obs;
+}
+
+/* C++ bare calls resolved by name alone (unique_name / suffix_match) must not
+ * bind methods of unrelated classes (#3475), while keeping same-class,
+ * nested-class, derived-class, constructor, qualified, and namespace-as-method
+ * (#3474) calls identically in sequential and parallel modes. */
+TEST(pipeline_cpp_bare_call_unrelated_method_seq_par_parity_issue3475) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_cpp_bare_3475_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_cpp_bare_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+
+    write_temp_file(tmp, "traits.h",
+                    "struct QueueTraits {\n"
+                    "    static void free(void *p) {}\n"
+                    "    static void multi_free(void *p) {}\n"
+                    "};\n"
+                    "struct OtherTraits {\n"
+                    "    static void multi_free(void *p) {}\n"
+                    "};\n");
+    write_temp_file(tmp, "base.h",
+                    "struct Base {\n"
+                    "    void base_helper() {}\n"
+                    "};\n"
+                    "struct Mid : public Base {};\n");
+    write_temp_file(tmp, "reader.h",
+                    "#include \"base.h\"\n"
+                    "struct Reader {\n"
+                    "    Reader(int x) {}\n"
+                    "    void Done(void *p);\n"
+                    "    void DoneMulti(void *p);\n"
+                    "    void Qual(void *p);\n"
+                    "    void Self();\n"
+                    "    void Make();\n"
+                    "    struct Inner {\n"
+                    "        void InDone();\n"
+                    "    };\n"
+                    "};\n"
+                    "struct Derived : Mid {\n"
+                    "    void Run();\n"
+                    "};\n"
+                    "namespace myns {\n"
+                    "    void ns_fn();\n"
+                    "}\n");
+    write_temp_file(tmp, "reader.cpp",
+                    "#include <stdlib.h>\n"
+                    "#include \"traits.h\"\n"
+                    "#include \"reader.h\"\n"
+                    "void myns::ns_fn() {}\n"
+                    "void Reader::Done(void *p) { free(p); ns_fn(); }\n"
+                    "void Reader::DoneMulti(void *p) { multi_free(p); }\n"
+                    "void Reader::Qual(void *p) { QueueTraits::free(p); }\n"
+                    "void Reader::Self() { Done(0); }\n"
+                    "void Reader::Make() { Reader(1); }\n"
+                    "void Reader::Inner::InDone() { Self(); free(0); }\n"
+                    "void Derived::Run() { base_helper(); free(0); }\n"
+                    "void free_func(void *p) { free(p); }\n");
+    for (int i = 0; i < 56; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad_%02d.cpp", i);
+        snprintf(body, sizeof(body), "int pad_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    char seq_db[512];
+    char par_db[512];
+    snprintf(seq_db, sizeof(seq_db), "%s/seq.db", db_tmp);
+    snprintf(par_db, sizeof(par_db), "%s/par.db", db_tmp);
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    CppBareMethodObservation seq = observe_cpp_bare_methods(tmp, seq_db);
+
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    CppBareMethodObservation par = observe_cpp_bare_methods(tmp, par_db);
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+
+    CppBareMethodObservation runs[2] = {seq, par};
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(runs[i].run_rc, 0);
+        ASSERT_TRUE(runs[i].store_opened);
+        ASSERT_FALSE(runs[i].done_calls_free);
+        ASSERT_TRUE(runs[i].done_calls_ns_fn);
+        ASSERT_FALSE(runs[i].done_multi_calls_free);
+        ASSERT_TRUE(runs[i].qual_calls_free);
+        ASSERT_TRUE(runs[i].self_calls_done);
+        ASSERT_TRUE(runs[i].make_calls_ctor);
+        ASSERT_TRUE(runs[i].inner_calls_self);
+        ASSERT_FALSE(runs[i].inner_calls_free);
+        ASSERT_TRUE(runs[i].derived_calls_base);
+        /* kept: a class with bases reaches members the graph names by short
+         * name only, so its calls are not judged */
+        ASSERT_TRUE(runs[i].derived_calls_free);
+        ASSERT_FALSE(runs[i].free_func_calls_free);
+    }
+    PASS();
+}
+/* Index `repo_dir` into `db_path` on the sequential route
+ * (CBM_INDEX_SINGLE_THREAD=1) or the parallel one (CBM_WORKERS=4); the
+ * environment is restored. The pipeline's result code. */
+static int bare_call_run_route(const char *repo_dir, const char *db_path, bool parallel) {
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+    if (parallel) {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    } else {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+    int rc = -1;
+    cbm_pipeline_t *p = cbm_pipeline_new(repo_dir, db_path, CBM_MODE_FULL);
+    if (p) {
+        rc = cbm_pipeline_run(p);
+        cbm_pipeline_free(p);
+    }
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    return rc;
+}
+
+/* CALLS edges from definitions named `caller` to definitions named `target`
+ * in the index at `db_path`; -1 when the store does not open. */
+static int bare_call_edges(const char *repo_dir, const char *db_path, const char *caller,
+                           const char *target) {
+    cbm_store_t *st = cbm_store_open_path(db_path);
+    if (!st) {
+        return -1;
+    }
+    char *proj = cbm_project_name_from_path(repo_dir);
+    int found = 0;
+    cbm_node_t *nodes = NULL;
+    int node_count = 0;
+    if (cbm_store_find_nodes_by_name(st, proj, caller, &nodes, &node_count) == CBM_STORE_OK) {
+        for (int i = 0; i < node_count; i++) {
+            cbm_edge_t *edges = NULL;
+            int edge_count = 0;
+            if (cbm_store_find_edges_by_source_type(st, nodes[i].id, "CALLS", &edges,
+                                                    &edge_count) != CBM_STORE_OK) {
+                continue;
+            }
+            for (int e = 0; e < edge_count; e++) {
+                cbm_node_t t = {0};
+                if (cbm_store_find_node_by_id(st, edges[e].target_id, &t) == CBM_STORE_OK) {
+                    if (getenv("CBM_TEST_TRACE_BARE_CALLS")) {
+                        printf("  [trace] %s -> %s %s\n", nodes[i].qualified_name,
+                               t.qualified_name ? t.qualified_name : "?",
+                               edges[e].properties_json ? edges[e].properties_json : "{}");
+                    }
+                    if (t.name && strcmp(t.name, target) == 0) {
+                        found++;
+                    }
+                    cbm_node_free_fields(&t);
+                }
+            }
+            cbm_store_free_edges(edges, edge_count);
+        }
+        cbm_store_free_nodes(nodes, node_count);
+    }
+    free(proj);
+    cbm_store_close(st);
+    return found;
+}
+
+/* A bare call bound by name onto another class's method is dropped only where
+ * every fact is clean (#3475 review). Each shape on both routes: a GoogleTest
+ * body reaching its fixture; a namespace function stored as Method beside a
+ * class of the namespace's name; a class with any base (a `using` alias in
+ * the same file and in a header, a typedef, a macro, a template parameter, a
+ * name no project type carries, a known project class): all kept. CUDA
+ * follows C++. The guards (an out-of-line method in another file, a nested
+ * class, a lambda) keep as before. */
+TEST(pipeline_cpp_bare_call_shapes_seq_par_issue3475) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_bare_chain_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_bare_chain_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+    write_temp_file(tmp, "tests/db_test.cc",
+                    "class DBTest : public ::testing::Test {\n"
+                    " protected:\n"
+                    "  int PutValue(int k) { return k; }\n"
+                    "};\n\n"
+                    "TEST_F(DBTest, PutWorks) {\n"
+                    "  PutValue(1);\n"
+                    "}\n");
+    write_temp_file(tmp, "include/cfg.h", "namespace cfg {\nint load_settings();\n}\n");
+    write_temp_file(tmp, "src/cfg.cpp",
+                    "#include \"../include/cfg.h\"\n"
+                    "int cfg::load_settings() { return 1; }\n");
+    write_temp_file(tmp, "src/legacy.h",
+                    "class cfg {\n public:\n  int width() { return 0; }\n};\n");
+    write_temp_file(tmp, "src/app.cpp",
+                    "#include \"../include/cfg.h\"\n"
+                    "int start() {\n"
+                    "  using namespace cfg;\n"
+                    "  return load_settings();\n"
+                    "}\n");
+    write_temp_file(tmp, "include/owner.h",
+                    "namespace app {\n"
+                    "class Owner {\n"
+                    " public:\n"
+                    "  void refresh_owner() {}\n"
+                    "};\n"
+                    "}\n");
+    write_temp_file(tmp, "src/derived.cpp",
+                    "#include \"../include/owner.h\"\n"
+                    "#define BASE_OF(x) x\n"
+                    "using OwnerBase = app::Owner;\n"
+                    "typedef app::Owner OwnerT;\n"
+                    "class Derived : public OwnerBase {\n"
+                    " public:\n"
+                    "  void run_derived() { refresh_owner(); }\n"
+                    "};\n"
+                    "class Derived2 : public OwnerT {\n"
+                    " public:\n"
+                    "  void run_derived2() { refresh_owner(); }\n"
+                    "};\n"
+                    "class Derived3 : public BASE_OF(app::Owner) {\n"
+                    " public:\n"
+                    "  void run_derived3() { refresh_owner(); }\n"
+                    "};\n");
+    write_temp_file(tmp, "include/owner_alias.h",
+                    "#include \"owner.h\"\n"
+                    "namespace app {\n"
+                    "using OwnerAlias = Owner;\n"
+                    "}\n");
+    write_temp_file(tmp, "src/derived4.cpp",
+                    "#include \"../include/owner_alias.h\"\n"
+                    "class Derived4 : public app::OwnerAlias {\n"
+                    " public:\n"
+                    "  void run_derived4() { refresh_owner(); }\n"
+                    "};\n");
+    write_temp_file(tmp, "include/traits.h",
+                    "class QueueTraits {\n"
+                    " public:\n"
+                    "  static void release_slot(int* p) {}\n"
+                    "};\n");
+    write_temp_file(tmp, "src/kernel.cu",
+                    "#include \"../include/traits.h\"\n"
+                    "void launch_kernel(int* p) { release_slot(p); }\n");
+    write_temp_file(tmp, "include/reader.h",
+                    "class Reader {\n"
+                    " public:\n"
+                    "  void open_reader();\n"
+                    "  void close_reader() {}\n"
+                    "};\n");
+    write_temp_file(tmp, "src/reader_impl.cpp",
+                    "#include \"../include/reader.h\"\n"
+                    "void Reader::open_reader() { close_reader(); }\n");
+    write_temp_file(tmp, "src/shapes.cpp",
+                    "class Outer {\n"
+                    " public:\n"
+                    "  static void outer_helper() {}\n"
+                    "  class Inner {\n"
+                    "   public:\n"
+                    "    void inner_run() { outer_helper(); }\n"
+                    "  };\n"
+                    "};\n"
+                    "class Lam {\n"
+                    " public:\n"
+                    "  void lam_target() {}\n"
+                    "  void lam_run() {\n"
+                    "    auto f = [this]() { lam_target(); };\n"
+                    "    f();\n"
+                    "  }\n"
+                    "};\n"
+                    "class Base {\n"
+                    " public:\n"
+                    "  void base_only() {}\n"
+                    "};\n"
+                    "template <class Base>\n"
+                    "class Mixin : public Base {\n"
+                    " public:\n"
+                    "  void mixin_run() { refresh_owner(); }\n"
+                    "};\n"
+                    "class Widget : public QWidget {\n"
+                    " public:\n"
+                    "  void widget_run() { release_slot(nullptr); }\n"
+                    "};\n"
+                    "class Panel : public Outer {\n"
+                    " public:\n"
+                    "  void panel_run() { release_slot(nullptr); }\n"
+                    "};\n");
+    for (int i = 0; i < 56; i++) {
+        char rel[64];
+        char body[96];
+        snprintf(rel, sizeof(rel), "src/pad/p%02d.cpp", i);
+        snprintf(body, sizeof(body), "int pad_%02d() { return %d; }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    char seq_db[512];
+    char par_db[512];
+    snprintf(seq_db, sizeof(seq_db), "%s/seq.db", db_tmp);
+    snprintf(par_db, sizeof(par_db), "%s/par.db", db_tmp);
+    int seq_rc = bare_call_run_route(tmp, seq_db, false);
+    int par_rc = bare_call_run_route(tmp, par_db, true);
+
+    static const struct {
+        const char *caller;
+        const char *target;
+        int edges;
+    } shapes[] = {
+        {"TEST_F_DBTest_PutWorks", "PutValue", 1}, /* fixture member */
+        {"start", "load_settings", 1},             /* namespace cfg, class cfg elsewhere */
+        {"run_derived", "refresh_owner", 1},       /* base through `using` */
+        {"run_derived2", "refresh_owner", 1},      /* base through typedef */
+        {"run_derived3", "refresh_owner", 1},      /* base through a macro */
+        {"run_derived4", "refresh_owner", 1},      /* `using` in another file */
+        {"launch_kernel", "release_slot", 0},      /* CUDA, unrelated class */
+        {"open_reader", "close_reader", 1},        /* out of line, other file */
+        {"inner_run", "outer_helper", 1},          /* nested class */
+        {"lam_run", "lam_target", 1},              /* lambda in a method */
+        {"mixin_run", "refresh_owner", 1},         /* template parameter, not class Base */
+        {"widget_run", "release_slot", 1},         /* base no project type carries */
+        {"panel_run", "release_slot", 1},          /* any base keeps */
+    };
+    int got_seq[sizeof(shapes) / sizeof(shapes[0])];
+    int got_par[sizeof(shapes) / sizeof(shapes[0])];
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        got_seq[i] = bare_call_edges(tmp, seq_db, shapes[i].caller, shapes[i].target);
+        got_par[i] = bare_call_edges(tmp, par_db, shapes[i].caller, shapes[i].target);
+        if (getenv("CBM_TEST_TRACE_BARE_CALLS")) {
+            printf("  [shape] %s -> %s: seq %d par %d (want %d)\n", shapes[i].caller,
+                   shapes[i].target, got_seq[i], got_par[i], shapes[i].edges);
+        }
+    }
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+
+    ASSERT_EQ(seq_rc, 0);
+    ASSERT_EQ(par_rc, 0);
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        ASSERT_EQ(got_seq[i], shapes[i].edges);
+        ASSERT_EQ(got_par[i], shapes[i].edges);
+    }
+    PASS();
+}
+
+/* One repository of `files` (path, text pairs) plus 56 pad files, indexed on
+ * one route; the CALLS edges from nodes named `caller` to nodes named
+ * `target`, or -1. */
+static int bare_call_case_edges(const char *const (*files)[2], int file_count, bool parallel,
+                                const char *caller, const char *target) {
+    char tmp[256];
+    char db_tmp[256];
+    char db[512];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_bare_gap_XXXXXX", cbm_tmpdir());
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_bare_gap_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        return -1;
+    }
+    for (int i = 0; i < file_count; i++) {
+        write_temp_file(tmp, files[i][0], files[i][1]);
+    }
+    for (int i = 0; i < 56; i++) {
+        char rel[64];
+        char body[96];
+        snprintf(rel, sizeof(rel), "pad/p%02d.cc", i);
+        snprintf(body, sizeof(body), "int pad_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    snprintf(db, sizeof(db), "%s/index.db", db_tmp);
+    int got =
+        bare_call_run_route(tmp, db, parallel) == 0 ? bare_call_edges(tmp, db, caller, target) : -1;
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+    return got;
+}
+
+/* Shapes the first known-chain rule dropped although the call is right
+ * (#3475 review, real repositories reduced): a variadic specialization's QN
+ * (`IteratorImpl<IndexSequence<I...>>`, A), a nested class defined outside its
+ * parent (`Outer::State`, B2), calls an export-macro class charges to its
+ * Class and File nodes (C3), and a second copy of a method from a file in a
+ * macro namespace (E). All keep their edges on both routes. */
+TEST(pipeline_cpp_bare_call_unclean_facts_keep_issue3475) {
+    static const char *const a[][2] = {
+        {"gen.h", "template <class... T> struct IndexSequence {};\n"
+                  "template <class... Ts> class Gen {\n"
+                  "  template <class S> class IteratorImpl;\n"
+                  "  template <int... I> class IteratorImpl<IndexSequence<I...>> {\n"
+                  "   public:\n"
+                  "    void Advance() { ComputeCurrentValue(); }\n"
+                  "    void ComputeCurrentValue() {}\n"
+                  "  };\n"
+                  "};\n"}};
+    static const char *const b2[][2] = {
+        {"outer.h",
+         "namespace lib {\nclass Compaction;\nclass Outer {\n public:\n"
+         "  void Run(Compaction* c);\n\n private:\n  struct State;\n};\n}  // namespace lib\n"},
+        {"outer.cc",
+         "#include \"outer.h\"\n\nnamespace lib {\n\nstruct Outer::State {\n"
+         "  explicit State(Compaction* c) : c_(c) {}\n  int size() const { return 0; }\n"
+         "  Compaction* c_;\n};\n\nvoid Outer::Run(Compaction* c) {\n"
+         "  State* s = new State(c);\n  delete s;\n}\n\n}  // namespace lib\n"}};
+    static const char *const c3[][2] = {
+        {"include/lib/export.h",
+         "#ifndef LIB_EXPORT_H_\n#define LIB_EXPORT_H_\n#if !defined(LIB_EXPORT)\n"
+         "#if defined(LIB_SHARED_LIBRARY)\n#define LIB_EXPORT "
+         "__attribute__((visibility(\"default\")))\n"
+         "#else\n#define LIB_EXPORT\n#endif\n#endif\n#endif\n"},
+        {"include/lib/status.h",
+         "#include \"lib/export.h\"\n\nnamespace lib {\n\nclass LIB_EXPORT Status {\n public:\n"
+         "  static int seed() { return 1; }\n  int v_ = seed();\n"
+         "  bool ok() const { return (state_ == nullptr); }\n"
+         "  bool IsNotFound() const { return code() == kNotFound; }\n\n private:\n"
+         "  enum Code { kOk = 0, kNotFound = 1 };\n"
+         "  Code code() const { return (state_ == nullptr) ? kOk : static_cast<Code>(state_[4]); "
+         "}\n"
+         "  const char* state_;\n};\n\n}  // namespace lib\n"}};
+    static const char *const e[][2] = {
+        {"specs.h",
+         "#define LIB_CONSTEXPR constexpr\n"
+         "#define BEGIN_NS namespace lib { inline namespace v1 {\n#define END_NS } }\n\n"
+         "BEGIN_NS\nclass specs {\n public:\n"
+         "  LIB_CONSTEXPR void set_size(int n) { size_ = n; }\n"
+         "  LIB_CONSTEXPR void set_fill(char c) {\n    size_ = c;\n    set_size(1);\n  }\n"
+         "  template <typename Char>\n  LIB_CONSTEXPR void set_fill(const Char* s) {\n"
+         "    set_size(2);\n  }\n\n private:\n  int size_ = 0;\n};\nEND_NS\n"}};
+    static const struct {
+        const char *const (*files)[2];
+        int count;
+        const char *caller;
+        const char *target;
+        int edges;
+    } cases[] = {
+        {a, 1, "Advance", "ComputeCurrentValue", 1},
+        {b2, 2, "Run", "State", 1},
+        {c3, 2, "Status", "seed", 1},
+        {c3, 2, "status.h", "code", 1},
+        /* one edge: since #3514 the raw parse's Function copy of set_fill is
+         * superseded by the rescued Method, which keeps its call */
+        {e, 1, "set_fill", "set_size", 1},
+    };
+    int got[sizeof(cases) / sizeof(cases[0])][2];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int route = 0; route < 2; route++) {
+            got[i][route] = bare_call_case_edges(cases[i].files, cases[i].count, route == 1,
+                                                 cases[i].caller, cases[i].target);
+            if (getenv("CBM_TEST_TRACE_BARE_CALLS")) {
+                printf("  [gap] %s -> %s %s: %d (want %d)\n", cases[i].caller, cases[i].target,
+                       route ? "par" : "seq", got[i][route], cases[i].edges);
+            }
+        }
+    }
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ASSERT_EQ(got[i][0], cases[i].edges);
+        ASSERT_EQ(got[i][1], cases[i].edges);
+    }
+    PASS();
+}
+
+
+typedef struct {
+    int run_rc;
+    bool store_opened;
+    bool plain_calls_launchd;
+    bool alias_calls_launchd;
+    bool any_self_edge;
+} RustShadowCallObservation;
+
+static RustShadowCallObservation observe_rust_shadow_calls(const char *repo_dir,
+                                                           const char *db_path) {
+    RustShadowCallObservation obs = {.run_rc = -1};
+    cbm_pipeline_t *p = cbm_pipeline_new(repo_dir, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return obs;
+    }
+    obs.run_rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    if (obs.run_rc != 0) {
+        return obs;
+    }
+
+    cbm_store_t *st = cbm_store_open_path(db_path);
+    if (!st) {
+        return obs;
+    }
+    obs.store_opened = true;
+
+    char *proj = cbm_project_name_from_path(repo_dir);
+    cbm_node_t *nodes = NULL;
+    int node_count = 0;
+    if (cbm_store_find_nodes_by_name(st, proj, "status", &nodes, &node_count) == CBM_STORE_OK) {
+        int64_t launchd_id = 0;
+        int64_t plain_id = 0;
+        int64_t alias_id = 0;
+        for (int i = 0; i < node_count; i++) {
+            if (!nodes[i].file_path) {
+                continue;
+            }
+            if (strstr(nodes[i].file_path, "launchd.rs")) {
+                launchd_id = nodes[i].id;
+            } else if (strstr(nodes[i].file_path, "shadow_plain.rs")) {
+                plain_id = nodes[i].id;
+            } else if (strstr(nodes[i].file_path, "shadow_alias.rs")) {
+                alias_id = nodes[i].id;
+            }
+        }
+        int64_t callers[2] = {plain_id, alias_id};
+        for (int c = 0; c < 2; c++) {
+            if (callers[c] == 0) {
+                continue;
+            }
+            cbm_edge_t *edges = NULL;
+            int edge_count = 0;
+            if (cbm_store_find_edges_by_source_type(st, callers[c], "CALLS", &edges, &edge_count) ==
+                CBM_STORE_OK) {
+                for (int e = 0; e < edge_count; e++) {
+                    if (edges[e].target_id == callers[c]) {
+                        obs.any_self_edge = true;
+                    }
+                    if (launchd_id != 0 && edges[e].target_id == launchd_id) {
+                        if (c == 0) {
+                            obs.plain_calls_launchd = true;
+                        } else {
+                            obs.alias_calls_launchd = true;
+                        }
+                    }
+                }
+                cbm_store_free_edges(edges, edge_count);
+            }
+        }
+        cbm_store_free_nodes(nodes, node_count);
+    }
+
+    free(proj);
+    cbm_store_close(st);
+    return obs;
+}
+
+/* Parallel call resolution must match sequential resolution when a Rust caller
+ * shares its short name with a module-qualified callee in another module
+ * (e.g. `pub fn status()` calling `launchd::status()` or `svc::status()`).
+ * Before the fix (#3484), pass_parallel.c accepted a self-matching LSP target
+ * instead of falling through to the import-map registry fallback, then dropped
+ * the resulting self-edge. */
+TEST(pipeline_rust_shadowed_module_call_seq_par_parity_issue3484) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_rust_shadow_3484_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_rust_shadow_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+
+    write_temp_file(
+        tmp, "Cargo.toml",
+        "[package]\nname = \"shadow_repro\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod launchd;\npub mod shadow_plain;\npub mod shadow_alias;\n");
+    write_temp_file(tmp, "src/launchd.rs", "pub fn status() -> i32 {\n    42\n}\n");
+    write_temp_file(tmp, "src/shadow_plain.rs",
+                    "use crate::launchd;\n\n"
+                    "pub fn status() -> i32 {\n"
+                    "    launchd::status()\n"
+                    "}\n");
+    write_temp_file(tmp, "src/shadow_alias.rs",
+                    "use crate::launchd as svc;\n\n"
+                    "pub fn status() -> i32 {\n"
+                    "    svc::status()\n"
+                    "}\n");
+    for (int i = 0; i < 56; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "src/pad/f%02d.rs", i);
+        snprintf(body, sizeof(body), "pub fn pad_%02d() -> i32 { %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    char seq_db[512];
+    char par_db[512];
+    snprintf(seq_db, sizeof(seq_db), "%s/seq.db", db_tmp);
+    snprintf(par_db, sizeof(par_db), "%s/par.db", db_tmp);
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    RustShadowCallObservation sequential = observe_rust_shadow_calls(tmp, seq_db);
+
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    RustShadowCallObservation parallel = observe_rust_shadow_calls(tmp, par_db);
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+
+    ASSERT_EQ(sequential.run_rc, 0);
+    ASSERT_TRUE(sequential.store_opened);
+    ASSERT_TRUE(sequential.plain_calls_launchd);
+    ASSERT_TRUE(sequential.alias_calls_launchd);
+    ASSERT_FALSE(sequential.any_self_edge);
+
+    ASSERT_EQ(parallel.run_rc, 0);
+    ASSERT_TRUE(parallel.store_opened);
+    ASSERT_TRUE(parallel.plain_calls_launchd);
+    ASSERT_TRUE(parallel.alias_calls_launchd);
+    ASSERT_FALSE(parallel.any_self_edge);
+    PASS();
+}
+
+/* Index `repo_dir` into `db_path` on the sequential route
+ * (CBM_INDEX_SINGLE_THREAD=1) or on the parallel one (CBM_WORKERS=4); the
+ * environment is restored. Returns the pipeline's result code. */
+static int run_self_target_route(const char *repo_dir, const char *db_path, bool parallel) {
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+    if (parallel) {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    } else {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+    int rc = -1;
+    cbm_pipeline_t *p = cbm_pipeline_new(repo_dir, db_path, CBM_MODE_FULL);
+    if (p) {
+        rc = cbm_pipeline_run(p);
+        cbm_pipeline_free(p);
+    }
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    return rc;
+}
+
+/* CALLS edges that leave the definitions named `caller` whose QN holds the
+ * owner segment `.<owner>.`: how many such callers there are, how many edges
+ * land on a definition of another owner (no `.<owner>.` in its QN), and how
+ * many edges there are in all. */
+typedef struct {
+    bool store_opened;
+    int callers;
+    int to_other_owner;
+    int total;
+} SelfTargetCallObservation;
+
+static SelfTargetCallObservation query_self_target_calls(const char *repo_dir, const char *db_path,
+                                                         const char *caller, const char *owner) {
+    SelfTargetCallObservation obs = {0};
+    cbm_store_t *st = cbm_store_open_path(db_path);
+    if (!st) {
+        return obs;
+    }
+    obs.store_opened = true;
+    char seg[128];
+    snprintf(seg, sizeof(seg), ".%s.", owner);
+    char *proj = cbm_project_name_from_path(repo_dir);
+    cbm_node_t *nodes = NULL;
+    int node_count = 0;
+    if (cbm_store_find_nodes_by_name(st, proj, caller, &nodes, &node_count) == CBM_STORE_OK) {
+        for (int i = 0; i < node_count; i++) {
+            if (!nodes[i].qualified_name || !strstr(nodes[i].qualified_name, seg)) {
+                continue;
+            }
+            obs.callers++;
+            cbm_edge_t *edges = NULL;
+            int edge_count = 0;
+            if (cbm_store_find_edges_by_source_type(st, nodes[i].id, "CALLS", &edges,
+                                                    &edge_count) != CBM_STORE_OK) {
+                continue;
+            }
+            for (int e = 0; e < edge_count; e++) {
+                obs.total++;
+                cbm_node_t target = {0};
+                if (cbm_store_find_node_by_id(st, edges[e].target_id, &target) == CBM_STORE_OK) {
+                    if (getenv("CBM_TEST_TRACE_SELF_TARGET")) {
+                        printf("  [trace] %s -> %s %s\n", nodes[i].qualified_name,
+                               target.qualified_name ? target.qualified_name : "?",
+                               edges[e].properties_json ? edges[e].properties_json : "{}");
+                    }
+                    if (!target.qualified_name || !strstr(target.qualified_name, seg)) {
+                        obs.to_other_owner++;
+                    }
+                    cbm_node_free_fields(&target);
+                }
+            }
+            cbm_store_free_edges(edges, edge_count);
+        }
+        cbm_store_free_nodes(nodes, node_count);
+    }
+    free(proj);
+    cbm_store_close(st);
+    return obs;
+}
+
+/* Enough files for the parallel route (MIN_FILES_FOR_PARALLEL is 50). */
+static void write_self_target_padding(const char *dir, const char *fmt_path, const char *fmt_body) {
+    for (int i = 0; i < 56; i++) {
+        char rel[96];
+        char body[160];
+        snprintf(rel, sizeof(rel), fmt_path, i);
+        snprintf(body, sizeof(body), fmt_body, i, i);
+        write_temp_file(dir, rel, body);
+    }
+}
+
+/* Both routes index `tmp`; for each caller name, no call of the owner's
+ * definitions may land on another owner's, and the routes agree. */
+static int assert_self_target_both_routes(const char *tmp, const char *db_tmp,
+                                          const char *const *names, int name_count,
+                                          const char *owner) {
+    char seq_db[512];
+    char par_db[512];
+    snprintf(seq_db, sizeof(seq_db), "%s/seq.db", db_tmp);
+    snprintf(par_db, sizeof(par_db), "%s/par.db", db_tmp);
+    ASSERT_EQ(run_self_target_route(tmp, seq_db, false), 0);
+    ASSERT_EQ(run_self_target_route(tmp, par_db, true), 0);
+    for (int n = 0; n < name_count; n++) {
+        SelfTargetCallObservation sequential =
+            query_self_target_calls(tmp, seq_db, names[n], owner);
+        SelfTargetCallObservation parallel = query_self_target_calls(tmp, par_db, names[n], owner);
+        ASSERT_TRUE(sequential.store_opened);
+        ASSERT_TRUE(parallel.store_opened);
+        ASSERT_GT(sequential.callers, 0);
+        ASSERT_GT(parallel.callers, 0);
+        ASSERT_EQ(sequential.to_other_owner, 0);
+        ASSERT_EQ(parallel.to_other_owner, 0);
+        ASSERT_EQ(parallel.total, sequential.total);
+    }
+    return 0;
+}
+
+/* An LSP answer that names the caller itself is set aside so an import can
+ * still bind a same-named callee elsewhere (#3484), but such an answer is
+ * usually right. An overload calling another overload names the caller (the
+ * graph keeps overloads as one node): no edge may then go to another class's
+ * method that only shares the name, in the same header (`Before`) or in
+ * another file (`After`), on either route. */
+TEST(pipeline_self_target_overload_no_namesake_edge_seq_par) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_self_overload_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_self_overload_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+    write_temp_file(tmp, "include/matchers.h",
+                    "#pragma once\n"
+                    "class Before {\n"
+                    " public:\n"
+                    "  bool Match(int x) const { return x > 0; }\n"
+                    "  bool Match(int x, int y) const { return x > y; }\n"
+                    "};\n\n"
+                    "class Matcher {\n"
+                    " public:\n"
+                    "  bool Match(int x) const { return Match(x, 0); }\n"
+                    "  bool Match(int x, int y) const { return x == y; }\n"
+                    "};\n");
+    write_temp_file(tmp, "src/after.cpp",
+                    "class After {\n"
+                    " public:\n"
+                    "  bool Match(int x, int y) const { return x < y; }\n"
+                    "};\n");
+    write_self_target_padding(tmp, "src/pad/p%02d.cpp", "int pad_%02d() { return %d; }\n");
+    const char *names[] = {"Match"};
+    int rc = assert_self_target_both_routes(tmp, db_tmp, names, 1, "Matcher");
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+    if (rc != 0) {
+        return rc;
+    }
+    PASS();
+}
+
+/* The same rule for Rust: a trait method delegating to the type's inherent
+ * method of the same name (`self.area()`, `Self::perimeter(self)`), and a
+ * method that really recurses (`self.count(n - 1)`), next to other types that
+ * own methods with those names (`Square` in the same file, `Triangle` in
+ * another). No call of `Circle` may land on another type, on either route. */
+TEST(pipeline_rust_self_target_delegation_and_recursion_seq_par) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_self_rust_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_self_rust_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"self_target\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod circle;\npub mod shapes;\npub mod other;\npub mod wrap;\n"
+                    "pub mod writer;\npub mod rule;\n");
+    /* Two types in one file with a method of one name, one of them recursing
+     * through self; and a trait whose implementation recurses: the name
+     * fallback finds the other same-named method in the caller's own file. */
+    write_temp_file(tmp, "src/writer.rs",
+                    "pub struct IndexWriter;\n\n"
+                    "impl IndexWriter {\n"
+                    "    pub fn push_document(&mut self, d: u32) {\n"
+                    "        let _ = d;\n"
+                    "    }\n"
+                    "}\n\n"
+                    "pub struct UpdateFile {\n"
+                    "    started: bool,\n"
+                    "}\n\n"
+                    "impl UpdateFile {\n"
+                    "    pub fn push_document(&mut self, d: u32) {\n"
+                    "        if !self.started {\n"
+                    "            self.started = true;\n"
+                    "            self.push_document(d);\n"
+                    "        }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/rule.rs",
+                    "pub trait RankingRule {\n"
+                    "    fn next_bucket(&mut self, n: u32) -> u32;\n"
+                    "}\n\n"
+                    "pub struct VectorSort {\n"
+                    "    left: u32,\n"
+                    "}\n\n"
+                    "impl RankingRule for VectorSort {\n"
+                    "    fn next_bucket(&mut self, n: u32) -> u32 {\n"
+                    "        if self.left == 0 {\n"
+                    "            return n;\n"
+                    "        }\n"
+                    "        self.left -= 1;\n"
+                    "        self.next_bucket(n)\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/wrap.rs",
+                    "use std::fmt;\n\n"
+                    "pub struct Wrapper(pub u32);\n\n"
+                    "impl fmt::Display for Wrapper {\n"
+                    "    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {\n"
+                    "        self.0.fmt(f)\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/report.rs",
+                    "pub struct Report;\n\n"
+                    "impl Report {\n"
+                    "    pub fn fmt(&self, s: &str) -> String {\n"
+                    "        s.to_string()\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/circle.rs",
+                    "pub struct Circle;\n\n"
+                    "impl Circle {\n"
+                    "    pub fn area(&self) -> f64 {\n"
+                    "        1.0\n"
+                    "    }\n\n"
+                    "    pub fn perimeter(&self) -> f64 {\n"
+                    "        2.0\n"
+                    "    }\n\n"
+                    "    pub fn count(&self, n: u32) -> u32 {\n"
+                    "        if n == 0 { 0 } else { self.count(n - 1) }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/shapes.rs",
+                    "use crate::circle::Circle;\n\n"
+                    "pub struct Square;\n\n"
+                    "impl Square {\n"
+                    "    pub fn area(&self) -> f64 {\n"
+                    "        4.0\n"
+                    "    }\n\n"
+                    "    pub fn perimeter(&self) -> f64 {\n"
+                    "        8.0\n"
+                    "    }\n\n"
+                    "    pub fn count(&self, n: u32) -> u32 {\n"
+                    "        n\n"
+                    "    }\n"
+                    "}\n\n"
+                    "pub trait Shape {\n"
+                    "    fn area(&self) -> f64;\n"
+                    "    fn perimeter(&self) -> f64;\n"
+                    "}\n\n"
+                    "impl Shape for Circle {\n"
+                    "    fn area(&self) -> f64 {\n"
+                    "        self.area()\n"
+                    "    }\n\n"
+                    "    fn perimeter(&self) -> f64 {\n"
+                    "        Self::perimeter(self)\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/other.rs",
+                    "pub struct Triangle;\n\n"
+                    "impl Triangle {\n"
+                    "    pub fn area(&self) -> f64 {\n"
+                    "        3.0\n"
+                    "    }\n\n"
+                    "    pub fn perimeter(&self) -> f64 {\n"
+                    "        6.0\n"
+                    "    }\n\n"
+                    "    pub fn count(&self, n: u32) -> u32 {\n"
+                    "        n + 1\n"
+                    "    }\n"
+                    "}\n");
+    write_self_target_padding(tmp, "src/pad/f%02d.rs", "pub fn pad_%02d() -> i32 { %d }\n");
+    const char *names[] = {"area", "perimeter", "count"};
+    int rc = assert_self_target_both_routes(tmp, db_tmp, names, 3, "Circle");
+    if (rc == 0) {
+        const char *wrap_names[] = {"fmt"};
+        rc = assert_self_target_both_routes(tmp, db_tmp, wrap_names, 1, "Wrapper");
+    }
+    if (rc == 0) {
+        const char *writer_names[] = {"push_document"};
+        rc = assert_self_target_both_routes(tmp, db_tmp, writer_names, 1, "UpdateFile");
+    }
+    if (rc == 0) {
+        const char *rule_names[] = {"next_bucket"};
+        rc = assert_self_target_both_routes(tmp, db_tmp, rule_names, 1, "VectorSort");
+    }
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+    if (rc != 0) {
+        return rc;
+    }
+    PASS();
+}
+
+typedef struct {
+    int run_rc;
+    bool store_opened;
+    bool run_calls_parser;
+    bool run_calls_lexer;
+    bool field_calls_parser;
+    bool derived_calls_parser;
+    bool self_calls_parser;
+} CppOutOfLineObservation;
+
+static bool store_caller_hits_qn_substr(cbm_store_t *st, const char *proj, const char *caller_name,
+                                        const char *target_substr) {
+    cbm_node_t *ns = NULL;
+    int nc = 0;
+    bool found = false;
+    if (cbm_store_find_nodes_by_name(st, proj, caller_name, &ns, &nc) != CBM_STORE_OK) {
+        return false;
+    }
+    for (int i = 0; i < nc && !found; i++) {
+        cbm_edge_t *es = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_source_type(st, ns[i].id, "CALLS", &es, &ec) == CBM_STORE_OK) {
+            for (int k = 0; k < ec; k++) {
+                cbm_node_t tgt;
+                if (cbm_store_find_node_by_id(st, es[k].target_id, &tgt) == CBM_STORE_OK) {
+                    if (tgt.qualified_name && strstr(tgt.qualified_name, target_substr) != NULL) {
+                        found = true;
+                    }
+                    cbm_node_free_fields(&tgt);
+                    if (found) {
+                        break;
+                    }
+                }
+            }
+            cbm_store_free_edges(es, ec);
+        }
+    }
+    cbm_store_free_nodes(ns, nc);
+    return found;
+}
+
+static CppOutOfLineObservation observe_cpp_out_of_line(const char *repo_dir, const char *db_path) {
+    CppOutOfLineObservation obs = {.run_rc = -1};
+    cbm_pipeline_t *p = cbm_pipeline_new(repo_dir, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return obs;
+    }
+    obs.run_rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    if (obs.run_rc != 0) {
+        return obs;
+    }
+    cbm_store_t *st = cbm_store_open_path(db_path);
+    if (!st) {
+        return obs;
+    }
+    obs.store_opened = true;
+    char *proj = cbm_project_name_from_path(repo_dir);
+    obs.run_calls_parser = store_caller_hits_qn_substr(st, proj, "Run", "db.Parser.ParseQuery");
+    obs.run_calls_lexer = store_caller_hits_qn_substr(st, proj, "Run", "db.Lexer.ParseQuery");
+    obs.field_calls_parser =
+        store_caller_hits_qn_substr(st, proj, "RunField", "db.Parser.ParseQuery");
+    obs.derived_calls_parser =
+        store_caller_hits_qn_substr(st, proj, "RunDerived", "db.Parser.ParseQuery");
+    obs.self_calls_parser =
+        store_caller_hits_qn_substr(st, proj, "RunSelf", "db.Parser.ParseQuery");
+    free(proj);
+    cbm_store_close(st);
+    return obs;
+}
+
+/* When a C++ class is declared in include/ and its methods are defined
+ * out-of-line in src/ (a different module), cbm_pxc_filter_defs_for_file must
+ * pull in the class's out-of-line methods and C++ cross-LSP must bind them to
+ * the declaring header's class QN (#3476). */
+TEST(pipeline_cpp_out_of_line_method_outside_header_folder_filter_issue3476) {
+    CBMLSPDef defs[4];
+    memset(defs, 0, sizeof(defs));
+    defs[0].lang = CBM_LANG_CPP;
+    defs[0].label = "Class";
+    defs[0].short_name = "Parser";
+    defs[0].qualified_name = "proj.include.db.parser.db.Parser";
+    defs[0].def_module_qn = "proj.include.db.parser";
+
+    defs[1].lang = CBM_LANG_CPP;
+    defs[1].label = "Class";
+    defs[1].short_name = "Lexer";
+    defs[1].qualified_name = "proj.include.db.parser.db.Lexer";
+    defs[1].def_module_qn = "proj.include.db.parser";
+
+    defs[2].lang = CBM_LANG_CPP;
+    defs[2].label = "Method";
+    defs[2].short_name = "ParseQuery";
+    defs[2].qualified_name = "proj.parser.parser.db.Parser.ParseQuery";
+    defs[2].receiver_type = "proj.parser.parser.db.Parser";
+    defs[2].def_module_qn = "proj.parser.parser";
+
+    defs[3].lang = CBM_LANG_CPP;
+    defs[3].label = "Method";
+    defs[3].short_name = "ParseQuery";
+    defs[3].qualified_name = "proj.parser.parser.db.Lexer.ParseQuery";
+    defs[3].receiver_type = "proj.parser.parser.db.Lexer";
+    defs[3].def_module_qn = "proj.parser.parser";
+
+    CBMArena prep_arena;
+    cbm_arena_init(&prep_arena);
+    cbm_pxc_prepare_subset_defs(&prep_arena, defs, 4);
+    ASSERT_STR_EQ(defs[2].cpp_decl_owner_qn, "proj.include.db.parser.db.Parser");
+    ASSERT_STR_EQ(defs[3].cpp_decl_owner_qn, "proj.include.db.parser.db.Lexer");
+
+    CBMModuleDefIndex *idx = cbm_pxc_build_module_def_index(defs, 4);
+    ASSERT_NOT_NULL(idx);
+    const char *imps[] = {"proj.include.db.parser"};
+    int out_count = 0;
+    bool ok = false;
+    CBMLSPDef *filtered = cbm_pxc_filter_defs_for_file(
+        idx, defs, CBM_LANG_CPP, NULL, "proj.main.verify", imps, 1, &out_count, &ok);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(out_count, 4);
+
+    const char *verify_src = "#include \"../include/db/parser.hpp\"\n"
+                             "namespace db {\n"
+                             "void Run() {\n"
+                             "    Parser parser(1, 2);\n"
+                             "    parser.ParseQuery();\n"
+                             "}\n"
+                             "}\n";
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    const char *inc_p[] = {"../include/db/parser.hpp"};
+    const char *inc_m[] = {"proj.include.db.parser"};
+    ASSERT_TRUE(cbm_run_c_lsp_cross(&arena, verify_src, (int)strlen(verify_src), "proj.main.verify",
+                                    true, filtered, out_count, inc_p, inc_m, 1, NULL, &out));
+    bool hit_parser = false;
+    bool hit_lexer = false;
+    for (int i = 0; i < out.count; i++) {
+        if (out.items[i].callee_qn &&
+            strcmp(out.items[i].callee_qn, "proj.parser.parser.db.Parser.ParseQuery") == 0) {
+            hit_parser = true;
+        }
+        if (out.items[i].callee_qn &&
+            strcmp(out.items[i].callee_qn, "proj.parser.parser.db.Lexer.ParseQuery") == 0) {
+            hit_lexer = true;
+        }
+    }
+    cbm_arena_destroy(&arena);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, filtered);
+    cbm_pxc_free_module_def_index(idx);
+    cbm_arena_destroy(&prep_arena);
+
+    ASSERT_TRUE(hit_parser);
+    ASSERT_FALSE(hit_lexer);
+
+    /* Guardrails (#3476 review):
+     *  - two defining modules for the same class/method get no alias;
+     *  - a namespace name (`util::Log`) is not aliased onto `class util`;
+     *  - an inline header overload (`Box::size`) is not shadowed by an
+     *    out-of-line overload alias. */
+    CBMLSPDef guard_defs[9];
+    memset(guard_defs, 0, sizeof(guard_defs));
+    guard_defs[0] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Class",
+                                .short_name = "Socket",
+                                .qualified_name = "p.inc.net.socket.net.Socket",
+                                .def_module_qn = "p.inc.net.socket"};
+    guard_defs[1] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Method",
+                                .short_name = "Open",
+                                .qualified_name = "p.src.posix.socket_posix.net.Socket.Open",
+                                .receiver_type = "p.src.posix.socket_posix.net.Socket",
+                                .def_module_qn = "p.src.posix.socket_posix"};
+    guard_defs[2] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Method",
+                                .short_name = "Open",
+                                .qualified_name = "p.src.win.socket_win.net.Socket.Open",
+                                .receiver_type = "p.src.win.socket_win.net.Socket",
+                                .def_module_qn = "p.src.win.socket_win"};
+    guard_defs[3] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Function",
+                                .short_name = "Helper",
+                                .qualified_name = "p.ns.util.Helper",
+                                .def_module_qn = "p.ns"};
+    guard_defs[4] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Class",
+                                .short_name = "util",
+                                .qualified_name = "p.other.util",
+                                .def_module_qn = "p.other"};
+    guard_defs[5] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Method",
+                                .short_name = "Log",
+                                .qualified_name = "p.log.util.Log",
+                                .receiver_type = "p.log.util",
+                                .def_module_qn = "p.log"};
+    guard_defs[6] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Class",
+                                .short_name = "Box",
+                                .qualified_name = "p.inc.box.Box",
+                                .def_module_qn = "p.inc.box"};
+    guard_defs[7] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Method",
+                                .short_name = "size",
+                                .qualified_name = "p.inc.box.Box.size",
+                                .receiver_type = "p.inc.box.Box",
+                                .def_module_qn = "p.inc.box"};
+    guard_defs[8] = (CBMLSPDef){.lang = CBM_LANG_CPP,
+                                .label = "Method",
+                                .short_name = "size",
+                                .qualified_name = "p.src.box.Box.size",
+                                .receiver_type = "p.src.box.Box",
+                                .def_module_qn = "p.src.box"};
+
+    cbm_c_resolve_out_of_line_methods(guard_defs, 9);
+    ASSERT_NULL(guard_defs[1].cpp_decl_owner_qn);
+    ASSERT_NULL(guard_defs[2].cpp_decl_owner_qn);
+    ASSERT_NULL(guard_defs[5].cpp_decl_owner_qn);
+    ASSERT_STR_EQ(guard_defs[8].cpp_decl_owner_qn, "p.inc.box.Box");
+
+    CBMArena reg_arena;
+    cbm_arena_init(&reg_arena);
+    CBMTypeRegistry *reg = cbm_c_build_cross_registry(&reg_arena, guard_defs, 9);
+    ASSERT_NOT_NULL(reg);
+    const CBMRegisteredFunc *sz = cbm_registry_lookup_method(reg, "p.inc.box.Box", "size");
+    ASSERT_NOT_NULL(sz);
+    ASSERT_STR_EQ(sz->qualified_name, "p.inc.box.Box.size");
+    cbm_arena_destroy(&reg_arena);
+    PASS();
+}
+
+/* Same-named classes in two folders and single-file incremental caller updates
+ * must agree with a full index (#3476 review):
+ *  - `tools/a/main.cpp` and `tools/b/main.cpp` each define `Config::Load()`;
+ *    editing `tools/a/main.cpp` (per-file incremental route) must keep
+ *    `c.Load()` bound to `tools/a`, never `tools/b`.
+ *  - Editing only `main/verify.cpp` (per-file incremental route) must keep
+ *    `parser.ParseQuery()` bound to `Parser::ParseQuery`, never `Lexer`. */
+TEST(pipeline_cpp_out_of_line_incremental_and_same_named_class_parity_issue3476) {
+    char tmp_a[256];
+    char tmp_b[256];
+    char db_tmp[256];
+    snprintf(tmp_a, sizeof(tmp_a), "%s/cbm_cpp_3476_tools_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp_a)) {
+        FAIL("tmpdir a");
+    }
+    snprintf(tmp_b, sizeof(tmp_b), "%s/cbm_cpp_3476_incr_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp_b)) {
+        th_rmtree(tmp_a);
+        FAIL("tmpdir b");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_cpp_3476_idb_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp_a);
+        th_rmtree(tmp_b);
+        FAIL("db tmpdir");
+    }
+
+    write_temp_file(tmp_a, "tools/a/main.cpp",
+                    "class Config { public: int Load() { return 1; } };\n"
+                    "int main() { Config c; return c.Load(); }\n");
+    write_temp_file(tmp_a, "tools/b/main.cpp",
+                    "class Config { public: int Load() { return 2; } };\n"
+                    "int main() { Config c; return c.Load(); }\n");
+    char db_a[512];
+    snprintf(db_a, sizeof(db_a), "%s/tools.db", db_tmp);
+    char tool_a_path[512];
+    snprintf(tool_a_path, sizeof(tool_a_path), "%s/tools/a/main.cpp", tmp_a);
+
+    bool a_full_hits_a = false;
+    bool a_full_hits_b = false;
+    bool a_incr_hits_a = false;
+    bool a_incr_hits_b = false;
+    int a_route = -1;
+
+    for (int run = 0; run < 2; run++) {
+        if (run == 1) {
+            ASSERT_EQ(th_append_file(tool_a_path, "// edit\n"), 0);
+        }
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp_a, db_a, CBM_MODE_FULL);
+        ASSERT_NOT_NULL(p);
+        ASSERT_EQ(cbm_pipeline_run(p), 0);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+        if (run == 1) {
+            a_route = (int)cbm_pipeline_incremental_test_last_route();
+        }
+#endif
+        cbm_pipeline_free(p);
+        cbm_store_t *st = cbm_store_open_path(db_a);
+        ASSERT_NOT_NULL(st);
+        char *proj = cbm_project_name_from_path(tmp_a);
+        cbm_node_t *ns = NULL;
+        int nc = 0;
+        if (cbm_store_find_nodes_by_name(st, proj, "main", &ns, &nc) == CBM_STORE_OK) {
+            for (int i = 0; i < nc; i++) {
+                if (!ns[i].file_path || !strstr(ns[i].file_path, "tools/a/main.cpp")) {
+                    continue;
+                }
+                cbm_edge_t *es = NULL;
+                int ec = 0;
+                if (cbm_store_find_edges_by_source_type(st, ns[i].id, "CALLS", &es, &ec) ==
+                    CBM_STORE_OK) {
+                    for (int k = 0; k < ec; k++) {
+                        cbm_node_t tgt;
+                        if (cbm_store_find_node_by_id(st, es[k].target_id, &tgt) == CBM_STORE_OK) {
+                            if (tgt.qualified_name) {
+                                if (strstr(tgt.qualified_name, "tools.a.main.Config.Load")) {
+                                    if (run == 0) {
+                                        a_full_hits_a = true;
+                                    } else {
+                                        a_incr_hits_a = true;
+                                    }
+                                }
+                                if (strstr(tgt.qualified_name, "tools.b.main.Config.Load")) {
+                                    if (run == 0) {
+                                        a_full_hits_b = true;
+                                    } else {
+                                        a_incr_hits_b = true;
+                                    }
+                                }
+                            }
+                            cbm_node_free_fields(&tgt);
+                        }
+                    }
+                    cbm_store_free_edges(es, ec);
+                }
+            }
+            cbm_store_free_nodes(ns, nc);
+        }
+        free(proj);
+        cbm_store_close(st);
+    }
+
+    write_temp_file(tmp_b, "include/db/parser.hpp",
+                    "namespace db {\n"
+                    "struct Parser { Parser(int a, int b) {} void ParseQuery(); };\n"
+                    "struct Lexer { void ParseQuery(); };\n"
+                    "}\n");
+    write_temp_file(tmp_b, "parser/parser.cpp",
+                    "#include \"../include/db/parser.hpp\"\n"
+                    "namespace db {\n"
+                    "void Parser::ParseQuery() {}\n"
+                    "void Lexer::ParseQuery() {}\n"
+                    "}\n");
+    write_temp_file(tmp_b, "include/db/verify.hpp",
+                    "namespace db { struct Verifier { void Run(); }; }\n");
+    write_temp_file(tmp_b, "main/verify.cpp",
+                    "#include \"../include/db/parser.hpp\"\n"
+                    "#include \"../include/db/verify.hpp\"\n"
+                    "namespace db {\n"
+                    "void Verifier::Run() { Parser parser(1, 2); parser.ParseQuery(); }\n"
+                    "}\n");
+    char db_b[512];
+    snprintf(db_b, sizeof(db_b), "%s/verify.db", db_tmp);
+    char verify_path[512];
+    snprintf(verify_path, sizeof(verify_path), "%s/main/verify.cpp", tmp_b);
+
+    CppOutOfLineObservation full_obs = observe_cpp_out_of_line(tmp_b, db_b);
+    ASSERT_EQ(th_append_file(verify_path, "// edit\n"), 0);
+    CppOutOfLineObservation incr_obs = observe_cpp_out_of_line(tmp_b, db_b);
+    int b_route = -1;
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    b_route = (int)cbm_pipeline_incremental_test_last_route();
+#endif
+
+    th_rmtree(tmp_a);
+    th_rmtree(tmp_b);
+    th_rmtree(db_tmp);
+
+    ASSERT_TRUE(a_full_hits_a);
+    ASSERT_FALSE(a_full_hits_b);
+    ASSERT_TRUE(a_incr_hits_a);
+    ASSERT_FALSE(a_incr_hits_b);
+    ASSERT_EQ(full_obs.run_rc, 0);
+    ASSERT_TRUE(full_obs.run_calls_parser);
+    ASSERT_FALSE(full_obs.run_calls_lexer);
+    ASSERT_EQ(incr_obs.run_rc, 0);
+    ASSERT_TRUE(incr_obs.run_calls_parser);
+    ASSERT_FALSE(incr_obs.run_calls_lexer);
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    ASSERT_EQ(a_route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(b_route, (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+#else
+    (void)a_route;
+    (void)b_route;
+#endif
+    PASS();
+}
+
+/* End-to-end sequential and parallel parity for C++ out-of-line methods
+ * defined outside their header's folder (#3476): direct, struct-field,
+ * derived-class, and same-class calls all resolve to Parser::ParseQuery rather
+ * than falling back by name onto Lexer::ParseQuery. */
+TEST(pipeline_cpp_out_of_line_method_outside_header_folder_seq_par_issue3476) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_cpp_ool_3476_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_cpp_ool_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+
+    write_temp_file(tmp, "include/db/parser.hpp",
+                    "namespace db {\n"
+                    "struct Parser {\n"
+                    "    Parser(int a, int b) {}\n"
+                    "    void ParseQuery();\n"
+                    "    void RunSelf();\n"
+                    "};\n"
+                    "struct Lexer {\n"
+                    "    void ParseQuery();\n"
+                    "};\n"
+                    "struct SubParser : Parser {\n"
+                    "    SubParser(int a, int b) : Parser(a, b) {}\n"
+                    "};\n"
+                    "}\n");
+    write_temp_file(tmp, "parser/parser.cpp",
+                    "#include \"../include/db/parser.hpp\"\n"
+                    "namespace db {\n"
+                    "void Parser::ParseQuery() {}\n"
+                    "void Parser::RunSelf() { ParseQuery(); }\n"
+                    "void Lexer::ParseQuery() {}\n"
+                    "}\n");
+    write_temp_file(tmp, "include/db/verify.hpp",
+                    "#include \"parser.hpp\"\n"
+                    "namespace db {\n"
+                    "struct State { Parser parser; };\n"
+                    "struct Verifier {\n"
+                    "    void Run();\n"
+                    "    void RunField(State &state);\n"
+                    "    void RunDerived();\n"
+                    "};\n"
+                    "}\n");
+    write_temp_file(tmp, "main/verify.cpp",
+                    "#include \"../include/db/parser.hpp\"\n"
+                    "#include \"../include/db/verify.hpp\"\n"
+                    "namespace db {\n"
+                    "void Verifier::Run() {\n"
+                    "    Parser parser(1, 2);\n"
+                    "    parser.ParseQuery();\n"
+                    "}\n"
+                    "void Verifier::RunField(State &state) {\n"
+                    "    state.parser.ParseQuery();\n"
+                    "}\n"
+                    "void Verifier::RunDerived() {\n"
+                    "    SubParser sub(1, 2);\n"
+                    "    sub.ParseQuery();\n"
+                    "}\n"
+                    "}\n");
+    for (int i = 0; i < 56; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/p_%02d.cpp", i);
+        snprintf(body, sizeof(body), "int pad_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    char seq_db[512];
+    char par_db[512];
+    snprintf(seq_db, sizeof(seq_db), "%s/seq.db", db_tmp);
+    snprintf(par_db, sizeof(par_db), "%s/par.db", db_tmp);
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    CppOutOfLineObservation seq = observe_cpp_out_of_line(tmp, seq_db);
+
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    CppOutOfLineObservation par = observe_cpp_out_of_line(tmp, par_db);
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+
+    CppOutOfLineObservation runs[2] = {seq, par};
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(runs[i].run_rc, 0);
+        ASSERT_TRUE(runs[i].store_opened);
+        ASSERT_TRUE(runs[i].run_calls_parser);
+        ASSERT_FALSE(runs[i].run_calls_lexer);
+        ASSERT_TRUE(runs[i].field_calls_parser);
+        ASSERT_TRUE(runs[i].derived_calls_parser);
+        ASSERT_TRUE(runs[i].self_calls_parser);
+    }
+    PASS();
+}
+
 /* Sequential and fused-parallel resolution must materialize the same precise
  * CALL_REFERENCE edge set.  The table covers each independently implemented
  * resolver family involved in callable-value/reference semantics; sibling
@@ -19741,6 +21324,116 @@ TEST(pipeline_go_multi_return_receiver_is_typed_parallel) {
     return go_multi_return_case(52);
 }
 
+/* A Go selector call on a type or package of another module is not a call of
+ * the one project definition with that name. The binding stays where the engine
+ * does not know the type, or cannot rule the project out. With `go_mod` false
+ * only a package.json says which packages are the project's. pad_files > 0
+ * forces the parallel resolver. */
+static int go_foreign_receiver_case(bool go_mod, int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_foreign_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    if (go_mod) {
+        write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    } else {
+        write_temp_file(tmp, "web/package.json", "{\"name\":\"web\",\"version\":\"1.0.0\"}\n");
+    }
+    write_temp_file(tmp, "lib/refs/refs.go",
+                    "package refs\n\n"
+                    "type Ref[T any] struct{ v T }\n\n"
+                    "func (r *Ref[T]) Release() {}\n\n"
+                    "func OpenRefs() int { return 1 }\n");
+    /* No project import in these two: with one, the guess is already weak. */
+    write_temp_file(tmp, "svc/handler.go",
+                    "package svc\n\n"
+                    "import \"example.com/cart-client/gen/cartpb\"\n\n"
+                    "type Handler struct{ carts cartpb.CartClient }\n\n"
+                    "func (h *Handler) GetCart(id string) string { return id }\n\n"
+                    "func TakeCart() {}\n\n"
+                    "func (h *Handler) FieldCall() { h.carts.GetCart(\"1\") }\n");
+    write_temp_file(tmp, "svc/calls.go",
+                    "package svc\n\n"
+                    "import \"example.com/cart-client/gen/cartpb\"\n\n"
+                    "func (h *Handler) OtherFileField() { h.carts.GetCart(\"1\") }\n\n"
+                    "func ParamCall(c cartpb.CartClient) { c.GetCart(\"1\") }\n\n"
+                    "func PackageCall() { cartpb.TakeCart() }\n\n"
+                    "func OwnCall(h *Handler) { h.GetCart(\"1\") }\n\n"
+                    "func UnknownCall() {\n"
+                    "\tc := cartpb.NewCartClient()\n"
+                    "\tc.GetCart(\"1\")\n"
+                    "}\n");
+    write_temp_file(tmp, "svc/refs.go",
+                    "package svc\n\n"
+                    "import (\n"
+                    "\t\"example.com/cart-client/gen/cartpb\"\n"
+                    "\t\"example.com/shop/lib/refs\"\n"
+                    ")\n\n"
+                    "type holder struct{ ref *refs.Ref[cartpb.Cart] }\n\n"
+                    "func (h *holder) GenericField() { h.ref.Release() }\n\n"
+                    "func ProjectPackage() { refs.OpenRefs() }\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "pad/filler%d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc filler%d() int { return %d }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/test.db", tmp);
+    XlangEnvSave save = xlang_env_select(pad_files > 0);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    xlang_env_restore(&save);
+    ASSERT_EQ(rc, 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    static const struct {
+        const char *caller;
+        const char *callee;
+        int edges;
+    } want[] = {
+        {".FieldCall", ".GetCart", 0},    {".OtherFileField", ".GetCart", 0},
+        {".ParamCall", ".GetCart", 0},    {".PackageCall", ".TakeCart", 0},
+        {".OwnCall", ".GetCart", 1},      {".UnknownCall", ".GetCart", 1},
+        {".GenericField", ".Release", 1}, {".ProjectPackage", ".OpenRefs", 1},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        int got = count_edges_qn(s, cbm_pipeline_project_name(p), "CALLS", want[i].caller,
+                                 want[i].callee);
+        if (got != want[i].edges) {
+            printf("  %s -> %s: got=%d want=%d\n", want[i].caller, want[i].callee, got,
+                   want[i].edges);
+            wrong++;
+        }
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_go_foreign_receiver_not_bound_by_name) {
+    return go_foreign_receiver_case(true, 0);
+}
+
+TEST(pipeline_go_foreign_receiver_not_bound_by_name_parallel) {
+    return go_foreign_receiver_case(true, 52);
+}
+
+TEST(pipeline_go_foreign_receiver_without_go_mod) {
+    return go_foreign_receiver_case(false, 0);
+}
+
+TEST(pipeline_go_foreign_receiver_without_go_mod_parallel) {
+    return go_foreign_receiver_case(false, 52);
+}
+
 /* #2033: an identity alias declared in one file is followed from another file
  * of the same package. `type FeatureSet = bitmap` (featureset.go), the method
  * `bitmap.Set` (bitmap.go) and the call `reqs.Set(3)` (framework.go) are three
@@ -21128,6 +22821,898 @@ TEST(pipeline_rust_use_never_targets_a_method_parallel) {
     return rust_use_never_targets_a_method_case(52);
 }
 
+/* ── #3497: functions behind `pub use` ──────────────────────────────
+ *
+ * A fixture is a file table; a check names the edges of one type from every
+ * node of a name into one file (`file` NULL: into any file). */
+typedef struct {
+    const char *path;
+    const char *text;
+} rust_use_file_t;
+
+typedef struct {
+    const char *type;
+    const char *source; /* a function, or the importing file's own name */
+    const char *target;
+    const char *file;
+    int count;
+} rust_use_edge_t;
+
+/* Edges of `e`'s type, source, target and file; -1 on a query failure. */
+static int rust_use_edge_count(cbm_store_t *s, const char *project, const rust_use_edge_t *e) {
+    static const char sql[] =
+        "SELECT count(*) FROM edges e JOIN nodes f ON f.id=e.source_id "
+        "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND e.type=?2 AND f.name=?3 "
+        "AND (?4 IS NULL OR t.name=?4) AND (?5 IS NULL OR t.file_path=?5)";
+    const char *const args[] = {project, e->type, e->source, e->target, e->file};
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(cbm_store_get_db(s), sql, -1, &st, NULL) == SQLITE_OK;
+    for (int i = 0; ok && i < 5; i++) {
+        ok = sqlite3_bind_text(st, i + 1, args[i], -1, SQLITE_TRANSIENT) == SQLITE_OK;
+    }
+    int count = ok && sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int(st, 0) : -1;
+    sqlite3_finalize(st);
+    return count;
+}
+
+/* Index the fixture and check every edge of the table (each table ends with a
+ * NULL entry). pad_files > 0 forces the parallel resolver. The number of
+ * checks that failed, each one printed. */
+static int rust_use_mismatches(const rust_use_file_t *files, const rust_use_edge_t *edges,
+                               int pad_files) {
+    char tmp[256] = "/tmp/cbm_rust_use_XXXXXX";
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    for (int i = 0; files[i].path; i++) {
+        write_temp_file(tmp, files[i].path, files[i].text);
+    }
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_use.db", &p);
+    int bad = s ? 0 : -1;
+    for (int i = 0; s && edges[i].type; i++) {
+        int n = rust_use_edge_count(s, cbm_pipeline_project_name(p), &edges[i]);
+        if (n != edges[i].count) {
+            printf("  pad=%d %s %s -> %s (%s): %d, want %d\n", pad_files, edges[i].type,
+                   edges[i].source, edges[i].target ? edges[i].target : "*",
+                   edges[i].file ? edges[i].file : "*", n, edges[i].count);
+            bad++;
+        }
+    }
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return bad;
+}
+
+/* The sequential route, the parallel one, and the parallel one with every
+ * extracted file parked on disk before the scopes are read. */
+#define RUST_USE_CHECK(files, edges)                             \
+    do {                                                         \
+        ASSERT_EQ(rust_use_mismatches((files), (edges), 0), 0);  \
+        ASSERT_EQ(rust_use_mismatches((files), (edges), 52), 0); \
+        cbm_setenv("CBM_MEM_SPILL", "1", 1);                     \
+        int spilled = rust_use_mismatches((files), (edges), 52); \
+        cbm_unsetenv("CBM_MEM_SPILL");                           \
+        ASSERT_EQ(spilled, 0);                                   \
+        PASS();                                                  \
+    } while (0)
+
+/* The issue's tree, without a manifest, and a function that really has the
+ * exported name elsewhere: a renamed export is reached by an import, by an
+ * import that renames it again, by a path, as a value and through a local. */
+TEST(pipeline_rust_pub_use_renames_function) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const char other[] = "src/other.rs";
+    static const rust_use_file_t files[] = {
+        {"src/lib.rs", "mod codec;\nmod other;\npub mod upload;\npub mod again;\n"},
+        {"src/codec.rs", "mod gzip;\npub use gzip::pack as pack_gzip;\n"},
+        {gzip, "pub struct Packed;\nimpl Packed { pub fn seal(&self) {} }\n"
+               "pub fn pack(data: &[u8]) -> Packed { Packed }\n"},
+        {other, "pub struct Fake;\nimpl Fake { pub fn seal(&self) {} }\n"
+                "pub fn pack_gzip(data: &[u8]) -> Fake { Fake }\n"
+                "pub fn pack(data: &[u8]) -> Fake { Fake }\n"},
+        {"src/upload.rs", "use crate::codec::pack_gzip;\n"
+                          "fn accept<T>(_: T) {}\n"
+                          "pub fn send(data: &[u8]) { pack_gzip(data); }\n"
+                          "pub fn send_inline(data: &[u8]) { crate::codec::pack_gzip(data); }\n"
+                          "pub fn send_sealed(data: &[u8]) { pack_gzip(data).seal(); }\n"
+                          "pub fn give() { accept(pack_gzip); }\n"
+                          "pub fn give_inline() { accept(crate::codec::pack_gzip); }\n"
+                          "pub fn through_local(data: &[u8]) {\n"
+                          "    let f = crate::codec::pack_gzip;\n"
+                          "    f(data);\n"
+                          "}\n"},
+        {"src/again.rs", "use crate::codec::pack_gzip as compress;\n"
+                         "pub fn send_again(data: &[u8]) { compress(data); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"IMPORTS", "upload.rs", "pack", gzip, 1},
+                                            {"IMPORTS", "again.rs", "pack", gzip, 1},
+                                            {"CALLS", "send", "pack", gzip, 1},
+                                            {"CALLS", "send_inline", "pack", gzip, 1},
+                                            {"CALLS", "send_again", "pack", gzip, 1},
+                                            {"CALLS", "send_sealed", "seal", gzip, 1},
+                                            {"CALLS", "through_local", "pack", gzip, 1},
+                                            {"CALL_REFERENCE", "give", "pack", gzip, 1},
+                                            {"CALL_REFERENCE", "give_inline", "pack", gzip, 1},
+                                            {"CALLS", "give", "pack", NULL, 0},
+                                            {"CALLS", "give_inline", "pack", NULL, 0},
+                                            {"USAGE", "give", "pack", NULL, 0},
+                                            {"USAGE", "give_inline", "pack", NULL, 0},
+                                            {"IMPORTS", "upload.rs", NULL, other, 0},
+                                            {"IMPORTS", "again.rs", NULL, other, 0},
+                                            {"CALLS", "send", NULL, other, 0},
+                                            {"CALLS", "send_inline", NULL, other, 0},
+                                            {"CALLS", "send_again", NULL, other, 0},
+                                            {"CALLS", "send_sealed", NULL, other, 0},
+                                            {"CALLS", "through_local", NULL, other, 0},
+                                            {"USAGE", "through_local", NULL, other, 0},
+                                            {"USAGE", "through_local", "pack", gzip, 1},
+                                            {"USAGE", "give", NULL, other, 0},
+                                            {"USAGE", "give_inline", NULL, other, 0},
+                                            {"CALL_REFERENCE", "give", NULL, other, 0},
+                                            {"CALL_REFERENCE", "give_inline", NULL, other, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* An export that keeps its name, among functions of that name: one that sorts
+ * first, one that lies nearer to the exporting module than the exported one,
+ * and one in the calling file, which the per-file pass takes with confidence
+ * and which is also the caller itself. */
+TEST(pipeline_rust_pub_use_keeps_name) {
+    static const char deep[] = "src/codec/zlib/deep.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"same\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod aaa;\nmod codec;\npub mod upload;\npub mod wrap;\n"},
+        {"src/aaa.rs", "pub fn pack(data: &[u8]) {}\n"},
+        {"src/codec/mod.rs", "mod near;\nmod zlib;\npub use zlib::deep::pack;\n"},
+        {"src/codec/near.rs", "pub fn pack(data: &[u8]) {}\n"},
+        {"src/codec/zlib/mod.rs", "pub mod deep;\n"},
+        {deep, "pub fn pack(data: &[u8]) {}\n"},
+        {"src/upload.rs", "use crate::codec::pack;\n"
+                          "fn accept(_: fn(&[u8])) {}\n"
+                          "pub fn send(data: &[u8]) { pack(data); }\n"
+                          "pub fn send_inline(data: &[u8]) { crate::codec::pack(data); }\n"
+                          "pub fn give() { accept(pack); }\n"},
+        {"src/wrap.rs", "pub fn pack(data: &[u8]) { crate::codec::pack(data); }\n"
+                        "pub fn beside(data: &[u8]) { crate::codec::pack(data); pack(data); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {
+        {"IMPORTS", "upload.rs", "pack", deep, 1},   {"IMPORTS", "upload.rs", "pack", NULL, 1},
+        {"CALLS", "send", "pack", deep, 1},          {"CALLS", "send", "pack", NULL, 1},
+        {"CALLS", "send_inline", "pack", deep, 1},   {"CALLS", "send_inline", "pack", NULL, 1},
+        {"CALL_REFERENCE", "give", "pack", deep, 1}, {"CALL_REFERENCE", "give", "pack", NULL, 1},
+        {"CALLS", "pack", "pack", deep, 1},          {"CALLS", "pack", "pack", NULL, 1},
+        {"CALLS", "beside", "pack", deep, 1},        {"CALLS", "beside", "pack", "src/wrap.rs", 1},
+        {"CALLS", "beside", "pack", NULL, 2},        {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* Chains: grouped items, `self::`, `super::` and `crate::` in the exports,
+ * several hops, a glob, a re-exported module, a module alias at the call, and
+ * a `use` inside the calling function.
+ * A module and a function of one name are both exported under it: the import
+ * keeps the module, the call takes the function. */
+TEST(pipeline_rust_pub_use_chains) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const char decoy[] = "src/zz.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"chain\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod codec;\nmod facade;\nmod zz;\npub mod caller;\n"
+                       "pub use facade::squeeze;\n"},
+        {"src/codec/mod.rs", "pub mod gzip;\npub mod inner;\n"
+                             "pub use self::{gzip::{pack as gzip_pack, unpack}, inner::*};\n"
+                             "pub use gzip::gzip;\n"},
+        {gzip, "pub fn pack() {}\npub fn unpack() {}\npub fn gzip() {}\npub fn level() {}\n"},
+        {"src/codec/inner.rs", "pub use super::gzip::level as depth;\n"},
+        {"src/facade.rs", "pub use crate::codec::gzip_pack as squeeze;\n"
+                          "pub use crate::codec::gzip as gz;\n"},
+        {decoy, "pub fn pack() {}\npub fn unpack() {}\npub fn gzip() {}\npub fn level() {}\n"
+                "pub fn gzip_pack() {}\npub fn squeeze() {}\npub fn depth() {}\n"},
+        {"src/caller.rs",
+         "use crate::codec::{gzip, unpack};\n"
+         "use crate::facade as api;\n"
+         "use crate::squeeze;\n"
+         "pub fn hops() { squeeze(); }\n"
+         "pub fn alias() { api::squeeze(); }\n"
+         "pub fn grouped() { unpack(); }\n"
+         "pub fn glob() { crate::codec::depth(); }\n"
+         "pub fn module() { api::gz::level(); }\n"
+         "pub fn both() { gzip(); }\n"
+         "pub fn both_module() { gzip::level(); }\n"
+         "pub fn in_body() {\n"
+         "    use crate::{codec::{self, unpack as open}, facade::{squeeze as sq}};\n"
+         "    codec::depth(); open(); sq();\n"
+         "}\n"
+         "pub mod nested {\n"
+         "    use super::*;\n"
+         "    pub fn upward() { super::super::codec::gzip_pack(); }\n"
+         "    pub fn inherited() { squeeze(); }\n"
+         "}\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"IMPORTS", "caller.rs", "pack", gzip, 1},
+                                            {"IMPORTS", "caller.rs", "unpack", gzip, 1},
+                                            {"IMPORTS", "caller.rs", "gzip", gzip, 0},
+                                            {"CALLS", "hops", "pack", gzip, 1},
+                                            {"CALLS", "alias", "pack", gzip, 1},
+                                            {"CALLS", "grouped", "unpack", gzip, 1},
+                                            {"CALLS", "glob", "level", gzip, 1},
+                                            {"CALLS", "module", "level", gzip, 1},
+                                            {"CALLS", "both", "gzip", gzip, 1},
+                                            {"CALLS", "both_module", "level", gzip, 1},
+                                            {"CALLS", "in_body", "level", gzip, 1},
+                                            {"CALLS", "in_body", "unpack", gzip, 1},
+                                            {"CALLS", "in_body", "pack", gzip, 1},
+                                            {"CALLS", "in_body", NULL, decoy, 0},
+                                            {"CALLS", "upward", "pack", gzip, 1},
+                                            {"CALLS", "inherited", "pack", gzip, 1},
+                                            {"IMPORTS", "caller.rs", NULL, decoy, 0},
+                                            {"CALLS", "hops", NULL, decoy, 0},
+                                            {"CALLS", "alias", NULL, decoy, 0},
+                                            {"CALLS", "grouped", NULL, decoy, 0},
+                                            {"CALLS", "glob", NULL, decoy, 0},
+                                            {"CALLS", "module", NULL, decoy, 0},
+                                            {"CALLS", "both", NULL, decoy, 0},
+                                            {"CALLS", "both_module", NULL, decoy, 0},
+                                            {"CALLS", "upward", NULL, decoy, 0},
+                                            {"CALLS", "inherited", NULL, decoy, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* An import counts for the modules that can see it and for no other, whose
+ * path then takes no function by name either: private, pub(super), pub(in),
+ * and pub(crate) across two crates of a workspace. */
+TEST(pipeline_rust_pub_use_visibility) {
+    static const char gzip[] = "app/src/codec/gzip.rs";
+    static const char decoy[] = "app/src/zz.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[workspace]\nmembers = [\"app\", \"tool\"]\n"},
+        {"app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"tool/Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                            "[dependencies]\napp = { path = \"../app\" }\n"},
+        {"app/src/lib.rs", "pub mod codec;\nmod zz;\nmod outside;\n"},
+        {"app/src/codec/mod.rs", "mod gzip;\nmod user;\npub mod sub;\n"
+                                 "use gzip::pack as own_pack;\nuse gzip::shared;\n"
+                                 "pub(crate) use gzip::pack as crate_pack;\n"
+                                 "pub use gzip::pack as open_pack;\n"
+                                 "pub fn inside() { own_pack(); self::own_pack(); }\n"},
+        {gzip, "pub fn pack() {}\npub fn shared() {}\n"},
+        {"app/src/codec/user.rs", "pub fn below() { super::own_pack(); }\n"
+                                  "pub fn super_seen() { super::sub::super_pack(); }\n"
+                                  "pub fn in_unknown() { super::sub::in_pack(); }\n"},
+        {"app/src/codec/sub.rs", "pub(super) use super::gzip::pack as super_pack;\n"
+                                 "pub(in crate::codec) use super::gzip::pack as in_pack;\n"
+                                 "pub fn in_own() { self::in_pack(); }\n"},
+        {decoy, "pub fn own_pack() {}\npub fn crate_pack() {}\npub fn open_pack() {}\n"
+                "pub fn super_pack() {}\npub fn in_pack() {}\npub fn shared() {}\n"},
+        {"app/src/outside.rs", "use crate::codec::own_pack;\n"
+                               "fn accept(_: fn()) {}\n"
+                               "pub fn private_import() { own_pack(); }\n"
+                               "pub fn private_path() { crate::codec::own_pack(); }\n"
+                               "pub fn private_value() { accept(crate::codec::own_pack); }\n"
+                               "pub fn private_same() { crate::codec::shared(); }\n"
+                               "pub fn private_let() { let f = own_pack; f(); }\n"
+                               "pub fn crate_seen() { crate::codec::crate_pack(); }\n"
+                               "pub fn super_hidden() { crate::codec::sub::super_pack(); }\n"
+                               "pub fn in_hidden() { crate::codec::sub::in_pack(); }\n"},
+        {"tool/src/lib.rs", "pub fn other_crate() { app::codec::crate_pack(); }\n"
+                            "pub fn other_open() { app::codec::open_pack(); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "inside", "pack", gzip, 1},
+                                            {"CALLS", "below", "pack", gzip, 1},
+                                            {"CALLS", "super_seen", "pack", gzip, 1},
+                                            {"CALLS", "in_own", "pack", gzip, 1},
+                                            {"CALLS", "crate_seen", "pack", gzip, 1},
+                                            {"CALLS", "other_open", "pack", gzip, 1},
+                                            {"IMPORTS", "outside.rs", NULL, NULL, 0},
+                                            {"CALLS", "private_import", NULL, NULL, 0},
+                                            {"CALLS", "private_path", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "private_value", NULL, NULL, 0},
+                                            {"USAGE", "private_value", NULL, gzip, 0},
+                                            {"USAGE", "private_value", NULL, decoy, 0},
+                                            {"CALLS", "private_same", NULL, NULL, 0},
+                                            {"USAGE", "private_path", NULL, NULL, 0},
+                                            {"USAGE", "private_same", NULL, NULL, 0},
+                                            {"USAGE", "private_let", NULL, NULL, 0},
+                                            {"CALLS", "super_hidden", NULL, NULL, 0},
+                                            {"CALLS", "in_hidden", NULL, NULL, 0},
+                                            {"CALLS", "in_unknown", "pack", gzip, 1},
+                                            {"CALLS", "other_crate", NULL, NULL, 0},
+                                            {"CALLS", "inside", NULL, decoy, 0},
+                                            {"CALLS", "crate_seen", NULL, decoy, 0},
+                                            {"CALLS", "other_open", NULL, decoy, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* `pub(in crate::outer)`: the module the path names and everything inside it
+ * see the export, a sibling of that module does not. Callers: in the module
+ * itself, in a nested module, beside the exporting module through a second
+ * export, and outside. The project has a function of each name elsewhere. */
+TEST(pipeline_rust_pub_use_in_path) {
+    static const char gzip[] = "src/outer/codec/gzip.rs";
+    static const char decoy[] = "src/zz.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod outer;\nmod side;\nmod zz;\n"},
+        {"src/outer/mod.rs", "mod api;\nmod client;\nmod codec;\nmod deep;\n"
+                             "pub fn run() { codec::pack(); }\n"},
+        {"src/outer/codec/mod.rs", "mod gzip;\npub(in crate::outer) use gzip::pack;\n"},
+        {gzip, "pub fn pack() {}\n"},
+        {"src/outer/deep.rs", "pub fn nested() { super::codec::pack(); }\n"},
+        {"src/outer/api.rs", "pub(in crate::outer) use super::codec::pack as compress;\n"},
+        {"src/outer/client.rs", "pub fn hop() { super::api::compress(); }\n"},
+        {"src/side.rs", "pub fn outside() { crate::outer::codec::pack(); }\n"},
+        {decoy, "pub fn pack() {}\npub fn compress() {}\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {
+        {"CALLS", "run", "pack", gzip, 1}, {"CALLS", "nested", "pack", gzip, 1},
+        {"CALLS", "hop", "pack", gzip, 1}, {"CALLS", "outside", NULL, NULL, 0},
+        {"CALLS", "run", NULL, decoy, 0},  {"CALLS", "nested", NULL, decoy, 0},
+        {"CALLS", "hop", NULL, decoy, 0},  {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* Exports that lead to no one function: a circle, an item exported as itself,
+ * two different functions under one name, and another crate's function. The
+ * project has a function of each name, which none of them names. */
+TEST(pipeline_rust_pub_use_dead_ends) {
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"dead\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                       "[dependencies]\nflate = \"1\"\n"},
+        {"src/lib.rs", "mod a;\nmod b;\nmod two;\nmod ext;\nmod zz;\npub mod caller;\n"},
+        {"src/a.rs", "pub use crate::b::run;\npub use crate::a::itself;\n"},
+        {"src/b.rs", "pub use crate::a::run;\n"},
+        {"src/two/mod.rs", "mod unix;\nmod windows;\n"
+                           "#[cfg(unix)]\npub use unix::open;\n"
+                           "#[cfg(windows)]\npub use windows::open;\n"},
+        {"src/two/unix.rs", "pub fn open() {}\n"},
+        {"src/two/windows.rs", "pub fn open() {}\n"},
+        {"src/ext.rs", "pub use flate::deflate;\n"},
+        {"src/zz.rs", "pub fn run() {}\npub fn itself() {}\npub fn deflate() {}\n"},
+        {"src/caller.rs", "use crate::a::run;\n"
+                          "use crate::ext::deflate;\n"
+                          "fn accept(_: fn()) {}\n"
+                          "pub fn circle() { run(); }\n"
+                          "pub fn circle_path() { crate::b::run(); }\n"
+                          "pub fn circle_value() { accept(run); }\n"
+                          "pub fn self_circle() { crate::a::itself(); }\n"
+                          "pub fn twice() { crate::two::open(); }\n"
+                          "pub fn foreign() { deflate(); crate::ext::deflate(); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"IMPORTS", "caller.rs", NULL, NULL, 0},
+                                            {"IMPORTS", "a.rs", NULL, "src/zz.rs", 0},
+                                            {"IMPORTS", "b.rs", NULL, "src/zz.rs", 0},
+                                            {"CALLS", "circle", NULL, NULL, 0},
+                                            {"CALLS", "circle_path", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "circle_value", NULL, NULL, 0},
+                                            {"USAGE", "circle_value", NULL, "src/zz.rs", 0},
+                                            {"CALLS", "self_circle", NULL, NULL, 0},
+                                            {"CALLS", "twice", NULL, NULL, 0},
+                                            {"CALLS", "foreign", NULL, NULL, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* What hides the exported name, or only shares it: a parameter, a closure, a
+ * local that holds another function, an item and a `use` inside the function,
+ * an associated function and a method. */
+TEST(pipeline_rust_pub_use_shadowed) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"shade\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod codec;\nmod zstd;\npub mod caller;\n"},
+        {"src/codec.rs", "mod gzip;\npub use gzip::pack as pack_gzip;\npub use gzip::pack;\n"},
+        {gzip, "pub fn pack() {}\n"},
+        {"src/zstd.rs", "pub fn pack() {}\n"},
+        {"src/caller.rs", "use crate::codec::{pack, pack_gzip};\n"
+                          "pub struct Codec;\n"
+                          "impl Codec {\n"
+                          "    pub fn pack() {}\n"
+                          "    pub fn pack_gzip(&self) {}\n"
+                          "}\n"
+                          "pub fn parameter(pack_gzip: fn()) { pack_gzip(); }\n"
+                          "pub fn closure() { let pack_gzip = || {}; pack_gzip(); }\n"
+                          "pub fn local() { let pack = crate::zstd::pack; pack(); }\n"
+                          "pub fn inner_item() { fn pack_gzip() {} pack_gzip(); }\n"
+                          "pub fn inner_use() { use crate::zstd::pack; pack(); }\n"
+                          "pub fn two_blocks(b: bool) {\n"
+                          "    if b { use crate::codec::pack as go; go(); }\n"
+                          "    else { use crate::zstd::pack as go; go(); }\n"
+                          "}\n"
+                          "pub fn associated() { Codec::pack(); }\n"
+                          "pub fn method(c: Codec) { c.pack_gzip(); }\n"
+                          "pub fn passed(pack_gzip: fn()) { accept(pack_gzip); }\n"
+                          "fn accept(_: fn()) {}\n"
+                          "pub fn control() { pack_gzip(); pack(); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "parameter", NULL, gzip, 0},
+                                            {"CALLS", "closure", NULL, gzip, 0},
+                                            {"CALLS", "local", NULL, gzip, 0},
+                                            {"CALLS", "local", "pack", "src/zstd.rs", 1},
+                                            {"CALLS", "inner_item", NULL, gzip, 0},
+                                            {"CALLS", "inner_use", NULL, gzip, 0},
+                                            {"CALLS", "inner_use", "pack", "src/zstd.rs", 1},
+                                            {"CALLS", "two_blocks", "pack", gzip, 1},
+                                            {"CALLS", "two_blocks", "pack", "src/zstd.rs", 1},
+                                            {"CALL_REFERENCE", "passed", NULL, gzip, 0},
+                                            {"USAGE", "passed", NULL, gzip, 0},
+                                            {"CALLS", "associated", NULL, gzip, 0},
+                                            {"CALLS", "associated", "pack", "src/caller.rs", 1},
+                                            {"CALLS", "method", NULL, gzip, 0},
+                                            {"CALLS", "method", "pack_gzip", "src/caller.rs", 1},
+                                            {"CALLS", "control", "pack", gzip, 1},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* A `use`, an item or a local of a block counts in that block and the ones
+ * inside it: not beside it, not after it, and the innermost one wins. */
+TEST(pipeline_rust_pub_use_block_scopes) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const char zstd[] = "src/zstd.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"block\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod codec;\nmod zstd;\npub mod caller;\n"},
+        {"src/codec.rs", "mod gzip;\npub use gzip::{make, pack, size};\n"},
+        {gzip,
+         "pub struct Packed;\nimpl Packed { pub fn seal(&self) {} }\n"
+         "pub fn pack() {}\npub fn size() -> u32 { 1 }\npub fn make() -> Packed { Packed }\n"},
+        {zstd, "pub struct Frame;\nimpl Frame { pub fn seal(&self) {} }\n"
+               "pub fn pack() {}\npub fn size() -> u32 { 2 }\npub fn make() -> Frame { Frame }\n"},
+        {"src/caller.rs",
+         "use crate::codec::{make, pack, size};\n"
+         "fn accept(_: fn()) {}\n"
+         "pub fn siblings() {\n"
+         "    { use crate::zstd::pack as go; go(); }\n"
+         "    { use crate::codec::pack as go; go(); }\n"
+         "}\n"
+         "pub fn sibling_values() {\n"
+         "    { use crate::zstd::pack as go; accept(go); }\n"
+         "    { use crate::codec::pack as go; accept(go); }\n"
+         "}\n"
+         "pub fn after_use() { { use crate::zstd::pack; } pack(); }\n"
+         "pub fn before_use() { pack(); { use crate::zstd::pack; } }\n"
+         "pub fn after_item() { { fn pack() {} } pack(); }\n"
+         "pub fn after_let() { { let pack = crate::zstd::pack; } pack(); }\n"
+         "pub fn value_after() { { use crate::zstd::pack; } accept(pack); }\n"
+         "pub fn value_module() { use crate::codec; accept(codec::pack); }\n"
+         "pub fn inherited() { use crate::zstd::pack; if true { loop { pack(); } } }\n"
+         "pub fn use_over_let() {\n"
+         "    let pack = crate::codec::pack;\n"
+         "    { use crate::zstd::pack; pack(); }\n"
+         "}\n"
+         "pub fn let_over_use() {\n"
+         "    use crate::zstd::pack;\n"
+         "    let pack = crate::codec::pack;\n"
+         "    pack();\n"
+         "}\n"
+         "pub fn typed() { let f = { use crate::zstd::make; make() }; f.seal(); }\n"
+         "pub fn in_macro() { use crate::zstd::size; println!(\"{}\", size()); }\n"
+         "pub fn after_macro() { { use crate::zstd::size; } println!(\"{}\", size()); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "siblings", "pack", zstd, 1},
+                                            {"CALLS", "siblings", "pack", gzip, 1},
+                                            {"CALL_REFERENCE", "sibling_values", "pack", zstd, 1},
+                                            {"CALL_REFERENCE", "sibling_values", "pack", gzip, 1},
+                                            {"CALLS", "after_use", "pack", gzip, 1},
+                                            {"CALLS", "after_use", NULL, zstd, 0},
+                                            {"CALLS", "before_use", "pack", gzip, 1},
+                                            {"CALLS", "before_use", NULL, zstd, 0},
+                                            {"CALLS", "after_item", "pack", gzip, 1},
+                                            {"CALLS", "after_let", "pack", gzip, 1},
+                                            {"CALLS", "after_let", NULL, zstd, 0},
+                                            {"CALL_REFERENCE", "value_after", "pack", gzip, 1},
+                                            {"CALL_REFERENCE", "value_after", NULL, zstd, 0},
+                                            {"CALL_REFERENCE", "value_module", "pack", gzip, 1},
+                                            {"CALLS", "inherited", "pack", zstd, 1},
+                                            {"CALLS", "inherited", NULL, gzip, 0},
+                                            {"CALLS", "use_over_let", "pack", zstd, 1},
+                                            {"CALLS", "use_over_let", NULL, gzip, 0},
+                                            {"CALLS", "let_over_use", "pack", gzip, 1},
+                                            {"CALLS", "let_over_use", NULL, zstd, 0},
+                                            {"CALLS", "typed", "make", zstd, 1},
+                                            {"CALLS", "typed", "seal", zstd, 1},
+                                            {"CALLS", "typed", NULL, gzip, 0},
+                                            {"CALLS", "in_macro", "size", zstd, 1},
+                                            {"CALLS", "in_macro", NULL, gzip, 0},
+                                            {"CALLS", "after_macro", "size", gzip, 1},
+                                            {"CALLS", "after_macro", NULL, zstd, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* A local that holds a refused path holds no function: neither the local's
+ * name nor the path's finds one, wherever the project has one of that name.
+ * The inline module's `secret` has the very QN the path reads as. */
+TEST(pipeline_rust_pub_use_refused_local) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"quiet\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod a;\nmod b;\nmod codec;\nmod zz;\npub mod caller;\n"},
+        {"src/a.rs", "pub use crate::b::run;\nmod inner { pub fn run() {} }\n"},
+        {"src/b.rs", "pub use crate::a::run;\n"},
+        {"src/codec.rs", "mod gzip;\nuse gzip::secret;\npub use gzip::open;\n"
+                         "mod inner { pub fn secret() {} }\n"},
+        {gzip, "pub fn secret() {}\npub fn open() {}\n"},
+        {"src/zz.rs", "pub fn secret() {}\npub fn run() {}\npub fn f() {}\npub fn quiet() {}\n"},
+        {"src/caller.rs",
+         "fn accept(_: fn()) {}\n"
+         "pub fn private_path() { let f = crate::codec::secret; f(); }\n"
+         "pub fn private_use() { use crate::codec::secret as quiet; let f = quiet; f(); }\n"
+         "pub fn copied() { let g = crate::codec::secret; let f = g; f(); }\n"
+         "pub fn circle() { let f = crate::a::run; f(); }\n"
+         "pub fn assigned() { let mut f = crate::codec::open; f = crate::codec::secret; f(); }\n"
+         "pub fn passed() { let f = crate::codec::secret; accept(f); }\n"
+         "pub fn control() { let f = crate::codec::open; f(); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "private_path", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "private_path", NULL, NULL, 0},
+                                            {"CALLS", "private_use", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "private_use", NULL, NULL, 0},
+                                            {"CALLS", "copied", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "copied", NULL, NULL, 0},
+                                            {"CALLS", "circle", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "circle", NULL, NULL, 0},
+                                            {"CALLS", "assigned", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "assigned", NULL, NULL, 0},
+                                            {"CALLS", "passed", "accept", "src/caller.rs", 1},
+                                            {"CALLS", "passed", NULL, NULL, 1},
+                                            {"CALL_REFERENCE", "passed", NULL, NULL, 0},
+                                            {"CALLS", "control", "open", gzip, 1},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+static _Atomic int g_rust_cross_files;
+
+static void rust_cross_files_log_sink(const char *line) {
+    const char *at = line && strstr(line, "parallel.resolve.lsp_cross_done")
+                         ? strstr(line, "files_processed=")
+                         : NULL;
+    if (at) {
+        atomic_store(&g_rust_cross_files, atoi(at + strlen("files_processed=")));
+    }
+}
+
+/* The parallel route resolves a Rust file across files only when the per-file
+ * pass left something open, unless the project has a re-export. */
+TEST(pipeline_rust_cross_lsp_only_for_reexports) {
+    static const char caller[] = "use std::collections::HashMap;\n"
+                                 "fn pack() {}\npub fn send() { pack(); }\n";
+    static const struct {
+        const char *codec;
+        int cross_files;
+    } cases[] = {{"pub fn open() {}\n", 0},
+                 {"mod gzip { pub fn open() {} }\nuse gzip::open;\n", 0},
+                 {"mod gzip { pub fn open() {} }\npub(self) use gzip::open;\n", 0},
+                 {"mod gzip { pub fn open() {} }\npub(crate) use gzip::open;\n", 1},
+                 {"mod gzip { pub fn open() {} }\npub use gzip::open;\n", 1}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const rust_use_file_t files[] = {{"src/lib.rs", "mod codec;\npub mod caller;\n"},
+                                         {"src/codec.rs", cases[i].codec},
+                                         {"src/caller.rs", caller},
+                                         {NULL, NULL}};
+        static const rust_use_edge_t edges[] = {{"CALLS", "send", "pack", "src/caller.rs", 1},
+                                                {NULL, NULL, NULL, NULL, 0}};
+        atomic_store(&g_rust_cross_files, -1);
+        CBMLogLevel prev = cbm_log_get_level();
+        cbm_log_set_level(CBM_LOG_INFO);
+        cbm_log_set_sink(rust_cross_files_log_sink);
+        int mismatches = rust_use_mismatches(files, edges, 52);
+        cbm_log_set_sink(NULL);
+        cbm_log_set_level(prev);
+        int ran = atomic_load(&g_rust_cross_files);
+        if (mismatches != 0 || ran != cases[i].cross_files) {
+            printf("  case %zu: %d files, want %d\n", i, ran, cases[i].cross_files);
+            bad++;
+        }
+    }
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+/* The edges of a database that `use` items take part in, as sorted text. */
+static char *rust_use_edges_text(const char *db_path) {
+    static const char sql[] =
+        "SELECT group_concat(line, char(10)) FROM (SELECT e.type || ' ' || f.qualified_name || "
+        "' -> ' || t.qualified_name || ' ' || e.properties AS line FROM edges e "
+        "JOIN nodes f ON f.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.type IN ('IMPORTS','CALLS','CALL_REFERENCE','USAGE') ORDER BY line)";
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    sqlite3_stmt *st = NULL;
+    char *text = NULL;
+    if (s && sqlite3_prepare_v2(cbm_store_get_db(s), sql, -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+        text = strdup((const char *)sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    if (s) {
+        cbm_store_close(s);
+    }
+    return text;
+}
+
+/* An unchanged caller follows an edit of the exporting module, and an edited
+ * caller finds the exports of unchanged modules: after every step the updated
+ * index has the edges of a fresh one. */
+/* A pattern binds after what it is matched against: the value of a `let` and
+ * its `else` block, the value of a `let` in an `if` or `while` condition and
+ * the iterator of a `for` still call the re-exported function, and an `else`
+ * branch does not see what its condition binds. Where the binding is in scope
+ * (later in the block, the body, a match arm's guard and body, closure and
+ * function parameters) it hides the function. */
+TEST(pipeline_rust_pub_use_binding_starts_after_its_statement) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"binds\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod codec;\nmod zstd;\npub mod caller;\n"},
+        {"src/codec.rs", "mod gzip;\npub use gzip::{pack, size};\n"},
+        {gzip, "pub fn pack() -> u32 { 1 }\npub fn size() -> Option<u32> { Some(1) }\n"},
+        {"src/zstd.rs", "pub fn pack() -> u32 { 2 }\npub fn size() -> Option<u32> { Some(2) }\n"},
+        {"src/caller.rs",
+         "use crate::codec::{pack, size};\n"
+         "pub fn own_initializer() { let pack = pack(); }\n"
+         "pub fn own_block() { let pack = { pack() }; }\n"
+         "pub fn own_value() { let pack = pack; pack(); }\n"
+         "pub fn let_else_value() { let Some(size) = size() else { return; }; }\n"
+         "pub fn let_else_block() { let Some(size) = Some(1u32) else { size(); return; }; }\n"
+         "pub fn after_let() { let pack = 3u32; pack(); }\n"
+         "pub fn if_let_value() { if let Some(size) = size() {} }\n"
+         "pub fn if_let_else() { if let Some(size) = Some(1u32) {} else { size(); } }\n"
+         "pub fn if_let_body(f: Option<fn() -> Option<u32>>) { if let Some(size) = f { size(); } "
+         "}\n"
+         "pub fn while_let_value() { while let Some(size) = size() { break; } }\n"
+         "pub fn while_let_body(f: Option<fn() -> Option<u32>>) {\n"
+         "    while let Some(size) = f { size(); break; }\n"
+         "}\n"
+         "pub fn match_value() { match pack() { pack => {} } }\n"
+         "pub fn match_body(f: Option<fn() -> u32>) { match f { Some(pack) => { pack(); } None => "
+         "{} } }\n"
+         "pub fn match_guard(f: Option<fn() -> bool>) { match f { Some(pack) if pack() => {} _ => "
+         "{} } }\n"
+         "pub fn for_iter() { for size in size() {} }\n"
+         "pub fn for_body(v: Vec<fn() -> u32>) { for pack in v { pack(); } }\n"
+         "pub fn closure_param() { let c = |pack: fn() -> u32| pack(); c(crate::zstd::pack); }\n"
+         "pub fn fn_param(pack: fn() -> u32) { pack(); }\n"
+         "pub fn control() { pack(); size(); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "own_initializer", "pack", gzip, 1},
+                                            {"CALLS", "own_block", "pack", gzip, 1},
+                                            {"CALLS", "own_value", "pack", gzip, 1},
+                                            {"CALLS", "let_else_value", "size", gzip, 1},
+                                            {"CALLS", "let_else_block", "size", gzip, 1},
+                                            {"CALLS", "if_let_value", "size", gzip, 1},
+                                            {"CALLS", "if_let_else", "size", gzip, 1},
+                                            {"CALLS", "while_let_value", "size", gzip, 1},
+                                            {"CALLS", "match_value", "pack", gzip, 1},
+                                            {"CALLS", "for_iter", "size", gzip, 1},
+                                            {"CALLS", "control", "pack", gzip, 1},
+                                            {"CALLS", "control", "size", gzip, 1},
+                                            {"CALLS", "after_let", NULL, NULL, 0},
+                                            {"CALLS", "if_let_body", NULL, NULL, 0},
+                                            {"CALLS", "while_let_body", NULL, NULL, 0},
+                                            {"CALLS", "match_body", NULL, NULL, 0},
+                                            {"CALLS", "match_guard", NULL, NULL, 0},
+                                            {"CALLS", "for_body", NULL, NULL, 0},
+                                            {"CALLS", "closure_param", NULL, gzip, 0},
+                                            {"CALLS", "fn_param", NULL, NULL, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* A path through a type (`Client::new`, `Shape::unit`, `Make::make`) gets no
+ * answer from the `use` items: its last name is a member, which they do not
+ * hold. Here the type comes through an import the index refuses (another
+ * module's private one), and the per-file answer stands. */
+TEST(pipeline_rust_pub_use_type_paths_keep_the_file_answer) {
+    static const char model[] = "src/model.rs";
+    static const char decoy[] = "src/decoy.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"typed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "pub mod model;\npub mod codec;\nmod outside;\nmod decoy;\n"},
+        {model, "pub struct Client;\nimpl Client { pub fn new() -> Client { Client } }\n"
+                "pub enum Shape { Round(u32) }\n"
+                "impl Shape { pub fn unit() -> Shape { Shape::Round(1) } }\n"
+                "pub trait Make { fn make() -> Self; }\n"
+                "impl Make for Client { fn make() -> Client { Client } }\n"},
+        {"src/codec/mod.rs", "mod gzip;\nuse crate::model::{Client, Make, Shape};\n"
+                             "pub use gzip::pack as open_pack;\n"},
+        {"src/codec/gzip.rs", "pub fn pack() {}\n"},
+        {decoy,
+         "pub fn new() -> u32 { 0 }\npub fn unit() -> u32 { 0 }\npub fn make() -> u32 { 0 }\n"},
+        {"src/outside.rs", "use crate::codec::{Client, Make, Shape};\n"
+                           "pub fn type_path() { Client::new(); }\n"
+                           "pub fn enum_assoc() { Shape::unit(); }\n"
+                           "pub fn trait_path() -> Client { Make::make() }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "type_path", "new", model, 1},
+                                            {"CALLS", "enum_assoc", "unit", model, 1},
+                                            {"CALLS", "trait_path", "make", model, 1},
+                                            {"CALLS", "type_path", NULL, decoy, 0},
+                                            {"CALLS", "enum_assoc", NULL, decoy, 0},
+                                            {"CALLS", "trait_path", NULL, decoy, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+TEST(pipeline_rust_pub_use_incremental_matches_full) {
+    static const char codec[] = "src/codec.rs";
+    static const char upload[] = "src/upload.rs";
+    static const char to_gzip[] =
+        "mod gzip;\nmod zstd;\npub use gzip::pack;\npub use gzip::pack as pack_as;\n";
+    static const struct {
+        const char *name;
+        const char *path;
+        const char *text;
+        cbm_incremental_route_t route;
+        const char *target; /* of send and send_as; NULL: they have none */
+    } steps[] = {
+        {"caller body", upload,
+         "use crate::codec::{pack, pack_as};\n"
+         "pub fn send() { let _x = 1; pack(); }\npub fn send_as() { pack_as(); }\n",
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, "src/codec/gzip.rs"},
+        {"target body", "src/codec/gzip.rs", "pub fn pack() { let _y = 2; }\n",
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, "src/codec/gzip.rs"},
+        {"other target", codec,
+         "mod gzip;\nmod zstd;\npub use zstd::pack;\npub use zstd::pack as pack_as;\n",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL, "src/codec/zstd.rs"},
+        {"private", codec, "mod gzip;\nmod zstd;\nuse zstd::pack;\nuse zstd::pack as pack_as;\n",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL, NULL},
+        {"public again", codec, to_gzip, CBM_INCREMENTAL_ROUTE_FORCED_FULL, "src/codec/gzip.rs"},
+        {"removed", codec, "mod gzip;\nmod zstd;\npub use gzip::pack;\n",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL, "src/codec/gzip.rs"},
+    };
+    char tmp[256] = "/tmp/cbm_rust_use_inc_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"inc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs", "mod codec;\npub mod upload;\n");
+    write_temp_file(tmp, codec, to_gzip);
+    write_temp_file(tmp, "src/codec/gzip.rs", "pub fn pack() {}\n");
+    write_temp_file(tmp, "src/codec/zstd.rs", "pub fn pack() {}\n");
+    write_temp_file(tmp, upload,
+                    "use crate::codec::{pack, pack_as};\n"
+                    "pub fn send() { pack(); }\npub fn send_as() { pack_as(); }\n");
+    char inc_db[320];
+    char full_db[320];
+    snprintf(inc_db, sizeof(inc_db), "%s/rust_use_inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/rust_use_full.db", tmp);
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_use_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        write_temp_file(tmp, steps[i].path, steps[i].text);
+        cbm_pipeline_incremental_test_reset_faults();
+        s = rust_fixture_run(tmp, 0, "rust_use_inc.db", &p);
+        ASSERT_NOT_NULL(s);
+        const char *project = cbm_pipeline_project_name(p);
+        bool renamed = strstr(steps[i].name, "removed") == NULL;
+        rust_use_edge_t send = {"CALLS", "send", NULL, steps[i].target, steps[i].target ? 1 : 0};
+        rust_use_edge_t as = {"CALLS", "send_as", NULL, NULL, steps[i].target && renamed ? 1 : 0};
+        bool ok = cbm_pipeline_incremental_test_last_route() == steps[i].route &&
+                  rust_use_edge_count(s, project, &send) == send.count &&
+                  rust_use_edge_count(s, project, &as) == as.count;
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+
+        cbm_unlink(full_db);
+        s = rust_fixture_run(tmp, 0, "rust_use_full.db", &p);
+        ASSERT_NOT_NULL(s);
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+        char *inc = rust_use_edges_text(inc_db);
+        char *full = rust_use_edges_text(full_db);
+        if (!ok || !inc || !full || strcmp(inc, full) != 0) {
+            printf("  step '%s'\n  incremental:\n%s\n  full:\n%s\n", steps[i].name, inc ? inc : "-",
+                   full ? full : "-");
+            bad++;
+        }
+        free(inc);
+        free(full);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+/* The follow-ups through updates: a body edit that adds a call in a `let` of
+ * the callee's name, one that adds a path through a type behind an import the
+ * index refuses, and an edit of that type's method body are repaired in place,
+ * and after every step the updated index has the edges of a fresh one. */
+TEST(pipeline_rust_pub_use_followups_incremental_matches_full) {
+    static const char caller[] = "src/caller.rs";
+    static const char model[] = "src/model.rs";
+    static const char head[] = "use crate::codec::pack;\nuse crate::view::Client;\n";
+    static const struct {
+        const char *name;
+        const char *path;
+        const char *text;
+        const char *source; /* the caller whose call is checked */
+        const char *target;
+        const char *file;
+    } steps[] = {
+        {"let of the callee's name", caller,
+         "use crate::codec::pack;\nuse crate::view::Client;\n"
+         "pub fn shadow() { let pack = pack(); }\npub fn typed() {}\n",
+         "shadow", "pack", "src/codec/gzip.rs"},
+        {"path through a type", caller,
+         "use crate::codec::pack;\nuse crate::view::Client;\n"
+         "pub fn shadow() { let pack = pack(); }\npub fn typed() { Client::new(); }\n",
+         "typed", "new", model},
+        {"method body", model,
+         "pub struct Client;\nimpl Client { pub fn new() -> Client { let _z = 3; Client } }\n",
+         "typed", "new", model},
+    };
+    char tmp[256] = "/tmp/cbm_rust_use_inc2_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"inc2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod model;\npub mod view;\nmod codec;\npub mod caller;\nmod decoy;\n");
+    write_temp_file(tmp, model,
+                    "pub struct Client;\nimpl Client { pub fn new() -> Client { Client } }\n");
+    write_temp_file(tmp, "src/view.rs", "use crate::model::Client;\npub fn unused() {}\n");
+    write_temp_file(tmp, "src/codec.rs", "mod gzip;\npub use gzip::pack;\n");
+    write_temp_file(tmp, "src/codec/gzip.rs", "pub fn pack() -> u32 { 1 }\n");
+    write_temp_file(tmp, "src/decoy.rs", "pub fn new() -> u32 { 0 }\npub fn pack() -> u32 { 0 }\n");
+    char first[256];
+    snprintf(first, sizeof(first), "%spub fn shadow() {}\npub fn typed() {}\n", head);
+    write_temp_file(tmp, caller, first);
+    char inc_db[320];
+    char full_db[320];
+    snprintf(inc_db, sizeof(inc_db), "%s/rust_use_inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/rust_use_full.db", tmp);
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_use_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        write_temp_file(tmp, steps[i].path, steps[i].text);
+        cbm_pipeline_incremental_test_reset_faults();
+        s = rust_fixture_run(tmp, 0, "rust_use_inc.db", &p);
+        ASSERT_NOT_NULL(s);
+        rust_use_edge_t call = {"CALLS", steps[i].source, steps[i].target, steps[i].file, 1};
+        cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+        bool ok = route == CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR &&
+                  rust_use_edge_count(s, cbm_pipeline_project_name(p), &call) == 1;
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+
+        cbm_unlink(full_db);
+        s = rust_fixture_run(tmp, 0, "rust_use_full.db", &p);
+        ASSERT_NOT_NULL(s);
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+        char *inc = rust_use_edges_text(inc_db);
+        char *full = rust_use_edges_text(full_db);
+        if (!ok || !inc || !full || strcmp(inc, full) != 0) {
+            printf("  step '%s' (route %d)\n  incremental:\n%s\n  full:\n%s\n", steps[i].name,
+                   (int)route, inc ? inc : "-", full ? full : "-");
+            bad++;
+        }
+        free(inc);
+        free(full);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+/* ── end of #3497 ── */
+
 /* Keep a same-named Cursor in the consumer crate so bare method names cannot
  * substitute for resolving the field type through the sibling crate's glob. */
 static int rust_workspace_typed_field_case(int pad_files) {
@@ -21303,6 +23888,10 @@ TEST(pipeline_rust_typed_field_incremental_matches_full) {
  *   alias      `use crate::types::Cursor as Pen`, the field typed `Pen`;
  *   qualified  the field typed `crate::types::Cursor`, no import;
  *   chain      car.wheel.axle.gear.spin(), each hop typed in another file;
+ *   arc, boxed the field typed `Arc<Cursor>` / `Box<Cursor>`, Cursor imported:
+ *              the smart pointer is peeled to the imported type;
+ *   reference  the field typed `&'a mut Cursor`;
+ *   std_qualified  `std::sync::Arc<crate::types::Cursor>`, nothing imported;
  *   globs      two globs both export `Cursor`: the type is not decided;
  *   error      `use std::io::Error` beside the project's own `Error`: the
  *              field's type is outside the project.
@@ -21315,6 +23904,7 @@ typedef struct {
     const char *files[4][2]; /* path under src/, contents; {NULL} ends */
     const char *method;
     const char *target_file; /* NULL: no typed answer for `method` */
+    const char *strategy;    /* the typed strategy expected; NULL: lsp_method_dispatch */
 } rust_field_shape_t;
 
 static char g_rust_long_type[300];
@@ -21360,6 +23950,18 @@ static const char RUST_SHAPE_ERRORS[] = "pub struct Error;\nimpl Error {\n"
 static const char RUST_SHAPE_ERROR_RUN[] =
     "use crate::holder::Holder;\n\npub fn drive(h: Holder) {\n"
     "    let _ = h.err.kind();\n}\n";
+static const char RUST_SHAPE_DEREF[] = "\"strategy\":\"lsp_deref_dispatch\"";
+static const char RUST_SHAPE_ARC_HOLDER[] =
+    "use std::sync::Arc;\nuse crate::types::Cursor;\n\n"
+    "pub struct Holder {\n    pub cursor: Arc<Cursor>,\n}\n";
+static const char RUST_SHAPE_BOX_HOLDER[] =
+    "use crate::types::Cursor;\n\n"
+    "pub struct Holder {\n    pub cursor: Box<Cursor>,\n}\n";
+static const char RUST_SHAPE_REF_HOLDER[] =
+    "use crate::types::Cursor;\n\n"
+    "pub struct Holder<'a> {\n    pub cursor: &'a mut Cursor,\n}\n";
+static const char RUST_SHAPE_STDQ_HOLDER[] =
+    "pub struct Holder {\n    pub cursor: std::sync::Arc<crate::types::Cursor>,\n}\n";
 static const char RUST_SHAPE_CHAIN_RUN[] = "use crate::wheel::Wheel;\n\npub struct Car {\n"
                                            "    pub wheel: Wheel,\n}\n\npub fn drive(car: Car) {\n"
                                            "    car.wheel.axle.gear.spin();\n}\n";
@@ -21392,8 +23994,9 @@ static int rust_field_shape_run(const rust_field_shape_t *row, int pad_files) {
         snprintf(target, sizeof(target), "src/%s", row->target_file);
         hits = named_edge_to_file_count(s, project, "CALLS", "drive", row->method, target);
     }
-    bool typed = cross_file_call_has_strategy(s, project, "drive", row->method,
-                                              "\"strategy\":\"lsp_method_dispatch\"");
+    const char *want =
+        row->target_file && row->strategy ? row->strategy : "\"strategy\":\"lsp_method_dispatch\"";
+    bool typed = cross_file_call_has_strategy(s, project, "drive", row->method, want);
     cbm_store_close(s);
     cbm_pipeline_free(p);
     th_rmtree(tmp);
@@ -21414,41 +24017,79 @@ static int rust_field_shapes_case(int pad_files) {
           {"run.rs", RUST_SHAPE_DRIVE},
           {NULL, NULL}},
          "begin",
-         "types.rs"},
+         "types.rs",
+         NULL},
         {"longtype",
          {{"types.rs", g_rust_long_types_rs},
           {"holder.rs", g_rust_long_holder_rs},
           {"run.rs", RUST_SHAPE_DRIVE},
           {NULL, NULL}},
          "begin",
-         "types.rs"},
+         "types.rs",
+         NULL},
         {"alias",
          {{"types.rs", RUST_SHAPE_CURSOR},
           {"holder.rs", RUST_SHAPE_ALIAS_HOLDER},
           {"run.rs", RUST_SHAPE_DRIVE},
           {NULL, NULL}},
          "begin",
-         "types.rs"},
+         "types.rs",
+         NULL},
         {"qualified",
          {{"types.rs", RUST_SHAPE_CURSOR},
           {"holder.rs", "pub struct Holder {\n    pub cursor: crate::types::Cursor,\n}\n"},
           {"run.rs", RUST_SHAPE_DRIVE},
           {NULL, NULL}},
          "begin",
-         "types.rs"},
+         "types.rs",
+         NULL},
         {"chain",
          {{"gear.rs", "pub struct Gear;\nimpl Gear {\n    pub fn spin(&self) {}\n}\n"},
           {"axle.rs", "use crate::gear::Gear;\n\npub struct Axle {\n    pub gear: Gear,\n}\n"},
           {"wheel.rs", "use crate::axle::Axle;\n\npub struct Wheel {\n    pub axle: Axle,\n}\n"},
           {"run.rs", RUST_SHAPE_CHAIN_RUN}},
          "spin",
-         "gear.rs"},
+         "gear.rs",
+         NULL},
+        {"arc",
+         {{"types.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", RUST_SHAPE_ARC_HOLDER},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs",
+         RUST_SHAPE_DEREF},
+        {"boxed",
+         {{"types.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", RUST_SHAPE_BOX_HOLDER},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs",
+         RUST_SHAPE_DEREF},
+        {"reference",
+         {{"types.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", RUST_SHAPE_REF_HOLDER},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs",
+         NULL},
+        {"std_qualified",
+         {{"types.rs", RUST_SHAPE_CURSOR},
+          {"holder.rs", RUST_SHAPE_STDQ_HOLDER},
+          {"run.rs", RUST_SHAPE_DRIVE},
+          {NULL, NULL}},
+         "begin",
+         "types.rs",
+         RUST_SHAPE_DEREF},
         {"globs",
          {{"a.rs", RUST_SHAPE_CURSOR},
           {"b.rs", RUST_SHAPE_CURSOR},
           {"holder.rs", RUST_SHAPE_GLOBS_HOLDER},
           {"run.rs", RUST_SHAPE_DRIVE}},
          "begin",
+         NULL,
          NULL},
         {"error",
          {{"errors.rs", RUST_SHAPE_ERRORS},
@@ -21456,6 +24097,7 @@ static int rust_field_shapes_case(int pad_files) {
           {"run.rs", RUST_SHAPE_ERROR_RUN},
           {NULL, NULL}},
          "kind",
+         NULL,
          NULL},
     };
     int wrong = 0;
@@ -21463,6 +24105,373 @@ static int rust_field_shapes_case(int pad_files) {
         wrong += rust_field_shape_run(&rows[i], pad_files);
     }
     ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A field typed through a lock of another crate (`use parking_lot::Mutex`,
+ * `value: Mutex<bool>`): `self.value.lock()` is that crate's method. The
+ * project's own `lock` methods (Reader::lock, Other::lock) must not take the
+ * call by its name. The wrapper is written with its import's path, so the
+ * receiver stays an outside type after the field is resolved. */
+static int rust_outside_lock_field_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_lock_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"locks\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod other;\npub mod reader;\npub mod run;\n");
+    write_temp_file(tmp, "src/reader.rs",
+                    "pub struct Reader;\nimpl Reader {\n    pub fn lock(&self) -> u32 {\n"
+                    "        1\n    }\n}\n");
+    write_temp_file(tmp, "src/other.rs",
+                    "pub struct Other;\nimpl Other {\n    pub fn lock(&self) -> u32 {\n"
+                    "        2\n    }\n}\n");
+    write_temp_file(tmp, "src/run.rs",
+                    "use parking_lot::Mutex;\n\npub struct Ready {\n    value: Mutex<bool>,\n}\n\n"
+                    "impl Ready {\n    pub fn drive(&self) {\n        let _g = self.value.lock();\n"
+                    "    }\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_lock.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int reader = named_edge_to_file_count(s, project, "CALLS", "drive", "lock", "src/reader.rs");
+    int other = named_edge_to_file_count(s, project, "CALLS", "drive", "lock", "src/other.rs");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(reader, 0);
+    ASSERT_EQ(other, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_outside_lock_field_never_binds_project_method) {
+    return rust_outside_lock_field_case(0);
+}
+
+TEST(pipeline_rust_outside_lock_field_never_binds_project_method_parallel) {
+    return rust_outside_lock_field_case(52);
+}
+
+/* Shapes around field types written through a wrapper. Each row is a call that
+ * is easy to bind wrongly once the type inside the wrapper is known:
+ *   own_box      the file declares its own `Box<T>` with `get`; a field
+ *                `root: Box<Node>` must not reach Node::get;
+ *   own_mutex    `use crate::sync::Mutex`; `state() -> &'static Mutex<State>`:
+ *                `state().lock()` stays the project's Mutex::lock;
+ *   refcell_get  `buf: RefCell<Buffer>`: `get_mut` is RefCell's own method,
+ *                never Buffer::get_mut;
+ *   cell_local   `let mut c = Cell::new(1u32); c.get_mut()` is Cell's own
+ *                method, never the project's only `get_mut` by its name;
+ *   refcell_borrow, refcell_local  `borrow_mut()` hands out the inner
+ *                value through its return type: a field `RefCell<Buffer>` and a
+ *                local `RefCell::new(Buffer)` both reach Buffer::flush typed;
+ *   arc_as_ref, box_as_mut, pin_get_mut  a wrapper's own method (AsRef,
+ *                AsMut, Pin) never falls through to the inner type's;
+ *   generic      `struct Tree<Node> { root: Box<Node> }` beside a glob that
+ *                exports a `Node`: the parameter is no import. */
+typedef enum {
+    RUST_NESTED_NO_EDGE_TO,  /* no CALLS edge to a target whose QN ends with `target` */
+    RUST_NESTED_EDGE_TO,     /* at least one CALLS edge to such a target */
+    RUST_NESTED_NO_TYPED_TO, /* no lsp_* CALLS edge to such a target */
+    RUST_NESTED_TYPED_TO     /* at least one lsp_* CALLS edge to such a target */
+} rust_nested_expect_t;
+
+typedef struct {
+    const char *name;
+    const char *files[5][2]; /* path under src/, contents; {NULL} ends */
+    const char *caller;
+    const char *method;
+    const char *target; /* QN suffix of the target node */
+    rust_nested_expect_t expect;
+} rust_nested_shape_t;
+
+static int rust_nested_edge_count(cbm_store_t *s, const char *project, const char *caller,
+                                  const char *method, const char *target, bool typed_only) {
+    static const char sql[] =
+        "SELECT count(*) FROM edges e JOIN nodes f ON f.id=e.source_id "
+        "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND e.type='CALLS' "
+        "AND f.name=?2 AND t.name=?3 AND substr(t.qualified_name, -length(?4)) = ?4 "
+        "AND (?5 = 0 OR json_extract(e.properties,'$.strategy') LIKE 'lsp_%')";
+    sqlite3 *db = cbm_store_get_db(s);
+    sqlite3_stmt *st = NULL;
+    if (!db || sqlite3_prepare_v2(db, sql, -1, &st, NULL) != SQLITE_OK) {
+        sqlite3_finalize(st);
+        return -1;
+    }
+    int count = -1;
+    if (sqlite3_bind_text(st, 1, project, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 2, caller, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 3, method, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_text(st, 4, target, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+        sqlite3_bind_int(st, 5, typed_only ? 1 : 0) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW) {
+        count = sqlite3_column_int(st, 0);
+    }
+    sqlite3_finalize(st);
+    return count;
+}
+
+static int rust_nested_shape_run(const rust_nested_shape_t *row, int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_nested_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"nested\"\nversion = \"0.1.0\"\n");
+    char lib[256] = "";
+    bool own_lib = false;
+    for (int i = 0; i < 5 && row->files[i][0]; i++) {
+        if (strcmp(row->files[i][0], "lib.rs") == 0) {
+            own_lib = true;
+        }
+        char path[128];
+        snprintf(path, sizeof(path), "src/%s", row->files[i][0]);
+        write_temp_file(tmp, path, row->files[i][1]);
+        size_t len = strcspn(row->files[i][0], ".");
+        size_t used = strlen(lib);
+        snprintf(lib + used, sizeof(lib) - used, "pub mod %.*s;\n", (int)len, row->files[i][0]);
+    }
+    if (!own_lib) {
+        write_temp_file(tmp, "src/lib.rs", lib);
+    }
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_nested.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    bool typed_only = row->expect == RUST_NESTED_NO_TYPED_TO || row->expect == RUST_NESTED_TYPED_TO;
+    int n = rust_nested_edge_count(s, project, row->caller, row->method, row->target, typed_only);
+    bool wrong =
+        row->expect == RUST_NESTED_EDGE_TO || row->expect == RUST_NESTED_TYPED_TO ? n < 1 : n != 0;
+    if (wrong) {
+        static const char sql[] = "SELECT group_concat(json_extract(e.properties,'$.strategy')) "
+                                  "FROM edges e JOIN nodes f ON f.id=e.source_id "
+                                  "JOIN nodes t ON t.id=e.target_id WHERE e.type='CALLS' "
+                                  "AND f.name=?1 AND t.name=?2";
+        sqlite3_stmt *st = NULL;
+        const char *strategies = NULL;
+        if (sqlite3_prepare_v2(cbm_store_get_db(s), sql, -1, &st, NULL) == SQLITE_OK &&
+            sqlite3_bind_text(st, 1, row->caller, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+            sqlite3_bind_text(st, 2, row->method, -1, SQLITE_TRANSIENT) == SQLITE_OK &&
+            sqlite3_step(st) == SQLITE_ROW) {
+            strategies = (const char *)sqlite3_column_text(st, 0);
+        }
+        printf("  rust nested shape %s (pad %d): edges=%d strategies=%s\n", row->name, pad_files, n,
+               strategies ? strategies : "-");
+        sqlite3_finalize(st);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return wrong ? 1 : 0;
+}
+
+static const char RUST_NESTED_OWN_BOX[] =
+    "pub struct Box<T>(pub T);\nimpl<T> Box<T> {\n    pub fn get(&self) -> u32 {\n        1\n    "
+    "}\n}\n"
+    "pub struct Node;\nimpl Node {\n    pub fn get(&self) -> u32 {\n        2\n    }\n}\n"
+    "pub struct Tree {\n    root: Box<Node>,\n}\nimpl Tree {\n    pub fn drive(&self) {\n"
+    "        self.root.get();\n    }\n}\n";
+static const char RUST_NESTED_SYNC[] =
+    "pub struct Mutex<T>(pub T);\nimpl<T> Mutex<T> {\n    pub fn lock(&self) -> u32 {\n        1\n"
+    "    }\n}\n";
+static const char RUST_NESTED_API[] =
+    "use crate::state::State;\nuse crate::sync::Mutex;\n\n"
+    "pub fn state() -> &'static Mutex<State> {\n    unimplemented!()\n}\n";
+static const char RUST_NESTED_BUFFER[] =
+    "pub struct Buffer;\nimpl Buffer {\n    pub fn get_mut(&mut self) -> u32 {\n        1\n    }\n"
+    "    pub fn flush(&mut self) {}\n}\n";
+static const char RUST_NESTED_NODE[] =
+    "pub struct Node;\nimpl Node {\n    pub fn as_ref(&self) -> u32 {\n        1\n    }\n"
+    "    pub fn as_mut(&mut self) -> u32 {\n        2\n    }\n"
+    "    pub fn get_mut(&mut self) -> u32 {\n        3\n    }\n    pub fn grow(&self) {}\n}\n";
+
+static int rust_nested_shapes_case(int pad_files) {
+    const rust_nested_shape_t rows[] = {
+        {"own_box",
+         {{"tree.rs", RUST_NESTED_OWN_BOX}, {NULL, NULL}},
+         "drive",
+         "get",
+         ".Node.get",
+         RUST_NESTED_NO_EDGE_TO},
+        {"own_mutex",
+         {{"sync.rs", RUST_NESTED_SYNC},
+          {"state.rs", "pub struct State;\n"},
+          {"api.rs", RUST_NESTED_API},
+          {"run.rs", "use crate::api::state;\n\npub fn drive() {\n    state().lock();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "lock",
+         "sync.Mutex.lock",
+         RUST_NESTED_EDGE_TO},
+        {"refcell_get",
+         {{"types.rs", RUST_NESTED_BUFFER},
+          {"holder.rs", "use std::cell::RefCell;\nuse crate::types::Buffer;\n\n"
+                        "pub struct Holder {\n    pub buf: RefCell<Buffer>,\n}\n"},
+          {"run.rs", "use crate::holder::Holder;\n\npub fn drive(mut h: Holder) {\n"
+                     "    h.buf.get_mut();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "get_mut",
+         ".Buffer.get_mut",
+         RUST_NESTED_NO_EDGE_TO},
+        {"cell_local",
+         {{"types.rs", RUST_NESTED_BUFFER},
+          {"run.rs", "use std::cell::Cell;\n\npub fn drive() {\n"
+                     "    let mut c = Cell::new(1u32);\n    c.get_mut();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "get_mut",
+         ".Buffer.get_mut",
+         RUST_NESTED_NO_EDGE_TO},
+        {"refcell_borrow",
+         {{"types.rs", RUST_NESTED_BUFFER},
+          {"holder.rs", "use std::cell::RefCell;\nuse crate::types::Buffer;\n\n"
+                        "pub struct Holder {\n    pub buf: RefCell<Buffer>,\n}\n"},
+          {"run.rs", "use crate::holder::Holder;\n\npub fn drive(h: Holder) {\n"
+                     "    h.buf.borrow_mut().flush();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "flush",
+         ".Buffer.flush",
+         RUST_NESTED_TYPED_TO},
+        {"refcell_local",
+         {{"types.rs", RUST_NESTED_BUFFER},
+          {"run.rs", "use std::cell::RefCell;\nuse crate::types::Buffer;\n\npub fn drive() {\n"
+                     "    let cell = RefCell::new(Buffer);\n    cell.borrow_mut().flush();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "flush",
+         ".Buffer.flush",
+         RUST_NESTED_TYPED_TO},
+        {"arc_as_ref",
+         {{"types.rs", RUST_NESTED_NODE},
+          {"holder.rs", "use std::sync::Arc;\nuse crate::types::Node;\n\n"
+                        "pub struct Holder {\n    pub node: Arc<Node>,\n}\n"},
+          {"run.rs", "use crate::holder::Holder;\n\npub fn drive(h: Holder) {\n"
+                     "    h.node.as_ref();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "as_ref",
+         ".Node.as_ref",
+         RUST_NESTED_NO_EDGE_TO},
+        {"box_as_mut",
+         {{"types.rs", RUST_NESTED_NODE},
+          {"holder.rs",
+           "use crate::types::Node;\n\npub struct Holder {\n    pub node: Box<Node>,\n}\n"},
+          {"run.rs", "use crate::holder::Holder;\n\npub fn drive(mut h: Holder) {\n"
+                     "    h.node.as_mut();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "as_mut",
+         ".Node.as_mut",
+         RUST_NESTED_NO_EDGE_TO},
+        {"pin_get_mut",
+         {{"types.rs", RUST_NESTED_NODE},
+          {"holder.rs", "use std::pin::Pin;\nuse crate::types::Node;\n\n"
+                        "pub struct Holder {\n    pub node: Pin<Box<Node>>,\n}\n"},
+          {"run.rs", "use crate::holder::Holder;\n\npub fn drive(mut h: Holder) {\n"
+                     "    h.node.get_mut();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "get_mut",
+         ".Node.get_mut",
+         RUST_NESTED_NO_EDGE_TO},
+        {"generic",
+         {{"types.rs", RUST_NESTED_NODE},
+          {"tree.rs",
+           "use crate::types::*;\n\npub struct Tree<Node> {\n    pub root: Box<Node>,\n}\n"},
+          {"run.rs",
+           "use crate::tree::Tree;\n\npub fn drive<N>(t: Tree<N>) {\n    t.root.grow();\n}\n"},
+          {NULL, NULL}},
+         "drive",
+         "grow",
+         ".Node.grow",
+         RUST_NESTED_NO_TYPED_TO},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        wrong += rust_nested_shape_run(&rows[i], pad_files);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_wrapper_field_shapes) {
+    return rust_nested_shapes_case(0);
+}
+
+TEST(pipeline_rust_wrapper_field_shapes_parallel) {
+    return rust_nested_shapes_case(52);
+}
+
+/* A field typed `Arc<Cursor>`: an edit of the declaring file's import (from
+ * a::Cursor to b::Cursor) re-extracts only that file. The caller in run.rs is
+ * unchanged and must bind as a fresh full index of the edited tree binds it:
+ * typed, to b's Cursor (surface codec 15). */
+static const char RUST_INC_CURSOR[] = "pub struct Cursor;\nimpl Cursor {\n"
+                                      "    pub fn begin(&mut self) {}\n}\n";
+static const char RUST_INC_HOLDER_A[] = "use std::sync::Arc;\nuse crate::a::Cursor;\n\n"
+                                        "pub struct Holder {\n    pub cursor: Arc<Cursor>,\n}\n";
+static const char RUST_INC_HOLDER_B[] = "use std::sync::Arc;\nuse crate::b::Cursor;\n\n"
+                                        "pub struct Holder {\n    pub cursor: Arc<Cursor>,\n}\n"
+                                        "// the import moved to b\n";
+
+static void rust_inc_wrapped_counts(cbm_store_t *s, cbm_pipeline_t *p, int out[3]) {
+    const char *project = cbm_pipeline_project_name(p);
+    out[0] = rust_nested_edge_count(s, project, "drive", "begin", ".a.Cursor.begin", false);
+    out[1] = rust_nested_edge_count(s, project, "drive", "begin", ".b.Cursor.begin", false);
+    out[2] = rust_nested_edge_count(s, project, "drive", "begin", ".b.Cursor.begin", true);
+}
+
+TEST(pipeline_rust_wrapped_field_incremental_matches_full) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_wrap_inc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"wrapinc\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod a;\npub mod b;\npub mod holder;\npub mod run;\n");
+    write_temp_file(tmp, "src/a.rs", RUST_INC_CURSOR);
+    write_temp_file(tmp, "src/b.rs", RUST_INC_CURSOR);
+    write_temp_file(tmp, "src/holder.rs", RUST_INC_HOLDER_A);
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::holder::Holder;\n\npub fn drive(h: Holder) {\n"
+                    "    h.cursor.begin();\n}\n");
+    int base[3], inc[3], full[3];
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_wrap_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_inc_wrapped_counts(s, p, base);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    write_temp_file(tmp, "src/holder.rs", RUST_INC_HOLDER_B);
+    cbm_pipeline_incremental_test_reset_faults();
+    s = rust_fixture_run(tmp, 0, "rust_wrap_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_inc_wrapped_counts(s, p, inc);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    s = rust_fixture_run(tmp, 0, "rust_wrap_full.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_inc_wrapped_counts(s, p, full);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    if (base[0] != 1 || inc[0] != full[0] || inc[1] != full[1] || inc[2] != full[2]) {
+        printf("  rust wrapped incremental: base a=%d | inc a=%d b=%d typed=%d | full a=%d b=%d "
+               "typed=%d\n",
+               base[0], inc[0], inc[1], inc[2], full[0], full[1], full[2]);
+    }
+    ASSERT_EQ(base[0], 1);
+    ASSERT_EQ(full[0], 0);
+    ASSERT_EQ(full[1], 1);
+    ASSERT_EQ(full[2], 1);
+    ASSERT_EQ(inc[0], full[0]);
+    ASSERT_EQ(inc[1], full[1]);
+    ASSERT_EQ(inc[2], full[2]);
     PASS();
 }
 
@@ -25873,7 +28882,8 @@ TEST(pipeline_proto_http_route_handles_issue3118) {
 
     int create = handles_to_route(s, project, "CreateTarget", "__route__POST__/v2/actions/targets");
     int get = handles_to_route(s, project, "GetTarget", "__route__GET__/v2/actions/targets/{}");
-    int grpc = handles_to_route(s, project, "CreateTarget", "__grpc__ActionService/CreateTarget");
+    int grpc = handles_to_route(s, project, "CreateTarget",
+                                "__grpc__example.action.v2.ActionService/CreateTarget");
     int handles = cbm_store_count_edges_by_type(s, project, "HANDLES");
 
     cbm_store_close(s);
@@ -33652,6 +36662,142 @@ TEST(pipeline_rust_past_cap_import_root_sequential_issue2924) {
 }
 TEST(pipeline_rust_past_cap_import_root_parallel_issue2924) {
     return rust_past_cap_import_root_case(false);
+}
+
+/* #3457: `var w = reg.Get<Widget>(true); w.Refresh();` with the generic method
+ * in another file binds Widget.Refresh, on both resolvers. */
+static int cs_generic_return_case(bool sequential) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cs_generic_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Lib.cs",
+                    "namespace Demo {\n"
+                    "    public class Widget { public void Refresh() { } }\n"
+                    "    public class Gadget { public void Refresh() { } }\n"
+                    "    public class Registry {\n"
+                    "        public T Get<T>(bool create) where T : new() { return new T(); }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(
+        tmp, "Use.cs",
+        "using Demo;\n"
+        "public class Use {\n"
+        "    void Generic(Registry reg) { var w = reg.Get<Widget>(true); w.Refresh(); }\n"
+        "}\n");
+    /* Enough files for the parallel resolver. */
+    for (int i = 0; i < 60; i++) {
+        char name[32];
+        char body[64];
+        snprintf(name, sizeof(name), "Pad%d.cs", i);
+        snprintf(body, sizeof(body), "public class Pad%d { }\n", i);
+        write_temp_file(tmp, name, body);
+    }
+    if (sequential) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cs_generic.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    ASSERT_EQ(run_rc, 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    bool widget = pyn_edge(s, project, "Use.Use.Generic", "Lib.Widget.Refresh", "CALLS");
+    bool gadget = pyn_edge(s, project, "Use.Use.Generic", "Lib.Gadget.Refresh", "CALLS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_TRUE(widget);
+    ASSERT_FALSE(gadget);
+    PASS();
+}
+
+TEST(pipeline_csharp_generic_method_return_sequential_issue3457) {
+    return cs_generic_return_case(true);
+}
+TEST(pipeline_csharp_generic_method_return_parallel_issue3457) {
+    return cs_generic_return_case(false);
+}
+
+/* #3457 review: across files, `Other.TItem Find<TItem>()` keeps its class, and a
+ * method's own T shadows its class's T, on both resolvers. */
+static int cs_generic_own_params_case(bool sequential) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_cs_tparams_XXXXXX", cbm_tmpdir());
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_cs_tparams_db_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    ASSERT_NOT_NULL(cbm_mkdtemp(db_tmp));
+    write_temp_file(tmp, "Other.cs",
+                    "namespace Other { public class TItem { public void Refresh() { } } }\n");
+    write_temp_file(tmp, "Lib.cs",
+                    "namespace Demo {\n"
+                    "    public class Widget { public void Refresh() { } }\n"
+                    "    public class Gadget { public void Refresh() { } }\n"
+                    "    public class Registry {\n"
+                    "        public Other.TItem Find<TItem>() { return null; }\n"
+                    "        public TItem Take<TItem>() { return default; }\n"
+                    "    }\n"
+                    "    public class Box<T> { public T Get<T>() { return default; } }\n"
+                    "}\n");
+    write_temp_file(tmp, "Use.cs",
+                    "using Demo;\n"
+                    "public class Use {\n"
+                    "    void Explicit(Registry r) { var w = r.Find<Widget>(); w.Refresh(); }\n"
+                    "    void Own(Registry r) { var w = r.Take<Widget>(); w.Refresh(); }\n"
+                    "    void Shadow(Box<Gadget> b) { var w = b.Get<Widget>(); w.Refresh(); }\n"
+                    "}\n");
+    for (int i = 0; i < 60; i++) {
+        char name[32];
+        char body[64];
+        snprintf(name, sizeof(name), "Pad%d.cs", i);
+        snprintf(body, sizeof(body), "public class Pad%d { }\n", i);
+        write_temp_file(tmp, name, body);
+    }
+    if (sequential) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cs_tparams.db", db_tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_store_t *s = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    const char *project = p ? cbm_pipeline_project_name(p) : NULL;
+    bool explicit_item =
+        s && pyn_edge(s, project, "Use.Use.Explicit", "Other.TItem.Refresh", "CALLS");
+    bool explicit_widget =
+        s && pyn_edge(s, project, "Use.Use.Explicit", "Lib.Widget.Refresh", "CALLS");
+    bool own_widget = s && pyn_edge(s, project, "Use.Use.Own", "Lib.Widget.Refresh", "CALLS");
+    bool own_item = s && pyn_edge(s, project, "Use.Use.Own", "Other.TItem.Refresh", "CALLS");
+    bool shadow_widget = s && pyn_edge(s, project, "Use.Use.Shadow", "Lib.Widget.Refresh", "CALLS");
+    bool shadow_gadget = s && pyn_edge(s, project, "Use.Use.Shadow", "Lib.Gadget.Refresh", "CALLS");
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_TRUE(explicit_item);
+    ASSERT_FALSE(explicit_widget);
+    ASSERT_TRUE(own_widget);
+    ASSERT_FALSE(own_item);
+    ASSERT_TRUE(shadow_widget);
+    ASSERT_FALSE(shadow_gadget);
+    PASS();
+}
+
+TEST(pipeline_csharp_generic_method_own_params_sequential_issue3457) {
+    return cs_generic_own_params_case(true);
+}
+TEST(pipeline_csharp_generic_method_own_params_parallel_issue3457) {
+    return cs_generic_own_params_case(false);
 }
 
 /* The fixtures of the #1548 pipeline tests. */
@@ -44571,7 +47717,7 @@ TEST(incremental_fastapi_depends_dependency_moved_endpoint_unchanged) {
  * purges the re-parsed files' rows, so it must make them again for those
  * files, and only for those. Each case indexes a small project, applies one
  * edit or deletion, indexes again, and compares the HANDLES, HTTP_CALLS,
- * ASYNC_CALLS, DATA_FLOWS, CALLS, DEFINES and DEFINES_METHOD edges and every
+ * ASYNC_CALLS, DATA_FLOWS, CALLS, DEFINES, DEFINES_METHOD and GRPC_CALLS edges and every
  * Route node with a fresh full index of the edited tree. Same repository path
  * and project name both times, so every QN matches. */
 static const char RTI_API_TS[] = "export async function loadItems() {\n"
@@ -44593,7 +47739,7 @@ static const char RTI_OTHER_PROTO[] = "syntax = \"proto3\";\n\npackage other;\n\
 static const char RTI_SERVER_REL[] = "src/routes/api/items/+server.ts";
 static const char RTI_ITEMS_PROTO_REL[] = "proto/items.proto";
 static const char RTI_SVELTE_GET[] = "__route__GET__/api/items";
-static const char RTI_GRPC_LIST[] = "__grpc__Items/List";
+static const char RTI_GRPC_LIST[] = "__grpc__items.Items/List";
 
 static void rti_write_project(const char *repo, int fillers) {
     write_temp_file(repo, "package.json",
@@ -44622,8 +47768,8 @@ static char *rti_signature_ex(const char *db, const char *project, bool all_prop
     if (!s) {
         return NULL;
     }
-    static const char *const types[] = {"HANDLES", "HTTP_CALLS", "ASYNC_CALLS",   "DATA_FLOWS",
-                                        "CALLS",   "DEFINES",    "DEFINES_METHOD"};
+    static const char *const types[] = {"HANDLES", "HTTP_CALLS", "ASYNC_CALLS",    "DATA_FLOWS",
+                                        "CALLS",   "DEFINES",    "DEFINES_METHOD", "GRPC_CALLS"};
     enum { RTI_TYPES = (int)(sizeof(types) / sizeof(types[0])), RTI_ROUTE_TYPES = 4 };
     char **lines = NULL;
     int n = 0;
@@ -44777,6 +47923,7 @@ static void rti_apply(const char *repo, const rti_edit_t *edits, int n) {
  * indexed again, on the legacy partial route when `legacy`. */
 typedef struct {
     const char *name;
+    int fillers; /* rti_write_project */
     const rti_edit_t *extra;
     int n_extra;
     const rti_edit_t *edits;
@@ -44790,6 +47937,8 @@ typedef struct {
     bool check_flows; /* the base and the second index hold these many DATA_FLOWS */
     int base_flows;
     int flows;
+    const char *base_call;  /* a GRPC_CALLS row the base index holds; NULL: not checked */
+    const char *after_call; /* and one the second index holds */
 } rti_case_t;
 
 /* 0 when the base index holds `base_qn`'s Route, the second index took
@@ -44810,7 +47959,7 @@ static int rti_run_case(const rti_case_t *c, int *handles_out) {
     snprintf(repo, sizeof(repo), "%s/repo", tmp);
     snprintf(inc_db, sizeof(inc_db), "%s/inc.db", tmp);
     snprintf(full_db, sizeof(full_db), "%s/full.db", tmp);
-    rti_write_project(repo, 0);
+    rti_write_project(repo, c->fillers);
     rti_apply(repo, c->extra, c->n_extra);
 
     int rc_base = fdi_index(repo, inc_db);
@@ -44848,6 +47997,10 @@ static int rti_run_case(const rti_case_t *c, int *handles_out) {
         verdict = 10; /* the base index must hold the flows, or nothing is tested */
     } else if (c->check_flows && rti_count_rows(repair_sig, "DATA_FLOWS ") != c->flows) {
         verdict = 11;
+    } else if (c->base_call && rti_count_rows(base_sig, c->base_call) != 1) {
+        verdict = 12; /* the base index must hold the call, or nothing is tested */
+    } else if (c->after_call && rti_count_rows(repair_sig, c->after_call) != 1) {
+        verdict = 13;
     }
     if (verdict != 0) {
         printf("  %s: verdict %d (route %d, HANDLES %d vs %d)\n  repair:\n%s  full:\n%s", c->name,
@@ -45004,8 +48157,8 @@ TEST(incremental_routes_grpc_proto_comment_edit_legacy) {
     PASS();
 }
 
-/* One service and rpc name in two .proto files of different packages share
- * one Route (its name has no package): a full build keeps it in the file
+/* One service and rpc name in two .proto files of the same package (a vendored
+ * copy) share one Route: a full build keeps it in the file
  * with the smaller path (graph_buffer.c's canonical pick), with a HANDLES
  * from each rpc. An edit of either file alone must leave that Route, its
  * file and lines and both HANDLES as a fresh full build has them: an edit of
@@ -45017,20 +48170,15 @@ TEST(incremental_routes_grpc_proto_comment_edit_legacy) {
     "service Catalog {\n"                                \
     "  rpc Find (FindRequest) returns (FindReply);\n"    \
     "}\n"
-static const char RTI_CATALOG_V1[] =
-    "syntax = \"proto3\";\n\npackage catalog.v1;\n\n" RTI_CATALOG_BODY;
-static const char RTI_CATALOG_V2[] =
-    "syntax = \"proto3\";\n\npackage catalog.v2;\n\n" RTI_CATALOG_BODY;
+static const char RTI_CATALOG[] = "syntax = \"proto3\";\n\npackage catalog;\n\n" RTI_CATALOG_BODY;
 /* A comment above the messages: the rpc and the service move down a line. */
-static const char RTI_CATALOG_V1_EDITED[] = "syntax = \"proto3\";\n\npackage catalog.v1;\n\n"
-                                            "// What a search asks for.\n" RTI_CATALOG_BODY;
-static const char RTI_CATALOG_V2_EDITED[] = "syntax = \"proto3\";\n\npackage catalog.v2;\n\n"
-                                            "// What a search asks for.\n" RTI_CATALOG_BODY;
-static const char RTI_GRPC_FIND[] = "__grpc__Catalog/Find";
+static const char RTI_CATALOG_EDITED[] = "syntax = \"proto3\";\n\npackage catalog;\n\n"
+                                         "// What a search asks for.\n" RTI_CATALOG_BODY;
+static const char RTI_GRPC_FIND[] = "__grpc__catalog.Catalog/Find";
 
 static int rti_run_catalog_edit(const char *name, const char *rel, const char *edited) {
-    const rti_edit_t extra[] = {{"proto/v1/catalog.proto", RTI_CATALOG_V1},
-                                {"proto/v2/catalog.proto", RTI_CATALOG_V2}};
+    const rti_edit_t extra[] = {{"proto/v1/catalog.proto", RTI_CATALOG},
+                                {"proto/v2/catalog.proto", RTI_CATALOG}};
     const rti_edit_t edits[] = {{rel, edited}};
     const rti_case_t c = {.name = name,
                           .extra = extra,
@@ -45049,15 +48197,186 @@ static int rti_run_catalog_edit(const char *name, const char *rel, const char *e
 
 TEST(incremental_routes_shared_grpc_route_owner_edit) {
     ASSERT_EQ(rti_run_catalog_edit("shared grpc route, owner edit", "proto/v1/catalog.proto",
-                                   RTI_CATALOG_V1_EDITED),
+                                   RTI_CATALOG_EDITED),
               0);
     PASS();
 }
 
 TEST(incremental_routes_shared_grpc_route_other_edit) {
     ASSERT_EQ(rti_run_catalog_edit("shared grpc route, other edit", "proto/v2/catalog.proto",
-                                   RTI_CATALOG_V2_EDITED),
+                                   RTI_CATALOG_EDITED),
               0);
+    PASS();
+}
+
+/* Edges of `type` into the node `qn`, optionally only those with `props`. */
+static int grpc_edges_into(const cbm_gbuf_t *gb, const char *type, const char *qn,
+                           const char *props) {
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gb, qn);
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    int n = 0;
+    if (node && cbm_gbuf_find_edges_by_target_type(gb, node->id, type, &edges, &count) == 0) {
+        for (int i = 0; i < count; i++) {
+            n += !props || strstr(edges[i]->properties_json, props) != NULL;
+        }
+    }
+    return n;
+}
+
+/* One .proto rpc Cart/Get of `package` ("" for none), as extraction leaves it. */
+static void grpc_add_proto(cbm_gbuf_t *gb, const char *file, const char *package) {
+    char qn[256];
+    char props[256] = "{}";
+    if (package[0]) {
+        snprintf(props, sizeof(props), "{\"grpc_service\":\"%s.Cart\"}", package);
+    }
+    snprintf(qn, sizeof(qn), "g.%s.Cart", file);
+    cbm_gbuf_upsert_node(gb, "Class", "Cart", qn, file, 3, 5, props);
+    snprintf(qn, sizeof(qn), "g.%s.Get", file);
+    cbm_gbuf_upsert_node(gb, "Function", "Get", qn, file, 4, 4, "{}");
+}
+
+/* issue #953: a call that does not know its proto package reaches the rpc only
+ * when one service has the name, whichever packages the project declares. */
+static int grpc_short_route_handlers(const char *const *packages, int count) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("g", "/tmp/g");
+    for (int i = 0; i < count; i++) {
+        char file[32];
+        snprintf(file, sizeof(file), "p%d.proto", i);
+        grpc_add_proto(gb, file, packages[i]);
+    }
+    int64_t caller = cbm_gbuf_upsert_node(gb, "Function", "f", "g.a.f", "a.py", 1, 2, "{}");
+    int64_t route = cbm_gbuf_upsert_node(gb, "Route", "Cart/Get", "__grpc__Cart/Get", "", 0, 0,
+                                         "{\"source\":\"grpc\"}");
+    cbm_gbuf_insert_edge(gb, caller, route, "GRPC_CALLS", "{}");
+    cbm_pipeline_post_resolve_routes_all(gb);
+    int handlers = grpc_edges_into(gb, "HANDLES", "__grpc__Cart/Get", NULL);
+    /* Dropped and made again, as an update does: the same edges. */
+    cbm_pipeline_unlink_grpc_short_routes(gb);
+    cbm_pipeline_link_grpc_short_routes(gb);
+    int again = grpc_edges_into(gb, "HANDLES", "__grpc__Cart/Get", NULL);
+    cbm_gbuf_free(gb);
+    return handlers == again ? handlers : -1;
+}
+
+TEST(grpc_short_route_links_only_to_one_service_issue953) {
+    const char *const one[] = {"cart.public.v1"};
+    const char *const two[] = {"cart.public.v1", "cart.private.v1"};
+    const char *const copies[] = {"cart.public.v1", "cart.public.v1"};
+    const char *const bare[] = {""};
+    const char *const bare_and_packaged[] = {"", "cart.public.v1"};
+    ASSERT_EQ(grpc_short_route_handlers(one, 1), 1);
+    ASSERT_EQ(grpc_short_route_handlers(two, 2), 0);
+    ASSERT_EQ(grpc_short_route_handlers(copies, 2), 2); /* one service, two files */
+    ASSERT_EQ(grpc_short_route_handlers(bare, 1), 1);
+    /* The short key is the packageless service's own. */
+    ASSERT_EQ(grpc_short_route_handlers(bare_and_packaged, 2), 1);
+    PASS();
+}
+
+/* The same service name in two packages: a Route and one handler each. */
+TEST(grpc_routes_of_two_packages_stay_apart_issue953) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("g", "/tmp/g");
+    grpc_add_proto(gb, "a.proto", "cart.public.v1");
+    grpc_add_proto(gb, "b.proto", "cart.private.v1");
+    cbm_pipeline_post_resolve_routes_all(gb);
+    int pub = grpc_edges_into(gb, "HANDLES", "__grpc__cart.public.v1.Cart/Get", "proto_rpc");
+    int priv = grpc_edges_into(gb, "HANDLES", "__grpc__cart.private.v1.Cart/Get", "proto_rpc");
+    bool short_route = cbm_gbuf_find_by_qn(gb, "__grpc__Cart/Get") != NULL;
+    cbm_gbuf_free(gb);
+    ASSERT_EQ(pub, 1);
+    ASSERT_EQ(priv, 1);
+    ASSERT_FALSE(short_route);
+    PASS();
+}
+
+/* A Go caller of CartService through a generated client, which names the proto
+ * package when `tells` is RTI_GO_CONST. The name ends in Service because only a
+ * ...ServiceClient is taken for a gRPC client, and the method is not a bare Get,
+ * which is taken for a route registration (emit_service_edge). */
+#define RTI_CART_PROTO(package)                        \
+    "syntax = \"proto3\";\n\npackage " package ";\n\n" \
+    "message Req {}\n\nmessage Resp {}\n\n"            \
+    "service CartService {\n"                          \
+    "  rpc GetCart (Req) returns (Resp);\n"            \
+    "}\n"
+#define RTI_GO_CONST(package) \
+    "const CartService_GetCart_FullMethodName = \"/" package ".CartService/GetCart\"\n\n"
+#define RTI_GO_CLIENT(tells)                                                                \
+    "package cartpb\n\nimport \"context\"\n\n" tells "type CartServiceClient interface {\n" \
+    "\tGetCart(ctx context.Context, id string) (string, error)\n"                           \
+    "}\n\n"                                                                                 \
+    "func NewCartServiceClient(cc any) CartServiceClient { return nil }\n"
+#define RTI_GO_CALLER(id)                                                             \
+    "package web\n\nimport (\n\t\"context\"\n\n\t\"example.com/m/gen/cartpb\"\n)\n\n" \
+    "func Show(ctx context.Context, conn any) {\n"                                    \
+    "\tclient := cartpb.NewCartServiceClient(conn)\n"                                 \
+    "\tclient.GetCart(ctx, \"" id "\")\n"                                             \
+    "}\n"
+#define RTI_GO_CLIENT_REL "gen/cartpb/cart_grpc.pb.go"
+#define RTI_GO_CALL(route) "GRPC_CALLS fdinc.web.Show -> " route " "
+
+static const char RTI_GRPC_SHORT[] = "__grpc__CartService/GetCart";
+static const char RTI_GRPC_V1[] = "__grpc__cart.v1.CartService/GetCart";
+static const char RTI_CALL_SHORT[] = RTI_GO_CALL("__grpc__CartService/GetCart");
+
+/* `c` over a project with cart.v1.CartService, the generated `client` and its
+ * caller. Only the parallel route makes GRPC_CALLS: workers and fillers. */
+static int rti_run_go_grpc(rti_case_t c, const char *client) {
+    const rti_edit_t extra[] = {{"go.mod", "module example.com/m\n\ngo 1.22\n"},
+                                {"proto/v1/cart.proto", RTI_CART_PROTO("cart.v1")},
+                                {RTI_GO_CLIENT_REL, client},
+                                {"web/page.go", RTI_GO_CALLER("a")}};
+    c.fillers = 60;
+    c.extra = extra;
+    c.n_extra = 4;
+    c.n_edits = 1;
+    XlangEnvSave env = xlang_env_select(true);
+    int verdict = rti_run_case(&c, NULL);
+    xlang_env_restore(&env);
+    return verdict;
+}
+
+/* The caller does not know the package. Its Route keeps the link to the one
+ * CartService after an edit of the caller, and loses it to a second one. */
+TEST(incremental_routes_grpc_short_route_issue953) {
+    const rti_edit_t caller = {"web/page.go", RTI_GO_CALLER("b")};
+    const rti_edit_t second = {"proto/v2/cart.proto", RTI_CART_PROTO("cart.v2")};
+    const rti_case_t edited = {.name = "short route, caller edit",
+                               .edits = &caller,
+                               .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                               .base_qn = RTI_GRPC_SHORT,
+                               .after_qn = RTI_GRPC_SHORT,
+                               .after_present = true,
+                               .base_call = RTI_CALL_SHORT,
+                               .after_call = RTI_CALL_SHORT};
+    const rti_case_t added = {.name = "short route, second package",
+                              .edits = &second,
+                              .want_route = RTI_ANY_ROUTE,
+                              .base_qn = RTI_GRPC_SHORT,
+                              .after_qn = RTI_GRPC_SHORT,
+                              .after_present = false,
+                              .base_call = RTI_CALL_SHORT,
+                              .after_call = RTI_CALL_SHORT};
+    ASSERT_EQ(rti_run_go_grpc(edited, RTI_GO_CLIENT("")), 0);
+    ASSERT_EQ(rti_run_go_grpc(added, RTI_GO_CLIENT("")), 0);
+    PASS();
+}
+
+/* The generated file changes the package it calls: the call of the other file,
+ * which stays as it was, follows to the new Route. */
+TEST(incremental_routes_grpc_client_package_changed_issue953) {
+    const rti_edit_t client = {RTI_GO_CLIENT_REL, RTI_GO_CLIENT(RTI_GO_CONST("cart.v1"))};
+    const rti_case_t c = {.name = "client package changed",
+                          .edits = &client,
+                          .want_route = RTI_ANY_ROUTE,
+                          .base_qn = RTI_GRPC_V1,
+                          .after_qn = RTI_GRPC_V1,
+                          .after_present = true,
+                          .base_call = RTI_GO_CALL("__grpc__cart.v0.CartService/GetCart"),
+                          .after_call = RTI_GO_CALL("__grpc__cart.v1.CartService/GetCart")};
+    ASSERT_EQ(rti_run_go_grpc(c, RTI_GO_CLIENT(RTI_GO_CONST("cart.v0"))), 0);
     PASS();
 }
 
@@ -45087,7 +48406,7 @@ TEST(incremental_routes_grpc_rpc_added) {
                                  "  rpc Count (ListRequest) returns (ListReply);\n"
                                  "}\n"}};
     ASSERT_EQ(rti_run("grpc rpc added", edits, 1, RTI_ANY_ROUTE, RTI_GRPC_LIST,
-                      "__grpc__Items/Count", true),
+                      "__grpc__items.Items/Count", true),
               0);
     PASS();
 }
@@ -45156,7 +48475,7 @@ TEST(incremental_routes_slot_without_files_makes_no_route) {
     ASSERT_EQ(rc_empty, 0);
     ASSERT_EQ(after_empty, 0);
     ASSERT_EQ(rc_listed, 0);
-    ASSERT_EQ(after_listed, 1); /* __grpc__Items/List: the buffer is enough */
+    ASSERT_EQ(after_listed, 1); /* RTI_GRPC_LIST: the buffer is enough */
     PASS();
 }
 
@@ -47559,7 +50878,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":14,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":16,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -47690,24 +51009,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":14,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":14,\"v\":14,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":16,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":16,\"v\":16,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -47727,7 +51046,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":14,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -47755,7 +51074,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":14,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":16,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -47848,7 +51167,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":14") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":16") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -53291,6 +56610,15 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_objectscript_export_range_join_keeps_one_trailing_marker);
 #endif
     RUN_TEST(pipeline_env_access_configures_sequential_parallel_parity);
+    RUN_TEST(pipeline_cpp_bare_call_unrelated_method_seq_par_parity_issue3475);
+    RUN_TEST(pipeline_cpp_bare_call_shapes_seq_par_issue3475);
+    RUN_TEST(pipeline_cpp_bare_call_unclean_facts_keep_issue3475);
+    RUN_TEST(pipeline_rust_shadowed_module_call_seq_par_parity_issue3484);
+    RUN_TEST(pipeline_self_target_overload_no_namesake_edge_seq_par);
+    RUN_TEST(pipeline_rust_self_target_delegation_and_recursion_seq_par);
+    RUN_TEST(pipeline_cpp_out_of_line_method_outside_header_folder_filter_issue3476);
+    RUN_TEST(pipeline_cpp_out_of_line_method_outside_header_folder_seq_par_issue3476);
+    RUN_TEST(pipeline_cpp_out_of_line_incremental_and_same_named_class_parity_issue3476);
     RUN_TEST(pipeline_call_reference_sequential_parallel_edge_set_parity);
     RUN_TEST(pipeline_complexity_props_independent_of_worker_order);
     RUN_TEST(pipeline_incremental_cross_file_call_reference_matches_fresh_full);
@@ -53325,6 +56653,10 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_receiver_parallel_suppresses_weak_method_edge);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed_parallel);
+    RUN_TEST(pipeline_go_foreign_receiver_not_bound_by_name);
+    RUN_TEST(pipeline_go_foreign_receiver_not_bound_by_name_parallel);
+    RUN_TEST(pipeline_go_foreign_receiver_without_go_mod);
+    RUN_TEST(pipeline_go_foreign_receiver_without_go_mod_parallel);
     RUN_TEST(pipeline_go_parallel_field_hint_requires_owner_segment);
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner);
     RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member);
@@ -53423,9 +56755,28 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_reexport_of_two_candidates_is_no_import_target_parallel);
     RUN_TEST(pipeline_rust_use_never_targets_a_method);
     RUN_TEST(pipeline_rust_use_never_targets_a_method_parallel);
+    RUN_TEST(pipeline_rust_pub_use_renames_function);
+    RUN_TEST(pipeline_rust_pub_use_keeps_name);
+    RUN_TEST(pipeline_rust_pub_use_chains);
+    RUN_TEST(pipeline_rust_pub_use_visibility);
+    RUN_TEST(pipeline_rust_pub_use_in_path);
+    RUN_TEST(pipeline_rust_pub_use_dead_ends);
+    RUN_TEST(pipeline_rust_pub_use_shadowed);
+    RUN_TEST(pipeline_rust_pub_use_block_scopes);
+    RUN_TEST(pipeline_rust_pub_use_refused_local);
+    RUN_TEST(pipeline_rust_cross_lsp_only_for_reexports);
+    RUN_TEST(pipeline_rust_pub_use_binding_starts_after_its_statement);
+    RUN_TEST(pipeline_rust_pub_use_type_paths_keep_the_file_answer);
+    RUN_TEST(pipeline_rust_pub_use_incremental_matches_full);
+    RUN_TEST(pipeline_rust_pub_use_followups_incremental_matches_full);
     RUN_TEST(pipeline_rust_workspace_typed_field_calls);
     RUN_TEST(pipeline_rust_workspace_typed_field_calls_parallel);
     RUN_TEST(pipeline_rust_typed_field_incremental_matches_full);
+    RUN_TEST(pipeline_rust_outside_lock_field_never_binds_project_method);
+    RUN_TEST(pipeline_rust_outside_lock_field_never_binds_project_method_parallel);
+    RUN_TEST(pipeline_rust_wrapper_field_shapes);
+    RUN_TEST(pipeline_rust_wrapper_field_shapes_parallel);
+    RUN_TEST(pipeline_rust_wrapped_field_incremental_matches_full);
     RUN_TEST(pipeline_rust_field_receiver_shapes);
     RUN_TEST(pipeline_rust_field_receiver_shapes_parallel);
     RUN_TEST(pipeline_rust_generic_call_infers_option_payload);
@@ -53684,6 +57035,10 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
     RUN_TEST(pipeline_rust_past_cap_import_root_sequential_issue2924);
     RUN_TEST(pipeline_rust_past_cap_import_root_parallel_issue2924);
+    RUN_TEST(pipeline_csharp_generic_method_return_sequential_issue3457);
+    RUN_TEST(pipeline_csharp_generic_method_return_parallel_issue3457);
+    RUN_TEST(pipeline_csharp_generic_method_own_params_sequential_issue3457);
+    RUN_TEST(pipeline_csharp_generic_method_own_params_parallel_issue3457);
     RUN_TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964);
     RUN_TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964);
     RUN_TEST(pipeline_csharp_extension_member_calls_keep_method_issue2964);
@@ -53838,6 +57193,10 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_grpc_proto_comment_edit_legacy);
     RUN_TEST(incremental_routes_shared_grpc_route_owner_edit);
     RUN_TEST(incremental_routes_shared_grpc_route_other_edit);
+    RUN_TEST(grpc_short_route_links_only_to_one_service_issue953);
+    RUN_TEST(grpc_routes_of_two_packages_stay_apart_issue953);
+    RUN_TEST(incremental_routes_grpc_short_route_issue953);
+    RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
     RUN_TEST(incremental_routes_sveltekit_handler_added);
     RUN_TEST(incremental_routes_grpc_rpc_added);
     RUN_TEST(incremental_routes_sveltekit_route_deleted);

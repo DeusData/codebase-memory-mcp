@@ -451,6 +451,36 @@ typedef struct CBMDefTypeFacts {
 #define CBM_PROP_TYPED_ONLY "typed_only"
 #define CBM_TYPED_ONLY_TRUE "true"
 
+/* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
+ * on a .proto service that has a package and on the client interface generated
+ * Go code declares for one. It keys the service's Routes, so two services that
+ * share a name in different packages stay apart. */
+#define CBM_PROP_GRPC_SERVICE "grpc_service"
+
+/* extra_props key of a C++/CUDA GoogleTest body (TEST_F, TEST_P, TYPED_TEST,
+ * TYPED_TEST_P): its fixture class, the macro's first argument. The body is
+ * a member of a class derived from the fixture, so a bare call in it can
+ * reach the fixture's members, though the body is stored as a top-level
+ * function (cbm_cpp_suppress_bare_method_call). TEST names a suite, not a
+ * class, and carries none. */
+#define CBM_PROP_TEST_FIXTURE "test_fixture"
+
+/* extra_props key of a C++/CUDA class with a base clause of which no base
+ * could be read (a macro, decltype, a dependent `typename`, a parse error),
+ * value "true". Without it, a class that records no bases has none. */
+#define CBM_PROP_BASES_UNREAD "bases_unread"
+
+/* extra_props key of a C++/CUDA definition whose lines overlap an ERROR or
+ * MISSING region of the raw parse, and of everything inside such a type,
+ * value "true": its name, label or span may be a misparse
+ * (cbm_cpp_suppress_bare_method_call keeps every edge it touches). */
+#define CBM_PROP_PARSE_UNCERTAIN "parse_uncertain"
+
+/* `props` (a NULL-terminated key, value list, or NULL) with the pair `key`,
+ * `value` added at its end, in `a`; `props` itself when the arena is full. */
+const char **cbm_props_with_pair(CBMArena *a, const char **props, const char *key,
+                                 const char *value);
+
 /* OCaml: a `let rec` definition (a `rec` token in its value_definition) sees
  * its own name in its body; set to "true" in its node's properties, absent
  * otherwise. The registry's enclosing-module step binds a self-call of such a

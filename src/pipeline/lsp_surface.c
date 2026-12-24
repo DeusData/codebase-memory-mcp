@@ -110,8 +110,17 @@
  * imports (pxc_rust_resolve_signature). A version-13 row has neither: a call
  * in an edited file inferring the payload of `map_value(&records, key)` from
  * an unchanged file's definition would lose the dispatch a full index gives;
- * it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 14 };
+ * it must be re-extracted.
+ * 15: a Rust field typed through a wrapper (`Arc<Session>`, `&'a Config`,
+ * `Option<Box<Node>>`) carries in "fd" the paths inside it resolved through
+ * the declaring file's imports (pxc_rust_field_type). A version-14 row
+ * holds them as written: a call through such a field in an edited file
+ * would miss the dispatch a full index gives; it must be re-extracted.
+ * 16: a C# method carries its own type parameters in "tp" (`T Get<T>()`,
+ * #3457). A version-15 row has none: a call with written type arguments in an
+ * edited file (`var w = reg.Get<Widget>()`) would lose the return type a full
+ * index gives through an unchanged file's method; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 16 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -465,7 +474,7 @@ static bool surface_rows_equal_without_identities(yyjson_val *a, yyjson_val *b) 
     }
 }
 
-int cbm_lsp_surface_vb_types_changed(const char *old_json, const char *new_json) {
+int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, const char *key) {
     yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
     yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
     if (!old_doc || !new_doc) {
@@ -473,8 +482,8 @@ int cbm_lsp_surface_vb_types_changed(const char *old_json, const char *new_json)
         yyjson_doc_free(new_doc);
         return -1;
     }
-    yyjson_val *ov = yyjson_obj_get(yyjson_doc_get_root(old_doc), "vb");
-    yyjson_val *nv = yyjson_obj_get(yyjson_doc_get_root(new_doc), "vb");
+    yyjson_val *ov = yyjson_obj_get(yyjson_doc_get_root(old_doc), key);
+    yyjson_val *nv = yyjson_obj_get(yyjson_doc_get_root(new_doc), key);
     int changed = (ov == NULL || nv == NULL) ? (ov != nv) : !yyjson_equals(ov, nv);
     yyjson_doc_free(old_doc);
     yyjson_doc_free(new_doc);
@@ -1011,7 +1020,7 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
      * receiver types. A change in either must change the surface, or
      * callers that bound through the member's declared type keep stale
      * edges — the closure planner declines the repair when these differ
-     * (cbm_lsp_surface_vb_types_changed). Written only for .vb files with
+     * (cbm_lsp_surface_key_changed). Written only for .vb files with
      * such defs: every other file's surface bytes — and so its sha — stay
      * exactly what they were. The decoder ignores this key; it feeds the
      * early-cutoff hash and the comparison only. */
@@ -1110,6 +1119,27 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     }
     if (http) {
         yyjson_mut_obj_add_val(doc, root, "http", http);
+    }
+
+    /* A generated Go client's proto service keys the Route of every call made
+     * through it (emit_grpc_edge), so a changed proto package changes edges of
+     * other files (cbm_lsp_surface_key_changed). Written only when a file has
+     * such a client. */
+    yyjson_mut_val *grpc = NULL;
+    for (int i = 0; result && language == CBM_LANG_GO && i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+            if (strcmp(kv[0], CBM_PROP_GRPC_SERVICE) != 0) {
+                continue;
+            }
+            if (!grpc) {
+                grpc = yyjson_mut_arr(doc);
+            }
+            yyjson_mut_arr_add_str(doc, grpc, kv[1]);
+        }
+    }
+    if (grpc) {
+        yyjson_mut_obj_add_val(doc, root, "grpc", grpc);
     }
 
     /* The doc-link scope (doclink.h): what other files' doc-comment

@@ -1578,8 +1578,221 @@ TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611) {
     PASS();
 }
 
+/* Write a Go repo that calls CartService/GetCart and WishlistService/GetCart
+ * through generated clients. The fillers take it past MIN_FILES_FOR_PARALLEL
+ * (50): only the parallel route emits GRPC_CALLS. `cart_package` is the proto
+ * package the CartService client names, NULL when it names none. */
+static bool cross_repo_write_grpc_client(const char *dir, const char *cart_package) {
+    static const char *const services[] = {"Cart", "Wishlist"};
+    for (int i = 0; i < 2; i++) {
+        char rel[64];
+        char body[1024];
+        char full_name[128] = "";
+        if (cart_package && i == 0) {
+            snprintf(full_name, sizeof(full_name),
+                     "const CartService_GetCart_FullMethodName = \"/%s.CartService/GetCart\"\n\n",
+                     cart_package);
+        }
+        snprintf(rel, sizeof(rel), "gen/shoppb/%s_grpc.pb.go", services[i]);
+        snprintf(body, sizeof(body),
+                 "package shoppb\n\n"
+                 "import \"context\"\n\n%s"
+                 "type %sServiceClient interface {\n"
+                 "\tGetCart(ctx context.Context, id string) (string, error)\n"
+                 "}\n\n"
+                 "func New%sServiceClient(cc any) %sServiceClient { return nil }\n",
+                 full_name, services[i], services[i], services[i]);
+        if (th_write_file(TH_PATH(dir, rel), body) != 0) {
+            return false;
+        }
+    }
+    for (int i = 0; i < 60; i++) {
+        char rel[64];
+        char body[64];
+        snprintf(rel, sizeof(rel), "pad/pad%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc Pad%02d() {}\n", i);
+        if (th_write_file(TH_PATH(dir, rel), body) != 0) {
+            return false;
+        }
+    }
+    return th_write_file(TH_PATH(dir, "go.mod"), "module example.com/web\n\ngo 1.22\n") == 0 &&
+           th_write_file(TH_PATH(dir, "web/page.go"),
+                         "package web\n\n"
+                         "import (\n\t\"context\"\n\n"
+                         "\t\"example.com/web/gen/shoppb\"\n)\n\n"
+                         "func ShowCart(ctx context.Context, conn any) {\n"
+                         "\tclient := shoppb.NewCartServiceClient(conn)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func ShowWishlist(ctx context.Context, conn any) {\n"
+                         "\tclient := shoppb.NewWishlistServiceClient(conn)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n") == 0;
+}
+
+/* Index dir into the fixture's cache and report the project name it got. */
+static bool cross_repo_index(const char *dir, char *project, size_t project_size) {
+    cbm_pipeline_t *p = cbm_pipeline_new(dir, NULL, CBM_MODE_FULL);
+    bool ok = p && cbm_pipeline_run(p) == 0;
+    if (ok) {
+        snprintf(project, project_size, "%s", cbm_pipeline_project_name(p));
+    }
+    cbm_pipeline_free(p);
+    return ok;
+}
+
+/* issue #953: the client's Route was keyed by the resolved QN of the generated
+ * client (project and package path included), so it never equalled the Route the
+ * .proto declares and no CROSS_GRPC_CALLS edge could exist. The same method
+ * name on a service the target does not declare must stay unlinked. */
+TEST(cross_repo_grpc_client_matches_proto_service_issue953) {
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+
+    char client_dir[256] = "/tmp/cbm_cr953_cli_XXXXXX";
+    char server_dir[256] = "/tmp/cbm_cr953_srv_XXXXXX";
+    char client[256] = {0};
+    char server[256] = {0};
+    bool have_client = cbm_mkdtemp(client_dir) != NULL;
+    bool have_server = cbm_mkdtemp(server_dir) != NULL;
+    bool indexed = have_client && have_server && cross_repo_write_grpc_client(client_dir, NULL) &&
+                   th_write_file(TH_PATH(server_dir, "proto/cart.proto"),
+                                 "syntax = \"proto3\";\npackage shop.v1;\n\n"
+                                 "message GetCartRequest { string id = 1; }\n"
+                                 "message GetCartResponse { string id = 1; }\n\n"
+                                 "service CartService {\n"
+                                 "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+                                 "}\n") == 0 &&
+                   cross_repo_index(client_dir, client, sizeof(client)) &&
+                   cross_repo_index(server_dir, server, sizeof(server));
+
+    const char *target = server;
+    cbm_cross_repo_result_t result = {0};
+    int local_calls = -1;
+    int from_cart = -1;
+    int cross_total = -1;
+    if (indexed) {
+        result = cbm_cross_repo_match(client, &target, 1);
+        local_calls = cross_repo_count_edges(&fixture, client, "GRPC_CALLS");
+        cross_total = cross_repo_count_edges(&fixture, client, "CROSS_GRPC_CALLS");
+        from_cart = cross_repo_count_props_equal(&fixture, server, "CROSS_GRPC_CALLS",
+                                                 "$.target_function", "ShowCart");
+    }
+
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    if (have_client) {
+        th_rmtree(client_dir);
+    }
+    if (have_server) {
+        th_rmtree(server_dir);
+    }
+    cross_repo_fixture_end(&fixture);
+    bool failed = result.failed;
+    int grpc_edges = result.grpc_edges;
+    cbm_cross_repo_result_free(&result);
+
+    ASSERT_TRUE(indexed);
+    ASSERT_FALSE(failed);
+    ASSERT_EQ(local_calls, 2); /* both calls are seen; only one has a server */
+    ASSERT_EQ(grpc_edges, 1);
+    ASSERT_EQ(cross_total, 1);
+    ASSERT_EQ(from_cart, 1);
+    PASS();
+}
+
+/* Index a client whose CartService client names `cart_package` and one server
+ * per entry of `packages`, match the client against all of them, and put the
+ * number of links each server got into `links`. */
+static bool cross_repo_grpc_links(const char *cart_package, const char *const *packages,
+                                  int server_count, int *links) {
+    enum { MAX_SERVERS = 2 };
+    cross_repo_fixture_t fixture;
+    if (server_count > MAX_SERVERS || !cross_repo_fixture_begin(&fixture)) {
+        return false;
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+
+    char client_dir[256] = "/tmp/cbm_cr953p_cli_XXXXXX";
+    char client[256] = {0};
+    char servers[MAX_SERVERS][256] = {{0}};
+    const char *targets[MAX_SERVERS] = {servers[0], servers[1]};
+    bool ok = cbm_mkdtemp(client_dir) != NULL;
+    ok = ok && cross_repo_write_grpc_client(client_dir, cart_package) &&
+         cross_repo_index(client_dir, client, sizeof(client));
+    for (int i = 0; ok && i < server_count; i++) {
+        char dir[256] = "/tmp/cbm_cr953p_srv_XXXXXX";
+        char proto[512];
+        snprintf(proto, sizeof(proto),
+                 "syntax = \"proto3\";\npackage %s;\n\n"
+                 "message GetCartRequest { string id = 1; }\n"
+                 "message GetCartResponse { string id = 1; }\n\n"
+                 "service CartService {\n"
+                 "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+                 "}\n",
+                 packages[i]);
+        ok = cbm_mkdtemp(dir) != NULL;
+        if (ok) {
+            ok = th_write_file(TH_PATH(dir, "proto/cart.proto"), proto) == 0 &&
+                 cross_repo_index(dir, servers[i], sizeof(servers[i]));
+            th_rmtree(dir);
+        }
+    }
+    if (ok) {
+        cbm_cross_repo_result_t result = cbm_cross_repo_match(client, targets, server_count);
+        ok = !result.failed;
+        cbm_cross_repo_result_free(&result);
+    }
+    for (int i = 0; ok && i < server_count; i++) {
+        links[i] = cross_repo_count_edges(&fixture, servers[i], "CROSS_GRPC_CALLS");
+    }
+
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    th_rmtree(client_dir);
+    cross_repo_fixture_end(&fixture);
+    return ok;
+}
+
+/* issue #953: two projects declare a CartService in different packages. The
+ * client that names its package reaches that one alone. */
+TEST(cross_repo_grpc_package_picks_the_service_issue953) {
+    const char *const packages[] = {"cart.private.v1", "cart.public.v1"};
+    int links[2] = {-1, -1};
+    ASSERT_TRUE(cross_repo_grpc_links("cart.public.v1", packages, 2, links));
+    ASSERT_EQ(links[0], 0);
+    ASSERT_EQ(links[1], 1);
+    PASS();
+}
+
+/* A client that names no package reaches neither of two services, and both
+ * projects when they hold the same one. */
+TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953) {
+    const char *const two[] = {"cart.private.v1", "cart.public.v1"};
+    const char *const same[] = {"cart.public.v1", "cart.public.v1"};
+    int links[2] = {-1, -1};
+    ASSERT_TRUE(cross_repo_grpc_links(NULL, two, 2, links));
+    ASSERT_EQ(links[0], 0);
+    ASSERT_EQ(links[1], 0);
+    ASSERT_TRUE(cross_repo_grpc_links(NULL, same, 2, links));
+    ASSERT_EQ(links[0], 1);
+    ASSERT_EQ(links[1], 1);
+    PASS();
+}
+
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
+    RUN_TEST(cross_repo_grpc_client_matches_proto_service_issue953);
+    RUN_TEST(cross_repo_grpc_package_picks_the_service_issue953);
+    RUN_TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
     RUN_TEST(cross_repo_escapes_handler_and_caller_names_issue3266);
     RUN_TEST(cross_repo_long_channel_name_props_issue3266);

@@ -846,6 +846,35 @@ static bool weak_short_name_strategy(const char *strategy) {
            strcmp(strategy, "field_type_hint") == 0 || strcmp(strategy, "fuzzy") == 0;
 }
 
+/* Both resolvers set aside an LSP answer that names the calling definition
+ * itself, so that an import can still bind a same-named callee in another
+ * module (#3484: `launchd::status()` called from a `status()` of its own). But
+ * such an answer is usually right: a recursive call, or an overload calling
+ * another overload, which the graph keeps as one node. The name chain's answer
+ * may then replace it only when something besides the bare name explains it:
+ * an import (import_map, import_map_suffix), a qualified path
+ * (qualified_suffix, php_psr4, php_namespace_path), the language's scope rules
+ * (lexical_scope) or the receiver's declared type (vb_receiver_type,
+ * vb_receiver_member, vb_extension, vb_self_member). A callee written as a
+ * path (`launchd::status`, `meilisearch_types::document_formats::read_json`)
+ * names its module or type too, whatever strategy found it, except when the
+ * path starts at `Self`: `Self::area()` is the caller's own type, a delegation
+ * to another of its methods or the recursion itself. A pick by name alone
+ * would bind the recursion or the delegation to some other class's method
+ * with that name: the weak strategies above, and same_module, which here
+ * finds another class of the caller's own file (one header full of matchers,
+ * each with a MatchAndExplain). Then the LSP answer stands. */
+bool cbm_registry_self_target_fallback_explained(const char *strategy, const char *callee_name) {
+    if (!strategy || !strategy[0]) {
+        return false;
+    }
+    if (!weak_short_name_strategy(strategy) && strcmp(strategy, "same_module") != 0) {
+        return true;
+    }
+    return callee_name && strstr(callee_name, "::") != NULL &&
+           strncmp(callee_name, "Self::", sizeof("Self::") - 1) != 0;
+}
+
 bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *strategy) {
     if (!enabled || !is_method) {
         return false;
@@ -1230,6 +1259,28 @@ bool cbm_suppress_external_import_shadow(const char *callee_name, const char *st
         external_binding = true;
     }
     return external_binding;
+}
+
+const char *cbm_go_external_import_path(const char *package, const CBMImportArray *file_imports,
+                                        const char **import_map_keys, int import_map_count,
+                                        const CBMHashTable *indexed_packages) {
+    if (!package || !package[0] || !indexed_packages) {
+        return NULL;
+    }
+    const char *path = package;
+    for (int i = 0; file_imports && i < file_imports->count; i++) {
+        const CBMImport *imp = &file_imports->items[i];
+        if (!imp->local_name || !imp->module_path ||
+            (strcmp(imp->local_name, package) != 0 && strcmp(imp->module_path, package) != 0)) {
+            continue;
+        }
+        if (import_map_binds(import_map_keys, import_map_count, imp->local_name)) {
+            return NULL;
+        }
+        path = imp->module_path;
+        break;
+    }
+    return specifier_names_indexed_package(indexed_packages, path) ? NULL : path;
 }
 
 bool cbm_go_suppress_weak_method_match(bool is_go, bool is_method, const char *strategy,
@@ -1981,6 +2032,225 @@ cbm_field_call_policy_t cbm_call_onto_field_policy_from(
         }
     }
     return owner_len > 0 ? CBM_FIELD_CALL_DROP : CBM_FIELD_CALL_KEEP;
+}
+
+/* ---- C++ bare calls bound by name onto a class method (#3475) ----------
+ *
+ * In C++ a bare call `free(p)` names a class's member only from inside that
+ * class, a class nested in it, or a class derived from it; a GoogleTest body
+ * is a member of a class derived from its fixture. Bound by name alone
+ * (unique_name, suffix_match) onto the Method of another class, the call names
+ * a function it cannot reach. The edge is dropped only where every fact is
+ * clean, and kept everywhere else:
+ *   - the target, its owner (the type at exactly the owner QN) and the caller
+ *     were parsed without an error in their lines (CBM_PROP_PARSE_UNCERTAIN),
+ *     and the call is no constructor call;
+ *   - the caller is a Function or Method node (not a File, Module or Class);
+ *   - every enclosing scope of the caller that is a type, found by its exact
+ *     QN, has no bases (no base_classes, no CBM_PROP_BASES_UNREAD), is no
+ *     typedef, and is not the owner;
+ *   - a Method needs its class found that way; a Function with no enclosing
+ *     type is a free function, or a test body whose fixture
+ *     (CBM_PROP_TEST_FIXTURE) is exactly one clean type, not the owner,
+ *     derived only from GoogleTest's own classes; an owner in a `testing`
+ *     namespace (GoogleTest vendored into the project) keeps.
+ * QNs are split at '.' and "::" outside template brackets
+ * (`Gen.IteratorImpl<Seq<I...>>.Advance`, `lib.Outer::State.State`). */
+
+enum { CPP_QN_CAP = 1024 };
+
+/* The parent of `qn` (its first *parent_len bytes) and its last segment
+ * (*leaf): split at the last '.' or "::" outside template brackets. False
+ * when there is none, or the brackets do not balance. */
+static bool cpp_qn_split(const char *qn, size_t *parent_len, const char **leaf) {
+    int depth = 0;
+    size_t cut = 0;
+    size_t skip = 0;
+    for (size_t i = 0; qn[i]; i++) {
+        if (qn[i] == '<') {
+            depth++;
+        } else if (qn[i] == '>' && depth > 0) {
+            depth--;
+        } else if (depth == 0 && qn[i] == '.') {
+            cut = i;
+            skip = SKIP_ONE;
+        } else if (depth == 0 && qn[i] == ':' && qn[i + SKIP_ONE] == ':') {
+            cut = i;
+            skip = PAIR_LEN;
+            i++;
+        }
+    }
+    if (depth != 0 || cut == 0 || cut >= CPP_QN_CAP) {
+        return false;
+    }
+    *parent_len = cut;
+    *leaf = qn + cut + skip;
+    return true;
+}
+
+/* The node at exactly the first `len` bytes of `qn`, or NULL. */
+static const cbm_gbuf_node_t *cpp_node_at(const cbm_gbuf_t *gbuf, const char *qn, size_t len) {
+    char buf[CPP_QN_CAP];
+    if (len >= sizeof(buf)) {
+        return NULL;
+    }
+    memcpy(buf, qn, len);
+    buf[len] = '\0';
+    return cbm_gbuf_find_by_qn(gbuf, buf);
+}
+
+static bool cpp_props_have(const cbm_gbuf_node_t *node, const char *quoted_key) {
+    return node->properties_json && strstr(node->properties_json, quoted_key);
+}
+
+/* A type the rule may reason about: no typedef, no bases of any kind, parsed
+ * clean. */
+static bool cpp_clean_baseless_type(const cbm_gbuf_node_t *node) {
+    return node && cbm_label_is_type_like(node->label) && strcmp(node->label, "Type") != 0 &&
+           !cpp_props_have(node, "\"base_classes\"") &&
+           !cpp_props_have(node, "\"" CBM_PROP_BASES_UNREAD "\"") &&
+           !cpp_props_have(node, "\"" CBM_PROP_PARSE_UNCERTAIN "\"");
+}
+
+/* A test body's fixture (`fixture`, the macro's first argument) is clean: one
+ * type of that name, parsed clean, not the owner, and every base one of
+ * GoogleTest's own (`testing::Test`, `testing::TestWithParam<...>`). */
+static bool cpp_clean_fixture(const cbm_gbuf_t *gbuf, const char *fixture, const char *owner_qn) {
+    const cbm_gbuf_node_t **nodes = NULL;
+    int count = 0;
+    const cbm_gbuf_node_t *type = NULL;
+    if (cbm_gbuf_find_by_name(gbuf, fixture, &nodes, &count) != 0) {
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        if (nodes[i] && cbm_label_is_type_like(nodes[i]->label)) {
+            if (type) {
+                return false; /* two types of that name */
+            }
+            type = nodes[i];
+        }
+    }
+    if (!type || !type->qualified_name || strcmp(type->qualified_name, owner_qn) == 0 ||
+        strcmp(type->label, "Type") == 0 || cpp_props_have(type, "\"" CBM_PROP_BASES_UNREAD "\"") ||
+        cpp_props_have(type, "\"" CBM_PROP_PARSE_UNCERTAIN "\"")) {
+        return false;
+    }
+    if (!cpp_props_have(type, "\"base_classes\"")) {
+        return true;
+    }
+    yyjson_doc *doc = yyjson_read(type->properties_json, strlen(type->properties_json), 0);
+    yyjson_val *bases = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "base_classes") : NULL;
+    bool clean = bases != NULL;
+    size_t bi;
+    size_t bmax;
+    yyjson_val *bval;
+    yyjson_arr_foreach(bases, bi, bmax, bval) {
+        const char *b = yyjson_get_str(bval);
+        const char *g = b ? strstr(b, "testing::") : NULL;
+        /* `public ::testing::Test`, `testing::TestWithParam<int>` */
+        clean = clean && g && (g == b || g[-1] == ' ' || g[-1] == ':') &&
+                (strcmp(g, "testing::Test") == 0 ||
+                 strncmp(g, "testing::TestWithParam<", strlen("testing::TestWithParam<")) == 0 ||
+                 strncmp(g, "testing::WithParamInterface<",
+                         strlen("testing::WithParamInterface<")) == 0);
+    }
+    yyjson_doc_free(doc);
+    return clean;
+}
+
+bool cbm_cpp_suppress_bare_method_call(const cbm_gbuf_t *gbuf, CBMLanguage caller_lang,
+                                       const char *module_qn, const char *callee_text,
+                                       const char *target_label, const char *caller_qn,
+                                       const char *target_qn, const char *strategy) {
+    if (!gbuf || (caller_lang != CBM_LANG_CPP && caller_lang != CBM_LANG_CUDA) || !callee_text ||
+        !target_label || !caller_qn || !target_qn || !strategy || !module_qn) {
+        return false;
+    }
+    if (strcmp(target_label, "Method") != 0) {
+        return false;
+    }
+    if (strcmp(strategy, "unique_name") != 0 && strcmp(strategy, "suffix_match") != 0) {
+        return false;
+    }
+    if (strchr(callee_text, '.') || strstr(callee_text, "->") || strstr(callee_text, "::")) {
+        return false;
+    }
+
+    /* The target, and its owner: a clean type at exactly the owner QN. */
+    size_t owner_len = 0;
+    const char *method = NULL;
+    const char *owner_leaf = NULL;
+    size_t unused = 0;
+    if (!cpp_qn_split(target_qn, &owner_len, &method)) {
+        return false;
+    }
+    const cbm_gbuf_node_t *target = cbm_gbuf_find_by_qn(gbuf, target_qn);
+    const cbm_gbuf_node_t *owner = cpp_node_at(gbuf, target_qn, owner_len);
+    if (!target || cpp_props_have(target, "\"" CBM_PROP_PARSE_UNCERTAIN "\"") || !owner ||
+        !owner->qualified_name || !cbm_label_is_type_like(owner->label) ||
+        cpp_props_have(owner, "\"" CBM_PROP_PARSE_UNCERTAIN "\"") ||
+        !cpp_qn_split(owner->qualified_name, &unused, &owner_leaf) ||
+        strcmp(owner_leaf, method) == 0 || strstr(owner->qualified_name, ".testing.") ||
+        strstr(owner->qualified_name, ".testing::")) {
+        /* unclear, a constructor call `Reader(...)`, or GoogleTest's own class
+         * in a project that carries it (a test body is a member of one) */
+        return false;
+    }
+
+    /* The caller: a clean Function or Method node. */
+    const cbm_gbuf_node_t *caller = cbm_gbuf_find_by_qn(gbuf, caller_qn);
+    if (!caller || !caller->label ||
+        (strcmp(caller->label, "Function") != 0 && strcmp(caller->label, "Method") != 0) ||
+        cpp_props_have(caller, "\"" CBM_PROP_PARSE_UNCERTAIN "\"")) {
+        return false;
+    }
+
+    /* Every enclosing scope inside the module: a type must be clean and base-less
+     * and not the owner; anything else (a namespace) has no members to reach. */
+    size_t mod_len = strlen(module_qn);
+    if (strncmp(caller_qn, module_qn, mod_len) != 0 || caller_qn[mod_len] != '.') {
+        return false;
+    }
+    int classes = 0;
+    size_t len = strlen(caller_qn);
+    const char *leaf = NULL;
+    char scope[CPP_QN_CAP];
+    if (len >= sizeof(scope)) {
+        return false;
+    }
+    memcpy(scope, caller_qn, len + SKIP_ONE);
+    while (cpp_qn_split(scope, &len, &leaf) && len > mod_len) {
+        scope[len] = '\0';
+        if (len == owner_len && strncmp(scope, target_qn, owner_len) == 0) {
+            return false; /* inside the owner, or a class nested in it */
+        }
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gbuf, scope);
+        if (node && cbm_label_is_type_like(node->label)) {
+            if (!cpp_clean_baseless_type(node)) {
+                return false;
+            }
+            classes++;
+        }
+    }
+    if (classes > 0) {
+        return true;
+    }
+    if (strcmp(caller->label, "Function") != 0) {
+        return false; /* a method whose class is not found by its exact QN */
+    }
+    if (!cpp_props_have(caller, "\"" CBM_PROP_TEST_FIXTURE "\"")) {
+        return true; /* a free function */
+    }
+    yyjson_doc *doc = yyjson_read(caller->properties_json, strlen(caller->properties_json), 0);
+    const char *fixture =
+        doc ? yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), CBM_PROP_TEST_FIXTURE))
+            : NULL;
+    char owner_qn[CPP_QN_CAP];
+    memcpy(owner_qn, target_qn, owner_len);
+    owner_qn[owner_len] = '\0';
+    bool drop = fixture && fixture[0] && cpp_clean_fixture(gbuf, fixture, owner_qn);
+    yyjson_doc_free(doc);
+    return drop;
 }
 
 bool cbm_c_arrow_member_call(CBMLanguage caller_lang, const char *callee_text) {

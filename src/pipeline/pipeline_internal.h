@@ -754,6 +754,12 @@ typedef struct {
      * on one thread, read only by the resolvers, freed by the route that
      * built it. NULL: no file of a row language (every site NO_ANSWER). */
     struct cbm_site_scope *site_scope;
+
+    /* What the project's Rust `use` items make of a function path
+     * (rust_scope.h): built before the first import is resolved, read only
+     * from then on, freed by the route that runs the resolvers. NULL: no Rust
+     * file in the run. */
+    struct cbm_rust_scope *rust_scope;
 } cbm_pipeline_ctx_t;
 
 /* The local names of a Rust file's imports whose written path starts in the
@@ -1613,6 +1619,23 @@ void cbm_pipeline_post_resolve_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_inf
 void cbm_pipeline_post_resolve_routes_all(cbm_gbuf_t *gb);
 int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *files, int file_count);
 
+/* gRPC Route keys. A service is keyed by its full proto name,
+ * __grpc__<package>.<Service>/<Method>. A call whose client does not tell the
+ * package has the short key __grpc__<Service>/<Method>; its Route gets the
+ * HANDLES edges (via CBM_GRPC_VIA_NAME) of the one service of that name the
+ * project declares, and none when it declares two. Which services there are is
+ * a fact of the whole project, so an update drops these edges and makes them
+ * again: unlink before file-less Routes without edges are dropped, link after
+ * the last Route is made. `gb` must hold the whole graph. */
+#define CBM_GRPC_ROUTE_PREFIX "__grpc__"
+#define CBM_GRPC_VIA_NAME "proto_name"
+void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb);
+void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
+
+/* The full proto name of the service `node` (a .proto service or a generated
+ * client) stands for (CBM_PROP_GRPC_SERVICE), or false. */
+bool cbm_pipeline_grpc_service(const cbm_gbuf_node_t *node, char *out, size_t out_size);
+
 /* DATA_FLOWS after an incremental update: the route pass's phase 3 for the
  * pairs with an end in one of `files` (the re-parsed files), through every
  * Route such an end calls or handles, directly or behind an INFRA_MAPS hop.
@@ -2350,8 +2373,66 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      every name gets the type, however long the list (extract_defs.c). An
  *      index built before holds the old targets and types for its unchanged
  *      files, so it rebuilds once on upgrade.
+ *  40: gRPC: a client call's Route is keyed by the service its generated
+ *      client names, without the project and package path in front of it, so
+ *      it equals the Route the .proto declares (pass_parallel.c). An index
+ *      built before holds the old keys for its unchanged files, so it
+ *      rebuilds once on upgrade.
+ *  41: Rust: a call through a field typed by a wrapper (`Arc<T>`, `Box<T>`,
+ *      `&T`) binds the method of the inner type, read through the declaring
+ *      imports; a type the module declares shadows a prelude name, and
+ *      RefCell and Cell do not dereference (extract_defs.c, rust_lsp.c,
+ *      pass_lsp_cross.c). SQL: CREATE PROCEDURE is a Function definition and
+ *      the scope of the calls in its body (extract_defs.c). An index built
+ *      before holds the old targets and definitions for its unchanged files,
+ *      so it rebuilds once on upgrade.
+ *  42: C++: a class whose body holds a macro between #if and #endif keeps
+ *      its class and method definitions instead of free functions (cbm.c). A
+ *      method defined outside the folder of the header that declares its
+ *      class is found through the class the caller knows, decided once over
+ *      the whole project (c_lsp.c, pass_lsp_cross.c). An index built before
+ *      holds the old definitions and targets for its unchanged files, so it
+ *      rebuilds once on upgrade.
+ *  43: A call whose first answer names the caller itself reaches another
+ *      target only through an import, a path, the scope rules or the
+ *      receiver's type, never by its bare name, with one worker as with many
+ *      (pass_calls.c, pass_parallel.c, registry.c). An index built before
+ *      holds the old targets for its unchanged files, so it rebuilds once on
+ *      upgrade.
+ *  44: C#: a local typed by a call with written type arguments
+ *      (`var w = reg.Get<Widget>()`) takes the type argument where the
+ *      method returns its own type parameter, so calls on it bind that
+ *      type's methods (extract_defs.c, cs_lsp.c, pass_lsp_cross.c). An index
+ *      built before holds the old targets for its unchanged files, so it
+ *      rebuilds once on upgrade.
+ *  45: C++: a line comment inside a macro call no longer hides the rest of
+ *      the expansion, so a class behind such a call keeps its members
+ *      (preprocessor.cpp). A bare call bound by name alone onto the method
+ *      of a class the caller is not part of loses its edge where the caller,
+ *      the class and their lines parsed clean (cbm.c, extract_defs.c,
+ *      registry.c). An index built before holds the old definitions and
+ *      targets for its unchanged files, so it rebuilds once on upgrade.
+ *  46: gRPC: a Route is keyed by the service's full proto name where the
+ *      .proto or the generated Go client tells its package, and a call that
+ *      does not know it reaches the service only when one has that name
+ *      (extract_defs.c, cbm.c, pass_parallel.c, pass_route_nodes.c). An index
+ *      built before holds the short keys, so it rebuilds once on upgrade.
+ *  47: Go: a selector call on a type or package outside the project is no
+ *      longer bound to a project definition by its name alone
+ *      (cbm_pipeline_go_name_guess_foreign). An index built before keeps such
+ *      CALLS edges for its unchanged files, so it rebuilds once on upgrade.
+ *  48: Rust: an import, a call or a function value whose path goes through a
+ *      `pub use` item reaches the function that item re-exports, under its
+ *      own name or another (rust_scope.h, pass_pkgmap.c, rust_lsp.c). A path
+ *      that an import of another module closes (private, a cycle, another
+ *      crate's item) takes no function by name instead. A pattern binds after
+ *      what it is matched against (`let x = x();`, the value of an `if let`,
+ *      a `for` iterator; a match arm binds with the matched value's type), and
+ *      a path through a type (`Type::new`) is left to the per-file pass. An
+ *      index built before holds the old targets for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 39 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 48 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2453,6 +2534,12 @@ int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const c
  * any type touches (a Route whose last caller and handler were purged);
  * returns how many, or -1 on failure. */
 int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char *label);
+
+/* cbm_pipeline_unlink_grpc_short_routes and cbm_pipeline_link_grpc_short_routes
+ * over the patched staging graph, which alone holds every service of the
+ * project. 0, or CBM_NOT_FOUND on a store failure. */
+int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project);
+int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
 /* The DATA_FLOWS of the Routes an update touched, on the patched staging
  * graph (the closure route's proxy buffer holds no edges of the unchanged
  * files): the Routes a node of one of `files` calls or handles, and those
@@ -2682,6 +2769,16 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
                                                    const CBMResolvedCallArray *arr,
                                                    const CBMCall *call,
                                                    const cbm_registry_t *registry);
+/* Go: a selector call bound by name alone (unique_name, same_module) whose
+ * receiver type or package the engine rows of this call place outside the
+ * project: `c.carts.GetCart()` on another module's client is not this project's
+ * GetCart. False when the type is unknown or any row names a project package. */
+bool cbm_pipeline_go_name_guess_foreign(const cbm_pipeline_lsp_index_t *idx,
+                                        const CBMResolvedCallArray *arr, const CBMCall *call,
+                                        const char *strategy, const CBMImportArray *imports,
+                                        const char **imp_keys, int imp_count,
+                                        const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
+                                        const char *project_name);
 void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx);
 
 #if defined(CBM_COVERAGE_MARKER_TEST_API) && CBM_COVERAGE_MARKER_TEST_API
