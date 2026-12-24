@@ -25010,6 +25010,80 @@ TEST(pipeline_rust_bare_call_other_crate_parallel) {
     return rust_bare_call_other_crate_case(52);
 }
 
+/* A signature's types are read through its file's imports, to the project type
+ * they name: under an alias, in a method, in an Option and in a Box, and with
+ * a same-named type in two modules. The crate is named like a crate the
+ * resolver knows from outside (tokio): a type a re-export hands over stays the
+ * project's own, and the call finds it by name. */
+static int rust_signature_project_type_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_sig_type_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    static const char session_src[] = "pub struct Session;\nimpl Session {\n"
+                                      "    pub fn push_daily(&mut self) {}\n}\n";
+    write_temp_file(tmp, "Cargo.toml", "[workspace]\nmembers = [\"benches\", \"tokio\"]\n");
+    write_temp_file(tmp, "tokio/Cargo.toml", "[package]\nname = \"tokio\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "tokio/src/lib.rs",
+                    "pub mod a;\npub mod b;\npub mod make;\npub mod run;\npub mod runtime;\n");
+    write_temp_file(tmp, "tokio/src/a.rs", session_src);
+    write_temp_file(tmp, "tokio/src/b.rs", session_src);
+    write_temp_file(tmp, "tokio/src/make.rs",
+                    "use crate::a::Session as Live;\nuse crate::b::Session;\n\n"
+                    "pub struct Maker;\nimpl Maker {\n"
+                    "    pub fn live(&self) -> Live {\n        todo!()\n    }\n}\n\n"
+                    "pub fn found() -> Option<Live> {\n    None\n}\n\n"
+                    "pub fn boxed() -> Box<Session> {\n    todo!()\n}\n");
+    write_temp_file(tmp, "tokio/src/run.rs",
+                    "use crate::make::{boxed, found, Maker};\n\n"
+                    "pub fn by_method(m: &Maker) {\n    m.live().push_daily();\n}\n\n"
+                    "pub fn by_option() {\n    found().unwrap().push_daily();\n}\n\n"
+                    "pub fn by_box() {\n    boxed().push_daily();\n}\n");
+    write_temp_file(tmp, "tokio/src/runtime/mod.rs", "mod inner;\npub use self::inner::Runtime;\n");
+    write_temp_file(tmp, "tokio/src/runtime/inner.rs",
+                    "pub struct Runtime;\nimpl Runtime {\n    pub fn block_on(&self) {}\n}\n");
+    write_temp_file(tmp, "benches/Cargo.toml",
+                    "[package]\nname = \"benches\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\ntokio = { path = \"../tokio\" }\n");
+    write_temp_file(tmp, "benches/spawn.rs",
+                    "use tokio::runtime::Runtime;\n\nfn rt() -> Runtime {\n    todo!()\n}\n\n"
+                    "pub fn by_reexport() {\n    let r = rt();\n    r.block_on();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_sig_type.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char *const want[][3] = {
+        {"by_method", "push_daily", ".tokio.src.a.Session.push_daily"},
+        {"by_option", "push_daily", ".tokio.src.a.Session.push_daily"},
+        {"by_box", "push_daily", ".tokio.src.b.Session.push_daily"},
+        {"by_reexport", "block_on", ".tokio.src.runtime.inner.Runtime.block_on"},
+    };
+    int hits[4];
+    for (int i = 0; i < 4; i++) {
+        hits[i] = rust_nested_edge_count(s, project, want[i][0], want[i][1], want[i][2], i < 3);
+        if (hits[i] != 1) {
+            printf("  rust signature project type (pad %d) %s: %d\n", pad_files, want[i][0],
+                   hits[i]);
+        }
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(hits[i], 1);
+    }
+    PASS();
+}
+
+TEST(pipeline_rust_signature_project_type) {
+    return rust_signature_project_type_case(0);
+}
+
+TEST(pipeline_rust_signature_project_type_parallel) {
+    return rust_signature_project_type_case(52);
+}
+
 /* A plain signature (`fn locked() -> MutexGuard<'static, State>`, no type
  * parameters) is read through its file's imports. An edit of the caller alone
  * is repaired on the partial route, which reads the unchanged file's
@@ -25024,25 +25098,34 @@ static const char RUST_INC_LOCK_STATE[] = "use std::sync::MutexGuard;\n\n"
                                           "pub fn locked() -> MutexGuard<'static, State> {\n"
                                           "    todo!()\n}\n";
 
-static void rust_inc_lock_counts(cbm_store_t *s, cbm_pipeline_t *p, int out[3]) {
+static void rust_inc_lock_counts(cbm_store_t *s, cbm_pipeline_t *p, const char *push_qn,
+                                 int out[3]) {
     const char *project = cbm_pipeline_project_name(p);
-    static const char state_push[] = ".src.state.Session.push_daily";
-    out[0] = rust_nested_edge_count(s, project, "first", "push_daily", state_push, true);
-    out[1] = rust_nested_edge_count(s, project, "second", "push_daily", state_push, true);
+    out[0] = rust_nested_edge_count(s, project, "first", "push_daily", push_qn, true);
+    out[1] = rust_nested_edge_count(s, project, "second", "push_daily", push_qn, true);
     out[2] = rust_nested_edge_count(s, project, "second", "push_daily",
                                     ".src.other.Session.push_daily", false);
 }
 
-TEST(pipeline_rust_signature_import_incremental_matches_full) {
+/* The return type comes from another module: its QN is what is stored. */
+static const char RUST_INC_LOCK_MODEL[] = "pub struct Session;\nimpl Session {\n"
+                                          "    pub fn push_daily(&mut self) {}\n}\n\n"
+                                          "pub struct State {\n    pub session: Session,\n}\n";
+static const char RUST_INC_LOCK_IMPORTED[] = "use crate::model::State;\n\n"
+                                             "pub fn locked() -> State {\n    todo!()\n}\n";
+
+static int rust_signature_incremental_case(const char *state_src, const char *push_qn) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_sig_inc_XXXXXX");
     if (!cbm_mkdtemp(tmp)) {
         FAIL("tmpdir");
     }
     write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"siginc\"\nversion = \"0.1.0\"\n");
-    write_temp_file(tmp, "src/lib.rs", "pub mod other;\npub mod run;\npub mod state;\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod model;\npub mod other;\npub mod run;\npub mod state;\n");
+    write_temp_file(tmp, "src/model.rs", RUST_INC_LOCK_MODEL);
     write_temp_file(tmp, "src/other.rs", RUST_INC_LOCK_SESSION);
-    write_temp_file(tmp, "src/state.rs", RUST_INC_LOCK_STATE);
+    write_temp_file(tmp, "src/state.rs", state_src);
     write_temp_file(tmp, "src/run.rs",
                     "use crate::state::locked;\n\npub fn first() {\n    let mut s = locked();\n"
                     "    s.session.push_daily();\n}\n\npub fn second() {}\n");
@@ -25050,7 +25133,7 @@ TEST(pipeline_rust_signature_import_incremental_matches_full) {
     cbm_pipeline_t *p = NULL;
     cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_sig_inc.db", &p);
     ASSERT_NOT_NULL(s);
-    rust_inc_lock_counts(s, p, base);
+    rust_inc_lock_counts(s, p, push_qn, base);
     cbm_store_close(s);
     cbm_pipeline_free(p);
 
@@ -25062,13 +25145,13 @@ TEST(pipeline_rust_signature_import_incremental_matches_full) {
     s = rust_fixture_run(tmp, 0, "rust_sig_inc.db", &p);
     ASSERT_NOT_NULL(s);
     cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
-    rust_inc_lock_counts(s, p, inc);
+    rust_inc_lock_counts(s, p, push_qn, inc);
     cbm_store_close(s);
     cbm_pipeline_free(p);
 
     s = rust_fixture_run(tmp, 0, "rust_sig_full.db", &p);
     ASSERT_NOT_NULL(s);
-    rust_inc_lock_counts(s, p, full);
+    rust_inc_lock_counts(s, p, push_qn, full);
     cbm_store_close(s);
     cbm_pipeline_free(p);
     th_rmtree(tmp);
@@ -25087,6 +25170,15 @@ TEST(pipeline_rust_signature_import_incremental_matches_full) {
     ASSERT_EQ(inc[1], full[1]);
     ASSERT_EQ(inc[2], full[2]);
     PASS();
+}
+
+TEST(pipeline_rust_signature_import_incremental_matches_full) {
+    return rust_signature_incremental_case(RUST_INC_LOCK_STATE, ".src.state.Session.push_daily");
+}
+
+TEST(pipeline_rust_signature_type_incremental_matches_full) {
+    return rust_signature_incremental_case(RUST_INC_LOCK_IMPORTED,
+                                           ".src.model.Session.push_daily");
 }
 
 TEST(pipeline_rust_field_receiver_shapes) {
@@ -58153,7 +58245,10 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_wrapped_field_incremental_matches_full);
     RUN_TEST(pipeline_rust_bare_call_other_crate);
     RUN_TEST(pipeline_rust_bare_call_other_crate_parallel);
+    RUN_TEST(pipeline_rust_signature_project_type);
+    RUN_TEST(pipeline_rust_signature_project_type_parallel);
     RUN_TEST(pipeline_rust_signature_import_incremental_matches_full);
+    RUN_TEST(pipeline_rust_signature_type_incremental_matches_full);
     RUN_TEST(pipeline_rust_field_receiver_shapes);
     RUN_TEST(pipeline_rust_field_receiver_shapes_parallel);
     RUN_TEST(pipeline_rust_hashmap_match_field_receiver);

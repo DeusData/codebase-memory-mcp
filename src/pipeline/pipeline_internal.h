@@ -2539,8 +2539,9 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *  61: Rust: more receivers have a type. A `match` used as a value has the
  *      type of its first arm that does not diverge, read with the arm's
  *      pattern bound; `x.name` without a call is the field even when a method
- *      has that name, also through a lock guard; a plain signature is read
- *      through its file's imports, as a generic one was; a bare call that no
+ *      has that name, also through a lock guard; the types of a signature are
+ *      read through its file's imports, to the project types they name, as
+ *      those of a field are; a bare call that no
  *      import explains has the type of the one function of that name in its
  *      crate; and a call in an `impl` block away from its type is joined to
  *      its caller (rust_lsp.c, pass_lsp_cross.c). A field named like a method

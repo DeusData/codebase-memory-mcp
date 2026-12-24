@@ -127,10 +127,11 @@
  * edited file defining `ns::f()` would not see that an unchanged header opens
  * `ns`, and keep the function a Method; it must be re-extracted.
  * 18: every Rust function and method carries its signature texts resolved
- * through the declaring file's imports, not only a generic one (14). A
- * version-17 row holds them as written: a call in an edited file on what
- * `table()` of an unchanged file returns would miss the dispatch a full
- * index gives; it must be re-extracted. */
+ * through the declaring file's imports, not only a generic one (14), and a
+ * project type in them is its QN, as in "fd" (15). A version-17 row holds them
+ * as written: a call in an edited file on what `table()` of an unchanged file
+ * returns would miss the dispatch a full index gives; it must be
+ * re-extracted. */
 enum { SURFACE_CODEC_VERSION = 18 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
