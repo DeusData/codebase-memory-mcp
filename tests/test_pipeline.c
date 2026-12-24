@@ -24464,6 +24464,241 @@ TEST(pipeline_rust_field_namesake_getter_keeps_receiver_parallel) {
     return rust_field_namesake_getter_case(52);
 }
 
+/* A match whose first arm diverges (`None => return`, a block that returns, a
+ * panic) has the type of the next arm: `entry` is the map's Entry, and its
+ * field's call is typed, never the other module's same-named Session. */
+static int rust_match_diverging_first_arm_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_match_never_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    static const char session_src[] = "pub struct Session;\nimpl Session {\n"
+                                      "    pub fn push_daily(&mut self) {}\n}\n";
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"shapes\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod other;\npub mod session;\npub mod store;\n");
+    write_temp_file(tmp, "src/session.rs", session_src);
+    write_temp_file(tmp, "src/other.rs", session_src);
+    write_temp_file(tmp, "src/store.rs",
+                    "use std::collections::HashMap;\n"
+                    "use crate::session::Session;\n\n"
+                    "pub struct Entry {\n    pub session: Session,\n}\n\n"
+                    "pub fn via_none_first(map: &mut HashMap<i64, Entry>) {\n"
+                    "    let entry = match map.get_mut(&1) {\n"
+                    "        None => return,\n"
+                    "        Some(e) => e,\n"
+                    "    };\n"
+                    "    entry.session.push_daily();\n}\n\n"
+                    "pub fn via_none_block(map: &mut HashMap<i64, Entry>) {\n"
+                    "    let entry = match map.get_mut(&1) {\n"
+                    "        None => {\n"
+                    "            println!(\"none\");\n"
+                    "            return;\n"
+                    "        }\n"
+                    "        Some(e) => e,\n"
+                    "    };\n"
+                    "    entry.session.push_daily();\n}\n\n"
+                    "pub fn via_none_panic(map: &mut HashMap<i64, Entry>) {\n"
+                    "    let entry = match map.get_mut(&1) {\n"
+                    "        None => panic!(\"none\"),\n"
+                    "        Some(e) => e,\n"
+                    "    };\n"
+                    "    entry.session.push_daily();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_match_never.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char *const callers[] = {"via_none_first", "via_none_block", "via_none_panic"};
+    int typed[3];
+    int decoy[3];
+    for (int i = 0; i < 3; i++) {
+        typed[i] = rust_nested_edge_count(s, project, callers[i], "push_daily",
+                                          ".src.session.Session.push_daily", true);
+        decoy[i] = rust_nested_edge_count(s, project, callers[i], "push_daily",
+                                          ".src.other.Session.push_daily", false);
+        if (typed[i] != 1 || decoy[i] != 0) {
+            printf("  rust match diverging first arm (pad %d) %s: typed=%d decoy=%d\n", pad_files,
+                   callers[i], typed[i], decoy[i]);
+        }
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ(typed[i], 1);
+        ASSERT_EQ(decoy[i], 0);
+    }
+    PASS();
+}
+
+TEST(pipeline_rust_match_diverging_first_arm) {
+    return rust_match_diverging_first_arm_case(0);
+}
+
+TEST(pipeline_rust_match_diverging_first_arm_parallel) {
+    return rust_match_diverging_first_arm_case(52);
+}
+
+/* The guard of a match arm is an expression, not a part of the pattern: in
+ * `_ if quiet`, where it is the arm's only named node, `quiet` keeps its own
+ * type instead of the matched value's, in the match's value and in a call
+ * inside the arm. */
+static int rust_match_guard_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_match_guard_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"guards\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod lamp;\npub mod run;\n");
+    write_temp_file(tmp, "src/lamp.rs",
+                    "pub struct Lamp;\nimpl Lamp {\n    pub fn flip(&self) {}\n}\n\n"
+                    "pub trait Flip {\n    fn flip(&self);\n}\n"
+                    "impl Flip for bool {\n    fn flip(&self) {}\n}\n");
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::lamp::{Flip, Lamp};\n\n"
+                    "pub fn via_pattern(lamp: Lamp, quiet: bool) {\n"
+                    "    match lamp {\n        l if quiet => l.flip(),\n        _ => {}\n    }\n}\n\n"
+                    "pub fn via_guard_call(lamp: Lamp, quiet: bool) {\n"
+                    "    match lamp {\n        _ if quiet => quiet.flip(),\n        _ => {}\n    }\n}\n\n"
+                    "pub fn via_guard_value(lamp: Lamp, quiet: bool) {\n"
+                    "    let on = match lamp {\n        _ if quiet => quiet,\n        _ => false,\n    };\n"
+                    "    on.flip();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_match_guard.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char lamp_flip[] = ".src.lamp.Lamp.flip";
+    int pattern = rust_nested_edge_count(s, project, "via_pattern", "flip", lamp_flip, true);
+    int call = rust_nested_edge_count(s, project, "via_guard_call", "flip", lamp_flip, true);
+    int value = rust_nested_edge_count(s, project, "via_guard_value", "flip", lamp_flip, true);
+    if (pattern != 1 || call != 0 || value != 0) {
+        printf("  rust match guard (pad %d): pattern=%d call=%d value=%d\n", pad_files, pattern,
+               call, value);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(pattern, 1);
+    ASSERT_EQ(call, 0);
+    ASSERT_EQ(value, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_match_guard) {
+    return rust_match_guard_case(0);
+}
+
+TEST(pipeline_rust_match_guard_parallel) {
+    return rust_match_guard_case(52);
+}
+
+/* `table()` through a glob import has the type the crate's one `table`
+ * returns. A bare call of something else with that name has not: a parameter
+ * or a local closure. `Session` stands in two modules, so only a typed
+ * receiver tells them apart. */
+static int rust_bare_call_type_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_bare_type_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    static const char session_src[] = "pub struct Session;\nimpl Session {\n"
+                                      "    pub fn push_daily(&mut self) {}\n}\n";
+    char support[512];
+    snprintf(support, sizeof(support), "%s\npub fn table() -> Session {\n    Session\n}\n",
+             session_src);
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"bare\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod other;\npub mod run;\npub mod support;\n");
+    write_temp_file(tmp, "src/other.rs", session_src);
+    write_temp_file(tmp, "src/support.rs", support);
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::support::*;\n\n"
+                    "pub fn via_glob() {\n    let mut t = table();\n    t.push_daily();\n}\n\n"
+                    "pub fn via_param(table: impl Fn() -> crate::other::Session) {\n"
+                    "    let mut t = table();\n    t.push_daily();\n}\n\n"
+                    "pub fn via_closure() {\n    let table = || crate::other::Session;\n"
+                    "    let mut t = table();\n    t.push_daily();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_bare_type.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char support_push[] = ".src.support.Session.push_daily";
+    int glob = rust_nested_edge_count(s, project, "via_glob", "push_daily", support_push, true);
+    int param = rust_nested_edge_count(s, project, "via_param", "push_daily", support_push, true);
+    int closure =
+        rust_nested_edge_count(s, project, "via_closure", "push_daily", support_push, true);
+    if (glob != 1 || param != 0 || closure != 0) {
+        printf("  rust bare call type (pad %d): glob=%d param=%d closure=%d\n", pad_files, glob,
+               param, closure);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(glob, 1);
+    ASSERT_EQ(param, 0);
+    ASSERT_EQ(closure, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_bare_call_type) {
+    return rust_bare_call_type_case(0);
+}
+
+TEST(pipeline_rust_bare_call_type_parallel) {
+    return rust_bare_call_type_case(52);
+}
+
+/* The field beside a same-named getter is its own node (`shell#field`), and
+ * a call by the getter's name still finds the getter alone: `c.shell()` on a
+ * receiver no type reaches binds by name to Ctx::shell, as it did when the
+ * two were one node, and no call lands on the field. */
+static int rust_getter_name_call_skips_field_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_getter_name_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"getter\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod ctx;\npub mod run;\n");
+    write_temp_file(tmp, "src/ctx.rs",
+                    "pub struct Shell;\n\n"
+                    "pub struct Ctx {\n    shell: Shell,\n}\n\n"
+                    "impl Ctx {\n"
+                    "    pub fn shell(&self) -> &Shell {\n        &self.shell\n    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/run.rs", "pub fn run(c: &Unknown) {\n    c.shell();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_getter_name.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int fields = fixture_node_count(s, project, "src/ctx.rs", "shell", "Field");
+    int methods = fixture_node_count(s, project, "src/ctx.rs", "shell", "Method");
+    int to_getter = rust_nested_edge_count(s, project, "run", "shell", ".src.ctx.Ctx.shell", false);
+    int to_field =
+        rust_nested_edge_count(s, project, "run", "shell", ".src.ctx.Ctx.shell#field", false);
+    if (fields != 1 || methods != 1 || to_getter != 1 || to_field != 0) {
+        printf("  rust getter name call (pad %d): fields=%d methods=%d getter=%d field=%d\n",
+               pad_files, fields, methods, to_getter, to_field);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(fields, 1);
+    ASSERT_EQ(methods, 1);
+    ASSERT_EQ(to_getter, 1);
+    ASSERT_EQ(to_field, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_getter_name_call_skips_field) {
+    return rust_getter_name_call_skips_field_case(0);
+}
+
+TEST(pipeline_rust_getter_name_call_skips_field_parallel) {
+    return rust_getter_name_call_skips_field_case(52);
+}
+
 /* A field typed `Arc<Cursor>`: an edit of the declaring file's import (from
  * a::Cursor to b::Cursor) re-extracts only that file. The caller in run.rs is
  * unchanged and must bind as a fresh full index of the edited tree binds it:
@@ -24528,6 +24763,85 @@ TEST(pipeline_rust_wrapped_field_incremental_matches_full) {
     ASSERT_EQ(full[0], 0);
     ASSERT_EQ(full[1], 1);
     ASSERT_EQ(full[2], 1);
+    ASSERT_EQ(inc[0], full[0]);
+    ASSERT_EQ(inc[1], full[1]);
+    ASSERT_EQ(inc[2], full[2]);
+    PASS();
+}
+
+/* A plain signature (`fn locked() -> MutexGuard<'static, State>`, no type
+ * parameters) is read through its file's imports. An edit of the caller alone
+ * is repaired on the partial route, which reads the unchanged file's
+ * signature from its stored surface (codec 17), and the new call is typed as a
+ * full index types it. */
+static const char RUST_INC_LOCK_SESSION[] = "pub struct Session;\nimpl Session {\n"
+                                            "    pub fn push_daily(&mut self) {}\n}\n";
+static const char RUST_INC_LOCK_STATE[] = "use std::sync::MutexGuard;\n\n"
+                                          "pub struct Session;\nimpl Session {\n"
+                                          "    pub fn push_daily(&mut self) {}\n}\n\n"
+                                          "pub struct State {\n    pub session: Session,\n}\n\n"
+                                          "pub fn locked() -> MutexGuard<'static, State> {\n"
+                                          "    todo!()\n}\n";
+
+static void rust_inc_lock_counts(cbm_store_t *s, cbm_pipeline_t *p, int out[3]) {
+    const char *project = cbm_pipeline_project_name(p);
+    static const char state_push[] = ".src.state.Session.push_daily";
+    out[0] = rust_nested_edge_count(s, project, "first", "push_daily", state_push, true);
+    out[1] = rust_nested_edge_count(s, project, "second", "push_daily", state_push, true);
+    out[2] = rust_nested_edge_count(s, project, "second", "push_daily",
+                                    ".src.other.Session.push_daily", false);
+}
+
+TEST(pipeline_rust_signature_import_incremental_matches_full) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_sig_inc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"siginc\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod other;\npub mod run;\npub mod state;\n");
+    write_temp_file(tmp, "src/other.rs", RUST_INC_LOCK_SESSION);
+    write_temp_file(tmp, "src/state.rs", RUST_INC_LOCK_STATE);
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::state::locked;\n\npub fn first() {\n    let mut s = locked();\n"
+                    "    s.session.push_daily();\n}\n\npub fn second() {}\n");
+    int base[3], inc[3], full[3];
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_sig_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_inc_lock_counts(s, p, base);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::state::locked;\n\npub fn first() {\n    let mut s = locked();\n"
+                    "    s.session.push_daily();\n}\n\npub fn second() {\n"
+                    "    let mut s = locked();\n    s.session.push_daily();\n}\n");
+    cbm_pipeline_incremental_test_reset_faults();
+    s = rust_fixture_run(tmp, 0, "rust_sig_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    rust_inc_lock_counts(s, p, inc);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    s = rust_fixture_run(tmp, 0, "rust_sig_full.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_inc_lock_counts(s, p, full);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    if (base[0] != 1 || full[1] != 1 || memcmp(inc, full, sizeof(inc)) != 0) {
+        printf("  rust signature import: base %d/%d/%d | route %d inc %d/%d/%d | full %d/%d/%d\n",
+               base[0], base[1], base[2], (int)route, inc[0], inc[1], inc[2], full[0], full[1],
+               full[2]);
+    }
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(base[0], 1);
+    ASSERT_EQ(base[1], 0);
+    ASSERT_EQ(full[0], 1);
+    ASSERT_EQ(full[1], 1);
+    ASSERT_EQ(full[2], 0);
     ASSERT_EQ(inc[0], full[0]);
     ASSERT_EQ(inc[1], full[1]);
     ASSERT_EQ(inc[2], full[2]);
@@ -50937,7 +51251,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":16,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":17,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -51068,24 +51382,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":16,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":16,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":16,\"v\":16,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":17,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":17,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":17,\"v\":17,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -51105,7 +51419,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":16,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":17,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -51133,7 +51447,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":16,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":17,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -51226,7 +51540,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":16") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":17") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -56836,12 +57150,21 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_wrapper_field_shapes);
     RUN_TEST(pipeline_rust_wrapper_field_shapes_parallel);
     RUN_TEST(pipeline_rust_wrapped_field_incremental_matches_full);
+    RUN_TEST(pipeline_rust_signature_import_incremental_matches_full);
     RUN_TEST(pipeline_rust_field_receiver_shapes);
     RUN_TEST(pipeline_rust_field_receiver_shapes_parallel);
     RUN_TEST(pipeline_rust_hashmap_match_field_receiver);
     RUN_TEST(pipeline_rust_hashmap_match_field_receiver_parallel);
     RUN_TEST(pipeline_rust_field_namesake_getter_keeps_receiver);
     RUN_TEST(pipeline_rust_field_namesake_getter_keeps_receiver_parallel);
+    RUN_TEST(pipeline_rust_match_diverging_first_arm);
+    RUN_TEST(pipeline_rust_match_diverging_first_arm_parallel);
+    RUN_TEST(pipeline_rust_match_guard);
+    RUN_TEST(pipeline_rust_match_guard_parallel);
+    RUN_TEST(pipeline_rust_bare_call_type);
+    RUN_TEST(pipeline_rust_bare_call_type_parallel);
+    RUN_TEST(pipeline_rust_getter_name_call_skips_field);
+    RUN_TEST(pipeline_rust_getter_name_call_skips_field_parallel);
     RUN_TEST(pipeline_rust_generic_call_infers_option_payload);
     RUN_TEST(pipeline_rust_generic_call_infers_option_payload_parallel);
     RUN_TEST(pipeline_rust_generic_call_incremental_matches_full);

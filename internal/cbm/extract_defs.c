@@ -16551,8 +16551,7 @@ static void fence_fields_named_like_methods_anywhere(CBMExtractCtx *ctx) {
     }
     size_t n = 0;
     for (int i = 0; i < count; i++) {
-        if (defs[i].qualified_name && defs[i].label &&
-            strcmp(defs[i].label, "Method") == 0) {
+        if (defs[i].qualified_name && defs[i].label && strcmp(defs[i].label, "Method") == 0) {
             qns[n++] = defs[i].qualified_name;
         }
     }

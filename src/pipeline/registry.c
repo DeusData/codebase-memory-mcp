@@ -4429,6 +4429,51 @@ static void candidates_without(const cbm_registry_t *r, const qn_array_t *arr, b
         .items = items, .count = n, .cap = n, .is_test = is_test, .is_test_cap = n, .lang = lang};
 }
 
+/* True when `qn` is a field fenced as `<twin>#field` and its twin, a Method
+ * of the same type and name, is registered (the extractor fences a field
+ * only for such a twin). */
+static bool registry_fenced_field_with_twin(const cbm_registry_t *r, const char *qn) {
+    static const char fence[] = "#field";
+    size_t flen = sizeof(fence) - 1;
+    size_t len = strlen(qn);
+    char twin[CBM_SZ_1K];
+    if (len <= flen || len - flen >= sizeof(twin) || strcmp(qn + len - flen, fence) != 0) {
+        return false;
+    }
+    memcpy(twin, qn, len - flen);
+    twin[len - flen] = 0;
+    return cbm_ht_get(r->exact, twin) != NULL;
+}
+
+/* The same-name candidates a call may reach, in `view` as candidates_without
+ * builds it: all but the fields fenced beside a same-named Method. A call by
+ * that name means the method; before the fence the two were one node, which
+ * a call reached as the method, and a field read finds the field through
+ * cbm_registry_value_target. Returns false, `view` untouched, when no
+ * candidate is such a field. */
+static bool candidates_without_fenced_fields(const cbm_registry_t *r, const qn_array_t *arr,
+                                             qn_array_t *view, char **items, uint8_t *is_test,
+                                             uint8_t *lang) {
+    const uint8_t *flags = qn_test_flags(arr);
+    const uint8_t *langs = qn_lang_flags(arr);
+    int n = 0;
+    for (int i = 0; i < arr->count; i++) {
+        if (registry_fenced_field_with_twin(r, arr->items[i])) {
+            continue;
+        }
+        items[n] = arr->items[i];
+        is_test[n] = flags[i];
+        lang[n] = langs[i];
+        n++;
+    }
+    if (n == arr->count) {
+        return false;
+    }
+    *view = (qn_array_t){
+        .items = items, .count = n, .cap = n, .is_test = is_test, .is_test_cap = n, .lang = lang};
+    return true;
+}
+
 /* The same-name candidates a bare Python call may reach, in
  * `view` as candidates_without builds it: every candidate but the Methods. A
  * bare name never calls a method -- that takes a receiver (`self.m()`,
@@ -4711,6 +4756,17 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
             return (cbm_resolution_t){q, "qualified_suffix", CONF_QUALIFIED_SUFFIX, REG_RESOLVED};
         }
         return empty_result(); /* unresolvably ambiguous — see REG_MAX_CANDIDATES */
+    }
+    qn_array_t unfenced;
+    char *unfenced_items[REG_MAX_CANDIDATES];
+    uint8_t unfenced_test[REG_MAX_CANDIDATES];
+    uint8_t unfenced_lang[REG_MAX_CANDIDATES];
+    if (candidates_without_fenced_fields(r, arr, &unfenced, unfenced_items, unfenced_test,
+                                         unfenced_lang)) {
+        if (unfenced.count == 0) {
+            return empty_result();
+        }
+        arr = &unfenced;
     }
     bool member_call = (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && strchr(callee_name, '.');
     /* A bare Python CALL (lang is the call's language only on

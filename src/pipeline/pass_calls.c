@@ -1242,6 +1242,12 @@ void cbm_pipeline_field_type_hint(const cbm_registry_t *r, const cbm_gbuf_t *gb,
     int cand_count = 0;
     cbm_registry_find_by_name(r, method, &cands, &cand_count);
     for (int ci = 0; ci < cand_count; ci++) {
+        /* A field fenced beside a same-named method is never what a call
+         * names (cbm_registry_resolve's name strategies skip it too). */
+        size_t clen = strlen(cands[ci]);
+        if (clen > 6 && strcmp(cands[ci] + clen - 6, "#field") == 0) {
+            continue;
+        }
         if (fth_owner_segment_is(cands[ci], type_name) ||
             fth_owner_segment_is(cands[ci], iface_name)) {
             const cbm_gbuf_node_t *better = cbm_gbuf_find_by_qn(gb, cands[ci]);

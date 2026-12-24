@@ -2423,8 +2423,20 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      a path through a type (`Type::new`) is left to the per-file pass. An
  *      index built before holds the old targets for its unchanged files, so it
  *      rebuilds once on upgrade.
+ *  49: Rust: more receivers have a type. A `match` used as a value has the
+ *      type of its first arm that does not diverge, read with the arm's
+ *      pattern bound; `x.name` without a call is the field even when a method
+ *      has that name, also through a lock guard; a plain signature is read
+ *      through its file's imports, as a generic one was; a bare call that no
+ *      import explains has the type of the one function of that name in its
+ *      crate; and a call in an `impl` block away from its type is joined to
+ *      its caller (rust_lsp.c, pass_lsp_cross.c). A field named like a method
+ *      of its type in the same file is fenced as `<Owner>.<name>#field`, so
+ *      both nodes exist (extract_defs.c, registry.c). An index built before
+ *      holds the old targets for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 48 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 49 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
