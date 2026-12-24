@@ -1372,6 +1372,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     if (!source_node) {
         return 0;
     }
+    cbm_pipeline_emit_go_kit_grpc(ctx->gbuf, ctx->gbuf, source_node, call, module_qn, imp_keys,
+                                  imp_vals, imp_count);
 
     /* LSP-resolved calls take precedence over registry-textual matching.
      * Unique-tail fallbacks are JVM-only (see cbm_pipeline_lsp_allow_tail_match). */

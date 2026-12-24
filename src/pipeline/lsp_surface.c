@@ -1126,7 +1126,8 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
      * other files (cbm_lsp_surface_key_changed). So do the services a struct
      * serves and the methods of a generated server base: they decide the HANDLES
      * of methods that may be in any file of the package (create_go_grpc_handles).
-     * Written only when a file has such a type. */
+     * And a constant with such a name, which goes with its own: two may swap
+     * theirs. Written only when a file has one of these. */
     yyjson_mut_val *grpc = NULL;
     for (int i = 0; result && language == CBM_LANG_GO && i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
@@ -1141,6 +1142,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
                 continue;
             }
             grpc = grpc ? grpc : yyjson_mut_arr(doc);
+            if (d->label && d->name && strcmp(d->label, "Variable") == 0) {
+                yyjson_mut_arr_add_str(doc, grpc, d->name);
+            }
             yyjson_mut_arr_add_str(doc, grpc, kv[1]);
         }
     }

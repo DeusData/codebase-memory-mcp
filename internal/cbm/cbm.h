@@ -455,7 +455,8 @@ typedef struct CBMDefTypeFacts {
  * on a .proto service that has a package and on what generated Go code declares
  * for one: the client interface and Unimplemented<X>Server. It keys the
  * service's Routes, so two services that share a name in different packages stay
- * apart. */
+ * apart. Also on a Go constant that is spelled like one ("shop.v1.Cart"), for the
+ * clients that take the name as a string (CBMCall.go_kit_grpc_client). */
 #define CBM_PROP_GRPC_SERVICE "grpc_service"
 
 /* extra_props key, on a Go struct, of the gRPC services it serves: those whose
@@ -652,6 +653,12 @@ typedef struct {
      * callee's shape alone does not mark it: `module.func()`, `super().m()`
      * and `self.m()` are dotted with is_method false too. Default false. */
     bool python_iris_class_call : 1;
+    /* Go only: NewClient(conn, service, method, ...) of go-kit's gRPC transport.
+     * args[1] and args[2] are the names: `value` is the string a literal or a
+     * constant of this file gives; without one, `expr` is `Name` or `pkg.Name`
+     * and can only be a declaration of another file. Not set when a name is
+     * anything else (a variable, a parameter, an expression). Default false. */
+    bool go_kit_grpc_client : 1;
     /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
      * class-like declaration around a call inside one of its members' bodies,
      * whatever node the call is later sourced to (a method, a local function

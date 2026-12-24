@@ -39,6 +39,7 @@ enum {
 #include "helpers.h"           /* cbm_is_test_file */
 #include "discover/discover.h" /* cbm_language_for_filename */
 
+#include <ctype.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -994,6 +995,75 @@ void cbm_pipeline_grpc_route_qn(char *out, size_t out_size, const char *full_nam
                                 const char *method) {
     snprintf(out, out_size, CBM_GRPC_ROUTE_PREFIX "%s%s/%s", strchr(full_name, '.') ? "" : ".",
              full_name, method);
+}
+
+/* Whether `name` can be a proto name; a service may be dotted. */
+static bool grpc_proto_name(const char *name, bool dotted) {
+    for (const char *p = name; *p; p++) {
+        if (!isalnum((unsigned char)*p) && *p != '_' &&
+            !(dotted && *p == '.' && p > name && p[-1] != '.' && p[1])) {
+            return false;
+        }
+    }
+    return name[0] != '\0';
+}
+
+/* The service a constant of another file names: `Name` of the caller's package,
+ * or `pkg.Name` of an imported one. */
+static bool go_constant_service(const cbm_gbuf_t *graph, const char *expr, const char *module_qn,
+                                const char **imp_keys, const char **imp_vals, int imp_count,
+                                char *out, size_t out_size) {
+    const char *dot = strchr(expr, '.');
+    const cbm_gbuf_node_t *node = NULL;
+    char qn[CBM_SZ_1K];
+    if (!dot && module_qn) {
+        snprintf(qn, sizeof(qn), "%s.%s", module_qn, expr);
+        node = cbm_gbuf_find_by_qn(graph, qn);
+    }
+    for (int i = 0; dot && i < imp_count && !node; i++) {
+        size_t len = (size_t)(dot - expr);
+        if (imp_keys[i] && imp_vals[i] && strlen(imp_keys[i]) == len &&
+            memcmp(imp_keys[i], expr, len) == 0) {
+            snprintf(qn, sizeof(qn), "%s%s", imp_vals[i], dot);
+            node = cbm_gbuf_find_by_qn(graph, qn);
+        }
+    }
+    return node && strcmp(node->label, "Variable") == 0 &&
+           cbm_pipeline_grpc_service(node, out, out_size);
+}
+
+void cbm_pipeline_emit_go_kit_grpc(cbm_gbuf_t *out, const cbm_gbuf_t *graph,
+                                   const cbm_gbuf_node_t *source, const CBMCall *call,
+                                   const char *module_qn, const char **imp_keys,
+                                   const char **imp_vals, int imp_count) {
+    if (!call->go_kit_grpc_client) {
+        return;
+    }
+    const CBMCallArg *service_arg = &call->args[1];
+    const char *method = call->args[2].value;
+    const char *service = service_arg->value;
+    char constant[CBM_SZ_256];
+    if (!service && service_arg->expr &&
+        go_constant_service(graph, service_arg->expr, module_qn, imp_keys, imp_vals, imp_count,
+                            constant, sizeof(constant))) {
+        service = constant;
+    }
+    if (!service || !method || !grpc_proto_name(service, true) || !grpc_proto_name(method, false) ||
+        strlen(service) + strlen(method) >= CBM_SZ_256) {
+        return;
+    }
+    char name[CBM_SZ_512];
+    snprintf(name, sizeof(name), "%s/%s", service, method);
+    char qn[CBM_ROUTE_QN_SIZE];
+    snprintf(qn, sizeof(qn), CBM_GRPC_ROUTE_PREFIX "%s", name);
+    int64_t route = cbm_gbuf_upsert_node(out, "Route", name, qn, "", 0, 0, "{\"source\":\"grpc\"}");
+    char callee[CBM_SZ_256];
+    cbm_json_escape(callee, sizeof(callee), call->callee_name);
+    char props[CBM_SZ_1K];
+    snprintf(props, sizeof(props),
+             "{\"callee\":\"%s\",\"service\":\"%s\",\"method\":\"%s\",\"confidence\":1.00}", callee,
+             service, method);
+    cbm_gbuf_insert_edge(out, source->id, route, "GRPC_CALLS", props);
 }
 
 /* The files one post-resolve run covers (cbm_pipeline_post_resolve_routes). A

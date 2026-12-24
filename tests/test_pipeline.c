@@ -47396,6 +47396,75 @@ TEST(incremental_routes_grpc_client_package_changed_issue953) {
     PASS();
 }
 
+/* go-kit's gRPC client (issue #3537): `service` is the Go expression it is given. */
+#define RTI_KIT_CALLER(service, note)                                                         \
+    "package web\n\nimport (\n\tgrpctransport \"github.com/go-kit/kit/transport/grpc\"\n\n"   \
+    "\t\"example.com/m/names\"\n)\n\n// " note "\nfunc Show(conn any) {\n"                     \
+    "\tgrpctransport.NewClient(conn, " service ", \"GetCart\", nil, nil, names.Reply{})\n}\n"
+#define RTI_KIT_NAMES(a, b)                                                              \
+    "package names\n\nconst Cart = \"" a "\"\nconst Other = \"" b "\"\n\ntype Reply struct{}\n"
+#define RTI_KIT_CALL "GRPC_CALLS fdinc.web.Show -> __grpc__cart.v1.CartService/GetCart "
+
+/* `edit` over a project whose caller names cart.v1.CartService by `service`; the
+ * second index still has the call when it `stays`. `files` picks the route: above 50 the
+ * parallel one. */
+static int rti_run_kit(const char *service_caller, rti_edit_t edit, int files, bool stays) {
+    const rti_edit_t extra[] = {
+        {"go.mod", "module example.com/m\n\ngo 1.22\n"},
+        {"proto/v1/cart.proto", RTI_CART_PROTO("cart.v1")},
+        {"names/names.go", RTI_KIT_NAMES("cart.v1.CartService", "cart.v2.CartService")},
+        {"web/names.go", "package web\n\nconst localCart = \"cart.v1.CartService\"\n"},
+        {"web/page.go", service_caller}};
+    const rti_case_t c = {.name = service_caller,
+                          .fillers = files,
+                          .extra = extra,
+                          .n_extra = 5,
+                          .edits = &edit,
+                          .n_edits = 1,
+                          .want_route = RTI_ANY_ROUTE,
+                          .base_qn = RTI_GRPC_V1,
+                          .after_qn = RTI_GRPC_V1,
+                          .after_present = true,
+                          .base_call = RTI_KIT_CALL,
+                          .after_call = stays ? RTI_KIT_CALL : NULL};
+    XlangEnvSave env = xlang_env_select(true);
+    int verdict = rti_run_case(&c, NULL);
+    xlang_env_restore(&env);
+    return verdict;
+}
+
+/* The names are read from a literal, from a constant of the package and from one
+ * of another package, on both call resolvers; an update equals a full index. */
+TEST(incremental_routes_go_kit_client_issue3537) {
+    static const char *const callers[] = {RTI_KIT_CALLER("\"cart.v1.CartService\"", "a"),
+                                          RTI_KIT_CALLER("localCart", "a"),
+                                          RTI_KIT_CALLER("names.Cart", "a")};
+    static const char *const edited[] = {RTI_KIT_CALLER("\"cart.v1.CartService\"", "b"),
+                                         RTI_KIT_CALLER("localCart", "b"),
+                                         RTI_KIT_CALLER("names.Cart", "b")};
+    for (int i = 0; i < 3; i++) {
+        const rti_edit_t edit = {"web/page.go", edited[i]};
+        ASSERT_EQ(rti_run_kit(callers[i], edit, 60, true), 0);
+        ASSERT_EQ(rti_run_kit(callers[i], edit, 0, true), 0);
+    }
+    PASS();
+}
+
+/* The constant changes in its own file: the caller, which stays as it was,
+ * follows. Also when two constants swap their values. */
+TEST(incremental_routes_go_kit_constant_changed_issue3537) {
+    const char *caller = RTI_KIT_CALLER("names.Cart", "a");
+    const rti_edit_t other = {"names/names.go",
+                              RTI_KIT_NAMES("cart.v3.CartService", "cart.v2.CartService")};
+    const rti_edit_t swapped = {"names/names.go", "package names\n\n"
+                                                  "const Other = \"cart.v1.CartService\"\n"
+                                                  "const Cart = \"cart.v2.CartService\"\n\n"
+                                                  "type Reply struct{}\n"};
+    ASSERT_EQ(rti_run_kit(caller, other, 60, false), 0);
+    ASSERT_EQ(rti_run_kit(caller, swapped, 60, false), 0);
+    PASS();
+}
+
 /* The client is generated in another module and held in a field that another
  * file declares. An edit of the call and an edit of the field's type both give
  * the edges of a full build. */
@@ -56331,6 +56400,8 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_grpc_client_of_another_module_issue953);
     RUN_TEST(incremental_routes_grpc_service_without_package_issue953);
     RUN_TEST(incremental_routes_go_grpc_server_issue953);
+    RUN_TEST(incremental_routes_go_kit_client_issue3537);
+    RUN_TEST(incremental_routes_go_kit_constant_changed_issue3537);
     RUN_TEST(incremental_routes_sveltekit_handler_added);
     RUN_TEST(incremental_routes_grpc_rpc_added);
     RUN_TEST(incremental_routes_sveltekit_route_deleted);

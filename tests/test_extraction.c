@@ -23726,6 +23726,107 @@ TEST(grpc_proto_service_carries_its_package_issue953) {
     PASS();
 }
 
+/* "<service> <method>" of the one go-kit gRPC client `body` makes, "?" for a name
+ * left to another file, "" when the call is not marked. */
+static const char *go_kit_names(const char *import, const char *body) {
+    static char out[256];
+    char source[2048];
+    snprintf(source, sizeof(source),
+             "package web\n\nimport %s\n\n"
+             "const cartService = \"cart.v1.Cart\"\n\n"
+             "var changing = \"cart.v1.Cart\"\n\n%s\n\n"
+             "const getMethod = `Get`\n",
+             import, body);
+    CBMFileResult *r = extract(source, CBM_LANG_GO, "t", "web/page.go");
+    out[0] = '\0';
+    for (int i = 0; r && i < r->calls.count; i++) {
+        const CBMCall *call = &r->calls.items[i];
+        if (call->go_kit_grpc_client) {
+            const char *service = call->args[1].value;
+            const char *method = call->args[2].value;
+            snprintf(out, sizeof(out), "%s %s", service ? service : "?", method ? method : "?");
+        }
+    }
+    cbm_free_result(r);
+    return out;
+}
+
+/* issue #3537: go-kit's grpc.NewClient takes the service and the method as
+ * strings. Only a literal or a constant tells them. */
+TEST(go_kit_grpc_client_names_issue3537) {
+    const char *kit = "grpctransport \"github.com/go-kit/kit/transport/grpc\"";
+    const char *plain = "\"github.com/go-kit/kit/transport/grpc\"";
+    const char *http = "grpctransport \"github.com/go-kit/kit/transport/http\"";
+#define KIT_NEW(args) "grpctransport.NewClient(" args ", enc, dec, Reply{})"
+#define KIT_FN(params, body) "func New(" params ") {\n" body "\n}"
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, \"cart.v1.Cart\", \"Get\""))),
+                  "cart.v1.Cart Get");
+    ASSERT_STR_EQ(go_kit_names(plain, KIT_FN("conn C", "grpc.NewClient(conn, \"cart.v1.Cart\", "
+                                                       "\"Get\", enc, dec, Reply{}).Endpoint()")),
+                  "cart.v1.Cart Get");
+    /* Constants of the file, one declared below; a comment is no argument. */
+    ASSERT_STR_EQ(
+        go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, // c\n cartService, getMethod"))),
+        "cart.v1.Cart Get");
+    ASSERT_STR_EQ(go_kit_names(kit, "var client = " KIT_NEW("conn, cartService, \"Get\"")),
+                  "cart.v1.Cart Get");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", "const cartService = \"cart.v2.Cart\"\n" KIT_NEW(
+                                                         "conn, cartService, \"Get\""))),
+                  "cart.v2.Cart Get");
+    /* Names this file does not declare. */
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, otherService, \"Get\""))),
+                  "? Get");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, names.Cart, \"Get\""))),
+                  "? Get");
+    /* A variable, a parameter, a local that hides the constant, an expression. */
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, changing, \"Get\""))), "");
+    ASSERT_STR_EQ(
+        go_kit_names(kit, KIT_FN("conn C, method string", KIT_NEW("conn, cartService, method"))),
+        "");
+    ASSERT_STR_EQ(
+        go_kit_names(kit, KIT_FN("cartService string", KIT_NEW("conn, cartService, \"Get\""))), "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", "cartService := pick()\n" KIT_NEW(
+                                                         "conn, cartService, \"Get\""))),
+                  "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", "for _, m := range methods {\n" KIT_NEW(
+                                                         "conn, cartService, m") "\n}")),
+                  "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("cfg C", KIT_NEW("conn, cfg.Service, \"Get\""))), "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, \"cart.\" + v, \"Get\""))), "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", "{\nconst cartService = \"cart.v2.Cart\"\n"
+                                                     "use(cartService)\n}\n" KIT_NEW(
+                                                         "conn, cartService, \"Get\""))),
+                  "");
+    /* NewClient of another package, or of a value that hides the import. */
+    ASSERT_STR_EQ(go_kit_names(http, KIT_FN("conn C", KIT_NEW("conn, \"cart.v1.Cart\", \"Get\""))),
+                  "");
+    ASSERT_STR_EQ(
+        go_kit_names(kit, KIT_FN("grpctransport F", KIT_NEW("conn, \"cart.v1.Cart\", \"Get\""))),
+        "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", "other.NewClient(conn, \"cart.v1.Cart\", "
+                                                     "\"Get\", enc, dec, Reply{})")),
+                  "");
+#undef KIT_FN
+#undef KIT_NEW
+    PASS();
+}
+
+/* A Go constant that is spelled like a proto service carries the name. */
+TEST(go_constant_carries_its_grpc_service_issue3537) {
+    CBMFileResult *r = extract("package names\n\nconst (\n\tCart = \"cart.v1.Cart\"\n"
+                               "\tHost = \"cart.example.com\"\n\tPath = \"/cart.v1.Cart/Get\"\n"
+                               "\tDots = \"cart..Cart\"\n)\n\nvar Changing = \"cart.v1.Cart\"\n",
+                               CBM_LANG_GO, "t", "names/names.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "Cart"), "cart.v1.Cart");
+    ASSERT_STR_EQ(grpc_service_of(r, "Host"), "");
+    ASSERT_STR_EQ(grpc_service_of(r, "Path"), "");
+    ASSERT_STR_EQ(grpc_service_of(r, "Dots"), "");
+    ASSERT_STR_EQ(grpc_service_of(r, "Changing"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* The service a generated Go client calls is spelled in its file: in the
  * *_FullMethodName constants, or in Invoke's argument in older output. */
 TEST(grpc_go_client_carries_its_service_issue953) {
@@ -23764,6 +23865,8 @@ TEST(grpc_go_client_carries_its_service_issue953) {
 SUITE(extraction) {
     RUN_TEST(grpc_proto_service_carries_its_package_issue953);
     RUN_TEST(grpc_go_client_carries_its_service_issue953);
+    RUN_TEST(go_kit_grpc_client_names_issue3537);
+    RUN_TEST(go_constant_carries_its_grpc_service_issue3537);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif

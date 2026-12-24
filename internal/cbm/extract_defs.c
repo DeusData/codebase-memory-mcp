@@ -14428,6 +14428,33 @@ static const char *go_value_type_text(CBMArena *a, TSNode spec, const char *sour
     return text && pointer ? cbm_arena_sprintf(a, "*%s", text) : text;
 }
 
+/* The string a Go constant `spec` holds when it is spelled like the full name of
+ * a proto service: dotted, the last part capitalized ("shop.v1.Cart"). Any other
+ * constant stays as it was: most hold no such name. */
+static const char *go_constant_grpc_service(CBMArena *a, TSNode spec, const char *source) {
+    TSNode value = ts_node_child_by_field_name(spec, TS_FIELD("value"));
+    if (strcmp(ts_node_type(spec), "const_spec") != 0 || ts_node_is_null(value) ||
+        ts_node_named_child_count(value) != 1) {
+        return NULL;
+    }
+    value = ts_node_named_child(value, 0);
+    const char *text = strcmp(ts_node_type(value), "interpreted_string_literal") == 0
+                           ? cbm_node_text(a, value, source)
+                           : NULL;
+    const char *last = text ? strrchr(text, '.') : NULL;
+    if (!last || last == text + 1 || !isupper((unsigned char)last[1])) {
+        return NULL;
+    }
+    size_t len = strlen(text);
+    for (size_t i = 1; i + 1 < len; i++) {
+        bool dot = text[i] == '.';
+        if (!isalnum((unsigned char)text[i]) && text[i] != '_' && (!dot || text[i + 1] == '.')) {
+            return NULL;
+        }
+    }
+    return cbm_arena_strndup(a, text + 1, len - PAIR_LEN);
+}
+
 /* Go var/const specs. A single `var x = 1` / any `const (...)` group holds its
  * specs as direct children, but a parenthesized `var ( a = 1; b = 2 )` nests
  * them under a `var_spec_list` (tree-sitter-go has no const_spec_list).
@@ -14456,6 +14483,13 @@ static void extract_go_spec(CBMExtractCtx *ctx, TSNode spec, CBMArena *a, const 
                                  : NULL;
     if (facts) {
         facts->value_type = vtype;
+    }
+    const char *service = ctx->result->defs.count == before + 1
+                              ? go_constant_grpc_service(a, spec, ctx->source)
+                              : NULL;
+    if (service) {
+        CBMDefinition *def = &ctx->result->defs.items[before];
+        def->extra_props = cbm_props_with_pair(a, def->extra_props, CBM_PROP_GRPC_SERVICE, service);
     }
 }
 
