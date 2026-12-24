@@ -26,6 +26,7 @@ enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 7 };
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/pass_ensemble_routing.h"
 #include "pipeline/site_bind.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/worker_pool.h"
 #include "graph_buffer/graph_buffer.h"
 #include "git/git_context.h"
@@ -2988,6 +2989,7 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * are done with it. */
     cbm_pipeline_site_scope_free(ctx->site_scope);
     ctx->site_scope = NULL;
+    cbm_rust_scope_end(ctx);
     /* Consume infra bindings (YAML/HCL topic/queue/scheduler → endpoint) so
      * INFRA_MAPS edges also form on the sequential path, not just the parallel
      * one. process_one_infra_binding self-creates the topic Route node when no
@@ -3083,12 +3085,14 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     cbm_mem_collect();
     cbm_log_info("mem.collect", "phase", "post_extract", "rss_mb",
                  itoa_buf((int)(cbm_mem_rss() / (1024 * 1024))));
+    cbm_rust_scope_begin(ctx, files, file_count, cache);
     cbm_clock_gettime(CLOCK_MONOTONIC, t);
     rc = cbm_build_registry_from_cache(ctx, files, file_count, cache);
     cbm_log_info("pass.timing", "pass", "registry_build", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
     pipeline_phase_mark("registry_build");
     if (rc != 0 || check_cancel(p)) {
+        cbm_rust_scope_end(ctx);
         for (int i = 0; i < file_count; i++) {
             if (cache[i]) {
                 cbm_free_result(cache[i]);
@@ -3184,6 +3188,7 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         }
     }
     CBM_PROF_END_N("lsp_cross_prepare", "2_surface_rows", t_surfaces, file_count);
+    cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, def_count);
     /* Build inverted index: module_qn → defs. The fused resolve_worker
      * uses this to filter the global all_defs[] down to just the defs
      * each file actually needs (own_module + imported modules) — the
@@ -3242,6 +3247,7 @@ cross_lsp_cleanup:
      * resolve, and the scope is built before that jump. */
     cbm_pipeline_site_scope_free(ctx->site_scope);
     ctx->site_scope = NULL;
+    cbm_rust_scope_end(ctx);
     if (rc == CBM_PIPELINE_ABORT_OVER_BUDGET) {
         cbm_log_error("mem.budget.exceeded", "phase", "lsp_cross_prepare", "action", "fail_whole");
     }

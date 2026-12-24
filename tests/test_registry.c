@@ -5584,6 +5584,31 @@ TEST(cpp_bare_method_call_clean_facts_only_issue3475) {
     PASS();
 }
 
+/* A relabel is seen by every lookup, and only a symbol with the old label
+ * changes; a second registration of the QN changes nothing (#3474). */
+TEST(registry_relabel_changes_one_symbol) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "g", "p.ns.ns.g", "Method", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "h", "p.ns.ns.h", "Variable", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "g", "p.ns.ns.g", "Function", CBM_LANG_CPP, false);
+    ASSERT_STR_EQ(cbm_registry_label_of(r, "p.ns.ns.g"), "Method");
+    cbm_registry_relabel(r, "p.ns.ns.g", "Method", "Function");
+    cbm_registry_relabel(r, "p.ns.ns.h", "Method", "Function");
+    cbm_registry_relabel(r, "p.absent", "Method", "Function");
+    ASSERT_STR_EQ(cbm_registry_label_of(r, "p.ns.ns.g"), "Function");
+    ASSERT_STR_EQ(cbm_registry_label_of(r, "p.ns.ns.h"), "Variable");
+    ASSERT_NULL(cbm_registry_label_of(r, "p.absent"));
+    ASSERT_EQ(cbm_registry_size(r), 2);
+    const char **qns = NULL;
+    int count = 0;
+    cbm_registry_find_by_name(r, "g", &qns, &count);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(qns[0], "p.ns.ns.g");
+    cbm_registry_free(r);
+    PASS();
+}
+
 SUITE(registry) {
     RUN_TEST(python_symbol_scope_len_preserves_file_identity);
     RUN_TEST(registry_python_package_scope_is_explicit);
@@ -5772,4 +5797,5 @@ SUITE(registry) {
     RUN_TEST(fqn_symbol_prefix_len_matches_fqn_compute);
     RUN_TEST(cpp_bare_method_call_policy_issue3475);
     RUN_TEST(cpp_bare_method_call_clean_facts_only_issue3475);
+    RUN_TEST(registry_relabel_changes_one_symbol);
 }

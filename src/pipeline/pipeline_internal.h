@@ -566,6 +566,12 @@ typedef struct {
     char *namespace_name; /* heap, raw (un-normalized) clause */
 } cbm_file_namespace_t;
 
+/* One IMPORTS edge between two files, as repository paths. */
+typedef struct {
+    const char *from;
+    const char *to;
+} cbm_cpp_include_t;
+
 /* Scala top-level index (pass_pkgmap.c); see cbm_pipeline_import_maps_build. */
 typedef struct cbm_scala_index cbm_scala_index_t;
 
@@ -669,6 +675,15 @@ typedef struct {
     const cbm_file_namespace_t *stored_namespaces;
     int stored_namespace_count;
 
+    /* The previous generation's surface rows and C++ include edges, for the
+     * files a closure repair does not re-extract: its graph holds the IMPORTS
+     * of the others only (cbm_pipeline_label_cpp_namespace_functions). NULL/0
+     * on every other route. Borrowed. */
+    const cbm_lsp_surface_row_t *stored_surfaces;
+    int stored_surface_count;
+    const cbm_cpp_include_t *stored_includes;
+    int stored_include_count;
+
     /* Stem collisions of the discovered files: which Module definitions take
      * `qn#ext`. Borrowed for the extraction phase; NULL elsewhere. */
     const cbm_stem_marks_t *stem_marks;
@@ -746,6 +761,12 @@ typedef struct {
      * on one thread, read only by the resolvers, freed by the route that
      * built it. NULL: no file of a row language (every site NO_ANSWER). */
     struct cbm_site_scope *site_scope;
+
+    /* What the project's Rust `use` items make of a function path
+     * (rust_scope.h): built before the first import is resolved, read only
+     * from then on, freed by the route that runs the resolvers. NULL: no Rust
+     * file in the run. */
+    struct cbm_rust_scope *rust_scope;
 } cbm_pipeline_ctx_t;
 
 /* The local names of a Rust file's imports whose written path starts in the
@@ -1657,6 +1678,25 @@ int cbm_pipeline_route_data_flows_scoped(cbm_gbuf_t *gb, const cbm_file_info_t *
 
 /* ── Pass function prototypes ────────────────────────────────────── */
 
+/* C++: `void ns::g() {}` in a file that does not open `ns` looks like a method
+ * of a class `ns` to the extractor, which sees one file. But a translation unit
+ * can define `ns::g` only after it has seen `namespace ns`, and has no class of
+ * the same path: turn each such Method into a Function when a file its own file
+ * includes, directly or through others (the graph's IMPORTS edges), opens the
+ * namespace. A method of a class stays one, and so does a definition marked
+ * CBM_PROP_PARSE_UNCERTAIN, whose name may be a misparse (#3474). Call once the
+ * IMPORTS edges are made and before any call is resolved. `cache[i]` is
+ * files[i]'s result, NULL when ctx->spill has parked it. */
+void cbm_pipeline_label_cpp_namespace_functions(cbm_pipeline_ctx_t *ctx,
+                                                const cbm_file_info_t *files, int file_count,
+                                                CBMFileResult **cache);
+
+/* The path between a C++ file's symbol scope and the name in the definition's
+ * QN `<scope>.<path>.<name>` ("a.b" for `a::b::g`) into `out`; false when there
+ * is none or it does not fit. */
+bool cbm_pipeline_cpp_owner_path(const char *scope, const char *qn, const char *name, char *out,
+                                 size_t cap);
+
 int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                   int file_count);
 
@@ -2427,6 +2467,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      longer bound to a project definition by its name alone
  *      (cbm_pipeline_go_name_guess_foreign). An index built before keeps such
  *      CALLS edges for its unchanged files, so it rebuilds once on upgrade.
+ *  48: Rust: an import, a call or a function value whose path goes through a
+ *      `pub use` item reaches the function that item re-exports, under its
+ *      own name or another (rust_scope.h, pass_pkgmap.c, rust_lsp.c). A path
+ *      that an import of another module closes (private, a cycle, another
+ *      crate's item) takes no function by name instead. A pattern binds after
+ *      what it is matched against (`let x = x();`, the value of an `if let`,
+ *      a `for` iterator; a match arm binds with the matched value's type), and
+ *      a path through a type (`Type::new`) is left to the per-file pass. An
+ *      index built before holds the old targets for its unchanged files, so it
+ *      rebuilds once on upgrade.
  *  49: The Route of a gRPC call whose client type a language engine knows is
  *      named after that type, not after the variable (emit_grpc_edge). An index
  *      built before keeps the old keys for its unchanged files.
@@ -2450,8 +2500,44 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      a gRPC client's constructor keeps its CALLS edge in a larger one
  *      (pass_parallel.c). An index built before lacks these edges for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  55: C++: a function defined as `ns::f()` in a file that does not open
+ *      `ns` is a Function, not a Method, when a file it includes, directly or
+ *      through other files, opens the namespace (pass_definitions.c); each
+ *      file's surface row stores the namespaces it opens (lsp_surface.c). An
+ *      index built before holds the old labels and no namespaces for its
+ *      unchanged files, so it rebuilds once on upgrade.
+ *  56: C++: an export macro may end in one underscore (`GTEST_API_`), and a
+ *      definition whose namespace the first parse lost around an export-macro
+ *      class gets it back (`testing.internal.X`, not `testing.X`), with no
+ *      Function left beside the class (preprocessor.cpp, cbm.c). An index
+ *      built before holds the old names for its unchanged files, so it
+ *      rebuilds once on upgrade.
+ *  57: TypeScript and TSX: both parsers are regenerated from the shared
+ *      grammar source with three rules: a tagged template with type
+ *      arguments (db<Row[]>`...`) is a call of its tag; a call whose type
+ *      argument is `typeof import(...)` stays a call
+ *      (f<typeof import('./x')>()); an import type is a primary type, so
+ *      an array of one (import('./x').T[]) parses in a type argument
+ *      (typescript/parser.c, tsx/parser.c). An index built before holds
+ *      these files as partial parses that miss the call at the error, so
+ *      it rebuilds once on upgrade.
+ *  58: JSON, Rust and C++: json is upstream's newer parser, where an
+ *      exponent may carry a plus sign (3.4e+38); rust accepts an attribute
+ *      before any tuple element ((a, #[cfg(x)] b)); cpp accepts the explicit
+ *      instantiation of a class template (template struct Bar<&f>;)
+ *      (json/parser.c, rust/parser.c, cpp/parser.c). An index built before
+ *      holds these files as partial parses that miss what the error took,
+ *      so it rebuilds once on upgrade.
+ *  59: CSS and PowerShell: css accepts a named container query
+ *      (@container sidebar (max-width: 760px)) and Tailwind's
+ *      @custom-variant dark (&:is(.dark *)); (css/parser.c, css/scanner.c);
+ *      powershell is upstream's v0.26.6 (bare -- and - native arguments,
+ *      --opt=value, comma lists) plus -cin, -cnotin, -iin and -inotin
+ *      (powershell/parser.c, powershell/scanner.c). An index built before
+ *      holds these files as partial parses that miss what the error took,
+ *      so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 54 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 59 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2586,6 +2672,10 @@ int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *re
  * on failure. cbm_envjoin_base_free releases it. */
 int cbm_delta_envjoin_base(cbm_store_t *store, const char *project, cbm_envjoin_base_t *out);
 void cbm_envjoin_base_free(cbm_envjoin_base_t *b);
+/* The store's IMPORTS edges between files that leave a C, C++ or CUDA file,
+ * into arena `a`; 0, or -1 on failure. */
+int cbm_delta_cpp_includes(cbm_store_t *store, const char *project, CBMArena *a,
+                           const cbm_cpp_include_t **out, int *out_count);
 /* 1 when a stored image copies one of `paths` (a deletion then changes
  * which context the Dockerfile's sources resolve in), 0 when none, -1 on
  * failure. */

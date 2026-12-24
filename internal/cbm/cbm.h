@@ -1399,6 +1399,22 @@ typedef struct {
     bool failed;
 } CBMDocLinkArray;
 
+/* C++: a definition that got back a namespace the raw parse lost (#3335).
+ * `cached_tree` still lacks it, so the cross-file C-LSP, which walks that tree,
+ * reads the scope of lines [start_line, end_line] here. */
+typedef struct {
+    const char *from; /* the QN the raw tree gives it */
+    const char *to;   /* its QN in `defs` */
+    uint32_t start_line;
+    uint32_t end_line;
+} CBMScopeMove;
+
+/* Ordered by line; no two entries overlap. */
+typedef struct {
+    CBMScopeMove *items;
+    int count;
+} CBMScopeMoveArray;
+
 // Full extraction result for one file.
 typedef struct CBMFileResult {
     CBMArena arena; // owns local memory; composites may also retain child arenas below
@@ -1438,6 +1454,12 @@ typedef struct CBMFileResult {
      * The file's graph depends on their bytes as well as its own, so an
      * incremental refresh re-extracts the file when one of them changes. */
     const char **included_files;
+    /* C++, CUDA: the dotted paths of the namespaces the file opens, separated
+     * by spaces (`namespace a::b {}` opens `a` and `a.b`); NULL if none. A file
+     * that defines `ns::f` need not open `ns` itself: the pipeline reads the
+     * paths of the files it includes to tell such a function from a method
+     * (#3474). */
+    const char *cpp_namespaces;
 
     bool has_error;
     const char *error_msg;
@@ -1547,6 +1569,8 @@ typedef struct CBMFileResult {
     /* Scope facts: definitions and includes in source order (extract_scope.c);
      * empty outside the languages with a scope row. */
     CBMScopeEventArray scope;
+
+    CBMScopeMoveArray scope_moves;
 } CBMFileResult;
 
 // --- Enclosing function cache ---

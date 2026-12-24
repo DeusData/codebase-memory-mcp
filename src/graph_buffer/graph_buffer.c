@@ -2460,6 +2460,27 @@ void cbm_gbuf_foreach_node(const cbm_gbuf_t *gb, cbm_gbuf_node_visitor_fn fn, vo
     }
 }
 
+void cbm_gbuf_relabel_nodes(cbm_gbuf_t *gb, const char *from, const char *to,
+                            cbm_gbuf_node_match_fn match, void *userdata) {
+    node_ptr_array_t *old = gb && from && to ? cbm_ht_get(gb->nodes_by_label, from) : NULL;
+    if (!old || !match || strcmp(from, to) == 0) {
+        return;
+    }
+    node_ptr_array_t *arr = get_or_create_node_array(gb->nodes_by_label, to);
+    const char *label = gb_intern(gb, to);
+    int kept = 0;
+    for (int i = 0; i < old->count; i++) {
+        const cbm_gbuf_node_t *node = old->items[i];
+        if (match(node, userdata)) {
+            ((cbm_gbuf_node_t *)node)->label = (char *)label;
+            node_array_push(arr, node);
+        } else {
+            old->items[kept++] = node;
+        }
+    }
+    old->count = kept;
+}
+
 void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, void *userdata) {
     if (!gb || !fn) {
         return;

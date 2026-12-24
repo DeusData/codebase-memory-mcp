@@ -1,0 +1,226 @@
+================================================================================
+An import type array as a generic call's type argument keeps the call (#2576)
+================================================================================
+
+const orders = request<import('./types').Order[]>('/orders');
+
+--------------------------------------------------------------------------------
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier)
+      value: (call_expression
+        function: (identifier)
+        type_arguments: (type_arguments
+          (array_type
+            (member_expression
+              object: (call_expression
+                function: (import)
+                arguments: (arguments
+                  (string
+                    (string_fragment))))
+              property: (property_identifier))))
+        arguments: (arguments
+          (string
+            (string_fragment)))))))
+
+================================================================================
+An import type array in a type annotation (#2576)
+================================================================================
+
+let a: import('./types').Order[];
+
+--------------------------------------------------------------------------------
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier)
+      type: (type_annotation
+        (array_type
+          (member_expression
+            object: (call_expression
+              function: (import)
+              arguments: (arguments
+                (string
+                  (string_fragment))))
+            property: (property_identifier)))))))
+
+================================================================================
+keyof an import type (#2576)
+================================================================================
+
+let b: keyof import('./types').Order;
+
+--------------------------------------------------------------------------------
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier)
+      type: (type_annotation
+        (index_type_query
+          (member_expression
+            object: (call_expression
+              function: (import)
+              arguments: (arguments
+                (string
+                  (string_fragment))))
+            property: (property_identifier)))))))
+
+================================================================================
+A union of import types (#2576)
+================================================================================
+
+let c: import('./a').A | import('./b').B;
+
+--------------------------------------------------------------------------------
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier)
+      type: (type_annotation
+        (union_type
+          (member_expression
+            object: (call_expression
+              function: (import)
+              arguments: (arguments
+                (string
+                  (string_fragment))))
+            property: (property_identifier))
+          (member_expression
+            object: (call_expression
+              function: (import)
+              arguments: (arguments
+                (string
+                  (string_fragment))))
+            property: (property_identifier)))))))
+
+================================================================================
+An import type array with more properties (#2594)
+================================================================================
+
+let d: import('./types').ns.Order[];
+
+--------------------------------------------------------------------------------
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier)
+      type: (type_annotation
+        (array_type
+          (member_expression
+            object: (member_expression
+              object: (call_expression
+                function: (import)
+                arguments: (arguments
+                  (string
+                    (string_fragment))))
+              property: (property_identifier))
+            property: (property_identifier)))))))
+
+================================================================================
+An import type array with a Unicode identifier in a generic call (#2594)
+================================================================================
+
+const e = request<import('./tipos').Pedido_ñ[]>('/pedidos');
+
+--------------------------------------------------------------------------------
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier)
+      value: (call_expression
+        function: (identifier)
+        type_arguments: (type_arguments
+          (array_type
+            (member_expression
+              object: (call_expression
+                function: (import)
+                arguments: (arguments
+                  (string
+                    (string_fragment))))
+              property: (property_identifier))))
+        arguments: (arguments
+          (string
+            (string_fragment)))))))
+
+================================================================================
+An import type array with spaces between its tokens in a generic call (#2594)
+================================================================================
+
+const f = request< import ( './types' ) . Order [ ] >('/o');
+
+--------------------------------------------------------------------------------
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier)
+      value: (call_expression
+        function: (identifier)
+        type_arguments: (type_arguments
+          (array_type
+            (member_expression
+              object: (call_expression
+                function: (import)
+                arguments: (arguments
+                  (string
+                    (string_fragment))))
+              property: (property_identifier))))
+        arguments: (arguments
+          (string
+            (string_fragment)))))))
+
+================================================================================
+An import type array with a comment inside import() in a generic call (#2594)
+================================================================================
+
+const g = request<import(/* c */ './types').Order[]>('/o');
+
+--------------------------------------------------------------------------------
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier)
+      value: (call_expression
+        function: (identifier)
+        type_arguments: (type_arguments
+          (array_type
+            (member_expression
+              object: (call_expression
+                function: (import)
+                arguments: (arguments
+                  (comment)
+                  (string
+                    (string_fragment))))
+              property: (property_identifier))))
+        arguments: (arguments
+          (string
+            (string_fragment)))))))
+
+================================================================================
+Control: a plain import type annotation keeps its shape
+================================================================================
+
+let h: import('./types').Order;
+
+--------------------------------------------------------------------------------
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier)
+      type: (type_annotation
+        (member_expression
+          object: (call_expression
+            function: (import)
+            arguments: (arguments
+              (string
+                (string_fragment))))
+          property: (property_identifier))))))
