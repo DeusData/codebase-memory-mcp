@@ -2418,6 +2418,225 @@ TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953) {
     PASS();
 }
 
+/* ── Go calls into another repository ─────────────────────────────── */
+
+#define GO_CLIENT_MOD {"client/go.mod", "module example.com/shop/cart-client\n\ngo 1.23\n"}
+#define GO_CLIENT_PKG                                                                \
+    {"client/cartclient/client.go", "package cartclient\n\ntype Client struct{}\n\n" \
+                                    "func New() *Client { return &Client{} }\n\n"    \
+                                    "func (c *Client) GetCart(id string) {}\n"}
+#define GO_ORDERS_MOD {"orders/go.mod", "module example.com/shop/orders\n\ngo 1.23\n"}
+
+/* CROSS_CALLS edges in repo `at` that name function `to` on the other side. */
+static int go_calls(const go_link_case_t *c, int at, const char *to) {
+    return cross_repo_count_props_equal(&c->cache, c->project[at], "CROSS_CALLS",
+                                        "$.target_function", to);
+}
+
+/* The client sits in a struct field: the call is linked to its method, also
+ * from a file that does not import the client, and where a local type and method
+ * of the same names draw a guessed CALLS edge. Each side names the other's end
+ * of the call. */
+TEST(cross_repo_go_call_through_client_field_links_method) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/internal/checkout.go",
+         "package internal\n\nimport cc \"example.com/shop/cart-client/cartclient\"\n\n"
+         "type Checkout struct {\n\tcarts *cc.Client\n}\n\n"
+         "func NewCheckout() *Checkout { return &Checkout{carts: cc.New()} }\n"},
+        {"orders/internal/total.go",
+         "package internal\n\nfunc (c *Checkout) Total(id string) { c.carts.GetCart(id) }\n"},
+        {"orders/internal/local.go",
+         "package internal\n\ntype Client struct{}\n\nfunc (c *Client) GetCart(id string) {}\n"},
+        GO_CLIENT_MOD,
+        GO_CLIENT_PKG,
+        {"client/other/other.go",
+         "package other\n\ntype Client struct{}\n\nfunc (c *Client) GetCart(id string) {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int edges = c.result.call_edges;
+    int to_method = go_calls(&c, 0, "GetCart");
+    int to_new = go_calls(&c, 0, "New");
+    int in_package = cross_repo_count_props_equal(&c.cache, c.project[0], "CROSS_CALLS",
+                                                  "$.target_file", "cartclient/client.go");
+    int from_total = go_calls(&c, 1, "Total");
+    int from_new = go_calls(&c, 1, "NewCheckout");
+    /* Again from the client's side: nothing lost, nothing doubled. */
+    const char *orders = c.project[0];
+    cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[1], &orders, 1);
+    int again_edges = again.call_edges;
+    cbm_cross_repo_result_free(&again);
+    int all_forward = cross_repo_count_edges(&c.cache, c.project[0], "CROSS_CALLS");
+    int all_reverse = cross_repo_count_edges(&c.cache, c.project[1], "CROSS_CALLS");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(edges, 2);
+    ASSERT_EQ(to_method, 1);
+    ASSERT_EQ(to_new, 1);
+    ASSERT_EQ(in_package, 2);
+    ASSERT_EQ(from_total, 1);
+    ASSERT_EQ(from_new, 1);
+    ASSERT_EQ(again_edges, 2);
+    ASSERT_EQ(all_forward, 2);
+    ASSERT_EQ(all_reverse, 2);
+    PASS();
+}
+
+/* An import without a name is called by the package's own name, whatever its
+ * directory is called. */
+TEST(cross_repo_go_call_reads_the_package_name) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/a.go", "package orders\n\nimport \"example.com/shop/cart-client/client/v1\"\n\n"
+                        "type A struct {\n\tcarts *cartclient.Client\n}\n\n"
+                        "func (a *A) Total(id string) { a.carts.GetCart(id) }\n"},
+        GO_CLIENT_MOD,
+        {"client/client/v1/client.go",
+         "package cartclient\n\ntype Client struct{}\n\nfunc (c *Client) GetCart(id string) {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int to_method = go_calls(&c, 0, "GetCart");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(to_method, 1);
+    PASS();
+}
+
+/* The method's name alone links nothing: a client of another module, a method
+ * the client does not have, a local type, a receiver of unknown type, and a
+ * package that only shares its last directory with the imported one. */
+TEST(cross_repo_go_call_needs_the_receivers_type) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/use/use.go",
+         "package use\n\nimport \"example.com/shop/cart-client/cartclient\"\n\n"
+         "type S struct {\n\tcarts *cartclient.Client\n}\n\n"
+         "func (s *S) Missing(id string) { s.carts.DropCart(id) }\n"},
+        {"orders/foreign/foreign.go",
+         "package foreign\n\nimport \"example.com/elsewhere/cartclient\"\n\n"
+         "type S struct {\n\tcarts *cartclient.Client\n}\n\n"
+         "func (s *S) Foreign(id string) { s.carts.GetCart(id) }\n"},
+        {"orders/local/local.go",
+         "package local\n\ntype Client struct{}\n\nfunc (c *Client) GetCart(id string) {}\n\n"
+         "type S struct {\n\tcarts *Client\n}\n\n"
+         "func (s *S) Local(id string) { s.carts.GetCart(id) }\n\n"
+         "func Unknown(id string) { pick().GetCart(id) }\n"},
+        GO_CLIENT_MOD,
+        GO_CLIENT_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int imports = c.result.import_edges;
+    int calls = c.result.call_edges;
+    int forward = cross_repo_count_edges(&c.cache, c.project[0], "CROSS_CALLS");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(imports, 1); /* use/use.go: the repositories are linked */
+    ASSERT_EQ(calls, 0);
+    ASSERT_EQ(forward, 0);
+    PASS();
+}
+
+/* Two files of one package call two imports by the same name. The field is
+ * declared in one of them, the stored type does not say in which: no link. */
+TEST(cross_repo_go_call_with_two_imports_of_one_name_is_ambiguous) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/a.go",
+         "package orders\n\nimport cc \"example.com/shop/cart-client/cartclient\"\n\n"
+         "type A struct {\n\tcarts *cc.Client\n}\n"},
+        {"orders/b.go", "package orders\n\nimport cc \"example.com/elsewhere/client\"\n\n"
+                        "type B struct {\n\tcarts *cc.Client\n}\n"},
+        {"orders/c.go", "package orders\n\nfunc (b *B) Total(id string) { b.carts.GetCart(id) }\n"},
+        GO_CLIENT_MOD,
+        GO_CLIENT_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int calls = c.result.call_edges;
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(calls, 0);
+    PASS();
+}
+
+/* No link to a module two projects declare, and none is left behind when the
+ * second one appears after the first run. */
+TEST(cross_repo_go_call_into_ambiguous_module_is_unlinked) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/a.go", "package orders\n\nimport \"example.com/shop/cart-client/cartclient\"\n\n"
+                        "func Total(c *cartclient.Client) { c.GetCart(\"1\") }\n"},
+        GO_CLIENT_MOD,
+        GO_CLIENT_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int first = c.result.call_edges;
+    char copy[256] = "";
+    bool copied = th_write_file(TH_PATH(c.dir, "copy/go.mod"),
+                                "module example.com/shop/cart-client\n\ngo 1.23\n") == 0 &&
+                  cross_repo_index(TH_PATH(c.dir, "copy"), copy, sizeof(copy));
+    const char *client = c.project[1];
+    cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[0], &client, 1);
+    int second = again.call_edges;
+    int ambiguous = again.ambiguous_count;
+    cbm_cross_repo_result_free(&again);
+    int left = cross_repo_count_edges(&c.cache, c.project[0], "CROSS_CALLS");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_TRUE(copied);
+    ASSERT_EQ(first, 1);
+    ASSERT_EQ(second, 0);
+    ASSERT_EQ(ambiguous, 1);
+    ASSERT_EQ(left, 0);
+    PASS();
+}
+
+/* A file the go command leaves out calls nothing, as it imports nothing. */
+TEST(cross_repo_go_call_from_left_out_file_is_unlinked) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+#define GO_NEW_CALL \
+    "import \"example.com/shop/cart-client/cartclient\"\n\nfunc main() { cartclient.New() }\n"
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/main.go", "package main\n\n" GO_NEW_CALL},
+        {"orders/testdata/t.go", "package main\n\n" GO_NEW_CALL},
+        {"orders/tools/gen.go", "//go:build ignore\n\npackage main\n\n" GO_NEW_CALL},
+        GO_CLIENT_MOD,
+        GO_CLIENT_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int edges = c.result.call_edges;
+    int from_main = cross_repo_count_props_equal(&c.cache, c.project[1], "CROSS_CALLS",
+                                                 "$.target_file", "main.go");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(edges, 1);
+    ASSERT_EQ(from_main, 1);
+    PASS();
+}
+
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
     RUN_TEST(cross_repo_grpc_client_matches_proto_service_issue953);
@@ -2438,6 +2657,12 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_go_mutual_imports_issue969);
     RUN_TEST(cross_repo_go_file_without_node_is_skipped_issue969);
     RUN_TEST(cross_repo_go_reports_unreadable_project_list_issue969);
+    RUN_TEST(cross_repo_go_call_through_client_field_links_method);
+    RUN_TEST(cross_repo_go_call_reads_the_package_name);
+    RUN_TEST(cross_repo_go_call_needs_the_receivers_type);
+    RUN_TEST(cross_repo_go_call_with_two_imports_of_one_name_is_ambiguous);
+    RUN_TEST(cross_repo_go_call_into_ambiguous_module_is_unlinked);
+    RUN_TEST(cross_repo_go_call_from_left_out_file_is_unlinked);
     RUN_TEST(cross_repo_grpc_package_picks_the_service_issue953);
     RUN_TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);

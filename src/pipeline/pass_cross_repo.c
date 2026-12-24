@@ -5,7 +5,8 @@
  * For each HTTP_CALLS/ASYNC_CALLS edge in the source project, looks up the
  * target Route QN in other project DBs. For each Channel node with EMITS
  * edges, looks for matching LISTENS_ON in other projects (and vice versa).
- * For each Go import, looks for the one project that declares its module.
+ * For each Go import, looks for the one project that declares its module, and for
+ * a call into that import, for the method it names there.
  *
  * Edges are written bidirectionally: both source and target project DBs
  * get a CROSS_* edge so the link is visible from either side.
@@ -14,6 +15,8 @@
 #include "pipeline/doc_links.h" // cbm_doclinks_scope_from_surface_json
 #include "pipeline/go_modules.h"
 #include "pipeline/pipeline_internal.h" // cbm_route_canon_path
+#include "helpers.h"                    // cbm_fqn_module_source_lang
+#include "foundation/arena.h"
 #include "foundation/constants.h"
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
@@ -269,12 +272,13 @@ static char *build_cross_props(const char *target_project, const char *target_fu
 /* Delete the stand-ins no edge reaches any more. */
 static bool delete_unused_stand_ins(cbm_store_t *store, const char *project) {
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(cbm_store_get_db(store),
-                           "DELETE FROM nodes WHERE project = ?1 AND label = 'Package' "
-                           "AND properties = '" CR_STAND_IN_PROPS "' "
-                           "AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.source_id = nodes.id) "
-                           "AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.target_id = nodes.id)",
-                           CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(
+            cbm_store_get_db(store),
+            "DELETE FROM nodes WHERE project = ?1 AND label IN ('Package', 'External') "
+            "AND properties = '" CR_STAND_IN_PROPS "' "
+            "AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.source_id = nodes.id) "
+            "AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.target_id = nodes.id)",
+            CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
         return false;
     }
     bool ok = sqlite3_bind_text(s, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK &&
@@ -289,7 +293,7 @@ static cr_run_status_t delete_cross_edges(cbm_store_t *store, const char *projec
                                           cr_run_context_t *ctx) {
     static const char *const edge_types[] = {
         "CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS", "CROSS_CHANNEL", "CROSS_GRPC_CALLS",
-        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS",
+        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS", "CROSS_CALLS",
     };
     struct sqlite3 *db = cbm_store_get_db(store);
     if (!db) {
@@ -1484,7 +1488,7 @@ typedef struct {
     const char *next;
 } cr_go_records_t;
 
-/* The next record of `kind`: its last field, copied to out. */
+/* The next record of `kind`: its fields, still tab-separated, copied to out. */
 static bool cr_go_next(cr_go_records_t *it, char kind, char *out, size_t out_sz) {
     while (it->next && *it->next) {
         const char *line = it->next;
@@ -1493,18 +1497,24 @@ static bool cr_go_next(cr_go_records_t *it, char kind, char *out, size_t out_sz)
         if (len < CR_COL_3 || line[0] != kind || line[SKIP_ONE] != '\t') {
             continue;
         }
-        const char *field = line + len;
-        while (field[-SKIP_ONE] != '\t') {
-            field--;
-        }
-        size_t field_len = (size_t)(line + len - field);
-        if (field_len > 0 && field_len < out_sz) {
-            memcpy(out, field, field_len);
-            out[field_len] = '\0';
+        size_t fields_len = len - PAIR_LEN;
+        if (fields_len < out_sz) {
+            memcpy(out, line + PAIR_LEN, fields_len);
+            out[fields_len] = '\0';
             return true;
         }
     }
     return false;
+}
+
+/* Whether the file with this scope is marked `//go:build ignore`: it is in no
+ * package (record P: name, flags). */
+static bool cr_go_ignored(const char *scope) {
+    char record[CBM_SZ_1K];
+    const char *flags = cr_go_next(&(cr_go_records_t){scope}, 'P', record, sizeof(record))
+                            ? strchr(record, '\t')
+                            : NULL;
+    return flags && strchr(flags, 'i');
 }
 
 /* Add the modules `project` declares to `mods`. A store without surface rows
@@ -1671,14 +1681,16 @@ static bool cr_go_note_ambiguous(cbm_cross_repo_result_t *result, const cbm_go_m
     return row->package && row->projects[0] && (row->projects[1] || !other);
 }
 
-/* Properties of a CROSS_IMPORTS edge. `imports` is the import paths of the
- * file that reach the module; NULL on the exporting project's side. */
-static char *cr_go_props(const char *target_project, const char *target_file, const char *module,
-                         bool by_workspace, yyjson_mut_doc *doc, yyjson_mut_val *imports) {
+/* Properties of a CROSS_IMPORTS or CROSS_CALLS edge. `imports` is the import
+ * paths of the file that reach the module; NULL for a call and on the exporting
+ * project's side. */
+static char *cr_go_props(const char *target_project, const char *target_function,
+                         const char *target_file, const char *module, bool by_workspace,
+                         yyjson_mut_doc *doc, yyjson_mut_val *imports) {
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
     bool ok = root && yyjson_mut_obj_add_str(doc, root, "target_project", target_project) &&
-              yyjson_mut_obj_add_str(doc, root, "target_function", "") &&
+              yyjson_mut_obj_add_str(doc, root, "target_function", target_function) &&
               yyjson_mut_obj_add_str(doc, root, "target_file", target_file) &&
               yyjson_mut_obj_add_str(doc, root, "language", "go") &&
               yyjson_mut_obj_add_str(doc, root, "package", module) &&
@@ -1728,13 +1740,14 @@ static int cr_go_link(const cr_go_pair_t *pair, const cbm_go_module_t *from, con
     }
     const bool by_workspace =
         cbm_go_workspace_has(&src->importer, from) && cbm_go_workspace_has(&src->importer, module);
-    char *props = cr_go_props(tgt->project, gomod, module->path, by_workspace, doc, to->imports);
+    char *props =
+        cr_go_props(tgt->project, "", gomod, module->path, by_workspace, doc, to->imports);
     int64_t node = props ? cr_go_module_node(src->store, src->project, module->path, pair->run) : 0;
     bool ok = node > 0 && insert_cross_edge(src->store, src->project, file_id, node,
                                             "CROSS_IMPORTS", props, pair->run);
     cbm_free(CBM_MEM_CLASS_OTHER, props);
     if (ok && to->linked_from != from) { /* one edge for all files of a module */
-        props = cr_go_props(src->project, rel_path, module->path, by_workspace, doc, NULL);
+        props = cr_go_props(src->project, "", rel_path, module->path, by_workspace, doc, NULL);
         node = props ? cr_go_module_node(tgt->store, tgt->project, from->path, pair->run) : 0;
         ok = node > 0 && insert_cross_edge(tgt->store, tgt->project, node, gomod_id,
                                            "CROSS_IMPORTS", props, pair->run);
@@ -1777,17 +1790,16 @@ static bool cr_go_collect_import(const cr_go_pair_t *pair, const cbm_go_module_t
 static int cr_go_link_file(const cr_go_pair_t *pair, const char *rel_path, const char *scope) {
     const cbm_go_module_t *from =
         cbm_go_modules_owner(pair->declared, pair->src->project, rel_path);
-    char flags[CBM_SZ_32];
-    if (!from || (cr_go_next(&(cr_go_records_t){scope}, 'P', flags, sizeof(flags)) &&
-                  strchr(flags, 'i'))) { /* `//go:build ignore`: in no package */
+    if (!from || cr_go_ignored(scope)) {
         return 0;
     }
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     bool ok = doc != NULL;
-    char import[CBM_SZ_1K];
+    char record[CBM_SZ_1K]; /* the import's own name or "-", and its path */
     cr_go_records_t it = {scope};
-    while (ok && cr_go_next(&it, 'I', import, sizeof(import))) {
-        ok = cr_go_collect_import(pair, from, import, doc);
+    while (ok && cr_go_next(&it, 'I', record, sizeof(record))) {
+        const char *import = strchr(record, '\t');
+        ok = !import || cr_go_collect_import(pair, from, import + SKIP_ONE, doc);
     }
     int links = 0;
     for (int i = 0; i < pair->export_count; i++) {
@@ -1841,10 +1853,396 @@ static cr_match_result_t cr_go_link_files(const cr_go_pair_t *pair) {
     return cr_match_finish(pair->run, count, failed);
 }
 
-/* Go files of src that import a module tgt declares. */
-static cr_match_result_t match_go_imports(cr_go_side_t *src, const cr_go_side_t *tgt,
-                                          const cbm_go_modules_t *declared,
-                                          cbm_cross_repo_result_t *result, cr_run_context_t *ctx) {
+/* ── Phase F: Go calls into another repository's package ─────────── */
+
+/* A call is linked by what the index keeps of it: the callee the type resolver
+ * derived (pipeline.c unresolved_go_callee), written as one of
+ *
+ *   <import path>.<Type>.<Method>               the type was named in this file
+ *   <package QN>.<qualifier>.<Type>.<Method>    a field's type, spelled as in
+ *                                               the package declaring the field
+ *   <qualifier>.<Func>                          a function of an import
+ *
+ * The qualifier is read through the imports of the files that can have written
+ * it, the import through the module table of Phase E, and the method has to be
+ * declared in that package. The method's name alone never links anything. */
+
+/* One .go file of the importing project. */
+typedef struct {
+    const char *rel_path;
+    const char *package_qn;
+    const char *scope; /* its Go scope records, or NULL */
+} cr_go_file_t;
+
+typedef struct {
+    cr_go_file_t *items;
+    int count;
+    int cap;
+    CBMArena strings;
+} cr_go_files_t;
+
+static void cr_go_files_free(cr_go_files_t *files) {
+    cbm_free(CBM_MEM_CLASS_OTHER, files->items);
+    cbm_arena_destroy(&files->strings);
+}
+
+/* Load the built .go files of `project`, in path order: all of them, or with
+ * `dir` those directly in that directory. False on failure; free either way. */
+static bool cr_go_files_load(cbm_store_t *store, const char *project, const char *dir,
+                             cr_go_files_t *out) {
+    *out = (cr_go_files_t){0};
+    cbm_arena_init(&out->strings);
+    char prefix[CR_PATH_BUF] = "";
+    if (dir && dir[0] && snprintf(prefix, sizeof(prefix), "%s/", dir) >= (int)sizeof(prefix)) {
+        return true;
+    }
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(cbm_store_get_db(store),
+                           "SELECT rel_path, defs_json FROM lsp_surface WHERE project = ?1 "
+                           "AND rel_path >= ?2 AND substr(rel_path, 1, length(?2)) = ?2 "
+                           "AND rel_path LIKE '%.go' "
+                           "AND (?3 = 0 OR instr(substr(rel_path, length(?2) + 1), '/') = 0) "
+                           "ORDER BY rel_path",
+                           CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+        return false;
+    }
+    bool ok = sqlite3_bind_text(s, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_text(s, PAIR_LEN, prefix, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK &&
+              sqlite3_bind_int(s, CR_COL_3, dir != NULL) == SQLITE_OK;
+    int step_rc = SQLITE_DONE;
+    while (ok && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+        const char *rel = (const char *)sqlite3_column_text(s, 0);
+        if (!rel || !cbm_go_path_is_built(rel)) {
+            continue;
+        }
+        if (out->count == out->cap) {
+            int cap = out->cap ? out->cap * PAIR_LEN : CBM_SZ_64;
+            cr_go_file_t *grown =
+                cbm_realloc(CBM_MEM_CLASS_OTHER, out->items, (size_t)cap * sizeof(*grown));
+            if (!grown) {
+                ok = false;
+                break;
+            }
+            out->items = grown;
+            out->cap = cap;
+        }
+        char *scope = NULL;
+        ok = cbm_doclinks_scope_from_surface_json((const char *)sqlite3_column_text(s, SKIP_ONE),
+                                                  &scope) == 0;
+        if (scope && cr_go_ignored(scope)) {
+            cbm_free(CBM_MEM_CLASS_OTHER, scope);
+            continue;
+        }
+        cr_go_file_t *file = &out->items[out->count++];
+        *file = (cr_go_file_t){
+            .rel_path = cbm_arena_strdup(&out->strings, rel),
+            .package_qn = cbm_fqn_module_source_lang(&out->strings, project, rel, CBM_LANG_GO),
+            .scope = scope ? cbm_arena_strdup(&out->strings, scope) : NULL};
+        ok = ok && file->rel_path && file->package_qn && (file->scope || !scope);
+        cbm_free(CBM_MEM_CLASS_OTHER, scope);
+    }
+    return sqlite3_finalize(s) == SQLITE_OK && ok && step_rc == SQLITE_DONE;
+}
+
+static bool cr_go_is_test_file(const char *rel_path) {
+    static const char SUFFIX[] = "_test.go";
+    size_t len = strlen(rel_path);
+    size_t suffix = sizeof(SUFFIX) - SKIP_ONE;
+    return len >= suffix && strcmp(rel_path + len - suffix, SUFFIX) == 0;
+}
+
+/* Whether directory `dir` of the exporting project holds package `name`: what
+ * an import without a name of its own is called by. */
+static bool cr_go_package_is(const cr_go_pair_t *pair, const char *dir, const char *name) {
+    cr_go_files_t files;
+    bool found = false;
+    if (cr_go_files_load(pair->tgt->store, pair->tgt->project, dir, &files)) {
+        for (int i = 0; i < files.count && !found; i++) {
+            char record[CBM_SZ_1K];
+            if (!cr_go_is_test_file(files.items[i].rel_path) && files.items[i].scope &&
+                cr_go_next(&(cr_go_records_t){files.items[i].scope}, 'P', record, sizeof(record))) {
+                record[strcspn(record, "\t")] = '\0';
+                found = strcmp(record, name) == 0;
+            }
+        }
+    }
+    cr_go_files_free(&files);
+    return found;
+}
+
+/* A stored callee taken apart; the parts point into buf. */
+typedef struct {
+    char buf[CBM_SZ_2K];
+    const char *import;     /* the package's import path, or NULL */
+    const char *package_qn; /* the package whose files spell `qualifier`; NULL: the caller's file */
+    const char *qualifier;
+    const char *type; /* NULL for a function */
+    const char *name;
+} cr_go_callee_t;
+
+/* Cut the last ".segment" off text: the segment, or NULL without one. */
+static char *cr_go_cut_last(char *text) {
+    char *dot = strrchr(text, '.');
+    if (!dot || dot == text || !dot[SKIP_ONE]) {
+        return NULL;
+    }
+    *dot = '\0';
+    return dot + SKIP_ONE;
+}
+
+static bool cr_go_callee_parse(const char *callee, const char *project, cr_go_callee_t *out) {
+    *out = (cr_go_callee_t){0};
+    int n = snprintf(out->buf, sizeof(out->buf), "%s", callee);
+    if (n <= 0 || n >= (int)sizeof(out->buf)) {
+        return false;
+    }
+    out->name = cr_go_cut_last(out->buf);
+    if (!out->name) {
+        return false;
+    }
+    /* `Cache[string]`: the method belongs to the generic type. */
+    char *type_args = strchr(out->buf, '[');
+    if (type_args) {
+        *type_args = '\0';
+    }
+    if (!strchr(out->buf, '.')) {
+        out->qualifier = out->buf;
+        return true;
+    }
+    out->type = cr_go_cut_last(out->buf);
+    size_t project_len = strlen(project);
+    if (strncmp(out->buf, project, project_len) != 0 || out->buf[project_len] != '.') {
+        out->import = out->buf;
+    } else {
+        out->qualifier = cr_go_cut_last(out->buf);
+        out->package_qn = out->buf;
+    }
+    return out->type && (out->import || out->qualifier);
+}
+
+/* The package a callee's import resolves to in the exporting project. */
+typedef struct {
+    const cbm_go_module_t *module;
+    const cbm_go_module_t *from; /* the importing module */
+    char dir[CR_PATH_BUF];
+} cr_go_package_t;
+
+/* Resolve `import`, written in `file`, into the exporting project. */
+static bool cr_go_resolve_package(const cr_go_pair_t *pair, const char *import,
+                                  const char *rel_path, cr_go_package_t *out) {
+    const cbm_go_module_t *hit;
+    const cbm_go_module_t *other;
+    out->from = cbm_go_modules_owner(pair->declared, pair->src->project, rel_path);
+    if (!out->from ||
+        cbm_go_import_resolve(import, out->from, pair->declared, &pair->src->importer, &hit,
+                              &other) != CBM_GO_IMPORT_MATCH ||
+        strcmp(hit->project, pair->tgt->project) != 0) {
+        return false;
+    }
+    const char *rest = import + strlen(hit->path);
+    rest += rest[0] == '/';
+    int n = snprintf(out->dir, sizeof(out->dir), "%s%s%s", hit->rel_dir,
+                     hit->rel_dir[0] && rest[0] ? "/" : "", rest);
+    out->module = hit;
+    return n >= 0 && n < (int)sizeof(out->dir);
+}
+
+/* The package `callee`'s qualifier stands for. An import counts when its own
+ * name, or without one the name of the package it reaches, is the qualifier.
+ * Files of one package may use one name for two imports: then none is taken. */
+static bool cr_go_find_package(const cr_go_pair_t *pair, const cr_go_files_t *files,
+                               const char *caller_file, const cr_go_callee_t *callee,
+                               cr_go_package_t *out) {
+    if (callee->import) {
+        return cr_go_resolve_package(pair, callee->import, caller_file, out);
+    }
+    char taken[CBM_SZ_1K] = "";
+    for (int i = 0; i < files->count; i++) {
+        const cr_go_file_t *file = &files->items[i];
+        if (!file->scope || (callee->package_qn ? strcmp(file->package_qn, callee->package_qn)
+                                                : strcmp(file->rel_path, caller_file)) != 0) {
+            continue;
+        }
+        char record[CBM_SZ_1K];
+        cr_go_records_t it = {file->scope};
+        while (cr_go_next(&it, 'I', record, sizeof(record))) {
+            char *import = strchr(record, '\t');
+            if (!import) {
+                continue;
+            }
+            *import++ = '\0';
+            const bool named = strcmp(record, "-") != 0;
+            if ((named && strcmp(record, callee->qualifier) != 0) || strcmp(import, taken) == 0) {
+                continue;
+            }
+            cr_go_package_t package;
+            const bool here = cr_go_resolve_package(pair, import, file->rel_path, &package);
+            const char *last = strrchr(import, '/');
+            if (!named &&
+                !(here ? cr_go_package_is(pair, package.dir, callee->qualifier)
+                       : strcmp(last ? last + SKIP_ONE : import, callee->qualifier) == 0)) {
+                continue;
+            }
+            if (taken[0] || !here) {
+                return false; /* two packages of that name, or one of another project */
+            }
+            snprintf(taken, sizeof(taken), "%s", import);
+            *out = package;
+        }
+    }
+    return taken[0] != '\0';
+}
+
+/* Find the function or method `callee` names in directory `dir` of the
+ * exporting project. Files of the directory's own tests do not export any. */
+static bool cr_go_find_target(const cr_go_pair_t *pair, const cr_go_callee_t *callee,
+                              const char *dir, cbm_node_t *out) {
+    char probe[CR_PATH_BUF];
+    char qn[CBM_SZ_2K];
+    snprintf(probe, sizeof(probe), "%s%sx.go", dir, dir[0] ? "/" : "");
+    CBMArena scratch;
+    cbm_arena_init(&scratch);
+    const char *package_qn =
+        cbm_fqn_module_source_lang(&scratch, pair->tgt->project, probe, CBM_LANG_GO);
+    int n = package_qn
+                ? snprintf(qn, sizeof(qn), "%s.%s%s%s", package_qn,
+                           callee->type ? callee->type : "", callee->type ? "." : "", callee->name)
+                : 0;
+    cbm_arena_destroy(&scratch);
+    *out = (cbm_node_t){0};
+    if (n <= 0 || n >= (int)sizeof(qn) ||
+        cbm_store_find_node_by_qn(pair->tgt->store, pair->tgt->project, qn, out) != CBM_STORE_OK) {
+        return false;
+    }
+    /* A QN joins directories with dots, so check the directory itself. */
+    const char *file = out->file_path ? out->file_path : "";
+    const char *slash = strrchr(file, '/');
+    size_t dir_len = slash ? (size_t)(slash - file) : 0;
+    bool fits = out->label && strcmp(out->label, callee->type ? "Method" : "Function") == 0 &&
+                dir_len == strlen(dir) && strncmp(file, dir, dir_len) == 0 &&
+                !cr_go_is_test_file(file);
+    if (!fits) {
+        cbm_node_free_fields(out);
+    }
+    return fits;
+}
+
+/* The node standing in `project`'s graph for `node` of another project. It has
+ * that node's qualified name, and a label no name resolution takes. */
+static int64_t cr_go_stand_in(cbm_store_t *store, const char *project, const cbm_node_t *node,
+                              cr_run_context_t *ctx) {
+    cbm_node_t stand_in = {.project = project,
+                           .label = "External",
+                           .name = node->name,
+                           .qualified_name = node->qualified_name,
+                           .file_path = "",
+                           .properties_json = CR_STAND_IN_PROPS};
+    int64_t id = cr_cancel_requested(ctx) ? 0 : cbm_store_upsert_node(store, &stand_in);
+    ctx->mutated = ctx->mutated || id > 0;
+    return id;
+}
+
+/* Link caller -> method in both graphs, the far end being a stand-in. */
+static bool cr_go_link_call(const cr_go_pair_t *pair, const cbm_node_t *caller,
+                            const cbm_node_t *target, const cr_go_package_t *package) {
+    const bool by_workspace = cbm_go_workspace_has(&pair->src->importer, package->from) &&
+                              cbm_go_workspace_has(&pair->src->importer, package->module);
+    yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
+    char *fwd = doc ? cr_go_props(pair->tgt->project, target->name, target->file_path,
+                                  package->module->path, by_workspace, doc, NULL)
+                    : NULL;
+    char *rev = doc ? cr_go_props(pair->src->project, caller->name, caller->file_path,
+                                  package->module->path, by_workspace, doc, NULL)
+                    : NULL;
+    int64_t far_target =
+        fwd ? cr_go_stand_in(pair->src->store, pair->src->project, target, pair->run) : 0;
+    int64_t far_caller =
+        rev ? cr_go_stand_in(pair->tgt->store, pair->tgt->project, caller, pair->run) : 0;
+    bool ok = far_target > 0 && far_caller > 0 &&
+              insert_cross_edge(pair->src->store, pair->src->project, caller->id, far_target,
+                                "CROSS_CALLS", fwd, pair->run) &&
+              insert_cross_edge(pair->tgt->store, pair->tgt->project, far_caller, target->id,
+                                "CROSS_CALLS", rev, pair->run);
+    cbm_free(CBM_MEM_CLASS_OTHER, fwd);
+    cbm_free(CBM_MEM_CLASS_OTHER, rev);
+    yyjson_mut_doc_free(doc);
+    return ok;
+}
+
+/* Link one unresolved call site. Returns 1 when linked, 0 when its callee is
+ * not a method or function of the exporting project, CBM_STORE_ERR on failure. */
+static int cr_go_link_site(const cr_go_pair_t *pair, const cr_go_files_t *files,
+                           const char *rel_path, const char *caller_qn, const char *callee_text) {
+    cr_go_callee_t callee;
+    cr_go_package_t package;
+    cbm_node_t target;
+    cbm_node_t caller = {0};
+    if (!cr_go_callee_parse(callee_text, pair->src->project, &callee) ||
+        !cr_go_find_package(pair, files, rel_path, &callee, &package) ||
+        !cr_go_find_target(pair, &callee, package.dir, &target)) {
+        return 0;
+    }
+    int linked = 0;
+    if (cbm_store_find_node_by_qn(pair->src->store, pair->src->project, caller_qn, &caller) ==
+        CBM_STORE_OK) {
+        linked = cr_go_link_call(pair, &caller, &target, &package) ? 1 : CBM_STORE_ERR;
+        cbm_node_free_fields(&caller);
+    }
+    cbm_node_free_fields(&target);
+    return linked;
+}
+
+/* Link the calls of the importing project that reach the exporting one. A
+ * caller's repeated calls of one method are one edge, counted once. */
+static cr_match_result_t match_go_calls(const cr_go_pair_t *pair) {
+    cr_go_files_t files;
+    sqlite3_stmt *s = NULL;
+    bool ok = cr_go_files_load(pair->src->store, pair->src->project, NULL, &files) &&
+              sqlite3_prepare_v2(
+                  cbm_store_get_db(pair->src->store),
+                  "SELECT DISTINCT c.rel_path, json_extract(j.value, '$.caller'), "
+                  "json_extract(j.value, '$.callee') "
+                  "FROM index_coverage c, "
+                  "json_each(CASE WHEN json_valid(c.detail) THEN c.detail ELSE '[]' END) j "
+                  "WHERE c.project = ?1 AND c.kind = 'unresolved_calls' "
+                  "AND json_extract(j.value, '$.callee') IS NOT NULL "
+                  "ORDER BY 1, 2, 3",
+                  CBM_NOT_FOUND, &s, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(s, SKIP_ONE, pair->src->project, CBM_NOT_FOUND, SQLITE_STATIC) ==
+                  SQLITE_OK;
+    int count = 0;
+    int at = 0; /* both the files and the sites come in path order */
+    int step_rc = SQLITE_DONE;
+    while (ok && !cr_cancel_requested(pair->run) && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+        const char *rel = (const char *)sqlite3_column_text(s, 0);
+        const char *caller = (const char *)sqlite3_column_text(s, SKIP_ONE);
+        const char *callee = (const char *)sqlite3_column_text(s, PAIR_LEN);
+        while (rel && at < files.count && strcmp(files.items[at].rel_path, rel) < 0) {
+            at++;
+        }
+        const bool built = rel && at < files.count && strcmp(files.items[at].rel_path, rel) == 0;
+        if (built && caller && callee) {
+            int linked = cr_go_link_site(pair, &files, rel, caller, callee);
+            ok = linked != CBM_STORE_ERR || cr_cancel_requested(pair->run);
+            count += linked > 0;
+        }
+    }
+    ok = ok && (step_rc == SQLITE_DONE || cr_cancel_requested(pair->run));
+    ok = sqlite3_finalize(s) == SQLITE_OK && ok;
+    cr_go_files_free(&files);
+    return cr_match_finish(pair->run, count, !ok);
+}
+
+static cr_run_status_t add_match_count(int *total, cr_match_result_t matched) {
+    *total += matched.count;
+    return matched.status;
+}
+
+/* Link the Go files of src that import a module tgt declares and, where there
+ * are any, src's calls into tgt. Adds both counts to result. */
+static cr_run_status_t match_go(cr_go_side_t *src, const cr_go_side_t *tgt,
+                                const cbm_go_modules_t *declared, cbm_cross_repo_result_t *result,
+                                cr_run_context_t *ctx) {
     int src_modules = 0;
     int tgt_modules = 0;
     for (int i = 0; i < declared->count; i++) {
@@ -1852,13 +2250,13 @@ static cr_match_result_t match_go_imports(cr_go_side_t *src, const cr_go_side_t 
         tgt_modules += strcmp(declared->items[i].project, tgt->project) == 0;
     }
     if (src_modules == 0 || tgt_modules == 0) {
-        return cr_match_finish(ctx, 0, false);
+        return CR_RUN_OK;
     }
     cr_go_export_t *exports =
         cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)tgt_modules * sizeof(*exports));
     if (!exports || !cr_go_load_importer(src, declared)) {
         cbm_free(CBM_MEM_CLASS_OTHER, exports);
-        return cr_match_finish(ctx, 0, true);
+        return CR_RUN_FAILED;
     }
     cr_go_pair_t pair = {.src = src,
                          .tgt = tgt,
@@ -1871,9 +2269,13 @@ static cr_match_result_t match_go_imports(cr_go_side_t *src, const cr_go_side_t 
             exports[pair.export_count++].module = &declared->items[i];
         }
     }
-    cr_match_result_t matched = cr_go_link_files(&pair);
+    cr_match_result_t imports = cr_go_link_files(&pair);
+    cr_run_status_t status = add_match_count(&result->import_edges, imports);
+    if (status == CR_RUN_OK && imports.count > 0) {
+        status = add_match_count(&result->call_edges, match_go_calls(&pair));
+    }
     cbm_free(CBM_MEM_CLASS_OTHER, exports);
-    return matched;
+    return status;
 }
 
 /* ── Last-run marker ─────────────────────────────────────────────── */
@@ -1921,7 +2323,7 @@ static void cr_record_last_run(cbm_store_t *src_store, const char *project, cons
     if (len < cap) {
         int total = result->http_edges + result->async_edges + result->channel_edges +
                     result->grpc_edges + result->graphql_edges + result->trpc_edges +
-                    result->import_edges;
+                    result->import_edges + result->call_edges;
         len += (size_t)snprintf(json + len, cap - len,
                                 "],\"projects_scanned\":%d,\"total_cross_edges\":%d,"
                                 "\"skipped_projects\":%d}",
@@ -1983,11 +2385,6 @@ void cbm_cross_repo_result_free(cbm_cross_repo_result_t *result) {
     cbm_free(CBM_MEM_CLASS_OTHER, result->ambiguous_packages);
     result->ambiguous_packages = NULL;
     result->ambiguous_count = 0;
-}
-
-static cr_run_status_t add_match_count(int *total, cr_match_result_t matched) {
-    *total += matched.count;
-    return matched.status;
 }
 
 /* ── Entry point ─────────────────────────────────────────────────── */
@@ -2162,14 +2559,10 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
         /* Both directions, as for HTTP: the importing side may be either. */
         cr_go_side_t go_target = {.store = tgt_store, .project = tgt};
         if (match_status == CR_RUN_OK) {
-            match_status =
-                add_match_count(&result.import_edges, match_go_imports(&go_source, &go_target,
-                                                                       &go_modules, &result, &run));
+            match_status = match_go(&go_source, &go_target, &go_modules, &result, &run);
         }
         if (match_status == CR_RUN_OK) {
-            match_status =
-                add_match_count(&result.import_edges, match_go_imports(&go_target, &go_source,
-                                                                       &go_modules, &result, &run));
+            match_status = match_go(&go_target, &go_source, &go_modules, &result, &run);
         }
         cbm_go_importer_free(&go_target.importer);
 
@@ -2206,7 +2599,7 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
     } else {
         int total = result.http_edges + result.async_edges + result.channel_edges +
                     result.grpc_edges + result.graphql_edges + result.trpc_edges +
-                    result.import_edges;
+                    result.import_edges + result.call_edges;
         cbm_log_info("cross_repo.done", "project", project, "total", cr_itoa(total));
     }
 

@@ -9907,7 +9907,7 @@ static void append_cross_repo_summary(yyjson_mut_doc *doc, yyjson_mut_val *root,
     yyjson_mut_val *cr = yyjson_mut_obj(doc);
     static const char *cross_types[] = {
         "CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS", "CROSS_CHANNEL", "CROSS_GRPC_CALLS",
-        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS"};
+        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS", "CROSS_CALLS"};
     for (int t = 0; t < (int)(sizeof(cross_types) / sizeof(cross_types[0])); t++) {
         for (int i = 0; i < schema->edge_type_count; i++) {
             if (strcmp(schema->edge_types[i].type, cross_types[t]) == 0) {
@@ -10458,7 +10458,7 @@ static char *handle_get_architecture(cbm_mcp_server_t *srv, const char *args) {
         {
             static const char *const cross_types[] = {
                 "CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS", "CROSS_CHANNEL", "CROSS_GRPC_CALLS",
-                "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS"};
+                "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS", "CROSS_CALLS"};
             int cross_total = 0;
             for (int t = 0; t < (int)(sizeof(cross_types) / sizeof(cross_types[0])); t++) {
                 for (int i = 0; i < schema.edge_type_count; i++) {
@@ -10808,7 +10808,7 @@ static yyjson_doc *resolve_trace_edge_types(const char *args, const char *mode,
     static const char *mode_cross_svc[] = {
         "HTTP_CALLS",          "ASYNC_CALLS",       "DATA_FLOWS",    "CALLS",
         "CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS", "CROSS_CHANNEL", "CROSS_GRPC_CALLS",
-        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS"};
+        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_CALLS"};
     /* topology: traffic (INFRA_MAPS), object references (USAGE), ordering
      * (DEPENDS_ON), controllers (HANDLES), what an object declares
      * (DEFINES: an Ingress's routes), what it deploys (DEPLOYS: a Flux
@@ -14125,7 +14125,7 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
     }
 
     int total = result.http_edges + result.async_edges + result.channel_edges + result.grpc_edges +
-                result.graphql_edges + result.trpc_edges + result.import_edges;
+                result.graphql_edges + result.trpc_edges + result.import_edges + result.call_edges;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -14149,6 +14149,7 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
     yyjson_mut_obj_add_int(doc, root, "cross_graphql_calls", result.graphql_edges);
     yyjson_mut_obj_add_int(doc, root, "cross_trpc_calls", result.trpc_edges);
     yyjson_mut_obj_add_int(doc, root, "cross_imports", result.import_edges);
+    yyjson_mut_obj_add_int(doc, root, "cross_calls", result.call_edges);
     yyjson_mut_obj_add_int(doc, root, "total_cross_edges", total);
     yyjson_mut_obj_add_real(doc, root, "elapsed_ms", result.elapsed_ms);
     /* ["*"] skips stores it cannot link (#2133); name them so a partial fleet

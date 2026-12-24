@@ -1104,6 +1104,7 @@ static char *unresolved_site_key(const char *caller, const char *leaf, uint32_t 
 
 typedef struct {
     int call_index;
+    const char *callee; /* unresolved_go_callee of the site, or NULL; borrowed */
 } unresolved_carrier_t;
 
 typedef struct {
@@ -1111,6 +1112,7 @@ typedef struct {
     yyjson_mut_val *sites;
     CBMHashTable *carriers;
     CBMHashTable *seen;
+    const char *rel_path;
     const CBMFileResult *result;
     const CBMCallEvidence *evidence;
     const CBMResolvedCall *selected[UNRESOLVED_MAX_SITES];
@@ -1159,6 +1161,20 @@ static bool unresolved_has_missing_calls(const CBMFileResult *result) {
     return false;
 }
 
+/* What the Go type resolver made of a call it could not bind: the method on its
+ * receiver's type, or the function of an imported package. The cross-repo pass
+ * finds the package in another project by it. NULL for a row without one. */
+static const char *unresolved_go_callee(const CBMResolvedCall *rc, const char *rel_path) {
+    const char *ext = strrchr(rel_path, '.');
+    if (!ext || strcmp(ext, ".go") != 0 || !rc->reason) {
+        return NULL;
+    }
+    return strcmp(rc->reason, "method_not_found") == 0 ||
+                   strcmp(rc->reason, "symbol_not_in_registry") == 0
+               ? rc->callee_qn
+               : NULL;
+}
+
 static size_t unresolved_json_char_bytes(unsigned char ch) {
     if (ch < UNRESOLVED_JSON_CONTROL_BOUNDARY) {
         return UNRESOLVED_JSON_CONTROL_ESCAPE_BYTES;
@@ -1184,8 +1200,10 @@ static size_t unresolved_string_json_bytes(const char *text) {
 }
 
 static size_t unresolved_site_json_bytes(const CBMResolvedCall *rc, const char *caller,
-                                         const char *leaf, const char *candidate) {
-    const char *fields[] = {caller, leaf, rc->reason ? rc->reason : "unresolved", candidate};
+                                         const char *leaf, const char *candidate,
+                                         const char *callee) {
+    const char *fields[] = {caller, leaf, rc->reason ? rc->reason : "unresolved", candidate,
+                            callee};
     size_t bytes = UNRESOLVED_SITE_OVERHEAD;
     for (size_t i = 0; i < sizeof(fields) / sizeof(fields[0]); i++) {
         size_t field_bytes = unresolved_string_json_bytes(fields[i]);
@@ -1208,7 +1226,8 @@ static bool unresolved_select_diagnostics(unresolved_capture_t *capture) {
             continue;
         }
         const char *leaf = cbm_lsp_bare_segment(rc->callee_qn);
-        size_t site_bytes = unresolved_site_json_bytes(rc, rc->caller_qn, leaf, NULL);
+        const char *callee = unresolved_go_callee(rc, capture->rel_path);
+        size_t site_bytes = unresolved_site_json_bytes(rc, rc->caller_qn, leaf, NULL, callee);
         if (capture->selected_count == UNRESOLVED_MAX_SITES ||
             site_bytes > UNRESOLVED_MAX_JSON_BYTES - selected_bytes) {
             capture->truncated = true;
@@ -1221,7 +1240,10 @@ static bool unresolved_select_diagnostics(unresolved_capture_t *capture) {
         if (!key) {
             return false;
         }
-        if (cbm_ht_has(capture->carriers, key)) {
+        /* A site can have a row per resolver walk; one of them knows the type. */
+        unresolved_carrier_t *known = cbm_ht_get(capture->carriers, key);
+        if (known) {
+            known->callee = known->callee ? known->callee : callee;
             cbm_free(CBM_MEM_CLASS_RESOLVE, key);
             continue;
         }
@@ -1231,6 +1253,7 @@ static bool unresolved_select_diagnostics(unresolved_capture_t *capture) {
             return false;
         }
         carrier->call_index = UNRESOLVED_NO_CARRIER;
+        carrier->callee = callee;
         cbm_ht_set(capture->carriers, key, carrier);
         if (!cbm_ht_has(capture->carriers, key)) {
             cbm_free(CBM_MEM_CLASS_RESOLVE, key);
@@ -1275,9 +1298,9 @@ static bool unresolved_build_carriers(unresolved_capture_t *capture) {
 
 static bool unresolved_append_site(unresolved_capture_t *capture, const CBMResolvedCall *rc,
                                    const CBMCall *call, const CBMCallEvidence *evidence,
-                                   const char *caller, const char *leaf) {
+                                   const char *caller, const char *leaf, const char *callee) {
     const char *candidate = evidence ? evidence->candidate_qn : NULL;
-    size_t site_bytes = unresolved_site_json_bytes(rc, caller, leaf, candidate);
+    size_t site_bytes = unresolved_site_json_bytes(rc, caller, leaf, candidate, callee);
     if (site_bytes > UNRESOLVED_MAX_JSON_BYTES - capture->json_bytes) {
         capture->truncated = true;
         return true;
@@ -1297,6 +1320,9 @@ static bool unresolved_append_site(unresolved_capture_t *capture, const CBMResol
     if (ok && candidate) {
         ok = yyjson_mut_obj_add_strcpy(doc, site, "candidate", candidate);
     }
+    if (ok && callee) {
+        ok = yyjson_mut_obj_add_strcpy(doc, site, "callee", callee);
+    }
     capture->json_bytes += site_bytes;
     return ok && yyjson_mut_arr_add_val(capture->sites, site);
 }
@@ -1313,16 +1339,18 @@ static bool unresolved_collect_site(unresolved_capture_t *capture, const CBMReso
     const CBMCall *call = call_index >= 0 ? &capture->result->calls.items[call_index] : NULL;
     const CBMCallEvidence *evidence =
         call_index >= 0 && capture->evidence ? &capture->evidence[call_index] : NULL;
+    const char *callee = carrier ? carrier->callee : NULL;
     cbm_free(CBM_MEM_CLASS_RESOLVE, lookup);
     /* Suppress only this exact occurrence's real CALLS edge, including dedup.
-     * HTTP/ASYNC/CONFIGURES/SPAWNS and a candidate alone never suppress it. */
-    if (evidence && evidence->calls_emitted) {
+     * HTTP/ASYNC/CONFIGURES/SPAWNS and a candidate alone never suppress it, nor
+     * does an edge guessed from the method's name where the type is known. */
+    if (evidence && evidence->calls_emitted && !(evidence->name_guess && callee)) {
         return true;
     }
     const char *caller = call && call->enclosing_func_qn ? call->enclosing_func_qn : rc->caller_qn;
     /* Bound both the retained dedup key and copied JSON strings. */
-    size_t site_bytes =
-        unresolved_site_json_bytes(rc, caller, leaf, evidence ? evidence->candidate_qn : NULL);
+    size_t site_bytes = unresolved_site_json_bytes(
+        rc, caller, leaf, evidence ? evidence->candidate_qn : NULL, callee);
     if (site_bytes > UNRESOLVED_MAX_JSON_BYTES - capture->json_bytes) {
         capture->truncated = true;
         return true;
@@ -1341,7 +1369,7 @@ static bool unresolved_collect_site(unresolved_capture_t *capture, const CBMReso
         cbm_free(CBM_MEM_CLASS_RESOLVE, key);
         return false;
     }
-    return unresolved_append_site(capture, rc, call, evidence, caller, leaf);
+    return unresolved_append_site(capture, rc, call, evidence, caller, leaf, callee);
 }
 
 static bool unresolved_collect_sites(unresolved_capture_t *capture) {
@@ -1394,6 +1422,7 @@ void cbm_pipeline_record_unresolved_calls(cbm_pipeline_t *p, const char *rel_pat
     unresolved_capture_t capture = {.doc = yyjson_mut_doc_new(&allocator),
                                     .carriers = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0),
                                     .seen = cbm_ht_create_in(CBM_MEM_CLASS_RESOLVE, 0),
+                                    .rel_path = rel_path,
                                     .result = result,
                                     .evidence = evidence,
                                     .json_bytes = UNRESOLVED_JSON_ARRAY_BYTES +

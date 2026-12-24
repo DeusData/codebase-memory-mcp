@@ -4452,6 +4452,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             continue;
         }
         site_evidence->candidate_qn = target_node->qualified_name;
+        site_evidence->name_guess =
+            !cbm_registry_self_target_fallback_explained(res.strategy, call->callee_name);
         _rc_t0 = extract_now_ns();
         site_evidence->calls_emitted |=
             emit_service_edge(ws->local_edge_buf, source_node, target_node, call, &res, module_qn,
