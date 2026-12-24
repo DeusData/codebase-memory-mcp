@@ -14767,7 +14767,8 @@ TEST(tool_explicit_project_wins_over_the_working_folder_issue3243) {
     ASSERT_FALSE(s3243_names_default(explicit_b));
     free(explicit_b);
 
-    char *by_folder = cbm_mcp_handle_tool(srv, "search_graph", "{\"name_pattern\":\".*_probe_fn\"}");
+    char *by_folder =
+        cbm_mcp_handle_tool(srv, "search_graph", "{\"name_pattern\":\".*_probe_fn\"}");
     ASSERT_NOT_NULL(by_folder);
     ASSERT_NOT_NULL(strstr(by_folder, "alpha_probe_fn"));
     ASSERT_NOT_NULL(strstr(by_folder, "project: s3243_a (taken from the working folder)"));
@@ -14842,7 +14843,8 @@ TEST(tool_without_project_nested_folder_takes_the_inner_project_issue3243) {
         cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
         ASSERT_NOT_NULL(srv);
         ASSERT_TRUE(cbm_mcp_server_set_session_context(srv, session, NULL));
-        char *r = cbm_mcp_handle_tool(srv, "search_graph", "{\"name_pattern\":\"^inner_probe_fn$\"}");
+        char *r =
+            cbm_mcp_handle_tool(srv, "search_graph", "{\"name_pattern\":\"^inner_probe_fn$\"}");
         ASSERT_NOT_NULL(r);
         ASSERT_NULL(strstr(r, "\"isError\":true"));
         char expected[CBM_SZ_256];
