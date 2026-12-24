@@ -544,6 +544,16 @@ bool cbm_perl_suppress_generic_match(bool is_perl, bool is_method, const char *c
 bool cbm_suppress_weak_member_match(bool enabled, bool is_method, const char *strategy);
 bool cbm_fsharp_suppress_dotnet_member(bool enabled, const char *callee_name, const char *strategy);
 
+/* After an LSP answer that named the caller itself: true when the name
+ * chain's answer (its strategy) is explained by an import, a qualified path,
+ * scope rules or the receiver's declared type, or when the callee is written
+ * as a path that does not start at `Self` (`launchd::status`), so it may
+ * replace that answer. False for a pick by name alone (suffix_match /
+ * unique_name / field_type_hint / fuzzy / same_module) of a bare or
+ * `Self::`-rooted callee, and for no answer. Both resolvers MUST apply it the
+ * same way. Pure; unit-tested in test_registry.c. */
+bool cbm_registry_self_target_fallback_explained(const char *strategy, const char *callee_name);
+
 /* True if `name` is a method of a Python builtin type (str/bytes/list/dict/set/
  * file) or a builtin function seen as an attribute call. A language fact, kept
  * as a sorted table like the Perl builtins. */
