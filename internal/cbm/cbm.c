@@ -2313,6 +2313,28 @@ static bool cbm_raw_def_same_site(const CBMDefinition *r, const CBMDefinition *d
            strcmp(r->name, d->name) == 0 && strcmp(r->label, d->label) == 0;
 }
 
+/* True when callable `r` is what a parse that keeps the export macro makes of
+ * type `d` (`class MOD_API Foo : public Base {...}` read as a function): it
+ * covers the class head and is named after the class, or it ends with the class
+ * and is named after a base (#1989). It may start above the class, on the
+ * `template <...>` line. A real method lies inside the class, below its head. */
+static bool cbm_callable_misreads_type(const CBMDefinition *r, const CBMDefinition *d) {
+    if (!r->name || !d->name || !cbm_def_label_is_callable(r->label) ||
+        !cbm_def_label_is_type(d->label) || r->start_line > d->start_line ||
+        r->end_line < d->start_line) {
+        return false;
+    }
+    if (strcmp(r->name, d->name) == 0) {
+        return true;
+    }
+    for (const char **b = d->base_classes; b && *b && r->end_line == d->end_line; b++) {
+        if (strcmp(*b, r->name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* True when another raw def of a different label already holds raw def j's
  * QN. A raw copy that lost its scope can collide with a misparsed raw def of
  * that name (coreclr inc/holder.h: Class `AddressInitHolder` outside its
@@ -2414,9 +2436,45 @@ static int cbm_skip_comment_or_literal(const char *src, int len, int i, uint32_t
     return i;
 }
 
+/* Index of the '}' that closes the first '{' at or after `i`, or -1 when a '}'
+ * comes first or none closes it by `end_line`. *line is the line of `i` and
+ * follows the scan. Comments, literals and directive lines are skipped. */
+static int cbm_closing_brace(const char *src, int len, int i, uint32_t *line, uint32_t end_line) {
+    int depth = 0;
+    bool line_start = true;
+    while (i < len && *line <= end_line) {
+        if (line_start) {
+            int k = i;
+            while (k < len && (src[k] == ' ' || src[k] == '\t')) {
+                k++;
+            }
+            if (k < len && src[k] == '#') {
+                i = cbm_skip_directive(src, len, k, line);
+                continue;
+            }
+            line_start = false;
+        }
+        int next = cbm_skip_comment_or_literal(src, len, i, line);
+        if (next != i) {
+            i = next;
+            continue;
+        }
+        if (src[i] == '\n') {
+            (*line)++;
+            line_start = true;
+        } else if (src[i] == '{') {
+            depth++;
+        } else if (src[i] == '}' && --depth <= 0) {
+            return depth == 0 ? i : -1;
+        }
+        i++;
+    }
+    return -1;
+}
+
 /* True when the ORIGINAL text, read from the start of `start_line`, opens a
  * brace and closes it again exactly on `end_line`: the source itself ends the
- * definition there. Comments, literals and directive lines are skipped. */
+ * definition there. */
 static bool cbm_source_braces_close_on(const char *src, int len, uint32_t start_line,
                                        uint32_t end_line) {
     uint32_t line = 1;
@@ -2424,36 +2482,7 @@ static bool cbm_source_braces_close_on(const char *src, int len, uint32_t start_
     for (; i < len && line < start_line; i++) {
         line += src[i] == '\n';
     }
-    int depth = 0;
-    bool line_start = true;
-    while (i < len && line <= end_line) {
-        if (line_start) {
-            int k = i;
-            while (k < len && (src[k] == ' ' || src[k] == '\t')) {
-                k++;
-            }
-            if (k < len && src[k] == '#') {
-                i = cbm_skip_directive(src, len, k, &line);
-                continue;
-            }
-            line_start = false;
-        }
-        int next = cbm_skip_comment_or_literal(src, len, i, &line);
-        if (next != i) {
-            i = next;
-            continue;
-        }
-        if (src[i] == '\n') {
-            line++;
-            line_start = true;
-        } else if (src[i] == '{') {
-            depth++;
-        } else if (src[i] == '}' && --depth <= 0) {
-            return depth == 0 && line == end_line;
-        }
-        i++;
-    }
-    return false;
+    return cbm_closing_brace(src, len, i, &line, end_line) >= 0 && line == end_line;
 }
 
 /* True when raw parent `rp` encloses the expanded def at `di` only because of
@@ -2642,17 +2671,20 @@ static void cbm_requalify_result(CBMArena *a, CBMFileResult *r, cbm_requalify_ru
 }
 
 /* Line-scoped body requalify for a superseded raw Function copy of a rescued
- * class Method (#3498). Unlike cbm_requalify_result, this never renames
- * definitions (so the rescued class itself or a real same-named free overload
- * such as `swap(a, b)` keeps its QN) and never rewrites resolved_calls
- * callee_qn. Positioned records move only inside the rescued method's own line
- * / byte span; unpositioned records move only when no kept definition still
- * carries `from`. */
+ * class Method (#3498), or for a raw def that got its namespace back while
+ * another definition keeps the old QN (#3335). Unlike cbm_requalify_result,
+ * this never renames definitions (so the rescued class itself or a real
+ * same-named free overload such as `swap(a, b)` keeps its QN) and never
+ * rewrites resolved_calls callee_qn. Positioned records move only inside the rescued method's own
+ * line / byte span; unpositioned records move only when no kept definition still carries `from`.
+ * Records of the expanded pass keep their own scope: their positions are not raw ones (`raw_rw`
+ * counts the raw reads/writes, which carry no origin). */
 typedef struct {
     const char *from;
     const char *to;
     uint32_t start_line;
     uint32_t end_line;
+    bool shared; /* another definition keeps `from` (cbm_restore_lost_namespaces) */
 } cbm_body_move_t;
 
 static void cbm_body_move_push(cbm_body_move_t **moves, int *n, int cap, const char *from,
@@ -2668,11 +2700,11 @@ static void cbm_body_move_push(cbm_body_move_t **moves, int *n, int cap, const c
             return;
         }
     }
-    (*moves)[(*n)++] = (cbm_body_move_t){from, to, start_line, end_line};
+    (*moves)[(*n)++] = (cbm_body_move_t){from, to, start_line, end_line, false};
 }
 
 static void cbm_requalify_method_bodies(CBMFileResult *r, const cbm_body_move_t *moves, int n,
-                                        const char *source, int source_len) {
+                                        const char *source, int source_len, int raw_rw) {
     if (!r || !moves || n <= 0) {
         return;
     }
@@ -2701,7 +2733,8 @@ static void cbm_requalify_method_bodies(CBMFileResult *r, const cbm_body_move_t 
 
         for (int i = 0; i < r->calls.count; i++) {
             CBMCall *c = &r->calls.items[i];
-            if (c->enclosing_func_qn && strcmp(c->enclosing_func_qn, mv->from) == 0 &&
+            if (c->source_origin != CBM_SOURCE_ORIGIN_PREPROCESSED && c->enclosing_func_qn &&
+                strcmp(c->enclosing_func_qn, mv->from) == 0 &&
                 (uint32_t)c->start_line >= mv->start_line &&
                 (uint32_t)c->start_line <= mv->end_line) {
                 c->enclosing_func_qn = mv->to;
@@ -2710,12 +2743,13 @@ static void cbm_requalify_method_bodies(CBMFileResult *r, const cbm_body_move_t 
         if (has_bytes) {
             for (int i = 0; i < r->usages.count; i++) {
                 CBMUsage *u = &r->usages.items[i];
-                if (u->enclosing_func_qn && strcmp(u->enclosing_func_qn, mv->from) == 0 &&
-                    u->site_start_byte >= byte_lo && u->site_start_byte < byte_hi) {
+                if (u->source_origin != CBM_SOURCE_ORIGIN_PREPROCESSED && u->enclosing_func_qn &&
+                    strcmp(u->enclosing_func_qn, mv->from) == 0 && u->site_start_byte >= byte_lo &&
+                    u->site_start_byte < byte_hi) {
                     u->enclosing_func_qn = mv->to;
                 }
             }
-            for (int i = 0; i < r->rw.count; i++) {
+            for (int i = 0; i < raw_rw && i < r->rw.count; i++) {
                 CBMReadWrite *w = &r->rw.items[i];
                 if (w->enclosing_func_qn && strcmp(w->enclosing_func_qn, mv->from) == 0 &&
                     w->site_start_byte >= byte_lo && w->site_start_byte < byte_hi) {
@@ -2724,8 +2758,9 @@ static void cbm_requalify_method_bodies(CBMFileResult *r, const cbm_body_move_t 
             }
             for (int i = 0; i < r->resolved_calls.count; i++) {
                 CBMResolvedCall *c = &r->resolved_calls.items[i];
-                if (c->caller_qn && strcmp(c->caller_qn, mv->from) == 0 &&
-                    c->site_start_byte >= byte_lo && c->site_start_byte < byte_hi) {
+                if (c->source_origin != CBM_SOURCE_ORIGIN_PREPROCESSED && c->caller_qn &&
+                    strcmp(c->caller_qn, mv->from) == 0 && c->site_start_byte >= byte_lo &&
+                    c->site_start_byte < byte_hi) {
                     c->caller_qn = mv->to;
                 }
             }
@@ -3457,6 +3492,330 @@ static char *cbm_first_branch_projection(const char *src, int len) {
     return out;
 }
 
+/* ── Namespaces the raw parse lost (#3335) ─────────────────────────────────
+ *
+ * `class GTEST_API_ Foo {` misparses, and tree-sitter's recovery can drop the
+ * `namespace internal {` around it: every definition of that block, before and
+ * after the class, keeps its site but loses the segment from its QN
+ * (`testing.X` for `testing.internal.X`). The expanded parse, where the export
+ * macro is empty, still has the namespace.
+ *
+ * A raw def that disagrees with the expanded parse about its scope normally
+ * wins (see "One definition, two parses"), so the text has to prove the
+ * namespace:
+ *   - the original line spells `namespace <name>`: a macro did not open it;
+ *   - no #if group is open across either of its ends: it is not one branch's
+ *     choice of namespace;
+ *   - its braces close in the expanded text exactly where the expanded parse
+ *     ends it: no expanded error stretched it over later definitions.
+ * The raw def then takes the expanded QN when its own is that QN with nothing
+ * but whole namespace segments missing. This runs ahead of the merge, which
+ * therefore sees one QN for the two copies. The misparsed class itself, a
+ * callable over the expanded type's head, takes the type's QN the same way, so
+ * its references follow before the merge drops it. */
+enum { CBM_NS_DEPTH_MAX = 64 };
+
+typedef struct {
+    CBMExtractCtx *pp_ctx; /* the expanded source; .result holds both passes' defs */
+    const CBMPreprocessedSource *pp;
+    const int *pp_state; /* one per expanded def, see cbm_prepare_preprocessed_defs */
+    int raw_count;       /* raw defs [0, raw_count), expanded ones after */
+    int raw_rw;          /* raw reads/writes [0, raw_rw) */
+    const char *source;  /* the original file */
+    int source_len;
+    cbm_body_move_t *moves; /* one per restored raw def */
+    int move_count;
+} cbm_ns_restore_t;
+
+/* True when every conditional group that [start_line, end_line] touches opens
+ * and closes inside it. */
+static bool cbm_lines_hold_whole_conditionals(const char *src, int len, uint32_t start_line,
+                                              uint32_t end_line) {
+    const char *end = src + len;
+    bool in_comment = false;
+    int depth = 0;
+    uint32_t line = 1;
+    for (const char *p = src; p < end && line <= end_line; line++) {
+        const char *nl = memchr(p, '\n', (size_t)(end - p));
+        const char *eol = nl ? nl : end;
+        const char *name = NULL;
+        int nlen = !in_comment && line >= start_line ? cbm_proj_directive(p, eol, &name) : 0;
+        if (nlen >= 2 && strncmp(name, "if", 2) == 0) {
+            depth++;
+        } else if (nlen >= 2 && strncmp(name, "el", 2) == 0) {
+            if (depth == 0) {
+                return false;
+            }
+        } else if (cbm_proj_word_is(name ? name : "", nlen, "endif") && --depth < 0) {
+            return false;
+        }
+        in_comment = cbm_proj_scan_comments(p, eol, in_comment);
+        p = nl ? nl + 1 : end;
+    }
+    return depth == 0;
+}
+
+/* True when `qn` is `full` with one or more whole segments missing from
+ * full[fixed, ns_len), the namespaces, and nothing else changed. */
+static bool cbm_qn_lacks_namespace(const char *qn, const char *full, size_t fixed, size_t ns_len) {
+    size_t len = strlen(qn);
+    size_t rest = strlen(full + ns_len);
+    if (len >= ns_len + rest || len < fixed + rest || strncmp(qn, full, fixed) != 0 ||
+        strcmp(qn + len - rest, full + ns_len) != 0) {
+        return false;
+    }
+    const char *q = qn + fixed;
+    const char *q_end = qn + len - rest;
+    for (const char *f = full + fixed; q < q_end && f < full + ns_len;) {
+        size_t seg = 1 + strcspn(f + 1, "."); /* ".<segment>" */
+        if ((size_t)(q_end - q) >= seg && strncmp(q, f, seg) == 0 &&
+            (q + seg == q_end || q[seg] == '.')) {
+            q += seg;
+        }
+        f += seg;
+    }
+    return q == q_end;
+}
+
+/* Give the namespace QN `ns` (its first `fixed` bytes are the file's) back to
+ * the raw twins of the expanded defs on original lines [lo, hi]. */
+static void cbm_restore_namespace_on(cbm_ns_restore_t *st, const char *ns, size_t fixed,
+                                     uint32_t lo, uint32_t hi) {
+    CBMDefArray *defs = &st->pp_ctx->result->defs;
+    size_t ns_len = strlen(ns);
+    for (int i = st->raw_count; i < defs->count; i++) {
+        const CBMDefinition *d = &defs->items[i];
+        if (st->pp_state[i - st->raw_count] == CBM_PP_DEF_UNMAPPED || d->start_line < lo ||
+            d->end_line > hi || !d->name || !d->qualified_name || d->qn_sig_off ||
+            strncmp(d->qualified_name, ns, ns_len) != 0 || d->qualified_name[ns_len] != '.') {
+            continue;
+        }
+        for (int j = 0; j < st->raw_count; j++) {
+            CBMDefinition *r = &defs->items[j];
+            if ((!cbm_raw_def_same_site(r, d) && !cbm_callable_misreads_type(r, d)) ||
+                !r->qualified_name || r->qn_sig_off ||
+                !cbm_qn_lacks_namespace(r->qualified_name, d->qualified_name, fixed, ns_len)) {
+                continue;
+            }
+            int moves = st->move_count;
+            cbm_body_move_push(&st->moves, &st->move_count, st->raw_count, r->qualified_name,
+                               d->qualified_name, r->start_line, r->end_line);
+            if (st->move_count == moves) {
+                continue; /* no room to move its references: leave it as it was */
+            }
+            r->qualified_name = d->qualified_name;
+            if (r->parent_class && d->parent_class) {
+                r->parent_class = d->parent_class;
+            }
+        }
+    }
+}
+
+/* Restore the namespace of one expanded namespace_definition inside `scope`
+ * (NULL at file level). *members becomes the scope of its members; false when
+ * the text does not prove it. */
+static bool cbm_restore_namespace_node(cbm_ns_restore_t *st, TSNode node, const char *scope,
+                                       const char **members) {
+    const CBMExtractCtx *ctx = st->pp_ctx;
+    TSNode name = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    TSNode body = ts_node_child_by_field_name(node, TS_FIELD("body"));
+    *members = scope;
+    if (ts_node_is_null(name)) {
+        return true; /* an unnamed namespace adds no segment */
+    }
+    uint32_t first = ts_node_start_point(node).row + 1;
+    uint32_t last = ts_node_end_point(node).row + 1;
+    if (ts_node_is_null(body) || last > (uint32_t)st->pp->expanded_line_count ||
+        !st->pp->belongs_to_main_file[first] || !st->pp->belongs_to_main_file[last]) {
+        return false;
+    }
+    uint32_t lo = st->pp->original_line_by_expanded_line[first];
+    uint32_t hi = st->pp->original_line_by_expanded_line[last];
+    const char *text = cbm_node_text(ctx->arena, name, ctx->source);
+    const char *spelled = text ? cbm_arena_sprintf(ctx->arena, "namespace %s", text) : NULL;
+    uint32_t line = first;
+    if (!lo || !hi || !spelled || !cbm_line_contains(st->source, st->source_len, lo, spelled) ||
+        !cbm_lines_hold_whole_conditionals(st->source, st->source_len, lo, hi) ||
+        cbm_closing_brace(ctx->source, ctx->source_len, (int)ts_node_start_byte(body), &line,
+                          last) != (int)ts_node_end_byte(body) - 1) {
+        return false;
+    }
+    /* The QN the definition walk gives the members (compute_class_qn). */
+    *members = scope ? cbm_arena_sprintf(ctx->arena, "%s.%s", scope, text)
+                     : cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, text,
+                                                   ctx->language);
+    size_t fixed = ctx->result->module_qn ? strlen(ctx->result->module_qn) : 0;
+    if (!*members || fixed == 0 || strncmp(*members, ctx->result->module_qn, fixed) != 0 ||
+        (*members)[fixed] != '.') {
+        return false;
+    }
+    cbm_restore_namespace_on(st, *members, fixed, lo, hi);
+    return true;
+}
+
+/* True when a definition other than the restored one of move `m` still answers
+ * to the QN that move leaves behind: a raw def, or anything the expanded pass,
+ * which has the scopes right, put at or under it. */
+static bool cbm_moved_qn_still_used(const cbm_ns_restore_t *st, int m) {
+    const CBMDefArray *defs = &st->pp_ctx->result->defs;
+    const char *from = st->moves[m].from;
+    size_t len = strlen(from);
+    for (int i = 0; i < defs->count; i++) {
+        const char *qn = defs->items[i].qualified_name;
+        if (qn && strncmp(qn, from, len) == 0 &&
+            (qn[len] == '\0' || (qn[len] == '.' && i >= st->raw_count))) {
+            return true;
+        }
+    }
+    for (int k = 0; k < st->move_count; k++) {
+        if (strcmp(st->moves[k].from, from) == 0 && strcmp(st->moves[k].to, st->moves[m].to) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The callee of a call as it is written at `text`, as a QN suffix (`a::f<T>(x)`
+ * is `a.f`), or NULL when it is no plain or `::`-qualified name. */
+static const char *cbm_written_callee(CBMArena *a, const char *text, size_t len, bool *is_global) {
+    *is_global = false;
+    size_t n = 0;
+    while (n < len && (cbm_identifier_char(text[n]) || text[n] == ':')) {
+        n++;
+    }
+    if (n == len || (text[n] != '(' && text[n] != '<')) {
+        return NULL;
+    }
+    *is_global = n >= 2 && text[0] == ':' && text[1] == ':';
+    char *name = (char *)cbm_arena_alloc(a, n + 1);
+    if (!name) {
+        return NULL;
+    }
+    size_t w = 0;
+    for (size_t i = 0; i < n; i++) {
+        if (text[i] != ':') {
+            name[w++] = text[i];
+        } else if (w > 0 && name[w - 1] != '.') {
+            name[w++] = '.';
+        }
+    }
+    name[w] = '\0';
+    return name;
+}
+
+/* Both passes resolve against the raw defs, so a call to one of several defs
+ * that shared the QN moves [0, count) leave behind names all of them. Pick the
+ * one C++ lookup finds: the written name in the caller's scopes, innermost
+ * first. A member call does not say its scope and keeps its target. */
+static void cbm_retarget_shared_callees(cbm_ns_restore_t *st, int count) {
+    const CBMExtractCtx *ctx = st->pp_ctx;
+    CBMResolvedCallArray *calls = &ctx->result->resolved_calls;
+    for (int i = 0; i < calls->count; i++) {
+        CBMResolvedCall *c = &calls->items[i];
+        bool raw = c->source_origin != CBM_SOURCE_ORIGIN_PREPROCESSED;
+        bool shared = false;
+        for (int m = 0; m < count && c->callee_qn && !shared; m++) {
+            shared = strcmp(st->moves[m].from, c->callee_qn) == 0;
+        }
+        if (!shared || !c->caller_qn || c->site_end_byte <= c->site_start_byte ||
+            c->site_end_byte > (uint32_t)(raw ? st->source_len : ctx->source_len)) {
+            continue;
+        }
+        bool is_global = false;
+        const char *name =
+            cbm_written_callee(ctx->arena, (raw ? st->source : ctx->source) + c->site_start_byte,
+                               c->site_end_byte - c->site_start_byte, &is_global);
+        const char *target = NULL;
+        if (name && is_global) {
+            const char *qn = ctx->module_qn
+                                 ? cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, name)
+                                 : NULL;
+            if (qn && strcmp(qn, c->callee_qn) != 0) {
+                for (int m = 0; m < count && !target; m++) {
+                    if (strcmp(st->moves[m].from, c->callee_qn) == 0 &&
+                        strcmp(st->moves[m].to, qn) == 0) {
+                        target = st->moves[m].to;
+                    }
+                }
+            }
+        } else {
+            for (int scope = (int)strlen(c->caller_qn); name && !target && scope > 0;) {
+                while (scope > 0 && c->caller_qn[scope] != '.') {
+                    scope--;
+                }
+                const char *qn =
+                    cbm_arena_sprintf(ctx->arena, "%.*s.%s", scope, c->caller_qn, name);
+                if (!qn || strcmp(qn, c->callee_qn) == 0) {
+                    break;
+                }
+                for (int m = 0; m < count && !target; m++) {
+                    if (strcmp(st->moves[m].from, c->callee_qn) == 0 &&
+                        strcmp(st->moves[m].to, qn) == 0) {
+                        target = st->moves[m].to;
+                    }
+                }
+                scope--;
+            }
+        }
+        if (target) {
+            c->callee_qn = target;
+        }
+    }
+}
+
+/* Restore every namespace the raw parse lost, then move what the raw pass
+ * recorded under the old QNs: everywhere when nothing else uses the old QN,
+ * else only inside the restored definition's own lines. */
+static void cbm_restore_lost_namespaces(cbm_ns_restore_t *st) {
+    const char *scope[CBM_NS_DEPTH_MAX + 1] = {NULL};
+    int depth = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(st->pp_ctx->root);
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cur);
+        const char *kind = ts_node_type(node);
+        const char *members = scope[depth];
+        bool enter = depth == 0 || strcmp(kind, "declaration_list") == 0 ||
+                     strcmp(kind, "linkage_specification") == 0 || strcmp(kind, "ERROR") == 0 ||
+                     (cbm_is_namespace_scope_kind(st->pp_ctx->language, kind) &&
+                      cbm_restore_namespace_node(st, node, scope[depth], &members));
+        if (enter && depth < CBM_NS_DEPTH_MAX && ts_tree_cursor_goto_first_child(&cur)) {
+            scope[++depth] = members;
+            continue;
+        }
+        while (depth > 0 && !ts_tree_cursor_goto_next_sibling(&cur)) {
+            ts_tree_cursor_goto_parent(&cur);
+            depth--;
+        }
+        if (depth == 0) {
+            break;
+        }
+    }
+    ts_tree_cursor_delete(&cur);
+
+    cbm_requalify_rule_t *rules = NULL;
+    int rule_count = 0;
+    int kept = 0;
+    for (int m = 0; m < st->move_count; m++) {
+        st->moves[m].shared = cbm_moved_qn_still_used(st, m);
+    }
+    for (int m = 0; m < st->move_count; m++) {
+        if (st->moves[m].shared) {
+            st->moves[kept++] = st->moves[m];
+        } else {
+            cbm_requalify_push(&rules, &rule_count, st->move_count, st->moves[m].from,
+                               st->moves[m].to, false);
+        }
+    }
+    CBMFileResult *result = st->pp_ctx->result;
+    cbm_requalify_method_bodies(result, st->moves, kept, st->source, st->source_len, st->raw_rw);
+    if (rule_count > 0) {
+        cbm_requalify_result(st->pp_ctx->arena, result, rules, rule_count);
+    }
+    cbm_retarget_shared_callees(st, kept);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, rules);
+    cbm_free(CBM_MEM_CLASS_EXTRACT, st->moves);
+}
+
 /* Only a parse that lost structure wholesale is worth a second parse: the raw
  * root is itself an ERROR, or one top-most error region spans this many lines.
  * Small local errors (a macro the grammar cannot read) are the common case —
@@ -3464,10 +3823,40 @@ static char *cbm_first_branch_projection(const char *src, int len) {
  * them; the gate keeps the extra parse to ~1% of kernel C bytes (sampled). */
 enum { CBM_PROJ_MIN_ERROR_LINES = 20 };
 
+/* True when the projected callable `d` is a raw artifact the rescue above has
+ * already corrected in `defs`, minted again because the projection keeps the
+ * export macro (#3335): the misread head of a type that is there, or a def that
+ * is there at the same site with more of its scope. A constructor on its
+ * class's own line is a member of that type, not a misread head. */
+static bool cbm_projected_def_is_corrected(const CBMDefinition *defs, int count, size_t module_len,
+                                           const CBMDefinition *d) {
+    for (int k = 0; k < count; k++) {
+        const CBMDefinition *h = &defs[k];
+        if (!h->qualified_name || !h->name) {
+            continue;
+        }
+        if (cbm_callable_misreads_type(d, h) &&
+            !(d->parent_class && strcmp(d->parent_class, h->qualified_name) == 0)) {
+            return true;
+        }
+        if (h->start_line == d->start_line && strcmp(h->name, d->name) == 0 &&
+            cbm_def_label_is_callable(h->label)) {
+            size_t len = strlen(h->qualified_name);
+            size_t scope = cbm_qn_scope_len(h->qualified_name, len, h->name, strlen(h->name));
+            if (scope > module_len &&
+                cbm_qn_lacks_namespace(d->qualified_name, h->qualified_name, module_len, scope)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 /* Adopt from the projection only what the raw pass lost: a Function/Method
  * def that overlaps a raw ERROR region, whose QN no def already holds, whose
- * name is on its first raw line, and whose span has definition syntax (the
- * #961 gates). Everything else the projected walk produced is discarded. */
+ * name is on its first raw line, whose span has definition syntax (the #961
+ * gates), and that is no artifact corrected before (#3335). Everything else
+ * the projected walk produced is discarded. */
 static void cbm_rescue_defs_from_projection(CBMExtractCtx *raw_ctx, const TSLanguage *ts_lang) {
     CBMFileResult *result = raw_ctx->result;
     if (!ts_node_has_error(raw_ctx->root)) {
@@ -3522,6 +3911,7 @@ static void cbm_rescue_defs_from_projection(CBMExtractCtx *raw_ctx, const TSLang
             .root = ts_tree_root_node(tree),
         };
         int before = result->defs.count;
+        size_t module_len = result->module_qn ? strlen(result->module_qn) : 0;
         cbm_extract_definitions_without_module(&pctx);
         int w = before;
         for (int i = before; i < result->defs.count; i++) {
@@ -3536,7 +3926,8 @@ static void cbm_rescue_defs_from_projection(CBMExtractCtx *raw_ctx, const TSLang
                 adopt && overlaps &&
                 cbm_line_contains(raw_ctx->source, raw_ctx->source_len, d->start_line, d->name) &&
                 cbm_span_contains_callable_def(raw_ctx->source, raw_ctx->source_len, d->start_line,
-                                               d->end_line, d->name);
+                                               d->end_line, d->name) &&
+                !cbm_projected_def_is_corrected(result->defs.items, before, module_len, d);
             if (adopt) {
                 result->defs.items[w++] = *d;
                 cbm_ht_set(held, result->defs.items[w - 1].qualified_name,
@@ -4792,6 +5183,7 @@ static CBMFileResult *extract_file_ex_body(
             int calls_before = result->calls.count;
             int usages_before = result->usages.count;
             int resolved_before = result->resolved_calls.count;
+            int rw_before = result->rw.count;
 
             // Parse expanded source with fresh tree
             TSParser *pp_parser = get_thread_parser(ts_lang, language);
@@ -4926,6 +5318,16 @@ static CBMFileResult *extract_file_ex_body(
                                                             result, defs_before, preprocessed,
                                                             &raw_regs, source, source_len, pp_state)
                                                       : 0;
+                            if (pp_state && cpp_class_rescue && export_cand_count > 0) {
+                                cbm_ns_restore_t restore = {.pp_ctx = &pp_ctx,
+                                                            .pp = preprocessed,
+                                                            .pp_state = pp_state,
+                                                            .raw_count = defs_before,
+                                                            .raw_rw = rw_before,
+                                                            .source = source,
+                                                            .source_len = source_len};
+                                cbm_restore_lost_namespaces(&restore);
+                            }
                             char *misnested =
                                 twin_count > 0
                                     ? (char *)cbm_calloc(CBM_MEM_CLASS_EXTRACT, (size_t)defs_before)
@@ -4942,13 +5344,19 @@ static CBMFileResult *extract_file_ex_body(
                              * by the raw pass — the misparsed
                              * `class MOD_API Foo {...}` parsed as a
                              * function_definition, and nested defs in its body
-                             * are never walked. Bounded: one span per adopted
-                             * def, capped at 64. */
+                             * are never walked. One span per adopted def:
+                             * gtest.h alone adopts more than 64, and a class
+                             * past a fixed cap lost its methods (#3335). */
                             struct {
                                 uint32_t start;
                                 uint32_t end;
                                 bool is_type;
-                            } rescued_spans[64];
+                            } *rescued_spans = NULL;
+                            if (pp_count > 0) {
+                                rescued_spans =
+                                    cbm_calloc(CBM_MEM_CLASS_EXTRACT,
+                                               (size_t)pp_count * sizeof(*rescued_spans));
+                            }
                             int rescued_count = 0;
                             for (int i = defs_before; i < result->defs.count; i++) {
                                 CBMDefinition *d = &result->defs.items[i];
@@ -5065,8 +5473,10 @@ static CBMFileResult *extract_file_ex_body(
                                             r->label && r->name && d->name &&
                                             strcmp(r->name, d->name) == 0 &&
                                             !cbm_def_label_is_type(r->label) &&
-                                            r->start_line >= d->start_line &&
-                                            r->end_line <= d->end_line && superseded) {
+                                            ((r->start_line >= d->start_line &&
+                                              r->end_line <= d->end_line) ||
+                                             cbm_callable_misreads_type(r, d)) &&
+                                            superseded) {
                                             qn_supersede_any = true;
                                             continue;
                                         }
@@ -5155,31 +5565,17 @@ static CBMFileResult *extract_file_ex_body(
                                      * {...}` parses as a function_definition whose
                                      * declarator is the BASE-CLASS name, so the raw
                                      * pass mints a bogus Function def named after
-                                     * the base spanning the whole class. Fingerprint:
-                                     * a raw callable def with an IDENTICAL span to
-                                     * the adopted type def whose name is one of the
-                                     * adopted def's base classes. A real method is
-                                     * a strict subset of the class span and never
-                                     * carries a base-class name. */
-                                    if (d->label && cbm_def_label_is_type(d->label) && superseded &&
-                                        d->base_classes) {
+                                     * the base spanning the whole class, or after
+                                     * the class itself. */
+                                    if (superseded) {
                                         for (int j = 0; j < defs_before; j++) {
-                                            CBMDefinition *r = &result->defs.items[j];
-                                            if (!r->label || !r->name ||
-                                                !cbm_def_label_is_callable(r->label) ||
-                                                r->start_line != d->start_line ||
-                                                r->end_line != d->end_line) {
-                                                continue;
-                                            }
-                                            for (const char **b = d->base_classes; *b; b++) {
-                                                if (strcmp(*b, r->name) == 0) {
-                                                    superseded[j] = 1;
-                                                    break;
-                                                }
+                                            if (cbm_callable_misreads_type(&result->defs.items[j],
+                                                                           d)) {
+                                                superseded[j] = 1;
                                             }
                                         }
                                     }
-                                    if (rescued_count < 64) {
+                                    if (rescued_spans) {
                                         rescued_spans[rescued_count].start = d->start_line;
                                         rescued_spans[rescued_count].end = d->end_line;
                                         rescued_spans[rescued_count].is_type =
@@ -5212,8 +5608,9 @@ static CBMFileResult *extract_file_ex_body(
                             }
                             if (body_move_count > 0) {
                                 cbm_requalify_method_bodies(result, body_moves, body_move_count,
-                                                            source, source_len);
+                                                            source, source_len, rw_before);
                             }
+                            cbm_free(CBM_MEM_CLASS_EXTRACT, rescued_spans);
                             cbm_free(CBM_MEM_CLASS_EXTRACT, misnested);
                             cbm_free(CBM_MEM_CLASS_EXTRACT, requalify);
                             cbm_free(CBM_MEM_CLASS_EXTRACT, body_moves);
