@@ -1378,6 +1378,20 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     }
     cbm_pipeline_emit_go_kit_grpc(ctx->gbuf, ctx->gbuf, source_node, call, module_qn, imp_keys,
                                   imp_vals, imp_count);
+    /* The extractor read this route from its gorilla/mux chain; what its callee
+     * resolves to adds nothing. MUST match pass_parallel.c. */
+    if (call->mux_route) {
+        CBMCall one = *call;
+        const char *rest = call->http_method;
+        char method[CBM_SZ_16];
+        do {
+            cbm_pipeline_mux_route_next(&one, &rest, method, sizeof(method));
+            evidence->calls_emitted |=
+                handle_route_registration(ctx, &one, source_node, module_qn, result, imp_keys,
+                                          imp_vals, imp_count, route_mount, lang);
+        } while (rest);
+        return SKIP_ONE;
+    }
 
     /* LSP-resolved calls take precedence over registry-textual matching.
      * Unique-tail fallbacks are JVM-only (see cbm_pipeline_lsp_allow_tail_match). */

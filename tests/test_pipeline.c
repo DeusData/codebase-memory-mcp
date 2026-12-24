@@ -56272,6 +56272,185 @@ TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883) {
     return go_factory_handler_pipeline_case_issue2883(true);
 }
 
+/* A gorilla/mux route is a chain of calls, and only its last call names the
+ * handler: `r.Path("/x").Methods("POST").Handler(h)` left no Route, and
+ * `r.HandleFunc("/x", h).Methods("GET")` one for any method. The chain is read
+ * whole, with the prefix and methods of its subrouters, in the sequential and
+ * the parallel pass alike. A path or method the file does not state gives no
+ * Route; a handler that is a variable, a parameter or one of several gives a
+ * Route without HANDLES; a wrapper is never the handler. */
+static int go_mux_chain_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_mux_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod",
+                    "module example.com/cart\n\ngo 1.22\n\n"
+                    "require github.com/gorilla/mux v1.8.1\n");
+    write_temp_file(tmp, "routes.go",
+                    "package cart\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/gorilla/mux\"\n"
+                    ")\n"
+                    "\n"
+                    "const basePath = \"/cart/v1\"\n"
+                    "\n"
+                    "type API struct{ health http.HandlerFunc }\n"
+                    "\n"
+                    "func (a *API) remove(w http.ResponseWriter, r *http.Request) {}\n"
+                    "\n"
+                    "func list(w http.ResponseWriter, r *http.Request)    {}\n"
+                    "func create(w http.ResponseWriter, r *http.Request)  {}\n"
+                    "func replace(w http.ResponseWriter, r *http.Request) {}\n"
+                    "func item(w http.ResponseWriter, r *http.Request)    {}\n"
+                    "func search(w http.ResponseWriter, r *http.Request)  {}\n"
+                    "func files(w http.ResponseWriter, r *http.Request)   {}\n"
+                    "func health(w http.ResponseWriter, r *http.Request)  {}\n"
+                    "func hidden(w http.ResponseWriter, r *http.Request)  {}\n"
+                    "\n"
+                    "func newCheckout(d int) http.Handler { return nil }\n"
+                    "\n"
+                    "func withAuth(next http.Handler) http.Handler                       { return next }\n"
+                    "func withLimit(max int, next http.Handler, names []string) http.Handler { return next }\n"
+                    "func merge(a, b http.Handler) http.Handler                          { return a }\n"
+                    "\n"
+                    "func register(r *mux.Router, api *API, prefix string, method string, given http.Handler) {\n"
+                    "\tr.Path(\"/cart/v1/list\").Methods(http.MethodGet).HandlerFunc(list)\n"
+                    "\tr.Methods(\"POST\").Path(basePath + \"/create\").HandlerFunc(create)\n"
+                    "\tr.Path(basePath + \"/items/{id:[0-9]{3}}\").\n"
+                    "\t\tMethods(\"PUT\", http.MethodPatch).\n"
+                    "\t\tName(\"replace\").\n"
+                    "\t\tHandlerFunc(replace)\n"
+                    "\tr.Path(\"/cart/v1/remove\").HandlerFunc(api.remove).Methods(\"DELETE\")\n"
+                    "\tr.Path(\"/cart/v1/any\").HandlerFunc(item)\n"
+                    "\tr.PathPrefix(\"/files/\").HandlerFunc(files)\n"
+                    "\tr.HandleFunc(\"/cart/v1/search\", search).Methods(\"get\")\n"
+                    "\tr.HandleFunc(basePath+\"/recent\", withAuth(search))\n"
+                    "\tr.Path(\"/cart/v1/checkout\").Methods(\"POST\").Handler(withAuth(newCheckout(1)))\n"
+                    "\tr.Path(\"/cart/v1/limited\").Methods(\"GET\").Handler(withLimit(5, withAuth(http.HandlerFunc(list)), []string{\"a,b\"}))\n"
+                    "\tr.Path(\"/cart/v1/limit2\").Methods(\"GET\").Handler(withLimit(5, health, []string{\"(a\", \"b\"}))\n"
+                    "\n"
+                    "\tsub := r.PathPrefix(\"/admin\").Subrouter()\n"
+                    "\tsub.Path(\"/health\").Methods(\"GET\").HandlerFunc(health)\n"
+                    "\tgets := sub.Methods(http.MethodGet).Subrouter()\n"
+                    "\tgets.HandleFunc(\"/stats\", health)\n"
+                    "\n"
+                    "\tlocal := newCheckout(2)\n"
+                    "\tr.Path(\"/none/local\").Methods(\"GET\").Handler(local)\n"
+                    "\tr.Path(\"/none/field\").Methods(\"GET\").Handler(api.health)\n"
+                    "\tr.Path(\"/none/param\").Methods(\"GET\").Handler(given)\n"
+                    "\tr.Path(\"/none/wrapped\").Methods(\"GET\").Handler(withLimit(5, local, nil))\n"
+                    "\tr.Path(\"/none/two\").Methods(\"GET\").Handler(merge(list, create))\n"
+                    "\n"
+                    "\tr.Path(prefix + \"/dropped/path\").Methods(\"GET\").HandlerFunc(hidden)\n"
+                    "\tr.Path(\"/dropped/method\").Methods(method).HandlerFunc(hidden)\n"
+                    "\tr.Methods(\"GET\").HandlerFunc(hidden)\n"
+                    "\tr.PathPrefix(prefix).Subrouter().Path(\"/dropped/sub\").HandlerFunc(hidden)\n"
+                    "}\n"
+                    "\n"
+                    "func shadow(r *mux.Router, basePath string) {\n"
+                    "\tr.Path(basePath + \"/dropped/shadow\").Methods(\"GET\").HandlerFunc(hidden)\n"
+                    "}\n");
+    write_temp_file(tmp, "tree/tree.go",
+                    "package tree\n"
+                    "\n"
+                    "type Node struct{}\n"
+                    "\n"
+                    "func (n *Node) Path(p string) *Node       { return n }\n"
+                    "func (n *Node) Methods(m string) *Node    { return n }\n"
+                    "func (n *Node) Handler(f func())          {}\n"
+                    "\n"
+                    "func leaf() {}\n"
+                    "\n"
+                    "func build(n *Node) { n.Path(\"/leaf\").Methods(\"GET\").Handler(leaf) }\n");
+    for (int i = 0; parallel && i < 52; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/mux.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    static const struct {
+        const char *handler; /* NULL: a Route without a handler */
+        const char *route;
+    } want[] = {
+        {"list", "__route__GET__/cart/v1/list"},
+        {"create", "__route__POST__/cart/v1/create"},
+        {"replace", "__route__PUT__/cart/v1/items/{}"},
+        {"replace", "__route__PATCH__/cart/v1/items/{}"},
+        {"remove", "__route__DELETE__/cart/v1/remove"},
+        {"item", "__route__ANY__/cart/v1/any"},
+        {"files", "__route__ANY__/files/"},
+        {"search", "__route__GET__/cart/v1/search"},
+        {"search", "__route__ANY__/cart/v1/recent"},
+        {"newCheckout", "__route__POST__/cart/v1/checkout"},
+        {"health", "__route__GET__/cart/v1/limit2"},
+        {"health", "__route__GET__/admin/health"},
+        {"health", "__route__GET__/admin/stats"},
+        {"list", "__route__GET__/cart/v1/limited"},
+        {NULL, "__route__GET__/none/local"},
+        {NULL, "__route__GET__/none/field"},
+        {NULL, "__route__GET__/none/param"},
+        {NULL, "__route__GET__/none/wrapped"},
+        {NULL, "__route__GET__/none/two"},
+    };
+    int routes_wanted = (int)(sizeof(want) / sizeof(want[0]));
+    int handles_wanted = 0;
+    for (int i = 0; i < routes_wanted; i++) {
+        cbm_node_t route = {0};
+        int rc = cbm_store_find_node_by_qn(s, project, want[i].route, &route);
+        int handled = handles_to_route(s, project, want[i].handler, want[i].route);
+        if (rc != CBM_STORE_OK || handled != (want[i].handler ? 1 : 0)) {
+            fprintf(stderr, "  %s: found=%d handles=%d\n", want[i].route, rc == CBM_STORE_OK,
+                    handled);
+        }
+        ASSERT_EQ(rc, CBM_STORE_OK);
+        ASSERT_EQ(handled, want[i].handler ? 1 : 0);
+        handles_wanted += want[i].handler != NULL;
+        cbm_node_free_fields(&route);
+    }
+    /* and nothing else: no Route for what is unknown, none for any method beside
+     * a known one, none from a type that only looks like a router */
+    cbm_node_t *routes = NULL;
+    int route_count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_label(s, project, "Route", &routes, &route_count),
+              CBM_STORE_OK);
+    for (int i = 0; i < route_count; i++) {
+        if (strstr(routes[i].qualified_name, "dropped")) {
+            fprintf(stderr, "  unwanted %s\n", routes[i].qualified_name);
+        }
+    }
+    cbm_store_free_nodes(routes, route_count);
+    ASSERT_EQ(route_count, routes_wanted);
+    ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HANDLES"), handles_wanted);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_mux_route_chain) {
+    return go_mux_chain_case(false);
+}
+
+TEST(pipeline_go_mux_route_chain_parallel) {
+    return go_mux_chain_case(true);
+}
+
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
 /* #1172: legacy partial incremental purge must scan the loaded graph buffer
  * ONCE for the whole batch of changed + deleted files, not once per file. */
@@ -57638,6 +57817,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_axum_qualified_handler_handles_edge_issue2883);
     RUN_TEST(pipeline_go_factory_handler_handles_edge_issue2883);
     RUN_TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883);
+    RUN_TEST(pipeline_go_mux_route_chain);
+    RUN_TEST(pipeline_go_mux_route_chain_parallel);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel);
 }

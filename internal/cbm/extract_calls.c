@@ -3497,19 +3497,262 @@ static bool go_find_binding(CBMExtractCtx *ctx, TSNode use, const char *name, TS
     return true;
 }
 
-static const char *go_group_prefix_for_call(CBMExtractCtx *ctx, TSNode call) {
-    CBMArena *a = ctx->arena;
-    const char *source = ctx->source;
-    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+/* gorilla/mux builds a route by chaining: `r.Path("/x").Methods("POST").Handler(h)`,
+ * `r.HandleFunc("/x", h).Methods("POST")`, and a subrouter the same way:
+ * `r.PathPrefix("/v1").Subrouter()`. These helpers read such a chain. */
+static bool go_file_imports_mux(const CBMExtractCtx *ctx) {
+    const CBMImportArray *imports = &ctx->result->imports;
+    for (int i = 0; i < imports->count; i++) {
+        const char *path = imports->items[i].module_path;
+        /* minio/mux is a fork with the same API */
+        if (path && (strcmp(path, "github.com/gorilla/mux") == 0 ||
+                     strcmp(path, "github.com/minio/mux") == 0)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The method name of a call `recv.Name(args)`, with its receiver and argument
+ * list; NULL for any other expression. */
+static const char *go_method_call(CBMArena *a, TSNode expr, const char *source, TSNode *recv_out,
+                                  TSNode *args_out) {
+    if (ts_node_is_null(expr) || strcmp(ts_node_type(expr), "call_expression") != 0) {
+        return NULL;
+    }
+    TSNode fn = ts_node_child_by_field_name(expr, TS_FIELD("function"));
     if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "selector_expression") != 0) {
         return NULL;
     }
+    TSNode field = ts_node_child_by_field_name(fn, TS_FIELD("field"));
+    *recv_out = ts_node_child_by_field_name(fn, TS_FIELD("operand"));
+    *args_out = ts_node_child_by_field_name(expr, TS_FIELD("arguments"));
+    return ts_node_is_null(field) || ts_node_is_null(*args_out) ? NULL
+                                                                : cbm_node_text(a, field, source);
+}
+
+/* A mux.Route method that only narrows or names the route. */
+static bool go_mux_is_matcher(const char *name) {
+    static const char *const names[] = {"NewRoute",      "Name",        "Host",
+                                        "Schemes",       "Headers",     "Queries",
+                                        "HeadersRegexp", "MatcherFunc", "BuildVarsFunc"};
+    for (size_t i = 0; i < sizeof(names) / sizeof(names[0]); i++) {
+        if (strcmp(names[i], name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The only argument of a call, or a null node. */
+static TSNode go_sole_arg(TSNode args) {
+    TSNode found = {0};
+    uint32_t count = ts_node_named_child_count(args);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode arg = ts_node_named_child(args, i);
+        if (strcmp(ts_node_type(arg), "comment") == 0) {
+            continue;
+        }
+        if (!ts_node_is_null(found)) {
+            return (TSNode){0};
+        }
+        found = arg;
+    }
+    return found;
+}
+
+/* True when `list` (a parameter list) declares `name`. */
+static bool go_params_declare(CBMArena *a, TSNode list, const char *name, const char *source) {
+    uint32_t count = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode param = ts_node_named_child(list, i);
+        uint32_t parts = ts_node_named_child_count(param);
+        for (uint32_t j = 0; j < parts; j++) {
+            TSNode part = ts_node_named_child(param, j);
+            const char *text = strcmp(ts_node_type(part), "identifier") == 0
+                                   ? cbm_node_text(a, part, source)
+                                   : NULL;
+            if (text && strcmp(text, name) == 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* True when `name`, used at `use`, is a parameter or a variable of an enclosing
+ * function, so it is no package-level name; also when that is not known. */
+static bool go_name_is_local(CBMExtractCtx *ctx, TSNode use, const char *name) {
+    TSNode from = use;
+    for (;;) {
+        TSNode bound = {0};
+        if (!go_find_binding(ctx, from, name, &bound) || !ts_node_is_null(bound)) {
+            return true;
+        }
+        TSNode fn = ts_node_parent(from);
+        while (!ts_node_is_null(fn) && !go_is_function_boundary(ts_node_type(fn))) {
+            fn = ts_node_parent(fn);
+        }
+        if (ts_node_is_null(fn) || strcmp(ts_node_type(fn), "source_file") == 0) {
+            return false;
+        }
+        if (go_params_declare(ctx->arena, ts_node_child_by_field_name(fn, TS_FIELD("parameters")),
+                              name, ctx->source) ||
+            go_params_declare(ctx->arena, ts_node_child_by_field_name(fn, TS_FIELD("receiver")),
+                              name, ctx->source)) {
+            return true;
+        }
+        from = fn;
+    }
+}
+
+/* The value this file's package-level `const name = value` gives, or a null node. */
+static TSNode go_file_const(CBMExtractCtx *ctx, const char *name) {
+    TSNode value = {0};
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    while (more && ts_node_is_null(value)) {
+        TSNode decl = ts_tree_cursor_current_node(&cursor);
+        uint32_t specs = strcmp(ts_node_type(decl), "const_declaration") == 0
+                             ? ts_node_named_child_count(decl)
+                             : 0;
+        for (uint32_t i = 0; i < specs && ts_node_is_null(value); i++) {
+            TSNode spec = ts_node_named_child(decl, i);
+            if (strcmp(ts_node_type(spec), "const_spec") == 0) {
+                value = go_var_spec_binding(ctx->arena, spec, name, ctx->source);
+            }
+        }
+        more = ts_tree_cursor_goto_next_sibling(&cursor);
+    }
+    ts_tree_cursor_delete(&cursor);
+    return value;
+}
+
+/* The exact string of a path expression: a literal, a constant of this file, or
+ * a sum of those. NULL when any part is unknown. */
+static const char *go_exact_string(CBMExtractCtx *ctx, TSNode expr, int depth) {
+    enum { GO_STRING_DEPTH_MAX = 8 };
+    if (ts_node_is_null(expr) || depth >= GO_STRING_DEPTH_MAX) {
+        return NULL;
+    }
+    const char *kind = ts_node_type(expr);
+    if (strcmp(kind, "parenthesized_expression") == 0) {
+        return go_exact_string(ctx, ts_node_named_child(expr, 0), depth + 1);
+    }
+    if (strcmp(kind, "identifier") == 0) {
+        const char *name = cbm_node_text(ctx->arena, expr, ctx->source);
+        return name && !go_name_is_local(ctx, expr, name)
+                   ? go_exact_string(ctx, go_file_const(ctx, name), depth + 1)
+                   : NULL;
+    }
+    if (strcmp(kind, "binary_expression") == 0) {
+        TSNode op = ts_node_child_by_field_name(expr, TS_FIELD("operator"));
+        if (ts_node_is_null(op) || strcmp(ts_node_type(op), "+") != 0) {
+            return NULL;
+        }
+        const char *left =
+            go_exact_string(ctx, ts_node_child_by_field_name(expr, TS_FIELD("left")), depth + 1);
+        const char *right =
+            left ? go_exact_string(ctx, ts_node_child_by_field_name(expr, TS_FIELD("right")),
+                                   depth + 1)
+                 : NULL;
+        return right ? cbm_arena_sprintf(ctx->arena, "%s%s", left, right) : NULL;
+    }
+    return go_string_literal_value(ctx->arena, expr, ctx->source);
+}
+
+/* A mux path template, its variables without their patterns: "/x/{id:[0-9]{3}}"
+ * reads "/x/{id}". NULL unless it opens with a slash, as mux requires. */
+static const char *go_mux_template(CBMArena *a, const char *path) {
+    if (!path || path[0] != '/') {
+        return NULL;
+    }
+    char *out = cbm_arena_strndup(a, path, strlen(path));
+    if (!out) {
+        return NULL;
+    }
+    size_t n = 0;
+    int depth = 0;
+    bool pattern = false;
+    for (const char *p = path; *p; p++) {
+        if (*p == '}' && depth > 0 && --depth == 0) {
+            pattern = false;
+        }
+        pattern = pattern || (*p == ':' && depth == 1);
+        if (*p == '{') {
+            depth++;
+        }
+        if (!pattern) {
+            out[n++] = *p;
+        }
+    }
+    out[n] = '\0';
+    return depth == 0 ? out : NULL;
+}
+
+/* The methods a `.Methods(...)` call names, comma-separated; NULL when one of
+ * them is neither a literal nor a net/http constant. */
+static const char *go_mux_methods(CBMExtractCtx *ctx, TSNode args) {
+    enum { GO_METHOD_MAX = 15, GO_HTTP_CONST_PREFIX = 11 }; /* strlen("http.Method") */
+    const char *list = NULL;
+    uint32_t count = ts_node_named_child_count(args);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode arg = ts_node_named_child(args, i);
+        const char *kind = ts_node_type(arg);
+        if (strcmp(kind, "comment") == 0) {
+            continue;
+        }
+        const char *text = NULL;
+        if (strcmp(kind, "selector_expression") == 0) {
+            text = cbm_node_text(ctx->arena, arg, ctx->source);
+            text = text && strncmp(text, "http.Method", GO_HTTP_CONST_PREFIX) == 0
+                       ? text + GO_HTTP_CONST_PREFIX
+                       : NULL;
+        } else {
+            text = go_exact_string(ctx, arg, 0);
+        }
+        size_t len = text ? strlen(text) : 0;
+        if (len == 0 || len > GO_METHOD_MAX) {
+            return NULL;
+        }
+        char method[GO_METHOD_MAX + 1];
+        for (size_t j = 0; j < len; j++) {
+            method[j] = text[j] >= 'a' && text[j] <= 'z' ? (char)(text[j] - 'a' + 'A') : text[j];
+            if (method[j] < 'A' || method[j] > 'Z') {
+                return NULL;
+            }
+        }
+        method[len] = '\0';
+        list = list ? cbm_arena_sprintf(ctx->arena, "%s,%s", list, method)
+                    : cbm_arena_strndup(ctx->arena, method, len);
+    }
+    return list;
+}
+
+/* What the receivers of a route registration add to it. */
+typedef struct {
+    const char *prefix;  /* composed prefix of the groups and subrouters, or NULL */
+    const char *path;    /* the path of the route builder itself, or NULL */
+    const char *methods; /* its methods, else those of its subrouter, or NULL for any */
+    bool unknown;        /* a prefix, path or method that could not be read */
+} go_route_scope_t;
+
+/* `builder`: `expr` is a mux.Route under construction (what `.Handler(h)` is
+ * called on); otherwise it is the router a route is registered on. */
+static go_route_scope_t go_route_scope(CBMExtractCtx *ctx, TSNode expr, bool builder) {
+    CBMArena *a = ctx->arena;
+    const char *source = ctx->source;
+    const go_route_scope_t unknown = {.unknown = true};
+    go_route_scope_t scope = {0};
+    bool mux = builder || go_file_imports_mux(ctx);
+    bool own = builder;    /* still inside the route's own chain */
+    bool in_mux = builder; /* inside a chain of mux.Route methods */
     const char *parts[GO_GROUP_HOPS_MAX] = {NULL};
     int part_count = 0;
-    TSNode recv = ts_node_child_by_field_name(fn, TS_FIELD("operand"));
+    TSNode recv = expr;
     for (int hop = 0; !ts_node_is_null(recv); hop++) {
         if (hop >= GO_GROUP_HOPS_MAX) {
-            return NULL; /* chain too deep to trust: never a partial prefix */
+            return unknown; /* chain too deep to trust: never a partial prefix */
         }
         const char *k = ts_node_type(recv);
         if (strcmp(k, "parenthesized_expression") == 0 && ts_node_named_child_count(recv) > 0) {
@@ -3520,24 +3763,188 @@ static const char *go_group_prefix_for_call(CBMExtractCtx *ctx, TSNode call) {
             const char *name = cbm_node_text(a, recv, source);
             TSNode bound = {0};
             if (name && !go_find_binding(ctx, recv, name, &bound)) {
-                return NULL; /* never a partial prefix */
+                return unknown; /* never a partial prefix */
             }
             recv = bound;
             continue; /* unbound (parameter, package var): root reached */
         }
         TSNode inner = {0};
+        TSNode args = {0};
+        const char *name = mux ? go_method_call(a, recv, source, &inner, &args) : NULL;
+        if (name && strcmp(name, "Subrouter") == 0) {
+            in_mux = true;
+            own = false;
+            recv = inner;
+            continue;
+        }
+        if (name && in_mux) {
+            if (strcmp(name, "PathPrefix") == 0 || strcmp(name, "Path") == 0) {
+                const char *part = go_mux_template(a, go_exact_string(ctx, go_sole_arg(args), 0));
+                if (!part) {
+                    return unknown;
+                }
+                if (own) {
+                    scope.path = scope.path ? route_path_with_prefix(a, part, scope.path) : part;
+                } else {
+                    parts[part_count++] = part;
+                }
+                recv = inner;
+                continue;
+            }
+            if (strcmp(name, "Methods") == 0) {
+                const char *methods = go_mux_methods(ctx, args);
+                if (!methods) {
+                    return unknown;
+                }
+                scope.methods = scope.methods ? scope.methods : methods;
+                recv = inner;
+                continue;
+            }
+            if (go_mux_is_matcher(name)) {
+                recv = inner;
+                continue;
+            }
+        }
         const char *prefix = NULL;
         int g = go_group_call(a, recv, source, &inner, &prefix);
         if (g < 0) {
-            return NULL; /* dynamic prefix: do not guess */
+            return unknown; /* dynamic prefix: do not guess */
         }
         if (g == 0) {
             break; /* root router constructor or other expression */
         }
+        in_mux = false;
+        own = false;
         parts[part_count++] = prefix; /* inner-first */
         recv = inner;
     }
-    return route_prefix_compose(a, parts, part_count);
+    scope.prefix = route_prefix_compose(a, parts, part_count);
+    return scope;
+}
+
+/* The router (or route builder) a route call is made on, or a null node. */
+static TSNode go_call_receiver(TSNode call) {
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    return ts_node_is_null(fn) || strcmp(ts_node_type(fn), "selector_expression") != 0
+               ? (TSNode){0}
+               : ts_node_child_by_field_name(fn, TS_FIELD("operand"));
+}
+
+static const char *go_group_prefix_for_call(CBMExtractCtx *ctx, TSNode call) {
+    return go_route_scope(ctx, go_call_receiver(call), false).prefix;
+}
+
+/* Read the methods chained AFTER a registration, `r.Handle("/x", h).Methods("GET")`.
+ * False when the chain goes on in a way that leaves the route unknown. */
+static bool go_mux_trailing_methods(CBMExtractCtx *ctx, TSNode call, const char **methods) {
+    for (;;) {
+        TSNode sel = ts_node_parent(call);
+        TSNode next = ts_node_is_null(sel) ? sel : ts_node_parent(sel);
+        TSNode recv = {0};
+        TSNode args = {0};
+        const char *name = go_method_call(ctx->arena, next, ctx->source, &recv, &args);
+        if (!name || !ts_node_eq(recv, call)) {
+            return true;
+        }
+        if (strcmp(name, "Methods") == 0) {
+            *methods = go_mux_methods(ctx, args);
+            if (!*methods) {
+                return false;
+            }
+        } else if (strcmp(name, "Path") == 0 || strcmp(name, "PathPrefix") == 0) {
+            return false;
+        } else if (!go_mux_is_matcher(name)) {
+            return true;
+        }
+        call = next;
+    }
+}
+
+/* The handler a `.Handler(h)` call names: a function or method reference, or the
+ * callee of `wrap(h)` / `newHandler(d)`, whose arguments the route passes read. A
+ * variable or parameter names no function. */
+static const char *go_mux_handler_ref(CBMExtractCtx *ctx, TSNode arg) {
+    const char *kind = ts_node_type(arg);
+    if (strcmp(kind, "call_expression") == 0) {
+        arg = ts_node_child_by_field_name(arg, TS_FIELD("function"));
+        kind = ts_node_is_null(arg) ? "" : ts_node_type(arg);
+    } else if (strcmp(kind, "identifier") == 0) {
+        const char *name = cbm_node_text(ctx->arena, arg, ctx->source);
+        return name && !go_name_is_local(ctx, arg, name) ? name : NULL;
+    }
+    if (strcmp(kind, "identifier") != 0 && strcmp(kind, "selector_expression") != 0) {
+        return NULL;
+    }
+    const char *text = cbm_node_text(ctx->arena, arg, ctx->source);
+    return text && !strpbrk(text, "([{ \t\r\n") ? text : NULL;
+}
+
+/* True for `r.Path("/x")` inside a chain that goes on to `.Handler(h)` or
+ * `.Subrouter()`: its path declares a route, it is no request to that URL. */
+static bool go_mux_is_step(CBMExtractCtx *ctx, TSNode call) {
+    for (;;) {
+        TSNode sel = ts_node_parent(call);
+        TSNode next = ts_node_is_null(sel) ? sel : ts_node_parent(sel);
+        TSNode recv = {0};
+        TSNode args = {0};
+        const char *name = go_method_call(ctx->arena, next, ctx->source, &recv, &args);
+        if (!name || !ts_node_eq(recv, call)) {
+            return false;
+        }
+        if (strcmp(name, "Handler") == 0 || strcmp(name, "HandlerFunc") == 0 ||
+            strcmp(name, "Subrouter") == 0) {
+            return true;
+        }
+        if (strcmp(name, "Methods") != 0 && strcmp(name, "Path") != 0 &&
+            strcmp(name, "PathPrefix") != 0 && !go_mux_is_matcher(name)) {
+            return false;
+        }
+        call = next;
+    }
+}
+
+/* Fill in the route a gorilla/mux chain registers with this call. */
+static void go_mux_route(CBMExtractCtx *ctx, TSNode node, TSNode args, CBMCall *call) {
+    TSNode recv = {0};
+    TSNode own_args = {0};
+    const char *name = go_method_call(ctx->arena, node, ctx->source, &recv, &own_args);
+    if (!name) {
+        return;
+    }
+    if (strcmp(name, "Path") == 0 || strcmp(name, "PathPrefix") == 0) {
+        if (go_file_imports_mux(ctx) && go_mux_is_step(ctx, node)) {
+            call->first_string_arg = NULL;
+            call->second_arg_name = NULL;
+            call->arg_count = 0;
+        }
+        return;
+    }
+    bool builder = strcmp(name, "Handler") == 0 || strcmp(name, "HandlerFunc") == 0;
+    if ((!builder && strcmp(name, "Handle") != 0 && strcmp(name, "HandleFunc") != 0) ||
+        !go_file_imports_mux(ctx)) {
+        return;
+    }
+    go_route_scope_t scope = go_route_scope(ctx, recv, builder);
+    if (scope.unknown || !go_mux_trailing_methods(ctx, node, &scope.methods)) {
+        return;
+    }
+    TSNode handler = {0};
+    if (builder) {
+        handler = go_sole_arg(args);
+    } else if (ts_node_named_child_count(args) == PAIR_LEN) {
+        /* `Handle(path, h)`: the path is this call's own */
+        scope.path =
+            go_mux_template(ctx->arena, go_exact_string(ctx, ts_node_named_child(args, 0), 0));
+        handler = ts_node_named_child(args, SKIP_ONE);
+    }
+    if (!scope.path || ts_node_is_null(handler)) {
+        return;
+    }
+    call->first_string_arg =
+        scope.prefix ? route_path_with_prefix(ctx->arena, scope.prefix, scope.path) : scope.path;
+    call->second_arg_name = go_mux_handler_ref(ctx, handler);
+    call->http_method = scope.methods;
+    call->mux_route = true;
 }
 
 /* Routes registered inside router groups must carry the composed path — the
@@ -6593,6 +7000,7 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                 }
                 if (ctx->language == CBM_LANG_GO) {
                     go_kit_grpc_mark(ctx, node, args, &call);
+                    go_mux_route(ctx, node, args, &call);
                 }
             }
 
