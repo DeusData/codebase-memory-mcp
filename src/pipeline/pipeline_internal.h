@@ -2560,8 +2560,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_semantic.c, stand-in edges), so a type it re-creates keeps its
  *      IMPLEMENTS and OVERRIDE edges to them. An index that went through
  *      updates before can lack those edges, so it rebuilds once on upgrade.
+ *  62: Python: a request on an object of an HTTP library's client class is an
+ *      HTTP_CALLS edge, no longer the registration of a route (py_lsp.c). An
+ *      index built before keeps the registration for its unchanged files, so
+ *      it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 61 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 62 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

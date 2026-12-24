@@ -31699,6 +31699,104 @@ static int count_calls_between(cbm_store_t *s, const char *project, const char *
     return count_calls_between_prop(s, project, caller_sub, callee_sub, NULL);
 }
 
+/* A Python request on a client object sends HTTP; the bare verb made it a route
+ * registration. The object's type decides, in whichever file it is made. The
+ * controls stay as they were: a server's routes, a receiver of unknown type and
+ * a dict. */
+static int py_http_client_not_route_case(int pad_files, const char *db_name) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_client_route_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "shop/net.py",
+                    "import httpx\n\n\n"
+                    "def make_client(url: str) -> httpx.AsyncClient:\n"
+                    "    return httpx.AsyncClient(base_url=url)\n");
+    write_temp_file(tmp, "shop/client.py",
+                    "import aiohttp\n"
+                    "import httpx2\n"
+                    "import requests\n"
+                    "from httpx import AsyncClient\n"
+                    "from shop.net import make_client\n\n"
+                    "CART = \"/v1/cart/constant\"\n\n\n"
+                    "class Cart:\n"
+                    "    def __init__(self, other: AsyncClient | None = None):\n"
+                    "        self._made = make_client(\"http://cart\")\n"
+                    "        self._own = httpx2.AsyncClient(base_url=\"http://cart\")\n"
+                    "        self._other = other\n\n"
+                    "    async def by_factory(self):\n"
+                    "        return await self._made.post(\"/v1/cart/factory\")\n\n"
+                    "    async def by_field(self, cart_id: str):\n"
+                    "        return await self._own.get(f\"/v1/cart/{cart_id}\")\n\n"
+                    "    async def by_optional(self):\n"
+                    "        return await self._other.delete(CART)\n\n\n"
+                    "async def by_with():\n"
+                    "    async with aiohttp.ClientSession() as session:\n"
+                    "        return await session.put(\"/v1/cart/with\")\n\n\n"
+                    "def by_local():\n"
+                    "    s = requests.Session()\n"
+                    "    return s.get(\"/v1/cart/local\")\n\n\n"
+                    "def by_import():\n"
+                    "    c = AsyncClient()\n"
+                    "    return c.get(\"/v1/cart/import\")\n\n\n"
+                    "def not_typed(thing):\n"
+                    "    return thing.get(\"/v1/cart/unknown\")\n\n\n"
+                    "def from_dict(found: dict):\n"
+                    "    return found.get(\"/v1/cart/dict\")\n");
+    write_temp_file(tmp, "shop/server.py",
+                    "from fastapi import FastAPI\n\n"
+                    "app = FastAPI()\n\n\n"
+                    "def show():\n    return 1\n\n\n"
+                    "def register():\n"
+                    "    app.get(\"/v1/show\")(show)\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, db_name, &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const struct {
+        const char *caller;
+        const char *route;
+    } sends[] = {
+        {"by_factory", "__route__POST__/v1/cart/factory"},
+        {"by_field", "__route__GET__/v1/cart/{}"},
+        {"by_optional", "__route__DELETE__/v1/cart/constant"},
+        {"by_with", "__route__PUT__/v1/cart/with"},
+        {"by_local", "__route__GET__/v1/cart/local"},
+        {"by_import", "__route__GET__/v1/cart/import"},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(sends) / sizeof(sends[0]); i++) {
+        int http = http_calls_to_route(s, project, sends[i].caller, sends[i].route);
+        int registered = calls_into_route_count(s, project, sends[i].caller);
+        if (http != 1 || registered != 0) {
+            printf("  %s: http %d (want 1), registered %d (want 0)\n", sends[i].caller, http,
+                   registered);
+            wrong++;
+        }
+    }
+    int server = calls_into_route_count(s, project, "register");
+    int server_http = http_calls_to_route(s, project, "register", "__route__GET__/v1/show");
+    int untyped = http_calls_to_route(s, project, "not_typed", "__route__GET__/v1/cart/unknown");
+    int dict = http_calls_to_route(s, project, "from_dict", "__route__GET__/v1/cart/dict");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_EQ(server, 1);
+    ASSERT_EQ(server_http, 0);
+    ASSERT_EQ(untyped, 0);
+    ASSERT_EQ(dict, 0);
+    PASS();
+}
+
+TEST(pipeline_py_http_client_not_route_sequential) {
+    return py_http_client_not_route_case(0, "py_client_seq.db");
+}
+TEST(pipeline_py_http_client_not_route_parallel) {
+    return py_http_client_not_route_case(52, "py_client_par.db");
+}
+
 static int rust_struct_field_uses_seed_only_case(int pad_files, const char *db_name) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_uses_XXXXXX");
@@ -57692,6 +57790,8 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_rust_url_helper_no_fabrication_issue3115);
     RUN_TEST(pipeline_rust_http_client_not_route_sequential_issue3114);
     RUN_TEST(pipeline_rust_http_client_not_route_parallel_issue3114);
+    RUN_TEST(pipeline_py_http_client_not_route_sequential);
+    RUN_TEST(pipeline_py_http_client_not_route_parallel);
     RUN_TEST(pipeline_rust_struct_field_uses_seed_only_issue3114);
     RUN_TEST(pipeline_url_constant_folding_http_calls_issue706_1147);
     RUN_TEST(pipeline_folded_topics_preserve_identity_sequential_parallel);
