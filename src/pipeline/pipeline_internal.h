@@ -1606,8 +1606,10 @@ void cbm_pipeline_post_resolve_routes_all(cbm_gbuf_t *gb);
 int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *files, int file_count);
 
 /* gRPC Route keys. A service is keyed by its full proto name,
- * __grpc__<package>.<Service>/<Method>. A call whose client does not tell the
- * package has the short key __grpc__<Service>/<Method>; its Route gets the
+ * __grpc__<package>.<Service>/<Method>, and __grpc__.<Service>/<Method> when it
+ * is known to have no package (protobuf's own notation for a full name). A call
+ * whose client does not tell the package has the short key
+ * __grpc__<Service>/<Method>, which no service has as its own; its Route gets the
  * HANDLES edges (via CBM_GRPC_VIA_NAME) of the one service of that name the
  * project declares, and none when it declares two. Which services there are is
  * a fact of the whole project, so an update drops these edges and makes them
@@ -1615,6 +1617,8 @@ int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *file
  * the last Route is made. `gb` must hold the whole graph. */
 #define CBM_GRPC_ROUTE_PREFIX "__grpc__"
 #define CBM_GRPC_VIA_NAME "proto_name"
+void cbm_pipeline_grpc_route_qn(char *out, size_t out_size, const char *full_name,
+                                const char *method);
 void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb);
 void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
 
@@ -2407,8 +2411,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      longer bound to a project definition by its name alone
  *      (cbm_pipeline_go_name_guess_foreign). An index built before keeps such
  *      CALLS edges for its unchanged files, so it rebuilds once on upgrade.
+ *  48: gRPC: a service without a package has a full Route key of its own
+ *      (__grpc__.<Service>/<Method>), so the short key only means that the
+ *      call's package is not known (pass_parallel.c, pass_route_nodes.c). An
+ *      index built before mixes the two, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 47 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 48 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

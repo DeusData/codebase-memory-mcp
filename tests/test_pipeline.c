@@ -47276,23 +47276,26 @@ TEST(grpc_short_route_links_only_to_one_service_issue953) {
     ASSERT_EQ(grpc_short_route_handlers(two, 2), 0);
     ASSERT_EQ(grpc_short_route_handlers(copies, 2), 2); /* one service, two files */
     ASSERT_EQ(grpc_short_route_handlers(bare, 1), 1);
-    /* The short key is the packageless service's own. */
-    ASSERT_EQ(grpc_short_route_handlers(bare_and_packaged, 2), 1);
+    /* A service without a package is one of two candidates like any other. */
+    ASSERT_EQ(grpc_short_route_handlers(bare_and_packaged, 2), 0);
     PASS();
 }
 
-/* The same service name in two packages: a Route and one handler each. */
+/* The same service name in two packages and in none: a Route and one handler each. */
 TEST(grpc_routes_of_two_packages_stay_apart_issue953) {
     cbm_gbuf_t *gb = cbm_gbuf_new("g", "/tmp/g");
     grpc_add_proto(gb, "a.proto", "cart.public.v1");
     grpc_add_proto(gb, "b.proto", "cart.private.v1");
+    grpc_add_proto(gb, "c.proto", "");
     cbm_pipeline_post_resolve_routes_all(gb);
     int pub = grpc_edges_into(gb, "HANDLES", "__grpc__cart.public.v1.Cart/Get", "proto_rpc");
     int priv = grpc_edges_into(gb, "HANDLES", "__grpc__cart.private.v1.Cart/Get", "proto_rpc");
+    int bare = grpc_edges_into(gb, "HANDLES", "__grpc__.Cart/Get", "proto_rpc");
     bool short_route = cbm_gbuf_find_by_qn(gb, "__grpc__Cart/Get") != NULL;
     cbm_gbuf_free(gb);
     ASSERT_EQ(pub, 1);
     ASSERT_EQ(priv, 1);
+    ASSERT_EQ(bare, 1);
     ASSERT_FALSE(short_route);
     PASS();
 }
@@ -47301,11 +47304,12 @@ TEST(grpc_routes_of_two_packages_stay_apart_issue953) {
  * package when `tells` is RTI_GO_CONST. The name ends in Service because only a
  * ...ServiceClient is taken for a gRPC client, and the method is not a bare Get,
  * which is taken for a route registration (emit_service_edge). */
-#define RTI_CART_PROTO(package)                        \
-    "syntax = \"proto3\";\n\npackage " package ";\n\n" \
-    "message Req {}\n\nmessage Resp {}\n\n"            \
-    "service CartService {\n"                          \
-    "  rpc GetCart (Req) returns (Resp);\n"            \
+#define RTI_CART_PROTO(package) RTI_CART_PROTO_HEAD("package " package ";\n\n")
+#define RTI_CART_PROTO_HEAD(head)           \
+    "syntax = \"proto3\";\n\n" head          \
+    "message Req {}\n\nmessage Resp {}\n\n" \
+    "service CartService {\n"               \
+    "  rpc GetCart (Req) returns (Resp);\n" \
     "}\n"
 #define RTI_GO_CONST(package) \
     "const CartService_GetCart_FullMethodName = \"/" package ".CartService/GetCart\"\n\n"
@@ -47345,7 +47349,8 @@ static int rti_run_go_grpc(rti_case_t c, const char *client) {
 }
 
 /* The caller does not know the package. Its Route keeps the link to the one
- * CartService after an edit of the caller, and loses it to a second one. */
+ * CartService after an edit of the caller, and loses it to a second one, with
+ * a package or without. */
 TEST(incremental_routes_grpc_short_route_issue953) {
     const rti_edit_t caller = {"web/page.go", RTI_GO_CALLER("b")};
     const rti_edit_t second = {"proto/v2/cart.proto", RTI_CART_PROTO("cart.v2")};
@@ -47367,6 +47372,11 @@ TEST(incremental_routes_grpc_short_route_issue953) {
                               .after_call = RTI_CALL_SHORT};
     ASSERT_EQ(rti_run_go_grpc(edited, RTI_GO_CLIENT("")), 0);
     ASSERT_EQ(rti_run_go_grpc(added, RTI_GO_CLIENT("")), 0);
+    const rti_edit_t bare = {"proto/cart.proto", RTI_CART_PROTO_HEAD("")};
+    rti_case_t added_bare = added;
+    added_bare.name = "short route, second without a package";
+    added_bare.edits = &bare;
+    ASSERT_EQ(rti_run_go_grpc(added_bare, RTI_GO_CLIENT("")), 0);
     PASS();
 }
 
@@ -47383,6 +47393,24 @@ TEST(incremental_routes_grpc_client_package_changed_issue953) {
                           .base_call = RTI_GO_CALL("__grpc__cart.v0.CartService/GetCart"),
                           .after_call = RTI_GO_CALL("__grpc__cart.v1.CartService/GetCart")};
     ASSERT_EQ(rti_run_go_grpc(c, RTI_GO_CLIENT(RTI_GO_CONST("cart.v0"))), 0);
+    PASS();
+}
+
+/* The generated client says its service has no package. The call reaches that
+ * service, once it is there, and not the cart.v1.CartService next to it. */
+TEST(incremental_routes_grpc_service_without_package_issue953) {
+    const rti_edit_t bare = {"proto/cart.proto", RTI_CART_PROTO_HEAD("")};
+    const rti_case_t c = {.name = "service without a package added",
+                    .edits = &bare,
+                    .want_route = RTI_ANY_ROUTE,
+                    .base_qn = RTI_GRPC_V1,
+                    .after_qn = "__grpc__.CartService/GetCart",
+                    .after_present = true,
+                    .base_call = RTI_GO_CALL("__grpc__.CartService/GetCart"),
+                    .after_call = RTI_GO_CALL("__grpc__.CartService/GetCart")};
+    const char *client = RTI_GO_CLIENT(
+        "const CartService_GetCart_FullMethodName = \"/CartService/GetCart\"\n\n");
+    ASSERT_EQ(rti_run_go_grpc(c, client), 0);
     PASS();
 }
 
@@ -56189,6 +56217,7 @@ SUITE(pipeline_c) {
     RUN_TEST(grpc_routes_of_two_packages_stay_apart_issue953);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
+    RUN_TEST(incremental_routes_grpc_service_without_package_issue953);
     RUN_TEST(incremental_routes_sveltekit_handler_added);
     RUN_TEST(incremental_routes_grpc_rpc_added);
     RUN_TEST(incremental_routes_sveltekit_route_deleted);

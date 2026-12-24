@@ -2766,24 +2766,27 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
     return stripped && service[0] && method[0];
 }
 
-/* Put the proto package in front of `service` when the client type the call
- * resolved to (the segment before the method in `method_qn`) declares it. */
-static void grpc_qualify_service(const cbm_gbuf_t *main_gbuf, const char *method_qn, char *service,
+/* Replace `service` by its full proto name when the client type the call
+ * resolved to (the segment before the method in `method_qn`) declares it. False
+ * when the package is not known; a name without one is a service without one. */
+static bool grpc_qualify_service(const cbm_gbuf_t *main_gbuf, const char *method_qn, char *service,
                                  size_t srv_sz) {
     const char *dot = method_qn ? strrchr(method_qn, '.') : NULL;
     char client_qn[CBM_SZ_1K];
     if (!dot || (size_t)(dot - method_qn) >= sizeof(client_qn)) {
-        return;
+        return false;
     }
     snprintf(client_qn, sizeof(client_qn), "%.*s", (int)(dot - method_qn), method_qn);
     char full[CBM_SZ_256];
     if (!cbm_pipeline_grpc_service(cbm_gbuf_find_by_qn(main_gbuf, client_qn), full, sizeof(full))) {
-        return;
+        return false;
     }
     const char *last = strrchr(full, '.');
-    if (strcmp(last ? last + SKIP_ONE : full, service) == 0) {
-        snprintf(service, srv_sz, "%s", full);
+    if (strcmp(last ? last + SKIP_ONE : full, service) != 0) {
+        return false;
     }
+    snprintf(service, srv_sz, "%s", full);
+    return true;
 }
 
 /* Emit GRPC_CALLS edge via gRPC Route node. */
@@ -2805,10 +2808,12 @@ static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
         }
     }
 
-    grpc_qualify_service(main_gbuf, res->qualified_name, service, sizeof(service));
-
     char route_qn[CBM_ROUTE_QN_SIZE];
-    snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", service, method);
+    if (grpc_qualify_service(main_gbuf, res->qualified_name, service, sizeof(service))) {
+        cbm_pipeline_grpc_route_qn(route_qn, sizeof(route_qn), service, method);
+    } else {
+        snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", service, method);
+    }
 
     char route_name[CBM_SZ_512];
     snprintf(route_name, sizeof(route_name), "%s/%s", service, method);

@@ -1100,7 +1100,8 @@ static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store) {
     }
     struct sqlite3 *db = cbm_store_get_db(store);
     sqlite3_stmt *s = NULL;
-    /* A service without a package has no short key of its own: it is one. */
+    /* An index from before version 48 has no 'short' on a service without a
+     * package: the key itself was the short one. */
     if (!db || sqlite3_prepare_v2(db,
                                   "SELECT DISTINCT r.qualified_name, COALESCE(json_extract("
                                   "e.properties, '$.short'), r.qualified_name) FROM edges e "
@@ -1167,7 +1168,7 @@ static bool cr_grpc_full_key(const cr_grpc_scope_t *scope, char *route_qn, size_
     const char *slash = strchr(route_qn, '/');
     const char *dot = strchr(route_qn, '.');
     if (dot && slash && dot < slash) {
-        return true; /* the package is in the key */
+        return true; /* a full key */
     }
     const char *full =
         scope->own.full_by_short ? cbm_ht_get(scope->own.full_by_short, route_qn) : NULL;

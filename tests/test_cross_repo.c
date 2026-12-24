@@ -1581,7 +1581,8 @@ TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611) {
 /* Write a Go repo that calls CartService/GetCart and WishlistService/GetCart
  * through generated clients. The fillers take it past MIN_FILES_FOR_PARALLEL
  * (50): only the parallel route emits GRPC_CALLS. `cart_package` is the proto
- * package the CartService client names, NULL when it names none. */
+ * package the CartService client names, "" when it names a service without one,
+ * NULL when it does not tell. */
 static bool cross_repo_write_grpc_client(const char *dir, const char *cart_package) {
     static const char *const services[] = {"Cart", "Wishlist"};
     for (int i = 0; i < 2; i++) {
@@ -1590,8 +1591,8 @@ static bool cross_repo_write_grpc_client(const char *dir, const char *cart_packa
         char full_name[128] = "";
         if (cart_package && i == 0) {
             snprintf(full_name, sizeof(full_name),
-                     "const CartService_GetCart_FullMethodName = \"/%s.CartService/GetCart\"\n\n",
-                     cart_package);
+                     "const CartService_GetCart_FullMethodName = \"/%s%sCartService/GetCart\"\n\n",
+                     cart_package, cart_package[0] ? "." : "");
         }
         snprintf(rel, sizeof(rel), "gen/shoppb/%s_grpc.pb.go", services[i]);
         snprintf(body, sizeof(body),
@@ -1732,13 +1733,13 @@ static bool cross_repo_grpc_links(const char *cart_package, const char *const *p
         char dir[256] = "/tmp/cbm_cr953p_srv_XXXXXX";
         char proto[512];
         snprintf(proto, sizeof(proto),
-                 "syntax = \"proto3\";\npackage %s;\n\n"
+                 "syntax = \"proto3\";\n%s%s%s\n"
                  "message GetCartRequest { string id = 1; }\n"
                  "message GetCartResponse { string id = 1; }\n\n"
                  "service CartService {\n"
                  "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
                  "}\n",
-                 packages[i]);
+                 packages[i][0] ? "package " : "", packages[i], packages[i][0] ? ";\n" : "");
         ok = cbm_mkdtemp(dir) != NULL;
         if (ok) {
             ok = th_write_file(TH_PATH(dir, "proto/cart.proto"), proto) == 0 &&
@@ -1773,6 +1774,22 @@ TEST(cross_repo_grpc_package_picks_the_service_issue953) {
     PASS();
 }
 
+/* The same for a service without a package: the client that knows it reaches that
+ * one alone, and a client that does not tell reaches it when it is the only one. */
+TEST(cross_repo_grpc_service_without_package_issue953) {
+    const char *const packages[] = {"", "cart.public.v1"};
+    int links[2] = {-1, -1};
+    ASSERT_TRUE(cross_repo_grpc_links("", packages, 2, links));
+    ASSERT_EQ(links[0], 1);
+    ASSERT_EQ(links[1], 0);
+    ASSERT_TRUE(cross_repo_grpc_links(NULL, packages, 2, links));
+    ASSERT_EQ(links[0], 0);
+    ASSERT_EQ(links[1], 0);
+    ASSERT_TRUE(cross_repo_grpc_links(NULL, packages, 1, links));
+    ASSERT_EQ(links[0], 1);
+    PASS();
+}
+
 /* A client that names no package reaches neither of two services, and both
  * projects when they hold the same one. */
 TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953) {
@@ -1793,6 +1810,7 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_grpc_client_matches_proto_service_issue953);
     RUN_TEST(cross_repo_grpc_package_picks_the_service_issue953);
     RUN_TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953);
+    RUN_TEST(cross_repo_grpc_service_without_package_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
     RUN_TEST(cross_repo_escapes_handler_and_caller_names_issue3266);
     RUN_TEST(cross_repo_long_channel_name_props_issue3266);
