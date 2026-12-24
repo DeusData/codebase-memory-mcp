@@ -368,6 +368,13 @@ static void cr_targets_read(cr_targets_t *t, const char *props, const char *with
     yyjson_doc_free(doc);
 }
 
+/* Copy `text` without its terminator to `at`; returns the end of the copy. */
+static char *cr_text_append(char *at, const char *text) {
+    size_t len = strlen(text);
+    memcpy(at, text, len);
+    return at + len;
+}
+
 /* The properties of an edge with these far ends: those of the first one, and
  * `targets` with all of them when there are several. */
 static char *cr_targets_props(const cr_targets_t *t) {
@@ -383,14 +390,16 @@ static char *cr_targets_props(const cr_targets_t *t) {
     if (!out) {
         return NULL;
     }
-    size_t len = (size_t)snprintf(out, size, "%s", t->items[0]);
+    char *end = cr_text_append(out, t->items[0]);
     if (t->count > SKIP_ONE) {
-        len--; /* reopen the object */
+        end--; /* reopen the object */
         for (int i = 0; i < t->count; i++) {
-            len += (size_t)snprintf(out + len, size - len, "%s%s", i ? "," : open, t->items[i]);
+            end = cr_text_append(end, i ? "," : open);
+            end = cr_text_append(end, t->items[i]);
         }
-        snprintf(out + len, size - len, "]}");
+        end = cr_text_append(end, "]}");
     }
+    *end = '\0';
     return out;
 }
 
