@@ -1554,6 +1554,10 @@ enum {
      * always worth attempting; the percentage governs at scale, where it is
      * the honest signal that a rebuild costs less than a repair. */
     CLOSURE_BUDGET_FLOOR_FILES = 8,
+    /* The share of the files the C++ include graph may pull in, above the same
+     * floor: repairing the includers of a header, 14.5% of a 12,918-file
+     * project, took longer than its full build (#3474). */
+    CLOSURE_CPP_INCLUDERS_PERCENT = 10,
     /* Variant partners of partners: real chains are one step (a header and
      * its source, a set of Go build-tagged files); a longer one declines. */
     CLOSURE_VARIANT_ROUNDS_MAX = 8,
@@ -3726,7 +3730,8 @@ static bool closure_add_discovered(CBMHashTable *closure_set, const CBMHashTable
  * update. Needs the called names of every file in the store. `changed`
  * holds the changed files, then the deleted ones; `fresh` the changed files' new
  * rows. Leaves the include edges in `plan` for the repair. Returns a decline
- * reason, or NULL. */
+ * reason, also when the includers are more than CLOSURE_CPP_INCLUDERS_PERCENT
+ * of the files, or NULL. */
 static const char *closure_add_cpp_includers(cbm_store_t *store, const char *project,
                                              closure_plan_t *plan, const CBMHashTable *rows_by_path,
                                              const cbm_lsp_surface_row_t *fresh, int fresh_count,
@@ -3800,6 +3805,11 @@ static const char *closure_add_cpp_includers(cbm_store_t *store, const char *pro
             }
         }
     }
+    int pulled = count - seeds;
+    if (pulled > CLOSURE_BUDGET_FLOOR_FILES &&
+        pulled * 100 > plan->stored_count * CLOSURE_CPP_INCLUDERS_PERCENT) {
+        why = "cpp_includers_over_budget";
+    }
     for (int i = seeds; i < count && !why; i++) {
         why = closure_add_discovered(closure_set, files_by_path, queue[i])
                   ? NULL
@@ -3823,7 +3833,7 @@ static const char *closure_add_cpp_includers(cbm_store_t *store, const char *pro
                   : "dependent_not_discovered";
     }
     if (!why && count > 0) {
-        cbm_log_info("incremental.closure_cpp_includers", "includers", itoa_buf(count - seeds),
+        cbm_log_info("incremental.closure_cpp_includers", "includers", itoa_buf(pulled),
                      "relabelled", itoa_buf(relabelled), "callers", itoa_buf(caller_count));
     }
 

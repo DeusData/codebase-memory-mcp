@@ -55749,6 +55749,125 @@ TEST(pipeline_cpp_namespace_function_follows_the_includes_on_update) {
     PASS();
 }
 
+/* The branches of an `#if` may hold both a class `ns` and the include that opens
+ * a namespace `ns`: the methods of the class the file declares stay Methods. */
+TEST(pipeline_cpp_method_of_the_files_own_class_named_like_a_namespace) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnsown_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "src/api.h", CPPNS_OPEN);
+    const CppNsStep steps[] = {
+        {"src/own.cpp",
+         "#include \"api.h\"\n"
+         "#if 1\nclass ns {\npublic:\n    void m();\n};\n#endif\n"
+         "void ns::m() {}\n",
+         "src.own.ns.m", "Method", NULL},
+    };
+    int wrong = cppns_wrong_step(tmp, steps, 1, false);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* The surface row of `path` in `db`: its sha, and the namespaces it stores. */
+static bool cppns_row(const char *db, const char *path, char *sha, size_t sha_cap, char *spaces,
+                      size_t spaces_cap) {
+    cbm_store_t *s = cbm_store_open_path(db);
+    cbm_lsp_surface_row_t *rows = NULL;
+    int count = 0;
+    bool found = false;
+    if (s && cbm_store_get_lsp_surfaces(s, "fdinc", &rows, &count) == CBM_STORE_OK) {
+        for (int i = 0; i < count; i++) {
+            if (strcmp(rows[i].rel_path, path) == 0) {
+                const char *at = cbm_lsp_surface_cpp_namespaces(rows[i].defs_json);
+                snprintf(sha, sha_cap, "%s", rows[i].surface_sha);
+                snprintf(spaces, spaces_cap, "%.*s", at ? (int)strcspn(at, "\"") : 0, at ? at : "");
+                found = true;
+            }
+        }
+    }
+    cbm_store_free_lsp_surfaces(rows, count);
+    cbm_store_close(s);
+    return found;
+}
+
+/* A .cc file that opens one more namespace concerns the files that include it,
+ * none here, not the files that call its functions. */
+TEST(pipeline_cpp_namespace_opened_in_a_source_file_leaves_its_callers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnssha_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "src/use.cc", "int work();\nint call() { return work(); }\n");
+    const CppNsStep steps[] = {
+        {"src/impl.cc", "namespace old {}\nint work() { return 1; }\n", "src.impl.work", "Function",
+         NULL},
+        {"src/impl.cc", "namespace old {}\nnamespace fresh {}\nint work() { return 1; }\n",
+         "src.impl.work", "Function", NULL},
+    };
+    int wrong = cppns_wrong_step(tmp, steps, (int)(sizeof(steps) / sizeof(steps[0])), false);
+    cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+    char before_db[512];
+    char after_db[512];
+    snprintf(before_db, sizeof(before_db), "%s/full0.db", tmp);
+    snprintf(after_db, sizeof(after_db), "%s/incr.db", tmp);
+    char sha[2][128] = {{0}};
+    char spaces[2][64] = {{0}};
+    bool before =
+        cppns_row(before_db, "src/impl.cc", sha[0], sizeof(sha[0]), spaces[0], sizeof(spaces[0]));
+    bool after =
+        cppns_row(after_db, "src/impl.cc", sha[1], sizeof(sha[1]), spaces[1], sizeof(spaces[1]));
+    cbm_store_t *s = cbm_store_open_path(after_db);
+    int calls = s ? named_edge_count(s, "fdinc", "CALLS", "call", "work") : -1;
+    cbm_store_close(s);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_TRUE(before && after);
+    ASSERT_STR_EQ(spaces[0], "old");
+    ASSERT_STR_EQ(spaces[1], "old fresh");
+    ASSERT_STR_EQ(sha[1], sha[0]);
+    ASSERT_EQ(calls, 1); /* use.cc does depend on impl.cc */
+    ASSERT_EQ(plan.surface_changed, 0);
+    ASSERT_EQ(plan.dependents, 0);
+    ASSERT_EQ(plan.files, 1);
+    PASS();
+}
+
+/* A header that opens a namespace is repaired in place up to eight includers or
+ * a tenth of the files; above both the project is built again. */
+TEST(pipeline_cpp_namespace_includers_over_budget_decline_to_full) {
+    static const struct {
+        int includers;
+        int files; /* with the header */
+        const char *decline;
+    } cases[] = {
+        {8, 60, NULL},
+        {9, 60, "cpp_includers_over_budget"},
+        {9, 100, NULL},
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        char tmp[256];
+        snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnsbudget_XXXXXX");
+        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        write_temp_file(tmp, "src/ns.cpp", "#include \"api.h\"\nvoid ns::g() {}\n");
+        for (int i = 1; i < cases[c].files - 1; i++) {
+            char name[64];
+            char body[128];
+            snprintf(name, sizeof(name), "src/unit%03d.cpp", i);
+            snprintf(body, sizeof(body), "%sint unit%03d() { return %d; }\n",
+                     i < cases[c].includers ? "#include \"api.h\"\n" : "", i, i);
+            write_temp_file(tmp, name, body);
+        }
+        const CppNsStep steps[] = {
+            {"src/api.h", CPPNS_SHUT, "src.ns.ns.g", "Method", NULL},
+            {"src/api.h", CPPNS_OPEN, "src.ns.ns.g", "Function", cases[c].decline},
+        };
+        int wrong = cppns_wrong_step(tmp, steps, (int)(sizeof(steps) / sizeof(steps[0])), false);
+        th_rmtree(tmp);
+        ASSERT_EQ(wrong, 0);
+    }
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
@@ -56667,6 +56786,9 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_cpp_namespace_function_update_resolves_its_callers);
     RUN_TEST(pipeline_cpp_namespace_function_follows_the_includes_on_update);
     RUN_TEST(pipeline_cpp_namespace_reconciles_lsp_defs);
+    RUN_TEST(pipeline_cpp_method_of_the_files_own_class_named_like_a_namespace);
+    RUN_TEST(pipeline_cpp_namespace_opened_in_a_source_file_leaves_its_callers);
+    RUN_TEST(pipeline_cpp_namespace_includers_over_budget_decline_to_full);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the

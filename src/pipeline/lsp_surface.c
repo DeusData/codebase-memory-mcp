@@ -121,7 +121,9 @@
  * edited file (`var w = reg.Get<Widget>()`) would lose the return type a full
  * index gives through an unchanged file's method; it must be re-extracted.
  * 17: a C++ row carries in "cns" the namespaces its file opens and in "inc" a
- * digest of its #include lines (#3474). A version-16 row has no "cns": an
+ * digest of its #include lines (#3474), both outside the surface hash: they
+ * matter only to the files that include it (closure_add_cpp_includers), not to
+ * every file with an edge into it. A version-16 row has no "cns": an
  * edited file defining `ns::f()` would not see that an unchanged header opens
  * `ns`, and keep the function a Method; it must be re-extracted. */
 enum { SURFACE_CODEC_VERSION = 17 };
@@ -931,12 +933,12 @@ int cbm_lsp_surface_scope_from_json(CBMArena *arena, const char *json, cbm_lsp_s
 
 /* Serialize one file's surface: its slice of all_defs plus the registry-only
  * symbols from its raw extraction defs. Returns the JSON string (malloc'd, or
- * from `alc` when given) and its length. With identities, each def's
- * declared-type identities ("ty") are written as well: the stored row carries
- * them, the hashed bytes do not. */
+ * from `alc` when given) and its length. With `stored`, each def's
+ * declared-type identities ("ty") and the C++ namespaces ("cns") are written as
+ * well: the stored row carries them, the hashed bytes do not. */
 static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage language,
                                   const char *rel_path, const CBMLSPDef *defs, int def_count,
-                                  bool identities, const yyjson_alc *alc, size_t *out_len) {
+                                  bool stored, const yyjson_alc *alc, size_t *out_len) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (!doc) {
         return NULL;
@@ -952,8 +954,8 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
     /* The C++ namespaces the file opens decide the label of `ns::f` in the
      * files that include it (#3474). Right after "lang", where the reader looks
      * for it; written only when there are some, so every other row stays as
-     * before. */
-    if (result && result->cpp_namespaces) {
+     * before. Never hashed (see SURFACE_CODEC_VERSION). */
+    if (stored && result && result->cpp_namespaces) {
         yyjson_mut_obj_add_str(doc, root, "cns", result->cpp_namespaces);
     }
 
@@ -1003,7 +1005,7 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         }
         /* Stored for the routes that resolve against this row without
          * re-extracting it; never hashed (see SURFACE_CODEC_VERSION). */
-        if (identities && d->type_scope) {
+        if (stored && d->type_scope) {
             yyjson_mut_obj_add_str(doc, o, "ty", d->type_scope);
         }
         yyjson_mut_arr_add_val(lsp, o);
@@ -1287,24 +1289,24 @@ static void surface_row_build(int i, void *arg) {
     int start = job->def_starts ? job->def_starts[i] : 0;
     int end = job->def_starts ? job->def_starts[i + 1] : 0;
     const CBMLSPDef *slice = job->all_defs ? job->all_defs + start : NULL;
-    bool identities = false;
-    for (int d = 0; slice && d < end - start && !identities; d++) {
-        identities = slice[d].type_scope != NULL;
+    bool unhashed = fr->cpp_namespaces != NULL;
+    for (int d = 0; slice && d < end - start && !unhashed; d++) {
+        unhashed = slice[d].type_scope != NULL;
     }
     CBMLanguage lang = job->files[i].language;
     bool includes = (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && fr->imports.count > 0;
     size_t json_len = 0;
-    /* The hash covers the row without identities; a row that has some is
-     * written a second time with them, for storage, and one with includes is
-     * copied (the text before is then a memory-core buffer, released here). */
+    /* The hash covers the row without identities and C++ namespaces; a row that
+     * has some is written a second time with them, for storage, and one with
+     * includes is copied (the text before is then a memory-core buffer, released here). */
     char *json = surface_file_to_json(
         fr, job->files[i].language, job->files[i].rel_path, slice, end - start, false,
-        identities || includes ? cbm_json_writer_allocator() : NULL, &json_len);
+        unhashed || includes ? cbm_json_writer_allocator() : NULL, &json_len);
     char sha[CBM_SHA256_HEX_LEN + 1];
     if (json) {
         cbm_sha256_hex(json, json_len, sha);
     }
-    if (json && identities) {
+    if (json && unhashed) {
         size_t stored_len = 0;
         char *stored = surface_file_to_json(
             fr, job->files[i].language, job->files[i].rel_path, slice, end - start, true,
