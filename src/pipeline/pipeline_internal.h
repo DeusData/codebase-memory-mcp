@@ -2512,8 +2512,32 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      Function left beside the class (preprocessor.cpp, cbm.c). An index
  *      built before holds the old names for its unchanged files, so it
  *      rebuilds once on upgrade.
+ *  57: TypeScript and TSX: both parsers are regenerated from the shared
+ *      grammar source with three rules: a tagged template with type
+ *      arguments (db<Row[]>`...`) is a call of its tag; a call whose type
+ *      argument is `typeof import(...)` stays a call
+ *      (f<typeof import('./x')>()); an import type is a primary type, so
+ *      an array of one (import('./x').T[]) parses in a type argument
+ *      (typescript/parser.c, tsx/parser.c). An index built before holds
+ *      these files as partial parses that miss the call at the error, so
+ *      it rebuilds once on upgrade.
+ *  58: JSON, Rust and C++: json is upstream's newer parser, where an
+ *      exponent may carry a plus sign (3.4e+38); rust accepts an attribute
+ *      before any tuple element ((a, #[cfg(x)] b)); cpp accepts the explicit
+ *      instantiation of a class template (template struct Bar<&f>;)
+ *      (json/parser.c, rust/parser.c, cpp/parser.c). An index built before
+ *      holds these files as partial parses that miss what the error took,
+ *      so it rebuilds once on upgrade.
+ *  59: CSS and PowerShell: css accepts a named container query
+ *      (@container sidebar (max-width: 760px)) and Tailwind's
+ *      @custom-variant dark (&:is(.dark *)); (css/parser.c, css/scanner.c);
+ *      powershell is upstream's v0.26.6 (bare -- and - native arguments,
+ *      --opt=value, comma lists) plus -cin, -cnotin, -iin and -inotin
+ *      (powershell/parser.c, powershell/scanner.c). An index built before
+ *      holds these files as partial parses that miss what the error took,
+ *      so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 56 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 59 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
