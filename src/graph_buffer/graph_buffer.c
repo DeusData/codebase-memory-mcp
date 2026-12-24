@@ -118,6 +118,10 @@ struct cbm_gbuf {
     /* Edge storage: array of pointers to individually heap-allocated edges */
     CBM_DYN_ARRAY(cbm_gbuf_edge_t *) edges;
 
+    /* Stand-in edges (cbm_gbuf_insert_standin_edge): their ids, ascending, as
+     * ids are handed out in order. Empty outside an update. */
+    CBM_DYN_ARRAY(int64_t) standin_edge_ids;
+
     /* Edge dedup index: "srcID:tgtID:type" → cbm_gbuf_edge_t* */
     edge_key_map_t edge_by_key; /* dedup: 128-bit key hash -> edge */
 
@@ -986,6 +990,7 @@ void cbm_gbuf_free(cbm_gbuf_t *gb) {
         cbm_free(CBM_MEM_CLASS_GBUF_EDGE, e);
     }
     cbm_da_free(&gb->edges);
+    cbm_da_free(&gb->standin_edge_ids);
 
     /* Free hash tables — may be NULL if already released by dump_to_sqlite */
     if (gb->node_by_qn) {
@@ -2561,8 +2566,37 @@ static bool edge_props_should_replace(const char *type, const char *existing_jso
     return strcmp(incoming_json, existing_json) > 0;
 }
 
-int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
-                             const char *properties_json) {
+/* Position of `id` in the sorted stand-in id list, or -1. */
+static int gbuf_standin_index(const cbm_gbuf_t *gb, int64_t id) {
+    int lo = 0;
+    int hi = gb->standin_edge_ids.count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (gb->standin_edge_ids.items[mid] < id) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < gb->standin_edge_ids.count && gb->standin_edge_ids.items[lo] == id ? lo : -1;
+}
+
+/* A pass made `id` itself: it is no stand-in any more, and the patch writes it. */
+static void gbuf_unmark_standin(cbm_gbuf_t *gb, int64_t id) {
+    if (gb->standin_edge_ids.count == 0) {
+        return;
+    }
+    int at = gbuf_standin_index(gb, id);
+    if (at < 0) {
+        return;
+    }
+    int64_t *ids = gb->standin_edge_ids.items;
+    memmove(ids + at, ids + at + 1, (size_t)(gb->standin_edge_ids.count - at - 1) * sizeof(*ids));
+    gb->standin_edge_ids.count--;
+}
+
+static int64_t gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
+                                const char *type, const char *properties_json, bool standin) {
     if (!gb || !type) {
         return 0;
     }
@@ -2579,6 +2613,9 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
     if (existing) {
         if (edge_props_should_replace(type, existing->properties_json, properties_json)) {
             existing->properties_json = (char *)gb_intern(gb, properties_json);
+        }
+        if (!standin) {
+            gbuf_unmark_standin(gb, existing->id);
         }
         return existing->id;
     }
@@ -2612,6 +2649,48 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
     register_edge_in_indexes(gb, edge);
 
     return id;
+}
+
+int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
+                             const char *properties_json) {
+    return gbuf_insert_edge(gb, source_id, target_id, type, properties_json, false);
+}
+
+int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
+                                     const char *type) {
+    if (!gb) {
+        return 0;
+    }
+    int before = gb->edges.count;
+    int64_t id = gbuf_insert_edge(gb, source_id, target_id, type, "{}", true);
+    if (id <= 0 || gb->edges.count == before) {
+        return id; /* failed, or the buffer held this edge already: not a stand-in */
+    }
+    int at = gb->standin_edge_ids.count;
+    cbm_da_push(&gb->standin_edge_ids, id);
+    if (gb->standin_edge_ids.count != at + 1) {
+        /* Unmarked it would be written: take it out again (the edge just
+         * appended is the last one). */
+        const cbm_gbuf_edge_t *added = gb->edges.items[gb->edges.count - 1];
+        (void)cbm_gbuf_delete_edges(gb, &added, 1);
+        return 0;
+    }
+    /* Ids come in ascending order; keep the list sorted if one does not. */
+    int64_t *ids = gb->standin_edge_ids.items;
+    for (int i = at; i > 0 && ids[i - 1] > ids[i]; i--) {
+        int64_t swap = ids[i - 1];
+        ids[i - 1] = ids[i];
+        ids[i] = swap;
+    }
+    return id;
+}
+
+bool cbm_gbuf_edge_is_standin(const cbm_gbuf_t *gb, const cbm_gbuf_edge_t *edge) {
+    return gb && edge && gb->standin_edge_ids.count > 0 && gbuf_standin_index(gb, edge->id) >= 0;
+}
+
+int cbm_gbuf_standin_edge_count(const cbm_gbuf_t *gb) {
+    return gb ? gb->standin_edge_ids.count : 0;
 }
 
 int cbm_gbuf_find_edges_by_source_type(const cbm_gbuf_t *gb, int64_t source_id, const char *type,

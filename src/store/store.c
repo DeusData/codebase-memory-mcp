@@ -6938,8 +6938,34 @@ int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
         " AND src.file_path <> tgt.file_path AND src.file_path <> ''"
         " AND json_array_length(tgt.properties, '$.variants') > 1"
         " AND tgt.file_path IN (",
+        /* The other files of a Module node the file defines too: foo.h and
+         * foo.cc share one module QN, so one node, and the header's
+         * file-scope references hang on it. Directory modules (Go, Java) are
+         * Folder nodes and stay out. */
+        ") UNION SELECT other.file_path FROM nodes f"
+        " CROSS JOIN edges e1 ON e1.source_id = f.id"
+        " CROSS JOIN nodes m ON m.id = e1.target_id"
+        " CROSS JOIN edges e2 ON e2.target_id = m.id"
+        " CROSS JOIN nodes other ON other.id = e2.source_id"
+        " WHERE f.project = ?1 AND f.label = 'File' AND e1.type = 'DEFINES'"
+        " AND m.label = 'Module' AND e2.type = 'DEFINES' AND other.label = 'File'"
+        " AND other.file_path <> f.file_path AND other.file_path <> ''"
+        " AND f.file_path IN (",
+        /* The files that hold methods of a type the file defines: the method's
+         * file makes the DEFINES_METHOD edge (C++ out-of-line definitions),
+         * so re-creating the type alone would lose it. Not Go yet: its
+         * interface pass is implicit, and an update does not have the method
+         * sets of kept interfaces, so every method file it re-parses would
+         * lose its IMPLEMENTS and OVERRIDE edges instead. */
+        ") UNION SELECT t.file_path FROM nodes s"
+        " CROSS JOIN edges e ON e.source_id = s.id"
+        " CROSS JOIN nodes t ON t.id = e.target_id"
+        " WHERE s.project = ?1 AND e.type = 'DEFINES_METHOD'"
+        " AND t.file_path <> s.file_path AND t.file_path <> ''"
+        " AND s.file_path NOT LIKE '%.go'"
+        " AND s.file_path IN (",
         ")"};
-    return file_query(s, parts, 3, "variant_partner_files prepare", project, files, count, out,
+    return file_query(s, parts, 5, "variant_partner_files prepare", project, files, count, out,
                       out_count);
 }
 

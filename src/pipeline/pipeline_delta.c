@@ -53,6 +53,13 @@ void cbm_delta_test_set_in_chunk(int paths_per_chunk) {
     g_delta_test_in_chunk =
         paths_per_chunk > 0 && paths_per_chunk <= DELTA_IN_CHUNK ? paths_per_chunk : 0;
 }
+
+/* The next stand-in edge load fails (cbm_delta_load_standin_edges). */
+static bool g_delta_test_fail_standin_load = false;
+
+void cbm_delta_test_fail_standin_load_once(void) {
+    g_delta_test_fail_standin_load = true;
+}
 #endif
 
 /* Paths bound per statement: DELTA_IN_CHUNK, or the test seam's smaller value. */
@@ -1374,6 +1381,100 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
     return max_id;
 }
 
+int cbm_delta_load_standin_edges(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf,
+                                 const int64_t *node_ids, int count) {
+    sqlite3 *db = store ? cbm_store_get_db(store) : NULL;
+    if (!db || !project || !gbuf || (count > 0 && !node_ids)) {
+        return -1;
+    }
+#if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
+    if (g_delta_test_fail_standin_load) {
+        g_delta_test_fail_standin_load = false;
+        return -1;
+    }
+#endif
+    int loaded = 0;
+    int chunk = delta_in_chunk();
+    for (int off = 0; off < count; off += chunk) {
+        int n = count - off < chunk ? count - off : chunk;
+        char sql[CBM_SZ_4K];
+        int pos = snprintf(sql, sizeof(sql),
+                           "SELECT source_id, target_id, type FROM edges WHERE project = ?1"
+                           " AND type IN ('INHERITS','IMPLEMENTS','DEFINES_METHOD')"
+                           " AND source_id IN (");
+        for (int i = 0; i < n && pos > 0 && (size_t)pos < sizeof(sql); i++) {
+            pos += snprintf(sql + pos, sizeof(sql) - (size_t)pos, "%s?%d", i ? "," : "",
+                            i + DELTA_BIND_2);
+        }
+        if (pos <= 0 || (size_t)pos + 2 >= sizeof(sql)) {
+            return -1;
+        }
+        snprintf(sql + pos, sizeof(sql) - (size_t)pos, ")");
+        sqlite3_stmt *stmt = NULL;
+        if (sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+            return -1;
+        }
+        sqlite3_bind_text(stmt, DELTA_BIND_1, project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+        for (int i = 0; i < n; i++) {
+            sqlite3_bind_int64(stmt, i + DELTA_BIND_2, node_ids[off + i]);
+        }
+        int step_rc;
+        while ((step_rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+            int64_t src = sqlite3_column_int64(stmt, 0);
+            int64_t tgt = sqlite3_column_int64(stmt, 1);
+            const char *type = (const char *)sqlite3_column_text(stmt, 2);
+            /* Both ends must stand in: the purge took every edge of the files
+             * this repair re-creates, so what is left joins kept nodes. */
+            if (type && cbm_gbuf_find_by_id(gbuf, src) && cbm_gbuf_find_by_id(gbuf, tgt) &&
+                cbm_gbuf_insert_standin_edge(gbuf, src, tgt, type) > 0) {
+                loaded++;
+            }
+        }
+        sqlite3_finalize(stmt);
+        if (step_rc != SQLITE_DONE) {
+            return -1;
+        }
+    }
+    return loaded;
+}
+
+int cbm_delta_load_standin_snapshot_edges(const cbm_delta_saved_edge_t *snapshot,
+                                          int snapshot_count, cbm_gbuf_t *gbuf,
+                                          const int64_t *node_ids, int count) {
+    if (!gbuf || (count > 0 && !node_ids) || (snapshot_count > 0 && !snapshot)) {
+        return -1;
+    }
+    if (count == 0 || snapshot_count == 0) {
+        return 0;
+    }
+    CBMHashTable *sources = cbm_ht_create((size_t)count * 2);
+    if (!sources) {
+        return -1;
+    }
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_id(gbuf, node_ids[i]);
+        if (n && n->qualified_name) {
+            cbm_ht_set(sources, n->qualified_name, (void *)n);
+        }
+    }
+    int loaded = 0;
+    for (int i = 0; i < snapshot_count; i++) {
+        const cbm_delta_saved_edge_t *e = &snapshot[i];
+        if (!e->type || !e->source_qn || !e->target_qn ||
+            (strcmp(e->type, "INHERITS") != 0 && strcmp(e->type, "IMPLEMENTS") != 0 &&
+             strcmp(e->type, "DEFINES_METHOD") != 0)) {
+            continue;
+        }
+        const cbm_gbuf_node_t *src = cbm_ht_get(sources, e->source_qn);
+        const cbm_gbuf_node_t *tgt = src ? cbm_gbuf_find_by_qn(gbuf, e->target_qn) : NULL;
+        if (tgt && cbm_gbuf_insert_standin_edge(gbuf, src->id, tgt->id, e->type) > 0) {
+            loaded++;
+        }
+    }
+    cbm_ht_free(sources);
+    return loaded;
+}
+
 /* Patch visitor state: inserts everything above the id watermark. */
 typedef struct {
     sqlite3 *db;
@@ -1509,8 +1610,8 @@ static bool delta_edge_recomputed(const delta_patch_ctx_t *ctx, const cbm_gbuf_e
 
 static void delta_patch_edge(const cbm_gbuf_edge_t *edge, void *userdata) {
     delta_patch_ctx_t *ctx = (delta_patch_ctx_t *)userdata;
-    if (ctx->failed) {
-        return;
+    if (ctx->failed || cbm_gbuf_edge_is_standin(ctx->gbuf, edge)) {
+        return; /* a stand-in is a stored edge read back, never a new one */
     }
     int64_t src = delta_remap_get(ctx, edge->source_id);
     int64_t tgt = delta_remap_get(ctx, edge->target_id);

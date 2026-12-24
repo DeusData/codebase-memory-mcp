@@ -179,6 +179,22 @@ void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, vo
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json);
 
+/* Insert a read-only stand-in edge: an edge an unchanged file made, which an
+ * update loads so that a pass reads what a full build sees (pipeline_delta.c
+ * cbm_delta_load_standin_edges). Readers see it like any edge; no writer may
+ * persist it (cbm_gbuf_edge_is_standin). An identical edge already in the
+ * buffer stays as it is, unmarked; an identical edge a pass inserts later
+ * (cbm_gbuf_insert_edge) unmarks the stand-in, which is then written. Returns
+ * the edge's temp ID, 0 on error. */
+int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
+                                     const char *type);
+
+/* True when `edge` was inserted as a stand-in. */
+bool cbm_gbuf_edge_is_standin(const cbm_gbuf_t *gb, const cbm_gbuf_edge_t *edge);
+
+/* Number of stand-in edges inserted (tests). */
+int cbm_gbuf_standin_edge_count(const cbm_gbuf_t *gb);
+
 /* Find edges from source_id with given type.
  * Sets *out and *count. Caller does NOT free. */
 int cbm_gbuf_find_edges_by_source_type(const cbm_gbuf_t *gb, int64_t source_id, const char *type,
