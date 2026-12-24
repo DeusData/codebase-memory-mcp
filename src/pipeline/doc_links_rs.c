@@ -53,8 +53,17 @@
  * show is a graph gap, never looked up further out; so are a name a macro
  * invocation may declare, an import that cannot be followed, a `mod` whose
  * file is not indexed, and `crate::` or `super::` from an orphan file.
+ *
+ * The same index serves code (rust_scope.h; rs_index_t.code). rustdoc follows
+ * an import whoever may see it; code does not, so there an import counts only
+ * for the modules it is visible to, a path that one closes is `refused`
+ * instead of a gap, and what a re-export led to is marked. Source without a
+ * manifest or an edition is common in what gets indexed, and it compiled: there
+ * a lib.rs or main.rs no package claims is a crate root, and an import path is
+ * looked up the edition's way first, then the other way.
  */
 #include "pipeline/doc_links.h"
+#include "pipeline/rust_scope.h"
 
 #include "doclink.h"
 #include "helpers.h" /* cbm_fqn_compute, cbm_fqn_module_source_lang, cbm_is_test_file */
@@ -89,6 +98,8 @@ enum {
     RS_E_IMPL,     /* idx: impl whose self type is no item of the repository (`Self` only) */
     RS_E_EXTERNAL, /* outside the repository */
     RS_E_GAP,      /* declared in the repository, but not placed or not followed */
+    RS_E_REFUSED,  /* the code index only: bound by an import that is private to its module,
+                    * is one of a circle of imports, or can mean several items */
 };
 
 enum {
@@ -134,6 +145,8 @@ typedef struct {
     bool weak;       /* the name was not found, but is not known to be absent either (a gap
                       * or an external glob could hold it): a binding found in another
                       * namespace overrides it */
+    bool reexport;   /* the code index only: an import of another module than the asking one
+                      * led to it */
     int idx;
 } rs_ent_t;
 
@@ -384,6 +397,7 @@ typedef struct {
 typedef struct {
     CBMArena arena;
     bool oom;
+    bool code; /* resolves paths of code, not of doc comments (see the file comment) */
     const char *project;
     rs_file_t *files;
     int nfiles;
@@ -439,6 +453,7 @@ typedef struct {
     int crate_roots;
     int orphans;
     int gap_imports;
+    bool reexports; /* an import is not private to its module */
 } rs_index_t;
 
 /* ── Small helpers ───────────────────────────────────────────────── */
@@ -646,6 +661,7 @@ static void rs_set_add(rs_set_t *s, rs_ent_t e) {
         if (rs_ent_same(s->v[i], e)) {
             s->v[i].via_import = s->v[i].via_import || e.via_import;
             s->v[i].weak = s->v[i].weak && e.weak;
+            s->v[i].reexport = s->v[i].reexport || e.reexport;
             return;
         }
     }
@@ -868,6 +884,7 @@ static void rs_read_import(rs_reader_t *r, char **fld, int n) {
     imp->file = r->file;
     imp->mod = mod;
     imp->vis = fld[F_VIS][0];
+    ix->reexports = ix->reexports || imp->vis != '-';
     imp->kind = fld[F_KIND][0];
     imp->local = rs_plain(fld[F_LOCAL]);
     imp->seq = ix->nimports++;
@@ -1439,6 +1456,20 @@ static void rs_auto_roots(rs_index_t *ix, int fi) {
     }
 }
 
+/* The code index: a lib.rs or main.rs that no package claims is a crate root
+ * all the same, of no known package. */
+static void rs_unclaimed_roots(rs_index_t *ix) {
+    for (int fi = 0; fi < ix->nfiles; fi++) {
+        rs_file_t *f = &ix->files[fi];
+        const char *base = rs_basename(f->rel_path);
+        if (f->kind == RS_FILE_SOURCE && !f->crate_root &&
+            (strcmp(base, "lib.rs") == 0 || strcmp(base, "main.rs") == 0)) {
+            f->crate_root = true;
+            ix->crate_roots++;
+        }
+    }
+}
+
 static void rs_crate_roots(rs_index_t *ix) {
     for (int pi = 0; pi < ix->npkgs; pi++) {
         ix->pkgs[pi].ws = rs_workspace_of(ix, pi);
@@ -1448,6 +1479,9 @@ static void rs_crate_roots(rs_index_t *ix) {
         if (ix->files[fi].kind == RS_FILE_SOURCE) {
             rs_auto_roots(ix, fi);
         }
+    }
+    if (ix->code) {
+        rs_unclaimed_roots(ix);
     }
     for (int pi = 0; pi < ix->npkgs; pi++) {
         rs_pkg_t *p = &ix->pkgs[pi];
@@ -1805,6 +1839,8 @@ typedef struct {
                    * 0: all are done */
     bool assoc;   /* associated items are looked up (not while the index is built) */
     bool blocked; /* an import the answer depends on is not resolved yet */
+    bool named;   /* ... and it is a named one, not a glob that may hold a name */
+    bool itself;  /* the path of an import led back to that import and to nothing else */
 } rs_look_t;
 
 /* Where a path is written. */
@@ -2047,7 +2083,38 @@ typedef struct {
     int skip; /* an import that is not consulted; CBM_NOT_FOUND */
     int from; /* a glob import of this module asks: only what it can see;
                * CBM_NOT_FOUND: everything */
+    int viewer; /* the code index: the module the path is written in;
+                 * CBM_NOT_FOUND in a doc index */
 } rs_own_opt_t;
+
+static int rs_viewer(const rs_index_t *ix, int mod) {
+    return ix->code ? mod : CBM_NOT_FOUND;
+}
+
+/* The code index: rs_visible for an import of module `owner`. The path of a
+ * `pub(in path)` is not carried: `owner` and what is inside it are known to see
+ * that one, and nothing else is taken to. */
+static int rs_sees(const rs_index_t *ix, char vis, int owner, int from) {
+    return vis == 'i' ? rs_mod_within(ix, from, owner) > 0 : rs_visible(ix, vis, owner, from);
+}
+
+/* The code index: `e`, bound by import `b` of module `m`, as the asking module
+ * gets it. Another module's import is refused to a module that cannot see it. */
+static rs_ent_t rs_through_import(const rs_index_t *ix, const rs_bind_t *b, int m,
+                                  const rs_own_opt_t *opt, rs_ent_t e) {
+    int asker = opt->from >= 0 ? opt->from : opt->viewer;
+    if (opt->viewer < 0 || asker == m) {
+        return e;
+    }
+    if (opt->from < 0) { /* what a glob brings in was checked against `from` */
+        int seen = rs_sees(ix, b->vis, m, asker);
+        if (seen <= 0) {
+            e = seen < 0 ? rs_weak(RS_E_GAP) : rs_ent(RS_E_REFUSED, 0);
+        }
+    }
+    e.reexport = true;
+    return e;
+}
 
 /* What binding `b` is in namespace `ns`; RS_E_NONE when it is nothing there.
  * `glob`: asked through a glob import, which a textual macro does not pass. */
@@ -2069,6 +2136,7 @@ static rs_ent_t rs_bind_ent(rs_look_t *lk, const rs_bind_t *b, int ns, bool glob
     const rs_import_t *imp = &ix->imports[b->ref];
     if (!rs_import_ready(lk, imp)) {
         lk->blocked = true;
+        lk->named = true;
         return none;
     }
     bool type_only = imp->kind != 'b';
@@ -2109,6 +2177,9 @@ static void rs_own(rs_look_t *lk, int m, const char *name, int ns, const rs_own_
         rs_ent_t e = rs_bind_ent(lk, b, ns, opt->from >= 0);
         if (e.kind == RS_E_NONE) {
             continue;
+        }
+        if (b->kind == RS_BIND_IMPORT) {
+            e = rs_through_import(ix, b, m, opt, e);
         }
         bool spread = b->kind == RS_BIND_IMPORT && ix->imports[b->ref].spread;
         rs_set_add(spread ? &vague : out, v > 0 ? e : rs_weak(RS_E_GAP));
@@ -2158,6 +2229,10 @@ static int rs_glob_step(rs_look_t *lk, const rs_import_t *imp, int cur, const rs
         return CBM_NOT_FOUND;
     }
     rs_ent_t t = imp->res[0];
+    /* the code index: a glob of another module than the one the path is in,
+     * and whether that one can see it */
+    bool foreign = opt->viewer >= 0 && (cur != m || m != opt->viewer);
+    bool closed = foreign && cur == m && rs_sees(ix, imp->vis, m, opt->viewer) == 0;
     if (t.kind == RS_E_MOD) {
         rs_set_t found = {0};
         rs_own(lk, t.idx, name, ns, opt, &found);
@@ -2165,11 +2240,13 @@ static int rs_glob_step(rs_look_t *lk, const rs_import_t *imp, int cur, const rs
             if (found.v[i].weak) {
                 fl->gap = true;
             } else {
-                rs_set_add(out, found.v[i]);
+                rs_ent_t e = closed ? rs_ent(RS_E_REFUSED, 0) : found.v[i];
+                e.reexport = e.reexport || foreign;
+                rs_set_add(out, e);
             }
         }
         out->overflow = out->overflow || found.overflow;
-        return rs_set_empty(&found) ? t.idx : CBM_NOT_FOUND;
+        return rs_set_empty(&found) && !closed ? t.idx : CBM_NOT_FOUND;
     }
     if (t.kind == RS_E_ITEM && ix->items[t.idx].kind == 'E') {
         const rs_item_t *en = &ix->items[t.idx];
@@ -2185,10 +2262,10 @@ static int rs_glob_step(rs_look_t *lk, const rs_import_t *imp, int cur, const rs
  * re-exporting globs. `skip`: the import being resolved, which is neither
  * asked as a glob nor read as a binding (it cannot supply its own name).
  * Anything that cannot be followed is a gap. */
-static void rs_globs(rs_look_t *lk, int m, const char *name, int ns, int skip, rs_set_t *out,
-                     rs_glob_flags_t *fl) {
+static void rs_globs(rs_look_t *lk, int m, const char *name, int ns, int skip, int viewer,
+                     rs_set_t *out, rs_glob_flags_t *fl) {
     const rs_index_t *ix = lk->ix;
-    rs_own_opt_t opt = {.skip = skip, .from = m};
+    rs_own_opt_t opt = {.skip = skip, .from = m, .viewer = viewer};
     int seen[RS_GLOB_VISIT]; /* also the queue: seen[next, nseen) is still to be asked */
     int nseen = 0;
     int next = 0;
@@ -2222,16 +2299,18 @@ static void rs_globs(rs_look_t *lk, int m, const char *name, int ns, int skip, r
     }
 }
 
-/* Levels 1 and 2 of module `m`: what `m::name` names. A glob that is not
- * resolved yet may still bring the name in: the answer has to wait. */
-static void rs_mod_member(rs_look_t *lk, int m, const char *name, int ns, int skip, rs_set_t *out) {
-    rs_own_opt_t opt = {.skip = skip, .from = CBM_NOT_FOUND};
+/* Levels 1 and 2 of module `m`: what `m::name` names (`viewer`: see
+ * rs_own_opt_t). A glob that is not resolved yet may still bring the name in:
+ * the answer has to wait. */
+static void rs_mod_member(rs_look_t *lk, int m, const char *name, int ns, int skip, int viewer,
+                          rs_set_t *out) {
+    rs_own_opt_t opt = {.skip = skip, .from = CBM_NOT_FOUND, .viewer = viewer};
     rs_glob_flags_t fl = {0};
     rs_own(lk, m, name, ns, &opt, out);
     if (!rs_set_empty(out)) {
         return;
     }
-    rs_globs(lk, m, name, ns, skip, out, &fl);
+    rs_globs(lk, m, name, ns, skip, viewer, out, &fl);
     bool real = out->n > 0 && !out->v[0].weak;
     if (fl.pending && !real) {
         memset(out, 0, sizeof(*out));
@@ -2241,6 +2320,8 @@ static void rs_mod_member(rs_look_t *lk, int m, const char *name, int ns, int sk
     if (rs_set_empty(out) && fl.open) {
         rs_set_add(out, rs_weak(RS_E_EXTERNAL));
     }
+    lk->itself = lk->itself || (rs_set_empty(out) && skip >= 0 && lk->ix->imports[skip].mod == m &&
+                                rs_is(lk->ix->imports[skip].local, name));
 }
 
 /* ── Lookup: levels 3 and 4, the preludes ────────────────────────── */
@@ -2447,7 +2528,8 @@ static void rs_textual_macro(const rs_index_t *ix, int m, const char *name, rs_s
  * it in. */
 static void rs_lexical(const rs_at_t *at, const char *name, int ns, rs_set_t *out) {
     rs_look_t *lk = at->lk;
-    rs_own_opt_t opt = {.skip = at->skip, .from = CBM_NOT_FOUND};
+    int viewer = rs_viewer(lk->ix, at->mod);
+    rs_own_opt_t opt = {.skip = at->skip, .from = CBM_NOT_FOUND, .viewer = viewer};
     rs_glob_flags_t fl = {0};
     rs_set_t outer = {0};
     bool unknown = false;
@@ -2468,7 +2550,7 @@ static void rs_lexical(const rs_at_t *at, const char *name, int ns, rs_set_t *ou
         }
         return;
     }
-    rs_globs(lk, at->mod, name, ns, at->skip, out, &fl);
+    rs_globs(lk, at->mod, name, ns, at->skip, viewer, out, &fl);
     if (out->n > 0 && !out->v[0].weak) {
         return; /* brought in by a glob that is resolved */
     }
@@ -2758,7 +2840,10 @@ static void rs_member(const rs_at_t *at, rs_ent_t owner, const char *name, int n
     const rs_index_t *ix = at->lk->ix;
     switch (owner.kind) {
     case RS_E_MOD:
-        rs_mod_member(at->lk, owner.idx, name, ns, at->skip, out);
+        rs_mod_member(at->lk, owner.idx, name, ns, at->skip, rs_viewer(ix, at->mod), out);
+        for (int i = 0; owner.reexport && i < out->n; i++) {
+            out->v[i].reexport = true;
+        }
         break;
     case RS_E_ITEM:
         rs_item_member(at, owner.idx, name, ns, out);
@@ -2775,6 +2860,9 @@ static void rs_member(const rs_at_t *at, rs_ent_t owner, const char *name, int n
         if (ix->members[owner.idx].kind == 'v') {
             rs_set_add(out, rs_weak(RS_E_GAP)); /* a variant's fields are not carried */
         }
+        break;
+    case RS_E_REFUSED:
+        rs_set_add(out, owner);
         break;
     case RS_E_EXTERNAL:
     case RS_E_GAP:
@@ -2837,12 +2925,38 @@ static void rs_crate_relative(const rs_at_t *at, const char *name, int ns, rs_se
         rs_set_add(out, rs_weak(RS_E_GAP));
         return;
     }
-    rs_mod_member(at->lk, at->root, name, ns, at->skip, out);
+    rs_mod_member(at->lk, at->root, name, ns, at->skip, rs_viewer(at->lk->ix, at->mod), out);
     if (rs_set_empty(out) && ns == RS_NS_TYPE) {
         rs_extern(at, name, out, &unknown);
     }
     if (rs_set_empty(out) && unknown) {
         rs_set_add(out, rs_weak(RS_E_GAP));
+    }
+}
+
+/* rs_first of the code index for an import of a crate that is not known to be
+ * of edition 2018 or later: the edition's own lookup, then the other one when
+ * that finds nothing. The source compiled, so one of them names it. */
+static void rs_first_code(const rs_at_t *at, const char *name, int ns, rs_set_t *out) {
+    rs_look_t *lk = at->lk;
+    const rs_look_t before = *lk;
+    for (int i = 0; i < PAIR_LEN; i++) {
+        rs_set_t one = {0};
+        if ((i == 0) == (at->edition == RS_EDITION_2015)) {
+            rs_crate_relative(at, name, ns, &one);
+        } else {
+            rs_lexical(at, name, ns, &one);
+        }
+        bool real = one.n > 0 && !one.v[0].weak;
+        if (real) {
+            *lk = before; /* what the other lookup waited for does not matter */
+        }
+        if (real || i == 0) {
+            *out = one;
+        }
+        if (real) {
+            return;
+        }
     }
 }
 
@@ -2852,6 +2966,10 @@ static void rs_crate_relative(const rs_at_t *at, const char *name, int ns, rs_se
 static void rs_first(const rs_at_t *at, const char *name, int ns, bool import, rs_set_t *out) {
     if (!import || at->edition >= RS_EDITION_2018) {
         rs_lexical(at, name, ns, out);
+        return;
+    }
+    if (at->lk->ix->code) {
+        rs_first_code(at, name, ns, out);
         return;
     }
     rs_set_t rooted = {0};
@@ -2981,17 +3099,20 @@ static void rs_resolve_path(rs_look_t *lk, int mod, const rs_path_t *p, int mask
 }
 
 /* The one thing among the candidates of `s` that were really found: RS_E_NONE
- * when there is none, a gap when there are several. */
+ * when there is none, a gap when there are several (refused, when the code
+ * index got one of them through a re-export). */
 static rs_ent_t rs_only_strong(const rs_index_t *ix, const rs_set_t *s) {
     rs_set_t strong = {0};
+    bool reexport = false;
     for (int i = 0; i < s->n; i++) {
         if (!s->v[i].weak) {
             rs_set_add(&strong, s->v[i]);
+            reexport = reexport || s->v[i].reexport;
         }
     }
     rs_collapse(ix, &strong);
     if (s->overflow || strong.n > SKIP_ONE) {
-        return rs_ent(RS_E_GAP, 0);
+        return rs_ent(reexport ? RS_E_REFUSED : RS_E_GAP, 0);
     }
     return strong.n ? strong.v[0] : (rs_ent_t){0};
 }
@@ -3354,6 +3475,10 @@ static void rs_import_resolve(rs_index_t *ix, int idx, int pass, bool last) {
         memset(&found, 0, sizeof(found));
     }
     rs_import_store(ix, imp, &found, pass);
+    bool circle = ix->code && (lk.blocked ? lk.named : lk.itself && imp->spread);
+    for (int k = 0; k < RS_NS_COUNT && circle; k++) {
+        imp->res[k] = rs_ent(RS_E_REFUSED, 0);
+    }
 }
 
 /* Resolve every import. Imports depend on each other (a path can run through
@@ -3761,17 +3886,19 @@ static void rs_log_index(const rs_index_t *ix) {
     snprintf(b[N_ITEMS], sizeof(b[N_ITEMS]), "%d", ix->nitems);
     snprintf(b[N_IMPORTS], sizeof(b[N_IMPORTS]), "%d", ix->nimports);
     snprintf(b[N_GAPS], sizeof(b[N_GAPS]), "%d", ix->gap_imports);
-    cbm_log_info("doc_links.rs.index", "files", b[N_FILES], "manifests", b[N_PKGS], "crate_roots",
-                 b[N_ROOTS], "orphan_files", b[N_ORPHANS], "modules", b[N_MODS], "items",
-                 b[N_ITEMS], "imports", b[N_IMPORTS], "unfollowed_imports", b[N_GAPS]);
+    cbm_log_info(ix->code ? "rust_scope.index" : "doc_links.rs.index", "files", b[N_FILES],
+                 "manifests", b[N_PKGS], "crate_roots", b[N_ROOTS], "orphan_files", b[N_ORPHANS],
+                 "modules", b[N_MODS], "items", b[N_ITEMS], "imports", b[N_IMPORTS],
+                 "unfollowed_imports", b[N_GAPS]);
 }
 
-static void *rs_build(const cbm_doclink_build_in_t *in) {
+static void *rs_build_index(const cbm_doclink_build_in_t *in, bool code) {
     rs_index_t *ix = (rs_index_t *)cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*ix));
     if (!ix) {
         return NULL;
     }
     cbm_arena_init(&ix->arena);
+    ix->code = code;
     ix->project = in->ctx->project_name;
     ix->file_by_path = cbm_ht_create(CBM_SZ_4K);
     ix->pkg_by_dir = cbm_ht_create(CBM_SZ_64);
@@ -3800,7 +3927,9 @@ static void *rs_build(const cbm_doclink_build_in_t *in) {
     }
     if (!ix->oom) {
         rs_imports(ix);
-        rs_types(ix);
+        if (!code) {
+            rs_types(ix); /* a function's path does not go through a type */
+        }
         rs_line_indexes(ix);
     }
     if (ix->oom) {
@@ -3810,6 +3939,14 @@ static void *rs_build(const cbm_doclink_build_in_t *in) {
     }
     rs_log_index(ix);
     return ix;
+}
+
+static void *rs_build(const cbm_doclink_build_in_t *in) {
+    return rs_build_index(in, false);
+}
+
+void *cbm_rust_scope_index_build(const cbm_doclink_build_in_t *in) {
+    return rs_build_index(in, true);
 }
 
 /* ── One reference ───────────────────────────────────────────────── */
@@ -4339,6 +4476,97 @@ static void rs_resolve(const void *index, void *state, int run_file, const CBMDo
         out->target = NULL;
         out->exact = false;
     }
+}
+
+/* ── Code: function paths (rust_scope.h) ─────────────────────────── */
+
+/* What `e`, the one thing a path names in the value namespace, answers. */
+static CBMRustUseAnswer rs_code_answer(const rs_index_t *ix, const cbm_gbuf_t *graph, rs_ent_t e,
+                                       const cbm_gbuf_node_t **target) {
+    if (e.kind == RS_E_REFUSED || (e.kind == RS_E_EXTERNAL && e.reexport)) {
+        return CBM_RUST_USE_REFUSED;
+    }
+    if (e.kind != RS_E_ITEM || !e.reexport || ix->items[e.idx].kind != 'F') {
+        return CBM_RUST_USE_NONE;
+    }
+    const rs_item_t *it = &ix->items[e.idx];
+    *target = rs_decl_node(ix, graph, it->file, it->label, it->suffix);
+    return *target ? CBM_RUST_USE_FUNCTION : CBM_RUST_USE_NONE;
+}
+
+CBMRustUseAnswer cbm_rust_scope_import(const cbm_rust_scope_t *scope, const cbm_gbuf_t *graph,
+                                       const char *rel_path, const char *local, const char *path,
+                                       const cbm_gbuf_node_t **target) {
+    *target = NULL;
+    const rs_index_t *ix = scope ? (const rs_index_t *)scope->index : NULL;
+    int fi = ix && rel_path && local && path ? rs_source_at(ix, rel_path) : CBM_NOT_FOUND;
+    CBMDocLinkRsPath parsed;
+    if (fi < 0 ||
+        cbm_doclink_rs_parse_path(path, strlen(path), false, &parsed) != CBM_DOCLINK_RS_PATH_OK) {
+        return CBM_RUST_USE_NONE;
+    }
+    int first = 0;
+    int n = rs_bind_range(ix, ix->files[fi].mod_base, rs_plain(local), &first);
+    for (int i = first; i < first + n; i++) {
+        const rs_bind_t *b = &ix->binds[i];
+        const rs_import_t *imp = b->kind == RS_BIND_IMPORT ? &ix->imports[b->ref] : NULL;
+        bool same = imp && imp->kind == 'b' && imp->nsegs == parsed.nsegs;
+        for (int k = 0; same && k < parsed.nsegs; k++) {
+            same = rs_is(imp->segs[k], rs_plain(parsed.segs[k]));
+        }
+        if (!same) {
+            continue;
+        }
+        uint8_t type = imp->res[rs_ns_index(RS_NS_TYPE)].kind;
+        if (type == RS_E_MOD || type == RS_E_ITEM) {
+            return CBM_RUST_USE_NONE;
+        }
+        return rs_code_answer(ix, graph, imp->res[rs_ns_index(RS_NS_VALUE)], target);
+    }
+    return CBM_RUST_USE_NONE;
+}
+
+bool cbm_rust_scope_has_reexports(const cbm_rust_scope_t *scope) {
+    return scope && scope->index && ((const rs_index_t *)scope->index)->reexports;
+}
+
+CBMRustUseAnswer cbm_rust_scope_path(const cbm_rust_scope_t *scope, const cbm_gbuf_t *graph,
+                                     const char *rel_path, uint32_t line, const char *path,
+                                     bool imported, const cbm_gbuf_node_t **target) {
+    *target = NULL;
+    const rs_index_t *ix = scope ? (const rs_index_t *)scope->index : NULL;
+    int fi = ix && rel_path && path ? rs_source_at(ix, rel_path) : CBM_NOT_FOUND;
+    const rs_file_t *f = fi >= 0 ? &ix->files[fi] : NULL;
+    CBMDocLinkRsPath parsed;
+    if (!f || (f->err_line && line >= f->err_line) ||
+        cbm_doclink_rs_parse_path(path, strlen(path), false, &parsed) != CBM_DOCLINK_RS_PATH_OK) {
+        return CBM_RUST_USE_NONE;
+    }
+    const char *segs[CBM_DOCLINK_RS_MAX_SEGS];
+    for (int i = 0; i < parsed.nsegs; i++) {
+        segs[i] = rs_plain(parsed.segs[i]);
+    }
+    rs_path_t p = {.segs = segs, .n = parsed.nsegs, .global = parsed.global};
+    rs_look_t lk = {.ix = ix};
+    rs_ent_t no_self = {0};
+    rs_found_t found;
+    rs_resolve_path(&lk, rs_mod_at(ix, f, line), &p, RS_NS_VALUE, no_self, CBM_NOT_FOUND, &found);
+    rs_ent_t e = rs_only_strong(ix, &found.ns[rs_ns_index(RS_NS_VALUE)]);
+    /* `self::name`: an import of the asking module itself, but not its bare name */
+    e.reexport = e.reexport || (e.via_import && p.n > SKIP_ONE) ||
+                 (imported && ix->reexports && e.kind == RS_E_ITEM);
+    return rs_code_answer(ix, graph, e, target);
+}
+
+CBMRustUseAnswer cbm_rust_scope_usage(const cbm_rust_scope_t *scope, const cbm_gbuf_t *graph,
+                                      const cbm_gbuf_node_t *source, const CBMUsage *usage,
+                                      const cbm_gbuf_node_t **target) {
+    *target = NULL;
+    if (!scope || usage->semantic_reference_local_shadow) {
+        return CBM_RUST_USE_NONE;
+    }
+    return cbm_rust_scope_path(scope, graph, source->file_path, (uint32_t)source->start_line,
+                               usage->ref_name, false, target);
 }
 
 /* ── Incremental scope rules ─────────────────────────────────────── */

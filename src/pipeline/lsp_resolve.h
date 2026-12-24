@@ -393,7 +393,7 @@ static inline bool cbm_pipeline_invocation_reason_join_strategy(const char *stra
             strcmp(strategy, "lsp_method_ref_ctor") == 0 ||
             strcmp(strategy, "lsp_method_ref_ctor_synth") == 0 ||
             strcmp(strategy, "lsp_dict_dispatch") == 0 ||
-            strcmp(strategy, "lsp_import_alias") == 0 ||
+            strcmp(strategy, "lsp_import_alias") == 0 || strcmp(strategy, "lsp_reexport") == 0 ||
             strcmp(strategy, "lsp_constructor_init") == 0 ||
             strcmp(strategy, "cs_ctor_synthetic") == 0 ||
             strcmp(strategy, "php_method_dynamic") == 0);
@@ -658,6 +658,7 @@ static inline bool cbm_pipeline_reference_reason_matches(const CBMResolvedCall *
                                 strcmp(resolved->strategy, "php_invokable_reference") == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_alias") == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value") == 0 ||
+                                strcmp(resolved->strategy, "lsp_reexport") == 0 ||
                                 strcmp(resolved->strategy, "lsp_callable_value_reference") == 0;
     return reason_join_strategy &&
            strcmp(cbm_lsp_bare_segment(resolved->reason), reference_leaf) == 0;
@@ -721,6 +722,8 @@ static inline bool cbm_pipeline_java_external_target(CBMLanguage lang, const CBM
  * that merely failed the gbuf lookup is NOT external and keeps the #1085
  * registry fallback, as does every unresolved/unknown-receiver row (those
  * never reach the callers: they sit below CBM_LSP_CONFIDENCE_FLOOR).
+ * `lsp_use_refused` is a path that the project's own `use` items close
+ * (rust_scope.h): no function of the project is its target either.
  * Rust-only: suppressors stay per-language. Pure; unit-tested. */
 static inline bool cbm_pipeline_rust_external_target(CBMLanguage lang, const char *strategy,
                                                      const char *callee_qn,
@@ -731,7 +734,7 @@ static inline bool cbm_pipeline_rust_external_target(CBMLanguage lang, const cha
     }
     static const char *const registered_target_strategies[] = {
         "lsp_method_dispatch", "lsp_trait_dispatch", "lsp_deref_dispatch", "lsp_bound_dispatch",
-        "lsp_direct",          "lsp_ufcs",           "lsp_constructor",
+        "lsp_direct",          "lsp_ufcs",           "lsp_constructor",    "lsp_use_refused",
     };
     bool registered_target = false;
     for (size_t i = 0;

@@ -746,6 +746,12 @@ typedef struct {
      * on one thread, read only by the resolvers, freed by the route that
      * built it. NULL: no file of a row language (every site NO_ANSWER). */
     struct cbm_site_scope *site_scope;
+
+    /* What the project's Rust `use` items make of a function path
+     * (rust_scope.h): built before the first import is resolved, read only
+     * from then on, freed by the route that runs the resolvers. NULL: no Rust
+     * file in the run. */
+    struct cbm_rust_scope *rust_scope;
 } cbm_pipeline_ctx_t;
 
 /* The local names of a Rust file's imports whose written path starts in the
@@ -2403,8 +2409,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      does not know it reaches the service only when one has that name
  *      (extract_defs.c, cbm.c, pass_parallel.c, pass_route_nodes.c). An index
  *      built before holds the short keys, so it rebuilds once on upgrade.
+ *  47: Rust: an import, a call or a function value whose path goes through a
+ *      `pub use` item reaches the function that item re-exports, under its
+ *      own name or another (rust_scope.h, pass_pkgmap.c, rust_lsp.c). A path
+ *      that an import of another module closes (private, a cycle, another
+ *      crate's item) takes no function by name instead. An index built before
+ *      holds the old targets for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 46 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 47 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

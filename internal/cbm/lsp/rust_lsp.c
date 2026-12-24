@@ -833,6 +833,211 @@ static const char *rust_resolve_path_expr(RustLSPContext *ctx, const char *path)
     return convert_path_to_qn(ctx->arena, path);
 }
 
+/* Enter block `node`: its declarations count for what is walked until
+ * ctx->block is set back to the returned block. */
+static CBMRustBlock *rust_enter_block(RustLSPContext *ctx, TSNode node) {
+    CBMRustBlock *outer = ctx->block;
+    CBMRustBlock *block = (CBMRustBlock *)cbm_arena_alloc(ctx->arena, sizeof(*block));
+    if (block) {
+        *block = (CBMRustBlock){
+            .outer = outer, .scope = ctx->current_scope, .node = node, .source = ctx->source};
+        ctx->block = block;
+    }
+    return outer;
+}
+
+/* `path` NULL: an item, not a `use`. */
+static void rust_block_add(CBMArena *arena, CBMRustBlock *block, const char *name,
+                           const char *path) {
+    enum { GROW = 8 };
+    int n = block->name_count;
+    if (n % GROW == 0) {
+        CBMRustBlockName *grown =
+            (CBMRustBlockName *)cbm_arena_alloc(arena, (size_t)(n + GROW) * sizeof(*grown));
+        if (!grown) {
+            return;
+        }
+        if (n > 0) {
+            memcpy(grown, block->names, (size_t)n * sizeof(*grown));
+        }
+        block->names = grown;
+    }
+    block->names[block->name_count++] = (CBMRustBlockName){.name = name, .path = path};
+}
+
+/* The names of one `use` tree under `prefix` ("" at its root), with the path
+ * each stands for. A glob names nothing here. */
+static void rust_block_use(CBMArena *arena, CBMRustBlock *block, TSNode node, const char *prefix) {
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "use_wildcard") == 0) {
+        return;
+    }
+    const char *kind = ts_node_type(node);
+    bool list = strcmp(kind, "use_list") == 0;
+    bool scoped_list = strcmp(kind, "scoped_use_list") == 0;
+    TSNode alias = ts_node_child_by_field_name(node, "alias", 5);
+    TSNode path_node = ts_node_is_null(alias) && !scoped_list
+                           ? node
+                           : ts_node_child_by_field_name(node, "path", 4);
+    const char *path = prefix;
+    if (!list && !ts_node_is_null(path_node)) {
+        const char *text = cbm_node_text(arena, path_node, block->source);
+        if (!prefix[0]) {
+            path = text;
+        } else if (text && strcmp(text, "self") != 0) {
+            path = cbm_arena_sprintf(arena, "%s::%s", prefix, text);
+        }
+    }
+    if (!path) {
+        return;
+    }
+    if (scoped_list) {
+        rust_block_use(arena, block, ts_node_child_by_field_name(node, "list", 4), path);
+    } else if (list) {
+        for (uint32_t i = 0; i < ts_node_named_child_count(node); i++) {
+            rust_block_use(arena, block, ts_node_named_child(node, i), prefix);
+        }
+    } else {
+        rust_block_add(arena, block,
+                       ts_node_is_null(alias) ? path_last_segment(path)
+                                              : cbm_node_text(arena, alias, block->source),
+                       path);
+    }
+}
+
+/* The `use` items and the items among the block's own statements, wherever in
+ * it they stand; those of a block inside it are that block's. */
+static void rust_block_collect(CBMArena *arena, CBMRustBlock *block) {
+    block->names_ready = true;
+    TSTreeCursor cur = ts_tree_cursor_new(block->node);
+    for (bool more = ts_tree_cursor_goto_first_child(&cur); more;
+         more = ts_tree_cursor_goto_next_sibling(&cur)) {
+        TSNode n = ts_tree_cursor_current_node(&cur);
+        const char *k = ts_node_type(n);
+        size_t kl = strlen(k);
+        if (strcmp(k, "use_declaration") == 0) {
+            rust_block_use(arena, block, ts_node_child_by_field_name(n, "argument", 8), "");
+        } else if (kl > 5 && strcmp(k + kl - 5, "_item") == 0) {
+            TSNode decl = ts_node_child_by_field_name(n, "name", 4);
+            if (!ts_node_is_null(decl)) {
+                rust_block_add(arena, block, cbm_node_text(arena, decl, block->source), NULL);
+            }
+        }
+    }
+    ts_tree_cursor_delete(&cur);
+}
+
+/* Does `block` itself declare `name`? *path is what its `use` items make of
+ * the name; NULL when an item has it or they differ (`cfg` twins). */
+static bool rust_block_has(CBMArena *arena, CBMRustBlock *block, const char *name,
+                           const char **path) {
+    if (!block->names_ready) {
+        rust_block_collect(arena, block);
+    }
+    bool declared = false;
+    *path = NULL;
+    for (int i = 0; i < block->name_count; i++) {
+        const CBMRustBlockName *b = &block->names[i];
+        if (!b->name || strcmp(b->name, name) != 0) {
+            continue;
+        }
+        bool same = !declared || (*path && b->path && strcmp(*path, b->path) == 0);
+        *path = same ? b->path : NULL;
+        declared = true;
+        if (!same) {
+            break;
+        }
+    }
+    return declared;
+}
+
+/* Is `name` declared by a block around the node being walked, with a `use` or
+ * an item, and by nothing nearer? From the innermost block outwards; `local`:
+ * local bindings have the name too, and hide what their own block and the outer
+ * ones declare. *path as in rust_block_has, of the nearest such block. */
+static bool rust_block_declares(RustLSPContext *ctx, const char *name, bool local,
+                                const char **path) {
+    *path = NULL;
+    CBMRustBlock *block = ctx->block;
+    for (const CBMScope *scope = ctx->current_scope; scope && block; scope = scope->parent) {
+        if (local && cbm_scope_lookup_local(scope, name)) {
+            return false;
+        }
+        for (; block && block->scope == scope; block = block->outer) {
+            if (rust_block_has(ctx->arena, block, name, path)) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* The local binding `name` means here; NULL when there is none or a nearer
+ * block declares the name. */
+static const CBMVarBinding *rust_local_binding(RustLSPContext *ctx, const char *name) {
+    const CBMVarBinding *binding = cbm_scope_lookup_binding(ctx->current_scope, name);
+    const char *path = NULL;
+    return binding && !rust_block_declares(ctx, name, true, &path) ? binding : NULL;
+}
+
+/* What the project's `use` items make of the function path `path`, written in
+ * the active function (turbofish stripped). They are the modules' items: where
+ * a local binding or a block around the path hides its first name, their
+ * answer is another function's, and no resolver may give it by that name. */
+static CBMRustUseAnswer rust_ask_uses(RustLSPContext *ctx, const char *path, const char **qn) {
+    *qn = NULL;
+    const CBMRustUses *uses = ctx->uses;
+    if (!uses || !uses->resolve || !ctx->enclosing_line || !path || !path[0]) {
+        return CBM_RUST_USE_NONE;
+    }
+    const char *sep = strstr(path, "::");
+    const char *head = sep ? cbm_arena_strndup(ctx->arena, path, (size_t)(sep - path)) : path;
+    const char *own = NULL;
+    bool hidden = head && head[0] &&
+                  (rust_block_declares(ctx, head, !sep, &own) ||
+                   (!sep && cbm_scope_contains(ctx->current_scope, path)));
+    if (own) {
+        const char *full = sep ? cbm_arena_sprintf(ctx->arena, "%s%s", own, sep) : own;
+        CBMRustUseAnswer answer = uses->resolve(uses->ud, ctx->enclosing_line, full, true, qn);
+        if (answer != CBM_RUST_USE_NONE) {
+            return answer;
+        }
+    }
+    CBMRustUseAnswer answer = uses->resolve(uses->ud, ctx->enclosing_line, path, false, qn);
+    if (hidden && answer == CBM_RUST_USE_FUNCTION) {
+        *qn = NULL;
+        return CBM_RUST_USE_REFUSED;
+    }
+    return answer;
+}
+
+/* The callee of a path the project's `use` items close. `<use>` is in no
+ * qualified name, so it is no node; the last name joins it to its call. */
+#define RUST_REFUSED_PREFIX "<use>."
+
+static const char *rust_refused_qn(RustLSPContext *ctx, const char *path) {
+    return cbm_arena_sprintf(ctx->arena, RUST_REFUSED_PREFIX "%s", path_last_segment(path));
+}
+
+static bool rust_is_refused_qn(const char *qn) {
+    return qn && strncmp(qn, RUST_REFUSED_PREFIX, strlen(RUST_REFUSED_PREFIX)) == 0;
+}
+
+/* rust_resolve_path_expr for the path of a function: through the project's
+ * `use` items where they lead to one, and to no function where they close it
+ * (rust_is_refused_qn). */
+static const char *rust_resolve_func_path(RustLSPContext *ctx, const char *path) {
+    const char *qn = NULL;
+    switch (rust_ask_uses(ctx, path, &qn)) {
+    case CBM_RUST_USE_FUNCTION:
+        return qn;
+    case CBM_RUST_USE_REFUSED:
+        return rust_refused_qn(ctx, path);
+    case CBM_RUST_USE_NONE:
+        break;
+    }
+    return rust_resolve_path_expr(ctx, path);
+}
+
 /* ════════════════════════════════════════════════════════════════════
  * 4. Type-AST → CBMType
  * ════════════════════════════════════════════════════════════════════ */
@@ -1790,7 +1995,7 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
                  * ignores explicit type arguments — handles forms like
                  * `Vec::<i32>::new` and `parse::<u32>`. */
                 rust_strip_turbofish(path);
-                const char *qn = rust_resolve_path_expr(ctx, path);
+                const char *qn = rust_resolve_func_path(ctx, path);
                 if (qn) {
                     const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, qn);
                     if (rt) {
@@ -2436,7 +2641,13 @@ const CBMType *rust_eval_expr_type(RustLSPContext *ctx, TSNode node) {
             }
         }
         if (found) {
-            return rust_eval_expr_type(ctx, last);
+            CBMScope *saved = ctx->current_scope;
+            ctx->current_scope = cbm_scope_push(ctx->arena, saved);
+            CBMRustBlock *outer = rust_enter_block(ctx, node);
+            const CBMType *type = rust_eval_expr_type(ctx, last);
+            ctx->block = outer;
+            ctx->current_scope = saved;
+            return type;
         }
         return cbm_type_builtin(ctx->arena, "()");
     }
@@ -4163,7 +4374,7 @@ static void rust_bind_pattern(RustLSPContext *ctx, TSNode pattern, const CBMType
 }
 
 static const char *rust_resolve_callable_value(RustLSPContext *ctx, TSNode value,
-                                               const char **source_name);
+                                               const char **source_name, CBMRustUseAnswer *uses);
 
 void rust_process_statement(RustLSPContext *ctx, TSNode node) {
     if (ts_node_is_null(node))
@@ -4202,10 +4413,11 @@ void rust_process_statement(RustLSPContext *ctx, TSNode node) {
             const char *callable_qn = NULL;
             if (strcmp(value_kind, "identifier") == 0) {
                 char *value_name = rust_node_text(ctx, val);
-                if (value_name && cbm_scope_contains(ctx->current_scope, value_name)) {
-                    callable_qn = cbm_scope_lookup_callable(ctx->current_scope, value_name);
+                const CBMVarBinding *local = rust_local_binding(ctx, value_name);
+                if (local) {
+                    callable_qn = local->callable_qn;
                 } else if (value_name) {
-                    const char *resolved = rust_resolve_path_expr(ctx, value_name);
+                    const char *resolved = rust_resolve_func_path(ctx, value_name);
                     const CBMRegisteredFunc *function =
                         resolved ? cbm_registry_lookup_func(ctx->registry, resolved) : NULL;
                     if (!function && resolved && ctx->module_qn) {
@@ -4213,14 +4425,18 @@ void rust_process_statement(RustLSPContext *ctx, TSNode node) {
                             ctx->registry,
                             cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->module_qn, resolved));
                     }
-                    callable_qn = function ? function->qualified_name : NULL;
+                    callable_qn = function                       ? function->qualified_name
+                                  : rust_is_refused_qn(resolved) ? resolved
+                                                                 : NULL;
                 }
             } else if (strcmp(value_kind, "scoped_identifier") == 0) {
                 char *value_path = rust_node_text(ctx, val);
-                const char *resolved = value_path ? rust_resolve_path_expr(ctx, value_path) : NULL;
+                const char *resolved = value_path ? rust_resolve_func_path(ctx, value_path) : NULL;
                 const CBMRegisteredFunc *function =
                     resolved ? cbm_registry_lookup_func(ctx->registry, resolved) : NULL;
-                callable_qn = function ? function->qualified_name : NULL;
+                callable_qn = function                       ? function->qualified_name
+                              : rust_is_refused_qn(resolved) ? resolved
+                                                             : NULL;
             }
             if (binding_name && callable_qn) {
                 cbm_scope_bind_callable(ctx->current_scope, binding_name, let_type, callable_qn);
@@ -4239,7 +4455,7 @@ void rust_process_statement(RustLSPContext *ctx, TSNode node) {
                 const char *target = NULL;
                 if (strcmp(kind, "assignment_expression") == 0 &&
                     ctx->callable_control_flow_depth == 0 && !ts_node_is_null(right)) {
-                    target = rust_resolve_callable_value(ctx, right, NULL);
+                    target = rust_resolve_callable_value(ctx, right, NULL, NULL);
                 }
                 cbm_scope_update_callable(ctx->current_scope, name, target);
             }
@@ -4411,9 +4627,12 @@ static bool rust_path_qualifier_is_type(const char *path, const char *tail) {
 
 /* Resolve only an exact identifier/scoped-path value. No branch, closure, or
  * other composite expression enters this helper. A suffix fallback is admitted
- * only for a qualified import path and only when it identifies one free func. */
+ * only for a qualified import path and only when it identifies one free func.
+ * A path the project's `use` items close, or a local that holds one, is
+ * rust_is_refused_qn: no function, and none by name either.
+ * *uses (optional): what the project's `use` items made of the path. */
 static const char *rust_resolve_callable_value(RustLSPContext *ctx, TSNode value,
-                                               const char **source_name) {
+                                               const char **source_name, CBMRustUseAnswer *uses) {
     const char *kind = ts_node_type(value);
     if (strcmp(kind, "identifier") != 0 && strcmp(kind, "scoped_identifier") != 0) {
         return NULL;
@@ -4425,8 +4644,18 @@ static const char *rust_resolve_callable_value(RustLSPContext *ctx, TSNode value
     if (source_name) {
         *source_name = path;
     }
-    if (strcmp(kind, "identifier") == 0 && cbm_scope_contains(ctx->current_scope, path)) {
-        return cbm_scope_lookup_callable(ctx->current_scope, path);
+    const CBMVarBinding *local =
+        strcmp(kind, "identifier") == 0 ? rust_local_binding(ctx, path) : NULL;
+    if (local) {
+        return local->callable_qn;
+    }
+    const char *reexported = NULL;
+    CBMRustUseAnswer answer = rust_ask_uses(ctx, path, &reexported);
+    if (uses) {
+        *uses = answer;
+    }
+    if (answer != CBM_RUST_USE_NONE) {
+        return answer == CBM_RUST_USE_REFUSED ? rust_refused_qn(ctx, path) : reexported;
     }
     const char *resolved = rust_resolve_path_expr(ctx, path);
     if (!resolved) {
@@ -4468,7 +4697,19 @@ static void rust_resolve_callable_argument_references(RustLSPContext *ctx, TSNod
     for (uint32_t i = 0; i < count; i++) {
         TSNode value = ts_node_named_child(arguments, i);
         const char *source_name = NULL;
-        const char *target = rust_resolve_callable_value(ctx, value, &source_name);
+        const char *strategy = "lsp_callable_value_reference";
+        CBMRustUseAnswer uses = CBM_RUST_USE_NONE;
+        const char *target = rust_resolve_callable_value(ctx, value, &source_name, &uses);
+        const char *own = NULL;
+        if (uses == CBM_RUST_USE_FUNCTION) {
+            /* a block's `use` binds a local name; only an alias row may answer
+             * for one (cbm_pipeline_usage_allows_semantic_reference) */
+            strategy = rust_block_declares(ctx, source_name, true, &own) ? "lsp_callable_alias"
+                                                                         : "lsp_reexport";
+        } else if (rust_is_refused_qn(target)) {
+            strategy = "lsp_use_refused";
+            target = rust_refused_qn(ctx, source_name);
+        }
         if (!target) {
             continue;
         }
@@ -4481,7 +4722,7 @@ static void rust_resolve_callable_argument_references(RustLSPContext *ctx, TSNod
         CBMResolvedCall reference = {
             .caller_qn = ctx->enclosing_func_qn,
             .callee_qn = target,
-            .strategy = "lsp_callable_value_reference",
+            .strategy = strategy,
             .confidence = CBM_RUST_CONF_DIRECT,
             .reason = source_name,
             .kind = CBM_RESOLVED_CALL_REFERENCE,
@@ -4831,15 +5072,38 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
         rust_strip_turbofish(path);
 
         if (strcmp(ts_node_type(actual_func), "identifier") == 0) {
-            const char *alias_target = cbm_scope_lookup_callable(ctx->current_scope, path);
+            const CBMVarBinding *local = rust_local_binding(ctx, path);
+            const char *alias_target = local ? local->callable_qn : NULL;
+            if (rust_is_refused_qn(alias_target)) {
+                rust_emit_resolved_call_reason(ctx, rust_refused_qn(ctx, path), "lsp_use_refused",
+                                               CBM_RUST_CONF_DIRECT, path);
+                return;
+            }
             if (alias_target) {
                 rust_emit_resolved_call_reason(ctx, alias_target, "lsp_callable_alias",
                                                CBM_RUST_CONF_DIRECT, path);
                 return;
             }
-            if (cbm_scope_contains(ctx->current_scope, path)) {
-                return;
-            }
+        }
+
+        /* A path through another module's `use` item names what that item
+         * leads to, under whatever name, and nothing by name otherwise. */
+        const char *reexported = NULL;
+        switch (rust_ask_uses(ctx, path, &reexported)) {
+        case CBM_RUST_USE_FUNCTION:
+            rust_emit_resolved_call_reason(ctx, reexported, "lsp_reexport", CBM_RUST_CONF_DIRECT,
+                                           path);
+            return;
+        case CBM_RUST_USE_REFUSED:
+            rust_emit_resolved_call_reason(ctx, rust_refused_qn(ctx, path), "lsp_use_refused",
+                                           CBM_RUST_CONF_DIRECT, path);
+            return;
+        case CBM_RUST_USE_NONE:
+            break;
+        }
+        if (strcmp(ts_node_type(actual_func), "identifier") == 0 &&
+            cbm_scope_contains(ctx->current_scope, path)) {
+            return;
         }
 
         const char *qn = rust_resolve_path_expr(ctx, path);
@@ -5282,6 +5546,10 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
     if (push_scope) {
         ctx->current_scope = cbm_scope_push(ctx->arena, ctx->current_scope);
     }
+    CBMRustBlock *saved_block = ctx->block;
+    if (strcmp(kind, "block") == 0) {
+        rust_enter_block(ctx, node);
+    }
     if (uncertain_callable_flow) {
         ctx->callable_control_flow_depth++;
     }
@@ -5416,6 +5684,7 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
         }
     }
 
+    ctx->block = saved_block;
     if (push_scope) {
         ctx->current_scope = saved;
     }
@@ -5489,7 +5758,9 @@ static void rust_process_function(RustLSPContext *ctx, TSNode func_node, const c
     /* Walk function body. */
     TSNode body = ts_node_child_by_field_name(func_node, "body", 4);
     if (!ts_node_is_null(body)) {
+        ctx->enclosing_line = ts_node_start_point(func_node).row + 1;
         rust_resolve_calls_in_node(ctx, body);
+        ctx->enclosing_line = 0;
     }
 
     ctx->current_scope = saved;
@@ -7189,11 +7460,12 @@ static void rust_resolve_against_registry(CBMArena *arena, const char *source, i
                                           const char **import_names, const char **import_qns,
                                           int import_count, TSNode root,
                                           const struct CBMCargoManifest *manifest,
-                                          CBMResolvedCallArray *out,
+                                          const CBMRustUses *uses, CBMResolvedCallArray *out,
                                           CBMCallArray *synthetic_calls) {
     RustLSPContext ctx;
     rust_lsp_init(&ctx, arena, source, source_len, reg, module_qn, out);
     ctx.cargo_manifest = manifest;
+    ctx.uses = uses;
     ctx.syn_calls = synthetic_calls;
     rust_collect_uses(&ctx, root);
     for (int i = 0; i < import_count; i++) {
@@ -7273,6 +7545,18 @@ void cbm_run_rust_lsp_cross_with_registry(CBMArena *arena, const char *source, i
                                           const struct CBMCargoManifest *manifest,
                                           CBMResolvedCallArray *out,
                                           CBMCallArray *synthetic_calls) {
+    cbm_run_rust_lsp_cross_with_registry_uses(arena, source, source_len, module_qn, reg,
+                                              import_names, import_qns, import_count, cached_tree,
+                                              manifest, NULL, out, synthetic_calls);
+}
+
+void cbm_run_rust_lsp_cross_with_registry_uses(CBMArena *arena, const char *source, int source_len,
+                                               const char *module_qn, const CBMTypeRegistry *reg,
+                                               const char **import_names, const char **import_qns,
+                                               int import_count, TSTree *cached_tree,
+                                               const struct CBMCargoManifest *manifest,
+                                               const CBMRustUses *uses, CBMResolvedCallArray *out,
+                                               CBMCallArray *synthetic_calls) {
     if (!source || source_len <= 0 || !out || !reg)
         return;
     TSParser *parser = NULL;
@@ -7292,7 +7576,8 @@ void cbm_run_rust_lsp_cross_with_registry(CBMArena *arena, const char *source, i
     }
     TSNode root = ts_tree_root_node(tree);
     rust_resolve_against_registry(arena, source, source_len, module_qn, reg, import_names,
-                                  import_qns, import_count, root, manifest, out, synthetic_calls);
+                                  import_qns, import_count, root, manifest, uses, out,
+                                  synthetic_calls);
     if (owns_tree) {
         ts_tree_delete(tree);
         if (parser)
@@ -7307,6 +7592,16 @@ void cbm_run_rust_lsp_cross_with_manifest(CBMArena *arena, const char *source, i
                                           const struct CBMCargoManifest *manifest,
                                           CBMResolvedCallArray *out,
                                           CBMCallArray *synthetic_calls) {
+    cbm_run_rust_lsp_cross_with_manifest_uses(arena, source, source_len, module_qn, defs, def_count,
+                                              import_names, import_qns, import_count, cached_tree,
+                                              manifest, NULL, out, synthetic_calls);
+}
+
+void cbm_run_rust_lsp_cross_with_manifest_uses(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn, CBMRustLSPDef *defs,
+    int def_count, const char **import_names, const char **import_qns, int import_count,
+    TSTree *cached_tree, const struct CBMCargoManifest *manifest, const CBMRustUses *uses,
+    CBMResolvedCallArray *out, CBMCallArray *synthetic_calls) {
     if (!source || source_len <= 0 || !out)
         return;
 
@@ -7333,7 +7628,8 @@ void cbm_run_rust_lsp_cross_with_manifest(CBMArena *arena, const char *source, i
     reg.read_only = true;
 
     rust_resolve_against_registry(arena, source, source_len, module_qn, &reg, import_names,
-                                  import_qns, import_count, root, manifest, out, synthetic_calls);
+                                  import_qns, import_count, root, manifest, uses, out,
+                                  synthetic_calls);
 
     if (owns_tree) {
         ts_tree_delete(tree);
