@@ -115,8 +115,12 @@
  * `Option<Box<Node>>`) carries in "fd" the paths inside it resolved through
  * the declaring file's imports (pxc_rust_field_type). A version-14 row
  * holds them as written: a call through such a field in an edited file
- * would miss the dispatch a full index gives; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 15 };
+ * would miss the dispatch a full index gives; it must be re-extracted.
+ * 16: a C# method carries its own type parameters in "tp" (`T Get<T>()`,
+ * #3457). A version-15 row has none: a call with written type arguments in an
+ * edited file (`var w = reg.Get<Widget>()`) would lose the return type a full
+ * index gives through an unchanged file's method; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 16 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still

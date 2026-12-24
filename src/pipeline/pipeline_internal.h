@@ -2368,7 +2368,20 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_calls.c, pass_parallel.c, registry.c). An index built before
  *      holds the old targets for its unchanged files, so it rebuilds once on
  *      upgrade.
- *  44: TypeScript and TSX: both parsers are regenerated from the shared
+ *  44: C#: a local typed by a call with written type arguments
+ *      (`var w = reg.Get<Widget>()`) takes the type argument where the
+ *      method returns its own type parameter, so calls on it bind that
+ *      type's methods (extract_defs.c, cs_lsp.c, pass_lsp_cross.c). An index
+ *      built before holds the old targets for its unchanged files, so it
+ *      rebuilds once on upgrade.
+ *  45: C++: a line comment inside a macro call no longer hides the rest of
+ *      the expansion, so a class behind such a call keeps its members
+ *      (preprocessor.cpp). A bare call bound by name alone onto the method
+ *      of a class the caller is not part of loses its edge where the caller,
+ *      the class and their lines parsed clean (cbm.c, extract_defs.c,
+ *      registry.c). An index built before holds the old definitions and
+ *      targets for its unchanged files, so it rebuilds once on upgrade.
+ *  46: TypeScript and TSX: both parsers are regenerated from the shared
  *      grammar source with three rules: a tagged template with type
  *      arguments (db<Row[]>`...`) is a call of its tag; a call whose type
  *      argument is `typeof import(...)` stays a call
@@ -2377,14 +2390,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (typescript/parser.c, tsx/parser.c). An index built before holds
  *      these files as partial parses that miss the call at the error, so
  *      it rebuilds once on upgrade.
- *  45: JSON, Rust and C++: json is upstream's newer parser, where an
+ *  47: JSON, Rust and C++: json is upstream's newer parser, where an
  *      exponent may carry a plus sign (3.4e+38); rust accepts an attribute
  *      before any tuple element ((a, #[cfg(x)] b)); cpp accepts the explicit
  *      instantiation of a class template (template struct Bar<&f>;)
  *      (json/parser.c, rust/parser.c, cpp/parser.c). An index built before
  *      holds these files as partial parses that miss what the error took,
  *      so it rebuilds once on upgrade.
- *  46: CSS and PowerShell: css accepts a named container query
+ *  48: CSS and PowerShell: css accepts a named container query
  *      (@container sidebar (max-width: 760px)) and Tailwind's
  *      @custom-variant dark (&:is(.dark *)); (css/parser.c, css/scanner.c);
  *      powershell is upstream's v0.26.6 (bare -- and - native arguments,
@@ -2393,7 +2406,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      holds these files as partial parses that miss what the error took,
  *      so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 46 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 48 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

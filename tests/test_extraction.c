@@ -9100,6 +9100,105 @@ TEST(cpp_namespace_qualified_definition_stays_a_function) {
     PASS();
 }
 
+/* #3517: 1 when the `label` definition named `name` carries
+ * CBM_PROP_PARSE_UNCERTAIN, 0 when it does not, -1 when there is none. */
+static int cpp_def_parse_uncertain(const CBMFileResult *r, const char *label, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (!d->label || !d->name || strcmp(d->label, label) != 0 || strcmp(d->name, name) != 0) {
+            continue;
+        }
+        for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+            if (strcmp(kv[0], CBM_PROP_PARSE_UNCERTAIN) == 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return -1;
+}
+
+/* #3517: only the definitions whose lines overlap the raw parse error are
+ * uncertain; a class after it in the same file stays clean. */
+TEST(cpp_parse_uncertain_marks_only_the_definitions_at_a_parse_error) {
+    const char *src = "namespace lib {\n"
+                      "class Broken {\n"
+                      " public:\n"
+                      "  void h() { int x = ; }\n"
+                      "};\n"
+                      "class Fine {\n"
+                      " public:\n"
+                      "  void k() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "broken.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Broken"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "h"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Fine"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "k"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3517: the raw parse cannot read `class LIB_EXPORT Exported`, so the class
+ * overlaps a parse error and is uncertain, and so is everything inside it,
+ * nested types included; a plain class of the same file stays clean. */
+TEST(cpp_parse_uncertain_marks_an_export_macro_class_and_its_contents) {
+    const char *src = "#define LIB_EXPORT\n"
+                      "namespace lib {\n"
+                      "class LIB_EXPORT Exported {\n"
+                      " public:\n"
+                      "  void f() {}\n"
+                      "  struct Inner {\n"
+                      "    void x() {}\n"
+                      "  };\n"
+                      "};\n"
+                      "class Clean {\n"
+                      " public:\n"
+                      "  void g() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "exported.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Exported"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "f"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Inner"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "x"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Clean"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "g"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3517: a type nested in a class that the parse error marks is uncertain
+ * although its own lines are clean, and so is its method; the next class
+ * stays clean. */
+TEST(cpp_parse_uncertain_marks_a_type_nested_in_a_marked_class) {
+    const char *src = "namespace lib {\n"
+                      "class Broken {\n"
+                      " public:\n"
+                      "  void h() { int x = ; }\n"
+                      "  struct Deep {\n"
+                      "    void y() {}\n"
+                      "  };\n"
+                      "};\n"
+                      "class Fine {\n"
+                      " public:\n"
+                      "  void k() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "nested.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Broken"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Deep"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "y"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Fine"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "k"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function) {
     static const char *const lines[] = {
         "int width(const char *id) { return id != 0; }", "namespace lib {", "namespace text {",
@@ -16188,6 +16287,69 @@ TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498) {
         ASSERT_FALSE(free_swap_moved_into_class);
         cbm_free_result(r);
     }
+    PASS();
+}
+
+/* #3498: fmt's basic_string_view also has a constructor whose FMT_ENABLE_IF(...)
+ * call spans two lines, the first ending in a `//` comment. The expansion puts
+ * the whole call on one line; a comment kept from the argument there hides the
+ * rest of the call, so the preprocessed parse lost the class's later members
+ * too: the template constructor was missing and `compare` stayed a free
+ * Function. */
+TEST(cpp_class_rescued_with_comment_in_multiline_macro_call_issue3498) {
+    const char *src =
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "#define FMT_ENABLE_IF(...) enable_if_t<(__VA_ARGS__), int> = 0\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        "\n"
+        " public:\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = length(s);\n"
+        "  }\n"
+        "  template <\n"
+        "      typename S,\n"
+        "      FMT_ENABLE_IF(is_std_string_like<S>::value&&  //\n"
+        "                        std::is_same<typename S::value_type, Char>::value)>\n"
+        "  constexpr basic_string_view(const S& s) noexcept\n"
+        "      : data_(s.data()), size_(s.size()) {}\n"
+        "  FMT_CONSTEXPR auto compare(basic_string_view other) const -> int {\n"
+        "    return compare_helper(other);\n"
+        "  }\n"
+        "};\n";
+
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "view.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(has_def(r, "Class", "basic_string_view"));
+    ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view"));
+    ASSERT_TRUE(has_def(r, "Method", "compare"));
+    ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.compare"));
+    ASSERT_FALSE(has_def(r, "Function", "compare"));
+    bool template_ctor = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->label && strcmp(d->label, "Method") == 0 && d->qualified_name &&
+            strcmp(d->qualified_name, "t.view.basic_string_view.basic_string_view") == 0 &&
+            d->start_line == 28 && d->end_line == 29) {
+            template_ctor = true;
+        }
+    }
+    ASSERT_TRUE(template_ctor);
+    cbm_free_result(r);
     PASS();
 }
 
@@ -24016,6 +24178,9 @@ SUITE(extraction) {
     RUN_TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class);
     RUN_TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function);
     RUN_TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function);
+    RUN_TEST(cpp_parse_uncertain_marks_only_the_definitions_at_a_parse_error);
+    RUN_TEST(cpp_parse_uncertain_marks_an_export_macro_class_and_its_contents);
+    RUN_TEST(cpp_parse_uncertain_marks_a_type_nested_in_a_marked_class);
     RUN_TEST(wolfram_parse);
     RUN_TEST(wolfram_import);
     RUN_TEST(wolfram_nested_def);
@@ -24213,6 +24378,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_preprocessed_rescue_skips_raw_def_on_same_line);
     RUN_TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken);
     RUN_TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498);
+    RUN_TEST(cpp_class_rescued_with_comment_in_multiline_macro_call_issue3498);
     RUN_TEST(extract_cpp_export_macro_class_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_struct_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_enum_recovery_issue1989);
