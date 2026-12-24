@@ -240,13 +240,15 @@ static FILE *gm_open_workspace(char *dir) {
     }
 }
 
-static bool gm_load_workspace(const char *root, cbm_go_importer_t *out) {
-    char dir[GM_PATH_BUF];
-    FILE *f = gm_join(root, "", dir, sizeof(dir)) ? gm_open_workspace(dir) : NULL;
-    if (!f) {
-        return true;
-    }
-    bool ok = gm_read_replaced(f, dir, &out->replaced);
+/* Whether directory `dir` is `above` or lies below it. */
+static bool gm_dir_in(const char *dir, const char *above) {
+    return !above[0] || cbm_go_import_in_module(dir, above); /* "" is the file system root */
+}
+
+/* Read the go.work `f` of directory `dir`. */
+static bool gm_read_workspace(FILE *f, const char *dir, cbm_go_workspace_t *out) {
+    out->dir = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, dir);
+    bool ok = out->dir && gm_read_replaced(f, dir, &out->replaced);
     rewind(f);
     bool in_block = false;
     char use[GM_PATH_BUF];
@@ -261,35 +263,81 @@ static bool gm_load_workspace(const char *root, cbm_go_importer_t *out) {
             out->unread_use = true;
         }
     }
+    return ok;
+}
+
+/* Add the go.work in force at `module_dir`, once per go.work. */
+static bool gm_load_workspace(const char *module_dir, cbm_go_importer_t *out) {
+    char dir[GM_PATH_BUF];
+    snprintf(dir, sizeof(dir), "%s", module_dir);
+    FILE *f = gm_open_workspace(dir);
+    if (!f) {
+        return true;
+    }
+    bool ok = true;
+    bool known = false;
+    for (int i = 0; i < out->workspace_count && !known; i++) {
+        known = strcmp(out->workspaces[i].dir, dir) == 0;
+    }
+    if (!known) {
+        cbm_go_workspace_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, out->workspaces,
+                        ((size_t)out->workspace_count + 1U) * sizeof(*out->workspaces));
+        ok = grown != NULL;
+        if (ok) {
+            out->workspaces = grown;
+            grown[out->workspace_count] = (cbm_go_workspace_t){0};
+            ok = gm_read_workspace(f, dir, &grown[out->workspace_count++]);
+        }
+    }
     (void)fclose(f);
     return ok;
 }
 
-bool cbm_go_importer_load(const char *root, const char *project, const cbm_go_modules_t *declared,
+bool cbm_go_importer_load(const char *project, const cbm_go_modules_t *declared,
                           cbm_go_importer_t *out) {
-    bool ok = gm_load_workspace(root, out);
+    bool ok = true;
     for (int i = 0; ok && i < declared->count; i++) {
         if (strcmp(declared->items[i].project, project) == 0) {
-            ok = gm_load_replaced(declared->items[i].dir, &out->replaced);
+            ok = gm_load_replaced(declared->items[i].dir, &out->replaced) &&
+                 gm_load_workspace(declared->items[i].dir, out);
         }
     }
     return ok;
 }
 
 void cbm_go_importer_free(cbm_go_importer_t *importer) {
-    cbm_go_modules_free(&importer->used);
+    for (int i = 0; i < importer->workspace_count; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, importer->workspaces[i].dir);
+        cbm_go_modules_free(&importer->workspaces[i].used);
+        cbm_go_modules_free(&importer->workspaces[i].replaced);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, importer->workspaces);
     cbm_go_modules_free(&importer->replaced);
     cbm_go_modules_free(&importer->required);
+    *importer = (cbm_go_importer_t){0};
 }
 
-bool cbm_go_workspace_has(const cbm_go_importer_t *importer, const cbm_go_module_t *mod) {
-    for (int i = 0; i < importer->used.count; i++) {
-        if (strcmp(importer->used.items[i].path, mod->path) == 0 &&
-            strcmp(importer->used.items[i].dir, mod->dir) == 0) {
+bool cbm_go_workspace_has(const cbm_go_workspace_t *workspace, const cbm_go_module_t *mod) {
+    for (int i = 0; workspace && i < workspace->used.count; i++) {
+        if (strcmp(workspace->used.items[i].path, mod->path) == 0 &&
+            strcmp(workspace->used.items[i].dir, mod->dir) == 0) {
             return true;
         }
     }
     return false;
+}
+
+const cbm_go_workspace_t *cbm_go_workspace_of(const cbm_go_importer_t *importer,
+                                              const cbm_go_module_t *from) {
+    const cbm_go_workspace_t *nearest = NULL;
+    for (int i = 0; i < importer->workspace_count; i++) {
+        const cbm_go_workspace_t *w = &importer->workspaces[i];
+        if (gm_dir_in(from->dir, w->dir) && (!nearest || strlen(w->dir) > strlen(nearest->dir))) {
+            nearest = w;
+        }
+    }
+    return cbm_go_workspace_has(nearest, from) ? nearest : NULL;
 }
 
 /* ── Resolution ──────────────────────────────────────────────────── */
@@ -312,13 +360,15 @@ static const char *gm_longest(const char *best, const cbm_go_modules_t *mods, co
  * the one project that declares it. A replace directive counts in the go.mod of
  * the main module; in a workspace every module of it is one. */
 static bool gm_may_be_elsewhere(const char *path, const cbm_go_module_t *from,
-                                const cbm_go_importer_t *importer, bool in_workspace) {
-    if (!memchr(path, '.', strcspn(path, "/")) || (in_workspace && importer->unread_use)) {
+                                const cbm_go_importer_t *importer,
+                                const cbm_go_workspace_t *workspace) {
+    if (!memchr(path, '.', strcspn(path, "/")) || (workspace && workspace->unread_use)) {
         return true;
     }
-    for (int i = 0; i < importer->replaced.count; i++) {
-        const cbm_go_module_t *r = &importer->replaced.items[i];
-        if (strcmp(r->path, path) == 0 && (in_workspace || strcmp(r->dir, from->dir) == 0)) {
+    const cbm_go_modules_t *replaced = workspace ? &workspace->replaced : &importer->replaced;
+    for (int i = 0; i < replaced->count; i++) {
+        const cbm_go_module_t *r = &replaced->items[i];
+        if (strcmp(r->path, path) == 0 && (workspace || strcmp(r->dir, from->dir) == 0)) {
             return true;
         }
     }
@@ -332,8 +382,8 @@ cbm_go_import_result_t cbm_go_import_resolve(const char *import, const cbm_go_mo
                                              const cbm_go_module_t **other) {
     *hit = NULL;
     *other = NULL;
-    const bool in_workspace = cbm_go_workspace_has(importer, from);
-    const char *path = gm_longest(NULL, in_workspace ? &importer->used : declared, NULL, import);
+    const cbm_go_workspace_t *workspace = cbm_go_workspace_of(importer, from);
+    const char *path = gm_longest(NULL, workspace ? &workspace->used : declared, NULL, import);
     path = gm_longest(path, declared, from->project, import);
     path = gm_longest(path, &importer->required, NULL, import);
     path = path ? path : gm_longest(NULL, declared, NULL, import);
@@ -342,10 +392,10 @@ cbm_go_import_result_t cbm_go_import_resolve(const char *import, const cbm_go_mo
     }
 
     int uses = 0;
-    for (int i = 0; in_workspace && i < importer->used.count; i++) {
-        uses += strcmp(importer->used.items[i].path, path) == 0;
+    for (int i = 0; workspace && i < workspace->used.count; i++) {
+        uses += strcmp(workspace->used.items[i].path, path) == 0;
     }
-    if (uses == 0 && gm_may_be_elsewhere(path, from, importer, in_workspace)) {
+    if (uses == 0 && gm_may_be_elsewhere(path, from, importer, workspace)) {
         return CBM_GO_IMPORT_NONE;
     }
     for (int i = 0; i < declared->count; i++) {
@@ -358,7 +408,7 @@ cbm_go_import_result_t cbm_go_import_resolve(const char *import, const cbm_go_mo
             *other = NULL;
             return CBM_GO_IMPORT_NONE; /* the importing project's own module */
         }
-        if (uses > 0 && !cbm_go_workspace_has(importer, m)) {
+        if (uses > 0 && !cbm_go_workspace_has(workspace, m)) {
             continue;
         }
         if (!*hit) {

@@ -1309,28 +1309,31 @@ static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *
 
 static void free_project_list(char **projects, int count);
 
-/* Remember a store the ["*"] enumeration skipped, so the caller can name it
- * instead of the run silently covering fewer projects than exist. */
-static bool cr_record_skip(cbm_cross_repo_result_t *result, const char *project,
+/* Remember a project left out of the run, or of a part of it, so the caller can
+ * name it instead of the run silently covering fewer projects than exist. */
+static bool cr_record_skip(cbm_cross_repo_skip_t **skips, int *count, const char *project,
                            const char *reason) {
-    if (!result) {
-        return true;
-    }
     cbm_cross_repo_skip_t *grown =
-        cbm_realloc(CBM_MEM_CLASS_OTHER, result->skipped_projects,
-                    ((size_t)result->skipped_count + 1U) * sizeof(*result->skipped_projects));
+        cbm_realloc(CBM_MEM_CLASS_OTHER, *skips, ((size_t)*count + 1U) * sizeof(**skips));
     if (!grown) {
         return false;
     }
-    result->skipped_projects = grown;
+    *skips = grown;
     char *name = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, project);
     if (!name) {
         return false;
     }
-    grown[result->skipped_count].project = name;
-    grown[result->skipped_count].reason = reason;
-    result->skipped_count++;
+    grown[(*count)++] = (cbm_cross_repo_skip_t){.project = name, .reason = reason};
     return true;
+}
+
+static void cr_free_skips(cbm_cross_repo_skip_t **skips, int *count) {
+    for (int i = 0; i < *count; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, (*skips)[i].project);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, *skips);
+    *skips = NULL;
+    *count = 0;
 }
 
 /* When target_projects = ["*"], scan the cache directory for all .db files. */
@@ -1387,7 +1390,9 @@ static int collect_all_projects(char ***out, cr_run_context_t *ctx,
             continue;
         }
         cr_project_state_t state = cr_project_state(project);
-        if (state == CR_PROJECT_LEGACY && !cr_record_skip(result, project, "pre_768_schema")) {
+        if (state == CR_PROJECT_LEGACY &&
+            !cr_record_skip(&result->skipped_projects, &result->skipped_count, project,
+                            "pre_768_schema")) {
             failed = true;
             break;
         }
@@ -1507,17 +1512,39 @@ static bool cr_go_next(cr_go_records_t *it, char kind, char *out, size_t out_sz)
     return false;
 }
 
-/* Add the modules `project` declares to `mods`. A store without surface rows
- * (written by an older version) declares none. False when memory ran out. */
-static bool cr_go_load_declared(const char *project, cbm_go_modules_t *mods) {
+/* Whether the graph of `project` has a go.mod the go command would read. */
+static bool cr_go_has_gomod(cbm_store_t *store, const char *project) {
+    sqlite3_stmt *s = NULL;
+    bool found = false;
+    if (sqlite3_prepare_v2(cbm_store_get_db(store),
+                           "SELECT file_path FROM nodes WHERE project = ?1 AND label = 'File' "
+                           "AND name = 'go.mod'",
+                           CBM_NOT_FOUND, &s, NULL) == SQLITE_OK &&
+        sqlite3_bind_text(s, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK) {
+        while (!found && sqlite3_step(s) == SQLITE_ROW) {
+            const char *rel = (const char *)sqlite3_column_text(s, 0);
+            found = rel && cbm_go_path_is_built(rel);
+        }
+    }
+    sqlite3_finalize(s);
+    return found;
+}
+
+/* Add the modules `project` declares to `mods`. *unread is set when it has a
+ * go.mod but its index names no module: one written by an older version, or
+ * one that cannot be read. False when memory ran out. */
+static bool cr_go_load_declared(const char *project, cbm_go_modules_t *mods, bool *unread) {
+    *unread = false;
     char path[CR_PATH_BUF];
     cbm_store_t *store =
         cr_db_path(project, path, sizeof(path)) ? cbm_store_open_path_query(path) : NULL;
     cbm_project_t info = {0};
     if (!store || cbm_store_get_project(store, project, &info) != CBM_STORE_OK) {
         cbm_store_close(store);
+        *unread = true;
         return true;
     }
+    const int before = mods->count;
     bool ok = true;
     sqlite3_stmt *s = NULL;
     if (sqlite3_prepare_v2(cbm_store_get_db(store),
@@ -1540,6 +1567,7 @@ static bool cr_go_load_declared(const char *project, cbm_go_modules_t *mods) {
         }
     }
     sqlite3_finalize(s);
+    *unread = ok && mods->count == before && cr_go_has_gomod(store, project);
     cbm_project_free_fields(&info);
     cbm_store_close(store);
     return ok;
@@ -1548,21 +1576,36 @@ static bool cr_go_load_declared(const char *project, cbm_go_modules_t *mods) {
 /* The modules of every indexed project, not only of the run's targets: a
  * module is linked only while exactly one indexed project declares it. An
  * incomplete list cannot prove that, so it yields no modules and no links, and
- * the result says so. */
-static cr_run_status_t cr_go_load_all(cbm_go_modules_t *mods, cbm_cross_repo_result_t *result,
-                                      cr_run_context_t *ctx) {
+ * the result says so. A project whose modules cannot be read may be the second
+ * one to declare a module; when `source` has Go modules, the result names it. */
+static cr_run_status_t cr_go_load_all(const char *source, cbm_go_modules_t *mods,
+                                      cbm_cross_repo_result_t *result, cr_run_context_t *ctx) {
     char **projects = NULL;
-    int count = collect_all_projects(&projects, ctx, NULL);
+    cbm_cross_repo_result_t legacy = {0}; /* the stores the list leaves out */
+    int count = collect_all_projects(&projects, ctx, &legacy);
     if (count < 0) {
+        cbm_cross_repo_result_free(&legacy);
         result->imports_unavailable = true;
         cbm_log_warn("cross_repo.go_modules_unavailable", "reason", "project_list");
         return cr_cancel_requested(ctx) ? CR_RUN_CANCELLED : CR_RUN_OK;
     }
     bool ok = true;
-    for (int i = 0; ok && i < count && !cr_cancel_requested(ctx); i++) {
-        ok = cr_go_load_declared(projects[i], mods);
+    bool source_has_go = false;
+    for (int i = 0; ok && i < count + legacy.skipped_count && !cr_cancel_requested(ctx); i++) {
+        const char *project = i < count ? projects[i] : legacy.skipped_projects[i - count].project;
+        const int before = mods->count;
+        bool unread;
+        ok = cr_go_load_declared(project, mods, &unread) &&
+             (!unread || cr_record_skip(&result->unchecked_projects, &result->unchecked_count,
+                                        project, "go_modules_unreadable"));
+        source_has_go =
+            source_has_go || (strcmp(project, source) == 0 && (unread || mods->count > before));
+    }
+    if (!source_has_go) { /* no import to check */
+        cr_free_skips(&result->unchecked_projects, &result->unchecked_count);
     }
     free_project_list(projects, count);
+    cbm_cross_repo_result_free(&legacy);
     return !ok ? CR_RUN_FAILED : (cr_cancel_requested(ctx) ? CR_RUN_CANCELLED : CR_RUN_OK);
 }
 
@@ -1584,13 +1627,16 @@ static bool cr_go_load_required(cbm_store_t *store, const char *project, cbm_go_
     return sqlite3_finalize(s) == SQLITE_OK && ok && step_rc == SQLITE_DONE;
 }
 
-/* The node standing for module `path` in `project`'s graph: the Package its
- * go.mod requires (pass_k8s.c emit_dep_edge), else a Package made here -- a
- * go.work module needs no requirement, and an importer never has one. */
-static int64_t cr_go_module_node(cbm_store_t *store, const char *project, const char *path,
-                                 cr_run_context_t *ctx) {
+/* The node standing for module `path` in `project`'s graph. An imported module
+ * (`importer` NULL) is the Package its go.mod requires (pass_k8s.c
+ * emit_dep_edge), else a Package made here: a go.work module needs no
+ * requirement. A module of the project `importer` has a Package of its own, so
+ * two importing copies of one module stay apart. */
+static int64_t cr_go_module_node(cbm_store_t *store, const char *project, const char *importer,
+                                 const char *path, cr_run_context_t *ctx) {
     char qn[CR_PATH_BUF];
-    int n = snprintf(qn, sizeof(qn), "%s.__gomod_dep__.%s", project, path);
+    int n = importer ? snprintf(qn, sizeof(qn), "%s.__go_importer__.%s.%s", project, importer, path)
+                     : snprintf(qn, sizeof(qn), "%s.__gomod_dep__.%s", project, path);
     if (n <= 0 || n >= (int)sizeof(qn) || cr_cancel_requested(ctx)) {
         return 0;
     }
@@ -1638,14 +1684,10 @@ typedef struct {
 } cr_go_pair_t;
 
 static bool cr_go_load_importer(cr_go_side_t *side, const cbm_go_modules_t *declared) {
-    if (side->loaded) {
-        return true;
+    if (!side->loaded) {
+        side->loaded = cbm_go_importer_load(side->project, declared, &side->importer) &&
+                       cr_go_load_required(side->store, side->project, &side->importer.required);
     }
-    cbm_project_t info = {0};
-    side->loaded = cbm_store_get_project(side->store, side->project, &info) == CBM_STORE_OK &&
-                   cbm_go_importer_load(info.root_path, side->project, declared, &side->importer) &&
-                   cr_go_load_required(side->store, side->project, &side->importer.required);
-    cbm_project_free_fields(&info);
     return side->loaded;
 }
 
@@ -1727,15 +1769,18 @@ static int cr_go_link(const cr_go_pair_t *pair, const cbm_go_module_t *from, con
         return 0;
     }
     const bool by_workspace =
-        cbm_go_workspace_has(&src->importer, from) && cbm_go_workspace_has(&src->importer, module);
+        cbm_go_workspace_has(cbm_go_workspace_of(&src->importer, from), module);
     char *props = cr_go_props(tgt->project, gomod, module->path, by_workspace, doc, to->imports);
-    int64_t node = props ? cr_go_module_node(src->store, src->project, module->path, pair->run) : 0;
+    int64_t node =
+        props ? cr_go_module_node(src->store, src->project, NULL, module->path, pair->run) : 0;
     bool ok = node > 0 && insert_cross_edge(src->store, src->project, file_id, node,
                                             "CROSS_IMPORTS", props, pair->run);
     cbm_free(CBM_MEM_CLASS_OTHER, props);
     if (ok && to->linked_from != from) { /* one edge for all files of a module */
         props = cr_go_props(src->project, rel_path, module->path, by_workspace, doc, NULL);
-        node = props ? cr_go_module_node(tgt->store, tgt->project, from->path, pair->run) : 0;
+        node =
+            props ? cr_go_module_node(tgt->store, tgt->project, src->project, from->path, pair->run)
+                  : 0;
         ok = node > 0 && insert_cross_edge(tgt->store, tgt->project, node, gomod_id,
                                            "CROSS_IMPORTS", props, pair->run);
         cbm_free(CBM_MEM_CLASS_OTHER, props);
@@ -1969,12 +2014,8 @@ void cbm_cross_repo_result_free(cbm_cross_repo_result_t *result) {
     if (!result) {
         return;
     }
-    for (int i = 0; i < result->skipped_count; i++) {
-        cbm_free(CBM_MEM_CLASS_OTHER, result->skipped_projects[i].project);
-    }
-    cbm_free(CBM_MEM_CLASS_OTHER, result->skipped_projects);
-    result->skipped_projects = NULL;
-    result->skipped_count = 0;
+    cr_free_skips(&result->skipped_projects, &result->skipped_count);
+    cr_free_skips(&result->unchecked_projects, &result->unchecked_count);
     for (int i = 0; i < result->ambiguous_count; i++) {
         cbm_free(CBM_MEM_CLASS_OTHER, result->ambiguous_packages[i].package);
         cbm_free(CBM_MEM_CLASS_OTHER, result->ambiguous_packages[i].projects[0]);
@@ -2071,7 +2112,7 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
     }
 
     cbm_go_modules_t go_modules = {0};
-    cr_run_status_t go_status = cr_go_load_all(&go_modules, &result, &run);
+    cr_run_status_t go_status = cr_go_load_all(project, &go_modules, &result, &run);
     if (go_status != CR_RUN_OK) {
         result.cancelled = go_status == CR_RUN_CANCELLED;
         result.failed = go_status == CR_RUN_FAILED;
