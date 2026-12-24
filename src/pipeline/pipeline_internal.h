@@ -2407,8 +2407,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      longer bound to a project definition by its name alone
  *      (cbm_pipeline_go_name_guess_foreign). An index built before keeps such
  *      CALLS edges for its unchanged files, so it rebuilds once on upgrade.
+ *  48: Go: an unresolved call keeps the callee the type resolver derived
+ *      (`callee` of an unresolved_calls site, pipeline.c), also where a
+ *      name-only guess drew an edge. The cross-repo pass links it to the
+ *      project declaring the package. An index built before lacks it for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 47 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 48 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2588,6 +2593,7 @@ void cbm_pipeline_set_lsp_surfaces(cbm_pipeline_t *p, cbm_lsp_surface_row_t *row
 typedef struct {
     const char *candidate_qn;
     bool calls_emitted;
+    bool name_guess; /* the target was picked by its short name alone */
 } CBMCallEvidence;
 void cbm_pipeline_record_unresolved_calls(cbm_pipeline_t *p, const char *rel_path,
                                           const CBMFileResult *result,

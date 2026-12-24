@@ -1762,6 +1762,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                      imp_count, route_mount, lang, evidence);
     }
     evidence->candidate_qn = target_node->qualified_name;
+    evidence->name_guess =
+        !cbm_registry_self_target_fallback_explained(res.strategy, call->callee_name);
     evidence->calls_emitted |=
         emit_classified_edge(ctx, call, source_node, target_node, &res, module_qn, result, imp_keys,
                              imp_vals, imp_count, drop_plain_call, route_mount, lang);

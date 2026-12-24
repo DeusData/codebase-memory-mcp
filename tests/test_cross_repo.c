@@ -1707,6 +1707,777 @@ TEST(cross_repo_grpc_client_matches_proto_service_issue953) {
     PASS();
 }
 
+/* ── Go module imports (#969) ─────────────────────────────────────── */
+
+enum { GO_LINK_MAX_REPOS = 4, GO_LINK_MAX_FILES = 16 };
+
+/* Repositories side by side under one directory. A file is "<repo>/<path>";
+ * one without a repo ("go.work") lies above them all. */
+typedef struct {
+    const char *path;
+    const char *body;
+} go_link_file_t;
+
+typedef struct {
+    cross_repo_fixture_t cache;
+    char dir[256];
+    char project[GO_LINK_MAX_REPOS][256]; /* in the order of the repos given */
+    cbm_cross_repo_result_t result;
+    bool ready;
+} go_link_case_t;
+
+/* Write the files, index each repo as its own project and link the first one
+ * against `targets` ("*", or the name of one of the repos). */
+static void go_link_begin(go_link_case_t *c, const char *const repos[GO_LINK_MAX_REPOS],
+                          const go_link_file_t files[GO_LINK_MAX_FILES], const char *targets) {
+    memset(c, 0, sizeof(*c));
+    snprintf(c->dir, sizeof(c->dir), "/tmp/cbm_cr969_XXXXXX");
+    bool ok = cross_repo_fixture_begin(&c->cache) && cbm_mkdtemp(c->dir) != NULL;
+    for (int i = 0; ok && i < GO_LINK_MAX_FILES && files[i].path; i++) {
+        ok = th_write_file(TH_PATH(c->dir, files[i].path), files[i].body) == 0;
+    }
+    const char *target = targets;
+    for (int i = 0; ok && i < GO_LINK_MAX_REPOS && repos[i]; i++) {
+        ok = cross_repo_index(TH_PATH(c->dir, repos[i]), c->project[i], sizeof(c->project[i]));
+        if (strcmp(repos[i], targets) == 0) {
+            target = c->project[i];
+        }
+    }
+    if (ok) {
+        c->result = cbm_cross_repo_match(c->project[0], &target, 1);
+    }
+    c->ready = ok && !c->result.failed;
+}
+
+static void go_link_end(go_link_case_t *c) {
+    cbm_cross_repo_result_free(&c->result);
+    th_rmtree(c->dir);
+    cross_repo_fixture_end(&c->cache);
+}
+
+/* CROSS_IMPORTS edges in repo `at` whose other side is repo `to`. */
+static int go_links(const go_link_case_t *c, int at, int to) {
+    return cross_repo_count_props_equal(&c->cache, c->project[at], "CROSS_IMPORTS",
+                                        "$.target_project", c->project[to]);
+}
+
+/* The integer `sql` yields in repo `at`, -1 on an error. */
+static int go_link_query(const go_link_case_t *c, int at, const char *sql) {
+    char path[512];
+    cbm_store_t *store = cross_repo_project_path(&c->cache, c->project[at], path, sizeof(path))
+                             ? cbm_store_open_path_query(path)
+                             : NULL;
+    sqlite3_stmt *s = NULL;
+    int value = -1;
+    if (store && sqlite3_prepare_v2(cbm_store_get_db(store), sql, -1, &s, NULL) == SQLITE_OK &&
+        sqlite3_step(s) == SQLITE_ROW) {
+        value = sqlite3_column_int(s, 0);
+    }
+    sqlite3_finalize(s);
+    cbm_store_close(store);
+    return value;
+}
+
+/* Packages this pass added to repo `at`. */
+static int go_stand_ins(const go_link_case_t *c, int at) {
+    return go_link_query(c, at,
+                         "SELECT COUNT(*) FROM nodes WHERE label = 'Package' "
+                         "AND json_extract(properties, '$.source') = 'cross_repo'");
+}
+
+/* CROSS_IMPORTS edges with their two nodes, for go_link_query. */
+#define GO_EDGES                                                       \
+    "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id = e.source_id " \
+    "JOIN nodes t ON t.id = e.target_id WHERE e.type = 'CROSS_IMPORTS' "
+#define GO_PROP(key) "json_extract(e.properties, '$." key "')"
+
+#define GO_APP_MOD {"app/go.mod", "module example.com/org/app\n\ngo 1.23\n"}
+#define GO_LIB_MOD {"lib/go.mod", "module example.com/org/lib // the library\n\ngo 1.23\n"}
+#define GO_LIB_PKG {"lib/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"}
+#define GO_IMPORT(path) "package app\n\nimport \"" path "\"\n\nvar _ = pkg.F\n"
+
+/* An import links the importing file to the one project declaring the module,
+ * and in that project the importing module to its go.mod: importer to imported
+ * in both graphs. A requirement nobody imports links nothing. The edge ends at
+ * the Package the requirement already has. */
+TEST(cross_repo_go_import_links_declaring_project_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib", "unused"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        {"app/go.mod", "module example.com/org/app\n\ngo 1.23\n\nrequire (\n"
+                       "\texample.com/org/lib v1.0.0\n\texample.com/org/unused v1.0.0\n)\n"},
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/b.go", "package app\n\nimport \"fmt\"\n\nvar _ = fmt.Sprint\n"},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+        {"unused/go.mod", "module example.com/org/unused\n\ngo 1.23\n"},
+        {"unused/pkg/pkg.go", "package pkg\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int edges = c.result.import_edges;
+    int to_lib = go_links(&c, 0, 1);
+    int to_unused = go_links(&c, 0, 2);
+    int from_lib = go_links(&c, 1, 0);
+    int app_side = go_link_query(
+        &c, 0,
+        GO_EDGES
+        "AND s.label = 'File' AND s.file_path = 'a.go' "
+        "AND t.label = 'Package' AND t.name = 'example.com/org/lib' "
+        "AND json_extract(t.properties, '$.source') = 'gomod' "
+        "AND " GO_PROP(
+            "target_file") " = 'go.mod' "
+                           "AND " GO_PROP(
+                               "package") " = 'example.com/org/lib' "
+                                          "AND " GO_PROP(
+                                              "resolved_by") " = 'unique_package' "
+                                                             "AND " GO_PROP(
+                                                                 "imports") " = "
+                                                                            "'[\"example.com/org/"
+                                                                            "lib/pkg\"]'");
+    int lib_side = go_link_query(
+        &c, 1,
+        GO_EDGES "AND s.label = 'Package' AND s.name = 'example.com/org/app' "
+                 "AND t.label = 'File' AND t.file_path = 'go.mod' "
+                 "AND " GO_PROP("target_file") " = 'a.go' "
+                                               "AND " GO_PROP("package") " = 'example.com/org/lib' "
+                                                                         "AND " GO_PROP(
+                                                                             "imports") " IS NULL");
+    int lib_packages = go_link_query(
+        &c, 0,
+        "SELECT COUNT(*) FROM nodes WHERE label = 'Package' AND name = 'example.com/org/lib'");
+    /* Run again from the library: same edges, none lost or doubled. */
+    const char *app = c.project[0];
+    cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[1], &app, 1);
+    int again_edges = again.import_edges;
+    cbm_cross_repo_result_free(&again);
+    int to_lib_again = go_links(&c, 0, 1);
+    int from_lib_again = go_links(&c, 1, 0);
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(edges, 1);
+    ASSERT_EQ(to_lib, 1);
+    ASSERT_EQ(to_unused, 0);
+    ASSERT_EQ(from_lib, 1);
+    ASSERT_EQ(app_side, 1);
+    ASSERT_EQ(lib_side, 1);
+    ASSERT_EQ(lib_packages, 1);
+    ASSERT_EQ(again_edges, 1);
+    ASSERT_EQ(to_lib_again, 1);
+    ASSERT_EQ(from_lib_again, 1);
+    PASS();
+}
+
+/* Nested module paths: the longest declared path takes the import. */
+TEST(cross_repo_go_import_prefers_nested_module_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib", "sub"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/sub/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+        {"sub/go.mod", "module example.com/org/lib/sub\n\ngo 1.23\n"},
+        {"sub/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int to_lib = go_links(&c, 0, 1);
+    int to_sub = go_links(&c, 0, 2);
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(to_lib, 0);
+    ASSERT_EQ(to_sub, 1);
+    PASS();
+}
+
+/* A longer module that go.mod requires but nobody indexed is not given to the
+ * shorter one: example.com/org/lib/v2 is another module than example.com/org/lib. */
+TEST(cross_repo_go_import_of_unindexed_longer_module_stays_unlinked_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        {"app/go.mod", "module example.com/org/app\n\ngo 1.23\n\n"
+                       "require example.com/org/lib/v2 v2.0.0\n"},
+        {"app/a.go", GO_IMPORT("example.com/org/lib/v2/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int to_lib = go_links(&c, 0, 1);
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(to_lib, 0);
+    PASS();
+}
+
+/* The same text without a path-segment boundary is another module. */
+TEST(cross_repo_go_import_needs_segment_boundary_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/library/pkg")},
+        {"app/b.go", GO_IMPORT("example.com/org/lib-extra/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int to_lib = go_links(&c, 0, 1);
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(to_lib, 0);
+    PASS();
+}
+
+/* Two projects declare the module: no link, even when the run names only one
+ * of them, and the result says which two. */
+TEST(cross_repo_go_import_of_module_declared_twice_is_ambiguous_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "copy", "lib"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+        {"copy/go.mod", "module example.com/org/lib\n\ngo 1.23\n"},
+        {"copy/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "lib");
+    int edges = c.result.import_edges;
+    int ambiguous = c.result.ambiguous_count;
+    const cbm_cross_repo_ambiguous_t *row = c.result.ambiguous_packages;
+    bool named = ambiguous == 1 && strcmp(row->package, "example.com/org/lib") == 0 &&
+                 row->projects[1] && strcmp(row->projects[0], row->projects[1]) != 0;
+    int to_copy = go_links(&c, 0, 1);
+    int to_lib = go_links(&c, 0, 2);
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(edges, 0);
+    ASSERT_EQ(ambiguous, 1);
+    ASSERT_TRUE(named);
+    ASSERT_EQ(to_copy, 0);
+    ASSERT_EQ(to_lib, 0);
+    PASS();
+}
+
+/* A go.work picks the copy of a module it uses, so a second copy does not make
+ * that module ambiguous. A module it does not use is resolved as without it. */
+TEST(cross_repo_go_work_picks_the_used_copy_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib", "copy", "tools"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        {"go.work", "go 1.23\n\nuse (\n\t./app // main\n\t\"./lib\"\n)\n"},
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/b.go", GO_IMPORT("example.com/org/tools/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+        {"copy/go.mod", "module example.com/org/lib\n\ngo 1.23\n"},
+        {"copy/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+        {"tools/go.mod", "module example.com/org/tools\n\ngo 1.23\n"},
+        {"tools/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int ambiguous = c.result.ambiguous_count;
+    int to_lib = go_links(&c, 0, 1);
+    int to_copy = go_links(&c, 0, 2);
+    int to_tools = go_links(&c, 0, 3);
+    int by_workspace = cross_repo_count_props_equal(&c.cache, c.project[0], "CROSS_IMPORTS",
+                                                    "$.resolved_by", "workspace");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(ambiguous, 0);
+    ASSERT_EQ(to_lib, 1);
+    ASSERT_EQ(to_copy, 0);
+    ASSERT_EQ(to_tools, 1);
+    ASSERT_EQ(by_workspace, 1);
+    PASS();
+}
+
+/* A repository's own go.work, using none but its own modules, does not hide the
+ * other repositories it imports. */
+TEST(cross_repo_go_work_of_one_repository_keeps_links_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        {"app/go.work", "go 1.23\n\nuse .\nuse ./tool\n"},
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/tool/go.mod", "module example.com/org/app/tool\n\ngo 1.23\n"},
+        {"app/tool/t.go", GO_IMPORT("example.com/org/app/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int edges = c.result.import_edges;
+    int to_lib = go_links(&c, 0, 1);
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(edges, 1);
+    ASSERT_EQ(to_lib, 1);
+    PASS();
+}
+
+/* What the go command leaves out declares nothing and imports nothing. */
+TEST(cross_repo_go_left_out_files_link_nothing_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib", "other"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/fake/pkg")},
+        {"app/testdata/t.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/vendor/example.com/org/v/v.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/_old/o.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/_x.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/.x.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/gen.go", "//go:build ignore\n\n" GO_IMPORT("example.com/org/lib/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+        {"other/go.mod", "module example.com/org/other\n\ngo 1.23\n"},
+        {"other/testdata/fake/go.mod", "module example.com/org/fake\n\ngo 1.23\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int to_lib = go_links(&c, 0, 1);
+    int to_other = go_links(&c, 0, 2);
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(to_lib, 0);
+    ASSERT_EQ(to_other, 0);
+    PASS();
+}
+
+/* An import that is gone takes its edge and its stand-in along, in each project
+ * with the next run from it. */
+TEST(cross_repo_go_removed_import_removes_link_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int before = go_links(&c, 0, 1) + go_links(&c, 1, 0);
+    int stand_ins = go_stand_ins(&c, 0) + go_stand_ins(&c, 1);
+    /* As a reindex stores the file without the import, edges kept. */
+    bool ok = c.ready && cross_repo_exec(&c.cache, c.project[0],
+                                         "UPDATE lsp_surface SET defs_json = "
+                                         "replace(defs_json, 'example.com/org/lib/pkg', 'fmt')");
+    for (int i = 0; ok && i < 2; i++) {
+        const char *target = c.project[1 - i];
+        cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[i], &target, 1);
+        ok = !again.failed && again.import_edges == 0;
+        cbm_cross_repo_result_free(&again);
+    }
+    int after = go_links(&c, 0, 1) + go_links(&c, 1, 0);
+    int stand_ins_after = go_stand_ins(&c, 0) + go_stand_ins(&c, 1);
+    go_link_end(&c);
+
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(before, 2);
+    ASSERT_EQ(stand_ins, 2);
+    ASSERT_EQ(after, 0);
+    ASSERT_EQ(stand_ins_after, 0);
+    PASS();
+}
+
+/* `import "errors"` is the standard library, whatever an indexed project calls
+ * itself. A path without a dot is linked only when a go.work uses the module. */
+TEST(cross_repo_go_import_without_dot_needs_go_work_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "errors", "go", "tool"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        {"go.work", "go 1.23\n\nuse ./app\nuse ./tool\n"},
+        GO_APP_MOD,
+        {"app/a.go", "package app\n\nimport (\n\t\"errors\"\n\t\"go/ast\"\n\t\"tool/pkg\"\n)\n\n"
+                     "var _ = errors.New\nvar _ ast.Node\nvar _ = pkg.F\n"},
+        {"errors/go.mod", "module errors\n\ngo 1.23\n"},
+        {"errors/e.go", "package errors\n"},
+        {"go/go.mod", "module go\n\ngo 1.23\n"},
+        {"go/ast/a.go", "package ast\n"},
+        {"tool/go.mod", "module tool\n\ngo 1.23\n"},
+        {"tool/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int to_errors = go_links(&c, 0, 1);
+    int to_go = go_links(&c, 0, 2);
+    int to_tool = go_links(&c, 0, 3);
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(to_errors, 0);
+    ASSERT_EQ(to_go, 0);
+    ASSERT_EQ(to_tool, 1);
+    PASS();
+}
+
+/* The build takes a replaced module from elsewhere, so it is not linked. */
+TEST(cross_repo_go_replaced_module_stays_unlinked_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib", "other", "kept"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        {"app/go.mod", "module example.com/org/app\n\ngo 1.23\n\n"
+                       "replace example.com/org/lib v1.0.0 => example.com/fork/lib v1.0.1\n\n"
+                       "replace (\n\texample.com/org/other => ../fork\n)\n"},
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/b.go", GO_IMPORT("example.com/org/other/pkg")},
+        {"app/c.go", GO_IMPORT("example.com/org/kept/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+        {"other/go.mod", "module example.com/org/other\n\ngo 1.23\n"},
+        {"other/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+        /* Only the importing module's replace directives count. */
+        {"kept/go.mod", "module example.com/org/kept\n\ngo 1.23\n\n"
+                        "replace example.com/org/kept => ../fork\n"},
+        {"kept/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int to_lib = go_links(&c, 0, 1);
+    int to_other = go_links(&c, 0, 2);
+    int to_kept = go_links(&c, 0, 3);
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(to_lib, 0);
+    ASSERT_EQ(to_other, 0);
+    ASSERT_EQ(to_kept, 1);
+    PASS();
+}
+
+/* In a workspace the replace directives of all its modules count, but none
+ * replaces a module the workspace uses. */
+TEST(cross_repo_go_work_applies_replace_of_its_modules_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib", "tools"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        {"go.work", "go 1.23\n\nuse (\n\t./app\n\t./lib\n)\n"},
+        {"app/go.mod", "module example.com/org/app\n\ngo 1.23\n\n"
+                       "replace example.com/org/lib => ../fork\n"},
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/b.go", GO_IMPORT("example.com/org/tools/pkg")},
+        {"lib/go.mod", "module example.com/org/lib\n\ngo 1.23\n\n"
+                       "replace example.com/org/tools => ../fork\n"},
+        GO_LIB_PKG,
+        {"tools/go.mod", "module example.com/org/tools\n\ngo 1.23\n"},
+        {"tools/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int to_lib = go_links(&c, 0, 1);
+    int to_tools = go_links(&c, 0, 2);
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(to_lib, 1);
+    ASSERT_EQ(to_tools, 0);
+    PASS();
+}
+
+/* The go.work uses a lib that is not checked out: another indexed copy of it is
+ * not the one the build means. */
+TEST(cross_repo_go_work_with_missing_member_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "copy"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        {"app/go.work", "go 1.23\n\nuse .\nuse ../lib\n"},
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"copy/go.mod", "module example.com/org/lib\n\ngo 1.23\n"},
+        {"copy/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int to_copy = go_links(&c, 0, 1);
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(to_copy, 0);
+    PASS();
+}
+
+/* Two modules of one repository: each import leads to its own go.mod. */
+TEST(cross_repo_go_import_names_the_nested_go_mod_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/b.go", GO_IMPORT("example.com/org/lib/v2/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+        {"lib/v2/go.mod", "module example.com/org/lib/v2\n\ngo 1.23\n"},
+        {"lib/v2/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int edges = c.result.import_edges;
+    int root = go_link_query(
+        &c, 0, GO_EDGES "AND s.file_path = 'a.go' AND " GO_PROP("target_file") " = 'go.mod'");
+    int nested = go_link_query(
+        &c, 0, GO_EDGES "AND s.file_path = 'b.go' AND " GO_PROP("target_file") " = 'v2/go.mod'");
+    int nested_lib = go_link_query(&c, 1, GO_EDGES "AND t.file_path = 'v2/go.mod'");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(edges, 2);
+    ASSERT_EQ(root, 1);
+    ASSERT_EQ(nested, 1);
+    ASSERT_EQ(nested_lib, 1);
+    PASS();
+}
+
+/* Two repositories that import each other: both directions, in both graphs. */
+TEST(cross_repo_go_mutual_imports_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+        {"lib/go.mod", "module example.com/org/lib\n\ngo 1.23\n\n"
+                       "require example.com/org/app v1.0.0\n"},
+        GO_LIB_PKG,
+        {"lib/l.go", GO_IMPORT("example.com/org/app/pkg")},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int edges = c.result.import_edges;
+    int in_app = go_links(&c, 0, 1);
+    int in_lib = go_links(&c, 1, 0);
+    /* The app that lib requires, and the app that imports lib. */
+    int app_packages = go_link_query(
+        &c, 1,
+        "SELECT COUNT(*) FROM nodes WHERE label = 'Package' AND name = 'example.com/org/app'");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(edges, 2);
+    ASSERT_EQ(in_app, 2);
+    ASSERT_EQ(in_lib, 2);
+    ASSERT_EQ(app_packages, 2);
+    PASS();
+}
+
+/* A file the graph has no node for is not linked; the run goes on. */
+TEST(cross_repo_go_file_without_node_is_skipped_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/b.go", GO_IMPORT("example.com/org/lib/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    const char *lib = c.project[1];
+    bool ok = c.ready && cross_repo_exec(&c.cache, c.project[0],
+                                         "DELETE FROM nodes WHERE label = 'File' "
+                                         "AND file_path = 'a.go'");
+    cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[0], &lib, 1);
+    bool failed = again.failed;
+    int edges = again.import_edges;
+    cbm_cross_repo_result_free(&again);
+    go_link_end(&c);
+
+    ASSERT_TRUE(ok);
+    ASSERT_FALSE(failed);
+    ASSERT_EQ(edges, 1);
+    PASS();
+}
+
+/* Without the list of indexed projects no import can be checked, and the result
+ * says so. A cache with more entries than the pass reads has no such list. */
+TEST(cross_repo_go_reports_unreadable_project_list_issue969) {
+    enum { TOO_MANY_ENTRIES = 16384 + 1 };
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    bool available = !c.result.imports_unavailable;
+    bool ok = c.ready;
+    for (int i = 0; ok && i < TOO_MANY_ENTRIES; i++) {
+        char name[32];
+        snprintf(name, sizeof(name), "filler-%d", i);
+        ok = th_write_file(TH_PATH(c.cache.cache, name), "") == 0;
+    }
+    const char *lib = c.project[1];
+    cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[0], &lib, 1);
+    bool failed = again.failed;
+    bool unavailable = again.imports_unavailable;
+    cbm_cross_repo_result_free(&again);
+    go_link_end(&c);
+
+    ASSERT_TRUE(ok);
+    ASSERT_TRUE(available);
+    ASSERT_FALSE(failed);
+    ASSERT_TRUE(unavailable);
+    PASS();
+}
+
+/* Two checkouts of one importing module, indexed as two projects: the library
+ * keeps an edge from each. */
+TEST(cross_repo_go_two_copies_of_an_importer_stay_apart_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "fork", "lib"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"fork/go.mod", "module example.com/org/app\n\ngo 1.23\n"},
+        {"fork/f.go", GO_IMPORT("example.com/org/lib/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "lib");
+    const char *lib = c.project[2];
+    cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[1], &lib, 1);
+    bool ok = c.ready && !again.failed;
+    cbm_cross_repo_result_free(&again);
+    int from_app = go_links(&c, 2, 0);
+    int from_fork = go_links(&c, 2, 1);
+    go_link_end(&c);
+
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(from_app, 1);
+    ASSERT_EQ(from_fork, 1);
+    PASS();
+}
+
+/* A store of the old schema opens for reading only, so this writes past it. */
+static bool go_link_add_gomod_to_old_store(const go_link_case_t *c, const char *project) {
+    char path[512];
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO nodes(project, label, name, qualified_name, file_path) "
+             "VALUES('%s', 'File', 'go.mod', '%s.go.mod', 'go.mod')",
+             project, project);
+    sqlite3 *db = NULL;
+    bool ok = cross_repo_project_path(&c->cache, project, path, sizeof(path)) &&
+              sqlite3_open(path, &db) == SQLITE_OK &&
+              sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
+    sqlite3_close(db);
+    return ok;
+}
+
+/* A project with a go.mod whose index names no module may be the second one to
+ * declare a module, so the result names it: a store without surface rows, and
+ * one with a pre-#768 schema. A run from a project without Go names none. */
+TEST(cross_repo_go_names_projects_with_unreadable_modules_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib", "copy", "py"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+        {"copy/go.mod", "module example.com/org/lib\n\ngo 1.23\n"},
+        {"copy/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+        {"py/main.py", "def main():\n    pass\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "lib");
+    int all_read = c.result.unchecked_count;
+    const char *old_store = "pre768-go";
+    bool ok = c.ready && cross_repo_create_pre768_project(&c.cache, old_store) &&
+              go_link_add_gomod_to_old_store(&c, old_store) &&
+              cross_repo_exec(&c.cache, c.project[2], "DELETE FROM lsp_surface") &&
+              cross_repo_exec(&c.cache, c.project[3], "DELETE FROM lsp_surface");
+    const char *lib = c.project[1];
+    cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[0], &lib, 1);
+    int links = again.import_edges;
+    int unchecked = again.unchecked_count;
+    bool copy_named = false;
+    bool old_named = false;
+    for (int i = 0; i < unchecked; i++) {
+        copy_named |= strcmp(again.unchecked_projects[i].project, c.project[2]) == 0;
+        old_named |= strcmp(again.unchecked_projects[i].project, old_store) == 0;
+    }
+    cbm_cross_repo_result_free(&again);
+    cbm_cross_repo_result_t from_py = cbm_cross_repo_match(c.project[3], &lib, 1);
+    bool py_failed = from_py.failed;
+    int py_unchecked = from_py.unchecked_count;
+    cbm_cross_repo_result_free(&from_py);
+    go_link_end(&c);
+
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(all_read, 0);
+    ASSERT_EQ(links, 1);
+    ASSERT_EQ(unchecked, 2);
+    ASSERT_TRUE(copy_named);
+    ASSERT_TRUE(old_named);
+    ASSERT_FALSE(py_failed);
+    ASSERT_EQ(py_unchecked, 0);
+    PASS();
+}
+
+/* The go.work in force is the nearest one at or above the importing module, not
+ * above the project: services/go.work picks the lib for services/a and replaces
+ * tools there. It says nothing about the module beside it, which has the outer
+ * go.work. */
+TEST(cross_repo_go_work_below_the_project_root_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib", "copy", "tools"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        {"app/go.work", "go 1.23\n\nuse ./cmd\n"},
+        {"app/cmd/go.mod", "module example.com/org/cmd\n\ngo 1.23\n"},
+        {"app/cmd/l.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/cmd/t.go", GO_IMPORT("example.com/org/tools/pkg")},
+        {"app/services/go.work", "go 1.23\n\nuse ./a\nuse ../../lib\n\n"
+                                 "replace example.com/org/tools => ../fork\n"},
+        {"app/services/a/go.mod", "module example.com/org/a\n\ngo 1.23\n"},
+        {"app/services/a/l.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/services/a/t.go", GO_IMPORT("example.com/org/tools/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+        {"copy/go.mod", "module example.com/org/lib\n\ngo 1.23\n"},
+        {"copy/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+        {"tools/go.mod", "module example.com/org/tools\n\ngo 1.23\n"},
+        {"tools/pkg/pkg.go", "package pkg\n\nfunc F() {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int edges = c.result.import_edges;
+    int ambiguous = c.result.ambiguous_count;
+    int a_to_lib = go_link_query(&c, 0,
+                                 GO_EDGES "AND s.file_path = 'services/a/l.go' "
+                                          "AND " GO_PROP("resolved_by") " = 'workspace'");
+    int to_lib = go_links(&c, 0, 1);
+    int cmd_to_tools = go_link_query(&c, 0,
+                                     GO_EDGES "AND s.file_path = 'cmd/t.go' "
+                                              "AND " GO_PROP("resolved_by") " = 'unique_package'");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(a_to_lib, 1);
+    ASSERT_EQ(to_lib, 1);
+    ASSERT_EQ(cmd_to_tools, 1);
+    ASSERT_EQ(edges, 2);
+    ASSERT_EQ(ambiguous, 1); /* the lib that cmd imports */
+    PASS();
+}
+
 /* Index a client whose CartService client names `cart_package` and one server
  * per entry of `packages`, match the client against all of them, and put the
  * number of links each server got into `links`. */
@@ -1788,9 +2559,254 @@ TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953) {
     PASS();
 }
 
+/* ── Go calls into another repository ─────────────────────────────── */
+
+#define GO_CLIENT_MOD {"client/go.mod", "module example.com/shop/cart-client\n\ngo 1.23\n"}
+#define GO_CLIENT_PKG                                                                \
+    {"client/cartclient/client.go", "package cartclient\n\ntype Client struct{}\n\n" \
+                                    "func New() *Client { return &Client{} }\n\n"    \
+                                    "func (c *Client) GetCart(id string) {}\n"}
+#define GO_ORDERS_MOD {"orders/go.mod", "module example.com/shop/orders\n\ngo 1.23\n"}
+
+/* CROSS_CALLS edges in repo `at` that name function `to` on the other side. */
+static int go_calls(const go_link_case_t *c, int at, const char *to) {
+    return cross_repo_count_props_equal(&c->cache, c->project[at], "CROSS_CALLS",
+                                        "$.target_function", to);
+}
+
+/* The client sits in a struct field: the call is linked to its method, also
+ * from a file that does not import the client, and where a local type and method
+ * of the same names draw a guessed CALLS edge. Each side names the other's end
+ * of the call. */
+TEST(cross_repo_go_call_through_client_field_links_method) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/internal/checkout.go",
+         "package internal\n\nimport cc \"example.com/shop/cart-client/cartclient\"\n\n"
+         "type Checkout struct {\n\tcarts *cc.Client\n}\n\n"
+         "func NewCheckout() *Checkout { return &Checkout{carts: cc.New()} }\n"},
+        {"orders/internal/total.go",
+         "package internal\n\nfunc (c *Checkout) Total(id string) { c.carts.GetCart(id) }\n"},
+        {"orders/internal/local.go",
+         "package internal\n\ntype Client struct{}\n\nfunc (c *Client) GetCart(id string) {}\n"},
+        GO_CLIENT_MOD,
+        GO_CLIENT_PKG,
+        {"client/other/other.go",
+         "package other\n\ntype Client struct{}\n\nfunc (c *Client) GetCart(id string) {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int edges = c.result.call_edges;
+    int to_method = go_calls(&c, 0, "GetCart");
+    int to_new = go_calls(&c, 0, "New");
+    int in_package = cross_repo_count_props_equal(&c.cache, c.project[0], "CROSS_CALLS",
+                                                  "$.target_file", "cartclient/client.go");
+    int from_total = go_calls(&c, 1, "Total");
+    int from_new = go_calls(&c, 1, "NewCheckout");
+    /* Again from the client's side: nothing lost, nothing doubled. */
+    const char *orders = c.project[0];
+    cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[1], &orders, 1);
+    int again_edges = again.call_edges;
+    cbm_cross_repo_result_free(&again);
+    int all_forward = cross_repo_count_edges(&c.cache, c.project[0], "CROSS_CALLS");
+    int all_reverse = cross_repo_count_edges(&c.cache, c.project[1], "CROSS_CALLS");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(edges, 2);
+    ASSERT_EQ(to_method, 1);
+    ASSERT_EQ(to_new, 1);
+    ASSERT_EQ(in_package, 2);
+    ASSERT_EQ(from_total, 1);
+    ASSERT_EQ(from_new, 1);
+    ASSERT_EQ(again_edges, 2);
+    ASSERT_EQ(all_forward, 2);
+    ASSERT_EQ(all_reverse, 2);
+    PASS();
+}
+
+/* An import without a name is called by the package's own name, whatever its
+ * directory is called. */
+TEST(cross_repo_go_call_reads_the_package_name) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/a.go", "package orders\n\nimport \"example.com/shop/cart-client/client/v1\"\n\n"
+                        "type A struct {\n\tcarts *cartclient.Client\n}\n\n"
+                        "func (a *A) Total(id string) { a.carts.GetCart(id) }\n"},
+        GO_CLIENT_MOD,
+        {"client/client/v1/client.go",
+         "package cartclient\n\ntype Client struct{}\n\nfunc (c *Client) GetCart(id string) {}\n"},
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int to_method = go_calls(&c, 0, "GetCart");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(to_method, 1);
+    PASS();
+}
+
+/* The method's name alone links nothing: a client of another module, a method
+ * the client does not have, a local type, a receiver of unknown type, and a
+ * package that only shares its last directory with the imported one. */
+TEST(cross_repo_go_call_needs_the_receivers_type) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/use/use.go",
+         "package use\n\nimport \"example.com/shop/cart-client/cartclient\"\n\n"
+         "type S struct {\n\tcarts *cartclient.Client\n}\n\n"
+         "func (s *S) Missing(id string) { s.carts.DropCart(id) }\n"},
+        {"orders/foreign/foreign.go",
+         "package foreign\n\nimport \"example.com/elsewhere/cartclient\"\n\n"
+         "type S struct {\n\tcarts *cartclient.Client\n}\n\n"
+         "func (s *S) Foreign(id string) { s.carts.GetCart(id) }\n"},
+        {"orders/local/local.go",
+         "package local\n\ntype Client struct{}\n\nfunc (c *Client) GetCart(id string) {}\n\n"
+         "type S struct {\n\tcarts *Client\n}\n\n"
+         "func (s *S) Local(id string) { s.carts.GetCart(id) }\n\n"
+         "func Unknown(id string) { pick().GetCart(id) }\n"},
+        GO_CLIENT_MOD,
+        GO_CLIENT_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int imports = c.result.import_edges;
+    int calls = c.result.call_edges;
+    int forward = cross_repo_count_edges(&c.cache, c.project[0], "CROSS_CALLS");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(imports, 1); /* use/use.go: the repositories are linked */
+    ASSERT_EQ(calls, 0);
+    ASSERT_EQ(forward, 0);
+    PASS();
+}
+
+/* Two files of one package call two imports by the same name. The field is
+ * declared in one of them, the stored type does not say in which: no link. */
+TEST(cross_repo_go_call_with_two_imports_of_one_name_is_ambiguous) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/a.go",
+         "package orders\n\nimport cc \"example.com/shop/cart-client/cartclient\"\n\n"
+         "type A struct {\n\tcarts *cc.Client\n}\n"},
+        {"orders/b.go", "package orders\n\nimport cc \"example.com/elsewhere/client\"\n\n"
+                        "type B struct {\n\tcarts *cc.Client\n}\n"},
+        {"orders/c.go", "package orders\n\nfunc (b *B) Total(id string) { b.carts.GetCart(id) }\n"},
+        GO_CLIENT_MOD,
+        GO_CLIENT_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int calls = c.result.call_edges;
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(calls, 0);
+    PASS();
+}
+
+/* No link to a module two projects declare, and none is left behind when the
+ * second one appears after the first run. */
+TEST(cross_repo_go_call_into_ambiguous_module_is_unlinked) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/a.go", "package orders\n\nimport \"example.com/shop/cart-client/cartclient\"\n\n"
+                        "func Total(c *cartclient.Client) { c.GetCart(\"1\") }\n"},
+        GO_CLIENT_MOD,
+        GO_CLIENT_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int first = c.result.call_edges;
+    char copy[256] = "";
+    bool copied = th_write_file(TH_PATH(c.dir, "copy/go.mod"),
+                                "module example.com/shop/cart-client\n\ngo 1.23\n") == 0 &&
+                  cross_repo_index(TH_PATH(c.dir, "copy"), copy, sizeof(copy));
+    const char *client = c.project[1];
+    cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[0], &client, 1);
+    int second = again.call_edges;
+    int ambiguous = again.ambiguous_count;
+    cbm_cross_repo_result_free(&again);
+    int left = cross_repo_count_edges(&c.cache, c.project[0], "CROSS_CALLS");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_TRUE(copied);
+    ASSERT_EQ(first, 1);
+    ASSERT_EQ(second, 0);
+    ASSERT_EQ(ambiguous, 1);
+    ASSERT_EQ(left, 0);
+    PASS();
+}
+
+/* A file the go command leaves out calls nothing, as it imports nothing. */
+TEST(cross_repo_go_call_from_left_out_file_is_unlinked) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"orders", "client"};
+#define GO_NEW_CALL \
+    "import \"example.com/shop/cart-client/cartclient\"\n\nfunc main() { cartclient.New() }\n"
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_ORDERS_MOD,
+        {"orders/main.go", "package main\n\n" GO_NEW_CALL},
+        {"orders/testdata/t.go", "package main\n\n" GO_NEW_CALL},
+        {"orders/tools/gen.go", "//go:build ignore\n\npackage main\n\n" GO_NEW_CALL},
+        GO_CLIENT_MOD,
+        GO_CLIENT_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int edges = c.result.call_edges;
+    int from_main = cross_repo_count_props_equal(&c.cache, c.project[1], "CROSS_CALLS",
+                                                 "$.target_file", "main.go");
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(edges, 1);
+    ASSERT_EQ(from_main, 1);
+    PASS();
+}
+
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
     RUN_TEST(cross_repo_grpc_client_matches_proto_service_issue953);
+    RUN_TEST(cross_repo_go_import_links_declaring_project_issue969);
+    RUN_TEST(cross_repo_go_import_prefers_nested_module_issue969);
+    RUN_TEST(cross_repo_go_import_of_unindexed_longer_module_stays_unlinked_issue969);
+    RUN_TEST(cross_repo_go_import_needs_segment_boundary_issue969);
+    RUN_TEST(cross_repo_go_import_of_module_declared_twice_is_ambiguous_issue969);
+    RUN_TEST(cross_repo_go_work_picks_the_used_copy_issue969);
+    RUN_TEST(cross_repo_go_work_of_one_repository_keeps_links_issue969);
+    RUN_TEST(cross_repo_go_left_out_files_link_nothing_issue969);
+    RUN_TEST(cross_repo_go_removed_import_removes_link_issue969);
+    RUN_TEST(cross_repo_go_import_without_dot_needs_go_work_issue969);
+    RUN_TEST(cross_repo_go_replaced_module_stays_unlinked_issue969);
+    RUN_TEST(cross_repo_go_work_applies_replace_of_its_modules_issue969);
+    RUN_TEST(cross_repo_go_work_with_missing_member_issue969);
+    RUN_TEST(cross_repo_go_import_names_the_nested_go_mod_issue969);
+    RUN_TEST(cross_repo_go_mutual_imports_issue969);
+    RUN_TEST(cross_repo_go_file_without_node_is_skipped_issue969);
+    RUN_TEST(cross_repo_go_reports_unreadable_project_list_issue969);
+    RUN_TEST(cross_repo_go_two_copies_of_an_importer_stay_apart_issue969);
+    RUN_TEST(cross_repo_go_names_projects_with_unreadable_modules_issue969);
+    RUN_TEST(cross_repo_go_work_below_the_project_root_issue969);
+    RUN_TEST(cross_repo_go_call_through_client_field_links_method);
+    RUN_TEST(cross_repo_go_call_reads_the_package_name);
+    RUN_TEST(cross_repo_go_call_needs_the_receivers_type);
+    RUN_TEST(cross_repo_go_call_with_two_imports_of_one_name_is_ambiguous);
+    RUN_TEST(cross_repo_go_call_into_ambiguous_module_is_unlinked);
+    RUN_TEST(cross_repo_go_call_from_left_out_file_is_unlinked);
     RUN_TEST(cross_repo_grpc_package_picks_the_service_issue953);
     RUN_TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
