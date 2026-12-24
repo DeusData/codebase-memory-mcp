@@ -5378,6 +5378,16 @@ TEST(cpp_bare_method_call_policy_issue3475) {
                          "{\"base_classes\":[\"public Base<int>\"]}");
     cbm_gbuf_upsert_node(gb, "Class", "Derived", "proj.reader.Derived", "reader.h", 11, 14,
                          "{\"base_classes\":[\"ns::Mid\"]}");
+    /* the callers and the target, as the graph holds them */
+    cbm_gbuf_upsert_node(gb, "Method", "free", "proj.traits.QueueTraits.free", "traits.h", 2, 2,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Done", "proj.reader.Reader.Done", "reader.h", 2, 2, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Self", "proj.reader.Reader.Self", "reader.h", 3, 3, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "InDone", "proj.reader.Reader.Inner.InDone", "reader.h", 6,
+                         6, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Run", "proj.reader.Derived.Run", "reader.h", 12, 12, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "free_func", "proj.reader.free_func", "reader.cc", 1, 1,
+                         "{}");
 
     /* Unrelated class method via unique_name or suffix_match -> drop */
     ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(
@@ -5431,6 +5441,115 @@ TEST(cpp_bare_method_call_policy_issue3475) {
                                                    "Method", "proj.reader.Reader.Done",
                                                    "proj.traits.QueueTraits.free", "unique_name"));
 
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+/* The rule drops only where every fact is clean (#3475 review): a free
+ * function, a test body with a clean GoogleTest fixture, or a method of
+ * base-less classes found by exact QN; QNs split outside <...> and at "::";
+ * a File, Class or out-of-line caller, any base, a parse-uncertain node, a
+ * fixture that is unclear, and GoogleTest's own class keep. */
+TEST(cpp_bare_method_call_clean_facts_only_issue3475) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/repo");
+    ASSERT_NOT_NULL(gb);
+    const char *T = "proj.traits.QueueTraits.free";
+    const char *U = "{\"parse_uncertain\":\"true\"}";
+    cbm_gbuf_upsert_node(gb, "Class", "QueueTraits", "proj.traits.QueueTraits", "traits.h", 1, 5,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "free", T, "traits.h", 2, 2, "{}");
+    /* callers */
+    cbm_gbuf_upsert_node(gb, "Function", "launch", "proj.k.launch", "k.cu", 1, 1, "{}");
+    cbm_gbuf_upsert_node(gb, "File", "app.cpp", "proj.app.__file__", "app.cpp", 1, 9, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "broken", "proj.app.broken", "app.cpp", 2, 3, U);
+    cbm_gbuf_upsert_node(gb, "Class", "Child", "proj.c.Child", "c.h", 1, 5,
+                         "{\"base_classes\":[\"public Plain\"]}");
+    cbm_gbuf_upsert_node(gb, "Method", "Run", "proj.c.Child.Run", "c.h", 2, 2, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Out", "proj.src.impl.Reader.Out", "impl.cpp", 1, 1, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Gen", "proj.g.Gen", "g.h", 1, 9, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "It<Seq<I...>>", "proj.g.Gen.It<Seq<I...>>", "g.h", 2, 8,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Advance", "proj.g.Gen.It<Seq<I...>>.Advance", "g.h", 3, 3,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Compute", "proj.g.Gen.It<Seq<I...>>.Compute", "g.h", 4, 4,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Outer", "proj.o.Outer", "o.h", 1, 9, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "Run", "proj.o.Outer.Run", "o.cc", 1, 3, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "helper", "proj.o.Outer.helper", "o.h", 2, 2, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Outer::State", "proj.o.Outer::State", "o.cc", 4, 8, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "State", "proj.o.Outer::State.State", "o.cc", 5, 5, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "size", "proj.o.Outer::State.size", "o.cc", 6, 6, "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Odd", "proj.u.Odd", "u.h", 1, 5, U);
+    cbm_gbuf_upsert_node(gb, "Method", "go", "proj.u.Odd.go", "u.h", 2, 2, "{}");
+    /* test bodies and fixtures */
+    cbm_gbuf_upsert_node(gb, "Class", "DBTest", "proj.t.DBTest", "t.cc", 1, 4,
+                         "{\"base_classes\":[\"public ::testing::Test\"]}");
+    cbm_gbuf_upsert_node(gb, "Method", "Put", "proj.t.DBTest.Put", "t.cc", 2, 2, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "TEST_F_DBTest_A", "proj.t.TEST_F_DBTest_A", "t.cc", 5, 6,
+                         "{\"test_fixture\":\"DBTest\"}");
+    cbm_gbuf_upsert_node(gb, "Class", "Derived", "proj.t.Derived", "t.cc", 7, 8,
+                         "{\"base_classes\":[\"public DBTest\"]}");
+    cbm_gbuf_upsert_node(gb, "Function", "TEST_F_Derived_B", "proj.t.TEST_F_Derived_B", "t.cc", 9,
+                         10, "{\"test_fixture\":\"Derived\"}");
+    cbm_gbuf_upsert_node(gb, "Function", "TEST_F_Ghost_C", "proj.t.TEST_F_Ghost_C", "t.cc", 11, 12,
+                         "{\"test_fixture\":\"Ghost\"}");
+    cbm_gbuf_upsert_node(gb, "Function", "TEST_Suite_D", "proj.t.TEST_Suite_D", "t.cc", 13, 14,
+                         "{}");
+    cbm_gbuf_upsert_node(gb, "Class", "Test", "proj.gt.testing.Test", "gtest.h", 1, 9, "{}");
+    cbm_gbuf_upsert_node(gb, "Method", "RecordProperty", "proj.gt.testing.Test.RecordProperty",
+                         "gtest.h", 2, 2, "{}");
+
+    /* Clean: a free function (CUDA too), a method of base-less classes split
+     * outside <...>, a TEST body, a TEST_F body whose fixture is clean. */
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CUDA, "proj.k", "free", "Method",
+                                                  "proj.k.launch", T, "unique_name"));
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.g", "free", "Method",
+                                                  "proj.g.Gen.It<Seq<I...>>.Advance", T,
+                                                  "suffix_match"));
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.t", "free", "Method",
+                                                  "proj.t.TEST_Suite_D", T, "unique_name"));
+    ASSERT_TRUE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.t", "free", "Method",
+                                                  "proj.t.TEST_F_DBTest_A", T, "unique_name"));
+
+    /* The owner encloses the caller: across <...> (A) and "::" (B2), or as
+     * the fixture; a constructor named through "::" (B2). */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.g", "Compute", "Method", "proj.g.Gen.It<Seq<I...>>.Advance",
+        "proj.g.Gen.It<Seq<I...>>.Compute", "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.o", "helper", "Method",
+                                                   "proj.o.Outer::State.size",
+                                                   "proj.o.Outer.helper", "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.o", "State", "Method",
+                                                   "proj.o.Outer.Run", "proj.o.Outer::State.State",
+                                                   "suffix_match"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.t", "Put", "Method",
+                                                   "proj.t.TEST_F_DBTest_A", "proj.t.DBTest.Put",
+                                                   "unique_name"));
+
+    /* Unclear: a File caller (C3), a parse-uncertain caller (E) or class, a
+     * class with a base, a method whose class is no node, a fixture with a
+     * project base or naming no type, GoogleTest's own class. */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.app", "free", "Method",
+                                                   "proj.app.__file__", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.app", "free", "Method",
+                                                   "proj.app.broken", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.u", "free", "Method",
+                                                   "proj.u.Odd.go", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.c", "free", "Method",
+                                                   "proj.c.Child.Run", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.src.impl", "free",
+                                                   "Method", "proj.src.impl.Reader.Out", T,
+                                                   "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.t", "free", "Method",
+                                                   "proj.t.TEST_F_Derived_B", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_CPP, "proj.t", "free", "Method",
+                                                   "proj.t.TEST_F_Ghost_C", T, "unique_name"));
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(
+        gb, CBM_LANG_CPP, "proj.t", "RecordProperty", "Method", "proj.t.TEST_Suite_D",
+        "proj.gt.testing.Test.RecordProperty", "unique_name"));
+    /* C is out. */
+    ASSERT_FALSE(cbm_cpp_suppress_bare_method_call(gb, CBM_LANG_C, "proj.k", "free", "Method",
+                                                   "proj.k.launch", T, "unique_name"));
     cbm_gbuf_free(gb);
     PASS();
 }
@@ -5621,4 +5740,5 @@ SUITE(registry) {
     RUN_TEST(registry_resolve_ocaml_enclosing_modules);
     RUN_TEST(fqn_symbol_prefix_len_matches_fqn_compute);
     RUN_TEST(cpp_bare_method_call_policy_issue3475);
+    RUN_TEST(cpp_bare_method_call_clean_facts_only_issue3475);
 }

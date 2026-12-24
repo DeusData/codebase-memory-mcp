@@ -689,12 +689,14 @@ cbm_field_call_policy_t cbm_call_onto_field_policy_from(
     const char *target_label, const char *target_file_path, const char *caller_qn,
     const char *target_qn, const char *strategy);
 
-/* C++ bare call (`free(p)`) resolved by name alone (`unique_name`,
+/* C++/CUDA bare call (`free(p)`) resolved by name alone (`unique_name`,
  * `suffix_match`) onto a `Method` node (#3475): in C++ a bare call can reach
  * a class method only from inside that class, a nested class, or a derived
- * class. Keeps qualified/member calls, constructors, LSP-resolved calls, and
- * namespace functions stored as Method (#3474). Shared by pass_calls.c and
- * pass_parallel.c. */
+ * class (a GoogleTest body from its fixture). True (drop) only where every
+ * fact is clean: a free function, a test body with a clean fixture, or a
+ * method of base-less classes found by exact QN, all parsed without error,
+ * none the owner. Every other call keeps its edge. Shared by pass_calls.c and
+ * pass_parallel.c, which MUST call it identically. */
 bool cbm_cpp_suppress_bare_method_call(const cbm_gbuf_t *gbuf, CBMLanguage caller_lang,
                                        const char *module_qn, const char *callee_text,
                                        const char *target_label, const char *caller_qn,

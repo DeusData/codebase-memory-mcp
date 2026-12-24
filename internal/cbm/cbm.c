@@ -4108,6 +4108,72 @@ static const CBMTestSpanMap *pp_test_span_map(CBMTestSpanMap *map, CBMExtractCtx
     return map;
 }
 
+/* ── #3517: which C++/CUDA definitions may be a misparse ─────────────────────
+ *
+ * cbm_cpp_suppress_bare_method_call (src/pipeline/registry.c) keeps every edge
+ * that touches a definition marked CBM_PROP_PARSE_UNCERTAIN, or one whose
+ * enclosing type is marked. A definition is marked when its line span overlaps
+ * an ERROR or MISSING region of the raw parse (all of them when the file has
+ * more regions than are recorded), and when it lies inside a marked type, by
+ * line span or by QN. Every other definition of the file stays clean. */
+
+static bool cbm_pu_qn_under(const char *qn, const char *outer) {
+    size_t n = outer ? strlen(outer) : 0;
+    return qn && n > 0 && strncmp(qn, outer, n) == 0 && qn[n] == '.';
+}
+
+static void cbm_mark_parse_uncertain(CBMFileResult *result, TSNode root, const char *source,
+                                     int source_len) {
+    int n = result->defs.count;
+    if (n <= 0 || !result->tree_has_error) {
+        return;
+    }
+    CBMDefinition *defs = result->defs.items;
+    char *mark = (char *)cbm_calloc(CBM_MEM_CLASS_EXTRACT, (size_t)n);
+    if (!mark) {
+        return;
+    }
+    cbm_error_regions_t regs = {{0}, {0}, 0, 0};
+    cbm_collect_error_regions(root, &regs, source, source_len);
+    for (int i = 0; i < n; i++) {
+        mark[i] = regs.dropped > 0; /* more regions than recorded: none is known clean */
+        for (int r = 0; r < regs.count && !mark[i]; r++) {
+            if (defs[i].start_line <= regs.ends[r] && defs[i].end_line >= regs.starts[r]) {
+                mark[i] = 1;
+            }
+        }
+    }
+    /* Everything inside a marked type, by span or by QN; a type marked here
+     * passes its contents on in the next round. Nothing is left to do when
+     * the whole file is marked already. */
+    for (int changed = regs.dropped == 0, round = 0; changed && round < 4; round++) {
+        changed = 0;
+        for (int i = 0; i < n; i++) {
+            CBMDefinition *t = &defs[i];
+            if (!mark[i] || !t->label || !cbm_def_label_is_type(t->label)) {
+                continue;
+            }
+            for (int j = 0; j < n; j++) {
+                if (mark[j] || j == i) {
+                    continue;
+                }
+                if ((defs[j].start_line >= t->start_line && defs[j].end_line <= t->end_line) ||
+                    cbm_pu_qn_under(defs[j].qualified_name, t->qualified_name)) {
+                    mark[j] = 1;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    for (int i = 0; i < n; i++) {
+        if (mark[i]) {
+            defs[i].extra_props = cbm_props_with_pair(&result->arena, defs[i].extra_props,
+                                                      CBM_PROP_PARSE_UNCERTAIN, "true");
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_EXTRACT, mark);
+}
+
 static CBMFileResult *extract_file_ex_body(
     const char *source, int source_len, CBMLanguage language, const char *project,
     const char *rel_path, int64_t timeout_micros, const char **extra_defines,
@@ -5104,6 +5170,9 @@ static CBMFileResult *extract_file_ex_body(
     /* The def list is final here (raw walk, preprocessed and projection rescues). */
     if (cbm_is_c_preprocessor_lang(language)) {
         cbm_mark_def_variants(result);
+    }
+    if (language == CBM_LANG_CPP || language == CBM_LANG_CUDA) {
+        cbm_mark_parse_uncertain(result, root, source, source_len);
     }
 
     result->imports_count = result->imports.count;

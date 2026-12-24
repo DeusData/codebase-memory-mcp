@@ -7526,6 +7526,26 @@ static char *resolve_cpp_test_macro_name(CBMArena *a, const char *macro, TSNode 
     return NULL;
 }
 
+const char **cbm_props_with_pair(CBMArena *a, const char **props, const char *key,
+                                 const char *value) {
+    int n = 0;
+    while (props && props[n] && props[n + SKIP_ONE]) {
+        n += PAIR_LEN;
+    }
+    const char **out =
+        (const char **)cbm_arena_alloc(a, (size_t)(n + PAIR_LEN + SKIP_ONE) * sizeof(*out));
+    if (!out) {
+        return props;
+    }
+    for (int i = 0; i < n; i++) {
+        out[i] = props[i];
+    }
+    out[n] = key;
+    out[n + SKIP_ONE] = value;
+    out[n + PAIR_LEN] = NULL;
+    return out;
+}
+
 #ifdef CBM_ENABLE_TEST_SEAMS
 static _Atomic uint64_t g_test_span_work = 0;
 void cbm_test_span_test_reset(void) {
@@ -9767,7 +9787,9 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
                    : cbm_cpp_test_macro_name(
                          a, cbm_cpp_test_macro_names_on(ctx->language, ctx->test_declarations),
                          name, node, ctx->source);
+    const char *gtest_macro = NULL;
     if (gtest_name) {
+        gtest_macro = name;
         name = gtest_name;
         is_gtest = true;
     }
@@ -9787,6 +9809,18 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
 
     def.name = name;
     def.extra_props = js_constructor_option_props(ctx->language, node);
+    /* A GoogleTest body's fixture (CBM_PROP_TEST_FIXTURE): the first argument
+     * of TEST_F, TEST_P, TYPED_TEST and TYPED_TEST_P. TEST's first argument
+     * names a suite, not a class. */
+    if (is_gtest && gtest_macro &&
+        (strcmp(gtest_macro, "TEST_F") == 0 || strcmp(gtest_macro, "TEST_P") == 0 ||
+         strcmp(gtest_macro, "TYPED_TEST") == 0 || strcmp(gtest_macro, "TYPED_TEST_P") == 0)) {
+        const char *args[2] = {NULL, NULL};
+        if (cpp_test_macro_args(a, node, ctx->source, args) >= SKIP_ONE && args[0]) {
+            def.extra_props =
+                cbm_props_with_pair(a, def.extra_props, CBM_PROP_TEST_FIXTURE, args[0]);
+        }
+    }
     def.test_role = configured ? configured_rule.role : CBM_TEST_ROLE_NONE;
     if (configured) {
         TSNode candidate_name, body;
@@ -12038,6 +12072,14 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
         }
     }
     def.base_classes = class_base_names(a, node, ctx->source, ctx->language);
+    /* CBM_PROP_BASES_UNREAD: a base clause of which no base could be read (a
+     * macro such as `MACRO(B)`, decltype, a dependent `typename`, a parse
+     * error): without the flag such a class would look as if it had none. */
+    if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+        (!def.base_classes || !def.base_classes[0]) &&
+        !ts_node_is_null(cbm_find_child_by_kind(node, "base_class_clause"))) {
+        def.extra_props = cbm_props_with_pair(a, def.extra_props, CBM_PROP_BASES_UNREAD, "true");
+    }
     if (ctx->language == CBM_LANG_VISUALBASIC && class_is_partial(node, ctx->source)) {
         const char **props = cbm_arena_alloc(a, (PAIR_LEN + SKIP_ONE) * sizeof(*props));
         if (props) {
