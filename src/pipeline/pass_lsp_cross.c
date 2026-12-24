@@ -3342,8 +3342,9 @@ static void pxc_rx_expand(pxc_rx_ctx_t *c, int i) {
         pxc_barrel_step();
         pxc_rx_continue(c, i, cbm_gbuf_find_by_id(c->gbuf, e->node_id), e->imported);
     }
-    /* `export *` never re-exports a default export. */
-    if (strcmp(name, "default") != 0) {
+    /* A name the file re-exports by name comes from that line alone (the ES
+     * rule), and `export *` never re-exports a default export. */
+    if (strcmp(name, "default") != 0 && !cbm_ht_get(c->named, key)) {
         for (const pxc_rx_entry_t *e = (const pxc_rx_entry_t *)cbm_ht_get(c->star_defs, key); e;
              e = e->next) {
             pxc_barrel_step();

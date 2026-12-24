@@ -1550,6 +1550,37 @@ TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing) {
     PASS();
 }
 
+/* A name the barrel re-exports by name comes from that line alone, though an
+ * `export *` beside it brings another definition of the same name: that is the
+ * ES rule, and how a barrel replaces one function of a module. */
+TEST(lrp_ts_barrel_named_reexport_wins_over_star) {
+    static const LRP_File f[] = {
+        {"src/base.ts", "export function load(): number { return 1; }\n"
+                        "export function save(): number { return 1; }\n"},
+        {"src/patched.ts", "export function load(): number { return 2; }\n"},
+        {"src/api/index.ts", "export * from '../base';\n"
+                             "export { load } from '../patched';\n"},
+        {"src/app/decoy.ts", "export function load(): number { return 9; }\n"
+                             "export function save(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { load, save } from '../api';\n"
+                            "export function useLoad(): number { return load(); }\n"
+                            "export function useSave(): number { return save(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int named =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useLoad", "patched.load");
+    int star = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useLoad", "base.load");
+    int save = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useSave", "base.save");
+    printf("  [ts/barrel-named-over-star] named=%d star=%d save=%d\n", named, star, save);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(named, 1);
+    ASSERT_EQ(star, 0);
+    ASSERT_EQ(save, 1);
+    PASS();
+}
+
 /* Star re-exports that form a cycle (a -> b -> a) share one answer: what b
  * re-exports from d under a new name is what a, and c above a, export too,
  * whichever importer asks first. The search for viaB at a returns to a while a
@@ -2983,6 +3014,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_value_binds_defining_module);
     RUN_TEST(lrp_ts_barrel_renamed_value_is_not_the_modules_member);
     RUN_TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing);
+    RUN_TEST(lrp_ts_barrel_named_reexport_wins_over_star);
     RUN_TEST(lrp_ts_barrel_star_cycle_shares_answer);
     RUN_TEST(lrp_ts_barrel_long_rename_chain_binds_definition);
     RUN_TEST(lrp_ts_reexport_binds_no_local_name);
