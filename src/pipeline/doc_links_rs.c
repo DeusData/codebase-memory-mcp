@@ -2109,7 +2109,7 @@ static const char *rs_mod_name(const rs_index_t *ix, int m) {
  * `super`, so the path is matched against the chain of modules above `owner`.
  * CBM_NOT_FOUND when that chain or the path is not known well enough. */
 static int rs_in_path_mod(const rs_index_t *ix, int owner, const char *path) {
-    int chain[RS_SET_CAP];
+    int chain[RS_SET_CAP] = {0};
     int n = 0;
     for (int m = owner; m >= 0;) {
         if (n == RS_SET_CAP) {
@@ -4629,7 +4629,7 @@ CBMRustUseAnswer cbm_rust_scope_path(const cbm_rust_scope_t *scope, const cbm_gb
         cbm_doclink_rs_parse_path(path, strlen(path), false, &parsed) != CBM_DOCLINK_RS_PATH_OK) {
         return CBM_RUST_USE_NONE;
     }
-    const char *segs[CBM_DOCLINK_RS_MAX_SEGS];
+    const char *segs[CBM_DOCLINK_RS_MAX_SEGS] = {NULL};
     for (int i = 0; i < parsed.nsegs; i++) {
         segs[i] = rs_plain(parsed.segs[i]);
     }
