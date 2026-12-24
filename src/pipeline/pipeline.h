@@ -604,6 +604,14 @@ bool cbm_suppress_external_import_shadow(const char *callee_name, const char *st
                                          const CBMHashTable *indexed_packages,
                                          const CBMHashTable *declared_packages);
 
+/* Go: the import path of `package` (a path, or the name the file imports it by)
+ * when no manifest of the project declares it and the import map binds no
+ * package of the project to it. NULL otherwise, and in a tree without
+ * manifests, where a path does not tell. */
+const char *cbm_go_external_import_path(const char *package, const CBMImportArray *file_imports,
+                                        const char **import_map_keys, int import_map_count,
+                                        const CBMHashTable *indexed_packages);
+
 /* Go analog of the TS/JS guard, same failure class: a selector call whose
  * receiver the Go LSP could not type must not be bound by a receiver-blind
  * short-name strategy. Drops suffix_match / fuzzy always, and unique_name only
