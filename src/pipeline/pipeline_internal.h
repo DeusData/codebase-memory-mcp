@@ -2374,8 +2374,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      type's methods (extract_defs.c, cs_lsp.c, pass_lsp_cross.c). An index
  *      built before holds the old targets for its unchanged files, so it
  *      rebuilds once on upgrade.
+ *  45: C++: a line comment inside a macro call no longer hides the rest of
+ *      the expansion, so a class behind such a call keeps its members
+ *      (preprocessor.cpp). A bare call bound by name alone onto the method
+ *      of a class the caller is not part of loses its edge where the caller,
+ *      the class and their lines parsed clean (cbm.c, extract_defs.c,
+ *      registry.c). An index built before holds the old definitions and
+ *      targets for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 44 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 45 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
