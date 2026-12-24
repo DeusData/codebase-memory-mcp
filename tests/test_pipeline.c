@@ -48423,6 +48423,19 @@ static char *rpc_calls_of(bool parallel, int fillers) {
          "\t}\n"
          "\treturn srv.(CartServiceServer).GetCart(ctx, \"a\")\n"
          "}\n"},
+        /* A Python server: its class is named after the generated base. */
+        {"srv/cart.py", "from gen import cart_pb2_grpc\n\n\n"
+                        "class CartServicer(cart_pb2_grpc.CartServiceServicer):\n"
+                        "    def __init__(self, carts):\n"
+                        "        self._carts = carts\n\n"
+                        "    def GetCart(self, request, context):\n"
+                        "        return self._load(request)\n\n"
+                        "    def _load(self, request):\n"
+                        "        return self._carts[request]\n"},
+        {"srv/main.py", "from srv.cart import CartServicer\n\n\n"
+                        "def serve():\n"
+                        "    servicer = CartServicer({})\n"
+                        "    return servicer.GetCart(\"a\", None)\n"},
         {"graphql/client.py", "def gql(query):\n    return query\n"},
         {"api/schema.py", "from graphql.client import gql\n\n\n"
                           "def fetch_user():\n"
@@ -48492,6 +48505,32 @@ TEST(rpc_calls_do_not_depend_on_the_worker_count_issue3510) {
     ASSERT_TRUE(all);
     ASSERT_FALSE(server);
     ASSERT_TRUE(same);
+    PASS();
+}
+
+/* A Servicer is the serving side of gRPC. What calls its methods, the class
+ * itself or code that holds it, makes plain calls. */
+TEST(python_grpc_servicer_is_no_client) {
+    static const char *const calls[] = {
+        "CALLS fdinc.srv.cart.CartServicer.GetCart -> fdinc.srv.cart.CartServicer._load ",
+        "CALLS fdinc.srv.main.serve -> fdinc.srv.cart.CartServicer",
+        "CALLS fdinc.srv.main.serve -> fdinc.srv.cart.CartServicer.GetCart "};
+    static const int fillers[] = {60, 0}; /* the parallel call pass, the sequential one */
+    int wrong = 0;
+    for (int i = 0; i < 2; i++) {
+        char *edges = rpc_calls_of(true, fillers[i]);
+        bool ok = edges && strstr(edges, "GRPC_CALLS fdinc.web.Show -> ") &&
+                  !strstr(edges, "GRPC_CALLS fdinc.srv.");
+        for (int k = 0; ok && k < 3; k++) {
+            ok = strstr(edges, calls[k]) != NULL;
+        }
+        if (!ok) {
+            printf("  %d fillers:\n%s\n", fillers[i], edges ? edges : "(none)");
+            wrong++;
+        }
+        free(edges);
+    }
+    ASSERT_EQ(wrong, 0);
     PASS();
 }
 
@@ -58005,6 +58044,7 @@ SUITE(pipeline_c) {
     RUN_TEST(grpc_short_route_links_only_to_one_service_issue953);
     RUN_TEST(grpc_routes_of_two_packages_stay_apart_issue953);
     RUN_TEST(rpc_calls_do_not_depend_on_the_worker_count_issue3510);
+    RUN_TEST(python_grpc_servicer_is_no_client);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
     RUN_TEST(incremental_routes_grpc_client_of_another_module_issue953);

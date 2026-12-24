@@ -2751,12 +2751,12 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
      * when a recognized suffix is actually present. Without this gate the
      * fallback turned ordinary receiver vars (`_provider.GetGroup`,
      * `_builder.AddSomeService`) into phantom `__grpc__provider/...` Routes
-     * that correspond to no .proto anywhere (#294). */
+     * that correspond to no .proto anywhere (#294). Python's Servicer is no
+     * such suffix: it is the serving side, and what calls it is no client. */
     snprintf(service, srv_sz, "%.*s", (int)(last_dot - s), s);
     size_t slen = strlen(service);
-    static const char *const suffixes[] = {"BlockingStub", "FutureStub", "AsyncStub",
-                                           "AsyncClient",  "Servicer",   "Client",
-                                           "Stub",         "Grpc",       NULL};
+    static const char *const suffixes[] = {"BlockingStub", "FutureStub", "AsyncStub", "AsyncClient",
+                                           "Client",       "Stub",       "Grpc",      NULL};
     bool stripped = false;
     for (const char *const *sfx = suffixes; *sfx; sfx++) {
         size_t flen = strlen(*sfx);
@@ -2938,8 +2938,7 @@ bool cbm_pipeline_emit_rpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
      * generated pb interface method (QN contains "ServiceClient"). */
     if (svc == CBM_SVC_NONE && res->qualified_name && !grpc_callee_is_server(call->callee_name) &&
         (strstr(res->qualified_name, "ServiceClient") != NULL ||
-         strstr(res->qualified_name, "ServiceGrpc") != NULL ||
-         strstr(res->qualified_name, "Servicer") != NULL)) {
+         strstr(res->qualified_name, "ServiceGrpc") != NULL)) {
         svc = CBM_SVC_GRPC;
     }
     if (svc == CBM_SVC_GRPC) {
