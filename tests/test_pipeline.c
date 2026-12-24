@@ -24745,9 +24745,10 @@ TEST(pipeline_rust_match_guard_parallel) {
 }
 
 /* `table()` through a glob import has the type the crate's one `table`
- * returns. A bare call of something else with that name has not: a parameter
- * or a local closure. `Session` stands in two modules, so only a typed
- * receiver tells them apart. */
+ * returns. A bare call of something else with that name has not: a parameter,
+ * a local closure, a function imported from another crate, and one a
+ * re-export takes from there. `Session` stands in two modules, so only a
+ * typed receiver tells them apart. */
 static int rust_bare_call_type_case(int pad_files) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_bare_type_XXXXXX");
@@ -24759,8 +24760,19 @@ static int rust_bare_call_type_case(int pad_files) {
     char support[512];
     snprintf(support, sizeof(support), "%s\npub fn table() -> Session {\n    Session\n}\n",
              session_src);
-    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"bare\"\nversion = \"0.1.0\"\n");
-    write_temp_file(tmp, "src/lib.rs", "pub mod other;\npub mod run;\npub mod support;\n");
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"bare\"\nversion = \"0.1.0\"\n\n"
+                    "[dependencies]\nfurniture = \"1\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod dep;\npub mod other;\npub mod run;\npub mod shim;\n"
+                    "pub mod shimmed;\npub mod support;\n");
+    write_temp_file(tmp, "src/shim.rs", "pub use furniture::table;\n");
+    write_temp_file(tmp, "src/dep.rs",
+                    "use furniture::table;\n\n"
+                    "pub fn via_dep() {\n    let mut t = table();\n    t.push_daily();\n}\n");
+    write_temp_file(tmp, "src/shimmed.rs",
+                    "use crate::shim::table;\n\n"
+                    "pub fn via_shim() {\n    let mut t = table();\n    t.push_daily();\n}\n");
     write_temp_file(tmp, "src/other.rs", session_src);
     write_temp_file(tmp, "src/support.rs", support);
     write_temp_file(tmp, "src/run.rs",
@@ -24779,9 +24791,11 @@ static int rust_bare_call_type_case(int pad_files) {
     int param = rust_nested_edge_count(s, project, "via_param", "push_daily", support_push, true);
     int closure =
         rust_nested_edge_count(s, project, "via_closure", "push_daily", support_push, true);
-    if (glob != 1 || param != 0 || closure != 0) {
-        printf("  rust bare call type (pad %d): glob=%d param=%d closure=%d\n", pad_files, glob,
-               param, closure);
+    int dep = rust_nested_edge_count(s, project, "via_dep", "push_daily", support_push, true);
+    int shim = rust_nested_edge_count(s, project, "via_shim", "push_daily", support_push, true);
+    if (glob != 1 || param != 0 || closure != 0 || dep != 0 || shim != 0) {
+        printf("  rust bare call type (pad %d): glob=%d param=%d closure=%d dep=%d shim=%d\n",
+               pad_files, glob, param, closure, dep, shim);
     }
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -24789,6 +24803,8 @@ static int rust_bare_call_type_case(int pad_files) {
     ASSERT_EQ(glob, 1);
     ASSERT_EQ(param, 0);
     ASSERT_EQ(closure, 0);
+    ASSERT_EQ(dep, 0);
+    ASSERT_EQ(shim, 0);
     PASS();
 }
 
@@ -24803,7 +24819,9 @@ TEST(pipeline_rust_bare_call_type_parallel) {
 /* The field beside a same-named getter is its own node (`shell#field`), and
  * a call by the getter's name still finds the getter alone: `c.shell()` on a
  * receiver no type reaches binds by name to Ctx::shell, as it did when the
- * two were one node, and no call lands on the field. */
+ * two were one node, and no call lands on the field. Where two types have the
+ * method, the receiver's name picks the owner (`plan.query()`: Plan), and there
+ * too the method, not the field. */
 static int rust_getter_name_call_skips_field_case(int pad_files) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_getter_name_XXXXXX");
@@ -24811,14 +24829,20 @@ static int rust_getter_name_call_skips_field_case(int pad_files) {
         FAIL("tmpdir");
     }
     write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"getter\"\nversion = \"0.1.0\"\n");
-    write_temp_file(tmp, "src/lib.rs", "pub mod ctx;\npub mod run;\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod ctx;\npub mod plan;\npub mod run;\n");
+    write_temp_file(tmp, "src/plan.rs",
+                    "pub struct Budget;\n\nimpl Budget {\n    pub fn query(&self) {}\n}\n\n"
+                    "pub struct Plan {\n    query: u32,\n}\n\n"
+                    "impl Plan {\n    pub fn query(&self) -> u32 {\n        self.query\n    }\n}\n");
     write_temp_file(tmp, "src/ctx.rs",
                     "pub struct Shell;\n\n"
                     "pub struct Ctx {\n    shell: Shell,\n}\n\n"
                     "impl Ctx {\n"
                     "    pub fn shell(&self) -> &Shell {\n        &self.shell\n    }\n"
                     "}\n");
-    write_temp_file(tmp, "src/run.rs", "pub fn run(c: &Unknown) {\n    c.shell();\n}\n");
+    write_temp_file(tmp, "src/run.rs",
+                    "pub fn run(c: &Unknown) {\n    c.shell();\n}\n\n"
+                    "pub fn hint(plan: &Unknown) {\n    plan.query();\n}\n");
     cbm_pipeline_t *p = NULL;
     cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_getter_name.db", &p);
     ASSERT_NOT_NULL(s);
@@ -24828,9 +24852,15 @@ static int rust_getter_name_call_skips_field_case(int pad_files) {
     int to_getter = rust_nested_edge_count(s, project, "run", "shell", ".src.ctx.Ctx.shell", false);
     int to_field =
         rust_nested_edge_count(s, project, "run", "shell", ".src.ctx.Ctx.shell#field", false);
-    if (fields != 1 || methods != 1 || to_getter != 1 || to_field != 0) {
-        printf("  rust getter name call (pad %d): fields=%d methods=%d getter=%d field=%d\n",
-               pad_files, fields, methods, to_getter, to_field);
+    int hinted =
+        rust_nested_edge_count(s, project, "hint", "query", ".src.plan.Plan.query", false);
+    int hinted_field =
+        rust_nested_edge_count(s, project, "hint", "query", ".src.plan.Plan.query#field", false);
+    if (fields != 1 || methods != 1 || to_getter != 1 || to_field != 0 || hinted != 1 ||
+        hinted_field != 0) {
+        printf("  rust getter name call (pad %d): fields=%d methods=%d getter=%d field=%d "
+               "hinted=%d hinted_field=%d\n",
+               pad_files, fields, methods, to_getter, to_field, hinted, hinted_field);
     }
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -24839,6 +24869,8 @@ static int rust_getter_name_call_skips_field_case(int pad_files) {
     ASSERT_EQ(methods, 1);
     ASSERT_EQ(to_getter, 1);
     ASSERT_EQ(to_field, 0);
+    ASSERT_EQ(hinted, 1);
+    ASSERT_EQ(hinted_field, 0);
     PASS();
 }
 
