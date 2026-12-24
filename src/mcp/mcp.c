@@ -14164,14 +14164,19 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
         }
         yyjson_mut_obj_add_val(doc, root, "skipped_projects", skipped);
     }
-    /* A Go module declared twice is linked to neither project (#969); name both
-     * so a missing link is explained. Only emitted when non-empty. */
+    /* Imports were not checked at all (#969): zero links then say nothing. */
+    if (result.imports_unavailable) {
+        yyjson_mut_obj_add_str(doc, root, "cross_imports_unavailable",
+                               "the list of indexed projects could not be read");
+    }
+    /* A package several projects declare is linked to none (#969); name two of
+     * them so a missing link is explained. Only emitted when non-empty. */
     if (result.ambiguous_count > 0) {
         yyjson_mut_val *ambiguous = yyjson_mut_arr(doc);
         for (int i = 0; i < result.ambiguous_count; i++) {
-            const cbm_cross_repo_ambiguous_t *row = &result.ambiguous_go_modules[i];
+            const cbm_cross_repo_ambiguous_t *row = &result.ambiguous_packages[i];
             yyjson_mut_val *item = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_strcpy(doc, item, "module", row->module);
+            yyjson_mut_obj_add_strcpy(doc, item, "package", row->package);
             yyjson_mut_val *projects = yyjson_mut_arr(doc);
             yyjson_mut_arr_add_strcpy(doc, projects, row->projects[0]);
             if (row->projects[1]) {
@@ -14180,7 +14185,7 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
             yyjson_mut_obj_add_val(doc, item, "projects", projects);
             yyjson_mut_arr_append(ambiguous, item);
         }
-        yyjson_mut_obj_add_val(doc, root, "ambiguous_go_modules", ambiguous);
+        yyjson_mut_obj_add_val(doc, root, "ambiguous_packages", ambiguous);
     }
 
     char *json = yy_doc_to_str(doc);

@@ -15,11 +15,11 @@ typedef struct {
     const char *reason; /* static, e.g. "pre_768_schema" (reindex required) */
 } cbm_cross_repo_skip_t;
 
-/* A Go module some import needs but more than one indexed project declares, so
- * it is linked to none of them. */
+/* A package (a Go module) some import needs but more than one indexed project
+ * declares, so it is linked to none of them. */
 typedef struct {
-    char *module;      /* heap-owned */
-    char *projects[2]; /* heap-owned; [1] is NULL when go.work lists the module twice */
+    char *package;     /* heap-owned */
+    char *projects[2]; /* two of them, heap-owned; [1] is NULL when go.work lists it twice */
 } cbm_cross_repo_ambiguous_t;
 
 /* Result of a cross-repo matching run. */
@@ -39,8 +39,9 @@ typedef struct {
     bool partial_results; /* committed writes before cancellation were retained */
     cbm_cross_repo_skip_t *skipped_projects; /* ["*"] only; free with ..._result_free */
     int skipped_count;
-    cbm_cross_repo_ambiguous_t *ambiguous_go_modules; /* free with ..._result_free */
+    cbm_cross_repo_ambiguous_t *ambiguous_packages; /* free with ..._result_free */
     int ambiguous_count;
+    bool imports_unavailable; /* the project list could not be read: no import was checked */
 } cbm_cross_repo_result_t;
 
 /* Release the heap-owned parts of a result (safe on a zeroed result). */

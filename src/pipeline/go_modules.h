@@ -11,8 +11,8 @@
 
 /* One Go module. Strings are heap-owned by the table. */
 typedef struct {
-    char *path;    /* the module path its go.mod declares */
-    char *dir;     /* absolute module directory; NULL for a go.mod requirement */
+    char *path;    /* the module path */
+    char *dir;     /* absolute directory of the go.mod naming it; NULL for a requirement */
     char *project; /* the indexed project holding it; NULL for a go.work or go.mod row */
     char *rel_dir; /* module directory inside the project, "" for its root; NULL as above */
 } cbm_go_module_t;
@@ -33,8 +33,24 @@ bool cbm_go_modules_add_declared(cbm_go_modules_t *mods, const char *path, const
 /* Add a module path a go.mod requires. False when memory ran out. */
 bool cbm_go_modules_add_required(cbm_go_modules_t *mods, const char *path);
 
+/* What the importing project's own files say about the modules it uses. */
+typedef struct {
+    cbm_go_modules_t used;     /* the modules of the go.work in force */
+    bool unread_use;           /* that go.work uses a directory without a readable go.mod */
+    cbm_go_modules_t replaced; /* modules a go.mod or that go.work replaces */
+    cbm_go_modules_t required; /* modules a go.mod requires; filled by the caller */
+} cbm_go_importer_t;
+
+/* Read the go.work in force at `root` (the nearest one at or above it, as
+ * GOWORK=auto finds it) and the replace directives of its modules and of the
+ * modules `project` declares. False when memory ran out. */
+bool cbm_go_importer_load(const char *root, const char *project, const cbm_go_modules_t *declared,
+                          cbm_go_importer_t *out);
+
+void cbm_go_importer_free(cbm_go_importer_t *importer);
+
 /* False for a path the go command leaves out of its packages: below a vendor
- * or testdata directory, or one whose name starts with "." or "_". */
+ * or testdata directory, or with a name that starts with "." or "_". */
 bool cbm_go_path_is_built(const char *rel_path);
 
 /* `module` is `import` itself or a prefix of it that ends at a path segment. */
@@ -45,14 +61,8 @@ bool cbm_go_import_in_module(const char *import, const char *module);
 const cbm_go_module_t *cbm_go_modules_owner(const cbm_go_modules_t *mods, const char *project,
                                             const char *rel_path);
 
-/* The modules the go.work in force at `root` uses: the nearest go.work at or
- * above it, as GOWORK=auto finds it. `used` stays empty without one, and for
- * one that uses no module outside `root`: it splits up a single repository and
- * says nothing about the others it imports. False when memory ran out. */
-bool cbm_go_workspace_load(const char *root, cbm_go_modules_t *used);
-
-/* Whether the go.work rows `used` contain the declared module `mod`. */
-bool cbm_go_workspace_has(const cbm_go_modules_t *used, const cbm_go_module_t *mod);
+/* Whether the go.work of `importer` uses the declared module `mod`. */
+bool cbm_go_workspace_has(const cbm_go_importer_t *importer, const cbm_go_module_t *mod);
 
 typedef enum {
     CBM_GO_IMPORT_NONE = 0,  /* no other indexed project declares the module */
@@ -62,14 +72,17 @@ typedef enum {
 
 /* Resolve `import`, written in a file of module `from`, to the project that
  * declares its module. The longest known module path wins, known being the
- * declared modules plus `required` (the importing project's go.mod
- * requirements), so an import of a longer module nobody indexed is not given
- * to a shorter one. When `from` is in the go.work `used`, only the modules of
- * that workspace count. */
+ * declared modules plus the requirements, so an import of a longer module
+ * nobody indexed is not given to a shorter one.
+ *
+ * When the go.work in force uses `from` and the module, it says which copy is
+ * meant. Any other module has to be declared by exactly one project, and is not
+ * resolved when a replace directive or a go.work member nobody could read may
+ * point elsewhere, nor when its path has no dot in the first element: the go
+ * command keeps those for the standard library and local modules. */
 cbm_go_import_result_t cbm_go_import_resolve(const char *import, const cbm_go_module_t *from,
                                              const cbm_go_modules_t *declared,
-                                             const cbm_go_modules_t *used,
-                                             const cbm_go_modules_t *required,
+                                             const cbm_go_importer_t *importer,
                                              const cbm_go_module_t **hit,
                                              const cbm_go_module_t **other);
 
