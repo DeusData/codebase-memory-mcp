@@ -12328,6 +12328,157 @@ static void trace_possibles_tree(cbm_sb_t *sb, const cbm_traverse_result_t *tr,
     }
 }
 
+/* A caller in another indexed project. A CROSS_* edge cannot point into another
+ * store, so on the server's side it runs from the handler to its own Route or
+ * Channel and names the caller in its properties: no traversal reaches it. */
+typedef struct {
+    char *project;
+    char *function;
+    char *file;
+    char *type;
+    char *callee; /* qualified name of the handler it reaches */
+} trace_remote_t;
+
+typedef struct {
+    CBM_DYN_ARRAY(trace_remote_t) items;
+    bool failed; /* a query failed; the list may be incomplete */
+} trace_remotes_t;
+
+static void trace_remotes_free(trace_remotes_t *r) {
+    for (int i = 0; i < r->items.count; i++) {
+        trace_remote_t *one = &r->items.items[i];
+        cbm_free(CBM_MEM_CLASS_OTHER, one->project);
+        cbm_free(CBM_MEM_CLASS_OTHER, one->function);
+        cbm_free(CBM_MEM_CLASS_OTHER, one->file);
+        cbm_free(CBM_MEM_CLASS_OTHER, one->type);
+        cbm_free(CBM_MEM_CLASS_OTHER, one->callee);
+    }
+    cbm_da_free(&r->items);
+}
+
+static char *trace_remote_text(sqlite3_stmt *s, int column) {
+    const char *text = (const char *)sqlite3_column_text(s, column);
+    return text ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, text) : NULL;
+}
+
+/* Add the callers the CROSS_* edges of handler `id` name. The far end of an
+ * edge is a caller where the node serves what the edge points at; on a call it
+ * is the callee. An edge with several far ends lists them in `targets`. */
+static void trace_remotes_of(sqlite3_stmt *s, int64_t id, bool include_tests, trace_remotes_t *r) {
+    sqlite3_reset(s);
+    sqlite3_bind_int64(s, 1, id);
+    int rc;
+    while ((rc = sqlite3_step(s)) == SQLITE_ROW) {
+        const char *file = (const char *)sqlite3_column_text(s, 2);
+        if (!include_tests && cbm_is_test_path(file)) {
+            continue;
+        }
+        trace_remote_t one = {
+            .project = trace_remote_text(s, 0),
+            .function = trace_remote_text(s, 1),
+            .file = trace_remote_text(s, 2),
+            .type = trace_remote_text(s, 3),
+            .callee = trace_remote_text(s, 4),
+        };
+        cbm_da_push(&r->items, one);
+    }
+    r->failed = r->failed || rc != SQLITE_DONE;
+}
+
+/* Callers in other projects of the traced functions and of their callers here,
+ * nearest first. */
+static void trace_remotes_find(cbm_store_t *store, const cbm_node_t *roots, int root_count,
+                               const cbm_traverse_result_t *inbound, bool include_tests,
+                               trace_remotes_t *r) {
+    struct sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *s = NULL;
+    if (!db || sqlite3_prepare_v2(
+                   db,
+                   "SELECT json_extract(f.value, '$.target_project') AS caller_project, "
+                   "coalesce(json_extract(f.value, '$.target_function'), '') AS caller, "
+                   "coalesce(json_extract(f.value, '$.target_file'), '') AS caller_file, e.type, "
+                   "n.qualified_name FROM edges e JOIN nodes n ON n.id = e.source_id, "
+                   "json_each(coalesce(json_extract(e.properties, '$.targets'), "
+                   "json_array(json(e.properties)))) f "
+                   "WHERE e.source_id = ?1 AND e.type LIKE 'CROSS\\_%' ESCAPE '\\' "
+                   "AND caller_project IS NOT NULL AND EXISTS (SELECT 1 FROM edges h WHERE "
+                   "h.source_id = e.source_id AND h.target_id = e.target_id "
+                   "AND h.type IN ('HANDLES', 'LISTENS_ON')) ORDER BY caller_project, caller_file, "
+                   "caller, e.type",
+                   -1, &s, NULL) != SQLITE_OK) {
+        r->failed = true;
+        return;
+    }
+    for (int i = 0; i < root_count; i++) {
+        trace_remotes_of(s, roots[i].id, include_tests, r);
+    }
+    for (int i = 0; i < inbound->visited_count; i++) {
+        trace_remotes_of(s, inbound->visited[i].node.id, include_tests, r);
+    }
+    sqlite3_finalize(s);
+}
+
+static const char trace_remotes_hint[] =
+    "other indexed projects call this too: re-call with mode=cross_service to list them";
+
+/* `shown` rows of the list, or with `list` false only their number and how to
+ * get them. */
+static void trace_remotes_tree(cbm_sb_t *sb, const trace_remotes_t *r, bool list, int shown) {
+    static const char *const cols[] = {"project", "function", "file", "type", "callee"};
+    if (list) {
+        cbm_tree_scalar_int(sb, "remote_callers_total", r->items.count);
+        cbm_tree_table_header(sb, "remote_callers", shown, cols,
+                              (int)(sizeof(cols) / sizeof(cols[0])));
+        for (int i = 0; i < shown; i++) {
+            const trace_remote_t *one = &r->items.items[i];
+            cbm_tree_row_begin(sb);
+            cbm_tree_cell_str(sb, one->project, true);
+            cbm_tree_cell_str(sb, one->function, false);
+            cbm_tree_cell_str(sb, one->file, false);
+            cbm_tree_cell_str(sb, one->type, false);
+            cbm_tree_cell_str(sb, one->callee, false);
+            cbm_tree_row_end(sb);
+        }
+        if (shown < r->items.count) {
+            cbm_tree_scalar_bool(sb, "remote_callers_truncated", true);
+        }
+    } else if (r->items.count > 0) {
+        cbm_tree_scalar_int(sb, "remote_callers_total", r->items.count);
+        cbm_tree_scalar_str(sb, "remote_callers_hint", trace_remotes_hint);
+    }
+    if (r->failed) {
+        cbm_tree_scalar_bool(sb, "remote_callers_incomplete", true);
+    }
+}
+
+static void trace_remotes_json(yyjson_mut_doc *doc, yyjson_mut_val *root, const trace_remotes_t *r,
+                               bool list, int shown) {
+    if (list) {
+        yyjson_mut_obj_add_int(doc, root, "remote_callers_total", r->items.count);
+        yyjson_mut_val *arr = yyjson_mut_arr(doc);
+        for (int i = 0; i < shown; i++) {
+            const trace_remote_t *one = &r->items.items[i];
+            yyjson_mut_val *row = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, row, "project", one->project);
+            yyjson_mut_obj_add_str(doc, row, "function", one->function);
+            yyjson_mut_obj_add_str(doc, row, "file", one->file);
+            yyjson_mut_obj_add_str(doc, row, "type", one->type);
+            yyjson_mut_obj_add_str(doc, row, "callee", one->callee);
+            yyjson_mut_arr_add_val(arr, row);
+        }
+        yyjson_mut_obj_add_val(doc, root, "remote_callers", arr);
+        if (shown < r->items.count) {
+            yyjson_mut_obj_add_bool(doc, root, "remote_callers_truncated", true);
+        }
+    } else if (r->items.count > 0) {
+        yyjson_mut_obj_add_int(doc, root, "remote_callers_total", r->items.count);
+        yyjson_mut_obj_add_str(doc, root, "remote_callers_hint", trace_remotes_hint);
+    }
+    if (r->failed) {
+        yyjson_mut_obj_add_bool(doc, root, "remote_callers_incomplete", true);
+    }
+}
+
 /* ── Pagination cursors (stateless, exactly-once) ────────────────────
  * Token: "c1.<leg>.<generation>.<qhash>.<hop>.<id>" — version, trace leg
  * (o=callees, i=callers), the store generation (per-DB uid + mutation
@@ -13438,6 +13589,16 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         trace_possibles_for_page(store, nodes, node_count, &tr_out, out_start, requested_out_len,
                                  include_tests, &possibles);
     }
+    /* Callers in other projects, on the first page only: cross_service lists
+     * them, a calls trace says that they exist. */
+    trace_remotes_t remotes = {0};
+    bool list_remotes = mode && strcmp(mode, "cross_service") == 0;
+    bool emit_remotes = do_inbound && !have_cursor &&
+                        (list_remotes || !mode || !mode[0] || strcmp(mode, "calls") == 0);
+    if (emit_remotes) {
+        trace_remotes_find(store, nodes, node_count, &tr_in, include_tests, &remotes);
+    }
+    int remotes_shown = remotes.items.count < trace_limit ? remotes.items.count : trace_limit;
     bool unresolved_out = false;
     bool unresolved_in = false;
     trace_coverage_scope_t coverage_scope = {.roots = nodes,
@@ -13578,6 +13739,9 @@ render_trace_output:;
                                            &in_edge_ctx);
             }
         }
+        if (emit_remotes) {
+            trace_remotes_tree(&sb, &remotes, list_remotes, remotes_shown);
+        }
         if (trace_truncated) {
             cbm_tree_scalar_bool(&sb, "truncated", true);
             cbm_tree_scalar_bool(&sb, "has_more", more_rows);
@@ -13665,6 +13829,9 @@ render_trace_output:;
                                  data_flow && emit_optional_fields,
                                  include_evidence && emit_optional_fields, &in_edge_ctx));
         }
+        if (emit_remotes) {
+            trace_remotes_json(doc, root, &remotes, list_remotes, remotes_shown);
+        }
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);
             yyjson_mut_obj_add_bool(doc, root, "has_more", more_rows);
@@ -13716,6 +13883,10 @@ render_trace_output:;
             optional_fields_omitted = true;
             goto render_trace_output;
         }
+        if (list_remotes && remotes_shown > 0) {
+            remotes_shown /= 2;
+            goto render_trace_output;
+        }
         if (row_target <= 1 || requested_page_rows == 0) {
             free(json);
             bool floor_has_more = requested_page_rows > 0;
@@ -13730,6 +13901,9 @@ render_trace_output:;
                 if (do_inbound) {
                     cbm_tree_scalar_int(&floor, "callers_total", in_total);
                     cbm_tree_scalar_str(&floor, "callers_total_relation", in_relation);
+                }
+                if (emit_remotes) {
+                    trace_remotes_tree(&floor, &remotes, list_remotes, 0);
                 }
                 cbm_tree_scalar_bool(&floor, "has_more", floor_has_more);
                 if (floor_has_more) {
@@ -13763,6 +13937,9 @@ render_trace_output:;
                 if (do_inbound) {
                     yyjson_mut_obj_add_int(floor_doc, floor, "callers_total", in_total);
                     yyjson_mut_obj_add_str(floor_doc, floor, "callers_total_relation", in_relation);
+                }
+                if (emit_remotes) {
+                    trace_remotes_json(floor_doc, floor, &remotes, list_remotes, 0);
                 }
                 yyjson_mut_obj_add_bool(floor_doc, floor, "has_more", floor_has_more);
                 if (floor_has_more) {
@@ -13835,6 +14012,7 @@ trace_output_ready:
     free(mode);
     free(param_name);
     trace_possibles_free(&possibles);
+    trace_remotes_free(&remotes);
     if (et_doc_keep) {
         yyjson_doc_free(et_doc_keep);
     }

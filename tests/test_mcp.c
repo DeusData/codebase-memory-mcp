@@ -11054,6 +11054,178 @@ TEST(tool_trace_union_records_min_hop_across_seeds) {
     PASS();
 }
 
+/* The server's side of links from other projects, as the cross-repo pass writes
+ * it: each CROSS_* edge runs from the handler to its own Route and names the
+ * caller. `gateway` is a call out of this project, and `checkout` calls the
+ * handler from inside it. */
+static cbm_mcp_server_t *remote_callers_fixture(void) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "carts";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/carts");
+    static const char *const names[] = {"GetCart", "checkout", "gateway", "other"};
+    int64_t ids[4];
+    for (int i = 0; i < 4; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "carts.server.%s", names[i]);
+        cbm_node_t n = {.project = proj,
+                        .label = "Function",
+                        .name = names[i],
+                        .qualified_name = qn,
+                        .file_path = "server.go",
+                        .start_line = 10 * i + 1,
+                        .end_line = 10 * i + 5};
+        ids[i] = cbm_store_upsert_node(st, &n);
+    }
+    static const char *const points[] = {"__grpc__shop.CartService/GetCart", "__route__GET__/cart",
+                                         "__route__GET__/stock"};
+    int64_t routes[3];
+    for (int i = 0; i < 3; i++) {
+        cbm_node_t n = {.project = proj,
+                        .label = "Route",
+                        .name = points[i],
+                        .qualified_name = points[i],
+                        .file_path = "server.go"};
+        routes[i] = cbm_store_upsert_node(st, &n);
+    }
+    const cbm_edge_t edges[] = {
+        {.source_id = ids[1], .target_id = ids[0], .type = "CALLS"},
+        {.source_id = ids[0], .target_id = routes[0], .type = "HANDLES"},
+        {.source_id = ids[0], .target_id = routes[1], .type = "HANDLES"},
+        {.source_id = ids[0],
+         .target_id = routes[0],
+         .type = "CROSS_GRPC_CALLS",
+         .properties_json =
+             "{\"target_project\":\"shop-web\",\"target_function\":\"ShowCart\","
+             "\"target_file\":\"web/cart.go\",\"targets\":[{\"target_project\":\"shop-web\","
+             "\"target_function\":\"ShowCart\",\"target_file\":\"web/cart.go\"},"
+             "{\"target_project\":\"shop-bot\",\"target_function\":\"cart_reply\","
+             "\"target_file\":\"bot/cart.py\"},{\"target_project\":\"shop-bot\","
+             "\"target_function\":\"test_reply\",\"target_file\":\"tests/test_cart.py\"}]}"},
+        {.source_id = ids[0],
+         .target_id = routes[1],
+         .type = "CROSS_HTTP_CALLS",
+         .properties_json = "{\"target_project\":\"shop-app\",\"target_function\":\"loadCart\","
+                            "\"target_file\":\"src/api.ts\",\"url_path\":\"/cart\"}"},
+        {.source_id = ids[2], .target_id = routes[2], .type = "HTTP_CALLS"},
+        {.source_id = ids[2],
+         .target_id = routes[2],
+         .type = "CROSS_HTTP_CALLS",
+         .properties_json = "{\"target_project\":\"stock\",\"target_function\":\"GetStock\","
+                            "\"target_file\":\"stock.go\"}"},
+        {.source_id = ids[3], .target_id = ids[2], .type = "CALLS"},
+    };
+    bool ok = true;
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        cbm_edge_t e = edges[i];
+        e.project = proj;
+        ok = cbm_store_insert_edge(st, &e) > 0 && ok;
+    }
+    if (!ok) {
+        cbm_mcp_server_free(srv);
+        return NULL;
+    }
+    return srv;
+}
+
+/* The text of an inbound trace of `function` with the extra arguments. */
+static char *remote_callers_trace(cbm_mcp_server_t *srv, const char *function, const char *extra) {
+    char request[512];
+    snprintf(request, sizeof(request),
+             "{\"jsonrpc\":\"2.0\",\"id\":63,\"method\":\"tools/call\",\"params\":{\"name\":"
+             "\"trace_path\",\"arguments\":{\"function_name\":\"%s\",\"project\":\"carts\"%s}}}",
+             function, extra);
+    char *resp = cbm_mcp_server_handle(srv, request);
+    char *inner = resp ? extract_text_content(resp) : NULL;
+    free(resp);
+    return inner;
+}
+
+/* Who calls a handler from another project is an answer of mode=cross_service,
+ * in every kind of link and for every caller the edge names. */
+TEST(tool_trace_cross_service_lists_callers_in_other_projects) {
+    cbm_mcp_server_t *srv = remote_callers_fixture();
+    ASSERT_NOT_NULL(srv);
+    char *text = remote_callers_trace(srv, "GetCart",
+                                      ",\"direction\":\"inbound\",\"mode\":\"cross_service\"");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "remote_callers_total: 3"));
+    ASSERT_NOT_NULL(strstr(text, "shop-web ShowCart web/cart.go CROSS_GRPC_CALLS "
+                                 "carts.server.GetCart"));
+    ASSERT_NOT_NULL(strstr(text, "shop-bot cart_reply bot/cart.py CROSS_GRPC_CALLS "));
+    ASSERT_NOT_NULL(strstr(text, "shop-app loadCart src/api.ts CROSS_HTTP_CALLS "));
+    ASSERT_NULL(strstr(text, "test_reply"));
+    free(text);
+
+    text = remote_callers_trace(srv, "GetCart",
+                                ",\"mode\":\"cross_service\",\"format\":\"json\","
+                                "\"include_tests\":true,\"limit\":2");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "\"remote_callers_total\":4"));
+    ASSERT_NOT_NULL(strstr(text, "{\"project\":\"shop-app\",\"function\":\"loadCart\","
+                                 "\"file\":\"src/api.ts\",\"type\":\"CROSS_HTTP_CALLS\","
+                                 "\"callee\":\"carts.server.GetCart\"}"));
+    ASSERT_NOT_NULL(strstr(text, "\"remote_callers_truncated\":true"));
+    free(text);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* A calls trace stays inside the project, and says that the answer is longer. */
+TEST(tool_trace_calls_points_at_callers_in_other_projects) {
+    cbm_mcp_server_t *srv = remote_callers_fixture();
+    ASSERT_NOT_NULL(srv);
+    char *text = remote_callers_trace(srv, "GetCart", ",\"direction\":\"inbound\"");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "callers_total: 1"));
+    ASSERT_NOT_NULL(strstr(text, "remote_callers_total: 3"));
+    ASSERT_NOT_NULL(strstr(text, "mode=cross_service"));
+    ASSERT_NULL(strstr(text, "shop-web"));
+    free(text);
+    text = remote_callers_trace(srv, "GetCart", ",\"direction\":\"outbound\"");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NULL(strstr(text, "remote_callers"));
+    free(text);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* The far end of a call out of this project is its callee, not a caller. */
+TEST(tool_trace_cross_service_callee_is_not_a_remote_caller) {
+    cbm_mcp_server_t *srv = remote_callers_fixture();
+    ASSERT_NOT_NULL(srv);
+    char *text = remote_callers_trace(srv, "gateway",
+                                      ",\"direction\":\"inbound\",\"mode\":\"cross_service\"");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "callers_total: 1"));
+    ASSERT_NOT_NULL(strstr(text, "remote_callers_total: 0"));
+    ASSERT_NULL(strstr(text, "GetStock"));
+    free(text);
+    text = remote_callers_trace(srv, "gateway", ",\"direction\":\"inbound\"");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NULL(strstr(text, "remote_callers"));
+    free(text);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Under a small output budget the list gives way, never the count. */
+TEST(tool_trace_remote_callers_keep_the_output_budget) {
+    cbm_mcp_server_t *srv = remote_callers_fixture();
+    ASSERT_NOT_NULL(srv);
+    char *text = remote_callers_trace(srv, "GetCart",
+                                      ",\"direction\":\"inbound\",\"mode\":\"cross_service\","
+                                      "\"max_output_tokens\":128");
+    ASSERT_NOT_NULL(text);
+    ASSERT_LTE((int)strlen(text), 128 * 4);
+    ASSERT_NOT_NULL(strstr(text, "remote_callers_total: 3"));
+    ASSERT_NOT_NULL(strstr(text, "remote_callers_truncated: true"));
+    free(text);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* include_overrides fixture (#1271): run_local calls two contracts.
  * LocalProcessor.process is overridden by Alpha and Beta, and Alpha's by
  * Gamma -- two levels, since an OVERRIDE edge points at the nearest declaring
@@ -34167,6 +34339,10 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_call_path_ambiguous);
     RUN_TEST(tool_trace_path_definition_beats_c_macro_c1);
     RUN_TEST(tool_trace_union_records_min_hop_across_seeds);
+    RUN_TEST(tool_trace_cross_service_lists_callers_in_other_projects);
+    RUN_TEST(tool_trace_calls_points_at_callers_in_other_projects);
+    RUN_TEST(tool_trace_cross_service_callee_is_not_a_remote_caller);
+    RUN_TEST(tool_trace_remote_callers_keep_the_output_budget);
     RUN_TEST(tool_trace_path_possible_callees_stay_apart_from_calls);
     RUN_TEST(tool_trace_path_possible_callees_follow_the_hierarchy);
     RUN_TEST(tool_trace_path_possible_callees_filter_tests_and_non_callables);
