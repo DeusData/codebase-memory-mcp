@@ -6234,6 +6234,589 @@ TEST(pipeline_env_access_configures_sequential_parallel_parity) {
 typedef struct {
     int run_rc;
     bool store_opened;
+    bool done_calls_free;
+    bool done_calls_ns_fn;
+    bool done_multi_calls_free;
+    bool qual_calls_free;
+    bool self_calls_done;
+    bool make_calls_ctor;
+    bool inner_calls_self;
+    bool inner_calls_free;
+    bool derived_calls_base;
+    bool derived_calls_free;
+    bool free_func_calls_free;
+} CppBareMethodObservation;
+
+static bool store_has_call_edge(cbm_store_t *st, const char *proj, const char *caller_name,
+                                const char *target_name) {
+    cbm_node_t *ns = NULL;
+    int nc = 0;
+    bool found = false;
+    if (cbm_store_find_nodes_by_name(st, proj, caller_name, &ns, &nc) != CBM_STORE_OK) {
+        return false;
+    }
+    for (int i = 0; i < nc && !found; i++) {
+        cbm_edge_t *es = NULL;
+        int ec = 0;
+        if (cbm_store_find_edges_by_source_type(st, ns[i].id, "CALLS", &es, &ec) == CBM_STORE_OK) {
+            for (int k = 0; k < ec; k++) {
+                cbm_node_t tgt;
+                if (cbm_store_find_node_by_id(st, es[k].target_id, &tgt) == CBM_STORE_OK) {
+                    if (tgt.name && strcmp(tgt.name, target_name) == 0) {
+                        found = true;
+                    }
+                    cbm_node_free_fields(&tgt);
+                    if (found) {
+                        break;
+                    }
+                }
+            }
+            cbm_store_free_edges(es, ec);
+        }
+    }
+    cbm_store_free_nodes(ns, nc);
+    return found;
+}
+
+static CppBareMethodObservation observe_cpp_bare_methods(const char *repo_dir,
+                                                         const char *db_path) {
+    CppBareMethodObservation obs = {.run_rc = -1};
+    cbm_pipeline_t *p = cbm_pipeline_new(repo_dir, db_path, CBM_MODE_FULL);
+    if (!p) {
+        return obs;
+    }
+    obs.run_rc = cbm_pipeline_run(p);
+    cbm_pipeline_free(p);
+    if (obs.run_rc != 0) {
+        return obs;
+    }
+    cbm_store_t *st = cbm_store_open_path(db_path);
+    if (!st) {
+        return obs;
+    }
+    obs.store_opened = true;
+    char *proj = cbm_project_name_from_path(repo_dir);
+    obs.done_calls_free = store_has_call_edge(st, proj, "Done", "free");
+    obs.done_calls_ns_fn = store_has_call_edge(st, proj, "Done", "ns_fn");
+    obs.done_multi_calls_free = store_has_call_edge(st, proj, "DoneMulti", "multi_free");
+    obs.qual_calls_free = store_has_call_edge(st, proj, "Qual", "free");
+    obs.self_calls_done = store_has_call_edge(st, proj, "Self", "Done");
+    obs.make_calls_ctor = store_has_call_edge(st, proj, "Make", "Reader");
+    obs.inner_calls_self = store_has_call_edge(st, proj, "InDone", "Self");
+    obs.inner_calls_free = store_has_call_edge(st, proj, "InDone", "free");
+    obs.derived_calls_base = store_has_call_edge(st, proj, "Run", "base_helper");
+    obs.derived_calls_free = store_has_call_edge(st, proj, "Run", "free");
+    obs.free_func_calls_free = store_has_call_edge(st, proj, "free_func", "free");
+    free(proj);
+    cbm_store_close(st);
+    return obs;
+}
+
+/* C++ bare calls resolved by name alone (unique_name / suffix_match) must not
+ * bind methods of unrelated classes (#3475), while keeping same-class,
+ * nested-class, derived-class, constructor, qualified, and namespace-as-method
+ * (#3474) calls identically in sequential and parallel modes. */
+TEST(pipeline_cpp_bare_call_unrelated_method_seq_par_parity_issue3475) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_cpp_bare_3475_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_cpp_bare_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+
+    write_temp_file(tmp, "traits.h",
+                    "struct QueueTraits {\n"
+                    "    static void free(void *p) {}\n"
+                    "    static void multi_free(void *p) {}\n"
+                    "};\n"
+                    "struct OtherTraits {\n"
+                    "    static void multi_free(void *p) {}\n"
+                    "};\n");
+    write_temp_file(tmp, "base.h",
+                    "struct Base {\n"
+                    "    void base_helper() {}\n"
+                    "};\n"
+                    "struct Mid : public Base {};\n");
+    write_temp_file(tmp, "reader.h",
+                    "#include \"base.h\"\n"
+                    "struct Reader {\n"
+                    "    Reader(int x) {}\n"
+                    "    void Done(void *p);\n"
+                    "    void DoneMulti(void *p);\n"
+                    "    void Qual(void *p);\n"
+                    "    void Self();\n"
+                    "    void Make();\n"
+                    "    struct Inner {\n"
+                    "        void InDone();\n"
+                    "    };\n"
+                    "};\n"
+                    "struct Derived : Mid {\n"
+                    "    void Run();\n"
+                    "};\n"
+                    "namespace myns {\n"
+                    "    void ns_fn();\n"
+                    "}\n");
+    write_temp_file(tmp, "reader.cpp",
+                    "#include <stdlib.h>\n"
+                    "#include \"traits.h\"\n"
+                    "#include \"reader.h\"\n"
+                    "void myns::ns_fn() {}\n"
+                    "void Reader::Done(void *p) { free(p); ns_fn(); }\n"
+                    "void Reader::DoneMulti(void *p) { multi_free(p); }\n"
+                    "void Reader::Qual(void *p) { QueueTraits::free(p); }\n"
+                    "void Reader::Self() { Done(0); }\n"
+                    "void Reader::Make() { Reader(1); }\n"
+                    "void Reader::Inner::InDone() { Self(); free(0); }\n"
+                    "void Derived::Run() { base_helper(); free(0); }\n"
+                    "void free_func(void *p) { free(p); }\n");
+    for (int i = 0; i < 56; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad_%02d.cpp", i);
+        snprintf(body, sizeof(body), "int pad_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    char seq_db[512];
+    char par_db[512];
+    snprintf(seq_db, sizeof(seq_db), "%s/seq.db", db_tmp);
+    snprintf(par_db, sizeof(par_db), "%s/par.db", db_tmp);
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    CppBareMethodObservation seq = observe_cpp_bare_methods(tmp, seq_db);
+
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    CppBareMethodObservation par = observe_cpp_bare_methods(tmp, par_db);
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+
+    CppBareMethodObservation runs[2] = {seq, par};
+    for (int i = 0; i < 2; i++) {
+        ASSERT_EQ(runs[i].run_rc, 0);
+        ASSERT_TRUE(runs[i].store_opened);
+        ASSERT_FALSE(runs[i].done_calls_free);
+        ASSERT_TRUE(runs[i].done_calls_ns_fn);
+        ASSERT_FALSE(runs[i].done_multi_calls_free);
+        ASSERT_TRUE(runs[i].qual_calls_free);
+        ASSERT_TRUE(runs[i].self_calls_done);
+        ASSERT_TRUE(runs[i].make_calls_ctor);
+        ASSERT_TRUE(runs[i].inner_calls_self);
+        ASSERT_FALSE(runs[i].inner_calls_free);
+        ASSERT_TRUE(runs[i].derived_calls_base);
+        /* kept: a class with bases reaches members the graph names by short
+         * name only, so its calls are not judged */
+        ASSERT_TRUE(runs[i].derived_calls_free);
+        ASSERT_FALSE(runs[i].free_func_calls_free);
+    }
+    PASS();
+}
+/* Index `repo_dir` into `db_path` on the sequential route
+ * (CBM_INDEX_SINGLE_THREAD=1) or the parallel one (CBM_WORKERS=4); the
+ * environment is restored. The pipeline's result code. */
+static int bare_call_run_route(const char *repo_dir, const char *db_path, bool parallel) {
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+    if (parallel) {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    } else {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+    int rc = -1;
+    cbm_pipeline_t *p = cbm_pipeline_new(repo_dir, db_path, CBM_MODE_FULL);
+    if (p) {
+        rc = cbm_pipeline_run(p);
+        cbm_pipeline_free(p);
+    }
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    return rc;
+}
+
+/* CALLS edges from definitions named `caller` to definitions named `target`
+ * in the index at `db_path`; -1 when the store does not open. */
+static int bare_call_edges(const char *repo_dir, const char *db_path, const char *caller,
+                           const char *target) {
+    cbm_store_t *st = cbm_store_open_path(db_path);
+    if (!st) {
+        return -1;
+    }
+    char *proj = cbm_project_name_from_path(repo_dir);
+    int found = 0;
+    cbm_node_t *nodes = NULL;
+    int node_count = 0;
+    if (cbm_store_find_nodes_by_name(st, proj, caller, &nodes, &node_count) == CBM_STORE_OK) {
+        for (int i = 0; i < node_count; i++) {
+            cbm_edge_t *edges = NULL;
+            int edge_count = 0;
+            if (cbm_store_find_edges_by_source_type(st, nodes[i].id, "CALLS", &edges,
+                                                    &edge_count) != CBM_STORE_OK) {
+                continue;
+            }
+            for (int e = 0; e < edge_count; e++) {
+                cbm_node_t t = {0};
+                if (cbm_store_find_node_by_id(st, edges[e].target_id, &t) == CBM_STORE_OK) {
+                    if (getenv("CBM_TEST_TRACE_BARE_CALLS")) {
+                        printf("  [trace] %s -> %s %s\n", nodes[i].qualified_name,
+                               t.qualified_name ? t.qualified_name : "?",
+                               edges[e].properties_json ? edges[e].properties_json : "{}");
+                    }
+                    if (t.name && strcmp(t.name, target) == 0) {
+                        found++;
+                    }
+                    cbm_node_free_fields(&t);
+                }
+            }
+            cbm_store_free_edges(edges, edge_count);
+        }
+        cbm_store_free_nodes(nodes, node_count);
+    }
+    free(proj);
+    cbm_store_close(st);
+    return found;
+}
+
+/* A bare call bound by name onto another class's method is dropped only where
+ * every fact is clean (#3475 review). Each shape on both routes: a GoogleTest
+ * body reaching its fixture; a namespace function stored as Method beside a
+ * class of the namespace's name; a class with any base (a `using` alias in
+ * the same file and in a header, a typedef, a macro, a template parameter, a
+ * name no project type carries, a known project class): all kept. CUDA
+ * follows C++. The guards (an out-of-line method in another file, a nested
+ * class, a lambda) keep as before. */
+TEST(pipeline_cpp_bare_call_shapes_seq_par_issue3475) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_bare_chain_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_bare_chain_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        FAIL("db tmpdir");
+    }
+    write_temp_file(tmp, "tests/db_test.cc",
+                    "class DBTest : public ::testing::Test {\n"
+                    " protected:\n"
+                    "  int PutValue(int k) { return k; }\n"
+                    "};\n\n"
+                    "TEST_F(DBTest, PutWorks) {\n"
+                    "  PutValue(1);\n"
+                    "}\n");
+    write_temp_file(tmp, "include/cfg.h", "namespace cfg {\nint load_settings();\n}\n");
+    write_temp_file(tmp, "src/cfg.cpp",
+                    "#include \"../include/cfg.h\"\n"
+                    "int cfg::load_settings() { return 1; }\n");
+    write_temp_file(tmp, "src/legacy.h",
+                    "class cfg {\n public:\n  int width() { return 0; }\n};\n");
+    write_temp_file(tmp, "src/app.cpp",
+                    "#include \"../include/cfg.h\"\n"
+                    "int start() {\n"
+                    "  using namespace cfg;\n"
+                    "  return load_settings();\n"
+                    "}\n");
+    write_temp_file(tmp, "include/owner.h",
+                    "namespace app {\n"
+                    "class Owner {\n"
+                    " public:\n"
+                    "  void refresh_owner() {}\n"
+                    "};\n"
+                    "}\n");
+    write_temp_file(tmp, "src/derived.cpp",
+                    "#include \"../include/owner.h\"\n"
+                    "#define BASE_OF(x) x\n"
+                    "using OwnerBase = app::Owner;\n"
+                    "typedef app::Owner OwnerT;\n"
+                    "class Derived : public OwnerBase {\n"
+                    " public:\n"
+                    "  void run_derived() { refresh_owner(); }\n"
+                    "};\n"
+                    "class Derived2 : public OwnerT {\n"
+                    " public:\n"
+                    "  void run_derived2() { refresh_owner(); }\n"
+                    "};\n"
+                    "class Derived3 : public BASE_OF(app::Owner) {\n"
+                    " public:\n"
+                    "  void run_derived3() { refresh_owner(); }\n"
+                    "};\n");
+    write_temp_file(tmp, "include/owner_alias.h",
+                    "#include \"owner.h\"\n"
+                    "namespace app {\n"
+                    "using OwnerAlias = Owner;\n"
+                    "}\n");
+    write_temp_file(tmp, "src/derived4.cpp",
+                    "#include \"../include/owner_alias.h\"\n"
+                    "class Derived4 : public app::OwnerAlias {\n"
+                    " public:\n"
+                    "  void run_derived4() { refresh_owner(); }\n"
+                    "};\n");
+    write_temp_file(tmp, "include/traits.h",
+                    "class QueueTraits {\n"
+                    " public:\n"
+                    "  static void release_slot(int* p) {}\n"
+                    "};\n");
+    write_temp_file(tmp, "src/kernel.cu",
+                    "#include \"../include/traits.h\"\n"
+                    "void launch_kernel(int* p) { release_slot(p); }\n");
+    write_temp_file(tmp, "include/reader.h",
+                    "class Reader {\n"
+                    " public:\n"
+                    "  void open_reader();\n"
+                    "  void close_reader() {}\n"
+                    "};\n");
+    write_temp_file(tmp, "src/reader_impl.cpp",
+                    "#include \"../include/reader.h\"\n"
+                    "void Reader::open_reader() { close_reader(); }\n");
+    write_temp_file(tmp, "src/shapes.cpp",
+                    "class Outer {\n"
+                    " public:\n"
+                    "  static void outer_helper() {}\n"
+                    "  class Inner {\n"
+                    "   public:\n"
+                    "    void inner_run() { outer_helper(); }\n"
+                    "  };\n"
+                    "};\n"
+                    "class Lam {\n"
+                    " public:\n"
+                    "  void lam_target() {}\n"
+                    "  void lam_run() {\n"
+                    "    auto f = [this]() { lam_target(); };\n"
+                    "    f();\n"
+                    "  }\n"
+                    "};\n"
+                    "class Base {\n"
+                    " public:\n"
+                    "  void base_only() {}\n"
+                    "};\n"
+                    "template <class Base>\n"
+                    "class Mixin : public Base {\n"
+                    " public:\n"
+                    "  void mixin_run() { refresh_owner(); }\n"
+                    "};\n"
+                    "class Widget : public QWidget {\n"
+                    " public:\n"
+                    "  void widget_run() { release_slot(nullptr); }\n"
+                    "};\n"
+                    "class Panel : public Outer {\n"
+                    " public:\n"
+                    "  void panel_run() { release_slot(nullptr); }\n"
+                    "};\n");
+    for (int i = 0; i < 56; i++) {
+        char rel[64];
+        char body[96];
+        snprintf(rel, sizeof(rel), "src/pad/p%02d.cpp", i);
+        snprintf(body, sizeof(body), "int pad_%02d() { return %d; }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+
+    char seq_db[512];
+    char par_db[512];
+    snprintf(seq_db, sizeof(seq_db), "%s/seq.db", db_tmp);
+    snprintf(par_db, sizeof(par_db), "%s/par.db", db_tmp);
+    int seq_rc = bare_call_run_route(tmp, seq_db, false);
+    int par_rc = bare_call_run_route(tmp, par_db, true);
+
+    static const struct {
+        const char *caller;
+        const char *target;
+        int edges;
+    } shapes[] = {
+        {"TEST_F_DBTest_PutWorks", "PutValue", 1}, /* fixture member */
+        {"start", "load_settings", 1},             /* namespace cfg, class cfg elsewhere */
+        {"run_derived", "refresh_owner", 1},       /* base through `using` */
+        {"run_derived2", "refresh_owner", 1},      /* base through typedef */
+        {"run_derived3", "refresh_owner", 1},      /* base through a macro */
+        {"run_derived4", "refresh_owner", 1},      /* `using` in another file */
+        {"launch_kernel", "release_slot", 0},      /* CUDA, unrelated class */
+        {"open_reader", "close_reader", 1},        /* out of line, other file */
+        {"inner_run", "outer_helper", 1},          /* nested class */
+        {"lam_run", "lam_target", 1},              /* lambda in a method */
+        {"mixin_run", "refresh_owner", 1},         /* template parameter, not class Base */
+        {"widget_run", "release_slot", 1},         /* base no project type carries */
+        {"panel_run", "release_slot", 1},          /* any base keeps */
+    };
+    int got_seq[sizeof(shapes) / sizeof(shapes[0])];
+    int got_par[sizeof(shapes) / sizeof(shapes[0])];
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        got_seq[i] = bare_call_edges(tmp, seq_db, shapes[i].caller, shapes[i].target);
+        got_par[i] = bare_call_edges(tmp, par_db, shapes[i].caller, shapes[i].target);
+        if (getenv("CBM_TEST_TRACE_BARE_CALLS")) {
+            printf("  [shape] %s -> %s: seq %d par %d (want %d)\n", shapes[i].caller,
+                   shapes[i].target, got_seq[i], got_par[i], shapes[i].edges);
+        }
+    }
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+
+    ASSERT_EQ(seq_rc, 0);
+    ASSERT_EQ(par_rc, 0);
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        ASSERT_EQ(got_seq[i], shapes[i].edges);
+        ASSERT_EQ(got_par[i], shapes[i].edges);
+    }
+    PASS();
+}
+
+/* One repository of `files` (path, text pairs) plus 56 pad files, indexed on
+ * one route; the CALLS edges from nodes named `caller` to nodes named
+ * `target`, or -1. */
+static int bare_call_case_edges(const char *const (*files)[2], int file_count, bool parallel,
+                                const char *caller, const char *target) {
+    char tmp[256];
+    char db_tmp[256];
+    char db[512];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_bare_gap_XXXXXX", cbm_tmpdir());
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_bare_gap_db_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    if (!cbm_mkdtemp(db_tmp)) {
+        th_rmtree(tmp);
+        return -1;
+    }
+    for (int i = 0; i < file_count; i++) {
+        write_temp_file(tmp, files[i][0], files[i][1]);
+    }
+    for (int i = 0; i < 56; i++) {
+        char rel[64];
+        char body[96];
+        snprintf(rel, sizeof(rel), "pad/p%02d.cc", i);
+        snprintf(body, sizeof(body), "int pad_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    snprintf(db, sizeof(db), "%s/index.db", db_tmp);
+    int got =
+        bare_call_run_route(tmp, db, parallel) == 0 ? bare_call_edges(tmp, db, caller, target) : -1;
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+    return got;
+}
+
+/* Shapes the first known-chain rule dropped although the call is right
+ * (#3475 review, real repositories reduced): a variadic specialization's QN
+ * (`IteratorImpl<IndexSequence<I...>>`, A), a nested class defined outside its
+ * parent (`Outer::State`, B2), calls an export-macro class charges to its
+ * Class and File nodes (C3), and a second copy of a method from a file in a
+ * macro namespace (E). All keep their edges on both routes. */
+TEST(pipeline_cpp_bare_call_unclean_facts_keep_issue3475) {
+    static const char *const a[][2] = {
+        {"gen.h", "template <class... T> struct IndexSequence {};\n"
+                  "template <class... Ts> class Gen {\n"
+                  "  template <class S> class IteratorImpl;\n"
+                  "  template <int... I> class IteratorImpl<IndexSequence<I...>> {\n"
+                  "   public:\n"
+                  "    void Advance() { ComputeCurrentValue(); }\n"
+                  "    void ComputeCurrentValue() {}\n"
+                  "  };\n"
+                  "};\n"}};
+    static const char *const b2[][2] = {
+        {"outer.h",
+         "namespace lib {\nclass Compaction;\nclass Outer {\n public:\n"
+         "  void Run(Compaction* c);\n\n private:\n  struct State;\n};\n}  // namespace lib\n"},
+        {"outer.cc",
+         "#include \"outer.h\"\n\nnamespace lib {\n\nstruct Outer::State {\n"
+         "  explicit State(Compaction* c) : c_(c) {}\n  int size() const { return 0; }\n"
+         "  Compaction* c_;\n};\n\nvoid Outer::Run(Compaction* c) {\n"
+         "  State* s = new State(c);\n  delete s;\n}\n\n}  // namespace lib\n"}};
+    static const char *const c3[][2] = {
+        {"include/lib/export.h",
+         "#ifndef LIB_EXPORT_H_\n#define LIB_EXPORT_H_\n#if !defined(LIB_EXPORT)\n"
+         "#if defined(LIB_SHARED_LIBRARY)\n#define LIB_EXPORT "
+         "__attribute__((visibility(\"default\")))\n"
+         "#else\n#define LIB_EXPORT\n#endif\n#endif\n#endif\n"},
+        {"include/lib/status.h",
+         "#include \"lib/export.h\"\n\nnamespace lib {\n\nclass LIB_EXPORT Status {\n public:\n"
+         "  static int seed() { return 1; }\n  int v_ = seed();\n"
+         "  bool ok() const { return (state_ == nullptr); }\n"
+         "  bool IsNotFound() const { return code() == kNotFound; }\n\n private:\n"
+         "  enum Code { kOk = 0, kNotFound = 1 };\n"
+         "  Code code() const { return (state_ == nullptr) ? kOk : static_cast<Code>(state_[4]); "
+         "}\n"
+         "  const char* state_;\n};\n\n}  // namespace lib\n"}};
+    static const char *const e[][2] = {
+        {"specs.h",
+         "#define LIB_CONSTEXPR constexpr\n"
+         "#define BEGIN_NS namespace lib { inline namespace v1 {\n#define END_NS } }\n\n"
+         "BEGIN_NS\nclass specs {\n public:\n"
+         "  LIB_CONSTEXPR void set_size(int n) { size_ = n; }\n"
+         "  LIB_CONSTEXPR void set_fill(char c) {\n    size_ = c;\n    set_size(1);\n  }\n"
+         "  template <typename Char>\n  LIB_CONSTEXPR void set_fill(const Char* s) {\n"
+         "    set_size(2);\n  }\n\n private:\n  int size_ = 0;\n};\nEND_NS\n"}};
+    static const struct {
+        const char *const (*files)[2];
+        int count;
+        const char *caller;
+        const char *target;
+        int edges;
+    } cases[] = {
+        {a, 1, "Advance", "ComputeCurrentValue", 1},
+        {b2, 2, "Run", "State", 1},
+        {c3, 2, "Status", "seed", 1},
+        {c3, 2, "status.h", "code", 1},
+        /* one edge: since #3514 the raw parse's Function copy of set_fill is
+         * superseded by the rescued Method, which keeps its call */
+        {e, 1, "set_fill", "set_size", 1},
+    };
+    int got[sizeof(cases) / sizeof(cases[0])][2];
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int route = 0; route < 2; route++) {
+            got[i][route] = bare_call_case_edges(cases[i].files, cases[i].count, route == 1,
+                                                 cases[i].caller, cases[i].target);
+            if (getenv("CBM_TEST_TRACE_BARE_CALLS")) {
+                printf("  [gap] %s -> %s %s: %d (want %d)\n", cases[i].caller, cases[i].target,
+                       route ? "par" : "seq", got[i][route], cases[i].edges);
+            }
+        }
+    }
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        ASSERT_EQ(got[i][0], cases[i].edges);
+        ASSERT_EQ(got[i][1], cases[i].edges);
+    }
+    PASS();
+}
+
+
+typedef struct {
+    int run_rc;
+    bool store_opened;
     bool plain_calls_launchd;
     bool alias_calls_launchd;
     bool any_self_edge;
@@ -54749,6 +55332,9 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_objectscript_export_range_join_keeps_one_trailing_marker);
 #endif
     RUN_TEST(pipeline_env_access_configures_sequential_parallel_parity);
+    RUN_TEST(pipeline_cpp_bare_call_unrelated_method_seq_par_parity_issue3475);
+    RUN_TEST(pipeline_cpp_bare_call_shapes_seq_par_issue3475);
+    RUN_TEST(pipeline_cpp_bare_call_unclean_facts_keep_issue3475);
     RUN_TEST(pipeline_rust_shadowed_module_call_seq_par_parity_issue3484);
     RUN_TEST(pipeline_self_target_overload_no_namesake_edge_seq_par);
     RUN_TEST(pipeline_rust_self_target_delegation_and_recursion_seq_par);
