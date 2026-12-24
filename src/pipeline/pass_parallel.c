@@ -2767,32 +2767,41 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
     return stripped && service[0] && method[0];
 }
 
-/* Put the proto package in front of `service` when the client type the call
- * resolved to (the segment before the method in `method_qn`) declares it. */
-static void grpc_qualify_service(const cbm_gbuf_t *main_gbuf, const char *method_qn, char *service,
+/* Replace `service` by its full proto name when the client type the call
+ * resolved to (the segment before the method in `method_qn`) declares it. False
+ * when the package is not known; a name without one is a service without one. */
+static bool grpc_qualify_service(const cbm_gbuf_t *main_gbuf, const char *method_qn, char *service,
                                  size_t srv_sz) {
     const char *dot = method_qn ? strrchr(method_qn, '.') : NULL;
     char client_qn[CBM_SZ_1K];
     if (!dot || (size_t)(dot - method_qn) >= sizeof(client_qn)) {
-        return;
+        return false;
     }
     snprintf(client_qn, sizeof(client_qn), "%.*s", (int)(dot - method_qn), method_qn);
     char full[CBM_SZ_256];
     if (!cbm_pipeline_grpc_service(cbm_gbuf_find_by_qn(main_gbuf, client_qn), full, sizeof(full))) {
-        return;
+        return false;
     }
     const char *last = strrchr(full, '.');
-    if (strcmp(last ? last + SKIP_ONE : full, service) == 0) {
-        snprintf(service, srv_sz, "%s", full);
+    if (strcmp(last ? last + SKIP_ONE : full, service) != 0) {
+        return false;
     }
+    snprintf(service, srv_sz, "%s", full);
+    return true;
 }
 
-/* The GRPC_CALLS edge to the Route of `service`/`method`. */
+/* The GRPC_CALLS edge to the Route of `service`/`method`. `full`: `service` is
+ * the full proto name (grpc_qualify_service); otherwise the package is not known
+ * and the Route has the short key. */
 static void emit_grpc_route_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
                                  const CBMCall *call, const char *service, const char *method,
-                                 double confidence) {
+                                 bool full, double confidence) {
     char route_qn[CBM_ROUTE_QN_SIZE];
-    snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", service, method);
+    if (full) {
+        cbm_pipeline_grpc_route_qn(route_qn, sizeof(route_qn), service, method);
+    } else {
+        snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", service, method);
+    }
 
     char route_name[CBM_SZ_512];
     snprintf(route_name, sizeof(route_name), "%s/%s", service, method);
@@ -2826,8 +2835,8 @@ static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
         return;
     }
 
-    grpc_qualify_service(main_gbuf, res->qualified_name, service, sizeof(service));
-    emit_grpc_route_edge(gbuf, source, call, service, method, res->confidence);
+    bool full = grpc_qualify_service(main_gbuf, res->qualified_name, service, sizeof(service));
+    emit_grpc_route_edge(gbuf, source, call, service, method, full, res->confidence);
 }
 
 /* Emit GRAPHQL_CALLS edge. The Route is keyed by the operation NAME only
@@ -4251,7 +4260,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             grpc_client[0]) {
             grpc_client[strlen(grpc_client) - (sizeof("Client") - SKIP_ONE)] = '\0';
             emit_grpc_route_edge(ws->local_edge_buf, source_node, call, grpc_client,
-                                 cbm_pipeline_call_callee_leaf(call->callee_name),
+                                 cbm_pipeline_call_callee_leaf(call->callee_name), false,
                                  PP_GO_GRPC_TYPE_CONF);
             ws->calls_resolved++;
             continue;

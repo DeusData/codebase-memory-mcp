@@ -986,6 +986,14 @@ bool cbm_pipeline_grpc_service(const cbm_gbuf_node_t *node, char *out, size_t ou
            out[0];
 }
 
+/* The Route key of a service known by its full proto name; one without a package
+ * gets a leading dot, which sets it apart from the short key. */
+void cbm_pipeline_grpc_route_qn(char *out, size_t out_size, const char *full_name,
+                                const char *method) {
+    snprintf(out, out_size, CBM_GRPC_ROUTE_PREFIX "%s%s/%s", strchr(full_name, '.') ? "" : ".",
+             full_name, method);
+}
+
 /* The files one post-resolve run covers (cbm_pipeline_post_resolve_routes). A
  * NULL scope is every file in the buffer, as the full build runs it. */
 typedef struct {
@@ -1063,20 +1071,18 @@ static int create_grpc_routes(cbm_gbuf_t *gb, const route_scope_t *scope) {
             continue;
         }
         char full[CBM_SZ_256];
-        bool packaged = cbm_pipeline_grpc_service(svc, full, sizeof(full));
-        const char *service = packaged ? full : svc->name;
+        /* The property is absent when the .proto has no package. */
+        const char *service = cbm_pipeline_grpc_service(svc, full, sizeof(full)) ? full : svc->name;
         char route_qn[CBM_ROUTE_QN_SIZE];
-        snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", service, fn->name);
+        cbm_pipeline_grpc_route_qn(route_qn, sizeof(route_qn), service, fn->name);
 
         char props[CBM_SZ_512];
         snprintf(props, sizeof(props), "{\"source\":\"proto\",\"service\":\"%s\"}", service);
         /* The key of a call that does not know the package. */
-        char handles[CBM_SZ_1K] = "{\"via\":\"proto_rpc\"}";
-        if (packaged) {
-            snprintf(handles, sizeof(handles),
-                     "{\"via\":\"proto_rpc\",\"short\":\"" CBM_GRPC_ROUTE_PREFIX "%s/%s\"}",
-                     svc->name, fn->name);
-        }
+        char handles[CBM_SZ_1K];
+        snprintf(handles, sizeof(handles),
+                 "{\"via\":\"proto_rpc\",\"short\":\"" CBM_GRPC_ROUTE_PREFIX "%s/%s\"}", svc->name,
+                 fn->name);
 
         int64_t route_id = cbm_gbuf_upsert_node(gb, "Route", fn->name, route_qn, fn->file_path,
                                                 fn->start_line, fn->end_line, props);
@@ -1115,7 +1121,7 @@ void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb) {
     cbm_free(CBM_MEM_CLASS_OTHER, drop);
 }
 
-/* One rpc whose Route has a full key, and the short-key Route of its name. */
+/* One rpc, the Route of its full key, and the short-key Route of its name. */
 typedef struct {
     int64_t rpc;
     int64_t full_route;
@@ -1145,13 +1151,7 @@ void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb) {
             continue;
         }
         const cbm_gbuf_node_t *route = cbm_gbuf_find_by_qn(gb, key);
-        const cbm_gbuf_edge_t **own = NULL;
-        int own_count = 0;
         if (route) {
-            (void)cbm_gbuf_find_edges_by_target_type(gb, route->id, "HANDLES", &own, &own_count);
-        }
-        /* Handled already: a service without a package, a second candidate. */
-        if (route && own_count == 0) {
             links[n++] = (grpc_short_link_t){.rpc = handles[i]->source_id,
                                              .full_route = handles[i]->target_id,
                                              .short_route = route->id};

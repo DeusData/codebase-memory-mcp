@@ -356,8 +356,7 @@ int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project) 
 
 int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project) {
     /* The SQL twin of cbm_pipeline_link_grpc_short_routes. `one` holds the
-     * short names exactly one full Route has; a short Route that is handled
-     * already is a service without a package, a second candidate. */
+     * short names exactly one full Route has. */
     return delta_exec_project(
         store, project,
         "WITH rpc AS MATERIALIZED (SELECT source_id, target_id,"
@@ -369,9 +368,7 @@ int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project) {
         " INSERT OR IGNORE INTO edges (project, source_id, target_id, type, properties)"
         " SELECT ?1, rpc.source_id, r.id, 'HANDLES', '{\"via\":\"" CBM_GRPC_VIA_NAME "\"}'"
         " FROM one JOIN rpc ON rpc.short = one.short"
-        " JOIN nodes r ON r.project = ?1 AND r.qualified_name = one.short"
-        " WHERE NOT EXISTS (SELECT 1 FROM edges h WHERE h.target_id = r.id"
-        " AND h.type = 'HANDLES')");
+        " JOIN nodes r ON r.project = ?1 AND r.qualified_name = one.short");
 }
 
 int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const char *label,
