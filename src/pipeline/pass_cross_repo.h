@@ -9,7 +9,7 @@
 
 #include <stdatomic.h>
 
-/* A store the ["*"] enumeration skipped instead of linking. */
+/* A project left out: by the ["*"] enumeration, or by the Go import check. */
 typedef struct {
     char *project;      /* heap-owned */
     const char *reason; /* static, e.g. "pre_768_schema" (reindex required) */
@@ -42,6 +42,8 @@ typedef struct {
     int skipped_count;
     cbm_cross_repo_ambiguous_t *ambiguous_packages; /* free with ..._result_free */
     int ambiguous_count;
+    cbm_cross_repo_skip_t *unchecked_projects; /* their Go modules are unknown; same free */
+    int unchecked_count;
     bool imports_unavailable; /* the project list could not be read: no import was checked */
 } cbm_cross_repo_result_t;
 

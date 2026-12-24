@@ -33,18 +33,26 @@ bool cbm_go_modules_add_declared(cbm_go_modules_t *mods, const char *path, const
 /* Add a module path a go.mod requires. False when memory ran out. */
 bool cbm_go_modules_add_required(cbm_go_modules_t *mods, const char *path);
 
+/* A go.work and the modules it uses. */
+typedef struct {
+    char *dir;                 /* absolute directory of the go.work */
+    cbm_go_modules_t used;     /* the modules it uses */
+    bool unread_use;           /* it uses a directory without a readable go.mod */
+    cbm_go_modules_t replaced; /* modules it or a go.mod of its modules replaces */
+} cbm_go_workspace_t;
+
 /* What the importing project's own files say about the modules it uses. */
 typedef struct {
-    cbm_go_modules_t used;     /* the modules of the go.work in force */
-    bool unread_use;           /* that go.work uses a directory without a readable go.mod */
-    cbm_go_modules_t replaced; /* modules a go.mod or that go.work replaces */
+    cbm_go_workspace_t *workspaces; /* each go.work in force for a module of the project */
+    int workspace_count;
+    cbm_go_modules_t replaced; /* modules a go.mod of the project replaces */
     cbm_go_modules_t required; /* modules a go.mod requires; filled by the caller */
 } cbm_go_importer_t;
 
-/* Read the go.work in force at `root` (the nearest one at or above it, as
- * GOWORK=auto finds it) and the replace directives of its modules and of the
- * modules `project` declares. False when memory ran out. */
-bool cbm_go_importer_load(const char *root, const char *project, const cbm_go_modules_t *declared,
+/* Read, for every module `project` declares, the replace directives of its
+ * go.mod and the go.work in force there (the nearest one at or above the
+ * module, as GOWORK=auto finds it). False when memory ran out. */
+bool cbm_go_importer_load(const char *project, const cbm_go_modules_t *declared,
                           cbm_go_importer_t *out);
 
 void cbm_go_importer_free(cbm_go_importer_t *importer);
@@ -61,8 +69,13 @@ bool cbm_go_import_in_module(const char *import, const char *module);
 const cbm_go_module_t *cbm_go_modules_owner(const cbm_go_modules_t *mods, const char *project,
                                             const char *rel_path);
 
-/* Whether the go.work of `importer` uses the declared module `mod`. */
-bool cbm_go_workspace_has(const cbm_go_importer_t *importer, const cbm_go_module_t *mod);
+/* The go.work in force for module `from` of the importing project, or NULL
+ * when there is none or it does not use that module. */
+const cbm_go_workspace_t *cbm_go_workspace_of(const cbm_go_importer_t *importer,
+                                              const cbm_go_module_t *from);
+
+/* Whether `workspace` (NULL: none) uses the declared module `mod`. */
+bool cbm_go_workspace_has(const cbm_go_workspace_t *workspace, const cbm_go_module_t *mod);
 
 typedef enum {
     CBM_GO_IMPORT_NONE = 0,  /* no other indexed project declares the module */
