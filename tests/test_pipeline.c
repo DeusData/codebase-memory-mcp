@@ -23411,6 +23411,139 @@ TEST(pipeline_rust_wrapper_field_shapes_parallel) {
     return rust_nested_shapes_case(52);
 }
 
+/* Residual field-receiver shapes from #2605: a workspace with two same-named
+ * `Session` structs and a caller module that does not import `Session` itself.
+ * `Entry.session` is a direct `Session`, typed through model.rs's import.
+ * `via_param` is the typed control. `via_match` binds `entry` in a match arm
+ * over `HashMap::get_mut`, the shape from tvDownloadOHLC's store_ffi.rs: the
+ * call must still reach alpha's Session.push_daily with typed dispatch, never
+ * beta's same-named Session, by suffix_match, or not at all. */
+static void write_rust_session_workspace(const char *tmp) {
+    static const char session_src[] = "pub struct Session;\nimpl Session {\n"
+                                      "    pub fn push_daily(&mut self) {}\n}\n";
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\", "
+                    "\"crates/consumer\"]\n");
+    write_temp_file(tmp, "crates/alpha/Cargo.toml",
+                    "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/alpha/src/lib.rs", "pub mod session;\n");
+    write_temp_file(tmp, "crates/alpha/src/session.rs", session_src);
+    write_temp_file(tmp, "crates/beta/Cargo.toml",
+                    "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/beta/src/lib.rs", "pub mod market;\n");
+    write_temp_file(tmp, "crates/beta/src/market.rs", session_src);
+    write_temp_file(tmp, "crates/consumer/Cargo.toml",
+                    "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nalpha = { path = \"../alpha\" }\n"
+                    "beta = { path = \"../beta\" }\n");
+    write_temp_file(tmp, "crates/consumer/src/lib.rs",
+                    "pub mod host;\npub mod model;\npub mod store;\n");
+    write_temp_file(tmp, "crates/consumer/src/model.rs",
+                    "use std::collections::HashMap;\n"
+                    "use alpha::session::Session;\n\n"
+                    "pub struct Entry {\n    pub(super) session: Session,\n}\n\n"
+                    "pub struct Table {\n    pub(super) map: HashMap<i64, Entry>,\n}\n");
+    write_temp_file(tmp, "crates/consumer/src/store.rs",
+                    "use crate::model::{Entry, Table};\n\n"
+                    "pub fn via_param(entry: &mut Entry) {\n"
+                    "    entry.session.push_daily();\n}\n\n"
+                    "pub fn via_match(t: &mut Table) {\n"
+                    "    let entry = match t.map.get_mut(&1) {\n"
+                    "        Some(e) => e,\n"
+                    "        None => return,\n"
+                    "    };\n"
+                    "    entry.session.push_daily();\n}\n");
+    write_temp_file(tmp, "crates/consumer/src/host.rs",
+                    "use alpha::session::Session;\n\n"
+                    "pub struct Host {\n    pub(super) session: Session,\n}\n\n"
+                    "impl Host {\n"
+                    "    pub fn session(&self) -> &Session { &self.session }\n"
+                    "    pub fn via_self(&mut self) { self.session.push_daily(); }\n"
+                    "}\n");
+}
+
+static int rust_hashmap_match_field_receiver_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_match_field_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_rust_session_workspace(tmp);
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_match_field.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char alpha_push[] = ".crates.alpha.src.session.Session.push_daily";
+    static const char beta_push[] = ".crates.beta.src.market.Session.push_daily";
+    int control = rust_nested_edge_count(s, project, "via_param", "push_daily", alpha_push, true);
+    int matched = rust_nested_edge_count(s, project, "via_match", "push_daily", alpha_push, true);
+    int decoy = rust_nested_edge_count(s, project, "via_match", "push_daily", beta_push, true);
+    if (control != 1 || matched != 1 || decoy != 0) {
+        printf("  rust hashmap match field (pad %d): control=%d matched=%d decoy=%d\n", pad_files,
+               control, matched, decoy);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(control, 1);
+    ASSERT_EQ(matched, 1);
+    ASSERT_EQ(decoy, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_hashmap_match_field_receiver) {
+    return rust_hashmap_match_field_receiver_case(0);
+}
+
+TEST(pipeline_rust_hashmap_match_field_receiver_parallel) {
+    return rust_hashmap_match_field_receiver_case(52);
+}
+
+/* A field and a getter of the same name in one Rust struct (#2605):
+ * Host.session is a Field typed alpha::session::Session, and Host::session()
+ * is a Method. The field node must survive beside the method (tvDownloadOHLC's
+ * SessionHost), and self.session.push_daily() must reach alpha's Session with
+ * typed dispatch instead of the suffix_match name guess. */
+static int rust_field_namesake_getter_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_namesake_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_rust_session_workspace(tmp);
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_namesake.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char host_file[] = "crates/consumer/src/host.rs";
+    static const char alpha_push[] = ".crates.alpha.src.session.Session.push_daily";
+    static const char beta_push[] = ".crates.beta.src.market.Session.push_daily";
+    int fields = fixture_node_count(s, project, host_file, "session", "Field");
+    int methods = fixture_node_count(s, project, host_file, "session", "Method");
+    int typed = rust_nested_edge_count(s, project, "via_self", "push_daily", alpha_push, true);
+    int decoy = rust_nested_edge_count(s, project, "via_self", "push_daily", beta_push, true);
+    if (fields != 1 || methods != 1 || typed != 1 || decoy != 0) {
+        printf("  rust field namesake getter (pad %d): fields=%d methods=%d typed=%d decoy=%d\n",
+               pad_files, fields, methods, typed, decoy);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(fields, 1);
+    ASSERT_EQ(methods, 1);
+    ASSERT_EQ(typed, 1);
+    ASSERT_EQ(decoy, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_field_namesake_getter_keeps_receiver) {
+    return rust_field_namesake_getter_case(0);
+}
+
+TEST(pipeline_rust_field_namesake_getter_keeps_receiver_parallel) {
+    return rust_field_namesake_getter_case(52);
+}
+
 /* A field typed `Arc<Cursor>`: an edit of the declaring file's import (from
  * a::Cursor to b::Cursor) re-extracts only that file. The caller in run.rs is
  * unchanged and must bind as a fresh full index of the edited tree binds it:
@@ -55771,6 +55904,10 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_wrapped_field_incremental_matches_full);
     RUN_TEST(pipeline_rust_field_receiver_shapes);
     RUN_TEST(pipeline_rust_field_receiver_shapes_parallel);
+    RUN_TEST(pipeline_rust_hashmap_match_field_receiver);
+    RUN_TEST(pipeline_rust_hashmap_match_field_receiver_parallel);
+    RUN_TEST(pipeline_rust_field_namesake_getter_keeps_receiver);
+    RUN_TEST(pipeline_rust_field_namesake_getter_keeps_receiver_parallel);
     RUN_TEST(pipeline_rust_generic_call_infers_option_payload);
     RUN_TEST(pipeline_rust_generic_call_infers_option_payload_parallel);
     RUN_TEST(pipeline_rust_generic_call_incremental_matches_full);
