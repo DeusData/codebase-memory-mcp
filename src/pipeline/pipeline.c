@@ -2541,6 +2541,9 @@ static void predump_complexity(cbm_pipeline_ctx_t *ctx) {
 static void predump_ensemble(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_pass_ensemble_routing(ctx);
 }
+static void predump_route_tests(cbm_pipeline_ctx_t *ctx) {
+    (void)cbm_pipeline_tests_over_routes(ctx->gbuf);
+}
 static void predump_importance(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_pass_importance(ctx);
 }
@@ -2820,6 +2823,7 @@ static void run_predump_passes(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx) {
         {predump_doclinks, "doclinks", PREDUMP_EVERY_MODE},
         {predump_route, "route_match", PREDUMP_EVERY_MODE},
         {predump_ensemble, "ensemble_routing", PREDUMP_EVERY_MODE},
+        {predump_route_tests, "route_tests", PREDUMP_EVERY_MODE},
         {predump_sim, "similarity", PREDUMP_SKIP_FAST},
         {predump_sem, "semantic_edges", PREDUMP_FAST_DOC_CANDIDATES},
         {predump_complexity, "complexity", PREDUMP_EVERY_MODE},

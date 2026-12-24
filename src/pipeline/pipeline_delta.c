@@ -730,7 +730,8 @@ typedef struct {
 
 static void delta_write_flow(const cbm_gbuf_edge_t *edge, void *userdata) {
     delta_flow_write_t *w = (delta_flow_write_t *)userdata;
-    if (w->failed || !edge->type || strcmp(edge->type, "DATA_FLOWS") != 0) {
+    if (w->failed || !edge->type ||
+        (strcmp(edge->type, "DATA_FLOWS") != 0 && strcmp(edge->type, "TESTS") != 0)) {
         return;
     }
     sqlite3_reset(w->stmt);
@@ -739,6 +740,7 @@ static void delta_write_flow(const cbm_gbuf_edge_t *edge, void *userdata) {
     sqlite3_bind_int64(w->stmt, DELTA_BIND_3, edge->target_id);
     sqlite3_bind_text(w->stmt, DELTA_BIND_4, edge->properties_json ? edge->properties_json : "{}",
                       CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_text(w->stmt, DELTA_BIND_5, edge->type, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
     if (sqlite3_step(w->stmt) != SQLITE_DONE) {
         w->failed = true;
         return;
@@ -746,7 +748,7 @@ static void delta_write_flow(const cbm_gbuf_edge_t *edge, void *userdata) {
     w->written++;
 }
 
-/* The scratch buffer's flows into the store, in one transaction. */
+/* The scratch buffer's flows and TESTS into the store, in one transaction. */
 static int delta_flows_write(cbm_store_t *store, const char *project, const cbm_gbuf_t *gb) {
     sqlite3 *db = cbm_store_get_db(store);
     if (cbm_store_begin(store) != CBM_STORE_OK) {
@@ -755,7 +757,7 @@ static int delta_flows_write(cbm_store_t *store, const char *project, const cbm_
     delta_flow_write_t w = {.project = project};
     if (sqlite3_prepare_v2(db,
                            "INSERT OR IGNORE INTO edges (project, source_id, target_id, type,"
-                           " properties) VALUES (?1, ?2, ?3, 'DATA_FLOWS', ?4)",
+                           " properties) VALUES (?1, ?2, ?3, ?5, ?4)",
                            CBM_NOT_FOUND, &w.stmt, NULL) != SQLITE_OK) {
         cbm_store_rollback(store);
         return CBM_NOT_FOUND;
@@ -769,10 +771,31 @@ static int delta_flows_write(cbm_store_t *store, const char *project, const cbm_
     return cbm_store_commit(store) == CBM_STORE_OK ? w.written : CBM_NOT_FOUND;
 }
 
+/* Drop the TESTS made over HTTP whose Route no production code handles any
+ * more: the test itself was not re-parsed, so the purge kept them. */
+static bool delta_drop_unhandled_route_tests(sqlite3 *db, const char *project) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "DELETE FROM edges WHERE project = ?1 AND type = 'TESTS'"
+                           " AND properties = ?2 AND NOT EXISTS (SELECT 1 FROM edges h"
+                           " JOIN nodes n ON n.id = h.source_id WHERE h.target_id ="
+                           " edges.target_id AND h.type = 'HANDLES' AND n.label <> 'Variable'"
+                           " AND instr(n.properties, '\"is_test\":true') = 0)",
+                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, DELTA_BIND_1, project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, DELTA_BIND_2, CBM_TESTS_OVER_HTTP_PROPS, CBM_NOT_FOUND,
+                      DELTA_SQLITE_TRANSIENT);
+    bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
 int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *repo_path,
                          const cbm_file_info_t *files, int file_count) {
     sqlite3 *db = cbm_store_get_db(store);
-    if (!db || !project) {
+    if (!db || !project || !delta_drop_unhandled_route_tests(db, project)) {
         return CBM_NOT_FOUND;
     }
     if (!files || file_count <= 0) {
@@ -798,6 +821,7 @@ int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *re
     if (cbm_pipeline_route_data_flows_scoped(gb, files, file_count) < 0) {
         goto done;
     }
+    (void)cbm_pipeline_tests_over_routes(gb);
     rc = delta_flows_write(store, project, gb);
     {
         char routes_buf[CBM_SZ_32];

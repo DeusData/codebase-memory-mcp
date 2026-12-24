@@ -354,6 +354,54 @@ static int create_tests_edges(cbm_pipeline_ctx_t *ctx) {
     return count;
 }
 
+/* Whether `target` has an incoming edge of `type`: from the node `source_id`,
+ * or, when that is 0, from production code. A Variable is not code: the
+ * default of `config.get(KEY, DEFAULT_LOG)` is read as a handler. */
+static bool has_incoming_edge(const cbm_gbuf_t *gb, int64_t target, const char *type,
+                              int64_t source_id) {
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_edges_by_target_type(gb, target, type, &edges, &count) != 0) {
+        return false;
+    }
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *src = cbm_gbuf_find_by_id(gb, edges[i]->source_id);
+        if (source_id ? edges[i]->source_id == source_id
+                      : src && src->label && strcmp(src->label, "Variable") != 0 &&
+                            !cbm_node_is_test(src)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* A test that requests a route the project serves tests that route. The
+ * handler must be production code: an app a test builds for itself is not what
+ * it tests. An address with a host is somebody else's. */
+int cbm_pipeline_tests_over_routes(cbm_gbuf_t *gb) {
+    const cbm_gbuf_edge_t **calls = NULL;
+    int call_count = 0;
+    if (!gb || cbm_gbuf_find_edges_by_type(gb, "HTTP_CALLS", &calls, &call_count) != 0) {
+        return 0;
+    }
+    int made = 0;
+    for (int i = 0; i < call_count; i++) {
+        const cbm_gbuf_node_t *src = cbm_gbuf_find_by_id(gb, calls[i]->source_id);
+        const cbm_gbuf_node_t *route = cbm_gbuf_find_by_id(gb, calls[i]->target_id);
+        if (!src || !route || !route->label || strcmp(route->label, "Route") != 0 ||
+            !route->qualified_name || strstr(route->qualified_name, "://") ||
+            !cbm_is_test_func_name(src->name) ||
+            !(cbm_node_is_test(src) || cbm_is_test_path(src->file_path)) ||
+            !has_incoming_edge(gb, route->id, "HANDLES", 0) ||
+            has_incoming_edge(gb, route->id, "TESTS", src->id)) {
+            continue;
+        }
+        cbm_gbuf_insert_edge(gb, src->id, route->id, "TESTS", CBM_TESTS_OVER_HTTP_PROPS);
+        made++;
+    }
+    return made;
+}
+
 /* Create TESTS_FILE edges from test File nodes to production File nodes. */
 static int create_tests_file_edges(cbm_pipeline_ctx_t *ctx) {
     int count = 0;
