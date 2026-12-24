@@ -1893,15 +1893,12 @@ static size_t rust_crate_prefix_len(const char *module_qn) {
     return dot ? (size_t)(dot - module_qn) : strlen(module_qn);
 }
 
-/* A free function whose short name is unique inside the caller's crate.
- * Handles bare names reached through a glob import (`use crate::support::*`)
- * whose module path cannot be resolved to a definition node. */
-static const CBMRegisteredFunc *rust_unique_crate_func(RustLSPContext *ctx, const char *name) {
-    if (!ctx || !ctx->registry || !name || !name[0] || !ctx->module_qn) {
-        return NULL;
-    }
-    size_t prefix_len = rust_crate_prefix_len(ctx->module_qn);
-    if (!prefix_len) {
+/* The one free function named `name` under the first `prefix_len` bytes of the
+ * caller's module QN: its crate, or its project. NULL when there is none or
+ * more than one. */
+static const CBMRegisteredFunc *rust_unique_func(RustLSPContext *ctx, const char *name,
+                                                 size_t prefix_len) {
+    if (!ctx || !ctx->registry || !name || !name[0] || !ctx->module_qn || !prefix_len) {
         return NULL;
     }
     const CBMRegisteredFunc *unique = NULL;
@@ -1924,6 +1921,13 @@ static const CBMRegisteredFunc *rust_unique_crate_func(RustLSPContext *ctx, cons
         }
     }
     return matches == 1 ? unique : NULL;
+}
+
+/* A free function whose short name is unique inside the caller's crate.
+ * Handles bare names reached through a glob import (`use crate::support::*`)
+ * whose module path cannot be resolved to a definition node. */
+static const CBMRegisteredFunc *rust_unique_crate_func(RustLSPContext *ctx, const char *name) {
+    return rust_unique_func(ctx, name, rust_crate_prefix_len(ctx->module_qn));
 }
 
 /* The function a bare call `name()` that resolved to the unregistered `qn`
@@ -5424,6 +5428,11 @@ static void rust_resolve_call_expression_inner(RustLSPContext *ctx, TSNode node)
             cbm_cargo_qn_root_is_external((const CBMCargoManifest *)ctx->cargo_manifest, qn);
         if (!assoc_call && !external_root && tail && *tail && ctx->module_qn) {
             const CBMRegisteredFunc *unique = rust_unique_crate_func(ctx, tail);
+            if (!unique) {
+                /* Another crate of the project, whose items a glob import or a
+                 * module path brings in (`use tokio::time; time::sleep()`). */
+                unique = rust_unique_func(ctx, tail, strcspn(ctx->module_qn, "."));
+            }
             if (unique) {
                 rust_emit_resolved_call(ctx, unique->qualified_name, "lsp_short_name_unique",
                                         CBM_RUST_CONF_PROMOTED);

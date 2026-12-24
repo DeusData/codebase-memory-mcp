@@ -24952,6 +24952,64 @@ TEST(pipeline_rust_wrapped_field_incremental_matches_full) {
     PASS();
 }
 
+/* A bare call finds the one function of its name in its own crate first, and,
+ * when the crate has none, the one of the project: `flag()` of another crate
+ * through a glob import, never the same-named method. */
+static int rust_bare_call_other_crate_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_other_crate_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\"]\n");
+    write_temp_file(tmp, "crates/alpha/Cargo.toml",
+                    "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/alpha/src/lib.rs", "pub mod args;\npub mod prelude;\n");
+    write_temp_file(tmp, "crates/alpha/src/args.rs",
+                    "pub struct Args;\nimpl Args {\n    pub fn flag(&self) {}\n}\n");
+    write_temp_file(tmp, "crates/alpha/src/prelude.rs",
+                    "pub fn flag() {}\n\npub fn both() {}\n");
+    write_temp_file(tmp, "crates/beta/Cargo.toml",
+                    "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nalpha = { path = \"../alpha\" }\n");
+    write_temp_file(tmp, "crates/beta/src/lib.rs", "pub mod own;\npub mod support;\npub mod task;\n");
+    write_temp_file(tmp, "crates/beta/src/support.rs", "pub fn both() {}\n");
+    write_temp_file(tmp, "crates/beta/src/task.rs",
+                    "use alpha::prelude::*;\n\npub fn other_crate() {\n    flag();\n}\n");
+    write_temp_file(tmp, "crates/beta/src/own.rs",
+                    "use crate::support::*;\n\npub fn own_crate() {\n    both();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_other_crate.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int other = rust_nested_edge_count(s, project, "other_crate", "flag",
+                                       ".crates.alpha.src.prelude.flag", true);
+    int method = rust_nested_edge_count(s, project, "other_crate", "flag",
+                                        ".crates.alpha.src.args.Args.flag", false);
+    int own = rust_nested_edge_count(s, project, "own_crate", "both",
+                                     ".crates.beta.src.support.both", true);
+    if (other != 1 || method != 0 || own != 1) {
+        printf("  rust bare call other crate (pad %d): other=%d method=%d own=%d\n", pad_files,
+               other, method, own);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(other, 1);
+    ASSERT_EQ(method, 0);
+    ASSERT_EQ(own, 1);
+    PASS();
+}
+
+TEST(pipeline_rust_bare_call_other_crate) {
+    return rust_bare_call_other_crate_case(0);
+}
+
+TEST(pipeline_rust_bare_call_other_crate_parallel) {
+    return rust_bare_call_other_crate_case(52);
+}
+
 /* A plain signature (`fn locked() -> MutexGuard<'static, State>`, no type
  * parameters) is read through its file's imports. An edit of the caller alone
  * is repaired on the partial route, which reads the unchanged file's
@@ -58093,6 +58151,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_wrapper_field_shapes);
     RUN_TEST(pipeline_rust_wrapper_field_shapes_parallel);
     RUN_TEST(pipeline_rust_wrapped_field_incremental_matches_full);
+    RUN_TEST(pipeline_rust_bare_call_other_crate);
+    RUN_TEST(pipeline_rust_bare_call_other_crate_parallel);
     RUN_TEST(pipeline_rust_signature_import_incremental_matches_full);
     RUN_TEST(pipeline_rust_field_receiver_shapes);
     RUN_TEST(pipeline_rust_field_receiver_shapes_parallel);
