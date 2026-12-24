@@ -2766,9 +2766,29 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
     return stripped && service[0] && method[0];
 }
 
+/* Put the proto package in front of `service` when the client type the call
+ * resolved to (the segment before the method in `method_qn`) declares it. */
+static void grpc_qualify_service(const cbm_gbuf_t *main_gbuf, const char *method_qn, char *service,
+                                 size_t srv_sz) {
+    const char *dot = method_qn ? strrchr(method_qn, '.') : NULL;
+    char client_qn[CBM_SZ_1K];
+    if (!dot || (size_t)(dot - method_qn) >= sizeof(client_qn)) {
+        return;
+    }
+    snprintf(client_qn, sizeof(client_qn), "%.*s", (int)(dot - method_qn), method_qn);
+    char full[CBM_SZ_256];
+    if (!cbm_pipeline_grpc_service(cbm_gbuf_find_by_qn(main_gbuf, client_qn), full, sizeof(full))) {
+        return;
+    }
+    const char *last = strrchr(full, '.');
+    if (strcmp(last ? last + SKIP_ONE : full, service) == 0) {
+        snprintf(service, srv_sz, "%s", full);
+    }
+}
+
 /* Emit GRPC_CALLS edge via gRPC Route node. */
 static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, const CBMCall *call,
-                           const cbm_resolution_t *res) {
+                           const cbm_resolution_t *res, const cbm_gbuf_t *main_gbuf) {
     char service[CBM_SZ_256];
     char method[CBM_SZ_256];
     /* Try callee_name first (e.g., "pb.NewCartServiceClient.GetCart") */
@@ -2785,10 +2805,12 @@ static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
         }
     }
 
-    char route_qn[CBM_SZ_512];
-    snprintf(route_qn, sizeof(route_qn), "__grpc__%s/%s", service, method);
+    grpc_qualify_service(main_gbuf, res->qualified_name, service, sizeof(service));
 
-    char route_name[CBM_SZ_256];
+    char route_qn[CBM_ROUTE_QN_SIZE];
+    snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", service, method);
+
+    char route_name[CBM_SZ_512];
     snprintf(route_name, sizeof(route_name), "%s/%s", service, method);
 
     int64_t route_id = cbm_gbuf_upsert_node(gbuf, "Route", route_name, route_qn, "", 0, 0,
@@ -2941,7 +2963,7 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
         emit_http_async_service_edge(gbuf, source, call, res, svc, arg);
         http_edge_emitted = svc == CBM_SVC_HTTP;
     } else if (svc == CBM_SVC_GRPC) {
-        emit_grpc_edge(gbuf, source, call, res);
+        emit_grpc_edge(gbuf, source, call, res, main_gbuf);
     } else if (svc == CBM_SVC_GRAPHQL) {
         emit_graphql_edge(gbuf, source, call, res);
     } else if (svc == CBM_SVC_TRPC) {

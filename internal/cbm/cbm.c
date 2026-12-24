@@ -4078,6 +4078,61 @@ int cbm_test_enclosing_sweep_mismatches(const CBMFileResult *result) {
 }
 #endif
 
+/* The full proto name of the service a generated Go client interface calls: the
+ * one its file spells in a "/<package>.<Service>/<Method>" string (a
+ * *_FullMethodName constant, or the argument of Invoke in older output). NULL
+ * when the file names none, or two that differ. */
+static const char *go_grpc_client_service(CBMArena *a, const char *source, size_t source_len,
+                                          const char *client) {
+    static const char suffix[] = "Client";
+    size_t len = strlen(client);
+    if (len < sizeof(suffix) || strcmp(client + len - (sizeof(suffix) - 1), suffix) != 0) {
+        return NULL;
+    }
+    size_t name_len = len - (sizeof(suffix) - 1);
+    const char *end = source + source_len;
+    const char *found = NULL;
+    size_t found_len = 0;
+    for (const char *p = source; (p = memchr(p, '"', (size_t)(end - p))) != NULL;) {
+        p++;
+        if (p == end || *p != '/') {
+            continue;
+        }
+        const char *full = ++p;
+        while (p < end && (isalnum((unsigned char)*p) || *p == '_' || *p == '.')) {
+            p++;
+        }
+        size_t full_len = (size_t)(p - full);
+        if (p == end || *p != '/' || full_len < name_len ||
+            memcmp(p - name_len, client, name_len) != 0 ||
+            (full_len > name_len && p[-(ptrdiff_t)name_len - 1] != '.')) {
+            continue;
+        }
+        if (found && (found_len != full_len || memcmp(found, full, full_len) != 0)) {
+            return NULL;
+        }
+        found = full;
+        found_len = full_len;
+    }
+    return found ? cbm_arena_strndup(a, found, found_len) : NULL;
+}
+
+static void cbm_go_grpc_clients(CBMFileResult *result, const char *source, int source_len,
+                                CBMLanguage language) {
+    for (int i = 0; language == CBM_LANG_GO && i < result->defs.count; i++) {
+        CBMDefinition *def = &result->defs.items[i];
+        if (!def->label || !def->name || strcmp(def->label, "Interface") != 0) {
+            continue;
+        }
+        const char *service =
+            go_grpc_client_service(&result->arena, source, (size_t)source_len, def->name);
+        if (service) {
+            def->extra_props = cbm_props_with_pair(&result->arena, def->extra_props,
+                                                   CBM_PROP_GRPC_SERVICE, service);
+        }
+    }
+}
+
 /* Extension visibility uses the file's direct imports, including imports
  * written after a type declaration. The joined text is shared by its types. */
 static void cbm_swift_type_imports(CBMFileResult *result, CBMLanguage language) {
@@ -4590,6 +4645,7 @@ static CBMFileResult *extract_file_ex_body(
     }
     cbm_scope_end(scope);
     cbm_swift_type_imports(result, language);
+    cbm_go_grpc_clients(result, source, source_len, language);
     if (cbm_lang_needs_cpp_branch_views(language)) {
         extract_cpp_branch_views(&ctx, ts_lang, timeout_micros);
     }

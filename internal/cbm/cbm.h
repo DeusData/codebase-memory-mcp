@@ -451,6 +451,12 @@ typedef struct CBMDefTypeFacts {
 #define CBM_PROP_TYPED_ONLY "typed_only"
 #define CBM_TYPED_ONLY_TRUE "true"
 
+/* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
+ * on a .proto service that has a package and on the client interface generated
+ * Go code declares for one. It keys the service's Routes, so two services that
+ * share a name in different packages stay apart. */
+#define CBM_PROP_GRPC_SERVICE "grpc_service"
+
 /* extra_props key of a C++/CUDA GoogleTest body (TEST_F, TEST_P, TYPED_TEST,
  * TYPED_TEST_P): its fixture class, the macro's first argument. The body is
  * a member of a class derived from the fixture, so a bare call in it can
