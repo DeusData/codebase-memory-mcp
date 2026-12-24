@@ -2155,7 +2155,8 @@ static void handle_project_health(cbm_http_conn_t *c, const cbm_http_req_t *req,
 
 /* ── Handle GET /api/layout ───────────────────────────────────── */
 
-/* Find distinct target_project values from CROSS_* edges in a store.
+/* Find distinct target_project values from CROSS_* edges in a store; an edge
+ * with several far ends names them all in `targets`.
  * Writes up to max_out project names (heap-allocated). Returns count. */
 static int find_cross_repo_targets(cbm_store_t *store, const char *project, char **out,
                                    int max_out) {
@@ -2166,9 +2167,11 @@ static int find_cross_repo_targets(cbm_store_t *store, const char *project, char
     sqlite3_stmt *s = NULL;
     if (sqlite3_prepare_v2(
             db,
-            "SELECT DISTINCT json_extract(properties, '$.target_project') FROM edges "
-            "WHERE project = ?1 AND type LIKE 'CROSS_%' "
-            "AND json_extract(properties, '$.target_project') IS NOT NULL",
+            "SELECT json_extract(properties, '$.target_project') AS target FROM edges "
+            "WHERE project = ?1 AND type LIKE 'CROSS_%' AND target IS NOT NULL "
+            "UNION SELECT json_extract(t.value, '$.target_project') "
+            "FROM edges e, json_each(e.properties, '$.targets') t "
+            "WHERE e.project = ?1 AND e.type LIKE 'CROSS_%'",
             -1, &s, NULL) != SQLITE_OK) {
         return 0;
     }
@@ -2513,7 +2516,10 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
                                    "FROM edges e JOIN nodes n "
                                    "  ON n.id = e.target_id AND n.project = e.project "
                                    "WHERE e.project = ?1 AND e.type LIKE 'CROSS_%' "
-                                   "  AND json_extract(e.properties, '$.target_project') = ?2 "
+                                   "  AND (json_extract(e.properties, '$.target_project') = ?2 "
+                                   "    OR EXISTS (SELECT 1 FROM json_each(e.properties, "
+                                   "      '$.targets') t WHERE json_extract(t.value, "
+                                   "      '$.target_project') = ?2)) "
                                    "  AND n.qualified_name IS NOT NULL",
                                    -1, &eq, NULL) == SQLITE_OK) {
                 sqlite3_bind_text(eq, 1, project, -1, SQLITE_STATIC);
