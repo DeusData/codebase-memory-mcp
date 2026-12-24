@@ -1753,11 +1753,16 @@ static bool cross_repo_write_grpc_importer(const char *dir) {
                          "type Handler struct {\n"
                          "\tcartClient cartpb.CartServiceClient\n"
                          "\tconn       *grpc.ClientConn\n"
+                         "\tlink       *billing.ClientConn\n"
+                         "\turl        string\n"
                          "\tbills      *billing.CartServiceClient\n"
                          "\tcloud      *gophercloud.ServiceClient\n"
                          "}\n\n"
                          "func (h *Handler) Field(ctx context.Context) {\n"
                          "\th.cartClient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func (h *Handler) HeldConn(ctx context.Context) {\n"
+                         "\tcartpb.NewCartServiceClient(h.conn).GetCart(ctx, \"u1\")\n"
                          "}\n") == 0 &&
            th_write_file(TH_PATH(dir, "web/calls.go"),
                          "package web\n\n"
@@ -1812,6 +1817,36 @@ static bool cross_repo_write_grpc_importer(const char *dir) {
                          "func NotStorage(ctx context.Context, conn *grpc.ClientConn) {\n"
                          "\tclient := storage.NewCartClient(conn)\n"
                          "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotNamed(ctx context.Context, b storage.CartServiceBucket) {\n"
+                         "\tb.GetCart(ctx, \"u1\")\n"
+                         "}\n") == 0 &&
+           /* The connection is a field, and this file does not import grpc. */
+           th_write_file(TH_PATH(dir, "web/held.go"),
+                         "package web\n\n"
+                         "import (\n\t\"context\"\n\n"
+                         "\t\"example.com/billing/billing\"\n"
+                         "\t\"example.com/cart/gen/cartpb\"\n)\n\n"
+                         "func (h *Handler) HeldConnOtherFile(ctx context.Context) {\n"
+                         "\tclient := cartpb.NewCartServiceClient(h.conn)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func (h *Handler) NotHeldURL(ctx context.Context) {\n"
+                         "\tbilling.NewCartServiceClient(h.url).GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func (h *Handler) NotHeldConn(ctx context.Context) {\n"
+                         "\tbilling.NewCartServiceClient(h.link).GetCart(ctx, \"u1\")\n"
+                         "}\n") == 0 &&
+           /* A result of this file, with grpc under another name. */
+           th_write_file(TH_PATH(dir, "web/dial.go"),
+                         "package web\n\n"
+                         "import (\n\t\"context\"\n\n"
+                         "\t\"example.com/cart/gen/cartpb\"\n"
+                         "\trpc \"google.golang.org/grpc\"\n)\n\n"
+                         "func dial() (*rpc.ClientConn, error) {\n\treturn nil, nil\n}\n\n"
+                         "func DialedByHelper(ctx context.Context) {\n"
+                         "\tconn, _ := dial()\n"
+                         "\tcartpb.NewCartServiceClient(conn).GetCart(ctx, \"u1\")\n"
                          "}\n") == 0;
 }
 
@@ -1819,8 +1854,9 @@ static bool cross_repo_write_grpc_importer(const char *dir) {
  * of the field, parameter or variable names the service; a client that is not
  * proven to be a generated one gets no gRPC edge. */
 TEST(cross_repo_grpc_client_of_another_module_issue953) {
-    static const char *const linked[] = {"Field",      "OtherFileField", "Param",
-                                         "VerbMethod", "Local",          "Dialed"};
+    static const char *const linked[] = {
+        "Field",    "OtherFileField",    "Param",         "VerbMethod", "Local", "Dialed",
+        "HeldConn", "HeldConnOtherFile", "DialedByHelper"};
     enum { LINKED = sizeof(linked) / sizeof(linked[0]) };
     cross_repo_fixture_t fixture;
     if (!cross_repo_fixture_begin(&fixture)) {

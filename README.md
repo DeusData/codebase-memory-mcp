@@ -370,6 +370,7 @@ For resolvable inputs, a trace can follow **Service → workload → image → D
 ### Cross-service linking
 - **HTTP** route ↔ call-site matching with confidence scoring
 - **gRPC, GraphQL, tRPC** service detection with protobuf Route extraction
+- **gRPC clients generated in another Go module** are recognized by their type name, `<X>ServiceClient`. A client of another module that has such a name but does not use gRPC gets a `GRPC_CALLS` edge too, unless the code holds it through a pointer
 - **grpc-gateway**: an rpc's `google.api.http` binding becomes the HTTP Route it handles, so HTTP clients of the gateway match it
 - **Channel detection** (`EMITS` / `LISTENS_ON`) for Socket.IO, EventEmitter, and generic pub-sub patterns across 8 languages with constant resolution
 

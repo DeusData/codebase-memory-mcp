@@ -29,7 +29,6 @@ static void resolve_calls_in_node(GoLSPContext *ctx, TSNode node) {
 static void emit_resolved_call(GoLSPContext *ctx, const char *callee_qn, const char *strategy,
                                float confidence, TSNode site);
 static const char *go_exact_callable_target(GoLSPContext *ctx, TSNode node);
-static const char *go_requalify_via_imports(GoLSPContext *ctx, const char *type_qn);
 static const CBMType *go_lookup_field(GoLSPContext *ctx, const char *type_qn,
                                       const char *field_name, int depth);
 static void extract_type_params_from_ast(CBMArena *arena, CBMTypeRegistry *reg, TSNode root,
@@ -514,6 +513,31 @@ static const CBMRegisteredFunc *go_lookup_func_callable(const CBMTypeRegistry *r
 
 #define GO_GRPC_PATH "google.golang.org/grpc"
 
+/* Whether a type is grpc-go's connection. The type of a field or a result whose
+ * package is outside the project is spelled "<declaring package>.<alias>.<type>".
+ * This file's imports tell what the alias is; the cross-file run has only those
+ * of project packages, and there the package's own name, "grpc", must do. */
+static bool go_is_grpc_conn(GoLSPContext *ctx, const CBMType *type) {
+    if (type->kind == CBM_TYPE_POINTER) {
+        type = cbm_type_deref(type);
+    }
+    const char *qn = type->kind == CBM_TYPE_NAMED ? type->data.named.qualified_name : NULL;
+    const char *name = qn ? strrchr(qn, '.') : NULL;
+    if (!name || (strcmp(name, ".ClientConn") != 0 && strcmp(name, ".ClientConnInterface") != 0)) {
+        return false;
+    }
+    const char *package = cbm_arena_strndup(ctx->arena, qn, (size_t)(name - qn));
+    if (strcmp(package, GO_GRPC_PATH) == 0) {
+        return true;
+    }
+    const char *alias = strrchr(package, '.');
+    if (!alias || cbm_registry_lookup_type(ctx->registry, qn)) {
+        return false; /* a registered type is the project's own */
+    }
+    const char *path = resolve_import(ctx, alias + 1);
+    return path ? strcmp(path, GO_GRPC_PATH) == 0 : strcmp(alias, ".grpc") == 0;
+}
+
 /* The type a call into a gRPC package outside the project returns, by the names
  * grpc-go and protoc-gen-go-grpc give their functions: grpc.NewClient, Dial and
  * DialContext open a connection, and New<X>ServiceClient(connection) makes the
@@ -530,10 +554,16 @@ static const CBMType *go_grpc_call_type(GoLSPContext *ctx, TSNode func_node, TSN
         strcmp(ts_node_type(operand), "identifier") != 0) {
         return NULL;
     }
-    const char *path = resolve_unshadowed_import(ctx, lsp_node_text(ctx, operand));
+    const char *alias = lsp_node_text(ctx, operand);
     const char *func = lsp_node_text(ctx, field);
-    if (!path || !func) {
+    if (!alias || !func || cbm_scope_contains(ctx->current_scope, alias)) {
         return NULL;
+    }
+    const char *path = resolve_import(ctx, alias);
+    if (!path) {
+        /* The cross-file run, which alone knows a field declared in another
+         * file, has no imports from outside the project. */
+        path = cbm_arena_sprintf(ctx->arena, "%s.%s", ctx->package_qn, alias);
     }
     if (strcmp(path, GO_GRPC_PATH) == 0 &&
         (strcmp(func, "NewClient") == 0 || strcmp(func, "Dial") == 0 ||
@@ -550,20 +580,7 @@ static const CBMType *go_grpc_call_type(GoLSPContext *ctx, TSNode func_node, TSN
         ts_node_named_child_count(args_node) != 1) {
         return NULL;
     }
-    const CBMType *conn = go_eval_expr_type(ctx, ts_node_named_child(args_node, 0));
-    if (conn->kind == CBM_TYPE_POINTER) {
-        conn = cbm_type_deref(conn);
-    }
-    if (conn->kind != CBM_TYPE_NAMED) {
-        return NULL;
-    }
-    /* A field or a result type is spelled "<this package>.<alias>.ClientConn". */
-    const char *conn_qn = conn->data.named.qualified_name;
-    if (strncmp(conn_qn, GO_GRPC_PATH, sizeof(GO_GRPC_PATH) - 1) != 0) {
-        conn_qn = go_requalify_via_imports(ctx, conn_qn);
-    }
-    if (!conn_qn || (strcmp(conn_qn, GO_GRPC_PATH ".ClientConn") != 0 &&
-                     strcmp(conn_qn, GO_GRPC_PATH ".ClientConnInterface") != 0)) {
+    if (!go_is_grpc_conn(ctx, go_eval_expr_type(ctx, ts_node_named_child(args_node, 0)))) {
         return NULL;
     }
     return cbm_type_named(ctx->arena, cbm_arena_sprintf(ctx->arena, "%s.%s", path, func + 3));
