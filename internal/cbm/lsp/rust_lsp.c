@@ -4404,13 +4404,14 @@ void rust_process_statement(RustLSPContext *ctx, TSNode node) {
         }
         if (!let_type)
             let_type = cbm_type_unknown();
-        if (!ts_node_is_null(pat))
-            rust_bind_pattern(ctx, pat, let_type);
+        /* The new binding starts after the whole statement, so what the value
+         * names (`let f = f;`) is looked up before the pattern binds. */
+        char *binding_name = NULL;
+        const char *callable_qn = NULL;
         if (!ts_node_is_null(pat) && strcmp(ts_node_type(pat), "identifier") == 0 &&
             !ts_node_is_null(val)) {
-            char *binding_name = rust_node_text(ctx, pat);
+            binding_name = rust_node_text(ctx, pat);
             const char *value_kind = ts_node_type(val);
-            const char *callable_qn = NULL;
             if (strcmp(value_kind, "identifier") == 0) {
                 char *value_name = rust_node_text(ctx, val);
                 const CBMVarBinding *local = rust_local_binding(ctx, value_name);
@@ -4438,9 +4439,11 @@ void rust_process_statement(RustLSPContext *ctx, TSNode node) {
                               : rust_is_refused_qn(resolved) ? resolved
                                                              : NULL;
             }
-            if (binding_name && callable_qn) {
-                cbm_scope_bind_callable(ctx->current_scope, binding_name, let_type, callable_qn);
-            }
+        }
+        if (!ts_node_is_null(pat))
+            rust_bind_pattern(ctx, pat, let_type);
+        if (binding_name && callable_qn) {
+            cbm_scope_bind_callable(ctx->current_scope, binding_name, let_type, callable_qn);
         }
         return;
     }
@@ -5331,6 +5334,98 @@ static void rust_resolve_call_expression(RustLSPContext *ctx, TSNode node) {
     ctx->emit_site_end_byte = saved_end;
 }
 
+/* for_expression: bind the loop variable from the iter's element type. */
+static void rust_bind_for_pattern(RustLSPContext *ctx, TSNode node) {
+    TSNode pat = ts_node_child_by_field_name(node, "pattern", 7);
+    TSNode val = ts_node_child_by_field_name(node, "value", 5);
+    if (!ts_node_is_null(pat) && !ts_node_is_null(val)) {
+        const CBMType *vt = rust_eval_expr_type(ctx, val);
+        const CBMType *base = vt;
+        while (base && base->kind == CBM_TYPE_REFERENCE)
+            base = base->data.reference.elem;
+        const CBMType *elem = cbm_type_unknown();
+        if (base && base->kind == CBM_TYPE_SLICE) {
+            elem = base->data.slice.elem;
+        } else if (base && base->kind == CBM_TYPE_TEMPLATE) {
+            const char *nm = base->data.template_type.template_name;
+            if ((strstr(nm, "Vec") || strstr(nm, "VecDeque") || strstr(nm, "Iterator") ||
+                 strstr(nm, "Range")) &&
+                base->data.template_type.arg_count > 0) {
+                elem = base->data.template_type.template_args[0];
+            }
+            if ((strstr(nm, "HashMap") || strstr(nm, "BTreeMap")) &&
+                base->data.template_type.arg_count > 1) {
+                /* Iter over (K, V) tuples. */
+                const CBMType *pair[2] = {base->data.template_type.template_args[0],
+                                          base->data.template_type.template_args[1]};
+                elem = cbm_type_tuple(ctx->arena, pair, 2);
+            }
+        }
+        rust_bind_pattern(ctx, pat, elem);
+    }
+}
+
+static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node);
+
+static const TSNode RUST_NO_NODE = {{0, 0, 0, 0}, NULL, NULL};
+
+/* The children of `node` but `skip_a` and `skip_b`, in order. */
+static void rust_resolve_children_except(RustLSPContext *ctx, TSNode node, TSNode skip_a,
+                                         TSNode skip_b) {
+    uint32_t nc = ts_node_child_count(node);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_child(node, i);
+        if (!ts_node_is_null(c) && !ts_node_eq(c, skip_a) && !ts_node_eq(c, skip_b)) {
+            rust_resolve_calls_in_node(ctx, c);
+        }
+    }
+}
+
+/* `let pat = value else { .. };` binds after the whole statement: the value
+ * and the `else` block are walked first, so a name they call is not the new
+ * local (#3497). */
+static void rust_resolve_let(RustLSPContext *ctx, TSNode node) {
+    TSNode val = ts_node_child_by_field_name(node, "value", 5);
+    TSNode alt = ts_node_child_by_field_name(node, "alternative", 11);
+    if (!ts_node_is_null(val)) {
+        rust_resolve_calls_in_node(ctx, val);
+    }
+    if (!ts_node_is_null(alt)) {
+        rust_resolve_calls_in_node(ctx, alt);
+    }
+    rust_process_statement(ctx, node);
+    rust_resolve_children_except(ctx, node, val, alt);
+}
+
+/* The condition of an `if` or a `while`: a `let` in it binds after its own
+ * value, for the rest of the condition and the body. */
+static void rust_resolve_condition(RustLSPContext *ctx, TSNode cond) {
+    const char *ck = ts_node_type(cond);
+    if (strcmp(ck, "let_condition") == 0) {
+        TSNode pat = ts_node_child_by_field_name(cond, "pattern", 7);
+        TSNode val = ts_node_child_by_field_name(cond, "value", 5);
+        if (!ts_node_is_null(val)) {
+            rust_resolve_calls_in_node(ctx, val);
+            if (!ts_node_is_null(pat)) {
+                rust_bind_pattern(ctx, pat, rust_eval_expr_type(ctx, val));
+            }
+        }
+        rust_resolve_children_except(ctx, cond, val, RUST_NO_NODE);
+        return;
+    }
+    if (strcmp(ck, "let_chain") == 0) {
+        uint32_t nc = ts_node_child_count(cond);
+        for (uint32_t i = 0; i < nc; i++) {
+            TSNode c = ts_node_child(cond, i);
+            if (!ts_node_is_null(c)) {
+                rust_resolve_condition(ctx, c);
+            }
+        }
+        return;
+    }
+    rust_resolve_calls_in_node(ctx, cond);
+}
+
 /* Walk every node in a function body, recording calls and refining scope
  * for control-flow constructs that bind variables. */
 #define CBM_RUST_EVAL_STEP_CAP 200000 /* per-file budget */
@@ -5343,6 +5438,11 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
         return;
     ctx->eval_step_count++;
     const char *kind = ts_node_type(node);
+
+    if (strcmp(kind, "let_declaration") == 0) {
+        rust_resolve_let(ctx, node);
+        return;
+    }
 
     /* Bind variables introduced by this statement. */
     rust_process_statement(ctx, node);
@@ -5567,74 +5667,22 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
             rust_bind_pattern(ctx, pat, vt);
         }
     }
-    if (strcmp(kind, "if_expression") == 0 || strcmp(kind, "while_expression") == 0) {
-        /* Look for a let_condition (or let_chain) anywhere in the
-         * condition slot. */
-        TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
-        if (!ts_node_is_null(cond)) {
-            uint32_t nc2 = ts_node_named_child_count(cond);
-            /* Walk one level down for let_condition / let_chain. */
-            const char *ck = ts_node_type(cond);
-            TSNode targets[8];
-            int tcount = 0;
-            if (strcmp(ck, "let_condition") == 0) {
-                targets[tcount++] = cond;
-            } else if (strcmp(ck, "let_chain") == 0) {
-                for (uint32_t i = 0; i < nc2 && tcount < 8; i++) {
-                    TSNode c2 = ts_node_named_child(cond, i);
-                    if (strcmp(ts_node_type(c2), "let_condition") == 0) {
-                        targets[tcount++] = c2;
-                    }
-                }
-            }
-            for (int t = 0; t < tcount; t++) {
-                TSNode lc = targets[t];
-                TSNode pat = ts_node_child_by_field_name(lc, "pattern", 7);
-                TSNode val = ts_node_child_by_field_name(lc, "value", 5);
-                if (!ts_node_is_null(pat) && !ts_node_is_null(val)) {
-                    const CBMType *vt = rust_eval_expr_type(ctx, val);
-                    rust_bind_pattern(ctx, pat, vt);
-                }
-            }
-        }
-    }
-
-    /* for_expression: bind the loop variable from the iter's element type. */
-    if (strcmp(kind, "for_expression") == 0) {
-        TSNode pat = ts_node_child_by_field_name(node, "pattern", 7);
-        TSNode val = ts_node_child_by_field_name(node, "value", 5);
-        if (!ts_node_is_null(pat) && !ts_node_is_null(val)) {
-            const CBMType *vt = rust_eval_expr_type(ctx, val);
-            const CBMType *base = vt;
-            while (base && base->kind == CBM_TYPE_REFERENCE)
-                base = base->data.reference.elem;
-            const CBMType *elem = cbm_type_unknown();
-            if (base && base->kind == CBM_TYPE_SLICE) {
-                elem = base->data.slice.elem;
-            } else if (base && base->kind == CBM_TYPE_TEMPLATE) {
-                const char *nm = base->data.template_type.template_name;
-                if ((strstr(nm, "Vec") || strstr(nm, "VecDeque") || strstr(nm, "Iterator") ||
-                     strstr(nm, "Range")) &&
-                    base->data.template_type.arg_count > 0) {
-                    elem = base->data.template_type.template_args[0];
-                }
-                if ((strstr(nm, "HashMap") || strstr(nm, "BTreeMap")) &&
-                    base->data.template_type.arg_count > 1) {
-                    /* Iter over (K, V) tuples. */
-                    const CBMType *pair[2] = {base->data.template_type.template_args[0],
-                                              base->data.template_type.template_args[1]};
-                    elem = cbm_type_tuple(ctx->arena, pair, 2);
-                }
-            }
-            rust_bind_pattern(ctx, pat, elem);
-        }
-    }
-
     /* match_expression: per-arm scope handled when we descend. */
     if (strcmp(kind, "match_arm") == 0) {
-        /* The match value type is captured by the parent walker — best
-         * effort: peek at the arm's pattern and let rust_bind_pattern do the
-         * work using cbm_type_unknown() if we cannot derive it. */
+        /* The arm's pattern binds for its guard and its body, with the type of
+         * the matched value (match_expression > match_block > match_arm), as
+         * an `if let` binds with its value's: `s if s.parse()..` keeps `&str`. */
+        TSNode mp = ts_node_child_by_field_name(node, "pattern", 7);
+        if (!ts_node_is_null(mp) && strcmp(ts_node_type(mp), "match_pattern") == 0 &&
+            ts_node_named_child_count(mp) > 0) {
+            TSNode block = ts_node_parent(node);
+            TSNode match = ts_node_is_null(block) ? block : ts_node_parent(block);
+            TSNode value =
+                ts_node_is_null(match) ? match : ts_node_child_by_field_name(match, "value", 5);
+            const CBMType *vt =
+                ts_node_is_null(value) ? cbm_type_unknown() : rust_eval_expr_type(ctx, value);
+            rust_bind_pattern(ctx, ts_node_named_child(mp, 0), vt ? vt : cbm_type_unknown());
+        }
     }
 
     /* closure_expression: bind closure parameters.
@@ -5675,13 +5723,38 @@ static void rust_resolve_calls_in_node(RustLSPContext *ctx, TSNode node) {
         }
     }
 
-    /* Recurse. */
-    uint32_t nc = ts_node_child_count(node);
-    for (uint32_t i = 0; i < nc; i++) {
-        TSNode c = ts_node_child(node, i);
-        if (!ts_node_is_null(c)) {
-            rust_resolve_calls_in_node(ctx, c);
+    /* Recurse. A pattern binds after what it is matched against: the
+     * iterator of a `for`, the value of a `let` in a condition. The `else`
+     * branch of an `if` does not see what its condition binds. */
+    if (strcmp(kind, "if_expression") == 0 || strcmp(kind, "while_expression") == 0) {
+        TSNode cond = ts_node_child_by_field_name(node, "condition", 9);
+        TSNode alt = ts_node_child_by_field_name(node, "alternative", 11);
+        uint32_t nc = ts_node_child_count(node);
+        for (uint32_t i = 0; i < nc; i++) {
+            TSNode c = ts_node_child(node, i);
+            if (ts_node_is_null(c)) {
+                continue;
+            }
+            if (ts_node_eq(c, cond)) {
+                rust_resolve_condition(ctx, c);
+            } else if (ts_node_eq(c, alt)) {
+                CBMScope *bound = ctx->current_scope;
+                ctx->current_scope = saved;
+                rust_resolve_calls_in_node(ctx, c);
+                ctx->current_scope = bound;
+            } else {
+                rust_resolve_calls_in_node(ctx, c);
+            }
         }
+    } else if (strcmp(kind, "for_expression") == 0) {
+        TSNode val = ts_node_child_by_field_name(node, "value", 5);
+        if (!ts_node_is_null(val)) {
+            rust_resolve_calls_in_node(ctx, val);
+        }
+        rust_bind_for_pattern(ctx, node);
+        rust_resolve_children_except(ctx, node, val, RUST_NO_NODE);
+    } else {
+        rust_resolve_children_except(ctx, node, RUST_NO_NODE, RUST_NO_NODE);
     }
 
     ctx->block = saved_block;

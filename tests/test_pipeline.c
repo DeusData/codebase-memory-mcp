@@ -23229,6 +23229,106 @@ static char *rust_use_edges_text(const char *db_path) {
 /* An unchanged caller follows an edit of the exporting module, and an edited
  * caller finds the exports of unchanged modules: after every step the updated
  * index has the edges of a fresh one. */
+/* A pattern binds after what it is matched against: the value of a `let` and
+ * its `else` block, the value of a `let` in an `if` or `while` condition and
+ * the iterator of a `for` still call the re-exported function, and an `else`
+ * branch does not see what its condition binds. Where the binding is in scope
+ * (later in the block, the body, a match arm's guard and body, closure and
+ * function parameters) it hides the function. */
+TEST(pipeline_rust_pub_use_binding_starts_after_its_statement) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"binds\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod codec;\nmod zstd;\npub mod caller;\n"},
+        {"src/codec.rs", "mod gzip;\npub use gzip::{pack, size};\n"},
+        {gzip, "pub fn pack() -> u32 { 1 }\npub fn size() -> Option<u32> { Some(1) }\n"},
+        {"src/zstd.rs", "pub fn pack() -> u32 { 2 }\npub fn size() -> Option<u32> { Some(2) }\n"},
+        {"src/caller.rs",
+         "use crate::codec::{pack, size};\n"
+         "pub fn own_initializer() { let pack = pack(); }\n"
+         "pub fn own_block() { let pack = { pack() }; }\n"
+         "pub fn own_value() { let pack = pack; pack(); }\n"
+         "pub fn let_else_value() { let Some(size) = size() else { return; }; }\n"
+         "pub fn let_else_block() { let Some(size) = Some(1u32) else { size(); return; }; }\n"
+         "pub fn after_let() { let pack = 3u32; pack(); }\n"
+         "pub fn if_let_value() { if let Some(size) = size() {} }\n"
+         "pub fn if_let_else() { if let Some(size) = Some(1u32) {} else { size(); } }\n"
+         "pub fn if_let_body(f: Option<fn() -> Option<u32>>) { if let Some(size) = f { size(); } "
+         "}\n"
+         "pub fn while_let_value() { while let Some(size) = size() { break; } }\n"
+         "pub fn while_let_body(f: Option<fn() -> Option<u32>>) {\n"
+         "    while let Some(size) = f { size(); break; }\n"
+         "}\n"
+         "pub fn match_value() { match pack() { pack => {} } }\n"
+         "pub fn match_body(f: Option<fn() -> u32>) { match f { Some(pack) => { pack(); } None => "
+         "{} } }\n"
+         "pub fn match_guard(f: Option<fn() -> bool>) { match f { Some(pack) if pack() => {} _ => "
+         "{} } }\n"
+         "pub fn for_iter() { for size in size() {} }\n"
+         "pub fn for_body(v: Vec<fn() -> u32>) { for pack in v { pack(); } }\n"
+         "pub fn closure_param() { let c = |pack: fn() -> u32| pack(); c(crate::zstd::pack); }\n"
+         "pub fn fn_param(pack: fn() -> u32) { pack(); }\n"
+         "pub fn control() { pack(); size(); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "own_initializer", "pack", gzip, 1},
+                                            {"CALLS", "own_block", "pack", gzip, 1},
+                                            {"CALLS", "own_value", "pack", gzip, 1},
+                                            {"CALLS", "let_else_value", "size", gzip, 1},
+                                            {"CALLS", "let_else_block", "size", gzip, 1},
+                                            {"CALLS", "if_let_value", "size", gzip, 1},
+                                            {"CALLS", "if_let_else", "size", gzip, 1},
+                                            {"CALLS", "while_let_value", "size", gzip, 1},
+                                            {"CALLS", "match_value", "pack", gzip, 1},
+                                            {"CALLS", "for_iter", "size", gzip, 1},
+                                            {"CALLS", "control", "pack", gzip, 1},
+                                            {"CALLS", "control", "size", gzip, 1},
+                                            {"CALLS", "after_let", NULL, NULL, 0},
+                                            {"CALLS", "if_let_body", NULL, NULL, 0},
+                                            {"CALLS", "while_let_body", NULL, NULL, 0},
+                                            {"CALLS", "match_body", NULL, NULL, 0},
+                                            {"CALLS", "match_guard", NULL, NULL, 0},
+                                            {"CALLS", "for_body", NULL, NULL, 0},
+                                            {"CALLS", "closure_param", NULL, gzip, 0},
+                                            {"CALLS", "fn_param", NULL, NULL, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* A path through a type (`Client::new`, `Shape::unit`, `Make::make`) gets no
+ * answer from the `use` items: its last name is a member, which they do not
+ * hold. Here the type comes through an import the index refuses (another
+ * module's private one), and the per-file answer stands. */
+TEST(pipeline_rust_pub_use_type_paths_keep_the_file_answer) {
+    static const char model[] = "src/model.rs";
+    static const char decoy[] = "src/decoy.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"typed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "pub mod model;\npub mod codec;\nmod outside;\nmod decoy;\n"},
+        {model, "pub struct Client;\nimpl Client { pub fn new() -> Client { Client } }\n"
+                "pub enum Shape { Round(u32) }\n"
+                "impl Shape { pub fn unit() -> Shape { Shape::Round(1) } }\n"
+                "pub trait Make { fn make() -> Self; }\n"
+                "impl Make for Client { fn make() -> Client { Client } }\n"},
+        {"src/codec/mod.rs", "mod gzip;\nuse crate::model::{Client, Make, Shape};\n"
+                             "pub use gzip::pack as open_pack;\n"},
+        {"src/codec/gzip.rs", "pub fn pack() {}\n"},
+        {decoy,
+         "pub fn new() -> u32 { 0 }\npub fn unit() -> u32 { 0 }\npub fn make() -> u32 { 0 }\n"},
+        {"src/outside.rs", "use crate::codec::{Client, Make, Shape};\n"
+                           "pub fn type_path() { Client::new(); }\n"
+                           "pub fn enum_assoc() { Shape::unit(); }\n"
+                           "pub fn trait_path() -> Client { Make::make() }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "type_path", "new", model, 1},
+                                            {"CALLS", "enum_assoc", "unit", model, 1},
+                                            {"CALLS", "trait_path", "make", model, 1},
+                                            {"CALLS", "type_path", NULL, decoy, 0},
+                                            {"CALLS", "enum_assoc", NULL, decoy, 0},
+                                            {"CALLS", "trait_path", NULL, decoy, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
 TEST(pipeline_rust_pub_use_incremental_matches_full) {
     static const char codec[] = "src/codec.rs";
     static const char upload[] = "src/upload.rs";
@@ -23303,6 +23403,92 @@ TEST(pipeline_rust_pub_use_incremental_matches_full) {
         if (!ok || !inc || !full || strcmp(inc, full) != 0) {
             printf("  step '%s'\n  incremental:\n%s\n  full:\n%s\n", steps[i].name, inc ? inc : "-",
                    full ? full : "-");
+            bad++;
+        }
+        free(inc);
+        free(full);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+/* The follow-ups through updates: a body edit that adds a call in a `let` of
+ * the callee's name, one that adds a path through a type behind an import the
+ * index refuses, and an edit of that type's method body are repaired in place,
+ * and after every step the updated index has the edges of a fresh one. */
+TEST(pipeline_rust_pub_use_followups_incremental_matches_full) {
+    static const char caller[] = "src/caller.rs";
+    static const char model[] = "src/model.rs";
+    static const char head[] = "use crate::codec::pack;\nuse crate::view::Client;\n";
+    static const struct {
+        const char *name;
+        const char *path;
+        const char *text;
+        const char *source; /* the caller whose call is checked */
+        const char *target;
+        const char *file;
+    } steps[] = {
+        {"let of the callee's name", caller,
+         "use crate::codec::pack;\nuse crate::view::Client;\n"
+         "pub fn shadow() { let pack = pack(); }\npub fn typed() {}\n",
+         "shadow", "pack", "src/codec/gzip.rs"},
+        {"path through a type", caller,
+         "use crate::codec::pack;\nuse crate::view::Client;\n"
+         "pub fn shadow() { let pack = pack(); }\npub fn typed() { Client::new(); }\n",
+         "typed", "new", model},
+        {"method body", model,
+         "pub struct Client;\nimpl Client { pub fn new() -> Client { let _z = 3; Client } }\n",
+         "typed", "new", model},
+    };
+    char tmp[256] = "/tmp/cbm_rust_use_inc2_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"inc2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod model;\npub mod view;\nmod codec;\npub mod caller;\nmod decoy;\n");
+    write_temp_file(tmp, model,
+                    "pub struct Client;\nimpl Client { pub fn new() -> Client { Client } }\n");
+    write_temp_file(tmp, "src/view.rs", "use crate::model::Client;\npub fn unused() {}\n");
+    write_temp_file(tmp, "src/codec.rs", "mod gzip;\npub use gzip::pack;\n");
+    write_temp_file(tmp, "src/codec/gzip.rs", "pub fn pack() -> u32 { 1 }\n");
+    write_temp_file(tmp, "src/decoy.rs", "pub fn new() -> u32 { 0 }\npub fn pack() -> u32 { 0 }\n");
+    char first[256];
+    snprintf(first, sizeof(first), "%spub fn shadow() {}\npub fn typed() {}\n", head);
+    write_temp_file(tmp, caller, first);
+    char inc_db[320];
+    char full_db[320];
+    snprintf(inc_db, sizeof(inc_db), "%s/rust_use_inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/rust_use_full.db", tmp);
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_use_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        write_temp_file(tmp, steps[i].path, steps[i].text);
+        cbm_pipeline_incremental_test_reset_faults();
+        s = rust_fixture_run(tmp, 0, "rust_use_inc.db", &p);
+        ASSERT_NOT_NULL(s);
+        rust_use_edge_t call = {"CALLS", steps[i].source, steps[i].target, steps[i].file, 1};
+        cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+        bool ok = route == CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR &&
+                  rust_use_edge_count(s, cbm_pipeline_project_name(p), &call) == 1;
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+
+        cbm_unlink(full_db);
+        s = rust_fixture_run(tmp, 0, "rust_use_full.db", &p);
+        ASSERT_NOT_NULL(s);
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+        char *inc = rust_use_edges_text(inc_db);
+        char *full = rust_use_edges_text(full_db);
+        if (!ok || !inc || !full || strcmp(inc, full) != 0) {
+            printf("  step '%s' (route %d)\n  incremental:\n%s\n  full:\n%s\n", steps[i].name,
+                   (int)route, inc ? inc : "-", full ? full : "-");
             bad++;
         }
         free(inc);
@@ -56363,7 +56549,10 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_pub_use_block_scopes);
     RUN_TEST(pipeline_rust_pub_use_refused_local);
     RUN_TEST(pipeline_rust_cross_lsp_only_for_reexports);
+    RUN_TEST(pipeline_rust_pub_use_binding_starts_after_its_statement);
+    RUN_TEST(pipeline_rust_pub_use_type_paths_keep_the_file_answer);
     RUN_TEST(pipeline_rust_pub_use_incremental_matches_full);
+    RUN_TEST(pipeline_rust_pub_use_followups_incremental_matches_full);
     RUN_TEST(pipeline_rust_workspace_typed_field_calls);
     RUN_TEST(pipeline_rust_workspace_typed_field_calls_parallel);
     RUN_TEST(pipeline_rust_typed_field_incremental_matches_full);

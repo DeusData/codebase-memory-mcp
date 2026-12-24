@@ -2413,9 +2413,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      `pub use` item reaches the function that item re-exports, under its
  *      own name or another (rust_scope.h, pass_pkgmap.c, rust_lsp.c). A path
  *      that an import of another module closes (private, a cycle, another
- *      crate's item) takes no function by name instead. An index built before
- *      holds the old targets for its unchanged files, so it rebuilds once on
- *      upgrade.
+ *      crate's item) takes no function by name instead. A pattern binds after
+ *      what it is matched against (`let x = x();`, the value of an `if let`,
+ *      a `for` iterator; a match arm binds with the matched value's type), and
+ *      a path through a type (`Type::new`) is left to the per-file pass. An
+ *      index built before holds the old targets for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
 enum { CBM_SEMANTIC_INDEX_VERSION = 47 };
 

@@ -4595,6 +4595,24 @@ CBMRustUseAnswer cbm_rust_scope_import(const cbm_rust_scope_t *scope, const cbm_
     return CBM_RUST_USE_NONE;
 }
 
+/* Does path segment `seg` name a type by Rust's naming (`Self`, `Client`)?
+ * The Rust resolver reads a qualifier the same way (rust_path_qualifier_is_type). */
+static bool rs_names_type(const char *seg) {
+    return seg && (rs_is(seg, "Self") || (seg[0] >= 'A' && seg[0] <= 'Z'));
+}
+
+/* Is one of `owners`, what a path's last name is looked up in, a type? */
+static bool rs_owners_have_type(const rs_index_t *ix, const rs_set_t *owners) {
+    for (int i = 0; i < owners->n; i++) {
+        rs_ent_t o = owners->v[i];
+        if (o.kind == RS_E_IMPL ||
+            (o.kind == RS_E_ITEM && rs_item_is_type(ix->items[o.idx].kind))) {
+            return true;
+        }
+    }
+    return false;
+}
+
 bool cbm_rust_scope_has_reexports(const cbm_rust_scope_t *scope) {
     return scope && scope->index && ((const rs_index_t *)scope->index)->reexports;
 }
@@ -4620,6 +4638,16 @@ CBMRustUseAnswer cbm_rust_scope_path(const cbm_rust_scope_t *scope, const cbm_gb
     rs_ent_t no_self = {0};
     rs_found_t found;
     rs_resolve_path(&lk, rs_mod_at(ix, f, line), &p, RS_NS_VALUE, no_self, CBM_NOT_FOUND, &found);
+    /* A path through a type (`Type::new`, `Self::new`, `Enum::Variant`, an item of
+     * an alias or a trait) ends in a member, and the code index holds no members
+     * (rs_types is not built for it): no answer, so the per-file pass decides, as
+     * cbm_rust_scope_import leaves an imported type to it. The type is known by
+     * what the walk found, or by its name when the walk got no further than an
+     * import it refuses: module segments are snake_case, a type's are not. */
+    if (p.n > SKIP_ONE &&
+        (rs_names_type(segs[p.n - PAIR_LEN]) || rs_owners_have_type(ix, &found.owners))) {
+        return CBM_RUST_USE_NONE;
+    }
     rs_ent_t e = rs_only_strong(ix, &found.ns[rs_ns_index(RS_NS_VALUE)]);
     /* `self::name`: an import of the asking module itself, but not its bare name */
     e.reexport = e.reexport || (e.via_import && p.n > SKIP_ONE) ||
