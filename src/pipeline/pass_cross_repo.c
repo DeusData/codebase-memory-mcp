@@ -1622,7 +1622,8 @@ typedef struct {
 /* A module of the exporting project. */
 typedef struct {
     const cbm_go_module_t *module;
-    yyjson_mut_val *imports; /* the current file's imports of it, or NULL */
+    yyjson_mut_val *imports;            /* the current file's imports of it, or NULL */
+    const cbm_go_module_t *linked_from; /* the module last linked to its go.mod */
 } cr_go_export_t;
 
 /* One importing project against one exporting project. */
@@ -1708,7 +1709,7 @@ static bool cr_go_file_node(const cr_go_side_t *side, const char *rel_path, int6
  * one. Returns 1, 0 when a graph lacks one of the two files (the surface rows
  * and the nodes are stored apart), CBM_STORE_ERR on failure or cancellation. */
 static int cr_go_link(const cr_go_pair_t *pair, const cbm_go_module_t *from, const char *rel_path,
-                      const cr_go_export_t *to, yyjson_mut_doc *doc) {
+                      cr_go_export_t *to, yyjson_mut_doc *doc) {
     const cr_go_side_t *src = pair->src;
     const cr_go_side_t *tgt = pair->tgt;
     const cbm_go_module_t *module = to->module;
@@ -1727,19 +1728,19 @@ static int cr_go_link(const cr_go_pair_t *pair, const cbm_go_module_t *from, con
     }
     const bool by_workspace =
         cbm_go_workspace_has(&src->importer, from) && cbm_go_workspace_has(&src->importer, module);
-    char *fwd = cr_go_props(tgt->project, gomod, module->path, by_workspace, doc, to->imports);
-    char *rev = cr_go_props(src->project, rel_path, module->path, by_workspace, doc, NULL);
-    int64_t imported =
-        fwd ? cr_go_module_node(src->store, src->project, module->path, pair->run) : 0;
-    int64_t importing =
-        rev ? cr_go_module_node(tgt->store, tgt->project, from->path, pair->run) : 0;
-    bool ok = imported > 0 && importing > 0 &&
-              insert_cross_edge(src->store, src->project, file_id, imported, "CROSS_IMPORTS", fwd,
-                                pair->run) &&
-              insert_cross_edge(tgt->store, tgt->project, importing, gomod_id, "CROSS_IMPORTS", rev,
-                                pair->run);
-    cbm_free(CBM_MEM_CLASS_OTHER, fwd);
-    cbm_free(CBM_MEM_CLASS_OTHER, rev);
+    char *props = cr_go_props(tgt->project, gomod, module->path, by_workspace, doc, to->imports);
+    int64_t node = props ? cr_go_module_node(src->store, src->project, module->path, pair->run) : 0;
+    bool ok = node > 0 && insert_cross_edge(src->store, src->project, file_id, node,
+                                            "CROSS_IMPORTS", props, pair->run);
+    cbm_free(CBM_MEM_CLASS_OTHER, props);
+    if (ok && to->linked_from != from) { /* one edge for all files of a module */
+        props = cr_go_props(src->project, rel_path, module->path, by_workspace, doc, NULL);
+        node = props ? cr_go_module_node(tgt->store, tgt->project, from->path, pair->run) : 0;
+        ok = node > 0 && insert_cross_edge(tgt->store, tgt->project, node, gomod_id,
+                                           "CROSS_IMPORTS", props, pair->run);
+        cbm_free(CBM_MEM_CLASS_OTHER, props);
+        to->linked_from = from;
+    }
     return ok ? 1 : CBM_STORE_ERR;
 }
 
