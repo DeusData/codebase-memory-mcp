@@ -1469,10 +1469,13 @@ TEST(mcp_metadata_byte_budget) {
      * 21 KiB overall (raised from 20 KiB for the infra filters and the
      * topology/deploy/run trace modes: one usage hint per mode keeps them
      * findable), plus 512 bytes for search_graph query/pattern descriptions
-     * (256 for the pattern hints, 256 for the BM25-vs-name_pattern guidance).
+     * (256 for the pattern hints, 256 for the BM25-vs-name_pattern guidance),
+     * plus 1 KiB for the read tools' `project` description: it says that the
+     * argument defaults to the working folder's project (#3243), which saves
+     * the failed first call an agent made without it.
      * Only detect_changes may exceed the 3200-byte per-tool ceiling,
      * with its own 4096-byte bound. */
-    ASSERT_LT((int)strlen(json), (21 * 1024) + 512);
+    ASSERT_LT((int)strlen(json), (22 * 1024) + 512);
 
     yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
     ASSERT_NOT_NULL(doc);
@@ -1977,8 +1980,8 @@ TEST(mcp_get_architecture_expected_generation_is_described_as_optional_issue3133
 }
 
 TEST(mcp_check_index_coverage_description_names_required_inputs_issue3130) {
-    /* Only project is schema-required, but the handler rejects a call that
-     * has neither paths nor scopes, so the description must say so. */
+    /* No input is schema-required, but the handler rejects a call that has
+     * neither paths nor scopes, so the description must say so. */
     const char *description = cbm_mcp_tool_description("check_index_coverage");
     ASSERT_NOT_NULL(description);
     ASSERT_NOT_NULL(strstr(description, "needs paths/scopes"));
@@ -14617,25 +14620,45 @@ TEST(tool_without_project_uses_the_project_holding_the_session_root) {
     free(indexed);
 
     static const char search_args[] = "{\"name_pattern\":\"session_probe_fn\"}";
+    /* Every output format names the project: tree as a trailing block, json
+     * as a field of the payload and of structuredContent. The first content
+     * item stays the answer (hook_augment and the smoke tests read it). */
     static const struct {
         const char *tool;
         const char *args;
+        bool json;
     } reads[] = {
-        {"search_graph", search_args},
-        {"trace_call_path", "{\"function_name\":\"session_probe_fn\"}"},
+        {"search_graph", search_args, false},
+        {"search_graph", "{\"name_pattern\":\"session_probe_fn\",\"format\":\"json\"}", true},
+        {"trace_call_path", "{\"function_name\":\"session_probe_fn\"}", false},
+        {"trace_path", "{\"function_name\":\"session_probe_fn\",\"format\":\"json\"}", true},
     };
     for (size_t i = 0; i < sizeof(reads) / sizeof(reads[0]); i++) {
         char *found = cbm_mcp_handle_tool(srv, reads[i].tool, reads[i].args);
         yyjson_doc *found_doc = found ? yyjson_read(found, strlen(found), 0) : NULL;
         yyjson_val *found_root = yyjson_doc_get_root(found_doc);
         yyjson_val *content = yyjson_obj_get(found_root, "content");
-        const char *notice = yyjson_get_str(yyjson_obj_get(yyjson_arr_get(content, 0), "text"));
-        const char *answer = yyjson_get_str(yyjson_obj_get(yyjson_arr_get(content, 1), "text"));
+        size_t items = yyjson_arr_size(content);
+        const char *answer = yyjson_get_str(yyjson_obj_get(yyjson_arr_get(content, 0), "text"));
         ASSERT_FALSE(yyjson_get_bool(yyjson_obj_get(found_root, "isError")));
-        ASSERT_NOT_NULL(notice);
-        ASSERT_NOT_NULL(strstr(notice, "session_owner"));
         ASSERT_NOT_NULL(answer);
         ASSERT_NOT_NULL(strstr(answer, "session_probe_fn"));
+        if (reads[i].json) {
+            yyjson_doc *payload = yyjson_read(answer, strlen(answer), 0);
+            const char *note =
+                yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(payload), "project_note"));
+            ASSERT_NOT_NULL(note);
+            ASSERT_STR_EQ(note, "project: session_owner (taken from the working folder)");
+            yyjson_doc_free(payload);
+            yyjson_val *structured = yyjson_obj_get(found_root, "structuredContent");
+            ASSERT_NOT_NULL(yyjson_obj_get(structured, "project_note"));
+        } else {
+            ASSERT_TRUE(items >= 2);
+            const char *note =
+                yyjson_get_str(yyjson_obj_get(yyjson_arr_get(content, items - 1), "text"));
+            ASSERT_NOT_NULL(note);
+            ASSERT_STR_EQ(note, "project: session_owner (taken from the working folder)");
+        }
         yyjson_doc_free(found_doc);
         free(found);
     }
@@ -14660,6 +14683,276 @@ TEST(tool_without_project_uses_the_project_holding_the_session_root) {
     mcp_test_restore_env(&supervisor, 1);
     th_rmtree(tmp);
     ASSERT_TRUE(mcp_search_cache_close(&cache));
+    PASS();
+}
+
+/* #3243 fixture: an isolated cache with the index supervisor off, and a base
+ * folder that holds the test repositories. */
+typedef struct {
+    mcp_search_cache_t cache;
+    mcp_test_env_backup_t supervisor;
+    char tmp[CBM_SZ_512];
+    char base[CBM_SZ_4K];
+} s3243_env_t;
+
+static bool s3243_open(s3243_env_t *env, const char *cache_name) {
+    memset(env, 0, sizeof(*env));
+    if (!mcp_search_cache_open(&env->cache, cache_name)) {
+        return false;
+    }
+    env->supervisor.name = "CBM_INDEX_SUPERVISOR";
+    const char *value = getenv(env->supervisor.name);
+    env->supervisor.present = value != NULL;
+    env->supervisor.value = value ? strdup(value) : NULL;
+    snprintf(env->tmp, sizeof(env->tmp), "%s/cbm-s3243-XXXXXX", cbm_tmpdir());
+    if (cbm_setenv(env->supervisor.name, "0", 1) != 0 || !cbm_mkdtemp(env->tmp) ||
+        !cbm_canonical_path(env->tmp, env->base, sizeof(env->base))) {
+        return false;
+    }
+    cbm_normalize_path_sep(env->base);
+    return true;
+}
+
+static bool s3243_close(s3243_env_t *env) {
+    mcp_test_restore_env(&env->supervisor, 1);
+    th_rmtree(env->tmp);
+    return mcp_search_cache_close(&env->cache);
+}
+
+/* <base>/<rel>/pkg/app.py defining <fn>; the repository root path goes to `root`. */
+static bool s3243_repo(const s3243_env_t *env, const char *rel, const char *fn, char *root,
+                       size_t size) {
+    char pkg[CBM_SZ_4K];
+    char source[CBM_SZ_256];
+    snprintf(root, size, "%s/%s", env->base, rel);
+    snprintf(pkg, sizeof(pkg), "%s/pkg", root);
+    snprintf(source, sizeof(source), "def %s():\n    return 1\n", fn);
+    return th_write_file(TH_PATH(pkg, "app.py"), source) == 0;
+}
+
+static bool s3243_index(cbm_mcp_server_t *srv, const char *root, const char *name) {
+    char *r = i1690_index(srv, root, name);
+    bool ok = r && !strstr(r, "\"isError\":true");
+    free(r);
+    return ok;
+}
+
+static bool s3243_names_default(const char *result) {
+    return result && strstr(result, "taken from the working folder") != NULL;
+}
+
+/* An explicit project always wins over the working folder, and an answer for
+ * it carries no note. */
+TEST(tool_explicit_project_wins_over_the_working_folder_issue3243) {
+    s3243_env_t env;
+    ASSERT_TRUE(s3243_open(&env, "cbm-s3243-explicit"));
+    char a[CBM_SZ_4K];
+    char b[CBM_SZ_4K];
+    ASSERT_TRUE(s3243_repo(&env, "a", "alpha_probe_fn", a, sizeof(a)));
+    ASSERT_TRUE(s3243_repo(&env, "b", "beta_probe_fn", b, sizeof(b)));
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char session[CBM_SZ_4K];
+    snprintf(session, sizeof(session), "%s/pkg", a);
+    ASSERT_TRUE(cbm_mcp_server_set_session_context(srv, session, NULL));
+    ASSERT_TRUE(s3243_index(srv, a, "s3243_a"));
+    ASSERT_TRUE(s3243_index(srv, b, "s3243_b"));
+
+    char *explicit_b = cbm_mcp_handle_tool(
+        srv, "search_graph", "{\"project\":\"s3243_b\",\"name_pattern\":\".*_probe_fn\"}");
+    ASSERT_NOT_NULL(explicit_b);
+    ASSERT_NULL(strstr(explicit_b, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(explicit_b, "beta_probe_fn"));
+    ASSERT_NULL(strstr(explicit_b, "alpha_probe_fn"));
+    ASSERT_FALSE(s3243_names_default(explicit_b));
+    free(explicit_b);
+
+    char *by_folder = cbm_mcp_handle_tool(srv, "search_graph", "{\"name_pattern\":\".*_probe_fn\"}");
+    ASSERT_NOT_NULL(by_folder);
+    ASSERT_NOT_NULL(strstr(by_folder, "alpha_probe_fn"));
+    ASSERT_NOT_NULL(strstr(by_folder, "project: s3243_a (taken from the working folder)"));
+    free(by_folder);
+
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(s3243_close(&env));
+    PASS();
+}
+
+/* A working folder inside no indexed project keeps today's error, word for
+ * word: the same answer as a session without a working folder. */
+TEST(tool_without_project_outside_any_project_keeps_the_error_issue3243) {
+    s3243_env_t env;
+    ASSERT_TRUE(s3243_open(&env, "cbm-s3243-outside"));
+    char a[CBM_SZ_4K];
+    ASSERT_TRUE(s3243_repo(&env, "a", "alpha_probe_fn", a, sizeof(a)));
+    char elsewhere[CBM_SZ_4K];
+    snprintf(elsewhere, sizeof(elsewhere), "%s/elsewhere", env.base);
+    ASSERT_EQ(th_write_file(TH_PATH(elsewhere, "notes.txt"), "not a repository\n"), 0);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    ASSERT_TRUE(cbm_mcp_server_set_session_context(srv, elsewhere, NULL));
+    ASSERT_TRUE(s3243_index(srv, a, "s3243_outside_a"));
+    cbm_mcp_server_t *plain = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(plain);
+
+    static const char args[] = "{\"name_pattern\":\".*_probe_fn\"}";
+    char *outside = cbm_mcp_handle_tool(srv, "search_graph", args);
+    char *no_folder = cbm_mcp_handle_tool(plain, "search_graph", args);
+    ASSERT_NOT_NULL(outside);
+    ASSERT_NOT_NULL(no_folder);
+    ASSERT_NOT_NULL(strstr(outside, "\"isError\":true"));
+    ASSERT_FALSE(s3243_names_default(outside));
+    ASSERT_STR_EQ(outside, no_folder);
+    free(outside);
+    free(no_folder);
+
+    cbm_mcp_server_free(plain);
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(s3243_close(&env));
+    PASS();
+}
+
+/* A folder inside two indexed projects, one nested in the other, takes the
+ * inner one, as a folder passed as `project` does (#1690). */
+TEST(tool_without_project_nested_folder_takes_the_inner_project_issue3243) {
+    s3243_env_t env;
+    ASSERT_TRUE(s3243_open(&env, "cbm-s3243-nested"));
+    char outer[CBM_SZ_4K];
+    char inner[CBM_SZ_4K];
+    ASSERT_TRUE(s3243_repo(&env, "outer", "outer_probe_fn", outer, sizeof(outer)));
+    ASSERT_TRUE(s3243_repo(&env, "outer/inner", "inner_probe_fn", inner, sizeof(inner)));
+    cbm_mcp_server_t *setup = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(setup);
+    ASSERT_TRUE(s3243_index(setup, outer, "s3243_outer"));
+    ASSERT_TRUE(s3243_index(setup, inner, "s3243_inner"));
+    cbm_mcp_server_free(setup);
+
+    static const struct {
+        const char *session_root;
+        const char *project;
+        const char *own_fn;
+    } cases[] = {
+        {"outer/inner/pkg", "s3243_inner", "inner_probe_fn"},
+        {"outer/pkg", "s3243_outer", "outer_probe_fn"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char session[CBM_SZ_4K];
+        snprintf(session, sizeof(session), "%s/%s", env.base, cases[i].session_root);
+        cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+        ASSERT_NOT_NULL(srv);
+        ASSERT_TRUE(cbm_mcp_server_set_session_context(srv, session, NULL));
+        char *r = cbm_mcp_handle_tool(srv, "search_graph", "{\"name_pattern\":\"^inner_probe_fn$\"}");
+        ASSERT_NOT_NULL(r);
+        ASSERT_NULL(strstr(r, "\"isError\":true"));
+        char expected[CBM_SZ_256];
+        snprintf(expected, sizeof(expected), "project: %s (taken from the working folder)",
+                 cases[i].project);
+        ASSERT_NOT_NULL(strstr(r, expected));
+        free(r);
+        cbm_mcp_server_free(srv);
+    }
+    ASSERT_TRUE(s3243_close(&env));
+    PASS();
+}
+
+/* Tools that change state still need `project`; a working folder never
+ * supplies it. */
+TEST(tool_without_project_write_tools_still_need_it_issue3243) {
+    s3243_env_t env;
+    ASSERT_TRUE(s3243_open(&env, "cbm-s3243-write"));
+    char a[CBM_SZ_4K];
+    ASSERT_TRUE(s3243_repo(&env, "a", "alpha_probe_fn", a, sizeof(a)));
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    char session[CBM_SZ_4K];
+    snprintf(session, sizeof(session), "%s/pkg", a);
+    ASSERT_TRUE(cbm_mcp_server_set_session_context(srv, session, NULL));
+    ASSERT_TRUE(s3243_index(srv, a, "s3243_write"));
+
+    static const struct {
+        const char *tool;
+        const char *args;
+    } writes[] = {
+        {"delete_project", "{}"},
+        {"manage_adr", "{\"mode\":\"update\",\"content\":\"## PURPOSE\\nnot written\\n\"}"},
+        {"ingest_traces", "{\"traces\":[]}"},
+    };
+    for (size_t i = 0; i < sizeof(writes) / sizeof(writes[0]); i++) {
+        char *r = cbm_mcp_handle_tool(srv, writes[i].tool, writes[i].args);
+        ASSERT_NOT_NULL(r);
+        ASSERT_NOT_NULL(strstr(r, "\"isError\":true"));
+        ASSERT_FALSE(s3243_names_default(r));
+        free(r);
+    }
+    char db[CBM_SZ_1K];
+    snprintf(db, sizeof(db), "%s/s3243_write.db", env.cache.path);
+    ASSERT_TRUE(cbm_file_exists(db));
+    cbm_mcp_server_free(srv);
+    ASSERT_TRUE(s3243_close(&env));
+    PASS();
+}
+
+/* The whole tool list: a read tool with a `project` property has it optional
+ * and says what it defaults to; every other tool with one requires it. The
+ * three tools known to write are named so that a lost annotation fails too. */
+TEST(tools_list_read_tools_default_project_write_tools_require_it_issue3243) {
+    char *list = cbm_mcp_tools_list();
+    ASSERT_NOT_NULL(list);
+    yyjson_doc *doc = yyjson_read(list, strlen(list), 0);
+    ASSERT_NOT_NULL(doc);
+    yyjson_val *tools = yyjson_obj_get(yyjson_doc_get_root(doc), "tools");
+    ASSERT_TRUE(yyjson_is_arr(tools));
+    int reads = 0;
+    int writes = 0;
+    int named_writes = 0;
+    size_t idx;
+    size_t max;
+    yyjson_val *tool;
+    yyjson_arr_foreach(tools, idx, max, tool) {
+        const char *name = yyjson_get_str(yyjson_obj_get(tool, "name"));
+        yyjson_val *schema = yyjson_obj_get(tool, "inputSchema");
+        yyjson_val *project = yyjson_obj_get(yyjson_obj_get(schema, "properties"), "project");
+        if (!project) {
+            continue;
+        }
+        bool required = false;
+        size_t r_idx;
+        size_t r_max;
+        yyjson_val *field;
+        yyjson_arr_foreach(yyjson_obj_get(schema, "required"), r_idx, r_max, field) {
+            required = required || strcmp(yyjson_get_str(field), "project") == 0;
+        }
+        bool read_only =
+            yyjson_get_bool(yyjson_obj_get(yyjson_obj_get(tool, "annotations"), "readOnlyHint"));
+        if (read_only) {
+            reads++;
+            if (required) {
+                printf("  read tool %s still requires project\n", name);
+            }
+            ASSERT_FALSE(required);
+            const char *description = yyjson_get_str(yyjson_obj_get(project, "description"));
+            ASSERT_NOT_NULL(description);
+            ASSERT_NOT_NULL(strstr(description, "working folder"));
+        } else {
+            writes++;
+            if (!required) {
+                printf("  write tool %s lost project from its required list\n", name);
+            }
+            ASSERT_TRUE(required);
+        }
+        if (strcmp(name, "delete_project") == 0 || strcmp(name, "manage_adr") == 0 ||
+            strcmp(name, "ingest_traces") == 0) {
+            named_writes++;
+            ASSERT_FALSE(read_only);
+            ASSERT_TRUE(required);
+        }
+    }
+    ASSERT_EQ(named_writes, 3);
+    ASSERT_TRUE(reads >= 11);
+    ASSERT_EQ(writes, 3);
+    yyjson_doc_free(doc);
+    free(list);
     PASS();
 }
 
@@ -33920,6 +34213,11 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_accepts_project_name_alias_issue640);
     RUN_TEST(tool_project_path_resolves_owning_project_issue1690);
     RUN_TEST(tool_without_project_uses_the_project_holding_the_session_root);
+    RUN_TEST(tool_explicit_project_wins_over_the_working_folder_issue3243);
+    RUN_TEST(tool_without_project_outside_any_project_keeps_the_error_issue3243);
+    RUN_TEST(tool_without_project_nested_folder_takes_the_inner_project_issue3243);
+    RUN_TEST(tool_without_project_write_tools_still_need_it_issue3243);
+    RUN_TEST(tools_list_read_tools_default_project_write_tools_require_it_issue3243);
     RUN_TEST(tool_container_only_project_path_requires_host_path_issue822);
     RUN_TEST(tool_read_before_async_index_reports_pending_job_issue3132);
     RUN_TEST(tool_project_arg_resolves_unique_tail_issue1025);

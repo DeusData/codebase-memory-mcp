@@ -1865,9 +1865,10 @@ static const char released_skill_content_v0_12_1[] =
     "## Exploration Workflow\n"
     /* #1690: a guessed repo or folder name misses the project whenever the
      * checkout directory differs from it; the root_path is what identifies it. */
-    "1. `list_projects` — pick the project whose `root_path` contains your working directory; "
-    "pass its `name` (or the absolute directory itself) as `project`, never a repo or folder "
-    "name\n"
+    "1. Read tools without `project` use the indexed project holding your working directory "
+    "and name it in the answer. To choose: `list_projects` — pick the project whose "
+    "`root_path` contains your working directory; pass its `name` (or the absolute directory "
+    "itself) as `project`, never a repo or folder name\n"
     "2. `get_graph_schema` — understand node/edge types\n"
     "3. `search_graph(label=\"Function\", name_pattern=\".*Pattern.*\")` — find code\n"
     "4. `get_code_snippet(qualified_name=\"project.path.FuncName\")` — read source\n"
@@ -1996,9 +1997,10 @@ static const char skill_content[] =
     "## Exploration Workflow\n"
     /* #1690: a guessed repo or folder name misses the project whenever the
      * checkout directory differs from it; the root_path is what identifies it. */
-    "1. `list_projects` — pick the project whose `root_path` contains your working directory; "
-    "pass its `name` (or the absolute directory itself) as `project`, never a repo or folder "
-    "name\n"
+    "1. Read tools without `project` use the indexed project holding your working directory "
+    "and name it in the answer. To choose: `list_projects` — pick the project whose "
+    "`root_path` contains your working directory; pass its `name` (or the absolute directory "
+    "itself) as `project`, never a repo or folder name\n"
     "2. `get_graph_schema` — understand node/edge types\n"
     "3. `search_graph(label=\"Function\", name_pattern=\".*Pattern.*\")` — find code\n"
     "4. `get_code_snippet(qualified_name=\"project.path.FuncName\")` — read source\n"
@@ -2134,9 +2136,10 @@ static const char released_skill_content_v0_12_2_rc1[] =
     "## Exploration Workflow\n"
     /* #1690: a guessed repo or folder name misses the project whenever the
      * checkout directory differs from it; the root_path is what identifies it. */
-    "1. `list_projects` — pick the project whose `root_path` contains your working directory; "
-    "pass its `name` (or the absolute directory itself) as `project`, never a repo or folder "
-    "name\n"
+    "1. Read tools without `project` use the indexed project holding your working directory "
+    "and name it in the answer. To choose: `list_projects` — pick the project whose "
+    "`root_path` contains your working directory; pass its `name` (or the absolute directory "
+    "itself) as `project`, never a repo or folder name\n"
     "2. `get_graph_schema` — understand node/edge types\n"
     "3. `search_graph(label=\"Function\", name_pattern=\".*Pattern.*\")` — find code\n"
     "4. `get_code_snippet(qualified_name=\"project.path.FuncName\")` — read source\n"
@@ -4105,8 +4108,9 @@ static const char agent_instructions_content[] =
     "- At session start or after compaction, confirm the nearest graph project and generation with "
     "`list_projects` or `index_status`, then choose Scout, Verify, or Auditor.\n"
     "- The graph project is the `list_projects` entry whose `root_path` contains your working "
-    "directory; pass its `name` (or the absolute directory itself) as `project`, never a repo or "
-    "folder name.\n"
+    "directory. Read tools use it when `project` is left out and name it in the answer; to "
+    "be explicit, pass its `name` (or the absolute directory itself) as `project`, never a "
+    "repo or folder name.\n"
     "- Before spawning a subagent, query the graph and coverage in the parent. Pass the tier, "
     "project, generation/freshness, bounded scope, queries and pagination state, qualified "
     "symbols, "
