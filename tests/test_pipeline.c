@@ -23437,17 +23437,29 @@ static void write_rust_session_workspace(const char *tmp) {
                     "[dependencies]\nalpha = { path = \"../alpha\" }\n"
                     "beta = { path = \"../beta\" }\n");
     write_temp_file(tmp, "crates/consumer/src/lib.rs",
-                    "pub mod host;\npub mod model;\npub mod store;\n");
+                    "pub mod host;\npub mod model;\npub mod restart;\npub mod store;\n");
     write_temp_file(tmp, "crates/consumer/src/model.rs",
                     "use std::collections::HashMap;\n"
+                    "use std::sync::{Mutex, MutexGuard, OnceLock};\n"
                     "use alpha::session::Session;\n\n"
                     "pub struct Entry {\n    pub(super) session: Session,\n}\n\n"
-                    "pub struct Table {\n    pub(super) map: HashMap<i64, Entry>,\n}\n");
+                    "pub struct Table {\n    pub(super) map: HashMap<i64, Entry>,\n}\n\n"
+                    "pub fn table() -> MutexGuard<'static, Table> {\n"
+                    "    static T: OnceLock<Mutex<Table>> = OnceLock::new();\n"
+                    "    T.get_or_init(|| Mutex::new(Table { map: Default::default() }))\n"
+                    "        .lock().unwrap_or_else(|p| p.into_inner())\n}\n");
     write_temp_file(tmp, "crates/consumer/src/store.rs",
-                    "use crate::model::{Entry, Table};\n\n"
+                    "use crate::model::{table, Entry, Table};\n\n"
                     "pub fn via_param(entry: &mut Entry) {\n"
                     "    entry.session.push_daily();\n}\n\n"
                     "pub fn via_match(t: &mut Table) {\n"
+                    "    let entry = match t.map.get_mut(&1) {\n"
+                    "        Some(e) => e,\n"
+                    "        None => return,\n"
+                    "    };\n"
+                    "    entry.session.push_daily();\n}\n\n"
+                    "pub fn via_table() {\n"
+                    "    let mut t = table();\n"
                     "    let entry = match t.map.get_mut(&1) {\n"
                     "        Some(e) => e,\n"
                     "        None => return,\n"
@@ -23459,6 +23471,11 @@ static void write_rust_session_workspace(const char *tmp) {
                     "impl Host {\n"
                     "    pub fn session(&self) -> &Session { &self.session }\n"
                     "    pub fn via_self(&mut self) { self.session.push_daily(); }\n"
+                    "}\n");
+    write_temp_file(tmp, "crates/consumer/src/restart.rs",
+                    "use crate::host::Host;\n\n"
+                    "impl Host {\n"
+                    "    pub fn via_other_file(&mut self) { self.session.push_daily(); }\n"
                     "}\n");
 }
 
@@ -23477,17 +23494,22 @@ static int rust_hashmap_match_field_receiver_case(int pad_files) {
     static const char beta_push[] = ".crates.beta.src.market.Session.push_daily";
     int control = rust_nested_edge_count(s, project, "via_param", "push_daily", alpha_push, true);
     int matched = rust_nested_edge_count(s, project, "via_match", "push_daily", alpha_push, true);
+    int guarded = rust_nested_edge_count(s, project, "via_table", "push_daily", alpha_push, true);
     int decoy = rust_nested_edge_count(s, project, "via_match", "push_daily", beta_push, true);
-    if (control != 1 || matched != 1 || decoy != 0) {
-        printf("  rust hashmap match field (pad %d): control=%d matched=%d decoy=%d\n", pad_files,
-               control, matched, decoy);
+    int guard_decoy = rust_nested_edge_count(s, project, "via_table", "push_daily", beta_push, true);
+    if (control != 1 || matched != 1 || guarded != 1 || decoy != 0 || guard_decoy != 0) {
+        printf("  rust hashmap match field (pad %d): control=%d matched=%d guarded=%d decoy=%d "
+               "guard_decoy=%d\n",
+               pad_files, control, matched, guarded, decoy, guard_decoy);
     }
     cbm_store_close(s);
     cbm_pipeline_free(p);
     th_rmtree(tmp);
     ASSERT_EQ(control, 1);
     ASSERT_EQ(matched, 1);
+    ASSERT_EQ(guarded, 1);
     ASSERT_EQ(decoy, 0);
+    ASSERT_EQ(guard_decoy, 0);
     PASS();
 }
 
@@ -23521,10 +23543,14 @@ static int rust_field_namesake_getter_case(int pad_files) {
     int fields = fixture_node_count(s, project, host_file, "session", "Field");
     int methods = fixture_node_count(s, project, host_file, "session", "Method");
     int typed = rust_nested_edge_count(s, project, "via_self", "push_daily", alpha_push, true);
+    int cross = rust_nested_edge_count(s, project, "via_other_file", "push_daily", alpha_push, true);
     int decoy = rust_nested_edge_count(s, project, "via_self", "push_daily", beta_push, true);
-    if (fields != 1 || methods != 1 || typed != 1 || decoy != 0) {
-        printf("  rust field namesake getter (pad %d): fields=%d methods=%d typed=%d decoy=%d\n",
-               pad_files, fields, methods, typed, decoy);
+    int cross_decoy =
+        rust_nested_edge_count(s, project, "via_other_file", "push_daily", beta_push, true);
+    if (fields != 1 || methods != 1 || typed != 1 || cross != 1 || decoy != 0 || cross_decoy != 0) {
+        printf("  rust field namesake getter (pad %d): fields=%d methods=%d typed=%d cross=%d "
+               "decoy=%d cross_decoy=%d\n",
+               pad_files, fields, methods, typed, cross, decoy, cross_decoy);
     }
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -23532,7 +23558,9 @@ static int rust_field_namesake_getter_case(int pad_files) {
     ASSERT_EQ(fields, 1);
     ASSERT_EQ(methods, 1);
     ASSERT_EQ(typed, 1);
+    ASSERT_EQ(cross, 1);
     ASSERT_EQ(decoy, 0);
+    ASSERT_EQ(cross_decoy, 0);
     PASS();
 }
 
