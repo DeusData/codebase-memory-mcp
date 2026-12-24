@@ -4327,6 +4327,151 @@ static int check_index_owner(IndexOwnerObservation o) {
     PASS();
 }
 
+/* CALLS edges from the node `<project>.<src>` to `<project>.<tgt>`, or -1 when
+ * either node is missing. */
+static int calls_between(cbm_store_t *s, const char *project, const char *src, const char *tgt) {
+    char qn[512];
+    cbm_node_t from = {0};
+    cbm_node_t to = {0};
+    snprintf(qn, sizeof(qn), "%s.%s", project, src);
+    bool found = cbm_store_find_node_by_qn(s, project, qn, &from) == CBM_STORE_OK;
+    snprintf(qn, sizeof(qn), "%s.%s", project, tgt);
+    found = cbm_store_find_node_by_qn(s, project, qn, &to) == CBM_STORE_OK && found;
+    int count = -1;
+    cbm_edge_t *edges = NULL;
+    int ec = 0;
+    if (found &&
+        cbm_store_find_edges_by_target_type(s, to.id, "CALLS", &edges, &ec) == CBM_STORE_OK) {
+        count = 0;
+        for (int i = 0; i < ec; i++) {
+            count += edges[i].source_id == from.id;
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_node_free_fields(&from);
+    cbm_node_free_fields(&to);
+    return count;
+}
+
+/* #3335: the raw parse of impl.h loses the namespaces around `Exported`, and the
+ * extraction gives them back to the definitions. The cross-file C-LSP walks the
+ * raw tree again: its callers must carry the same names, and it must look
+ * unqualified names up in the same scopes (inner.h and other.h both have a
+ * `Sink`; only the namespace tells which one `Drain` takes). */
+static int restored_namespace_case(bool parallel, bool spill) {
+    static const char *const files[][2] = {
+        {"listener.h", "namespace testing {\n"
+                       "class Listener {\n"
+                       " public:\n"
+                       "  bool IsInterested() const { return true; }\n"
+                       "};\n"
+                       "}\n"},
+        {"inner.h", "namespace testing {\n"
+                    "namespace internal {\n"
+                    "class Sink {\n"
+                    " public:\n"
+                    "  int Flush() { return 1; }\n"
+                    "};\n"
+                    "}\n"
+                    "}\n"},
+        {"other.h", "namespace other {\n"
+                    "class Sink {\n"
+                    " public:\n"
+                    "  int Flush() { return 2; }\n"
+                    "};\n"
+                    "}\n"},
+        {"impl.h", "namespace testing {\n"
+                   "namespace internal {\n"
+                   "int Before(int x) { return before_call(x); }\n"
+                   "class GTEST_API_ Exported {\n"
+                   " public:\n"
+                   "  int Size() const { return size_call(); }\n"
+                   "};\n"
+                   "int After(Listener *l) { return l->IsInterested(); }\n"
+                   "int Drain(Sink *s) { return s->Flush(); }\n"
+                   "class Plain {\n"
+                   " public:\n"
+                   "  int Run(Listener *l) { return l->IsInterested(); }\n"
+                   "};\n"
+                   "}\n"
+                   "int Outside(Listener *l) { return l->IsInterested(); }\n"
+                   "}\n"},
+    };
+    static const char *const calls[][2] = {
+        {"impl.testing.internal.After", "listener.testing.Listener.IsInterested"},
+        {"impl.testing.Outside", "listener.testing.Listener.IsInterested"},
+        {"impl.testing.internal.Plain.Run", "listener.testing.Listener.IsInterested"},
+        {"impl.testing.internal.Drain", "inner.testing.internal.Sink.Flush"},
+    };
+    enum { CALLS = sizeof(calls) / sizeof(calls[0]), RUNS = 2, PADDING = 55 };
+    char tmp[256] = "/tmp/cbm_restored_ns_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        write_temp_file(tmp, files[i][0], files[i][1]);
+    }
+    for (int i = 0; parallel && i < PADDING; i++) { /* the parallel route needs > 50 files */
+        char name[64];
+        char body[64];
+        snprintf(name, sizeof(name), "pad%02d.h", i);
+        snprintf(body, sizeof(body), "int pad%02d() { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ns.db", tmp);
+    int rc[RUNS] = {-1, -1};
+    int seen[RUNS][CALLS] = {{0}};
+    XlangEnvSave save = xlang_env_select(parallel);
+    if (spill) {
+        cbm_setenv("CBM_MEM_SPILL", "1", 1); /* park every result on disk */
+    }
+    for (int run = 0; run < RUNS; run++) {
+        if (run == 1) {
+            /* Incremental: impl.h alone is extracted again. That route offers a
+             * file the types of what it includes. */
+            char body[1024];
+            snprintf(body, sizeof(body), "#include \"listener.h\"\n#include \"inner.h\"\n%s",
+                     files[3][1]);
+            write_temp_file(tmp, "impl.h", body);
+        }
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        rc[run] = p ? cbm_pipeline_run(p) : -1;
+        cbm_store_t *s = rc[run] == 0 ? cbm_store_open_path(db_path) : NULL;
+        for (int c = 0; s && c < CALLS; c++) {
+            seen[run][c] = calls_between(s, cbm_pipeline_project_name(p), calls[c][0], calls[c][1]);
+        }
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
+    if (spill) {
+        cbm_unsetenv("CBM_MEM_SPILL");
+    }
+    xlang_env_restore(&save);
+    th_rmtree(tmp);
+    for (int run = 0; run < RUNS; run++) {
+        ASSERT_EQ(rc[run], 0);
+        for (int c = 0; c < CALLS; c++) {
+            if (seen[run][c] != 1) {
+                fprintf(stderr, "  [ns-3335] run %d: %d edge(s) %s -> %s\n", run, seen[run][c],
+                        calls[c][0], calls[c][1]);
+            }
+            ASSERT_EQ(seen[run][c], 1);
+        }
+    }
+    PASS();
+}
+
+TEST(pipeline_restored_namespace_keeps_cross_file_calls_sequential_issue3335) {
+    return restored_namespace_case(false, false);
+}
+
+TEST(pipeline_restored_namespace_keeps_cross_file_calls_parallel_issue3335) {
+    return restored_namespace_case(true, false);
+}
+
+TEST(pipeline_restored_namespace_keeps_cross_file_calls_spilled_issue3335) {
+    return restored_namespace_case(true, true);
+}
+
 TEST(pipeline_index_scope_takes_only_own_definitions_sequential) {
     return check_index_owner(run_index_owner_case(false, 0));
 }
@@ -55573,6 +55718,9 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_index_file_binds_own_names_parallel);
     RUN_TEST(pipeline_index_file_binds_own_names_incremental);
     RUN_TEST(pipeline_index_file_keeps_own_names_when_a_sibling_changes);
+    RUN_TEST(pipeline_restored_namespace_keeps_cross_file_calls_sequential_issue3335);
+    RUN_TEST(pipeline_restored_namespace_keeps_cross_file_calls_parallel_issue3335);
+    RUN_TEST(pipeline_restored_namespace_keeps_cross_file_calls_spilled_issue3335);
     RUN_TEST(pipeline_index_scope_takes_only_own_definitions_sequential);
     RUN_TEST(pipeline_index_scope_takes_only_own_definitions_parallel);
     RUN_TEST(pipeline_index_scope_incremental_answers_as_full_build);

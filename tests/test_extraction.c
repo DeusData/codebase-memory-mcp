@@ -16873,6 +16873,60 @@ TEST(extract_cpp_export_macro_keeps_raw_scope_unproven_issue3335) {
     PASS();
 }
 
+/* A comment beside the macro that opens the namespace does not spell it. */
+TEST(extract_cpp_export_macro_comment_is_no_namespace_issue3335) {
+    CBMFileResult *r = extract("#ifndef NO_WRAP\n"
+                               "#define BEGIN namespace wrap {\n"
+                               "#define END }\n"
+                               "#else\n"
+                               "#define BEGIN\n"
+                               "#define END\n"
+                               "#endif\n"
+                               "BEGIN  // namespace wrap\n"
+                               "class GTEST_API_ Widget {\n"
+                               " public:\n"
+                               "  int Value() { return value_call(); }\n"
+                               "};\n"
+                               "int After(int x) { return consume(x); }\n"
+                               "END  // namespace wrap\n",
+                               CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t macro_ns[] = {{"Function", "After", 13, "p.g.After"}};
+    ASSERT_TRUE(defs_are_exactly(r, macro_ns, 1));
+    ASSERT_TRUE(calls_only_from(r, "consume", "p.g.After"));
+    cbm_free_result(r);
+
+    /* {the line that opens the namespace, the one that closes it, After's QN} */
+    static const char *const heads[][3] = {
+        {"OPEN /* namespace wrap { */", "CLOSE", "p.g.After"},
+        {"OPEN using namespace wrap;", "CLOSE", "p.g.After"},
+        {"OPEN const char *s = \"namespace wrap {\";", "CLOSE", "p.g.After"},
+        {"  /* { */ namespace /* wrap */ wrap {", "}", "p.g.wrap.After"},
+        {"inline namespace [[deprecated(\"{\")]] wrap // {\n{", "}", "p.g.wrap.After"},
+    };
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        char src[512];
+        snprintf(src, sizeof(src),
+                 "#define OPEN namespace wrap {\n"
+                 "#define CLOSE }\n"
+                 "%s\n"
+                 "class GTEST_API_ Widget {\n"
+                 " public:\n"
+                 "  int Value() { return value_call(); }\n"
+                 "};\n"
+                 "int After(int x) { return consume(x); }\n"
+                 "%s\n",
+                 heads[i][0], heads[i][1]);
+        r = extract(src, CBM_LANG_CPP, "p", "g.h");
+        ASSERT_NOT_NULL(r);
+        const CBMDefinition *after = find_def(r, "After");
+        ASSERT_NOT_NULL(after);
+        ASSERT_STR_EQ(after->qualified_name, heads[i][2]);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
 /* gtest.h rescues more than 64 definitions: the classes after them still get
  * their methods. */
 TEST(extract_cpp_export_macro_rescues_past_64_defs_issue3335) {
@@ -16891,6 +16945,44 @@ TEST(extract_cpp_export_macro_rescues_past_64_defs_issue3335) {
     ASSERT_TRUE(has_def(r, "Class", "C69"));
     ASSERT_TRUE(has_def(r, "Method", "M0"));
     ASSERT_TRUE(has_def(r, "Method", "M69"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* fmt's core.h: `unsigned(id) < unsigned(...)` reads as a template, the parse
+ * loses a brace and runs the class on to the end of the namespace. The free
+ * functions in that span are none of its methods. */
+TEST(extract_cpp_runaway_class_takes_no_methods_issue3335) {
+    CBMFileResult *r =
+        extract("#ifndef FMT_MODULE\n"
+                "#define FMT_BEGIN_NAMESPACE namespace fmt {\n"
+                "#define FMT_END_NAMESPACE }\n"
+                "#if defined(FMT_LIB_EXPORT)\n"
+                "FMT_BEGIN_NAMESPACE\n"
+                "template <typename Context> class basic_format_args {\n"
+                "  FMT_CONSTEXPR auto get(int id) const -> format_arg {\n"
+                "    if (!is_packed()) {\n"
+                "      if (unsigned(id) < unsigned(max_size())) arg = args_[id];\n"
+                "    }\n"
+                "    if (arg.type_ != detail::type::none_type) arg.value_ = values_[id];\n"
+                "  }\n"
+                "};\n"
+                "FMT_INLINE auto format_to(char (&out)[N], format_string<T...> fmt, T&&... args)\n"
+                "    -> format_to_result {\n"
+                "  return consume(out);\n"
+                "}\n"
+                "inline int arg(int x) { return arg_call(x); }\n"
+                "FMT_END_NAMESPACE\n"
+                "#endif\n"
+                "#endif\n",
+                CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t want[] = {
+        {"Function", "format_to", 14, "p.g.format_to"},
+        {"Function", "arg", 18, "p.g.arg"},
+    };
+    ASSERT_TRUE(has_def(r, "Class", "basic_format_args"));
+    ASSERT_TRUE(defs_are_exactly(r, want, sizeof(want) / sizeof(want[0])));
     cbm_free_result(r);
     PASS();
 }
@@ -24888,7 +24980,9 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_export_macro_projection_keeps_correction_issue3335);
     RUN_TEST(extract_cpp_export_macro_template_class_issue3335);
     RUN_TEST(extract_cpp_export_macro_keeps_raw_scope_unproven_issue3335);
+    RUN_TEST(extract_cpp_export_macro_comment_is_no_namespace_issue3335);
     RUN_TEST(extract_cpp_export_macro_rescues_past_64_defs_issue3335);
+    RUN_TEST(extract_cpp_runaway_class_takes_no_methods_issue3335);
     RUN_TEST(extract_cpp_export_macro_collector_trailing_underscore_issue3335);
     RUN_TEST(extract_cpp_macro_prefixed_function_names_c1);
     RUN_TEST(extract_cpp_macro_prefixed_lsp_caller_c1);

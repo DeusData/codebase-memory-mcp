@@ -5800,11 +5800,45 @@ static char *c_macro_wrapped_func_name(CLSPContext *ctx, char *func_name, TSNode
     return cbm_arena_sprintf(ctx->arena, "%.*s::%s", (int)(last_sep - func_name), func_name, arg);
 }
 
-static void c_process_function(CLSPContext *ctx, TSNode func_node) {
-    if (ctx->eval_failure)
-        return;
-    if (c_process_configured_test_body(ctx, func_node))
-        return;
+/* The namespace of the definition at `node`: the walk's own, plus the segments
+ * the raw tree lost there and the extraction gave back (#3335). The file's
+ * definitions and calls carry those, and the pipeline joins callers by exact QN. */
+static const char *c_restored_namespace(CLSPContext *ctx, TSNode node) {
+    const char *cur = ctx->current_namespace ? ctx->current_namespace : ctx->module_qn;
+    const CBMScopeMoveArray *moves = ctx->scope_moves;
+    if (!moves || moves->count == 0 || !cur) {
+        return ctx->current_namespace;
+    }
+    uint32_t line = ts_node_start_point(node).row + 1;
+    int lo = 0;
+    int hi = moves->count;
+    while (lo < hi) { /* the first entry that ends at or after `line` */
+        int mid = lo + (hi - lo) / 2;
+        if (moves->items[mid].end_line < line) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == moves->count || moves->items[lo].start_line > line) {
+        return ctx->current_namespace;
+    }
+    const CBMScopeMove *mv = &moves->items[lo];
+    size_t cur_len = strlen(cur);
+    if (strncmp(mv->from, cur, cur_len) != 0 || mv->from[cur_len] != '.') {
+        return ctx->current_namespace; /* already corrected by an enclosing class */
+    }
+    const char *tail = mv->from + cur_len; /* what the namespace holds: ".Class.method" */
+    size_t to_len = strlen(mv->to);
+    size_t tail_len = strlen(tail);
+    if (to_len <= tail_len || strcmp(mv->to + to_len - tail_len, tail) != 0) {
+        return ctx->current_namespace;
+    }
+    const char *ns = cbm_arena_strndup(ctx->arena, mv->to, to_len - tail_len);
+    return ns ? ns : ctx->current_namespace;
+}
+
+static void c_process_function_in_namespace(CLSPContext *ctx, TSNode func_node) {
     TSNode decl = ts_node_child_by_field_name(func_node, "declarator", 10);
     if (ts_node_is_null(decl))
         return;
@@ -6059,6 +6093,17 @@ static void c_process_function(CLSPContext *ctx, TSNode func_node) {
     ctx->enclosing_func_qn = saved_func_qn;
 }
 
+static void c_process_function(CLSPContext *ctx, TSNode func_node) {
+    if (ctx->eval_failure)
+        return;
+    if (c_process_configured_test_body(ctx, func_node))
+        return;
+    const char *saved_ns = ctx->current_namespace;
+    ctx->current_namespace = c_restored_namespace(ctx, func_node);
+    c_process_function_in_namespace(ctx, func_node);
+    ctx->current_namespace = saved_ns;
+}
+
 // ============================================================================
 // Process namespace
 // ============================================================================
@@ -6285,6 +6330,8 @@ static void c_process_namespace(CLSPContext *ctx, TSNode ns_node) {
 // ============================================================================
 
 static void c_process_class(CLSPContext *ctx, TSNode class_node) {
+    const char *saved_ns = ctx->current_namespace;
+    ctx->current_namespace = c_restored_namespace(ctx, class_node);
     const char *saved_class = ctx->enclosing_class_qn;
     const char **saved_tpn = ctx->template_param_names;
     const CBMType **saved_tpd = ctx->template_param_defaults;
@@ -6543,6 +6590,7 @@ static void c_process_class(CLSPContext *ctx, TSNode class_node) {
         }
     }
 
+    ctx->current_namespace = saved_ns;
     ctx->enclosing_class_qn = saved_class;
     ctx->template_param_names = saved_tpn;
     ctx->template_param_defaults = saved_tpd;
@@ -7936,14 +7984,12 @@ CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, in
 /* Shared body of the Tier-2 cross entry points. Returns false when the
  * configured owner proof cannot be applied (see c_lsp.h); *status reports a
  * memo or depth failure of the walk (#1527), which dropped the walk's output. */
-static bool c_lsp_cross_with_registry_run(CBMArena *arena, const char *source, int source_len,
-                                          const char *module_qn, bool cpp_mode,
-                                          CBMTypeRegistry *reg, const char **include_paths,
-                                          const char **include_ns_qns, int include_count,
-                                          TSTree *cached_tree, CBMResolvedCallArray *out,
-                                          CBMSourceOrigin source_origin,
-                                          const CBMFileResult *test_owners, bool test_macro_names,
-                                          CBMLSPStatus *status) {
+static bool c_lsp_cross_with_registry_run(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn, bool cpp_mode,
+    CBMTypeRegistry *reg, const char **include_paths, const char **include_ns_qns,
+    int include_count, TSTree *cached_tree, CBMResolvedCallArray *out,
+    CBMSourceOrigin source_origin, const CBMFileResult *test_owners, bool test_macro_names,
+    const CBMScopeMoveArray *scope_moves, CBMLSPStatus *status) {
     *status = CBM_LSP_COMPLETE;
     /* The retained or re-read source is the file on disk; read it the way the
      * per-file extract did (#1546), so the owner digest, the cached tree and
@@ -7981,6 +8027,7 @@ static bool c_lsp_cross_with_registry_run(CBMArena *arena, const char *source, i
     ctx.source_origin = source_origin;
     ctx.test_definition_owners = test_owners;
     ctx.test_macro_names = cpp_mode && test_macro_names;
+    ctx.scope_moves = scope_moves;
     ctx.registry_shared = true; /* Tier-2 shared registry: read-only, see flag doc */
     for (int i = 0; i < include_count; i++) {
         c_lsp_add_include(&ctx, include_paths[i], include_ns_qns[i]);
@@ -8004,17 +8051,19 @@ bool cbm_run_c_lsp_cross_with_registry(CBMArena *arena, const char *source, int 
                                        CBMResolvedCallArray *out) {
     return cbm_run_c_lsp_cross_with_registry_status(
                arena, source, source_len, module_qn, cpp_mode, reg, include_paths, include_ns_qns,
-               include_count, cached_tree, out, cpp_mode) == CBM_LSP_COMPLETE;
+               include_count, cached_tree, out, cpp_mode, NULL) == CBM_LSP_COMPLETE;
 }
 
 CBMLSPStatus cbm_run_c_lsp_cross_with_registry_status(
     CBMArena *arena, const char *source, int source_len, const char *module_qn, bool cpp_mode,
     CBMTypeRegistry *reg, const char **include_paths, const char **include_ns_qns,
-    int include_count, TSTree *cached_tree, CBMResolvedCallArray *out, bool test_macro_names) {
+    int include_count, TSTree *cached_tree, CBMResolvedCallArray *out, bool test_macro_names,
+    const CBMScopeMoveArray *scope_moves) {
     CBMLSPStatus status;
-    (void)c_lsp_cross_with_registry_run(
-        arena, source, source_len, module_qn, cpp_mode, reg, include_paths, include_ns_qns,
-        include_count, cached_tree, out, CBM_SOURCE_ORIGIN_RAW, NULL, test_macro_names, &status);
+    (void)c_lsp_cross_with_registry_run(arena, source, source_len, module_qn, cpp_mode, reg,
+                                        include_paths, include_ns_qns, include_count, cached_tree,
+                                        out, CBM_SOURCE_ORIGIN_RAW, NULL, test_macro_names,
+                                        scope_moves, &status);
     return status;
 }
 
@@ -8029,7 +8078,8 @@ bool cbm_run_c_lsp_cross_with_registry_with_test_owners(
     CBMLSPStatus status;
     bool owners_ok = c_lsp_cross_with_registry_run(
         arena, source, source_len, module_qn, cpp_mode, reg, include_paths, include_ns_qns,
-        include_count, cached_tree, out, source_origin, test_owners, test_macro_names, &status);
+        include_count, cached_tree, out, source_origin, test_owners, test_macro_names,
+        test_owners ? &test_owners->scope_moves : NULL, &status);
     return owners_ok && status == CBM_LSP_COMPLETE;
 }
 
@@ -8040,7 +8090,8 @@ static bool c_lsp_cross_run(CBMArena *arena, const char *source, int source_len,
                             const char **include_paths, const char **include_ns_qns,
                             int include_count, TSTree *cached_tree, CBMResolvedCallArray *out,
                             CBMSourceOrigin source_origin, const CBMFileResult *test_owners,
-                            bool test_macro_names, CBMLSPStatus *status) {
+                            bool test_macro_names, const CBMScopeMoveArray *scope_moves,
+                            CBMLSPStatus *status) {
     *status = CBM_LSP_COMPLETE;
     /* Same bytes as the per-file extract (#1546); see
      * c_lsp_cross_with_registry_run. */
@@ -8100,6 +8151,7 @@ static bool c_lsp_cross_run(CBMArena *arena, const char *source, int source_len,
     ctx.source_origin = source_origin;
     ctx.test_definition_owners = test_owners;
     ctx.test_macro_names = cpp_mode && test_macro_names;
+    ctx.scope_moves = scope_moves;
 
     // Add include mappings
     for (int i = 0; i < include_count; i++) {
@@ -8124,7 +8176,7 @@ bool cbm_run_c_lsp_cross(CBMArena *arena, const char *source, int source_len, co
                          CBMResolvedCallArray *out) {
     return cbm_run_c_lsp_cross_status(arena, source, source_len, module_qn, cpp_mode, defs,
                                       def_count, include_paths, include_ns_qns, include_count,
-                                      cached_tree, out, cpp_mode) == CBM_LSP_COMPLETE;
+                                      cached_tree, out, cpp_mode, NULL) == CBM_LSP_COMPLETE;
 }
 
 CBMLSPStatus cbm_run_c_lsp_cross_status(CBMArena *arena, const char *source, int source_len,
@@ -8132,11 +8184,12 @@ CBMLSPStatus cbm_run_c_lsp_cross_status(CBMArena *arena, const char *source, int
                                         int def_count, const char **include_paths,
                                         const char **include_ns_qns, int include_count,
                                         TSTree *cached_tree, CBMResolvedCallArray *out,
-                                        bool test_macro_names) {
+                                        bool test_macro_names,
+                                        const CBMScopeMoveArray *scope_moves) {
     CBMLSPStatus status;
     (void)c_lsp_cross_run(arena, source, source_len, module_qn, cpp_mode, defs, def_count,
                           include_paths, include_ns_qns, include_count, cached_tree, out,
-                          CBM_SOURCE_ORIGIN_RAW, NULL, test_macro_names, &status);
+                          CBM_SOURCE_ORIGIN_RAW, NULL, test_macro_names, scope_moves, &status);
     return status;
 }
 
@@ -8149,10 +8202,10 @@ bool cbm_run_c_lsp_cross_with_test_owners(CBMArena *arena, const char *source, i
                                           CBMSourceOrigin source_origin,
                                           const CBMFileResult *test_owners, bool test_macro_names) {
     CBMLSPStatus status;
-    bool owners_ok =
-        c_lsp_cross_run(arena, source, source_len, module_qn, cpp_mode, defs, def_count,
-                        include_paths, include_ns_qns, include_count, cached_tree, out,
-                        source_origin, test_owners, test_macro_names, &status);
+    bool owners_ok = c_lsp_cross_run(arena, source, source_len, module_qn, cpp_mode, defs,
+                                     def_count, include_paths, include_ns_qns, include_count,
+                                     cached_tree, out, source_origin, test_owners, test_macro_names,
+                                     test_owners ? &test_owners->scope_moves : NULL, &status);
     return owners_ok && status == CBM_LSP_COMPLETE;
 }
 

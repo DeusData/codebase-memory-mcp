@@ -1379,6 +1379,22 @@ typedef struct {
     bool failed;
 } CBMDocLinkArray;
 
+/* C++: a definition that got back a namespace the raw parse lost (#3335).
+ * `cached_tree` still lacks it, so the cross-file C-LSP, which walks that tree,
+ * reads the scope of lines [start_line, end_line] here. */
+typedef struct {
+    const char *from; /* the QN the raw tree gives it */
+    const char *to;   /* its QN in `defs` */
+    uint32_t start_line;
+    uint32_t end_line;
+} CBMScopeMove;
+
+/* Ordered by line; no two entries overlap. */
+typedef struct {
+    CBMScopeMove *items;
+    int count;
+} CBMScopeMoveArray;
+
 // Full extraction result for one file.
 typedef struct CBMFileResult {
     CBMArena arena; // owns local memory; composites may also retain child arenas below
@@ -1527,6 +1543,8 @@ typedef struct CBMFileResult {
     /* Scope facts: definitions and includes in source order (extract_scope.c);
      * empty outside the languages with a scope row. */
     CBMScopeEventArray scope;
+
+    CBMScopeMoveArray scope_moves;
 } CBMFileResult;
 
 // --- Enclosing function cache ---
