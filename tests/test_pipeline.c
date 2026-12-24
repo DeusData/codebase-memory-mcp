@@ -49138,6 +49138,66 @@ TEST(incremental_routes_go_grpc_server_issue953) {
     PASS();
 }
 
+/* The same for a Python server. */
+TEST(incremental_routes_python_grpc_server_issue953) {
+#define PY_CART_BASE(package, rpc)                          \
+    "class CartServiceStub(object):\n"                      \
+    "    def __init__(self, channel):\n"                    \
+    "        self.GetCart = channel.unary_unary(\n"         \
+    "                '/" package ".CartService/GetCart',\n" \
+    "                )\n\n\n"                               \
+    "class CartServiceServicer(object):\n"                  \
+    "    def " rpc "(self, request, context):\n        raise NotImplementedError()\n"
+#define PY_CART_SERVER(base, key)         \
+    "from gen import cart_pb2_grpc\n\n\n" \
+    "class Cart(" base "):\n"             \
+    "    def GetCart(self, request, context):\n        return request[" key "]\n"
+#define PY_CART_BASE_REL "gen/cart_pb2_grpc.py"
+    const rti_edit_t method = {"web/cart.py",
+                               PY_CART_SERVER("cart_pb2_grpc.CartServiceServicer", "2")};
+    const rti_edit_t dropped = {"web/cart.py", PY_CART_SERVER("object", "1")};
+    const rti_edit_t moved = {PY_CART_BASE_REL, PY_CART_BASE("cart.v2", "GetCart")};
+    const rti_edit_t unlisted = {PY_CART_BASE_REL, PY_CART_BASE("cart.v1", "PutCart")};
+    const rti_edit_t gone = {PY_CART_BASE_REL, NULL};
+    const rti_edit_t with_base[] = {
+        {"web/cart.py", PY_CART_SERVER("cart_pb2_grpc.CartServiceServicer", "1")},
+        {PY_CART_BASE_REL, PY_CART_BASE("cart.v1", "GetCart")}};
+    const struct {
+        const char *name;
+        const rti_edit_t *edit;
+        int files; /* 1: without the generated file, the package is not known */
+        int route;
+        const char *after;
+        bool present;
+    } cases[] = {
+        /* The base's place in the project is in the stored surface and not in the
+         * fresh one, so the planner declines every edit of such a file today. */
+        {"python server, method edit", &method, 2, RTI_ANY_ROUTE, RTI_GRPC_V1, true},
+        {"foreign python server, method edit", &method, 1, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+         RTI_GRPC_SHORT, true},
+        {"python server, another base", &dropped, 2, RTI_ANY_ROUTE, RTI_GRPC_V1, false},
+        {"python server, another package", &moved, 2, RTI_ANY_ROUTE, RTI_GRPC_V1, false},
+        {"python server, rpc removed", &unlisted, 2, RTI_ANY_ROUTE, RTI_GRPC_V1, false},
+        {"python server, generated file removed", &gone, 2, RTI_ANY_ROUTE, RTI_GRPC_SHORT, true},
+    };
+#undef PY_CART_BASE_REL
+#undef PY_CART_SERVER
+#undef PY_CART_BASE
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const rti_case_t c = {.name = cases[i].name,
+                              .extra = with_base,
+                              .n_extra = cases[i].files,
+                              .edits = cases[i].edit,
+                              .n_edits = 1,
+                              .want_route = cases[i].route,
+                              .base_qn = cases[i].files == 2 ? RTI_GRPC_V1 : RTI_GRPC_SHORT,
+                              .after_qn = cases[i].after,
+                              .after_present = cases[i].present};
+        ASSERT_EQ(rti_run_case(&c, NULL), 0);
+    }
+    PASS();
+}
+
 /* The edit adds a handler / an rpc: its new Route appears, the old one stays.
  * Both take a full rebuild today (the planner declines an added definition
  * name), so they guard that route only. */
@@ -58413,6 +58473,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_go_grpc_server_issue953);
     RUN_TEST(incremental_routes_go_kit_client_issue3537);
     RUN_TEST(incremental_routes_go_kit_constant_changed_issue3537);
+    RUN_TEST(incremental_routes_python_grpc_server_issue953);
     RUN_TEST(incremental_routes_sveltekit_handler_added);
     RUN_TEST(incremental_routes_grpc_rpc_added);
     RUN_TEST(incremental_routes_sveltekit_route_deleted);

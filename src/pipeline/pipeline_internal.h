@@ -2529,7 +2529,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      call's package is not known (pass_parallel.c, pass_route_nodes.c). An
  *      index built before mixes the two, so it rebuilds once on upgrade.
  *  52: Go: a method that serves a gRPC rpc HANDLES its Route
- *      (create_go_grpc_handles). An index built before lacks the edges and the
+ *      (create_grpc_handles). An index built before lacks the edges and the
  *      services on the structs they need, so it rebuilds once on upgrade.
  *  53: Go: go-kit's grpc.NewClient makes a GRPC_CALLS edge to the rpc it names
  *      (extract_calls.c, extract_defs.c, cbm_pipeline_emit_go_kit_grpc). An
@@ -2597,8 +2597,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      generated file is not in the project (cbm_grpc_protos_t). An index built
  *      before lacks these edges for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  66: Python: a method of a class whose base is a generated <Service>Servicer
+ *      HANDLES the Route of its rpc (create_grpc_handles). An index built before
+ *      lacks the edges and the services on the classes they need, so it rebuilds
+ *      once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 65 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 66 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

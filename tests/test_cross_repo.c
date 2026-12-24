@@ -2894,6 +2894,101 @@ TEST(cross_repo_grpc_code_goes_before_the_proto_in_targets_issue953) {
     PASS();
 }
 
+TEST(python_grpc_server_methods_handle_their_rpcs_issue953) {
+#define PY_RPC(name) "    def " name "(self, request, context):\n        return None\n\n"
+#define PY_ORDER_BASE(package)                                \
+    "class OrderServiceStub(object):\n"                       \
+    "    def __init__(self, channel):\n"                      \
+    "        self.GetOrder = channel.unary_unary(\n"          \
+    "                '/" package ".OrderService/GetOrder',\n" \
+    "                )\n\n\n"                                 \
+    "class OrderServiceServicer(object):\n" PY_RPC("GetOrder") PY_RPC("listOrders")
+    static const struct {
+        const char *path, *text;
+    } files[] = {
+        /* The rpcs are listed in another package: the shape of a method tells. */
+        {"cart/server.py",
+         "from contracts.cart import cart_pb2, cart_pb2_grpc\n\n\n"
+         "class Cart(cart_pb2_grpc.CartServiceServicer):\n" PY_RPC(
+             "GetCart") "    async def Watch(\n"
+                        "        self,\n"
+                        "        request: cart_pb2.WatchRequest,\n"
+                        "        context: ServicerContext[cart_pb2.WatchRequest, cart_pb2.Event],\n"
+                        "    ) -> AsyncIterator[cart_pb2.Event]:\n"
+                        "        yield None\n\n"
+                        /* and none of these is an rpc */
+                        "    def load(self, request, context):\n        return None\n\n"
+                        "    def Load(self, cart_id):\n        return None\n\n"
+                        "    def Store(self, *carts, context):\n        return None\n\n"
+                        "    @staticmethod\n"
+                        "    def Total(cart, prices, context):\n        return None\n"},
+        /* The class itself is imported, under another name; it has no "Service". */
+        {"greet/server.py",
+         "from contracts.greet.greeter_pb2_grpc import GreeterServicer as Base\n\n\n"
+         "class Greeter(Base):\n" PY_RPC("SayHello")},
+        /* Not a server: a hand-written base, no base; two services the method
+         * may be of; a test. */
+        {"cart/other.py",
+         "from contracts import cart_pb2_grpc, stock_pb2_grpc\n"
+         "from cart.paper import PaperServicer\n\n\n"
+         "class Paper(PaperServicer):\n" PY_RPC("Print") "\nclass Plain:\n" PY_RPC(
+             "GetCart") "\nclass Both(cart_pb2_grpc.CartServiceServicer, "
+                        "stock_pb2_grpc.StockServiceServicer):\n" PY_RPC("GetBoth")},
+        {"tests/test_cart.py",
+         "from contracts.cart import cart_pb2_grpc\n\n\n"
+         "class FakeCart(cart_pb2_grpc.CartServiceServicer):\n" PY_RPC("GetCart")},
+        /* The generated file is in the project: it lists the rpcs and names the
+         * package, so a helper that looks like an rpc is told apart. The other
+         * service of the class, listed elsewhere, does not get GetOrder. */
+        {"gen/order_pb2_grpc.py", PY_ORDER_BASE("shop.v1")},
+        {"order/server.py", "from gen import order_pb2_grpc\n\n\n"
+                            "class Order(order_pb2_grpc.OrderServiceServicer):\n" PY_RPC("GetOrder")
+                                PY_RPC("listOrders") PY_RPC("Preview")},
+        {"order/health.py",
+         "from gen import order_pb2_grpc\n"
+         "from grpc_health.v1 import health_pb2_grpc\n\n\n"
+         "class Checked(order_pb2_grpc.OrderServiceServicer, "
+         "health_pb2_grpc.HealthServicer):\n" PY_RPC("GetOrder") PY_RPC("Check")},
+        /* Two scripts, each with its own generated file next to it. */
+        {"one/bill_pb2_grpc.py",
+         "class BillServicer(object):\n" PY_RPC("Pay") "\nPATH = '/one.Bill/Pay'\n"},
+        {"two/bill_pb2_grpc.py",
+         "class BillServicer(object):\n" PY_RPC("Pay") "\nPATH = '/two.Bill/Pay'\n"},
+        {"two/server.py", "import bill_pb2_grpc\n\n\n"
+                          "class Bill(bill_pb2_grpc.BillServicer):\n" PY_RPC("Pay")}};
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    char dir[256] = "/tmp/cbm_cr953p_XXXXXX";
+    char project[256] = {0};
+    char handles[4096] = {0};
+    bool made = cbm_mkdtemp(dir) != NULL;
+    bool ok = made;
+    for (size_t i = 0; ok && i < sizeof(files) / sizeof(files[0]); i++) {
+        ok = th_write_file(TH_PATH(dir, files[i].path), files[i].text) == 0;
+    }
+    ok = ok && cross_repo_index(dir, project, sizeof(project)) &&
+         cross_repo_grpc_handles(&fixture, project, handles, sizeof(handles));
+    if (made) {
+        th_rmtree(dir);
+    }
+    cross_repo_fixture_end(&fixture);
+#undef PY_ORDER_BASE
+#undef PY_RPC
+    ASSERT_TRUE(ok);
+    ASSERT_STR_EQ(handles, "cart.server.Cart.GetCart CartService/GetCart\n"
+                           "cart.server.Cart.Watch CartService/Watch\n"
+                           "greet.server.Greeter.SayHello Greeter/SayHello\n"
+                           "order.health.Checked.Check Health/Check\n"
+                           "order.health.Checked.GetOrder shop.v1.OrderService/GetOrder\n"
+                           "order.server.Order.GetOrder shop.v1.OrderService/GetOrder\n"
+                           "order.server.Order.listOrders shop.v1.OrderService/listOrders\n"
+                           "two.server.Bill.Pay two.Bill/Pay\n");
+    PASS();
+}
+
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
     RUN_TEST(cross_repo_grpc_client_matches_proto_service_issue953);
@@ -2910,6 +3005,7 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_rerun_removes_links_of_a_removed_call);
     RUN_TEST(cross_repo_grpc_unknown_package_from_the_server_side);
     RUN_TEST(cross_repo_grpc_code_goes_before_the_proto_in_targets_issue953);
+    RUN_TEST(python_grpc_server_methods_handle_their_rpcs_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
     RUN_TEST(cross_repo_escapes_handler_and_caller_names_issue3266);
     RUN_TEST(cross_repo_long_channel_name_props_issue3266);
