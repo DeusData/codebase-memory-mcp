@@ -444,6 +444,40 @@ static void go_index_free_list(const char *key, void *val, void *userdata) {
     cbm_free(CBM_MEM_CLASS_SEMANTIC, list);
 }
 
+/* An update holds the unchanged files' nodes as stand-ins without their edges
+ * (pipeline_incremental.c): a kept interface has no methods there, so no
+ * re-created type could satisfy it. Load the DEFINES_METHOD edges of every
+ * kept Go interface as read-only stand-in edges first. Kept types need
+ * nothing: their methods are found by QN (go_index_visit_node). A no-op in a
+ * full build. Returns false on failure. */
+static bool go_load_kept_interfaces(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t **ifaces,
+                                    int iface_count) {
+    if (!ctx->load_standin_edges || iface_count == 0) {
+        return true;
+    }
+    int64_t *kept = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)iface_count * sizeof(*kept));
+    if (!kept) {
+        return false;
+    }
+    int n = 0;
+    for (int i = 0; i < iface_count; i++) {
+        const cbm_gbuf_node_t *iface = ifaces[i];
+        if (iface->id > ctx->standin_max_id || !iface->file_path ||
+            !fp_ends_with(iface->file_path, ".go")) {
+            continue;
+        }
+        const cbm_gbuf_edge_t **dm = NULL;
+        int dm_count = 0;
+        cbm_gbuf_find_edges_by_source_type(ctx->gbuf, iface->id, "DEFINES_METHOD", &dm, &dm_count);
+        if (dm_count == 0) {
+            kept[n++] = iface->id;
+        }
+    }
+    bool ok = n == 0 || ctx->load_standin_edges(ctx->standin_ud, ctx->gbuf, kept, n) >= 0;
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, kept);
+    return ok;
+}
+
 int cbm_pipeline_implements_go(cbm_pipeline_ctx_t *ctx) {
     int edge_count = 0;
 
@@ -452,6 +486,11 @@ int cbm_pipeline_implements_go(cbm_pipeline_ctx_t *ctx) {
     int iface_count = 0;
     if (cbm_gbuf_find_by_label(ctx->gbuf, "Interface", &ifaces, &iface_count) != 0) {
         return 0;
+    }
+    if (!go_load_kept_interfaces(ctx, ifaces, iface_count)) {
+        /* Implementations of kept interfaces would go missing: the repair declines. */
+        ctx->standin_failed = true;
+        cbm_log_warn("pass.implements_go.standin_failed", "interfaces", itoa_log(iface_count));
     }
 
     /* Find candidate concrete types. In Go the type that satisfies an interface
