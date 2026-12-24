@@ -29,6 +29,7 @@ static void resolve_calls_in_node(GoLSPContext *ctx, TSNode node) {
 static void emit_resolved_call(GoLSPContext *ctx, const char *callee_qn, const char *strategy,
                                float confidence, TSNode site);
 static const char *go_exact_callable_target(GoLSPContext *ctx, TSNode node);
+static const char *go_requalify_via_imports(GoLSPContext *ctx, const char *type_qn);
 static const CBMType *go_lookup_field(GoLSPContext *ctx, const char *type_qn,
                                       const char *field_name, int depth);
 static void extract_type_params_from_ast(CBMArena *arena, CBMTypeRegistry *reg, TSNode root,
@@ -511,6 +512,63 @@ static const CBMRegisteredFunc *go_lookup_func_callable(const CBMTypeRegistry *r
     return f && (f->flags & CBM_FUNC_FLAG_VALUE) ? NULL : f;
 }
 
+#define GO_GRPC_PATH "google.golang.org/grpc"
+
+/* The type a call into a gRPC package outside the project returns, by the names
+ * grpc-go and protoc-gen-go-grpc give their functions: grpc.NewClient, Dial and
+ * DialContext open a connection, and New<X>ServiceClient(connection) makes the
+ * <X>ServiceClient of its package. NULL for any other call: an argument that is
+ * not known to be a connection proves nothing about the constructor. */
+static const CBMType *go_grpc_call_type(GoLSPContext *ctx, TSNode func_node, TSNode args_node) {
+    static const char service_client[] = "ServiceClient";
+    if (strcmp(ts_node_type(func_node), "selector_expression") != 0) {
+        return NULL;
+    }
+    TSNode operand = ts_node_child_by_field_name(func_node, "operand", 7);
+    TSNode field = ts_node_child_by_field_name(func_node, "field", 5);
+    if (ts_node_is_null(operand) || ts_node_is_null(field) ||
+        strcmp(ts_node_type(operand), "identifier") != 0) {
+        return NULL;
+    }
+    const char *path = resolve_unshadowed_import(ctx, lsp_node_text(ctx, operand));
+    const char *func = lsp_node_text(ctx, field);
+    if (!path || !func) {
+        return NULL;
+    }
+    if (strcmp(path, GO_GRPC_PATH) == 0 &&
+        (strcmp(func, "NewClient") == 0 || strcmp(func, "Dial") == 0 ||
+         strcmp(func, "DialContext") == 0)) {
+        const CBMType *results[] = {
+            cbm_type_pointer(ctx->arena, cbm_type_named(ctx->arena, GO_GRPC_PATH ".ClientConn")),
+            cbm_type_builtin(ctx->arena, "error")};
+        return cbm_type_tuple(ctx->arena, results, 2);
+    }
+    size_t len = strlen(func);
+    size_t suffix = sizeof(service_client) - 1;
+    if (strncmp(func, "New", 3) != 0 || len <= 3 + suffix ||
+        strcmp(func + len - suffix, service_client) != 0 || ts_node_is_null(args_node) ||
+        ts_node_named_child_count(args_node) != 1) {
+        return NULL;
+    }
+    const CBMType *conn = go_eval_expr_type(ctx, ts_node_named_child(args_node, 0));
+    if (conn->kind == CBM_TYPE_POINTER) {
+        conn = cbm_type_deref(conn);
+    }
+    if (conn->kind != CBM_TYPE_NAMED) {
+        return NULL;
+    }
+    /* A field or a result type is spelled "<this package>.<alias>.ClientConn". */
+    const char *conn_qn = conn->data.named.qualified_name;
+    if (strncmp(conn_qn, GO_GRPC_PATH, sizeof(GO_GRPC_PATH) - 1) != 0) {
+        conn_qn = go_requalify_via_imports(ctx, conn_qn);
+    }
+    if (!conn_qn || (strcmp(conn_qn, GO_GRPC_PATH ".ClientConn") != 0 &&
+                     strcmp(conn_qn, GO_GRPC_PATH ".ClientConnInterface") != 0)) {
+        return NULL;
+    }
+    return cbm_type_named(ctx->arena, cbm_arena_sprintf(ctx->arena, "%s.%s", path, func + 3));
+}
+
 const CBMType *go_eval_expr_type(GoLSPContext *ctx, TSNode node) {
     if (ts_node_is_null(node))
         return cbm_type_unknown();
@@ -848,7 +906,8 @@ const CBMType *go_eval_expr_type(GoLSPContext *ctx, TSNode node) {
             }
         }
 
-        return cbm_type_unknown();
+        const CBMType *grpc_type = go_grpc_call_type(ctx, func_node, args_node);
+        return grpc_type ? grpc_type : cbm_type_unknown();
     }
 
     // --- Composite literal: Type{...} ---
@@ -1678,8 +1737,8 @@ static void emit_unresolved_reference(GoLSPContext *ctx, const char *source_name
 }
 
 // Emit a diagnostic for an unresolved call (confidence 0.0).
-static void emit_unresolved_call(GoLSPContext *ctx, const char *expr_text, const char *reason,
-                                 TSNode site) {
+static void go_emit_unresolved(GoLSPContext *ctx, const char *expr_text, const char *reason,
+                               bool pointer_receiver, TSNode site) {
     if (!ctx->resolved_calls || !ctx->enclosing_func_qn)
         return;
 
@@ -1690,11 +1749,17 @@ static void emit_unresolved_call(GoLSPContext *ctx, const char *expr_text, const
     rc.confidence = 0.0f;
     rc.reason = reason;
     rc.kind = CBM_RESOLVED_INVOCATION;
+    rc.pointer_receiver = pointer_receiver;
     if (!ts_node_is_null(site)) {
         rc.site_start_byte = ts_node_start_byte(site);
         rc.site_end_byte = ts_node_end_byte(site);
     }
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
+}
+
+static void emit_unresolved_call(GoLSPContext *ctx, const char *expr_text, const char *reason,
+                                 TSNode site) {
+    go_emit_unresolved(ctx, expr_text, reason, false, site);
 }
 
 /* Only direct argument expressions are candidates. Descending into a
@@ -1975,11 +2040,11 @@ static void resolve_calls_in_node_inner(GoLSPContext *ctx, TSNode node) {
 
                         // Type resolved to NAMED but neither method nor interface matched
                         if (base && base->kind == CBM_TYPE_NAMED) {
-                            emit_unresolved_call(ctx,
-                                                 cbm_arena_sprintf(ctx->arena, "%s.%s",
-                                                                   base->data.named.qualified_name,
-                                                                   field_name),
-                                                 "method_not_found", node);
+                            go_emit_unresolved(
+                                ctx,
+                                cbm_arena_sprintf(ctx->arena, "%s.%s",
+                                                  base->data.named.qualified_name, field_name),
+                                "method_not_found", recv_type->kind == CBM_TYPE_POINTER, node);
                         } else if (cbm_type_is_unknown(recv_type)) {
                             char *operand_text = lsp_node_text(ctx, operand);
                             emit_unresolved_call(

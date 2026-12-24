@@ -1287,6 +1287,29 @@ static bool cross_repo_seed_channel_pair(const cross_repo_fixture_t *fixture,
     return ok;
 }
 
+/* Edges of a type that start at the function or method named `caller`. */
+static int cross_repo_count_from(const cross_repo_fixture_t *fixture, const char *project,
+                                 const char *edge_type, const char *caller) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return -1;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    sqlite3_stmt *stmt = NULL;
+    int count = -1;
+    if (store && sqlite3_prepare_v2(cbm_store_get_db(store),
+                                    "SELECT count(*) FROM edges e JOIN nodes n ON n.id = "
+                                    "e.source_id WHERE e.type = ?1 AND n.name = ?2",
+                                    -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, edge_type, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 2, caller, -1, SQLITE_STATIC);
+        count = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
+    }
+    sqlite3_finalize(stmt);
+    cbm_store_close(store);
+    return count;
+}
+
 /* Count edges of edge_type in project whose properties are valid JSON and
  * carry exactly `expected` at json_path. -1 on a query error. */
 static int cross_repo_count_props_equal(const cross_repo_fixture_t *fixture, const char *project,
@@ -1707,6 +1730,160 @@ TEST(cross_repo_grpc_client_matches_proto_service_issue953) {
     PASS();
 }
 
+/* Write a Go repo that calls CartService through a client generated in another
+ * module, and the look-alikes of such a call: `calls.go` holds both. */
+static bool cross_repo_write_grpc_importer(const char *dir) {
+    for (int i = 0; i < 60; i++) { /* past MIN_FILES_FOR_PARALLEL */
+        char rel[64];
+        char body[64];
+        snprintf(rel, sizeof(rel), "pad/pad%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc Pad%02d() {}\n", i);
+        if (th_write_file(TH_PATH(dir, rel), body) != 0) {
+            return false;
+        }
+    }
+    return th_write_file(TH_PATH(dir, "go.mod"), "module example.com/web\n\ngo 1.22\n") == 0 &&
+           th_write_file(TH_PATH(dir, "web/handler.go"),
+                         "package web\n\n"
+                         "import (\n\t\"context\"\n\n"
+                         "\t\"example.com/billing/billing\"\n"
+                         "\t\"example.com/cart/gen/cartpb\"\n"
+                         "\t\"github.com/gophercloud/gophercloud\"\n"
+                         "\t\"google.golang.org/grpc\"\n)\n\n"
+                         "type Handler struct {\n"
+                         "\tcartClient cartpb.CartServiceClient\n"
+                         "\tconn       *grpc.ClientConn\n"
+                         "\tbills      *billing.CartServiceClient\n"
+                         "\tcloud      *gophercloud.ServiceClient\n"
+                         "}\n\n"
+                         "func (h *Handler) Field(ctx context.Context) {\n"
+                         "\th.cartClient.GetCart(ctx, \"u1\")\n"
+                         "}\n") == 0 &&
+           th_write_file(TH_PATH(dir, "web/calls.go"),
+                         "package web\n\n"
+                         "import (\n\t\"context\"\n\n"
+                         "\t\"example.com/billing/billing\"\n"
+                         "\t\"example.com/cart/gen/cartpb\"\n"
+                         "\t\"example.com/cart/mocks\"\n"
+                         "\t\"example.com/lib/http\"\n"
+                         "\t\"example.com/lib/redis\"\n"
+                         "\t\"example.com/lib/storage\"\n"
+                         "\t\"google.golang.org/grpc\"\n)\n\n"
+                         "func (h *Handler) OtherFileField(ctx context.Context) {\n"
+                         "\th.cartClient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func Param(ctx context.Context, c cartpb.CartServiceClient) {\n"
+                         "\tc.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func VerbMethod(ctx context.Context, c cartpb.CartServiceClient) {\n"
+                         "\tc.Get(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func Local(ctx context.Context, conn grpc.ClientConnInterface) {\n"
+                         "\tclient := cartpb.NewCartServiceClient(conn)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func Dialed(ctx context.Context) {\n"
+                         "\tconn, _ := grpc.NewClient(\"cart:80\")\n"
+                         "\tcartpb.NewCartServiceClient(conn).GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         /* No gRPC client below: each GetCart would reach the service. */
+                         "func (h *Handler) NotPointer(ctx context.Context) {\n"
+                         "\th.bills.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func (h *Handler) NotCloud(ctx context.Context) {\n"
+                         "\th.cloud.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotURL(ctx context.Context, url string) {\n"
+                         "\tclient := billing.NewCartServiceClient(url)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotMock(ctx context.Context, ctrl any) {\n"
+                         "\tclient := mocks.NewMockCartServiceClient(ctrl)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotHTTP(ctx context.Context) {\n"
+                         "\tclient := http.NewClient()\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotRedis(ctx context.Context, c *redis.Client) {\n"
+                         "\tc.GetCart(ctx, \"u1\")\n"
+                         "\tredis.NewClient(nil).GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotStorage(ctx context.Context, conn *grpc.ClientConn) {\n"
+                         "\tclient := storage.NewCartClient(conn)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n") == 0;
+}
+
+/* issue #953: a caller whose generated client lives in another module. The type
+ * of the field, parameter or variable names the service; a client that is not
+ * proven to be a generated one gets no gRPC edge. */
+TEST(cross_repo_grpc_client_of_another_module_issue953) {
+    static const char *const linked[] = {"Field",      "OtherFileField", "Param",
+                                         "VerbMethod", "Local",          "Dialed"};
+    enum { LINKED = sizeof(linked) / sizeof(linked[0]) };
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+
+    char client_dir[256] = "/tmp/cbm_cr953m_cli_XXXXXX";
+    char server_dir[256] = "/tmp/cbm_cr953m_srv_XXXXXX";
+    char client[256] = {0};
+    char server[256] = {0};
+    bool have_client = cbm_mkdtemp(client_dir) != NULL;
+    bool have_server = cbm_mkdtemp(server_dir) != NULL;
+    bool indexed = have_client && have_server && cross_repo_write_grpc_importer(client_dir) &&
+                   th_write_file(TH_PATH(server_dir, "proto/cart.proto"),
+                                 "syntax = \"proto3\";\npackage shop.v1;\n\n"
+                                 "message GetCartRequest { string id = 1; }\n"
+                                 "message GetCartResponse { string id = 1; }\n\n"
+                                 "service CartService {\n"
+                                 "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+                                 "  rpc Get(GetCartRequest) returns (GetCartResponse);\n"
+                                 "}\n") == 0 &&
+                   cross_repo_index(client_dir, client, sizeof(client)) &&
+                   cross_repo_index(server_dir, server, sizeof(server));
+
+    int local_calls = -1;
+    int cross_total = -1;
+    int wrong = 0;
+    if (indexed) {
+        const char *target = server;
+        cbm_cross_repo_result_t result = cbm_cross_repo_match(client, &target, 1);
+        cbm_cross_repo_result_free(&result);
+        local_calls = cross_repo_count_edges(&fixture, client, "GRPC_CALLS");
+        cross_total = cross_repo_count_edges(&fixture, client, "CROSS_GRPC_CALLS");
+        for (int i = 0; i < LINKED; i++) {
+            int links = cross_repo_count_from(&fixture, client, "CROSS_GRPC_CALLS", linked[i]);
+            if (links != 1) {
+                printf("  %s: %d links, want 1\n", linked[i], links);
+                wrong++;
+            }
+        }
+    }
+
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    if (have_client) {
+        th_rmtree(client_dir);
+    }
+    if (have_server) {
+        th_rmtree(server_dir);
+    }
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_TRUE(indexed);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_EQ(local_calls, LINKED); /* so none of the Not* functions has an edge */
+    ASSERT_EQ(cross_total, LINKED);
+    PASS();
+}
+
 /* Index a client whose CartService client names `cart_package` and one server
  * per entry of `packages`, match the client against all of them, and put the
  * number of links each server got into `links`. */
@@ -1791,6 +1968,7 @@ TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953) {
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
     RUN_TEST(cross_repo_grpc_client_matches_proto_service_issue953);
+    RUN_TEST(cross_repo_grpc_client_of_another_module_issue953);
     RUN_TEST(cross_repo_grpc_package_picks_the_service_issue953);
     RUN_TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);

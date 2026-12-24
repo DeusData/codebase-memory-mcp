@@ -47386,6 +47386,52 @@ TEST(incremental_routes_grpc_client_package_changed_issue953) {
     PASS();
 }
 
+/* The client is generated in another module and held in a field that another
+ * file declares. An edit of the call and an edit of the field's type both give
+ * the edges of a full build. */
+#define RTI_GO_HANDLER(service)                                 \
+    "package web\n\nimport \"example.com/cart/gen/cartpb\"\n\n" \
+    "type Handler struct {\n\tcartClient cartpb." service "ServiceClient\n}\n"
+#define RTI_GO_FIELD_CALL(id)                         \
+    "package web\n\nimport \"context\"\n\n"           \
+    "func (h *Handler) Show(ctx context.Context) {\n" \
+    "\th.cartClient.GetCart(ctx, \"" id "\")\n"       \
+    "}\n"
+#define RTI_GO_FIELD_EDGE(service) \
+    "GRPC_CALLS fdinc.web.Handler.Show -> __grpc__" service "Service/GetCart "
+
+TEST(incremental_routes_grpc_client_of_another_module_issue953) {
+    const rti_edit_t extra[] = {{"go.mod", "module example.com/m\n\ngo 1.22\n"},
+                                {"proto/v1/cart.proto", RTI_CART_PROTO("cart.v1")},
+                                {"web/handler.go", RTI_GO_HANDLER("Cart")},
+                                {"web/page.go", RTI_GO_FIELD_CALL("a")}};
+    const rti_edit_t caller = {"web/page.go", RTI_GO_FIELD_CALL("b")};
+    const rti_edit_t field = {"web/handler.go", RTI_GO_HANDLER("Wishlist")};
+    const rti_case_t cases[] = {{.name = "imported client, caller edit",
+                                 .edits = &caller,
+                                 .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                                 .after_present = true,
+                                 .after_call = RTI_GO_FIELD_EDGE("Cart")},
+                                {.name = "imported client, field type edit",
+                                 .edits = &field,
+                                 .want_route = RTI_ANY_ROUTE,
+                                 .after_call = RTI_GO_FIELD_EDGE("Wishlist")}};
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        rti_case_t c = cases[i];
+        c.fillers = 60;
+        c.extra = extra;
+        c.n_extra = 4;
+        c.n_edits = 1;
+        c.base_qn = c.after_qn = RTI_GRPC_SHORT;
+        c.base_call = RTI_GO_FIELD_EDGE("Cart");
+        XlangEnvSave env = xlang_env_select(true);
+        int verdict = rti_run_case(&c, NULL);
+        xlang_env_restore(&env);
+        ASSERT_EQ(verdict, 0);
+    }
+    PASS();
+}
+
 /* The edit adds a handler / an rpc: its new Route appears, the old one stays.
  * Both take a full rebuild today (the planner declines an added definition
  * name), so they guard that route only. */
@@ -56189,6 +56235,7 @@ SUITE(pipeline_c) {
     RUN_TEST(grpc_routes_of_two_packages_stay_apart_issue953);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
+    RUN_TEST(incremental_routes_grpc_client_of_another_module_issue953);
     RUN_TEST(incremental_routes_sveltekit_handler_added);
     RUN_TEST(incremental_routes_grpc_rpc_added);
     RUN_TEST(incremental_routes_sveltekit_route_deleted);

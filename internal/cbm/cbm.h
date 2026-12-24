@@ -1048,6 +1048,9 @@ typedef struct {
      * appended to callee_qn when the edge is written; NULL = none (always,
      * until a language enables its callable_identity mode). */
     const char *callee_sig;
+    /* Go, an unresolved method call: the receiver is a pointer, so its type is
+     * no interface (Go has no method call through a pointer to one). */
+    bool pointer_receiver;
 } CBMResolvedCall;
 
 typedef struct {
