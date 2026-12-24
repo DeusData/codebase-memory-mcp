@@ -1287,6 +1287,29 @@ static bool cross_repo_seed_channel_pair(const cross_repo_fixture_t *fixture,
     return ok;
 }
 
+/* Edges of a type that start at the function or method named `caller`. */
+static int cross_repo_count_from(const cross_repo_fixture_t *fixture, const char *project,
+                                 const char *edge_type, const char *caller) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return -1;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    sqlite3_stmt *stmt = NULL;
+    int count = -1;
+    if (store && sqlite3_prepare_v2(cbm_store_get_db(store),
+                                    "SELECT count(*) FROM edges e JOIN nodes n ON n.id = "
+                                    "e.source_id WHERE e.type = ?1 AND n.name = ?2",
+                                    -1, &stmt, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, edge_type, -1, SQLITE_STATIC);
+        sqlite3_bind_text(stmt, 2, caller, -1, SQLITE_STATIC);
+        count = sqlite3_step(stmt) == SQLITE_ROW ? sqlite3_column_int(stmt, 0) : -1;
+    }
+    sqlite3_finalize(stmt);
+    cbm_store_close(store);
+    return count;
+}
+
 /* Count edges of edge_type in project whose properties are valid JSON and
  * carry exactly `expected` at json_path. -1 on a query error. */
 static int cross_repo_count_props_equal(const cross_repo_fixture_t *fixture, const char *project,
@@ -1581,7 +1604,8 @@ TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611) {
 /* Write a Go repo that calls CartService/GetCart and WishlistService/GetCart
  * through generated clients. The fillers take it past MIN_FILES_FOR_PARALLEL
  * (50): only the parallel route emits GRPC_CALLS. `cart_package` is the proto
- * package the CartService client names, NULL when it names none. */
+ * package the CartService client names, "" when it names a service without one,
+ * NULL when it does not tell. */
 static bool cross_repo_write_grpc_client(const char *dir, const char *cart_package) {
     static const char *const services[] = {"Cart", "Wishlist"};
     for (int i = 0; i < 2; i++) {
@@ -1590,8 +1614,8 @@ static bool cross_repo_write_grpc_client(const char *dir, const char *cart_packa
         char full_name[128] = "";
         if (cart_package && i == 0) {
             snprintf(full_name, sizeof(full_name),
-                     "const CartService_GetCart_FullMethodName = \"/%s.CartService/GetCart\"\n\n",
-                     cart_package);
+                     "const CartService_GetCart_FullMethodName = \"/%s%sCartService/GetCart\"\n\n",
+                     cart_package, cart_package[0] ? "." : "");
         }
         snprintf(rel, sizeof(rel), "gen/shoppb/%s_grpc.pb.go", services[i]);
         snprintf(body, sizeof(body),
@@ -1707,6 +1731,196 @@ TEST(cross_repo_grpc_client_matches_proto_service_issue953) {
     PASS();
 }
 
+/* Write a Go repo that calls CartService through a client generated in another
+ * module, and the look-alikes of such a call: `calls.go` holds both. */
+static bool cross_repo_write_grpc_importer(const char *dir) {
+    for (int i = 0; i < 60; i++) { /* past MIN_FILES_FOR_PARALLEL */
+        char rel[64];
+        char body[64];
+        snprintf(rel, sizeof(rel), "pad/pad%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc Pad%02d() {}\n", i);
+        if (th_write_file(TH_PATH(dir, rel), body) != 0) {
+            return false;
+        }
+    }
+    return th_write_file(TH_PATH(dir, "go.mod"), "module example.com/web\n\ngo 1.22\n") == 0 &&
+           th_write_file(TH_PATH(dir, "web/handler.go"),
+                         "package web\n\n"
+                         "import (\n\t\"context\"\n\n"
+                         "\t\"example.com/billing/billing\"\n"
+                         "\t\"example.com/cart/gen/cartpb\"\n"
+                         "\t\"github.com/gophercloud/gophercloud\"\n"
+                         "\t\"google.golang.org/grpc\"\n)\n\n"
+                         "type Handler struct {\n"
+                         "\tcartClient cartpb.CartServiceClient\n"
+                         "\tconn       *grpc.ClientConn\n"
+                         "\tlink       *billing.ClientConn\n"
+                         "\turl        string\n"
+                         "\tbills      *billing.CartServiceClient\n"
+                         "\tcloud      *gophercloud.ServiceClient\n"
+                         "}\n\n"
+                         "func (h *Handler) Field(ctx context.Context) {\n"
+                         "\th.cartClient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func (h *Handler) HeldConn(ctx context.Context) {\n"
+                         "\tcartpb.NewCartServiceClient(h.conn).GetCart(ctx, \"u1\")\n"
+                         "}\n") == 0 &&
+           th_write_file(TH_PATH(dir, "web/calls.go"),
+                         "package web\n\n"
+                         "import (\n\t\"context\"\n\n"
+                         "\t\"example.com/billing/billing\"\n"
+                         "\t\"example.com/cart/gen/cartpb\"\n"
+                         "\t\"example.com/cart/mocks\"\n"
+                         "\t\"example.com/lib/http\"\n"
+                         "\t\"example.com/lib/redis\"\n"
+                         "\t\"example.com/lib/storage\"\n"
+                         "\t\"google.golang.org/grpc\"\n)\n\n"
+                         "func (h *Handler) OtherFileField(ctx context.Context) {\n"
+                         "\th.cartClient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func Param(ctx context.Context, c cartpb.CartServiceClient) {\n"
+                         "\tc.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func VerbMethod(ctx context.Context, c cartpb.CartServiceClient) {\n"
+                         "\tc.Get(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func Local(ctx context.Context, conn grpc.ClientConnInterface) {\n"
+                         "\tclient := cartpb.NewCartServiceClient(conn)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func Dialed(ctx context.Context) {\n"
+                         "\tconn, _ := grpc.NewClient(\"cart:80\")\n"
+                         "\tcartpb.NewCartServiceClient(conn).GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         /* No gRPC client below: each GetCart would reach the service. */
+                         "func (h *Handler) NotPointer(ctx context.Context) {\n"
+                         "\th.bills.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func (h *Handler) NotCloud(ctx context.Context) {\n"
+                         "\th.cloud.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotURL(ctx context.Context, url string) {\n"
+                         "\tclient := billing.NewCartServiceClient(url)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotMock(ctx context.Context, ctrl any) {\n"
+                         "\tclient := mocks.NewMockCartServiceClient(ctrl)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotHTTP(ctx context.Context) {\n"
+                         "\tclient := http.NewClient()\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotRedis(ctx context.Context, c *redis.Client) {\n"
+                         "\tc.GetCart(ctx, \"u1\")\n"
+                         "\tredis.NewClient(nil).GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotStorage(ctx context.Context, conn *grpc.ClientConn) {\n"
+                         "\tclient := storage.NewCartClient(conn)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func NotNamed(ctx context.Context, b storage.CartServiceBucket) {\n"
+                         "\tb.GetCart(ctx, \"u1\")\n"
+                         "}\n") == 0 &&
+           /* The connection is a field, and this file does not import grpc. */
+           th_write_file(TH_PATH(dir, "web/held.go"),
+                         "package web\n\n"
+                         "import (\n\t\"context\"\n\n"
+                         "\t\"example.com/billing/billing\"\n"
+                         "\t\"example.com/cart/gen/cartpb\"\n)\n\n"
+                         "func (h *Handler) HeldConnOtherFile(ctx context.Context) {\n"
+                         "\tclient := cartpb.NewCartServiceClient(h.conn)\n"
+                         "\tclient.GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func (h *Handler) NotHeldURL(ctx context.Context) {\n"
+                         "\tbilling.NewCartServiceClient(h.url).GetCart(ctx, \"u1\")\n"
+                         "}\n\n"
+                         "func (h *Handler) NotHeldConn(ctx context.Context) {\n"
+                         "\tbilling.NewCartServiceClient(h.link).GetCart(ctx, \"u1\")\n"
+                         "}\n") == 0 &&
+           /* A result of this file, with grpc under another name. */
+           th_write_file(TH_PATH(dir, "web/dial.go"),
+                         "package web\n\n"
+                         "import (\n\t\"context\"\n\n"
+                         "\t\"example.com/cart/gen/cartpb\"\n"
+                         "\trpc \"google.golang.org/grpc\"\n)\n\n"
+                         "func dial() (*rpc.ClientConn, error) {\n\treturn nil, nil\n}\n\n"
+                         "func DialedByHelper(ctx context.Context) {\n"
+                         "\tconn, _ := dial()\n"
+                         "\tcartpb.NewCartServiceClient(conn).GetCart(ctx, \"u1\")\n"
+                         "}\n") == 0;
+}
+
+/* issue #953: a caller whose generated client lives in another module. The type
+ * of the field, parameter or variable names the service; a client that is not
+ * proven to be a generated one gets no gRPC edge. */
+TEST(cross_repo_grpc_client_of_another_module_issue953) {
+    static const char *const linked[] = {
+        "Field",    "OtherFileField",    "Param",         "VerbMethod", "Local", "Dialed",
+        "HeldConn", "HeldConnOtherFile", "DialedByHelper"};
+    enum { LINKED = sizeof(linked) / sizeof(linked[0]) };
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+
+    char client_dir[256] = "/tmp/cbm_cr953m_cli_XXXXXX";
+    char server_dir[256] = "/tmp/cbm_cr953m_srv_XXXXXX";
+    char client[256] = {0};
+    char server[256] = {0};
+    bool have_client = cbm_mkdtemp(client_dir) != NULL;
+    bool have_server = cbm_mkdtemp(server_dir) != NULL;
+    bool indexed = have_client && have_server && cross_repo_write_grpc_importer(client_dir) &&
+                   th_write_file(TH_PATH(server_dir, "proto/cart.proto"),
+                                 "syntax = \"proto3\";\npackage shop.v1;\n\n"
+                                 "message GetCartRequest { string id = 1; }\n"
+                                 "message GetCartResponse { string id = 1; }\n\n"
+                                 "service CartService {\n"
+                                 "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+                                 "  rpc Get(GetCartRequest) returns (GetCartResponse);\n"
+                                 "}\n") == 0 &&
+                   cross_repo_index(client_dir, client, sizeof(client)) &&
+                   cross_repo_index(server_dir, server, sizeof(server));
+
+    int local_calls = -1;
+    int cross_total = -1;
+    int wrong = 0;
+    if (indexed) {
+        const char *target = server;
+        cbm_cross_repo_result_t result = cbm_cross_repo_match(client, &target, 1);
+        cbm_cross_repo_result_free(&result);
+        local_calls = cross_repo_count_edges(&fixture, client, "GRPC_CALLS");
+        cross_total = cross_repo_count_edges(&fixture, client, "CROSS_GRPC_CALLS");
+        for (int i = 0; i < LINKED; i++) {
+            int links = cross_repo_count_from(&fixture, client, "CROSS_GRPC_CALLS", linked[i]);
+            if (links != 1) {
+                printf("  %s: %d links, want 1\n", linked[i], links);
+                wrong++;
+            }
+        }
+    }
+
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    if (have_client) {
+        th_rmtree(client_dir);
+    }
+    if (have_server) {
+        th_rmtree(server_dir);
+    }
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_TRUE(indexed);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_EQ(local_calls, LINKED); /* so none of the Not* functions has an edge */
+    ASSERT_EQ(cross_total, LINKED);
+    PASS();
+}
+
 /* Index a client whose CartService client names `cart_package` and one server
  * per entry of `packages`, match the client against all of them, and put the
  * number of links each server got into `links`. */
@@ -1732,13 +1946,13 @@ static bool cross_repo_grpc_links(const char *cart_package, const char *const *p
         char dir[256] = "/tmp/cbm_cr953p_srv_XXXXXX";
         char proto[512];
         snprintf(proto, sizeof(proto),
-                 "syntax = \"proto3\";\npackage %s;\n\n"
+                 "syntax = \"proto3\";\n%s%s%s\n"
                  "message GetCartRequest { string id = 1; }\n"
                  "message GetCartResponse { string id = 1; }\n\n"
                  "service CartService {\n"
                  "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
                  "}\n",
-                 packages[i]);
+                 packages[i][0] ? "package " : "", packages[i], packages[i][0] ? ";\n" : "");
         ok = cbm_mkdtemp(dir) != NULL;
         if (ok) {
             ok = th_write_file(TH_PATH(dir, "proto/cart.proto"), proto) == 0 &&
@@ -1773,6 +1987,22 @@ TEST(cross_repo_grpc_package_picks_the_service_issue953) {
     PASS();
 }
 
+/* The same for a service without a package: the client that knows it reaches that
+ * one alone, and a client that does not tell reaches it when it is the only one. */
+TEST(cross_repo_grpc_service_without_package_issue953) {
+    const char *const packages[] = {"", "cart.public.v1"};
+    int links[2] = {-1, -1};
+    ASSERT_TRUE(cross_repo_grpc_links("", packages, 2, links));
+    ASSERT_EQ(links[0], 1);
+    ASSERT_EQ(links[1], 0);
+    ASSERT_TRUE(cross_repo_grpc_links(NULL, packages, 2, links));
+    ASSERT_EQ(links[0], 0);
+    ASSERT_EQ(links[1], 0);
+    ASSERT_TRUE(cross_repo_grpc_links(NULL, packages, 1, links));
+    ASSERT_EQ(links[0], 1);
+    PASS();
+}
+
 /* A client that names no package reaches neither of two services, and both
  * projects when they hold the same one. */
 TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953) {
@@ -1788,11 +2018,551 @@ TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953) {
     PASS();
 }
 
+/* A generated client of the project itself, held in a field or a parameter: the
+ * type names the service, whatever the variable is called. */
+TEST(cross_repo_grpc_service_is_named_by_the_client_type_issue953) {
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+
+    char client_dir[256] = "/tmp/cbm_cr953t_cli_XXXXXX";
+    char server_dir[256] = "/tmp/cbm_cr953t_srv_XXXXXX";
+    char client[256] = {0};
+    char server[256] = {0};
+    bool have_client = cbm_mkdtemp(client_dir) != NULL;
+    bool have_server = cbm_mkdtemp(server_dir) != NULL;
+    bool indexed =
+        have_client && have_server && cross_repo_write_grpc_client(client_dir, "shop.v1") &&
+        th_write_file(TH_PATH(client_dir, "web/handler.go"),
+                      "package web\n\n"
+                      "import (\n\t\"context\"\n\n"
+                      "\t\"example.com/web/gen/shoppb\"\n)\n\n"
+                      "type Handler struct {\n\tcartClient shoppb.CartServiceClient\n}\n\n"
+                      "func (h *Handler) Show(ctx context.Context) {\n"
+                      "\th.cartClient.GetCart(ctx, \"u1\")\n"
+                      "}\n\n"
+                      "func Misnamed(ctx context.Context, wishlistServiceClient "
+                      "shoppb.CartServiceClient) {\n"
+                      "\twishlistServiceClient.GetCart(ctx, \"u1\")\n"
+                      "}\n") == 0 &&
+        th_write_file(TH_PATH(server_dir, "proto/cart.proto"),
+                      "syntax = \"proto3\";\npackage shop.v1;\n\n"
+                      "message GetCartRequest { string id = 1; }\n"
+                      "message GetCartResponse { string id = 1; }\n\n"
+                      "service CartService {\n"
+                      "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+                      "}\n") == 0 &&
+        cross_repo_index(client_dir, client, sizeof(client)) &&
+        cross_repo_index(server_dir, server, sizeof(server));
+
+    int links = -1;
+    if (indexed) {
+        const char *target = server;
+        cbm_cross_repo_result_t result = cbm_cross_repo_match(client, &target, 1);
+        cbm_cross_repo_result_free(&result);
+        links = cross_repo_count_edges(&fixture, client, "CROSS_GRPC_CALLS");
+    }
+
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    if (have_client) {
+        th_rmtree(client_dir);
+    }
+    if (have_server) {
+        th_rmtree(server_dir);
+    }
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_TRUE(indexed);
+    ASSERT_EQ(links, 3); /* Show, Misnamed, and ShowCart of the shared client */
+    PASS();
+}
+
+/* A Go server whose generated code is in another module: the struct and its
+ * methods are in different files, as is usual. */
+static bool cross_repo_write_go_server(const char *dir) {
+    return th_write_file(TH_PATH(dir, "go.mod"), "module example.com/cart\n\ngo 1.22\n") == 0 &&
+           th_write_file(TH_PATH(dir, "server/handler.go"),
+                         "package server\n\n"
+                         "import \"example.com/contracts/gen/cartpb\"\n\n"
+                         "type Handler struct {\n"
+                         "\tcartpb.UnimplementedCartServiceServer\n"
+                         "}\n") == 0 &&
+           th_write_file(TH_PATH(dir, "server/cart.go"),
+                         "package server\n\n"
+                         "import (\n\t\"context\"\n\n"
+                         "\t\"example.com/contracts/gen/cartpb\"\n)\n\n"
+                         "func (h *Handler) GetCart(ctx context.Context, "
+                         "req *cartpb.GetCartRequest) (*cartpb.GetCartResponse, error) {\n"
+                         "\treturn nil, nil\n"
+                         "}\n") == 0;
+}
+
+/* Index a client whose CartService client names `cart_package`, and one target
+ * per entry of `targets`: "go" is the Go server above, "all" the same with the
+ * .proto and the generated code of shop.v1 in its project, anything else a
+ * project that only has the .proto of a CartService of that package. Match the client
+ * against all of them in this order. `code` gets the calls that end in the
+ * server's code, `proto` those that end in a .proto. */
+static bool cross_repo_go_server_links(const char *cart_package, const char *const *targets,
+                                       int count, int *code, int *proto) {
+    enum { MAX_TARGETS = 3 };
+    cross_repo_fixture_t fixture;
+    *code = *proto = -1;
+    if (count > MAX_TARGETS || !cross_repo_fixture_begin(&fixture)) {
+        return false;
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+
+    char dirs[MAX_TARGETS + 1][256];
+    char names[MAX_TARGETS + 1][256];
+    const char *projects[MAX_TARGETS];
+    bool ok = true;
+    for (int i = 0; i <= count; i++) {
+        snprintf(dirs[i], sizeof(dirs[i]), "/tmp/cbm_cr953s_%d_XXXXXX", i);
+        bool made = cbm_mkdtemp(dirs[i]) != NULL;
+        if (!made) {
+            dirs[i][0] = '\0';
+        }
+        if (ok && made && i == count) {
+            ok = cross_repo_write_grpc_client(dirs[i], cart_package);
+        } else if (ok && made && strcmp(targets[i], "go") == 0) {
+            ok = cross_repo_write_go_server(dirs[i]);
+        } else if (ok && made) {
+            bool all = strcmp(targets[i], "all") == 0;
+            ok =
+                !all || (cross_repo_write_go_server(dirs[i]) &&
+                         th_write_file(TH_PATH(dirs[i], "go.mod"),
+                                       "module example.com/contracts\n\ngo 1.22\n") == 0 &&
+                         th_write_file(TH_PATH(dirs[i], "gen/cartpb/cart_grpc.pb.go"),
+                                       "package cartpb\n\nimport \"context\"\n\n"
+                                       "const CartService_GetCart_FullMethodName = "
+                                       "\"/shop.v1.CartService/GetCart\"\n\n"
+                                       "type UnimplementedCartServiceServer struct{}\n\n"
+                                       "func (UnimplementedCartServiceServer) GetCart("
+                                       "context.Context, *GetCartRequest) "
+                                       "(*GetCartResponse, error) {\n\treturn nil, nil\n}\n") == 0);
+            char body[512];
+            snprintf(body, sizeof(body),
+                     "syntax = \"proto3\";\npackage %s;\n\n"
+                     "message GetCartRequest { string id = 1; }\n"
+                     "message GetCartResponse { string id = 1; }\n\n"
+                     "service CartService {\n"
+                     "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+                     "}\n",
+                     all ? "shop.v1" : targets[i]);
+            ok = ok && th_write_file(TH_PATH(dirs[i], "proto/cart.proto"), body) == 0;
+        }
+        ok = ok && made && cross_repo_index(dirs[i], names[i], sizeof(names[i]));
+        if (i < count) {
+            projects[i] = names[i];
+        }
+    }
+    if (ok) {
+        cbm_cross_repo_result_t result = cbm_cross_repo_match(names[count], projects, count);
+        cbm_cross_repo_result_free(&result);
+        *code = cross_repo_count_props_equal(&fixture, names[count], "CROSS_GRPC_CALLS",
+                                             "$.target_file", "server/cart.go");
+        *proto = cross_repo_count_props_equal(&fixture, names[count], "CROSS_GRPC_CALLS",
+                                              "$.target_file", "proto/cart.proto");
+    }
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    for (int i = 0; i <= count; i++) {
+        if (dirs[i][0]) {
+            th_rmtree(dirs[i]);
+        }
+    }
+    cross_repo_fixture_end(&fixture);
+    return ok;
+}
+
+/* issue #953: a call ends in the Go code that serves it. The server's project
+ * has no .proto, and does not know the proto package. */
+TEST(cross_repo_grpc_call_reaches_the_go_server_issue953) {
+    static const struct {
+        const char *cart_package; /* what the client knows */
+        const char *targets[3];
+        int code;
+        int proto;
+    } cases[] = {
+        {"shop.v1", {"go"}, 1, 0},
+        {NULL, {"go"}, 1, 0},
+        /* The .proto is in a third project: the call still ends in the code,
+         * whichever of the two is matched last. */
+        {"shop.v1", {"shop.v1", "go"}, 1, 0},
+        {"shop.v1", {"go", "shop.v1"}, 1, 0},
+        {NULL, {"shop.v1", "go"}, 1, 0},
+        {NULL, {"go", "shop.v1"}, 1, 0},
+        /* The .proto and the code are handlers of one Route. */
+        {"shop.v1", {"all"}, 1, 0},
+        {NULL, {"all"}, 1, 0},
+        /* Not certain which service the server is: two have the name ... */
+        {"shop.v1", {"shop.v1", "go", "depot.v1"}, 0, 1},
+        {NULL, {"shop.v1", "go", "depot.v1"}, 0, 0},
+        /* ... or which server the call means. */
+        {"shop.v1", {"go", "go"}, 0, 0},
+        {"shop.v1", {"go", "shop.v1", "go"}, 0, 1},
+        /* The client's service is of another package than the only .proto. */
+        {"depot.v1", {"shop.v1", "go"}, 0, 0},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        int count = 0;
+        while (count < 3 && cases[i].targets[count]) {
+            count++;
+        }
+        int code = 0;
+        int proto = 0;
+        bool ok = cross_repo_go_server_links(cases[i].cart_package, cases[i].targets, count, &code,
+                                             &proto);
+        if (!ok || code != cases[i].code || proto != cases[i].proto) {
+            printf("  case %zu: ok %d, code %d (want %d), proto %d (want %d)\n", i, ok, code,
+                   cases[i].code, proto, cases[i].proto);
+            wrong++;
+        }
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* The gRPC HANDLES of one Go project, "<method> <route>" a line, sorted. */
+static bool cross_repo_grpc_handles(const cross_repo_fixture_t *fixture, const char *project,
+                                    char *out, size_t size) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return false;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    sqlite3_stmt *stmt = NULL;
+    size_t at = 0;
+    out[0] = '\0';
+    bool ok = store && sqlite3_prepare_v2(
+                           cbm_store_get_db(store),
+                           "SELECT substr(m.qualified_name, length(?1) + 2) || ' ' ||"
+                           " substr(r.qualified_name, 9) FROM edges e"
+                           " JOIN nodes m ON m.id = e.source_id JOIN nodes r ON r.id = e.target_id"
+                           " WHERE e.type = 'HANDLES' AND r.qualified_name LIKE '\\_\\_grpc%' "
+                           "ESCAPE '\\' ORDER BY 1",
+                           -1, &stmt, NULL) == SQLITE_OK;
+    if (ok) {
+        sqlite3_bind_text(stmt, 1, project, -1, SQLITE_STATIC);
+        while (sqlite3_step(stmt) == SQLITE_ROW && at < size) {
+            at += (size_t)snprintf(out + at, size - at, "%s\n", sqlite3_column_text(stmt, 0));
+        }
+    }
+    sqlite3_finalize(stmt);
+    cbm_store_close(store);
+    return ok;
+}
+
+/* Which Go methods handle an rpc: those of a struct that embeds a generated
+ * server base, when they belong to its service. */
+TEST(go_grpc_server_methods_handle_their_rpcs_issue953) {
+    static const char HEAD[] = "import (\n\t\"context\"\n\n"
+                               "\t\"example.com/contracts/gen/cartpb\"\n"
+                               "\t\"google.golang.org/grpc\"\n"
+                               "\t\"google.golang.org/protobuf/types/known/emptypb\"\n)\n\n";
+    static const char RPC[] = "GetCart(ctx context.Context, r *cartpb.GetCartRequest) "
+                              "(*cartpb.GetCartResponse, error) {\n\treturn nil, nil\n}\n\n";
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    char dir[256] = "/tmp/cbm_cr953h_XXXXXX";
+    char project[256] = {0};
+    char handles[4096] = {0};
+    char body[4096];
+    bool made = cbm_mkdtemp(dir) != NULL;
+    bool ok =
+        made && th_write_file(TH_PATH(dir, "go.mod"), "module example.com/shop\n\ngo 1.22\n") == 0;
+
+    /* The rpcs are listed in another module: the signature tells. */
+    snprintf(body, sizeof(body),
+             "package cart\n\n%s"
+             "type Handler struct {\n\t*cartpb.UnimplementedCartServiceServer\n}\n\n"
+             "func (h *Handler) %s"
+             "func (h Handler) Ping(_ context.Context, _ *emptypb.Empty) "
+             "(resp *cartpb.Pong, err error) {\n\treturn nil, nil\n}\n\n"
+             "func (h *Handler) Watch(r *cartpb.WatchRequest, "
+             "s cartpb.CartService_WatchServer) error {\n\treturn nil\n}\n\n"
+             "func (h *Handler) Sync("
+             "s grpc.BidiStreamingServer[cartpb.SyncRequest, cartpb.SyncResponse]) error {\n"
+             "\treturn nil\n}\n\n"
+             /* and none of these is an rpc */
+             "func (h *Handler) Load(ctx context.Context, id string) "
+             "(*cartpb.Cart, error) {\n\treturn nil, nil\n}\n\n"
+             "func (h *Handler) Stats(ctx context.Context, r *emptypb.Empty) "
+             "(*emptypb.Empty, error) {\n\treturn nil, nil\n}\n\n"
+             "func (h *Handler) Put(ctx context.Context, c *cartpb.Cart) error {\n"
+             "\treturn nil\n}\n\n"
+             "func (h *Handler) fill(ctx context.Context, r *cartpb.Cart) "
+             "(*cartpb.Cart, error) {\n\treturn nil, nil\n}\n\n"
+             "func (h *Handler) Close() error {\n\treturn nil\n}\n",
+             HEAD, RPC);
+    ok = ok && th_write_file(TH_PATH(dir, "cart/handler.go"), body) == 0;
+
+    /* A service may lack "Service" in its name, its package may be imported by a
+     * versioned path, and Unsafe<X>Server opts out of the default methods. */
+    ok = ok &&
+         th_write_file(TH_PATH(dir, "greet/greet.go"),
+                       "package greet\n\nimport (\n\t\"context\"\n\n"
+                       "\t\"example.com/contracts/gen/greeterpb/v1\"\n)\n\n"
+                       "type Server struct {\n\tgreeterpb.UnsafeGreeterServer\n}\n\n"
+                       "func (s *Server) SayHello(ctx context.Context, r *greeterpb.HelloRequest) "
+                       "(*greeterpb.HelloReply, error) {\n\treturn nil, nil\n}\n") == 0;
+
+    /* Not a server: the base in a named field, another base, no base; two
+     * services the method may be of; a mock and a test. */
+    snprintf(body, sizeof(body),
+             "package fakes\n\n%s"
+             "type Named struct {\n\tbase cartpb.UnimplementedCartServiceServer\n}\n\n"
+             "func (h *Named) %s"
+             "type Other struct {\n\tcartpb.UnimplementedCartService\n}\n\n"
+             "func (h *Other) %s"
+             "type Plain struct{}\n\n"
+             "func (h *Plain) %s"
+             "type Both struct {\n\tcartpb.UnimplementedCartServiceServer\n"
+             "\tcartpb.UnimplementedStockServiceServer\n}\n\n"
+             "func (h *Both) %s",
+             HEAD, RPC, RPC, RPC, RPC);
+    ok = ok && th_write_file(TH_PATH(dir, "fakes/fakes.go"), body) == 0;
+    snprintf(body, sizeof(body),
+             "package mocks\n\n%s"
+             "type Handler struct {\n\tcartpb.UnimplementedCartServiceServer\n}\n\n"
+             "func (h *Handler) %s",
+             HEAD, RPC);
+    ok = ok && th_write_file(TH_PATH(dir, "mocks/cart.go"), body) == 0 &&
+         th_write_file(TH_PATH(dir, "cart/server_test.go"), body) == 0;
+
+    /* The generated code is in the project: it lists the rpcs and names the
+     * package, so a helper with the signature of an rpc is told apart. */
+    ok = ok &&
+         th_write_file(TH_PATH(dir, "gen/orderpb/order_grpc.pb.go"),
+                       "package orderpb\n\nimport \"context\"\n\n"
+                       "const OrderService_GetOrder_FullMethodName = "
+                       "\"/shop.v1.OrderService/GetOrder\"\n\n"
+                       "type UnimplementedOrderServiceServer struct{}\n\n"
+                       "func (UnimplementedOrderServiceServer) GetOrder(context.Context, "
+                       "*OrderRequest) (*Order, error) {\n\treturn nil, nil\n}\n"
+                       "func (UnimplementedOrderServiceServer) "
+                       "mustEmbedUnimplementedOrderServiceServer() {}\n") == 0 &&
+         th_write_file(TH_PATH(dir, "order/order.go"),
+                       "package order\n\nimport (\n\t\"context\"\n\n"
+                       "\t\"example.com/shop/gen/orderpb\"\n)\n\n"
+                       "type Server struct {\n\torderpb.UnimplementedOrderServiceServer\n}\n\n"
+                       "func (s *Server) GetOrder(ctx context.Context, r *orderpb.OrderRequest) "
+                       "(*orderpb.Order, error) {\n\treturn nil, nil\n}\n\n"
+                       "func (s *Server) Preview(ctx context.Context, r *orderpb.OrderRequest) "
+                       "(*orderpb.Order, error) {\n\treturn nil, nil\n}\n") == 0;
+
+    ok = ok && cross_repo_index(dir, project, sizeof(project)) &&
+         cross_repo_grpc_handles(&fixture, project, handles, sizeof(handles));
+    if (made) {
+        th_rmtree(dir);
+    }
+    cross_repo_fixture_end(&fixture);
+    ASSERT_TRUE(ok);
+    ASSERT_STR_EQ(handles, "cart.Handler.GetCart CartService/GetCart\n"
+                           "cart.Handler.Ping CartService/Ping\n"
+                           "cart.Handler.Sync CartService/Sync\n"
+                           "cart.Handler.Watch CartService/Watch\n"
+                           "greet.Server.SayHello Greeter/SayHello\n"
+                           "order.Server.GetOrder shop.v1.OrderService/GetOrder\n");
+    PASS();
+}
+
+/* The Go server above, with its generated code and its .proto in the project;
+ * `package` "" is a service without one. With `clients`, the project also
+ * calls the service through a typed client and through go-kit. */
+static bool cross_repo_write_service_project(const char *dir, const char *package, bool clients,
+                                             int pads) {
+    char gen[1024];
+    char proto[512];
+    snprintf(gen, sizeof(gen),
+             "package cartpb\n\nimport \"context\"\n\n"
+             "const CartService_GetCart_FullMethodName = \"/%s%sCartService/GetCart\"\n\n"
+             "type CartServiceClient interface {\n"
+             "\tGetCart(ctx context.Context, in *GetCartRequest) (*GetCartResponse, error)\n"
+             "}\n\n"
+             "func NewCartServiceClient(cc any) CartServiceClient { return nil }\n\n"
+             "type UnimplementedCartServiceServer struct{}\n\n"
+             "func (UnimplementedCartServiceServer) GetCart(context.Context, *GetCartRequest) "
+             "(*GetCartResponse, error) {\n\treturn nil, nil\n}\n",
+             package, package[0] ? "." : "");
+    snprintf(proto, sizeof(proto),
+             "syntax = \"proto3\";\n%s%s%s\n"
+             "message GetCartRequest { string id = 1; }\n"
+             "message GetCartResponse { string id = 1; }\n\n"
+             "service CartService {\n"
+             "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+             "}\n",
+             package[0] ? "package " : "", package, package[0] ? ";\n" : "");
+    bool ok =
+        cross_repo_write_go_server(dir) &&
+        th_write_file(TH_PATH(dir, "go.mod"), "module example.com/contracts\n\ngo 1.22\n") == 0 &&
+        th_write_file(TH_PATH(dir, "gen/cartpb/cart_grpc.pb.go"), gen) == 0 &&
+        th_write_file(TH_PATH(dir, "proto/cart.proto"), proto) == 0;
+    for (int i = 0; ok && i < pads; i++) {
+        char rel[64];
+        char body[64];
+        snprintf(rel, sizeof(rel), "pad/pad%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc Pad%02d() {}\n", i);
+        ok = th_write_file(TH_PATH(dir, rel), body) == 0;
+    }
+    return ok && (!clients ||
+                  th_write_file(TH_PATH(dir, "web/page.go"),
+                                "package web\n\n"
+                                "import (\n\t\"context\"\n\n"
+                                "\tgrpctransport \"github.com/go-kit/kit/transport/grpc\"\n\n"
+                                "\t\"example.com/contracts/gen/cartpb\"\n)\n\n"
+                                "type Page struct {\n\tcart cartpb.CartServiceClient\n}\n\n"
+                                "func (p *Page) Show(ctx context.Context) {\n"
+                                "\tp.cart.GetCart(ctx, nil)\n"
+                                "}\n\n"
+                                "func Kit(conn any) {\n"
+                                "\tgrpctransport.NewClient(conn, \"CartService\", \"GetCart\", "
+                                "nil, nil, cartpb.GetCartResponse{})\n"
+                                "}\n") == 0);
+}
+
+/* The gRPC HANDLES and GRPC_CALLS of one project, "<type> <source> <file>
+ * <route>" a line, sorted; the HANDLES a short key gets by the name of one
+ * service left out. */
+static bool cross_repo_grpc_route_ends(const cross_repo_fixture_t *fixture, const char *project,
+                                       char *out, size_t size) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return false;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    sqlite3_stmt *stmt = NULL;
+    size_t at = 0;
+    out[0] = '\0';
+    bool ok = store && sqlite3_prepare_v2(
+                           cbm_store_get_db(store),
+                           "SELECT e.type || ' ' || m.name || ' ' || m.file_path || ' ' ||"
+                           " substr(r.qualified_name, 9) FROM edges e"
+                           " JOIN nodes m ON m.id = e.source_id JOIN nodes r ON r.id = e.target_id"
+                           " WHERE e.type IN ('HANDLES', 'GRPC_CALLS')"
+                           " AND r.qualified_name LIKE '\\_\\_grpc%' ESCAPE '\\'"
+                           " AND instr(e.properties, '\"" CBM_GRPC_VIA_NAME "\"') = 0 ORDER BY 1",
+                           -1, &stmt, NULL) == SQLITE_OK;
+    if (ok) {
+        while (sqlite3_step(stmt) == SQLITE_ROW && at < size) {
+            at += (size_t)snprintf(out + at, size - at, "%s\n", sqlite3_column_text(stmt, 0));
+        }
+    }
+    sqlite3_finalize(stmt);
+    cbm_store_close(store);
+    return ok;
+}
+
+/* A service without a package: its Go server, its .proto, a typed client and a
+ * go-kit client of it meet on one Route, __grpc__.CartService/GetCart, on both
+ * call resolvers. And a client in another project
+ * that knows the service has no package reaches that server, also when a second project serves a
+ * CartService of another package: the server counts as one of the service. */
+TEST(go_grpc_server_of_a_service_without_package_shares_its_route_issue953) {
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+#define CR_BARE_KIT "GRPC_CALLS Kit web/page.go .CartService/GetCart\n"
+#define CR_BARE_TYPED "GRPC_CALLS Show web/page.go .CartService/GetCart\n"
+#define CR_BARE_PROTO "HANDLES GetCart proto/cart.proto .CartService/GetCart\n"
+#define CR_BARE_SERVER "HANDLES GetCart server/cart.go .CartService/GetCart\n"
+    int wrong = 0;
+    for (int pads = 0; pads <= 60; pads += 60) {
+        char dir[256] = "/tmp/cbm_cr953b_XXXXXX";
+        char project[256] = {0};
+        char ends[2048] = {0};
+        bool made = cbm_mkdtemp(dir) != NULL;
+        bool ok = made && cross_repo_write_service_project(dir, "", true, pads) &&
+                  cross_repo_index(dir, project, sizeof(project)) &&
+                  cross_repo_grpc_route_ends(&fixture, project, ends, sizeof(ends));
+        bool right = strcmp(ends, CR_BARE_KIT CR_BARE_TYPED CR_BARE_PROTO CR_BARE_SERVER) == 0;
+        if (!ok || !right) {
+            printf("  %d pads: ok %d, route ends:\n%s", pads, ok, ends);
+            wrong++;
+        }
+        if (made) {
+            th_rmtree(dir);
+        }
+    }
+
+    /* The client says the service has no package ("/CartService/GetCart"). */
+    for (int order = 0; order < 2; order++) {
+        char dirs[3][256] = {"/tmp/cbm_cr953c_XXXXXX", "/tmp/cbm_cr953d_XXXXXX",
+                             "/tmp/cbm_cr953e_XXXXXX"};
+        char names[3][256] = {{0}};
+        bool made[3];
+        bool ok = true;
+        for (int i = 0; i < 3; i++) {
+            made[i] = cbm_mkdtemp(dirs[i]) != NULL;
+            ok = ok && made[i];
+        }
+        /* 0: the client, 1: the server without a package, 2: one of shop.v1 */
+        ok = ok && cross_repo_write_grpc_client(dirs[0], "") &&
+             cross_repo_write_service_project(dirs[1], "", false, 0) &&
+             cross_repo_write_service_project(dirs[2], "shop.v1", false, 0);
+        for (int i = 0; ok && i < 3; i++) {
+            ok = cross_repo_index(dirs[i], names[i], sizeof(names[i]));
+        }
+        int to_bare = -1;
+        int all = -1;
+        if (ok) {
+            const char *targets[2] = {order ? names[2] : names[1], order ? names[1] : names[2]};
+            cbm_cross_repo_result_t result = cbm_cross_repo_match(names[0], targets, 2);
+            cbm_cross_repo_result_free(&result);
+            to_bare = cross_repo_count_props_equal(&fixture, names[0], "CROSS_GRPC_CALLS",
+                                                   "$.target_project", names[1]);
+            all = cross_repo_count_edges(&fixture, names[0], "CROSS_GRPC_CALLS");
+        }
+        int to_code = ok ? cross_repo_count_props_equal(&fixture, names[0], "CROSS_GRPC_CALLS",
+                                                        "$.target_file", "server/cart.go")
+                         : -1;
+        if (!ok || to_bare != 1 || all != 1 || to_code != 1) {
+            printf("  order %d: ok %d, to the server without a package %d, to code %d, all %d\n",
+                   order, ok, to_bare, to_code, all);
+            wrong++;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (made[i]) {
+                th_rmtree(dirs[i]);
+            }
+        }
+    }
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    cross_repo_fixture_end(&fixture);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
     RUN_TEST(cross_repo_grpc_client_matches_proto_service_issue953);
+    RUN_TEST(cross_repo_grpc_client_of_another_module_issue953);
     RUN_TEST(cross_repo_grpc_package_picks_the_service_issue953);
     RUN_TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953);
+    RUN_TEST(cross_repo_grpc_service_is_named_by_the_client_type_issue953);
+    RUN_TEST(cross_repo_grpc_service_without_package_issue953);
+    RUN_TEST(cross_repo_grpc_call_reaches_the_go_server_issue953);
+    RUN_TEST(go_grpc_server_methods_handle_their_rpcs_issue953);
+    RUN_TEST(go_grpc_server_of_a_service_without_package_shares_its_route_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
     RUN_TEST(cross_repo_escapes_handler_and_caller_names_issue3266);
     RUN_TEST(cross_repo_long_channel_name_props_issue3266);

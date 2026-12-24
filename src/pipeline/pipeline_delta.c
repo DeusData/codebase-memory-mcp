@@ -508,22 +508,20 @@ int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project) 
 
 int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project) {
     /* The SQL twin of cbm_pipeline_link_grpc_short_routes. `one` holds the
-     * short names exactly one full Route has; a short Route that is handled
-     * already is a service without a package, a second candidate. */
+     * short names exactly one full Route has. */
     return delta_exec_project(
         store, project,
         "WITH rpc AS MATERIALIZED (SELECT source_id, target_id,"
         " json_extract(properties, '$.short') AS short FROM edges"
         " WHERE project = ?1 AND type = 'HANDLES'"
-        " AND instr(properties, '\"via\":\"proto_rpc\",\"short\":') > 0),"
+        " AND (instr(properties, '\"via\":\"proto_rpc\",\"short\":') > 0"
+        " OR instr(properties, '\"via\":\"" CBM_GRPC_VIA_SERVER "\",\"short\":') > 0)),"
         " one AS MATERIALIZED (SELECT short FROM rpc GROUP BY short"
         " HAVING COUNT(DISTINCT target_id) = 1)"
         " INSERT OR IGNORE INTO edges (project, source_id, target_id, type, properties)"
         " SELECT ?1, rpc.source_id, r.id, 'HANDLES', '{\"via\":\"" CBM_GRPC_VIA_NAME "\"}'"
         " FROM one JOIN rpc ON rpc.short = one.short"
-        " JOIN nodes r ON r.project = ?1 AND r.qualified_name = one.short"
-        " WHERE NOT EXISTS (SELECT 1 FROM edges h WHERE h.target_id = r.id"
-        " AND h.type = 'HANDLES')");
+        " JOIN nodes r ON r.project = ?1 AND r.qualified_name = one.short");
 }
 
 int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const char *label,
@@ -1132,6 +1130,43 @@ int cbm_delta_envjoin_base(cbm_store_t *store, const char *project, cbm_envjoin_
 }
 
 typedef struct {
+    CBMArena *arena;
+    cbm_cpp_include_t *items;
+    int count;
+    int cap;
+    bool failed;
+} delta_includes_t;
+
+static void delta_include_row(sqlite3_stmt *st, void *ud) {
+    delta_includes_t *v = ud;
+    const char *from = (const char *)sqlite3_column_text(st, 0);
+    CBMLanguage lang = from ? cbm_language_for_filename(from) : CBM_LANG_COUNT;
+    if (lang != CBM_LANG_CPP && lang != CBM_LANG_CUDA && lang != CBM_LANG_C) {
+        return;
+    }
+    if (!delta_room(v->arena, (void **)&v->items, v->count, &v->cap, sizeof(*v->items))) {
+        v->failed = true;
+        return;
+    }
+    cbm_cpp_include_t inc = {delta_col(v->arena, st, 0), delta_col(v->arena, st, SKIP_ONE)};
+    v->failed = v->failed || !inc.from || !inc.to;
+    v->items[v->count++] = inc;
+}
+
+int cbm_delta_cpp_includes(cbm_store_t *store, const char *project, CBMArena *a,
+                           const cbm_cpp_include_t **out, int *out_count) {
+    delta_includes_t v = {.arena = a};
+    int rc = delta_each_row(store, project,
+                            "SELECT s.file_path, t.file_path FROM edges e"
+                            " JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id"
+                            " WHERE e.project = ?1 AND e.type = 'IMPORTS' AND s.label = 'File'",
+                            delta_include_row, &v);
+    *out = v.items;
+    *out_count = v.count;
+    return rc < 0 || v.failed ? CBM_NOT_FOUND : 0;
+}
+
+typedef struct {
     const char *const *paths;
     int path_count;
     bool hit;
@@ -1399,7 +1434,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * the key, so no other proxy changes.
      *
      * And the proto service of a generated Go client (CBM_PROP_GRPC_SERVICE):
-     * a re-resolved call keys its Route by it (emit_grpc_edge). */
+     * a re-resolved call keys its Route by it (emit_grpc_edge). And the ones a
+     * Go struct serves (CBM_PROP_GRPC_SERVES): a re-parsed file's methods get
+     * their HANDLES by it (create_go_grpc_handles). */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
@@ -1427,6 +1464,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " THEN json_object('" CBM_PROP_GRPC_SERVICE "',"
             " json_extract(properties, '$." CBM_PROP_GRPC_SERVICE "'),"
             " 'base_classes', json_extract(properties, '$.base_classes'))"
+            " WHEN instr(properties, '\"" CBM_PROP_GRPC_SERVES "\"') > 0"
+            " THEN json_object('" CBM_PROP_GRPC_SERVES "',"
+            " json_extract(properties, '$." CBM_PROP_GRPC_SERVES "'))"
             " WHEN instr(properties, '\"base_classes\"') > 0"
             " THEN json_object('base_classes', json_extract(properties, '$.base_classes'))"
             " WHEN label IN ('Field','Variable','Property') AND file_path LIKE '%.vb'"

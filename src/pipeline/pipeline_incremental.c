@@ -1530,7 +1530,9 @@ static void free_incremental_result_cache(CBMFileResult **cache, int count) {
  * recomputed; a surface change pulls in exactly the files with edges into
  * it. Per-file extraction is a pure function of file content, so an
  * unchanged dependent can never be surface-changed in turn — the closure is
- * structurally depth-1 and needs no fixpoint. The one part of a stored row
+ * structurally depth-1 and needs no fixpoint. The exception is the C++
+ * include graph, which is followed to its end (closure_add_cpp_includers).
+ * The one part of a stored row
  * that is not file content, its declared-type identities (type_scope.h), is
  * kept out of the hash and stays valid because the plan declines whenever the
  * type definitions they depend on change (cbm_lsp_surface_identity_decline).
@@ -1548,6 +1550,10 @@ enum {
      * always worth attempting; the percentage governs at scale, where it is
      * the honest signal that a rebuild costs less than a repair. */
     CLOSURE_BUDGET_FLOOR_FILES = 8,
+    /* The share of the files the C++ include graph may pull in, above the same
+     * floor: repairing the includers of a header, 14.5% of a 12,918-file
+     * project, took longer than its full build (#3474). */
+    CLOSURE_CPP_INCLUDERS_PERCENT = 10,
     /* Variant partners of partners: real chains are one step (a header and
      * its source, a set of Go build-tagged files); a longer one declines. */
     CLOSURE_VARIANT_ROUNDS_MAX = 8,
@@ -1593,12 +1599,18 @@ typedef struct {
      * the files the repair does not re-extract. */
     cbm_doc_link_row_t *doc_rows;
     int doc_row_count;
+    /* The previous generation's C++ include edges; none when no file opens a
+     * C++ namespace. */
+    CBMArena include_arena;
+    const cbm_cpp_include_t *includes;
+    int include_count;
 } closure_plan_t;
 
 static void closure_plan_free(closure_plan_t *plan) {
     free(plan->files);
     cbm_store_free_lsp_surfaces(plan->stored_rows, plan->stored_count);
     cbm_store_free_doc_links(plan->doc_rows, plan->doc_row_count);
+    cbm_arena_destroy(&plan->include_arena);
     memset(plan, 0, sizeof(*plan));
 }
 
@@ -2128,6 +2140,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                     memcpy(all_defs + closure->base_def_count, fresh_defs,
                            (size_t)fresh_count * sizeof(CBMLSPDef));
                 }
+                cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, all_def_count);
                 /* Tier-2 shared registries are an amortization: the full
                  * pipeline pays one build over all defs to make 85k per-file
                  * resolves O(1). A floor-sized closure resolves a handful of
@@ -2190,6 +2203,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                 }
                 goto cross_resolve_cleanup;
             }
+            cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, all_def_count);
             module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
         }
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
@@ -3658,6 +3672,182 @@ static const char *closure_scope_decline(const cbm_lsp_surface_row_t *stored, in
     return why;
 }
 
+/* Whether the C++ file of `row` defines an `ns::g` that reads as a method of a
+ * class `ns` while some file opens a namespace of that path (`opened`): what it
+ * includes decides its label. */
+static bool closure_defines_cpp_candidate(CBMArena *a, const char *project,
+                                          const cbm_lsp_surface_row_t *row,
+                                          const CBMHashTable *opened) {
+    CBMLSPDef *defs = NULL;
+    int count = cbm_lsp_surface_defs_from_json(a, row->defs_json, &defs);
+    const char *scope = cbm_fqn_symbol_scope(a, project, row->rel_path);
+    char path[CBM_SZ_1K];
+    for (int i = 0; i < count; i++) {
+        if (defs[i].label && strcmp(defs[i].label, "Method") == 0 &&
+            cbm_pipeline_cpp_owner_path(scope, defs[i].qualified_name, defs[i].short_name, path,
+                                        sizeof(path)) &&
+            cbm_ht_has(opened, path)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Add the namespaces a row's file opens to `opened`. */
+static bool closure_add_opened(CBMArena *a, CBMHashTable *opened, const char *defs_json) {
+    for (const char *at = cbm_lsp_surface_cpp_namespaces(defs_json); at && *at && *at != '"';) {
+        size_t len = strcspn(at, " \"");
+        char *path = cbm_arena_strndup(a, at, len);
+        if (!path) {
+            return false;
+        }
+        cbm_ht_set(opened, path, path);
+        at += len + (at[len] == ' ' ? SKIP_ONE : 0);
+    }
+    return true;
+}
+
+/* Add `path` to the closure. False when it is not in the current discovery. */
+static bool closure_add_discovered(CBMHashTable *closure_set, const CBMHashTable *files_by_path,
+                                   const char *path) {
+    const cbm_file_info_t *info = cbm_ht_get(files_by_path, path);
+    if (info && !cbm_ht_get(closure_set, info->rel_path)) {
+        cbm_ht_set(closure_set, info->rel_path, (void *)info->rel_path);
+    }
+    return info != NULL;
+}
+
+/* C++: whether `void ns::g() {}` is a Function or a Method depends on the
+ * namespaces the files it includes open, directly or through others
+ * (cbm_pipeline_label_cpp_namespace_functions, #3474). So when a changed file
+ * opens other namespaces or includes other files, or is deleted, every file
+ * that includes it by the stored IMPORTS edges joins `closure_set`. Those edges
+ * follow the include path; closure_add_includers sees only the includes the
+ * preprocessor resolved. A file whose definitions may change their label brings
+ * the files with edges into it along, as a changed surface does.
+ * shortcut: a function that becomes a Method again may gain a call by name
+ * (`ns.g()` on an object named like the namespace) from a file that includes
+ * neither; no stored fact names that file, so the edge waits for its next
+ * update. Needs the called names of every file in the store. `changed`
+ * holds the changed files, then the deleted ones; `fresh` the changed files' new
+ * rows. Leaves the include edges in `plan` for the repair. Returns a decline
+ * reason, also when the includers are more than CLOSURE_CPP_INCLUDERS_PERCENT
+ * of the files, or NULL. */
+static const char *closure_add_cpp_includers(cbm_store_t *store, const char *project,
+                                             closure_plan_t *plan, const CBMHashTable *rows_by_path,
+                                             const cbm_lsp_surface_row_t *fresh, int fresh_count,
+                                             const CBMHashTable *files_by_path,
+                                             char *const *changed, int n_changed, int n_deleted,
+                                             CBMHashTable *closure_set) {
+    CBMArena a;
+    cbm_arena_init_lazy(&a, CBM_SZ_4K);
+    CBMHashTable *opened = cbm_ht_create(CBM_SZ_64);
+    CBMHashTable *fresh_rows = cbm_ht_create((uint32_t)fresh_count * PAIR_LEN + CBM_SZ_16);
+    CBMHashTable *includers = NULL; /* file -> 1 + the index of the last edge into it */
+    CBMHashTable *seen = NULL;
+    char **callers = NULL;
+    int caller_count = 0;
+    const char *why = NULL;
+    bool ok = opened && fresh_rows;
+    for (int i = 0; ok && i < plan->stored_count; i++) {
+        ok = closure_add_opened(&a, opened, plan->stored_rows[i].defs_json);
+    }
+    for (int i = 0; ok && i < fresh_count; i++) {
+        cbm_ht_set(fresh_rows, fresh[i].rel_path, (void *)&fresh[i]);
+        ok = closure_add_opened(&a, opened, fresh[i].defs_json);
+    }
+    if (!ok || cbm_ht_count(opened) == 0) {
+        why = ok ? NULL : "alloc";
+        goto done;
+    }
+    cbm_arena_init_lazy(&plan->include_arena, CBM_SZ_4K);
+    if (cbm_delta_cpp_includes(store, project, &plan->include_arena, &plan->includes,
+                               &plan->include_count) != 0) {
+        why = "cpp_includes_read_failed";
+        goto done;
+    }
+
+    size_t edges = (size_t)plan->include_count;
+    size_t files = edges + (size_t)(n_changed + n_deleted); /* at most: edge sources, changed */
+    includers = cbm_ht_create((uint32_t)edges * PAIR_LEN + CBM_SZ_64);
+    seen = cbm_ht_create(CBM_SZ_64);
+    int *next = cbm_arena_alloc(&a, (edges + SKIP_ONE) * sizeof(*next));
+    const char **queue = cbm_arena_alloc(&a, (files + SKIP_ONE) * sizeof(*queue));
+    if (!includers || !seen || !next || !queue) {
+        why = "alloc";
+        goto done;
+    }
+    for (int i = 0; i < plan->include_count; i++) {
+        next[i] = (int)(intptr_t)cbm_ht_get(includers, plan->includes[i].to);
+        cbm_ht_set(includers, plan->includes[i].to, (void *)(intptr_t)(i + SKIP_ONE));
+    }
+    int count = 0;
+    for (int i = 0; i < n_changed + n_deleted; i++) {
+        const cbm_lsp_surface_row_t *old_row = cbm_ht_get(rows_by_path, changed[i]);
+        const cbm_lsp_surface_row_t *new_row = cbm_ht_get(fresh_rows, changed[i]);
+        CBMLanguage lang = cbm_language_for_filename(changed[i]);
+        if ((lang != CBM_LANG_CPP && lang != CBM_LANG_CUDA) || cbm_ht_has(seen, changed[i])) {
+            continue;
+        }
+        if (!old_row || !new_row || /* new_row: none for a deleted file */
+            cbm_lsp_surface_key_changed(old_row->defs_json, new_row->defs_json, "cns") != 0 ||
+            cbm_lsp_surface_key_changed(old_row->defs_json, new_row->defs_json, "inc") != 0) {
+            cbm_ht_set(seen, changed[i], changed[i]);
+            queue[count++] = changed[i];
+        }
+    }
+    int seeds = count;
+    for (int head = 0; head < count; head++) {
+        for (int e = (int)(intptr_t)cbm_ht_get(includers, queue[head]); e; e = next[e - SKIP_ONE]) {
+            const char *from = plan->includes[e - SKIP_ONE].from;
+            if (!cbm_ht_has(seen, from)) {
+                cbm_ht_set(seen, from, (void *)from);
+                queue[count++] = from;
+            }
+        }
+    }
+    int pulled = count - seeds;
+    if (pulled > CLOSURE_BUDGET_FLOOR_FILES &&
+        pulled * 100 > plan->stored_count * CLOSURE_CPP_INCLUDERS_PERCENT) {
+        why = "cpp_includers_over_budget";
+    }
+    for (int i = seeds; i < count && !why; i++) {
+        why = closure_add_discovered(closure_set, files_by_path, queue[i])
+                  ? NULL
+                  : "dependent_not_discovered";
+    }
+    int relabelled = 0; /* kept at the front of `queue` */
+    for (int i = 0; i < count && !why; i++) {
+        const cbm_lsp_surface_row_t *row = cbm_ht_get(rows_by_path, queue[i]);
+        if (row && closure_defines_cpp_candidate(&a, project, row, opened)) {
+            queue[relabelled++] = queue[i];
+        }
+    }
+    if (!why && relabelled > 0 &&
+        cbm_store_get_dependent_files(store, project, queue, relabelled, &callers, &caller_count) !=
+            CBM_STORE_OK) {
+        why = "dependent_query_failed";
+    }
+    for (int i = 0; i < caller_count && !why; i++) {
+        why = closure_add_discovered(closure_set, files_by_path, callers[i])
+                  ? NULL
+                  : "dependent_not_discovered";
+    }
+    if (!why && count > 0) {
+        cbm_log_info("incremental.closure_cpp_includers", "includers", itoa_buf(pulled),
+                     "relabelled", itoa_buf(relabelled), "callers", itoa_buf(caller_count));
+    }
+
+done:
+    cbm_store_free_dependent_files(callers, caller_count);
+    cbm_ht_free(opened);
+    cbm_ht_free(fresh_rows);
+    cbm_ht_free(includers);
+    cbm_ht_free(seen);
+    cbm_arena_destroy(&a);
+    return why;
+}
+
 static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *project,
                             cbm_file_info_t *files, int file_count, const cbm_file_hash_t *stored,
                             int stored_count, const cbm_file_hash_t *fresh, int fresh_count,
@@ -3895,6 +4085,11 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     decline =
         closure_scope_decline(plan->stored_rows, plan->stored_count, rows_by_path, probe_rows,
                               probe_count, files_by_path, changed_paths, n_changed, n_deleted);
+    if (!decline) {
+        decline = closure_add_cpp_includers(store, project, plan, rows_by_path, probe_rows,
+                                            probe_count, files_by_path, changed_paths, n_changed,
+                                            n_deleted, closure_set);
+    }
     if (decline) {
         cbm_ht_free(rows_by_path);
         goto done;
@@ -3960,7 +4155,8 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
                                                "grpc") != 0) {
             /* A gRPC call's edge ends at a Route, not in the client's file, so
-             * the callers whose Route key follows it are not its dependents. */
+             * the callers whose Route key follows it are not its dependents. Nor
+             * are the methods of a server, in another file than its struct. */
             why = "grpc_service_changed";
         } else {
             n_surface_changed++;
@@ -4126,6 +4322,7 @@ done:
         cbm_store_free_lsp_surfaces(plan->stored_rows, plan->stored_count);
         int fatal_rc = plan->fatal_rc;
         cbm_store_free_doc_links(plan->doc_rows, plan->doc_row_count);
+        cbm_arena_destroy(&plan->include_arena);
         memset(plan, 0, sizeof(*plan));
         plan->fatal_rc = fatal_rc;
         return 0;
@@ -4529,6 +4726,10 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .excluded_count = excluded_count,
         .stored_namespaces = stored_ns,
         .stored_namespace_count = stored_ns_count,
+        .stored_surfaces = plan->stored_rows,
+        .stored_surface_count = plan->stored_count,
+        .stored_includes = plan->includes,
+        .stored_include_count = plan->include_count,
         .doc_link_base = doc_base,
         .doc_link_base_count = doc_base_count,
         .build_decl_files = decl_files,

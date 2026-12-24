@@ -250,8 +250,8 @@ static cbm_store_t *et_index_parallel(EtProj *lp, const EtFile *meaningful, int 
  * anonymous `query { ... }` became one long Route and even a named operation
  * carried its variables and selection set in the name. GraphQL Routes are now
  * keyed by operation name only; anonymous operations share one bounded key per
- * operation type. The Route set is asserted exactly (QN + name). Parallel path
- * only: GRAPHQL_CALLS is emitted by pass_parallel.c. */
+ * operation type. The Route set is asserted exactly (QN + name), on the
+ * parallel path. */
 typedef struct {
     const char *qn;
     const char *name;

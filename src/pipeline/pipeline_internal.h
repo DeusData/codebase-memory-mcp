@@ -566,6 +566,12 @@ typedef struct {
     char *namespace_name; /* heap, raw (un-normalized) clause */
 } cbm_file_namespace_t;
 
+/* One IMPORTS edge between two files, as repository paths. */
+typedef struct {
+    const char *from;
+    const char *to;
+} cbm_cpp_include_t;
+
 /* Scala top-level index (pass_pkgmap.c); see cbm_pipeline_import_maps_build. */
 typedef struct cbm_scala_index cbm_scala_index_t;
 
@@ -670,6 +676,15 @@ typedef struct {
      * NULL/0 on a full build. Owned by pipeline_incremental.c. */
     const cbm_file_namespace_t *stored_namespaces;
     int stored_namespace_count;
+
+    /* The previous generation's surface rows and C++ include edges, for the
+     * files a closure repair does not re-extract: its graph holds the IMPORTS
+     * of the others only (cbm_pipeline_label_cpp_namespace_functions). NULL/0
+     * on every other route. Borrowed. */
+    const cbm_lsp_surface_row_t *stored_surfaces;
+    int stored_surface_count;
+    const cbm_cpp_include_t *stored_includes;
+    int stored_include_count;
 
     /* Stem collisions of the discovered files: which Module definitions take
      * `qn#ext`. Borrowed for the extraction phase; NULL elsewhere. */
@@ -1602,7 +1617,8 @@ void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
  *   routes - inside the route pass, after its cross-file phases (HTTP
  *            retargeting, decorator, prefix and infra routes, DATA_FLOWS),
  *            which never see these Routes: gRPC rpc Routes and SvelteKit
- *            filesystem Routes, each with its HANDLES edges.
+ *            filesystem Routes, each with its HANDLES edges, and the HANDLES of
+ *            Go methods that serve an rpc.
  * The incremental repair calls the routes slot at the same point of its own
  * post passes (after doclinks, before similarity).
  *
@@ -1612,7 +1628,7 @@ void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
  * cbm_pipeline_post_resolve_routes covers exactly the listed files, and an
  * empty or NULL list covers none (an update that only deletes files). A repair
  * touches only its re-parsed files and costs nothing when none of them is a
- * .proto or SvelteKit server file. Returns 0, or CBM_NOT_FOUND when memory runs
+ * .proto, Go or SvelteKit server file. Returns 0, or CBM_NOT_FOUND when memory runs
  * out, so the repair fails over to a full rebuild rather than lose routes. */
 void cbm_pipeline_post_resolve_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                      int file_count);
@@ -1620,8 +1636,10 @@ void cbm_pipeline_post_resolve_routes_all(cbm_gbuf_t *gb);
 int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *files, int file_count);
 
 /* gRPC Route keys. A service is keyed by its full proto name,
- * __grpc__<package>.<Service>/<Method>. A call whose client does not tell the
- * package has the short key __grpc__<Service>/<Method>; its Route gets the
+ * __grpc__<package>.<Service>/<Method>, and __grpc__.<Service>/<Method> when it
+ * is known to have no package (protobuf's own notation for a full name). A call
+ * whose client does not tell the package has the short key
+ * __grpc__<Service>/<Method>, which no service has as its own; its Route gets the
  * HANDLES edges (via CBM_GRPC_VIA_NAME) of the one service of that name the
  * project declares, and none when it declares two. Which services there are is
  * a fact of the whole project, so an update drops these edges and makes them
@@ -1629,12 +1647,29 @@ int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *file
  * the last Route is made. `gb` must hold the whole graph. */
 #define CBM_GRPC_ROUTE_PREFIX "__grpc__"
 #define CBM_GRPC_VIA_NAME "proto_name"
+void cbm_pipeline_grpc_route_qn(char *out, size_t out_size, const char *full_name,
+                                const char *method);
+/* `via` of the HANDLES edge from the Go method that serves an rpc. Its Route has
+ * the short key when the proto package is not known (generated code of another
+ * module). */
+#define CBM_GRPC_VIA_SERVER "grpc_server"
 void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb);
 void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
 
-/* The full proto name of the service `node` (a .proto service or a generated
- * client) stands for (CBM_PROP_GRPC_SERVICE), or false. */
+/* The full proto name of the service `node` (a .proto service, a generated
+ * client, server base or a Go constant) stands for (CBM_PROP_GRPC_SERVICE), or false. */
 bool cbm_pipeline_grpc_service(const cbm_gbuf_node_t *node, char *out, size_t out_size);
+
+/* GRPC_CALLS from `source` to the Route a go-kit gRPC client names, when `call`
+ * makes one (CBMCall.go_kit_grpc_client) and both names are known. go-kit calls
+ * "/<service>/<method>", so the service string is the full proto name. `graph`
+ * holds the project's definitions, `module_qn` is the caller's package, `out`
+ * takes the Route and the edge. Both call resolvers call this, so they cannot
+ * diverge. */
+void cbm_pipeline_emit_go_kit_grpc(cbm_gbuf_t *out, const cbm_gbuf_t *graph,
+                                   const cbm_gbuf_node_t *source, const CBMCall *call,
+                                   const char *module_qn, const char **imp_keys,
+                                   const char **imp_vals, int imp_count);
 
 /* DATA_FLOWS after an incremental update: the route pass's phase 3 for the
  * pairs with an end in one of `files` (the re-parsed files), through every
@@ -1650,6 +1685,25 @@ int cbm_pipeline_route_data_flows_scoped(cbm_gbuf_t *gb, const cbm_file_info_t *
                                          int file_count);
 
 /* ── Pass function prototypes ────────────────────────────────────── */
+
+/* C++: `void ns::g() {}` in a file that does not open `ns` looks like a method
+ * of a class `ns` to the extractor, which sees one file. But a translation unit
+ * can define `ns::g` only after it has seen `namespace ns`, and has no class of
+ * the same path: turn each such Method into a Function when a file its own file
+ * includes, directly or through others (the graph's IMPORTS edges), opens the
+ * namespace. A method of a class stays one, and so does a definition marked
+ * CBM_PROP_PARSE_UNCERTAIN, whose name may be a misparse (#3474). Call once the
+ * IMPORTS edges are made and before any call is resolved. `cache[i]` is
+ * files[i]'s result, NULL when ctx->spill has parked it. */
+void cbm_pipeline_label_cpp_namespace_functions(cbm_pipeline_ctx_t *ctx,
+                                                const cbm_file_info_t *files, int file_count,
+                                                CBMFileResult **cache);
+
+/* The path between a C++ file's symbol scope and the name in the definition's
+ * QN `<scope>.<path>.<name>` ("a.b" for `a::b::g`) into `out`; false when there
+ * is none or it does not fit. */
+bool cbm_pipeline_cpp_owner_path(const char *scope, const char *qn, const char *name, char *out,
+                                 size_t cap);
 
 int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                   int file_count);
@@ -2431,8 +2485,67 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      a path through a type (`Type::new`) is left to the per-file pass. An
  *      index built before holds the old targets for its unchanged files, so it
  *      rebuilds once on upgrade.
+ *  49: The Route of a gRPC call whose client type a language engine knows is
+ *      named after that type, not after the variable (emit_grpc_edge). An index
+ *      built before keeps the old keys for its unchanged files.
+ *  50: Go: a call on a generated gRPC client whose package lies outside the
+ *      project gets its GRPC_CALLS edge, by the client's type (go_lsp.c,
+ *      pass_parallel.c). An index built before lacks these edges for its
+ *      unchanged files, so it rebuilds once on upgrade.
+ *  51: gRPC: a service without a package has a full Route key of its own
+ *      (__grpc__.<Service>/<Method>), so the short key only means that the
+ *      call's package is not known (pass_parallel.c, pass_route_nodes.c). An
+ *      index built before mixes the two, so it rebuilds once on upgrade.
+ *  52: Go: a method that serves a gRPC rpc HANDLES its Route
+ *      (create_go_grpc_handles). An index built before lacks the edges and the
+ *      services on the structs they need, so it rebuilds once on upgrade.
+ *  53: Go: go-kit's grpc.NewClient makes a GRPC_CALLS edge to the rpc it names
+ *      (extract_calls.c, extract_defs.c, cbm_pipeline_emit_go_kit_grpc). An
+ *      index built before has none for its unchanged files, so it rebuilds once
+ *      on upgrade.
+ *  54: gRPC, GraphQL and tRPC calls get their own edges in a project indexed
+ *      by one worker or of at most 50 files too (pass_calls.c), and a call of
+ *      a gRPC client's constructor keeps its CALLS edge in a larger one
+ *      (pass_parallel.c). An index built before lacks these edges for its
+ *      unchanged files, so it rebuilds once on upgrade.
+ *  55: C++: a function defined as `ns::f()` in a file that does not open
+ *      `ns` is a Function, not a Method, when a file it includes, directly or
+ *      through other files, opens the namespace (pass_definitions.c); each
+ *      file's surface row stores the namespaces it opens (lsp_surface.c). An
+ *      index built before holds the old labels and no namespaces for its
+ *      unchanged files, so it rebuilds once on upgrade.
+ *  56: C++: an export macro may end in one underscore (`GTEST_API_`), and a
+ *      definition whose namespace the first parse lost around an export-macro
+ *      class gets it back (`testing.internal.X`, not `testing.X`), with no
+ *      Function left beside the class (preprocessor.cpp, cbm.c). An index
+ *      built before holds the old names for its unchanged files, so it
+ *      rebuilds once on upgrade.
+ *  57: TypeScript and TSX: both parsers are regenerated from the shared
+ *      grammar source with three rules: a tagged template with type
+ *      arguments (db<Row[]>`...`) is a call of its tag; a call whose type
+ *      argument is `typeof import(...)` stays a call
+ *      (f<typeof import('./x')>()); an import type is a primary type, so
+ *      an array of one (import('./x').T[]) parses in a type argument
+ *      (typescript/parser.c, tsx/parser.c). An index built before holds
+ *      these files as partial parses that miss the call at the error, so
+ *      it rebuilds once on upgrade.
+ *  58: JSON, Rust and C++: json is upstream's newer parser, where an
+ *      exponent may carry a plus sign (3.4e+38); rust accepts an attribute
+ *      before any tuple element ((a, #[cfg(x)] b)); cpp accepts the explicit
+ *      instantiation of a class template (template struct Bar<&f>;)
+ *      (json/parser.c, rust/parser.c, cpp/parser.c). An index built before
+ *      holds these files as partial parses that miss what the error took,
+ *      so it rebuilds once on upgrade.
+ *  59: CSS and PowerShell: css accepts a named container query
+ *      (@container sidebar (max-width: 760px)) and Tailwind's
+ *      @custom-variant dark (&:is(.dark *)); (css/parser.c, css/scanner.c);
+ *      powershell is upstream's v0.26.6 (bare -- and - native arguments,
+ *      --opt=value, comma lists) plus -cin, -cnotin, -iin and -inotin
+ *      (powershell/parser.c, powershell/scanner.c). An index built before
+ *      holds these files as partial parses that miss what the error took,
+ *      so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 48 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 59 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2580,6 +2693,10 @@ struct CBMTsBarrelStore *cbm_delta_barrel_store_new(cbm_store_t *store, const ch
                                                     const cbm_delta_saved_edge_t *snapshot,
                                                     int snapshot_count);
 void cbm_delta_barrel_store_free(struct CBMTsBarrelStore *stored);
+/* The store's IMPORTS edges between files that leave a C, C++ or CUDA file,
+ * into arena `a`; 0, or -1 on failure. */
+int cbm_delta_cpp_includes(cbm_store_t *store, const char *project, CBMArena *a,
+                           const cbm_cpp_include_t **out, int *out_count);
 /* 1 when a stored image copies one of `paths` (a deletion then changes
  * which context the Dockerfile's sources resolve in), 0 when none, -1 on
  * failure. */
@@ -2697,6 +2814,16 @@ void cbm_cross_repo_set_after_insert_hook_for_tests(cbm_cross_repo_after_insert_
 bool extract_grpc_service_method(const char *callee, char *service, size_t srv_sz, char *method,
                                  size_t meth_sz);
 
+/* Emit the GRPC_CALLS, GRAPHQL_CALLS or TRPC_CALLS edge of a call the service
+ * patterns put in `svc`; CBM_SVC_NONE is gRPC too when the resolved name holds
+ * a generated client or server type. False: no edge, the call is still the
+ * caller's to emit (none of the three, or gRPC code that is no client method,
+ * like the constructor NewCartServiceClient). Both call passes ask here, so one
+ * worker and several give the same edges (pass_parallel.c). */
+bool cbm_pipeline_emit_rpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                const CBMCall *call, const cbm_resolution_t *res,
+                                const cbm_gbuf_t *main_gbuf, cbm_svc_kind_t svc);
+
 /* Extraction back-pressure observability (pass_parallel.c): nap-cycle counter
  * for the over-budget collect+nap gate. Test hook — asserts the gate stops
  * re-paying the nap tax once a full cycle failed to reclaim under budget
@@ -2769,6 +2896,16 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
                                                    const CBMResolvedCallArray *arr,
                                                    const CBMCall *call,
                                                    const cbm_registry_t *registry);
+/* Emit the GRPC_CALLS edge of a Go call on a generated gRPC client of another
+ * module: there is no definition to bind, but the client's type names the
+ * service. False when the call is none. Both call passes ask here. */
+bool cbm_pipeline_emit_go_grpc_client(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                      const CBMCall *call, const cbm_pipeline_lsp_index_t *idx,
+                                      const CBMResolvedCallArray *arr,
+                                      const CBMImportArray *imports, const char **imp_keys,
+                                      int imp_count, const cbm_registry_t *registry,
+                                      const cbm_gbuf_t *main_gbuf, const char *project_name);
+
 /* Go: a selector call bound by name alone (unique_name, same_module) whose
  * receiver type or package the engine rows of this call place outside the
  * project: `c.carts.GetCart()` on another module's client is not this project's

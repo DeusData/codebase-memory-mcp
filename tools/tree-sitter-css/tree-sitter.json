@@ -1,0 +1,16 @@
+{
+  "grammars": [
+    {
+      "name": "css",
+      "camelcase": "CSS",
+      "scope": "source.css",
+      "path": ".",
+      "file-types": ["css"]
+    }
+  ],
+  "metadata": {
+    "version": "0.25.0",
+    "license": "MIT",
+    "description": "cbm build of tree-sitter-css @ dda5cfc (v0.25.0)"
+  }
+}
