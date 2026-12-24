@@ -311,6 +311,35 @@ TEST(cslsp_generic_method_return_types_var_issue3457) {
     PASS();
 }
 
+/* #3457 review: a method's own type parameter is its declared return type only
+ * where the declaration spells exactly that name (`Other.TItem Find<TItem>()`
+ * returns the class), and it shadows its class's parameter of the same name. */
+TEST(cslsp_generic_method_own_type_params_issue3457) {
+    const char *src = "namespace Other { class TItem { public void Refresh() { } } }\n"
+                      "class Widget { public void Refresh() { } }\n"
+                      "class Gadget { public void Refresh() { } }\n"
+                      "class Registry {\n"
+                      "    public Other.TItem Find<TItem>() { return null; }\n"
+                      "    public TItem Take<TItem>() { return default; }\n"
+                      "}\n"
+                      "class Box<T> { public T Get<T>() { return default; } }\n"
+                      "class Use {\n"
+                      "    void Explicit(Registry r) { var w = r.Find<Widget>(); w.Refresh(); }\n"
+                      "    void Own(Registry r) { var w = r.Take<Widget>(); w.Refresh(); }\n"
+                      "    void Shadow(Box<Gadget> b) { var w = b.Get<Widget>(); w.Refresh(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Use.Explicit", "TItem.Refresh") >= 0);
+    ASSERT(find_resolved(r, "Use.Explicit", "Widget.Refresh") < 0);
+    ASSERT(require_resolved(r, "Use.Own", "Widget.Refresh") >= 0);
+    ASSERT(find_resolved(r, "Use.Own", "TItem.Refresh") < 0);
+    ASSERT(require_resolved(r, "Use.Shadow", "Widget.Refresh") >= 0);
+    ASSERT(find_resolved(r, "Use.Shadow", "Gadget.Refresh") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 13. List.Add resolves to System.Collections.Generic.List ── */
 
 TEST(cslsp_list_add_resolved) {
@@ -1640,6 +1669,7 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_as_expression);
     RUN_TEST(cslsp_generic_method);
     RUN_TEST(cslsp_generic_method_return_types_var_issue3457);
+    RUN_TEST(cslsp_generic_method_own_type_params_issue3457);
     RUN_TEST(cslsp_inherited_method_via_field);
     RUN_TEST(cslsp_nameof);
     RUN_TEST(cslsp_typeof);

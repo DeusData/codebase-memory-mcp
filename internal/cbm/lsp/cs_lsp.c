@@ -1407,6 +1407,26 @@ static int cs_count_args(TSNode args_node) {
     return count;
 }
 
+/* The method's own type parameter a declared return type spells, as a type
+ * parameter, or NULL: `text` is exactly one of `names` (a trailing `?`
+ * allowed). Registered so, `T Get<T>()` returns no class that happens to be
+ * called T, and `Other.TItem Get<TItem>()` keeps its class (#3457). */
+static const CBMType *cs_method_type_param(CBMArena *arena, const char *const *names,
+                                           const char *text) {
+    if (!names || !text)
+        return NULL;
+    while (*text == ' ' || *text == ':')
+        text++;
+    size_t n = strlen(text);
+    while (n > 0 && (text[n - 1] == ' ' || text[n - 1] == '?'))
+        n--;
+    for (int i = 0; names[i]; i++) {
+        if (strlen(names[i]) == n && strncmp(names[i], text, n) == 0)
+            return cbm_type_type_param(arena, names[i]);
+    }
+    return NULL;
+}
+
 /* A method's own type parameters in its declared return type, replaced by the
  * type arguments the call writes (`T Get<T>()` called `Get<Widget>()` returns
  * Widget, #3457). `name` is the callee's name node. Without one written
@@ -1432,17 +1452,6 @@ static const CBMType *cs_apply_method_type_args(CSLSPContext *ctx, const CBMRegi
         args[i] = cs_parse_type_node(ctx, ts_node_named_child(list, (uint32_t)i));
     }
     args[want] = NULL;
-    /* The declared `T` may have been bound to a namespace or module while it
-     * was parsed; its last segment is the parameter's name. */
-    if (ret && ret->kind == CBM_TYPE_NAMED && ret->data.named.qualified_name) {
-        const char *qn = ret->data.named.qualified_name;
-        const char *leaf = strrchr(qn, '.');
-        leaf = leaf ? leaf + 1 : qn;
-        for (int i = 0; i < want; i++) {
-            if (strcmp(f->type_param_names[i], leaf) == 0 && args[i])
-                return args[i];
-        }
-    }
     return cs_substitute_type_params(ctx->arena, ret, f->type_param_names, args);
 }
 
@@ -1512,17 +1521,27 @@ static const CBMType *cs_eval_invocation_type(CSLSPContext *ctx, TSNode call) {
             return cbm_type_unknown();
         if (f->signature->kind == CBM_TYPE_FUNC && f->signature->data.func.return_types &&
             f->signature->data.func.return_types[0]) {
-            const CBMType *ret = f->signature->data.func.return_types[0];
+            /* The method's own type arguments first: its parameters shadow the
+             * class's of the same name (`class Box<T> { T Get<T>() }`). */
+            const CBMType *ret =
+                cs_apply_method_type_args(ctx, f, name, f->signature->data.func.return_types[0]);
             /* If receiver is templated and method's return type contains type
              * parameters, substitute. */
             if (recv_type && recv_type->kind == CBM_TYPE_TEMPLATE) {
                 const CBMRegisteredType *rt = cs_lookup_type_qn(ctx, type_qn);
-                if (rt && rt->type_param_names && recv_type->data.template_type.template_args) {
+                bool shadowed = false;
+                for (int i = 0; rt && rt->type_param_names && rt->type_param_names[i] && !shadowed;
+                     i++) {
+                    shadowed = cs_method_type_param(ctx->arena, f->type_param_names,
+                                                    rt->type_param_names[i]) != NULL;
+                }
+                if (rt && rt->type_param_names && recv_type->data.template_type.template_args &&
+                    !shadowed) {
                     ret = cs_substitute_type_params(ctx->arena, ret, rt->type_param_names,
                                                     recv_type->data.template_type.template_args);
                 }
             }
-            return cs_apply_method_type_args(ctx, f, name, ret);
+            return ret;
         }
         return cbm_type_unknown();
     }
@@ -3832,7 +3851,16 @@ static void cs_collect_method_return_types(CSLSPContext *ctx, TSNode root,
             } else if (!ts_node_is_null(tnode) && !ts_node_is_null(nm)) {
                 char *short_name = cs_node_text(ctx, nm);
                 if (short_name) {
-                    const CBMType *rt = cs_parse_type_node(ctx, tnode);
+                    const char **own = NULL;
+                    int own_count = 0;
+                    if (is_method) {
+                        cs_collect_type_params(ctx, n, &own, &own_count);
+                    }
+                    const CBMType *rt =
+                        own_count > 0
+                            ? cs_method_type_param(ctx->arena, own, cs_node_text(ctx, tnode))
+                            : NULL;
+                    rt = rt ? rt : cs_parse_type_node(ctx, tnode);
                     cs_method_rt_add(ctx->arena, tab,
                                      cbm_arena_sprintf(ctx->arena, "%s.%s", cls_qn, short_name),
                                      rt);
@@ -4076,7 +4104,9 @@ void cbm_run_cs_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
                 const CBMType **rets =
                     (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(const CBMType *));
                 if (rets) {
-                    rets[0] = rt;
+                    const CBMType *own =
+                        cs_method_type_param(arena, reg.funcs[j].type_param_names, d->return_type);
+                    rets[0] = own ? own : rt;
                     rets[1] = NULL;
                     reg.funcs[j].signature =
                         cbm_type_func_replace_returns(arena, reg.funcs[j].signature, rets);
@@ -4220,7 +4250,10 @@ static void cs_register_lsp_defs(CBMArena *arena, CBMTypeRegistry *reg, CBMLSPDe
             const CBMType **rets =
                 (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(const CBMType *));
             if (rets) {
-                rets[0] = d->return_types && d->return_types[0]
+                const CBMType *own =
+                    cs_method_type_param(arena, rf.type_param_names, d->return_types);
+                rets[0] = own ? own
+                          : d->return_types && d->return_types[0]
                               ? cs_parse_return_type_text(&parser_ctx, d->return_types)
                               : cbm_type_unknown();
                 rets[1] = NULL;
