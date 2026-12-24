@@ -3917,6 +3917,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         if (!source_node) {
             continue;
         }
+        cbm_pipeline_emit_go_kit_grpc(ws->local_edge_buf, rc->main_gbuf, source_node, call,
+                                      module_qn, imp_keys, imp_vals, imp_count);
 
         /* LSP-resolved calls take precedence over registry textual matching.
          * Same lookup as the sequential pipeline (pass_calls.c) — both paths

@@ -1123,8 +1123,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
 
     /* A generated Go client's proto service keys the Route of every call made
      * through it (emit_grpc_edge), so a changed proto package changes edges of
-     * other files (cbm_lsp_surface_key_changed). Written only when a file has
-     * such a client. */
+     * other files (cbm_lsp_surface_key_changed). So does a constant with such a
+     * name, which goes with its own: two may swap theirs. Written only when a
+     * file has one. */
     yyjson_mut_val *grpc = NULL;
     for (int i = 0; result && language == CBM_LANG_GO && i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
@@ -1134,6 +1135,9 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
             }
             if (!grpc) {
                 grpc = yyjson_mut_arr(doc);
+            }
+            if (d->label && d->name && strcmp(d->label, "Variable") == 0) {
+                yyjson_mut_arr_add_str(doc, grpc, d->name);
             }
             yyjson_mut_arr_add_str(doc, grpc, kv[1]);
         }

@@ -1618,9 +1618,20 @@ int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *file
 void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb);
 void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
 
-/* The full proto name of the service `node` (a .proto service or a generated
- * client) stands for (CBM_PROP_GRPC_SERVICE), or false. */
+/* The full proto name of the service `node` (a .proto service, a generated
+ * client or a Go constant) stands for (CBM_PROP_GRPC_SERVICE), or false. */
 bool cbm_pipeline_grpc_service(const cbm_gbuf_node_t *node, char *out, size_t out_size);
+
+/* GRPC_CALLS from `source` to the Route a go-kit gRPC client names, when `call`
+ * makes one (CBMCall.go_kit_grpc_client) and both names are known. go-kit calls
+ * "/<service>/<method>", so the service string is the full proto name. `graph`
+ * holds the project's definitions, `module_qn` is the caller's package, `out`
+ * takes the Route and the edge. Both call resolvers call this, so they cannot
+ * diverge. */
+void cbm_pipeline_emit_go_kit_grpc(cbm_gbuf_t *out, const cbm_gbuf_t *graph,
+                                   const cbm_gbuf_node_t *source, const CBMCall *call,
+                                   const char *module_qn, const char **imp_keys,
+                                   const char **imp_vals, int imp_count);
 
 /* DATA_FLOWS after an incremental update: the route pass's phase 3 for the
  * pairs with an end in one of `files` (the re-parsed files), through every
@@ -2407,8 +2418,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      longer bound to a project definition by its name alone
  *      (cbm_pipeline_go_name_guess_foreign). An index built before keeps such
  *      CALLS edges for its unchanged files, so it rebuilds once on upgrade.
+ *  48: Go: go-kit's grpc.NewClient makes a GRPC_CALLS edge to the rpc it names
+ *      (extract_calls.c, extract_defs.c, cbm_pipeline_emit_go_kit_grpc). An
+ *      index built before has none for its unchanged files, so it rebuilds once
+ *      on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 47 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 48 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
