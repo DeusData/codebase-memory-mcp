@@ -1662,6 +1662,11 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
                                    imp_keys, imp_vals, imp_count) ||
         cbm_go_suppress_weak_method_match(lang == CBM_LANG_GO, call->is_method, res.strategy,
                                           res.confidence) ||
+        /* A Go call on a type or package the engine places outside the project
+         * is no namesake of this project's. MUST match pass_parallel.c. */
+        (lang == CBM_LANG_GO && cbm_pipeline_go_name_guess_foreign(
+                                    lsp_index, lsp_calls, call, res.strategy, imports, imp_keys,
+                                    imp_count, ctx->registry, ctx->gbuf, ctx->project_name)) ||
         /* Import-binding suppression (#2127): an external `from m import f`
          * binds `f` for the whole module, so a weak short-name match onto a
          * project `X.f` outside m is fabricated. Python-only (the import

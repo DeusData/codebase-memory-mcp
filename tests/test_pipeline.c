@@ -21222,6 +21222,116 @@ TEST(pipeline_go_multi_return_receiver_is_typed_parallel) {
     return go_multi_return_case(52);
 }
 
+/* A Go selector call on a type or package of another module is not a call of
+ * the one project definition with that name. The binding stays where the engine
+ * does not know the type, or cannot rule the project out. With `go_mod` false
+ * only a package.json says which packages are the project's. pad_files > 0
+ * forces the parallel resolver. */
+static int go_foreign_receiver_case(bool go_mod, int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_foreign_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    if (go_mod) {
+        write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    } else {
+        write_temp_file(tmp, "web/package.json", "{\"name\":\"web\",\"version\":\"1.0.0\"}\n");
+    }
+    write_temp_file(tmp, "lib/refs/refs.go",
+                    "package refs\n\n"
+                    "type Ref[T any] struct{ v T }\n\n"
+                    "func (r *Ref[T]) Release() {}\n\n"
+                    "func OpenRefs() int { return 1 }\n");
+    /* No project import in these two: with one, the guess is already weak. */
+    write_temp_file(tmp, "svc/handler.go",
+                    "package svc\n\n"
+                    "import \"example.com/cart-client/gen/cartpb\"\n\n"
+                    "type Handler struct{ carts cartpb.CartClient }\n\n"
+                    "func (h *Handler) GetCart(id string) string { return id }\n\n"
+                    "func TakeCart() {}\n\n"
+                    "func (h *Handler) FieldCall() { h.carts.GetCart(\"1\") }\n");
+    write_temp_file(tmp, "svc/calls.go",
+                    "package svc\n\n"
+                    "import \"example.com/cart-client/gen/cartpb\"\n\n"
+                    "func (h *Handler) OtherFileField() { h.carts.GetCart(\"1\") }\n\n"
+                    "func ParamCall(c cartpb.CartClient) { c.GetCart(\"1\") }\n\n"
+                    "func PackageCall() { cartpb.TakeCart() }\n\n"
+                    "func OwnCall(h *Handler) { h.GetCart(\"1\") }\n\n"
+                    "func UnknownCall() {\n"
+                    "\tc := cartpb.NewCartClient()\n"
+                    "\tc.GetCart(\"1\")\n"
+                    "}\n");
+    write_temp_file(tmp, "svc/refs.go",
+                    "package svc\n\n"
+                    "import (\n"
+                    "\t\"example.com/cart-client/gen/cartpb\"\n"
+                    "\t\"example.com/shop/lib/refs\"\n"
+                    ")\n\n"
+                    "type holder struct{ ref *refs.Ref[cartpb.Cart] }\n\n"
+                    "func (h *holder) GenericField() { h.ref.Release() }\n\n"
+                    "func ProjectPackage() { refs.OpenRefs() }\n");
+    for (int i = 0; i < pad_files; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "pad/filler%d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc filler%d() int { return %d }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/test.db", tmp);
+    XlangEnvSave save = xlang_env_select(pad_files > 0);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int rc = p ? cbm_pipeline_run(p) : -1;
+    xlang_env_restore(&save);
+    ASSERT_EQ(rc, 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    static const struct {
+        const char *caller;
+        const char *callee;
+        int edges;
+    } want[] = {
+        {".FieldCall", ".GetCart", 0},    {".OtherFileField", ".GetCart", 0},
+        {".ParamCall", ".GetCart", 0},    {".PackageCall", ".TakeCart", 0},
+        {".OwnCall", ".GetCart", 1},      {".UnknownCall", ".GetCart", 1},
+        {".GenericField", ".Release", 1}, {".ProjectPackage", ".OpenRefs", 1},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        int got = count_edges_qn(s, cbm_pipeline_project_name(p), "CALLS", want[i].caller,
+                                 want[i].callee);
+        if (got != want[i].edges) {
+            printf("  %s -> %s: got=%d want=%d\n", want[i].caller, want[i].callee, got,
+                   want[i].edges);
+            wrong++;
+        }
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_go_foreign_receiver_not_bound_by_name) {
+    return go_foreign_receiver_case(true, 0);
+}
+
+TEST(pipeline_go_foreign_receiver_not_bound_by_name_parallel) {
+    return go_foreign_receiver_case(true, 52);
+}
+
+TEST(pipeline_go_foreign_receiver_without_go_mod) {
+    return go_foreign_receiver_case(false, 0);
+}
+
+TEST(pipeline_go_foreign_receiver_without_go_mod_parallel) {
+    return go_foreign_receiver_case(false, 52);
+}
+
 /* #2033: an identity alias declared in one file is followed from another file
  * of the same package. `type FeatureSet = bitmap` (featureset.go), the method
  * `bitmap.Set` (bitmap.go) and the call `reqs.Set(3)` (framework.go) are three
@@ -56441,6 +56551,10 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_receiver_parallel_suppresses_weak_method_edge);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed);
     RUN_TEST(pipeline_go_multi_return_receiver_is_typed_parallel);
+    RUN_TEST(pipeline_go_foreign_receiver_not_bound_by_name);
+    RUN_TEST(pipeline_go_foreign_receiver_not_bound_by_name_parallel);
+    RUN_TEST(pipeline_go_foreign_receiver_without_go_mod);
+    RUN_TEST(pipeline_go_foreign_receiver_without_go_mod_parallel);
     RUN_TEST(pipeline_go_parallel_field_hint_requires_owner_segment);
     RUN_TEST(pipeline_vb_receiver_type_binds_declared_owner);
     RUN_TEST(pipeline_vb_receiver_type_binds_inherited_member);
