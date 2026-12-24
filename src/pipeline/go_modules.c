@@ -1,0 +1,321 @@
+/*
+ * go_modules.c — Which indexed project a Go import path belongs to (#969).
+ *
+ * The rules are the go command's: a module owns the import paths below its
+ * module path at a path-segment boundary, and the longest module path wins.
+ * Where it would pick a version, this only ever picks a project, and only when
+ * exactly one declares the module.
+ */
+#include "pipeline/go_modules.h"
+
+#include "foundation/compat_fs.h"
+#include "foundation/constants.h"
+#include "foundation/mem_core.h"
+#include "foundation/platform.h"
+
+#include <stdio.h>
+#include <string.h>
+
+enum {
+    GM_INIT_CAP = 16,
+    GM_PATH_BUF = 4096, /* cbm_canonical_path needs 4096 */
+};
+
+#define GM_BLANKS " \t\r\n"
+
+/* ── Module table ────────────────────────────────────────────────── */
+
+void cbm_go_modules_free(cbm_go_modules_t *mods) {
+    for (int i = 0; i < mods->count; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, mods->items[i].path);
+        cbm_free(CBM_MEM_CLASS_OTHER, mods->items[i].dir);
+        cbm_free(CBM_MEM_CLASS_OTHER, mods->items[i].project);
+        cbm_free(CBM_MEM_CLASS_OTHER, mods->items[i].rel_dir);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, mods->items);
+    *mods = (cbm_go_modules_t){0};
+}
+
+/* Append a copy of the given strings; the NULL ones stay NULL. */
+static bool gm_push(cbm_go_modules_t *mods, const char *path, const char *dir, const char *project,
+                    const char *rel_dir) {
+    if (mods->count == mods->cap) {
+        int cap = mods->cap ? mods->cap * PAIR_LEN : GM_INIT_CAP;
+        cbm_go_module_t *grown =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, mods->items, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        mods->items = grown;
+        mods->cap = cap;
+    }
+    cbm_go_module_t *m = &mods->items[mods->count++];
+    m->path = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, path);
+    m->dir = dir ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, dir) : NULL;
+    m->project = project ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, project) : NULL;
+    m->rel_dir = rel_dir ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, rel_dir) : NULL;
+    return m->path && (m->dir || !dir) && (m->project || !project) && (m->rel_dir || !rel_dir);
+}
+
+/* `dir` joined with `rel` (absolute, or relative to dir), links resolved when
+ * the directory exists. False when it does not fit. */
+static bool gm_join(const char *dir, const char *rel, char *out, size_t out_sz) {
+    char joined[GM_PATH_BUF];
+    bool absolute = rel[0] == '/' || (rel[0] && rel[SKIP_ONE] == ':');
+    int n = absolute ? snprintf(joined, sizeof(joined), "%s", rel)
+                     : snprintf(joined, sizeof(joined), "%s%s%s", dir, rel[0] ? "/" : "", rel);
+    if (n <= 0 || n >= (int)sizeof(joined)) {
+        return false;
+    }
+    if (!cbm_canonical_path(joined, out, out_sz)) {
+        snprintf(out, out_sz, "%s", joined);
+    }
+    cbm_normalize_path_sep(out);
+    return true;
+}
+
+bool cbm_go_modules_add_declared(cbm_go_modules_t *mods, const char *path, const char *project,
+                                 const char *root, const char *gomod_rel) {
+    char rel_dir[GM_PATH_BUF];
+    char dir[GM_PATH_BUF];
+    const char *slash = strrchr(gomod_rel, '/');
+    int n =
+        snprintf(rel_dir, sizeof(rel_dir), "%.*s", slash ? (int)(slash - gomod_rel) : 0, gomod_rel);
+    if (n < 0 || n >= (int)sizeof(rel_dir) || !gm_join(root, rel_dir, dir, sizeof(dir))) {
+        return true; /* a path no file system has: declares nothing */
+    }
+    return gm_push(mods, path, dir, project, rel_dir);
+}
+
+bool cbm_go_modules_add_required(cbm_go_modules_t *mods, const char *path) {
+    return gm_push(mods, path, NULL, NULL, NULL);
+}
+
+/* ── Paths ───────────────────────────────────────────────────────── */
+
+bool cbm_go_path_is_built(const char *rel_path) {
+    for (const char *seg = rel_path; seg;) {
+        const char *slash = strchr(seg, '/');
+        if (!slash) {
+            break; /* the file name */
+        }
+        size_t len = (size_t)(slash - seg);
+        if (seg[0] == '.' || seg[0] == '_' ||
+            (len == strlen("vendor") && strncmp(seg, "vendor", len) == 0) ||
+            (len == strlen("testdata") && strncmp(seg, "testdata", len) == 0)) {
+            return false;
+        }
+        seg = slash + SKIP_ONE;
+    }
+    return true;
+}
+
+bool cbm_go_import_in_module(const char *import, const char *module) {
+    size_t len = strlen(module);
+    return len > 0 && strncmp(import, module, len) == 0 &&
+           (import[len] == '\0' || import[len] == '/');
+}
+
+const cbm_go_module_t *cbm_go_modules_owner(const cbm_go_modules_t *mods, const char *project,
+                                            const char *rel_path) {
+    const cbm_go_module_t *best = NULL;
+    for (int i = 0; i < mods->count; i++) {
+        const cbm_go_module_t *m = &mods->items[i];
+        if (strcmp(m->project, project) != 0 ||
+            (m->rel_dir[0] && !cbm_go_import_in_module(rel_path, m->rel_dir))) {
+            continue;
+        }
+        if (!best || strlen(m->rel_dir) > strlen(best->rel_dir)) {
+            best = m;
+        }
+    }
+    return best;
+}
+
+/* ── go.work ─────────────────────────────────────────────────────── */
+
+/* The next word of a go.mod or go.work line at *p, unquoted, copied to out.
+ * False at the end of the line or at a comment. */
+static bool gm_word(const char **p, char *out, size_t out_sz) {
+    const char *s = *p + strspn(*p, GM_BLANKS);
+    if (!*s || strncmp(s, "//", PAIR_LEN) == 0) {
+        return false;
+    }
+    size_t len;
+    const char *next;
+    if (*s == '"' || *s == '`') {
+        char quote[] = {*s, '\0'};
+        s++;
+        len = strcspn(s, quote);
+        next = s + len + (s[len] ? SKIP_ONE : 0);
+    } else {
+        len = *s == '(' || *s == ')' ? SKIP_ONE : strcspn(s, GM_BLANKS "()");
+        next = s + len;
+    }
+    *p = next;
+    if (len >= out_sz) {
+        return false;
+    }
+    memcpy(out, s, len);
+    out[len] = '\0';
+    return true;
+}
+
+/* The argument of the next `verb` directive of f, written on one line or
+ * inside `verb ( ... )`; *in_block carries the block across calls. */
+static bool gm_next_arg(FILE *f, const char *verb, bool *in_block, char *out, size_t out_sz) {
+    char line[GM_PATH_BUF];
+    while (fgets(line, sizeof(line), f)) {
+        const char *p = line;
+        if (!gm_word(&p, out, out_sz)) {
+            continue;
+        }
+        if (*in_block) {
+            if (strcmp(out, ")") != 0) {
+                return true;
+            }
+            *in_block = false;
+        } else if (strcmp(out, verb) == 0 && gm_word(&p, out, out_sz)) {
+            if (strcmp(out, "(") != 0) {
+                return true;
+            }
+            *in_block = true;
+        }
+    }
+    return false;
+}
+
+/* The module path the go.mod in `dir` declares. */
+static bool gm_read_module_path(const char *dir, char *out, size_t out_sz) {
+    char file[GM_PATH_BUF];
+    int n = snprintf(file, sizeof(file), "%s/go.mod", dir);
+    FILE *f = n > 0 && n < (int)sizeof(file) ? cbm_fopen(file, "rb") : NULL;
+    if (!f) {
+        return false;
+    }
+    bool in_block = false;
+    bool found = gm_next_arg(f, "module", &in_block, out, out_sz);
+    (void)fclose(f);
+    return found;
+}
+
+/* Open the nearest go.work at or above `dir`, which is cut to its directory. */
+static FILE *gm_open_workspace(char *dir) {
+    for (;;) {
+        char file[GM_PATH_BUF];
+        int n = snprintf(file, sizeof(file), "%s/go.work", dir);
+        if (n > 0 && n < (int)sizeof(file) && cbm_file_exists(file)) {
+            return cbm_fopen(file, "rb");
+        }
+        char *slash = strrchr(dir, '/');
+        if (!slash) {
+            return NULL;
+        }
+        *slash = '\0';
+    }
+}
+
+bool cbm_go_workspace_load(const char *root, cbm_go_modules_t *used) {
+    char dir[GM_PATH_BUF];
+    char own[GM_PATH_BUF];
+    if (!gm_join(root, "", dir, sizeof(dir))) {
+        return true;
+    }
+    snprintf(own, sizeof(own), "%s", dir);
+    FILE *f = gm_open_workspace(dir);
+    if (!f) {
+        return true;
+    }
+    bool ok = true;
+    bool in_block = false;
+    bool spans_repositories = false;
+    char use[GM_PATH_BUF];
+    while (ok && gm_next_arg(f, "use", &in_block, use, sizeof(use))) {
+        char mod_dir[GM_PATH_BUF];
+        char path[CBM_SZ_1K];
+        if (gm_join(dir, use, mod_dir, sizeof(mod_dir)) &&
+            gm_read_module_path(mod_dir, path, sizeof(path))) {
+            ok = gm_push(used, path, mod_dir, NULL, NULL);
+            spans_repositories = spans_repositories || !cbm_go_import_in_module(mod_dir, own);
+        }
+    }
+    (void)fclose(f);
+    if (!spans_repositories) {
+        cbm_go_modules_free(used); /* a repository's own go.work, as in etcd */
+    }
+    return ok;
+}
+
+bool cbm_go_workspace_has(const cbm_go_modules_t *used, const cbm_go_module_t *mod) {
+    for (int i = 0; i < used->count; i++) {
+        if (strcmp(used->items[i].path, mod->path) == 0 &&
+            strcmp(used->items[i].dir, mod->dir) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* ── Resolution ──────────────────────────────────────────────────── */
+
+/* The longer of `best` and the longest module path of `mods` (of `project`
+ * only, when given) that owns `import`. */
+static const char *gm_longest(const char *best, const cbm_go_modules_t *mods, const char *project,
+                              const char *import) {
+    for (int i = 0; i < mods->count; i++) {
+        const cbm_go_module_t *m = &mods->items[i];
+        if ((!project || strcmp(m->project, project) == 0) &&
+            cbm_go_import_in_module(import, m->path) && (!best || strlen(m->path) > strlen(best))) {
+            best = m->path;
+        }
+    }
+    return best;
+}
+
+cbm_go_import_result_t cbm_go_import_resolve(const char *import, const cbm_go_module_t *from,
+                                             const cbm_go_modules_t *declared,
+                                             const cbm_go_modules_t *used,
+                                             const cbm_go_modules_t *required,
+                                             const cbm_go_module_t **hit,
+                                             const cbm_go_module_t **other) {
+    *hit = NULL;
+    *other = NULL;
+    const bool in_workspace = cbm_go_workspace_has(used, from);
+    /* Separate repositories without a go.work: every indexed project is a
+     * candidate. To link workspaces only, return CBM_GO_IMPORT_NONE here when
+     * !in_workspace. */
+    const char *path = gm_longest(NULL, in_workspace ? used : declared, NULL, import);
+    path = gm_longest(path, declared, from->project, import);
+    path = gm_longest(path, required, NULL, import);
+    if (!path) {
+        return CBM_GO_IMPORT_NONE;
+    }
+
+    int uses = 0;
+    for (int i = 0; in_workspace && i < used->count; i++) {
+        uses += strcmp(used->items[i].path, path) == 0;
+    }
+    for (int i = 0; i < declared->count; i++) {
+        const cbm_go_module_t *m = &declared->items[i];
+        if (strcmp(m->path, path) != 0) {
+            continue;
+        }
+        if (strcmp(m->project, from->project) == 0) {
+            *hit = NULL;
+            *other = NULL;
+            return CBM_GO_IMPORT_NONE; /* the importing project's own module */
+        }
+        if (in_workspace && !cbm_go_workspace_has(used, m)) {
+            continue;
+        }
+        if (!*hit) {
+            *hit = m;
+        } else if (!*other && strcmp(m->project, (*hit)->project) != 0) {
+            *other = m;
+        }
+    }
+    if (!*hit) {
+        return CBM_GO_IMPORT_NONE;
+    }
+    return *other || uses > SKIP_ONE ? CBM_GO_IMPORT_AMBIGUOUS : CBM_GO_IMPORT_MATCH;
+}

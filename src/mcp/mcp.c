@@ -9905,9 +9905,9 @@ static void append_cross_repo_summary(yyjson_mut_doc *doc, yyjson_mut_val *root,
     /* Scan edge types for any CROSS_* edges and sum them */
     int cross_total = 0;
     yyjson_mut_val *cr = yyjson_mut_obj(doc);
-    static const char *cross_types[] = {"CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS",
-                                        "CROSS_CHANNEL",       "CROSS_GRPC_CALLS",
-                                        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS"};
+    static const char *cross_types[] = {
+        "CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS", "CROSS_CHANNEL", "CROSS_GRPC_CALLS",
+        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS"};
     for (int t = 0; t < (int)(sizeof(cross_types) / sizeof(cross_types[0])); t++) {
         for (int i = 0; i < schema->edge_type_count; i++) {
             if (strcmp(schema->edge_types[i].type, cross_types[t]) == 0) {
@@ -10456,9 +10456,9 @@ static char *handle_get_architecture(cbm_mcp_server_t *srv, const char *args) {
         }
         /* Cross-repo edge summary (mirrors append_cross_repo_summary). */
         {
-            static const char *const cross_types[] = {"CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS",
-                                                      "CROSS_CHANNEL",       "CROSS_GRPC_CALLS",
-                                                      "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS"};
+            static const char *const cross_types[] = {
+                "CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS", "CROSS_CHANNEL", "CROSS_GRPC_CALLS",
+                "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS"};
             int cross_total = 0;
             for (int t = 0; t < (int)(sizeof(cross_types) / sizeof(cross_types[0])); t++) {
                 for (int i = 0; i < schema.edge_type_count; i++) {
@@ -14125,7 +14125,7 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
     }
 
     int total = result.http_edges + result.async_edges + result.channel_edges + result.grpc_edges +
-                result.graphql_edges + result.trpc_edges;
+                result.graphql_edges + result.trpc_edges + result.import_edges;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -14148,6 +14148,7 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
     yyjson_mut_obj_add_int(doc, root, "cross_grpc_calls", result.grpc_edges);
     yyjson_mut_obj_add_int(doc, root, "cross_graphql_calls", result.graphql_edges);
     yyjson_mut_obj_add_int(doc, root, "cross_trpc_calls", result.trpc_edges);
+    yyjson_mut_obj_add_int(doc, root, "cross_imports", result.import_edges);
     yyjson_mut_obj_add_int(doc, root, "total_cross_edges", total);
     yyjson_mut_obj_add_real(doc, root, "elapsed_ms", result.elapsed_ms);
     /* ["*"] skips stores it cannot link (#2133); name them so a partial fleet
@@ -14162,6 +14163,24 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
             yyjson_mut_arr_append(skipped, item);
         }
         yyjson_mut_obj_add_val(doc, root, "skipped_projects", skipped);
+    }
+    /* A Go module declared twice is linked to neither project (#969); name both
+     * so a missing link is explained. Only emitted when non-empty. */
+    if (result.ambiguous_count > 0) {
+        yyjson_mut_val *ambiguous = yyjson_mut_arr(doc);
+        for (int i = 0; i < result.ambiguous_count; i++) {
+            const cbm_cross_repo_ambiguous_t *row = &result.ambiguous_go_modules[i];
+            yyjson_mut_val *item = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_strcpy(doc, item, "module", row->module);
+            yyjson_mut_val *projects = yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_strcpy(doc, projects, row->projects[0]);
+            if (row->projects[1]) {
+                yyjson_mut_arr_add_strcpy(doc, projects, row->projects[1]);
+            }
+            yyjson_mut_obj_add_val(doc, item, "projects", projects);
+            yyjson_mut_arr_append(ambiguous, item);
+        }
+        yyjson_mut_obj_add_val(doc, root, "ambiguous_go_modules", ambiguous);
     }
 
     char *json = yy_doc_to_str(doc);
