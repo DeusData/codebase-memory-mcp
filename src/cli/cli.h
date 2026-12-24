@@ -62,9 +62,11 @@ cbm_cli_stdin_kind_t cbm_cli_stdin_kind(int fd);
  * that no --args-file, raw-JSON positional and no --flag form was supplied.
  * Never from a terminal, never for a tool whose input_schema declares no
  * properties. A regular file is read for any tool that takes arguments; a
- * stream only for a tool with a REQUIRED argument. A tool callable without
- * arguments (list_projects) is complete with `{}`, and an inherited stream
- * nobody closes would block that read forever (#1359). */
+ * stream only for a tool with a REQUIRED argument or a `project` one: without
+ * its piped `project` a read tool would answer for the working folder's project
+ * instead. Any other tool callable without arguments (list_projects) is complete
+ * with `{}`, and an inherited stream nobody closes would block that read forever
+ * (#1359). */
 bool cbm_cli_args_from_stdin_allowed(const char *tool_name, cbm_cli_stdin_kind_t stdin_kind);
 
 /* Print per-tool help (usage + the tool's flags with type/description/required)

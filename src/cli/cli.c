@@ -16144,7 +16144,11 @@ bool cbm_cli_args_from_stdin_allowed(const char *tool_name, cbm_cli_stdin_kind_t
  *                      Node spawn). A `< args.json` file always reaches EOF.
  *   any required    -> file or stream: the bare call cannot succeed anyway, so
  *                      the documented `echo '<json>' | cli <tool>` channel is
- *                      the only way this invocation can carry its arguments. */
+ *                      the only way this invocation can carry its arguments.
+ *   takes `project` -> file or stream, required or not: a read tool without it
+ *                      answers for the working folder's project, so skipping
+ *                      piped arguments would answer for the wrong project and
+ *                      not say why. The generated clients send theirs this way. */
 static bool cli_stdin_allowed_for_schema(const char *schema_str, cbm_cli_stdin_kind_t stdin_kind) {
     if (stdin_kind == CBM_CLI_STDIN_TERMINAL) {
         return false;
@@ -16163,11 +16167,12 @@ static bool cli_stdin_allowed_for_schema(const char *schema_str, cbm_cli_stdin_k
     yyjson_val *required = yyjson_obj_get(root, "required");
     bool accepts_arguments = props && yyjson_is_obj(props) && yyjson_obj_size(props) > 0;
     bool requires_arguments = required && yyjson_is_arr(required) && yyjson_arr_size(required) > 0;
+    bool selects_project = accepts_arguments && yyjson_obj_get(props, "project") != NULL;
     yyjson_doc_free(schema_doc);
     if (!accepts_arguments) {
         return false;
     }
-    return requires_arguments || stdin_kind == CBM_CLI_STDIN_FILE;
+    return requires_arguments || selects_project || stdin_kind == CBM_CLI_STDIN_FILE;
 }
 
 #ifdef CBM_CLI_ENABLE_TEST_API

@@ -22906,6 +22906,17 @@ TEST(cli_optional_argument_tool_never_reads_stream_stdin) {
         "{\"type\":\"object\",\"properties\":{\"p\":{\"type\":\"string\"}},\"required\":[]}";
     ASSERT_FALSE(cbm_cli_stdin_allowed_for_schema_for_test(empty_required, CBM_CLI_STDIN_STREAM));
 
+    /* An optional `project` is the exception: a read tool without it answers for
+     * the working folder's project, so ignoring a piped one would answer for the
+     * wrong project. */
+    const char *project =
+        "{\"type\":\"object\",\"properties\":{\"project\":{\"type\":\"string\"}}}";
+    ASSERT_TRUE(cbm_cli_stdin_allowed_for_schema_for_test(project, CBM_CLI_STDIN_STREAM));
+    ASSERT_TRUE(cbm_cli_stdin_allowed_for_schema_for_test(project, CBM_CLI_STDIN_FILE));
+    ASSERT_FALSE(cbm_cli_stdin_allowed_for_schema_for_test(project, CBM_CLI_STDIN_TERMINAL));
+    ASSERT_TRUE(cbm_cli_args_from_stdin_allowed("get_graph_schema", CBM_CLI_STDIN_STREAM));
+    ASSERT_TRUE(cbm_cli_args_from_stdin_allowed("search_graph", CBM_CLI_STDIN_STREAM));
+
     ASSERT_FALSE(cbm_cli_args_from_stdin_allowed("list_projects", CBM_CLI_STDIN_STREAM));
     ASSERT_TRUE(cbm_cli_args_from_stdin_allowed("list_projects", CBM_CLI_STDIN_FILE));
     ASSERT_FALSE(cbm_cli_args_from_stdin_allowed("list_projects", CBM_CLI_STDIN_TERMINAL));
@@ -22938,6 +22949,7 @@ TEST(cli_stdin_kind_classifies_file_and_pipe) {
  * derived independently from the schema the MCP tools/list publishes. */
 TEST(cli_stdin_args_gate_tracks_tool_schema_issue1359) {
     int optional_only_tools = 0;
+    int optional_project_tools = 0;
     for (int i = 0; i < cbm_mcp_tool_count(); i++) {
         const char *name = cbm_mcp_tool_name(i);
         ASSERT_NOT_NULL(name);
@@ -22952,19 +22964,23 @@ TEST(cli_stdin_args_gate_tracks_tool_schema_issue1359) {
         bool declares_properties = props && yyjson_is_obj(props) && yyjson_obj_size(props) > 0;
         bool declares_required =
             required && yyjson_is_arr(required) && yyjson_arr_size(required) > 0;
+        bool declares_project = declares_properties && yyjson_obj_get(props, "project") != NULL;
         yyjson_doc_free(doc);
 
         if (declares_properties && !declares_required) {
             optional_only_tools++;
+            optional_project_tools += declares_project ? 1 : 0;
         }
         ASSERT_EQ(cbm_cli_args_from_stdin_allowed(name, CBM_CLI_STDIN_FILE), declares_properties);
         ASSERT_EQ(cbm_cli_args_from_stdin_allowed(name, CBM_CLI_STDIN_STREAM),
-                  declares_properties && declares_required);
+                  declares_properties && (declares_required || declares_project));
         ASSERT_FALSE(cbm_cli_args_from_stdin_allowed(name, CBM_CLI_STDIN_TERMINAL));
     }
-    /* list_projects is the live optional-only example today; the sweep must
-     * actually exercise that branch, not pass vacuously. */
-    ASSERT_GT(optional_only_tools, 0);
+    /* list_projects is the live optional-only example without `project`, and
+     * get_graph_schema one with it; the sweep must actually exercise both
+     * branches, not pass vacuously. */
+    ASSERT_GT(optional_only_tools, optional_project_tools);
+    ASSERT_GT(optional_project_tools, 0);
     PASS();
 }
 
