@@ -2791,18 +2791,16 @@ static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
                            const cbm_resolution_t *res, const cbm_gbuf_t *main_gbuf) {
     char service[CBM_SZ_256];
     char method[CBM_SZ_256];
-    /* Try callee_name first (e.g., "pb.NewCartServiceClient.GetCart") */
-    if (!extract_grpc_service_method(call->callee_name, service, sizeof(service), method,
-                                     sizeof(method))) {
-        /* Fallback: try the resolved QN for Go chained calls.
-         * Go pattern: pb.NewCartServiceClient(conn).GetCart(ctx, req)
-         * callee_name = "GetCart", QN = "...CartServiceClient.GetCart"
-         * The QN contains the full ServiceClient.Method pattern. */
-        if (!res->qualified_name ||
-            !extract_grpc_service_method(res->qualified_name, service, sizeof(service), method,
-                                         sizeof(method))) {
-            return;
-        }
+    /* A language engine knows the client's type, and the type names the service:
+     * h.cartClient.GetCart resolves to "...CartServiceClient.GetCart". A target
+     * found by its name alone may be another client's method, so there the text
+     * of the call goes first (e.g., "pb.NewCartServiceClient.GetCart"). */
+    bool typed = res->strategy && strncmp(res->strategy, "lsp_", strlen("lsp_")) == 0;
+    const char *first = typed ? res->qualified_name : call->callee_name;
+    const char *second = typed ? call->callee_name : res->qualified_name;
+    if (!extract_grpc_service_method(first, service, sizeof(service), method, sizeof(method)) &&
+        !extract_grpc_service_method(second, service, sizeof(service), method, sizeof(method))) {
+        return;
     }
 
     grpc_qualify_service(main_gbuf, res->qualified_name, service, sizeof(service));
