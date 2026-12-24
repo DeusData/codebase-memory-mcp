@@ -16191,6 +16191,69 @@ TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498) {
     PASS();
 }
 
+/* #3498: fmt's basic_string_view also has a constructor whose FMT_ENABLE_IF(...)
+ * call spans two lines, the first ending in a `//` comment. The expansion puts
+ * the whole call on one line; a comment kept from the argument there hides the
+ * rest of the call, so the preprocessed parse lost the class's later members
+ * too: the template constructor was missing and `compare` stayed a free
+ * Function. */
+TEST(cpp_class_rescued_with_comment_in_multiline_macro_call_issue3498) {
+    const char *src =
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "#define FMT_ENABLE_IF(...) enable_if_t<(__VA_ARGS__), int> = 0\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        "\n"
+        " public:\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = length(s);\n"
+        "  }\n"
+        "  template <\n"
+        "      typename S,\n"
+        "      FMT_ENABLE_IF(is_std_string_like<S>::value&&  //\n"
+        "                        std::is_same<typename S::value_type, Char>::value)>\n"
+        "  constexpr basic_string_view(const S& s) noexcept\n"
+        "      : data_(s.data()), size_(s.size()) {}\n"
+        "  FMT_CONSTEXPR auto compare(basic_string_view other) const -> int {\n"
+        "    return compare_helper(other);\n"
+        "  }\n"
+        "};\n";
+
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "view.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(has_def(r, "Class", "basic_string_view"));
+    ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view"));
+    ASSERT_TRUE(has_def(r, "Method", "compare"));
+    ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.compare"));
+    ASSERT_FALSE(has_def(r, "Function", "compare"));
+    bool template_ctor = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->label && strcmp(d->label, "Method") == 0 && d->qualified_name &&
+            strcmp(d->qualified_name, "t.view.basic_string_view.basic_string_view") == 0 &&
+            d->start_line == 28 && d->end_line == 29) {
+            template_ctor = true;
+        }
+    }
+    ASSERT_TRUE(template_ctor);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* #1989: build-system export macros (UE "<MOD>_API", CMake generate_export_header
  * "<lib>_EXPORT") are empty on the real compile line but opaque to tree-sitter,
  * so `class MOD_API Foo` misparses. The preprocessed second pass predefines the
@@ -24213,6 +24276,7 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_preprocessed_rescue_skips_raw_def_on_same_line);
     RUN_TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken);
     RUN_TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498);
+    RUN_TEST(cpp_class_rescued_with_comment_in_multiline_macro_call_issue3498);
     RUN_TEST(extract_cpp_export_macro_class_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_struct_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_enum_recovery_issue1989);
