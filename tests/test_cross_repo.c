@@ -2486,7 +2486,7 @@ TEST(go_grpc_server_of_a_service_without_package_shares_its_route_issue953) {
 #define CR_BARE_SERVER "HANDLES GetCart server/cart.go .CartService/GetCart\n"
     int wrong = 0;
     for (int pads = 0; pads <= 60; pads += 60) {
-        char dir[64] = "/tmp/cbm_cr953b_XXXXXX";
+        char dir[256] = "/tmp/cbm_cr953b_XXXXXX";
         char project[256] = {0};
         char ends[2048] = {0};
         bool made = cbm_mkdtemp(dir) != NULL;
@@ -2511,8 +2511,8 @@ TEST(go_grpc_server_of_a_service_without_package_shares_its_route_issue953) {
 
     /* The client says the service has no package ("/CartService/GetCart"). */
     for (int order = 0; order < 2; order++) {
-        char dirs[3][64] = {"/tmp/cbm_cr953c_XXXXXX", "/tmp/cbm_cr953d_XXXXXX",
-                            "/tmp/cbm_cr953e_XXXXXX"};
+        char dirs[3][256] = {"/tmp/cbm_cr953c_XXXXXX", "/tmp/cbm_cr953d_XXXXXX",
+                             "/tmp/cbm_cr953e_XXXXXX"};
         char names[3][256] = {{0}};
         bool made[3];
         bool ok = true;
