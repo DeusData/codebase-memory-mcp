@@ -3785,6 +3785,26 @@ static bool go_call_foreign(const cbm_pipeline_lsp_index_t *idx, const CBMResolv
     return foreign;
 }
 
+bool cbm_pipeline_emit_go_grpc_client(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                      const CBMCall *call, const cbm_pipeline_lsp_index_t *idx,
+                                      const CBMResolvedCallArray *arr,
+                                      const CBMImportArray *imports, const char **imp_keys,
+                                      int imp_count, const cbm_registry_t *registry,
+                                      const cbm_gbuf_t *main_gbuf, const char *project_name) {
+    char client[CBM_SZ_256];
+    if (!go_call_foreign(idx, arr, call, imports, imp_keys, imp_count, registry, main_gbuf,
+                         project_name, client, sizeof(client)) ||
+        !client[0]) {
+        return false;
+    }
+    client[strlen(client) - (sizeof("Client") - SKIP_ONE)] = '\0';
+    /* the client of another module does not tell the package: the short key */
+    emit_grpc_route_edge(gbuf, source, call, client,
+                         cbm_pipeline_call_callee_leaf(call->callee_name), false,
+                         PP_GO_GRPC_TYPE_CONF);
+    return true;
+}
+
 bool cbm_pipeline_go_name_guess_foreign(const cbm_pipeline_lsp_index_t *idx,
                                         const CBMResolvedCallArray *arr, const CBMCall *call,
                                         const char *strategy, const CBMImportArray *imports,
@@ -4279,19 +4299,13 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 lang, call->is_method, call->callee_name, res.qualified_name, res.strategy,
                 &result->imports, call->receiver_is_amd_dependency);
 
-        /* A Go call on a generated gRPC client of another module: there is no
-         * definition to bind, but the client's type names the service. First,
-         * because a method named Get or Delete reads as a route verb below. */
-        char grpc_client[CBM_SZ_256];
+        /* Before the service patterns: a method named Get or Delete reads as a
+         * route verb below. MUST match pass_calls.c. */
         if (lang == CBM_LANG_GO && !lsp_target &&
-            go_call_foreign(&lsp_index, &result->resolved_calls, call, &result->imports, imp_keys,
-                            imp_count, rc->registry, rc->main_gbuf, rc->project_name, grpc_client,
-                            sizeof(grpc_client)) &&
-            grpc_client[0]) {
-            grpc_client[strlen(grpc_client) - (sizeof("Client") - SKIP_ONE)] = '\0';
-            emit_grpc_route_edge(ws->local_edge_buf, source_node, call, grpc_client,
-                                 cbm_pipeline_call_callee_leaf(call->callee_name), false,
-                                 PP_GO_GRPC_TYPE_CONF);
+            cbm_pipeline_emit_go_grpc_client(ws->local_edge_buf, source_node, call, &lsp_index,
+                                             &result->resolved_calls, &result->imports, imp_keys,
+                                             imp_count, rc->registry, rc->main_gbuf,
+                                             rc->project_name)) {
             ws->calls_resolved++;
             continue;
         }

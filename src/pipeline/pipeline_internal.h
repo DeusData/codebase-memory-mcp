@@ -2785,6 +2785,16 @@ bool cbm_pipeline_lsp_index_php_receiver_unindexed(const cbm_pipeline_lsp_index_
                                                    const CBMResolvedCallArray *arr,
                                                    const CBMCall *call,
                                                    const cbm_registry_t *registry);
+/* Emit the GRPC_CALLS edge of a Go call on a generated gRPC client of another
+ * module: there is no definition to bind, but the client's type names the
+ * service. False when the call is none. Both call passes ask here. */
+bool cbm_pipeline_emit_go_grpc_client(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                      const CBMCall *call, const cbm_pipeline_lsp_index_t *idx,
+                                      const CBMResolvedCallArray *arr,
+                                      const CBMImportArray *imports, const char **imp_keys,
+                                      int imp_count, const cbm_registry_t *registry,
+                                      const cbm_gbuf_t *main_gbuf, const char *project_name);
+
 /* Go: a selector call bound by name alone (unique_name, same_module) whose
  * receiver type or package the engine rows of this call place outside the
  * project: `c.carts.GetCart()` on another module's client is not this project's

@@ -2468,7 +2468,7 @@ static bool cross_repo_grpc_route_ends(const cross_repo_fixture_t *fixture, cons
 
 /* A service without a package: its Go server, its .proto, a typed client and a
  * go-kit client of it meet on one Route, __grpc__.CartService/GetCart, on both
- * call resolvers (the typed client on the parallel one; see below). And a client in another project
+ * call resolvers. And a client in another project
  * that knows the service has no package reaches that server, also when a second project serves a
  * CartService of another package: the server counts as one of the service. */
 TEST(go_grpc_server_of_a_service_without_package_shares_its_route_issue953) {
@@ -2493,13 +2493,7 @@ TEST(go_grpc_server_of_a_service_without_package_shares_its_route_issue953) {
         bool ok = made && cross_repo_write_service_project(dir, "", true, pads) &&
                   cross_repo_index(dir, project, sizeof(project)) &&
                   cross_repo_grpc_route_ends(&fixture, project, ends, sizeof(ends));
-        /* The sequential route (few files) records no gRPC call of a typed
-         * client yet, the small-project limit noted on #953. There the other
-         * three must be in place, and nothing may end on the short key. */
-        bool right =
-            pads ? strcmp(ends, CR_BARE_KIT CR_BARE_TYPED CR_BARE_PROTO CR_BARE_SERVER) == 0
-                 : strstr(ends, CR_BARE_KIT) && strstr(ends, CR_BARE_PROTO) &&
-                       strstr(ends, CR_BARE_SERVER) && !strstr(ends, " CartService/GetCart\n");
+        bool right = strcmp(ends, CR_BARE_KIT CR_BARE_TYPED CR_BARE_PROTO CR_BARE_SERVER) == 0;
         if (!ok || !right) {
             printf("  %d pads: ok %d, route ends:\n%s", pads, ok, ends);
             wrong++;

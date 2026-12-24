@@ -1419,6 +1419,15 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         scoped = cbm_pipeline_site_bind_call(site, call, source_node);
     }
 
+    /* Before the service patterns: a method named Get or Delete reads as a
+     * route verb below. MUST match pass_parallel.c. */
+    if (lang == CBM_LANG_GO &&
+        cbm_pipeline_emit_go_grpc_client(ctx->gbuf, source_node, call, lsp_index, lsp_calls,
+                                         imports, imp_keys, imp_count, ctx->registry, ctx->gbuf,
+                                         ctx->project_name)) {
+        return SKIP_ONE;
+    }
+
     /* Service-pattern HTTP/ASYNC client call (`requests.get(url)`): the service
      * signal lives in the callee_name. The registry can mis-resolve such a call
      * to a spurious builtin short-name match (e.g. `requests.get` ->

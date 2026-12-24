@@ -47571,7 +47571,8 @@ TEST(incremental_routes_go_kit_constant_changed_issue3537) {
 
 /* The client is generated in another module and held in a field that another
  * file declares. An edit of the call and an edit of the field's type both give
- * the edges of a full build. */
+ * the edges of a full build, on both call passes (60 fillers: parallel; none:
+ * sequential). */
 #define RTI_GO_HANDLER(service)                                 \
     "package web\n\nimport \"example.com/cart/gen/cartpb\"\n\n" \
     "type Handler struct {\n\tcartClient cartpb." service "ServiceClient\n}\n"
@@ -47599,9 +47600,9 @@ TEST(incremental_routes_grpc_client_of_another_module_issue953) {
                                  .edits = &field,
                                  .want_route = RTI_ANY_ROUTE,
                                  .after_call = RTI_GO_FIELD_EDGE("Wishlist")}};
-    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
-        rti_case_t c = cases[i];
-        c.fillers = 60;
+    for (size_t i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); i++) {
+        rti_case_t c = cases[i / 2];
+        c.fillers = i % 2 ? 0 : 60;
         c.extra = extra;
         c.n_extra = 4;
         c.n_edits = 1;
