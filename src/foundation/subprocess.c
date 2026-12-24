@@ -1395,7 +1395,10 @@ static int cbm_subprocess_spawn_win(cbm_subprocess_t *process) {
         if (attributes != INVALID_FILE_ATTRIBUTES &&
             !(attributes &
               (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DEVICE))) {
-            input = CreateFileW(winput, GENERIC_READ, FILE_SHARE_READ, &security, OPEN_EXISTING,
+            /* No write sharing: the input stays immutable. Delete sharing
+             * as for the log below. */
+            input = CreateFileW(winput, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE,
+                                &security, OPEN_EXISTING,
                                 FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS, NULL);
         }
         BY_HANDLE_FILE_INFORMATION input_info;
@@ -1413,8 +1416,16 @@ static int cbm_subprocess_spawn_win(cbm_subprocess_t *process) {
              * second producer from appending to the redirected log while the
              * child holds it (supervision wrappers rely on that), and the
              * log's owner-only directory is what gates who can. Without it
-             * the child's handle mandatory-locks every other writer out. */
-            log = CreateFileW(wlog, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &security,
+             * the child's handle mandatory-locks every other writer out.
+             * FILE_SHARE_DELETE is the same parity for the owner's cleanup:
+             * a killed descendant can hold its inherited handle for a moment
+             * after the Job stops counting it (the count drops before the
+             * handle table is closed), and without delete sharing the
+             * owner's unlink then failed and left the file behind. With it,
+             * NTFS removes the name at once (POSIX delete semantics) and the
+             * folder can go too. Delete sharing grants no write access. */
+            log = CreateFileW(wlog, GENERIC_WRITE,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, &security,
                               CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
             free(wlog);
         }
@@ -1426,7 +1437,9 @@ static int cbm_subprocess_spawn_win(cbm_subprocess_t *process) {
     if (process->stdout_file) {
         wchar_t *wstdout = cbm_path_to_wide(process->stdout_file);
         if (wstdout) {
-            stdout_capture = CreateFileW(wstdout, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
+            /* Shared exactly as the log above. */
+            stdout_capture = CreateFileW(wstdout, GENERIC_WRITE,
+                                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                          &security, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
             free(wstdout);
         }

@@ -112,13 +112,18 @@ cbm_type_scope_file_t *cbm_pxc_file_scope(const cbm_pipeline_ctx_t *ctx, CBMLang
                                           int imp_count, const cbm_pxc_packages_t *packages,
                                           CBMArena *scratch);
 
+/* Collector failure distinct from missing configured test-owner definitions.
+ * Every driver must fail the attempt, preserving the serving generation. */
+#define CBM_PXC_DEFS_OVER_BUDGET (-2)
+
 /* Collect a project-wide CBMLSPDef[] from every cached file result.
  * def_modules[i] receives the module QN for files[i] (malloc'd; the
  * caller frees each entry then the array). String fields in the
  * returned CBMLSPDef[] are borrowed from cache[i]->arena and from
  * def_modules[i] — caller must keep both alive while the array is in
  * use. Returns the malloc'd array (free() it) and writes the entry
- * count to *out_count. Returns NULL on alloc failure or when no defs
+ * count to *out_count. A budget refusal returns NULL with
+ * *out_count = CBM_PXC_DEFS_OVER_BUDGET. Returns NULL on alloc failure or when no defs
  * exist. out_def_starts (optional, file_count + 1 entries, caller-owned)
  * receives per-file prefix offsets: file i's defs occupy
  * [out_def_starts[i], out_def_starts[i+1]) — the LSP-surface serializer
@@ -169,6 +174,19 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
                                 const char *rel_path, CBMLanguage lang, const CBMFileResult *result,
                                 bool include_type_only, const char ***out_keys,
                                 const char ***out_vals, int *out_count);
+/* The map the parallel route resolves a Python file's CALLS through,
+ * with the reach of the sequential route's CALLS map (pass_calls.c
+ * build_import_map). A value is the node the import resolver named, the
+ * IMPORTS edge's target: for `from pkg import X` re-exported by pkg/__init__.py
+ * that is the package pkg, so every candidate under it is import-reachable,
+ * where cbm_pxc_build_import_map spells pkg.X for the cross-LSP. A local
+ * without an edge reads its definition, else its module, from the extraction
+ * metadata; one the project does not hold gets no entry. Other languages: as
+ * cbm_pxc_build_import_map. Release with cbm_pxc_free_import_map(). */
+int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const char *project_name,
+                                   const char *rel_path, CBMLanguage lang,
+                                   const CBMFileResult *result, const char ***out_keys,
+                                   const char ***out_vals, int *out_count);
 /* True when the file records an annotation-only import (the LSP map then
  * differs from the CALLS map and must be built separately). */
 bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result);
@@ -217,6 +235,14 @@ CBMLSPDef *cbm_pxc_filter_defs_for_file(const CBMModuleDefIndex *idx, CBMLSPDef 
 /* Work counter for the growth tests: module-entry defs walked and identities
  * followed by the per-file selection's worklist. Test builds only. */
 uint64_t cbm_pxc_test_reach_work(void);
+/* Intervals the Kotlin reach lists keep, summed over runs. Test builds only. */
+uint64_t cbm_pxc_test_kt_intervals(void);
+/* Whether a Kotlin chain's head `name` counts as a top-level property of
+ * `package` (NULL: the default package) for the index: when the package
+ * declares one, and for every name when the set could not be built whole.
+ * Test builds only. */
+bool cbm_pxc_test_kt_package_value(const CBMModuleDefIndex *idx, const char *package,
+                                   const char *name);
 #endif
 
 /* ── Tier 2 full: pre-built per-engine cross-LSP registries ─────
@@ -239,12 +265,20 @@ typedef struct {
 } CBMCrossLspRegistries;
 
 /* Build one row's shared registry over all defs into out->by_engine[engine].
- * False (slot untouched) for a row without an eagerly built registry. */
+ * False (slot untouched) for a row without an eagerly built registry, and
+ * false (slot NULL) when the row builds none for these defs (Kotlin, for a
+ * run without Kotlin definitions). */
 bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs, int def_count,
                                    CBMCrossLspRegistries *out);
 /* Every row's, in row order. */
 void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_count,
                                     CBMCrossLspRegistries *out);
+/* What the shared registries decide from every def before any file resolves,
+ * applied to `defs` itself, for a run that resolves its files through per-file
+ * registries of a subset instead (an update that builds no shared registry):
+ * C++ bases (cbm_c_resolve_def_bases). Call after the surface rows are built
+ * from these defs, over all of them. */
+void cbm_pxc_prepare_subset_defs(CBMArena *arena, CBMLSPDef *defs, int def_count);
 /* The pre-built registry of the engine serving `lang`, or NULL if none was
  * built (or the language has no engine; r may be NULL). */
 CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang);

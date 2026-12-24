@@ -100,11 +100,16 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
 
         for (int i = 0; i < result->imports.count; i++) {
             const CBMImport *imp = &result->imports.items[i];
-            if (!imp->local_name || !imp->local_name[0] || !imp->module_path) {
+            /* A def's own import (#2285) binds no file-wide name: the parallel
+             * driver's map (cbm_import_binds_runtime_name) skips it as well. */
+            if (!imp->local_name || !imp->local_name[0] || !imp->module_path ||
+                imp->function_scope) {
                 continue;
             }
             char *target_qn = cbm_pipeline_fqn_module(ctx->project_name, imp->module_path);
-            const cbm_gbuf_node_t *target = cbm_gbuf_find_by_qn(ctx->gbuf, target_qn);
+            /* An import names its target: never a node only typed rules
+             * reach (cbm.h CBM_PROP_TYPED_ONLY), as in pass_pkgmap.c. */
+            const cbm_gbuf_node_t *target = cbm_gbuf_find_named_by_qn(ctx->gbuf, target_qn);
             free(target_qn);
             if (!target) {
                 continue;
@@ -120,7 +125,8 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
         return 0;
     }
 
-    /* Slow path: scan graph buffer IMPORTS edges + parse JSON properties */
+    /* Slow path: scan graph buffer IMPORTS edges + parse JSON properties. Only a
+     * file with no extracted import reaches it, so no def's own import does. */
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel_path, "__file__");
     const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
     free(file_qn);
@@ -295,7 +301,8 @@ static int check_go_class_implements(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_nod
         /* (a) DEFINES_METHOD edge by name */
         for (int d = 0; d < cls_dm_count; d++) {
             const cbm_gbuf_node_t *cm = cbm_gbuf_find_by_id(ctx->gbuf, cls_dm[d]->target_id);
-            if (cm && cm->name && strcmp(cm->name, imethods[m].name) == 0) {
+            if (cm && cm->name && strcmp(cm->name, imethods[m].name) == 0 &&
+                cbm_gbuf_node_name_lookup(cm)) {
                 found = cm;
                 break;
             }
@@ -305,11 +312,21 @@ static int check_go_class_implements(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_nod
             char method_qn[CBM_SZ_512];
             snprintf(method_qn, sizeof(method_qn), "%s%s", prefix, imethods[m].name);
             found = cbm_gbuf_find_by_qn(ctx->gbuf, method_qn);
+            if (found && !cbm_gbuf_node_name_lookup(found)) {
+                found = NULL; /* by name: as if a node only typed rules reach were absent */
+            }
         }
         if (!found) {
             return 0; /* struct does not satisfy the interface */
         }
         matched[m] = found;
+    }
+    /* Satisfaction is decided by method names: a type only typed rules reach
+     * (cbm.h CBM_PROP_TYPED_ONLY) is as if absent, on either side. Asked once
+     * the names matched: the loop above has no effect, so the answer is the
+     * same, and the scan of the properties runs only for a match. */
+    if (!cbm_gbuf_node_name_lookup(cls) || !cbm_gbuf_node_name_lookup(iface)) {
+        return 0;
     }
     cbm_gbuf_insert_edge(ctx->gbuf, cls->id, iface->id, "IMPLEMENTS", "{}");
     int edges = SKIP_ONE;
@@ -368,6 +385,9 @@ static void go_index_add(go_method_index_t *ix, const char *name, int type_index
 
 static void go_index_visit_node(const cbm_gbuf_node_t *node, void *userdata) {
     go_method_index_t *ix = userdata;
+    if (!cbm_gbuf_node_name_lookup(node)) {
+        return; /* method names are matched here: never a node only typed rules reach */
+    }
     const char *qn = node->qualified_name;
     /* Last '.' of the base QN (a callable identity suffix never holds one). */
     const char *dot = NULL;
@@ -475,7 +495,7 @@ int cbm_pipeline_implements_go(cbm_pipeline_ctx_t *ctx) {
                                                &tdm_count);
             for (int d = 0; d < tdm_count; d++) {
                 const cbm_gbuf_node_t *cm = cbm_gbuf_find_by_id(ctx->gbuf, tdm[d]->target_id);
-                if (cm && cm->name) {
+                if (cm && cm->name && cbm_gbuf_node_name_lookup(cm)) {
                     go_index_add(&ix, cm->name, t);
                 }
             }
@@ -504,7 +524,7 @@ int cbm_pipeline_implements_go(cbm_pipeline_ctx_t *ctx) {
         int im_count = 0;
         for (int j = 0; j < dm_count && im_count < CBM_SZ_128; j++) {
             const cbm_gbuf_node_t *m = cbm_gbuf_find_by_id(ctx->gbuf, dm_edges[j]->target_id);
-            if (m && m->name) {
+            if (m && m->name && cbm_gbuf_node_name_lookup(m)) { /* matched by name */
                 imethods[im_count++] = (go_imethod_t){m->name, m->id};
             }
         }
@@ -799,6 +819,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
                                                       ps_module_is_dir(files[i].language));
 
         /* ── INHERITS + DECORATES from definitions ──────────────── */
+        cbm_registry_caller_file_begin(ctx->gbuf, rel);
         const cbm_base_scope_t scope = {
             &result->imports, rel,      files[i].language, module_qn,
             imp_keys,         imp_vals, imp_count,         &php_vendor,
@@ -811,6 +832,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
         /* ── IMPLEMENTS from impl_traits (Rust) ─────────────────── */
         implements_count +=
             resolve_impl_traits(ctx, result, module_qn, imp_keys, imp_vals, imp_count);
+        cbm_registry_caller_file_end();
 
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);
@@ -924,7 +946,10 @@ static bool ovr_push_bases(const cbm_gbuf_t *gb, int64_t node, ovr_id_list_t *ou
 
 /* Bind each still-unbound method of the class to the same-named methods of
  * one ancestor. Marks nothing: a level's bindings are committed by the caller
- * after the whole level ran, so equally near declarations all bind. */
+ * after the whole level ran, so equally near declarations all bind. Matched by
+ * name: a node only typed rules reach (cbm.h CBM_PROP_TYPED_ONLY) is on
+ * neither side, as if absent -- the method goes on to the next level and
+ * binds there. */
 static int ovr_match_ancestor(cbm_gbuf_t *gb, const cbm_gbuf_edge_t **cls_dm, int cls_dm_count,
                               const bool *bound, bool *bound_now, int64_t ancestor) {
     const cbm_gbuf_edge_t **base_dm = NULL;
@@ -936,12 +961,13 @@ static int ovr_match_ancestor(cbm_gbuf_t *gb, const cbm_gbuf_edge_t **cls_dm, in
             continue;
         }
         const cbm_gbuf_node_t *cm = cbm_gbuf_find_by_id(gb, cls_dm[c]->target_id);
-        if (!cm || !cm->name) {
+        if (!cm || !cm->name || !cbm_gbuf_node_name_lookup(cm)) {
             continue;
         }
         for (int b = 0; b < base_dm_count; b++) {
             const cbm_gbuf_node_t *bm = cbm_gbuf_find_by_id(gb, base_dm[b]->target_id);
-            if (bm && bm->name && cm->id != bm->id && strcmp(cm->name, bm->name) == 0) {
+            if (bm && bm->name && cm->id != bm->id && strcmp(cm->name, bm->name) == 0 &&
+                cbm_gbuf_node_name_lookup(bm)) {
                 cbm_gbuf_insert_edge(gb, cm->id, bm->id, "OVERRIDE", "{}");
                 bound_now[c] = true;
                 created++;

@@ -279,6 +279,67 @@ TEST(cslsp_generic_list_foreach) {
     PASS();
 }
 
+/* #3457: the return type of a generic method call with explicit type arguments
+ * is the method's declared return type with its own type parameters replaced,
+ * so a `var` local is typed by it. */
+TEST(cslsp_generic_method_return_types_var_issue3457) {
+    const char *src =
+        "class Widget { public void Refresh() { } }\n"
+        "class Gadget { public void Refresh() { } }\n"
+        "class Badge { public void Draw() { } }\n"
+        "class Photo { public void Draw() { } }\n"
+        "class Registry {\n"
+        "    public static Registry Instance;\n"
+        "    public T Get<T>(bool create) { return default; }\n"
+        "    public U Exchange<T, U>(T from) { return default; }\n"
+        "    public Badge Fixed<T>() { return null; }\n"
+        "    public void Bare() { var b = Get<Widget>(true); b.Refresh(); }\n"
+        "}\n"
+        "class Use {\n"
+        "    void Member() { var w = Registry.Instance.Get<Widget>(true); w.Refresh(); }\n"
+        "    void Second() { var s = Registry.Instance.Exchange<Badge, Photo>(null); s.Draw(); }\n"
+        "    void Concrete() { var f = Registry.Instance.Fixed<Photo>(); f.Draw(); }\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Use.Member", "Widget.Refresh") >= 0);
+    ASSERT(require_resolved(r, "Registry.Bare", "Widget.Refresh") >= 0);
+    ASSERT(require_resolved(r, "Use.Second", "Photo.Draw") >= 0);
+    ASSERT(require_resolved(r, "Use.Concrete", "Badge.Draw") >= 0);
+    ASSERT(find_resolved(r, "Use.Member", "Gadget.Refresh") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3457 review: a method's own type parameter is its declared return type only
+ * where the declaration spells exactly that name (`Other.TItem Find<TItem>()`
+ * returns the class), and it shadows its class's parameter of the same name. */
+TEST(cslsp_generic_method_own_type_params_issue3457) {
+    const char *src = "namespace Other { class TItem { public void Refresh() { } } }\n"
+                      "class Widget { public void Refresh() { } }\n"
+                      "class Gadget { public void Refresh() { } }\n"
+                      "class Registry {\n"
+                      "    public Other.TItem Find<TItem>() { return null; }\n"
+                      "    public TItem Take<TItem>() { return default; }\n"
+                      "}\n"
+                      "class Box<T> { public T Get<T>() { return default; } }\n"
+                      "class Use {\n"
+                      "    void Explicit(Registry r) { var w = r.Find<Widget>(); w.Refresh(); }\n"
+                      "    void Own(Registry r) { var w = r.Take<Widget>(); w.Refresh(); }\n"
+                      "    void Shadow(Box<Gadget> b) { var w = b.Get<Widget>(); w.Refresh(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Use.Explicit", "TItem.Refresh") >= 0);
+    ASSERT(find_resolved(r, "Use.Explicit", "Widget.Refresh") < 0);
+    ASSERT(require_resolved(r, "Use.Own", "Widget.Refresh") >= 0);
+    ASSERT(find_resolved(r, "Use.Own", "TItem.Refresh") < 0);
+    ASSERT(require_resolved(r, "Use.Shadow", "Widget.Refresh") >= 0);
+    ASSERT(find_resolved(r, "Use.Shadow", "Gadget.Refresh") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 13. List.Add resolves to System.Collections.Generic.List ── */
 
 TEST(cslsp_list_add_resolved) {
@@ -293,6 +354,72 @@ TEST(cslsp_list_add_resolved) {
     CBMFileResult *r = extract_cs(src);
     ASSERT(r);
     ASSERT(require_resolved(r, "C.Build", "List.Add") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── 13b. A framework generic base the seed knows by its plain name
+ *         (List<T> is System.Collections.Generic.List) gives member lookup,
+ *         written short or qualified (#3357) ── */
+
+TEST(cslsp_generic_framework_base_member_lookup) {
+    const char *src = "using System.Collections.Generic;\n"
+                      "class Order { }\n"
+                      "class Orders : List<Order> {\n"
+                      "    public void Fill() { Add(new Order()); }\n"
+                      "}\n"
+                      "class Orders2 : System.Collections.Generic.List<Order> {\n"
+                      "    public void Fill2() { Add(new Order()); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Orders.Fill", "List.Add") >= 0);
+    ASSERT(require_resolved(r, "Orders2.Fill2", "List.Add") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── 13c. The arity is part of a project type's identity: Repo<int> never
+ *         names a non-generic project Repo, so nothing is inherited from it
+ *         (#3357) ── */
+
+TEST(cslsp_generic_base_never_names_plain_project_type) {
+    const char *src = "class Repo { public void Find() { } }\n"
+                      "class Orders : Repo<int> {\n"
+                      "    public void Q() { Find(); }\n"
+                      "}\n"
+                      "class User {\n"
+                      "    public void R(Repo<int> r) { r.Find(); }\n"
+                      "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int inherited = find_resolved(r, "Orders.Q", "Repo.Find");
+    int typed = find_resolved(r, "User.R", "Repo.Find");
+    if (inherited >= 0 || typed >= 0) {
+        printf("  bound through Repo<int>: inherited=%d typed=%d\n", inherited, typed);
+    }
+    ASSERT(inherited < 0);
+    ASSERT(typed < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── 13d. A generic alias target keeps its arity: `using X = Y<int>;` names
+ *         Y`1, never a non-generic project Y (#3357) ── */
+
+TEST(cslsp_generic_alias_target_keeps_arity) {
+    const char *src = "using X = Demo.Y<int>;\n"
+                      "namespace Demo {\n"
+                      "    class Y<T> { public void M() { } }\n"
+                      "    class Y { public void M() { } }\n"
+                      "    class A : X {\n"
+                      "        public void Q() { M(); }\n"
+                      "    }\n"
+                      "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "A.Q", "Y`1.M") >= 0);
+    ASSERT(find_resolved(r, "A.Q", ".Y.M") < 0);
     cbm_free_result(r);
     PASS();
 }
@@ -459,7 +586,8 @@ TEST(cslsp_generic_method) {
         "}\n";
     CBMFileResult *r = extract_cs(src);
     ASSERT(r);
-    ASSERT(require_resolved(r, "C.Use", "Box.Get") >= 0);
+    /* A generic type's QN carries its arity (Box`1). */
+    ASSERT(require_resolved(r, "C.Use", "Box`1.Get") >= 0);
     cbm_free_result(r);
     PASS();
 }
@@ -1421,6 +1549,97 @@ TEST(cslsp_using_after_many_namespace_blocks) {
     PASS();
 }
 
+/* #2388: cs_collect_class_fields kept its pending nodes in a 512-slot stack
+ * and stopped pushing once full, so fields declared past 512 sibling members
+ * were silently lost along with calls through them. Two unrelated classes
+ * define Process() so unique-name fallback cannot mask a lost field type. */
+TEST(cslsp_wide_class_keeps_late_field_issue2388) {
+    enum { PAD_FIELDS = 520 };
+    static char src[32768];
+    size_t len = 0;
+    int w = snprintf(src + len, sizeof(src) - len,
+                     "public class TargetSvc { public void Process() { } }\n"
+                     "public class DecoySvc { public void Process() { } }\n"
+                     "public class Wide {\n");
+    ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+    len += (size_t)w;
+    for (int i = 0; i < PAD_FIELDS; i++) {
+        w = snprintf(src + len, sizeof(src) - len, "    private int _f%d;\n", i);
+        ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+        len += (size_t)w;
+    }
+    w = snprintf(src + len, sizeof(src) - len,
+                 "    private TargetSvc _lateSvc;\n"
+                 "    public void Run() {\n"
+                 "        _lateSvc.Process();\n"
+                 "    }\n"
+                 "}\n");
+    ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int resolved_count = r->resolved_calls.count;
+    int target_idx = require_resolved(r, "test.main.Wide.Run", "test.main.TargetSvc.Process");
+    bool has_target =
+        has_resolved_row(&r->resolved_calls, "test.main.Wide.Run", "test.main.TargetSvc.Process");
+    bool has_decoy =
+        has_resolved_row(&r->resolved_calls, "test.main.Wide.Run", "test.main.DecoySvc.Process");
+    cbm_free_result(r);
+    ASSERT_EQ(resolved_count, 1);
+    ASSERT(target_idx >= 0);
+    ASSERT_TRUE(has_target);
+    ASSERT_FALSE(has_decoy);
+    PASS();
+}
+
+/* #2388: cs_collect_method_return_types kept its pending nodes in a 512-slot
+ * stack and stopped pushing once full, so methods declared past 512 sibling
+ * members never had their AST return type (such as Task<T>) patched onto the
+ * registry signature, breaking `await` unwrapping on `var` locals. Two
+ * unrelated classes define Execute() so unique-name fallback cannot mask a
+ * lost return type. */
+TEST(cslsp_wide_class_keeps_late_return_type_issue2388) {
+    enum { PAD_METHODS = 520 };
+    static char src[32768];
+    size_t len = 0;
+    int w = snprintf(src + len, sizeof(src) - len,
+                     "using System.Threading.Tasks;\n"
+                     "public class TargetSvc { public void Execute() { } }\n"
+                     "public class DecoySvc { public void Execute() { } }\n"
+                     "public class Wide {\n");
+    ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+    len += (size_t)w;
+    for (int i = 0; i < PAD_METHODS; i++) {
+        w = snprintf(src + len, sizeof(src) - len, "    public void Pad%d() { }\n", i);
+        ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+        len += (size_t)w;
+    }
+    w = snprintf(src + len, sizeof(src) - len,
+                 "    public Task<TargetSvc> MakeSvcAsync() { return null; }\n"
+                 "    public async Task Run() {\n"
+                 "        var s = await MakeSvcAsync();\n"
+                 "        s.Execute();\n"
+                 "    }\n"
+                 "}\n");
+    ASSERT(w > 0 && (size_t)w < sizeof(src) - len);
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    int resolved_count = r->resolved_calls.count;
+    int target_idx = require_resolved(r, "test.main.Wide.Run", "test.main.TargetSvc.Execute");
+    bool has_make =
+        has_resolved_row(&r->resolved_calls, "test.main.Wide.Run", "test.main.Wide.MakeSvcAsync");
+    bool has_target =
+        has_resolved_row(&r->resolved_calls, "test.main.Wide.Run", "test.main.TargetSvc.Execute");
+    bool has_decoy =
+        has_resolved_row(&r->resolved_calls, "test.main.Wide.Run", "test.main.DecoySvc.Execute");
+    cbm_free_result(r);
+    ASSERT_EQ(resolved_count, 2);
+    ASSERT(target_idx >= 0);
+    ASSERT_TRUE(has_make);
+    ASSERT_TRUE(has_target);
+    ASSERT_FALSE(has_decoy);
+    PASS();
+}
+
 /* ── Suite ─────────────────────────────────────────────────── */
 
 SUITE(cs_lsp) {
@@ -1437,6 +1656,9 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_using_alias);
     RUN_TEST(cslsp_generic_list_foreach);
     RUN_TEST(cslsp_list_add_resolved);
+    RUN_TEST(cslsp_generic_framework_base_member_lookup);
+    RUN_TEST(cslsp_generic_base_never_names_plain_project_type);
+    RUN_TEST(cslsp_generic_alias_target_keeps_arity);
     RUN_TEST(cslsp_linq_extension);
     RUN_TEST(cslsp_property_chain);
     RUN_TEST(cslsp_auto_property_field);
@@ -1446,6 +1668,8 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_cast);
     RUN_TEST(cslsp_as_expression);
     RUN_TEST(cslsp_generic_method);
+    RUN_TEST(cslsp_generic_method_return_types_var_issue3457);
+    RUN_TEST(cslsp_generic_method_own_type_params_issue3457);
     RUN_TEST(cslsp_inherited_method_via_field);
     RUN_TEST(cslsp_nameof);
     RUN_TEST(cslsp_typeof);
@@ -1489,4 +1713,6 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_global_namespace_types_are_not_partial_twins);
     RUN_TEST(cslsp_decl_namespace_global_needs_clean_parse);
     RUN_TEST(cslsp_using_after_many_namespace_blocks);
+    RUN_TEST(cslsp_wide_class_keeps_late_field_issue2388);
+    RUN_TEST(cslsp_wide_class_keeps_late_return_type_issue2388);
 }

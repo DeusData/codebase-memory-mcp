@@ -3241,12 +3241,12 @@ TEST(ei_php_binding_snapshot_requires_current_complete_evidence) {
     cbm_pipeline_php_vendor_names_build(gb, "p", "main.php", &stale, &names);
     ASSERT_NULL(names.targets); /* even removal invalidates the full manifest */
 
-    ASSERT_EQ(
-        cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)file, "{\"php_imports_complete\":1}"),
-        0);
+    ASSERT_EQ(cbm_gbuf_node_set_properties_json(gb, (cbm_gbuf_node_t *)file,
+                                                "{\"php_imports_complete\":1}"),
+              0);
     cbm_pipeline_php_vendor_names_build(gb, "p", "main.php", r, &names);
     ASSERT_NULL(names.targets);
-    ASSERT_EQ(cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)file, "{invalid"), 0);
+    ASSERT_EQ(cbm_gbuf_node_set_properties_json(gb, (cbm_gbuf_node_t *)file, "{invalid"), 0);
     cbm_pipeline_php_vendor_names_build(gb, "p", "main.php", r, &names);
     ASSERT_NULL(names.targets);
     cbm_pipeline_namespace_map_free(ns);
@@ -3329,7 +3329,7 @@ TEST(ei_php_binding_snapshot_groups_kinds_and_invalidates_failed_rebuild) {
         const cbm_gbuf_node_t *legacy_target = cbm_gbuf_find_by_qn(legacy, target_qn);
         ASSERT_NOT_NULL(legacy_file);
         ASSERT_NOT_NULL(legacy_target);
-        ASSERT_EQ(cbm_gbuf_node_set_properties_json((cbm_gbuf_node_t *)legacy_file,
+        ASSERT_EQ(cbm_gbuf_node_set_properties_json(legacy, (cbm_gbuf_node_t *)legacy_file,
                                                     file->properties_json),
                   0);
         cbm_gbuf_insert_edge(legacy, legacy_file->id,
@@ -3553,11 +3553,120 @@ TEST(ei_python_example_project_import_binds_its_own_package) {
     PASS();
 }
 
+/* #3405: a solution tsconfig (files: [], references) owns no sources; each
+ * referenced sibling's paths map governs only its sole literal include
+ * directory. Both siblings map @theme differently. tsconfig.vite.json names
+ * a file that is not in the snapshot and claims nothing. The sibling name
+ * app.json is arbitrary: identity comes from the reference. pad > 50 takes
+ * the parallel pipeline. */
+#define EI_SCOPES_ROOT_BOTH                                                           \
+    "{ // solution\n \"files\": [],\n \"references\": [{\"path\": \"./app.json\"},\n" \
+    " {\"path\": \"tsconfig.tools.json\"}, {\"path\": \"./tsconfig.vite.json\"},],\n}\n"
+#define EI_SCOPES_ROOT_APP                                           \
+    "{\"files\": [], \"references\": [{\"path\": \"./app.json\"},\n" \
+    " {\"path\": \"./tsconfig.vite.json\"}]}\n"
+
+static int ei_scopes_fixture(EILangFile *f, int pad, const char *root_cfg, bool with_app) {
+    static char names[64][32];
+    int n = 0;
+    f[n++] = (EILangFile){"tsconfig.json", root_cfg};
+    if (with_app) {
+        f[n++] = (EILangFile){"app.json", "{ /* app */ \"compilerOptions\": {\"paths\": "
+                                          "{\"@theme/*\": [\"./src/styles/*\"]}}, "
+                                          "\"include\": [\"src\"]}\n"};
+    }
+    f[n++] = (EILangFile){"tsconfig.tools.json",
+                          "{\"compilerOptions\": {\"paths\": {\"@theme/*\": "
+                          "[\"./tools/styles/*\"]}}, \"include\": [\"tools\"]}\n"};
+    f[n++] = (EILangFile){"tsconfig.vite.json", "{\"include\": [\"vite.config.ts\"]}\n"};
+    f[n++] = (EILangFile){"src/styles/palette.ts", "export function shade() { return 1; }\n"};
+    f[n++] = (EILangFile){"tools/styles/palette.ts", "export function shade() { return 2; }\n"};
+    static const char *const user = "import { shade } from '@theme/palette';\n"
+                                    "export function paint() { return shade(); }\n";
+    f[n++] = (EILangFile){"src/pages/index.ts", user};
+    f[n++] = (EILangFile){"tools/pages/index.ts", user};
+    f[n++] = (EILangFile){"unrelated/other.ts", user};
+    for (int i = 0; i < pad && i < 64; i++) {
+        snprintf(names[i], sizeof(names[i]), "pad/p%d.ts", i);
+        f[n++] = (EILangFile){names[i], "export const pad = 1;\n"};
+    }
+    return n;
+}
+
+/* Exactly the wanted IMPORTS: total count plus each importer's own palette. */
+static int ei_scopes_imports_ok(cbm_store_t *store, const char *project, bool app, bool tools) {
+    return cbm_store_count_edges_by_type(store, project, "IMPORTS") ==
+               (app ? 1 : 0) + (tools ? 1 : 0) &&
+           ei_file_to_file_edges(store, project, "src/pages/index.ts", "src/styles/palette.ts",
+                                 "IMPORTS") == (app ? 1 : 0) &&
+           ei_file_to_file_edges(store, project, "tools/pages/index.ts", "tools/styles/palette.ts",
+                                 "IMPORTS") == (tools ? 1 : 0);
+}
+
+static int ei_scopes_case(int pad) {
+    EILangFile f[80];
+    int n = ei_scopes_fixture(f, pad, EI_SCOPES_ROOT_BOTH, true);
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int ok = store && ei_scopes_imports_ok(store, lp.project, true, true);
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(ei_typescript_solution_references_scope_conflicting_aliases) {
+    ASSERT_TRUE(ei_scopes_case(0));
+    ASSERT_TRUE(ei_scopes_case(60));
+    PASS();
+}
+
+/* Config edits with no source edit must leave the graph a fresh index of the
+ * same contents produces: dropping a reference keeps only the app scope, and
+ * deleting the active app.json leaves a solution naming a missing config, so
+ * no scope and no import remains. */
+TEST(ei_typescript_solution_config_edits_match_fresh_index) {
+    EILangFile f[16];
+    int n = ei_scopes_fixture(f, 0, EI_SCOPES_ROOT_BOTH, true);
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(ei_scopes_imports_ok(store, lp.project, true, true));
+
+    static const EILangFile drop_ref = {"tsconfig.json", EI_SCOPES_ROOT_APP};
+    store = ei_rewrite_and_reindex(&lp, store, &drop_ref);
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(ei_scopes_imports_ok(store, lp.project, true, false));
+
+    cbm_store_close(store);
+    ASSERT_EQ(unlink(TH_PATH(lp.tmpdir, "app.json")), 0);
+    char args[700];
+    snprintf(args, sizeof(args), "{\"repo_path\":\"%s\"}", lp.tmpdir);
+    free(cbm_mcp_handle_tool(lp.srv, "index_repository", args));
+    store = cbm_store_open_path(lp.dbpath);
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(ei_scopes_imports_ok(store, lp.project, false, false));
+
+    EILangFile g[16];
+    int gn = ei_scopes_fixture(g, 0, EI_SCOPES_ROOT_APP, false);
+    EILangProj fresh;
+    cbm_store_t *fresh_store = ei_index_files(&fresh, g, gn);
+    ASSERT_NOT_NULL(fresh_store);
+    ASSERT_TRUE(ei_scopes_imports_ok(fresh_store, fresh.project, false, false));
+    ASSERT_EQ(cbm_store_count_edges(store, lp.project),
+              cbm_store_count_edges(fresh_store, fresh.project));
+    ASSERT_EQ(cbm_store_count_edges_by_type(store, lp.project, "CALLS"),
+              cbm_store_count_edges_by_type(fresh_store, fresh.project, "CALLS"));
+    ei_cleanup(&fresh, fresh_store);
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * SUITE registration
  * ═══════════════════════════════════════════════════════════════════════════ */
 
 SUITE(edge_imports) {
+    RUN_TEST(ei_typescript_solution_references_scope_conflicting_aliases);
+    RUN_TEST(ei_typescript_solution_config_edits_match_fresh_index);
     RUN_TEST(ei_relative_astro_css_imports_issue2558);
     RUN_TEST(ei_nix_parent_relative_import_issue2797);
     RUN_TEST(ei_thrift_parent_relative_import_issue2797);

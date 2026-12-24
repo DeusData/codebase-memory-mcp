@@ -1,6 +1,6 @@
 #include "helpers.h"
-#include "arena.h" // CBMArena, cbm_arena_alloc/strdup/strndup/sprintf
-#include "cbm.h"   // CBMExtractCtx, CBMLanguage, CBM_LANG_*, EFCEntry, EFC_SIZE
+#include "foundation/arena.h" // CBMArena, cbm_arena_alloc/strdup/strndup/sprintf
+#include "cbm.h"              // CBMExtractCtx, CBMLanguage, CBM_LANG_*, EFCEntry, EFC_SIZE
 #include "lang_specs.h"
 #include "tree_sitter/api.h" // TSNode, ts_node_*
 #include "foundation/constants.h"
@@ -63,6 +63,75 @@ char *cbm_node_text(CBMArena *a, TSNode node, const char *source) {
         return cbm_arena_strdup(a, "");
     }
     return cbm_arena_strndup(a, source + start, end - start);
+}
+
+bool cbm_cjs_flat_pattern_entry(TSNode entry, TSNode *member, TSNode *local) {
+    const char *kind = ts_node_type(entry);
+    if (strcmp(kind, "shorthand_property_identifier_pattern") == 0) {
+        *member = entry;
+        *local = entry;
+        return true;
+    }
+    if (strcmp(kind, "pair_pattern") == 0) {
+        *member = ts_node_child_by_field_name(entry, TS_FIELD("key"));
+        *local = ts_node_child_by_field_name(entry, TS_FIELD("value"));
+        return !ts_node_is_null(*member) && !ts_node_is_null(*local) &&
+               strcmp(ts_node_type(*member), "property_identifier") == 0 &&
+               strcmp(ts_node_type(*local), "identifier") == 0;
+    }
+    return false;
+}
+
+bool cbm_cjs_flat_require_pattern(TSNode declarator, const char *source) {
+    if (ts_node_is_null(declarator) ||
+        strcmp(ts_node_type(declarator), "variable_declarator") != 0) {
+        return false;
+    }
+    TSNode decl = ts_node_parent(declarator);
+    TSNode prog = ts_node_is_null(decl) ? decl : ts_node_parent(decl);
+    if (ts_node_is_null(prog) || strcmp(ts_node_type(prog), "program") != 0) {
+        return false;
+    }
+    TSNode pattern = ts_node_child_by_field_name(declarator, TS_FIELD("name"));
+    TSNode call = ts_node_child_by_field_name(declarator, TS_FIELD("value"));
+    if (ts_node_is_null(pattern) || ts_node_is_null(call) ||
+        strcmp(ts_node_type(pattern), "object_pattern") != 0 ||
+        strcmp(ts_node_type(call), "call_expression") != 0) {
+        return false;
+    }
+    TSNode fn = ts_node_child_by_field_name(call, TS_FIELD("function"));
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (ts_node_is_null(fn) || ts_node_is_null(args) ||
+        strcmp(ts_node_type(fn), "identifier") != 0 ||
+        ts_node_end_byte(fn) - ts_node_start_byte(fn) != strlen("require") ||
+        memcmp(source + ts_node_start_byte(fn), "require", strlen("require")) != 0 ||
+        ts_node_named_child_count(args) != SKIP_ONE) {
+        return false;
+    }
+    TSNode arg = ts_node_named_child(args, 0);
+    uint32_t len = ts_node_end_byte(arg) - ts_node_start_byte(arg);
+    const char *text = source + ts_node_start_byte(arg);
+    /* "./x" or "../x", quoted: at least quote + "./" + one char + quote. */
+    if (strcmp(ts_node_type(arg), "string") != 0 || len < SLEN("'./x'") ||
+        !(strncmp(text + SKIP_ONE, "./", SLEN("./")) == 0 ||
+          strncmp(text + SKIP_ONE, "../", SLEN("../")) == 0)) {
+        return false;
+    }
+    int entries = 0;
+    uint32_t n = ts_node_named_child_count(pattern);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode entry = ts_node_named_child(pattern, i);
+        TSNode member;
+        TSNode local;
+        if (strcmp(ts_node_type(entry), "comment") == 0) {
+            continue;
+        }
+        if (!cbm_cjs_flat_pattern_entry(entry, &member, &local)) {
+            return false;
+        }
+        entries++;
+    }
+    return entries > 0;
 }
 
 // --- Keyword sets per language ---
@@ -160,6 +229,29 @@ static const char *generic_keywords[] = {
 static const char *puppet_keywords[] = {"true",   "false",  "undef",    "if",      "elsif",  "else",
                                         "unless", "case",   "and",      "or",      "in",     "node",
                                         "class",  "define", "inherits", "default", "return", NULL};
+
+/* VB6/VBA reserved words + intrinsic type names. The VB6 IDE canonicalises
+ * keyword casing on save, so the PascalCase spellings below are what exported
+ * source contains (strcmp is exact). `Me` is a keyword, not a resolvable
+ * receiver; `Debug` is the Debug object (`Debug.Print`). */
+static const char *vb6_keywords[] = {
+    "If",         "Then",      "Else",     "ElseIf",     "End",        "Sub",       "Function",
+    "Property",   "Get",       "Let",      "Set",        "Dim",        "As",        "New",
+    "Nothing",    "True",      "False",    "Not",        "And",        "Or",        "Xor",
+    "Eqv",        "Imp",       "Mod",      "Is",         "Like",       "For",       "Next",
+    "To",         "Step",      "Each",     "In",         "Do",         "Loop",      "While",
+    "Wend",       "Until",     "Select",   "Case",       "With",       "Exit",      "GoTo",
+    "GoSub",      "Return",    "On",       "Error",      "Resume",     "Call",      "Const",
+    "Static",     "Public",    "Private",  "Friend",     "Global",     "Option",    "Explicit",
+    "Base",       "Compare",   "Type",     "Enum",       "Declare",    "Lib",       "Alias",
+    "ByVal",      "ByRef",     "Optional", "ParamArray", "Implements", "Event",     "RaiseEvent",
+    "WithEvents", "Me",        "Null",     "Empty",      "ReDim",      "Preserve",  "Erase",
+    "Integer",    "Long",      "Single",   "Double",     "String",     "Boolean",   "Byte",
+    "Currency",   "Date",      "Object",   "Variant",    "Any",        "Print",     "Debug",
+    "Stop",       "Beep",      "Open",     "Close",      "Input",      "Output",    "Append",
+    "Write",      "Attribute", "Version",  "Begin",      "TypeOf",     "AddressOf", "Len",
+    "LenB",       "Seek",      "Lock",     "Unlock",     "Load",       "Unload",    "Name",
+    "Line",       "Rem",       NULL};
 
 // True when `label` names a type-like container definition (see cbm.h). Single
 // source of truth for the type-resolution / registry / IMPLEMENTS / LSP-type
@@ -436,6 +528,79 @@ bool cbm_scala_is_companion_object(CBMExtractCtx *ctx, TSNode node, TSNode scope
     return kind == SCC_COMPANION;
 }
 
+int cbm_csharp_type_arity(TSNode node) {
+    TSNode tps = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+    if (ts_node_is_null(tps)) {
+        tps = cbm_find_child_by_kind(node, "type_parameter_list");
+    }
+    int arity = 0;
+    uint32_t tpc = ts_node_is_null(tps) ? 0 : ts_node_named_child_count(tps);
+    for (uint32_t t = 0; t < tpc; t++) {
+        arity += strcmp(ts_node_type(ts_node_named_child(tps, t)), "type_parameter") == 0;
+    }
+    return arity;
+}
+
+size_t cbm_csharp_plain_base_len(const char *base) {
+    const char *tick = base ? strrchr(base, '`') : NULL;
+    if (!tick || tick == base) {
+        return 0;
+    }
+    const char *digits = tick + SKIP_ONE;
+    size_t n = strspn(digits, "0123456789");
+    return n > 0 && digits[n] == '\0' ? (size_t)(tick - base) : 0;
+}
+
+/* The type arguments `<...>` opening at `lt`: their count (the first, then one
+ * per top-level comma) into *arity; returns the character after the matching `>`, or the end of
+ * the text when it is unbalanced. */
+static const char *csharp_skip_type_args(const char *lt, int *arity) {
+    int depth = 0;
+    *arity = 0;
+    for (const char *p = lt; *p; p++) {
+        if (*p == '<' || *p == '(' || *p == '[') {
+            *arity += depth == 0; /* the opening `<`: the first argument */
+            depth++;
+        } else if (*p == '>' || *p == ')' || *p == ']') {
+            if (--depth == 0) {
+                return p + SKIP_ONE;
+            }
+        } else if (*p == ',' && depth == SKIP_ONE) {
+            (*arity)++;
+        }
+    }
+    return lt + strlen(lt);
+}
+
+const char *cbm_csharp_arity_name(CBMArena *a, const char *text) {
+    if (!text || !strchr(text, '<')) {
+        return text;
+    }
+    /* A closed `<T>` (3 characters) becomes "`1" (2), so the result is never
+     * longer; an unclosed trailing `<` could be, and gives NULL below. */
+    size_t cap = strlen(text) + SKIP_ONE;
+    char *out = (char *)cbm_arena_alloc(a, cap);
+    if (!out) {
+        return NULL;
+    }
+    size_t w = 0;
+    for (const char *p = text; *p;) {
+        if (*p != '<') {
+            out[w++] = *p++;
+            continue;
+        }
+        int arity = 0;
+        p = csharp_skip_type_args(p, &arity);
+        int n = snprintf(out + w, cap - w, "`%d", arity);
+        if (n < 0 || (size_t)n >= cap - w) {
+            return NULL;
+        }
+        w += (size_t)n;
+    }
+    out[w] = '\0';
+    return out;
+}
+
 const char *cbm_scala_object_qn(CBMExtractCtx *ctx, TSNode node, TSNode scope,
                                 const char *plain_qn) {
     if (!ctx || ctx->language != CBM_LANG_SCALA || !plain_qn ||
@@ -574,6 +739,9 @@ bool cbm_is_keyword(const char *name, CBMLanguage lang) {
     case CBM_LANG_PUPPET:
         keywords = puppet_keywords;
         break;
+    case CBM_LANG_VB6:
+        keywords = vb6_keywords;
+        break;
     case CBM_LANG_SWIFT:
         /* `init` and `deinit` are Swift keywords. A reference to one
          * (`.init(...)`, `Foo.init`) names an initializer of a type the bare
@@ -676,22 +844,117 @@ static void strip_ext(const char *base, char *buf, size_t buflen) {
     }
 }
 
+static bool is_ascii_lower_char(char c) {
+    return c >= 'a' && c <= 'z';
+}
+
+const char *cbm_find_jvm_source_set(const char *path, size_t dir_end, const char *seg,
+                                    size_t seg_len) {
+    if (!path || dir_end < seg_len) {
+        return NULL;
+    }
+    const char *match = NULL;
+    for (size_t i = 0; i <= dir_end - seg_len; i++) {
+        if ((i == 0 || path[i - SKIP_ONE] == '/') && memcmp(path + i, seg, seg_len) == 0) {
+            match = path + i;
+        }
+    }
+    return match;
+}
+
+bool cbm_path_in_test_dir(const char *path, size_t dir_end) {
+    if (!path || dir_end == 0) {
+        return false;
+    }
+    size_t scan_end = dir_end;
+    const char *base = path + dir_end;
+    if (has_suffix(base, ".java") || has_suffix(base, ".kt")) {
+        const char *main_ss =
+            cbm_find_jvm_source_set(path, dir_end, "src/main/", SLEN("src/main/"));
+        if (main_ss) {
+            const char *test_ss =
+                cbm_find_jvm_source_set(path, dir_end, "src/test/", SLEN("src/test/"));
+            const char *it_ss = cbm_find_jvm_source_set(path, dir_end, "src/integrationTest/",
+                                                        SLEN("src/integrationTest/"));
+            bool has_later_test_ss = (test_ss && test_ss > main_ss) || (it_ss && it_ss > main_ss);
+            if (!has_later_test_ss) {
+                scan_end = (size_t)(main_ss - path);
+            }
+        }
+    }
+    if (scan_end == 0) {
+        return false;
+    }
+    if (cbm_memmem(path, scan_end, "__tests__/", SLEN("__tests__/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "tests/", SLEN("tests/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "test/", SLEN("test/")) != NULL ||
+        cbm_find_jvm_source_set(path, scan_end, "spec/", SLEN("spec/")) != NULL) {
+        return true;
+    }
+    return cbm_find_jvm_source_set(path, scan_end, "src/integrationTest/",
+                                   SLEN("src/integrationTest/")) != NULL;
+}
+
+bool cbm_jvm_match_test_filename(const char *base, size_t base_len, bool allow_spec,
+                                 size_t *out_stem_len, const char **out_ext, size_t *out_ext_len) {
+    if (!base) {
+        return false;
+    }
+    const char *ext = NULL;
+    size_t ext_len = 0;
+    if (base_len >= SLEN(".kt") && memcmp(base + base_len - SLEN(".kt"), ".kt", SLEN(".kt")) == 0) {
+        ext = ".kt";
+        ext_len = SLEN(".kt");
+    } else if (base_len >= SLEN(".java") &&
+               memcmp(base + base_len - SLEN(".java"), ".java", SLEN(".java")) == 0) {
+        ext = ".java";
+        ext_len = SLEN(".java");
+    } else {
+        return false;
+    }
+
+    size_t noext_len = base_len - ext_len;
+    size_t stem_len = 0;
+    if (noext_len > SLEN("Tests") &&
+        memcmp(base + noext_len - SLEN("Tests"), "Tests", SLEN("Tests")) == 0) {
+        stem_len = noext_len - SLEN("Tests");
+    } else if (noext_len > SLEN("Test") &&
+               memcmp(base + noext_len - SLEN("Test"), "Test", SLEN("Test")) == 0) {
+        stem_len = noext_len - SLEN("Test");
+    } else if (allow_spec && noext_len > SLEN("Spec") &&
+               memcmp(base + noext_len - SLEN("Spec"), "Spec", SLEN("Spec")) == 0) {
+        stem_len = noext_len - SLEN("Spec");
+    } else if (noext_len > SLEN("IT") &&
+               memcmp(base + noext_len - SLEN("IT"), "IT", SLEN("IT")) == 0 &&
+               is_ascii_lower_char(base[noext_len - SLEN("IT") - SKIP_ONE])) {
+        stem_len = noext_len - SLEN("IT");
+    } else {
+        return false;
+    }
+
+    if (out_stem_len) {
+        *out_stem_len = stem_len;
+    }
+    if (out_ext) {
+        *out_ext = ext;
+    }
+    if (out_ext_len) {
+        *out_ext_len = ext_len;
+    }
+    return true;
+}
+
 bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     if (!rel_path) {
         return false;
     }
     const char *base = path_basename(rel_path);
+    size_t dir_end = (size_t)(base - rel_path);
 
-    /* Directory-based, language-agnostic: a file under a conventional test
-     * directory is a test file regardless of its own basename (e.g.
-     * tests/helpers/fixtures.c, which no per-language suffix/prefix rule
-     * below would otherwise catch). Mirrors the directory set cbm_is_test_path
-     * (src/pipeline/pass_tests.c) already uses for TESTS-edge detection, so
-     * the extraction-time is_test_file flag agrees with it (#1294). */
-    if (strstr(rel_path, "__tests__/") || strstr(rel_path, "/tests/") ||
-        strstr(rel_path, "/test/") || strstr(rel_path, "/spec/") ||
-        has_prefix(rel_path, "tests/") || has_prefix(rel_path, "test/") ||
-        has_prefix(rel_path, "spec/") || has_prefix(rel_path, "__tests__/")) {
+    /* Directory-based, language-agnostic: shared with cbm_is_test_path
+     * (src/pipeline/pass_tests.c) so the extraction-time is_test_file flag
+     * agrees with TESTS-edge detection (#1294, #1556). */
+    if (cbm_path_in_test_dir(rel_path, dir_end)) {
         return true;
     }
 
@@ -712,11 +975,9 @@ bool cbm_is_test_file(const char *rel_path, CBMLanguage lang) {
     }
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
+        return cbm_jvm_match_test_filename(base, strlen(base), false, NULL, NULL, NULL);
     case CBM_LANG_SCALA:
-        return has_suffix(base, "Test.java") || has_suffix(base, "Tests.java") ||
-               has_suffix(base, "Spec.java") || has_suffix(base, "Test.kt") ||
-               has_suffix(base, "Spec.kt") || has_suffix(base, "Test.scala") ||
-               has_suffix(base, "Spec.scala");
+        return has_suffix(base, "Test.scala") || has_suffix(base, "Spec.scala");
     case CBM_LANG_RUST:
         // Rust tests are typically mod tests inside the file, but test files too
         return has_suffix(base, "_test.rs") || has_prefix(base, "test_");
@@ -910,7 +1171,19 @@ bool cbm_is_namespace_scope_kind(CBMLanguage lang, const char *kind) {
     if (lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX || lang == CBM_LANG_ARKTS) {
         return strcmp(kind, "internal_module") == 0;
     }
+    /* OCaml: `module M = struct ... end` is a module_definition holding one
+     * module_binding per `and`-joined module; each binding names its scope. */
+    if (lang == CBM_LANG_OCAML) {
+        return strcmp(kind, "module_binding") == 0;
+    }
     return false;
+}
+
+TSNode cbm_ocaml_module_binding_name(CBMLanguage lang, TSNode node) {
+    if (lang != CBM_LANG_OCAML || strcmp(ts_node_type(node), "module_binding") != 0) {
+        return (TSNode){0};
+    }
+    return cbm_find_child_by_kind(node, "module_name");
 }
 
 /* Free the calling thread's node-type bitset cache (the calloc'd `bits` arrays
@@ -1289,6 +1562,12 @@ static bool is_c_terminal_name(const char *dk) {
 static TSNode resolve_qualified_name(TSNode decl) {
     static const char *name_kinds[] = {"operator_name", "operator_cast",    "destructor_name",
                                        "identifier",    "field_identifier", NULL};
+    for (TSNode inner = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+         !ts_node_is_null(inner) && (strcmp(ts_node_type(inner), "qualified_identifier") == 0 ||
+                                     strcmp(ts_node_type(inner), "scoped_identifier") == 0);
+         inner = ts_node_child_by_field_name(decl, TS_FIELD("name"))) {
+        decl = inner;
+    }
     for (const char **k = name_kinds; *k; k++) {
         TSNode found = cbm_find_child_by_kind(decl, *k);
         if (!ts_node_is_null(found)) {
@@ -1509,6 +1788,19 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
     }
 
     char *text = cbm_node_text(a, name_node, source);
+    /* #3446: in the JS family only `module.exports = <anonymous function>` names
+     * a function by a member_expression (cbm_resolve_func_name); any other
+     * left side stays unnamed. */
+    if (text &&
+        (lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX ||
+         lang == CBM_LANG_ARKTS) &&
+        strcmp(ts_node_type(name_node), "member_expression") == 0) {
+        return strcmp(text, "module.exports") == 0 ? cbm_arena_strdup(a, CBM_CJS_EXPORTS_NAME)
+                                                   : NULL;
+    }
+    if (text && lang == CBM_LANG_VB6) {
+        cbm_vb6_strip_type_suffix(text); /* `Function GetText$()` is GetText */
+    }
     /* A C keyword is never a function name: the definition is an error-recovery
      * artifact. No name means no def and no call scope (calls inside fall back
      * to the enclosing scope), the same as any unnamed definition. */
@@ -1541,6 +1833,13 @@ char *cbm_func_name_node_text(CBMArena *a, TSNode name_node, const char *source,
     if (text && lang == CBM_LANG_NIX) {
         cbm_nix_strip_attr_quotes(text);
     }
+    /* VB keyword-escaped name (`Sub [Option]`): the brackets are lexical, the
+     * def name and every reference spell the bare word. Stripped here, not in
+     * the resolver, so the def name and the call-scope QN — both route
+     * through this function — cannot disagree (review #3402). */
+    if (text && lang == CBM_LANG_VISUALBASIC) {
+        cbm_vb_strip_escape_brackets(text);
+    }
     /* Haskell infix-form operator definition: `a <+> b = …` resolves to the bare
      * `operator` node `<+>`, while the prefix form `(<+>) a b = …` is named by its
      * `prefix_id` text `(<+>)`. Parenthesise here, not in the resolver, so both
@@ -1570,6 +1869,63 @@ void cbm_nix_strip_attr_quotes(char *text) {
         memmove(text, text + SKIP_ONE, len - PAIR_LEN);
         text[len - PAIR_LEN] = '\0';
     }
+}
+
+/* Whether one dotted segment (`seg`, `len` bytes) is a VB escaped name whose
+ * brackets go: `[Errors]`. A word the keyword filters drop (`[default]`,
+ * `[new]`) keeps its brackets, at its declaration and at every reference
+ * alike, so the two still meet. `[]` names nothing: cbm_is_keyword counts the
+ * empty word as a keyword, so it keeps its brackets the same way. */
+static bool vb_escaped_segment(const char *seg, size_t len) {
+    if (len < PAIR_LEN || seg[0] != '[' || seg[len - SKIP_ONE] != ']') {
+        return false;
+    }
+    size_t inner_len = len - PAIR_LEN;
+    char inner[CBM_SZ_64];
+    if (inner_len >= sizeof(inner)) {
+        return true; /* longer than any keyword */
+    }
+    memcpy(inner, seg + SKIP_ONE, inner_len);
+    inner[inner_len] = '\0';
+    return !cbm_is_keyword(inner, CBM_LANG_VISUALBASIC);
+}
+
+/* VB escapes an identifier that collides with a keyword in brackets:
+ * `Enum [Errors]` declares the type Errors, and every reference spells it
+ * without the brackets. Strip the bracket pair of every dotted segment in
+ * place (in place, like cbm_nix_strip_attr_quotes), so a declared name, a
+ * callee (`[Stop]`, `a.[Next]`) and a receiver (`Me.[Errors]`) all spell the
+ * bare word (review #3402: `Errors.FILE_NOT_FOUND` never reached the member of
+ * `[Errors]`). A dot inside parentheses separates nothing. */
+void cbm_vb_strip_escape_brackets(char *text) {
+    if (!text) {
+        return;
+    }
+    char *out = text;
+    const char *seg = text;
+    int depth = 0;
+    for (const char *p = text;; p++) {
+        char c = *p;
+        if (c == '(') {
+            depth++;
+        } else if (c == ')' && depth > 0) {
+            depth--;
+        }
+        if (c != '\0' && (c != '.' || depth > 0)) {
+            continue;
+        }
+        size_t len = (size_t)(p - seg);
+        bool strip = vb_escaped_segment(seg, len);
+        size_t keep = strip ? len - PAIR_LEN : len;
+        memmove(out, strip ? seg + SKIP_ONE : seg, keep);
+        out += keep;
+        if (c == '\0') {
+            break;
+        }
+        *out++ = '.';
+        seg = p + SKIP_ONE;
+    }
+    *out = '\0';
 }
 
 /* True when a segment contains a `${...}` interpolation, and therefore has no
@@ -1900,6 +2256,9 @@ const char *cbm_enclosing_func_qn(CBMArena *a, TSNode node, CBMLanguage lang, co
             }
             TSNode class_name = ts_node_child_by_field_name(cur, TS_FIELD("name"));
             if (ts_node_is_null(class_name)) {
+                class_name = cbm_ocaml_module_binding_name(lang, cur);
+            }
+            if (ts_node_is_null(class_name)) {
                 continue;
             }
             const char *cname = cbm_node_text(a, class_name, source);
@@ -2091,6 +2450,8 @@ static const char **get_module_parents(CBMLanguage lang) {
         return module_parents_properties;
     case CBM_LANG_GOMOD: // require_directive lives at source_file top level
         return module_parents_zig;
+    case CBM_LANG_VB6: // module-level Dim/Const/Type/Enum are children of source_file
+        return module_parents_zig;
     default:
         return NULL;
     }
@@ -2192,18 +2553,28 @@ static size_t strip_ext_len(const char *s, size_t len) {
     return len;
 }
 
+size_t cbm_fqn_path_stem(const char *rel_path, const char **stem) {
+    *stem = rel_path ? rel_path : "";
+    if (!rel_path) {
+        return 0;
+    }
+    size_t plen = strip_ext_len(rel_path, strlen(rel_path));
+    size_t start = plen;
+    while (start > 0 && rel_path[start - SKIP_ONE] != '/') {
+        start--;
+    }
+    *stem = rel_path + start;
+    return plen - start;
+}
+
+bool cbm_fqn_stem_left_out(const char *stem, size_t len) {
+    return stem && ((len == INIT_FILE_LEN && memcmp(stem, "__init__", INIT_FILE_LEN) == 0) ||
+                    (len == INDEX_FILE_LEN && memcmp(stem, "index", INDEX_FILE_LEN) == 0));
+}
+
 // Check if a path part should be skipped (Python __init__, JS/TS index).
 static bool should_skip_fqn_part(const char *part, size_t part_len, bool is_last, bool has_name) {
-    if (!is_last || !has_name) {
-        return false;
-    }
-    if (part_len == INIT_FILE_LEN && memcmp(part, "__init__", INIT_FILE_LEN) == 0) {
-        return true;
-    }
-    if (part_len == INDEX_FILE_LEN && memcmp(part, "index", INDEX_FILE_LEN) == 0) {
-        return true;
-    }
-    return false;
+    return is_last && has_name && cbm_fqn_stem_left_out(part, part_len);
 }
 
 // Append dotted path segments from rel_path (extension-stripped) to output buffer.
@@ -2272,6 +2643,26 @@ char *cbm_fqn_compute(CBMArena *a, const char *project, const char *rel_path, co
     return buf;
 }
 
+char *cbm_fqn_symbol_scope(CBMArena *a, const char *project, const char *rel_path) {
+    if (!project) {
+        project = "";
+    }
+    if (!rel_path) {
+        rel_path = "";
+    }
+    size_t proj_len = strlen(project);
+    size_t path_len = strlen(rel_path);
+    char *buf = (char *)cbm_arena_alloc(a, proj_len + SKIP_ONE + path_len + SKIP_ONE);
+    if (!buf) {
+        return NULL;
+    }
+    memcpy(buf, project, proj_len);
+    char *out =
+        append_path_segments(buf + proj_len, rel_path, strip_ext_len(rel_path, path_len), true);
+    *out = '\0';
+    return buf;
+}
+
 size_t cbm_fqn_symbol_scope_len(const char *module_qn) {
     if (!module_qn)
         return 0;
@@ -2295,6 +2686,26 @@ char *cbm_fqn_module(CBMArena *a, const char *project, const char *rel_path) {
 // belongs to module `proj.myapp.db`, not `proj.myapp.db.conn`.
 static bool cbm_lang_module_is_dir(CBMLanguage lang) {
     return lang == CBM_LANG_JAVA || lang == CBM_LANG_GO;
+}
+
+size_t cbm_fqn_module_symbol_scope_len(const char *module_qn, CBMLanguage lang) {
+    if (!module_qn) {
+        return 0;
+    }
+    size_t len = strlen(module_qn);
+    const char *dot = strrchr(module_qn, '.');
+    if (cbm_lang_module_is_dir(lang) || !dot || dot == module_qn) {
+        return len;
+    }
+    const char *stem = dot + SKIP_ONE;
+    size_t stem_len = len - (size_t)(stem - module_qn);
+    if (!cbm_fqn_stem_left_out(stem, stem_len)) {
+        return len;
+    }
+    /* `__init__` marks a Python package only: other languages keep the whole
+     * module QN there (registry_python_package_scope_is_explicit). */
+    bool init = stem_len == INIT_FILE_LEN;
+    return init && lang != CBM_LANG_PYTHON ? len : (size_t)(dot - module_qn);
 }
 
 char *cbm_fqn_module_source_lang(CBMArena *a, const char *project, const char *rel_path,
@@ -2874,4 +3285,121 @@ const char *cbm_template_string_text(CBMArena *a, TSNode node, const char *sourc
         return NULL;
     }
     return cbm_arena_strndup(a, buf, pos);
+}
+
+// --- VB6 class-module identity ---
+
+/* Case-insensitive ASCII compare of a file extension (VB6 projects on Windows
+ * mix `.CLS`/`.cls`). Avoids strcasecmp (POSIX-only header on MinGW). */
+static bool ext_equals_ci(const char *ext, const char *want) {
+    for (; *ext && *want; ext++, want++) {
+        if (tolower((unsigned char)*ext) != tolower((unsigned char)*want)) {
+            return false;
+        }
+    }
+    return *ext == '\0' && *want == '\0';
+}
+
+/* VB6 type-declaration characters: `GetText$`, `Count%`, `Total&`, `Ratio!`,
+ * `Value#`, `Price@` and VBA's LongLong `Big^` name GetText, Count, ... A
+ * definition and its calls meet on the bare name, whichever way each is
+ * written. Strips one trailing character after an identifier character, in
+ * place. */
+void cbm_vb6_strip_type_suffix(char *name) {
+    size_t len = name ? strlen(name) : 0;
+    if (len < 2 || !strchr("$%&!#@^", name[len - 1])) {
+        return;
+    }
+    unsigned char prev = (unsigned char)name[len - 2];
+    if (isalnum(prev) || prev == '_') {
+        name[len - 1] = '\0';
+    }
+}
+
+bool cbm_vb6_is_class_module_path(const char *rel_path) {
+    if (!rel_path) {
+        return false;
+    }
+    const char *dot = strrchr(rel_path, '.');
+    if (!dot) {
+        return false;
+    }
+    /* Class module, form, user control, designer, property page — each file is
+     * one COM class. `.bas` (standard module) is deliberately absent. */
+    static const char *class_exts[] = {".cls", ".frm", ".ctl", ".dsr", ".pag", NULL};
+    for (const char **e = class_exts; *e; e++) {
+        if (ext_equals_ci(dot, *e)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *cbm_vb6_file_class_name(CBMExtractCtx *ctx) {
+    if (!ctx || ctx->language != CBM_LANG_VB6 || !cbm_vb6_is_class_module_path(ctx->rel_path)) {
+        return NULL;
+    }
+    CBMArena *a = ctx->arena;
+
+    /* `Attribute VB_Name = "Widget"` is written by the IDE and is the class's
+     * COM identity — prefer it over the file stem (files get renamed; the
+     * attribute is what other modules reference). The header block precedes all
+     * code, so a bounded scan of the leading top-level items suffices. */
+    enum { VB6_HEADER_SCAN_MAX = 256 };
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    const char *found = NULL;
+    if (ts_tree_cursor_goto_first_child(&cursor)) {
+        int seen = 0;
+        do {
+            TSNode node = ts_tree_cursor_current_node(&cursor);
+            if (!ts_node_is_named(node)) {
+                continue;
+            }
+            if (++seen > VB6_HEADER_SCAN_MAX) {
+                break;
+            }
+            if (strcmp(ts_node_type(node), "attribute_statement") != 0) {
+                continue;
+            }
+            TSNode nm = ts_node_child_by_field_name(node, TS_FIELD("name"));
+            TSNode val = ts_node_child_by_field_name(node, TS_FIELD("value"));
+            if (ts_node_is_null(nm) || ts_node_is_null(val)) {
+                continue;
+            }
+            char *nt = cbm_node_text(a, nm, ctx->source);
+            if (!nt || strcmp(nt, "VB_Name") != 0) {
+                continue;
+            }
+            char *vt = cbm_node_text(a, val, ctx->source);
+            size_t vl = vt ? strlen(vt) : 0;
+            if (vl >= CBM_QUOTE_PAIR && vt[0] == '"' && vt[vl - CBM_QUOTE_OFFSET] == '"') {
+                vt = cbm_arena_strndup(a, vt + CBM_QUOTE_OFFSET, vl - CBM_QUOTE_PAIR);
+                vl -= CBM_QUOTE_PAIR;
+            }
+            if (vt && vl > 0) {
+                found = vt;
+            }
+            break;
+        } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    }
+    ts_tree_cursor_delete(&cursor);
+    if (found) {
+        return found;
+    }
+
+    /* Fallback: file stem (`Forms/MainWindow.frm` -> `MainWindow`). */
+    const char *base = strrchr(ctx->rel_path, '/');
+    base = base ? base + 1 : ctx->rel_path;
+    const char *dot = strrchr(base, '.');
+    size_t len = dot ? (size_t)(dot - base) : strlen(base);
+    return len > 0 ? cbm_arena_strndup(a, base, len) : NULL;
+}
+
+const char *cbm_vb6_file_class_qn(CBMExtractCtx *ctx) {
+    const char *name = cbm_vb6_file_class_name(ctx);
+    if (!name) {
+        return NULL;
+    }
+    return cbm_fqn_compute_source_lang(ctx->arena, ctx->project, ctx->rel_path, name,
+                                       ctx->language);
 }

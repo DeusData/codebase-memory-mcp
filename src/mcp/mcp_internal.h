@@ -39,6 +39,33 @@ void cbm_mcp_server_set_search_scan_timeout_for_test(cbm_mcp_server_t *srv, uint
  * scratch count cannot see other processes' entries in the shared temp dir.
  * The server borrows dir until it is reset or the server is freed. */
 void cbm_mcp_server_set_search_scratch_dir_for_test(cbm_mcp_server_t *srv, const char *dir);
+/* Remove, from the private cache's logs folder `logs_dir`, command outputs of
+ * earlier processes: regular files named `.mcp-command-` plus the six
+ * characters cbm_mkstemp fills in, older than a day relative to `now_s`
+ * (seconds since the epoch). Nothing is followed, an unknown time (<= 0) keeps
+ * the file, at most `max_removed` go per call, and only names of that shape
+ * count toward the bound on how many are looked at. Returns how many went.
+ * Production runs it once per process, never on TEMP. */
+int cbm_mcp_sweep_stale_command_outputs(const char *logs_dir, int64_t now_s, int max_removed);
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* search_scratch_close on a scratch built from these paths (NULL or empty =
+ * absent; scan_path is the in-process scan output). */
+void cbm_mcp_server_scratch_close_for_test(cbm_mcp_server_t *srv, const char *dir,
+                                           const char *pattern_path, const char *filelist_path,
+                                           const char *scan_path);
+/* The next `count` owned deletes of an in-process scan output (scan-XXXXXX)
+ * fail with EACCES, as a reader holding that file makes them fail on Windows. */
+void cbm_mcp_set_scan_delete_failures_for_test(int count);
+/* Nonzero: every search scratch file fails to open with this errno (0 = off). */
+void cbm_mcp_set_scratch_file_errno_for_test(int error);
+/* Scratch folders the server keeps for a retry, and that retry. */
+int cbm_mcp_server_scratch_pending_for_test(cbm_mcp_server_t *srv);
+void cbm_mcp_server_scratch_retry_for_test(cbm_mcp_server_t *srv);
+/* The folder the once-per-process command-output sweep looks at in a test
+ * build (empty = none; test builds never sweep the real cache), and a reset of
+ * its once flag so the next server sweeps again. */
+void cbm_mcp_set_command_sweep_dir_for_test(const char *logs_dir);
+#endif
 /* search_code's in-process scan of `filelist_path` (records separated as the
  * scoped list is written: NUL on POSIX, newline on Windows) into `out_path`.
  * Returns the scan cause in mcp_scan_cause_t order: 0 success, 1 command
@@ -62,6 +89,7 @@ bool cbm_mcp_index_policy_add_to_args(yyjson_mut_doc *doc, yyjson_mut_val *root,
                                       const cbm_index_resource_policy_t *policy);
 bool cbm_mcp_index_policy_from_internal_args(const char *args, cbm_index_resource_policy_t *policy,
                                              char *error, size_t error_size);
+bool cbm_mcp_index_task_db_path(const char *args, char *path_out, size_t path_size);
 
 /* Request-scoped facts a worker resource failure is reported against. One
  * supervised request can run several worker attempts (crash/hang recovery), and
@@ -89,6 +117,38 @@ char *cbm_mcp_index_worker_resource_response(const char *args,
  * key, so the worker's index mode decides. False only when encoding fails. */
 bool cbm_mcp_index_doc_candidates_add_to_args(yyjson_mut_doc *doc, yyjson_mut_val *root,
                                               struct cbm_config *config);
+
+typedef enum {
+    CBM_INDEX_ATTEMPT_NONE = 0,
+    CBM_INDEX_ATTEMPT_AVAILABLE,
+    CBM_INDEX_ATTEMPT_CORRUPT,
+} cbm_index_attempt_read_status_t;
+
+bool cbm_mcp_index_attempt_begin(const char *project, const char *repo_path, const char *origin,
+                                 const cbm_index_resource_policy_t *policy,
+                                 bool watcher_observed_change, char attempt_id[33]);
+bool cbm_mcp_index_attempt_transition(const char *project, const char *repo_path,
+                                      const char *attempt_id, const char *state,
+                                      const char *failure_code,
+                                      const cbm_index_resource_violation_t *violation,
+                                      bool generation_completed);
+bool cbm_mcp_index_attempt_mark_watcher_change(const char *project, const char *attempt_id);
+cbm_index_attempt_read_status_t cbm_mcp_index_attempt_add_status(yyjson_mut_doc *document,
+                                                                 yyjson_mut_val *root,
+                                                                 const char *project);
+bool cbm_mcp_index_attempt_remove(const char *project);
+void cbm_mcp_index_attempt_recover_abandoned(void);
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Called when a caller finds a project's record lock held and is about to
+ * wait for it. */
+typedef void (*cbm_index_attempt_lock_wait_hook_fn)(const char *project, void *context);
+void cbm_mcp_index_attempt_set_lock_wait_hook_for_testing(cbm_index_attempt_lock_wait_hook_fn hook,
+                                                          void *context);
+/* Hold a project's record lock as a writer would; NULL on failure. */
+void *cbm_mcp_index_attempt_lock_hold_for_testing(const char *project);
+void cbm_mcp_index_attempt_lock_release_for_testing(void *held);
+#endif
 
 enum { CBM_MCP_DEFAULT_AUTO_INDEX_LIMIT = 50000 };
 

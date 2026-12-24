@@ -436,7 +436,7 @@ static void db_path_for_project(const char *project, char *buf, size_t bufsz) {
     }
     const char *dir = cbm_resolve_cache_dir();
     if (!dir) {
-        dir = cbm_tmpdir();
+        dir = cbm_shared_tmpdir();
     }
     snprintf(buf, bufsz, "%s/%s.db", dir, project);
 }
@@ -650,7 +650,7 @@ static bool ui_log_import_legacy(sqlite3 *db, const char *cache);
 static sqlite3 *activity_db_locked(void) {
     char path[CBM_SZ_2K];
     const char *cache = cbm_resolve_cache_dir();
-    int n = snprintf(path, sizeof(path), "%s/activity.db", cache ? cache : "");
+    int n = snprintf(path, sizeof(path), "%s/" CBM_ACTIVITY_DB_FILENAME, cache ? cache : "");
     if (!cache || !*cache || n < 0 || (size_t)n >= sizeof(path))
         return NULL;
     if (strcmp(path, g_activity_path)) {
@@ -909,7 +909,7 @@ static void handle_agent_events(cbm_http_conn_t *c, const cbm_http_req_t *req, b
 bool cbm_ui_log_file_path(char *out, size_t outsz) {
     const char *dir = cbm_resolve_cache_dir();
     if (!dir || dir[0] == '\0')
-        dir = cbm_tmpdir();
+        dir = cbm_shared_tmpdir();
     int n = snprintf(out, outsz, "%s/logs/ui.log", dir);
     return n > 0 && (size_t)n < outsz;
 }

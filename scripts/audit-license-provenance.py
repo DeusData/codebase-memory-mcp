@@ -3,11 +3,16 @@
 
 Verdicts:
   IDENTICAL          byte-equal to the upstream default-branch license
-  IDENTICAL@PINNED   byte-equal to the license at the manifest's pinned commit
+  IDENTICAL@PINNED   byte-equal to the license at the pinned commit
   FIRST-PARTY-OK     byte-equal to the project root LICENSE
   FIRST-PARTY-VAR    first-party but text differs from root LICENSE (inspect)
   DIFFERS            no byte-equal upstream candidate found (inspect)
   ERROR              upstream fetch failed
+
+Pins: a FORKS or DISAGREEMENT entry given as (repo, pin) is decided by the pin
+alone -- only the license at that commit is compared, with no default-branch or
+HEAD fallback. MANIFEST.md rows, plain-string entries and LIBS keep the
+default-branch path, with their pin (if any) as one more candidate.
 """
 import base64
 import hashlib
@@ -26,53 +31,68 @@ GRAMMARS = os.path.join(ROOT, "internal/cbm/vendored/grammars")
 # FIRST-PARTY-VAR (a failing verdict) when it is not.
 FIRST_PARTY = {"chialisp", "cobol", "form", "janet", "magma", "protobuf", "wolfram"}
 FORKS = {  # self-maintained forks: vendored LICENSE must match the original upstream
+    # Every entry is (repo, pinned commit): the commit we vendored, as MANIFEST.md
+    # records it. The pin alone decides: only upstream's license at that commit
+    # is compared (no default-branch or HEAD fallback), so an upstream LICENSE
+    # edit after vendoring cannot redden the gate and a wrong pin cannot pass.
     # arkts: our own ArkTS fork of tree-sitter-typescript. The vendored LICENSE is
     # upstream's MIT verbatim, which is what MIT requires of a derivative; our own
     # copyright and the fork's provenance live where our SOURCE is (grammar.js
     # header, MANIFEST.md, THIRD_PARTY.md) rather than inside upstream's notice.
     # This is a routing entry, NOT an exemption -- check_upstream still byte-verifies
     # against the real upstream repository.
-    "arkts": "tree-sitter/tree-sitter-typescript",
-    "cfml": "cfmleditor/tree-sitter-cfml",
-    "cfscript": "cfmleditor/tree-sitter-cfml",
-    "dotenv": "pnx/tree-sitter-dotenv",
+    "arkts": ("tree-sitter/tree-sitter-typescript", "75b3874edb2dc714fb1fd77a32013d0f8699989f"),
+    "cfml": ("cfmleditor/tree-sitter-cfml", "8b2ad1825eab18b4c6edecdb66175f867069af6d"),
+    "cfscript": ("cfmleditor/tree-sitter-cfml", "8b2ad1825eab18b4c6edecdb66175f867069af6d"),
+    # dotenv: not a fork; routed here by its license row (MANIFEST.md has no pin
+    # column for it). Compared at the commit we vendored, where parser.c,
+    # scanner.c and LICENSE are byte-identical; upstream's later year bump
+    # (b76a31794041, 2026-12-21) is not the grant we vendored under.
+    "dotenv": ("pnx/tree-sitter-dotenv", "bed97e448a70be12842e8c55672cbaf8dd5e5a39"),
     # haskell: our escaped-char-literal fork (#2547) of the pin we vendored before;
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
-    "haskell": "tree-sitter/tree-sitter-haskell",
+    "haskell": ("tree-sitter/tree-sitter-haskell", "7fa19f195803a77855f036ee7f49e4b22856e338"),
     # java: our final-record-component fork (#1409) of the pin we vendored before;
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
-    "java": "tree-sitter/tree-sitter-java",
+    "java": ("tree-sitter/tree-sitter-java", "e10607b45ff745f5f876bfa3e94fbcc6b44bdc11"),
     # javascript / tsx: our JSX lone-ampersand forks (#1736) of the pins we vendored
     # before; same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
-    "javascript": "tree-sitter/tree-sitter-javascript",
+    "javascript": ("tree-sitter/tree-sitter-javascript",
+                   "58404d8cf191d69f2674a8fd507bd5776f46cb11"),
     # pascal: our Unicode-identifier fork (#2211) of the pin we vendored before;
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
-    "pascal": "Isopod/tree-sitter-pascal",
-    "qml": "yuja/tree-sitter-qmljs",
+    "pascal": ("Isopod/tree-sitter-pascal", "042119eca2e18a60e56317fb06ee3ba5c32cb447"),
+    "qml": ("yuja/tree-sitter-qmljs", "606a66b96a13ef30ed5c7ec7e5adc20a9a40157a"),
     # sql: our SQLite-migration fork (#2246) of the pin we vendored before;
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
-    "sql": "DerekStride/tree-sitter-sql",
-    "tsx": "tree-sitter/tree-sitter-typescript",
+    "sql": ("DerekStride/tree-sitter-sql", "851e9cb257ba7c66cc8c14214a31c44d2f1e954e"),
+    "tsx": ("tree-sitter/tree-sitter-typescript", "75b3874edb2dc714fb1fd77a32013d0f8699989f"),
     # vba: tree-sitter-vba's vba dialect, generated here because upstream tracks
     # no parser.c; no local patch. Same routing rule as arkts -- upstream's MIT
     # verbatim, byte-verified.
-    "vba": "harumiWeb/tree-sitter-vba",
+    "vba": ("harumiWeb/tree-sitter-vba", "83c5c3c3c7210468fb6745b585b5fb6532aa2376"),
     # vbnet: tree-sitter-vbnet + CodeGraph's real-world VB.NET patch; same
     # routing rule as arkts -- `LICENSE` is upstream's MIT verbatim and is the
     # file byte-verified here (local_license() takes it before the sibling
     # LICENSE-codegraph, whose provenance MANIFEST.md records by SHA-256).
-    "vbnet": "govindbanura/tree-sitter-vbnet",
+    "vbnet": ("govindbanura/tree-sitter-vbnet", "538b7087bf80e86004531b392fe1186379c0a2b5"),
 }
 SPECIAL_NOTICE = {
     "assembly": "RETAINED-MIT (upstream RubixDev/tree-sitter-assembly deleted from GitHub)",
     "pine": "PROVENANCE-NOTICE (upstream kvarenzn/tree-sitter-pine declares ISC, ships no license file)",
 }
+# (repo, pinned commit), same form and pin-only rule as FORKS: a commit of the
+# decided canonical source whose LICENSE is byte-identical to ours. For just
+# and sshconfig our parser.c is byte-identical at that commit too; for jinja2,
+# move and zsh no commit of the canonical source carries our parser.c (see
+# MANIFEST.md), so the pin anchors the license grant only.
 DISAGREEMENT = {
-    "jinja2": "dbt-labs/tree-sitter-jinja2",
-    "just": "casey/tree-sitter-just",
-    "move": "tzakian/tree-sitter-move",
-    "sshconfig": "ObserverOfTime/tree-sitter-ssh-config",
-    "zsh": "georgeharker/tree-sitter-zsh",
+    "jinja2": ("dbt-labs/tree-sitter-jinja2", "a82ed374f4cb58a1358dd6b26a7157bde1bca3b7"),
+    "just": ("casey/tree-sitter-just", "5685543a6e64f66335e25518c9ae8ffa1dae3d01"),
+    "move": ("tzakian/tree-sitter-move", "640ee15e4a7b0d09a4bc95dcc71336c28d97999b"),
+    "sshconfig": ("ObserverOfTime/tree-sitter-ssh-config",
+                  "71d2693deadaca8cdc09e38ba41d2f6042da1616"),
+    "zsh": ("georgeharker/tree-sitter-zsh", "86b37f8d515a529722411bc7bf3c9e993a4743bf"),
 }
 LIBS = {
     "vendored/mimalloc": ("microsoft/mimalloc", None),
@@ -157,10 +177,29 @@ def main():
     manifest = parse_manifest()
     results = {}
 
-    def check_upstream(key, dirpath, repo, pinned=None, exact_path=None):
+    def check_upstream(key, dirpath, repo, pinned=None, exact_path=None, pin_only=False):
         fname, ours = local_license(dirpath)
         if ours is None:
             results[key] = ("NO-LOCAL-LICENSE", "")
+            return
+        # 0) pin-only (FORKS / DISAGREEMENT tuples): the pinned commit alone
+        #    decides -- no default-branch license and no HEAD candidates. A
+        #    candidate fetched at the pin that is not byte-equal is DIFFERS;
+        #    nothing fetchable at the pin (bad pin, failed fetch) is ERROR.
+        if pin_only:
+            if not pinned:
+                results[key] = ("ERROR", f"{repo}: pin-only entry without a pin")
+                return
+            fetched = False
+            for cand in [fname] + [c for c in CANDIDATE_NAMES if c != fname]:
+                up0 = upstream_file(repo, cand, pinned)
+                if up0 is None:
+                    continue
+                fetched = True
+                if up0 == ours:
+                    results[key] = ("IDENTICAL@PINNED", f"{repo}:{cand}@{pinned}")
+                    return
+            results[key] = ("DIFFERS" if fetched else "ERROR", f"{repo}@{pinned}")
             return
         # 1) exact upstream path (e.g. lz4 lib/LICENSE), at HEAD then pinned
         if exact_path:
@@ -231,13 +270,17 @@ def main():
                 results[key] = ("FIRST-PARTY-VAR", f"{fname}: differs from root LICENSE")
             continue
         if g in FORKS:
-            check_upstream(key, d, FORKS[g])
+            repo, pinned = FORKS[g] if isinstance(FORKS[g], tuple) else (FORKS[g], None)
+            check_upstream(key, d, repo, pinned=pinned, pin_only=isinstance(FORKS[g], tuple))
             continue
         if g in SPECIAL_NOTICE:
             results[key] = ("MANUAL-VERIFIED", SPECIAL_NOTICE[g])
             continue
         if g in DISAGREEMENT:
-            check_upstream(key, d, DISAGREEMENT[g])
+            repo, pinned = (DISAGREEMENT[g] if isinstance(DISAGREEMENT[g], tuple)
+                            else (DISAGREEMENT[g], None))
+            check_upstream(key, d, repo, pinned=pinned,
+                           pin_only=isinstance(DISAGREEMENT[g], tuple))
             continue
         if g in manifest:
             repo, pinned = manifest[g]

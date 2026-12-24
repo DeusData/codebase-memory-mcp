@@ -217,6 +217,7 @@ typedef enum {
                           // without a grammar (diagram.c)
     CBM_LANG_VISUALBASIC, // VB.NET (.vb — WinForms, class libraries)
     CBM_LANG_ST,          // IEC 61131-3 Structured Text (.st)
+    CBM_LANG_VB6,         // Visual Basic 6 / VBA (.bas/.cls/.frm/.ctl/.dsr/.pag — tree-sitter-vba)
     CBM_LANG_COUNT
 } CBMLanguage;
 
@@ -240,9 +241,13 @@ typedef struct {
     const char **param_types;           // NULL-terminated array (NULL if none)
     const char **signature_param_types; // ordered internal signature types; "?" means unknown
     int signature_param_count;          // number of entries in signature_param_types
-    const char **return_types;          // NULL-terminated array (NULL if none)
-    const char *route_path;   // HTTP route path from decorator (e.g., "/api/users") or NULL
-    const char *route_method; // HTTP method from decorator (e.g., "POST") or NULL
+    /* Kotlin: one mark per signature_param_types entry, 'p' a plain parameter,
+     * 'd' one with a default value, 'v' a vararg; NULL when every entry is
+     * plain (and for every other language). */
+    const char *signature_param_marks;
+    const char **return_types; // NULL-terminated array (NULL if none)
+    const char *route_path;    // HTTP route path from decorator (e.g., "/api/users") or NULL
+    const char *route_method;  // HTTP method from decorator (e.g., "POST") or NULL
     // Path a client interface method requests (Retrofit @GET("v1/x")) or NULL;
     // route_method is then its verb.
     const char *client_route_path;
@@ -294,6 +299,10 @@ typedef struct {
      * singleton side of its class. False for every instance method and every
      * other language. */
     bool is_singleton;
+    /* Kotlin only: a function declared with the `override` modifier
+     * (cbm_kotlin_decl_is_override). False for every other definition and
+     * language. Kept in is_singleton's padding: the record does not grow. */
+    bool is_override;
     /* Ruby only, on a class/module def: the `include`/`prepend`/`extend`
      * macros of its body as "|"-separated "<k>:<Const>" pairs, k one of i, p,
      * e, in source order ("i:Auditable|e:Finders"). NULL when none. */
@@ -311,6 +320,12 @@ typedef struct {
      * unknown namespace and every other language. Per type, because the
      * file-level namespace_name records only a file's first namespace. */
     const char *decl_namespace;
+    /* Kotlin only: the QN of the class, interface or object whose body
+     * declares this type directly (a member type), NULL for a top-level or a
+     * local type and every other language. Kotlin's graph QN of a nested type
+     * does not nest; the JVM member-type walk reads this (as the owner of a
+     * cross-file definition), and no node property carries it. */
+    const char *decl_owner;
     CBMTestDefinitionRole test_role; /* NONE preserves legacy helper/test-file semantics */
     /* Configured raw definitions only; zero for all legacy rows. Exact spans
      * are bound to the owning result's source identity before cross-file use. */
@@ -344,17 +359,23 @@ typedef struct {
      * so the other languages pay 8 bytes per definition. Tail field:
      * zero-init stays valid. */
     const struct CBMDefTypeFacts *type_facts;
+    /* JS/TS/TSX only: a `get prop(): T` or `set prop(v: T)` accessor
+     * (`method_definition` with an unnamed `get` or `set` keyword child).
+     * False for ordinary methods (including methods literally named `get`/`set`),
+     * arrow-function fields, and every other language. Tail fields: zero-init
+     * stays valid. */
+    bool is_getter;
+    bool is_setter;
 } CBMDefinition;
 
-/* Facts of one Go, Python or PHP definition that no graph property carries;
- * only the cross-file step reads them (src/pipeline/type_scope.h, the Go,
- * Python and PHP cross registrars, the member lookup lsp/member_walk.h).
- * Every field is NULL when absent. */
+/* Declared-type facts that no graph property carries. The LSP registrars
+ * and the pipeline's type-scope step use them. Each field is NULL when absent. */
 typedef struct CBMDefTypeFacts {
     /* The names its type parameter lists declare, '|'-joined: Python PEP 695
      * (`def f[T, *Ts, **P]`, `class C[T]`), Go (`func F[K, V any]`, a generic
-     * receiver `(s *Set[T])`, `type Box[T any]`). They never name a type of
-     * the project. */
+     * receiver `(s *Set[T])`, `type Box[T any]`), a Rust free function
+     * (`fn f<'a, K, const N: usize>` gives "K|?": a const parameter is "?",
+     * a lifetime is not listed). They never name a type of the project. */
     const char *type_params;
     /* Go: the type a package-level `var`/`const` declares, or the type its
      * single initializer spells (`T{}` is T, `&T{}` and `new(T)` are *T, a
@@ -398,8 +419,86 @@ typedef struct CBMDefTypeFacts {
  * source never spells: a Java record's implicit accessor carries
  * `generated: record`. The node keeps the property, and the pipeline registers
  * such a definition by qualified name only, so no short-name guess can land on
- * it (pipeline.h cbm_def_props_generated). */
+ * it (pipeline.h cbm_def_props_generated). An extractor may also name here
+ * the kind of a definition only typed rules reach (`generated: signature`,
+ * `generated: local`); such a definition carries CBM_PROP_TYPED_ONLY as well,
+ * and that stronger rule decides how it is registered. */
 #define CBM_PROP_GENERATED "generated"
+
+/* extra_props key of a definition an extractor adds for typed rules alone (a
+ * signature, a member-local declaration). Any language may set it (value
+ * CBM_TYPED_ONLY_TRUE); the node keeps the property.
+ *
+ * The principle: the name strategies and by-name lookups treat a marked
+ * definition as absent, so every answer they give is the one they give
+ * without the node; rules that name an exact qualified name from typed or
+ * scope facts reach it. Those routes are:
+ *   - the shared scope layer (scope_closure.c, site_bind.c), its proven and
+ *     its possible answers alike;
+ *   - the declared-type step (the registry's exact map, type_scope.c);
+ *   - the Java package type index;
+ *   - a typed answer that names the definition's exact qualified name, from
+ *     any engine (cbm_pipeline_lsp_target_node, the gateway the marking
+ *     change's own typed rules use too; the Python import-from binding).
+ *
+ * The name strategies are every short-name one (unique name, suffix match,
+ * qualified suffix, field type hint, fuzzy, and the tail-match and
+ * unique-callable fallbacks of cbm_pipeline_lsp_target_node) and every textual
+ * exact one (import map, same module, Python lexical_scope); the by-name
+ * lookups are the graph buffer's (cbm_gbuf_find_by_name,
+ * cbm_gbuf_find_named_by_qn). pipeline.h cbm_registry_add_typed_only also
+ * says why a CBM_PROP_GENERATED member keeps the weaker qn-only rule. */
+#define CBM_PROP_TYPED_ONLY "typed_only"
+#define CBM_TYPED_ONLY_TRUE "true"
+
+/* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
+ * on a .proto service that has a package and on the client interface generated
+ * Go code declares for one. It keys the service's Routes, so two services that
+ * share a name in different packages stay apart. */
+#define CBM_PROP_GRPC_SERVICE "grpc_service"
+
+/* extra_props key of a C++/CUDA GoogleTest body (TEST_F, TEST_P, TYPED_TEST,
+ * TYPED_TEST_P): its fixture class, the macro's first argument. The body is
+ * a member of a class derived from the fixture, so a bare call in it can
+ * reach the fixture's members, though the body is stored as a top-level
+ * function (cbm_cpp_suppress_bare_method_call). TEST names a suite, not a
+ * class, and carries none. */
+#define CBM_PROP_TEST_FIXTURE "test_fixture"
+
+/* extra_props key of a C++/CUDA class with a base clause of which no base
+ * could be read (a macro, decltype, a dependent `typename`, a parse error),
+ * value "true". Without it, a class that records no bases has none. */
+#define CBM_PROP_BASES_UNREAD "bases_unread"
+
+/* extra_props key of a C++/CUDA definition whose lines overlap an ERROR or
+ * MISSING region of the raw parse, and of everything inside such a type,
+ * value "true": its name, label or span may be a misparse
+ * (cbm_cpp_suppress_bare_method_call keeps every edge it touches). */
+#define CBM_PROP_PARSE_UNCERTAIN "parse_uncertain"
+
+/* `props` (a NULL-terminated key, value list, or NULL) with the pair `key`,
+ * `value` added at its end, in `a`; `props` itself when the arena is full. */
+const char **cbm_props_with_pair(CBMArena *a, const char **props, const char *key,
+                                 const char *value);
+
+/* OCaml: a `let rec` definition (a `rec` token in its value_definition) sees
+ * its own name in its body; set to "true" in its node's properties, absent
+ * otherwise. The registry's enclosing-module step binds a self-call of such a
+ * definition to itself, and a self-call of any other to an outer binding. */
+#define CBM_PROP_OCAML_REC "rec"
+#define CBM_OCAML_REC_TRUE "true"
+
+/* VB6: what a member can take, read by the call fit check
+ * (cbm_registry_resolve_vb6_call): a Property with no index that holds a
+ * scalar value ("property": `Property Get Left() As Single`), any other
+ * Property ("property_args": an index, or an object or Variant result an
+ * argument list applies to), a scalar variable or a constant ("scalar").
+ * Arrays, Variant and object variables, Functions and Subs carry nothing.
+ * Every definition of one property (Get, Let, Set) carries the same value. */
+#define CBM_PROP_VB6_MEMBER "vb6_member"
+#define CBM_VB6_MEMBER_PROPERTY "property"
+#define CBM_VB6_MEMBER_PROPERTY_ARGS "property_args"
+#define CBM_VB6_MEMBER_SCALAR "scalar"
 
 /* Argument captured from a call expression */
 typedef struct {
@@ -452,6 +551,7 @@ typedef struct {
     const char *callee_name;       // raw callee text ("pkg.Func", "foo")
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
     const char *first_string_arg;  // first string literal argument (URL, topic, key) or NULL
+    const char *http_method;       // literal HTTP verb from JS/TS options object, or NULL
     const char *second_arg_name;   // second argument identifier (handler ref) or NULL
     /* First arg_count captured arguments, arena-allocated on first capture;
      * NULL when arg_count == 0. Was an inline args[CBM_MAX_CALL_ARGS] (256 of
@@ -459,46 +559,49 @@ typedef struct {
      * calls at 251 MB with most of that empty slots. Readers index it exactly
      * as before; only `sizeof` changed. */
     CBMCallArg *args;
-    int arg_count;                   // number of captured arguments (<= CBM_MAX_CALL_ARGS)
-    int loop_depth;                  // enclosing loop nesting at the call site
-    int branch_depth;                // enclosing branch nesting at the call site
-    int start_line;                  // 1-based source line of the call (for def range-match)
-    uint32_t site_start_byte;        // exact AST occurrence span; end > start when present
-    uint32_t site_end_byte;          // exclusive byte offset in the source file
-    CBMSourceOrigin source_origin;   // raw source or C-family preprocessed buffer
-    bool is_method;                  // method/member call with an UNRESOLVED receiver. Perl:
-                                     // arrow/method call ($obj->m). TS/JS/TSX: member call
-                                     // x.foo() whose receiver is not this/super. Python:
-                                     // x.foo() where x is not self/cls/super() and is not
-                                     // rooted in an imported name. Read by the weak-member
-                                     // guard and by the pxc synthetic-carrier dedup key in
-                                     // pass_lsp_cross.c. Default false.
-    bool requires_lsp_resolution;    // synthetic semantic candidate (for example an implicit
-                                     // C++ operator). Never fall back to textual resolution.
-    bool callee_is_locally_bound;    // bare call foo() whose callee identifier is bound as a
-                                     // parameter of an enclosing function, so it cannot be the
-                                     // module-level foo. Python, and Dart: there set at the end
-                                     // of the walk when a local binding (a parameter, local,
-                                     // loop, pattern or catch variable, local function) hides
-                                     // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
-                                     // local whose initializer clearly makes a value (a call,
-                                     // `new`, a literal; never an alias such as `const h = g`),
-                                     // or an array-pattern element. Read by the weak-local-binding
-                                     // guard (Python, JS family) and by the site hook's Dart
-                                     // answers (site_bind.c). Default false.
-    bool receiver_is_amd_dependency; // JS/TS member call x.foo() whose receiver root x is a
-                                     // parameter the factory of an enclosing AMD
-                                     // define([...], fn) / require([...], fn) binds to a
-                                     // dependency (#1128). Not an import (no IMPORTS
-                                     // edge): read by the same-module bound-receiver
-                                     // guard. Default false.
-    bool receiver_is_self_attribute; // Python member call whose receiver is an attribute
-                                     // chain rooted at self/cls but not self/cls itself
-                                     // (self.compiler.apply_converters()). An object the
-                                     // class owns, not a parameter: read by the weak-member
-                                     // guard's unique-name exemption. Default false.
-    bool has_trailing_closure;
-    bool args_truncated;
+    int loop_depth;           // enclosing loop nesting at the call site
+    int branch_depth;         // enclosing branch nesting at the call site
+    int start_line;           // 1-based source line of the call (for def range-match)
+    uint32_t site_start_byte; // exact AST occurrence span; end > start when present
+    uint32_t site_end_byte;   // exclusive byte offset in the source file
+    /* JS family: 1 + the file's call index of make() in `const { f } = make(); f()`.
+     * Zero for ordinary calls. Indices survive growth, compaction and spill. */
+    int js_producer_call;
+    int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
+    uint8_t source_origin;               // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
+    bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
+                                         // arrow/method call ($obj->m). TS/JS/TSX: member call
+                                         // x.foo() whose receiver is not this/super. Python:
+                                         // x.foo() where x is not self/cls/super() and is not
+                                         // rooted in an imported name. Read by the weak-member
+                                         // guard and by the pxc synthetic-carrier dedup key in
+                                         // pass_lsp_cross.c. Default false.
+    bool requires_lsp_resolution : 1;    // synthetic semantic candidate (for example an implicit
+                                         // C++ operator). Never fall back to textual resolution.
+    bool callee_is_locally_bound : 1;    // bare call foo() whose callee identifier is bound as a
+                                         // parameter of an enclosing function, so it cannot be the
+                                         // module-level foo. Python, and Dart: there set at the end
+                                         // of the walk when a local binding (a parameter, local,
+                                         // loop, pattern or catch variable, local function) hides
+                                         // the name at the call. JS/TS/TSX/ArkTS: a parameter, or a
+                                         // local whose initializer clearly makes a value (a call,
+                                         // `new`, a literal; never an alias such as `const h = g`),
+                                         // or an array-pattern element. Read by the
+                                         // weak-local-binding guard (Python, JS family) and by the
+                                         // site hook's Dart answers (site_bind.c). Default false.
+    bool receiver_is_amd_dependency : 1; // JS/TS member call x.foo() whose receiver root x is a
+                                         // parameter the factory of an enclosing AMD
+                                         // define([...], fn) / require([...], fn) binds to a
+                                         // dependency (#1128). Not an import (no IMPORTS
+                                         // edge): read by the same-module bound-receiver
+                                         // guard. Default false.
+    bool receiver_is_self_attribute : 1; // Python member call whose receiver is an attribute
+                                         // chain rooted at self/cls but not self/cls itself
+                                         // (self.compiler.apply_converters()). An object the
+                                         // class owns, not a parameter: read by the weak-member
+                                         // guard's unique-name exemption. Default false.
+    bool has_trailing_closure : 1;
+    bool args_truncated : 1;
     /* Swift multi-trailing-closure capture (#2061). `has_trailing_closure`
      * stays the "there is at least one trailing closure" flag manual callers
      * and existing tests set; `trailing_closure_count` is the actual number
@@ -509,7 +612,7 @@ typedef struct {
      * CBM_MAX_TRAILING_CLOSURES sets `trailing_closure_truncated`, and the
      * overload matcher then fails closed rather than guessing a partial set. */
     uint8_t trailing_closure_count;
-    bool trailing_closure_truncated;
+    bool trailing_closure_truncated : 1;
     /* Dart only (false for every other language): the record's name is no
      * callee written bare. Dart records a call for a selector that follows an
      * identifier, and the call is bare only when that selector is the
@@ -518,7 +621,27 @@ typedef struct {
      * expression, a call under a parse error and an identifier under a dot
      * shorthand are no bare call either. Read by the site hook's Dart answers
      * (site_bind.c). */
-    bool callee_not_bare;
+    bool callee_not_bare : 1;
+    /* Only the corresponding file-local or import strategy may use this evidence. */
+    bool js_local_target : 1;
+    bool js_loader : 1;
+    /* VB6 only: the callee was written with a type character (`Left$(s, 3)`,
+     * `Time$`); callee_name holds it without one. Such a call names a String
+     * function, never a Property or a scalar variable (the resolver's fit
+     * check, cbm_registry_resolve_vb6_call). Default false. */
+    bool vb6_type_char : 1;
+    /* VB6 only: `.Member` inside `With obj ... End With` where obj is not Me:
+     * obj's member, so never the caller's own class member (the own-class
+     * step skips it; the name lookup answers as for any bare name). Default
+     * false. */
+    bool vb6_with_member : 1;
+    /* Python only: the extractor rewrote `iris.cls("Pkg.Name").Method()`
+     * (IRIS Embedded Python, #1260) to the callee `Pkg.Name.Method`. The
+     * literal names the class, so an answer whose class that chain does not
+     * name is a guess (cbm_pipeline_resolve_bound_call refuses it). The
+     * callee's shape alone does not mark it: `module.func()`, `super().m()`
+     * and `self.m()` are dotted with is_method false too. Default false. */
+    bool python_iris_class_call : 1;
     /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
      * class-like declaration around a call inside one of its members' bodies,
      * whatever node the call is later sourced to (a method, a local function
@@ -536,15 +659,58 @@ typedef struct {
     const char **trailing_closure_labels;
 } CBMCall;
 
-// What an import statement names, when the syntax says so. Only PHP's
-// `use function` / `use const` set a non-default kind today: they name a
-// namespace MEMBER, so they must never be mapped to a class file (#1186).
+/* VB.NET member call (x.M(...) / Me.F.M(...)) whose receiver's DECLARED type
+ * is known from the source: a Dim/As declaration, an As New or New-typed
+ * initializer, a parameter, a class field or property, a
+ * DirectCast/CType/TryCast receiver, or an unbound upper-case root
+ * (String.Format, where the root IS the type). The simple type name is
+ * recorded (List(Of T) -> List); the dotted form is not kept. Four markers
+ * extend the plain type name: an EMPTY string marks a self-rooted chain
+ * (Me.F.M(...)) whose member F the class does not declare; "<chain>T.M"
+ * marks a receiver reached through one member hop of a typed root
+ * (`o.Items.Add` with `Dim o As OrderColl`, `Application.Log.Add` with a
+ * project class Application) — the resolver reads member M's declared type
+ * from the graph; "<type>T" marks a bare upper-case root nothing in the
+ * file binds (`Regex.Matches`) — a static call when T names a type, so no
+ * <Extension()> candidate may answer, and when T is no project type but a
+ * module global declared in another file, the global's declared type
+ * answers instead; "<external>" marks a chain of two or more unread hops
+ * (System.IO.File.Exists). All four refuse the weak name-only pick.
+ *
+ * Kept out of CBMCall so the record keeps main's packing (review #3402): a
+ * sparse side array on the file result, one entry per call that carries the
+ * evidence, in increasing call-index order. Read by the resolve paths in
+ * pass_calls.c / pass_parallel.c through cbm_vb_call_receiver_type(). */
+typedef struct {
+    uint32_t call_index;       // index into the file result's calls
+    const char *receiver_type; // the declared type or a marker above; never NULL
+} CBMVbCallReceiver;
+
+typedef struct {
+    CBMVbCallReceiver *items;
+    int count;
+    int cap;
+} CBMVbCallReceiverArray;
+
+// Syntax-specific import kinds. PHP's `use function` / `use const` name
+// namespace members and must never be mapped to a class file (#1186).
 typedef enum {
     CBM_IMPORT_KIND_DEFAULT = 0, // module / class / namespace (language default)
     CBM_IMPORT_KIND_FUNCTION,    // PHP `use function A\b`
     CBM_IMPORT_KIND_CONST,       // PHP `use const A\B`
     CBM_IMPORT_KIND_TEMPLATE,    // CFML tag with a template attribute
+    /* JS `const { m, n: c } = require('./x')` (flat, relative; #3406): one row per
+     * name, CBMImport.member is the exported m or n; the module row is kept. */
+    CBM_IMPORT_KIND_REQUIRE_MEMBER,
+    CBM_IMPORT_KIND_HTML_URL, // HTML src/href attribute, not an inline JS import
 } CBMImportKind;
+
+/* #3446: the name of the Function an anonymous `module.exports = function…` or
+ * `= (…) => …` at the top of a JS/TS file defines. A call through a whole-module
+ * `require` of that file binds it under any local name. It holds no `.`: a QN
+ * segment never does, and whatever splits a QN at its dots (parent and owner
+ * derivation, the UI tree) would otherwise see a `<module` container. */
+#define CBM_CJS_EXPORTS_NAME "<module_exports>"
 
 typedef struct {
     /* JS/TS: the statement binds no local name (side-effect `import './x'`,
@@ -558,12 +724,16 @@ typedef struct {
     uint32_t start_byte;
     const char *local_name;  // local alias or name
     const char *module_path; // resolved module path / QN
-    const char *member;      // ES named import: the exported name the local binds (`get` in
-                             // `import { get as navigate } from "axios"`); NULL otherwise
+    const char *member;      // JS named import or flat require member: the exported name the
+                             // local binds (`get` in `import { get as navigate } from "axios"`,
+                             // `n` in `const { n: c } = require("./x")`); NULL otherwise
     bool is_default;         // ES default import (`import X from "Y"`), JS/TS only (#1916)
     bool type_checking_only; // Python: inside a module-level `if TYPE_CHECKING:` block --
                              // binds the name for annotations, never at runtime (#1277)
+    bool function_scope;     // Python: inside a def body -- binds the name in that
+                             // function's scope only, never in the module's (#2285)
     CBMImportKind kind;      // syntax-specific import kind, when needed for resolution
+                             // (CBM_IMPORT_KIND_REQUIRE_MEMBER: bound at the call, not by name)
     /* The shared cross-file layer's view of the row (site_bind.h), in this
      * order so the three take 16 bytes (the struct grows from 40 to 56). */
     /* OPEN: the names it does not bring (Scala `{A => _, _}`), hidden_count
@@ -583,13 +753,15 @@ enum {
     CBM_VIS_NAMED = 2, /* local_name is module_path */
 };
 
-/* True when an import binds its local name at runtime. A Python import under
- * `if TYPE_CHECKING:` exists for annotations only: a call through that name
- * cannot happen, so no CALLS import map may bind it (an import_map edge
+/* True when an import binds its local name in the module scope at runtime. A
+ * Python import under `if TYPE_CHECKING:` exists for annotations only: a call
+ * through that name cannot happen. A Python import inside a def binds a local
+ * of that function only: a call elsewhere in the file never goes through it.
+ * Either way no file-wide CALLS import map may bind it (an import_map edge
  * through it would be fabricated by construction). THE one rule every CALLS
- * import-map builder applies. */
+ * import-map builder applies; the Python LSP binds both where they stand. */
 static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
-    return imp && !imp->type_checking_only;
+    return imp && !imp->type_checking_only && !imp->function_scope;
 }
 
 /* Content-only ordered Python namespace facts; no resolved target identities.
@@ -683,23 +855,71 @@ typedef enum {
     CBM_USAGE_CALL_REFERENCE,
 } CBMUsageKind;
 
+/* VB.NET member-access evidence of a usage or read/write record (review
+ * #3402): the receiver's source text (`x` in `x.Count`, `RMHomeConst` in
+ * `RMHomeConst.ADD`) and its declared type when the file states it (the same
+ * evidence the call side array carries: cbm_vb_access_receiver_type).
+ * Recorded because a member name alone must never bind a Field by short name
+ * — only a receiver that names the candidate's owner may — and a typed
+ * receiver lets the resolve passes bind the Field the receiver's type owns
+ * (`npu.ChildDevices` with `Dim npu As X`). */
+typedef struct {
+    const char *receiver;      // receiver source text; NULL when not a member half
+    const char *receiver_type; // receiver's declared type or a marker ("<chain>T.M",
+                               // "<external>", "<type>T", "<untyped>"); NULL when unknown
+} CBMVbMemberRef;
+
+/* Sparse per-file side arrays hold the member evidence, one entry per
+ * usage/read-write record that carries it, in increasing record-index order
+ * (the same shape as CBMVbCallReceiver for calls): CBMUsage and CBMReadWrite
+ * keep main's packing, and languages other than VB.NET pay nothing. Read by
+ * the resolve passes through cbm_vb_usage_member() / cbm_vb_rw_member(). */
+typedef struct {
+    uint32_t usage_index; // index into the file result's usages
+    CBMVbMemberRef ref;
+} CBMVbUsageMember;
+
+typedef struct {
+    CBMVbUsageMember *items;
+    int count;
+    int cap;
+} CBMVbUsageMemberArray;
+
+typedef struct {
+    uint32_t rw_index; // index into the file result's rw
+    CBMVbMemberRef ref;
+} CBMVbRwMember;
+
+typedef struct {
+    CBMVbRwMember *items;
+    int count;
+    int cap;
+} CBMVbRwMemberArray;
+
 typedef struct {
     const char *ref_name;          // referenced identifier
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
-    /* Fixed-width fields grouped so the record packs to 40 bytes (was 48; the
-     * Go corpus holds 4.68M of these). Field meanings unchanged. */
-    uint32_t lexical_scope_id;       // extraction-local scope instance; never graph identity
-    uint32_t site_start_byte;        // exact reference-token span; end > start when present
-    uint32_t site_end_byte;          // exclusive byte offset in the source file
-    CBMUsageKind kind;               // ordinary USAGE or explicit callable reference
-    CBMSourceOrigin source_origin;   // raw source or C-family preprocessed buffer
-    bool may_be_call_reference;      // syntactic candidate; exact LSP proof may upgrade its edge
-    bool semantic_reference_blocked; // lexical evidence blocks only unproven textual fallback
-    bool semantic_reference_local_shadow; // blocker belongs to a non-module lexical scope
-    bool is_member_access;                // token is the member half of a selector/attribute
-                                          // (Go x.f — field_identifier). The extractor strips
-                                          // the receiver, so this is the only surviving record
-                                          // of selector shape (#1962). Default false.
+    /* Fixed-width fields grouped so the record packs tight (the Go corpus
+     * holds 4.68M of these; VB member evidence lives in the file result's
+     * vb_usage_members side array). Field meanings unchanged. */
+    uint32_t lexical_scope_id; // extraction-local scope instance; never graph identity
+    uint32_t site_start_byte;  // exact reference-token span; end > start when present
+    uint32_t site_end_byte;    // exclusive byte offset in the source file
+    /* The bit-fields are all declared unsigned so they share one allocation
+     * unit: a type change (enum, bool) starts a new unit under the Windows
+     * ABI and grows the record past its 32-byte pin (test_extraction.c
+     * asserts the packing). kind holds CBMUsageKind, source_origin holds
+     * CBMSourceOrigin. */
+    unsigned kind : 8;          // CBMUsageKind: ordinary USAGE or explicit callable reference
+    unsigned source_origin : 8; // CBMSourceOrigin: raw source or C-family preprocessed buffer
+    unsigned may_be_call_reference : 1; // syntactic candidate; exact LSP proof may upgrade its edge
+    unsigned
+        semantic_reference_blocked : 1; // lexical evidence blocks only unproven textual fallback
+    unsigned semantic_reference_local_shadow : 1; // blocker belongs to a non-module lexical scope
+    unsigned is_member_access : 1; // token is the member half of a selector/attribute
+                                   // (Go x.f — field_identifier). The extractor strips
+                                   // the receiver, so this is the only surviving record
+                                   // of selector shape (#1962). Default false.
 } CBMUsage;
 
 typedef struct {
@@ -714,6 +934,10 @@ typedef struct {
     bool is_member_access;         // var_name is the field half of a selector/member LHS
                                    // (`t.err = x` → "err"); the receiver is stripped here,
                                    // so this is the only record of selector shape (#1962)
+    bool local_shadow;             // VB6 only: a local or parameter of the enclosing
+                                   // procedure binds var_name here (`Dim FontName`), so
+                                   // the write names no module member. Default false.
+    uint32_t site_start_byte;      // the written name's start byte; 0 when not recorded
 } CBMReadWrite;
 
 typedef struct {
@@ -1163,6 +1387,9 @@ typedef struct CBMFileResult {
     uint64_t markdown_name_checks;      // heading-name lookup/group checks, excluding sorting
     CBMDefArray defs;
     CBMCallArray calls;
+    CBMVbCallReceiverArray vb_call_receivers; // VB.NET only; keyed by calls index
+    CBMVbUsageMemberArray vb_usage_members;   // VB.NET only; keyed by usages index
+    CBMVbRwMemberArray vb_rw_members;         // VB.NET only; keyed by rw index
     CBMImportArray imports;
     CBMPyNamespaceFacts py_namespace;
     CBMUsageArray usages;
@@ -1454,6 +1681,11 @@ typedef struct {
     /* Go: what each block's statements bind (extract_calls.c), NULL until a route call asks;
      * allocated in `scratch`. */
     void *go_block_bindings;
+    /* VB.NET: the per-method/per-class declared-type tables every member
+     * call's receiver lookup shares (extract_calls.c), NULL until the first
+     * VB member call asks; allocated in `arena` (the receiver_type strings
+     * outlive `scratch`). */
+    void *vb_scope_types;
     /* Scala: the companion-object answers (helpers.c cbm_scala_is_companion_object),
      * NULL until the first object asks; allocated in `scratch` (or `arena`) and
      * tied to the `source` it was built for, so a copy of this context with
@@ -1472,6 +1704,7 @@ typedef struct {
      * (extract_defs.c php_names_at); NULL until a class uses a trait;
      * allocated in `scratch`. */
     void *php_names;
+    const char *cpp_namespace_names;
 } CBMExtractCtx;
 
 /* Internal configured-definition seams. No declarations pointer enters a result. */
@@ -1495,6 +1728,39 @@ const char *cbm_test_definition_qn(CBMExtractCtx *ctx, TSNode function);
 bool cbm_test_definition_owners_match(const CBMFileResult *owners, const char *source,
                                       int source_len, bool cpp_mode, const char *module_qn);
 const char *cbm_test_definition_owner_qn(const CBMFileResult *owners, TSNode function);
+
+/* VB.NET: the receiver's declared type of a member access (extract_calls.c),
+ * shared by the call path (the file result's vb_call_receivers side array)
+ * and the member-access reference path (CBMVbMemberRef.receiver_type).
+ * `access` is the member_access_expression whose object is the receiver to
+ * type; `member_read` is true for a member READ (the reference path) and
+ * false for a call. NULL when the file states nothing; a receiver the file
+ * declares without a type (`Dim p`, an untyped field) answers "<untyped>"
+ * for a read — the local shadows any module global of the name, so the
+ * resolver must not type it through the module-globals index — and NULL for
+ * a call, which keeps the same-as-main name match (review #3402).
+ * CBMVbCallReceiver.receiver_type documents the other markers ("",
+ * "<chain>T.M", "<external>"). The returned string lives in ctx->arena. */
+char *cbm_vb_access_receiver_type(CBMExtractCtx *ctx, TSNode access, bool member_read);
+
+/* The most Kotlin parameters the extractor stores for one declaration (the
+ * signature lists' cap). A list of this length may have been cut: its shape
+ * (minimum count, vararg) is unknown to every reader. */
+#define CBM_KOTLIN_PARAM_CAP 31
+
+/* Kotlin value parameters of `params` (function_value_parameters, or a primary
+ * constructor's class_parameters): up to `cap` of them, each parameter's node
+ * into `nodes` (when non-NULL) and its mark into `marks` ('p' plain, 'd' with a
+ * default value, 'v' vararg; CBMDefinition.signature_param_marks). The
+ * modifiers and the default value's expression that tree-sitter-kotlin puts
+ * beside a parameter are no parameters. Returns the number of parameters. */
+int cbm_kotlin_value_params(TSNode params, const char *source, TSNode *nodes, char *marks, int cap);
+
+/* Whether a Kotlin declaration (a function_declaration) carries the
+ * `override` modifier: a member_modifier of that text in its modifiers. The
+ * extractor (CBMDefinition.is_override) and the Kotlin engine's own run read
+ * it through this one function. */
+bool cbm_kotlin_decl_is_override(TSNode decl, const char *source);
 
 /* GoogleTest test-case macros (TEST, TEST_F, TEST_P, TYPED_TEST, TYPED_TEST_P)
  * parse as function definitions named by the bare macro. With the gtest preset
@@ -1777,11 +2043,34 @@ void cbm_extract_test_scope_reentry_fail_after(int successful_pushes);
 /* Work of building Go structs' embedded-type texts (field-list entries
  * visited plus spelling bytes): the growth test counts it at three sizes. */
 uint64_t cbm_extract_test_go_embedded_work(void);
+/* Mark every definition with one of these short names, or whose qualified name
+ * ends in an entry that has a '.' (at a '.' boundary), CBM_PROP_TYPED_ONLY as
+ * extraction ends, in any language (NULL-terminated list, borrowed until reset
+ * with NULL). */
+void cbm_extract_test_mark_typed_only(const char *const *names);
 #endif
 
 // Growable array push functions (arena-allocated, no individual free needed).
 void cbm_defs_push(CBMDefArray *arr, CBMArena *a, CBMDefinition def);
 void cbm_calls_push(CBMCallArray *arr, CBMArena *a, CBMCall call);
+/* VB.NET call side array (CBMVbCallReceiver): record the receiver-type
+ * evidence for the call about to occupy `call_index`, and read it back.
+ * Entries are pushed in increasing call-index order, so the read is a binary
+ * search. NULL when the call carries none. */
+void cbm_vb_call_receiver_push(CBMVbCallReceiverArray *arr, CBMArena *a, uint32_t call_index,
+                               const char *receiver_type);
+const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_index);
+/* VB.NET member-evidence side arrays (CBMVbUsageMember / CBMVbRwMember):
+ * record the receiver pair for the usage/rw record about to occupy the given
+ * index, and read it back. Entries are pushed in increasing record-index
+ * order, so the reads are binary searches. A push with both fields NULL
+ * records nothing; the reads return NULL when the record carries none. */
+void cbm_vb_usage_member_push(CBMVbUsageMemberArray *arr, CBMArena *a, uint32_t usage_index,
+                              const char *receiver, const char *receiver_type);
+const CBMVbUsageMember *cbm_vb_usage_member(const CBMFileResult *result, int usage_index);
+void cbm_vb_rw_member_push(CBMVbRwMemberArray *arr, CBMArena *a, uint32_t rw_index,
+                           const char *receiver, const char *receiver_type);
+const CBMVbRwMember *cbm_vb_rw_member(const CBMFileResult *result, int rw_index);
 void cbm_imports_push(CBMImportArray *arr, CBMArena *a, CBMImport imp);
 void cbm_scope_events_push(CBMScopeEventArray *arr, CBMArena *a, CBMScopeEvent ev);
 /* True unless every import of `imports` that binds `local_name` is
@@ -1934,5 +2223,28 @@ bool cbm_label_is_registry_symbol(const char *label);
  * A trailing .__init__ is omitted when a nonempty prefix precedes it; raw
  * Module/file identity is unchanged. NULL returns zero. */
 size_t cbm_fqn_symbol_scope_len(const char *module_qn);
+
+/* A file stem that the QNs of the file's definitions leave out while its
+ * module QN keeps it: `index` (index.ts, index.svelte, index.php, ...) and
+ * `__init__`. One rule for both sides: the QN builders (cbm_fqn_compute,
+ * cbm_pipeline_fqn_compute) drop such a last path segment before a name, and
+ * the registry's same-module step looks a file's own definitions up without
+ * it (cbm_fqn_module_symbol_scope_len). Defined in helpers.c. */
+bool cbm_fqn_stem_left_out(const char *stem, size_t len);
+
+/* The stem the QN builders read from `rel_path`: its basename without the
+ * last extension, as they strip it. Returns its length; `*stem` points into
+ * `rel_path`. Defined in helpers.c. */
+size_t cbm_fqn_path_stem(const char *rel_path, const char **stem);
+
+/* Length of the QN prefix the definitions of the file whose module QN is
+ * `module_qn` carry: the module QN without a last segment cbm_fqn_stem_left_out
+ * names, when a nonempty prefix precedes it; `__init__` only for Python, the
+ * one language whose package it marks. A language whose module is its
+ * directory (Java, Go) keeps the whole module QN, whatever the directory is
+ * called. A dotted stem ending in one (`foo.index.ts`) cannot be told from
+ * `foo/index.ts` here: the registry therefore tries the whole module QN first.
+ * NULL returns zero. */
+size_t cbm_fqn_module_symbol_scope_len(const char *module_qn, CBMLanguage lang);
 
 #endif // CBM_H

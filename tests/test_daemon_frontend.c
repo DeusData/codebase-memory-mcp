@@ -803,7 +803,7 @@ static int frontend_eof_child_run(const char *parent, bool overflow) {
 static bool frontend_eof_run_isolated(const char *tag, bool overflow) {
     char parent[FRONTEND_TEST_PATH_CAP];
     int written =
-        snprintf(parent, sizeof(parent), "%s/cbm-frontend-eof-%s-XXXXXX", cbm_tmpdir(), tag);
+        snprintf(parent, sizeof(parent), "%s/cbm-frontend-eof-%s-XXXXXX", cbm_shared_tmpdir(), tag);
     if (written <= 0 || written >= (int)sizeof(parent) || !cbm_mkdtemp(parent)) {
         return false;
     }
@@ -938,7 +938,7 @@ static int frontend_recovery_child_run(const char *parent, frontend_recovery_mod
 
 static bool frontend_recovery_run_isolated(frontend_recovery_mode_t recovery_mode) {
     char parent[FRONTEND_TEST_PATH_CAP];
-    int written = snprintf(parent, sizeof(parent), "%s/cbm-frontend-recovery-XXXXXX", cbm_tmpdir());
+    int written = snprintf(parent, sizeof(parent), "%s/cbm-frontend-recovery-XXXXXX", cbm_shared_tmpdir());
     if (written <= 0 || written >= (int)sizeof(parent) || !cbm_mkdtemp(parent)) {
         return false;
     }
@@ -1441,7 +1441,7 @@ static bool frontend_backpressure_run_isolated(bool maintenance) {
     int path_written = snprintf(parent, sizeof(parent),
                                 maintenance ? "%s/cbm-frontend-maintenance-backpressure-XXXXXX"
                                             : "%s/cbm-frontend-backpressure-XXXXXX",
-                                cbm_tmpdir());
+                                cbm_shared_tmpdir());
     int ready_pipe[2] = {-1, -1};
     int cancel_pipe[2] = {-1, -1};
     int control_pipe[2] = {-1, -1};

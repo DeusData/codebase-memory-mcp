@@ -421,6 +421,7 @@ cbm_store_t *cbm_store_open_path_query(const char *db_path);
  * section (after the first read, the process-wide lock still held) until the
  * hook is cleared with NULL. Test builds only. */
 void cbm_store_query_first_access_hook_for_testing(void (*hook)(void *ctx), void *ctx);
+bool cbm_store_probe_allows_immutable_for_testing(int rc, bool allow_damaged);
 #endif
 
 /* Validate and seal an existing DB for atomic replacement without creating or
@@ -639,6 +640,17 @@ int cbm_store_find_nodes_by_name(cbm_store_t *s, const char *project, const char
 /* Find nodes by name across all projects. Returns allocated array, caller frees. */
 int cbm_store_find_nodes_by_name_any(cbm_store_t *s, const char *name, cbm_node_t **out,
                                      int *count);
+
+/* Unmarked nodes first. A lookup that resolves ONE node from a bare name, or
+ * from a QN suffix or base spelled by the caller, prefers a node without the
+ * typed-only mark (cbm.h CBM_PROP_TYPED_ONLY; a marked node is one only typed
+ * rules reach, such as a signature): when an unmarked node is among its rows,
+ * the marked rows are dropped. A marked node is returned only when nothing else has the name,
+ * and its qualified name always reaches it. Listings show both and do not ask
+ * this; a marked row carries its mark. Frees the dropped rows' fields, keeps
+ * the order of the rest and returns their count (cbm_store_free_nodes takes
+ * it). */
+int cbm_store_nodes_prefer_unmarked(cbm_node_t *nodes, int count);
 
 /* Find nodes by label. */
 int cbm_store_find_nodes_by_label(cbm_store_t *s, const char *project, const char *label,

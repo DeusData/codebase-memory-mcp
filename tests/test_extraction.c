@@ -200,6 +200,16 @@ static CBMFileResult *extract_with_macros(const char *src, CBMLanguage lang, con
     return r;
 }
 
+static CBMFileResult *extract_lines(const char *const *lines, CBMLanguage lang, const char *path) {
+    static char src[4096];
+    size_t used = 0;
+    src[0] = '\0';
+    for (const char *const *line = lines; *line && used < sizeof(src); line++) {
+        used += (size_t)snprintf(src + used, sizeof(src) - used, "%s\n", *line);
+    }
+    return extract(src, lang, "t", path);
+}
+
 /* ═══════════════════════════════════════════════════════════════════
  * Group A: OOP Languages
  * ═══════════════════════════════════════════════════════════════════ */
@@ -345,6 +355,24 @@ TEST(extract_cpp_inc_linkage_and_callback) {
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(has_def_any(r, "extern"));
     ASSERT_FALSE(has_def(r, "Function", "if"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_namespace_alias_call_is_named_by_its_target) {
+    CBMFileResult *r = extract("namespace outer { namespace inner { int deep(int x); } }\n"
+                               "namespace al = outer::inner;\n"
+                               "namespace chained = al;\n"
+                               "int aliased() { return al::deep(1); }\n"
+                               "int through_chain() { return chained::deep(2); }\n"
+                               "int scoped() { namespace local = outer; return local::inner::deep(3); }\n"
+                               "int after_scope() { return local::inner::deep(4); }\n"
+                               "int other() { return elsewhere::deep(5); }\n",
+                               CBM_LANG_CPP, "proj", "src/alias.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(count_calls_named(r, "outer::inner::deep"), 3);
+    ASSERT_EQ(count_calls_named(r, "local::inner::deep"), 1);
+    ASSERT_EQ(count_calls_named(r, "elsewhere::deep"), 1);
     cbm_free_result(r);
     PASS();
 }
@@ -1085,6 +1113,316 @@ TEST(java_qualified_type_list_bases) {
     ASSERT_TRUE(java_bases_are("interface I8 extends a.b.Box<String>, I1 { }", "I8", gen));
     ASSERT_TRUE(java_bases_are("class C extends d1.Top1 implements i1.I1, java.io.Closeable { }", "C",
                                cls));
+    PASS();
+}
+
+/* Kotlin declared return types and type parameters. The shapes compiled with
+ * kotlinc 2.2.20 (javap: plain()/nullable()/qualified()/block() rt.Foo,
+ * generic() java.util.List<rt.Foo>, fnType() Function1<Integer, rt.Foo>,
+ * ext(rt.Foo) rt.Bar, id(T) T, Box<T>.get() T, make() rt.Foo); inferred() and
+ * inferredMethod() compile to the inferred rt.Foo / rt.Bar, which the
+ * extractor does not infer: no declared type, nothing recorded. */
+static const char KT_RETURN_SHAPES[] =
+    "package rt\n\nclass Foo\nclass Bar\n\n"
+    "fun plain(): Foo = Foo()\n"
+    "fun nullable(): Foo? = null\n"
+    "fun generic(): List<Foo> = listOf(Foo())\n"
+    "fun qualified(): rt.Foo = Foo()\n"
+    "fun fnType(): (Int) -> Foo = { Foo() }\n"
+    "fun Foo.ext(): Bar = Bar()\n"
+    "fun inferred() = Foo()\n"
+    "fun block(): Foo {\n    return Foo()\n}\n"
+    "fun <T> id(x: T): T = x\n\n"
+    "class Box<out T : Any>(private val v: T) {\n"
+    "    fun get(): T = v\n"
+    "    fun make(): Foo = Foo()\n"
+    "    fun inferredMethod() = Bar()\n"
+    "}\n\n"
+    "class Cfg(val n: Int) {\n"
+    "    constructor(s: String) : this(s.length)\n"
+    "    fun copy(): Cfg = Cfg(n)\n"
+    "}\n";
+
+/* The definition named `name` with label `label`, or NULL. */
+static const CBMDefinition *kt_def_labelled(const CBMFileResult *r, const char *name,
+                                            const char *label) {
+    for (int i = 0; r && i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && d->label && strcmp(d->name, name) == 0 && strcmp(d->label, label) == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+static const CBMDefinition *kt_def_named(const CBMFileResult *r, const char *name) {
+    for (int i = 0; r && i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, name) == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+/* The def's return_type is `raw` (NULL: none) and its return_types is the one
+ * entry `first` (NULL: none). */
+static int kt_return_is(const CBMFileResult *r, const char *name, const char *raw,
+                        const char *first) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    if (!d) {
+        printf("\n  %s: no definition\n", name);
+        return 0;
+    }
+    bool raw_ok = raw ? d->return_type && strcmp(d->return_type, raw) == 0 : d->return_type == NULL;
+    bool first_ok = first ? d->return_types && d->return_types[0] &&
+                                strcmp(d->return_types[0], first) == 0 && !d->return_types[1]
+                          : d->return_types == NULL || d->return_types[0] == NULL;
+    if (raw_ok && first_ok) {
+        return 1;
+    }
+    printf("\n  %s: return_type %s, return_types[0] %s (want %s, %s)\n", name,
+           d->return_type ? d->return_type : "(none)",
+           d->return_types && d->return_types[0] ? d->return_types[0] : "(none)",
+           raw ? raw : "(none)", first ? first : "(none)");
+    return 0;
+}
+
+static int kt_type_params_are(const CBMFileResult *r, const char *name, const char *want) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    const CBMDefTypeFacts *f = d ? (const CBMDefTypeFacts *)d->type_facts : NULL;
+    const char *got = f ? f->type_params : NULL;
+    if (got && want && strcmp(got, want) == 0) {
+        return 1;
+    }
+    printf("\n  %s: type_params %s (want %s)\n", name, got ? got : "(none)", want ? want : "(none)");
+    return 0;
+}
+
+TEST(kotlin_declared_return_types) {
+    CBMFileResult *r = extract(KT_RETURN_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Shapes.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ok = kt_return_is(r, "plain", "Foo", "Foo");
+    ok &= kt_return_is(r, "nullable", "Foo?", "Foo");
+    ok &= kt_return_is(r, "generic", "List<Foo>", "List");
+    ok &= kt_return_is(r, "qualified", "rt.Foo", "rt.Foo");
+    ok &= kt_return_is(r, "fnType", "(Int) -> Foo", NULL);
+    ok &= kt_return_is(r, "ext", "Bar", "Bar");
+    ok &= kt_return_is(r, "inferred", NULL, NULL);
+    ok &= kt_return_is(r, "block", "Foo", "Foo");
+    ok &= kt_return_is(r, "id", "T", "T");
+    ok &= kt_return_is(r, "get", "T", "T");
+    ok &= kt_return_is(r, "make", "Foo", "Foo");
+    ok &= kt_return_is(r, "inferredMethod", NULL, NULL);
+    ok &= kt_return_is(r, "copy", "Cfg", "Cfg");
+    /* A secondary constructor's `: this(...)` is its delegation, no type. */
+    const CBMDefinition *ctor = kt_def_labelled(r, "Cfg", "Method");
+    if (!ctor || ctor->return_type || (ctor->return_types && ctor->return_types[0])) {
+        printf("\n  Cfg's secondary constructor: %s, return_type %s\n", ctor ? "found" : "missing",
+               ctor && ctor->return_type ? ctor->return_type : "(none)");
+        ok = 0;
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* kotlinc 2.2.20 (javap): `params(rt.Foo, rt.Foo, kotlin.jvm.functions.Function1<? super
+ * java.lang.Integer, rt.Foo>, int, java.util.List<rt.Foo>)`. A nullable
+ * parameter's slot is the user type inside it (as for a declared return
+ * type); a function type has no user type: unknown. */
+static const char KT_PARAM_SHAPES[] =
+    "package rt\n\n"
+    "class Foo\n\n"
+    "fun params(a: Foo, b: Foo?, c: (Int) -> Foo, d: Int, e: List<Foo>?): Int = d\n";
+
+TEST(kotlin_parameter_types) {
+    CBMFileResult *r = extract(KT_PARAM_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Params.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *d = kt_def_named(r, "params");
+    static const char *const want[] = {"Foo", "Foo", "?", "Int", "List<Foo>"};
+    int ok = d && d->signature_param_count == 5 && d->signature_param_types;
+    for (int i = 0; ok && i < 5; i++) {
+        ok = d->signature_param_types[i] && strcmp(d->signature_param_types[i], want[i]) == 0;
+    }
+    if (!ok) {
+        printf("\n  params:");
+        for (int i = 0; d && d->signature_param_types && i < d->signature_param_count; i++) {
+            printf(" %s", d->signature_param_types[i] ? d->signature_param_types[i] : "(null)");
+        }
+        printf("\n");
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* A parameter's modifiers (`vararg`, an annotation) and its default value,
+ * which tree-sitter-kotlin puts beside the parameter, are no parameters: one
+ * stored entry per parameter, and the marks name the defaulted ('d') and the
+ * vararg ('v') positions (NULL when every one is plain). A method and a
+ * top-level function, which the extractor reads on two paths. */
+static const char KT_PARAM_MARKS[] =
+    "package rt\n\n"
+    "class Marks {\n"
+    "    fun plain(x: Int, s: String) {}\n"
+    "    fun defaulted(x: Int, y: Int = 0) {}\n"
+    "    fun spread(vararg xs: Int) {}\n"
+    "    fun annotated(@Suppress(\"x\") x: Int, y: Int) {}\n"
+    "}\n\n"
+    "fun topDefault(a: String, b: Boolean = false) {}\n";
+
+static int kt_expect_params(const CBMFileResult *r, const char *name, int count,
+                            const char *const *types, const char *marks) {
+    const CBMDefinition *d = kt_def_named(r, name);
+    int ok = d && d->signature_param_count == count && d->signature_param_types;
+    for (int i = 0; ok && i < count; i++) {
+        ok = d->signature_param_types[i] && strcmp(d->signature_param_types[i], types[i]) == 0;
+    }
+    ok = ok && (marks ? d->signature_param_marks &&
+                            strcmp(d->signature_param_marks, marks) == 0
+                      : d->signature_param_marks == NULL);
+    if (!ok) {
+        printf("\n  %s: %d entries:", name, d ? d->signature_param_count : -1);
+        for (int i = 0; d && d->signature_param_types && i < d->signature_param_count; i++) {
+            printf(" %s", d->signature_param_types[i] ? d->signature_param_types[i] : "(null)");
+        }
+        printf(" marks %s\n", d && d->signature_param_marks ? d->signature_param_marks : "(none)");
+    }
+    return ok;
+}
+
+TEST(kotlin_parameter_marks) {
+    CBMFileResult *r = extract(KT_PARAM_MARKS, CBM_LANG_KOTLIN, "t", "rt/Marks.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const int_string[] = {"Int", "String"};
+    static const char *const int_int[] = {"Int", "Int"};
+    static const char *const one_int[] = {"Int"};
+    static const char *const string_boolean[] = {"String", "Boolean"};
+    int ok = kt_expect_params(r, "plain", 2, int_string, NULL);
+    ok &= kt_expect_params(r, "defaulted", 2, int_int, "pd");
+    ok &= kt_expect_params(r, "spread", 1, one_int, "v");
+    ok &= kt_expect_params(r, "annotated", 2, int_int, NULL);
+    ok &= kt_expect_params(r, "topDefault", 2, string_boolean, "pd");
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* `override` on a member function, whatever stands beside it (`final`,
+ * `suspend`, an annotation), sets CBMDefinition.is_override; the members it
+ * overrides, a member without it, a property declared `override` and a
+ * top-level function stay unflagged. */
+static const char KT_OVERRIDES[] =
+    "package rt\n\n"
+    "interface Shape {\n    fun area(): Int\n}\n\n"
+    "abstract class Base : Shape {\n"
+    "    open fun draw() {}\n"
+    "    open suspend fun load() {}\n"
+    "    open fun tag(): Int = 0\n"
+    "    open val label: String = \"b\"\n"
+    "}\n\n"
+    "class Square : Base() {\n"
+    "    override fun area(): Int = 4\n"
+    "    final override fun draw() {}\n"
+    "    override suspend fun load() {}\n"
+    "    @Suppress(\"x\") override fun tag(): Int = 1\n"
+    "    override val label: String = \"s\"\n"
+    "    fun plain() {}\n"
+    "}\n\n"
+    "fun topLevel() {}\n";
+
+/* The definition whose qualified name ends in `.tail` (`Square.area`). */
+static const CBMDefinition *kt_def_tail(const CBMFileResult *r, const char *tail) {
+    size_t tl = strlen(tail);
+    for (int i = 0; r && i < r->defs.count; i++) {
+        const char *qn = r->defs.items[i].qualified_name;
+        size_t ql = qn ? strlen(qn) : 0;
+        if (ql > tl && qn[ql - tl - 1] == '.' && strcmp(qn + ql - tl, tail) == 0) {
+            return &r->defs.items[i];
+        }
+    }
+    return NULL;
+}
+
+static int kt_expect_override(const CBMFileResult *r, const char *tail, bool want) {
+    const CBMDefinition *d = kt_def_tail(r, tail);
+    if (d && d->is_override == want) {
+        return 1;
+    }
+    printf("\n  %s: %s\n", tail, d ? (d->is_override ? "override" : "not override") : "no def");
+    return 0;
+}
+
+TEST(kotlin_override_modifier) {
+    CBMFileResult *r = extract(KT_OVERRIDES, CBM_LANG_KOTLIN, "t", "rt/Overrides.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ok = kt_expect_override(r, "Square.area", true);
+    ok &= kt_expect_override(r, "Square.draw", true);
+    ok &= kt_expect_override(r, "Square.load", true);
+    ok &= kt_expect_override(r, "Square.tag", true);
+    ok &= kt_expect_override(r, "Shape.area", false);
+    ok &= kt_expect_override(r, "Base.draw", false);
+    ok &= kt_expect_override(r, "Base.load", false);
+    ok &= kt_expect_override(r, "Base.tag", false);
+    ok &= kt_expect_override(r, "Square.plain", false);
+    ok &= kt_expect_override(r, "topLevel", false);
+    /* A property: whichever definition the extractor makes of it, unflagged. */
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "label") == 0 && d->is_override) {
+            printf("\n  %s: a property flagged override\n", d->qualified_name);
+            ok = 0;
+        }
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+/* kotlinc 2.2.20 (javap): `public final class rt.Sub extends a.b.Base
+ * implements rt.Outer$Inner, rt.Iface<java.lang.String>`. A supertype keeps
+ * every segment as written, its type arguments stripped (the first segment
+ * alone was `a` / `Outer`). */
+static const char KT_SUPER_SHAPES[] =
+    "package rt\n\n"
+    "class Outer {\n    interface Inner\n}\n\n"
+    "interface Iface<T>\n\n"
+    "class Sub : a.b.Base(), Outer.Inner, Iface<String>\n";
+
+TEST(kotlin_qualified_supertypes) {
+    CBMFileResult *r = extract(KT_SUPER_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Supers.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *d = kt_def_named(r, "Sub");
+    static const char *const want[] = {"a.b.Base", "Outer.Inner", "Iface"};
+    int ok = d && d->base_classes;
+    for (int i = 0; ok && i < 3; i++) {
+        ok = d->base_classes[i] && strcmp(d->base_classes[i], want[i]) == 0;
+    }
+    ok = ok && !d->base_classes[3];
+    if (!ok) {
+        printf("\n  Sub's bases:");
+        for (int i = 0; d && d->base_classes && d->base_classes[i]; i++) {
+            printf(" %s", d->base_classes[i]);
+        }
+        printf("\n");
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
+    PASS();
+}
+
+TEST(kotlin_type_parameters) {
+    CBMFileResult *r = extract(KT_RETURN_SHAPES, CBM_LANG_KOTLIN, "t", "rt/Shapes.kt");
+    ASSERT_NOT_NULL(r);
+    int ok = kt_type_params_are(r, "id", "T");
+    ok &= kt_type_params_are(r, "Box", "T");
+    cbm_free_result(r);
+    ASSERT_TRUE(ok);
     PASS();
 }
 
@@ -3481,6 +3819,50 @@ TEST(python_type_checking_rebound_in_else_unrecorded_issue1277) {
     PASS();
 }
 
+/* #2285: an import inside a def, at any depth of its body, is recorded flagged
+ * function_scope; a module-level import is not. A def's import of a name the
+ * module binds as well stays unrecorded (the module-level one remains), and a
+ * module-level compound statement's import stays unrecorded as before. */
+TEST(python_function_local_imports_flagged_issue2285) {
+    const char *src = "from pkg.other import Other\n"
+                      "def use_local():\n"
+                      "    from pkg.store import Store\n"
+                      "    return Store().load_local(1)\n"
+                      "class Holder:\n"
+                      "    def method(self):\n"
+                      "        try:\n"
+                      "            import pkg.sub.lib as lib\n"
+                      "        except ImportError:\n"
+                      "            return None\n"
+                      "        def inner():\n"
+                      "            from pkg.deep import Deep\n"
+                      "        return lib\n"
+                      "def shadowed():\n"
+                      "    from pkg.store import Store as Other\n"
+                      "if FLAG:\n"
+                      "    from pkg.flag import Conditional\n";
+    CBMFileResult *r = extract(src, CBM_LANG_PYTHON, "t", "use.py");
+    ASSERT_NOT_NULL(r);
+    const CBMImport *other = py_find_import(r, "Other");
+    const CBMImport *store = py_find_import(r, "Store");
+    const CBMImport *lib = py_find_import(r, "lib");
+    const CBMImport *deep = py_find_import(r, "Deep");
+    ASSERT_NOT_NULL(other);
+    ASSERT_FALSE(other->function_scope);
+    ASSERT_STR_EQ(other->module_path, "pkg.other.Other"); /* the def's alias is unrecorded */
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(store->function_scope);
+    ASSERT_FALSE(cbm_import_binds_runtime_name(store));
+    ASSERT_NOT_NULL(lib);
+    ASSERT_TRUE(lib->function_scope);
+    ASSERT_NOT_NULL(deep);
+    ASSERT_TRUE(deep->function_scope);
+    ASSERT_NULL(py_find_import(r, "Conditional"));
+    ASSERT_EQ(r->imports.count, 4);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(python_function) {
     CBMFileResult *r = extract(
         "def greet(name):\n    return f\"Hello {name}\"\n\ndef main():\n    greet(\"World\")\n",
@@ -4758,6 +5140,68 @@ TEST(ocaml_function) {
     PASS();
 }
 
+/* A function inside `module M = struct ... end` is scoped by M: two modules in
+ * one file may each define `create` without the second overwriting the first,
+ * and a call inside M.create is attributed to the M.create node. */
+/* `let rec` lets a binding see itself: its definition carries
+ * CBM_PROP_OCAML_REC (the whole `let rec ... and ...` group is one definition,
+ * named by its first binding); a plain `let` carries no extra property. */
+TEST(ocaml_let_rec_marks_definition) {
+    CBMFileResult *r = extract("let rec fact n = if n = 0 then 1 else n * fact (n - 1)\n"
+                               "let twice x = x + x\n"
+                               "let rec even n = n = 0 || odd (n - 1)\n"
+                               "and odd n = n <> 0 && even (n - 1)\n",
+                               CBM_LANG_OCAML, "t", "m.ml");
+    ASSERT_NOT_NULL(r);
+    const CBMDefinition *fact = find_def_in_module(r, "fact");
+    const CBMDefinition *twice = find_def_in_module(r, "twice");
+    const CBMDefinition *even = find_def_in_module(r, "even");
+    ASSERT_NOT_NULL(fact);
+    ASSERT_NOT_NULL(twice);
+    ASSERT_NOT_NULL(even);
+    ASSERT_NOT_NULL(fact->extra_props);
+    ASSERT_STR_EQ(fact->extra_props[0], CBM_PROP_OCAML_REC);
+    ASSERT_STR_EQ(fact->extra_props[1], CBM_OCAML_REC_TRUE);
+    ASSERT_NULL(fact->extra_props[2]);
+    ASSERT_NULL(twice->extra_props);
+    ASSERT_NOT_NULL(even->extra_props);
+    ASSERT_STR_EQ(even->extra_props[0], CBM_PROP_OCAML_REC);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(ocaml_module_scope) {
+    CBMFileResult *r = extract("let helper x = x + 1\n"
+                               "module A = struct\n"
+                               "  let create x = helper x\n"
+                               "end\n"
+                               "module B = struct\n"
+                               "  let create x = helper (x * 2)\n"
+                               "  module Inner = struct\n"
+                               "    let create () = 0\n"
+                               "  end\n"
+                               "end\n",
+                               CBM_LANG_OCAML, "t", "types.ml");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_NOT_NULL(find_def_in_module(r, "helper"));
+    ASSERT_NOT_NULL(find_def_in_module(r, "A.create"));
+    const CBMDefinition *b = find_def_in_module(r, "B.create");
+    ASSERT_NOT_NULL(b);
+    ASSERT_NOT_NULL(find_def_in_module(r, "B.Inner.create"));
+    int calls_in_b = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (c->callee_name && strcmp(c->callee_name, "helper") == 0 && c->enclosing_func_qn &&
+            strcmp(c->enclosing_func_qn, b->qualified_name) == 0) {
+            calls_in_b++;
+        }
+    }
+    ASSERT_EQ(calls_in_b, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Erlang --- */
 TEST(erlang_function) {
     CBMFileResult *r = extract(
@@ -5074,6 +5518,115 @@ TEST(chialisp_dialect_sigil_is_not_a_file_import) {
     PASS();
 }
 
+/* --- Visual Basic 6 / VBA ---
+ *
+ * harumiWeb/tree-sitter-vba. Every procedure kind carries a `name` field, so
+ * the generic def extractor covers Sub/Function/Property/Declare; the
+ * VB6-specific branches pinned here are `Type` members (no body node, `As`
+ * clause unwrapped), `Dim`/`Const` declarator lists (one Variable per name,
+ * module level only), and the call_statement / call_expression callee fields
+ * (`Helper 2`, `Call Helper(3)` and `v = Helper(1)` are all calls). */
+TEST(vb6_module_defs_calls_and_fields) {
+    const char *src = "Attribute VB_Name = \"ModA\"\n"
+                      "Option Explicit\n"
+                      "\n"
+                      "Private Declare Sub Sleep Lib \"kernel32\" (ByVal ms As Long)\n"
+                      "\n"
+                      "Public Type Point\n"
+                      "    X As Long\n"
+                      "    Y As Double\n"
+                      "End Type\n"
+                      "\n"
+                      "Public Enum Color\n"
+                      "    Red = 1\n"
+                      "    Green\n"
+                      "End Enum\n"
+                      "\n"
+                      "Public gCount As Long\n"
+                      "Private Const MAX_ITEMS As Long = 10\n"
+                      "Dim a As Long, b As String\n"
+                      "\n"
+                      "Public Property Get Count() As Long\n"
+                      "    Count = gCount\n"
+                      "End Property\n"
+                      "\n"
+                      "Private Function Helper(ByVal x As Long) As Long\n"
+                      "    Helper = x + 1\n"
+                      "End Function\n"
+                      "\n"
+                      "Public Sub Run()\n"
+                      "    Dim v As Long\n"
+                      "    v = Helper(1)\n"
+                      "    Helper 2\n"
+                      "    Call Helper(3)\n"
+                      "    Sleep 10\n"
+                      "End Sub\n";
+    CBMFileResult *r = extract(src, CBM_LANG_VB6, "t", "src/ModA.bas");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Module"), 1);
+    /* Procedures: Sub, Function, Property Get and a Declare (DLL entry point). */
+    ASSERT(has_def(r, "Function", "Run"));
+    ASSERT(has_def(r, "Function", "Helper"));
+    ASSERT(has_def(r, "Function", "Count"));
+    ASSERT(has_def(r, "Function", "Sleep"));
+    /* Type -> Class with typed Fields (the `As` clause is unwrapped). */
+    ASSERT(has_def(r, "Class", "Point"));
+    ASSERT(has_def(r, "Field", "X"));
+    ASSERT(has_def(r, "Field", "Y"));
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Field") == 0 && strcmp(d->name, "Y") == 0) {
+            ASSERT_NOT_NULL(d->return_type);
+            ASSERT_STR_EQ(d->return_type, "Double");
+        }
+    }
+    /* Enum -> Enum with its members. */
+    ASSERT(has_def(r, "Enum", "Color"));
+    ASSERT(has_def(r, "Variable", "Red"));
+    ASSERT(has_def(r, "Variable", "Green"));
+    /* Module-level Public/Const/Dim (one Variable per declarator)... */
+    ASSERT(has_def(r, "Variable", "gCount"));
+    ASSERT(has_def(r, "Variable", "MAX_ITEMS"));
+    ASSERT(has_def(r, "Variable", "a"));
+    ASSERT(has_def(r, "Variable", "b"));
+    /* ...but a procedure-local Dim is not a module Variable. */
+    ASSERT(!has_def(r, "Variable", "v"));
+    /* Calls: implicit statement call, `Call` keyword, and expression call. */
+    ASSERT_EQ(count_calls_named(r, "Helper"), 3);
+    ASSERT(has_call(r, "Sleep"));
+    ASSERT(!has_call(r, "Dim"));
+    ASSERT(!has_call(r, "Call"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `Implements IFoo` is VB6's only cross-module reference syntax; a class
+ * module's header block must parse cleanly around it. */
+TEST(vb6_implements_is_an_import) {
+    const char *src = "VERSION 1.0 CLASS\n"
+                      "BEGIN\n"
+                      "  MultiUse = -1  'True\n"
+                      "END\n"
+                      "Attribute VB_Name = \"Widget\"\n"
+                      "Option Explicit\n"
+                      "\n"
+                      "Implements IShape\n"
+                      "\n"
+                      "Public Sub Go()\n"
+                      "End Sub\n";
+    CBMFileResult *r = extract(src, CBM_LANG_VB6, "t", "Widget.cls");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_import(r, "IShape"));
+    /* A .cls IS a class: its procedures are Methods of the synthesised
+     * Class (see cbm_extract_definitions), never free Functions. */
+    ASSERT(has_def(r, "Method", "Go"));
+    ASSERT(!has_def(r, "Function", "Go"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Wolfram --- */
 TEST(wolfram_function) {
     CBMFileResult *r =
@@ -5110,6 +5663,141 @@ TEST(fsharp_function) {
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT_GTE(r->defs.count, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* F# type members (`member`, `static member`, `override`) were never extracted:
+ * no find_class_body shape matched an F# type, so every member was dropped and a
+ * call inside one was credited to the module. They are Methods of their type, a
+ * call inside one is that Method's, a `let` local to a member body is a
+ * Function as before, and an object expression's member belongs to no type. */
+TEST(fsharp_type_members) {
+    CBMFileResult *r = extract("module App\n"
+                               "let helper x = x + 1\n"
+                               "type Ext() =\n"
+                               "    static member UseIt(n: int) =\n"
+                               "        let local y = y * 2\n"
+                               "        helper (local n)\n"
+                               "    member this.Describe() = \"ext\"\n"
+                               "    override this.ToString() = \"Ext\"\n"
+                               "type Rec = { A: int }\n"
+                               "    with member this.Twice = this.A * 2\n"
+                               "let make () =\n"
+                               "    { new System.Object() with\n"
+                               "        member this.ToString() = \"anon\" }\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Method", "UseIt"));
+    ASSERT_FALSE(has_def(r, "Function", "UseIt"));
+    ASSERT(has_def(r, "Method", "Describe"));
+    ASSERT(has_def(r, "Method", "Twice"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 4); /* UseIt, Describe, ToString, Twice */
+    /* The member-local helper keeps main's module-level QN (App.local), so no
+     * existing graph renames; a member-scoped QN (App.Ext.UseIt.local) is a
+     * recorded follow-up, not part of this change. */
+    ASSERT(has_def(r, "Function", "local"));
+    const CBMCall *c = find_call_by_callee(r, "helper");
+    ASSERT_NOT_NULL(c);
+    ASSERT_NOT_NULL(c->enclosing_func_qn);
+    ASSERT(strstr(c->enclosing_func_qn, "Ext.UseIt") != NULL);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The member walk's stack grows: a type with more members than its first
+ * size (and more than the old fixed 256) keeps every one of them. */
+TEST(fsharp_type_many_members) {
+    enum { MEMBERS = 400 };
+    size_t cap = (size_t)MEMBERS * 48 + 64;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t used = (size_t)snprintf(src, cap, "module Big\ntype T() =\n");
+    for (int i = 0; i < MEMBERS; i++) {
+        used += (size_t)snprintf(src + used, cap - used, "    member this.M%d() = %d\n", i, i);
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_FSHARP, "t", "Big.fs");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_defs_with_label(r, "Method"), MEMBERS);
+    ASSERT(has_def(r, "Method", "M0"));
+    ASSERT(has_def(r, "Method", "M399"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An auto-property whose initializer calls a module function (`member val Made
+ * = makeThing ()`) is named by its property: `Made`, never the call's
+ * `makeThing` and never `val`. Untyped and typed, instance and static: the
+ * grammar reads these through method_or_prop_defn and through a bare
+ * property_or_ident under the member, and both routes name it alike. */
+TEST(fsharp_auto_property_with_call_initializer_named_by_property) {
+    CBMFileResult *r = extract("module App\n"
+                               "let makeThing () = 1\n"
+                               "type Holder() =\n"
+                               "    member val Made = makeThing ()\n"
+                               "    member val Typed : int = makeThing ()\n"
+                               "    static member val Shared = makeThing ()\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Made"));
+    ASSERT(has_def(r, "Method", "Typed"));
+    ASSERT(has_def(r, "Method", "Shared"));
+    ASSERT_FALSE(has_def(r, "Method", "makeThing"));
+    ASSERT_FALSE(has_def(r, "Method", "val"));
+    ASSERT(has_def(r, "Function", "makeThing"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A `let` helper inside a member is a definition of its own, under the same QN
+ * as before members were extracted (the module's, not the type's). */
+TEST(fsharp_member_local_helper_is_extracted) {
+    CBMFileResult *r = extract("module App\n"
+                               "type Daemon() =\n"
+                               "    member _.Configuration() : string =\n"
+                               "        let jsonString (value: string) : string = value + \"!\"\n"
+                               "        jsonString \"x\"\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Configuration"));
+    ASSERT(has_def(r, "Function", "jsonString"));
+    bool qn_kept = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "jsonString") == 0 && d->qualified_name &&
+            strcmp(d->qualified_name, "t.App.jsonString") == 0) {
+            qn_kept = true;
+        }
+    }
+    ASSERT_TRUE(qn_kept);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `member val Count = 0 with get, set` is an auto-property. The grammar has no
+ * rule for it and reads `val` as the member's name; the member is named by its
+ * property, never `val` (every .fsi `val x : T` line matched those by suffix). */
+TEST(fsharp_auto_property_named_by_property) {
+    /* The `with get` line comes last: the vendored F# grammar drops every member
+     * after a `member val X = v with get` line out of its type (separate finding). */
+    CBMFileResult *r = extract("module App\n"
+                               "type Counter() =\n"
+                               "    member this.Bump() = this.Count + 1\n"
+                               "    member val Label : string = \"c\"\n"
+                               "    member val Count = 0 with get, set\n"
+                               "    static member val Shared = 1 with get\n",
+                               CBM_LANG_FSHARP, "t", "App.fs");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Method", "Bump"));
+    ASSERT(has_def(r, "Method", "Label"));
+    ASSERT(has_def(r, "Method", "Shared"));
+    ASSERT(has_def(r, "Method", "Count"));
+    ASSERT_FALSE(has_def(r, "Method", "val"));
+    ASSERT_EQ(count_defs_with_label(r, "Method"), 4);
     cbm_free_result(r);
     PASS();
 }
@@ -6172,6 +6860,767 @@ TEST(objc_implementation) {
     PASS();
 }
 
+static bool objc_has_method_qn(const CBMFileResult *r, const char *parent_qn, const char *name,
+                               const char *qn) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Method") == 0 && d->parent_class &&
+            strcmp(d->parent_class, parent_qn) == 0 && strcmp(d->name, name) == 0 &&
+            strcmp(d->qualified_name, qn) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int objc_count_methods_on(const CBMFileResult *r, const char *parent_qn) {
+    int n = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Method") == 0 && d->parent_class &&
+            strcmp(d->parent_class, parent_qn) == 0) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Build an ObjC @implementation with a single `#if` block containing `count`
+ * methods (each wrapped by tree-sitter-objc in its own child
+ * `implementation_definition`), an optional `#else` branch with `else_count`
+ * methods, and a separate decoy class sharing the last method name. */
+static bool objc_check_if_block_methods(int count, int else_count, const char *nl_even,
+                                        const char *nl_odd, const char *impl_header,
+                                        const char *decoy_header) {
+    if (count <= 0 || else_count < 0) {
+        return false;
+    }
+    size_t cap =
+        (size_t)(count + else_count + 16) * 48 + strlen(impl_header) + strlen(decoy_header);
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "@implementation %s%s#if TARGET_OS_IPHONE%s",
+                     impl_header, nl_even, nl_odd);
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < count && ok; i++) {
+        const char *nl = (i % 2 == 0) ? nl_even : nl_odd;
+        w = snprintf(buf + pos, cap - pos, "- (void)m_%d {}%s", i, nl);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (else_count > 0 && ok) {
+        w = snprintf(buf + pos, cap - pos, "#else%s", nl_even);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+        for (int i = 0; i < else_count && ok; i++) {
+            const char *nl = (i % 2 == 0) ? nl_odd : nl_even;
+            w = snprintf(buf + pos, cap - pos, "- (void)e_%d {}%s", i, nl);
+            ok = (w > 0 && pos + (size_t)w < cap);
+            if (ok) {
+                pos += (size_t)w;
+            }
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "#endif%s@end%s@implementation %s%s- (void)m_%d {}%s@end%s", nl_even, nl_odd,
+                     decoy_header, nl_even, count - 1, nl_odd, nl_even);
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_OBJC, "t", "Widget.m");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "objc parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int want = count + else_count;
+    int widget_methods = objc_count_methods_on(r, "t.Widget.Widget");
+    int decoy_methods = objc_count_methods_on(r, "t.Widget.Decoy");
+    ok = (widget_methods == want && decoy_methods == 1);
+    if (!ok) {
+        fprintf(stderr,
+                "objc #if methods: widget_methods=%d (want %d), decoy_methods=%d (want 1)\n",
+                widget_methods, want, decoy_methods);
+    }
+    for (int i = 0; i < count && ok; i++) {
+        char name[32];
+        char qn[96];
+        int nw = snprintf(name, sizeof(name), "m_%d", i);
+        int qw = snprintf(qn, sizeof(qn), "t.Widget.Widget.m_%d", i);
+        if (nw <= 0 || (size_t)nw >= sizeof(name) || qw <= 0 || (size_t)qw >= sizeof(qn) ||
+            !objc_has_method_qn(r, "t.Widget.Widget", name, qn)) {
+            fprintf(stderr, "missing method %s\n", qn);
+            ok = false;
+        }
+    }
+    for (int i = 0; i < else_count && ok; i++) {
+        char name[32];
+        char qn[96];
+        int nw = snprintf(name, sizeof(name), "e_%d", i);
+        int qw = snprintf(qn, sizeof(qn), "t.Widget.Widget.e_%d", i);
+        if (nw <= 0 || (size_t)nw >= sizeof(name) || qw <= 0 || (size_t)qw >= sizeof(qn) ||
+            !objc_has_method_qn(r, "t.Widget.Widget", name, qn)) {
+            fprintf(stderr, "missing method %s\n", qn);
+            ok = false;
+        }
+    }
+    if (ok) {
+        char name[32];
+        char qn[96];
+        int nw = snprintf(name, sizeof(name), "m_%d", count - 1);
+        int qw = snprintf(qn, sizeof(qn), "t.Widget.Decoy.m_%d", count - 1);
+        ok = (nw > 0 && (size_t)nw < sizeof(name) && qw > 0 && (size_t)qw < sizeof(qn) &&
+              objc_has_method_qn(r, "t.Widget.Decoy", name, qn));
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(objc_impl_methods_past_16_if_block) {
+    /* Exactly 16 fits the old inline worklist; 17 (one past), 12+12 (#if/#else),
+     * mixed LF/CRLF, category @implementation, and 600 methods (multiple stack
+     * doublings) must all keep every method on Widget while leaving Decoy
+     * separate. */
+    ASSERT_TRUE(objc_check_if_block_methods(16, 0, "\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(objc_check_if_block_methods(17, 0, "\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(objc_check_if_block_methods(12, 12, "\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(objc_check_if_block_methods(24, 0, "\r\n", "\n", "Widget", "Decoy"));
+    ASSERT_TRUE(
+        objc_check_if_block_methods(18, 0, "\n", "\n", "Widget (Extras)", "Decoy (Extras)"));
+    ASSERT_TRUE(objc_check_if_block_methods(600, 0, "\n", "\n", "Widget", "Decoy"));
+    /* Negative control: empty #if block produces zero methods and no error. */
+    CBMFileResult *empty = extract("@implementation EmptyIf\n#if TARGET_OS_IPHONE\n#endif\n@end\n",
+                                   CBM_LANG_OBJC, "t", "EmptyIf.m");
+    ASSERT_NOT_NULL(empty);
+    ASSERT_FALSE(empty->has_error);
+    ASSERT_EQ(objc_count_methods_on(empty, "t.EmptyIf.EmptyIf"), 0);
+    cbm_free_result(empty);
+    /* #if / #elif / #else spanning past 16 methods total. */
+    CBMFileResult *elif_r = extract(
+        "@implementation ElifWidget\n"
+        "#if A\n"
+        "- (void)a0 {}\n- (void)a1 {}\n- (void)a2 {}\n- (void)a3 {}\n- (void)a4 {}\n- (void)a5 {}\n"
+        "#elif B\n"
+        "- (void)b0 {}\n- (void)b1 {}\n- (void)b2 {}\n- (void)b3 {}\n- (void)b4 {}\n- (void)b5 {}\n"
+        "#else\n"
+        "- (void)c0 {}\n- (void)c1 {}\n- (void)c2 {}\n- (void)c3 {}\n- (void)c4 {}\n- (void)c5 {}\n"
+        "#endif\n@end\n"
+        "@implementation Decoy\n- (void)c5 {}\n@end\n",
+        CBM_LANG_OBJC, "t", "ElifWidget.m");
+    ASSERT_NOT_NULL(elif_r);
+    ASSERT_FALSE(elif_r->has_error);
+    ASSERT_EQ(objc_count_methods_on(elif_r, "t.ElifWidget.ElifWidget"), 18);
+    ASSERT_EQ(objc_count_methods_on(elif_r, "t.ElifWidget.Decoy"), 1);
+    ASSERT_TRUE(
+        objc_has_method_qn(elif_r, "t.ElifWidget.ElifWidget", "a0", "t.ElifWidget.ElifWidget.a0"));
+    ASSERT_TRUE(
+        objc_has_method_qn(elif_r, "t.ElifWidget.ElifWidget", "b5", "t.ElifWidget.ElifWidget.b5"));
+    ASSERT_TRUE(
+        objc_has_method_qn(elif_r, "t.ElifWidget.ElifWidget", "c5", "t.ElifWidget.ElifWidget.c5"));
+    ASSERT_TRUE(objc_has_method_qn(elif_r, "t.ElifWidget.Decoy", "c5", "t.ElifWidget.Decoy.c5"));
+    cbm_free_result(elif_r);
+    PASS();
+}
+
+static bool mi_has_def_on(const CBMFileResult *r, const char *label, const char *parent_qn,
+                          const char *name, const char *qn, uint32_t want_start_line) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        bool parent_ok = parent_qn ? (d->parent_class && strcmp(d->parent_class, parent_qn) == 0)
+                                   : (d->parent_class == NULL);
+        if (strcmp(d->label, label) == 0 && parent_ok && strcmp(d->name, name) == 0 &&
+            strcmp(d->qualified_name, qn) == 0 &&
+            (want_start_line == 0 || d->start_line == want_start_line)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static int mi_count_on(const CBMFileResult *r, const char *label, const char *parent_qn) {
+    int n = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        bool parent_ok = parent_qn ? (d->parent_class && strcmp(d->parent_class, parent_qn) == 0)
+                                   : (d->parent_class == NULL);
+        if (strcmp(d->label, label) == 0 && parent_ok) {
+            n++;
+        }
+    }
+    return n;
+}
+
+/* Build a C++ struct containing a flat `#if`/`#elif` chain of `branches`
+ * conditional arms (which tree-sitter-cpp nests right-recursively, one level
+ * per `#elif`), an optional `#else` arm (either populated or empty), a
+ * trailing member after `#endif`, a same-named decoy struct, and a free
+ * function sharing the final branch's name. */
+static bool mi_check_cpp_elif_chain(int branches, bool with_else, bool empty_else,
+                                    const char *nl_even, const char *nl_odd) {
+    if (branches <= 0) {
+        return false;
+    }
+    size_t cap = (size_t)(branches + 16) * 80;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "struct Dispatch {%s", nl_even);
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        const char *nl = (i % 2 == 0) ? nl_even : nl_odd;
+        const char *kw = (i == 0) ? "#if" : "#elif";
+        w = snprintf(buf + pos, cap - pos, "%s A_%d%s  int f_%d;%s  void m_%d() {}%s", kw, i, nl, i,
+                     nl, i, nl);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (with_else && ok) {
+        if (empty_else) {
+            w = snprintf(buf + pos, cap - pos, "#else%s", nl_even);
+        } else {
+            w = snprintf(buf + pos, cap - pos, "#else%s  int f_else;%s  void m_else() {}%s",
+                         nl_even, nl_odd, nl_even);
+        }
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "#endif%s  int f_tail;%s  void m_tail() {}%s};%s"
+                     "struct Decoy {%s  int f_else;%s  void m_else() {}%s};%s"
+                     "void m_else() {}%s",
+                     nl_odd, nl_even, nl_odd, nl_even, nl_odd, nl_even, nl_odd, nl_even, nl_even);
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_CPP, "t", "Dispatch.cpp");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "cpp elif parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int want = branches + ((with_else && !empty_else) ? 1 : 0) + 1;
+    int got_m = mi_count_on(r, "Method", "t.Dispatch.Dispatch");
+    int got_f = mi_count_on(r, "Field", "t.Dispatch.Dispatch");
+    int decoy_m = mi_count_on(r, "Method", "t.Dispatch.Decoy");
+    int decoy_f = mi_count_on(r, "Field", "t.Dispatch.Decoy");
+    int free_fn = mi_count_on(r, "Function", NULL);
+    ok = (got_m == want && got_f == want && decoy_m == 1 && decoy_f == 1 && free_fn == 1);
+    if (!ok) {
+        fprintf(stderr,
+                "cpp elif branches=%d else=%d empty=%d: methods=%d fields=%d (want %d), "
+                "decoy=(%d,%d), free_fn=%d\n",
+                branches, with_else ? 1 : 0, empty_else ? 1 : 0, got_m, got_f, want, decoy_m,
+                decoy_f, free_fn);
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        char mname[32];
+        char mqn[96];
+        char fname[32];
+        char fqn[96];
+        uint32_t fline = (uint32_t)(3 + 3 * i);
+        uint32_t mline = (uint32_t)(4 + 3 * i);
+        int mw = snprintf(mname, sizeof(mname), "m_%d", i);
+        int mqw = snprintf(mqn, sizeof(mqn), "t.Dispatch.Dispatch.m_%d", i);
+        int fw = snprintf(fname, sizeof(fname), "f_%d", i);
+        int fqw = snprintf(fqn, sizeof(fqn), "t.Dispatch.Dispatch.f_%d", i);
+        if (mw <= 0 || (size_t)mw >= sizeof(mname) || mqw <= 0 || (size_t)mqw >= sizeof(mqn) ||
+            fw <= 0 || (size_t)fw >= sizeof(fname) || fqw <= 0 || (size_t)fqw >= sizeof(fqn) ||
+            !mi_has_def_on(r, "Method", "t.Dispatch.Dispatch", mname, mqn, mline) ||
+            !mi_has_def_on(r, "Field", "t.Dispatch.Dispatch", fname, fqn, fline)) {
+            fprintf(stderr, "missing cpp elif member index %d\n", i);
+            ok = false;
+        }
+    }
+    uint32_t tail_fline = (uint32_t)(3 + 3 * branches + (with_else ? (empty_else ? 1 : 3) : 0));
+    uint32_t tail_mline = tail_fline + 1;
+    if (ok && with_else && !empty_else) {
+        uint32_t else_fline = (uint32_t)(3 + 3 * branches);
+        uint32_t else_mline = else_fline + 1;
+        ok = mi_has_def_on(r, "Method", "t.Dispatch.Dispatch", "m_else",
+                           "t.Dispatch.Dispatch.m_else", else_mline) &&
+             mi_has_def_on(r, "Field", "t.Dispatch.Dispatch", "f_else",
+                           "t.Dispatch.Dispatch.f_else", else_fline);
+    }
+    if (ok) {
+        ok =
+            mi_has_def_on(r, "Method", "t.Dispatch.Dispatch", "m_tail",
+                          "t.Dispatch.Dispatch.m_tail", tail_mline) &&
+            mi_has_def_on(r, "Field", "t.Dispatch.Dispatch", "f_tail", "t.Dispatch.Dispatch.f_tail",
+                          tail_fline) &&
+            mi_has_def_on(r, "Method", "t.Dispatch.Decoy", "m_else", "t.Dispatch.Decoy.m_else",
+                          0) &&
+            mi_has_def_on(r, "Field", "t.Dispatch.Decoy", "f_else", "t.Dispatch.Decoy.f_else", 0) &&
+            mi_has_def_on(r, "Function", NULL, "m_else", "t.Dispatch.m_else", 0);
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+static bool mi_check_c_nested_ifdef_fields(int depth) {
+    if (depth <= 0) {
+        return false;
+    }
+    size_t cap = (size_t)(depth + 16) * 40;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "struct Record {\n");
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#ifdef F_%d\n", i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos, "  int deep_val;\n#else\n  int alt_val;\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#endif\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "  int after_val;\n};\nstruct Decoy {\n  int deep_val;\n};\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_C, "t", "record.c");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "c nested ifdef parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int rec_f = mi_count_on(r, "Field", "t.record.Record");
+    int decoy_f = mi_count_on(r, "Field", "t.record.Decoy");
+    ok = (rec_f == 3 && decoy_f == 1 &&
+          mi_has_def_on(r, "Field", "t.record.Record", "deep_val", "t.record.Record.deep_val",
+                        (uint32_t)(depth + 2)) &&
+          mi_has_def_on(r, "Field", "t.record.Record", "alt_val", "t.record.Record.alt_val",
+                        (uint32_t)(depth + 4)) &&
+          mi_has_def_on(r, "Field", "t.record.Record", "after_val", "t.record.Record.after_val",
+                        (uint32_t)(2 * depth + 5)) &&
+          mi_has_def_on(r, "Field", "t.record.Decoy", "deep_val", "t.record.Decoy.deep_val", 0));
+    if (!ok) {
+        fprintf(stderr, "c nested ifdef depth=%d: rec_f=%d (want 3), decoy_f=%d (want 1)\n", depth,
+                rec_f, decoy_f);
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+static bool mi_check_objc_elif_chain(int branches) {
+    if (branches <= 0) {
+        return false;
+    }
+    size_t cap = (size_t)(branches + 16) * 56;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "@implementation DeepObjC\n");
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        const char *kw = (i == 0) ? "#if" : "#elif";
+        w = snprintf(buf + pos, cap - pos, "%s A_%d\n- (void)m_%d {}\n", kw, i, i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "#else\n- (void)m_else {}\n#endif\n- (void)m_tail {}\n@end\n"
+                     "@implementation Decoy\n- (void)m_else {}\n@end\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_OBJC, "t", "DeepObjC.m");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "objc elif parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int want = branches + 2;
+    int got = mi_count_on(r, "Method", "t.DeepObjC.DeepObjC");
+    int decoy = mi_count_on(r, "Method", "t.DeepObjC.Decoy");
+    ok = (got == want && decoy == 1);
+    if (!ok) {
+        fprintf(stderr, "objc elif branches=%d: got=%d (want %d), decoy=%d (want 1)\n", branches,
+                got, want, decoy);
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        char name[32];
+        char qn[96];
+        int nw = snprintf(name, sizeof(name), "m_%d", i);
+        int qw = snprintf(qn, sizeof(qn), "t.DeepObjC.DeepObjC.m_%d", i);
+        if (nw <= 0 || (size_t)nw >= sizeof(name) || qw <= 0 || (size_t)qw >= sizeof(qn) ||
+            !mi_has_def_on(r, "Method", "t.DeepObjC.DeepObjC", name, qn, (uint32_t)(3 + 2 * i))) {
+            ok = false;
+        }
+    }
+    if (ok) {
+        ok = mi_has_def_on(r, "Method", "t.DeepObjC.DeepObjC", "m_else",
+                           "t.DeepObjC.DeepObjC.m_else", (uint32_t)(3 + 2 * branches)) &&
+             mi_has_def_on(r, "Method", "t.DeepObjC.DeepObjC", "m_tail",
+                           "t.DeepObjC.DeepObjC.m_tail", (uint32_t)(5 + 2 * branches)) &&
+             mi_has_def_on(r, "Method", "t.DeepObjC.Decoy", "m_else", "t.DeepObjC.Decoy.m_else", 0);
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+static bool mi_check_empty_nested_ifdef(int depth, bool with_tail) {
+    size_t cap = (size_t)(depth + 16) * 32;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "struct EmptyDeep {\n");
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#ifdef E_%d\n", i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#endif\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos, "%s};\n",
+                     with_tail ? "  int tail_f;\n  void tail_m() {}\n" : "");
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_CPP, "t", "EmptyDeep.cpp");
+    free(buf);
+    if (!r || r->has_error) {
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int want = with_tail ? 1 : 0;
+    int got_m = mi_count_on(r, "Method", "t.EmptyDeep.EmptyDeep");
+    int got_f = mi_count_on(r, "Field", "t.EmptyDeep.EmptyDeep");
+    ok = (got_m == want && got_f == want);
+    if (ok && with_tail) {
+        ok = mi_has_def_on(r, "Method", "t.EmptyDeep.EmptyDeep", "tail_m",
+                           "t.EmptyDeep.EmptyDeep.tail_m", (uint32_t)(2 * depth + 3)) &&
+             mi_has_def_on(r, "Field", "t.EmptyDeep.EmptyDeep", "tail_f",
+                           "t.EmptyDeep.EmptyDeep.tail_f", (uint32_t)(2 * depth + 2));
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+static bool mi_check_csharp_deep_if(int depth) {
+    if (depth <= 0) {
+        return false;
+    }
+    size_t cap = (size_t)(depth + 16) * 80 + 512;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "public static class CsDeep {\n");
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#if F_%d\n", i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(
+            buf + pos, cap - pos,
+            "  public static int DeepField;\n"
+            "  public static int DeepMethod() { int LocalOnly() => 1; return LocalOnly(); }\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#endif\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos, "  extension(string text) {\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#if E_%d\n", i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "    public int DeepExt() { int ExtLocal() => 2; return ExtLocal(); }\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    for (int i = 0; i < depth && ok; i++) {
+        w = snprintf(buf + pos, cap - pos, "#endif\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(buf + pos, cap - pos,
+                     "  }\n}\npublic static class Decoy {\n"
+                     "  public static int DeepField;\n"
+                     "  public static int DeepMethod() => 0;\n"
+                     "  public static int DeepExt() => 0;\n}\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_CSHARP, "t", "CsDeep.cs");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "csharp deep #if parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int deep_m = mi_count_on(r, "Method", "t.CsDeep.CsDeep");
+    int deep_f = mi_count_on(r, "Field", "t.CsDeep.CsDeep");
+    int deep_v = mi_count_on(r, "Variable", "t.CsDeep.CsDeep");
+    int decoy_m = mi_count_on(r, "Method", "t.CsDeep.Decoy");
+    int decoy_f = mi_count_on(r, "Field", "t.CsDeep.Decoy");
+    int decoy_v = mi_count_on(r, "Variable", "t.CsDeep.Decoy");
+    int bare_v = mi_count_on(r, "Variable", NULL);
+    ok = (deep_m == 2 && deep_f == 1 && deep_v == 0 && decoy_m == 2 && decoy_f == 1 &&
+          decoy_v == 0 && bare_v == 0 &&
+          mi_has_def_on(r, "Field", "t.CsDeep.CsDeep", "DeepField", "t.CsDeep.CsDeep.DeepField",
+                        (uint32_t)(depth + 2)) &&
+          mi_has_def_on(r, "Method", "t.CsDeep.CsDeep", "DeepMethod", "t.CsDeep.CsDeep.DeepMethod",
+                        (uint32_t)(depth + 3)) &&
+          mi_has_def_on(r, "Method", "t.CsDeep.CsDeep", "DeepExt", "t.CsDeep.CsDeep.DeepExt",
+                        (uint32_t)(3 * depth + 5)) &&
+          mi_has_def_on(r, "Field", "t.CsDeep.Decoy", "DeepField", "t.CsDeep.Decoy.DeepField", 0) &&
+          !has_def_any(r, "extension") && !has_def_any(r, "LocalOnly") &&
+          !has_def_any(r, "ExtLocal"));
+    if (!ok) {
+        fprintf(stderr, "csharp deep #if depth=%d: deep=(%d,%d,%d) decoy=(%d,%d,%d) bare_v=%d\n",
+                depth, deep_m, deep_f, deep_v, decoy_m, decoy_f, decoy_v, bare_v);
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+static bool mi_check_csharp_elif_chain(int branches) {
+    if (branches <= 0) {
+        return false;
+    }
+    size_t cap = (size_t)(branches + 16) * 96 + 256;
+    char *buf = malloc(cap);
+    if (!buf) {
+        return false;
+    }
+    size_t pos = 0;
+    int w = snprintf(buf + pos, cap - pos, "public class CsDispatch {\n");
+    bool ok = (w > 0 && pos + (size_t)w < cap);
+    if (ok) {
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        const char *kw = (i == 0) ? "#if" : "#elif";
+        w = snprintf(buf + pos, cap - pos,
+                     "%s A_%d\n  public int F_%d;\n  public int M_%d() => %d;\n", kw, i, i, i, i);
+        ok = (w > 0 && pos + (size_t)w < cap);
+        if (ok) {
+            pos += (size_t)w;
+        }
+    }
+    if (ok) {
+        w = snprintf(
+            buf + pos, cap - pos,
+            "#else\n  public int F_else;\n  public int M_else() => -1;\n#endif\n"
+            "  public int F_tail;\n  public int M_tail() => -2;\n}\n"
+            "public class Decoy {\n  public int F_else;\n  public int M_else() => 0;\n}\n");
+        ok = (w > 0 && pos + (size_t)w < cap);
+    }
+    if (!ok) {
+        free(buf);
+        return false;
+    }
+    CBMFileResult *r = extract(buf, CBM_LANG_CSHARP, "t", "CsDispatch.cs");
+    free(buf);
+    if (!r || r->has_error) {
+        fprintf(stderr, "csharp elif parse error (r=%p)\n", (void *)r);
+        if (r) {
+            cbm_free_result(r);
+        }
+        return false;
+    }
+    int want = branches + 2;
+    int got_m = mi_count_on(r, "Method", "t.CsDispatch.CsDispatch");
+    int got_f = mi_count_on(r, "Field", "t.CsDispatch.CsDispatch");
+    int got_v = mi_count_on(r, "Variable", "t.CsDispatch.CsDispatch");
+    int decoy_m = mi_count_on(r, "Method", "t.CsDispatch.Decoy");
+    int decoy_f = mi_count_on(r, "Field", "t.CsDispatch.Decoy");
+    ok = (got_m == want && got_f == want && got_v == 0 && decoy_m == 1 && decoy_f == 1);
+    if (!ok) {
+        fprintf(stderr,
+                "csharp elif branches=%d: methods=%d fields=%d (want %d) vars=%d decoy=(%d,%d)\n",
+                branches, got_m, got_f, want, got_v, decoy_m, decoy_f);
+    }
+    for (int i = 0; i < branches && ok; i++) {
+        char mname[32];
+        char mqn[96];
+        char fname[32];
+        char fqn[96];
+        int mw = snprintf(mname, sizeof(mname), "M_%d", i);
+        int mqw = snprintf(mqn, sizeof(mqn), "t.CsDispatch.CsDispatch.M_%d", i);
+        int fw = snprintf(fname, sizeof(fname), "F_%d", i);
+        int fqw = snprintf(fqn, sizeof(fqn), "t.CsDispatch.CsDispatch.F_%d", i);
+        if (mw <= 0 || (size_t)mw >= sizeof(mname) || mqw <= 0 || (size_t)mqw >= sizeof(mqn) ||
+            fw <= 0 || (size_t)fw >= sizeof(fname) || fqw <= 0 || (size_t)fqw >= sizeof(fqn) ||
+            !mi_has_def_on(r, "Method", "t.CsDispatch.CsDispatch", mname, mqn,
+                           (uint32_t)(4 + 3 * i)) ||
+            !mi_has_def_on(r, "Field", "t.CsDispatch.CsDispatch", fname, fqn,
+                           (uint32_t)(3 + 3 * i))) {
+            ok = false;
+        }
+    }
+    if (ok) {
+        ok = mi_has_def_on(r, "Method", "t.CsDispatch.CsDispatch", "M_else",
+                           "t.CsDispatch.CsDispatch.M_else", (uint32_t)(4 + 3 * branches)) &&
+             mi_has_def_on(r, "Field", "t.CsDispatch.CsDispatch", "F_else",
+                           "t.CsDispatch.CsDispatch.F_else", (uint32_t)(3 + 3 * branches)) &&
+             mi_has_def_on(r, "Method", "t.CsDispatch.CsDispatch", "M_tail",
+                           "t.CsDispatch.CsDispatch.M_tail", (uint32_t)(7 + 3 * branches)) &&
+             mi_has_def_on(r, "Field", "t.CsDispatch.CsDispatch", "F_tail",
+                           "t.CsDispatch.CsDispatch.F_tail", (uint32_t)(6 + 3 * branches)) &&
+             mi_has_def_on(r, "Method", "t.CsDispatch.Decoy", "M_else", "t.CsDispatch.Decoy.M_else",
+                           0) &&
+             mi_has_def_on(r, "Field", "t.CsDispatch.Decoy", "F_else", "t.CsDispatch.Decoy.F_else",
+                           0);
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(member_iter_conditional_depth_past_16) {
+    /* Exact boundary: 16 arms fit the old depth-16 cap; 16+#else (depth 17),
+     * 24+#else, 64+#else, and mixed CRLF/LF must keep every method and field. */
+    ASSERT_TRUE(mi_check_cpp_elif_chain(16, false, false, "\n", "\n"));
+    ASSERT_TRUE(mi_check_cpp_elif_chain(16, true, false, "\n", "\n"));
+    ASSERT_TRUE(mi_check_cpp_elif_chain(24, true, false, "\n", "\n"));
+    ASSERT_TRUE(mi_check_cpp_elif_chain(24, true, false, "\r\n", "\n"));
+    ASSERT_TRUE(mi_check_cpp_elif_chain(64, true, false, "\n", "\n"));
+    /* Empty #else past depth 16 unwinds cleanly to trailing members. */
+    ASSERT_TRUE(mi_check_cpp_elif_chain(20, true, true, "\n", "\n"));
+    /* C struct fields nested 20 #ifdef levels deep plus an #else branch. */
+    ASSERT_TRUE(mi_check_c_nested_ifdef_fields(20));
+    /* Objective-C @implementation methods across a 20-arm #if/#elif/#else chain. */
+    ASSERT_TRUE(mi_check_objc_elif_chain(20));
+    /* C# class members, extension block members, and #if/#elif/#else chain past 16. */
+    ASSERT_TRUE(mi_check_csharp_deep_if(20));
+    ASSERT_TRUE(mi_check_csharp_elif_chain(20));
+    /* Negative controls: 20 nested empty #ifdefs produce zero ghost members
+     * and unwind cleanly back to siblings after #endif. */
+    ASSERT_TRUE(mi_check_empty_nested_ifdef(20, false));
+    ASSERT_TRUE(mi_check_empty_nested_ifdef(20, true));
+    PASS();
+}
+
 /* --- Dart top-level function --- */
 TEST(dart_top_level_function) {
     CBMFileResult *r = extract(
@@ -6779,6 +8228,87 @@ TEST(html_elements) {
     ASSERT_FALSE(r->has_error);
     ASSERT_GTE(r->defs.count, 1);
     cbm_free_result(r);
+    PASS();
+}
+
+/* --- SQL procedure (CREATE PROCEDURE, #3403) --- */
+TEST(sql_procedure_issue3403) {
+    CBMFileResult *r = extract("CREATE PROCEDURE load_summary(IN p_id INTEGER)\n"
+                               "LANGUAGE plpgsql\n"
+                               "AS $$\n"
+                               "BEGIN\n"
+                               "  INSERT INTO summary SELECT id FROM detail;\n"
+                               "END;\n"
+                               "$$;\n",
+                               CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "load_summary"));
+    cbm_free_result(r);
+
+    CBMFileResult *r2 = extract("CREATE PROCEDURE app.rebuild_cache()\n"
+                                "LANGUAGE sql\n"
+                                "AS $$ SELECT 1; $$;\n",
+                                CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r2);
+    ASSERT_FALSE(r2->has_error);
+    ASSERT(has_def(r2, "Function", "rebuild_cache"));
+    cbm_free_result(r2);
+    PASS();
+}
+
+/* CREATE OR REPLACE PROCEDURE is the same create_procedure node (#3403). */
+TEST(sql_procedure_or_replace_issue3403) {
+    CBMFileResult *r = extract("CREATE OR REPLACE PROCEDURE refresh_totals()\n"
+                               "LANGUAGE plpgsql\n"
+                               "AS $$\n"
+                               "BEGIN\n"
+                               "  DELETE FROM totals;\n"
+                               "END;\n"
+                               "$$;\n",
+                               CBM_LANG_SQL, "t", "procs.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "refresh_totals"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A call inside a procedure body is scoped to the procedure, not to the file
+ * (#3403): the call scope resolves the routine name through
+ * cbm_resolve_func_name. Both bodies are parsed as statements by the grammar:
+ * PL/pgSQL `AS $$ BEGIN ... END; $$` and T-SQL `AS BEGIN ... END`. */
+TEST(sql_procedure_call_scope_issue3403) {
+    static const struct {
+        const char *source;
+        const char *qn;
+    } cases[] = {
+        {"CREATE PROCEDURE archive_orders()\n"
+         "LANGUAGE plpgsql\n"
+         "AS $$\n"
+         "BEGIN\n"
+         "  SELECT audit_log('archive');\n"
+         "END;\n"
+         "$$;\n",
+         "t.procs.archive_orders"},
+        {"CREATE PROCEDURE purge_sessions\n"
+         "AS\n"
+         "BEGIN\n"
+         "  SELECT audit_log('purge')\n"
+         "END\n",
+         "t.procs.purge_sessions"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_SQL, "t", "procs.sql");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        const CBMCall *c = find_call_by_callee(r, "audit_log");
+        ASSERT_NOT_NULL(c);
+        ASSERT_NOT_NULL(c->enclosing_func_qn);
+        ASSERT_STR_EQ(c->enclosing_func_qn, cases[i].qn);
+        ASSERT(has_def_qn(r, cases[i].qn));
+        cbm_free_result(r);
+    }
     PASS();
 }
 
@@ -7401,6 +8931,364 @@ TEST(cpp_out_of_line_ctor_dtor_caller_attribution) {
     PASS();
 }
 
+TEST(cpp_template_out_of_line_method_is_a_method_of_its_class) {
+    CBMFileResult *r = extract("int helper(int x) { return x; }\n"
+                               "template <typename T> int Pool::Evict(T x) { return helper(1); }\n"
+                               "template <> inline void Pool::Begin(int x) { helper(2); }\n"
+                               "template <typename T> void Vec<T>::push(T x) { helper(3); }\n"
+                               "template <> void Vec<int>::clear() { helper(4); }\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Method", "Evict"));
+    ASSERT(has_def(r, "Method", "Begin"));
+    ASSERT(!has_def(r, "Function", "Evict"));
+    ASSERT(!has_def(r, "Function", "Begin"));
+    int attributed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *owner = r->calls.items[i].enclosing_func_qn;
+        if (strcmp(r->calls.items[i].callee_name, "helper") != 0 || !owner) {
+            continue;
+        }
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->label, "Method") == 0 && def->parent_class &&
+                strcmp(def->qualified_name, owner) == 0) {
+                attributed++;
+            }
+        }
+    }
+    ASSERT_EQ(attributed, 4);
+    const struct {
+        const char *name;
+        const char *parent;
+    } parents[] = {{"push", "t.m.Vec"}, {"clear", "t.m.Vec<int>"}};
+    for (size_t p = 0; p < sizeof(parents) / sizeof(parents[0]); p++) {
+        int found = 0;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->name, parents[p].name) == 0 && def->parent_class &&
+                strcmp(def->parent_class, parents[p].parent) == 0) {
+                found++;
+            }
+        }
+        ASSERT_EQ(found, 1);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_partial_specialization_out_of_line_method_belongs_to_its_specialization) {
+    CBMFileResult *r = extract("template <typename T> struct Box { void put(T x); };\n"
+                               "template <typename T> struct Box<T *> { void put(T *x); };\n"
+                               "template <typename T> void Box<T *>::put(T *x) {}\n"
+                               "template <typename T> void Box<T>::put(T x) {}\n"
+                               "template <typename T> template <typename U> "
+                               "void Box<T>::take(U u) {}\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *classes[2] = {NULL, NULL};
+    int class_count = 0;
+    for (int d = 0; d < r->defs.count; d++) {
+        if (strcmp(r->defs.items[d].label, "Class") == 0 && class_count < 2) {
+            classes[class_count++] = &r->defs.items[d];
+        }
+    }
+    ASSERT_EQ(class_count, 2);
+    const CBMDefinition *primary =
+        classes[0]->start_line < classes[1]->start_line ? classes[0] : classes[1];
+    const CBMDefinition *partial = primary == classes[0] ? classes[1] : classes[0];
+    const CBMDefinition *bodies[2] = {NULL, NULL};
+    int body_count = 0;
+    for (int d = 0; d < r->defs.count; d++) {
+        const CBMDefinition *def = &r->defs.items[d];
+        if (strcmp(def->label, "Method") == 0 && strcmp(def->name, "put") == 0 &&
+            def->start_line > partial->start_line && body_count < 2) {
+            bodies[body_count++] = def;
+        }
+    }
+    ASSERT_EQ(body_count, 2);
+    const CBMDefinition *first =
+        bodies[0]->start_line < bodies[1]->start_line ? bodies[0] : bodies[1];
+    const CBMDefinition *second = first == bodies[0] ? bodies[1] : bodies[0];
+    ASSERT_NOT_NULL(first->parent_class);
+    ASSERT_NOT_NULL(second->parent_class);
+    ASSERT_STR_EQ(first->parent_class, partial->qualified_name);
+    ASSERT_STR_EQ(second->parent_class, primary->qualified_name);
+    int take_in_primary = 0;
+    for (int d = 0; d < r->defs.count; d++) {
+        const CBMDefinition *def = &r->defs.items[d];
+        take_in_primary += strcmp(def->label, "Method") == 0 && strcmp(def->name, "take") == 0 &&
+                           def->parent_class &&
+                           strcmp(def->parent_class, primary->qualified_name) == 0;
+    }
+    ASSERT_EQ(take_in_primary, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_variadic_and_template_template_class_methods_belong_to_the_class) {
+    CBMFileResult *r = extract("template <typename... Ts> struct Tup { void f(); };\n"
+                               "template <typename... Ts> void Tup<Ts...>::f() {}\n"
+                               "template <template <class> class C> struct Hold { void g(); };\n"
+                               "template <template <class> class C> void Hold<C>::g() {}\n"
+                               "template <int N> struct Arr { void h(); };\n"
+                               "template <int N> void Arr<N>::h() {}\n"
+                               "template <typename K, typename V> struct Map { void k(); };\n"
+                               "template <typename K, typename V> void Map<K, V>::k() {}\n",
+                               CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *method;
+        const char *owner;
+    } cases[] = {{"f", "Tup"}, {"g", "Hold"}, {"h", "Arr"}, {"k", "Map"}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const char *owner_qn = NULL;
+        const char *parent = NULL;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->label, "Class") == 0 && strcmp(def->name, cases[c].owner) == 0) {
+                owner_qn = def->qualified_name;
+            }
+            if (strcmp(def->label, "Method") == 0 && strcmp(def->name, cases[c].method) == 0 &&
+                def->parent_class) {
+                parent = def->parent_class;
+            }
+        }
+        ASSERT_NOT_NULL(owner_qn);
+        ASSERT_NOT_NULL(parent);
+        ASSERT_STR_EQ(parent, owner_qn);
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_namespace_qualified_definition_stays_a_function) {
+    CBMFileResult *r = extract("int helper(int x) { return x; }\n"
+                               "namespace ns {\n"
+                               "template <class T> void f(T x);\n"
+                               "void g();\n"
+                               "}\n"
+                               "namespace a::b { void h(); }\n"
+                               "template <class T> void ns::f(T x) { helper(1); }\n"
+                               "void ns::g() { helper(2); }\n"
+                               "void a::b::h() { helper(3); }\n",
+                               CBM_LANG_CPP, "t", "m.hpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const char *names[] = {"f", "g", "h"};
+    for (size_t n = 0; n < sizeof(names) / sizeof(names[0]); n++) {
+        ASSERT(has_def(r, "Function", names[n]));
+        ASSERT(!has_def(r, "Method", names[n]));
+    }
+    int attributed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *owner = r->calls.items[i].enclosing_func_qn;
+        if (strcmp(r->calls.items[i].callee_name, "helper") != 0 || !owner) {
+            continue;
+        }
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            attributed += strcmp(def->label, "Function") == 0 && strcmp(def->name, "helper") != 0 &&
+                          strcmp(def->qualified_name, owner) == 0;
+        }
+    }
+    ASSERT_EQ(attributed, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3517: 1 when the `label` definition named `name` carries
+ * CBM_PROP_PARSE_UNCERTAIN, 0 when it does not, -1 when there is none. */
+static int cpp_def_parse_uncertain(const CBMFileResult *r, const char *label, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (!d->label || !d->name || strcmp(d->label, label) != 0 || strcmp(d->name, name) != 0) {
+            continue;
+        }
+        for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+            if (strcmp(kv[0], CBM_PROP_PARSE_UNCERTAIN) == 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return -1;
+}
+
+/* #3517: only the definitions whose lines overlap the raw parse error are
+ * uncertain; a class after it in the same file stays clean. */
+TEST(cpp_parse_uncertain_marks_only_the_definitions_at_a_parse_error) {
+    const char *src = "namespace lib {\n"
+                      "class Broken {\n"
+                      " public:\n"
+                      "  void h() { int x = ; }\n"
+                      "};\n"
+                      "class Fine {\n"
+                      " public:\n"
+                      "  void k() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "broken.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Broken"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "h"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Fine"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "k"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3517: the raw parse cannot read `class LIB_EXPORT Exported`, so the class
+ * overlaps a parse error and is uncertain, and so is everything inside it,
+ * nested types included; a plain class of the same file stays clean. */
+TEST(cpp_parse_uncertain_marks_an_export_macro_class_and_its_contents) {
+    const char *src = "#define LIB_EXPORT\n"
+                      "namespace lib {\n"
+                      "class LIB_EXPORT Exported {\n"
+                      " public:\n"
+                      "  void f() {}\n"
+                      "  struct Inner {\n"
+                      "    void x() {}\n"
+                      "  };\n"
+                      "};\n"
+                      "class Clean {\n"
+                      " public:\n"
+                      "  void g() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "exported.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Exported"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "f"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Inner"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "x"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Clean"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "g"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3517: a type nested in a class that the parse error marks is uncertain
+ * although its own lines are clean, and so is its method; the next class
+ * stays clean. */
+TEST(cpp_parse_uncertain_marks_a_type_nested_in_a_marked_class) {
+    const char *src = "namespace lib {\n"
+                      "class Broken {\n"
+                      " public:\n"
+                      "  void h() { int x = ; }\n"
+                      "  struct Deep {\n"
+                      "    void y() {}\n"
+                      "  };\n"
+                      "};\n"
+                      "class Fine {\n"
+                      " public:\n"
+                      "  void k() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "nested.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Broken"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Deep"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "y"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Fine"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "k"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function) {
+    static const char *const lines[] = {
+        "int width(const char *id) { return id != 0; }", "namespace lib {", "namespace text {",
+        "LIB_API_ std::string words(const char *id) { width(id); return id; }", "}", "}", NULL};
+    CBMFileResult *r = extract_lines(lines, CBM_LANG_CPP, "m.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Function", "words"));
+    ASSERT(!has_def(r, "Method", "words"));
+    const CBMDefinition *words = find_def_in_module(r, "lib.text.words");
+    ASSERT_NOT_NULL(words);
+    ASSERT_EQ(count_calls_from(r, "width", words->qualified_name), 1);
+    ASSERT_EQ(count_resolved_from(r, words->qualified_name, ".width"), 1);
+    cbm_free_result(r);
+    r = extract("namespace text {\n"
+                "template <typename Char> int sep(int x);\n"
+                "}\n"
+                "template <typename Char>\n"
+                "LIB_FUNC std::string text::sep(int x) { return \"\"; }\n",
+                CBM_LANG_CPP, "t", "m.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT(has_def(r, "Function", "sep"));
+    ASSERT(!has_def(r, "Method", "sep"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class) {
+    CBMFileResult *r = extract("int helper(int x) { return x; }\n"
+                               "namespace ns2 { template <class T> struct Box { void put(T x); }; }\n"
+                               "struct Outer { struct Inner { void q(); }; };\n"
+                               "template <class T> void ns2::Box<T>::put(T x) { helper(1); }\n"
+                               "void Outer::Inner::q() { helper(2); }\n"
+                               "namespace ns { struct S { void m(); }; void S::m() { helper(3); } }\n",
+                               CBM_LANG_CPP, "t", "m.hpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const struct {
+        const char *method;
+        const char *owner;
+    } cases[] = {{"put", "Box"}, {"q", "Inner"}, {"m", "S"}};
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        const char *owner_qn = NULL;
+        const char *parent = NULL;
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            if (strcmp(def->label, "Class") == 0 && strcmp(def->name, cases[c].owner) == 0) {
+                owner_qn = def->qualified_name;
+            }
+            if (strcmp(def->label, "Method") == 0 && strcmp(def->name, cases[c].method) == 0) {
+                parent = def->parent_class;
+            }
+        }
+        ASSERT_NOT_NULL(owner_qn);
+        ASSERT_NOT_NULL(parent);
+        ASSERT_STR_EQ(parent, owner_qn);
+    }
+    int attributed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *owner = r->calls.items[i].enclosing_func_qn;
+        if (strcmp(r->calls.items[i].callee_name, "helper") != 0 || !owner) {
+            continue;
+        }
+        for (int d = 0; d < r->defs.count; d++) {
+            const CBMDefinition *def = &r->defs.items[d];
+            attributed +=
+                strcmp(def->label, "Method") == 0 && strcmp(def->qualified_name, owner) == 0;
+        }
+    }
+    ASSERT_EQ(attributed, 3);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function) {
+    char src[CBM_SZ_16K];
+    size_t used = 0;
+    const int blocks = 300;
+    for (int k = 0; k < blocks; k++) {
+        used += (size_t)snprintf(src + used, sizeof(src) - used, "namespace n%d {}\n", k);
+    }
+    snprintf(src + used, sizeof(src) - used, "void n%d::g() {}\n", blocks - 1);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "m.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT(has_def(r, "Function", "g"));
+    ASSERT(!has_def(r, "Method", "g"));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Wolfram parse (simple assignment) --- */
 TEST(wolfram_parse) {
     CBMFileResult *r = extract("x = 42;\ny = x + 1;\n", CBM_LANG_WOLFRAM, "t", "simple.wl");
@@ -7765,6 +9653,37 @@ static int count_calls_in_func(CBMFileResult *r, const char *callee, const char 
         }
     }
     return n;
+}
+
+/* #2539: sarama's NewConsumerGroup takes a consumer group ID, never a topic,
+ * so its string argument must not be offered as the call's topic. */
+TEST(go_sarama_consumer_group_id_is_not_a_topic_issue2539) {
+    CBMFileResult *r = extract("package main\n\n"
+                               "import (\n"
+                               "\t\"github.com/IBM/sarama\"\n"
+                               "\tsar \"github.com/Shopify/sarama\"\n"
+                               "\t\"example.com/app/other\"\n"
+                               ")\n\n"
+                               "func run() {\n"
+                               "\tsarama.NewConsumerGroup(nil, \"ledger-group\", nil)\n"
+                               "\tsar.NewConsumerGroupFromClient(\"audit-group\", nil)\n"
+                               "\tother.NewConsumerGroup(nil, \"not-sarama\", nil)\n"
+                               "}\n",
+                               CBM_LANG_GO, "t", "main.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMCall *own = find_call_by_callee(r, "sarama.NewConsumerGroup");
+    const CBMCall *aliased = find_call_by_callee(r, "sar.NewConsumerGroupFromClient");
+    const CBMCall *other = find_call_by_callee(r, "other.NewConsumerGroup");
+    ASSERT_NOT_NULL(own);
+    ASSERT_NOT_NULL(aliased);
+    ASSERT_NOT_NULL(other);
+    ASSERT_NULL(own->first_string_arg);
+    ASSERT_NULL(aliased->first_string_arg);
+    /* A project package's function of that name keeps its argument. */
+    ASSERT_NOT_NULL(other->first_string_arg);
+    cbm_free_result(r);
+    PASS();
 }
 
 /* #3074: Dart writes member access and invocation alike as a `selector` after
@@ -8449,7 +10368,8 @@ TEST(svelte_embedded_structure_both_blocks_issue1807) {
         ASSERT_EQ(count_defs_named(r, "Function", "fromModule"), 1);
         ASSERT_EQ(count_defs_named(r, "Function", "fromInstance"), 1);
         ASSERT_EQ(count_calls_named(r, "shared"), 2);
-        ASSERT_EQ(count_calls_named(r, "fromModule"), 1);
+        /* the call in fromInstance, and the `{fromModule()}` of the markup (#3125) */
+        ASSERT_EQ(count_calls_named(r, "fromModule"), 2);
         ASSERT_EQ(r->imports.count, 1);
         ASSERT(has_import(r, "shared"));
         for (int d = 0; d < r->defs.count; d++) {
@@ -8462,6 +10382,168 @@ TEST(svelte_embedded_structure_both_blocks_issue1807) {
         }
         cbm_free_result(r);
     }
+    PASS();
+}
+
+/* #3125: a call written only in a Svelte component's markup (an event
+ * attribute, a `{...}` tag, an {#if} condition, an {#each} collection) is a
+ * call of the component, as one in its <script> is. Names a block binds are no
+ * calls, and the <style> body is not scanned. */
+TEST(svelte_markup_calls_are_extracted_issue3125) {
+    CBMFileResult *r = extract("<script lang=\"ts\">\n"
+                               "  import { exportRows, cond, items, each, onTap } from './export';\n"
+                               "</script>\n"
+                               "<button onclick={() => exportRows(rows)}>Export</button>\n"
+                               "<p>{tag(rows)}</p>\n"
+                               "{#if cond(x)}<b on:click={onTap}>a</b>{/if}\n"
+                               "{#each items(y) as it}<i class:a={each(it)}>{it}</i>{/each}\n"
+                               "<style>.a { color: red; }</style>\n",
+                               CBM_LANG_SVELTE, "t", "InMarkup.svelte");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(count_calls_named(r, "exportRows"), 1);
+    ASSERT_EQ(count_calls_named(r, "tag"), 1);
+    ASSERT_EQ(count_calls_named(r, "cond"), 1);
+    ASSERT_EQ(count_calls_named(r, "items"), 1);
+    ASSERT_EQ(count_calls_named(r, "each"), 1);
+    /* `{it}`, the handler reference and the loop variable call nothing. */
+    ASSERT_EQ(count_calls_named(r, "it"), 0);
+    ASSERT_EQ(count_calls_named(r, "onTap"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3125: names a Svelte block binds are free identifiers to a per-expression
+ * parse, and must not be recorded as a USAGE or CALL that binds to an
+ * unrelated definition of the same name. Names no block binds still are. */
+TEST(svelte_markup_block_bound_names_are_not_usages_issue3125) {
+    CBMFileResult *r = extract("<script lang=\"ts\">\n"
+                               "  import { used, outer, helper, sel, it } from './x';\n"
+                               "</script>\n"
+                               "{#each rows as it, idx (it.id)}\n"
+                               "  <p class:sel={idx === sel}>{it}{fmt(it)}{outer}</p>\n"
+                               "{/each}\n"
+                               "{#each pairs as { left, right }}<b>{left}{right.go()}</b>{/each}\n"
+                               "{#await load() then value}<i>{value}{show(value)}</i>"
+                               "{:catch err}<u>{err}</u>{/await}\n"
+                               "{#snippet row(cell)}<td>{cell}{paint(cell)}</td>{/snippet}\n"
+                               "{@const total = used}<s>{total}{echo(total)}</s>\n"
+                               "<Comp let:item let:slot={alias}>{item}{alias}{pick(item)}</Comp>\n"
+                               "<em>{it}{helper}</em>\n",
+                               CBM_LANG_SVELTE, "t", "Bound.svelte");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const bound[] = {"it",   "idx",   "left", "right", "value", "err",
+                                        "cell", "total", "item", "alias", "right.go"};
+    for (size_t i = 0; i < sizeof(bound) / sizeof(bound[0]); i++) {
+        /* `it` outside any each stays a free name: asserted below */
+        if (strcmp(bound[i], "it") != 0) {
+            ASSERT_EQ(count_usages_named(r, bound[i]), 0);
+            ASSERT_EQ(count_calls_named(r, bound[i]), 0);
+        }
+    }
+    /* Calls on bound names are dropped, calls of everything else are kept. */
+    ASSERT_EQ(count_calls_named(r, "fmt"), 1);
+    ASSERT_EQ(count_calls_named(r, "show"), 1);
+    ASSERT_EQ(count_calls_named(r, "paint"), 1);
+    ASSERT_EQ(count_calls_named(r, "echo"), 1);
+    ASSERT_EQ(count_calls_named(r, "pick"), 1);
+    /* Names the component has stay: imports no block binds, and the imported
+     * `it` after the loop (a markup name the component lacks is dropped:
+     * svelte_markup_usages_reach_only_component_names_issue3125). */
+    ASSERT_EQ(count_usages_named(r, "outer"), 1);
+    ASSERT_EQ(count_usages_named(r, "helper"), 1);
+    ASSERT_EQ(count_usages_named(r, "sel"), 1);
+    ASSERT_EQ(count_usages_named(r, "it"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3125: a component's script locals and props are visible to its own markup
+ * only. A markup usage of a name the component declares at the top level of
+ * its <script> (`export let`, `$props()` destructuring, a function) or imports
+ * stays; a name it declares only inside a function, or not at all, is no
+ * reference its markup can make, so no usage is recorded and nothing binds a
+ * same-named local of another component. Calls and the <script> itself keep
+ * every name. */
+TEST(svelte_markup_usages_reach_only_component_names_issue3125) {
+    CBMFileResult *r =
+        extract("<script lang=\"ts\">\n"
+                "  import { title } from './labels';\n"
+                "  import * as fmt from './fmt';\n"
+                "  import './theme';\n"
+                "  export let color = 'red';\n"
+                "  let { model, label: caption } = $props();\n"
+                "  function helper() { const hidden = 1; return 0; }\n"
+                "  const seen = stray;\n"
+                "</script>\n"
+                "<h1 class:on={color}>{title}{fmt.upper(caption)}</h1>\n"
+                "<p>{model}{hidden}{stray}{stray.deep}{theme}{helper()}{other(model)}</p>\n",
+                CBM_LANG_SVELTE, "t", "Own.svelte");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    /* declared or imported: kept */
+    ASSERT_GTE(count_usages_named(r, "color"), 1);
+    ASSERT_GTE(count_usages_named(r, "title"), 1);
+    ASSERT_GTE(count_usages_named(r, "caption"), 1);
+    ASSERT_GTE(count_usages_named(r, "model"), 1);
+    /* declared inside a function, or nowhere: no markup usage. `{stray.deep}`
+     * arrives as `stray` and `deep`, one identifier each. */
+    ASSERT_EQ(count_usages_named(r, "hidden"), 0);
+    ASSERT_EQ(count_usages_named(r, "deep"), 0);
+    /* `import './theme'` binds no name: `theme` is only the synthesized local
+     * name of a side-effect import */
+    ASSERT_EQ(count_usages_named(r, "theme"), 0);
+    /* the one `stray` left is the <script>'s own `const seen = stray` */
+    ASSERT_EQ(count_usages_named(r, "stray"), 1);
+    /* calls are not narrowed by the rule */
+    ASSERT_EQ(count_calls_named(r, "helper"), 1);
+    ASSERT_EQ(count_calls_named(r, "other"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3125: a component's own names are found whatever its file is called. A
+ * definition in `routes/index.svelte` is named without the `index` segment
+ * (t.src.routes.color) while its module keeps it (t.src.routes.index), so the
+ * table is keyed by the definitions' scope; a SvelteKit `+page`, a dotted stem
+ * and a folder's `index` behave like any other component. */
+TEST(svelte_markup_own_names_found_in_any_file_name_issue3125) {
+    static const char *const files[] = {"src/routes/index.svelte", "src/lib/Button/index.svelte",
+                                        "src/routes/+page.svelte", "src/lib/Foo.test.svelte",
+                                        "src/lib/Plain.svelte"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        CBMFileResult *r = extract("<script>\n  export let color = 'red';\n</script>\n"
+                                   "<p>{color}{stray}</p>\n",
+                                   CBM_LANG_SVELTE, "t", files[i]);
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_EQ(count_usages_named(r, "color"), 1);
+        ASSERT_EQ(count_usages_named(r, "stray"), 0);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+/* #3125: the markup rules are Svelte's own. Vue and Astro share the
+ * embedded-script walker with Svelte; their markup stays as it was (a Vue
+ * interpolation and an Astro expression add no call and no usage) and their
+ * script usages keep every name, declared or not. */
+TEST(markup_rules_stay_svelte_only_issue3125) {
+    CBMFileResult *v = extract("<template><p>{{ fmt(stray) }}</p></template>\n"
+                               "<script>\nconst seen = stray;\nexport default { name: 'App' };\n"
+                               "</script>\n",
+                               CBM_LANG_VUE, "t", "App.vue");
+    ASSERT_NOT_NULL(v);
+    ASSERT_EQ(count_calls_named(v, "fmt"), 0);
+    ASSERT_EQ(count_usages_named(v, "stray"), 1);
+    cbm_free_result(v);
+    CBMFileResult *a = extract("---\nconst seen = stray;\n---\n<p>{fmt(stray)}</p>\n",
+                               CBM_LANG_ASTRO, "t", "Page.astro");
+    ASSERT_NOT_NULL(a);
+    ASSERT_EQ(count_calls_named(a, "fmt"), 0);
+    ASSERT_EQ(count_usages_named(a, "stray"), 1);
+    cbm_free_result(a);
     PASS();
 }
 
@@ -9424,6 +11506,38 @@ static const CBMDefinition *find_def_by_name(CBMFileResult *r, const char *name)
     return NULL;
 }
 
+/* Grouped `var ( ... )` nests its specs under var_spec_list; they were skipped,
+ * so only single-spec vars and const groups got a Variable. */
+TEST(go_grouped_var_specs_mint_variables) {
+    CBMFileResult *r = extract("package main\n" /* 1 */
+                               "var (\n"        /* 2 */
+                               "\tA = 1\n"      /* 3 */
+                               "\tB = \"x\"\n"  /* 4 */
+                               ")\n"            /* 5 */
+                               "const (\n"      /* 6 */
+                               "\tC = 1\n"      /* 7 */
+                               "\tD = 2\n"      /* 8 */
+                               ")\n"            /* 9 */
+                               "var E = 3\n",   /* 10 */
+                               CBM_LANG_GO, "t", "vars.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const struct {
+        const char *name;
+        int line;
+    } want[] = {{"A", 3}, {"B", 4}, {"C", 7}, {"D", 8}, {"E", 10}};
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        const CBMDefinition *d = find_def_by_name(r, want[i].name);
+        ASSERT_NOT_NULL(d);
+        ASSERT_STR_EQ(d->label, "Variable");
+        ASSERT_EQ(d->start_line, want[i].line);
+        ASSERT_EQ(d->end_line, want[i].line);
+    }
+    ASSERT_EQ(count_defs_with_label(r, "Variable"), 5);
+    cbm_free_result(r);
+    PASS();
+}
+
 static int decorators_contain(const CBMDefinition *d, const char *needle) {
     if (!d || !d->decorators) {
         return 0;
@@ -9889,27 +12003,334 @@ TEST(extract_java_jaxrs_empty_path_means_class_path) {
     PASS();
 }
 
-/* Negative control: relative templates are accepted for JAX-RS @Path only.
- * A slash-less string on a non-JAX-RS mapping annotation must keep the
- * previous behaviour (the literal is not read as a route path), so the
- * relaxation cannot broaden route extraction for other frameworks. */
-TEST(extract_java_spring_relative_string_not_route_path) {
-    CBMFileResult *r = extract("import org.springframework.web.bind.annotation.GetMapping;\n"
-                               "import org.springframework.web.bind.annotation.RequestMapping;\n"
-                               "@RequestMapping(\"api\")\n"
-                               "public class OrderController {\n"
-                               "  @GetMapping(\"orders\")\n"
-                               "  public String listOrders() { return \"\"; }\n"
+/* Issue #734: Spring MVC treats @RequestMapping / @GetMapping / etc. patterns
+ * without a leading slash as relative to the root (or class prefix) and
+ * prepends '/' automatically. Class and method relative paths in positional,
+ * named (value/path), and array forms must compose to rooted Route paths. */
+TEST(extract_java_spring_relative_request_mapping_issue734) {
+    CBMFileResult *r = extract("import org.springframework.web.bind.annotation.*;\n"
+                               "@RestController\n"
+                               "@RequestMapping(\"api/check\")\n"
+                               "public class CheckController {\n"
+                               "  @GetMapping(\"/{id}\")\n"
+                               "  public String getCheck(String id) { return id; }\n"
+                               "  @PatchMapping(\"\")\n"
+                               "  public String patchCheck() { return \"\"; }\n"
+                               "}\n"
+                               "@RequestMapping(value = \"api/check\")\n"
+                               "public class ItemController {\n"
+                               "  @PostMapping(\"items\")\n"
+                               "  public String createItem() { return \"\"; }\n"
+                               "}\n"
+                               "@RequestMapping(path = {\"api/v1/users\"})\n"
+                               "public class UserController {\n"
+                               "  @GetMapping\n"
+                               "  public String listUsers() { return \"\"; }\n"
+                               "}\n"
+                               "@RequestMapping({\"api/v2/items\"})\n"
+                               "public class V2Controller {\n"
+                               "  @PutMapping(\"{id}\")\n"
+                               "  public String updateItem(String id) { return id; }\n"
+                               "}\n"
+                               "@RequestMapping(\"/api/check\")\n"
+                               "public class SlashClassController {\n"
+                               "  @DeleteMapping(\"items\")\n"
+                               "  public String deleteItem() { return \"\"; }\n"
+                               "}\n"
+                               "@RequestMapping(\"api/check/\")\n"
+                               "public class TrailingSlashController {\n"
+                               "  @GetMapping(\"items\")\n"
+                               "  public String getTrailingItem() { return \"\"; }\n"
+                               "}\n"
+                               "@RequestMapping(\"application/status\")\n"
+                               "public class AppStatusController {\n"
+                               "  @GetMapping\n"
+                               "  public String status() { return \"ok\"; }\n"
+                               "}\n"
+                               "public class RootController {\n"
+                               "  @GetMapping(\"items/{id}\")\n"
+                               "  public String getItem(String id) { return id; }\n"
                                "}\n",
-                               CBM_LANG_JAVA, "t", "OrderController.java");
+                               CBM_LANG_JAVA, "t", "SpringRelativeControllers.java");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
-    const CBMDefinition *list = find_def_by_name(r, "listOrders");
-    ASSERT_NOT_NULL(list);
-    ASSERT_NOT_NULL(list->route_path);
-    ASSERT_STR_EQ(list->route_path, "/");
-    ASSERT_STR_EQ(list->route_method, "GET");
+
+    const CBMDefinition *get_check = find_def_by_name(r, "getCheck");
+    ASSERT_NOT_NULL(get_check);
+    ASSERT_NOT_NULL(get_check->route_path);
+    ASSERT_STR_EQ(get_check->route_path, "/api/check/{id}");
+    ASSERT_STR_EQ(get_check->route_method, "GET");
+
+    const CBMDefinition *patch_check = find_def_by_name(r, "patchCheck");
+    ASSERT_NOT_NULL(patch_check);
+    ASSERT_NOT_NULL(patch_check->route_path);
+    ASSERT_STR_EQ(patch_check->route_path, "/api/check");
+    ASSERT_STR_EQ(patch_check->route_method, "PATCH");
+
+    const CBMDefinition *create_item = find_def_by_name(r, "createItem");
+    ASSERT_NOT_NULL(create_item);
+    ASSERT_NOT_NULL(create_item->route_path);
+    ASSERT_STR_EQ(create_item->route_path, "/api/check/items");
+    ASSERT_STR_EQ(create_item->route_method, "POST");
+
+    const CBMDefinition *list_users = find_def_by_name(r, "listUsers");
+    ASSERT_NOT_NULL(list_users);
+    ASSERT_NOT_NULL(list_users->route_path);
+    ASSERT_STR_EQ(list_users->route_path, "/api/v1/users");
+    ASSERT_STR_EQ(list_users->route_method, "GET");
+
+    const CBMDefinition *update_item = find_def_by_name(r, "updateItem");
+    ASSERT_NOT_NULL(update_item);
+    ASSERT_NOT_NULL(update_item->route_path);
+    ASSERT_STR_EQ(update_item->route_path, "/api/v2/items/{id}");
+    ASSERT_STR_EQ(update_item->route_method, "PUT");
+
+    const CBMDefinition *delete_item = find_def_by_name(r, "deleteItem");
+    ASSERT_NOT_NULL(delete_item);
+    ASSERT_NOT_NULL(delete_item->route_path);
+    ASSERT_STR_EQ(delete_item->route_path, "/api/check/items");
+    ASSERT_STR_EQ(delete_item->route_method, "DELETE");
+
+    const CBMDefinition *trailing_item = find_def_by_name(r, "getTrailingItem");
+    ASSERT_NOT_NULL(trailing_item);
+    ASSERT_NOT_NULL(trailing_item->route_path);
+    ASSERT_STR_EQ(trailing_item->route_path, "/api/check/items");
+    ASSERT_STR_EQ(trailing_item->route_method, "GET");
+
+    const CBMDefinition *status = find_def_by_name(r, "status");
+    ASSERT_NOT_NULL(status);
+    ASSERT_NOT_NULL(status->route_path);
+    ASSERT_STR_EQ(status->route_path, "/application/status");
+    ASSERT_STR_EQ(status->route_method, "GET");
+
+    const CBMDefinition *get_item = find_def_by_name(r, "getItem");
+    ASSERT_NOT_NULL(get_item);
+    ASSERT_NOT_NULL(get_item->route_path);
+    ASSERT_STR_EQ(get_item->route_path, "/items/{id}");
+    ASSERT_STR_EQ(get_item->route_method, "GET");
+
     cbm_free_result(r);
+    PASS();
+}
+
+/* Issue #734: Kotlin Spring controllers with positional, collection-literal,
+ * and arrayOf relative paths, plus non-path named args and interpolation guard. */
+TEST(extract_kotlin_spring_relative_request_mapping_issue734) {
+    CBMFileResult *r =
+        extract("import org.springframework.web.bind.annotation.*\n"
+                "@RequestMapping(\"api/kotlin\")\n"
+                "class StatusController {\n"
+                "  @GetMapping(\"status\")\n"
+                "  fun status(): String = \"ok\"\n"
+                "}\n"
+                "@RequestMapping(/* base */ value = /* path */ [\"api/v1\"])\n"
+                "class OrderController {\n"
+                "  @PostMapping(path = [\"orders/{id}\"])\n"
+                "  fun createOrder(id: String): String = id\n"
+                "}\n"
+                "@RequestMapping(path = arrayOf(\"api/v2\"))\n"
+                "class V2Controller {\n"
+                "  @GetMapping(produces = [\"application/json\"], path = [\"items\"])\n"
+                "  fun listItems(): String = \"\"\n"
+                "}\n"
+                "@RequestMapping(produces = [\"application/json\"])\n"
+                "class ProducesOnlyController {\n"
+                "  @GetMapping(\"health\")\n"
+                "  fun health(): String = \"ok\"\n"
+                "}\n"
+                "const val BASE = \"v3\"\n"
+                "@RequestMapping(\"$BASE/check\")\n"
+                "class InterpController {\n"
+                "  @GetMapping(\"ping\")\n"
+                "  fun ping(): String = \"pong\"\n"
+                "}\n",
+                CBM_LANG_KOTLIN, "t", "SpringRelativeControllers.kt");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    const CBMDefinition *status = find_def_by_name(r, "status");
+    ASSERT_NOT_NULL(status);
+    ASSERT_NOT_NULL(status->route_path);
+    ASSERT_STR_EQ(status->route_path, "/api/kotlin/status");
+    ASSERT_STR_EQ(status->route_method, "GET");
+
+    const CBMDefinition *create_order = find_def_by_name(r, "createOrder");
+    ASSERT_NOT_NULL(create_order);
+    ASSERT_NOT_NULL(create_order->route_path);
+    ASSERT_STR_EQ(create_order->route_path, "/api/v1/orders/{id}");
+    ASSERT_STR_EQ(create_order->route_method, "POST");
+
+    const CBMDefinition *list_items = find_def_by_name(r, "listItems");
+    ASSERT_NOT_NULL(list_items);
+    ASSERT_NOT_NULL(list_items->route_path);
+    ASSERT_STR_EQ(list_items->route_path, "/api/v2/items");
+    ASSERT_STR_EQ(list_items->route_method, "GET");
+
+    const CBMDefinition *health = find_def_by_name(r, "health");
+    ASSERT_NOT_NULL(health);
+    ASSERT_NOT_NULL(health->route_path);
+    ASSERT_STR_EQ(health->route_path, "/health");
+    ASSERT_STR_EQ(health->route_method, "GET");
+
+    const CBMDefinition *ping = find_def_by_name(r, "ping");
+    ASSERT_NOT_NULL(ping);
+    ASSERT_NOT_NULL(ping->route_path);
+    ASSERT_STR_EQ(ping->route_path, "/ping");
+    ASSERT_STR_EQ(ping->route_method, "GET");
+
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Issue #734: Scala Spring controller with named produces/path Array args. */
+TEST(extract_scala_spring_relative_request_mapping_issue734) {
+    CBMFileResult *r = extract(
+        "import org.springframework.web.bind.annotation._\n"
+        "@RequestMapping(produces = Array(\"application/json\"), path = Array(\"api/scala\"))\n"
+        "class HealthController {\n"
+        "  @GetMapping(\"health\")\n"
+        "  def health(): String = \"ok\"\n"
+        "}\n",
+        CBM_LANG_SCALA, "t", "HealthController.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    const CBMDefinition *health = find_def_by_name(r, "health");
+    ASSERT_NOT_NULL(health);
+    ASSERT_NOT_NULL(health->route_path);
+    ASSERT_STR_EQ(health->route_path, "/api/scala/health");
+    ASSERT_STR_EQ(health->route_method, "GET");
+
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Issue #734 negative controls: non-path Spring attributes (produces, consumes,
+ * name, headers, params), common MIME media types, whitespace strings,
+ * concatenations, bare verb annotations, and Python decorators must not become
+ * relative route paths. */
+TEST(extract_java_spring_non_path_attrs_not_route_issue734) {
+    CBMFileResult *r =
+        extract("import org.springframework.web.bind.annotation.*;\n"
+                "@RequestMapping(produces = \"application/json\", consumes = \"application/xml\")\n"
+                "public class MediaController {\n"
+                "  @GetMapping(\"/orders\")\n"
+                "  public String orders() { return \"\"; }\n"
+                "}\n"
+                "public class AttrController {\n"
+                "  static final String BASE = \"v1\";\n"
+                "  @GetMapping(produces = \"application/json\", value = \"orders\")\n"
+                "  public String prodAndVal() { return \"\"; }\n"
+                "  @GetMapping(name = \"listOrders\", headers = \"X-Api=1\", params = \"v=2\", "
+                "path = \"orders\")\n"
+                "  public String manyAttrs() { return \"\"; }\n"
+                "  @GetMapping(produces = \"text/plain\")\n"
+                "  public String textOnly() { return \"\"; }\n"
+                "  @GetMapping(\"application/json\")\n"
+                "  public String posJson() { return \"\"; }\n"
+                "  @PostMapping(\"multipart/form-data\")\n"
+                "  public String posMultipart() { return \"\"; }\n"
+                "  @GetMapping(\"text/plain\")\n"
+                "  public String posText() { return \"\"; }\n"
+                "  @GetMapping(\"hello world\")\n"
+                "  public String withSpace() { return \"\"; }\n"
+                "  @GetMapping(\"   \")\n"
+                "  public String blankOnly() { return \"\"; }\n"
+                "  @GetMapping(\"https://example.com/api\")\n"
+                "  public String fullUrl() { return \"\"; }\n"
+                "  @GetMapping(BASE + \"/orders\")\n"
+                "  public String concatSlashExpr() { return \"\"; }\n"
+                "  @GetMapping(value = {BASE + \"/orders\"})\n"
+                "  public String concatArraySlashExpr() { return \"\"; }\n"
+                "  @GetMapping(BASE + \"orders\")\n"
+                "  public String concatExpr() { return \"\"; }\n"
+                "  @GetMapping(headers = \"/weird\")\n"
+                "  public String slashHeaderOnly() { return \"\"; }\n"
+                "  @GET(\"orders\")\n"
+                "  public String bareVerb() { return \"\"; }\n"
+                "}\n",
+                CBM_LANG_JAVA, "t", "SpringNegativeControls.java");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    const CBMDefinition *orders = find_def_by_name(r, "orders");
+    ASSERT_NOT_NULL(orders);
+    ASSERT_STR_EQ(orders->route_path, "/orders");
+    ASSERT_STR_EQ(orders->route_method, "GET");
+
+    const CBMDefinition *prod_and_val = find_def_by_name(r, "prodAndVal");
+    ASSERT_NOT_NULL(prod_and_val);
+    ASSERT_STR_EQ(prod_and_val->route_path, "/orders");
+    ASSERT_STR_EQ(prod_and_val->route_method, "GET");
+
+    const CBMDefinition *many_attrs = find_def_by_name(r, "manyAttrs");
+    ASSERT_NOT_NULL(many_attrs);
+    ASSERT_STR_EQ(many_attrs->route_path, "/orders");
+    ASSERT_STR_EQ(many_attrs->route_method, "GET");
+
+    const CBMDefinition *text_only = find_def_by_name(r, "textOnly");
+    ASSERT_NOT_NULL(text_only);
+    ASSERT_STR_EQ(text_only->route_path, "/");
+    ASSERT_STR_EQ(text_only->route_method, "GET");
+
+    const CBMDefinition *pos_json = find_def_by_name(r, "posJson");
+    ASSERT_NOT_NULL(pos_json);
+    ASSERT_STR_EQ(pos_json->route_path, "/");
+
+    const CBMDefinition *pos_multipart = find_def_by_name(r, "posMultipart");
+    ASSERT_NOT_NULL(pos_multipart);
+    ASSERT_STR_EQ(pos_multipart->route_path, "/");
+
+    const CBMDefinition *pos_text = find_def_by_name(r, "posText");
+    ASSERT_NOT_NULL(pos_text);
+    ASSERT_STR_EQ(pos_text->route_path, "/");
+
+    const CBMDefinition *with_space = find_def_by_name(r, "withSpace");
+    ASSERT_NOT_NULL(with_space);
+    ASSERT_STR_EQ(with_space->route_path, "/");
+
+    const CBMDefinition *blank_only = find_def_by_name(r, "blankOnly");
+    ASSERT_NOT_NULL(blank_only);
+    ASSERT_STR_EQ(blank_only->route_path, "/");
+
+    const CBMDefinition *full_url = find_def_by_name(r, "fullUrl");
+    ASSERT_NOT_NULL(full_url);
+    ASSERT_STR_EQ(full_url->route_path, "/");
+
+    const CBMDefinition *concat_slash = find_def_by_name(r, "concatSlashExpr");
+    ASSERT_NOT_NULL(concat_slash);
+    ASSERT_STR_EQ(concat_slash->route_path, "/orders");
+
+    const CBMDefinition *concat_array_slash = find_def_by_name(r, "concatArraySlashExpr");
+    ASSERT_NOT_NULL(concat_array_slash);
+    ASSERT_STR_EQ(concat_array_slash->route_path, "/orders");
+
+    const CBMDefinition *concat_expr = find_def_by_name(r, "concatExpr");
+    ASSERT_NOT_NULL(concat_expr);
+    ASSERT_STR_EQ(concat_expr->route_path, "/");
+
+    const CBMDefinition *slash_header = find_def_by_name(r, "slashHeaderOnly");
+    ASSERT_NOT_NULL(slash_header);
+    ASSERT_STR_EQ(slash_header->route_path, "/");
+
+    const CBMDefinition *bare_verb = find_def_by_name(r, "bareVerb");
+    ASSERT_NOT_NULL(bare_verb);
+    ASSERT_STR_EQ(bare_verb->route_path, "/");
+
+    cbm_free_result(r);
+
+    /* Non-Spring Python decorators keep requiring a leading slash. */
+    CBMFileResult *py = extract("@app.get(\"orders\")\n"
+                                "def list_orders():\n"
+                                "    return []\n",
+                                CBM_LANG_PYTHON, "t", "routes.py");
+    ASSERT_NOT_NULL(py);
+    ASSERT_FALSE(py->has_error);
+    const CBMDefinition *py_fn = find_def_by_name(py, "list_orders");
+    ASSERT_NOT_NULL(py_fn);
+    ASSERT_NULL(py_fn->route_path);
+    cbm_free_result(py);
+
     PASS();
 }
 
@@ -12564,8 +14985,8 @@ TEST(extract_python_bare_call_flags_locally_bound_callee) {
  * An initializer that may alias a function (an identifier, a member access,
  * `x.bind(...)`, a cast or conditional) keeps the guess. Pins both
  * directions, and the whole-scope rule: `lateBound` is declared after the
- * handler that calls it. A shorthand object-pattern name is not a binding
- * occurrence of the walk, so `removeItem` stays unflagged. */
+ * handler that calls it. A shorthand member keeps the name of its producer
+ * rather than the no-definition flag. */
 TEST(extract_tsx_bare_call_flags_locally_bound_callee) {
     CBMFileResult *r = extract("import { useCallback, useState } from 'react';\n"
                                "import { imported } from './lib';\n"
@@ -12615,6 +15036,7 @@ TEST(extract_tsx_bare_call_flags_locally_bound_callee) {
                                CBM_LANG_TSX, "t", "Panel.tsx");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
+    cbm_result_compact(r);
 
     struct {
         const char *callee;
@@ -12652,6 +15074,13 @@ TEST(extract_tsx_bare_call_flags_locally_bound_callee) {
                 continue;
             }
             cases[c].seen++;
+            if (strcmp(cn, "removeItem") == 0) {
+                int producer = r->calls.items[i].js_producer_call;
+                ASSERT_TRUE(producer > 0 && producer <= r->calls.count);
+                ASSERT_STR_EQ(r->calls.items[producer - 1].callee_name, "useStore");
+            } else {
+                ASSERT_EQ(r->calls.items[i].js_producer_call, 0);
+            }
             if (r->calls.items[i].callee_is_locally_bound != cases[c].expect_bound) {
                 printf("  bare-call flag mismatch for %s(): got %d, expected %d\n", cases[c].callee,
                        r->calls.items[i].callee_is_locally_bound ? 1 : 0,
@@ -13737,12 +16166,200 @@ TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken) {
     PASS();
 }
 
+/* #3498: C++ class with a standalone macro between #if and #endif before a
+ * constructor loses the class in the raw parse, emitting earlier constructors
+ * and later methods as free Functions. The preprocessed rescue must adopt the
+ * Class and its Methods with exact QNs, supersede every misparsed raw copy
+ * (including multiple constructors), and leave a real same-named free function
+ * (`swap`) and its body calls intact -- both with and without an export macro. */
+TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498) {
+    const char *with_export =
+        "#define FMT_BEGIN_EXPORT\n"
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "namespace core {\n"
+        "constexpr auto is_constant_evaluated(bool v = false) noexcept -> bool { return v; }\n"
+        "}\n"
+        "FMT_BEGIN_EXPORT\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        " public:\n"
+        "  using value_type = Char;\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "  constexpr basic_string_view(const Char* s, size_t n) noexcept : data_(s), size_(n) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !core::is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(core::narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = core::length(s);\n"
+        "  }\n"
+        "  int compare(const basic_string_view& other) const { return compare_helper(); }\n"
+        "  void swap(basic_string_view& other) { member_swap_helper(); }\n"
+        "};\n"
+        "template <typename Char>\n"
+        "void swap(basic_string_view<Char>& a, basic_string_view<Char>& b) {\n"
+        "  free_swap_helper();\n"
+        "}\n";
+
+    const char *no_export =
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "namespace core {\n"
+        "constexpr auto is_constant_evaluated(bool v = false) noexcept -> bool { return v; }\n"
+        "}\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        " public:\n"
+        "  using value_type = Char;\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "  constexpr basic_string_view(const Char* s, size_t n) noexcept : data_(s), size_(n) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !core::is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(core::narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = core::length(s);\n"
+        "  }\n"
+        "  int compare(const basic_string_view& other) const { return compare_helper(); }\n"
+        "  void swap(basic_string_view& other) { member_swap_helper(); }\n"
+        "};\n"
+        "template <typename Char>\n"
+        "void swap(basic_string_view<Char>& a, basic_string_view<Char>& b) {\n"
+        "  free_swap_helper();\n"
+        "}\n";
+
+    const char *cases[2] = {with_export, no_export};
+    for (int c = 0; c < 2; c++) {
+        CBMFileResult *r = extract(cases[c], CBM_LANG_CPP, "t", "view.h");
+        ASSERT_NOT_NULL(r);
+        ASSERT_TRUE(has_def(r, "Class", "basic_string_view"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view"));
+        ASSERT_FALSE(has_def(r, "Function", "basic_string_view"));
+        ASSERT_TRUE(has_def(r, "Method", "basic_string_view"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.basic_string_view"));
+        ASSERT_TRUE(has_def(r, "Method", "compare"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.compare"));
+        ASSERT_FALSE(has_def(r, "Function", "compare"));
+        ASSERT_TRUE(has_def(r, "Method", "swap"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.swap"));
+        ASSERT_TRUE(has_def(r, "Function", "swap"));
+        ASSERT_TRUE(has_def_qn(r, "t.view.swap"));
+
+        bool member_swap_call_ok = false;
+        bool free_swap_call_ok = false;
+        bool free_swap_moved_into_class = false;
+        for (int i = 0; i < r->calls.count; i++) {
+            const CBMCall *call = &r->calls.items[i];
+            if (!call->callee_name || !call->enclosing_func_qn) {
+                continue;
+            }
+            if (strcmp(call->callee_name, "member_swap_helper") == 0 &&
+                strcmp(call->enclosing_func_qn, "t.view.basic_string_view.swap") == 0) {
+                member_swap_call_ok = true;
+            }
+            if (strcmp(call->callee_name, "free_swap_helper") == 0) {
+                if (strcmp(call->enclosing_func_qn, "t.view.swap") == 0) {
+                    free_swap_call_ok = true;
+                } else if (strcmp(call->enclosing_func_qn, "t.view.basic_string_view.swap") == 0) {
+                    free_swap_moved_into_class = true;
+                }
+            }
+        }
+        ASSERT_TRUE(member_swap_call_ok);
+        ASSERT_TRUE(free_swap_call_ok);
+        ASSERT_FALSE(free_swap_moved_into_class);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+/* #3498: fmt's basic_string_view also has a constructor whose FMT_ENABLE_IF(...)
+ * call spans two lines, the first ending in a `//` comment. The expansion puts
+ * the whole call on one line; a comment kept from the argument there hides the
+ * rest of the call, so the preprocessed parse lost the class's later members
+ * too: the template constructor was missing and `compare` stayed a free
+ * Function. */
+TEST(cpp_class_rescued_with_comment_in_multiline_macro_call_issue3498) {
+    const char *src =
+        "#define FMT_ALWAYS_INLINE inline\n"
+        "#define FMT_CONSTEXPR constexpr\n"
+        "#define FMT_HAS_BUILTIN(x) 0\n"
+        "#define FMT_ENABLE_IF(...) enable_if_t<(__VA_ARGS__), int> = 0\n"
+        "template <typename Char> class basic_string_view {\n"
+        " private:\n"
+        "  const Char* data_;\n"
+        "  size_t size_;\n"
+        "\n"
+        " public:\n"
+        "  constexpr basic_string_view() noexcept : data_(nullptr), size_(0) {}\n"
+        "#if FMT_GCC_VERSION\n"
+        "  FMT_ALWAYS_INLINE\n"
+        "#endif\n"
+        "  FMT_CONSTEXPR basic_string_view(const Char* s) : data_(s), size_(0) {\n"
+        "#if FMT_HAS_BUILTIN(__builtin_strlen) || FMT_GCC_VERSION\n"
+        "    if (std::is_same<Char, char>::value && !is_constant_evaluated()) {\n"
+        "      size_ = __builtin_strlen(narrow(s));\n"
+        "      return;\n"
+        "    }\n"
+        "#endif\n"
+        "    size_ = length(s);\n"
+        "  }\n"
+        "  template <\n"
+        "      typename S,\n"
+        "      FMT_ENABLE_IF(is_std_string_like<S>::value&&  //\n"
+        "                        std::is_same<typename S::value_type, Char>::value)>\n"
+        "  constexpr basic_string_view(const S& s) noexcept\n"
+        "      : data_(s.data()), size_(s.size()) {}\n"
+        "  FMT_CONSTEXPR auto compare(basic_string_view other) const -> int {\n"
+        "    return compare_helper(other);\n"
+        "  }\n"
+        "};\n";
+
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "view.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(has_def(r, "Class", "basic_string_view"));
+    ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view"));
+    ASSERT_TRUE(has_def(r, "Method", "compare"));
+    ASSERT_TRUE(has_def_qn(r, "t.view.basic_string_view.compare"));
+    ASSERT_FALSE(has_def(r, "Function", "compare"));
+    bool template_ctor = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->label && strcmp(d->label, "Method") == 0 && d->qualified_name &&
+            strcmp(d->qualified_name, "t.view.basic_string_view.basic_string_view") == 0 &&
+            d->start_line == 28 && d->end_line == 29) {
+            template_ctor = true;
+        }
+    }
+    ASSERT_TRUE(template_ctor);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* #1989: build-system export macros (UE "<MOD>_API", CMake generate_export_header
  * "<lib>_EXPORT") are empty on the real compile line but opaque to tree-sitter,
  * so `class MOD_API Foo` misparses. The preprocessed second pass predefines the
  * conventional export-macro-shaped identifiers found in the file as empty, and
  * the recovery loop adopts the corrected type defs (superseding the raw
  * misparse artifacts). */
+
 TEST(extract_cpp_export_macro_class_recovery_issue1989) {
     CBMFileResult *r = extract("#pragma once\n"
                                "UCLASS()\n"
@@ -16768,13 +19385,10 @@ TEST(objectscript_udl_trigger_member) {
 }
 
 TEST(objectscript_udl_trigger_body_quit) {
-    CBMFileResult *r = extract("Class MyApp.Patient Extends %Persistent\n"
-                               "{\n"
-                               "Trigger OnDeleteSQL [ Event = DELETE, Time = AFTER ] {\n"
-                               "    Quit\n"
-                               "}\n"
-                               "}\n",
-                               CBM_LANG_OBJECTSCRIPT_UDL, "t", "Patient.cls");
+    static const char *const lines[] = {"Class MyApp.Patient Extends %Persistent", "{",
+                                        "Trigger OnDeleteSQL [ Event = DELETE, Time = AFTER ] {",
+                                        "    Quit", "}", "}", NULL};
+    CBMFileResult *r = extract_lines(lines, CBM_LANG_OBJECTSCRIPT_UDL, "Patient.cls");
     ASSERT_NOT_NULL(r);
     ASSERT_FALSE(r->has_error);
     ASSERT(has_def(r, "Trigger", "OnDeleteSQL"));
@@ -17966,6 +20580,7 @@ TEST(extract_compact_keeps_every_field_and_shrinks_the_arena) {
         ASSERT(cmp_str_eq(a->callee_name, b->callee_name));
         ASSERT(cmp_str_eq(a->enclosing_func_qn, b->enclosing_func_qn));
         ASSERT(cmp_str_eq(a->first_string_arg, b->first_string_arg));
+        ASSERT(cmp_str_eq(a->http_method, b->http_method));
         ASSERT_EQ(a->arg_count, b->arg_count);
         ASSERT_EQ(a->start_line, b->start_line);
         ASSERT_EQ(a->site_start_byte, b->site_start_byte);
@@ -17987,6 +20602,13 @@ TEST(extract_compact_keeps_every_field_and_shrinks_the_arena) {
         ASSERT_EQ(r->usages.items[i].kind, ref->usages.items[i].kind);
         ASSERT_EQ(r->usages.items[i].site_start_byte, ref->usages.items[i].site_start_byte);
         ASSERT_EQ(r->usages.items[i].is_member_access, ref->usages.items[i].is_member_access);
+        const CBMVbUsageMember *vm_a = cbm_vb_usage_member(r, i);
+        const CBMVbUsageMember *vm_b = cbm_vb_usage_member(ref, i);
+        ASSERT_EQ(vm_a != NULL, vm_b != NULL);
+        if (vm_a && vm_b) {
+            ASSERT(cmp_str_eq(vm_a->ref.receiver, vm_b->ref.receiver));
+            ASSERT(cmp_str_eq(vm_a->ref.receiver_type, vm_b->ref.receiver_type));
+        }
     }
     ASSERT_EQ(r->imports.count, ref->imports.count);
     for (int i = 0; i < r->imports.count; i++) {
@@ -17994,6 +20616,15 @@ TEST(extract_compact_keeps_every_field_and_shrinks_the_arena) {
         ASSERT(cmp_str_eq(r->imports.items[i].module_path, ref->imports.items[i].module_path));
     }
     ASSERT_EQ(r->rw.count, ref->rw.count);
+    for (int i = 0; i < r->rw.count; i++) {
+        const CBMVbRwMember *vm_a = cbm_vb_rw_member(r, i);
+        const CBMVbRwMember *vm_b = cbm_vb_rw_member(ref, i);
+        ASSERT_EQ(vm_a != NULL, vm_b != NULL);
+        if (vm_a && vm_b) {
+            ASSERT(cmp_str_eq(vm_a->ref.receiver, vm_b->ref.receiver));
+            ASSERT(cmp_str_eq(vm_a->ref.receiver_type, vm_b->ref.receiver_type));
+        }
+    }
     ASSERT_EQ(r->type_refs.count, ref->type_refs.count);
     ASSERT(cmp_str_eq(r->module_qn, ref->module_qn));
     ASSERT(cmp_list_eq(r->exports, ref->exports));
@@ -18127,6 +20758,7 @@ TEST(extract_spill_round_trip_keeps_every_field) {
         const CBMCall *b = &ref->calls.items[i];
         ASSERT(cmp_str_eq(a->callee_name, b->callee_name));
         ASSERT(cmp_str_eq(a->enclosing_func_qn, b->enclosing_func_qn));
+        ASSERT(cmp_str_eq(a->http_method, b->http_method));
         ASSERT_EQ(a->arg_count, b->arg_count);
         for (int k = 0; k < a->arg_count; k++) {
             ASSERT(cmp_str_eq(a->args[k].expr, b->args[k].expr));
@@ -18165,6 +20797,160 @@ TEST(extract_spill_round_trip_keeps_every_field) {
     cbm_free_result(again);
     cbm_free_result(back);
     cbm_free_result(ref);
+    cbm_result_spill_close(sp);
+    cbm_rmdir(dir);
+    PASS();
+}
+
+/* The later declaration binds earlier closures, but not a closer parameter
+ * or a sibling. The factory reference must survive both moves of the array. */
+TEST(extract_js_factory_origin_survives_spill) {
+    ASSERT_LTE(CBM_MAX_CALL_ARGS, INT16_MAX);
+    if (sizeof(void *) == 8) {
+        ASSERT_LTE(sizeof(CBMCall), 88);
+        ASSERT_LTE(sizeof(CBMUsage), 32);
+    }
+    CBMFileResult *r =
+        extract("export function Outer() {\n"
+                "  const before = () => dispatch();\n"
+                "  const { dispatch, other } = useActions();\n"
+                /* Grow the call array after recording the outer producer. */
+                "  a();b();c();d();e();f();g();h();a();b();c();d();e();f();g();h();\n"
+                "  a();b();c();d();e();f();g();h();a();b();c();d();e();f();g();h();\n"
+                "  {const { dispatch } = innerActions(); dispatch();}\n"
+                "  function Param(dispatch) {dispatch();}\n"
+                "  other(); dispatch();\n"
+                "}\n"
+                "export function Sibling() {dispatch();}\n",
+                CBM_LANG_JAVASCRIPT, "t", "caller.js");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    cbm_result_compact(r);
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/cbm_factory_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    cbm_result_spill_t *sp = cbm_result_spill_open(dir, 1, 1);
+    ASSERT_NOT_NULL(sp);
+    ASSERT_TRUE(cbm_result_spill_park(sp, 0, 0, r));
+    r = cbm_result_spill_load(sp, 0);
+    ASSERT_NOT_NULL(r);
+    cbm_result_spill_close(sp);
+    cbm_rmdir(dir);
+    const char *want[] = {"useActions", "innerActions", NULL, "useActions", "useActions", NULL};
+    size_t seen = 0;
+    for (int i = 0; i < r->calls.count; ++i) {
+        const CBMCall *call = &r->calls.items[i];
+        if (strcmp(call->callee_name, "dispatch") && strcmp(call->callee_name, "other"))
+            continue;
+        ASSERT_TRUE(seen < sizeof(want) / sizeof(want[0]));
+        int index = call->js_producer_call;
+        if (want[seen]) {
+            ASSERT_TRUE(index > 0 && index <= r->calls.count);
+            ASSERT_STR_EQ(r->calls.items[index - 1].callee_name, want[seen]);
+        } else {
+            ASSERT_EQ(index, 0);
+        }
+        seen++;
+    }
+    ASSERT_EQ(seen, sizeof(want) / sizeof(want[0]));
+    cbm_free_result(r);
+
+    /* The second walk starts after an unrelated call in the first script. */
+    r = extract("<script>function one(){init();}</script>\n"
+                "<script>function two(){const {run}=load();run();}</script>\n",
+                CBM_LANG_HTML, "t", "page.html");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, 3);
+    ASSERT_STR_EQ(r->calls.items[1].callee_name, "load");
+    ASSERT_STR_EQ(r->calls.items[2].callee_name, "run");
+    ASSERT_EQ(r->calls.items[2].js_producer_call, 2);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Issue #1611: literal `method:` inside JS/TS `fetch` and `axios` options
+ * objects populates CBMCall.http_method with a canonical uppercase verb,
+ * ignores dynamic/unknown/shorthand/computed/no-url/ineligible callees, and
+ * survives cbm_result_compact + cbm_result_spill round-trips. */
+TEST(extract_js_ts_options_http_method_survives_compact_and_spill_issue1611) {
+    const char *src =
+        "export function postCall() { return fetch('/api/orders', { method: 'post' }); }\n"
+        "export function putCall() { return axios({ url: '/api/orders', method: \"PUT\" }); }\n"
+        "export function patchCall() { return fetch('/api/orders', { 'method': `patch` }); }\n"
+        "export function delCall() { return fetch('/api/orders', { method: 'DELETE' as const }); "
+        "}\n"
+        "export function optCall() { return fetch('/api/orders', { method: 'OPTIONS' } as "
+        "RequestInit); }\n"
+        "export function headCall() { return fetch('/api/orders', { method: 'head' }); }\n"
+        "export function getCall() { return fetch('/api/orders', { method: 'GET' }); }\n"
+        "export function dynCall(m: string) { return fetch('/api/orders', { method: m }); }\n"
+        "export function shortCall(method: string) { return fetch('/api/orders', { method }); }\n"
+        "export function bogusCall() { return fetch('/api/orders', { method: 'BOGUS' }); }\n"
+        "export function interpCall(v: string) { return fetch('/api/orders', { method: `${v}` }); "
+        "}\n"
+        "export function noUrlCall() { return fetch(dynamicUrl, { method: 'POST' }); }\n"
+        "export function getUriCall() { return axios.getUri({ url: '/api/orders', method: 'POST' "
+        "}); }\n"
+        "export function routeCall() { return fastify.route({ url: '/api/orders', method: 'POST' "
+        "}); }\n";
+
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "client.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    static const struct {
+        const char *func;
+        const char *callee;
+        const char *expected;
+    } cases[] = {
+        {"postCall", "fetch", "POST"},        {"putCall", "axios", "PUT"},
+        {"patchCall", "fetch", "PATCH"},      {"delCall", "fetch", "DELETE"},
+        {"optCall", "fetch", "OPTIONS"},      {"headCall", "fetch", "HEAD"},
+        {"getCall", "fetch", "GET"},          {"dynCall", "fetch", NULL},
+        {"shortCall", "fetch", NULL},         {"bogusCall", "fetch", NULL},
+        {"interpCall", "fetch", NULL},        {"noUrlCall", "fetch", NULL},
+        {"getUriCall", "axios.getUri", NULL}, {"routeCall", "fastify.route", NULL},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const CBMCall *c = find_call_in_func(r, cases[i].callee, cases[i].func);
+        ASSERT_NOT_NULL(c);
+        ASSERT(cmp_str_eq(c->http_method, cases[i].expected));
+    }
+
+    cbm_result_compact(r);
+    const CBMCall *compacted_post = find_call_in_func(r, "fetch", "postCall");
+    ASSERT_NOT_NULL(compacted_post);
+    ASSERT_NOT_NULL(compacted_post->http_method);
+    ASSERT_STR_EQ(compacted_post->http_method, "POST");
+    uintptr_t arena_lo = (uintptr_t)r->arena.blocks[0];
+    uintptr_t method_addr = (uintptr_t)compacted_post->http_method;
+    ASSERT(method_addr >= arena_lo);
+    ASSERT(method_addr - arena_lo < r->arena.used);
+
+    char dir[512];
+    snprintf(dir, sizeof(dir), "%s/cbm_spill1611_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(dir));
+    cbm_result_spill_t *sp = cbm_result_spill_open(dir, 1, 2);
+    ASSERT_NOT_NULL(sp);
+    ASSERT_TRUE(cbm_result_spill_park(sp, 0, 1, r));
+    r = NULL;
+
+    CBMFileResult *back = cbm_result_spill_load(sp, 1);
+    ASSERT_NOT_NULL(back);
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const CBMCall *c = find_call_in_func(back, cases[i].callee, cases[i].func);
+        ASSERT_NOT_NULL(c);
+        ASSERT(cmp_str_eq(c->http_method, cases[i].expected));
+        if (cases[i].expected) {
+            uintptr_t back_lo = (uintptr_t)back->arena.blocks[0];
+            uintptr_t back_addr = (uintptr_t)c->http_method;
+            ASSERT(back_addr >= back_lo);
+            ASSERT(back_addr - back_lo < back->arena.used);
+        }
+    }
+
+    cbm_free_result(back);
     cbm_result_spill_close(sp);
     cbm_rmdir(dir);
     PASS();
@@ -19603,6 +22389,43 @@ TEST(vb_qualified_base_dotted_name) {
     PASS();
 }
 
+static bool vb_def_has_prop(const CBMDefinition *def, const char *key, const char *value) {
+    for (const char **kv = def->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+        if (strcmp(kv[0], key) == 0 && strcmp(kv[1], value) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+TEST(vb_partial_class_marks_partial_prop) {
+    /* The partial modifier is recorded so the graph buffer can union
+     * base_classes across the parts of one partial type — and only those. */
+    CBMFileResult *r = extract("Partial Class Form1\n"
+                               "End Class\n"
+                               "Class Plain\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "Form1.Designer.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int partial = 0, plain = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->name, "Form1") == 0 && strcmp(def->label, "Class") == 0) {
+            partial++;
+            ASSERT_TRUE(vb_def_has_prop(def, "partial", "true"));
+        }
+        if (strcmp(def->name, "Plain") == 0 && strcmp(def->label, "Class") == 0) {
+            plain++;
+            ASSERT_FALSE(vb_def_has_prop(def, "partial", "true"));
+        }
+    }
+    ASSERT_EQ(partial, 1);
+    ASSERT_EQ(plain, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(vb_constructor_extracted_as_new) {
     CBMFileResult *r = extract("Class Customer\n"
                                "    Public Sub New(name As String)\n"
@@ -19632,6 +22455,892 @@ TEST(vb_calls_bare_member_and_new) {
     ASSERT(has_call(r, "Customer")); /* As New Customer() constructor call */
     ASSERT(has_call(r, "c.Save"));
     ASSERT(has_call(r, "Helper")); /* Me.Helper() self-call, receiver stripped */
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The VB.NET receiver-type evidence (the vb_call_receivers side array) of a
+ * member call: the declared type of the receiver variable/member when the
+ * source states it, the root itself when it names a type, an empty string
+ * for a self-rooted chain whose member the class does not declare, NULL when
+ * nothing is known. */
+static int vb_assert_receiver_type(const char *src, const char *callee, const char *want) {
+    CBMFileResult *r = extract(src, CBM_LANG_VISUALBASIC, "t", "Caller.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const char *got = NULL;
+    bool found = false;
+    for (int i = 0; i < r->calls.count; i++) {
+        if (r->calls.items[i].callee_name &&
+            strcmp(r->calls.items[i].callee_name, callee) == 0) {
+            got = cbm_vb_call_receiver_type(r, i);
+            found = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(found);
+    if (want) {
+        ASSERT_NOT_NULL(got);
+        ASSERT_STR_EQ(got, want);
+    } else {
+        ASSERT_NULL(got);
+    }
+    cbm_free_result(r);
+    return 0;
+}
+
+TEST(vb_receiver_type_from_dim_as) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim h As HelperB = New HelperB()\n"
+                                      "        h.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "h.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_from_dim_as_new) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim h As New HelperB()\n"
+                                      "        h.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "h.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_from_new_initializer) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim h = New HelperB()\n"
+                                      "        h.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "h.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_from_parameter) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(h As HelperB)\n"
+                                      "        h.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "h.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_from_class_field) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Private _helper As HelperB\n"
+                                      "    Public Sub Go()\n"
+                                      "        _helper.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "_helper.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_from_me_property) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public ReadOnly Property LogMgr As LogMgr\n"
+                                      "    Public Sub Go()\n"
+                                      "        Me.LogMgr.Debug(\"x\")\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "Me.LogMgr.Debug", "LogMgr"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_me_chain_unknown_member_is_empty) {
+    /* Me.F.M(...) where the class declares no F: the member's type is
+     * external. Empty string, not NULL — the resolve paths must refuse a
+     * name-only guess instead of binding any same-named project member. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Me.LogMgr.Debug(\"x\")\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "Me.LogMgr.Debug", ""),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_uppercase_root_is_type) {
+    /* A bare upper-case root nothing binds names a type — marked so the
+     * resolve phase knows no <Extension()> candidate may answer it, and a
+     * module global of the name may claim it instead (review #3402). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim s As String = String.Format(\"x\")\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "String.Format", "<type>String"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_for_each_loop_var) {
+    /* `For Each d As Device In ...` types the loop variable (review #3402:
+     * the grammar's field is `variable`, not `name`). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(devices As List(Of Device))\n"
+                                      "        For Each d As Device In devices\n"
+                                      "            d.Save()\n"
+                                      "        Next\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "d.Save", "Device"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_using_resource) {
+    /* `Using dlg As New FolderBrowserDialog` types the resource variable
+     * (review #3402). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Using dlg As New FolderBrowserDialog\n"
+                                      "            dlg.ShowDialog()\n"
+                                      "        End Using\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "dlg.ShowDialog", "FolderBrowserDialog"),
+              0);
+    PASS();
+}
+
+TEST(vb_module_global_field_marked) {
+    /* A Module's typed field carries the vb_module mark so the resolve
+     * passes can type a bare cross-file receiver through it; a class field
+     * does not (review #3402). */
+    CBMFileResult *r = extract("Public Module Misc\n"
+                               "    Public p As New Project\n"
+                               "End Module\n"
+                               "Public Class C\n"
+                               "    Public q As New Project\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "Misc.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int mod = 0, cls = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->name, "p") == 0 && strcmp(def->label, "Field") == 0) {
+            mod++;
+            ASSERT_TRUE(vb_def_has_prop(def, "vb_module", "true"));
+            ASSERT_STR_EQ(def->return_type, "Project");
+        }
+        if (strcmp(def->name, "q") == 0 && strcmp(def->label, "Field") == 0) {
+            cls++;
+            ASSERT_FALSE(vb_def_has_prop(def, "vb_module", "true"));
+        }
+    }
+    ASSERT_EQ(mod, 1);
+    ASSERT_EQ(cls, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_module_global_visibility) {
+    /* Only a Module member other files can see carries the vb_module mark:
+     * Public or Friend; a Private member and a bare Dim are invisible
+     * outside the Module, a property without an access modifier is Public
+     * there (review #3402). */
+    CBMFileResult *r = extract("Public Module Misc\n"
+                               "    Public a As New Project\n"
+                               "    Friend b As New Project\n"
+                               "    Private c As New Project\n"
+                               "    Dim d As New Project\n"
+                               "    Property e As String\n"
+                               "    Private Property f As String\n"
+                               "End Module\n",
+                               CBM_LANG_VISUALBASIC, "t", "Misc.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int seen = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->label, "Field") != 0 || !def->name || def->name[1] != '\0') {
+            continue;
+        }
+        bool marked = vb_def_has_prop(def, "vb_module", "true");
+        bool want = def->name[0] == 'a' || def->name[0] == 'b' || def->name[0] == 'e';
+        if (def->name[0] >= 'a' && def->name[0] <= 'f') {
+            seen++;
+            ASSERT_TRUE(marked == want);
+        }
+    }
+    ASSERT_EQ(seen, 6);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_escaped_names_strip_brackets) {
+    /* VB escapes a keyword-colliding identifier in brackets; the brackets
+     * are lexical — the declared name and every reference spell the bare
+     * word (review #3402: `Errors.FILE_NOT_FOUND` never reached the member
+     * of `[Errors]`). */
+    CBMFileResult *r = extract("Public Module M\n"
+                               "    Public Enum [Errors]\n"
+                               "        FILE_NOT_FOUND\n"
+                               "    End Enum\n"
+                               "    Public Function [Option](x As String) As String\n"
+                               "        Return x\n"
+                               "    End Function\n"
+                               "End Module\n",
+                               CBM_LANG_VISUALBASIC, "t", "M.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int enum_ok = 0, member_ok = 0, method_ok = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->label, "Enum") == 0) {
+            ASSERT_STR_EQ(def->name, "Errors");
+            ASSERT_TRUE(strstr(def->qualified_name, "[") == NULL);
+            enum_ok++;
+        }
+        if (def->name && strcmp(def->name, "FILE_NOT_FOUND") == 0) {
+            ASSERT_TRUE(strstr(def->qualified_name, ".Errors.FILE_NOT_FOUND") != NULL);
+            member_ok++;
+        }
+        if (def->name && strcmp(def->name, "Option") == 0) {
+            ASSERT_TRUE(strstr(def->qualified_name, ".M.Option") != NULL);
+            method_ok++;
+        }
+    }
+    ASSERT_EQ(enum_ok, 1);
+    ASSERT_EQ(member_ok, 1);
+    ASSERT_EQ(method_ok, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_escaped_binding_types_reference) {
+    /* `Dim [value] As String` binds the bare name: `value.Trim()` reads the
+     * declared type (review #3402). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim [value] As String\n"
+                                      "        value.Trim()\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "value.Trim", "String"),
+              0);
+    PASS();
+}
+
+/* The VB.NET receiver-type evidence of a member READ (the vb_usage_members
+ * side entry of the member half's usage): the declared type, or a marker. */
+static int vb_assert_read_receiver_type(const char *src, const char *member, const char *want) {
+    CBMFileResult *r = extract(src, CBM_LANG_VISUALBASIC, "t", "Caller.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const char *got = NULL;
+    bool found = false;
+    for (int i = 0; i < r->usages.count; i++) {
+        const CBMUsage *u = &r->usages.items[i];
+        const CBMVbUsageMember *vb = cbm_vb_usage_member(r, i);
+        if (u->ref_name && strcmp(u->ref_name, member) == 0 && vb) {
+            got = vb->ref.receiver_type;
+            found = true;
+            break;
+        }
+    }
+    ASSERT_TRUE(found);
+    if (want) {
+        ASSERT_NOT_NULL(got);
+        ASSERT_STR_EQ(got, want);
+    } else {
+        ASSERT_NULL(got);
+    }
+    cbm_free_result(r);
+    return 0;
+}
+
+TEST(vb_receiver_untyped_shadow_marks_read) {
+    /* A receiver the file declares without a type shadows any module global
+     * of the name: member reads carry the "<untyped>" marker; a call on the
+     * same receiver keeps NULL (the same-as-main name match). */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go()\n"
+                                           "        Dim p\n"
+                                           "        Dim s = p.SourceFile\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "SourceFile", "<untyped>"),
+              0);
+    /* Untyped field. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Private p\n"
+                                           "    Public Sub Go()\n"
+                                           "        Dim s = p.SourceFile\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "SourceFile", "<untyped>"),
+              0);
+    /* Untyped parameter. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go(p)\n"
+                                           "        Dim s = p.SourceFile\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "SourceFile", "<untyped>"),
+              0);
+    /* A call on the untyped local keeps NULL. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim p\n"
+                                      "        p.DoIt()\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "p.DoIt", NULL),
+              0);
+    /* A typed class member still answers over a block-scoped untyped Dim
+     * (the table is method-hoisted, so the block's declaration may not even
+     * cover the reference). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Private p As HelperB\n"
+                                      "    Public Sub Go(c As Boolean)\n"
+                                      "        If c Then\n"
+                                      "            Dim p\n"
+                                      "        End If\n"
+                                      "        p.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "p.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+/* One case of cbm_vb_strip_escape_brackets: `in` becomes `want`. */
+static int vb_assert_escape_strip(const char *in, const char *want) {
+    char text[CBM_SZ_64];
+    snprintf(text, sizeof(text), "%s", in);
+    cbm_vb_strip_escape_brackets(text);
+    ASSERT_STR_EQ(text, want);
+    return 0;
+}
+
+TEST(vb_escape_brackets_strip_per_segment) {
+    /* Every dotted segment loses its escape brackets. */
+    ASSERT_EQ(vb_assert_escape_strip("[Errors]", "Errors"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("Me.[Errors].X", "Me.Errors.X"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("a.[Next]", "a.Next"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("[A].[B]", "A.B"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("plain.name", "plain.name"), 0);
+    /* `[]` is no name. */
+    ASSERT_EQ(vb_assert_escape_strip("[]", "[]"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("x.[]", "x.[]"), 0);
+    /* A word the keyword filters drop keeps its brackets everywhere, so its
+     * declaration and its references still meet. */
+    ASSERT_EQ(vb_assert_escape_strip("[default]", "[default]"), 0);
+    ASSERT_EQ(vb_assert_escape_strip("[Default]", "Default"), 0);
+    /* A dot inside parentheses separates nothing. */
+    ASSERT_EQ(vb_assert_escape_strip("f(a.[b]).[c]", "f(a.[b]).c"), 0);
+    PASS();
+}
+
+TEST(vb_escaped_callees_and_receivers) {
+    /* A call written with brackets (bare, through Me, through a member) names
+     * the bare word its definition is stored under; so does a receiver
+     * chain with a bracketed segment. */
+    CBMFileResult *r = extract("Public Class Worker\n"
+                               "    Public Sub [Stop]()\n"
+                               "    End Sub\n"
+                               "    Public Sub [Option]()\n"
+                               "    End Sub\n"
+                               "    Public Sub [Next]()\n"
+                               "    End Sub\n"
+                               "    Public Sub [new]()\n"
+                               "    End Sub\n"
+                               "    Public Property [Errors] As Worker\n"
+                               "    Public Property Count As Integer\n"
+                               "    Public Sub Go(a As Worker)\n"
+                               "        [Stop]()\n"
+                               "        Me.[Option]()\n"
+                               "        a.[Next]()\n"
+                               "        [new]()\n"
+                               "        Dim n = Me.[Errors].Count\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "Worker.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int stop = 0, option = 0, next = 0, kw_call = 0, bracketed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const char *c = r->calls.items[i].callee_name;
+        if (!c) {
+            continue;
+        }
+        stop += strcmp(c, "Stop") == 0;
+        option += strcmp(c, "Option") == 0;
+        next += strcmp(c, "a.Next") == 0;
+        kw_call += strcmp(c, "[new]") == 0;
+        bracketed += strchr(c, '[') != NULL && strcmp(c, "[new]") != 0;
+    }
+    ASSERT_EQ(stop, 1);
+    ASSERT_EQ(option, 1);
+    ASSERT_EQ(next, 1);
+    ASSERT_EQ(bracketed, 0);
+    /* `[new]` keeps its brackets at the call and at the definition. */
+    ASSERT_EQ(kw_call, 1);
+    int kw_def = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        kw_def += r->defs.items[i].name && strcmp(r->defs.items[i].name, "[new]") == 0;
+    }
+    ASSERT_EQ(kw_def, 1);
+    const char *recv = NULL;
+    for (int i = 0; i < r->usages.count; i++) {
+        const CBMUsage *u = &r->usages.items[i];
+        const CBMVbUsageMember *vb = cbm_vb_usage_member(r, i);
+        if (u->ref_name && strcmp(u->ref_name, "Count") == 0 && vb) {
+            recv = vb->ref.receiver;
+            break;
+        }
+    }
+    ASSERT_NOT_NULL(recv);
+    ASSERT_STR_EQ(recv, "Me.Errors");
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_receiver_type_from_cast_and_new_initializers) {
+    /* A local declared without As takes the type its initializer writes
+     * out: the target of TryCast / DirectCast / CType, or the type a New
+     * creates (Dim and Using alike), for member reads and calls. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go(o As Object)\n"
+                                           "        Dim m = TryCast(o, MkvMuxer)\n"
+                                           "        Dim t = m.Title\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Title", "MkvMuxer"),
+              0);
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go(o As Object)\n"
+                                           "        Dim b = DirectCast(o, BoolParam)\n"
+                                           "        Dim v = b.Checked\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Checked", "BoolParam"),
+              0);
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go(o As Object)\n"
+                                           "        Dim c = CType(o, Settings)\n"
+                                           "        Dim w = c.Width\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Width", "Settings"),
+              0);
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go()\n"
+                                           "        Using s = New StructPtr(1)\n"
+                                           "            Dim n = s.Size\n"
+                                           "        End Using\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Size", "StructPtr"),
+              0);
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(o As Object)\n"
+                                      "        Dim m = TryCast(o, MkvMuxer)\n"
+                                      "        m.Flush()\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "m.Flush", "MkvMuxer"),
+              0);
+    /* `New T(1)` (read by the grammar as an array creation without braces)
+     * and `Using u = New T()` (read as a comparison) name T as well. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go()\n"
+                                           "        Dim h = New HelperB(1)\n"
+                                           "        Dim k = h.Kind\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Kind", "HelperB"),
+              0);
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go()\n"
+                                           "        Using u = New StructPtr()\n"
+                                           "            Dim l = u.Length\n"
+                                           "        End Using\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Length", "StructPtr"),
+              0);
+    /* A real array creation (braces) is no T. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go()\n"
+                                           "        Dim r = New Integer(4) {}\n"
+                                           "        Dim z = r.Rank\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Rank", "<untyped>"),
+              0);
+    /* An initializer that writes no type leaves the local untyped. */
+    ASSERT_EQ(vb_assert_read_receiver_type("Class Caller\n"
+                                           "    Public Sub Go(h As Host)\n"
+                                           "        Dim ui = h.SimpleUI\n"
+                                           "        Dim x = ui.Caption\n"
+                                           "    End Sub\n"
+                                           "End Class\n",
+                                           "Caption", "<untyped>"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_chained_call_root_unknown) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim s As String = a.Build().Trim()\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "a.Build().Trim", NULL),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_self_named_root_resolves_member) {
+    /* Generated code spells the enclosing class instead of Me:
+     * `ARListBase.__attributes.Add(...)` inside class ARListBase goes through
+     * the field's declared type — never an Add of ARListBase's ancestry. */
+    ASSERT_EQ(vb_assert_receiver_type("Class ARListBase\n"
+                                      "    Private Shared __attributes As NxAttributeCollection\n"
+                                      "    Public Sub Init()\n"
+                                      "        ARListBase.__attributes.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "ARListBase.__attributes.Add", "NxAttributeCollection"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_self_named_root_unknown_member_is_empty) {
+    /* The class does not declare the member: external — empty marker. */
+    ASSERT_EQ(vb_assert_receiver_type("Class ARListBase\n"
+                                      "    Public Sub Init()\n"
+                                      "        ARListBase.__attributes.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "ARListBase.__attributes.Add", ""),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_foreign_root_deep_chain_is_external) {
+    /* `Other.X.M(...)`: the intermediate member's type is unread here, but
+     * the call is known to be external — the marker refuses the weak
+     * name-only pick instead of binding a same-named project method. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        System.IO.File.Exists(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "System.IO.File.Exists", "<external>"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_untyped_dim_falls_to_class_member) {
+    /* An untyped `Dim x` (Object) does not answer the name — the class
+     * member does, as in the old walking search. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Private x As HelperA\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim x\n"
+                                      "        x.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "x.Run", "HelperA"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_typed_root_deep_chain_is_chain) {
+    /* `Dim o As OrderColl; o.Items.Add(x)` goes through a member OF
+     * OrderColl: the resolver reads the member's declared type from the
+     * graph (review #3402). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim o As OrderColl = New OrderColl()\n"
+                                      "        o.Items.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.Items.Add", "<chain>OrderColl.Items"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_typed_root_direct_call_keeps_type) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim o As OrderColl = New OrderColl()\n"
+                                      "        o.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.Add", "OrderColl"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_typed_param_deep_chain_is_chain) {
+    /* `Public Sub Go(o As OrderColl)` + `o.Items.Add(x)`: the same chain
+     * rule as a typed Dim. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(o As OrderColl)\n"
+                                      "        o.Items.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.Items.Add", "<chain>OrderColl.Items"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_typed_param_direct_call_keeps_type) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(o As OrderColl)\n"
+                                      "        o.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.Add", "OrderColl"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_class_root_member_chain) {
+    /* `Application.Log.AddException(x)`: the root names a type, one member
+     * hop carries the chain marker (review #3402 — DDU's Application.Log). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Application.Log.AddException(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "Application.Log.AddException", "<chain>Application.Log"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_typed_root_two_hops_is_external) {
+    /* `o.A.B.M(x)`: the second hop's type is unread anywhere here — the
+     * receiver is explicitly external. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim o As OrderColl = New OrderColl()\n"
+                                      "        o.A.B.Add(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "o.A.B.Add", "<external>"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_cast_root) {
+    /* DirectCast/CType/TryCast: the receiver is the cast result. */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(x As Object)\n"
+                                      "        DirectCast(x, M2TSStream).Save(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "DirectCast(x, M2TSStream).Save", "M2TSStream"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_cast_root_member_chain) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go(x As Object)\n"
+                                      "        CType(x, HelpForm).Doc.Save(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "CType(x, HelpForm).Doc.Save", "<chain>HelpForm.Doc"),
+              0);
+    PASS();
+}
+
+TEST(vb_extension_method_marks_extension_props) {
+    /* <Extension()> records the marker and the first parameter's declared
+     * type, so the resolve paths can answer a call no instance member owns
+     * (review #3402). */
+    CBMFileResult *r = extract("Module StringExtensions\n"
+                               "    <Extension()>\n"
+                               "    Public Function RightLast(value As String, n As Integer) As String\n"
+                               "        Return value\n"
+                               "    End Function\n"
+                               "    Public Function Plain(value As String) As String\n"
+                               "        Return value\n"
+                               "    End Function\n"
+                               "End Module\n",
+                               CBM_LANG_VISUALBASIC, "t", "StringExtensions.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ext = 0, plain = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        if (strcmp(def->name, "RightLast") == 0) {
+            ext++;
+            ASSERT_TRUE(vb_def_has_prop(def, "extension", "true"));
+            ASSERT_TRUE(vb_def_has_prop(def, "extension_recv", "String"));
+        }
+        if (strcmp(def->name, "Plain") == 0) {
+            plain++;
+            ASSERT_FALSE(vb_def_has_prop(def, "extension", "true"));
+        }
+    }
+    ASSERT_EQ(ext, 1);
+    ASSERT_EQ(plain, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_receiver_type_untyped_dim_does_not_hide_typed_one) {
+    /* An untyped declaration answers nothing, so the search moved on and a
+     * later typed declaration of the same name could win (review #3367). */
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Dim x\n"
+                                      "        Dim x As HelperB\n"
+                                      "        x.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "x.Run", "HelperB"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_bare_call_absent) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "Run", NULL),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_mybase_from_inherits) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Base\n"
+                                      "End Class\n"
+                                      "Class Caller\n"
+                                      "    Inherits Base\n"
+                                      "    Public Sub Go()\n"
+                                      "        MyBase.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "MyBase.Run", "Base"),
+              0);
+    PASS();
+}
+
+TEST(vb_receiver_type_mybase_without_inherits_absent) {
+    ASSERT_EQ(vb_assert_receiver_type("Class Caller\n"
+                                      "    Public Sub Go()\n"
+                                      "        MyBase.Run(1)\n"
+                                      "    End Sub\n"
+                                      "End Class\n",
+                                      "MyBase.Run", NULL),
+              0);
+    PASS();
+}
+
+/* The member half of a VB member-access reference carries the selector shape
+ * (is_member_access) and the receiver text: the name alone must never bind a
+ * Field by short name (TZ member-access-resolution R1). */
+static int vb_find_usage(CBMFileResult *r, const char *name) {
+    for (int i = 0; i < r->usages.count; i++) {
+        if (r->usages.items[i].ref_name && strcmp(r->usages.items[i].ref_name, name) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+TEST(vb_member_access_usage_marks_member_and_receiver) {
+    CBMFileResult *r = extract("Class C\n"
+                               "    Public Sub M()\n"
+                               "        Dim n = list.Count\n"
+                               "        Dim m = Total\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "C.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ui = vb_find_usage(r, "Count");
+    ASSERT(ui >= 0);
+    const CBMUsage *u = &r->usages.items[ui];
+    ASSERT_TRUE(u->is_member_access);
+    const CBMVbUsageMember *vb = cbm_vb_usage_member(r, ui);
+    ASSERT_NOT_NULL(vb);
+    ASSERT_STR_EQ(vb->ref.receiver, "list");
+    /* A bare identifier is not a member half and carries no receiver. */
+    ui = vb_find_usage(r, "Total");
+    ASSERT(ui >= 0);
+    u = &r->usages.items[ui];
+    ASSERT_FALSE(u->is_member_access);
+    ASSERT_NULL(cbm_vb_usage_member(r, ui));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_member_access_usage_carries_receiver_type) {
+    /* `Dim npu As DeviceSet` + `npu.ChildDevices`: the Field read carries
+     * the receiver's declared type (review #3402). */
+    CBMFileResult *r = extract("Class C\n"
+                               "    Public Sub M()\n"
+                               "        Dim npu As DeviceSet = New DeviceSet()\n"
+                               "        Dim kids = npu.ChildDevices\n"
+                               "        Dim s = DirectCast(npu, DeviceSet).Checked\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "C.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int ui = vb_find_usage(r, "ChildDevices");
+    ASSERT(ui >= 0);
+    const CBMUsage *u = &r->usages.items[ui];
+    ASSERT_TRUE(u->is_member_access);
+    const CBMVbUsageMember *vb = cbm_vb_usage_member(r, ui);
+    ASSERT_NOT_NULL(vb);
+    ASSERT_STR_EQ(vb->ref.receiver_type, "DeviceSet");
+    ui = vb_find_usage(r, "Checked");
+    ASSERT(ui >= 0);
+    vb = cbm_vb_usage_member(r, ui);
+    ASSERT_NOT_NULL(vb);
+    ASSERT_STR_EQ(vb->ref.receiver_type, "DeviceSet");
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(vb_member_access_write_marks_member_and_receiver) {
+    CBMFileResult *r = extract("Class C\n"
+                               "    Public Sub M()\n"
+                               "        x.Count = 5\n"
+                               "    End Sub\n"
+                               "End Class\n",
+                               CBM_LANG_VISUALBASIC, "t", "C.vb");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int found = 0;
+    for (int i = 0; i < r->rw.count; i++) {
+        if (r->rw.items[i].var_name && strcmp(r->rw.items[i].var_name, "Count") == 0) {
+            found = 1;
+            ASSERT_TRUE(r->rw.items[i].is_write);
+            ASSERT_TRUE(r->rw.items[i].is_member_access);
+            const CBMVbRwMember *vb = cbm_vb_rw_member(r, i);
+            ASSERT_NOT_NULL(vb);
+            ASSERT_STR_EQ(vb->ref.receiver, "x");
+        }
+    }
+    ASSERT_TRUE(found);
     cbm_free_result(r);
     PASS();
 }
@@ -19819,6 +23528,87 @@ TEST(vb_field_types_from_as_clauses) {
     PASS();
 }
 
+/* #2388: the untyped names waiting for an As clause sat in a 16-slot array, so
+ * the 17th untyped name of `Dim a0, ..., aN As Integer` flushed the waiting
+ * names with no type. Every name must take the clause's type however long the
+ * group is, and a group with no As clause at all must stay untyped. */
+static const CBMDefinition *vb_find_field(const CBMFileResult *r, const char *qn) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->label, "Field") == 0 && strcmp(d->qualified_name, qn) == 0) {
+            return d;
+        }
+    }
+    return NULL;
+}
+
+static bool vb_check_dim_group(int n, const char *clause, const char *want_type, const char *eol) {
+    size_t cap = (size_t)n * 12 + 256;
+    char *src = malloc(cap);
+    if (!src) {
+        return false;
+    }
+    size_t pos = (size_t)snprintf(src, cap, "Class Holder%s    Dim ", eol);
+    for (int i = 0; i < n; i++) {
+        int w = snprintf(src + pos, cap - pos, "%sa%d", i ? ", " : "", i);
+        if (w < 0 || pos + (size_t)w >= cap) {
+            free(src);
+            return false;
+        }
+        pos += (size_t)w;
+    }
+    int w = snprintf(src + pos, cap - pos,
+                     "%s%s    Dim d0, d1 As String%sEnd Class%s"
+                     "Class Decoy%s    Dim a0 As Date%sEnd Class%s",
+                     clause, eol, eol, eol, eol, eol, eol);
+    if (w < 0 || pos + (size_t)w >= cap) {
+        free(src);
+        return false;
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_VISUALBASIC, "t", "Holder.vb");
+    free(src);
+    if (!r) {
+        return false;
+    }
+    bool ok = !r->has_error;
+    for (int i = 0; ok && i < n; i++) {
+        char qn[32];
+        snprintf(qn, sizeof(qn), "t.Holder.Holder.a%d", i);
+        const CBMDefinition *d = vb_find_field(r, qn);
+        ok = d && (want_type ? (d->return_type && strcmp(d->return_type, want_type) == 0)
+                             : d->return_type == NULL);
+    }
+    const CBMDefinition *d0 = vb_find_field(r, "t.Holder.Holder.d0");
+    const CBMDefinition *d1 = vb_find_field(r, "t.Holder.Holder.d1");
+    const CBMDefinition *decoy = vb_find_field(r, "t.Holder.Decoy.a0");
+    ok = ok && d0 && d0->return_type && strcmp(d0->return_type, "String") == 0 && d1 &&
+         d1->return_type && strcmp(d1->return_type, "String") == 0 && decoy && decoy->return_type &&
+         strcmp(decoy->return_type, "Date") == 0;
+    int fields = 0;
+    for (int i = 0; i < r->defs.count; i++) {
+        fields += strcmp(r->defs.items[i].label, "Field") == 0;
+    }
+    ok = ok && fields == n + 3;
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(vb_field_group_past_16_names_keeps_as_clause_type) {
+    /* 17 names is the last group the old array held: 16 waiting, the 17th
+     * carries the clause. 18 is the first to lose types on the old code. */
+    ASSERT_TRUE(vb_check_dim_group(17, " As Integer", "Integer", "\n"));
+    ASSERT_TRUE(vb_check_dim_group(18, " As Integer", "Integer", "\n"));
+    ASSERT_TRUE(vb_check_dim_group(40, " As Integer", "Integer", "\n"));
+    ASSERT_TRUE(vb_check_dim_group(600, " As Integer", "Integer", "\n"));
+    /* No As clause anywhere in the group: every name stays untyped. */
+    ASSERT_TRUE(vb_check_dim_group(17, "", NULL, "\n"));
+    ASSERT_TRUE(vb_check_dim_group(600, "", NULL, "\n"));
+    /* CRLF line endings. */
+    ASSERT_TRUE(vb_check_dim_group(18, " As Integer", "Integer", "\r\n"));
+    ASSERT_TRUE(vb_check_dim_group(18, "", NULL, "\r\n"));
+    PASS();
+}
+
 /* Imports with and without an alias (coverage from #2885). */
 TEST(vb_imports_alias_and_path) {
     CBMFileResult *r = extract("Imports System.Text\n"
@@ -19904,13 +23694,83 @@ TEST(vb_test_file_names) {
     PASS();
 }
 
+/* The full proto name extraction puts on the definition `name`, "" when none. */
+static const char *grpc_service_of(const CBMFileResult *r, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        for (const char **kv = def->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+            if (strcmp(def->name, name) == 0 && strcmp(kv[0], CBM_PROP_GRPC_SERVICE) == 0) {
+                return kv[1];
+            }
+        }
+    }
+    return "";
+}
+
+TEST(grpc_proto_service_carries_its_package_issue953) {
+    CBMFileResult *r = extract("syntax = \"proto3\";\npackage cart.public.v1;\n"
+                               "message Req {}\n"
+                               "service Cart { rpc Get (Req) returns (Req); }\n",
+                               CBM_LANG_PROTOBUF, "t", "cart.proto");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "Cart"), "cart.public.v1.Cart");
+    ASSERT_STR_EQ(grpc_service_of(r, "Req"), "");
+    cbm_free_result(r);
+
+    r = extract("syntax = \"proto3\";\nmessage Req {}\n"
+                "service Cart { rpc Get (Req) returns (Req); }\n",
+                CBM_LANG_PROTOBUF, "t", "cart.proto");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "Cart"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The service a generated Go client calls is spelled in its file: in the
+ * *_FullMethodName constants, or in Invoke's argument in older output. */
+TEST(grpc_go_client_carries_its_service_issue953) {
+    CBMFileResult *r = extract("package cartpb\n\n"
+                               "const Cart_Get_FullMethodName = \"/cart.public.v1.Cart/Get\"\n\n"
+                               "type CartClient interface {\n\tGet() error\n}\n\n"
+                               "type HttpClient interface {\n\tDo() error\n}\n",
+                               CBM_LANG_GO, "t", "cart_grpc.pb.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "CartClient"), "cart.public.v1.Cart");
+    ASSERT_STR_EQ(grpc_service_of(r, "HttpClient"), "");
+    cbm_free_result(r);
+
+    /* MiniCart is another service, not Cart in a package. */
+    r = extract("package cartpb\n\n"
+                "type CartClient interface {\n\tGet() error\n}\n\n"
+                "type cartClient struct{ cc conn }\n\n"
+                "func (c *cartClient) Get() error {\n"
+                "\treturn c.cc.Invoke(\"/cart.v1.MiniCart/Get\", \"/cart.v1.Cart/Get\")\n}\n",
+                CBM_LANG_GO, "t", "cart.pb.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "CartClient"), "cart.v1.Cart");
+    cbm_free_result(r);
+
+    /* Two packages in one file: which one the client calls is not known. */
+    r = extract("package cartpb\n\n"
+                "const a = \"/cart.v1.Cart/Get\"\nconst b = \"/cart.v2.Cart/Get\"\n\n"
+                "type CartClient interface {\n\tGet() error\n}\n",
+                CBM_LANG_GO, "t", "cart.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "CartClient"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(extraction) {
+    RUN_TEST(grpc_proto_service_carries_its_package_issue953);
+    RUN_TEST(grpc_go_client_carries_its_service_issue953);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif
     RUN_TEST(extract_compact_keeps_every_field_and_shrinks_the_arena);
     RUN_TEST(extract_compact_is_idempotent_and_survives_empty_results);
     RUN_TEST(extract_spill_round_trip_keeps_every_field);
+    RUN_TEST(extract_js_factory_origin_survives_spill);
     RUN_TEST(extract_spill_refuses_below_the_free_disk_floor);
     RUN_TEST(extract_lsp_skipped_file_gets_no_walk);
     RUN_TEST(extract_walk_truncated_when_a_node_budget_is_set);
@@ -20007,8 +23867,48 @@ SUITE(extraction) {
     RUN_TEST(vb_method_qn_scoped_to_class);
     RUN_TEST(vb_inherits_implements_next_line);
     RUN_TEST(vb_qualified_base_dotted_name);
+    RUN_TEST(vb_partial_class_marks_partial_prop);
     RUN_TEST(vb_constructor_extracted_as_new);
     RUN_TEST(vb_calls_bare_member_and_new);
+    RUN_TEST(vb_receiver_type_from_dim_as);
+    RUN_TEST(vb_receiver_type_from_dim_as_new);
+    RUN_TEST(vb_receiver_type_from_new_initializer);
+    RUN_TEST(vb_receiver_type_from_parameter);
+    RUN_TEST(vb_receiver_type_from_class_field);
+    RUN_TEST(vb_receiver_type_from_me_property);
+    RUN_TEST(vb_receiver_type_me_chain_unknown_member_is_empty);
+    RUN_TEST(vb_receiver_type_uppercase_root_is_type);
+    RUN_TEST(vb_receiver_type_for_each_loop_var);
+    RUN_TEST(vb_receiver_type_using_resource);
+    RUN_TEST(vb_module_global_field_marked);
+    RUN_TEST(vb_module_global_visibility);
+    RUN_TEST(vb_escaped_names_strip_brackets);
+    RUN_TEST(vb_escaped_binding_types_reference);
+    RUN_TEST(vb_receiver_untyped_shadow_marks_read);
+    RUN_TEST(vb_escape_brackets_strip_per_segment);
+    RUN_TEST(vb_escaped_callees_and_receivers);
+    RUN_TEST(vb_receiver_type_from_cast_and_new_initializers);
+    RUN_TEST(vb_receiver_type_chained_call_root_unknown);
+    RUN_TEST(vb_receiver_type_self_named_root_resolves_member);
+    RUN_TEST(vb_receiver_type_self_named_root_unknown_member_is_empty);
+    RUN_TEST(vb_receiver_type_foreign_root_deep_chain_is_external);
+    RUN_TEST(vb_receiver_type_untyped_dim_falls_to_class_member);
+    RUN_TEST(vb_receiver_type_untyped_dim_does_not_hide_typed_one);
+    RUN_TEST(vb_receiver_type_typed_root_deep_chain_is_chain);
+    RUN_TEST(vb_receiver_type_typed_root_direct_call_keeps_type);
+    RUN_TEST(vb_receiver_type_typed_param_deep_chain_is_chain);
+    RUN_TEST(vb_receiver_type_typed_param_direct_call_keeps_type);
+    RUN_TEST(vb_receiver_type_class_root_member_chain);
+    RUN_TEST(vb_receiver_type_typed_root_two_hops_is_external);
+    RUN_TEST(vb_receiver_type_cast_root);
+    RUN_TEST(vb_receiver_type_cast_root_member_chain);
+    RUN_TEST(vb_extension_method_marks_extension_props);
+    RUN_TEST(vb_receiver_type_bare_call_absent);
+    RUN_TEST(vb_receiver_type_mybase_from_inherits);
+    RUN_TEST(vb_receiver_type_mybase_without_inherits_absent);
+    RUN_TEST(vb_member_access_usage_marks_member_and_receiver);
+    RUN_TEST(vb_member_access_usage_carries_receiver_type);
+    RUN_TEST(vb_member_access_write_marks_member_and_receiver);
     RUN_TEST(vb_region_does_not_break_extraction);
     RUN_TEST(vb_winforms_designer_shapes);
     RUN_TEST(vb_handles_and_addhandler_parse);
@@ -20017,6 +23917,7 @@ SUITE(extraction) {
     RUN_TEST(vb_new_dotted_type_is_one_constructor_call);
     RUN_TEST(vb_calls_with_arguments_and_any_case_receiver);
     RUN_TEST(vb_field_types_from_as_clauses);
+    RUN_TEST(vb_field_group_past_16_names_keeps_as_clause_type);
     RUN_TEST(vb_imports_alias_and_path);
     RUN_TEST(vb_interface_abstract_and_nested_members);
     RUN_TEST(vb_test_file_names);
@@ -20034,6 +23935,7 @@ SUITE(extraction) {
     RUN_TEST(extract_c_macro_hidden_call_survives_preprocessed_pass_issue2010);
     RUN_TEST(extract_c_macros_issue375);
     RUN_TEST(extract_cpp_inc_linkage_and_callback);
+    RUN_TEST(extract_cpp_namespace_alias_call_is_named_by_its_target);
     RUN_TEST(extract_cpp_macros_issue375);
     RUN_TEST(extract_cpp_functionlike_macro_type_arg_no_false_parse_partial_issue1071);
     RUN_TEST(extract_cpp_real_in_body_error_still_flagged_issue1071);
@@ -20064,6 +23966,12 @@ SUITE(extraction) {
     RUN_TEST(java_enum_dedup_preserves_calls_issue1234);
     RUN_TEST(java_class_extends_and_implements);
     RUN_TEST(java_qualified_type_list_bases);
+    RUN_TEST(kotlin_declared_return_types);
+    RUN_TEST(kotlin_parameter_types);
+    RUN_TEST(kotlin_parameter_marks);
+    RUN_TEST(kotlin_override_modifier);
+    RUN_TEST(kotlin_qualified_supertypes);
+    RUN_TEST(kotlin_type_parameters);
     RUN_TEST(python_class_base_extracted_bare);
     RUN_TEST(php_class);
     RUN_TEST(php_function);
@@ -20116,6 +24024,7 @@ SUITE(extraction) {
     RUN_TEST(go_function);
     RUN_TEST(go_struct);
     RUN_TEST(go_interface);
+    RUN_TEST(go_grouped_var_specs_mint_variables);
     RUN_TEST(zig_function);
     RUN_TEST(c_function);
     RUN_TEST(c_function_return_type_preserves_pointer_and_qualifier);
@@ -20134,6 +24043,7 @@ SUITE(extraction) {
     RUN_TEST(python_annotated_instance_fields_exported_issue1277);
     RUN_TEST(python_type_checking_imports_flagged_issue1277);
     RUN_TEST(python_type_checking_rebound_in_else_unrecorded_issue1277);
+    RUN_TEST(python_function_local_imports_flagged_issue2285);
     RUN_TEST(js_function);
     RUN_TEST(js_class);
     RUN_TEST(ts_function);
@@ -20168,6 +24078,8 @@ SUITE(extraction) {
     RUN_TEST(haskell_escaped_char_does_not_swallow_primed_def);
     RUN_TEST(haskell_escaped_char_list_lexes_each_literal);
     RUN_TEST(ocaml_function);
+    RUN_TEST(ocaml_module_scope);
+    RUN_TEST(ocaml_let_rec_marks_definition);
     RUN_TEST(erlang_function);
 
     /* Markup/Config */
@@ -20189,11 +24101,18 @@ SUITE(extraction) {
     RUN_TEST(chialisp_export_names_do_not_duplicate_defs);
     RUN_TEST(chialisp_comment_before_def_head_keeps_the_name);
     RUN_TEST(chialisp_dialect_sigil_is_not_a_file_import);
+    RUN_TEST(vb6_module_defs_calls_and_fields);
+    RUN_TEST(vb6_implements_is_an_import);
     RUN_TEST(wolfram_function);
     RUN_TEST(magma_function);
 
     /* v0.5 expansion */
     RUN_TEST(fsharp_function);
+    RUN_TEST(fsharp_type_members);
+    RUN_TEST(fsharp_type_many_members);
+    RUN_TEST(fsharp_auto_property_named_by_property);
+    RUN_TEST(fsharp_member_local_helper_is_extracted);
+    RUN_TEST(fsharp_auto_property_with_call_initializer_named_by_property);
     RUN_TEST(julia_function);
     RUN_TEST(elm_function);
     RUN_TEST(nix_function);
@@ -20248,9 +24167,12 @@ SUITE(extraction) {
     RUN_TEST(swift_labeled_call_string_arg_issue1892);
     RUN_TEST(objc_interface);
     RUN_TEST(objc_implementation);
+    RUN_TEST(objc_impl_methods_past_16_if_block);
+    RUN_TEST(member_iter_conditional_depth_past_16);
     RUN_TEST(dart_top_level_function);
     RUN_TEST(dart_def_range_covers_body);
     RUN_TEST(dart_member_access_is_not_a_call_issue3074);
+    RUN_TEST(go_sarama_consumer_group_id_is_not_a_topic_issue2539);
     RUN_TEST(rust_enum);
     RUN_TEST(zig_struct);
     RUN_TEST(cpp_function);
@@ -20275,6 +24197,9 @@ SUITE(extraction) {
 
     /* Config/Markup */
     RUN_TEST(html_elements);
+    RUN_TEST(sql_procedure_issue3403);
+    RUN_TEST(sql_procedure_or_replace_issue3403);
+    RUN_TEST(sql_procedure_call_scope_issue3403);
     RUN_TEST(sql_function);
     RUN_TEST(sql_ddl_node_labels);
     RUN_TEST(sql_view_lineage_usages);
@@ -20315,6 +24240,16 @@ SUITE(extraction) {
     RUN_TEST(c_caller_attribution);
     RUN_TEST(cpp_out_of_line_method_caller_attribution);
     RUN_TEST(cpp_out_of_line_ctor_dtor_caller_attribution);
+    RUN_TEST(cpp_template_out_of_line_method_is_a_method_of_its_class);
+    RUN_TEST(cpp_partial_specialization_out_of_line_method_belongs_to_its_specialization);
+    RUN_TEST(cpp_variadic_and_template_template_class_methods_belong_to_the_class);
+    RUN_TEST(cpp_namespace_qualified_definition_stays_a_function);
+    RUN_TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class);
+    RUN_TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function);
+    RUN_TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function);
+    RUN_TEST(cpp_parse_uncertain_marks_only_the_definitions_at_a_parse_error);
+    RUN_TEST(cpp_parse_uncertain_marks_an_export_macro_class_and_its_contents);
+    RUN_TEST(cpp_parse_uncertain_marks_a_type_nested_in_a_marked_class);
     RUN_TEST(wolfram_parse);
     RUN_TEST(wolfram_import);
     RUN_TEST(wolfram_nested_def);
@@ -20365,6 +24300,11 @@ SUITE(extraction) {
     RUN_TEST(embedded_structure_sibling_hosts_issue1807);
     RUN_TEST(embedded_structure_inert_blocks_issue1807);
     RUN_TEST(svelte_embedded_structure_both_blocks_issue1807);
+    RUN_TEST(svelte_markup_calls_are_extracted_issue3125);
+    RUN_TEST(svelte_markup_block_bound_names_are_not_usages_issue3125);
+    RUN_TEST(svelte_markup_usages_reach_only_component_names_issue3125);
+    RUN_TEST(svelte_markup_own_names_found_in_any_file_name_issue3125);
+    RUN_TEST(markup_rules_stay_svelte_only_issue3125);
     RUN_TEST(html_embedded_structure_issue1807);
     RUN_TEST(html_embedded_scripts_past_wide_page_issue2388);
     RUN_TEST(html_embedded_scripts_past_block_cap_issue2388);
@@ -20427,7 +24367,10 @@ SUITE(extraction) {
     RUN_TEST(extract_java_jaxrs_path_composition_issue1005);
     RUN_TEST(extract_java_jaxrs_relative_path_templates);
     RUN_TEST(extract_java_jaxrs_empty_path_means_class_path);
-    RUN_TEST(extract_java_spring_relative_string_not_route_path);
+    RUN_TEST(extract_java_spring_relative_request_mapping_issue734);
+    RUN_TEST(extract_kotlin_spring_relative_request_mapping_issue734);
+    RUN_TEST(extract_scala_spring_relative_request_mapping_issue734);
+    RUN_TEST(extract_java_spring_non_path_attrs_not_route_issue734);
     RUN_TEST(extract_ts_nestjs_controller_routes_issue1428);
     RUN_TEST(extract_nextjs_route_metadata_contract_issue759);
     RUN_TEST(extract_nextjs_rejects_nonroutes_issue759);
@@ -20437,6 +24380,7 @@ SUITE(extraction) {
     RUN_TEST(extract_razor_layout_without_page_has_no_route);
     RUN_TEST(extract_ts_template_string_url_issue1006);
     RUN_TEST(extract_ts_config_object_url_issue2235);
+    RUN_TEST(extract_js_ts_options_http_method_survives_compact_and_spill_issue1611);
     RUN_TEST(extract_go_binary_concat_url_issue1249);
     RUN_TEST(extract_go_binary_concat_url_no_literal_suffix_issue1249);
     RUN_TEST(extract_go_servemux_method_pattern_handler_issue2537);
@@ -20502,6 +24446,8 @@ SUITE(extraction) {
     RUN_TEST(extract_c_misnested_raw_struct_replaced_by_flat_copy);
     RUN_TEST(extract_cpp_preprocessed_rescue_skips_raw_def_on_same_line);
     RUN_TEST(extract_cpp_rescue_keeps_expanded_class_when_raw_qn_is_taken);
+    RUN_TEST(cpp_class_rescued_with_standalone_macro_in_if_issue3498);
+    RUN_TEST(cpp_class_rescued_with_comment_in_multiline_macro_call_issue3498);
     RUN_TEST(extract_cpp_export_macro_class_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_struct_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_enum_recovery_issue1989);

@@ -12,6 +12,7 @@ int tf_deselected_count = 0;
 #include "test_framework.h"
 #include "test_helpers.h"
 #include "test_image_probe.h"
+#include "crash_dump_mode.h"           /* which runner process WER may see crash */
 #include "foundation/compat.h"         /* cbm_setenv — #845 supervisor kill switch */
 #include "foundation/compat_fs.h"      /* cbm_fopen — worker response file */
 #include "foundation/constants.h"      /* CBM_SZ_4K — forced stderr buffer */
@@ -403,7 +404,7 @@ static int tf_maybe_run_index_worker(int argc, char **argv) {
     free(worker_repo_path);
     cbm_index_set_worker_role_options(true, invocation.response_out, invocation.single_thread,
                                       invocation.marker_file, invocation.quarantine_file,
-                                      invocation.memory_budget_bytes);
+                                      invocation.memory_budget_bytes, invocation.stage_token);
     cbm_index_set_worker_publish_fence(invocation.publish_fence_file);
     cbm_mem_init_with_cap(0.5, invocation.memory_budget_bytes);
     cbm_log_init_for_process(false, true);
@@ -1614,6 +1615,8 @@ extern void suite_java_type_scope(void);
 extern void suite_java_type_scope_b(void);
 extern void suite_kotlin_lsp(void);
 extern void suite_kotlin_typed_calls(void);
+extern void suite_kotlin_type_scope(void);
+extern void suite_kotlin_growth(void);
 extern void suite_rust_lsp(void);
 extern void suite_store_arch(void);
 extern void suite_architecture_projection(void);
@@ -2225,7 +2228,46 @@ static void tf_msan_mi_output(const char *msg, void *arg) {
 }
 #endif
 
+#ifdef _WIN32
+/* Commit this thread's whole stack, except the last KEEP bytes, which stay for
+ * the guard page and the overflow tests.
+ *
+ * Windows commits a stack page by page, through one guard page. AddressSanitizer
+ * commits its shadow memory on demand too, by handling an access violation, and
+ * to deliver that exception Windows writes the processor state below the stack
+ * pointer. With AVX-512 that state is larger than a page. When the stack pointer
+ * is close to the end of the committed part, as in the first test that goes
+ * deep, the write lands behind the guard page, and Windows ends the process
+ * with 0xC0000005 before any handler runs: no report, no test name, and only on
+ * some CI machines (crash dump of 2026-12-23: the stack pointer was 688 bytes
+ * below the committed end, inside ASan's memset check). A committed stack has
+ * no such edge.
+ *
+ * Reading is enough to move the guard page, and the pages are read in order,
+ * from the top down, as __chkstk does. Not instrumented: a checked read would
+ * itself need shadow memory for this stack. */
+__attribute__((no_sanitize("address"), noinline)) static void tf_commit_main_stack(void) {
+    enum { PAGE = 4096, KEEP = 64 * 1024 };
+    volatile char here = 0;
+    MEMORY_BASIC_INFORMATION info;
+    if (VirtualQuery((LPCVOID)&here, &info, sizeof(info)) == 0) {
+        return;
+    }
+    uintptr_t low = (uintptr_t)info.AllocationBase + KEEP;
+    for (uintptr_t p = ((uintptr_t)&here & ~(uintptr_t)(PAGE - 1)) - PAGE; p >= low; p -= PAGE) {
+        (void)*(volatile const char *)p;
+    }
+}
+#endif
+
 int main(int argc, char **argv) {
+    /* First thing in every runner process, re-executed children included: a
+     * child that crashes on purpose must not wait on Windows Error Reporting
+     * (crash_dump_mode.h). Only the suite process may clear this, below. */
+    cbm_crash_dump_mode_default();
+#ifdef _WIN32
+    tf_commit_main_stack(); /* before anything can go deep */
+#endif
 #ifdef TF_MSAN_MIMALLOC_OUTPUT
     mi_register_output(tf_msan_mi_output, NULL);
     tf_msan_mi_output_live = true;
@@ -2301,6 +2343,10 @@ int main(int argc, char **argv) {
     if (role_rc >= 0) {
         return role_rc;
     }
+    /* Every role has returned above: this process runs suites. On the CI job
+     * that keeps crash dumps (CBM_CRASH_DUMP_DIR set), let Windows Error
+     * Reporting see its own crash, and only its own (crash_dump_mode.h). */
+    cbm_crash_dump_mode_suite();
 
     /* #845 belt-and-suspenders: this binary EMBEDS cbm_mcp_handle_tool. The
      * supervisor gate already ignores unmarked hosts, but pin the kill switch
@@ -2521,6 +2567,8 @@ int main(int argc, char **argv) {
     RUN_SELECTED_SUITE(py_lsp);
     RUN_SELECTED_SUITE(kotlin_lsp);
     RUN_SELECTED_SUITE(kotlin_typed_calls);
+    RUN_SELECTED_SUITE(kotlin_type_scope);
+    RUN_SELECTED_SUITE(kotlin_growth);
     RUN_SELECTED_SUITE(rust_lsp);
     RUN_SELECTED_SUITE_PERF(py_lsp_bench);
     RUN_SELECTED_SUITE(py_lsp_stress);

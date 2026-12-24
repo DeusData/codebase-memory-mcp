@@ -381,7 +381,8 @@ static void copy_path_without_query(const char *path, char *out, size_t outsz) {
 
 void cbm_log_mcp_request(const char *method, const char *tool_name, bool is_error,
                          int64_t duration_us, int64_t handler_duration_us,
-                         int64_t response_serialization_us, bool cancelled, bool timed_out) {
+                         int64_t response_serialization_us, bool cancelled, bool timed_out,
+                         const char *error_code, const char *error_message) {
     char duration_ms[CBM_SZ_32];
     char handler_duration_ms[CBM_SZ_32];
     char response_serialization_ms[CBM_SZ_32];
@@ -391,18 +392,21 @@ void cbm_log_mcp_request(const char *method, const char *tool_name, bool is_erro
     snprintf(response_serialization_ms, sizeof(response_serialization_ms), "%" PRId64,
              response_serialization_us / 1000);
     const char *status = timed_out ? "timeout" : (is_error ? "error" : "ok");
+    const char *error_key = is_error && error_message && error_message[0] ? "error" : NULL;
+    const char *code_key = error_key && error_code && error_code[0] ? "error_code" : NULL;
     if (tool_name && tool_name[0] != '\0') {
         cbm_log(is_error ? CBM_LOG_WARN : CBM_LOG_INFO, "mcp.request", "protocol", "jsonrpc",
                 "method", method ? method : "", "tool", tool_name, "status", status, "duration_ms",
                 duration_ms, "handler_duration_ms", handler_duration_ms,
                 "response_serialization_ms", response_serialization_ms, "cancelled",
-                cancelled ? "true" : "false", "timed_out", timed_out ? "true" : "false", NULL);
+                cancelled ? "true" : "false", "timed_out", timed_out ? "true" : "false", error_key,
+                error_message, code_key, error_code, NULL);
     } else {
         cbm_log(is_error ? CBM_LOG_WARN : CBM_LOG_INFO, "mcp.request", "protocol", "jsonrpc",
                 "method", method ? method : "", "status", status, "duration_ms", duration_ms,
                 "handler_duration_ms", handler_duration_ms, "response_serialization_ms",
                 response_serialization_ms, "cancelled", cancelled ? "true" : "false", "timed_out",
-                timed_out ? "true" : "false", NULL);
+                timed_out ? "true" : "false", error_key, error_message, code_key, error_code, NULL);
     }
 }
 
