@@ -746,6 +746,12 @@ typedef struct {
      * on one thread, read only by the resolvers, freed by the route that
      * built it. NULL: no file of a row language (every site NO_ANSWER). */
     struct cbm_site_scope *site_scope;
+
+    /* What the project's Rust `use` items make of a function path
+     * (rust_scope.h): built before the first import is resolved, read only
+     * from then on, freed by the route that runs the resolvers. NULL: no Rust
+     * file in the run. */
+    struct cbm_rust_scope *rust_scope;
 } cbm_pipeline_ctx_t;
 
 /* The local names of a Rust file's imports whose written path starts in the
@@ -2427,6 +2433,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      longer bound to a project definition by its name alone
  *      (cbm_pipeline_go_name_guess_foreign). An index built before keeps such
  *      CALLS edges for its unchanged files, so it rebuilds once on upgrade.
+ *  48: Rust: an import, a call or a function value whose path goes through a
+ *      `pub use` item reaches the function that item re-exports, under its
+ *      own name or another (rust_scope.h, pass_pkgmap.c, rust_lsp.c). A path
+ *      that an import of another module closes (private, a cycle, another
+ *      crate's item) takes no function by name instead. A pattern binds after
+ *      what it is matched against (`let x = x();`, the value of an `if let`,
+ *      a `for` iterator; a match arm binds with the matched value's type), and
+ *      a path through a type (`Type::new`) is left to the per-file pass. An
+ *      index built before holds the old targets for its unchanged files, so it
+ *      rebuilds once on upgrade.
  *  49: The Route of a gRPC call whose client type a language engine knows is
  *      named after that type, not after the variable (emit_grpc_edge). An index
  *      built before keeps the old keys for its unchanged files.

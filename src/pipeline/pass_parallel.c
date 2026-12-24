@@ -78,6 +78,7 @@ static const double PP_GO_GRPC_TYPE_CONF = 0.85; /* a client known by its type's
 #include "pipeline/pass_lsp_cross.h" /* cbm_pxc_* helpers for fused cross-file LSP */
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/laravel_routing.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/site_bind.h"
 #include "lsp/rust_cargo.h"
 #include "lsp/c_lsp.h"
@@ -4673,6 +4674,14 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
         if (!tgt && !semantic_reference && !property_read) {
             scoped = cbm_pipeline_site_bind_usage(&site, usage, src);
         }
+        /* #3497: a function's path through another module's `use` item names what
+         * that item leads to, and nothing by name (rust_scope.h). MUST match
+         * pass_usages.c. */
+        if (lang == CBM_LANG_RUST && rc->pctx && !tgt && !semantic_reference &&
+            cbm_rust_scope_usage(rc->pctx->rust_scope, rc->main_gbuf, src, usage, &tgt) ==
+                CBM_RUST_USE_REFUSED) {
+            continue;
+        }
         if (scoped.verdict == CBM_SITE_PROVEN) {
             tgt = scoped.target;
         } else if (!tgt) {
@@ -5342,8 +5351,14 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
          * a mixed-source-root Java↔Kotlin site remains unresolved, so JVM
          * callers run whenever either kind of site exists. */
         bool jvm_cross_lsp = (lang == CBM_LANG_JAVA || lang == CBM_LANG_KOTLIN);
-        bool rust_workspace_cross_lsp =
-            (lang == CBM_LANG_RUST && rc->rust_manifest && rc->rust_manifest->member_count > 0);
+        /* Rust: another crate's function, or one behind another file's `use`
+         * item, can be answered wrong, not only left open, by the per-file
+         * pass, so the count of its answers says nothing. Without a re-export
+         * in the project it says as much as before. */
+        bool rust_scope_cross_lsp =
+            lang == CBM_LANG_RUST &&
+            ((rc->rust_manifest && rc->rust_manifest->member_count > 0) ||
+             (rc->pctx && cbm_rust_scope_has_reexports(rc->pctx->rust_scope)));
         int call_reference_sites = pp_call_reference_site_count(result, lang);
         int semantic_sites = result->calls.count + call_reference_sites;
         int qualified_lsp_sites = pp_qualified_lsp_site_count(result, lang);
@@ -5352,7 +5367,7 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         bool cross_lsp_eligible =
             (rc->all_defs && rc->def_count > 0 && cbm_pxc_has_cross_lsp(lang) &&
              (((semantic_sites > 0 || pending_lsp_site) &&
-               (jvm_cross_lsp || rust_workspace_cross_lsp || pending_lsp_site ||
+               (jvm_cross_lsp || rust_scope_cross_lsp || pending_lsp_site ||
                 qualified_lsp_sites < semantic_sites)) ||
               unowned_c_member) &&
              !is_generated) ||

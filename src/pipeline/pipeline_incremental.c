@@ -25,6 +25,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "cbm.h"
 #include "helpers.h" /* cbm_fqn_module */
 #include "pipeline/doc_links.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/scope_closure.h"
 #include "pipeline/site_bind.h"
 #include "store/store.h"
@@ -2023,6 +2024,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         }
         cbm_pipeline_sync_next_id(ctx->gbuf, &shared_ids);
 
+        cbm_rust_scope_begin(ctx, changed_files, ci, cache);
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
         rc = cbm_build_registry_from_cache(ctx, changed_files, ci, cache);
         if (rc == 0) {
@@ -2031,6 +2033,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         cbm_log_info("pass.timing", "pass", "incr_registry", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));
         if (rc != 0) {
+            cbm_rust_scope_end(ctx);
             free_incremental_result_cache(cache, ci);
             return rc;
         }
@@ -2204,6 +2207,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
     cross_resolve_cleanup:
         cbm_pipeline_site_scope_free(ctx->site_scope);
         ctx->site_scope = NULL;
+        cbm_rust_scope_end(ctx);
         if (module_def_index) {
             cbm_pxc_free_module_def_index(module_def_index);
         }
@@ -2291,6 +2295,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         /* the definitions pass built the shared layer's scope */
         cbm_pipeline_site_scope_free(ctx->site_scope);
         ctx->site_scope = NULL;
+        cbm_rust_scope_end(ctx);
         if (owns_cache) {
             free_incremental_result_cache(cache, ci);
             ctx->result_cache = prior_cache;

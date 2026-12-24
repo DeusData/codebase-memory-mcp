@@ -22719,6 +22719,898 @@ TEST(pipeline_rust_use_never_targets_a_method_parallel) {
     return rust_use_never_targets_a_method_case(52);
 }
 
+/* ── #3497: functions behind `pub use` ──────────────────────────────
+ *
+ * A fixture is a file table; a check names the edges of one type from every
+ * node of a name into one file (`file` NULL: into any file). */
+typedef struct {
+    const char *path;
+    const char *text;
+} rust_use_file_t;
+
+typedef struct {
+    const char *type;
+    const char *source; /* a function, or the importing file's own name */
+    const char *target;
+    const char *file;
+    int count;
+} rust_use_edge_t;
+
+/* Edges of `e`'s type, source, target and file; -1 on a query failure. */
+static int rust_use_edge_count(cbm_store_t *s, const char *project, const rust_use_edge_t *e) {
+    static const char sql[] =
+        "SELECT count(*) FROM edges e JOIN nodes f ON f.id=e.source_id "
+        "JOIN nodes t ON t.id=e.target_id WHERE e.project=?1 AND e.type=?2 AND f.name=?3 "
+        "AND (?4 IS NULL OR t.name=?4) AND (?5 IS NULL OR t.file_path=?5)";
+    const char *const args[] = {project, e->type, e->source, e->target, e->file};
+    sqlite3_stmt *st = NULL;
+    bool ok = sqlite3_prepare_v2(cbm_store_get_db(s), sql, -1, &st, NULL) == SQLITE_OK;
+    for (int i = 0; ok && i < 5; i++) {
+        ok = sqlite3_bind_text(st, i + 1, args[i], -1, SQLITE_TRANSIENT) == SQLITE_OK;
+    }
+    int count = ok && sqlite3_step(st) == SQLITE_ROW ? sqlite3_column_int(st, 0) : -1;
+    sqlite3_finalize(st);
+    return count;
+}
+
+/* Index the fixture and check every edge of the table (each table ends with a
+ * NULL entry). pad_files > 0 forces the parallel resolver. The number of
+ * checks that failed, each one printed. */
+static int rust_use_mismatches(const rust_use_file_t *files, const rust_use_edge_t *edges,
+                               int pad_files) {
+    char tmp[256] = "/tmp/cbm_rust_use_XXXXXX";
+    if (!cbm_mkdtemp(tmp)) {
+        return -1;
+    }
+    for (int i = 0; files[i].path; i++) {
+        write_temp_file(tmp, files[i].path, files[i].text);
+    }
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_use.db", &p);
+    int bad = s ? 0 : -1;
+    for (int i = 0; s && edges[i].type; i++) {
+        int n = rust_use_edge_count(s, cbm_pipeline_project_name(p), &edges[i]);
+        if (n != edges[i].count) {
+            printf("  pad=%d %s %s -> %s (%s): %d, want %d\n", pad_files, edges[i].type,
+                   edges[i].source, edges[i].target ? edges[i].target : "*",
+                   edges[i].file ? edges[i].file : "*", n, edges[i].count);
+            bad++;
+        }
+    }
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    return bad;
+}
+
+/* The sequential route, the parallel one, and the parallel one with every
+ * extracted file parked on disk before the scopes are read. */
+#define RUST_USE_CHECK(files, edges)                             \
+    do {                                                         \
+        ASSERT_EQ(rust_use_mismatches((files), (edges), 0), 0);  \
+        ASSERT_EQ(rust_use_mismatches((files), (edges), 52), 0); \
+        cbm_setenv("CBM_MEM_SPILL", "1", 1);                     \
+        int spilled = rust_use_mismatches((files), (edges), 52); \
+        cbm_unsetenv("CBM_MEM_SPILL");                           \
+        ASSERT_EQ(spilled, 0);                                   \
+        PASS();                                                  \
+    } while (0)
+
+/* The issue's tree, without a manifest, and a function that really has the
+ * exported name elsewhere: a renamed export is reached by an import, by an
+ * import that renames it again, by a path, as a value and through a local. */
+TEST(pipeline_rust_pub_use_renames_function) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const char other[] = "src/other.rs";
+    static const rust_use_file_t files[] = {
+        {"src/lib.rs", "mod codec;\nmod other;\npub mod upload;\npub mod again;\n"},
+        {"src/codec.rs", "mod gzip;\npub use gzip::pack as pack_gzip;\n"},
+        {gzip, "pub struct Packed;\nimpl Packed { pub fn seal(&self) {} }\n"
+               "pub fn pack(data: &[u8]) -> Packed { Packed }\n"},
+        {other, "pub struct Fake;\nimpl Fake { pub fn seal(&self) {} }\n"
+                "pub fn pack_gzip(data: &[u8]) -> Fake { Fake }\n"
+                "pub fn pack(data: &[u8]) -> Fake { Fake }\n"},
+        {"src/upload.rs", "use crate::codec::pack_gzip;\n"
+                          "fn accept<T>(_: T) {}\n"
+                          "pub fn send(data: &[u8]) { pack_gzip(data); }\n"
+                          "pub fn send_inline(data: &[u8]) { crate::codec::pack_gzip(data); }\n"
+                          "pub fn send_sealed(data: &[u8]) { pack_gzip(data).seal(); }\n"
+                          "pub fn give() { accept(pack_gzip); }\n"
+                          "pub fn give_inline() { accept(crate::codec::pack_gzip); }\n"
+                          "pub fn through_local(data: &[u8]) {\n"
+                          "    let f = crate::codec::pack_gzip;\n"
+                          "    f(data);\n"
+                          "}\n"},
+        {"src/again.rs", "use crate::codec::pack_gzip as compress;\n"
+                         "pub fn send_again(data: &[u8]) { compress(data); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"IMPORTS", "upload.rs", "pack", gzip, 1},
+                                            {"IMPORTS", "again.rs", "pack", gzip, 1},
+                                            {"CALLS", "send", "pack", gzip, 1},
+                                            {"CALLS", "send_inline", "pack", gzip, 1},
+                                            {"CALLS", "send_again", "pack", gzip, 1},
+                                            {"CALLS", "send_sealed", "seal", gzip, 1},
+                                            {"CALLS", "through_local", "pack", gzip, 1},
+                                            {"CALL_REFERENCE", "give", "pack", gzip, 1},
+                                            {"CALL_REFERENCE", "give_inline", "pack", gzip, 1},
+                                            {"CALLS", "give", "pack", NULL, 0},
+                                            {"CALLS", "give_inline", "pack", NULL, 0},
+                                            {"USAGE", "give", "pack", NULL, 0},
+                                            {"USAGE", "give_inline", "pack", NULL, 0},
+                                            {"IMPORTS", "upload.rs", NULL, other, 0},
+                                            {"IMPORTS", "again.rs", NULL, other, 0},
+                                            {"CALLS", "send", NULL, other, 0},
+                                            {"CALLS", "send_inline", NULL, other, 0},
+                                            {"CALLS", "send_again", NULL, other, 0},
+                                            {"CALLS", "send_sealed", NULL, other, 0},
+                                            {"CALLS", "through_local", NULL, other, 0},
+                                            {"USAGE", "through_local", NULL, other, 0},
+                                            {"USAGE", "through_local", "pack", gzip, 1},
+                                            {"USAGE", "give", NULL, other, 0},
+                                            {"USAGE", "give_inline", NULL, other, 0},
+                                            {"CALL_REFERENCE", "give", NULL, other, 0},
+                                            {"CALL_REFERENCE", "give_inline", NULL, other, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* An export that keeps its name, among functions of that name: one that sorts
+ * first, one that lies nearer to the exporting module than the exported one,
+ * and one in the calling file, which the per-file pass takes with confidence
+ * and which is also the caller itself. */
+TEST(pipeline_rust_pub_use_keeps_name) {
+    static const char deep[] = "src/codec/zlib/deep.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"same\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod aaa;\nmod codec;\npub mod upload;\npub mod wrap;\n"},
+        {"src/aaa.rs", "pub fn pack(data: &[u8]) {}\n"},
+        {"src/codec/mod.rs", "mod near;\nmod zlib;\npub use zlib::deep::pack;\n"},
+        {"src/codec/near.rs", "pub fn pack(data: &[u8]) {}\n"},
+        {"src/codec/zlib/mod.rs", "pub mod deep;\n"},
+        {deep, "pub fn pack(data: &[u8]) {}\n"},
+        {"src/upload.rs", "use crate::codec::pack;\n"
+                          "fn accept(_: fn(&[u8])) {}\n"
+                          "pub fn send(data: &[u8]) { pack(data); }\n"
+                          "pub fn send_inline(data: &[u8]) { crate::codec::pack(data); }\n"
+                          "pub fn give() { accept(pack); }\n"},
+        {"src/wrap.rs", "pub fn pack(data: &[u8]) { crate::codec::pack(data); }\n"
+                        "pub fn beside(data: &[u8]) { crate::codec::pack(data); pack(data); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {
+        {"IMPORTS", "upload.rs", "pack", deep, 1},   {"IMPORTS", "upload.rs", "pack", NULL, 1},
+        {"CALLS", "send", "pack", deep, 1},          {"CALLS", "send", "pack", NULL, 1},
+        {"CALLS", "send_inline", "pack", deep, 1},   {"CALLS", "send_inline", "pack", NULL, 1},
+        {"CALL_REFERENCE", "give", "pack", deep, 1}, {"CALL_REFERENCE", "give", "pack", NULL, 1},
+        {"CALLS", "pack", "pack", deep, 1},          {"CALLS", "pack", "pack", NULL, 1},
+        {"CALLS", "beside", "pack", deep, 1},        {"CALLS", "beside", "pack", "src/wrap.rs", 1},
+        {"CALLS", "beside", "pack", NULL, 2},        {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* Chains: grouped items, `self::`, `super::` and `crate::` in the exports,
+ * several hops, a glob, a re-exported module, a module alias at the call, and
+ * a `use` inside the calling function.
+ * A module and a function of one name are both exported under it: the import
+ * keeps the module, the call takes the function. */
+TEST(pipeline_rust_pub_use_chains) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const char decoy[] = "src/zz.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"chain\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod codec;\nmod facade;\nmod zz;\npub mod caller;\n"
+                       "pub use facade::squeeze;\n"},
+        {"src/codec/mod.rs", "pub mod gzip;\npub mod inner;\n"
+                             "pub use self::{gzip::{pack as gzip_pack, unpack}, inner::*};\n"
+                             "pub use gzip::gzip;\n"},
+        {gzip, "pub fn pack() {}\npub fn unpack() {}\npub fn gzip() {}\npub fn level() {}\n"},
+        {"src/codec/inner.rs", "pub use super::gzip::level as depth;\n"},
+        {"src/facade.rs", "pub use crate::codec::gzip_pack as squeeze;\n"
+                          "pub use crate::codec::gzip as gz;\n"},
+        {decoy, "pub fn pack() {}\npub fn unpack() {}\npub fn gzip() {}\npub fn level() {}\n"
+                "pub fn gzip_pack() {}\npub fn squeeze() {}\npub fn depth() {}\n"},
+        {"src/caller.rs",
+         "use crate::codec::{gzip, unpack};\n"
+         "use crate::facade as api;\n"
+         "use crate::squeeze;\n"
+         "pub fn hops() { squeeze(); }\n"
+         "pub fn alias() { api::squeeze(); }\n"
+         "pub fn grouped() { unpack(); }\n"
+         "pub fn glob() { crate::codec::depth(); }\n"
+         "pub fn module() { api::gz::level(); }\n"
+         "pub fn both() { gzip(); }\n"
+         "pub fn both_module() { gzip::level(); }\n"
+         "pub fn in_body() {\n"
+         "    use crate::{codec::{self, unpack as open}, facade::{squeeze as sq}};\n"
+         "    codec::depth(); open(); sq();\n"
+         "}\n"
+         "pub mod nested {\n"
+         "    use super::*;\n"
+         "    pub fn upward() { super::super::codec::gzip_pack(); }\n"
+         "    pub fn inherited() { squeeze(); }\n"
+         "}\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"IMPORTS", "caller.rs", "pack", gzip, 1},
+                                            {"IMPORTS", "caller.rs", "unpack", gzip, 1},
+                                            {"IMPORTS", "caller.rs", "gzip", gzip, 0},
+                                            {"CALLS", "hops", "pack", gzip, 1},
+                                            {"CALLS", "alias", "pack", gzip, 1},
+                                            {"CALLS", "grouped", "unpack", gzip, 1},
+                                            {"CALLS", "glob", "level", gzip, 1},
+                                            {"CALLS", "module", "level", gzip, 1},
+                                            {"CALLS", "both", "gzip", gzip, 1},
+                                            {"CALLS", "both_module", "level", gzip, 1},
+                                            {"CALLS", "in_body", "level", gzip, 1},
+                                            {"CALLS", "in_body", "unpack", gzip, 1},
+                                            {"CALLS", "in_body", "pack", gzip, 1},
+                                            {"CALLS", "in_body", NULL, decoy, 0},
+                                            {"CALLS", "upward", "pack", gzip, 1},
+                                            {"CALLS", "inherited", "pack", gzip, 1},
+                                            {"IMPORTS", "caller.rs", NULL, decoy, 0},
+                                            {"CALLS", "hops", NULL, decoy, 0},
+                                            {"CALLS", "alias", NULL, decoy, 0},
+                                            {"CALLS", "grouped", NULL, decoy, 0},
+                                            {"CALLS", "glob", NULL, decoy, 0},
+                                            {"CALLS", "module", NULL, decoy, 0},
+                                            {"CALLS", "both", NULL, decoy, 0},
+                                            {"CALLS", "both_module", NULL, decoy, 0},
+                                            {"CALLS", "upward", NULL, decoy, 0},
+                                            {"CALLS", "inherited", NULL, decoy, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* An import counts for the modules that can see it and for no other, whose
+ * path then takes no function by name either: private, pub(super), pub(in),
+ * and pub(crate) across two crates of a workspace. */
+TEST(pipeline_rust_pub_use_visibility) {
+    static const char gzip[] = "app/src/codec/gzip.rs";
+    static const char decoy[] = "app/src/zz.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[workspace]\nmembers = [\"app\", \"tool\"]\n"},
+        {"app/Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"tool/Cargo.toml", "[package]\nname = \"tool\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                            "[dependencies]\napp = { path = \"../app\" }\n"},
+        {"app/src/lib.rs", "pub mod codec;\nmod zz;\nmod outside;\n"},
+        {"app/src/codec/mod.rs", "mod gzip;\nmod user;\npub mod sub;\n"
+                                 "use gzip::pack as own_pack;\nuse gzip::shared;\n"
+                                 "pub(crate) use gzip::pack as crate_pack;\n"
+                                 "pub use gzip::pack as open_pack;\n"
+                                 "pub fn inside() { own_pack(); self::own_pack(); }\n"},
+        {gzip, "pub fn pack() {}\npub fn shared() {}\n"},
+        {"app/src/codec/user.rs", "pub fn below() { super::own_pack(); }\n"
+                                  "pub fn super_seen() { super::sub::super_pack(); }\n"
+                                  "pub fn in_unknown() { super::sub::in_pack(); }\n"},
+        {"app/src/codec/sub.rs", "pub(super) use super::gzip::pack as super_pack;\n"
+                                 "pub(in crate::codec) use super::gzip::pack as in_pack;\n"
+                                 "pub fn in_own() { self::in_pack(); }\n"},
+        {decoy, "pub fn own_pack() {}\npub fn crate_pack() {}\npub fn open_pack() {}\n"
+                "pub fn super_pack() {}\npub fn in_pack() {}\npub fn shared() {}\n"},
+        {"app/src/outside.rs", "use crate::codec::own_pack;\n"
+                               "fn accept(_: fn()) {}\n"
+                               "pub fn private_import() { own_pack(); }\n"
+                               "pub fn private_path() { crate::codec::own_pack(); }\n"
+                               "pub fn private_value() { accept(crate::codec::own_pack); }\n"
+                               "pub fn private_same() { crate::codec::shared(); }\n"
+                               "pub fn private_let() { let f = own_pack; f(); }\n"
+                               "pub fn crate_seen() { crate::codec::crate_pack(); }\n"
+                               "pub fn super_hidden() { crate::codec::sub::super_pack(); }\n"
+                               "pub fn in_hidden() { crate::codec::sub::in_pack(); }\n"},
+        {"tool/src/lib.rs", "pub fn other_crate() { app::codec::crate_pack(); }\n"
+                            "pub fn other_open() { app::codec::open_pack(); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "inside", "pack", gzip, 1},
+                                            {"CALLS", "below", "pack", gzip, 1},
+                                            {"CALLS", "super_seen", "pack", gzip, 1},
+                                            {"CALLS", "in_own", "pack", gzip, 1},
+                                            {"CALLS", "crate_seen", "pack", gzip, 1},
+                                            {"CALLS", "other_open", "pack", gzip, 1},
+                                            {"IMPORTS", "outside.rs", NULL, NULL, 0},
+                                            {"CALLS", "private_import", NULL, NULL, 0},
+                                            {"CALLS", "private_path", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "private_value", NULL, NULL, 0},
+                                            {"USAGE", "private_value", NULL, gzip, 0},
+                                            {"USAGE", "private_value", NULL, decoy, 0},
+                                            {"CALLS", "private_same", NULL, NULL, 0},
+                                            {"USAGE", "private_path", NULL, NULL, 0},
+                                            {"USAGE", "private_same", NULL, NULL, 0},
+                                            {"USAGE", "private_let", NULL, NULL, 0},
+                                            {"CALLS", "super_hidden", NULL, NULL, 0},
+                                            {"CALLS", "in_hidden", NULL, NULL, 0},
+                                            {"CALLS", "in_unknown", "pack", gzip, 1},
+                                            {"CALLS", "other_crate", NULL, NULL, 0},
+                                            {"CALLS", "inside", NULL, decoy, 0},
+                                            {"CALLS", "crate_seen", NULL, decoy, 0},
+                                            {"CALLS", "other_open", NULL, decoy, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* `pub(in crate::outer)`: the module the path names and everything inside it
+ * see the export, a sibling of that module does not. Callers: in the module
+ * itself, in a nested module, beside the exporting module through a second
+ * export, and outside. The project has a function of each name elsewhere. */
+TEST(pipeline_rust_pub_use_in_path) {
+    static const char gzip[] = "src/outer/codec/gzip.rs";
+    static const char decoy[] = "src/zz.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod outer;\nmod side;\nmod zz;\n"},
+        {"src/outer/mod.rs", "mod api;\nmod client;\nmod codec;\nmod deep;\n"
+                             "pub fn run() { codec::pack(); }\n"},
+        {"src/outer/codec/mod.rs", "mod gzip;\npub(in crate::outer) use gzip::pack;\n"},
+        {gzip, "pub fn pack() {}\n"},
+        {"src/outer/deep.rs", "pub fn nested() { super::codec::pack(); }\n"},
+        {"src/outer/api.rs", "pub(in crate::outer) use super::codec::pack as compress;\n"},
+        {"src/outer/client.rs", "pub fn hop() { super::api::compress(); }\n"},
+        {"src/side.rs", "pub fn outside() { crate::outer::codec::pack(); }\n"},
+        {decoy, "pub fn pack() {}\npub fn compress() {}\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {
+        {"CALLS", "run", "pack", gzip, 1}, {"CALLS", "nested", "pack", gzip, 1},
+        {"CALLS", "hop", "pack", gzip, 1}, {"CALLS", "outside", NULL, NULL, 0},
+        {"CALLS", "run", NULL, decoy, 0},  {"CALLS", "nested", NULL, decoy, 0},
+        {"CALLS", "hop", NULL, decoy, 0},  {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* Exports that lead to no one function: a circle, an item exported as itself,
+ * two different functions under one name, and another crate's function. The
+ * project has a function of each name, which none of them names. */
+TEST(pipeline_rust_pub_use_dead_ends) {
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"dead\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"
+                       "[dependencies]\nflate = \"1\"\n"},
+        {"src/lib.rs", "mod a;\nmod b;\nmod two;\nmod ext;\nmod zz;\npub mod caller;\n"},
+        {"src/a.rs", "pub use crate::b::run;\npub use crate::a::itself;\n"},
+        {"src/b.rs", "pub use crate::a::run;\n"},
+        {"src/two/mod.rs", "mod unix;\nmod windows;\n"
+                           "#[cfg(unix)]\npub use unix::open;\n"
+                           "#[cfg(windows)]\npub use windows::open;\n"},
+        {"src/two/unix.rs", "pub fn open() {}\n"},
+        {"src/two/windows.rs", "pub fn open() {}\n"},
+        {"src/ext.rs", "pub use flate::deflate;\n"},
+        {"src/zz.rs", "pub fn run() {}\npub fn itself() {}\npub fn deflate() {}\n"},
+        {"src/caller.rs", "use crate::a::run;\n"
+                          "use crate::ext::deflate;\n"
+                          "fn accept(_: fn()) {}\n"
+                          "pub fn circle() { run(); }\n"
+                          "pub fn circle_path() { crate::b::run(); }\n"
+                          "pub fn circle_value() { accept(run); }\n"
+                          "pub fn self_circle() { crate::a::itself(); }\n"
+                          "pub fn twice() { crate::two::open(); }\n"
+                          "pub fn foreign() { deflate(); crate::ext::deflate(); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"IMPORTS", "caller.rs", NULL, NULL, 0},
+                                            {"IMPORTS", "a.rs", NULL, "src/zz.rs", 0},
+                                            {"IMPORTS", "b.rs", NULL, "src/zz.rs", 0},
+                                            {"CALLS", "circle", NULL, NULL, 0},
+                                            {"CALLS", "circle_path", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "circle_value", NULL, NULL, 0},
+                                            {"USAGE", "circle_value", NULL, "src/zz.rs", 0},
+                                            {"CALLS", "self_circle", NULL, NULL, 0},
+                                            {"CALLS", "twice", NULL, NULL, 0},
+                                            {"CALLS", "foreign", NULL, NULL, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* What hides the exported name, or only shares it: a parameter, a closure, a
+ * local that holds another function, an item and a `use` inside the function,
+ * an associated function and a method. */
+TEST(pipeline_rust_pub_use_shadowed) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"shade\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod codec;\nmod zstd;\npub mod caller;\n"},
+        {"src/codec.rs", "mod gzip;\npub use gzip::pack as pack_gzip;\npub use gzip::pack;\n"},
+        {gzip, "pub fn pack() {}\n"},
+        {"src/zstd.rs", "pub fn pack() {}\n"},
+        {"src/caller.rs", "use crate::codec::{pack, pack_gzip};\n"
+                          "pub struct Codec;\n"
+                          "impl Codec {\n"
+                          "    pub fn pack() {}\n"
+                          "    pub fn pack_gzip(&self) {}\n"
+                          "}\n"
+                          "pub fn parameter(pack_gzip: fn()) { pack_gzip(); }\n"
+                          "pub fn closure() { let pack_gzip = || {}; pack_gzip(); }\n"
+                          "pub fn local() { let pack = crate::zstd::pack; pack(); }\n"
+                          "pub fn inner_item() { fn pack_gzip() {} pack_gzip(); }\n"
+                          "pub fn inner_use() { use crate::zstd::pack; pack(); }\n"
+                          "pub fn two_blocks(b: bool) {\n"
+                          "    if b { use crate::codec::pack as go; go(); }\n"
+                          "    else { use crate::zstd::pack as go; go(); }\n"
+                          "}\n"
+                          "pub fn associated() { Codec::pack(); }\n"
+                          "pub fn method(c: Codec) { c.pack_gzip(); }\n"
+                          "pub fn passed(pack_gzip: fn()) { accept(pack_gzip); }\n"
+                          "fn accept(_: fn()) {}\n"
+                          "pub fn control() { pack_gzip(); pack(); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "parameter", NULL, gzip, 0},
+                                            {"CALLS", "closure", NULL, gzip, 0},
+                                            {"CALLS", "local", NULL, gzip, 0},
+                                            {"CALLS", "local", "pack", "src/zstd.rs", 1},
+                                            {"CALLS", "inner_item", NULL, gzip, 0},
+                                            {"CALLS", "inner_use", NULL, gzip, 0},
+                                            {"CALLS", "inner_use", "pack", "src/zstd.rs", 1},
+                                            {"CALLS", "two_blocks", "pack", gzip, 1},
+                                            {"CALLS", "two_blocks", "pack", "src/zstd.rs", 1},
+                                            {"CALL_REFERENCE", "passed", NULL, gzip, 0},
+                                            {"USAGE", "passed", NULL, gzip, 0},
+                                            {"CALLS", "associated", NULL, gzip, 0},
+                                            {"CALLS", "associated", "pack", "src/caller.rs", 1},
+                                            {"CALLS", "method", NULL, gzip, 0},
+                                            {"CALLS", "method", "pack_gzip", "src/caller.rs", 1},
+                                            {"CALLS", "control", "pack", gzip, 1},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* A `use`, an item or a local of a block counts in that block and the ones
+ * inside it: not beside it, not after it, and the innermost one wins. */
+TEST(pipeline_rust_pub_use_block_scopes) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const char zstd[] = "src/zstd.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"block\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod codec;\nmod zstd;\npub mod caller;\n"},
+        {"src/codec.rs", "mod gzip;\npub use gzip::{make, pack, size};\n"},
+        {gzip,
+         "pub struct Packed;\nimpl Packed { pub fn seal(&self) {} }\n"
+         "pub fn pack() {}\npub fn size() -> u32 { 1 }\npub fn make() -> Packed { Packed }\n"},
+        {zstd, "pub struct Frame;\nimpl Frame { pub fn seal(&self) {} }\n"
+               "pub fn pack() {}\npub fn size() -> u32 { 2 }\npub fn make() -> Frame { Frame }\n"},
+        {"src/caller.rs",
+         "use crate::codec::{make, pack, size};\n"
+         "fn accept(_: fn()) {}\n"
+         "pub fn siblings() {\n"
+         "    { use crate::zstd::pack as go; go(); }\n"
+         "    { use crate::codec::pack as go; go(); }\n"
+         "}\n"
+         "pub fn sibling_values() {\n"
+         "    { use crate::zstd::pack as go; accept(go); }\n"
+         "    { use crate::codec::pack as go; accept(go); }\n"
+         "}\n"
+         "pub fn after_use() { { use crate::zstd::pack; } pack(); }\n"
+         "pub fn before_use() { pack(); { use crate::zstd::pack; } }\n"
+         "pub fn after_item() { { fn pack() {} } pack(); }\n"
+         "pub fn after_let() { { let pack = crate::zstd::pack; } pack(); }\n"
+         "pub fn value_after() { { use crate::zstd::pack; } accept(pack); }\n"
+         "pub fn value_module() { use crate::codec; accept(codec::pack); }\n"
+         "pub fn inherited() { use crate::zstd::pack; if true { loop { pack(); } } }\n"
+         "pub fn use_over_let() {\n"
+         "    let pack = crate::codec::pack;\n"
+         "    { use crate::zstd::pack; pack(); }\n"
+         "}\n"
+         "pub fn let_over_use() {\n"
+         "    use crate::zstd::pack;\n"
+         "    let pack = crate::codec::pack;\n"
+         "    pack();\n"
+         "}\n"
+         "pub fn typed() { let f = { use crate::zstd::make; make() }; f.seal(); }\n"
+         "pub fn in_macro() { use crate::zstd::size; println!(\"{}\", size()); }\n"
+         "pub fn after_macro() { { use crate::zstd::size; } println!(\"{}\", size()); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "siblings", "pack", zstd, 1},
+                                            {"CALLS", "siblings", "pack", gzip, 1},
+                                            {"CALL_REFERENCE", "sibling_values", "pack", zstd, 1},
+                                            {"CALL_REFERENCE", "sibling_values", "pack", gzip, 1},
+                                            {"CALLS", "after_use", "pack", gzip, 1},
+                                            {"CALLS", "after_use", NULL, zstd, 0},
+                                            {"CALLS", "before_use", "pack", gzip, 1},
+                                            {"CALLS", "before_use", NULL, zstd, 0},
+                                            {"CALLS", "after_item", "pack", gzip, 1},
+                                            {"CALLS", "after_let", "pack", gzip, 1},
+                                            {"CALLS", "after_let", NULL, zstd, 0},
+                                            {"CALL_REFERENCE", "value_after", "pack", gzip, 1},
+                                            {"CALL_REFERENCE", "value_after", NULL, zstd, 0},
+                                            {"CALL_REFERENCE", "value_module", "pack", gzip, 1},
+                                            {"CALLS", "inherited", "pack", zstd, 1},
+                                            {"CALLS", "inherited", NULL, gzip, 0},
+                                            {"CALLS", "use_over_let", "pack", zstd, 1},
+                                            {"CALLS", "use_over_let", NULL, gzip, 0},
+                                            {"CALLS", "let_over_use", "pack", gzip, 1},
+                                            {"CALLS", "let_over_use", NULL, zstd, 0},
+                                            {"CALLS", "typed", "make", zstd, 1},
+                                            {"CALLS", "typed", "seal", zstd, 1},
+                                            {"CALLS", "typed", NULL, gzip, 0},
+                                            {"CALLS", "in_macro", "size", zstd, 1},
+                                            {"CALLS", "in_macro", NULL, gzip, 0},
+                                            {"CALLS", "after_macro", "size", gzip, 1},
+                                            {"CALLS", "after_macro", NULL, zstd, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* A local that holds a refused path holds no function: neither the local's
+ * name nor the path's finds one, wherever the project has one of that name.
+ * The inline module's `secret` has the very QN the path reads as. */
+TEST(pipeline_rust_pub_use_refused_local) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"quiet\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod a;\nmod b;\nmod codec;\nmod zz;\npub mod caller;\n"},
+        {"src/a.rs", "pub use crate::b::run;\nmod inner { pub fn run() {} }\n"},
+        {"src/b.rs", "pub use crate::a::run;\n"},
+        {"src/codec.rs", "mod gzip;\nuse gzip::secret;\npub use gzip::open;\n"
+                         "mod inner { pub fn secret() {} }\n"},
+        {gzip, "pub fn secret() {}\npub fn open() {}\n"},
+        {"src/zz.rs", "pub fn secret() {}\npub fn run() {}\npub fn f() {}\npub fn quiet() {}\n"},
+        {"src/caller.rs",
+         "fn accept(_: fn()) {}\n"
+         "pub fn private_path() { let f = crate::codec::secret; f(); }\n"
+         "pub fn private_use() { use crate::codec::secret as quiet; let f = quiet; f(); }\n"
+         "pub fn copied() { let g = crate::codec::secret; let f = g; f(); }\n"
+         "pub fn circle() { let f = crate::a::run; f(); }\n"
+         "pub fn assigned() { let mut f = crate::codec::open; f = crate::codec::secret; f(); }\n"
+         "pub fn passed() { let f = crate::codec::secret; accept(f); }\n"
+         "pub fn control() { let f = crate::codec::open; f(); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "private_path", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "private_path", NULL, NULL, 0},
+                                            {"CALLS", "private_use", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "private_use", NULL, NULL, 0},
+                                            {"CALLS", "copied", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "copied", NULL, NULL, 0},
+                                            {"CALLS", "circle", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "circle", NULL, NULL, 0},
+                                            {"CALLS", "assigned", NULL, NULL, 0},
+                                            {"CALL_REFERENCE", "assigned", NULL, NULL, 0},
+                                            {"CALLS", "passed", "accept", "src/caller.rs", 1},
+                                            {"CALLS", "passed", NULL, NULL, 1},
+                                            {"CALL_REFERENCE", "passed", NULL, NULL, 0},
+                                            {"CALLS", "control", "open", gzip, 1},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+static _Atomic int g_rust_cross_files;
+
+static void rust_cross_files_log_sink(const char *line) {
+    const char *at = line && strstr(line, "parallel.resolve.lsp_cross_done")
+                         ? strstr(line, "files_processed=")
+                         : NULL;
+    if (at) {
+        atomic_store(&g_rust_cross_files, atoi(at + strlen("files_processed=")));
+    }
+}
+
+/* The parallel route resolves a Rust file across files only when the per-file
+ * pass left something open, unless the project has a re-export. */
+TEST(pipeline_rust_cross_lsp_only_for_reexports) {
+    static const char caller[] = "use std::collections::HashMap;\n"
+                                 "fn pack() {}\npub fn send() { pack(); }\n";
+    static const struct {
+        const char *codec;
+        int cross_files;
+    } cases[] = {{"pub fn open() {}\n", 0},
+                 {"mod gzip { pub fn open() {} }\nuse gzip::open;\n", 0},
+                 {"mod gzip { pub fn open() {} }\npub(self) use gzip::open;\n", 0},
+                 {"mod gzip { pub fn open() {} }\npub(crate) use gzip::open;\n", 1},
+                 {"mod gzip { pub fn open() {} }\npub use gzip::open;\n", 1}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const rust_use_file_t files[] = {{"src/lib.rs", "mod codec;\npub mod caller;\n"},
+                                         {"src/codec.rs", cases[i].codec},
+                                         {"src/caller.rs", caller},
+                                         {NULL, NULL}};
+        static const rust_use_edge_t edges[] = {{"CALLS", "send", "pack", "src/caller.rs", 1},
+                                                {NULL, NULL, NULL, NULL, 0}};
+        atomic_store(&g_rust_cross_files, -1);
+        CBMLogLevel prev = cbm_log_get_level();
+        cbm_log_set_level(CBM_LOG_INFO);
+        cbm_log_set_sink(rust_cross_files_log_sink);
+        int mismatches = rust_use_mismatches(files, edges, 52);
+        cbm_log_set_sink(NULL);
+        cbm_log_set_level(prev);
+        int ran = atomic_load(&g_rust_cross_files);
+        if (mismatches != 0 || ran != cases[i].cross_files) {
+            printf("  case %zu: %d files, want %d\n", i, ran, cases[i].cross_files);
+            bad++;
+        }
+    }
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+/* The edges of a database that `use` items take part in, as sorted text. */
+static char *rust_use_edges_text(const char *db_path) {
+    static const char sql[] =
+        "SELECT group_concat(line, char(10)) FROM (SELECT e.type || ' ' || f.qualified_name || "
+        "' -> ' || t.qualified_name || ' ' || e.properties AS line FROM edges e "
+        "JOIN nodes f ON f.id=e.source_id JOIN nodes t ON t.id=e.target_id "
+        "WHERE e.type IN ('IMPORTS','CALLS','CALL_REFERENCE','USAGE') ORDER BY line)";
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    sqlite3_stmt *st = NULL;
+    char *text = NULL;
+    if (s && sqlite3_prepare_v2(cbm_store_get_db(s), sql, -1, &st, NULL) == SQLITE_OK &&
+        sqlite3_step(st) == SQLITE_ROW && sqlite3_column_text(st, 0)) {
+        text = strdup((const char *)sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    if (s) {
+        cbm_store_close(s);
+    }
+    return text;
+}
+
+/* An unchanged caller follows an edit of the exporting module, and an edited
+ * caller finds the exports of unchanged modules: after every step the updated
+ * index has the edges of a fresh one. */
+/* A pattern binds after what it is matched against: the value of a `let` and
+ * its `else` block, the value of a `let` in an `if` or `while` condition and
+ * the iterator of a `for` still call the re-exported function, and an `else`
+ * branch does not see what its condition binds. Where the binding is in scope
+ * (later in the block, the body, a match arm's guard and body, closure and
+ * function parameters) it hides the function. */
+TEST(pipeline_rust_pub_use_binding_starts_after_its_statement) {
+    static const char gzip[] = "src/codec/gzip.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"binds\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod codec;\nmod zstd;\npub mod caller;\n"},
+        {"src/codec.rs", "mod gzip;\npub use gzip::{pack, size};\n"},
+        {gzip, "pub fn pack() -> u32 { 1 }\npub fn size() -> Option<u32> { Some(1) }\n"},
+        {"src/zstd.rs", "pub fn pack() -> u32 { 2 }\npub fn size() -> Option<u32> { Some(2) }\n"},
+        {"src/caller.rs",
+         "use crate::codec::{pack, size};\n"
+         "pub fn own_initializer() { let pack = pack(); }\n"
+         "pub fn own_block() { let pack = { pack() }; }\n"
+         "pub fn own_value() { let pack = pack; pack(); }\n"
+         "pub fn let_else_value() { let Some(size) = size() else { return; }; }\n"
+         "pub fn let_else_block() { let Some(size) = Some(1u32) else { size(); return; }; }\n"
+         "pub fn after_let() { let pack = 3u32; pack(); }\n"
+         "pub fn if_let_value() { if let Some(size) = size() {} }\n"
+         "pub fn if_let_else() { if let Some(size) = Some(1u32) {} else { size(); } }\n"
+         "pub fn if_let_body(f: Option<fn() -> Option<u32>>) { if let Some(size) = f { size(); } "
+         "}\n"
+         "pub fn while_let_value() { while let Some(size) = size() { break; } }\n"
+         "pub fn while_let_body(f: Option<fn() -> Option<u32>>) {\n"
+         "    while let Some(size) = f { size(); break; }\n"
+         "}\n"
+         "pub fn match_value() { match pack() { pack => {} } }\n"
+         "pub fn match_body(f: Option<fn() -> u32>) { match f { Some(pack) => { pack(); } None => "
+         "{} } }\n"
+         "pub fn match_guard(f: Option<fn() -> bool>) { match f { Some(pack) if pack() => {} _ => "
+         "{} } }\n"
+         "pub fn for_iter() { for size in size() {} }\n"
+         "pub fn for_body(v: Vec<fn() -> u32>) { for pack in v { pack(); } }\n"
+         "pub fn closure_param() { let c = |pack: fn() -> u32| pack(); c(crate::zstd::pack); }\n"
+         "pub fn fn_param(pack: fn() -> u32) { pack(); }\n"
+         "pub fn control() { pack(); size(); }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "own_initializer", "pack", gzip, 1},
+                                            {"CALLS", "own_block", "pack", gzip, 1},
+                                            {"CALLS", "own_value", "pack", gzip, 1},
+                                            {"CALLS", "let_else_value", "size", gzip, 1},
+                                            {"CALLS", "let_else_block", "size", gzip, 1},
+                                            {"CALLS", "if_let_value", "size", gzip, 1},
+                                            {"CALLS", "if_let_else", "size", gzip, 1},
+                                            {"CALLS", "while_let_value", "size", gzip, 1},
+                                            {"CALLS", "match_value", "pack", gzip, 1},
+                                            {"CALLS", "for_iter", "size", gzip, 1},
+                                            {"CALLS", "control", "pack", gzip, 1},
+                                            {"CALLS", "control", "size", gzip, 1},
+                                            {"CALLS", "after_let", NULL, NULL, 0},
+                                            {"CALLS", "if_let_body", NULL, NULL, 0},
+                                            {"CALLS", "while_let_body", NULL, NULL, 0},
+                                            {"CALLS", "match_body", NULL, NULL, 0},
+                                            {"CALLS", "match_guard", NULL, NULL, 0},
+                                            {"CALLS", "for_body", NULL, NULL, 0},
+                                            {"CALLS", "closure_param", NULL, gzip, 0},
+                                            {"CALLS", "fn_param", NULL, NULL, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* A path through a type (`Client::new`, `Shape::unit`, `Make::make`) gets no
+ * answer from the `use` items: its last name is a member, which they do not
+ * hold. Here the type comes through an import the index refuses (another
+ * module's private one), and the per-file answer stands. */
+TEST(pipeline_rust_pub_use_type_paths_keep_the_file_answer) {
+    static const char model[] = "src/model.rs";
+    static const char decoy[] = "src/decoy.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"typed\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "pub mod model;\npub mod codec;\nmod outside;\nmod decoy;\n"},
+        {model, "pub struct Client;\nimpl Client { pub fn new() -> Client { Client } }\n"
+                "pub enum Shape { Round(u32) }\n"
+                "impl Shape { pub fn unit() -> Shape { Shape::Round(1) } }\n"
+                "pub trait Make { fn make() -> Self; }\n"
+                "impl Make for Client { fn make() -> Client { Client } }\n"},
+        {"src/codec/mod.rs", "mod gzip;\nuse crate::model::{Client, Make, Shape};\n"
+                             "pub use gzip::pack as open_pack;\n"},
+        {"src/codec/gzip.rs", "pub fn pack() {}\n"},
+        {decoy,
+         "pub fn new() -> u32 { 0 }\npub fn unit() -> u32 { 0 }\npub fn make() -> u32 { 0 }\n"},
+        {"src/outside.rs", "use crate::codec::{Client, Make, Shape};\n"
+                           "pub fn type_path() { Client::new(); }\n"
+                           "pub fn enum_assoc() { Shape::unit(); }\n"
+                           "pub fn trait_path() -> Client { Make::make() }\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {{"CALLS", "type_path", "new", model, 1},
+                                            {"CALLS", "enum_assoc", "unit", model, 1},
+                                            {"CALLS", "trait_path", "make", model, 1},
+                                            {"CALLS", "type_path", NULL, decoy, 0},
+                                            {"CALLS", "enum_assoc", NULL, decoy, 0},
+                                            {"CALLS", "trait_path", NULL, decoy, 0},
+                                            {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+TEST(pipeline_rust_pub_use_incremental_matches_full) {
+    static const char codec[] = "src/codec.rs";
+    static const char upload[] = "src/upload.rs";
+    static const char to_gzip[] =
+        "mod gzip;\nmod zstd;\npub use gzip::pack;\npub use gzip::pack as pack_as;\n";
+    static const struct {
+        const char *name;
+        const char *path;
+        const char *text;
+        cbm_incremental_route_t route;
+        const char *target; /* of send and send_as; NULL: they have none */
+    } steps[] = {
+        {"caller body", upload,
+         "use crate::codec::{pack, pack_as};\n"
+         "pub fn send() { let _x = 1; pack(); }\npub fn send_as() { pack_as(); }\n",
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, "src/codec/gzip.rs"},
+        {"target body", "src/codec/gzip.rs", "pub fn pack() { let _y = 2; }\n",
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, "src/codec/gzip.rs"},
+        {"other target", codec,
+         "mod gzip;\nmod zstd;\npub use zstd::pack;\npub use zstd::pack as pack_as;\n",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL, "src/codec/zstd.rs"},
+        {"private", codec, "mod gzip;\nmod zstd;\nuse zstd::pack;\nuse zstd::pack as pack_as;\n",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL, NULL},
+        {"public again", codec, to_gzip, CBM_INCREMENTAL_ROUTE_FORCED_FULL, "src/codec/gzip.rs"},
+        {"removed", codec, "mod gzip;\nmod zstd;\npub use gzip::pack;\n",
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL, "src/codec/gzip.rs"},
+    };
+    char tmp[256] = "/tmp/cbm_rust_use_inc_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"inc\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs", "mod codec;\npub mod upload;\n");
+    write_temp_file(tmp, codec, to_gzip);
+    write_temp_file(tmp, "src/codec/gzip.rs", "pub fn pack() {}\n");
+    write_temp_file(tmp, "src/codec/zstd.rs", "pub fn pack() {}\n");
+    write_temp_file(tmp, upload,
+                    "use crate::codec::{pack, pack_as};\n"
+                    "pub fn send() { pack(); }\npub fn send_as() { pack_as(); }\n");
+    char inc_db[320];
+    char full_db[320];
+    snprintf(inc_db, sizeof(inc_db), "%s/rust_use_inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/rust_use_full.db", tmp);
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_use_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        write_temp_file(tmp, steps[i].path, steps[i].text);
+        cbm_pipeline_incremental_test_reset_faults();
+        s = rust_fixture_run(tmp, 0, "rust_use_inc.db", &p);
+        ASSERT_NOT_NULL(s);
+        const char *project = cbm_pipeline_project_name(p);
+        bool renamed = strstr(steps[i].name, "removed") == NULL;
+        rust_use_edge_t send = {"CALLS", "send", NULL, steps[i].target, steps[i].target ? 1 : 0};
+        rust_use_edge_t as = {"CALLS", "send_as", NULL, NULL, steps[i].target && renamed ? 1 : 0};
+        bool ok = cbm_pipeline_incremental_test_last_route() == steps[i].route &&
+                  rust_use_edge_count(s, project, &send) == send.count &&
+                  rust_use_edge_count(s, project, &as) == as.count;
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+
+        cbm_unlink(full_db);
+        s = rust_fixture_run(tmp, 0, "rust_use_full.db", &p);
+        ASSERT_NOT_NULL(s);
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+        char *inc = rust_use_edges_text(inc_db);
+        char *full = rust_use_edges_text(full_db);
+        if (!ok || !inc || !full || strcmp(inc, full) != 0) {
+            printf("  step '%s'\n  incremental:\n%s\n  full:\n%s\n", steps[i].name, inc ? inc : "-",
+                   full ? full : "-");
+            bad++;
+        }
+        free(inc);
+        free(full);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+/* The follow-ups through updates: a body edit that adds a call in a `let` of
+ * the callee's name, one that adds a path through a type behind an import the
+ * index refuses, and an edit of that type's method body are repaired in place,
+ * and after every step the updated index has the edges of a fresh one. */
+TEST(pipeline_rust_pub_use_followups_incremental_matches_full) {
+    static const char caller[] = "src/caller.rs";
+    static const char model[] = "src/model.rs";
+    static const char head[] = "use crate::codec::pack;\nuse crate::view::Client;\n";
+    static const struct {
+        const char *name;
+        const char *path;
+        const char *text;
+        const char *source; /* the caller whose call is checked */
+        const char *target;
+        const char *file;
+    } steps[] = {
+        {"let of the callee's name", caller,
+         "use crate::codec::pack;\nuse crate::view::Client;\n"
+         "pub fn shadow() { let pack = pack(); }\npub fn typed() {}\n",
+         "shadow", "pack", "src/codec/gzip.rs"},
+        {"path through a type", caller,
+         "use crate::codec::pack;\nuse crate::view::Client;\n"
+         "pub fn shadow() { let pack = pack(); }\npub fn typed() { Client::new(); }\n",
+         "typed", "new", model},
+        {"method body", model,
+         "pub struct Client;\nimpl Client { pub fn new() -> Client { let _z = 3; Client } }\n",
+         "typed", "new", model},
+    };
+    char tmp[256] = "/tmp/cbm_rust_use_inc2_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"inc2\"\nversion = \"0.1.0\"\nedition = \"2021\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod model;\npub mod view;\nmod codec;\npub mod caller;\nmod decoy;\n");
+    write_temp_file(tmp, model,
+                    "pub struct Client;\nimpl Client { pub fn new() -> Client { Client } }\n");
+    write_temp_file(tmp, "src/view.rs", "use crate::model::Client;\npub fn unused() {}\n");
+    write_temp_file(tmp, "src/codec.rs", "mod gzip;\npub use gzip::pack;\n");
+    write_temp_file(tmp, "src/codec/gzip.rs", "pub fn pack() -> u32 { 1 }\n");
+    write_temp_file(tmp, "src/decoy.rs", "pub fn new() -> u32 { 0 }\npub fn pack() -> u32 { 0 }\n");
+    char first[256];
+    snprintf(first, sizeof(first), "%spub fn shadow() {}\npub fn typed() {}\n", head);
+    write_temp_file(tmp, caller, first);
+    char inc_db[320];
+    char full_db[320];
+    snprintf(inc_db, sizeof(inc_db), "%s/rust_use_inc.db", tmp);
+    snprintf(full_db, sizeof(full_db), "%s/rust_use_full.db", tmp);
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_use_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(steps) / sizeof(steps[0]); i++) {
+        write_temp_file(tmp, steps[i].path, steps[i].text);
+        cbm_pipeline_incremental_test_reset_faults();
+        s = rust_fixture_run(tmp, 0, "rust_use_inc.db", &p);
+        ASSERT_NOT_NULL(s);
+        rust_use_edge_t call = {"CALLS", steps[i].source, steps[i].target, steps[i].file, 1};
+        cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+        bool ok = route == CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR &&
+                  rust_use_edge_count(s, cbm_pipeline_project_name(p), &call) == 1;
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+
+        cbm_unlink(full_db);
+        s = rust_fixture_run(tmp, 0, "rust_use_full.db", &p);
+        ASSERT_NOT_NULL(s);
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+        char *inc = rust_use_edges_text(inc_db);
+        char *full = rust_use_edges_text(full_db);
+        if (!ok || !inc || !full || strcmp(inc, full) != 0) {
+            printf("  step '%s' (route %d)\n  incremental:\n%s\n  full:\n%s\n", steps[i].name,
+                   (int)route, inc ? inc : "-", full ? full : "-");
+            bad++;
+        }
+        free(inc);
+        free(full);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(bad, 0);
+    PASS();
+}
+
+/* ── end of #3497 ── */
+
 /* Keep a same-named Cursor in the consumer crate so bare method names cannot
  * substitute for resolving the field type through the sibling crate's glob. */
 static int rust_workspace_typed_field_case(int pad_files) {
@@ -56074,6 +56966,20 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_reexport_of_two_candidates_is_no_import_target_parallel);
     RUN_TEST(pipeline_rust_use_never_targets_a_method);
     RUN_TEST(pipeline_rust_use_never_targets_a_method_parallel);
+    RUN_TEST(pipeline_rust_pub_use_renames_function);
+    RUN_TEST(pipeline_rust_pub_use_keeps_name);
+    RUN_TEST(pipeline_rust_pub_use_chains);
+    RUN_TEST(pipeline_rust_pub_use_visibility);
+    RUN_TEST(pipeline_rust_pub_use_in_path);
+    RUN_TEST(pipeline_rust_pub_use_dead_ends);
+    RUN_TEST(pipeline_rust_pub_use_shadowed);
+    RUN_TEST(pipeline_rust_pub_use_block_scopes);
+    RUN_TEST(pipeline_rust_pub_use_refused_local);
+    RUN_TEST(pipeline_rust_cross_lsp_only_for_reexports);
+    RUN_TEST(pipeline_rust_pub_use_binding_starts_after_its_statement);
+    RUN_TEST(pipeline_rust_pub_use_type_paths_keep_the_file_answer);
+    RUN_TEST(pipeline_rust_pub_use_incremental_matches_full);
+    RUN_TEST(pipeline_rust_pub_use_followups_incremental_matches_full);
     RUN_TEST(pipeline_rust_workspace_typed_field_calls);
     RUN_TEST(pipeline_rust_workspace_typed_field_calls_parallel);
     RUN_TEST(pipeline_rust_typed_field_incremental_matches_full);

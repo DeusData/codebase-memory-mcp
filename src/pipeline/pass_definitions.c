@@ -22,6 +22,7 @@ enum { PD_SWIFT_PROPS_MARGIN = 80 };
 #include <ctype.h>
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/site_bind.h"
+#include "pipeline/rust_scope.h"
 #include "graph_buffer/graph_buffer.h"
 #include "foundation/log.h"
 #include "foundation/mem_core.h" /* cbm_alloc/cbm_free: the grown properties buffer */
@@ -1228,6 +1229,8 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
                                            &scala_index);
             cbm_free(CBM_MEM_CLASS_OTHER, namespaces);
         }
+        /* freed with site_scope below, by the route that runs the resolvers */
+        cbm_rust_scope_begin(ctx, files, file_count, local_cache);
         for (int i = 0; i < file_count; i++) {
             if (cbm_pipeline_check_cancel(ctx)) {
                 break;
