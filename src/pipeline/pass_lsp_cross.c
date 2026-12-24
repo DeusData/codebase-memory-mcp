@@ -3295,17 +3295,38 @@ static void pxc_rx_continue_file(pxc_rx_ctx_t *c, int i, int64_t file_id, const 
     }
 }
 
-/* State i continues at an IMPORTS target. A named re-export edge that
- * reaches a definition directly (ordinary import resolution proved its
- * imported member) is that definition. */
+/* What `name` is at an IMPORTS target that is a definition, else NULL. A file
+ * and a definition in the index file of its folder can share one QN
+ * (`server/render.ts` beside `function render` in server/index.ts); an import
+ * of the file then lands on that definition, and the file's own definitions
+ * still stand under the QN. Any other definition was found by the path's last
+ * segment, so it is meant only when it bears the name. */
+static const cbm_gbuf_node_t *pxc_rx_direct(const pxc_rx_ctx_t *c, const cbm_gbuf_node_t *target,
+                                            const char *name) {
+    if (!target->qualified_name || !target->name || !target->file_path) {
+        return NULL;
+    }
+    char qn[CBM_SZ_1K];
+    int n = snprintf(qn, sizeof(qn), "%s.%s", target->qualified_name, name);
+    const cbm_gbuf_node_t *own =
+        n > 0 && (size_t)n < sizeof(qn) ? cbm_gbuf_find_by_qn(c->gbuf, qn) : NULL;
+    if (own && own->file_path && strcmp(own->file_path, target->file_path) != 0 &&
+        pxc_defined_symbol(c->gbuf, c->project, own->file_path, name) == own) {
+        return own;
+    }
+    return strcmp(target->name, name) == 0 ? target : NULL;
+}
+
+/* State i continues at an IMPORTS target: a definition, or a file. */
 static void pxc_rx_continue(pxc_rx_ctx_t *c, int i, const cbm_gbuf_node_t *target,
                             const char *name) {
     if (!target || !target->label) {
         return;
     }
     if (!pxc_label_is_container(target->label)) {
-        if (target->qualified_name) {
-            pxc_rx_join(c, i, target->id, false);
+        const cbm_gbuf_node_t *def = pxc_rx_direct(c, target, name);
+        if (def) {
+            pxc_rx_join(c, i, def->id, false);
         }
         return;
     }
@@ -3632,7 +3653,8 @@ static const cbm_gbuf_node_t *pxc_ts_barrel_def(const cbm_gbuf_t *gbuf, const CB
  * as it does there. That is the same definition only when the answer is
  * defined under the name the import binds: a value renamed on the way
  * (`export { svc as service }`) would read as another member of its module,
- * so it keeps the barrel target. */
+ * so it keeps the barrel target, as does one whose module shares its QN with a
+ * definition (pxc_rx_direct): the QN names that definition. */
 static const cbm_gbuf_node_t *pxc_ts_barrel_value(const cbm_gbuf_t *gbuf,
                                                   const CBMFileResult *result, const char *local,
                                                   const cbm_gbuf_node_t *target) {
@@ -3656,7 +3678,8 @@ static const cbm_gbuf_node_t *pxc_ts_barrel_value(const cbm_gbuf_t *gbuf,
     }
     memcpy(module_qn, def->qualified_name, len);
     module_qn[len] = '\0';
-    return cbm_gbuf_find_by_qn(gbuf, module_qn);
+    const cbm_gbuf_node_t *module = cbm_gbuf_find_by_qn(gbuf, module_qn);
+    return module && pxc_label_is_container(module->label) ? module : NULL;
 }
 
 static bool pxc_import_map_has_local(const char *const *keys, int count, const char *local_name) {

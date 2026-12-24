@@ -1581,6 +1581,53 @@ TEST(lrp_ts_barrel_named_reexport_wins_over_star) {
     PASS();
 }
 
+/* `server/render.ts` and a function `render` in server/index.ts have one QN, so
+ * a re-export from './server/render' lands on that function. It is not what
+ * the names mean: they reach the definitions of render.ts, and a name that
+ * file does not have reaches nothing. A type stands for its module, whose QN is
+ * the function's here, so its use is left to its name, which is unique. */
+TEST(lrp_ts_barrel_module_sharing_a_function_qn) {
+    static const LRP_File f[] = {
+        {"src/server/index.ts", "export function render(): number { return 0; }\n"},
+        {"src/server/render.ts", "export function helper(): number { return 1; }\n"
+                                 "export class Page {\n"
+                                 "  show(): number { return 1; }\n"
+                                 "}\n"
+                                 "export interface Opts { size: number; }\n"},
+        {"src/api/index.ts", "export { helper as apiHelper, Page, gone } from '../server/render';\n"
+                             "export type { Opts } from '../server/render';\n"},
+        {"src/app/decoy.ts", "export function apiHelper(): number { return 9; }\n"
+                             "export function gone(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { apiHelper, Page, gone, type Opts } from '../api';\n"
+                            "export function useHelper(): number { return apiHelper(); }\n"
+                            "export function usePage(): number { return new Page().show(); }\n"
+                            "export function useGone(): number { return gone(); }\n"
+                            "export function useOpts(o: Opts): number { return o.size; }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int helper = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useHelper",
+                                             "server.render.helper");
+    int show = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.usePage",
+                                           "server.render.Page.show");
+    int wrong = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useHelper",
+                                            "server.render");
+    int gone =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useGone", "server.render");
+    int opts = lrp_exact_edge_by_qn_suffix(store, lp.project, "USAGE", "main.useOpts",
+                                           "server.render.Opts");
+    printf("  [ts/barrel-shared-qn] helper=%d show=%d wrong=%d gone=%d opts=%d\n", helper, show,
+           wrong, gone, opts);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(helper, 1);
+    ASSERT_EQ(show, 1);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_EQ(gone, 0);
+    ASSERT_EQ(opts, 1);
+    PASS();
+}
+
 /* Star re-exports that form a cycle (a -> b -> a) share one answer: what b
  * re-exports from d under a new name is what a, and c above a, export too,
  * whichever importer asks first. The search for viaB at a returns to a while a
@@ -3015,6 +3062,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_renamed_value_is_not_the_modules_member);
     RUN_TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing);
     RUN_TEST(lrp_ts_barrel_named_reexport_wins_over_star);
+    RUN_TEST(lrp_ts_barrel_module_sharing_a_function_qn);
     RUN_TEST(lrp_ts_barrel_star_cycle_shares_answer);
     RUN_TEST(lrp_ts_barrel_long_rename_chain_binds_definition);
     RUN_TEST(lrp_ts_reexport_binds_no_local_name);
