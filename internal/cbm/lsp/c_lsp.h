@@ -86,6 +86,7 @@ typedef struct {
     /* The preprocessed per-file run only: the raw view's GoogleTest spans and
      * the line map (cbm_test_span_owner_qn). Borrowed; NULL otherwise. */
     const CBMTestSpanMap *pp_test_spans;
+    const CBMScopeMoveArray *scope_moves; /* cross-file walk only: c_restored_namespace; borrowed */
     int test_owner_seen_count;
     bool test_owner_error;
 
@@ -201,13 +202,15 @@ uint32_t cbm_c_lsp_test_walks_take(void);
 // Status variants distinguish memo/depth failure. Bool wrappers report success.
 // Completed output before a failed walk is kept. test_macro_names: the file's
 // CBMFileResult.cpp_test_macro_names (the bool wrappers pass cpp_mode, the
-// extraction default without configuration).
+// extraction default without configuration). scope_moves: its
+// CBMFileResult.scope_moves (NULL = none).
 CBMLSPStatus cbm_run_c_lsp_cross_status(CBMArena *arena, const char *source, int source_len,
                                         const char *module_qn, bool cpp_mode, CBMLSPDef *defs,
                                         int def_count, const char **include_paths,
                                         const char **include_ns_qns, int include_count,
                                         TSTree *cached_tree, // NULL = parse internally
-                                        CBMResolvedCallArray *out, bool test_macro_names);
+                                        CBMResolvedCallArray *out, bool test_macro_names,
+                                        const CBMScopeMoveArray *scope_moves);
 
 bool cbm_run_c_lsp_cross(CBMArena *arena, const char *source, int source_len, const char *module_qn,
                          bool cpp_mode, CBMLSPDef *defs, int def_count, const char **include_paths,
@@ -239,7 +242,7 @@ CBMLSPStatus cbm_run_c_lsp_cross_with_registry_status(
     CBMTypeRegistry *reg, // pre-built, finalized, READ-ONLY
     const char **include_paths, const char **include_ns_qns, int include_count,
     TSTree *cached_tree, // NULL = parse internally
-    CBMResolvedCallArray *out, bool test_macro_names);
+    CBMResolvedCallArray *out, bool test_macro_names, const CBMScopeMoveArray *scope_moves);
 
 bool cbm_run_c_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
                                        const char *module_qn, bool cpp_mode,

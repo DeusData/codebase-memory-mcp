@@ -2506,8 +2506,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      file's surface row stores the namespaces it opens (lsp_surface.c). An
  *      index built before holds the old labels and no namespaces for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  56: C++: an export macro may end in one underscore (`GTEST_API_`), and a
+ *      definition whose namespace the first parse lost around an export-macro
+ *      class gets it back (`testing.internal.X`, not `testing.X`), with no
+ *      Function left beside the class (preprocessor.cpp, cbm.c). An index
+ *      built before holds the old names for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 55 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 56 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

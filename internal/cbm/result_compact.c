@@ -422,6 +422,11 @@ static void cr_walk(cr_ctx_t *c, CBMFileResult *r) {
         cr_str(c, &r->scope.items[i].name);
         cr_str(c, &r->scope.items[i].qual);
     }
+    cr_array(c, (void **)&r->scope_moves.items, r->scope_moves.count, sizeof(CBMScopeMove));
+    for (int i = 0; i < r->scope_moves.count && r->scope_moves.items; i++) {
+        cr_str(c, &r->scope_moves.items[i].from);
+        cr_str(c, &r->scope_moves.items[i].to);
+    }
     cr_array(c, (void **)&r->usages.items, r->usages.count, sizeof(CBMUsage));
     for (int i = 0; i < r->usages.count && r->usages.items; i++) {
         cr_str(c, &r->usages.items[i].ref_name);
