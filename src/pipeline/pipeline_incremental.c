@@ -3959,7 +3959,8 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
                                                "grpc") != 0) {
             /* A gRPC call's edge ends at a Route, not in the client's file, so
-             * the callers whose Route key follows it are not its dependents. */
+             * the callers whose Route key follows it are not its dependents. Nor
+             * are the methods of a server, in another file than its struct. */
             why = "grpc_service_changed";
         } else {
             n_surface_changed++;

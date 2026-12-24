@@ -1123,18 +1123,24 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
 
     /* A generated Go client's proto service keys the Route of every call made
      * through it (emit_grpc_edge), so a changed proto package changes edges of
-     * other files (cbm_lsp_surface_key_changed). Written only when a file has
-     * such a client. */
+     * other files (cbm_lsp_surface_key_changed). So do the services a struct
+     * serves and the methods of a generated server base: they decide the HANDLES
+     * of methods that may be in any file of the package (create_go_grpc_handles).
+     * Written only when a file has such a type. */
     yyjson_mut_val *grpc = NULL;
     for (int i = 0; result && language == CBM_LANG_GO && i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
+        const char *owner = d->parent_class ? strrchr(d->parent_class, '.') : NULL;
+        if (owner && d->name && cbm_go_grpc_server_base(owner + 1)) {
+            grpc = grpc ? grpc : yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_str(doc, grpc, d->name);
+        }
         for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
-            if (strcmp(kv[0], CBM_PROP_GRPC_SERVICE) != 0) {
+            if (strcmp(kv[0], CBM_PROP_GRPC_SERVICE) != 0 &&
+                strcmp(kv[0], CBM_PROP_GRPC_SERVES) != 0) {
                 continue;
             }
-            if (!grpc) {
-                grpc = yyjson_mut_arr(doc);
-            }
+            grpc = grpc ? grpc : yyjson_mut_arr(doc);
             yyjson_mut_arr_add_str(doc, grpc, kv[1]);
         }
     }

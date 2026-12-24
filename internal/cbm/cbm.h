@@ -452,10 +452,20 @@ typedef struct CBMDefTypeFacts {
 #define CBM_TYPED_ONLY_TRUE "true"
 
 /* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
- * on a .proto service that has a package and on the client interface generated
- * Go code declares for one. It keys the service's Routes, so two services that
- * share a name in different packages stay apart. */
+ * on a .proto service that has a package and on what generated Go code declares
+ * for one: the client interface and Unimplemented<X>Server. It keys the
+ * service's Routes, so two services that share a name in different packages stay
+ * apart. */
 #define CBM_PROP_GRPC_SERVICE "grpc_service"
+
+/* extra_props key, on a Go struct, of the gRPC services it serves: those whose
+ * generated Unimplemented<X>Server or Unsafe<X>Server it embeds. '|'-joined, each
+ * "<X> <alias> <import path>", or "<X>" when the type is of its own package. */
+#define CBM_PROP_GRPC_SERVES "grpc_serves"
+
+/* Whether a Go type name is the server base protoc-gen-go-grpc generates,
+ * Unimplemented<X>Server: its exported methods are the rpcs of the service. */
+bool cbm_go_grpc_server_base(const char *type);
 
 /* extra_props key of a C++/CUDA GoogleTest body (TEST_F, TEST_P, TYPED_TEST,
  * TYPED_TEST_P): its fixture class, the macro's first argument. The body is

@@ -4078,18 +4078,12 @@ int cbm_test_enclosing_sweep_mismatches(const CBMFileResult *result) {
 }
 #endif
 
-/* The full proto name of the service a generated Go client interface calls: the
- * one its file spells in a "/<package>.<Service>/<Method>" string (a
- * *_FullMethodName constant, or the argument of Invoke in older output). NULL
- * when the file names none, or two that differ. */
-static const char *go_grpc_client_service(CBMArena *a, const char *source, size_t source_len,
-                                          const char *client) {
-    static const char suffix[] = "Client";
-    size_t len = strlen(client);
-    if (len < sizeof(suffix) || strcmp(client + len - (sizeof(suffix) - 1), suffix) != 0) {
-        return NULL;
-    }
-    size_t name_len = len - (sizeof(suffix) - 1);
+/* The full proto name of the service `name` in a generated Go file: the one the
+ * file spells in a "/<package>.<Service>/<Method>" string (a *_FullMethodName
+ * constant, or the argument of Invoke in older output). NULL when the file names
+ * none, or two that differ. */
+static const char *go_grpc_full_name(CBMArena *a, const char *source, size_t source_len,
+                                     const char *name, size_t name_len) {
     const char *end = source + source_len;
     const char *found = NULL;
     size_t found_len = 0;
@@ -4104,7 +4098,7 @@ static const char *go_grpc_client_service(CBMArena *a, const char *source, size_
         }
         size_t full_len = (size_t)(p - full);
         if (p == end || *p != '/' || full_len < name_len ||
-            memcmp(p - name_len, client, name_len) != 0 ||
+            memcmp(p - name_len, name, name_len) != 0 ||
             (full_len > name_len && p[-(ptrdiff_t)name_len - 1] != '.')) {
             continue;
         }
@@ -4117,18 +4111,104 @@ static const char *go_grpc_client_service(CBMArena *a, const char *source, size_
     return found ? cbm_arena_strndup(a, found, found_len) : NULL;
 }
 
-static void cbm_go_grpc_clients(CBMFileResult *result, const char *source, int source_len,
-                                CBMLanguage language) {
+/* X of a type name <prefix><X><suffix>, and its length; NULL when it is none. */
+static const char *go_grpc_type_service(const char *type, size_t len, const char *prefix,
+                                        const char *suffix, size_t *service_len) {
+    size_t head = strlen(prefix);
+    size_t tail = strlen(suffix);
+    if (len <= head + tail || strncmp(type, prefix, head) != 0 ||
+        memcmp(type + len - tail, suffix, tail) != 0) {
+        return NULL;
+    }
+    *service_len = len - head - tail;
+    return type + head;
+}
+
+bool cbm_go_grpc_server_base(const char *type) {
+    size_t len = 0;
+    return go_grpc_type_service(type, strlen(type), "Unimplemented", "Server", &len) != NULL;
+}
+
+/* Whether a Go import binds the package name `name`. An import without a name of
+ * its own has its path's last element here, but Go code calls
+ * "example.com/cartpb/v1" cartpb. */
+static bool go_import_binds(const CBMImport *imp, const char *name, size_t len) {
+    if (!imp->local_name || !imp->module_path) {
+        return false;
+    }
+    if (strlen(imp->local_name) == len && memcmp(imp->local_name, name, len) == 0) {
+        return true;
+    }
+    const char *last = strrchr(imp->module_path, '/');
+    if (!last || strcmp(last + 1, imp->local_name) != 0 || last[1] != 'v' || !last[2] ||
+        last[2 + strspn(last + 2, "0123456789")] != '\0') {
+        return false;
+    }
+    size_t before = (size_t)(last - imp->module_path);
+    return before >= len && memcmp(last - len, name, len) == 0 &&
+           (before == len || last[-(ptrdiff_t)len - 1] == '/');
+}
+
+/* The CBM_PROP_GRPC_SERVES value of a struct that embeds `embedded`, or NULL. */
+static const char *go_grpc_serves(CBMFileResult *result, const char *embedded) {
+    const char *serves = NULL;
+    for (const char *p = embedded; *p;) {
+        size_t len = strcspn(p, "|");
+        const char *next = p + len + (p[len] ? 1 : 0);
+        const char *dot = memchr(p, '.', len);
+        const char *type = dot ? dot + 1 : p;
+        size_t type_len = len - (size_t)(type - p);
+        size_t name_len = 0;
+        const char *name =
+            go_grpc_type_service(type, type_len, "Unimplemented", "Server", &name_len);
+        if (!name) {
+            name = go_grpc_type_service(type, type_len, "Unsafe", "Server", &name_len);
+        }
+        const char *alias = p + (*p == '*');
+        size_t alias_len = dot ? (size_t)(dot - alias) : 0;
+        const char *path = dot ? NULL : "";
+        for (int i = 0; name && !path && i < result->imports.count; i++) {
+            const CBMImport *imp = &result->imports.items[i];
+            if (go_import_binds(imp, alias, alias_len)) {
+                path = imp->module_path;
+            }
+        }
+        if (name && path) {
+            serves = cbm_arena_sprintf(&result->arena, "%s%s%.*s%s%.*s%s%s", serves ? serves : "",
+                                       serves ? "|" : "", (int)name_len, name, dot ? " " : "",
+                                       (int)alias_len, alias, dot ? " " : "", path);
+        }
+        p = next;
+    }
+    return serves;
+}
+
+/* Mark what a Go file declares of gRPC services: a generated client interface
+ * and server base with their service, a struct with the services it serves. */
+static void cbm_go_grpc_types(CBMFileResult *result, const char *source, int source_len,
+                              CBMLanguage language) {
     for (int i = 0; language == CBM_LANG_GO && i < result->defs.count; i++) {
         CBMDefinition *def = &result->defs.items[i];
-        if (!def->label || !def->name || strcmp(def->label, "Interface") != 0) {
+        bool interface = def->label && strcmp(def->label, "Interface") == 0;
+        if (!def->name || (!interface && (!def->label || strcmp(def->label, "Struct") != 0))) {
             continue;
         }
+        size_t name_len = 0;
+        const char *name =
+            go_grpc_type_service(def->name, strlen(def->name), interface ? "" : "Unimplemented",
+                                 interface ? "Client" : "Server", &name_len);
         const char *service =
-            go_grpc_client_service(&result->arena, source, (size_t)source_len, def->name);
+            name ? go_grpc_full_name(&result->arena, source, (size_t)source_len, name, name_len)
+                 : NULL;
         if (service) {
             def->extra_props = cbm_props_with_pair(&result->arena, def->extra_props,
                                                    CBM_PROP_GRPC_SERVICE, service);
+        }
+        const char *embedded = def->type_facts ? def->type_facts->go_embedded : NULL;
+        const char *serves = embedded ? go_grpc_serves(result, embedded) : NULL;
+        if (serves) {
+            def->extra_props =
+                cbm_props_with_pair(&result->arena, def->extra_props, CBM_PROP_GRPC_SERVES, serves);
         }
     }
 }
@@ -4645,7 +4725,7 @@ static CBMFileResult *extract_file_ex_body(
     }
     cbm_scope_end(scope);
     cbm_swift_type_imports(result, language);
-    cbm_go_grpc_clients(result, source, source_len, language);
+    cbm_go_grpc_types(result, source, source_len, language);
     if (cbm_lang_needs_cpp_branch_views(language)) {
         extract_cpp_branch_views(&ctx, ts_lang, timeout_micros);
     }
