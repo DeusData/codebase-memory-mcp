@@ -2553,8 +2553,16 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (powershell/parser.c, powershell/scanner.c). An index built before
  *      holds these files as partial parses that miss what the error took,
  *      so it rebuilds once on upgrade.
+ *  61: JavaScript and TypeScript: a named import through a file that only
+ *      re-exports the name (`export * from './button'`,
+ *      `export { X as Y } from './x'`) reaches the definition behind it, over
+ *      any number of files, and a re-export statement has one IMPORTS edge per
+ *      exported name instead of one for the statement (extract_imports.c,
+ *      pass_lsp_cross.c, pass_calls.c). An index built before holds the old
+ *      targets and edges for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 59 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 61 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
