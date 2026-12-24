@@ -2560,8 +2560,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_semantic.c, stand-in edges), so a type it re-creates keeps its
  *      IMPLEMENTS and OVERRIDE edges to them. An index that went through
  *      updates before can lack those edges, so it rebuilds once on upgrade.
+ *  63: Go: a declared type from outside the project keeps the import path the
+ *      declaring file gives it (type_scope.c), so a call on it is no longer
+ *      bound by name where the project has a type of the same name. An index
+ *      built before keeps such CALLS edges for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 61 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 63 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

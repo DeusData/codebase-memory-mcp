@@ -21375,7 +21375,10 @@ TEST(pipeline_go_multi_return_receiver_is_typed_parallel) {
 
 /* A Go selector call on a type or package of another module is not a call of
  * the one project definition with that name. The binding stays where the engine
- * does not know the type, or cannot rule the project out. With `go_mod` false
+ * does not know the type, or cannot rule the project out. The project has a type
+ * named like the foreign one: the imports of the file that declares the field
+ * tell them apart, whichever file the call is in. The project also has a
+ * directory named like a foreign package (lib/stock). With `go_mod` false
  * only a package.json says which packages are the project's. pad_files > 0
  * forces the parallel resolver. */
 static int go_foreign_receiver_case(bool go_mod, int pad_files) {
@@ -21394,6 +21397,13 @@ static int go_foreign_receiver_case(bool go_mod, int pad_files) {
                     "type Ref[T any] struct{ v T }\n\n"
                     "func (r *Ref[T]) Release() {}\n\n"
                     "func OpenRefs() int { return 1 }\n");
+    write_temp_file(tmp, "lib/model/model.go",
+                    "package model\n\n"
+                    "type CartClient struct{}\n\n"
+                    "func (c *CartClient) Refresh() {}\n\n"
+                    "func (c *CartClient) Unpack() {}\n\n"
+                    "func (c *CartClient) Open(name string) {}\n");
+    write_temp_file(tmp, "lib/stock/stock.go", "package stock\n\nfunc Count() int { return 1 }\n");
     /* No project import in these two: with one, the guess is already weak. */
     write_temp_file(tmp, "svc/handler.go",
                     "package svc\n\n"
@@ -21413,13 +21423,27 @@ static int go_foreign_receiver_case(bool go_mod, int pad_files) {
                     "\tc := cartpb.NewCartClient()\n"
                     "\tc.GetCart(\"1\")\n"
                     "}\n");
+    write_temp_file(tmp, "svc/plain.go",
+                    "package svc\n\n"
+                    "func (h *Handler) NoImport() { h.carts.GetCart(\"1\") }\n\n"
+                    "func (h *holder) ProjectField() { h.model.Refresh() }\n\n"
+                    "func (h *holder) SameDirName() { h.item.Unpack() }\n\n"
+                    "func (h *holder) Interface() { h.files.Open(\"a\") }\n");
     write_temp_file(tmp, "svc/refs.go",
                     "package svc\n\n"
                     "import (\n"
+                    "\t\"net/http\"\n\n"
+                    "\t\"example.com/api/lib/stock\"\n"
                     "\t\"example.com/cart-client/gen/cartpb\"\n"
+                    "\t\"example.com/shop/lib/model\"\n"
                     "\t\"example.com/shop/lib/refs\"\n"
                     ")\n\n"
-                    "type holder struct{ ref *refs.Ref[cartpb.Cart] }\n\n"
+                    "type holder struct {\n"
+                    "\tref   *refs.Ref[cartpb.Cart]\n"
+                    "\tmodel *model.CartClient\n"
+                    "\titem  *stock.Item\n"
+                    "\tfiles http.FileSystem\n"
+                    "}\n\n"
                     "func (h *holder) GenericField() { h.ref.Release() }\n\n"
                     "func ProjectPackage() { refs.OpenRefs() }\n");
     for (int i = 0; i < pad_files; i++) {
@@ -21449,6 +21473,8 @@ static int go_foreign_receiver_case(bool go_mod, int pad_files) {
         {".ParamCall", ".GetCart", 0},    {".PackageCall", ".TakeCart", 0},
         {".OwnCall", ".GetCart", 1},      {".UnknownCall", ".GetCart", 1},
         {".GenericField", ".Release", 1}, {".ProjectPackage", ".OpenRefs", 1},
+        {".NoImport", ".GetCart", 0},     {".ProjectField", ".Refresh", 1},
+        {".SameDirName", ".Unpack", 0},   {".Interface", ".Open", 0},
     };
     int wrong = 0;
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
