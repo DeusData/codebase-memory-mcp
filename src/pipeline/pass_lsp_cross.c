@@ -4496,6 +4496,24 @@ void cbm_pxc_prepare_subset_defs(CBMArena *arena, CBMLSPDef *defs, int def_count
     cbm_c_resolve_out_of_line_methods(defs, def_count);
 }
 
+void cbm_pxc_reconcile_cpp_namespace_defs(const cbm_gbuf_t *gbuf, CBMLSPDef *defs, int def_count) {
+    if (!gbuf || !defs || def_count <= 0) {
+        return;
+    }
+    for (int i = 0; i < def_count; i++) {
+        CBMLSPDef *d = &defs[i];
+        if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->label ||
+            strcmp(d->label, "Method") != 0 || !d->qualified_name) {
+            continue;
+        }
+        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gbuf, d->qualified_name);
+        if (n && n->label && strcmp(n->label, "Function") == 0) {
+            d->label = "Function";
+            d->receiver_type = NULL;
+        }
+    }
+}
+
 CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang) {
     int e = r ? cbm_pxc_engine_of_lang(lang) : -1;
     return e >= 0 ? r->by_engine[e] : NULL;
@@ -5357,6 +5375,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         }
     }
     cbm_free(CBM_MEM_CLASS_EXTRACT, def_starts);
+    cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, def_count);
 
     /* Shared prepare (mirrors run_parallel_pipeline): inverted module-def
      * index + per-language shared registries, built ONCE for the whole pass.

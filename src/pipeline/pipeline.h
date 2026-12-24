@@ -770,6 +770,12 @@ bool cbm_call_never_names_data(CBMLanguage lang);
 
 /* Get the label of a qualified name, or NULL if not found. */
 const char *cbm_registry_label_of(const cbm_registry_t *r, const char *qn);
+
+/* Change the label of a registered symbol from `from` to `to`; no-op when it is
+ * absent or carries another label. Adding it again would not do: the first
+ * registration of a QN wins. Call before any resolver reads the registry. */
+void cbm_registry_relabel(cbm_registry_t *r, const char *qualified_name, const char *from,
+                          const char *to);
 bool cbm_registry_scope_judgeable(const cbm_registry_t *r, const char *scope, size_t len,
                                   const char *candidate_qn);
 

@@ -279,6 +279,9 @@ TSNode cbm_cpp_class_template_scope(TSNode scope, const char *source);
 bool cbm_cpp_namespace_listed(const char *list, const char *name, size_t len);
 size_t cbm_cpp_namespace_names_fill(const CBMExtractCtx *ctx, char *out, size_t cap);
 bool cbm_cpp_file_declares_namespace(CBMExtractCtx *ctx, const char *name);
+/* The dotted path of every namespace the file opens, separated by spaces
+ * (CBMFileResult.cpp_namespaces); NULL when the file opens no named namespace. */
+const char *cbm_cpp_file_namespaces(CBMExtractCtx *ctx);
 
 /* Go: resolve a method_declaration's receiver parameter_list down to the bare
  * receiver type_identifier (unwrapping pointer_type / generic_type). Shared by

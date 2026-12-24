@@ -78,6 +78,11 @@ typedef struct {
  * for a malformed row or another "is" version. */
 int cbm_lsp_surface_scope_from_json(CBMArena *arena, const char *json, cbm_lsp_scope_facts_t *out);
 
+/* The C++ namespaces a stored row's file opens (its "cns" key,
+ * CBMFileResult.cpp_namespaces), pointing into the row and ended by a '"', or
+ * NULL. Reads the row's head only, never the whole JSON. */
+const char *cbm_lsp_surface_cpp_namespaces(const char *defs_json);
+
 /* Conservative namespace admission for incremental planning. Both rows must
  * have a current, valid fact envelope before any equality shortcut is used.
  * Returns -1 for invalid/incomplete metadata, 0 when both rows are non-Python

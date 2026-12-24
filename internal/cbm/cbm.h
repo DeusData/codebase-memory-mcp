@@ -1418,6 +1418,12 @@ typedef struct CBMFileResult {
      * The file's graph depends on their bytes as well as its own, so an
      * incremental refresh re-extracts the file when one of them changes. */
     const char **included_files;
+    /* C++, CUDA: the dotted paths of the namespaces the file opens, separated
+     * by spaces (`namespace a::b {}` opens `a` and `a.b`); NULL if none. A file
+     * that defines `ns::f` need not open `ns` itself: the pipeline reads the
+     * paths of the files it includes to tell such a function from a method
+     * (#3474). */
+    const char *cpp_namespaces;
 
     bool has_error;
     const char *error_msg;
