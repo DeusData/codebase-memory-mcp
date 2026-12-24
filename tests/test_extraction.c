@@ -9100,6 +9100,105 @@ TEST(cpp_namespace_qualified_definition_stays_a_function) {
     PASS();
 }
 
+/* #3517: 1 when the `label` definition named `name` carries
+ * CBM_PROP_PARSE_UNCERTAIN, 0 when it does not, -1 when there is none. */
+static int cpp_def_parse_uncertain(const CBMFileResult *r, const char *label, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (!d->label || !d->name || strcmp(d->label, label) != 0 || strcmp(d->name, name) != 0) {
+            continue;
+        }
+        for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+            if (strcmp(kv[0], CBM_PROP_PARSE_UNCERTAIN) == 0) {
+                return 1;
+            }
+        }
+        return 0;
+    }
+    return -1;
+}
+
+/* #3517: only the definitions whose lines overlap the raw parse error are
+ * uncertain; a class after it in the same file stays clean. */
+TEST(cpp_parse_uncertain_marks_only_the_definitions_at_a_parse_error) {
+    const char *src = "namespace lib {\n"
+                      "class Broken {\n"
+                      " public:\n"
+                      "  void h() { int x = ; }\n"
+                      "};\n"
+                      "class Fine {\n"
+                      " public:\n"
+                      "  void k() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "broken.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Broken"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "h"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Fine"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "k"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3517: the raw parse cannot read `class LIB_EXPORT Exported`, so the class
+ * overlaps a parse error and is uncertain, and so is everything inside it,
+ * nested types included; a plain class of the same file stays clean. */
+TEST(cpp_parse_uncertain_marks_an_export_macro_class_and_its_contents) {
+    const char *src = "#define LIB_EXPORT\n"
+                      "namespace lib {\n"
+                      "class LIB_EXPORT Exported {\n"
+                      " public:\n"
+                      "  void f() {}\n"
+                      "  struct Inner {\n"
+                      "    void x() {}\n"
+                      "  };\n"
+                      "};\n"
+                      "class Clean {\n"
+                      " public:\n"
+                      "  void g() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "exported.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Exported"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "f"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Inner"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "x"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Clean"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "g"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* #3517: a type nested in a class that the parse error marks is uncertain
+ * although its own lines are clean, and so is its method; the next class
+ * stays clean. */
+TEST(cpp_parse_uncertain_marks_a_type_nested_in_a_marked_class) {
+    const char *src = "namespace lib {\n"
+                      "class Broken {\n"
+                      " public:\n"
+                      "  void h() { int x = ; }\n"
+                      "  struct Deep {\n"
+                      "    void y() {}\n"
+                      "  };\n"
+                      "};\n"
+                      "class Fine {\n"
+                      " public:\n"
+                      "  void k() {}\n"
+                      "};\n"
+                      "}  // namespace lib\n";
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "t", "nested.cc");
+    ASSERT_NOT_NULL(r);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Broken"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Deep"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "y"), 1);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Class", "Fine"), 0);
+    ASSERT_EQ(cpp_def_parse_uncertain(r, "Method", "k"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function) {
     static const char *const lines[] = {
         "int width(const char *id) { return id != 0; }", "namespace lib {", "namespace text {",
@@ -24079,6 +24178,9 @@ SUITE(extraction) {
     RUN_TEST(cpp_nested_and_namespaced_out_of_line_methods_belong_to_their_class);
     RUN_TEST(cpp_namespace_opened_after_many_sibling_blocks_stays_a_function);
     RUN_TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function);
+    RUN_TEST(cpp_parse_uncertain_marks_only_the_definitions_at_a_parse_error);
+    RUN_TEST(cpp_parse_uncertain_marks_an_export_macro_class_and_its_contents);
+    RUN_TEST(cpp_parse_uncertain_marks_a_type_nested_in_a_marked_class);
     RUN_TEST(wolfram_parse);
     RUN_TEST(wolfram_import);
     RUN_TEST(wolfram_nested_def);
