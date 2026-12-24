@@ -2916,6 +2916,51 @@ static void emit_trpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
     cbm_gbuf_insert_edge(gbuf, source->id, route_id, "TRPC_CALLS", props);
 }
 
+/* Whether a generated handler calls the server it hands the rpc to:
+ * srv.(CartServiceServer).GetCart. That is the serving side of the rpc, also
+ * when only the client's method of the same name was found for it. */
+static bool grpc_callee_is_server(const char *callee) {
+    static const char server[] = "Server)";
+    const char *dot = callee ? strrchr(callee, '.') : NULL;
+    size_t len = sizeof(server) - SKIP_ONE;
+    return dot && (size_t)(dot - callee) > len && strncmp(dot - len, server, len) == 0;
+}
+
+bool cbm_pipeline_emit_rpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                const CBMCall *call, const cbm_resolution_t *res,
+                                const cbm_gbuf_t *main_gbuf, cbm_svc_kind_t svc) {
+    /* Detect gRPC stub method calls by resolved QN.
+     * Go pattern: pb.NewCartServiceClient(conn).GetCart(ctx, req)
+     * Tree-sitter extracts GetCart as the callee, which resolves to the
+     * generated pb interface method (QN contains "ServiceClient"). */
+    if (svc == CBM_SVC_NONE && res->qualified_name && !grpc_callee_is_server(call->callee_name) &&
+        (strstr(res->qualified_name, "ServiceClient") != NULL ||
+         strstr(res->qualified_name, "ServiceGrpc") != NULL ||
+         strstr(res->qualified_name, "Servicer") != NULL)) {
+        svc = CBM_SVC_GRPC;
+    }
+    if (svc == CBM_SVC_GRPC) {
+        /* Neither name tells a client and its method: no rpc, but still a call
+         * (the constructor NewCartServiceClient). */
+        char service[CBM_SZ_256];
+        char method[CBM_SZ_256];
+        if (!extract_grpc_service_method(call->callee_name, service, sizeof(service), method,
+                                         sizeof(method)) &&
+            !extract_grpc_service_method(res->qualified_name, service, sizeof(service), method,
+                                         sizeof(method))) {
+            return false;
+        }
+        emit_grpc_edge(gbuf, source, call, res, main_gbuf);
+    } else if (svc == CBM_SVC_GRAPHQL) {
+        emit_graphql_edge(gbuf, source, call, res);
+    } else if (svc == CBM_SVC_TRPC) {
+        emit_trpc_edge(gbuf, source, call, res);
+    } else {
+        return false;
+    }
+    return true;
+}
+
 /* When suppress_plain_calls is true (a TS/JS/TSX weak short-name member-call
  * match, #592/#606), every service classification below still runs — only the
  * plain CALLS fall-through (emit_normal_calls_edge) is skipped. detect_url_in_args
@@ -2943,18 +2988,6 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
         svc = CBM_SVC_ROUTE_REG;
     }
 
-    /* Detect gRPC stub method calls by resolved QN.
-     * Go pattern: pb.NewCartServiceClient(conn).GetCart(ctx, req)
-     * Tree-sitter extracts GetCart as the callee, which resolves to the
-     * generated pb interface method (QN contains "ServiceClient"). */
-    if (svc == CBM_SVC_NONE && res->qualified_name) {
-        if (strstr(res->qualified_name, "ServiceClient") != NULL ||
-            strstr(res->qualified_name, "ServiceGrpc") != NULL ||
-            strstr(res->qualified_name, "Servicer") != NULL) {
-            svc = CBM_SVC_GRPC;
-        }
-    }
-
     if (svc == CBM_SVC_ROUTE_REG) {
         const char *handler_ref = NULL;
         const char *route_path = find_route_path_in_args(call, &handler_ref, lang);
@@ -2976,15 +3009,10 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
     if ((svc == CBM_SVC_HTTP || svc == CBM_SVC_ASYNC) && (has_url || has_topic)) {
         emit_http_async_service_edge(gbuf, source, call, res, svc, arg);
         http_edge_emitted = svc == CBM_SVC_HTTP;
-    } else if (svc == CBM_SVC_GRPC) {
-        emit_grpc_edge(gbuf, source, call, res, main_gbuf);
-    } else if (svc == CBM_SVC_GRAPHQL) {
-        emit_graphql_edge(gbuf, source, call, res);
-    } else if (svc == CBM_SVC_TRPC) {
-        emit_trpc_edge(gbuf, source, call, res);
     } else if (svc == CBM_SVC_CONFIG) {
         emit_config_edge(gbuf, source, target, call, res, arg);
-    } else if (!suppress_plain_calls) {
+    } else if (!cbm_pipeline_emit_rpc_edge(gbuf, source, call, res, main_gbuf, svc) &&
+               !suppress_plain_calls) {
         calls_emitted = emit_normal_calls_edge(gbuf, source, target, call, res);
     }
 

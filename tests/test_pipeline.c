@@ -47332,20 +47332,124 @@ static const char RTI_GRPC_V1[] = "__grpc__cart.v1.CartService/GetCart";
 static const char RTI_CALL_SHORT[] = RTI_GO_CALL("__grpc__CartService/GetCart");
 
 /* `c` over a project with cart.v1.CartService, the generated `client` and its
- * caller. Only the parallel route makes GRPC_CALLS: workers and fillers. */
+ * caller: a small one, whose full build is sequential, then one past
+ * MIN_FILES_FOR_PARALLEL. */
 static int rti_run_go_grpc(rti_case_t c, const char *client) {
     const rti_edit_t extra[] = {{"go.mod", "module example.com/m\n\ngo 1.22\n"},
                                 {"proto/v1/cart.proto", RTI_CART_PROTO("cart.v1")},
                                 {RTI_GO_CLIENT_REL, client},
                                 {"web/page.go", RTI_GO_CALLER("a")}};
-    c.fillers = 60;
     c.extra = extra;
     c.n_extra = 4;
     c.n_edits = 1;
     XlangEnvSave env = xlang_env_select(true);
     int verdict = rti_run_case(&c, NULL);
+    if (verdict == 0) {
+        c.fillers = 60;
+        verdict = rti_run_case(&c, NULL);
+    }
     xlang_env_restore(&env);
     return verdict;
+}
+
+/* The gRPC, GraphQL and tRPC calls of one project with their properties and its
+ * plain calls with their strategy, one sorted line each; NULL on failure. */
+static char *rpc_calls_of(bool parallel, int fillers) {
+    static const rti_edit_t files[] = {
+        {"go.mod", "module example.com/m\n\ngo 1.22\n"},
+        {"proto/v1/cart.proto", RTI_CART_PROTO("cart.v1")},
+        {RTI_GO_CLIENT_REL, RTI_GO_CLIENT(RTI_GO_CONST("cart.v1"))},
+        {"web/page.go", RTI_GO_CALLER("a")},
+        /* The serving side. The engine has two answers for the handler's call
+         * (the interface and its one implementation), so the name decides. */
+        {"gen/cartpb/cart_server.go",
+         "package cartpb\n\nimport \"context\"\n\n"
+         "type CartServiceServer interface {\n"
+         "\tGetCart(ctx context.Context, id string) (string, error)\n"
+         "\tmustEmbedUnimplementedCartServiceServer()\n"
+         "}\n\n"
+         "type UnimplementedCartServiceServer struct{}\n\n"
+         "func (UnimplementedCartServiceServer) GetCart(context.Context, string) (string, error) "
+         "{\n"
+         "\treturn \"\", nil\n"
+         "}\n"
+         "func (UnimplementedCartServiceServer) mustEmbedUnimplementedCartServiceServer() {}\n\n"
+         "func handleGetCart(srv any, ctx context.Context, dec func(any) error) (string, error) {\n"
+         "\tif err := dec(nil); err != nil {\n"
+         "\t\treturn \"\", err\n"
+         "\t}\n"
+         "\treturn srv.(CartServiceServer).GetCart(ctx, \"a\")\n"
+         "}\n"},
+        {"graphql/client.py", "def gql(query):\n    return query\n"},
+        {"api/schema.py", "from graphql.client import gql\n\n\n"
+                          "def fetch_user():\n"
+                          "    return gql('query GetUser { user { name } }')\n"},
+        {"trpc/client.ts", "export function createTRPCProxyClient(): any {\n"
+                           "  return {};\n}\n"},
+        {"api/users.ts", "import { createTRPCProxyClient } from '../trpc/client';\n\n"
+                         "export function getUser(): any {\n"
+                         "  return createTRPCProxyClient();\n}\n"}};
+    char tmp[256] = "/tmp/cbm_rpcw_XXXXXX";
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    char repo[512];
+    char db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(db, sizeof(db), "%s/full.db", tmp);
+    rti_write_project(repo, fillers);
+    rti_apply(repo, files, (int)(sizeof(files) / sizeof(files[0])));
+    XlangEnvSave env = xlang_env_select(parallel);
+    int rc = fdi_index(repo, db);
+    xlang_env_restore(&env);
+    cbm_store_t *store = rc == 0 ? cbm_store_open_path(db) : NULL;
+    sqlite3_stmt *stmt = NULL;
+    char *out = NULL;
+    if (store &&
+        sqlite3_prepare_v2(cbm_store_get_db(store),
+                           "SELECT group_concat(line, char(10)) FROM (SELECT e.type || ' ' ||"
+                           " s.qualified_name || ' -> ' || t.qualified_name || ' ' ||"
+                           " iif(e.type = 'CALLS', e.properties ->> 'strategy', e.properties)"
+                           " AS line FROM edges e JOIN nodes s ON s.id = e.source_id"
+                           " JOIN nodes t ON t.id = e.target_id WHERE e.type IN"
+                           " ('GRPC_CALLS', 'GRAPHQL_CALLS', 'TRPC_CALLS', 'CALLS')"
+                           " ORDER BY line)",
+                           -1, &stmt, NULL) == SQLITE_OK) {
+        const char *text =
+            sqlite3_step(stmt) == SQLITE_ROW ? (const char *)sqlite3_column_text(stmt, 0) : NULL;
+        out = strdup(text ? text : "");
+    }
+    sqlite3_finalize(stmt);
+    cbm_store_close(store);
+    th_rmtree(tmp);
+    return out;
+}
+
+/* One worker, a small project and several workers give the same calls (#3510).
+ * The constructor of a gRPC client is no rpc: its call stays a plain one. */
+TEST(rpc_calls_do_not_depend_on_the_worker_count_issue3510) {
+    char *several = rpc_calls_of(true, 60);
+    char *one = rpc_calls_of(false, 60);
+    char *few_files = rpc_calls_of(true, 0);
+    bool ran = several && one && few_files;
+    bool all = ran && strstr(several, "GRPC_CALLS fdinc.web.Show -> ") &&
+               strstr(several, "GRAPHQL_CALLS fdinc.api.schema.fetch_user -> ") &&
+               strstr(several, "TRPC_CALLS fdinc.api.users.getUser -> ") &&
+               strstr(several, "CALLS fdinc.web.Show -> fdinc.gen.cartpb.NewCartServiceClient ");
+    bool server = ran && strstr(several, "GRPC_CALLS fdinc.gen.cartpb.handleGetCart ");
+    bool same = ran && strcmp(one, several) == 0 && strcmp(few_files, several) == 0;
+    if (!all || server || !same) {
+        printf("  several workers:\n%s\n  one worker:\n%s\n  few files:\n%s\n",
+               several ? several : "(none)", one ? one : "(none)",
+               few_files ? few_files : "(none)");
+    }
+    free(several);
+    free(one);
+    free(few_files);
+    ASSERT_TRUE(all);
+    ASSERT_FALSE(server);
+    ASSERT_TRUE(same);
+    PASS();
 }
 
 /* The caller does not know the package. Its Route keeps the link to the one
@@ -56395,6 +56499,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_shared_grpc_route_other_edit);
     RUN_TEST(grpc_short_route_links_only_to_one_service_issue953);
     RUN_TEST(grpc_routes_of_two_packages_stay_apart_issue953);
+    RUN_TEST(rpc_calls_do_not_depend_on_the_worker_count_issue3510);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
     RUN_TEST(incremental_routes_grpc_client_of_another_module_issue953);

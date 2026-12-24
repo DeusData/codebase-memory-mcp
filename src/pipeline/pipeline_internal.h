@@ -2445,8 +2445,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (extract_calls.c, extract_defs.c, cbm_pipeline_emit_go_kit_grpc). An
  *      index built before has none for its unchanged files, so it rebuilds once
  *      on upgrade.
+ *  54: gRPC, GraphQL and tRPC calls get their own edges in a project indexed
+ *      by one worker or of at most 50 files too (pass_calls.c), and a call of
+ *      a gRPC client's constructor keeps its CALLS edge in a larger one
+ *      (pass_parallel.c). An index built before lacks these edges for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 53 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 54 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2697,6 +2702,16 @@ void cbm_cross_repo_set_after_insert_hook_for_tests(cbm_cross_repo_after_insert_
  * Exposed for testing. */
 bool extract_grpc_service_method(const char *callee, char *service, size_t srv_sz, char *method,
                                  size_t meth_sz);
+
+/* Emit the GRPC_CALLS, GRAPHQL_CALLS or TRPC_CALLS edge of a call the service
+ * patterns put in `svc`; CBM_SVC_NONE is gRPC too when the resolved name holds
+ * a generated client or server type. False: no edge, the call is still the
+ * caller's to emit (none of the three, or gRPC code that is no client method,
+ * like the constructor NewCartServiceClient). Both call passes ask here, so one
+ * worker and several give the same edges (pass_parallel.c). */
+bool cbm_pipeline_emit_rpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                const CBMCall *call, const cbm_resolution_t *res,
+                                const cbm_gbuf_t *main_gbuf, cbm_svc_kind_t svc);
 
 /* Extraction back-pressure observability (pass_parallel.c): nap-cycle counter
  * for the over-budget collect+nap gate. Test hook — asserts the gate stops

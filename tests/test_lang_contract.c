@@ -2220,8 +2220,8 @@ static cbm_store_t *index_parallel_fixture(LangProj *lp, const LangFile *meaning
     return lang_index_files(lp, files, n);
 }
 
-/* GRAPHQL_CALLS + GRPC_CALLS + TRPC_CALLS + INFRA_MAPS — all parallel-path-only,
- * so they share one padded (>50-file) index. Each edge is triggered by an
+/* GRAPHQL_CALLS + GRPC_CALLS + TRPC_CALLS + INFRA_MAPS share one padded
+ * (>50-file) index, on the parallel path. Each edge is triggered by an
  * independent in-repo symbol whose resolved QN carries the relevant library
  * substring; combining them in one repo doesn't couple them. */
 TEST(contract_edge_parallel_service_edges) {
