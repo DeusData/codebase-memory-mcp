@@ -4374,12 +4374,18 @@ static int restored_namespace_case(bool parallel, bool spill) {
                     "};\n"
                     "}\n"
                     "}\n"},
-        {"other.h", "namespace other {\n"
-                    "class Sink {\n"
-                    " public:\n"
-                    "  int Flush() { return 2; }\n"
-                    "};\n"
-                    "}\n"},
+        {"aaa_other.h", "namespace other {\n"
+                        "class Sink {\n"
+                        " public:\n"
+                        "  int Flush() { return 2; }\n"
+                        "};\n"
+                        "}\n"},
+        {"zzz_other.h", "namespace zother {\n"
+                        "class Sink {\n"
+                        " public:\n"
+                        "  int Flush() { return 3; }\n"
+                        "};\n"
+                        "}\n"},
         {"impl.h", "namespace testing {\n"
                    "namespace internal {\n"
                    "int Before(int x) { return before_call(x); }\n"
@@ -4430,7 +4436,7 @@ static int restored_namespace_case(bool parallel, bool spill) {
              * file the types of what it includes. */
             char body[1024];
             snprintf(body, sizeof(body), "#include \"listener.h\"\n#include \"inner.h\"\n%s",
-                     files[3][1]);
+                     files[4][1]);
             write_temp_file(tmp, "impl.h", body);
         }
         cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);

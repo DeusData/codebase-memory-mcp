@@ -3632,6 +3632,9 @@ static bool cbm_line_spells_namespace(const char *src, int len, uint32_t line, c
         while (i < len && src[i] != '\n' && !(src[i] == '*' && i + 1 < len && src[i + 1] == '/')) {
             i++;
         }
+        if (i + 1 >= len || src[i] != '*' || src[i + 1] != '/') {
+            return false;
+        }
         i += 2;
     }
     bool opened = false; /* the keyword was read, its '{' not yet */

@@ -3285,11 +3285,27 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
         size_t best_shared = 0;
         bool best_in_module = false;
         bool best_origin = false;
+        const char *ns_hints[16];
+        int ns_hint_count = 0;
+        const char *bare_for_ns = c_module_bare_name(ctx, type_qn);
+        if (bare_for_ns && ctx->current_namespace) {
+            size_t ns_at = 0;
+            const char *nq;
+            while (ns_hint_count < 16 && (nq = c_enclosing_ns_qn(ctx, &ns_at, bare_for_ns))) {
+                ns_hints[ns_hint_count++] = nq;
+            }
+        }
         CBMTypeShortIter it;
         cbm_registry_types_by_short_name_chain(ctx->registry, shortn, &it);
         const char *q;
         while ((q = c_short_name_candidate(&it, shortn, type_qn))) {
             size_t shared = cbm_qn_shared_tail(q, type_qn);
+            for (int hi = 0; hi < ns_hint_count; hi++) {
+                size_t ns_shared = cbm_qn_shared_tail(q, ns_hints[hi]);
+                if (ns_shared > shared) {
+                    shared = ns_shared;
+                }
+            }
             bool in_module =
                 ctx->module_qn && strncmp(q, ctx->module_qn, strlen(ctx->module_qn)) == 0;
             bool origin =
