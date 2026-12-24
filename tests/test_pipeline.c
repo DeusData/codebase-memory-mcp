@@ -34481,6 +34481,65 @@ TEST(pipeline_rust_past_cap_import_root_parallel_issue2924) {
     return rust_past_cap_import_root_case(false);
 }
 
+/* #3457: `var w = reg.Get<Widget>(true); w.Refresh();` with the generic method
+ * in another file binds Widget.Refresh, on both resolvers. */
+static int cs_generic_return_case(bool sequential) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cs_generic_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Lib.cs",
+                    "namespace Demo {\n"
+                    "    public class Widget { public void Refresh() { } }\n"
+                    "    public class Gadget { public void Refresh() { } }\n"
+                    "    public class Registry {\n"
+                    "        public T Get<T>(bool create) where T : new() { return new T(); }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(tmp, "Use.cs",
+                    "using Demo;\n"
+                    "public class Use {\n"
+                    "    void Generic(Registry reg) { var w = reg.Get<Widget>(true); w.Refresh(); }\n"
+                    "}\n");
+    /* Enough files for the parallel resolver. */
+    for (int i = 0; i < 60; i++) {
+        char name[32];
+        char body[64];
+        snprintf(name, sizeof(name), "Pad%d.cs", i);
+        snprintf(body, sizeof(body), "public class Pad%d { }\n", i);
+        write_temp_file(tmp, name, body);
+    }
+    if (sequential) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cs_generic.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    ASSERT_EQ(run_rc, 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    bool widget = pyn_edge(s, project, "Use.Use.Generic", "Lib.Widget.Refresh", "CALLS");
+    bool gadget = pyn_edge(s, project, "Use.Use.Generic", "Lib.Gadget.Refresh", "CALLS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_TRUE(widget);
+    ASSERT_FALSE(gadget);
+    PASS();
+}
+
+TEST(pipeline_csharp_generic_method_return_sequential_issue3457) {
+    return cs_generic_return_case(true);
+}
+TEST(pipeline_csharp_generic_method_return_parallel_issue3457) {
+    return cs_generic_return_case(false);
+}
+
 /* The fixtures of the #1548 pipeline tests. */
 static const char pyn_web_py[] = "from flask import Flask\n"
                                  "\n"
@@ -54519,6 +54578,8 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
     RUN_TEST(pipeline_rust_past_cap_import_root_sequential_issue2924);
     RUN_TEST(pipeline_rust_past_cap_import_root_parallel_issue2924);
+    RUN_TEST(pipeline_csharp_generic_method_return_sequential_issue3457);
+    RUN_TEST(pipeline_csharp_generic_method_return_parallel_issue3457);
     RUN_TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964);
     RUN_TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964);
     RUN_TEST(pipeline_csharp_extension_member_calls_keep_method_issue2964);

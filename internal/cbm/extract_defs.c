@@ -8826,6 +8826,17 @@ static const char *java_type_param_names(CBMArena *a, TSNode node, const char *s
                                  source);
 }
 
+/* C#: a method's or local function's own type parameters (`T Get<T>()`). The
+ * list is a `type_parameter_list` child, under the field `type_parameters`
+ * where the grammar sets it. */
+static const char *cs_type_param_names(CBMArena *a, TSNode node, const char *source) {
+    TSNode list = ts_node_child_by_field_name(node, TS_FIELD("type_parameters"));
+    if (ts_node_is_null(list)) {
+        list = cbm_find_child_by_kind(node, "type_parameter_list");
+    }
+    return type_param_list_names(a, list, source);
+}
+
 /* Kotlin: the same for a class, interface, object or function (`class
  * Box<out T : Any>`, `fun <reified R> f()`). The grammar names no field: the
  * list is the declaration's `type_parameters` child; a parameter's name is
@@ -10021,6 +10032,8 @@ static void extract_func_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec 
         def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));
     } else if (ctx->language == CBM_LANG_JAVA) {
         def_set_type_params(a, &def, java_type_param_names(a, node, ctx->source));
+    } else if (ctx->language == CBM_LANG_CSHARP) {
+        def_set_type_params(a, &def, cs_type_param_names(a, node, ctx->source));
     } else if (ctx->language == CBM_LANG_KOTLIN) {
         def_set_type_params(a, &def, kotlin_type_param_names(a, node, ctx->source));
     } else if (ctx->language == CBM_LANG_OCAML) {
@@ -12619,6 +12632,9 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     }
     if (ctx->language == CBM_LANG_RUBY) {
         def.is_singleton = ruby_def_is_singleton(child);
+    }
+    if (ctx->language == CBM_LANG_CSHARP) {
+        def_set_type_params(a, &def, cs_type_param_names(a, child, ctx->source));
     }
     if (ctx->language == CBM_LANG_KOTLIN) {
         def.is_override = cbm_kotlin_decl_is_override(child, ctx->source);

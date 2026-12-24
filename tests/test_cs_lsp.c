@@ -279,6 +279,38 @@ TEST(cslsp_generic_list_foreach) {
     PASS();
 }
 
+/* #3457: the return type of a generic method call with explicit type arguments
+ * is the method's declared return type with its own type parameters replaced,
+ * so a `var` local is typed by it. */
+TEST(cslsp_generic_method_return_types_var_issue3457) {
+    const char *src =
+        "class Widget { public void Refresh() { } }\n"
+        "class Gadget { public void Refresh() { } }\n"
+        "class Badge { public void Draw() { } }\n"
+        "class Photo { public void Draw() { } }\n"
+        "class Registry {\n"
+        "    public static Registry Instance;\n"
+        "    public T Get<T>(bool create) { return default; }\n"
+        "    public U Exchange<T, U>(T from) { return default; }\n"
+        "    public Badge Fixed<T>() { return null; }\n"
+        "    public void Bare() { var b = Get<Widget>(true); b.Refresh(); }\n"
+        "}\n"
+        "class Use {\n"
+        "    void Member() { var w = Registry.Instance.Get<Widget>(true); w.Refresh(); }\n"
+        "    void Second() { var s = Registry.Instance.Exchange<Badge, Photo>(null); s.Draw(); }\n"
+        "    void Concrete() { var f = Registry.Instance.Fixed<Photo>(); f.Draw(); }\n"
+        "}\n";
+    CBMFileResult *r = extract_cs(src);
+    ASSERT(r);
+    ASSERT(require_resolved(r, "Use.Member", "Widget.Refresh") >= 0);
+    ASSERT(require_resolved(r, "Registry.Bare", "Widget.Refresh") >= 0);
+    ASSERT(require_resolved(r, "Use.Second", "Photo.Draw") >= 0);
+    ASSERT(require_resolved(r, "Use.Concrete", "Badge.Draw") >= 0);
+    ASSERT(find_resolved(r, "Use.Member", "Gadget.Refresh") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── 13. List.Add resolves to System.Collections.Generic.List ── */
 
 TEST(cslsp_list_add_resolved) {
@@ -1607,6 +1639,7 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_cast);
     RUN_TEST(cslsp_as_expression);
     RUN_TEST(cslsp_generic_method);
+    RUN_TEST(cslsp_generic_method_return_types_var_issue3457);
     RUN_TEST(cslsp_inherited_method_via_field);
     RUN_TEST(cslsp_nameof);
     RUN_TEST(cslsp_typeof);
