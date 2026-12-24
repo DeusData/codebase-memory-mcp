@@ -4327,6 +4327,157 @@ static int check_index_owner(IndexOwnerObservation o) {
     PASS();
 }
 
+/* CALLS edges from the node `<project>.<src>` to `<project>.<tgt>`, or -1 when
+ * either node is missing. */
+static int calls_between(cbm_store_t *s, const char *project, const char *src, const char *tgt) {
+    char qn[512];
+    cbm_node_t from = {0};
+    cbm_node_t to = {0};
+    snprintf(qn, sizeof(qn), "%s.%s", project, src);
+    bool found = cbm_store_find_node_by_qn(s, project, qn, &from) == CBM_STORE_OK;
+    snprintf(qn, sizeof(qn), "%s.%s", project, tgt);
+    found = cbm_store_find_node_by_qn(s, project, qn, &to) == CBM_STORE_OK && found;
+    int count = -1;
+    cbm_edge_t *edges = NULL;
+    int ec = 0;
+    if (found &&
+        cbm_store_find_edges_by_target_type(s, to.id, "CALLS", &edges, &ec) == CBM_STORE_OK) {
+        count = 0;
+        for (int i = 0; i < ec; i++) {
+            count += edges[i].source_id == from.id;
+        }
+        cbm_store_free_edges(edges, ec);
+    }
+    cbm_node_free_fields(&from);
+    cbm_node_free_fields(&to);
+    return count;
+}
+
+/* #3335: the raw parse of impl.h loses the namespaces around `Exported`, and the
+ * extraction gives them back to the definitions. The cross-file C-LSP walks the
+ * raw tree again: its callers must carry the same names, and it must look
+ * unqualified names up in the same scopes (inner.h and other.h both have a
+ * `Sink`; only the namespace tells which one `Drain` takes). */
+static int restored_namespace_case(bool parallel, bool spill) {
+    static const char *const files[][2] = {
+        {"listener.h", "namespace testing {\n"
+                       "class Listener {\n"
+                       " public:\n"
+                       "  bool IsInterested() const { return true; }\n"
+                       "};\n"
+                       "}\n"},
+        {"inner.h", "namespace testing {\n"
+                    "namespace internal {\n"
+                    "class Sink {\n"
+                    " public:\n"
+                    "  int Flush() { return 1; }\n"
+                    "};\n"
+                    "}\n"
+                    "}\n"},
+        {"aaa_other.h", "namespace other {\n"
+                        "class Sink {\n"
+                        " public:\n"
+                        "  int Flush() { return 2; }\n"
+                        "};\n"
+                        "}\n"},
+        {"zzz_other.h", "namespace zother {\n"
+                        "class Sink {\n"
+                        " public:\n"
+                        "  int Flush() { return 3; }\n"
+                        "};\n"
+                        "}\n"},
+        {"impl.h", "namespace testing {\n"
+                   "namespace internal {\n"
+                   "int Before(int x) { return before_call(x); }\n"
+                   "class GTEST_API_ Exported {\n"
+                   " public:\n"
+                   "  int Size() const { return size_call(); }\n"
+                   "};\n"
+                   "int After(Listener *l) { return l->IsInterested(); }\n"
+                   "int Drain(Sink *s) { return s->Flush(); }\n"
+                   "class Plain {\n"
+                   " public:\n"
+                   "  int Run(Listener *l) { return l->IsInterested(); }\n"
+                   "};\n"
+                   "}\n"
+                   "int Outside(Listener *l) { return l->IsInterested(); }\n"
+                   "}\n"},
+    };
+    static const char *const calls[][2] = {
+        {"impl.testing.internal.After", "listener.testing.Listener.IsInterested"},
+        {"impl.testing.Outside", "listener.testing.Listener.IsInterested"},
+        {"impl.testing.internal.Plain.Run", "listener.testing.Listener.IsInterested"},
+        {"impl.testing.internal.Drain", "inner.testing.internal.Sink.Flush"},
+    };
+    enum { CALLS = sizeof(calls) / sizeof(calls[0]), RUNS = 2, PADDING = 55 };
+    char tmp[256] = "/tmp/cbm_restored_ns_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        write_temp_file(tmp, files[i][0], files[i][1]);
+    }
+    for (int i = 0; parallel && i < PADDING; i++) { /* the parallel route needs > 50 files */
+        char name[64];
+        char body[64];
+        snprintf(name, sizeof(name), "pad%02d.h", i);
+        snprintf(body, sizeof(body), "int pad%02d() { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/ns.db", tmp);
+    int rc[RUNS] = {-1, -1};
+    int seen[RUNS][CALLS] = {{0}};
+    XlangEnvSave save = xlang_env_select(parallel);
+    if (spill) {
+        cbm_setenv("CBM_MEM_SPILL", "1", 1); /* park every result on disk */
+    }
+    for (int run = 0; run < RUNS; run++) {
+        if (run == 1) {
+            /* Incremental: impl.h alone is extracted again. That route offers a
+             * file the types of what it includes. */
+            char body[1024];
+            snprintf(body, sizeof(body), "#include \"listener.h\"\n#include \"inner.h\"\n%s",
+                     files[4][1]);
+            write_temp_file(tmp, "impl.h", body);
+        }
+        cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+        rc[run] = p ? cbm_pipeline_run(p) : -1;
+        cbm_store_t *s = rc[run] == 0 ? cbm_store_open_path(db_path) : NULL;
+        for (int c = 0; s && c < CALLS; c++) {
+            seen[run][c] = calls_between(s, cbm_pipeline_project_name(p), calls[c][0], calls[c][1]);
+        }
+        cbm_store_close(s);
+        cbm_pipeline_free(p);
+    }
+    if (spill) {
+        cbm_unsetenv("CBM_MEM_SPILL");
+    }
+    xlang_env_restore(&save);
+    th_rmtree(tmp);
+    for (int run = 0; run < RUNS; run++) {
+        ASSERT_EQ(rc[run], 0);
+        for (int c = 0; c < CALLS; c++) {
+            if (seen[run][c] != 1) {
+                fprintf(stderr, "  [ns-3335] run %d: %d edge(s) %s -> %s\n", run, seen[run][c],
+                        calls[c][0], calls[c][1]);
+            }
+            ASSERT_EQ(seen[run][c], 1);
+        }
+    }
+    PASS();
+}
+
+TEST(pipeline_restored_namespace_keeps_cross_file_calls_sequential_issue3335) {
+    return restored_namespace_case(false, false);
+}
+
+TEST(pipeline_restored_namespace_keeps_cross_file_calls_parallel_issue3335) {
+    return restored_namespace_case(true, false);
+}
+
+TEST(pipeline_restored_namespace_keeps_cross_file_calls_spilled_issue3335) {
+    return restored_namespace_case(true, true);
+}
+
 TEST(pipeline_index_scope_takes_only_own_definitions_sequential) {
     return check_index_owner(run_index_owner_case(false, 0));
 }
@@ -24772,7 +24923,7 @@ TEST(pipeline_rust_wrapped_field_incremental_matches_full) {
 /* A plain signature (`fn locked() -> MutexGuard<'static, State>`, no type
  * parameters) is read through its file's imports. An edit of the caller alone
  * is repaired on the partial route, which reads the unchanged file's
- * signature from its stored surface (codec 17), and the new call is typed as a
+ * signature from its stored surface (codec 18), and the new call is typed as a
  * full index types it. */
 static const char RUST_INC_LOCK_SESSION[] = "pub struct Session;\nimpl Session {\n"
                                             "    pub fn push_daily(&mut self) {}\n}\n";
@@ -48643,23 +48794,26 @@ TEST(grpc_short_route_links_only_to_one_service_issue953) {
     ASSERT_EQ(grpc_short_route_handlers(two, 2), 0);
     ASSERT_EQ(grpc_short_route_handlers(copies, 2), 2); /* one service, two files */
     ASSERT_EQ(grpc_short_route_handlers(bare, 1), 1);
-    /* The short key is the packageless service's own. */
-    ASSERT_EQ(grpc_short_route_handlers(bare_and_packaged, 2), 1);
+    /* A service without a package is one of two candidates like any other. */
+    ASSERT_EQ(grpc_short_route_handlers(bare_and_packaged, 2), 0);
     PASS();
 }
 
-/* The same service name in two packages: a Route and one handler each. */
+/* The same service name in two packages and in none: a Route and one handler each. */
 TEST(grpc_routes_of_two_packages_stay_apart_issue953) {
     cbm_gbuf_t *gb = cbm_gbuf_new("g", "/tmp/g");
     grpc_add_proto(gb, "a.proto", "cart.public.v1");
     grpc_add_proto(gb, "b.proto", "cart.private.v1");
+    grpc_add_proto(gb, "c.proto", "");
     cbm_pipeline_post_resolve_routes_all(gb);
     int pub = grpc_edges_into(gb, "HANDLES", "__grpc__cart.public.v1.Cart/Get", "proto_rpc");
     int priv = grpc_edges_into(gb, "HANDLES", "__grpc__cart.private.v1.Cart/Get", "proto_rpc");
+    int bare = grpc_edges_into(gb, "HANDLES", "__grpc__.Cart/Get", "proto_rpc");
     bool short_route = cbm_gbuf_find_by_qn(gb, "__grpc__Cart/Get") != NULL;
     cbm_gbuf_free(gb);
     ASSERT_EQ(pub, 1);
     ASSERT_EQ(priv, 1);
+    ASSERT_EQ(bare, 1);
     ASSERT_FALSE(short_route);
     PASS();
 }
@@ -48668,11 +48822,12 @@ TEST(grpc_routes_of_two_packages_stay_apart_issue953) {
  * package when `tells` is RTI_GO_CONST. The name ends in Service because only a
  * ...ServiceClient is taken for a gRPC client, and the method is not a bare Get,
  * which is taken for a route registration (emit_service_edge). */
-#define RTI_CART_PROTO(package)                        \
-    "syntax = \"proto3\";\n\npackage " package ";\n\n" \
-    "message Req {}\n\nmessage Resp {}\n\n"            \
-    "service CartService {\n"                          \
-    "  rpc GetCart (Req) returns (Resp);\n"            \
+#define RTI_CART_PROTO(package) RTI_CART_PROTO_HEAD("package " package ";\n\n")
+#define RTI_CART_PROTO_HEAD(head)           \
+    "syntax = \"proto3\";\n\n" head          \
+    "message Req {}\n\nmessage Resp {}\n\n" \
+    "service CartService {\n"               \
+    "  rpc GetCart (Req) returns (Resp);\n" \
     "}\n"
 #define RTI_GO_CONST(package) \
     "const CartService_GetCart_FullMethodName = \"/" package ".CartService/GetCart\"\n\n"
@@ -48695,24 +48850,129 @@ static const char RTI_GRPC_V1[] = "__grpc__cart.v1.CartService/GetCart";
 static const char RTI_CALL_SHORT[] = RTI_GO_CALL("__grpc__CartService/GetCart");
 
 /* `c` over a project with cart.v1.CartService, the generated `client` and its
- * caller. Only the parallel route makes GRPC_CALLS: workers and fillers. */
+ * caller: a small one, whose full build is sequential, then one past
+ * MIN_FILES_FOR_PARALLEL. */
 static int rti_run_go_grpc(rti_case_t c, const char *client) {
     const rti_edit_t extra[] = {{"go.mod", "module example.com/m\n\ngo 1.22\n"},
                                 {"proto/v1/cart.proto", RTI_CART_PROTO("cart.v1")},
                                 {RTI_GO_CLIENT_REL, client},
                                 {"web/page.go", RTI_GO_CALLER("a")}};
-    c.fillers = 60;
     c.extra = extra;
     c.n_extra = 4;
     c.n_edits = 1;
     XlangEnvSave env = xlang_env_select(true);
     int verdict = rti_run_case(&c, NULL);
+    if (verdict == 0) {
+        c.fillers = 60;
+        verdict = rti_run_case(&c, NULL);
+    }
     xlang_env_restore(&env);
     return verdict;
 }
 
+/* The gRPC, GraphQL and tRPC calls of one project with their properties and its
+ * plain calls with their strategy, one sorted line each; NULL on failure. */
+static char *rpc_calls_of(bool parallel, int fillers) {
+    static const rti_edit_t files[] = {
+        {"go.mod", "module example.com/m\n\ngo 1.22\n"},
+        {"proto/v1/cart.proto", RTI_CART_PROTO("cart.v1")},
+        {RTI_GO_CLIENT_REL, RTI_GO_CLIENT(RTI_GO_CONST("cart.v1"))},
+        {"web/page.go", RTI_GO_CALLER("a")},
+        /* The serving side. The engine has two answers for the handler's call
+         * (the interface and its one implementation), so the name decides. */
+        {"gen/cartpb/cart_server.go",
+         "package cartpb\n\nimport \"context\"\n\n"
+         "type CartServiceServer interface {\n"
+         "\tGetCart(ctx context.Context, id string) (string, error)\n"
+         "\tmustEmbedUnimplementedCartServiceServer()\n"
+         "}\n\n"
+         "type UnimplementedCartServiceServer struct{}\n\n"
+         "func (UnimplementedCartServiceServer) GetCart(context.Context, string) (string, error) "
+         "{\n"
+         "\treturn \"\", nil\n"
+         "}\n"
+         "func (UnimplementedCartServiceServer) mustEmbedUnimplementedCartServiceServer() {}\n\n"
+         "func handleGetCart(srv any, ctx context.Context, dec func(any) error) (string, error) {\n"
+         "\tif err := dec(nil); err != nil {\n"
+         "\t\treturn \"\", err\n"
+         "\t}\n"
+         "\treturn srv.(CartServiceServer).GetCart(ctx, \"a\")\n"
+         "}\n"},
+        {"graphql/client.py", "def gql(query):\n    return query\n"},
+        {"api/schema.py", "from graphql.client import gql\n\n\n"
+                          "def fetch_user():\n"
+                          "    return gql('query GetUser { user { name } }')\n"},
+        {"trpc/client.ts", "export function createTRPCProxyClient(): any {\n"
+                           "  return {};\n}\n"},
+        {"api/users.ts", "import { createTRPCProxyClient } from '../trpc/client';\n\n"
+                         "export function getUser(): any {\n"
+                         "  return createTRPCProxyClient();\n}\n"}};
+    char tmp[256] = "/tmp/cbm_rpcw_XXXXXX";
+    if (!cbm_mkdtemp(tmp)) {
+        return NULL;
+    }
+    char repo[512];
+    char db[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(db, sizeof(db), "%s/full.db", tmp);
+    rti_write_project(repo, fillers);
+    rti_apply(repo, files, (int)(sizeof(files) / sizeof(files[0])));
+    XlangEnvSave env = xlang_env_select(parallel);
+    int rc = fdi_index(repo, db);
+    xlang_env_restore(&env);
+    cbm_store_t *store = rc == 0 ? cbm_store_open_path(db) : NULL;
+    sqlite3_stmt *stmt = NULL;
+    char *out = NULL;
+    if (store &&
+        sqlite3_prepare_v2(cbm_store_get_db(store),
+                           "SELECT group_concat(line, char(10)) FROM (SELECT e.type || ' ' ||"
+                           " s.qualified_name || ' -> ' || t.qualified_name || ' ' ||"
+                           " iif(e.type = 'CALLS', e.properties ->> 'strategy', e.properties)"
+                           " AS line FROM edges e JOIN nodes s ON s.id = e.source_id"
+                           " JOIN nodes t ON t.id = e.target_id WHERE e.type IN"
+                           " ('GRPC_CALLS', 'GRAPHQL_CALLS', 'TRPC_CALLS', 'CALLS')"
+                           " ORDER BY line)",
+                           -1, &stmt, NULL) == SQLITE_OK) {
+        const char *text =
+            sqlite3_step(stmt) == SQLITE_ROW ? (const char *)sqlite3_column_text(stmt, 0) : NULL;
+        out = strdup(text ? text : "");
+    }
+    sqlite3_finalize(stmt);
+    cbm_store_close(store);
+    th_rmtree(tmp);
+    return out;
+}
+
+/* One worker, a small project and several workers give the same calls (#3510).
+ * The constructor of a gRPC client is no rpc: its call stays a plain one. */
+TEST(rpc_calls_do_not_depend_on_the_worker_count_issue3510) {
+    char *several = rpc_calls_of(true, 60);
+    char *one = rpc_calls_of(false, 60);
+    char *few_files = rpc_calls_of(true, 0);
+    bool ran = several && one && few_files;
+    bool all = ran && strstr(several, "GRPC_CALLS fdinc.web.Show -> ") &&
+               strstr(several, "GRAPHQL_CALLS fdinc.api.schema.fetch_user -> ") &&
+               strstr(several, "TRPC_CALLS fdinc.api.users.getUser -> ") &&
+               strstr(several, "CALLS fdinc.web.Show -> fdinc.gen.cartpb.NewCartServiceClient ");
+    bool server = ran && strstr(several, "GRPC_CALLS fdinc.gen.cartpb.handleGetCart ");
+    bool same = ran && strcmp(one, several) == 0 && strcmp(few_files, several) == 0;
+    if (!all || server || !same) {
+        printf("  several workers:\n%s\n  one worker:\n%s\n  few files:\n%s\n",
+               several ? several : "(none)", one ? one : "(none)",
+               few_files ? few_files : "(none)");
+    }
+    free(several);
+    free(one);
+    free(few_files);
+    ASSERT_TRUE(all);
+    ASSERT_FALSE(server);
+    ASSERT_TRUE(same);
+    PASS();
+}
+
 /* The caller does not know the package. Its Route keeps the link to the one
- * CartService after an edit of the caller, and loses it to a second one. */
+ * CartService after an edit of the caller, and loses it to a second one, with
+ * a package or without. */
 TEST(incremental_routes_grpc_short_route_issue953) {
     const rti_edit_t caller = {"web/page.go", RTI_GO_CALLER("b")};
     const rti_edit_t second = {"proto/v2/cart.proto", RTI_CART_PROTO("cart.v2")};
@@ -48734,6 +48994,11 @@ TEST(incremental_routes_grpc_short_route_issue953) {
                               .after_call = RTI_CALL_SHORT};
     ASSERT_EQ(rti_run_go_grpc(edited, RTI_GO_CLIENT("")), 0);
     ASSERT_EQ(rti_run_go_grpc(added, RTI_GO_CLIENT("")), 0);
+    const rti_edit_t bare = {"proto/cart.proto", RTI_CART_PROTO_HEAD("")};
+    rti_case_t added_bare = added;
+    added_bare.name = "short route, second without a package";
+    added_bare.edits = &bare;
+    ASSERT_EQ(rti_run_go_grpc(added_bare, RTI_GO_CLIENT("")), 0);
     PASS();
 }
 
@@ -48750,6 +49015,205 @@ TEST(incremental_routes_grpc_client_package_changed_issue953) {
                           .base_call = RTI_GO_CALL("__grpc__cart.v0.CartService/GetCart"),
                           .after_call = RTI_GO_CALL("__grpc__cart.v1.CartService/GetCart")};
     ASSERT_EQ(rti_run_go_grpc(c, RTI_GO_CLIENT(RTI_GO_CONST("cart.v0"))), 0);
+    PASS();
+}
+
+/* go-kit's gRPC client (issue #3537): `service` is the Go expression it is given. */
+#define RTI_KIT_CALLER(service, note)                                                         \
+    "package web\n\nimport (\n\tgrpctransport \"github.com/go-kit/kit/transport/grpc\"\n\n"   \
+    "\t\"example.com/m/names\"\n)\n\n// " note "\nfunc Show(conn any) {\n"                     \
+    "\tgrpctransport.NewClient(conn, " service ", \"GetCart\", nil, nil, names.Reply{})\n}\n"
+#define RTI_KIT_NAMES(a, b)                                                              \
+    "package names\n\nconst Cart = \"" a "\"\nconst Other = \"" b "\"\n\ntype Reply struct{}\n"
+#define RTI_KIT_CALL "GRPC_CALLS fdinc.web.Show -> __grpc__cart.v1.CartService/GetCart "
+
+/* `edit` over a project whose caller names cart.v1.CartService by `service`; the
+ * second index still has the call when it `stays`. `files` picks the route: above 50 the
+ * parallel one. */
+static int rti_run_kit(const char *service_caller, rti_edit_t edit, int files, bool stays) {
+    const rti_edit_t extra[] = {
+        {"go.mod", "module example.com/m\n\ngo 1.22\n"},
+        {"proto/v1/cart.proto", RTI_CART_PROTO("cart.v1")},
+        {"names/names.go", RTI_KIT_NAMES("cart.v1.CartService", "cart.v2.CartService")},
+        {"web/names.go", "package web\n\nconst localCart = \"cart.v1.CartService\"\n"},
+        {"web/page.go", service_caller}};
+    const rti_case_t c = {.name = service_caller,
+                          .fillers = files,
+                          .extra = extra,
+                          .n_extra = 5,
+                          .edits = &edit,
+                          .n_edits = 1,
+                          .want_route = RTI_ANY_ROUTE,
+                          .base_qn = RTI_GRPC_V1,
+                          .after_qn = RTI_GRPC_V1,
+                          .after_present = true,
+                          .base_call = RTI_KIT_CALL,
+                          .after_call = stays ? RTI_KIT_CALL : NULL};
+    XlangEnvSave env = xlang_env_select(true);
+    int verdict = rti_run_case(&c, NULL);
+    xlang_env_restore(&env);
+    return verdict;
+}
+
+/* The names are read from a literal, from a constant of the package and from one
+ * of another package, on both call resolvers; an update equals a full index. */
+TEST(incremental_routes_go_kit_client_issue3537) {
+    static const char *const callers[] = {RTI_KIT_CALLER("\"cart.v1.CartService\"", "a"),
+                                          RTI_KIT_CALLER("localCart", "a"),
+                                          RTI_KIT_CALLER("names.Cart", "a")};
+    static const char *const edited[] = {RTI_KIT_CALLER("\"cart.v1.CartService\"", "b"),
+                                         RTI_KIT_CALLER("localCart", "b"),
+                                         RTI_KIT_CALLER("names.Cart", "b")};
+    for (int i = 0; i < 3; i++) {
+        const rti_edit_t edit = {"web/page.go", edited[i]};
+        ASSERT_EQ(rti_run_kit(callers[i], edit, 60, true), 0);
+        ASSERT_EQ(rti_run_kit(callers[i], edit, 0, true), 0);
+    }
+    PASS();
+}
+
+/* The constant changes in its own file: the caller, which stays as it was,
+ * follows. Also when two constants swap their values. */
+TEST(incremental_routes_go_kit_constant_changed_issue3537) {
+    const char *caller = RTI_KIT_CALLER("names.Cart", "a");
+    const rti_edit_t other = {"names/names.go",
+                              RTI_KIT_NAMES("cart.v3.CartService", "cart.v2.CartService")};
+    const rti_edit_t swapped = {"names/names.go", "package names\n\n"
+                                                  "const Other = \"cart.v1.CartService\"\n"
+                                                  "const Cart = \"cart.v2.CartService\"\n\n"
+                                                  "type Reply struct{}\n"};
+    ASSERT_EQ(rti_run_kit(caller, other, 60, false), 0);
+    ASSERT_EQ(rti_run_kit(caller, swapped, 60, false), 0);
+    PASS();
+}
+
+/* The client is generated in another module and held in a field that another
+ * file declares. An edit of the call and an edit of the field's type both give
+ * the edges of a full build, on both call passes (60 fillers: parallel; none:
+ * sequential). */
+#define RTI_GO_HANDLER(service)                                 \
+    "package web\n\nimport \"example.com/cart/gen/cartpb\"\n\n" \
+    "type Handler struct {\n\tcartClient cartpb." service "ServiceClient\n}\n"
+#define RTI_GO_FIELD_CALL(id)                         \
+    "package web\n\nimport \"context\"\n\n"           \
+    "func (h *Handler) Show(ctx context.Context) {\n" \
+    "\th.cartClient.GetCart(ctx, \"" id "\")\n"       \
+    "}\n"
+#define RTI_GO_FIELD_EDGE(service) \
+    "GRPC_CALLS fdinc.web.Handler.Show -> __grpc__" service "Service/GetCart "
+
+TEST(incremental_routes_grpc_client_of_another_module_issue953) {
+    const rti_edit_t extra[] = {{"go.mod", "module example.com/m\n\ngo 1.22\n"},
+                                {"proto/v1/cart.proto", RTI_CART_PROTO("cart.v1")},
+                                {"web/handler.go", RTI_GO_HANDLER("Cart")},
+                                {"web/page.go", RTI_GO_FIELD_CALL("a")}};
+    const rti_edit_t caller = {"web/page.go", RTI_GO_FIELD_CALL("b")};
+    const rti_edit_t field = {"web/handler.go", RTI_GO_HANDLER("Wishlist")};
+    const rti_case_t cases[] = {{.name = "imported client, caller edit",
+                                 .edits = &caller,
+                                 .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                                 .after_present = true,
+                                 .after_call = RTI_GO_FIELD_EDGE("Cart")},
+                                {.name = "imported client, field type edit",
+                                 .edits = &field,
+                                 .want_route = RTI_ANY_ROUTE,
+                                 .after_call = RTI_GO_FIELD_EDGE("Wishlist")}};
+    for (size_t i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); i++) {
+        rti_case_t c = cases[i / 2];
+        c.fillers = i % 2 ? 0 : 60;
+        c.extra = extra;
+        c.n_extra = 4;
+        c.n_edits = 1;
+        c.base_qn = c.after_qn = RTI_GRPC_SHORT;
+        c.base_call = RTI_GO_FIELD_EDGE("Cart");
+        XlangEnvSave env = xlang_env_select(true);
+        int verdict = rti_run_case(&c, NULL);
+        xlang_env_restore(&env);
+        ASSERT_EQ(verdict, 0);
+    }
+    PASS();
+}
+
+/* The generated client says its service has no package. The call reaches that
+ * service, once it is there, and not the cart.v1.CartService next to it. */
+TEST(incremental_routes_grpc_service_without_package_issue953) {
+    const rti_edit_t bare = {"proto/cart.proto", RTI_CART_PROTO_HEAD("")};
+    const rti_case_t c = {.name = "service without a package added",
+                    .edits = &bare,
+                    .want_route = RTI_ANY_ROUTE,
+                    .base_qn = RTI_GRPC_V1,
+                    .after_qn = "__grpc__.CartService/GetCart",
+                    .after_present = true,
+                    .base_call = RTI_GO_CALL("__grpc__.CartService/GetCart"),
+                    .after_call = RTI_GO_CALL("__grpc__.CartService/GetCart")};
+    const char *client = RTI_GO_CLIENT(
+        "const CartService_GetCart_FullMethodName = \"/CartService/GetCart\"\n\n");
+    ASSERT_EQ(rti_run_go_grpc(c, client), 0);
+    PASS();
+}
+
+/* A Go server: the struct that names the service, its method and the generated
+ * base are in three files. The HANDLES edge starts in the second, and an edit of
+ * any of the three gives the edges of a full build. */
+#define RTI_GO_SERVER(base) \
+    "package web\n\nimport \"example.com/m/gen/cartpb\"\n\ntype Server struct {\n" base "}\n"
+#define RTI_GO_RPC(result)                                                            \
+    "package web\n\nimport (\n\t\"context\"\n\n\t\"example.com/m/gen/cartpb\"\n)\n\n" \
+    "func (s *Server) GetCart(ctx context.Context, r *cartpb.Req) "                   \
+    "(*cartpb.Resp, error) {\n\treturn " result ", nil\n}\n"
+#define RTI_GO_BASE(package, method)                                                      \
+    "package cartpb\n\nimport \"context\"\n\n"                                            \
+    "const CartService_GetCart_FullMethodName = \"/" package ".CartService/GetCart\"\n\n" \
+    "type UnimplementedCartServiceServer struct{}\n\n" method
+#define RTI_GO_BASE_GET                                                                    \
+    "func (UnimplementedCartServiceServer) GetCart(context.Context, *Req) (*Resp, error) " \
+    "{\n\treturn nil, nil\n}\n"
+
+TEST(incremental_routes_go_grpc_server_issue953) {
+    static const char EMBED[] = RTI_GO_SERVER("\tcartpb.UnimplementedCartServiceServer\n");
+    const rti_edit_t method = {"web/cart.go", RTI_GO_RPC("&cartpb.Resp{}")};
+    const rti_edit_t dropped = {"web/server.go", RTI_GO_SERVER("\tconn *cartpb.Conn\n")};
+    const rti_edit_t moved = {RTI_GO_CLIENT_REL, RTI_GO_BASE("cart.v2", RTI_GO_BASE_GET)};
+    const rti_edit_t unlisted = {RTI_GO_CLIENT_REL, RTI_GO_BASE("cart.v1", "")};
+    const rti_edit_t gone = {RTI_GO_CLIENT_REL, NULL};
+    const rti_edit_t no_struct = {"web/server.go", NULL};
+    const rti_edit_t with_base[] = {{"go.mod", "module example.com/m\n\ngo 1.22\n"},
+                                    {"web/server.go", EMBED},
+                                    {"web/cart.go", RTI_GO_RPC("nil")},
+                                    {RTI_GO_CLIENT_REL, RTI_GO_BASE("cart.v1", RTI_GO_BASE_GET)}};
+    const struct {
+        const char *name;
+        const rti_edit_t *edit;
+        int files; /* 3: without the generated base, the package is not known */
+        int route;
+        const char *after;
+        bool present;
+    } cases[] = {
+        {"server, method edit", &method, 4, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, RTI_GRPC_V1,
+         true},
+        {"foreign server, method edit", &method, 3, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+         RTI_GRPC_SHORT, true},
+        {"server, base no longer embedded", &dropped, 4, RTI_ANY_ROUTE, RTI_GRPC_V1, false},
+        {"foreign server, base no longer embedded", &dropped, 3, RTI_ANY_ROUTE, RTI_GRPC_SHORT,
+         false},
+        {"server, another package", &moved, 4, RTI_ANY_ROUTE, RTI_GRPC_V1, false},
+        {"server, rpc removed", &unlisted, 4, RTI_ANY_ROUTE, RTI_GRPC_V1, false},
+        {"server, generated file removed", &gone, 4, RTI_ANY_ROUTE, RTI_GRPC_SHORT, true},
+        {"server, struct removed", &no_struct, 4, RTI_ANY_ROUTE, RTI_GRPC_V1, false},
+        {"foreign server, struct removed", &no_struct, 3, RTI_ANY_ROUTE, RTI_GRPC_SHORT, false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const rti_case_t c = {.name = cases[i].name,
+                              .extra = with_base,
+                              .n_extra = cases[i].files,
+                              .edits = cases[i].edit,
+                              .n_edits = 1,
+                              .want_route = cases[i].route,
+                              .base_qn = cases[i].files == 4 ? RTI_GRPC_V1 : RTI_GRPC_SHORT,
+                              .after_qn = cases[i].after,
+                              .after_present = cases[i].present};
+        ASSERT_EQ(rti_run_case(&c, NULL), 0);
+    }
     PASS();
 }
 
@@ -51251,7 +51715,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":17,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":18,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -51382,24 +51846,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":17,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":17,\"v\":17,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":18,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":18,\"v\":18,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -51419,7 +51883,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -51447,7 +51911,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":17,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":18,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -51540,7 +52004,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":17") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":18") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -56791,6 +57255,450 @@ TEST(pipeline_python_type_only_reimport_same_on_both_routes) {
     PASS();
 }
 
+/* ── C++ functions of a namespace another file opens (#3474) ─────────
+ * `void ns::g() {}` in a file that does not open `ns` reads as a method of a
+ * class `ns`; only the files it includes tell. One worker and several, and with
+ * every extraction result parked on disk. */
+static int cppns_index(const char *repo, const char *db, bool parallel) {
+    XlangEnvSave save = xlang_env_select(parallel);
+    int rc = fdi_index(repo, db);
+    xlang_env_restore(&save);
+    return rc;
+}
+
+static int check_cpp_namespace_function_labels(bool parallel, bool spill) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppns_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "src/ns.h", "namespace ns {\nvoid g();\n}\n");
+    write_temp_file(tmp, "src/ns.cpp", "#include \"ns.h\"\nvoid ns::g() {}\n");
+    /* The Module of this file carries the QN of a class `ns` in src/ns.cpp. */
+    write_temp_file(tmp, "src/ns/ns.cpp", "int other() { return 1; }\n");
+    write_temp_file(tmp, "src/use.cpp",
+                    "#include \"ns.h\"\n"
+                    "struct Opaque;\n"
+                    "void member_call(Opaque &x) { x.g(); }\n"
+                    "void free_call() { ns::g(); }\n");
+    write_temp_file(tmp, "src/deep.h",
+                    "namespace a { namespace b {\nvoid nested();\n} }\n"
+                    "namespace c::d {\nvoid joined();\n}\n"
+                    "namespace {\nint hidden;\n}\n");
+    write_temp_file(tmp, "src/deep.cpp",
+                    "#include \"deep.h\"\nvoid a::b::nested() {}\nvoid c::d::joined() {}\n");
+    write_temp_file(tmp, "src/ext.cpp",
+                    "#include <ext.h>\nvoid ExtClass::m() {}\nvoid ns::ExtInner::k() {}\n"
+                    "void vendor::b::m() {}\n");
+    write_temp_file(tmp, "src/both_ns.h", "namespace foo {\nvoid n();\n}\n");
+    write_temp_file(tmp, "src/both_class.h", "class foo {\npublic:\n    void m();\n};\n");
+    write_temp_file(tmp, "src/both.cpp", "#include \"both_class.h\"\nvoid foo::m() {}\n");
+    /* fmt: an unrelated class has the namespace's name. */
+    write_temp_file(tmp, "test/posix-mock.h", "namespace test {\nint open(const char *p);\n}\n");
+    write_temp_file(tmp, "test/posix-mock-test.cc",
+                    "#include \"posix-mock.h\"\nint test::open(const char *p) { return 0; }\n");
+    write_temp_file(tmp, "test/ostream-test.cc", "struct test {};\n");
+    /* Through another header, by the include path, and in a cycle. */
+    write_temp_file(tmp, "include/lib/leaf.h",
+                    "#include <lib/mid.h>\nnamespace far {\nvoid off();\n}\n");
+    write_temp_file(tmp, "include/lib/mid.h", "#include <lib/leaf.h>\n");
+    write_temp_file(tmp, "src/far.cpp", "#include <lib/mid.h>\nvoid far::off() {}\n");
+    /* No include leads to a file that opens `far`. */
+    write_temp_file(tmp, "src/lone.cpp", "#include \"ns.h\"\nvoid far::lone() {}\n");
+    /* A definition the parser stumbled over keeps its label; its neighbour
+     * does not. */
+    write_temp_file(tmp, "src/torn.cpp",
+                    "#include \"ns.h\"\n"
+                    "void ns::torn() {\n    int x = = 1 @ ;\n}\n"
+                    "void ns::whole() {}\n");
+    py_write_padding(tmp, "nspad", parallel);
+    char db[512];
+    snprintf(db, sizeof(db), "%s/cppns.db", tmp);
+    if (spill) {
+        cbm_setenv("CBM_MEM_SPILL", "1", 1);
+    }
+    int rc = cppns_index(tmp, db, parallel);
+    if (spill) {
+        cbm_unsetenv("CBM_MEM_SPILL");
+    }
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    static const char *const want[][2] = {
+        {"src.ns.ns.g", "Function"},         {"src.deep.a.b.nested", "Function"},
+        {"src.deep.c.d.joined", "Function"}, {"src.ext.ExtClass.m", "Method"},
+        {"src.ext.ns.ExtInner.k", "Method"}, {"src.ext.vendor.b.m", "Method"},
+        {"src.both.foo.m", "Method"},        {"test.posix-mock-test.test.open", "Function"},
+        {"src.far.far.off", "Function"},     {"src.lone.far.lone", "Method"},
+        {"src.torn.ns.torn", "Method"},      {"src.torn.ns.whole", "Function"},
+    };
+    enum { WANT = sizeof(want) / sizeof(want[0]) };
+    char got[WANT][32] = {{0}};
+    for (int i = 0; s && i < WANT; i++) {
+        c1_label_of(s, "fdinc", want[i][0], got[i], sizeof(got[i]));
+    }
+    int by_member = s ? named_edge_count(s, "fdinc", "CALLS", "member_call", "g") : -1;
+    int by_name = s ? labeled_edge_count(s, "fdinc", "CALLS", "free_call", "g", "Function") : -1;
+    int owned = s ? cbm_store_count_edges_by_type(s, "fdinc", "DEFINES_METHOD") : -1;
+    bool parent = s && c1_props_contain(s, "fdinc", "src.ns.ns.g", "\"parent_class\"");
+    bool ext_parent = s && c1_props_contain(s, "fdinc", "src.ext.ExtClass.m", "\"parent_class\"");
+    bool vendor_parent =
+        s && c1_props_contain(s, "fdinc", "src.ext.vendor.b.m", "\"parent_class\"");
+    bool torn = s && c1_props_contain(s, "fdinc", "src.torn.ns.torn", "\"parse_uncertain\"");
+    bool whole = s && c1_props_contain(s, "fdinc", "src.torn.ns.whole", "\"parse_uncertain\"");
+    if (s) {
+        cbm_store_close(s);
+    }
+    th_rmtree(tmp);
+    ASSERT_EQ(rc, 0);
+    for (int i = 0; i < WANT; i++) {
+        ASSERT_STR_EQ(got[i], want[i][1]);
+    }
+    ASSERT_EQ(by_member, 0); /* a member call never binds a free function */
+    ASSERT_EQ(by_name, 1);
+    ASSERT_EQ(owned, 0); /* no definition here has its class in the graph */
+    ASSERT_FALSE(parent);
+    ASSERT_TRUE(ext_parent);
+    ASSERT_TRUE(vendor_parent);
+    ASSERT_TRUE(torn);
+    ASSERT_FALSE(whole);
+    PASS();
+}
+
+/* Reconciling C++ LSP defs after namespace-function relabelling updates the
+ * relabelled Method to Function and clears its synthetic receiver_type while
+ * leaving unrelated Methods untouched (#3474). */
+TEST(pipeline_cpp_namespace_reconciles_lsp_defs) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/proj");
+    ASSERT_NOT_NULL(gb);
+    ASSERT_NEQ(cbm_gbuf_upsert_node(gb, "Function", "g", "proj.ns.ns.g", "ns.cpp", 1, 1, "{}"), 0);
+    ASSERT_NEQ(
+        cbm_gbuf_upsert_node(gb, "Method", "m", "proj.ext.ExtClass.m", "ext.cpp", 1, 1, "{}"), 0);
+    CBMLSPDef defs[2];
+    memset(defs, 0, sizeof(defs));
+    defs[0].qualified_name = "proj.ns.ns.g";
+    defs[0].short_name = "g";
+    defs[0].label = "Method";
+    defs[0].receiver_type = "proj.ns.ns";
+    defs[0].lang = CBM_LANG_CPP;
+    defs[1].qualified_name = "proj.ext.ExtClass.m";
+    defs[1].short_name = "m";
+    defs[1].label = "Method";
+    defs[1].receiver_type = "proj.ext.ExtClass";
+    defs[1].lang = CBM_LANG_CPP;
+    cbm_pxc_reconcile_cpp_namespace_defs(gb, defs, 2);
+    ASSERT_STR_EQ(defs[0].label, "Function");
+    ASSERT_NULL(defs[0].receiver_type);
+    ASSERT_STR_EQ(defs[1].label, "Method");
+    ASSERT_STR_EQ(defs[1].receiver_type, "proj.ext.ExtClass");
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+TEST(pipeline_cpp_function_of_a_namespace_another_file_opens_seq) {
+    return check_cpp_namespace_function_labels(false, false);
+}
+
+TEST(pipeline_cpp_function_of_a_namespace_another_file_opens_par) {
+    return check_cpp_namespace_function_labels(true, false);
+}
+
+TEST(pipeline_cpp_function_of_a_namespace_another_file_opens_spilled) {
+    return check_cpp_namespace_function_labels(true, true);
+}
+
+/* One edit of a project already indexed: write `text` to `path` (NULL deletes
+ * it), update, and expect the node `tail` to carry `label`. */
+typedef struct {
+    const char *path;
+    const char *text;
+    const char *tail;
+    const char *label;
+    const char *decline; /* the planner's reason; NULL = repaired in place */
+} CppNsStep;
+
+/* Runs the steps on one database, each compared with a full build of the same
+ * tree. Returns 0, or the 1-based step that went wrong. */
+static int cppns_wrong_step(const char *repo, const CppNsStep *steps, int n, bool parallel) {
+    char db[512];
+    snprintf(db, sizeof(db), "%s/incr.db", repo);
+    for (int i = 0; i < n; i++) {
+        if (steps[i].text) {
+            write_temp_file(repo, steps[i].path, steps[i].text);
+        } else {
+            char path[512];
+            snprintf(path, sizeof(path), "%s/%s", repo, steps[i].path);
+            (void)cbm_unlink(path);
+        }
+        cbm_pipeline_incremental_test_reset_faults();
+        int rc = cppns_index(repo, db, parallel);
+        cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+        const char *decline = cbm_pipeline_incremental_test_last_closure_plan().decline;
+        char full_db[512];
+        snprintf(full_db, sizeof(full_db), "%s/full%d.db", repo, i);
+        rc = rc ? rc : cppns_index(repo, full_db, parallel);
+        char got[32] = "";
+        char full[32] = "";
+        cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+        cbm_store_t *f = rc == 0 ? cbm_store_open_path(full_db) : NULL;
+        if (s && f) {
+            c1_label_of(s, "fdinc", steps[i].tail, got, sizeof(got));
+            c1_label_of(f, "fdinc", steps[i].tail, full, sizeof(full));
+        }
+        cbm_store_close(s);
+        cbm_store_close(f);
+        char *incr_sig = rc == 0 ? pyb_signature(db, "fdinc") : NULL;
+        char *full_sig = rc == 0 ? pyb_signature(full_db, "fdinc") : NULL;
+        bool ok = rc == 0 && strcmp(got, steps[i].label) == 0 && strcmp(full, got) == 0 &&
+                  incr_sig && full_sig && strcmp(incr_sig, full_sig) == 0;
+        if (i > 0) { /* the first step is the full build */
+            ok = ok && (steps[i].decline ? decline && strcmp(decline, steps[i].decline) == 0
+                                         : route == CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        }
+        if (!ok) {
+            printf("  step %d: got '%s', full '%s', want '%s', route %d, decline '%s'\n", i + 1,
+                   got, full, steps[i].label, (int)route, decline ? decline : "");
+        }
+        free(incr_sig);
+        free(full_sig);
+        if (!ok) {
+            return i + 1;
+        }
+    }
+    return 0;
+}
+
+#define CPPNS_OPEN "namespace ns {\nvoid g();\n}\n"
+#define CPPNS_SHUT "void g();\n"
+#define CPPNS_USE "#include <lib/mid.h>\nvoid call() { ns::g(); }\n"
+
+/* The label follows the header lib/api.h through `include`, a line of ns.cpp
+ * that names it or a header that includes it, and every update is a repair. */
+static int check_cpp_namespace_function_updates(bool parallel, const char *include) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnsup_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char body[128];
+    char edited[160];
+    snprintf(body, sizeof(body), "%svoid ns::g() {}\n", include);
+    snprintf(edited, sizeof(edited), "%svoid ns::g() { int x = 1; (void)x; }\n", include);
+    write_temp_file(tmp, "include/lib/mid.h", "#include \"api.h\"\n");
+    write_temp_file(tmp, "src/ns.cpp", body);
+    write_temp_file(tmp, "src/use.cpp", CPPNS_USE);
+    write_temp_file(tmp, "src/type.cpp", "int ns() { return 0; }\n");
+    py_write_padding(tmp, "nspad", parallel);
+    static const char api[] = "include/lib/api.h";
+    static const char mid[] = "include/lib/mid.h";
+    static const char tail[] = "src.ns.ns.g";
+    const CppNsStep steps[] = {
+        {api, CPPNS_SHUT, tail, "Method", NULL},
+        {api, CPPNS_OPEN, tail, "Function", NULL},
+        /* only the file that does not open `ns` is read again */
+        {"src/ns.cpp", edited, tail, "Function", NULL},
+        {api, CPPNS_OPEN "// note\n", tail, "Function", NULL},
+        /* a class of that name in a file ns.cpp does not include */
+        {"src/type.cpp", "struct ns {};\n", tail, "Function", NULL},
+        {"src/type.cpp", "int ns() { return 0; }\n", tail, "Function", NULL},
+        {api, CPPNS_SHUT, tail, "Method", NULL},
+        {"src/ns.cpp", body, tail, "Method", NULL},
+        {api, CPPNS_OPEN, tail, "Function", NULL},
+        {mid, "#include \"api.h\"\n// note\n", tail, "Function", NULL},
+        /* a deleted file with a doc-link scope rebuilds, in any language */
+        {api, NULL, tail, "Method", "doc_scope_changed"},
+    };
+    int wrong = cppns_wrong_step(tmp, steps, (int)(sizeof(steps) / sizeof(steps[0])), parallel);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_cpp_namespace_function_follows_the_header_on_update_seq) {
+    return check_cpp_namespace_function_updates(false, "#include \"../include/lib/api.h\"\n");
+}
+
+TEST(pipeline_cpp_namespace_function_follows_the_header_on_update_par) {
+    return check_cpp_namespace_function_updates(true, "#include \"../include/lib/api.h\"\n");
+}
+
+/* The include path decides what these name: the preprocessor's list of included
+ * files does not hold them. */
+TEST(pipeline_cpp_namespace_function_follows_an_include_path_header_on_update) {
+    return check_cpp_namespace_function_updates(false, "#include <lib/api.h>\n");
+}
+
+TEST(pipeline_cpp_namespace_function_follows_a_transitive_header_on_update_seq) {
+    return check_cpp_namespace_function_updates(false, "#include <lib/mid.h>\n");
+}
+
+TEST(pipeline_cpp_namespace_function_follows_a_transitive_header_on_update_par) {
+    return check_cpp_namespace_function_updates(true, "#include <lib/mid.h>\n");
+}
+
+/* A file that includes no header, but whose call on an object named like the
+ * namespace binds the Method `ns::g` by name, is resolved again when that
+ * becomes a Function: no member call reaches one. */
+TEST(pipeline_cpp_namespace_function_update_resolves_its_callers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnscall_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "src/ns.cpp", "#include \"api.h\"\nvoid ns::g() {}\n");
+    write_temp_file(tmp, "src/use.cpp", "struct Opaque;\nvoid f(Opaque &ns) { ns.g(); }\n");
+    const CppNsStep steps[] = {
+        {"src/api.h", CPPNS_SHUT, "src.ns.ns.g", "Method", NULL},
+        {"src/api.h", CPPNS_OPEN, "src.ns.ns.g", "Function", NULL},
+    };
+    int wrong = cppns_wrong_step(tmp, steps, (int)(sizeof(steps) / sizeof(steps[0])), false);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* No file's namespaces change, only which files ns.cpp sees; and a header it
+ * does not include decides nothing. */
+TEST(pipeline_cpp_namespace_function_follows_the_includes_on_update) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnsinc_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    static const char with[] = "#include <lib/mid.h>\nvoid ns::g() {}\n";
+    static const char without[] = "void ns::g() {}\n";
+    static const char api[] = "include/lib/api.h";
+    static const char mid[] = "include/lib/mid.h";
+    static const char tail[] = "src.ns.ns.g";
+    write_temp_file(tmp, api, CPPNS_OPEN);
+    write_temp_file(tmp, "src/ns.cpp", with);
+    write_temp_file(tmp, "src/use.cpp", CPPNS_USE);
+    const CppNsStep steps[] = {
+        {mid, "// mid\n", tail, "Method", NULL},
+        {mid, "#include <lib/api.h>\n", tail, "Function", NULL},
+        {mid, "// mid\n", tail, "Method", NULL},
+        {mid, "#include <lib/api.h>\n", tail, "Function", NULL},
+        {"src/ns.cpp", without, tail, "Method", NULL},
+        {api, CPPNS_SHUT, tail, "Method", NULL},
+        {api, CPPNS_OPEN, tail, "Method", NULL},
+        {"src/ns.cpp", with, tail, "Function", NULL},
+        {mid, NULL, tail, "Method", "doc_scope_changed"},
+    };
+    int wrong = cppns_wrong_step(tmp, steps, (int)(sizeof(steps) / sizeof(steps[0])), false);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* The branches of an `#if` may hold both a class `ns` and the include that opens
+ * a namespace `ns`: the methods of the class the file declares stay Methods. */
+TEST(pipeline_cpp_method_of_the_files_own_class_named_like_a_namespace) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnsown_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "src/api.h", CPPNS_OPEN);
+    const CppNsStep steps[] = {
+        {"src/own.cpp",
+         "#include \"api.h\"\n"
+         "#if 1\nclass ns {\npublic:\n    void m();\n};\n#endif\n"
+         "void ns::m() {}\n",
+         "src.own.ns.m", "Method", NULL},
+    };
+    int wrong = cppns_wrong_step(tmp, steps, 1, false);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* The surface row of `path` in `db`: its sha, and the namespaces it stores. */
+static bool cppns_row(const char *db, const char *path, char *sha, size_t sha_cap, char *spaces,
+                      size_t spaces_cap) {
+    cbm_store_t *s = cbm_store_open_path(db);
+    cbm_lsp_surface_row_t *rows = NULL;
+    int count = 0;
+    bool found = false;
+    if (s && cbm_store_get_lsp_surfaces(s, "fdinc", &rows, &count) == CBM_STORE_OK) {
+        for (int i = 0; i < count; i++) {
+            if (strcmp(rows[i].rel_path, path) == 0) {
+                const char *at = cbm_lsp_surface_cpp_namespaces(rows[i].defs_json);
+                snprintf(sha, sha_cap, "%s", rows[i].surface_sha);
+                snprintf(spaces, spaces_cap, "%.*s", at ? (int)strcspn(at, "\"") : 0, at ? at : "");
+                found = true;
+            }
+        }
+    }
+    cbm_store_free_lsp_surfaces(rows, count);
+    cbm_store_close(s);
+    return found;
+}
+
+/* A .cc file that opens one more namespace concerns the files that include it,
+ * none here, not the files that call its functions. */
+TEST(pipeline_cpp_namespace_opened_in_a_source_file_leaves_its_callers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnssha_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "src/use.cc", "int work();\nint call() { return work(); }\n");
+    const CppNsStep steps[] = {
+        {"src/impl.cc", "namespace old {}\nint work() { return 1; }\n", "src.impl.work", "Function",
+         NULL},
+        {"src/impl.cc", "namespace old {}\nnamespace fresh {}\nint work() { return 1; }\n",
+         "src.impl.work", "Function", NULL},
+    };
+    int wrong = cppns_wrong_step(tmp, steps, (int)(sizeof(steps) / sizeof(steps[0])), false);
+    cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+    char before_db[512];
+    char after_db[512];
+    snprintf(before_db, sizeof(before_db), "%s/full0.db", tmp);
+    snprintf(after_db, sizeof(after_db), "%s/incr.db", tmp);
+    char sha[2][128] = {{0}};
+    char spaces[2][64] = {{0}};
+    bool before =
+        cppns_row(before_db, "src/impl.cc", sha[0], sizeof(sha[0]), spaces[0], sizeof(spaces[0]));
+    bool after =
+        cppns_row(after_db, "src/impl.cc", sha[1], sizeof(sha[1]), spaces[1], sizeof(spaces[1]));
+    cbm_store_t *s = cbm_store_open_path(after_db);
+    int calls = s ? named_edge_count(s, "fdinc", "CALLS", "call", "work") : -1;
+    cbm_store_close(s);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_TRUE(before && after);
+    ASSERT_STR_EQ(spaces[0], "old");
+    ASSERT_STR_EQ(spaces[1], "old fresh");
+    ASSERT_STR_EQ(sha[1], sha[0]);
+    ASSERT_EQ(calls, 1); /* use.cc does depend on impl.cc */
+    ASSERT_EQ(plan.surface_changed, 0);
+    ASSERT_EQ(plan.dependents, 0);
+    ASSERT_EQ(plan.files, 1);
+    PASS();
+}
+
+/* A header that opens a namespace is repaired in place up to eight includers or
+ * a tenth of the files; above both the project is built again. */
+TEST(pipeline_cpp_namespace_includers_over_budget_decline_to_full) {
+    static const struct {
+        int includers;
+        int files; /* with the header */
+        const char *decline;
+    } cases[] = {
+        {8, 60, NULL},
+        {9, 60, "cpp_includers_over_budget"},
+        {9, 100, NULL},
+    };
+    for (size_t c = 0; c < sizeof(cases) / sizeof(cases[0]); c++) {
+        char tmp[256];
+        snprintf(tmp, sizeof(tmp), "/tmp/cbm_cppnsbudget_XXXXXX");
+        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        write_temp_file(tmp, "src/ns.cpp", "#include \"api.h\"\nvoid ns::g() {}\n");
+        for (int i = 1; i < cases[c].files - 1; i++) {
+            char name[64];
+            char body[128];
+            snprintf(name, sizeof(name), "src/unit%03d.cpp", i);
+            snprintf(body, sizeof(body), "%sint unit%03d() { return %d; }\n",
+                     i < cases[c].includers ? "#include \"api.h\"\n" : "", i, i);
+            write_temp_file(tmp, name, body);
+        }
+        const CppNsStep steps[] = {
+            {"src/api.h", CPPNS_SHUT, "src.ns.ns.g", "Method", NULL},
+            {"src/api.h", CPPNS_OPEN, "src.ns.ns.g", "Function", cases[c].decline},
+        };
+        int wrong = cppns_wrong_step(tmp, steps, (int)(sizeof(steps) / sizeof(steps[0])), false);
+        th_rmtree(tmp);
+        ASSERT_EQ(wrong, 0);
+    }
+    PASS();
+}
+
 SUITE(pipeline) {
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
@@ -56940,6 +57848,9 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_index_file_binds_own_names_parallel);
     RUN_TEST(pipeline_index_file_binds_own_names_incremental);
     RUN_TEST(pipeline_index_file_keeps_own_names_when_a_sibling_changes);
+    RUN_TEST(pipeline_restored_namespace_keeps_cross_file_calls_sequential_issue3335);
+    RUN_TEST(pipeline_restored_namespace_keeps_cross_file_calls_parallel_issue3335);
+    RUN_TEST(pipeline_restored_namespace_keeps_cross_file_calls_spilled_issue3335);
     RUN_TEST(pipeline_index_scope_takes_only_own_definitions_sequential);
     RUN_TEST(pipeline_index_scope_takes_only_own_definitions_parallel);
     RUN_TEST(pipeline_index_scope_incremental_answers_as_full_build);
@@ -57581,8 +58492,14 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_shared_grpc_route_other_edit);
     RUN_TEST(grpc_short_route_links_only_to_one_service_issue953);
     RUN_TEST(grpc_routes_of_two_packages_stay_apart_issue953);
+    RUN_TEST(rpc_calls_do_not_depend_on_the_worker_count_issue3510);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
+    RUN_TEST(incremental_routes_grpc_client_of_another_module_issue953);
+    RUN_TEST(incremental_routes_grpc_service_without_package_issue953);
+    RUN_TEST(incremental_routes_go_grpc_server_issue953);
+    RUN_TEST(incremental_routes_go_kit_client_issue3537);
+    RUN_TEST(incremental_routes_go_kit_constant_changed_issue3537);
     RUN_TEST(incremental_routes_sveltekit_handler_added);
     RUN_TEST(incremental_routes_grpc_rpc_added);
     RUN_TEST(incremental_routes_sveltekit_route_deleted);
@@ -57725,6 +58642,20 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_cpp_call_through_qualified_base_in_another_file_par);
     RUN_TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_seq);
     RUN_TEST(pipeline_cpp_namesake_base_update_agrees_with_full_build_par);
+    RUN_TEST(pipeline_cpp_function_of_a_namespace_another_file_opens_seq);
+    RUN_TEST(pipeline_cpp_function_of_a_namespace_another_file_opens_par);
+    RUN_TEST(pipeline_cpp_function_of_a_namespace_another_file_opens_spilled);
+    RUN_TEST(pipeline_cpp_namespace_function_follows_the_header_on_update_seq);
+    RUN_TEST(pipeline_cpp_namespace_function_follows_the_header_on_update_par);
+    RUN_TEST(pipeline_cpp_namespace_function_follows_an_include_path_header_on_update);
+    RUN_TEST(pipeline_cpp_namespace_function_follows_a_transitive_header_on_update_seq);
+    RUN_TEST(pipeline_cpp_namespace_function_follows_a_transitive_header_on_update_par);
+    RUN_TEST(pipeline_cpp_namespace_function_update_resolves_its_callers);
+    RUN_TEST(pipeline_cpp_namespace_function_follows_the_includes_on_update);
+    RUN_TEST(pipeline_cpp_namespace_reconciles_lsp_defs);
+    RUN_TEST(pipeline_cpp_method_of_the_files_own_class_named_like_a_namespace);
+    RUN_TEST(pipeline_cpp_namespace_opened_in_a_source_file_leaves_its_callers);
+    RUN_TEST(pipeline_cpp_namespace_includers_over_budget_decline_to_full);
 }
 
 /* Focused semantic-manifest and publication contracts. Kept separate from the

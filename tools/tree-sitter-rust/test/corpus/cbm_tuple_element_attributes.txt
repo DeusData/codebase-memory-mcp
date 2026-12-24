@@ -1,0 +1,127 @@
+================================================================================
+Attribute before a middle tuple element (#3237, Bevy add_systems)
+================================================================================
+
+fn build(app: &mut App) {
+    app.add_systems(Update, (
+        draw,
+        #[cfg(feature = "dev")]
+        debug_overlay,
+        draw_status,
+    ));
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters
+      (parameter
+        pattern: (identifier)
+        type: (reference_type
+          (mutable_specifier)
+          type: (type_identifier))))
+    body: (block
+      (expression_statement
+        (call_expression
+          function: (field_expression
+            value: (identifier)
+            field: (field_identifier))
+          arguments: (arguments
+            (identifier)
+            (tuple_expression
+              (identifier)
+              (attribute_item
+                (attribute
+                  (identifier)
+                  arguments: (token_tree
+                    (identifier)
+                    (string_literal
+                      (string_content)))))
+              (identifier)
+              (identifier))))))))
+
+================================================================================
+Attributes before the last and several tuple elements
+================================================================================
+
+fn f() {
+    let t = (a, #[cfg(test)] b);
+    let u = (#[cfg(x)] a, #[allow(unused)] #[cfg(y)] b, c);
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (tuple_expression
+          (identifier)
+          (attribute_item
+            (attribute
+              (identifier)
+              arguments: (token_tree
+                (identifier))))
+          (identifier)))
+      (let_declaration
+        pattern: (identifier)
+        value: (tuple_expression
+          (attribute_item
+            (attribute
+              (identifier)
+              arguments: (token_tree
+                (identifier))))
+          (identifier)
+          (attribute_item
+            (attribute
+              (identifier)
+              arguments: (token_tree
+                (identifier))))
+          (attribute_item
+            (attribute
+              (identifier)
+              arguments: (token_tree
+                (identifier))))
+          (identifier)
+          (identifier))))))
+
+================================================================================
+Control: tuples, a one-element tuple, unit and parentheses without attributes
+================================================================================
+
+fn f() {
+    let t = (a, b, c);
+    let one = (x,);
+    let unit = ();
+    let p = (x);
+}
+
+--------------------------------------------------------------------------------
+
+(source_file
+  (function_item
+    name: (identifier)
+    parameters: (parameters)
+    body: (block
+      (let_declaration
+        pattern: (identifier)
+        value: (tuple_expression
+          (identifier)
+          (identifier)
+          (identifier)))
+      (let_declaration
+        pattern: (identifier)
+        value: (tuple_expression
+          (identifier)))
+      (let_declaration
+        pattern: (identifier)
+        value: (unit_expression))
+      (let_declaration
+        pattern: (identifier)
+        value: (parenthesized_expression
+          (identifier))))))

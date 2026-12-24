@@ -2557,16 +2557,9 @@ bool cbm_registry_qn_is_function_local(const cbm_registry_t *r, const char *qual
     return false;
 }
 
-/* Record `qualified_name` in the exact map. Returns the registry's owned copy
- * of the QN, or NULL when it is already registered or cannot be recorded. */
-static const char *registry_add_exact(cbm_registry_t *r, const char *qualified_name,
-                                      const char *label) {
-    /* Check for duplicate */
-    if (cbm_ht_get(r->exact, qualified_name)) {
-        return NULL;
-    }
-
-    /* Intern the label (bounded set; linear scan is fine at this size). */
+/* The registry's own copy of `label` (bounded set; linear scan is fine at this
+ * size). NULL when the pool is exhausted. */
+static const char *registry_intern_label(cbm_registry_t *r, const char *label) {
     const char *interned = NULL;
     for (int i = 0; i < r->label_pool_n; i++) {
         if (strcmp(r->label_pool[i], label) == 0) {
@@ -2579,6 +2572,19 @@ static const char *registry_add_exact(cbm_registry_t *r, const char *qualified_n
         interned = r->label_pool[r->label_pool_n];
         r->label_pool_n++;
     }
+    return interned;
+}
+
+/* Record `qualified_name` in the exact map. Returns the registry's owned copy
+ * of the QN, or NULL when it is already registered or cannot be recorded. */
+static const char *registry_add_exact(cbm_registry_t *r, const char *qualified_name,
+                                      const char *label) {
+    /* Check for duplicate */
+    if (cbm_ht_get(r->exact, qualified_name)) {
+        return NULL;
+    }
+
+    const char *interned = registry_intern_label(r, label);
     if (!interned) {
         return NULL; /* pool exhausted (cannot happen with sane label sets) */
     }
@@ -2588,6 +2594,21 @@ static const char *registry_add_exact(cbm_registry_t *r, const char *qualified_n
      * of a second strdup — this pair of copies was ~280 MB on the kernel. */
     cbm_ht_set(r->exact, strdup(qualified_name), (void *)interned);
     return cbm_ht_get_key(r->exact, qualified_name);
+}
+
+/* Only the exact map stores a label: the name buckets and the other side tables
+ * hold the QN, and read its label through the exact map. */
+void cbm_registry_relabel(cbm_registry_t *r, const char *qualified_name, const char *from,
+                          const char *to) {
+    const char *have = cbm_registry_label_of(r, qualified_name);
+    if (!have || !from || !to || strcmp(have, from) != 0) {
+        return;
+    }
+    const char *interned = registry_intern_label(r, to);
+    if (interned) {
+        /* The owned key again: the name buckets borrow it. */
+        cbm_ht_set(r->exact, cbm_ht_get_key(r->exact, qualified_name), (void *)interned);
+    }
 }
 
 /* ── VB.NET case-insensitive names ───────────────────────────────── */

@@ -597,8 +597,8 @@ TEST(cp_reads_writes_cs_static_field) {
 /* ══════════════════════════════════════════════════════════════════
  * AREA C — Parallel-path service edges (additional fixtures)
  *
- * GRAPHQL_CALLS, GRPC_CALLS, TRPC_CALLS require >50 files (parallel
- * pipeline path).  We add NEW language/wrapper variants not in the
+ * GRAPHQL_CALLS, GRPC_CALLS, TRPC_CALLS on the parallel pipeline path
+ * (>50 files).  We add NEW language/wrapper variants not in the
  * lang_contract.c baseline to probe for coverage gaps.
  * ══════════════════════════════════════════════════════════════════ */
 
