@@ -2407,11 +2407,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      longer bound to a project definition by its name alone
  *      (cbm_pipeline_go_name_guess_foreign). An index built before keeps such
  *      CALLS edges for its unchanged files, so it rebuilds once on upgrade.
- *  48: The Route of a gRPC call whose client type a language engine knows is
+ *  49: The Route of a gRPC call whose client type a language engine knows is
  *      named after that type, not after the variable (emit_grpc_edge). An index
  *      built before keeps the old keys for its unchanged files.
+ *  50: Go: a call on a generated gRPC client whose package lies outside the
+ *      project gets its GRPC_CALLS edge, by the client's type (go_lsp.c,
+ *      pass_parallel.c). An index built before lacks these edges for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 48 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 50 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -42,6 +42,7 @@ enum {
 #define PP_HALF_CONF 0.5
 static const double PP_SWIFT_SINGLE_CONF = 0.90;
 static const double PP_SWIFT_AMBIGUOUS_CONF = 0.55;
+static const double PP_GO_GRPC_TYPE_CONF = 0.85; /* a client known by its type's name */
 
 /* Absolute source-retention ceilings for the parallel extract pipeline.
  *
@@ -2786,6 +2787,28 @@ static void grpc_qualify_service(const cbm_gbuf_t *main_gbuf, const char *method
     }
 }
 
+/* The GRPC_CALLS edge to the Route of `service`/`method`. */
+static void emit_grpc_route_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                 const CBMCall *call, const char *service, const char *method,
+                                 double confidence) {
+    char route_qn[CBM_ROUTE_QN_SIZE];
+    snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", service, method);
+
+    char route_name[CBM_SZ_512];
+    snprintf(route_name, sizeof(route_name), "%s/%s", service, method);
+
+    int64_t route_id = cbm_gbuf_upsert_node(gbuf, "Route", route_name, route_qn, "", 0, 0,
+                                            "{\"source\":\"grpc\"}");
+
+    char esc_c[CBM_SZ_256];
+    cbm_json_escape(esc_c, sizeof(esc_c), call->callee_name);
+    char props[CBM_SZ_1K];
+    snprintf(props, sizeof(props),
+             "{\"callee\":\"%s\",\"service\":\"%s\",\"method\":\"%s\",\"confidence\":%.2f}", esc_c,
+             service, method, confidence);
+    cbm_gbuf_insert_edge(gbuf, source->id, route_id, "GRPC_CALLS", props);
+}
+
 /* Emit GRPC_CALLS edge via gRPC Route node. */
 static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, const CBMCall *call,
                            const cbm_resolution_t *res, const cbm_gbuf_t *main_gbuf) {
@@ -2804,23 +2827,7 @@ static void emit_grpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, cons
     }
 
     grpc_qualify_service(main_gbuf, res->qualified_name, service, sizeof(service));
-
-    char route_qn[CBM_ROUTE_QN_SIZE];
-    snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", service, method);
-
-    char route_name[CBM_SZ_512];
-    snprintf(route_name, sizeof(route_name), "%s/%s", service, method);
-
-    int64_t route_id = cbm_gbuf_upsert_node(gbuf, "Route", route_name, route_qn, "", 0, 0,
-                                            "{\"source\":\"grpc\"}");
-
-    char esc_c[CBM_SZ_256];
-    cbm_json_escape(esc_c, sizeof(esc_c), call->callee_name);
-    char props[CBM_SZ_1K];
-    snprintf(props, sizeof(props),
-             "{\"callee\":\"%s\",\"service\":\"%s\",\"method\":\"%s\",\"confidence\":%.2f}", esc_c,
-             service, method, res->confidence);
-    cbm_gbuf_insert_edge(gbuf, source->id, route_id, "GRPC_CALLS", props);
+    emit_grpc_route_edge(gbuf, source, call, service, method, res->confidence);
 }
 
 /* Emit GRAPHQL_CALLS edge. The Route is keyed by the operation NAME only
@@ -3681,14 +3688,27 @@ static bool go_path_ends_in_project_dir(const char *path, const cbm_gbuf_t *gbuf
     return false;
 }
 
-bool cbm_pipeline_go_name_guess_foreign(const cbm_pipeline_lsp_index_t *idx,
-                                        const CBMResolvedCallArray *arr, const CBMCall *call,
-                                        const char *strategy, const CBMImportArray *imports,
-                                        const char **imp_keys, int imp_count,
-                                        const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
-                                        const char *project_name) {
-    if (!idx || !arr || !call->is_method || !call->enclosing_func_qn || !strategy ||
-        (strcmp(strategy, "unique_name") != 0 && strcmp(strategy, "same_module") != 0)) {
+/* Whether an engine row gives the call a generated gRPC client as receiver: the
+ * interface <X>ServiceClient of protoc-gen-go-grpc. A hand-written client
+ * (*redis.Client, *gophercloud.ServiceClient) is a struct used through a
+ * pointer, or has another name. */
+static bool go_row_grpc_client(const CBMResolvedCall *rc, const char *type) {
+    static const char suffix[] = "ServiceClient";
+    size_t len = strlen(type);
+    return rc->reason && strcmp(rc->reason, "method_not_found") == 0 && !rc->pointer_receiver &&
+           len >= sizeof(suffix) && strcmp(type + len - (sizeof(suffix) - SKIP_ONE), suffix) == 0;
+}
+
+/* Whether the engine rows of a Go selector call place its receiver type or
+ * package outside the project: false when none knows it, or one names a project
+ * package. `client`, when given, gets the name of the generated gRPC client type
+ * the receiver has, or "" when a row says otherwise. */
+static bool go_call_foreign(const cbm_pipeline_lsp_index_t *idx, const CBMResolvedCallArray *arr,
+                            const CBMCall *call, const CBMImportArray *imports,
+                            const char **imp_keys, int imp_count, const cbm_registry_t *registry,
+                            const cbm_gbuf_t *gbuf, const char *project_name, char *client,
+                            size_t client_size) {
+    if (!idx || !arr || !call->is_method || !call->enclosing_func_qn) {
         return false;
     }
     size_t project_len = strlen(project_name);
@@ -3719,9 +3739,25 @@ bool cbm_pipeline_go_name_guess_foreign(const cbm_pipeline_lsp_index_t *idx,
                 return false;
             }
         }
+        if (client) {
+            bool agrees = go_row_grpc_client(rc, type) && (!foreign || strcmp(client, type) == 0);
+            snprintf(client, client_size, "%s", agrees ? type : "");
+        }
         foreign = true;
     }
     return foreign;
+}
+
+bool cbm_pipeline_go_name_guess_foreign(const cbm_pipeline_lsp_index_t *idx,
+                                        const CBMResolvedCallArray *arr, const CBMCall *call,
+                                        const char *strategy, const CBMImportArray *imports,
+                                        const char **imp_keys, int imp_count,
+                                        const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
+                                        const char *project_name) {
+    return strategy &&
+           (strcmp(strategy, "unique_name") == 0 || strcmp(strategy, "same_module") == 0) &&
+           go_call_foreign(idx, arr, call, imports, imp_keys, imp_count, registry, gbuf,
+                           project_name, NULL, 0);
 }
 
 /* The matcher's answer by its scan of every row, where the index may not hold
@@ -4203,6 +4239,23 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             cbm_suppress_same_module_bound_receiver(
                 lang, call->is_method, call->callee_name, res.qualified_name, res.strategy,
                 &result->imports, call->receiver_is_amd_dependency);
+
+        /* A Go call on a generated gRPC client of another module: there is no
+         * definition to bind, but the client's type names the service. First,
+         * because a method named Get or Delete reads as a route verb below. */
+        char grpc_client[CBM_SZ_256];
+        if (lang == CBM_LANG_GO && !lsp_target &&
+            go_call_foreign(&lsp_index, &result->resolved_calls, call, &result->imports, imp_keys,
+                            imp_count, rc->registry, rc->main_gbuf, rc->project_name, grpc_client,
+                            sizeof(grpc_client)) &&
+            grpc_client[0]) {
+            grpc_client[strlen(grpc_client) - (sizeof("Client") - SKIP_ONE)] = '\0';
+            emit_grpc_route_edge(ws->local_edge_buf, source_node, call, grpc_client,
+                                 cbm_pipeline_call_callee_leaf(call->callee_name),
+                                 PP_GO_GRPC_TYPE_CONF);
+            ws->calls_resolved++;
+            continue;
+        }
 
         /* Service-pattern HTTP/ASYNC client call (`requests.get(url)`): the
          * service signal lives in the callee_name. The registry can mis-resolve
