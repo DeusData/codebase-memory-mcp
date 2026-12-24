@@ -667,14 +667,8 @@ static const CBMRegisteredFunc *ruby_own_method(RubyLSPContext *ctx, const char 
                                                 const char *method_name, bool singleton) {
     const RubyClassInfo *head = ruby_shared_head(ctx->shared, class_qn);
     const char *owner = head ? head->qn : class_qn;
-    for (;;) {
-        const char *key = singleton ? cbm_arena_sprintf(ctx->arena, "%s.self", owner) : owner;
-        const CBMRegisteredFunc *f = cbm_registry_lookup_method(ctx->registry, key, method_name);
-        head = ruby_reopening_backup(ctx->shared, head);
-        if (f || !head)
-            return f;
-        owner = head->qn;
-    }
+    const char *key = singleton ? cbm_arena_sprintf(ctx->arena, "%s.self", owner) : owner;
+    return cbm_registry_lookup_method(ctx->registry, key, method_name);
 }
 
 static const CBMRegisteredFunc *ruby_own_instance_method(RubyLSPContext *ctx, const char *class_qn,
@@ -830,23 +824,35 @@ static const CBMRegisteredFunc *ruby_lookup_in_mixins(RubyLSPContext *ctx, const
      * record, so a module one of them includes still shadows the superclass. */
     const CBMRubyCrossRegistry *sh = ctx->shared;
     const RubyClassInfo *head = ruby_shared_head(sh, owner_qn);
-    while (head) {
-        for (int i = head->mixin_n - 1; i >= 0; i--) {
-            const RubyMixinInfo *mi = &sh->mixins[head->mixin_start + i];
-            if (mi->kind != kind)
-                continue;
-            if (!mi->module_qn) {
-                w->blocked = true;
-                return NULL;
-            }
-            const CBMRegisteredFunc *f =
-                ruby_lookup_instance_method_depth(ctx, mi->module_qn, method_name, depth + 1, w);
-            if (f || w->blocked)
-                return f;
+    for (int i = head ? head->mixin_n - 1 : -1; i >= 0; i--) {
+        const RubyMixinInfo *mi = &sh->mixins[head->mixin_start + i];
+        if (mi->kind != kind)
+            continue;
+        if (!mi->module_qn) {
+            w->blocked = true;
+            return NULL;
         }
-        head = ruby_reopening_backup(sh, head);
+        const CBMRegisteredFunc *f =
+            ruby_lookup_instance_method_depth(ctx, mi->module_qn, method_name, depth + 1, w);
+        if (f || w->blocked)
+            return f;
     }
     return NULL;
+}
+
+/* One record of a class: prepends (an unresolved one blocks even an own-method
+ * hit), own methods, includes (an unresolved one stops before the superclass). */
+static const CBMRegisteredFunc *ruby_lookup_instance_record(RubyLSPContext *ctx, const char *qn,
+                                                            const char *method_name, int depth,
+                                                            RubyLookupWalk *w) {
+    const CBMRegisteredFunc *f =
+        ruby_lookup_in_mixins(ctx, qn, RUBY_MIXIN_PREPEND, method_name, depth, w);
+    if (f || w->blocked)
+        return f;
+    f = ruby_own_instance_method(ctx, qn, method_name);
+    if (f)
+        return f;
+    return ruby_lookup_in_mixins(ctx, qn, RUBY_MIXIN_INCLUDE, method_name, depth, w);
 }
 
 static const CBMRegisteredFunc *ruby_lookup_instance_method_depth(RubyLSPContext *ctx,
@@ -858,19 +864,19 @@ static const CBMRegisteredFunc *ruby_lookup_instance_method_depth(RubyLSPContext
     CBM_LSP_WORK(1);
     if (ruby_walk_seen(ctx, w, class_qn, false))
         return NULL; /* searched earlier in this walk: a repeat can only miss */
-    /* Prepended modules shadow the class's own methods — an unresolved
-     * prepend therefore blocks even an own-method hit. */
-    const CBMRegisteredFunc *f =
-        ruby_lookup_in_mixins(ctx, class_qn, RUBY_MIXIN_PREPEND, method_name, depth, w);
+    /* A reopening's own record first, all of it, then the record of the
+     * package that defines the class: an own include must not lose to the
+     * other package's method, nor an own method to its prepend. */
+    const CBMRegisteredFunc *f = ruby_lookup_instance_record(ctx, class_qn, method_name, depth, w);
     if (f || w->blocked)
         return f;
-    f = ruby_own_instance_method(ctx, class_qn, method_name);
-    if (f)
-        return f;
-    /* An unresolved include stops the walk before the superclass chain. */
-    f = ruby_lookup_in_mixins(ctx, class_qn, RUBY_MIXIN_INCLUDE, method_name, depth, w);
-    if (f || w->blocked)
-        return f;
+    const RubyClassInfo *backup =
+        ruby_reopening_backup(ctx->shared, ruby_shared_head(ctx->shared, class_qn));
+    if (backup) {
+        f = ruby_lookup_instance_record(ctx, backup->qn, method_name, depth, w);
+        if (f || w->blocked)
+            return f;
+    }
     if (ruby_superclass_unresolved(ctx, class_qn)) {
         w->blocked = true;
         return NULL;
@@ -915,13 +921,18 @@ static const CBMRegisteredFunc *ruby_lookup_singleton_method_depth(RubyLSPContex
     CBM_LSP_WORK(1);
     if (ruby_walk_seen(ctx, w, class_qn, true))
         return NULL; /* searched earlier in this walk: a repeat can only miss */
-    const CBMRegisteredFunc *f = ruby_own_singleton_method(ctx, class_qn, method_name);
-    if (f)
-        return f;
-    /* `extend Mod` adds Mod's instance methods class-side. */
-    f = ruby_lookup_in_mixins(ctx, class_qn, RUBY_MIXIN_EXTEND, method_name, depth, w);
-    if (f || w->blocked)
-        return f;
+    const RubyClassInfo *backup =
+        ruby_reopening_backup(ctx->shared, ruby_shared_head(ctx->shared, class_qn));
+    const char *records[] = {class_qn, backup ? backup->qn : NULL};
+    for (int r = 0; r < 2 && records[r]; r++) {
+        const CBMRegisteredFunc *f = ruby_own_singleton_method(ctx, records[r], method_name);
+        if (f)
+            return f;
+        /* `extend Mod` adds Mod's instance methods class-side. */
+        f = ruby_lookup_in_mixins(ctx, records[r], RUBY_MIXIN_EXTEND, method_name, depth, w);
+        if (f || w->blocked)
+            return f;
+    }
     if (ruby_superclass_unresolved(ctx, class_qn)) {
         w->blocked = true;
         return NULL;
@@ -1349,9 +1360,12 @@ static void ruby_resolve_super(RubyLSPContext *ctx, TSNode site) {
     /* Search order mirrors Ruby: includes of the class, then superclass
      * chain — the class's OWN def is the caller and must be skipped. An
      * unresolved mixin or superclass on the way blocks the walk. */
-    f = ruby_lookup_in_mixins(ctx, ctx->enclosing_class_qn,
-                              ctx->in_singleton_method ? RUBY_MIXIN_EXTEND : RUBY_MIXIN_INCLUDE,
-                              mname, 0, &w);
+    RubyMixinKind kind = ctx->in_singleton_method ? RUBY_MIXIN_EXTEND : RUBY_MIXIN_INCLUDE;
+    f = ruby_lookup_in_mixins(ctx, ctx->enclosing_class_qn, kind, mname, 0, &w);
+    const RubyClassInfo *backup =
+        ruby_reopening_backup(ctx->shared, ruby_shared_head(ctx->shared, ctx->enclosing_class_qn));
+    if (!f && !w.blocked && backup)
+        f = ruby_lookup_in_mixins(ctx, backup->qn, kind, mname, 0, &w);
     if (!f && !w.blocked && !ruby_superclass_unresolved(ctx, ctx->enclosing_class_qn)) {
         const char *sup = ruby_superclass_qn(ctx, ctx->enclosing_class_qn);
         if (sup) {
@@ -2341,7 +2355,8 @@ CBMRubyCrossRegistry *cbm_ruby_build_cross_registry(CBMArena *arena, CBMLSPDef *
     }
     /* Summarize each path before resolving superclass references. Count roots,
      * not declarations: the declaration with a superclass need not be its
-     * package's group head. Modules and competing definitions fail closed. */
+     * package's group head. Two roots with a superclass fail closed. (A Ruby
+     * module reaches this table labelled Class, so it cannot be told apart.) */
     for (int i = 0; i < sh->class_count; i++) {
         RubyClassInfo *ci = &sh->classes[i];
         unsigned h = ruby_hash(ci->path) & sh->slot_mask;
@@ -2352,8 +2367,7 @@ CBMRubyCrossRegistry *cbm_ruby_build_cross_registry(CBMArena *arena, CBMLSPDef *
         RubyClassInfo *first = &sh->classes[sh->by_pp[h] - 1];
         if (ci->group_head != sh->by_pp[h])
             first->multiple_roots = true;
-        if (ci->is_module ||
-            (ci->superclass_ref && first->defining_head && first->defining_head != ci->group_head))
+        if (ci->superclass_ref && first->defining_head && first->defining_head != ci->group_head)
             first->defining_head = -1;
         else if (ci->superclass_ref)
             first->defining_head = ci->group_head;
