@@ -34976,6 +34976,142 @@ TEST(pipeline_rust_past_cap_import_root_parallel_issue2924) {
     return rust_past_cap_import_root_case(false);
 }
 
+/* #3457: `var w = reg.Get<Widget>(true); w.Refresh();` with the generic method
+ * in another file binds Widget.Refresh, on both resolvers. */
+static int cs_generic_return_case(bool sequential) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cs_generic_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Lib.cs",
+                    "namespace Demo {\n"
+                    "    public class Widget { public void Refresh() { } }\n"
+                    "    public class Gadget { public void Refresh() { } }\n"
+                    "    public class Registry {\n"
+                    "        public T Get<T>(bool create) where T : new() { return new T(); }\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(
+        tmp, "Use.cs",
+        "using Demo;\n"
+        "public class Use {\n"
+        "    void Generic(Registry reg) { var w = reg.Get<Widget>(true); w.Refresh(); }\n"
+        "}\n");
+    /* Enough files for the parallel resolver. */
+    for (int i = 0; i < 60; i++) {
+        char name[32];
+        char body[64];
+        snprintf(name, sizeof(name), "Pad%d.cs", i);
+        snprintf(body, sizeof(body), "public class Pad%d { }\n", i);
+        write_temp_file(tmp, name, body);
+    }
+    if (sequential) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cs_generic.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    ASSERT_EQ(run_rc, 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    bool widget = pyn_edge(s, project, "Use.Use.Generic", "Lib.Widget.Refresh", "CALLS");
+    bool gadget = pyn_edge(s, project, "Use.Use.Generic", "Lib.Gadget.Refresh", "CALLS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_TRUE(widget);
+    ASSERT_FALSE(gadget);
+    PASS();
+}
+
+TEST(pipeline_csharp_generic_method_return_sequential_issue3457) {
+    return cs_generic_return_case(true);
+}
+TEST(pipeline_csharp_generic_method_return_parallel_issue3457) {
+    return cs_generic_return_case(false);
+}
+
+/* #3457 review: across files, `Other.TItem Find<TItem>()` keeps its class, and a
+ * method's own T shadows its class's T, on both resolvers. */
+static int cs_generic_own_params_case(bool sequential) {
+    char tmp[256];
+    char db_tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_cs_tparams_XXXXXX", cbm_tmpdir());
+    snprintf(db_tmp, sizeof(db_tmp), "%s/cbm_cs_tparams_db_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    ASSERT_NOT_NULL(cbm_mkdtemp(db_tmp));
+    write_temp_file(tmp, "Other.cs",
+                    "namespace Other { public class TItem { public void Refresh() { } } }\n");
+    write_temp_file(tmp, "Lib.cs",
+                    "namespace Demo {\n"
+                    "    public class Widget { public void Refresh() { } }\n"
+                    "    public class Gadget { public void Refresh() { } }\n"
+                    "    public class Registry {\n"
+                    "        public Other.TItem Find<TItem>() { return null; }\n"
+                    "        public TItem Take<TItem>() { return default; }\n"
+                    "    }\n"
+                    "    public class Box<T> { public T Get<T>() { return default; } }\n"
+                    "}\n");
+    write_temp_file(tmp, "Use.cs",
+                    "using Demo;\n"
+                    "public class Use {\n"
+                    "    void Explicit(Registry r) { var w = r.Find<Widget>(); w.Refresh(); }\n"
+                    "    void Own(Registry r) { var w = r.Take<Widget>(); w.Refresh(); }\n"
+                    "    void Shadow(Box<Gadget> b) { var w = b.Get<Widget>(); w.Refresh(); }\n"
+                    "}\n");
+    for (int i = 0; i < 60; i++) {
+        char name[32];
+        char body[64];
+        snprintf(name, sizeof(name), "Pad%d.cs", i);
+        snprintf(body, sizeof(body), "public class Pad%d { }\n", i);
+        write_temp_file(tmp, name, body);
+    }
+    if (sequential) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cs_tparams.db", db_tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_store_t *s = run_rc == 0 ? cbm_store_open_path(db_path) : NULL;
+    const char *project = p ? cbm_pipeline_project_name(p) : NULL;
+    bool explicit_item =
+        s && pyn_edge(s, project, "Use.Use.Explicit", "Other.TItem.Refresh", "CALLS");
+    bool explicit_widget =
+        s && pyn_edge(s, project, "Use.Use.Explicit", "Lib.Widget.Refresh", "CALLS");
+    bool own_widget = s && pyn_edge(s, project, "Use.Use.Own", "Lib.Widget.Refresh", "CALLS");
+    bool own_item = s && pyn_edge(s, project, "Use.Use.Own", "Other.TItem.Refresh", "CALLS");
+    bool shadow_widget = s && pyn_edge(s, project, "Use.Use.Shadow", "Lib.Widget.Refresh", "CALLS");
+    bool shadow_gadget = s && pyn_edge(s, project, "Use.Use.Shadow", "Lib.Gadget.Refresh", "CALLS");
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    th_rmtree(db_tmp);
+    ASSERT_EQ(run_rc, 0);
+    ASSERT_TRUE(explicit_item);
+    ASSERT_FALSE(explicit_widget);
+    ASSERT_TRUE(own_widget);
+    ASSERT_FALSE(own_item);
+    ASSERT_TRUE(shadow_widget);
+    ASSERT_FALSE(shadow_gadget);
+    PASS();
+}
+
+TEST(pipeline_csharp_generic_method_own_params_sequential_issue3457) {
+    return cs_generic_own_params_case(true);
+}
+TEST(pipeline_csharp_generic_method_own_params_parallel_issue3457) {
+    return cs_generic_own_params_case(false);
+}
+
 /* The fixtures of the #1548 pipeline tests. */
 static const char pyn_web_py[] = "from flask import Flask\n"
                                  "\n"
@@ -48881,7 +49017,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":15,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":16,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -49012,24 +49148,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":15,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":15,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":15,\"v\":15,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":16,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":16,\"v\":16,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":15,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -49049,7 +49185,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":15,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":16,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -49077,7 +49213,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":15,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":16,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -49170,7 +49306,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":15") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":16") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -55017,6 +55153,10 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_base_with_constructor_inherits_parallel_issue2874);
     RUN_TEST(pipeline_rust_past_cap_import_root_sequential_issue2924);
     RUN_TEST(pipeline_rust_past_cap_import_root_parallel_issue2924);
+    RUN_TEST(pipeline_csharp_generic_method_return_sequential_issue3457);
+    RUN_TEST(pipeline_csharp_generic_method_return_parallel_issue3457);
+    RUN_TEST(pipeline_csharp_generic_method_own_params_sequential_issue3457);
+    RUN_TEST(pipeline_csharp_generic_method_own_params_parallel_issue3457);
     RUN_TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964);
     RUN_TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964);
     RUN_TEST(pipeline_csharp_extension_member_calls_keep_method_issue2964);

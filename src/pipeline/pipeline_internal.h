@@ -2368,8 +2368,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_calls.c, pass_parallel.c, registry.c). An index built before
  *      holds the old targets for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  44: C#: a local typed by a call with written type arguments
+ *      (`var w = reg.Get<Widget>()`) takes the type argument where the
+ *      method returns its own type parameter, so calls on it bind that
+ *      type's methods (extract_defs.c, cs_lsp.c, pass_lsp_cross.c). An index
+ *      built before holds the old targets for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 43 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 44 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
