@@ -2380,6 +2380,184 @@ TEST(go_grpc_server_methods_handle_their_rpcs_issue953) {
     PASS();
 }
 
+/* The Go server above, with its generated code and its .proto in the project;
+ * `package` "" is a service without one. With `clients`, the project also
+ * calls the service through a typed client and through go-kit. */
+static bool cross_repo_write_service_project(const char *dir, const char *package, bool clients,
+                                             int pads) {
+    char gen[1024];
+    char proto[512];
+    snprintf(gen, sizeof(gen),
+             "package cartpb\n\nimport \"context\"\n\n"
+             "const CartService_GetCart_FullMethodName = \"/%s%sCartService/GetCart\"\n\n"
+             "type CartServiceClient interface {\n"
+             "\tGetCart(ctx context.Context, in *GetCartRequest) (*GetCartResponse, error)\n"
+             "}\n\n"
+             "func NewCartServiceClient(cc any) CartServiceClient { return nil }\n\n"
+             "type UnimplementedCartServiceServer struct{}\n\n"
+             "func (UnimplementedCartServiceServer) GetCart(context.Context, *GetCartRequest) "
+             "(*GetCartResponse, error) {\n\treturn nil, nil\n}\n",
+             package, package[0] ? "." : "");
+    snprintf(proto, sizeof(proto),
+             "syntax = \"proto3\";\n%s%s%s\n"
+             "message GetCartRequest { string id = 1; }\n"
+             "message GetCartResponse { string id = 1; }\n\n"
+             "service CartService {\n"
+             "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+             "}\n",
+             package[0] ? "package " : "", package, package[0] ? ";\n" : "");
+    bool ok =
+        cross_repo_write_go_server(dir) &&
+        th_write_file(TH_PATH(dir, "go.mod"), "module example.com/contracts\n\ngo 1.22\n") == 0 &&
+        th_write_file(TH_PATH(dir, "gen/cartpb/cart_grpc.pb.go"), gen) == 0 &&
+        th_write_file(TH_PATH(dir, "proto/cart.proto"), proto) == 0;
+    for (int i = 0; ok && i < pads; i++) {
+        char rel[64];
+        char body[64];
+        snprintf(rel, sizeof(rel), "pad/pad%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\n\nfunc Pad%02d() {}\n", i);
+        ok = th_write_file(TH_PATH(dir, rel), body) == 0;
+    }
+    return ok && (!clients ||
+                  th_write_file(TH_PATH(dir, "web/page.go"),
+                                "package web\n\n"
+                                "import (\n\t\"context\"\n\n"
+                                "\tgrpctransport \"github.com/go-kit/kit/transport/grpc\"\n\n"
+                                "\t\"example.com/contracts/gen/cartpb\"\n)\n\n"
+                                "type Page struct {\n\tcart cartpb.CartServiceClient\n}\n\n"
+                                "func (p *Page) Show(ctx context.Context) {\n"
+                                "\tp.cart.GetCart(ctx, nil)\n"
+                                "}\n\n"
+                                "func Kit(conn any) {\n"
+                                "\tgrpctransport.NewClient(conn, \"CartService\", \"GetCart\", "
+                                "nil, nil, cartpb.GetCartResponse{})\n"
+                                "}\n") == 0);
+}
+
+/* The gRPC HANDLES and GRPC_CALLS of one project, "<type> <source> <file>
+ * <route>" a line, sorted; the HANDLES a short key gets by the name of one
+ * service left out. */
+static bool cross_repo_grpc_route_ends(const cross_repo_fixture_t *fixture, const char *project,
+                                       char *out, size_t size) {
+    char path[512];
+    if (!cross_repo_project_path(fixture, project, path, sizeof(path))) {
+        return false;
+    }
+    cbm_store_t *store = cbm_store_open_path_query(path);
+    sqlite3_stmt *stmt = NULL;
+    size_t at = 0;
+    out[0] = '\0';
+    bool ok = store && sqlite3_prepare_v2(
+                           cbm_store_get_db(store),
+                           "SELECT e.type || ' ' || m.name || ' ' || m.file_path || ' ' ||"
+                           " substr(r.qualified_name, 9) FROM edges e"
+                           " JOIN nodes m ON m.id = e.source_id JOIN nodes r ON r.id = e.target_id"
+                           " WHERE e.type IN ('HANDLES', 'GRPC_CALLS')"
+                           " AND r.qualified_name LIKE '\\_\\_grpc%' ESCAPE '\\'"
+                           " AND instr(e.properties, '\"" CBM_GRPC_VIA_NAME "\"') = 0 ORDER BY 1",
+                           -1, &stmt, NULL) == SQLITE_OK;
+    if (ok) {
+        while (sqlite3_step(stmt) == SQLITE_ROW && at < size) {
+            at += (size_t)snprintf(out + at, size - at, "%s\n", sqlite3_column_text(stmt, 0));
+        }
+    }
+    sqlite3_finalize(stmt);
+    cbm_store_close(store);
+    return ok;
+}
+
+/* A service without a package: its Go server, its .proto, a typed client and a
+ * go-kit client of it meet on one Route, __grpc__.CartService/GetCart, on both
+ * call resolvers (the typed client on the parallel one; see below). And a client in another project
+ * that knows the service has no package reaches that server, also when a second project serves a
+ * CartService of another package: the server counts as one of the service. */
+TEST(go_grpc_server_of_a_service_without_package_shares_its_route_issue953) {
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+#define CR_BARE_KIT "GRPC_CALLS Kit web/page.go .CartService/GetCart\n"
+#define CR_BARE_TYPED "GRPC_CALLS Show web/page.go .CartService/GetCart\n"
+#define CR_BARE_PROTO "HANDLES GetCart proto/cart.proto .CartService/GetCart\n"
+#define CR_BARE_SERVER "HANDLES GetCart server/cart.go .CartService/GetCart\n"
+    int wrong = 0;
+    for (int pads = 0; pads <= 60; pads += 60) {
+        char dir[64] = "/tmp/cbm_cr953b_XXXXXX";
+        char project[256] = {0};
+        char ends[2048] = {0};
+        bool made = cbm_mkdtemp(dir) != NULL;
+        bool ok = made && cross_repo_write_service_project(dir, "", true, pads) &&
+                  cross_repo_index(dir, project, sizeof(project)) &&
+                  cross_repo_grpc_route_ends(&fixture, project, ends, sizeof(ends));
+        /* The sequential route (few files) records no gRPC call of a typed
+         * client yet, the small-project limit noted on #953. There the other
+         * three must be in place, and nothing may end on the short key. */
+        bool right =
+            pads ? strcmp(ends, CR_BARE_KIT CR_BARE_TYPED CR_BARE_PROTO CR_BARE_SERVER) == 0
+                 : strstr(ends, CR_BARE_KIT) && strstr(ends, CR_BARE_PROTO) &&
+                       strstr(ends, CR_BARE_SERVER) && !strstr(ends, " CartService/GetCart\n");
+        if (!ok || !right) {
+            printf("  %d pads: ok %d, route ends:\n%s", pads, ok, ends);
+            wrong++;
+        }
+        if (made) {
+            th_rmtree(dir);
+        }
+    }
+
+    /* The client says the service has no package ("/CartService/GetCart"). */
+    for (int order = 0; order < 2; order++) {
+        char dirs[3][64] = {"/tmp/cbm_cr953c_XXXXXX", "/tmp/cbm_cr953d_XXXXXX",
+                            "/tmp/cbm_cr953e_XXXXXX"};
+        char names[3][256] = {{0}};
+        bool made[3];
+        bool ok = true;
+        for (int i = 0; i < 3; i++) {
+            made[i] = cbm_mkdtemp(dirs[i]) != NULL;
+            ok = ok && made[i];
+        }
+        /* 0: the client, 1: the server without a package, 2: one of shop.v1 */
+        ok = ok && cross_repo_write_grpc_client(dirs[0], "") &&
+             cross_repo_write_service_project(dirs[1], "", false, 0) &&
+             cross_repo_write_service_project(dirs[2], "shop.v1", false, 0);
+        for (int i = 0; ok && i < 3; i++) {
+            ok = cross_repo_index(dirs[i], names[i], sizeof(names[i]));
+        }
+        int to_bare = -1;
+        int all = -1;
+        if (ok) {
+            const char *targets[2] = {order ? names[2] : names[1], order ? names[1] : names[2]};
+            cbm_cross_repo_result_t result = cbm_cross_repo_match(names[0], targets, 2);
+            cbm_cross_repo_result_free(&result);
+            to_bare = cross_repo_count_props_equal(&fixture, names[0], "CROSS_GRPC_CALLS",
+                                                   "$.target_project", names[1]);
+            all = cross_repo_count_edges(&fixture, names[0], "CROSS_GRPC_CALLS");
+        }
+        int to_code = ok ? cross_repo_count_props_equal(&fixture, names[0], "CROSS_GRPC_CALLS",
+                                                        "$.target_file", "server/cart.go")
+                         : -1;
+        if (!ok || to_bare != 1 || all != 1 || to_code != 1) {
+            printf("  order %d: ok %d, to the server without a package %d, to code %d, all %d\n",
+                   order, ok, to_bare, to_code, all);
+            wrong++;
+        }
+        for (int i = 0; i < 3; i++) {
+            if (made[i]) {
+                th_rmtree(dirs[i]);
+            }
+        }
+    }
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    cross_repo_fixture_end(&fixture);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
     RUN_TEST(cross_repo_grpc_client_matches_proto_service_issue953);
@@ -2390,6 +2568,7 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_grpc_service_without_package_issue953);
     RUN_TEST(cross_repo_grpc_call_reaches_the_go_server_issue953);
     RUN_TEST(go_grpc_server_methods_handle_their_rpcs_issue953);
+    RUN_TEST(go_grpc_server_of_a_service_without_package_shares_its_route_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
     RUN_TEST(cross_repo_escapes_handler_and_caller_names_issue3266);
     RUN_TEST(cross_repo_long_channel_name_props_issue3266);

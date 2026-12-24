@@ -1054,8 +1054,10 @@ void cbm_pipeline_emit_go_kit_grpc(cbm_gbuf_t *out, const cbm_gbuf_t *graph,
     }
     char name[CBM_SZ_512];
     snprintf(name, sizeof(name), "%s/%s", service, method);
+    /* The string is the full proto name, so one without a dot is a service
+     * without a package, keyed as its .proto keys it. */
     char qn[CBM_ROUTE_QN_SIZE];
-    snprintf(qn, sizeof(qn), CBM_GRPC_ROUTE_PREFIX "%s", name);
+    cbm_pipeline_grpc_route_qn(qn, sizeof(qn), service, method);
     int64_t route = cbm_gbuf_upsert_node(out, "Route", name, qn, "", 0, 0, "{\"source\":\"grpc\"}");
     char callee[CBM_SZ_256];
     cbm_json_escape(callee, sizeof(callee), call->callee_name);
@@ -1275,26 +1277,32 @@ static const cbm_gbuf_node_t *go_grpc_server_base(const cbm_gbuf_t *gb,
     return best;
 }
 
-/* The HANDLES edge from a Go method to the Route of `service`/<its name>;
- * `name` is the service without its package. */
-static void go_grpc_handle(cbm_gbuf_t *gb, const cbm_gbuf_node_t *method, const char *service,
+/* The HANDLES edge from a Go method to the Route of its rpc. `full` is the full
+ * proto name the generated base gives, keyed as a .proto service and a client
+ * of it are (cbm_pipeline_grpc_route_qn: a leading dot when it has no package);
+ * NULL when the package is not known, and then the Route has the short key of
+ * `name`, the service without its package. */
+static void go_grpc_handle(cbm_gbuf_t *gb, const cbm_gbuf_node_t *method, const char *full,
                            const char *name) {
     char route_qn[CBM_ROUTE_QN_SIZE];
-    snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", service, method->name);
-    int64_t method_id = method->id;
     char handles[CBM_SZ_1K] = "{\"via\":\"" CBM_GRPC_VIA_SERVER "\"}";
-    if (strcmp(service, name) != 0) {
+    if (full) {
+        cbm_pipeline_grpc_route_qn(route_qn, sizeof(route_qn), full, method->name);
         snprintf(handles, sizeof(handles),
                  "{\"via\":\"" CBM_GRPC_VIA_SERVER "\",\"short\":\"" CBM_GRPC_ROUTE_PREFIX
                  "%s/%s\"}",
                  name, method->name);
+    } else {
+        snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", name, method->name);
     }
+    int64_t method_id = method->id;
     /* A .proto rpc's Route keeps its file; a new one is as a call makes it. */
     const cbm_gbuf_node_t *route = cbm_gbuf_find_by_qn(gb, route_qn);
-    int64_t route_id =
-        route ? route->id
-              : cbm_gbuf_upsert_node(gb, "Route", route_qn + strlen(CBM_GRPC_ROUTE_PREFIX),
-                                     route_qn, "", 0, 0, "{\"source\":\"grpc\"}");
+    char route_name[CBM_SZ_512];
+    snprintf(route_name, sizeof(route_name), "%s/%s", full ? full : name, method->name);
+    int64_t route_id = route ? route->id
+                             : cbm_gbuf_upsert_node(gb, "Route", route_name, route_qn, "", 0, 0,
+                                                    "{\"source\":\"grpc\"}");
     cbm_gbuf_insert_edge(gb, method_id, route_id, "HANDLES", handles);
 }
 
@@ -1321,7 +1329,7 @@ static int go_grpc_link_method(cbm_gbuf_t *gb, const cbm_gbuf_node_t *method,
             if (cbm_gbuf_find_by_qn(gb, rpc)) {
                 char full[CBM_SZ_256];
                 bool packaged = cbm_pipeline_grpc_service(base, full, sizeof(full));
-                go_grpc_handle(gb, method, packaged ? full : name, name);
+                go_grpc_handle(gb, method, packaged ? full : NULL, name);
                 links++;
             }
         } else if (alias[0] && go_grpc_rpc_signature(method, name, alias)) {
@@ -1330,7 +1338,7 @@ static int go_grpc_link_method(cbm_gbuf_t *gb, const cbm_gbuf_node_t *method,
         }
     }
     if (guesses == SKIP_ONE) {
-        go_grpc_handle(gb, method, guess, guess);
+        go_grpc_handle(gb, method, NULL, guess);
         links++;
     }
     return links;
