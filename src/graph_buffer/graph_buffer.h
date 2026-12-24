@@ -167,6 +167,13 @@ int cbm_gbuf_load_from_db(cbm_gbuf_t *gb, const char *db_path, const char *proje
 typedef void (*cbm_gbuf_node_visitor_fn)(const cbm_gbuf_node_t *node, void *userdata);
 void cbm_gbuf_foreach_node(const cbm_gbuf_t *gb, cbm_gbuf_node_visitor_fn fn, void *userdata);
 
+/* Give label `to` to every node labelled `from` that `match` accepts, and keep
+ * the label index in step; linear in the nodes labelled `from`. `match` may
+ * rewrite the node's properties, but must add and remove no node. */
+typedef bool (*cbm_gbuf_node_match_fn)(const cbm_gbuf_node_t *node, void *userdata);
+void cbm_gbuf_relabel_nodes(cbm_gbuf_t *gb, const char *from, const char *to,
+                            cbm_gbuf_node_match_fn match, void *userdata);
+
 /* Iterate all edges. */
 typedef void (*cbm_gbuf_edge_visitor_fn)(const cbm_gbuf_edge_t *edge, void *userdata);
 void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, void *userdata);

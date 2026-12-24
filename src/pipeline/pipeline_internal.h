@@ -566,6 +566,12 @@ typedef struct {
     char *namespace_name; /* heap, raw (un-normalized) clause */
 } cbm_file_namespace_t;
 
+/* One IMPORTS edge between two files, as repository paths. */
+typedef struct {
+    const char *from;
+    const char *to;
+} cbm_cpp_include_t;
+
 /* Scala top-level index (pass_pkgmap.c); see cbm_pipeline_import_maps_build. */
 typedef struct cbm_scala_index cbm_scala_index_t;
 
@@ -668,6 +674,15 @@ typedef struct {
      * NULL/0 on a full build. Owned by pipeline_incremental.c. */
     const cbm_file_namespace_t *stored_namespaces;
     int stored_namespace_count;
+
+    /* The previous generation's surface rows and C++ include edges, for the
+     * files a closure repair does not re-extract: its graph holds the IMPORTS
+     * of the others only (cbm_pipeline_label_cpp_namespace_functions). NULL/0
+     * on every other route. Borrowed. */
+    const cbm_lsp_surface_row_t *stored_surfaces;
+    int stored_surface_count;
+    const cbm_cpp_include_t *stored_includes;
+    int stored_include_count;
 
     /* Stem collisions of the discovered files: which Module definitions take
      * `qn#ext`. Borrowed for the extraction phase; NULL elsewhere. */
@@ -1663,6 +1678,25 @@ int cbm_pipeline_route_data_flows_scoped(cbm_gbuf_t *gb, const cbm_file_info_t *
 
 /* ── Pass function prototypes ────────────────────────────────────── */
 
+/* C++: `void ns::g() {}` in a file that does not open `ns` looks like a method
+ * of a class `ns` to the extractor, which sees one file. But a translation unit
+ * can define `ns::g` only after it has seen `namespace ns`, and has no class of
+ * the same path: turn each such Method into a Function when a file its own file
+ * includes, directly or through others (the graph's IMPORTS edges), opens the
+ * namespace. A method of a class stays one, and so does a definition marked
+ * CBM_PROP_PARSE_UNCERTAIN, whose name may be a misparse (#3474). Call once the
+ * IMPORTS edges are made and before any call is resolved. `cache[i]` is
+ * files[i]'s result, NULL when ctx->spill has parked it. */
+void cbm_pipeline_label_cpp_namespace_functions(cbm_pipeline_ctx_t *ctx,
+                                                const cbm_file_info_t *files, int file_count,
+                                                CBMFileResult **cache);
+
+/* The path between a C++ file's symbol scope and the name in the definition's
+ * QN `<scope>.<path>.<name>` ("a.b" for `a::b::g`) into `out`; false when there
+ * is none or it does not fit. */
+bool cbm_pipeline_cpp_owner_path(const char *scope, const char *qn, const char *name, char *out,
+                                 size_t cap);
+
 int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                   int file_count);
 
@@ -2466,8 +2500,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      a gRPC client's constructor keeps its CALLS edge in a larger one
  *      (pass_parallel.c). An index built before lacks these edges for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  55: C++: a function defined as `ns::f()` in a file that does not open
+ *      `ns` is a Function, not a Method, when a file it includes, directly or
+ *      through other files, opens the namespace (pass_definitions.c); each
+ *      file's surface row stores the namespaces it opens (lsp_surface.c). An
+ *      index built before holds the old labels and no namespaces for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 54 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 55 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2602,6 +2642,10 @@ int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *re
  * on failure. cbm_envjoin_base_free releases it. */
 int cbm_delta_envjoin_base(cbm_store_t *store, const char *project, cbm_envjoin_base_t *out);
 void cbm_envjoin_base_free(cbm_envjoin_base_t *b);
+/* The store's IMPORTS edges between files that leave a C, C++ or CUDA file,
+ * into arena `a`; 0, or -1 on failure. */
+int cbm_delta_cpp_includes(cbm_store_t *store, const char *project, CBMArena *a,
+                           const cbm_cpp_include_t **out, int *out_count);
 /* 1 when a stored image copies one of `paths` (a deletion then changes
  * which context the Dockerfile's sources resolve in), 0 when none, -1 on
  * failure. */

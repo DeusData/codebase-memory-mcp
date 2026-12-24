@@ -2084,6 +2084,8 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         }
     }
 
+    cbm_pipeline_label_cpp_namespace_functions(ctx, files, file_count, result_cache);
+
     /* Publish instead of free: the call pass needs the same declared-package
      * set to tell an in-tree package path from a third-party one (#1355).
      * The pipeline owns it from here and frees it in its cleanup. Only the

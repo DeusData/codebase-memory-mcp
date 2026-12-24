@@ -978,6 +978,43 @@ int cbm_delta_envjoin_base(cbm_store_t *store, const char *project, cbm_envjoin_
 }
 
 typedef struct {
+    CBMArena *arena;
+    cbm_cpp_include_t *items;
+    int count;
+    int cap;
+    bool failed;
+} delta_includes_t;
+
+static void delta_include_row(sqlite3_stmt *st, void *ud) {
+    delta_includes_t *v = ud;
+    const char *from = (const char *)sqlite3_column_text(st, 0);
+    CBMLanguage lang = from ? cbm_language_for_filename(from) : CBM_LANG_COUNT;
+    if (lang != CBM_LANG_CPP && lang != CBM_LANG_CUDA && lang != CBM_LANG_C) {
+        return;
+    }
+    if (!delta_room(v->arena, (void **)&v->items, v->count, &v->cap, sizeof(*v->items))) {
+        v->failed = true;
+        return;
+    }
+    cbm_cpp_include_t inc = {delta_col(v->arena, st, 0), delta_col(v->arena, st, SKIP_ONE)};
+    v->failed = v->failed || !inc.from || !inc.to;
+    v->items[v->count++] = inc;
+}
+
+int cbm_delta_cpp_includes(cbm_store_t *store, const char *project, CBMArena *a,
+                           const cbm_cpp_include_t **out, int *out_count) {
+    delta_includes_t v = {.arena = a};
+    int rc = delta_each_row(store, project,
+                            "SELECT s.file_path, t.file_path FROM edges e"
+                            " JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id"
+                            " WHERE e.project = ?1 AND e.type = 'IMPORTS' AND s.label = 'File'",
+                            delta_include_row, &v);
+    *out = v.items;
+    *out_count = v.count;
+    return rc < 0 || v.failed ? CBM_NOT_FOUND : 0;
+}
+
+typedef struct {
     const char *const *paths;
     int path_count;
     bool hit;
