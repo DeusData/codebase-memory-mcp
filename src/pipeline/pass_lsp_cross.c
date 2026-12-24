@@ -22,6 +22,7 @@
 #include "resolve_stats.h"
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/lsp_resolve.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/type_scope.h"
 #include "callable_sig.h"
 #include "lsp/go_lsp.h"
@@ -3344,6 +3345,20 @@ static bool pxc_is_kt_any_placeholder(const CBMResolvedCall *rc) {
     return rc->strategy && strcmp(rc->strategy, "lsp_kt_any") == 0;
 }
 
+static bool pxc_is_not_kt_any(const CBMResolvedCall *rc) {
+    return !pxc_is_kt_any_placeholder(rc);
+}
+
+/* A row the project's Rust `use` items decided (rust_scope.h). */
+static bool pxc_is_reexport(const CBMResolvedCall *rc) {
+    return rc->strategy && (strcmp(rc->strategy, "lsp_reexport") == 0 ||
+                            strcmp(rc->strategy, "lsp_use_refused") == 0);
+}
+
+static bool pxc_is_any_row(const CBMResolvedCall *rc) {
+    return rc != NULL;
+}
+
 static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
     return cbm_arena_sprintf(keys, "%u\x1f%s\x1f%u:%u\x1f%u", (unsigned)rc->kind, rc->caller_qn,
                              rc->site_start_byte, rc->site_end_byte, (unsigned)rc->source_origin);
@@ -3358,20 +3373,35 @@ static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
  * (pass_parallel.c LSP_IDX_AMBIGUOUS), so the occurrence fell to the name-based
  * registry guess (wire: `type.hashCode` -> AllTypes.hashCode). A placeholder is
  * therefore dropped when a cross row resolves the same occurrence; the cross row
- * is then the only evidence. One hash pass per side keeps this linear. */
-static void pxc_drop_superseded_kt_any(CBMArena *keys, CBMResolvedCallArray *dst_calls,
-                                       const CBMResolvedCallArray *src_out) {
-    bool has_placeholder = false;
-    for (int i = 0; i < dst_calls->count && !has_placeholder; i++) {
-        has_placeholder = pxc_is_kt_any_placeholder(&dst_calls->items[i]);
+ * is then the only evidence.
+ *
+ * #3497: the per-file pass does not see the other files' `use` items either, and
+ * takes the file's own function of that name for a call through a re-export. A
+ * cross row those items decided replaces whatever the per-file pass answered at
+ * its occurrence.
+ *
+ * Drops the rows of `dst_calls` that `stale` accepts at an occurrence where
+ * `src_out` has a row that `evidence` accepts. One hash pass per side keeps this
+ * linear. */
+static void pxc_drop_superseded(CBMArena *keys, CBMResolvedCallArray *dst_calls,
+                                const CBMResolvedCallArray *src_out,
+                                bool (*stale)(const CBMResolvedCall *),
+                                bool (*evidence)(const CBMResolvedCall *)) {
+    bool has_stale = false;
+    for (int i = 0; i < dst_calls->count && !has_stale; i++) {
+        has_stale = stale(&dst_calls->items[i]);
     }
-    if (!has_placeholder) {
+    bool has_evidence = false;
+    for (int j = 0; j < src_out->count && !has_evidence; j++) {
+        has_evidence = evidence(&src_out->items[j]);
+    }
+    if (!has_stale || !has_evidence) {
         return;
     }
     CBMHashTable *resolved = cbm_ht_create((uint32_t)src_out->count + 1);
     for (int j = 0; j < src_out->count; j++) {
         const CBMResolvedCall *src = &src_out->items[j];
-        if (!src->caller_qn || !src->callee_qn || pxc_is_kt_any_placeholder(src) ||
+        if (!src->caller_qn || !src->callee_qn || !evidence(src) ||
             src->site_end_byte <= src->site_start_byte) {
             continue;
         }
@@ -3383,7 +3413,7 @@ static void pxc_drop_superseded_kt_any(CBMArena *keys, CBMResolvedCallArray *dst
     int kept = 0;
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *cur = &dst_calls->items[i];
-        if (pxc_is_kt_any_placeholder(cur) && cur->caller_qn) {
+        if (stale(cur) && cur->caller_qn) {
             char *k = pxc_occurrence_key(keys, cur);
             if (k && cbm_ht_get(resolved, k)) {
                 continue;
@@ -3425,7 +3455,8 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
         }
         pxc_supersede_occurrence(dst_arena, dst_calls, src);
     }
-    pxc_drop_superseded_kt_any(&keys, dst_calls, src_out);
+    pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_kt_any_placeholder, pxc_is_not_kt_any);
+    pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_any_row, pxc_is_reexport);
 
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *rc = &dst_calls->items[i];
@@ -4268,10 +4299,27 @@ static bool pxc_kotlin_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── Rust ── */
 
+static CBMRustUseAnswer pxc_rust_use(const void *ud, uint32_t line, const char *path, bool imported,
+                                     const char **function_qn) {
+    const pxc_file_t *f = (const pxc_file_t *)ud;
+    const cbm_gbuf_node_t *target = NULL;
+    CBMRustUseAnswer answer = cbm_rust_scope_path(f->ctx->rust_scope, f->ctx->gbuf, f->rel_path,
+                                                  line, path, imported, &target);
+    *function_qn = target ? target->qualified_name : NULL;
+    return answer;
+}
+
+static CBMRustUses pxc_rust_uses(const pxc_file_t *f) {
+    bool has = f->ctx && f->ctx->rust_scope && f->rel_path;
+    return (CBMRustUses){.resolve = has ? pxc_rust_use : NULL, .ud = f};
+}
+
 static bool pxc_rust_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
-    cbm_run_rust_lsp_cross_with_registry(
-        w->scratch, f->source, f->source_len, f->module_qn, w->reg, f->imp_keys, f->imp_vals,
-        f->imp_count, f->result->cached_tree, cbm_pxc_get_rust_manifest(), w->out, w->synthetic);
+    CBMRustUses uses = pxc_rust_uses(f);
+    cbm_run_rust_lsp_cross_with_registry_uses(w->scratch, f->source, f->source_len, f->module_qn,
+                                              w->reg, f->imp_keys, f->imp_vals, f->imp_count,
+                                              f->result->cached_tree, cbm_pxc_get_rust_manifest(),
+                                              &uses, w->out, w->synthetic);
     return true;
 }
 
@@ -4283,10 +4331,11 @@ static bool pxc_rust_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
      * `crate_a::foo` route across the crate boundary (#56). */
     int rust_def_count = 0;
     CBMRustLSPDef *rdefs = pxc_lspdefs_to_rust(w->scratch, w->defs, w->def_count, &rust_def_count);
-    cbm_run_rust_lsp_cross_with_manifest(w->scratch, f->source, f->source_len, f->module_qn, rdefs,
-                                         rust_def_count, f->imp_keys, f->imp_vals, f->imp_count,
-                                         f->result->cached_tree, g_pxc_rust_manifest, w->out,
-                                         w->synthetic);
+    CBMRustUses uses = pxc_rust_uses(f);
+    cbm_run_rust_lsp_cross_with_manifest_uses(w->scratch, f->source, f->source_len, f->module_qn,
+                                              rdefs, rust_def_count, f->imp_keys, f->imp_vals,
+                                              f->imp_count, f->result->cached_tree,
+                                              g_pxc_rust_manifest, &uses, w->out, w->synthetic);
     return true;
 }
 
