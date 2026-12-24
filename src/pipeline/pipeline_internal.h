@@ -1605,6 +1605,23 @@ void cbm_pipeline_post_resolve_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_inf
 void cbm_pipeline_post_resolve_routes_all(cbm_gbuf_t *gb);
 int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *files, int file_count);
 
+/* gRPC Route keys. A service is keyed by its full proto name,
+ * __grpc__<package>.<Service>/<Method>. A call whose client does not tell the
+ * package has the short key __grpc__<Service>/<Method>; its Route gets the
+ * HANDLES edges (via CBM_GRPC_VIA_NAME) of the one service of that name the
+ * project declares, and none when it declares two. Which services there are is
+ * a fact of the whole project, so an update drops these edges and makes them
+ * again: unlink before file-less Routes without edges are dropped, link after
+ * the last Route is made. `gb` must hold the whole graph. */
+#define CBM_GRPC_ROUTE_PREFIX "__grpc__"
+#define CBM_GRPC_VIA_NAME "proto_name"
+void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb);
+void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
+
+/* The full proto name of the service `node` (a .proto service or a generated
+ * client) stands for (CBM_PROP_GRPC_SERVICE), or false. */
+bool cbm_pipeline_grpc_service(const cbm_gbuf_node_t *node, char *out, size_t out_size);
+
 /* DATA_FLOWS after an incremental update: the route pass's phase 3 for the
  * pairs with an end in one of `files` (the re-parsed files), through every
  * Route such an end calls or handles, directly or behind an INFRA_MAPS hop.
@@ -2381,8 +2398,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      the class and their lines parsed clean (cbm.c, extract_defs.c,
  *      registry.c). An index built before holds the old definitions and
  *      targets for its unchanged files, so it rebuilds once on upgrade.
+ *  46: gRPC: a Route is keyed by the service's full proto name where the
+ *      .proto or the generated Go client tells its package, and a call that
+ *      does not know it reaches the service only when one has that name
+ *      (extract_defs.c, cbm.c, pass_parallel.c, pass_route_nodes.c). An index
+ *      built before holds the short keys, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 45 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 46 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2484,6 +2506,12 @@ int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const c
  * any type touches (a Route whose last caller and handler were purged);
  * returns how many, or -1 on failure. */
 int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char *label);
+
+/* cbm_pipeline_unlink_grpc_short_routes and cbm_pipeline_link_grpc_short_routes
+ * over the patched staging graph, which alone holds every service of the
+ * project. 0, or CBM_NOT_FOUND on a store failure. */
+int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project);
+int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
 /* The DATA_FLOWS of the Routes an update touched, on the patched staging
  * graph (the closure route's proxy buffer holds no edges of the unchanged
  * files): the Routes a node of one of `files` calls or handles, and those

@@ -888,7 +888,7 @@ static bool handles_seen_by_phase3(const cbm_gbuf_edge_t *handles) {
         return false;
     }
     const char *via = json_extract(handles->properties_json, "via", buf, sizeof(buf));
-    return !via || strcmp(via, "proto_rpc") != 0;
+    return !via || (strcmp(via, "proto_rpc") != 0 && strcmp(via, CBM_GRPC_VIA_NAME) != 0);
 }
 
 static void route_flow_add(route_flows_t *rf, const cbm_gbuf_edge_t *caller, int64_t handler_id,
@@ -981,6 +981,11 @@ static const cbm_gbuf_node_t *find_enclosing_service(const cbm_gbuf_node_t *fn,
     return NULL;
 }
 
+bool cbm_pipeline_grpc_service(const cbm_gbuf_node_t *node, char *out, size_t out_size) {
+    return node && json_extract(node->properties_json, CBM_PROP_GRPC_SERVICE, out, (int)out_size) &&
+           out[0];
+}
+
 /* The files one post-resolve run covers (cbm_pipeline_post_resolve_routes). A
  * NULL scope is every file in the buffer, as the full build runs it. */
 typedef struct {
@@ -1057,15 +1062,25 @@ static int create_grpc_routes(cbm_gbuf_t *gb, const route_scope_t *scope) {
         if (!svc) {
             continue;
         }
+        char full[CBM_SZ_256];
+        bool packaged = cbm_pipeline_grpc_service(svc, full, sizeof(full));
+        const char *service = packaged ? full : svc->name;
         char route_qn[CBM_ROUTE_QN_SIZE];
-        snprintf(route_qn, sizeof(route_qn), "__grpc__%s/%s", svc->name, fn->name);
+        snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", service, fn->name);
 
-        char props[CBM_SZ_128];
-        snprintf(props, sizeof(props), "{\"source\":\"proto\",\"service\":\"%s\"}", svc->name);
+        char props[CBM_SZ_512];
+        snprintf(props, sizeof(props), "{\"source\":\"proto\",\"service\":\"%s\"}", service);
+        /* The key of a call that does not know the package. */
+        char handles[CBM_SZ_1K] = "{\"via\":\"proto_rpc\"}";
+        if (packaged) {
+            snprintf(handles, sizeof(handles),
+                     "{\"via\":\"proto_rpc\",\"short\":\"" CBM_GRPC_ROUTE_PREFIX "%s/%s\"}",
+                     svc->name, fn->name);
+        }
 
         int64_t route_id = cbm_gbuf_upsert_node(gb, "Route", fn->name, route_qn, fn->file_path,
                                                 fn->start_line, fn->end_line, props);
-        cbm_gbuf_insert_edge(gb, fn->id, route_id, "HANDLES", "{\"via\":\"proto_rpc\"}");
+        cbm_gbuf_insert_edge(gb, fn->id, route_id, "HANDLES", handles);
         grpc_routes++;
     }
     cbm_free(CBM_MEM_CLASS_OTHER, services);
@@ -1077,6 +1092,85 @@ static int create_grpc_routes(cbm_gbuf_t *gb, const route_scope_t *scope) {
         cbm_log_info("pass.route_nodes.grpc", "routes", buf, "services", svc_buf);
     }
     return 0;
+}
+
+void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb) {
+    const cbm_gbuf_edge_t **handles = NULL;
+    int count = 0;
+    if (!gb || cbm_gbuf_find_edges_by_type(gb, "HANDLES", &handles, &count) != 0 || count == 0) {
+        return;
+    }
+    const cbm_gbuf_edge_t **drop = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)count * sizeof(*drop));
+    int n = 0;
+    for (int i = 0; drop && i < count; i++) {
+        char via[CBM_SZ_32];
+        if (json_extract(handles[i]->properties_json, "via", via, sizeof(via)) &&
+            strcmp(via, CBM_GRPC_VIA_NAME) == 0) {
+            drop[n++] = handles[i];
+        }
+    }
+    if (n > 0) {
+        (void)cbm_gbuf_delete_edges(gb, drop, n);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, drop);
+}
+
+/* One rpc whose Route has a full key, and the short-key Route of its name. */
+typedef struct {
+    int64_t rpc;
+    int64_t full_route;
+    int64_t short_route;
+} grpc_short_link_t;
+
+static int grpc_short_link_cmp(const void *a, const void *b) {
+    const grpc_short_link_t *x = a;
+    const grpc_short_link_t *y = b;
+    if (x->short_route != y->short_route) {
+        return x->short_route < y->short_route ? -1 : 1;
+    }
+    return (x->full_route > y->full_route) - (x->full_route < y->full_route);
+}
+
+void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb) {
+    const cbm_gbuf_edge_t **handles = NULL;
+    int count = 0;
+    if (!gb || cbm_gbuf_find_edges_by_type(gb, "HANDLES", &handles, &count) != 0 || count == 0) {
+        return;
+    }
+    grpc_short_link_t *links = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)count * sizeof(*links));
+    int n = 0;
+    for (int i = 0; links && i < count; i++) {
+        char key[CBM_ROUTE_QN_SIZE];
+        if (!json_extract(handles[i]->properties_json, "short", key, sizeof(key))) {
+            continue;
+        }
+        const cbm_gbuf_node_t *route = cbm_gbuf_find_by_qn(gb, key);
+        const cbm_gbuf_edge_t **own = NULL;
+        int own_count = 0;
+        if (route) {
+            (void)cbm_gbuf_find_edges_by_target_type(gb, route->id, "HANDLES", &own, &own_count);
+        }
+        /* Handled already: a service without a package, a second candidate. */
+        if (route && own_count == 0) {
+            links[n++] = (grpc_short_link_t){.rpc = handles[i]->source_id,
+                                             .full_route = handles[i]->target_id,
+                                             .short_route = route->id};
+        }
+    }
+    if (n > 0) {
+        qsort(links, (size_t)n, sizeof(*links), grpc_short_link_cmp);
+    }
+    for (int i = 0, end = 0; i < n; i = end) {
+        for (end = i; end < n && links[end].short_route == links[i].short_route; end++) {}
+        if (links[i].full_route != links[end - 1].full_route) {
+            continue; /* two services share the name: no link is certain */
+        }
+        for (int k = i; k < end; k++) {
+            cbm_gbuf_insert_edge(gb, links[k].rpc, links[k].short_route, "HANDLES",
+                                 "{\"via\":\"" CBM_GRPC_VIA_NAME "\"}");
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, links);
 }
 
 static void log_data_flow_stats(const char *event, const data_flow_stats_t *st) {
@@ -1492,6 +1586,7 @@ void cbm_pipeline_post_resolve_routes_all(cbm_gbuf_t *gb) {
      * +layout.server) -- no call-site equivalent for pass_calls.c to pick up,
      * so the File nodes are walked directly. */
     (void)create_grpc_routes(gb, NULL);
+    cbm_pipeline_link_grpc_short_routes(gb);
     create_sveltekit_routes(gb, NULL);
 }
 

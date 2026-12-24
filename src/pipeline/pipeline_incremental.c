@@ -3302,7 +3302,7 @@ static bool closure_vb_types_decline(const char *rel_path, const char *stored_js
     if (n < 3 || strcasecmp(rel_path + n - 3, ".vb") != 0) {
         return false;
     }
-    return cbm_lsp_surface_vb_types_changed(stored_json, fresh_json) != 0;
+    return cbm_lsp_surface_key_changed(stored_json, fresh_json, "vb") != 0;
 }
 
 static bool closure_is_swift_manifest(const char *path) {
@@ -3956,6 +3956,11 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         } else if (closure_vb_types_decline(changed_paths[i], stored_row->defs_json,
                                             fresh_row->defs_json)) {
             why = "vb_declared_type_changed";
+        } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
+                                               "grpc") != 0) {
+            /* A gRPC call's edge ends at a Route, not in the client's file, so
+             * the callers whose Route key follows it are not its dependents. */
+            why = "grpc_service_changed";
         } else {
             n_surface_changed++;
             dep_targets[dep_target_count++] = changed_paths[i];
@@ -4613,7 +4618,9 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
      * Route no caller or handler is left on. */
     if (cbm_delta_drop_unreferenced(staging, project, "Process", SH_PROCESS_EDGES) < 0 ||
         cbm_delta_drop_unreferenced(staging, project, "Image", DK_IMAGE_EDGES) < 0 ||
-        cbm_delta_drop_edgeless(staging, project, "Route") < 0) {
+        cbm_delta_unlink_grpc_short_routes(staging, project) < 0 ||
+        cbm_delta_drop_edgeless(staging, project, "Route") < 0 ||
+        cbm_delta_link_grpc_short_routes(staging, project) < 0) {
         goto out;
     }
 
@@ -5358,8 +5365,10 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
          * holds the whole graph. */
         (void)cbm_gbuf_delete_unreferenced(existing, "Process", SH_PROCESS_EDGES);
         (void)cbm_gbuf_delete_unreferenced(existing, "Image", DK_IMAGE_EDGES);
+        cbm_pipeline_unlink_grpc_short_routes(existing);
         (void)cbm_gbuf_delete_edgeless(existing, "Route");
         phase_rc = run_postpasses(&ctx, changed_files, ci, project, true);
+        cbm_pipeline_link_grpc_short_routes(existing);
     }
 
     /* Free ObjectScript tables built by pass_calls during run_extract_resolve. */

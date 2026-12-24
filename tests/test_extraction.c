@@ -23694,7 +23694,76 @@ TEST(vb_test_file_names) {
     PASS();
 }
 
+/* The full proto name extraction puts on the definition `name`, "" when none. */
+static const char *grpc_service_of(const CBMFileResult *r, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *def = &r->defs.items[i];
+        for (const char **kv = def->extra_props; kv && kv[0] && kv[1]; kv += 2) {
+            if (strcmp(def->name, name) == 0 && strcmp(kv[0], CBM_PROP_GRPC_SERVICE) == 0) {
+                return kv[1];
+            }
+        }
+    }
+    return "";
+}
+
+TEST(grpc_proto_service_carries_its_package_issue953) {
+    CBMFileResult *r = extract("syntax = \"proto3\";\npackage cart.public.v1;\n"
+                               "message Req {}\n"
+                               "service Cart { rpc Get (Req) returns (Req); }\n",
+                               CBM_LANG_PROTOBUF, "t", "cart.proto");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "Cart"), "cart.public.v1.Cart");
+    ASSERT_STR_EQ(grpc_service_of(r, "Req"), "");
+    cbm_free_result(r);
+
+    r = extract("syntax = \"proto3\";\nmessage Req {}\n"
+                "service Cart { rpc Get (Req) returns (Req); }\n",
+                CBM_LANG_PROTOBUF, "t", "cart.proto");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "Cart"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The service a generated Go client calls is spelled in its file: in the
+ * *_FullMethodName constants, or in Invoke's argument in older output. */
+TEST(grpc_go_client_carries_its_service_issue953) {
+    CBMFileResult *r = extract("package cartpb\n\n"
+                               "const Cart_Get_FullMethodName = \"/cart.public.v1.Cart/Get\"\n\n"
+                               "type CartClient interface {\n\tGet() error\n}\n\n"
+                               "type HttpClient interface {\n\tDo() error\n}\n",
+                               CBM_LANG_GO, "t", "cart_grpc.pb.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "CartClient"), "cart.public.v1.Cart");
+    ASSERT_STR_EQ(grpc_service_of(r, "HttpClient"), "");
+    cbm_free_result(r);
+
+    /* MiniCart is another service, not Cart in a package. */
+    r = extract("package cartpb\n\n"
+                "type CartClient interface {\n\tGet() error\n}\n\n"
+                "type cartClient struct{ cc conn }\n\n"
+                "func (c *cartClient) Get() error {\n"
+                "\treturn c.cc.Invoke(\"/cart.v1.MiniCart/Get\", \"/cart.v1.Cart/Get\")\n}\n",
+                CBM_LANG_GO, "t", "cart.pb.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "CartClient"), "cart.v1.Cart");
+    cbm_free_result(r);
+
+    /* Two packages in one file: which one the client calls is not known. */
+    r = extract("package cartpb\n\n"
+                "const a = \"/cart.v1.Cart/Get\"\nconst b = \"/cart.v2.Cart/Get\"\n\n"
+                "type CartClient interface {\n\tGet() error\n}\n",
+                CBM_LANG_GO, "t", "cart.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "CartClient"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(extraction) {
+    RUN_TEST(grpc_proto_service_carries_its_package_issue953);
+    RUN_TEST(grpc_go_client_carries_its_service_issue953);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif
