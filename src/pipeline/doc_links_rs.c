@@ -256,7 +256,8 @@ typedef struct {
     int file;
     int mod;
     char vis;
-    char kind; /* b named, s `self` (type namespace only), g glob, x extern crate */
+    const char *in_path; /* vis i: the path of `pub(in path)`, NULL when the row has none */
+    char kind;           /* b named, s `self` (type namespace only), g glob, x extern crate */
     const char *local;
     const char **segs;
     int nsegs;
@@ -884,6 +885,7 @@ static void rs_read_import(rs_reader_t *r, char **fld, int n) {
     imp->file = r->file;
     imp->mod = mod;
     imp->vis = fld[F_VIS][0];
+    imp->in_path = imp->vis == 'i' && fld[F_VIS][SKIP_ONE] == ':' ? fld[F_VIS] + PAIR_LEN : NULL;
     ix->reexports = ix->reexports || imp->vis != '-';
     imp->kind = fld[F_KIND][0];
     imp->local = rs_plain(fld[F_LOCAL]);
@@ -2091,11 +2093,78 @@ static int rs_viewer(const rs_index_t *ix, int mod) {
     return ix->code ? mod : CBM_NOT_FOUND;
 }
 
-/* The code index: rs_visible for an import of module `owner`. The path of a
- * `pub(in path)` is not carried: `owner` and what is inside it are known to see
- * that one, and nothing else is taken to. */
-static int rs_sees(const rs_index_t *ix, char vis, int owner, int from) {
-    return vis == 'i' ? rs_mod_within(ix, from, owner) > 0 : rs_visible(ix, vis, owner, from);
+/* The name of module `m` in its parent, NULL for a crate root or when it has
+ * several parents. */
+static const char *rs_mod_name(const rs_index_t *ix, int m) {
+    const rs_mod_t *mod = &ix->mods[m];
+    if (mod->parent >= 0) {
+        return mod->name;
+    }
+    return mod->attach_count == SKIP_ONE ? ix->decls[ix->attach[mod->attach_first].decl].name
+                                         : NULL;
+}
+
+/* The module the `pub(in path)` of an import in module `owner` names. Rust
+ * allows only an ancestor of `owner`, written from `crate`, `self` or
+ * `super`, so the path is matched against the chain of modules above `owner`.
+ * CBM_NOT_FOUND when that chain or the path is not known well enough. */
+static int rs_in_path_mod(const rs_index_t *ix, int owner, const char *path) {
+    int chain[RS_SET_CAP];
+    int n = 0;
+    for (int m = owner; m >= 0;) {
+        if (n == RS_SET_CAP) {
+            return CBM_NOT_FOUND;
+        }
+        chain[n++] = m;
+        const rs_mod_t *mod = &ix->mods[m];
+        if (mod->parent >= 0) {
+            m = mod->parent;
+        } else if (mod->attach_count == SKIP_ONE) {
+            m = ix->decls[ix->attach[mod->attach_first].decl].mod;
+        } else if (mod->attach_count == 0 && ix->files[mod->file].crate_root) {
+            m = CBM_NOT_FOUND; /* the crate root */
+        } else {
+            return CBM_NOT_FOUND; /* an orphan, or a file of several modules */
+        }
+    }
+    int at = CBM_NOT_FOUND; /* index into chain of the module named so far */
+    for (const char *seg = path; *seg;) {
+        const char *end = strstr(seg, "::");
+        size_t len = end ? (size_t)(end - seg) : strlen(seg);
+        if (at < 0 && len == strlen("crate") && strncmp(seg, "crate", len) == 0) {
+            at = n - SKIP_ONE;
+        } else if (at < 0 && len == strlen("self") && strncmp(seg, "self", len) == 0) {
+            at = 0;
+        } else if (len == strlen("super") && strncmp(seg, "super", len) == 0 &&
+                   (at < 0 || seg == path || at < n)) {
+            at = (at < 0 ? 0 : at) + SKIP_ONE;
+            if (at >= n) {
+                return CBM_NOT_FOUND;
+            }
+        } else {
+            const char *name = at > 0 ? rs_mod_name(ix, chain[at - SKIP_ONE]) : NULL;
+            if (!name || strlen(name) != len || strncmp(name, seg, len) != 0) {
+                return CBM_NOT_FOUND;
+            }
+            at--;
+        }
+        seg = end ? end + PAIR_LEN : seg + len;
+    }
+    return at >= 0 ? chain[at] : CBM_NOT_FOUND;
+}
+
+/* The code index: rs_visible for an import `imp` of module `owner`. A
+ * `pub(in path)` is visible inside the module its path names; a row that does
+ * not carry the path (written before it did) leaves it unknown. */
+static int rs_sees(const rs_index_t *ix, const rs_import_t *imp, int owner, int from) {
+    if (imp->vis != 'i') {
+        return rs_visible(ix, imp->vis, owner, from);
+    }
+    int in = imp->in_path ? rs_in_path_mod(ix, owner, imp->in_path) : CBM_NOT_FOUND;
+    if (in < 0) {
+        return rs_mod_within(ix, from, owner) > 0 ? SKIP_ONE : CBM_NOT_FOUND;
+    }
+    return rs_mod_within(ix, from, in);
 }
 
 /* The code index: `e`, bound by import `b` of module `m`, as the asking module
@@ -2107,7 +2176,7 @@ static rs_ent_t rs_through_import(const rs_index_t *ix, const rs_bind_t *b, int 
         return e;
     }
     if (opt->from < 0) { /* what a glob brings in was checked against `from` */
-        int seen = rs_sees(ix, b->vis, m, asker);
+        int seen = rs_sees(ix, &ix->imports[b->ref], m, asker);
         if (seen <= 0) {
             e = seen < 0 ? rs_weak(RS_E_GAP) : rs_ent(RS_E_REFUSED, 0);
         }
@@ -2232,7 +2301,7 @@ static int rs_glob_step(rs_look_t *lk, const rs_import_t *imp, int cur, const rs
     /* the code index: a glob of another module than the one the path is in,
      * and whether that one can see it */
     bool foreign = opt->viewer >= 0 && (cur != m || m != opt->viewer);
-    bool closed = foreign && cur == m && rs_sees(ix, imp->vis, m, opt->viewer) == 0;
+    bool closed = foreign && cur == m && rs_sees(ix, imp, m, opt->viewer) == 0;
     if (t.kind == RS_E_MOD) {
         rs_set_t found = {0};
         rs_own(lk, t.idx, name, ns, opt, &found);

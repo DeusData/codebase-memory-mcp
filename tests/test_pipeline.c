@@ -22908,12 +22908,40 @@ TEST(pipeline_rust_pub_use_visibility) {
                                             {"USAGE", "private_let", NULL, NULL, 0},
                                             {"CALLS", "super_hidden", NULL, NULL, 0},
                                             {"CALLS", "in_hidden", NULL, NULL, 0},
-                                            {"CALLS", "in_unknown", NULL, NULL, 0},
+                                            {"CALLS", "in_unknown", "pack", gzip, 1},
                                             {"CALLS", "other_crate", NULL, NULL, 0},
                                             {"CALLS", "inside", NULL, decoy, 0},
                                             {"CALLS", "crate_seen", NULL, decoy, 0},
                                             {"CALLS", "other_open", NULL, decoy, 0},
                                             {NULL, NULL, NULL, NULL, 0}};
+    RUST_USE_CHECK(files, edges);
+}
+
+/* `pub(in crate::outer)`: the module the path names and everything inside it
+ * see the export, a sibling of that module does not. Callers: in the module
+ * itself, in a nested module, beside the exporting module through a second
+ * export, and outside. The project has a function of each name elsewhere. */
+TEST(pipeline_rust_pub_use_in_path) {
+    static const char gzip[] = "src/outer/codec/gzip.rs";
+    static const char decoy[] = "src/zz.rs";
+    static const rust_use_file_t files[] = {
+        {"Cargo.toml", "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2021\"\n"},
+        {"src/lib.rs", "mod outer;\nmod side;\nmod zz;\n"},
+        {"src/outer/mod.rs", "mod api;\nmod client;\nmod codec;\nmod deep;\n"
+                             "pub fn run() { codec::pack(); }\n"},
+        {"src/outer/codec/mod.rs", "mod gzip;\npub(in crate::outer) use gzip::pack;\n"},
+        {gzip, "pub fn pack() {}\n"},
+        {"src/outer/deep.rs", "pub fn nested() { super::codec::pack(); }\n"},
+        {"src/outer/api.rs", "pub(in crate::outer) use super::codec::pack as compress;\n"},
+        {"src/outer/client.rs", "pub fn hop() { super::api::compress(); }\n"},
+        {"src/side.rs", "pub fn outside() { crate::outer::codec::pack(); }\n"},
+        {decoy, "pub fn pack() {}\npub fn compress() {}\n"},
+        {NULL, NULL}};
+    static const rust_use_edge_t edges[] = {
+        {"CALLS", "run", "pack", gzip, 1}, {"CALLS", "nested", "pack", gzip, 1},
+        {"CALLS", "hop", "pack", gzip, 1}, {"CALLS", "outside", NULL, NULL, 0},
+        {"CALLS", "run", NULL, decoy, 0},  {"CALLS", "nested", NULL, decoy, 0},
+        {"CALLS", "hop", NULL, decoy, 0},  {NULL, NULL, NULL, NULL, 0}};
     RUST_USE_CHECK(files, edges);
 }
 
@@ -56329,6 +56357,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_pub_use_keeps_name);
     RUN_TEST(pipeline_rust_pub_use_chains);
     RUN_TEST(pipeline_rust_pub_use_visibility);
+    RUN_TEST(pipeline_rust_pub_use_in_path);
     RUN_TEST(pipeline_rust_pub_use_dead_ends);
     RUN_TEST(pipeline_rust_pub_use_shadowed);
     RUN_TEST(pipeline_rust_pub_use_block_scopes);
