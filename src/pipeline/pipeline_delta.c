@@ -1057,6 +1057,78 @@ void cbm_envjoin_base_free(cbm_envjoin_base_t *b) {
     }
 }
 
+typedef struct {
+    cbm_go_field_base_t *b;
+    CBMHashTable *paths; /* what the purge drops */
+    int cap;
+    bool failed;
+} delta_gf_t;
+
+static void delta_gf_value(sqlite3_stmt *st, void *ud) {
+    delta_gf_t *g = ud;
+    cbm_go_field_base_t *b = g->b;
+    if (!delta_room(&b->arena, (void **)&b->values, b->value_count, &g->cap, sizeof(*b->values))) {
+        g->failed = true;
+        return;
+    }
+    const char *rel = delta_col(&b->arena, st, CBM_SZ_3);
+    b->values[b->value_count++] = (cbm_go_field_value_row_t){
+        delta_col(&b->arena, st, 0), delta_col(&b->arena, st, SKIP_ONE),
+        delta_col(&b->arena, st, PAIR_LEN), rel && cbm_ht_get(g->paths, rel) != NULL};
+}
+
+static void delta_gf_handler(sqlite3_stmt *st, void *ud) {
+    delta_gf_t *g = ud;
+    cbm_go_field_base_t *b = g->b;
+    const char *func_file = (const char *)sqlite3_column_text(st, CBM_SZ_3);
+    const char *route_file = (const char *)sqlite3_column_text(st, CBM_SZ_4);
+    if (!func_file || !cbm_ht_get(g->paths, func_file) || !route_file ||
+        cbm_ht_get(g->paths, route_file)) {
+        return;
+    }
+    if (!delta_room(&b->arena, (void **)&b->handlers, b->handler_count, &g->cap,
+                    sizeof(*b->handlers))) {
+        g->failed = true;
+        return;
+    }
+    b->handlers[b->handler_count++] = (cbm_go_field_handler_row_t){
+        delta_col(&b->arena, st, 0), delta_col(&b->arena, st, SKIP_ONE),
+        delta_col(&b->arena, st, PAIR_LEN)};
+}
+
+int cbm_delta_go_field_base(cbm_store_t *store, const char *project, const char *const *paths,
+                            int path_count, cbm_go_field_base_t *out) {
+    CBMHashTable *purged = cbm_ht_create((uint32_t)path_count * PAIR_LEN + CBM_SZ_16);
+    if (!purged) {
+        return CBM_NOT_FOUND;
+    }
+    for (int i = 0; i < path_count; i++) {
+        cbm_ht_set(purged, paths[i], (void *)paths[i]);
+    }
+    delta_gf_t values = {.b = out, .paths = purged};
+    delta_gf_t handlers = {.b = out, .paths = purged};
+    bool ok =
+        delta_each_row(store, project,
+                       "SELECT t.qualified_name, json_extract(e.properties, '$.value'),"
+                       " s.qualified_name, s.file_path FROM edges e"
+                       " JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id"
+                       " WHERE e.project = ?1 AND e.type = 'WRITES'"
+                       " AND instr(e.properties, '\"strategy\":\"go_field_func\"') > 0"
+                       " ORDER BY e.id",
+                       delta_gf_value, &values) >= 0 &&
+        delta_each_row(store, project,
+                       "SELECT s.qualified_name, t.qualified_name, e.properties, s.file_path,"
+                       " json_extract(e.properties, '$.registered_in') FROM edges e"
+                       " JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id"
+                       " WHERE e.project = ?1 AND e.type = 'HANDLES'"
+                       " AND instr(e.properties, '\"strategy\":\"go_field_func\"') > 0"
+                       " ORDER BY e.id",
+                       delta_gf_handler, &handlers) >= 0 &&
+        !values.failed && !handlers.failed;
+    cbm_ht_free(purged);
+    return ok ? 0 : CBM_NOT_FOUND;
+}
+
 int cbm_delta_drop_edges_from_label(cbm_store_t *store, const char *project, const char *type,
                                     const char *label) {
     sqlite3 *db = cbm_store_get_db(store);

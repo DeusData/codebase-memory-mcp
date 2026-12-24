@@ -3235,6 +3235,7 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     cbm_log_info("pass.timing", "pass", "doc_links_prepare", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
     cbm_clock_gettime(CLOCK_MONOTONIC, t);
+    ctx->go_field_funcs = cbm_go_field_funcs_new();
     rc = cbm_parallel_resolve(ctx, files, file_count, cache, &shared_ids, worker_count, all_defs,
                               def_count, def_modules, module_def_index, &cross_registries);
     cbm_doclinks_end(ctx);
@@ -3268,6 +3269,10 @@ cross_lsp_cleanup:
         ctx->result_cache = cache;
         cbm_pipeline_post_resolve_calls(ctx, files, file_count);
         ctx->result_cache = NULL;
+    }
+    cbm_go_field_funcs_free(ctx->go_field_funcs); /* a failed resolve leaves it */
+    ctx->go_field_funcs = NULL;
+    if (rc == 0) {
         cbm_pipeline_extract_infra_routes(ctx, p->gbuf, files, cache, file_count);
         cbm_pipeline_process_infra_bindings(ctx, p->gbuf, files, cache, file_count);
     }

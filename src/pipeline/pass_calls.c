@@ -1924,6 +1924,8 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
     /* the shared layer's memo for this pass (site_bind.h) */
     cbm_site_memo_t *site_memo = NULL;
 
+    cbm_go_field_funcs_free(ctx->go_field_funcs);
+    ctx->go_field_funcs = cbm_go_field_funcs_new();
     for (int i = 0; i < file_count; i++) {
         if (cbm_pipeline_check_cancel(ctx)) {
             cbm_pipeline_site_memo_free(site_memo);
@@ -1950,6 +1952,9 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
             return CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
 
+        if (files[i].language == CBM_LANG_GO) {
+            cbm_go_field_funcs_collect(ctx->go_field_funcs, rel, result);
+        }
         if (result->calls.count == 0) {
             cbm_pipeline_record_unresolved_calls(ctx->pipeline, rel, result, NULL);
             if (result_owned) {
@@ -2054,6 +2059,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
 void cbm_pipeline_post_resolve_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                      int file_count) {
     cbm_pipeline_pass_fastapi_depends(ctx, files, file_count);
+    cbm_pipeline_go_field_funcs_link(ctx);
 }
 
 /* ── FastAPI Depends() tracking ──────────────────────────────────── */

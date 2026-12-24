@@ -56451,6 +56451,245 @@ TEST(pipeline_go_mux_route_chain_parallel) {
     return go_mux_chain_case(true);
 }
 
+/* A function held in a struct field: a route handed the field, and a call
+ * through it, lead to the one project function the field is given; two
+ * functions, a value that names none, or only a test's value lead nowhere.
+ * Alike in both passes and after a repair. */
+static int go_field_func_check(const char *db_path, const char *project, bool swapped) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *list = swapped ? "makeCreate" : "makeList";
+    ASSERT_EQ(handles_to_route(s, project, list, "__route__GET__/list"), 1);
+    ASSERT_EQ(handles_to_route(s, project, "makeCreate", "__route__POST__/create"), 1);
+    ASSERT_EQ(handles_to_route(s, project, "ping", "__route__GET__/ping"), 1);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/two"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/opaque"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/given"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/mixed"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/again"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/either"), 0);
+    ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HANDLES"), 3);
+    ASSERT_EQ(go_calls_between(s, project, ".Client.Create", ".makeCreate", NULL), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".Client.Two", ".makeCreate", NULL), 0);
+    ASSERT_EQ(go_calls_between(s, project, ".Client.Two", ".makeList", NULL), 0);
+    ASSERT_EQ(go_calls_between(s, project, ".Client.Spare", ".spare", NULL), 0);
+    cbm_store_close(s);
+    return 0;
+}
+
+static int go_field_func_run(const char *dir, const char *db_path, char *project, size_t size) {
+    cbm_pipeline_t *p = cbm_pipeline_new(dir, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    snprintf(project, size, "%s", cbm_pipeline_project_name(p));
+    cbm_pipeline_free(p);
+    return 0;
+}
+
+static int go_field_func_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_field_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    write_temp_file(tmp, "cart/endpoints.go",
+                    "package cart\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/go-kit/kit/endpoint\"\n"
+                    ")\n"
+                    "\n"
+                    "type Endpoints struct {\n"
+                    "\tList   endpoint.Endpoint\n"
+                    "\tCreate endpoint.Endpoint\n"
+                    "\tTwo    endpoint.Endpoint\n"
+                    "\tOpaque endpoint.Endpoint\n"
+                    "\tGiven  endpoint.Endpoint\n"
+                    "\tMixed  endpoint.Endpoint\n"
+                    "\tPing   http.HandlerFunc\n"
+                    "\tSpare  func()\n"
+                    "}\n"
+                    "\n"
+                    "func MakeEndpoints(s *Service, given endpoint.Endpoint) *Endpoints {\n"
+                    "\treturn &Endpoints{\n"
+                    "\t\tList:   makeList(s),\n"
+                    "\t\tCreate: makeCreate(s),\n"
+                    "\t\tTwo:    makeList(s),\n"
+                    "\t\tOpaque: makeList(s),\n"
+                    "\t\tGiven:  given,\n"
+                    "\t\tMixed:  wrap(makeList(s)),\n"
+                    "\t\tPing:   ping,\n"
+                    "\t}\n"
+                    "}\n");
+    write_temp_file(tmp, "cart/other.go",
+                    "package cart\n"
+                    "\n"
+                    "import \"github.com/go-kit/kit/endpoint\"\n"
+                    "\n"
+                    "func other(s *Service, e *Endpoints) {\n"
+                    "\te.Two = makeCreate(s)\n"
+                    "\te.Opaque = wrap(makeList(s))\n"
+                    "}\n"
+                    "\n"
+                    "func wrap(e endpoint.Endpoint) endpoint.Endpoint { return e }\n");
+    write_temp_file(tmp, "cart/make.go",
+                    "package cart\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"context\"\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/go-kit/kit/endpoint\"\n"
+                    ")\n"
+                    "\n"
+                    "type Service struct{}\n"
+                    "\n"
+                    "func makeList(s *Service) endpoint.Endpoint {\n"
+                    "\treturn func(ctx context.Context, r interface{}) (interface{}, error) { return nil, nil }\n"
+                    "}\n"
+                    "\n"
+                    "func makeCreate(s *Service) endpoint.Endpoint {\n"
+                    "\treturn func(ctx context.Context, r interface{}) (interface{}, error) { return nil, nil }\n"
+                    "}\n"
+                    "\n"
+                    "func ping(w http.ResponseWriter, r *http.Request) {}\n");
+    write_temp_file(tmp, "cart/endpoints_test.go",
+                    "package cart\n"
+                    "\n"
+                    "func fake() *Endpoints { return &Endpoints{List: makeCreate(nil), Spare: spare} }\n"
+                    "\n"
+                    "func spare() {}\n");
+    write_temp_file(tmp, "web/routes.go",
+                    "package web\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"time\"\n"
+                    "\n"
+                    "\tkithttp \"github.com/go-kit/kit/transport/http\"\n"
+                    "\t\"github.com/gorilla/mux\"\n"
+                    "\n"
+                    "\t\"example.com/auth\"\n"
+                    "\t\"example.com/shop/cart\"\n"
+                    ")\n"
+                    "\n"
+                    "func Register(r *mux.Router, e *cart.Endpoints) {\n"
+                    "\tlist := kithttp.NewServer(e.List, decode, encode)\n"
+                    "\tr.Path(\"/list\").Methods(\"GET\").Handler(auth.Log(auth.Check(list, []string{\"read\"}, 5*time.Second, nil)))\n"
+                    "\tr.Path(\"/create\").Methods(\"POST\").Handler(kithttp.NewServer(e.Create, decode, encode))\n"
+                    "\tr.Path(\"/ping\").Methods(\"GET\").Handler(e.Ping)\n"
+                    "\tr.Path(\"/two\").Methods(\"GET\").Handler(kithttp.NewServer(e.Two, decode, encode))\n"
+                    "\tr.Path(\"/opaque\").Methods(\"GET\").Handler(kithttp.NewServer(e.Opaque, decode, encode))\n"
+                    "\tr.Path(\"/mixed\").Methods(\"GET\").Handler(kithttp.NewServer(e.Mixed, decode, encode))\n"
+                    "\tr.Path(\"/given\").Methods(\"GET\").Handler(kithttp.NewServer(e.Given, decode, encode))\n"
+                    "\tagain := kithttp.NewServer(e.List, decode, encode)\n"
+                    "\tagain = kithttp.NewServer(e.Create, decode, encode)\n"
+                    "\tr.Path(\"/again\").Methods(\"GET\").Handler(again)\n"
+                    "\tr.Path(\"/either\").Methods(\"GET\").Handler(auth.Either(again, list))\n"
+                    "}\n");
+    write_temp_file(tmp, "web/call.go",
+                    "package web\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"context\"\n"
+                    "\n"
+                    "\t\"example.com/shop/cart\"\n"
+                    ")\n"
+                    "\n"
+                    "type Client struct{ carts *cart.Endpoints }\n"
+                    "\n"
+                    "func (c *Client) Create(ctx context.Context) { c.carts.Create(ctx, nil) }\n"
+                    "\n"
+                    "func (c *Client) Two(ctx context.Context) { c.carts.Two(ctx, nil) }\n"
+                    "\n"
+                    "func (c *Client) Spare() { c.carts.Spare() }\n");
+    for (int i = 0; i < (parallel ? 52 : 12); i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    char db_path[512];
+    char project[256];
+    snprintf(db_path, sizeof(db_path), "%s/field.db", tmp);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_field_func_check(db_path, project, false), 0);
+
+    /* the functions' file alone is read again: the routes keep them */
+    write_temp_file(tmp, "cart/make.go",
+                    "package cart\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"context\"\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/go-kit/kit/endpoint\"\n"
+                    ")\n"
+                    "\n"
+                    "type Service struct{}\n"
+                    "\n"
+                    "func makeList(s *Service) endpoint.Endpoint {\n"
+                    "\t_ = s\n"
+                    "\treturn func(ctx context.Context, r interface{}) (interface{}, error) { return nil, nil }\n"
+                    "}\n"
+                    "\n"
+                    "func makeCreate(s *Service) endpoint.Endpoint {\n"
+                    "\treturn func(ctx context.Context, r interface{}) (interface{}, error) { return nil, nil }\n"
+                    "}\n"
+                    "\n"
+                    "func ping(w http.ResponseWriter, r *http.Request) {}\n");
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_field_func_check(db_path, project, false), 0);
+
+    /* a field gets another function: the file that uses it is unchanged */
+    write_temp_file(tmp, "cart/endpoints.go",
+                    "package cart\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/go-kit/kit/endpoint\"\n"
+                    ")\n"
+                    "\n"
+                    "type Endpoints struct {\n"
+                    "\tList   endpoint.Endpoint\n"
+                    "\tCreate endpoint.Endpoint\n"
+                    "\tTwo    endpoint.Endpoint\n"
+                    "\tOpaque endpoint.Endpoint\n"
+                    "\tGiven  endpoint.Endpoint\n"
+                    "\tMixed  endpoint.Endpoint\n"
+                    "\tPing   http.HandlerFunc\n"
+                    "\tSpare  func()\n"
+                    "}\n"
+                    "\n"
+                    "func MakeEndpoints(s *Service, given endpoint.Endpoint) *Endpoints {\n"
+                    "\treturn &Endpoints{\n"
+                    "\t\tList:   makeCreate(s),\n"
+                    "\t\tCreate: makeCreate(s),\n"
+                    "\t\tTwo:    makeList(s),\n"
+                    "\t\tOpaque: makeList(s),\n"
+                    "\t\tGiven:  given,\n"
+                    "\t\tMixed:  wrap(makeList(s)),\n"
+                    "\t\tPing:   ping,\n"
+                    "\t}\n"
+                    "}\n");
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_field_func_check(db_path, project, true), 0);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_field_func) {
+    return go_field_func_case(false);
+}
+
+TEST(pipeline_go_field_func_parallel) {
+    return go_field_func_case(true);
+}
+
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
 /* #1172: legacy partial incremental purge must scan the loaded graph buffer
  * ONCE for the whole batch of changed + deleted files, not once per file. */
@@ -57819,6 +58058,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883);
     RUN_TEST(pipeline_go_mux_route_chain);
     RUN_TEST(pipeline_go_mux_route_chain_parallel);
+    RUN_TEST(pipeline_go_field_func);
+    RUN_TEST(pipeline_go_field_func_parallel);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel);
 }

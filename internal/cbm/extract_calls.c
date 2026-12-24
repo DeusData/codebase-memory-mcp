@@ -3903,6 +3903,102 @@ static bool go_mux_is_step(CBMExtractCtx *ctx, TSNode call) {
     }
 }
 
+/* True when anything under `node` assigns `name` again or takes its address. */
+static bool go_name_reassigned(CBMExtractCtx *ctx, TSNode node, const char *name) {
+    const char *kind = ts_node_type(node);
+    TSNode target = {0};
+    if (strcmp(kind, "assignment_statement") == 0) {
+        target = ts_node_child_by_field_name(node, TS_FIELD("left"));
+    } else if (strcmp(kind, "unary_expression") == 0) {
+        TSNode op = ts_node_child_by_field_name(node, TS_FIELD("operator"));
+        if (!ts_node_is_null(op) && strcmp(ts_node_type(op), "&") == 0) {
+            target = node;
+        }
+    }
+    uint32_t targets = ts_node_is_null(target) ? 0 : ts_node_named_child_count(target);
+    for (uint32_t i = 0; i < targets; i++) {
+        const char *text = cbm_node_text(ctx->arena, ts_node_named_child(target, i), ctx->source);
+        if (text && strcmp(text, name) == 0) {
+            return true;
+        }
+    }
+    uint32_t count = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < count; i++) {
+        if (go_name_reassigned(ctx, ts_node_named_child(node, i), name)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The value a local variable is declared with (`h := newServer(...)`) when it is
+ * never assigned again, or a null node. */
+static TSNode go_local_value(CBMExtractCtx *ctx, TSNode use) {
+    const char *name = cbm_node_text(ctx->arena, use, ctx->source);
+    TSNode value = {0};
+    if (!name || !go_find_binding(ctx, use, name, &value) || ts_node_is_null(value)) {
+        return (TSNode){0};
+    }
+    TSNode block = ts_node_parent(value);
+    while (!ts_node_is_null(block) && strcmp(ts_node_type(block), "statement_list") != 0 &&
+           strcmp(ts_node_type(block), "block") != 0) {
+        block = ts_node_parent(block);
+    }
+    return ts_node_is_null(block) || go_name_reassigned(ctx, block, name) ? (TSNode){0} : value;
+}
+
+/* The one argument of a middleware call that can be the handler it wraps: the
+ * others are literals or nil; a null node when several can. */
+static TSNode go_wrapped_arg(TSNode call) {
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    uint32_t count = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+    TSNode only = {0};
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode arg = ts_node_named_child(args, i);
+        const char *kind = ts_node_type(arg);
+        if (strcmp(kind, "nil") == 0 || strcmp(kind, "true") == 0 || strcmp(kind, "false") == 0 ||
+            strcmp(kind, "comment") == 0 || strcmp(kind, "composite_literal") == 0 ||
+            strcmp(kind, "binary_expression") == 0 || /* 5 * time.Second */
+            strstr(kind, "_literal")) {
+            if (strcmp(kind, "func_literal") != 0) {
+                continue;
+            }
+        }
+        if (!ts_node_is_null(only)) {
+            return (TSNode){0};
+        }
+        only = arg;
+    }
+    return only;
+}
+
+/* The expression that hands on a struct field as the route's handler: the field
+ * itself (`e.Ping`) or the call that takes it first (`newServer(e.List, dec)`),
+ * read through middleware and local variables; a null node when there is none. */
+static TSNode go_mux_handler_value(CBMExtractCtx *ctx, TSNode expr) {
+    enum { GO_HANDLER_DEPTH = 16 };
+    for (int depth = 0; depth < GO_HANDLER_DEPTH && !ts_node_is_null(expr); depth++) {
+        const char *kind = ts_node_type(expr);
+        if (strcmp(kind, "selector_expression") == 0) {
+            return expr;
+        }
+        if (strcmp(kind, "identifier") == 0) {
+            expr = go_local_value(ctx, expr);
+            continue;
+        }
+        if (strcmp(kind, "call_expression") != 0) {
+            break;
+        }
+        TSNode args = ts_node_child_by_field_name(expr, TS_FIELD("arguments"));
+        TSNode first = ts_node_is_null(args) ? args : ts_node_named_child(args, 0);
+        if (!ts_node_is_null(first) && strcmp(ts_node_type(first), "selector_expression") == 0) {
+            return first;
+        }
+        expr = go_wrapped_arg(expr);
+    }
+    return (TSNode){0};
+}
+
 /* Fill in the route a gorilla/mux chain registers with this call. */
 static void go_mux_route(CBMExtractCtx *ctx, TSNode node, TSNode args, CBMCall *call) {
     TSNode recv = {0};
@@ -3943,6 +4039,10 @@ static void go_mux_route(CBMExtractCtx *ctx, TSNode node, TSNode args, CBMCall *
     call->first_string_arg =
         scope.prefix ? route_path_with_prefix(ctx->arena, scope.prefix, scope.path) : scope.path;
     call->second_arg_name = go_mux_handler_ref(ctx, handler);
+    TSNode value = go_mux_handler_value(ctx, handler);
+    if (!ts_node_is_null(value)) {
+        call->go_handler_field_byte = ts_node_start_byte(value);
+    }
     call->http_method = scope.methods;
     call->mux_route = true;
 }
