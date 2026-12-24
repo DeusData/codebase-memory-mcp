@@ -2428,18 +2428,6 @@ static bool pxc_rust_type_param(const char *params, const char *name, size_t len
     return false;
 }
 
-static bool pxc_rust_has_type_param(const char *params) {
-    for (const char *p = params; p && *p;) {
-        const char *bar = strchr(p, '|');
-        size_t n = bar ? (size_t)(bar - p) : strlen(p);
-        if (n > 0 && !(n == 1 && p[0] == '?')) {
-            return true;
-        }
-        p = bar ? bar + 1 : p + n;
-    }
-    return false;
-}
-
 /* The path the file's imports give the name `head` (len bytes): NULL when
  * none binds it, "_" when two bind it differently. */
 static const char *pxc_rust_import_head(const CBMImportArray *imports, const char *head,
@@ -2503,14 +2491,14 @@ static const char *pxc_rust_signature_text(CBMArena *arena, const char *text, co
     return out ? cbm_arena_sprintf(arena, "%s%s", out, text + copied) : text;
 }
 
-/* Rust: a generic free function's signature is read where the shared
- * registry is built, away from its file, so the names in it are resolved
- * here through the declaring file's own imports. The resolved texts are the
- * ones the surface stores ("ret", "spt"), so an incremental run reads what a
- * full one reads, and an import edit changes the file's surface. */
+/* Rust: a function's signature is read where the shared registry is built,
+ * away from its file, so the names in it are resolved here through the
+ * declaring file's own imports. The resolved texts are the ones the surface
+ * stores ("ret", "spt"), so an incremental run reads what a full one reads,
+ * and an import edit changes the file's surface. */
 static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d,
                                        const CBMImportArray *imports) {
-    if (!imports || imports->count == 0 || !pxc_rust_has_type_param(d->type_params)) {
+    if (!imports || imports->count == 0) {
         return;
     }
     d->return_types = pxc_rust_signature_text(arena, d->return_types, d->type_params, imports);

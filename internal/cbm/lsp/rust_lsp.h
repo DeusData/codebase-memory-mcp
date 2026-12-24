@@ -109,6 +109,12 @@ typedef struct {
      * `vec.iter().map(|x| x.method())` resolves `x.method()` correctly. */
     const CBMType *pending_closure_param_type;
 
+    /* Match scrutinee inference: set to the scrutinee's type while walking a
+     * `match_expression`, consumed by `match_arm` to bind the arm pattern
+     * (Some(e) => e), and restored after the expression so nested matches keep
+     * their enclosing scrutinee type. NULL outside a match expression. */
+    const CBMType *pending_match_scrutinee_type;
+
     /* User-defined `macro_rules!` definitions collected during the
      * pre-walk phase. Each rule stores its pattern + transcriber text;
      * `macro_invocation` resolution attempts to match the invocation
