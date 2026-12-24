@@ -1182,6 +1182,15 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                                                         CBMLanguage language, const CBMImport *imp,
                                                         CBMHashTable *namespace_map,
                                                         const cbm_scala_index_t *scala_index);
+/* Create the IMPORTS edge source -> target of one import row, for both routes:
+ * its local name, and for `export ... from` how it re-exports and the name it
+ * takes from the module. A name is written whole, whatever its length. A JS/TS
+ * named import also records its request in `barrels` (pass_lsp_cross.h;
+ * nullable). */
+struct CBMTsBarrels;
+void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
+                                     const CBMImport *imp, const cbm_gbuf_node_t *source,
+                                     const cbm_gbuf_node_t *target, struct CBMTsBarrels *barrels);
 const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_ctx_t *ctx,
                                                              const char *source_rel,
                                                              const char *path);

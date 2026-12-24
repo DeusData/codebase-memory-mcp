@@ -4350,6 +4350,50 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                                      true, language, scala_index);
 }
 
+/* The properties of an IMPORTS edge into buf, which holds import_props_size
+ * bytes, so that no name is cut: a cut name is another name, and a cut text is
+ * no JSON. Escaping makes six characters of a control byte, at most two of any
+ * other. */
+enum { IMPORT_PROPS_KEYS = CBM_SZ_64, JSON_ESCAPE_GROWTH = 6 };
+
+static size_t import_props_size(const char *local, const char *member) {
+    return IMPORT_PROPS_KEYS + (JSON_ESCAPE_GROWTH * (strlen(local) + strlen(member)));
+}
+
+static void import_props_write(char *buf, size_t size, const CBMImport *imp, const char *local,
+                               const char *member) {
+    int cap = (int)size;
+    int n = snprintf(buf, size, "{\"local_name\":\"");
+    n += cbm_json_escape(buf + n, cap - n, local);
+    if (member[0]) {
+        n += snprintf(buf + n, size - (size_t)n, "\",\"reexport\":\"named\",\"imported\":\"");
+        n += cbm_json_escape(buf + n, cap - n, member);
+    } else if (imp->reexport == CBM_REEXPORT_STAR || imp->reexport == CBM_REEXPORT_NAMESPACE) {
+        n += snprintf(buf + n, size - (size_t)n, "\",\"reexport\":\"%s",
+                      imp->reexport == CBM_REEXPORT_STAR ? "star" : "namespace");
+    }
+    snprintf(buf + n, size - (size_t)n, "\"}");
+}
+
+void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
+                                     const CBMImport *imp, const cbm_gbuf_node_t *source,
+                                     const cbm_gbuf_node_t *target, struct CBMTsBarrels *barrels) {
+    const char *local = imp->local_name ? imp->local_name : "";
+    const char *member = imp->reexport == CBM_REEXPORT_NAMED && imp->member ? imp->member : "";
+    size_t size = import_props_size(local, member);
+    char small[CBM_SZ_1K];
+    char *props = size <= sizeof(small) ? small : (char *)cbm_alloc(CBM_MEM_CLASS_OTHER, size);
+    if (props) {
+        import_props_write(props, size, imp, local, member);
+    }
+    /* Out of memory: the dependency alone, without its names. */
+    cbm_gbuf_insert_edge(ctx->gbuf, source->id, target->id, "IMPORTS", props ? props : "{}");
+    if (props != small) {
+        cbm_free(CBM_MEM_CLASS_OTHER, props);
+    }
+    cbm_pxc_ts_barrels_request(barrels, rel, imp, target);
+}
+
 /* PHP (#3124): the project type base `b` of `def` names, read from its fully
  * qualified name (`\A\B\C`, CBMDefTypeFacts.base_fqns: the `use` aliases and
  * the namespace already applied), not its short name. The file is the one

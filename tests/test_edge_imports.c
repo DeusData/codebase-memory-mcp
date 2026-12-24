@@ -2117,6 +2117,74 @@ static bool ei_barrel_call_read(cbm_store_t *store, const char *project, const e
     return ok;
 }
 
+/* The IMPORTS edge of `export { from as to } from './impl'` holds both names.
+ * With two names of `len` characters: whether its properties are the whole
+ * text, and how many calls through the barrel reach the definition. */
+enum { EI_LONG_CAP = 2048 };
+static bool ei_long_reexport_read(size_t len, int *whole, int *right) {
+    char from[EI_LONG_CAP];
+    char to[EI_LONG_CAP];
+    char impl[EI_LONG_CAP];
+    char barrel[EI_LONG_CAP];
+    char app[EI_LONG_CAP];
+    char want[EI_LONG_CAP];
+    memset(from, 'f', len);
+    memset(to, 't', len);
+    from[len] = '\0';
+    to[len] = '\0';
+    snprintf(impl, sizeof(impl), "export function %s(): number { return 1; }\n", from);
+    snprintf(barrel, sizeof(barrel), "export { %s as %s } from './impl';\n", from, to);
+    snprintf(app, sizeof(app),
+             "import { %s } from './lib';\n"
+             "export function run(): number { return %s(); }\n",
+             to, to);
+    snprintf(want, sizeof(want),
+             "{\"local_name\":\"%s\",\"reexport\":\"named\",\"imported\":\"%s\"}", to, from);
+    const EILangFile f[] = {
+        {"src/lib/impl.ts", impl},
+        {"src/lib/index.ts", barrel},
+        {"src/app.ts", app},
+    };
+
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    if (!store) {
+        return false;
+    }
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    int64_t barrel_id = ei_node_id_for_file_label(store, lp.project, "src/lib/index.ts", "File");
+    bool ok = barrel_id > 0 && cbm_store_find_edges_by_source_type(
+                                   store, barrel_id, "IMPORTS", &edges, &edge_count) ==
+                                   CBM_STORE_OK;
+    *whole = 0;
+    for (int i = 0; ok && i < edge_count; i++) {
+        *whole += edges[i].properties_json && strcmp(edges[i].properties_json, want) == 0 ? 1 : 0;
+    }
+    cbm_store_free_edges(edges, edge_count);
+    ei_barrel_call_t call = {"run", from, "none"};
+    int decoy = 0;
+    char strategy[64];
+    ok = ok && ei_barrel_call_read(store, lp.project, &call, right, &decoy, strategy,
+                                   sizeof(strategy));
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
+/* Two long names (generated API clients have them) must still give whole
+ * properties, never a cut text that is no JSON, and at a length names do reach
+ * the call finds the definition. */
+TEST(ei_typescript_long_reexport_names_keep_whole_properties) {
+    int whole = 0;
+    int right = 0;
+    ASSERT_TRUE(ei_long_reexport_read(150, &whole, &right));
+    ASSERT_EQ(whole, 1);
+    ASSERT_EQ(right, 1);
+    ASSERT_TRUE(ei_long_reexport_read(900, &whole, &right));
+    ASSERT_EQ(whole, 1);
+    PASS();
+}
+
 /* A barrel import keeps its target across an incremental update. The closure
  * repair resolves a re-parsed importer against proxies of the unchanged
  * files' nodes, which carry no edges, so its barrel walk found no re-export of
@@ -3994,6 +4062,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_scala_import_ignores_java_nested_type_of_same_name);
     RUN_TEST(ei_scala_incremental_reindex_keeps_imports_into_unchanged_packages);
     RUN_TEST(ei_ts_barrel_incremental_reindex_keeps_targets);
+    RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
 
     /* ── RED REPRODUCTIONS — Rust (expected to FAIL until pipeline fixed) ── */
     RUN_TEST(ei_rust_mod_plus_use);

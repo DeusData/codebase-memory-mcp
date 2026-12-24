@@ -1001,27 +1001,7 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
             const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
                 ctx, rel, file_qn, language, imp, namespace_map, scala_index);
             if (target && target->id != source_node->id) {
-                char esc_ln[CBM_SZ_128];
-                cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
-                char imp_props[CBM_SZ_256];
-                if (imp->reexport == CBM_REEXPORT_NAMED && imp->member) {
-                    char esc_member[CBM_SZ_128];
-                    cbm_json_escape(esc_member, sizeof(esc_member), imp->member);
-                    snprintf(imp_props, sizeof(imp_props),
-                             "{\"local_name\":\"%s\",\"reexport\":\"named\","
-                             "\"imported\":\"%s\"}",
-                             esc_ln, esc_member);
-                } else if (imp->reexport == CBM_REEXPORT_STAR) {
-                    snprintf(imp_props, sizeof(imp_props),
-                             "{\"local_name\":\"%s\",\"reexport\":\"star\"}", esc_ln);
-                } else if (imp->reexport == CBM_REEXPORT_NAMESPACE) {
-                    snprintf(imp_props, sizeof(imp_props),
-                             "{\"local_name\":\"%s\",\"reexport\":\"namespace\"}", esc_ln);
-                } else {
-                    snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"}", esc_ln);
-                }
-                cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS", imp_props);
-                cbm_pxc_ts_barrels_request(barrels, rel, imp, target);
+                cbm_pipeline_insert_import_edge(ctx, rel, imp, source_node, target, barrels);
                 count++;
             }
         }
