@@ -2366,6 +2366,22 @@ TEST(cross_repo_go_two_copies_of_an_importer_stay_apart_issue969) {
     PASS();
 }
 
+/* A store of the old schema opens for reading only, so this writes past it. */
+static bool go_link_add_gomod_to_old_store(const go_link_case_t *c, const char *project) {
+    char path[512];
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "INSERT INTO nodes(project, label, name, qualified_name, file_path) "
+             "VALUES('%s', 'File', 'go.mod', '%s.go.mod', 'go.mod')",
+             project, project);
+    sqlite3 *db = NULL;
+    bool ok = cross_repo_project_path(&c->cache, project, path, sizeof(path)) &&
+              sqlite3_open(path, &db) == SQLITE_OK &&
+              sqlite3_exec(db, sql, NULL, NULL, NULL) == SQLITE_OK;
+    sqlite3_close(db);
+    return ok;
+}
+
 /* A project with a go.mod whose index names no module may be the second one to
  * declare a module, so the result names it: a store without surface rows, and
  * one with a pre-#768 schema. A run from a project without Go names none. */
@@ -2385,10 +2401,7 @@ TEST(cross_repo_go_names_projects_with_unreadable_modules_issue969) {
     int all_read = c.result.unchecked_count;
     const char *old_store = "pre768-go";
     bool ok = c.ready && cross_repo_create_pre768_project(&c.cache, old_store) &&
-              cross_repo_exec(&c.cache, old_store,
-                              "INSERT INTO nodes(project, label, name, qualified_name, file_path) "
-                              "VALUES('pre768-go', 'File', 'go.mod', 'pre768-go.go.mod', "
-                              "'go.mod')") &&
+              go_link_add_gomod_to_old_store(&c, old_store) &&
               cross_repo_exec(&c.cache, c.project[2], "DELETE FROM lsp_surface") &&
               cross_repo_exec(&c.cache, c.project[3], "DELETE FROM lsp_surface");
     const char *lib = c.project[1];
