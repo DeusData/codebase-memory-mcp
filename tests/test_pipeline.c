@@ -47386,6 +47386,71 @@ TEST(incremental_routes_grpc_client_package_changed_issue953) {
     PASS();
 }
 
+/* A Go server: the struct that names the service, its method and the generated
+ * base are in three files. The HANDLES edge starts in the second, and an edit of
+ * any of the three gives the edges of a full build. */
+#define RTI_GO_SERVER(base) \
+    "package web\n\nimport \"example.com/m/gen/cartpb\"\n\ntype Server struct {\n" base "}\n"
+#define RTI_GO_RPC(result)                                                            \
+    "package web\n\nimport (\n\t\"context\"\n\n\t\"example.com/m/gen/cartpb\"\n)\n\n" \
+    "func (s *Server) GetCart(ctx context.Context, r *cartpb.Req) "                   \
+    "(*cartpb.Resp, error) {\n\treturn " result ", nil\n}\n"
+#define RTI_GO_BASE(package, method)                                                      \
+    "package cartpb\n\nimport \"context\"\n\n"                                            \
+    "const CartService_GetCart_FullMethodName = \"/" package ".CartService/GetCart\"\n\n" \
+    "type UnimplementedCartServiceServer struct{}\n\n" method
+#define RTI_GO_BASE_GET                                                                    \
+    "func (UnimplementedCartServiceServer) GetCart(context.Context, *Req) (*Resp, error) " \
+    "{\n\treturn nil, nil\n}\n"
+
+TEST(incremental_routes_go_grpc_server_issue953) {
+    static const char EMBED[] = RTI_GO_SERVER("\tcartpb.UnimplementedCartServiceServer\n");
+    const rti_edit_t method = {"web/cart.go", RTI_GO_RPC("&cartpb.Resp{}")};
+    const rti_edit_t dropped = {"web/server.go", RTI_GO_SERVER("\tconn *cartpb.Conn\n")};
+    const rti_edit_t moved = {RTI_GO_CLIENT_REL, RTI_GO_BASE("cart.v2", RTI_GO_BASE_GET)};
+    const rti_edit_t unlisted = {RTI_GO_CLIENT_REL, RTI_GO_BASE("cart.v1", "")};
+    const rti_edit_t gone = {RTI_GO_CLIENT_REL, NULL};
+    const rti_edit_t no_struct = {"web/server.go", NULL};
+    const rti_edit_t with_base[] = {{"go.mod", "module example.com/m\n\ngo 1.22\n"},
+                                    {"web/server.go", EMBED},
+                                    {"web/cart.go", RTI_GO_RPC("nil")},
+                                    {RTI_GO_CLIENT_REL, RTI_GO_BASE("cart.v1", RTI_GO_BASE_GET)}};
+    const struct {
+        const char *name;
+        const rti_edit_t *edit;
+        int files; /* 3: without the generated base, the package is not known */
+        int route;
+        const char *after;
+        bool present;
+    } cases[] = {
+        {"server, method edit", &method, 4, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, RTI_GRPC_V1,
+         true},
+        {"foreign server, method edit", &method, 3, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+         RTI_GRPC_SHORT, true},
+        {"server, base no longer embedded", &dropped, 4, RTI_ANY_ROUTE, RTI_GRPC_V1, false},
+        {"foreign server, base no longer embedded", &dropped, 3, RTI_ANY_ROUTE, RTI_GRPC_SHORT,
+         false},
+        {"server, another package", &moved, 4, RTI_ANY_ROUTE, RTI_GRPC_V1, false},
+        {"server, rpc removed", &unlisted, 4, RTI_ANY_ROUTE, RTI_GRPC_V1, false},
+        {"server, generated file removed", &gone, 4, RTI_ANY_ROUTE, RTI_GRPC_SHORT, true},
+        {"server, struct removed", &no_struct, 4, RTI_ANY_ROUTE, RTI_GRPC_V1, false},
+        {"foreign server, struct removed", &no_struct, 3, RTI_ANY_ROUTE, RTI_GRPC_SHORT, false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const rti_case_t c = {.name = cases[i].name,
+                              .extra = with_base,
+                              .n_extra = cases[i].files,
+                              .edits = cases[i].edit,
+                              .n_edits = 1,
+                              .want_route = cases[i].route,
+                              .base_qn = cases[i].files == 4 ? RTI_GRPC_V1 : RTI_GRPC_SHORT,
+                              .after_qn = cases[i].after,
+                              .after_present = cases[i].present};
+        ASSERT_EQ(rti_run_case(&c, NULL), 0);
+    }
+    PASS();
+}
+
 /* The edit adds a handler / an rpc: its new Route appears, the old one stays.
  * Both take a full rebuild today (the planner declines an added definition
  * name), so they guard that route only. */
@@ -56189,6 +56254,7 @@ SUITE(pipeline_c) {
     RUN_TEST(grpc_routes_of_two_packages_stay_apart_issue953);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
+    RUN_TEST(incremental_routes_go_grpc_server_issue953);
     RUN_TEST(incremental_routes_sveltekit_handler_added);
     RUN_TEST(incremental_routes_grpc_rpc_added);
     RUN_TEST(incremental_routes_sveltekit_route_deleted);

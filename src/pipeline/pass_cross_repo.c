@@ -367,10 +367,12 @@ static bool lookup_node_info(struct sqlite3 *db, int64_t node_id, char *name_out
 /* ── Phase A: HTTP Route matching ────────────────────────────────── */
 
 /* Find a Route node in target_store by QN and return the handler function's
- * node id, name, and file_path via HANDLES edges. Returns 0 if not found. */
+ * node id, name, and file_path via HANDLES edges. Returns 0 if not found. The
+ * code that serves a gRPC rpc goes before its .proto declaration; `declared`,
+ * when given, is set when there is only the declaration. */
 static int64_t find_route_handler(cbm_store_t *target_store, const char *route_qn,
                                   char *handler_name, size_t name_sz, char *handler_file,
-                                  size_t file_sz, bool *failed) {
+                                  size_t file_sz, bool *declared, bool *failed) {
     *failed = false;
     handler_name[0] = '\0';
     handler_file[0] = '\0';
@@ -409,9 +411,11 @@ static int64_t find_route_handler(cbm_store_t *target_store, const char *route_q
 
     /* Follow HANDLES edge to find the handler function */
     if (sqlite3_prepare_v2(db,
-                           "SELECT n.id, n.name, n.file_path FROM edges e "
+                           "SELECT n.id, n.name, n.file_path,"
+                           " instr(e.properties, '\"via\":\"proto_') > 0 AS declared FROM edges e "
                            "JOIN nodes n ON n.id = e.source_id "
-                           "WHERE e.target_id = ?1 AND e.type = 'HANDLES' LIMIT 1",
+                           "WHERE e.target_id = ?1 AND e.type = 'HANDLES' "
+                           "ORDER BY declared, e.id LIMIT 1",
                            CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
         *failed = true;
         return 0;
@@ -432,6 +436,9 @@ static int64_t find_route_handler(cbm_store_t *target_store, const char *route_q
         }
         if (f) {
             snprintf(handler_file, file_sz, "%s", f);
+        }
+        if (declared) {
+            *declared = sqlite3_column_int(s, PAIR_LEN + SKIP_ONE) != 0;
         }
     } else if (step_rc != SQLITE_DONE) {
         *failed = true;
@@ -545,7 +552,7 @@ static int64_t find_route_handler_fuzzy(cbm_store_t *target_store, const char *c
          * actually has a HANDLES edge — the handler is attached to the
          * canonical node. Keep scanning otherwise. */
         int64_t hid = find_route_handler(target_store, qn, handler_name, name_sz, handler_file,
-                                         file_sz, failed);
+                                         file_sz, NULL, failed);
         if (*failed) {
             step_rc = SQLITE_DONE;
             break;
@@ -572,15 +579,18 @@ static bool emit_cross_route_bidirectional(
     cbm_store_t *src_store, const char *src_project, struct sqlite3 *src_db, int64_t caller_id,
     int64_t local_route_id, cbm_store_t *tgt_store, const char *tgt_project, int64_t handler_id,
     const char *route_qn, const char *handler_name, const char *handler_file, const char *url_path,
-    const char *method, const char *edge_type, cr_run_context_t *ctx) {
-    /* Forward: caller → local Route in source DB */
-    char *fwd =
-        build_cross_props(tgt_project, handler_name, handler_file, url_path, "url_path", method);
-    bool fwd_inserted = fwd && insert_cross_edge(src_store, src_project, caller_id, local_route_id,
-                                                 edge_type, fwd, ctx);
-    cbm_free(CBM_MEM_CLASS_OTHER, fwd);
-    if (!fwd_inserted) {
-        return false;
+    const char *method, const char *edge_type, bool keep_forward, cr_run_context_t *ctx) {
+    /* Forward: caller → local Route in source DB. One edge holds one target, so
+     * the last one stays unless `keep_forward`. */
+    if (!keep_forward) {
+        char *fwd = build_cross_props(tgt_project, handler_name, handler_file, url_path, "url_path",
+                                      method);
+        bool fwd_inserted = fwd && insert_cross_edge(src_store, src_project, caller_id,
+                                                     local_route_id, edge_type, fwd, ctx);
+        cbm_free(CBM_MEM_CLASS_OTHER, fwd);
+        if (!fwd_inserted) {
+            return false;
+        }
     }
 
     if (cr_cancel_requested(ctx)) {
@@ -642,11 +652,11 @@ static int64_t resolve_route_handler(cbm_store_t *store, const char *method, con
                                      cr_route_hit_t *hit, bool *failed, cr_run_context_t *ctx) {
     snprintf(hit->qn, sizeof(hit->qn), "__route__%s__%s", method[0] ? method : "ANY", curl);
     int64_t handler_id = find_route_handler(store, hit->qn, hit->name, sizeof(hit->name), hit->file,
-                                            sizeof(hit->file), failed);
+                                            sizeof(hit->file), NULL, failed);
     if (!*failed && handler_id == 0) {
         snprintf(hit->qn, sizeof(hit->qn), "__route__ANY__%s", curl);
         handler_id = find_route_handler(store, hit->qn, hit->name, sizeof(hit->name), hit->file,
-                                        sizeof(hit->file), failed);
+                                        sizeof(hit->file), NULL, failed);
     }
     if (!*failed && handler_id == 0) {
         handler_id = find_route_handler_fuzzy(store, curl, method[0] ? method : NULL, hit->qn,
@@ -782,7 +792,8 @@ static cr_match_result_t match_http_routes(cbm_store_t *src_store, const char *s
 
         if (!emit_cross_route_bidirectional(src_store, src_project, src_db, caller_id, route_id,
                                             tgt_store, tgt_project, handler_id, hit.qn, hit.name,
-                                            hit.file, url_path, method, "CROSS_HTTP_CALLS", ctx)) {
+                                            hit.file, url_path, method, "CROSS_HTTP_CALLS", false,
+                                            ctx)) {
             failed = !cr_cancel_requested(ctx);
             break;
         }
@@ -847,7 +858,7 @@ static cr_match_result_t match_async_routes(cbm_store_t *src_store, const char *
         bool query_failed = false;
         int64_t handler_id =
             find_route_handler(tgt_store, route_qn, handler_name, sizeof(handler_name),
-                               handler_file, sizeof(handler_file), &query_failed);
+                               handler_file, sizeof(handler_file), NULL, &query_failed);
         if (query_failed) {
             failed = true;
             break;
@@ -1072,28 +1083,37 @@ static bool lookup_node_qn(struct sqlite3 *db, int64_t node_id, char *out, size_
     return found;
 }
 
-/* The gRPC services a set of projects declares, by short Route key
+/* The gRPC services of a set of projects, by short Route key
  * (__grpc__<Service>/<Method>): the one full key behind it, or "" when several
- * services share the name. */
+ * services share the name; and in how many Routes code serves one. */
 typedef struct {
     CBMArena arena;
     CBMHashTable *full_by_short;
+    CBMHashTable *servers;
 } cr_grpc_names_t;
 
 static void cr_grpc_names_free(cr_grpc_names_t *names) {
     if (names->full_by_short) {
         cbm_ht_free(names->full_by_short);
+        cbm_ht_free(names->servers);
         cbm_arena_destroy(&names->arena);
     }
     names->full_by_short = NULL;
+    names->servers = NULL;
 }
 
-/* Add the services `store` declares; false on a query or memory failure. */
-static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store) {
+/* Add the services of `store`: those its .proto files declare, and with
+ * `by_code` those whose package only its Go server tells. False on a query or
+ * memory failure. */
+static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store, bool by_code) {
     if (!names->full_by_short) {
         cbm_arena_init(&names->arena);
         names->full_by_short = cbm_ht_create(CBM_SZ_64);
-        if (!names->full_by_short) {
+        names->servers = cbm_ht_create(CBM_SZ_64);
+        if (!names->full_by_short || !names->servers) {
+            cbm_ht_free(names->full_by_short);
+            cbm_ht_free(names->servers);
+            names->full_by_short = NULL;
             cbm_arena_destroy(&names->arena);
             return false;
         }
@@ -1103,9 +1123,12 @@ static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store) {
     /* A service without a package has no short key of its own: it is one. */
     if (!db || sqlite3_prepare_v2(db,
                                   "SELECT DISTINCT r.qualified_name, COALESCE(json_extract("
-                                  "e.properties, '$.short'), r.qualified_name) FROM edges e "
+                                  "e.properties, '$.short'), r.qualified_name), "
+                                  "json_extract(e.properties, '$.via') = '" CBM_GRPC_VIA_SERVER
+                                  "' FROM edges e "
                                   "JOIN nodes r ON r.id = e.target_id WHERE e.type = 'HANDLES' "
-                                  "AND instr(e.properties, '\"via\":\"proto_rpc\"') > 0",
+                                  "AND (instr(e.properties, '\"via\":\"proto_rpc\"') > 0 OR "
+                                  "instr(e.properties, '\"via\":\"" CBM_GRPC_VIA_SERVER "\"') > 0)",
                                   CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
         return false;
     }
@@ -1116,6 +1139,18 @@ static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store) {
         const char *key = (const char *)sqlite3_column_text(s, SKIP_ONE);
         if (!full || !key) {
             continue;
+        }
+        if (sqlite3_column_int(s, PAIR_LEN) != 0) {
+            const char *own_key = cbm_ht_get_key(names->servers, key);
+            uintptr_t count = (uintptr_t)cbm_ht_get(names->servers, key);
+            own_key = own_key ? own_key : cbm_arena_strdup(&names->arena, key);
+            ok = own_key != NULL;
+            if (ok) {
+                cbm_ht_set(names->servers, own_key, (void *)(count + SKIP_ONE));
+            }
+            if (!by_code || strcmp(full, key) == 0) {
+                continue; /* a short key: the server's package is not known */
+            }
         }
         const char *known = cbm_ht_get(names->full_by_short, key);
         if (known) {
@@ -1149,36 +1184,93 @@ static bool cr_grpc_scope_load(cr_grpc_scope_t *scope, cbm_store_t *src_store, c
     if (cbm_store_count_edges_by_type(src_store, project, "GRPC_CALLS") <= 0) {
         return true; /* no call to resolve */
     }
-    bool ok = cr_grpc_names_add(&scope->own, src_store);
+    bool ok = cr_grpc_names_add(&scope->own, src_store, false);
     for (int i = 0; ok && i < target_count && !cr_cancel_requested(ctx); i++) {
         if (strcmp(targets[i], project) == 0) {
             continue;
         }
         cbm_store_t *store = cr_open_existing_project(targets[i]);
-        ok = store && cr_grpc_names_add(&scope->targets, store);
+        ok = store && cr_grpc_names_add(&scope->targets, store, true);
         cbm_store_close(store);
     }
     return ok;
 }
 
-/* Replace a gRPC Route key without a package by the full key of the one
- * service it can mean; false when there is none or more than one. */
-static bool cr_grpc_full_key(const cr_grpc_scope_t *scope, char *route_qn, size_t size) {
+/* The handler in `store` of the gRPC call whose Route is `route_qn`, and the
+ * Route it is found at. A key without a package means the one service of the run
+ * that has the name. A server that does not know its package (its generated code
+ * is in another module) has the name's short key: it answers when no other
+ * server and no second service has the name. */
+static int64_t cr_grpc_handler(const cr_grpc_scope_t *scope, cbm_store_t *store, char *route_qn,
+                               size_t size, char *name, size_t name_sz, char *file, size_t file_sz,
+                               bool *declared, bool *failed) {
+    const cr_grpc_names_t *sets[] = {&scope->own, &scope->targets};
     const char *slash = strchr(route_qn, '/');
-    const char *dot = strchr(route_qn, '.');
-    if (dot && slash && dot < slash) {
-        return true; /* the package is in the key */
+    const char *dot = NULL;
+    for (const char *p = route_qn; slash && p < slash; p++) {
+        dot = *p == '.' ? p : dot;
     }
-    const char *full =
-        scope->own.full_by_short ? cbm_ht_get(scope->own.full_by_short, route_qn) : NULL;
-    if (!full && scope->targets.full_by_short) {
-        full = cbm_ht_get(scope->targets.full_by_short, route_qn);
+    char full[CR_QN_BUF] = "";
+    char key[CR_QN_BUF];
+    snprintf(key, sizeof(key), "%s", route_qn);
+    if (dot) {
+        snprintf(full, sizeof(full), "%s", route_qn);
+        snprintf(key, sizeof(key), CBM_GRPC_ROUTE_PREFIX "%s", dot + SKIP_ONE);
     }
-    if (!full || !full[0]) {
+    bool sole = true;
+    uintptr_t servers = 0;
+    for (int i = 0; i < PAIR_LEN && sets[i]->full_by_short; i++) {
+        const char *one = cbm_ht_get(sets[i]->full_by_short, key);
+        servers += (uintptr_t)cbm_ht_get(sets[i]->servers, key);
+        if (one && !full[0] && sole) {
+            snprintf(full, sizeof(full), "%s", one);
+            sole = one[0] != '\0';
+        } else if (one && strcmp(one, full) != 0) {
+            sole = false;
+        }
+    }
+    *failed = false;
+    *declared = false;
+    int64_t handler = 0;
+    if (full[0]) {
+        handler = find_route_handler(store, full, name, name_sz, file, file_sz, declared, failed);
+        snprintf(route_qn, size, "%s", full);
+    }
+    if (*failed || (handler && !*declared) || !sole || servers != SKIP_ONE) {
+        return handler;
+    }
+    char code_name[CBM_SZ_256];
+    char code_file[CBM_SZ_512];
+    bool code_declared = false;
+    int64_t code = find_route_handler(store, key, code_name, sizeof(code_name), code_file,
+                                      sizeof(code_file), &code_declared, failed);
+    if (*failed || !code || code_declared) {
+        return *failed ? 0 : handler;
+    }
+    snprintf(name, name_sz, "%s", code_name);
+    snprintf(file, file_sz, "%s", code_file);
+    snprintf(route_qn, size, "%s", key);
+    *declared = false;
+    return code;
+}
+
+/* Whether the call already has a CROSS_* edge of this run on its Route. */
+static bool cr_call_linked(struct sqlite3 *db, int64_t caller_id, int64_t route_id,
+                           const char *edge_type, bool *failed) {
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(
+            db, "SELECT 1 FROM edges WHERE source_id = ?1 AND target_id = ?2 AND type = ?3",
+            CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+        *failed = true;
         return false;
     }
-    snprintf(route_qn, size, "%s", full);
-    return true;
+    sqlite3_bind_int64(s, SKIP_ONE, caller_id);
+    sqlite3_bind_int64(s, PAIR_LEN, route_id);
+    sqlite3_bind_text(s, PAIR_LEN + SKIP_ONE, edge_type, CBM_NOT_FOUND, SQLITE_STATIC);
+    int rc = sqlite3_step(s);
+    *failed = rc != SQLITE_ROW && rc != SQLITE_DONE;
+    sqlite3_finalize(s);
+    return rc == SQLITE_ROW;
 }
 
 /* Match edges of a given type against Route nodes with a given QN prefix.
@@ -1237,21 +1329,30 @@ static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *
             }
             continue;
         }
-        if (grpc && !cr_grpc_full_key(grpc, route_qn, sizeof(route_qn))) {
-            continue;
-        }
 
         char handler_name[CBM_SZ_256] = {0};
         char handler_file[CBM_SZ_512] = {0};
+        bool declared = false;
         int64_t handler_id =
-            find_route_handler(tgt_store, route_qn, handler_name, sizeof(handler_name),
-                               handler_file, sizeof(handler_file), &query_failed);
+            grpc ? cr_grpc_handler(grpc, tgt_store, route_qn, sizeof(route_qn), handler_name,
+                                   sizeof(handler_name), handler_file, sizeof(handler_file),
+                                   &declared, &query_failed)
+                 : find_route_handler(tgt_store, route_qn, handler_name, sizeof(handler_name),
+                                      handler_file, sizeof(handler_file), NULL, &query_failed);
         if (query_failed) {
             failed = true;
             break;
         }
         if (handler_id == 0) {
             continue;
+        }
+
+        /* A .proto of a third project must not hide the code that serves it. */
+        bool keep =
+            declared && cr_call_linked(src_db, caller_id, route_id, cross_edge_type, &query_failed);
+        if (query_failed) {
+            failed = true;
+            break;
         }
 
         if (cr_cancel_requested(ctx)) {
@@ -1261,7 +1362,7 @@ static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *
         if (!emit_cross_route_bidirectional(src_store, src_project, src_db, caller_id, route_id,
                                             tgt_store, tgt_project, handler_id, route_qn,
                                             handler_name, handler_file, svc_val, svc_key,
-                                            cross_edge_type, ctx)) {
+                                            cross_edge_type, keep, ctx)) {
             failed = !cr_cancel_requested(ctx);
             break;
         }

@@ -363,7 +363,8 @@ int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project) {
         "WITH rpc AS MATERIALIZED (SELECT source_id, target_id,"
         " json_extract(properties, '$.short') AS short FROM edges"
         " WHERE project = ?1 AND type = 'HANDLES'"
-        " AND instr(properties, '\"via\":\"proto_rpc\",\"short\":') > 0),"
+        " AND (instr(properties, '\"via\":\"proto_rpc\",\"short\":') > 0"
+        " OR instr(properties, '\"via\":\"" CBM_GRPC_VIA_SERVER "\",\"short\":') > 0)),"
         " one AS MATERIALIZED (SELECT short FROM rpc GROUP BY short"
         " HAVING COUNT(DISTINCT target_id) = 1)"
         " INSERT OR IGNORE INTO edges (project, source_id, target_id, type, properties)"
@@ -1247,7 +1248,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      * the key, so no other proxy changes.
      *
      * And the proto service of a generated Go client (CBM_PROP_GRPC_SERVICE):
-     * a re-resolved call keys its Route by it (emit_grpc_edge). */
+     * a re-resolved call keys its Route by it (emit_grpc_edge). And the ones a
+     * Go struct serves (CBM_PROP_GRPC_SERVES): a re-parsed file's methods get
+     * their HANDLES by it (create_go_grpc_handles). */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
@@ -1275,6 +1278,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " THEN json_object('" CBM_PROP_GRPC_SERVICE "',"
             " json_extract(properties, '$." CBM_PROP_GRPC_SERVICE "'),"
             " 'base_classes', json_extract(properties, '$.base_classes'))"
+            " WHEN instr(properties, '\"" CBM_PROP_GRPC_SERVES "\"') > 0"
+            " THEN json_object('" CBM_PROP_GRPC_SERVES "',"
+            " json_extract(properties, '$." CBM_PROP_GRPC_SERVES "'))"
             " WHEN instr(properties, '\"base_classes\"') > 0"
             " THEN json_object('base_classes', json_extract(properties, '$.base_classes'))"
             " WHEN label IN ('Field','Variable','Property') AND file_path LIKE '%.vb'"

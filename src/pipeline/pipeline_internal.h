@@ -1588,7 +1588,8 @@ void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
  *   routes - inside the route pass, after its cross-file phases (HTTP
  *            retargeting, decorator, prefix and infra routes, DATA_FLOWS),
  *            which never see these Routes: gRPC rpc Routes and SvelteKit
- *            filesystem Routes, each with its HANDLES edges.
+ *            filesystem Routes, each with its HANDLES edges, and the HANDLES of
+ *            Go methods that serve an rpc.
  * The incremental repair calls the routes slot at the same point of its own
  * post passes (after doclinks, before similarity).
  *
@@ -1598,7 +1599,7 @@ void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
  * cbm_pipeline_post_resolve_routes covers exactly the listed files, and an
  * empty or NULL list covers none (an update that only deletes files). A repair
  * touches only its re-parsed files and costs nothing when none of them is a
- * .proto or SvelteKit server file. Returns 0, or CBM_NOT_FOUND when memory runs
+ * .proto, Go or SvelteKit server file. Returns 0, or CBM_NOT_FOUND when memory runs
  * out, so the repair fails over to a full rebuild rather than lose routes. */
 void cbm_pipeline_post_resolve_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                      int file_count);
@@ -1615,11 +1616,15 @@ int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *file
  * the last Route is made. `gb` must hold the whole graph. */
 #define CBM_GRPC_ROUTE_PREFIX "__grpc__"
 #define CBM_GRPC_VIA_NAME "proto_name"
+/* `via` of the HANDLES edge from the Go method that serves an rpc. Its Route has
+ * the short key when the proto package is not known (generated code of another
+ * module). */
+#define CBM_GRPC_VIA_SERVER "grpc_server"
 void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb);
 void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
 
-/* The full proto name of the service `node` (a .proto service or a generated
- * client) stands for (CBM_PROP_GRPC_SERVICE), or false. */
+/* The full proto name of the service `node` (a .proto service, a generated
+ * client or server base) stands for (CBM_PROP_GRPC_SERVICE), or false. */
 bool cbm_pipeline_grpc_service(const cbm_gbuf_node_t *node, char *out, size_t out_size);
 
 /* DATA_FLOWS after an incremental update: the route pass's phase 3 for the
@@ -2407,8 +2412,11 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      longer bound to a project definition by its name alone
  *      (cbm_pipeline_go_name_guess_foreign). An index built before keeps such
  *      CALLS edges for its unchanged files, so it rebuilds once on upgrade.
+ *  48: Go: a method that serves a gRPC rpc HANDLES its Route
+ *      (create_go_grpc_handles). An index built before lacks the edges and the
+ *      services on the structs they need, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 47 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 48 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

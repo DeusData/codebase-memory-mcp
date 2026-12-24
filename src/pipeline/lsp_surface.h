@@ -91,8 +91,8 @@ int cbm_lsp_surface_python_change(const char *old_json, const char *new_json);
 
 /* Whether two surface rows' values under `key` differ: "vb", the VB.NET
  * declared-type payload (Field and Property return types, <Extension()>
- * receiver types — review #3402), or "grpc", the proto services of generated
- * Go clients. Returns 1 when they differ or exactly one row carries the key,
+ * receiver types — review #3402), or "grpc", the gRPC services Go code is
+ * generated for or serves. Returns 1 when they differ or exactly one row carries the key,
  * 0 when both are absent or equal, -1 when either row is unreadable. */
 int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, const char *key);
 
