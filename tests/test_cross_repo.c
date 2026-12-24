@@ -1826,7 +1826,7 @@ static bool cross_repo_go_server_links(const char *cart_package, const char *con
     char *saved_workers = old_workers ? strdup(old_workers) : NULL;
     cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
 
-    char dirs[MAX_TARGETS + 1][64];
+    char dirs[MAX_TARGETS + 1][256];
     char names[MAX_TARGETS + 1][256];
     const char *projects[MAX_TARGETS];
     bool ok = true;
@@ -1982,7 +1982,7 @@ TEST(go_grpc_server_methods_handle_their_rpcs_issue953) {
         cross_repo_fixture_end(&fixture);
         FAIL("failed to initialize cross-repo fixture");
     }
-    char dir[64] = "/tmp/cbm_cr953h_XXXXXX";
+    char dir[256] = "/tmp/cbm_cr953h_XXXXXX";
     char project[256] = {0};
     char handles[4096] = {0};
     char body[4096];
