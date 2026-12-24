@@ -1478,6 +1478,78 @@ TEST(lrp_ts_barrel_value_binds_defining_module) {
     PASS();
 }
 
+/* `export { svc as tool } from '../lib/impl'` gives svc, a value. It stands for
+ * the module that defines it, but that module's own `tool` is another function:
+ * a call of the imported name must not take it. */
+TEST(lrp_ts_barrel_renamed_value_is_not_the_modules_member) {
+    static const LRP_File f[] = {
+        {"src/lib/impl.ts", "export function tool(): number { return 1; }\n"
+                            "export const svc = [tool][0];\n"},
+        {"src/api/index.ts", "export { svc as tool } from '../lib/impl';\n"},
+        {"src/app/decoy.ts", "export function tool(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { tool } from '../api';\n"
+                            "export function useTool(): number { return tool(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int wrong =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useTool", "impl.tool");
+    printf("  [ts/barrel-renamed-value] wrong=%d\n", wrong);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* What a barrel gives for one name when more than one line could: its own
+ * definition wins over `export *`, and a name two `export *` lines both bring,
+ * from two definitions, is exported by neither (an error in TypeScript): the
+ * import binds none of them. A decoy beside the importers takes the name guess
+ * that is left, so a guess cannot pass for an answer. `own` is asked through a
+ * second barrel, where only the search can tell the two apart. The barrels are
+ * index.js files, a folder's index as index.ts is. */
+TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing) {
+    static const LRP_File f[] = {
+        {"src/one.js", "export function own() { return 1; }\n"
+                       "export function twice() { return 1; }\n"
+                       "export function once() { return 1; }\n"},
+        {"src/two.js", "export function twice() { return 2; }\n"},
+        {"src/api/index.js", "export * from '../one.js';\n"
+                             "export * from '../two.js';\n"
+                             "export function own() { return 3; }\n"},
+        {"src/top/index.js", "export * from '../api';\n"},
+        {"src/app/decoy.js", "export function own() { return 9; }\n"
+                             "export function twice() { return 9; }\n"
+                             "export function once() { return 9; }\n"},
+        {"src/app/main.js", "import { own } from '../top';\n"
+                            "import { once } from '../api';\n"
+                            "export function useOwn() { return own(); }\n"
+                            "export function useOnce() { return once(); }\n"},
+        {"src/app/second.js", "import { twice } from '../api';\n"
+                              "export function useTwice() { return twice(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int own = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useOwn", "api.own");
+    int own_star =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useOwn", "one.own");
+    int twice_one =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "second.useTwice", "one.twice");
+    int twice_two =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "second.useTwice", "two.twice");
+    int once = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useOnce", "one.once");
+    printf("  [ts/barrel-rules] own=%d/%d twice=%d/%d once=%d\n", own, own_star, twice_one,
+           twice_two, once);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(own, 1);
+    ASSERT_EQ(own_star, 0);
+    ASSERT_EQ(twice_one, 0);
+    ASSERT_EQ(twice_two, 0);
+    ASSERT_EQ(once, 1);
+    PASS();
+}
+
 /* Star re-exports that form a cycle (a -> b -> a) share one answer: what b
  * re-exports from d under a new name is what a, and c above a, export too,
  * whichever importer asks first. The search for viaB at a returns to a while a
@@ -2909,6 +2981,8 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_star_and_renamed_same_module);
     RUN_TEST(lrp_ts_barrel_alias_binds_member_not_alias);
     RUN_TEST(lrp_ts_barrel_value_binds_defining_module);
+    RUN_TEST(lrp_ts_barrel_renamed_value_is_not_the_modules_member);
+    RUN_TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing);
     RUN_TEST(lrp_ts_barrel_star_cycle_shares_answer);
     RUN_TEST(lrp_ts_barrel_long_rename_chain_binds_definition);
     RUN_TEST(lrp_ts_reexport_binds_no_local_name);
