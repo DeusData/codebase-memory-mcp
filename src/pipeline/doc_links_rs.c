@@ -2082,9 +2082,9 @@ static bool rs_macro_may_declare(const rs_index_t *ix, int m, const char *name) 
 /* ── Lookup: level 1, a module's own bindings ────────────────────── */
 
 typedef struct {
-    int skip; /* an import that is not consulted; CBM_NOT_FOUND */
-    int from; /* a glob import of this module asks: only what it can see;
-               * CBM_NOT_FOUND: everything */
+    int skip;   /* an import that is not consulted; CBM_NOT_FOUND */
+    int from;   /* a glob import of this module asks: only what it can see;
+                 * CBM_NOT_FOUND: everything */
     int viewer; /* the code index: the module the path is written in;
                  * CBM_NOT_FOUND in a doc index */
 } rs_own_opt_t;
