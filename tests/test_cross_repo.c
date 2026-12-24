@@ -1788,11 +1788,77 @@ TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953) {
     PASS();
 }
 
+/* A generated client of the project itself, held in a field or a parameter: the
+ * type names the service, whatever the variable is called. */
+TEST(cross_repo_grpc_service_is_named_by_the_client_type_issue953) {
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+
+    char client_dir[256] = "/tmp/cbm_cr953t_cli_XXXXXX";
+    char server_dir[256] = "/tmp/cbm_cr953t_srv_XXXXXX";
+    char client[256] = {0};
+    char server[256] = {0};
+    bool have_client = cbm_mkdtemp(client_dir) != NULL;
+    bool have_server = cbm_mkdtemp(server_dir) != NULL;
+    bool indexed =
+        have_client && have_server && cross_repo_write_grpc_client(client_dir, "shop.v1") &&
+        th_write_file(TH_PATH(client_dir, "web/handler.go"),
+                      "package web\n\n"
+                      "import (\n\t\"context\"\n\n"
+                      "\t\"example.com/web/gen/shoppb\"\n)\n\n"
+                      "type Handler struct {\n\tcartClient shoppb.CartServiceClient\n}\n\n"
+                      "func (h *Handler) Show(ctx context.Context) {\n"
+                      "\th.cartClient.GetCart(ctx, \"u1\")\n"
+                      "}\n\n"
+                      "func Misnamed(ctx context.Context, wishlistServiceClient "
+                      "shoppb.CartServiceClient) {\n"
+                      "\twishlistServiceClient.GetCart(ctx, \"u1\")\n"
+                      "}\n") == 0 &&
+        th_write_file(TH_PATH(server_dir, "proto/cart.proto"),
+                      "syntax = \"proto3\";\npackage shop.v1;\n\n"
+                      "message GetCartRequest { string id = 1; }\n"
+                      "message GetCartResponse { string id = 1; }\n\n"
+                      "service CartService {\n"
+                      "  rpc GetCart(GetCartRequest) returns (GetCartResponse);\n"
+                      "}\n") == 0 &&
+        cross_repo_index(client_dir, client, sizeof(client)) &&
+        cross_repo_index(server_dir, server, sizeof(server));
+
+    int links = -1;
+    if (indexed) {
+        const char *target = server;
+        cbm_cross_repo_result_t result = cbm_cross_repo_match(client, &target, 1);
+        cbm_cross_repo_result_free(&result);
+        links = cross_repo_count_edges(&fixture, client, "CROSS_GRPC_CALLS");
+    }
+
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    if (have_client) {
+        th_rmtree(client_dir);
+    }
+    if (have_server) {
+        th_rmtree(server_dir);
+    }
+    cross_repo_fixture_end(&fixture);
+
+    ASSERT_TRUE(indexed);
+    ASSERT_EQ(links, 3); /* Show, Misnamed, and ShowCart of the shared client */
+    PASS();
+}
+
 SUITE(cross_repo) {
     RUN_TEST(cross_repo_js_fetch_options_method_matches_exact_route_issue1611);
     RUN_TEST(cross_repo_grpc_client_matches_proto_service_issue953);
     RUN_TEST(cross_repo_grpc_package_picks_the_service_issue953);
     RUN_TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953);
+    RUN_TEST(cross_repo_grpc_service_is_named_by_the_client_type_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
     RUN_TEST(cross_repo_escapes_handler_and_caller_names_issue3266);
     RUN_TEST(cross_repo_long_channel_name_props_issue3266);
