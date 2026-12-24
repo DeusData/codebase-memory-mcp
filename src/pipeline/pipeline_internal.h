@@ -2362,8 +2362,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      the whole project (c_lsp.c, pass_lsp_cross.c). An index built before
  *      holds the old definitions and targets for its unchanged files, so it
  *      rebuilds once on upgrade.
+ *  43: A call whose first answer names the caller itself reaches another
+ *      target only through an import, a path, the scope rules or the
+ *      receiver's type, never by its bare name, with one worker as with many
+ *      (pass_calls.c, pass_parallel.c, registry.c). An index built before
+ *      holds the old targets for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 42 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 43 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
