@@ -50226,6 +50226,26 @@ TEST(incremental_routes_decorator_counts_for_its_own_route) {
     PASS();
 }
 
+/* A Route's QN cuts a long path; the decorator still makes that Route, with its
+ * method and no other. */
+TEST(route_decorator_of_a_long_path) {
+    enum { LONG = 300 };
+    char path[LONG + 1] = "/";
+    memset(path + 1, 'p', LONG - 1);
+    char props[LONG + 100];
+    snprintf(props, sizeof(props), "{\"route_path\":\"%s\",\"route_method\":\"GET\"}", path);
+    char cut[256];
+    char qn[512];
+    snprintf(qn, sizeof(qn), "__route__GET__%s", cbm_route_canon_path(path, cut, sizeof(cut)));
+    ASSERT_TRUE(cbm_pipeline_decorates_route(props, qn));
+    snprintf(qn, sizeof(qn), "__route__ANY__%s", cut);
+    ASSERT_FALSE(cbm_pipeline_decorates_route(props, qn));
+    ASSERT_FALSE(cbm_pipeline_decorates_route(props, "__route__GET__/p"));
+    ASSERT_FALSE(cbm_pipeline_decorates_route("{\"route_path\":\"p\"}", "__route__ANY__p"));
+    ASSERT_FALSE(cbm_pipeline_decorates_route("{}", qn));
+    PASS();
+}
+
 /* A routes file names its handler in a string, so no edge leads from it into
  * the handler's file. When the method goes, the file is read again: the name
  * leads to another controller now, or nowhere. */
@@ -60834,6 +60854,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_keep_the_other_handlers);
     RUN_TEST(incremental_routes_decorator_and_registration_move_together);
     RUN_TEST(incremental_routes_decorator_counts_for_its_own_route);
+    RUN_TEST(route_decorator_of_a_long_path);
     RUN_TEST(incremental_routes_of_a_handler_named_in_a_string);
     RUN_TEST(route_handlers_of_one_name_in_two_files_are_the_same_in_every_index);
     RUN_TEST(incremental_routes_of_one_name_in_two_files);
