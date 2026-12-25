@@ -1397,6 +1397,22 @@ static int ei_pkgcall_edges(cbm_store_t *store, const char *project, const char 
     return n;
 }
 
+static bool ei_pkgcall_right(cbm_store_t *store, const char *project, const char *title, int pad,
+                             const EIPkgCall *want, int want_count) {
+    bool ok = store != NULL;
+    for (int i = 0; store && i < want_count; i++) {
+        int hits = 0;
+        int calls = ei_pkgcall_edges(store, project, want[i].caller, want[i].target, &hits);
+        bool right = want[i].target ? calls >= 1 && hits == calls : calls == 0;
+        if (!right) {
+            fprintf(stderr, "  [%s pad=%d] %s(): %d CALLS, %d onto %s\n", title, pad,
+                    want[i].caller, calls, hits, want[i].target ? want[i].target : "(want none)");
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 static bool ei_pkgcall_case(const char *title, const EILangFile *files, int nfiles,
                             const EIPkgCall *want, int want_count, int pad) {
     static char names[EI_PKGCALL_PAD][32];
@@ -1411,17 +1427,7 @@ static bool ei_pkgcall_case(const char *title, const EILangFile *files, int nfil
     }
     EILangProj lp;
     cbm_store_t *store = ei_index_files(&lp, f, n);
-    bool ok = store != NULL;
-    for (int i = 0; store && i < want_count; i++) {
-        int hits = 0;
-        int calls = ei_pkgcall_edges(store, lp.project, want[i].caller, want[i].target, &hits);
-        bool right = want[i].target ? calls >= 1 && hits == calls : calls == 0;
-        if (!right) {
-            fprintf(stderr, "  [%s pad=%d] %s(): %d CALLS, %d onto %s\n", title, pad,
-                    want[i].caller, calls, hits, want[i].target ? want[i].target : "(want none)");
-            ok = false;
-        }
-    }
+    bool ok = ei_pkgcall_right(store, lp.project, title, pad, want, want_count);
     ei_cleanup(&lp, store);
     return ok;
 }
@@ -1526,6 +1532,58 @@ TEST(ei_py_package_call_which_package) {
     bool par = ei_pkgcall_case("which", files, FILES, want, WANTS, EI_PKGCALL_PAD);
     ASSERT_TRUE(seq);
     ASSERT_TRUE(par);
+    PASS();
+}
+
+/* The table those imports are looked up in: the package of the name that shares
+ * the most leading directories with the importing file, none when two share
+ * equally many. A folder whose name sorts around the slash (`src-old`,
+ * `src.bak`) is not below src/; a package inside a package is no top level. */
+TEST(ei_py_top_package_lookup) {
+    static char *const paths[] = {
+        "src/pkg/__init__.py",    "svc/b/util/__init__.py", "src0/pkg/__init__.py",
+        "src-old/pkg/__init__.py", "src/pkg/m.py",          "solo/deep/one/__init__.py",
+        "src.bak/pkg/__init__.py", "svc/a/util/__init__.py", "src/pkg/inner/__init__.py",
+        "odd/x__init__.py"};
+    static const struct {
+        const char *from;
+        const char *module;
+        const char *dir; /* what the module path stands for, NULL: unknown */
+    } want[] = {{"src/app/use.py", "pkg", "src/pkg"},
+                {"src/use.py", "pkg", "src/pkg"},
+                {"src/pkg/m.py", "pkg.m", "src/pkg/m"},
+                {"src-old/use.py", "pkg", "src-old/pkg"},
+                {"src.bak/a/b/use.py", "pkg as p", "src.bak/pkg"},
+                {"tests/use.py", "pkg", NULL},
+                {"svc/a/x/use.py", "util", "svc/a/util"},
+                {"svc/use.py", "util", NULL},
+                {"svc/c/use.py", "util", NULL},
+                {"use.py", "one.two", "solo/deep/one/two"},
+                {"use.py", "deep", NULL},
+                {"use.py", "inner", NULL},
+                {"use.py", "odd", NULL}};
+    enum { PATHS = sizeof(paths) / sizeof(paths[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    cbm_file_info_t files[PATHS] = {0};
+    for (int i = 0; i < PATHS; i++) {
+        files[i].rel_path = paths[i];
+    }
+    ASSERT_NULL(cbm_python_packages_new(files + 4, 1)); /* a module alone: no package */
+    cbm_python_packages_t *packages = cbm_python_packages_new(files, PATHS);
+    ASSERT_NOT_NULL(packages);
+    int wrong = 0;
+    for (int i = 0; i < WANTS; i++) {
+        char *got = cbm_pipeline_python_import_qn(packages, "p", want[i].from, want[i].module);
+        char *exp = want[i].dir ? cbm_pipeline_fqn_folder("p", want[i].dir) : NULL;
+        if ((got == NULL) != (exp == NULL) || (got && strcmp(got, exp) != 0)) {
+            printf("  %s in %s: got %s, want %s\n", want[i].module, want[i].from,
+                   got ? got : "none", exp ? exp : "none");
+            wrong++;
+        }
+        free(got);
+        free(exp);
+    }
+    cbm_python_packages_free(packages);
+    ASSERT_EQ(wrong, 0);
     PASS();
 }
 
@@ -2180,6 +2238,28 @@ TEST(ei_scala_incremental_reindex_keeps_imports_into_unchanged_packages) {
     ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
               (int)CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
     ASSERT_TRUE(ei_scala_incr_consumer_edges_ok(store, lp.project));
+
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
+/* An update that reads only the edited caller again finds the package among
+ * all files of the project. */
+TEST(ei_py_package_call_after_an_update) {
+    static const EILangFile files[] = {EI_PKGCALL_PACKAGE("src/")};
+    static const EILangFile edit = {"tests/app.py", EI_PKGCALL_APP "    pkg = None\n"};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, sizeof(files) / sizeof(files[0]));
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(
+        ei_pkgcall_right(store, lp.project, "new", 0, EI_PKGCALL_WANT, EI_PKGCALL_WANTS));
+
+    store = ei_rewrite_and_reindex(&lp, store, &edit);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+              (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_TRUE(
+        ei_pkgcall_right(store, lp.project, "repair", 0, EI_PKGCALL_WANT, EI_PKGCALL_WANTS));
 
     ei_cleanup(&lp, store);
     PASS();
@@ -3951,6 +4031,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_package_call_at_repository_root);
     RUN_TEST(ei_py_package_call_declared_package);
     RUN_TEST(ei_py_package_call_which_package);
+    RUN_TEST(ei_py_top_package_lookup);
+    RUN_TEST(ei_py_package_call_after_an_update);
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 
