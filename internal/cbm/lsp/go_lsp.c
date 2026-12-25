@@ -1196,7 +1196,9 @@ static const char *go_requalify_via_imports(GoLSPContext *ctx, const char *type_
  * are searched at its depth. A method the interface spells itself is that one;
  * a method two embedded interfaces declare is no single declaration: none. When
  * an embedded interface is not in the registry (the one-file pass does not see
- * other files), whether it declares the method too is not known: none, `open`. */
+ * other files), whether it declares the method too is not known: none, `open`.
+ * That does not touch a member of another type at the same depth: with both, the
+ * selection would not compile. */
 typedef struct {
     const CBMRegisteredFunc *method;
     const CBMType *field;
@@ -1290,63 +1292,90 @@ static void go_member_push(CBMArena *a, CBMHashTable *seen, const char ***level,
     (*level)[(*count)++] = qn;
 }
 
+/* The walk of go_select_member: the types it met, those of the depth it is at
+ * and those of the next one. */
+typedef struct {
+    CBMHashTable *seen;
+    const char **level;
+    int count;
+    int cap;
+    const char **next;
+    int next_count;
+    int next_cap;
+} go_member_walk_t;
+
+/* Note the member `name` of the type `t`, or of the type it is an alias of, and
+ * queue what that embeds: the interfaces of an interface at the same depth, all
+ * else at the next one. False when the registry does not have the type. */
+static bool go_member_look(GoLSPContext *ctx, go_member_walk_t *w, go_member_t *m, const char *t,
+                           const char *name) {
+    while (t) {
+        const CBMRegisteredFunc *own = cbm_registry_lookup_method(ctx->registry, t, name);
+        go_member_note(m, own, NULL, NULL);
+        const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, t);
+        if (!rt) {
+            return false;
+        }
+        const CBMType *field = go_own_field(rt, name);
+        if (field) {
+            go_member_note(m, NULL, field, t);
+        }
+        for (int e = 0; rt->embedded_types && rt->embedded_types[e]; e++) {
+            if (!rt->is_interface) {
+                go_member_push(ctx->arena, w->seen, &w->next, &w->next_count, &w->next_cap,
+                               rt->embedded_types[e]);
+            } else if (!own) {
+                go_member_push(ctx->arena, w->seen, &w->level, &w->count, &w->cap,
+                               rt->embedded_types[e]);
+            }
+        }
+        /* the alias target is this type, at this depth */
+        const char *target = rt->alias_of;
+        t = target && !cbm_ht_get(w->seen, target) ? target : NULL;
+        if (t) {
+            cbm_ht_set(w->seen, t, (void *)t);
+        }
+    }
+    return true;
+}
+
 static go_member_t go_select_member(GoLSPContext *ctx, const char *type_qn, const char *name,
                                     int max_depth) {
     go_member_t m = {0};
-    CBMHashTable *seen = cbm_ht_create(16);
-    if (!type_qn || !name || !seen) {
-        cbm_ht_free(seen);
+    go_member_walk_t w = {.seen = cbm_ht_create(16)};
+    if (!type_qn || !name || !w.seen) {
+        cbm_ht_free(w.seen);
         return m;
     }
-    const char **level = NULL;
-    int count = 0;
-    int cap = 0;
-    go_member_push(ctx->arena, seen, &level, &count, &cap, type_qn);
+    go_member_push(ctx->arena, w.seen, &w.level, &w.count, &w.cap, type_qn);
     /* Import-alias re-qualification: NAMED receivers built from cross-package
      * field type texts can carry a "<module>.svc.Svc" QN only this file's
      * import map resolves (go_requalify_via_imports); it names the same type. */
-    go_member_push(ctx->arena, seen, &level, &count, &cap, go_requalify_via_imports(ctx, type_qn));
-    for (int depth = 0; count > 0 && depth <= max_depth && m.found == 0; depth++) {
-        const char **next = NULL;
-        int next_count = 0;
-        int next_cap = 0;
-        const int direct = count; /* from here on: embedded in an interface of this depth */
-        for (int i = 0; i < count; i++) {
-            const char *t = level[i];
-            while (t) {
-                const CBMRegisteredFunc *own = cbm_registry_lookup_method(ctx->registry, t, name);
-                go_member_note(&m, own, NULL, NULL);
-                const CBMRegisteredType *rt = cbm_registry_lookup_type(ctx->registry, t);
-                if (!rt) {
-                    m.open = m.open || i >= direct;
-                    break;
-                }
-                const CBMType *field = go_own_field(rt, name);
-                if (field) {
-                    go_member_note(&m, NULL, field, t);
-                }
-                for (int e = 0; rt->embedded_types && rt->embedded_types[e]; e++) {
-                    if (!rt->is_interface) {
-                        go_member_push(ctx->arena, seen, &next, &next_count, &next_cap,
-                                       rt->embedded_types[e]);
-                    } else if (!own) {
-                        go_member_push(ctx->arena, seen, &level, &count, &cap,
-                                       rt->embedded_types[e]);
-                    }
-                }
-                /* the alias target is this type, at this depth */
-                const char *target = rt->alias_of;
-                t = target && !cbm_ht_get(seen, target) ? target : NULL;
-                if (t) {
-                    cbm_ht_set(seen, t, (void *)t);
-                }
+    go_member_push(ctx->arena, w.seen, &w.level, &w.count, &w.cap,
+                   go_requalify_via_imports(ctx, type_qn));
+    for (int depth = 0; w.count > 0 && depth <= max_depth && m.found == 0; depth++) {
+        const int types = w.count; /* behind them: the interfaces they embed */
+        bool open = false;         /* one of them may have the member too */
+        for (int i = 0; i < types; i++) {
+            const int before = m.found;
+            bool missing = false;
+            int embedded = w.count;
+            (void)go_member_look(ctx, &w, &m, w.level[i], name);
+            for (; embedded < w.count; embedded++) {
+                missing = !go_member_look(ctx, &w, &m, w.level[embedded], name) || missing;
             }
+            open = open || missing;
+            m.open = m.open || (missing && m.found > before);
         }
-        level = next;
-        count = next_count;
-        cap = next_cap;
+        m.open = m.open || (open && m.found == 0);
+        w.level = w.next;
+        w.count = w.next_count;
+        w.cap = w.next_cap;
+        w.next = NULL;
+        w.next_count = 0;
+        w.next_cap = 0;
     }
-    cbm_ht_free(seen);
+    cbm_ht_free(w.seen);
     if (m.found != 1 || m.open) {
         m.method = NULL;
         m.field = NULL;

@@ -2292,6 +2292,60 @@ TEST(type_scope_go_embedded_interface_methods) {
     return ts_twins("goiface", go_iface_embed_files, CBM_LANG_GO, go_iface_embed_check);
 }
 
+/* `Svc` embeds an interface from outside the project, so what it has is not
+ * fully known: `h.List()` may mean two declarations. Handler's other embedded
+ * type is known: `h.Run()` and `h.Out` are Base's, as the code would not compile
+ * if Svc had them too. And Shelf has the List that Own declares, not the one Own
+ * embeds. decoy/ declares every method once more. */
+static const ts_file_t go_iface_beside_files[] = {
+    {"go.mod", "module example.com/shop\n\ngo 1.21\n\nrequire example.com/ext v1.0.0\n"},
+    {"cart/cart.go", "package cart\n\nimport \"example.com/ext\"\n\n"
+                     "type Log struct{}\n\nfunc (l *Log) Print() {}\n\n"
+                     "type Base struct{ Out *Log }\n\nfunc (b *Base) Run() {}\n\n"
+                     "type Items interface{ List() []string }\n\n"
+                     "type Svc interface {\n\text.Door\n\tItems\n}\n\n"
+                     "type Handler struct {\n\tSvc\n\tBase\n}\n\n"
+                     "type Own interface {\n\tItems\n\tList() []string\n}\n\n"
+                     "type Shelf struct{ Own }\n\n"
+                     "func HereOwn(s *Shelf) { s.List() }\n\n"
+                     "func HereRun(h *Handler) { h.Run() }\n\n"
+                     "func HerePrint(h *Handler) { h.Out.Print() }\n\n"
+                     "func HereList(h *Handler) { h.List() }\n"},
+    {"decoy/decoy.go", "package decoy\n\ntype Job struct{}\n\nfunc (j *Job) Run() {}\n\n"
+                       "func (j *Job) Print() {}\n\nfunc (j *Job) List() []string { return nil }\n"},
+    {"app/app.go", "package app\n\nimport \"example.com/shop/cart\"\n\n"
+                   "func Run(h *cart.Handler) { h.Run() }\n\n"
+                   "func Print(h *cart.Handler) { h.Out.Print() }\n\n"
+                   "func List(h *cart.Handler) { h.List() }\n\n"
+                   "func Own(s *cart.Shelf) { s.List() }\n"},
+    {NULL, NULL}};
+
+static int go_iface_beside_check(cbm_store_t *s, const char *project, const char *label) {
+    static const struct {
+        const char *from;
+        const char *to; /* NULL: no method of the name `leaf` */
+        const char *leaf;
+    } want[] = {{"HereRun", "cart.Base.Run", "Run"},   {"HerePrint", "cart.Log.Print", "Print"},
+                {"HereList", NULL, "List"},           {"Run", "cart.Base.Run", "Run"},
+                {"Print", "cart.Log.Print", "Print"}, {"List", NULL, "List"},
+                {"HereOwn", "cart.Own.List", "List"}, {"Own", "cart.Own.List", "List"}};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        int all = ts_calls_to(s, project, want[i].from, want[i].leaf, NULL);
+        int hit = want[i].to ? ts_calls_to(s, project, want[i].from, want[i].to, TS_LSP) : 0;
+        if (all != (want[i].to ? 1 : 0) || hit != all) {
+            printf("  go beside an unknown interface (%s): %s -> %s: %d of %d\n", label,
+                   want[i].from, want[i].to ? want[i].to : "none", hit, all);
+            bad = 1;
+        }
+    }
+    return bad;
+}
+
+TEST(type_scope_go_members_beside_an_unknown_interface) {
+    return ts_twins("gobeside", go_iface_beside_files, CBM_LANG_GO, go_iface_beside_check);
+}
+
 /* Round 3, N1: the unqualified type name of an embedded field is a field of
  * its depth (Go spec). srv.Server{ Config; base.Handler } with Handler's own
  * field `Config *base.Config`: s.Config is srv.Config at depth 0, in another
@@ -3185,6 +3239,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_go_embedded_members_promote);
     RUN_TEST(type_scope_go_promotion_takes_the_shallowest_depth);
     RUN_TEST(type_scope_go_embedded_interface_methods);
+    RUN_TEST(type_scope_go_members_beside_an_unknown_interface);
     RUN_TEST(type_scope_go_embedded_field_names_are_fields);
     RUN_TEST(type_scope_go_function_declared_types_are_not_the_package_types);
     RUN_TEST(type_scope_go_local_types_shadow_only_their_block);
