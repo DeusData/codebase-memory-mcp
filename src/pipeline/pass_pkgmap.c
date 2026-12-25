@@ -2247,59 +2247,156 @@ bool cbm_import_symbol_fallback_allowed(CBMLanguage lang) {
     return lang != CBM_LANG_GO;
 }
 
-/* Whether `dir` is a Python package: the graph holds its __init__.py. */
-static bool python_package_dir(const cbm_gbuf_t *gbuf, const char *project, const char *dir) {
-    char path[PKGMAP_PATH_BUF];
-    int n = snprintf(path, sizeof(path), "%s%s__init__.py", dir, dir[0] ? "/" : "");
-    return n > 0 && (size_t)n < sizeof(path) && cbm_pipeline_file_node(gbuf, project, path) != NULL;
+/* A Python package's directory and its last part. */
+typedef struct {
+    const char *name;
+    const char *dir;
+} py_package_t;
+
+struct cbm_python_packages {
+    py_package_t *items; /* top-level packages, by name, then by directory */
+    int count;
+    CBMArena strings;
+};
+
+static int py_package_cmp_dir(const void *a, const void *b) {
+    return strcmp(((const py_package_t *)a)->dir, ((const py_package_t *)b)->dir);
+}
+
+static int py_package_cmp(const void *a, const void *b) {
+    int r = strcmp(((const py_package_t *)a)->name, ((const py_package_t *)b)->name);
+    return r ? r : py_package_cmp_dir(a, b);
+}
+
+/* The directory of a package's __init__.py ("" at the repository root), or -1
+ * when `rel_path` is another file. */
+static int py_package_dir_len(const char *rel_path) {
+    static const char init[] = "__init__.py";
+    size_t len = rel_path ? strlen(rel_path) : 0;
+    size_t init_len = sizeof(init) - 1;
+    if (len < init_len || strcmp(rel_path + len - init_len, init) != 0) {
+        return CBM_NOT_FOUND;
+    }
+    size_t dir_len = len - init_len;
+    if (dir_len == 0) {
+        return 0;
+    }
+    return rel_path[dir_len - 1] == '/' ? (int)dir_len - 1 : CBM_NOT_FOUND;
+}
+
+cbm_python_packages_t *cbm_python_packages_new(const cbm_file_info_t *files, int count) {
+    int packages = 0;
+    for (int i = 0; i < count; i++) {
+        packages += py_package_dir_len(files[i].rel_path) >= 0;
+    }
+    if (packages == 0) {
+        return NULL;
+    }
+    cbm_python_packages_t *t = cbm_alloc(CBM_MEM_CLASS_OTHER, sizeof(*t));
+    py_package_t *all = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)packages * sizeof(*all));
+    if (!t || !all) {
+        cbm_free(CBM_MEM_CLASS_OTHER, t);
+        cbm_free(CBM_MEM_CLASS_OTHER, all);
+        return NULL;
+    }
+    *t = (cbm_python_packages_t){.items = all};
+    cbm_arena_init(&t->strings);
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        int len = py_package_dir_len(files[i].rel_path);
+        const char *dir =
+            len >= 0 ? cbm_arena_strndup(&t->strings, files[i].rel_path, (size_t)len) : NULL;
+        if (dir) {
+            const char *slash = strrchr(dir, '/');
+            all[n++] = (py_package_t){.name = slash ? slash + 1 : dir, .dir = dir};
+        }
+    }
+    qsort(all, (size_t)n, sizeof(*all), py_package_cmp_dir);
+    /* Top level: the parent directory is no package. The root itself has no
+     * name an import could spell. */
+    py_package_t *top = cbm_alloc(CBM_MEM_CLASS_OTHER, (size_t)packages * sizeof(*top));
+    for (int i = 0; top && i < n; i++) {
+        size_t parent_len = all[i].name == all[i].dir ? 0 : (size_t)(all[i].name - all[i].dir) - 1;
+        py_package_t parent = {.dir = cbm_arena_strndup(&t->strings, all[i].dir, parent_len)};
+        if (all[i].dir[0] && parent.dir &&
+            !bsearch(&parent, all, (size_t)n, sizeof(*all), py_package_cmp_dir)) {
+            top[t->count++] = all[i];
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, all);
+    t->items = top;
+    if (t->count > 1) {
+        qsort(top, (size_t)t->count, sizeof(*top), py_package_cmp);
+    }
+    return t;
+}
+
+void cbm_python_packages_free(cbm_python_packages_t *t) {
+    if (t) {
+        cbm_free(CBM_MEM_CLASS_OTHER, t->items);
+        cbm_arena_destroy(&t->strings);
+        cbm_free(CBM_MEM_CLASS_OTHER, t);
+    }
+}
+
+/* The first package at or after (`name`, the first `len` bytes of `dir`). */
+static int py_package_lower_bound(const cbm_python_packages_t *t, const char *name, const char *dir,
+                                  size_t len) {
+    int lo = 0;
+    int hi = t->count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        int r = strcmp(t->items[mid].name, name);
+        r = r ? r : strncmp(t->items[mid].dir, dir, len);
+        if (r < 0) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo;
 }
 
 /* The directory of the top-level package `name` an absolute import of
  * `source_rel` means: a package whose parent directory is no package itself, so
  * that the parent is a source root (the repository root, src/, lib/, a
- * service's own directory). Of several the one nearest to the importing file;
- * NULL when two are equally near. */
-static const char *python_top_package(const cbm_gbuf_t *gbuf, const char *project,
-                                      const char *source_rel, const char *name) {
-    const cbm_gbuf_node_t **hits = NULL;
-    int count = 0;
-    if (cbm_gbuf_find_by_name(gbuf, name, &hits, &count) != 0) {
-        return NULL;
-    }
-    const char *best = NULL;
-    int best_dirs = CBM_NOT_FOUND;
-    for (int i = 0; i < count; i++) {
-        const cbm_gbuf_node_t *hit = hits[i];
-        const char *dir =
-            hit && hit->label && strcmp(hit->label, "Folder") == 0 ? hit->file_path : NULL;
-        const char *slash = dir ? strrchr(dir, '/') : NULL;
-        size_t parent_len = slash ? (size_t)(slash - dir) : 0;
-        char parent[PKGMAP_PATH_BUF];
-        if (!dir || parent_len >= sizeof(parent) || !python_package_dir(gbuf, project, dir)) {
-            continue;
+ * service's own directory). Of several the one nearest to the importing file,
+ * which shares the most leading directories with it; NULL when two are equally
+ * near. */
+static const char *python_top_package(const cbm_python_packages_t *t, const char *source_rel,
+                                      const char *name) {
+    const char *slash = strrchr(source_rel, '/');
+    size_t len = slash ? (size_t)(slash - source_rel) + 1 : 0;
+    for (;;) {
+        /* the packages of the name below the first `len` bytes of the path */
+        int at = py_package_lower_bound(t, name, source_rel, len);
+        bool found[PAIR_LEN];
+        for (int k = 0; k < PAIR_LEN; k++) {
+            found[k] = at + k < t->count && strcmp(t->items[at + k].name, name) == 0 &&
+                       strncmp(t->items[at + k].dir, source_rel, len) == 0;
         }
-        snprintf(parent, sizeof(parent), "%.*s", (int)parent_len, dir);
-        if (python_package_dir(gbuf, project, parent)) {
-            continue;
+        if (found[0]) {
+            return found[1] ? NULL : t->items[at].dir;
         }
-        int dirs = import_shared_dirs(dir, source_rel);
-        if (dirs >= best_dirs) {
-            best = dirs > best_dirs ? dir : NULL;
-            best_dirs = dirs;
+        if (len == 0) {
+            return NULL;
+        }
+        len--; /* the slash */
+        while (len > 0 && source_rel[len - 1] != '/') {
+            len--;
         }
     }
-    return best;
 }
 
-char *cbm_pipeline_python_import_qn(const cbm_gbuf_t *gbuf, const char *project,
+char *cbm_pipeline_python_import_qn(const cbm_python_packages_t *packages, const char *project,
                                     const char *source_rel, const char *module_path) {
     char name[PKGMAP_PATH_BUF];
     size_t top_len = module_path ? strcspn(module_path, ". ") : 0;
-    if (!gbuf || !project || !source_rel || top_len == 0 || top_len >= sizeof(name)) {
+    if (!packages || !project || !source_rel || top_len == 0 || top_len >= sizeof(name)) {
         return NULL;
     }
     snprintf(name, sizeof(name), "%.*s", (int)top_len, module_path);
-    const char *dir = python_top_package(gbuf, project, source_rel, name);
+    const char *dir = python_top_package(packages, source_rel, name);
     if (!dir) {
         return NULL;
     }

@@ -1529,6 +1529,57 @@ TEST(ei_py_package_call_which_package) {
     PASS();
 }
 
+/* The table those imports are looked up in: the package of the name that shares
+ * the most leading directories with the importing file, none when two share
+ * equally many. A folder whose name sorts around the slash (`src-old`,
+ * `src.bak`) is not below src/; a package inside a package is no top level. */
+TEST(ei_py_top_package_lookup) {
+    static char *const paths[] = {
+        "src/pkg/__init__.py",    "svc/b/util/__init__.py", "src0/pkg/__init__.py",
+        "src-old/pkg/__init__.py", "src/pkg/m.py",          "solo/deep/one/__init__.py",
+        "src.bak/pkg/__init__.py", "svc/a/util/__init__.py", "src/pkg/inner/__init__.py",
+        "odd/x__init__.py"};
+    static const struct {
+        const char *from;
+        const char *module;
+        const char *dir; /* what the module path stands for, NULL: unknown */
+    } want[] = {{"src/app/use.py", "pkg", "src/pkg"},
+                {"src/pkg/m.py", "pkg.m", "src/pkg/m"},
+                {"src-old/use.py", "pkg", "src-old/pkg"},
+                {"src.bak/a/b/use.py", "pkg as p", "src.bak/pkg"},
+                {"tests/use.py", "pkg", NULL},
+                {"svc/a/x/use.py", "util", "svc/a/util"},
+                {"svc/use.py", "util", NULL},
+                {"svc/c/use.py", "util", NULL},
+                {"use.py", "one.two", "solo/deep/one/two"},
+                {"use.py", "deep", NULL},
+                {"use.py", "inner", NULL},
+                {"use.py", "odd", NULL}};
+    enum { PATHS = sizeof(paths) / sizeof(paths[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    cbm_file_info_t files[PATHS] = {0};
+    for (int i = 0; i < PATHS; i++) {
+        files[i].rel_path = paths[i];
+    }
+    ASSERT_NULL(cbm_python_packages_new(files + 4, 1)); /* a module alone: no package */
+    cbm_python_packages_t *packages = cbm_python_packages_new(files, PATHS);
+    ASSERT_NOT_NULL(packages);
+    int wrong = 0;
+    for (int i = 0; i < WANTS; i++) {
+        char *got = cbm_pipeline_python_import_qn(packages, "p", want[i].from, want[i].module);
+        char *exp = want[i].dir ? cbm_pipeline_fqn_folder("p", want[i].dir) : NULL;
+        if ((got == NULL) != (exp == NULL) || (got && strcmp(got, exp) != 0)) {
+            printf("  %s in %s: got %s, want %s\n", want[i].module, want[i].from,
+                   got ? got : "none", exp ? exp : "none");
+            wrong++;
+        }
+        free(got);
+        free(exp);
+    }
+    cbm_python_packages_free(packages);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* Base-class helper: INHERITS edges out of the (single) Class named `src`
  * (return value), and how many land on a node whose QN ends with
  * `want_qn_suffix` (*to_want); -1 when the class is missing. */
@@ -3951,6 +4002,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_package_call_at_repository_root);
     RUN_TEST(ei_py_package_call_declared_package);
     RUN_TEST(ei_py_package_call_which_package);
+    RUN_TEST(ei_py_top_package_lookup);
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 
