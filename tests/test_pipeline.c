@@ -16935,6 +16935,147 @@ TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916) {
     PASS();
 }
 
+typedef struct {
+    int run_rc;
+    int tpl_api;
+    int tpl_raw;
+    int fallback_api;
+    int fallback_raw;
+    int const_api;
+    int const_v2;
+    int const_raw;
+    int env_raw;
+    int env_api;
+} AxiosStaticBaseObs;
+
+static AxiosStaticBaseObs observe_axios_static_base(const char *repo, const char *db) {
+    AxiosStaticBaseObs o;
+    memset(&o, 0xff, sizeof(o));
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return o;
+    }
+    o.run_rc = cbm_pipeline_run(p);
+    const char *proj = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db);
+    if (s && proj) {
+        o.tpl_api = named_edge_count(s, proj, "HTTP_CALLS", "callTpl", "/api/orders/{}/items");
+        o.tpl_raw = named_edge_count(s, proj, "HTTP_CALLS", "callTpl", "/orders/{}/items");
+        o.fallback_api =
+            named_edge_count(s, proj, "HTTP_CALLS", "callFallback", "/api/orders/{}/items");
+        o.fallback_raw =
+            named_edge_count(s, proj, "HTTP_CALLS", "callFallback", "/orders/{}/items");
+        o.const_api = named_edge_count(s, proj, "HTTP_CALLS", "callConst", "/api/orders/{}/items");
+        o.const_v2 = named_edge_count(s, proj, "HTTP_CALLS", "callConst", "/v2/orders/{}/items");
+        o.const_raw = named_edge_count(s, proj, "HTTP_CALLS", "callConst", "/orders/{}/items");
+        o.env_raw = named_edge_count(s, proj, "HTTP_CALLS", "callEnv", "/orders/{}/items");
+        o.env_api = named_edge_count(s, proj, "HTTP_CALLS", "callEnv", "/api/orders/{}/items");
+    }
+    if (s) {
+        cbm_store_close(s);
+    }
+    cbm_pipeline_free(p);
+    return o;
+}
+
+/* #3366: template suffix, nullish/or fallback, and top-level const baseURLs
+ * compose into HTTP_CALLS identically across sequential, parallel, and
+ * incremental pipelines while bare env vars stay unguessed. */
+TEST(pipeline_axios_baseurl_static_expressions_issue3366) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_axios_static_3366_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(
+        tmp, "src/clients.ts",
+        "import axios from 'axios';\n"
+        "const API_PREFIX = '/api';\n"
+        "export const tplClient = axios.create({ baseURL: `${process.env.API_ORIGIN}/api` });\n"
+        "export const fallbackClient = axios.create({ baseURL: process.env.API_BASE_URL ?? '/api' "
+        "});\n"
+        "export const constClient = axios.create({ baseURL: API_PREFIX });\n"
+        "export const envClient = axios.create({ baseURL: process.env.API_BASE_URL });\n");
+    write_temp_file(
+        tmp, "src/caller.ts",
+        "import { tplClient, fallbackClient, constClient, envClient } from './clients';\n"
+        "export const callTpl = (id: string) => tplClient.get(`/orders/${id}/items`);\n"
+        "export const callFallback = (id: string) => fallbackClient.get(`/orders/${id}/items`);\n"
+        "export const callConst = (id: string) => constClient.get(`/orders/${id}/items`);\n"
+        "export const callEnv = (id: string) => envClient.get(`/orders/${id}/items`);\n");
+    for (int i = 0; i < 52; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "src/pad_%02d.ts", i);
+        snprintf(body, sizeof(body), "export function pad%02d(): number { return %d; }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
+    char *saved_single = old_single ? strdup(old_single) : NULL;
+
+    char db_seq[512];
+    char db_par[512];
+    char db_fresh[512];
+    snprintf(db_seq, sizeof(db_seq), "%s/seq.db", tmp);
+    snprintf(db_par, sizeof(db_par), "%s/par.db", tmp);
+    snprintf(db_fresh, sizeof(db_fresh), "%s/fresh.db", tmp);
+
+    cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    AxiosStaticBaseObs seq = observe_axios_static_base(tmp, db_seq);
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    AxiosStaticBaseObs par = observe_axios_static_base(tmp, db_par);
+
+    /* Edit API_PREFIX in clients.ts; untouched caller.ts must update incrementally. */
+    write_temp_file(
+        tmp, "src/clients.ts",
+        "import axios from 'axios';\n"
+        "const API_PREFIX = '/v2';\n"
+        "export const tplClient = axios.create({ baseURL: `${process.env.API_ORIGIN}/api` });\n"
+        "export const fallbackClient = axios.create({ baseURL: process.env.API_BASE_URL ?? '/api' "
+        "});\n"
+        "export const constClient = axios.create({ baseURL: API_PREFIX });\n"
+        "export const envClient = axios.create({ baseURL: process.env.API_BASE_URL });\n");
+    AxiosStaticBaseObs incr = observe_axios_static_base(tmp, db_par);
+    AxiosStaticBaseObs fresh = observe_axios_static_base(tmp, db_fresh);
+
+    if (saved_workers) {
+        cbm_setenv("CBM_WORKERS", saved_workers, 1);
+        free(saved_workers);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    if (saved_single) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", saved_single, 1);
+        free(saved_single);
+    } else {
+        cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    }
+    th_rmtree(tmp);
+
+    ASSERT_EQ(seq.run_rc, 0);
+    ASSERT_EQ(par.run_rc, 0);
+    ASSERT_EQ(seq.tpl_api, 1);
+    ASSERT_EQ(seq.tpl_raw, 0);
+    ASSERT_EQ(seq.fallback_api, 1);
+    ASSERT_EQ(seq.fallback_raw, 0);
+    ASSERT_EQ(seq.const_api, 1);
+    ASSERT_EQ(seq.const_raw, 0);
+    ASSERT_EQ(seq.env_raw, 1);
+    ASSERT_EQ(seq.env_api, 0);
+    ASSERT_MEM_EQ(&seq, &par, sizeof(seq));
+
+    ASSERT_EQ(fresh.run_rc, 0);
+    ASSERT_EQ(fresh.const_v2, 1);
+    ASSERT_EQ(fresh.const_api, 0);
+    ASSERT_EQ(incr.run_rc, 0);
+    ASSERT_MEM_EQ(&incr, &fresh, sizeof(fresh));
+    PASS();
+}
+
 /* Name-strategy exclusion on the client receiver's import: the import map's
  * value is a spelled name, so a client Variable only typed rules reach (cbm.h
  * CBM_PROP_TYPED_ONLY) is absent there, as if it were not defined, and the call
@@ -60476,6 +60617,7 @@ SUITE(pipeline_d) {
 #endif
     RUN_TEST(pipeline_tsjs_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_axios_wrapper_baseurl_composes_http_calls_issue1916);
+    RUN_TEST(pipeline_axios_baseurl_static_expressions_issue3366);
     RUN_TEST(pipeline_http_client_import_skips_a_typed_only_variable);
     RUN_TEST(pipeline_ts_crossfile_new_instance_method_call_issue1354);
     RUN_TEST(pipeline_ts_crossfile_field_type_method_call);
