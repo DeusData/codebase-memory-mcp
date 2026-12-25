@@ -1811,6 +1811,13 @@ TEST(lrp_ts_barrel_gives_only_what_files_export) {
          {{"a.ts", "export * from './b';\n"},
           {"b.ts", "export { mine as default } from './x';\n"},
           {"x.ts", "export function mine(): number { return 1; }\n"}}},
+        /* a line that the parser does not know: an export, of what nobody knows */
+        {"export { mine as safe } fro './a';\nexport * from './b';\n",
+         NULL,
+         {{"a.ts", "export function mine(): number { return 1; }\n"}, {"b.ts", exported_safe}}},
+        {"export { mine as safe } from './a' with { type: 'x' };\nexport * from './b';\n",
+         NULL,
+         {{"a.ts", "export function mine(): number { return 1; }\n"}, {"b.ts", exported_safe}}},
         /* a star target exports a name with an escape, which is not read */
         {star_ab,
          NULL,

@@ -3217,9 +3217,10 @@ static void pxc_rx_from(pxc_rx_ctx_t *c, pxc_rx_export_t *e, const cbm_gbuf_node
 
 /* A line of a file's scope (doclink_ts.c) that the search reads: its imports (I,
  * with `imports`), its `export *` lines (A), the names it exports (F S L E, D
- * when it is exported under its own name) and whether it is a module (M). */
+ * when it is exported under its own name), an export that could not be read (U)
+ * and whether it is a module (M). */
 static bool pxc_ts_line_counts(const char *line, size_t len, bool imports) {
-    if (len == 0 || !strchr(imports ? "IAFSLEDM" : "AFSLEDM", line[0])) {
+    if (len == 0 || !strchr(imports ? "IAFSLEDUM" : "AFSLEDUM", line[0])) {
         return false;
     }
     if (line[0] != 'D') {
@@ -3536,10 +3537,12 @@ static void pxc_rx_read(pxc_rx_ctx_t *c, int file) {
         pxc_rx_read_scope(c, text, &r);
     }
     bool module = false;
+    bool unread = false;
     bool passes_on = !text;
     for (int i = 0; i < r.rec_count; i++) {
         char kind = r.recs[i].kind;
         module = module || kind == 'M';
+        unread = unread || kind == 'U';
         passes_on = passes_on || kind == 'A' || kind == 'F' ||
                     (kind == 'L' && pxc_rx_record(&r, 'I', r.recs[i].field[SKIP_ONE]));
     }
@@ -3549,7 +3552,7 @@ static void pxc_rx_read(pxc_rx_ctx_t *c, int file) {
     }
     c->files.items[file].loose = !module;
     c->loose_count += !module;
-    c->files.items[file].unread = !text && passes;
+    c->files.items[file].unread = unread || (!text && passes);
     for (int i = 0; i < r.rec_count; i++) {
         if (strchr("FSLED", r.recs[i].kind)) {
             pxc_rx_read_export(c, &r, &r.recs[i]);

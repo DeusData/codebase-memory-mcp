@@ -2738,7 +2738,8 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      re-export statement has one IMPORTS edge per exported name instead of one
  *      for the statement. The edge of an import that binds no name says so
  *      (`binds`), and the stored scope of a file also lists the names an
- *      exported pattern binds and which exports are types only
+ *      exported pattern binds, which exports are types only and whether there
+ *      is an export line that could not be read
  *      (extract_imports.c, doclink_ts.c, pass_pkgmap.c, pass_lsp_cross.c,
  *      pass_calls.c). An index built before holds the old
  *      targets and edges for its unchanged files, so it rebuilds once on

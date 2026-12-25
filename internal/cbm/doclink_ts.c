@@ -30,6 +30,7 @@
  *                        `export { type x }`)
  *   D name flags         a top-level declaration: e exported, d the default
  *                        export (flags "-" for none)
+ *   U                    an export line that the parser could not read
  *   E name               a name exported without a D record: one that an
  *                        exported pattern (`export const { a: name } = o`) or
  *                        an exported alias (`export import name = ns.x`)
@@ -724,10 +725,10 @@ static TSNode ts_first_word(TSNode n) {
     return (TSNode){0};
 }
 
-static bool ts_has_type_word(TSNode n) {
+static bool ts_has_word(TSNode n, const char *word) {
     uint32_t nc = ts_node_child_count(n);
     for (uint32_t i = 0; i < nc; i++) {
-        if (ts_kind(ts_node_child(n, i), "type")) {
+        if (ts_kind(ts_node_child(n, i), word)) {
             return true;
         }
     }
@@ -758,7 +759,7 @@ static void ts_walk_export_clause(ts_walk_t *w, TSNode clause, TSNode src, bool 
             ts_string_field(w, src);
             ts_node_field(w, name);
         }
-        if (types || ts_has_type_word(spec)) {
+        if (types || ts_has_word(spec, "type")) {
             ts_sb_field(w->sb, "t", SKIP_ONE);
         }
     }
@@ -783,7 +784,7 @@ static void ts_walk_export(ts_walk_t *w, TSNode stmt) {
     for (uint32_t i = 0; i < nc; i++) {
         TSNode c = ts_node_child(stmt, i);
         if (ts_kind(c, "export_clause")) {
-            ts_walk_export_clause(w, c, src, ts_has_type_word(stmt));
+            ts_walk_export_clause(w, c, src, ts_has_word(stmt, "type"));
             return;
         }
         if (ts_kind(c, "namespace_export") && !ts_node_is_null(src)) {
@@ -903,6 +904,37 @@ static void ts_walk_nested(ts_walk_t *w, TSNode root) {
     ts_tree_cursor_delete(&cur);
 }
 
+/* An `export` that is part of no export statement: what is left of a line that
+ * the parser could not read, such as one with an import attribute. There it comes
+ * as an identifier, which this reserved word is nowhere else. */
+static bool ts_is_lost_export(const CBMExtractCtx *ctx, TSNode n) {
+    static const char word[] = "export";
+    if (ts_kind(n, word)) {
+        return !ts_kind(ts_node_parent(n), "export_statement");
+    }
+    uint32_t at = ts_node_start_byte(n);
+    return (ts_kind(n, "identifier") || ts_kind(n, "statement_identifier")) &&
+           ts_node_end_byte(n) - at == sizeof(word) - SKIP_ONE &&
+           memcmp(ctx->source + at, word, sizeof(word) - SKIP_ONE) == 0;
+}
+
+static bool ts_has_lost_export(const CBMExtractCtx *ctx, TSNode n) {
+    if (!ts_node_has_error(n)) {
+        return false;
+    }
+    bool lost = false;
+    bool down = true;
+    TSTreeCursor cur = ts_tree_cursor_new(n);
+    for (bool more = true; more && !lost;) {
+        lost = down && ts_is_lost_export(ctx, ts_tree_cursor_current_node(&cur));
+        down = (down && ts_tree_cursor_goto_first_child(&cur)) ||
+               ts_tree_cursor_goto_next_sibling(&cur);
+        more = down || ts_tree_cursor_goto_parent(&cur);
+    }
+    ts_tree_cursor_delete(&cur);
+    return lost;
+}
+
 const char *cbm_doclink_ts_scan_scope(CBMExtractCtx *ctx) {
     if (!ctx || ts_node_is_null(ctx->root)) {
         return NULL;
@@ -910,10 +942,12 @@ const char *cbm_doclink_ts_scan_scope(CBMExtractCtx *ctx) {
     ts_sb_t sb = {.a = ctx->arena};
     ts_sb_puts(&sb, CBM_DOCLINK_TS_SCOPE_TAG);
     ts_walk_t w = {.ctx = ctx, .sb = &sb};
+    bool lost_export = false;
     TSTreeCursor cur = ts_tree_cursor_new(ctx->root);
     for (bool more = ts_tree_cursor_goto_first_child(&cur); more;
          more = ts_tree_cursor_goto_next_sibling(&cur)) {
         TSNode c = ts_tree_cursor_current_node(&cur);
+        lost_export = lost_export || ts_has_lost_export(ctx, c);
         if (!ts_node_is_named(c)) {
             continue;
         }
@@ -932,6 +966,9 @@ const char *cbm_doclink_ts_scan_scope(CBMExtractCtx *ctx) {
     }
     ts_tree_cursor_delete(&cur);
     ts_walk_nested(&w, ctx->root);
+    if (lost_export) {
+        ts_sb_puts(&sb, "\nU");
+    }
     if (w.module_syntax) {
         ts_sb_puts(&sb, "\nM");
     }
