@@ -3101,6 +3101,30 @@ const char *cbm_registry_value_target(const cbm_registry_t *r, const char *qn) {
     return owned ? owned : qn;
 }
 
+bool cbm_registry_field_beside_method(const cbm_registry_t *r, const char *qn, const char *name) {
+    static const char fence[] = "#field";
+    if (!r || !qn || !name) {
+        return false;
+    }
+    size_t len = strlen(qn);
+    size_t name_len = strlen(name);
+    size_t fence_len = sizeof(fence) - 1;
+    char twin[CBM_SZ_1K];
+    if (len <= fence_len + name_len || len - fence_len >= sizeof(twin) ||
+        strcmp(qn + len - fence_len, fence) != 0) {
+        return false;
+    }
+    size_t twin_len = len - fence_len;
+    if (qn[twin_len - name_len - 1] != '.' ||
+        strncmp(qn + twin_len - name_len, name, name_len) != 0) {
+        return false;
+    }
+    memcpy(twin, qn, twin_len);
+    twin[twin_len] = '\0';
+    const char *label = cbm_registry_label_of(r, twin);
+    return label && strcmp(label, "Method") == 0;
+}
+
 /* Python evaluates a class statement's bases in the namespace of the body
  * that encloses it. For a class nested in a class, a bare base naming a class
  * defined EARLIER in that same class body is that sibling
@@ -4450,36 +4474,20 @@ static void candidates_without(const cbm_registry_t *r, const qn_array_t *arr, b
         .items = items, .count = n, .cap = n, .is_test = is_test, .is_test_cap = n, .lang = lang};
 }
 
-/* True when `qn` is a field fenced as `<twin>#field` and its twin, a Method
- * of the same type and name, is registered (the extractor fences a field
- * only for such a twin). */
-static bool registry_fenced_field_with_twin(const cbm_registry_t *r, const char *qn) {
-    static const char fence[] = "#field";
-    size_t flen = sizeof(fence) - 1;
-    size_t len = strlen(qn);
-    char twin[CBM_SZ_1K];
-    if (len <= flen || len - flen >= sizeof(twin) || strcmp(qn + len - flen, fence) != 0) {
-        return false;
-    }
-    memcpy(twin, qn, len - flen);
-    twin[len - flen] = 0;
-    return cbm_ht_get(r->exact, twin) != NULL;
-}
-
 /* The same-name candidates a call may reach, in `view` as candidates_without
  * builds it: all but the fields fenced beside a same-named Method. A call by
  * that name means the method; before the fence the two were one node, which
  * a call reached as the method, and a field read finds the field through
  * cbm_registry_value_target. Returns false, `view` untouched, when no
  * candidate is such a field. */
-static bool candidates_without_fenced_fields(const cbm_registry_t *r, const qn_array_t *arr,
-                                             qn_array_t *view, char **items, uint8_t *is_test,
-                                             uint8_t *lang) {
+static bool candidates_without_fenced_fields(const cbm_registry_t *r, const char *name,
+                                             const qn_array_t *arr, qn_array_t *view, char **items,
+                                             uint8_t *is_test, uint8_t *lang) {
     const uint8_t *flags = qn_test_flags(arr);
     const uint8_t *langs = qn_lang_flags(arr);
     int n = 0;
     for (int i = 0; i < arr->count; i++) {
-        if (registry_fenced_field_with_twin(r, arr->items[i])) {
+        if (cbm_registry_field_beside_method(r, arr->items[i], name)) {
             continue;
         }
         items[n] = arr->items[i];
@@ -4782,7 +4790,7 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
     char *unfenced_items[REG_MAX_CANDIDATES];
     uint8_t unfenced_test[REG_MAX_CANDIDATES];
     uint8_t unfenced_lang[REG_MAX_CANDIDATES];
-    if (candidates_without_fenced_fields(r, arr, &unfenced, unfenced_items, unfenced_test,
+    if (candidates_without_fenced_fields(r, lookup, arr, &unfenced, unfenced_items, unfenced_test,
                                          unfenced_lang)) {
         if (unfenced.count == 0) {
             return empty_result();
