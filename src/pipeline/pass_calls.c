@@ -146,10 +146,10 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
 
     /* The declaration a Java or Kotlin import names was found when the IMPORTS
      * edges were made; resolving it again without the package map would guess
-     * by name. The map is the parallel route's. */
+     * by name. */
     if (cbm_import_names_declaration(language)) {
-        return cbm_pxc_build_import_map(ctx->gbuf, ctx->project_name, rel_path, language, result,
-                                        out_keys, out_vals, out_count);
+        return cbm_pxc_build_calls_import_map(ctx->gbuf, ctx->project_name, rel_path, language,
+                                              result, out_keys, out_vals, out_count);
     }
 
     /* Fast path: build from cached extraction via the same resolver used for

@@ -2703,8 +2703,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      its name (registry.c, is_import_reachable): importing `p.Order` no longer
  *      prefers the members of `p.OrderItem`. An index built before holds such
  *      picks for its unchanged files, so it rebuilds once on upgrade.
+ *  75: Kotlin, sequential route: a call follows the import to the declaration
+ *      it names (pass_lsp_cross.c, cbm_pxc_build_calls_import_map), and a Java
+ *      import of a class not named like its file reaches the members of that
+ *      class. An index built before may hold calls to a namesake, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 74 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 75 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

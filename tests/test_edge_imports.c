@@ -2167,6 +2167,36 @@ TEST(ei_import_reaches_whole_names_parallel) {
     PASS();
 }
 
+/* Kotlin, one worker or a small project: of two functions or objects of one
+ * name the imported one is called, also through `pkg.*`. Inside `x.apply { }`
+ * a bare name is a member of x before it is one of the class around. */
+static const EILangFile ei_kotlin_files[] = {
+    {"k/One.kt", "package com.x.k1\n\nfun shared() = 1\n\nobject Reg {\n  fun reg() = 1\n}\n"},
+    {"k/Two.kt", "package com.x.k2\n\nfun shared() = 2\n\nobject Reg {\n  fun reg() = 2\n}\n"},
+    {"u/Name.kt", "package com.x.u\n\nimport com.x.k2.shared\n\nfun byName() = shared()\n"},
+    {"u/Object.kt", "package com.x.u\n\nimport com.x.k2.Reg\n\nfun byObject() = Reg.reg()\n"},
+    {"u/Package.kt", "package com.x.u\n\nimport com.x.k2.*\n\nfun byPackage() = shared()\n"},
+    {"u/Other.kt", "package com.x.u\n\nimport com.x.k1.*\n\nfun other() = shared()\n"},
+    {"k/Eng.kt", "package com.x.e\n\nclass Eng {\n  fun lint(code: Int) = code\n}\n"},
+    {"u/Scope.kt", "package com.x.u\n\nimport com.x.e.Eng\n\nclass Scope {\n"
+                   "  fun inside(e: Eng) { e.apply { lint(1) } }\n"
+                   "  private fun lint(code: Int) = 1\n}\n"},
+};
+static const EIEdgeRow ei_kotlin_rows[] = {
+    {"CALLS", "u.Name.byName", "k.Two.shared", false},
+    {"CALLS", "u.Object.byObject", "k.Two.Reg.reg", false},
+    {"CALLS", "u.Package.byPackage", "k.Two.shared", false},
+    {"CALLS", "u.Other.other", "k.One.shared", false},
+    {"CALLS", "u.Scope.Scope.inside", "k.Eng.Eng.lint", false},
+    {"CALLS", "u.Scope.Scope.inside", "u.Scope.Scope.lint", true},
+};
+
+TEST(ei_kotlin_calls_follow_the_import) {
+    ASSERT_TRUE(ei_edge_table("kotlin-import", ei_kotlin_files, EI_COUNT(ei_kotlin_files),
+                              ei_kotlin_rows, EI_COUNT(ei_kotlin_rows), 0));
+    PASS();
+}
+
 /* Index `files`, return the IMPORTS edges leaving `source_file` and, when
  * exactly one is expected, the name and file of its target. */
 static int ei_scala_single_import_target(const EILangFile *files, int nfiles,
@@ -4297,6 +4327,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_own_members_go_before_imported_ones_parallel);
     RUN_TEST(ei_import_reaches_whole_names);
     RUN_TEST(ei_import_reaches_whole_names_parallel);
+    RUN_TEST(ei_kotlin_calls_follow_the_import);
     RUN_TEST(ei_scala_split_package_same_name_top_level_is_ambiguous);
     RUN_TEST(ei_scala_import_ignores_nested_same_name);
     RUN_TEST(ei_scala_unresolvable_member_import_yields_no_owner_edge);
