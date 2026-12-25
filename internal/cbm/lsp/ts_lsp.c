@@ -4112,7 +4112,8 @@ static const CBMType *ts_infer_param_from_array_calls(TSLSPContext *ctx, TSNode 
                                   : ts_node_child_by_field_name(call, "arguments",
                                                                 TS_LSP_FIELD_LEN("arguments"));
                 if (ts_node_is_null(call) || strcmp(ts_node_type(call), "call_expression") != 0 ||
-                    ts_node_is_null(callee) || ts_node_start_byte(callee) != ts_node_start_byte(cur) ||
+                    ts_node_is_null(callee) ||
+                    ts_node_start_byte(callee) != ts_node_start_byte(cur) ||
                     ts_node_is_null(args) || param_index >= ts_node_named_child_count(args)) {
                     ok = false;
                     break;
@@ -4123,8 +4124,7 @@ static const CBMType *ts_infer_param_from_array_calls(TSLSPContext *ctx, TSNode 
                     break;
                 }
                 const CBMType *at = ts_eval_expr_type(ctx, arg);
-                if (!at || at->kind != CBM_TYPE_TEMPLATE ||
-                    !at->data.template_type.template_args ||
+                if (!at || at->kind != CBM_TYPE_TEMPLATE || !at->data.template_type.template_args ||
                     cbm_type_is_unknown(at->data.template_type.template_args[0]) ||
                     (found && !cbm_type_equal(found, at))) {
                     ok = false;

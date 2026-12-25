@@ -6642,11 +6642,11 @@ SUITE(ts_lsp) {
 
     /* Category 25: diagnostics */
     RUN_TEST(tslsp_diag_unknown_call_emits_unresolved);
-
-    /* Category 26: crash safety */
     RUN_TEST(tslsp_js_array_arg_informs_param_issue3515);
     RUN_TEST(tslsp_js_array_arg_conflicting_callers_stay_unknown_issue3515);
     RUN_TEST(tslsp_js_array_arg_escaping_function_stays_unknown_issue3515);
+
+    /* Category 26: crash safety */
     RUN_TEST(tslsp_nocrash_unclosed_string);
     RUN_TEST(tslsp_nocrash_self_referential_alias);
     RUN_TEST(tslsp_nocrash_deep_generic);
