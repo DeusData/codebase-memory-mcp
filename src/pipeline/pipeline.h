@@ -785,6 +785,14 @@ bool cbm_registry_scope_judgeable(const cbm_registry_t *r, const char *scope, si
  * field's QN, else `qn`. Pure; unit-tested in test_registry.c. */
 const char *cbm_registry_value_target(const cbm_registry_t *r, const char *qn);
 
+/* Whether `qn`, a definition named `name`, is a field beside the method of its
+ * own name (`<Owner>.<name>#field`, with the Method `<Owner>.<name>`): a call
+ * by the name means the method. The fence alone does not say so: members of a
+ * C++ template specialization can share a cut-off qualified name, and the
+ * field's twin then is a method of another name. Pure; unit-tested in
+ * test_registry.c. */
+bool cbm_registry_field_beside_method(const cbm_registry_t *r, const char *qn, const char *name);
+
 /* Find all QNs with a given simple name. Sets *out and *count.
  * Caller does NOT free the array (owned by registry). */
 int cbm_registry_find_by_name(const cbm_registry_t *r, const char *name, const char ***out,

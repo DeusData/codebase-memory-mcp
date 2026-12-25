@@ -16690,6 +16690,45 @@ static void fence_fields_named_like_methods(CBMExtractCtx *ctx, int methods_from
     }
 }
 
+// File-wide variant for languages whose methods live outside the type body:
+// Rust structs emit their Fields in the struct_item, while methods come later
+// from separate impl_item nodes via extract_rust_impl, so the class-body
+// fence above sees zero methods. Fence every Field whose QN equals any Method
+// QN in the file to `<Owner>.<name>#field`; the registry still files it under
+// its plain name and the Method keeps its own node.
+static void fence_fields_named_like_methods_anywhere(CBMExtractCtx *ctx) {
+    CBMDefinition *defs = ctx->result->defs.items;
+    int count = ctx->result->defs.count;
+    if (count <= 1) {
+        return;
+    }
+    const char **qns =
+        (const char **)cbm_arena_alloc(ctx->arena, (size_t)count * sizeof(const char *));
+    if (!qns) {
+        return;
+    }
+    size_t n = 0;
+    for (int i = 0; i < count; i++) {
+        if (defs[i].qualified_name && defs[i].label && strcmp(defs[i].label, "Method") == 0) {
+            qns[n++] = defs[i].qualified_name;
+        }
+    }
+    if (n == 0) {
+        return;
+    }
+    qsort(qns, n, sizeof(qns[0]), cmp_cstr_ptr);
+    for (int i = 0; i < count; i++) {
+        const char *qn = defs[i].qualified_name;
+        if (qn && defs[i].label && strcmp(defs[i].label, "Field") == 0 &&
+            bsearch(&qn, qns, n, sizeof(qns[0]), cmp_cstr_ptr)) {
+            char *fenced = cbm_arena_sprintf(ctx->arena, "%s#field", qn);
+            if (fenced) {
+                defs[i].qualified_name = fenced;
+            }
+        }
+    }
+}
+
 // Extract class-level variables (field declarations inside class bodies).
 // A declaration that extract_class_fields already made a Field (the defs from
 // `fields_from` on) is not minted again: Java, C# and Solidity list the same
@@ -18009,6 +18048,13 @@ void cbm_extract_definitions_without_module(CBMExtractCtx *ctx) {
 
     // Extract module-level variables
     extract_variables(ctx, ctx->root, spec);
+
+    // Rust methods live in separate impl_item nodes extracted after their
+    // struct, so the per-class-body fence cannot see a field/method name
+    // collision. Fence colliding fields file-wide to keep both nodes.
+    if (ctx->language == CBM_LANG_RUST) {
+        fence_fields_named_like_methods_anywhere(ctx);
+    }
 }
 
 /* True when rel_path names a Blazor component file. */

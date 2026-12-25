@@ -3280,11 +3280,19 @@ static int lsp_idx_site_row_cmp(const void *lhs, const void *rhs) {
     return a->row < b->row ? -1 : (a->row > b->row ? 1 : 0);
 }
 
+/* The Python engine's row for `pkg.f()` with a module `pkg` that has no `f` it
+ * could find. */
+static bool py_unresolved_module_row(const CBMResolvedCall *rc) {
+    return rc->strategy && strcmp(rc->strategy, "lsp_module_attr_unresolved") == 0;
+}
+
 /* Rows with a span that can answer a call, and the unresolved ones, which say
- * what the engine knew of the receiver (cbm_pipeline_go_name_guess_foreign). */
+ * what the engine knew of the receiver (cbm_pipeline_go_name_guess_foreign,
+ * cbm_pipeline_python_module_has_no_method). */
 static bool lsp_idx_has_site(const CBMResolvedCall *rc) {
     bool unresolved = rc->kind == CBM_RESOLVED_INVOCATION && rc->caller_qn && rc->callee_qn &&
-                      rc->strategy && strcmp(rc->strategy, "lsp_unresolved") == 0;
+                      rc->strategy &&
+                      (strcmp(rc->strategy, "lsp_unresolved") == 0 || py_unresolved_module_row(rc));
     return (unresolved || cbm_pipeline_invocation_row(rc)) &&
            cbm_pipeline_source_site_present(rc->site_start_byte, rc->site_end_byte);
 }
@@ -3829,6 +3837,61 @@ bool cbm_pipeline_go_name_guess_foreign(const cbm_pipeline_lsp_index_t *idx,
                            project_name, NULL, 0);
 }
 
+/* Whether the module of `attr_qn` (`P.pkg.f`) or a module of its package holds a
+ * module-level variable `f`. */
+static bool py_module_exports_variable(const cbm_registry_t *registry, const char *attr_qn) {
+    const char *leaf = strrchr(attr_qn, '.');
+    const char **qns = NULL;
+    int count = 0;
+    if (!leaf || cbm_registry_find_by_name(registry, leaf + SKIP_ONE, &qns, &count) != 0) {
+        return false;
+    }
+    size_t module_len = (size_t)(leaf - attr_qn);
+    for (int i = 0; i < count; i++) {
+        const char *label = cbm_registry_label_of(registry, qns[i]);
+        const char *dot = strrchr(qns[i], '.');
+        char owner[CBM_SZ_1K];
+        if (!label || strcmp(label, "Variable") != 0 || !dot ||
+            (size_t)(dot - qns[i]) >= sizeof(owner) || strncmp(qns[i], attr_qn, module_len) != 0 ||
+            qns[i][module_len] != '.') {
+            continue;
+        }
+        snprintf(owner, sizeof(owner), "%.*s", (int)(dot - qns[i]), qns[i]);
+        if (!cbm_label_is_type_like(cbm_registry_label_of(registry, owner))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool cbm_pipeline_python_module_has_no_method(const cbm_pipeline_lsp_index_t *idx,
+                                              const CBMResolvedCallArray *arr, const CBMCall *call,
+                                              const cbm_resolution_t *res,
+                                              const cbm_registry_t *registry) {
+    const char *label =
+        res->qualified_name ? cbm_registry_label_of(registry, res->qualified_name) : NULL;
+    bool guess = cbm_suppress_weak_import_bound_call(true, true, res->strategy) ||
+                 (res->strategy && strcmp(res->strategy, "import_map_suffix") == 0);
+    if (!guess || !label || strcmp(label, "Method") != 0 || !idx || !arr ||
+        !call->enclosing_func_qn) {
+        return false;
+    }
+    bool on_module = false;
+    int first = 0;
+    int count = lsp_idx_site_range(idx, call, &first);
+    for (int i = first; i < first + count; i++) {
+        const CBMResolvedCall *rc = &arr->items[idx->site_rows[i].row];
+        if (!py_unresolved_module_row(rc) || strcmp(rc->caller_qn, call->enclosing_func_qn) != 0) {
+            continue;
+        }
+        if (py_module_exports_variable(registry, rc->callee_qn)) {
+            return false;
+        }
+        on_module = true;
+    }
+    return on_module;
+}
+
 /* The matcher's answer by its scan of every row, where the index may not hold
  * the answer. */
 static const CBMResolvedCall *lsp_idx_scan(const CBMResolvedCallArray *arr, const CBMCall *call,
@@ -4298,6 +4361,10 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
              cbm_python_import_binding_contradicts(&result->imports, call->callee_name,
                                                    res.qualified_name, rc->main_gbuf,
                                                    rc->project_name, rel)) ||
+            /* MUST match pass_calls.c exactly. */
+            (lang == CBM_LANG_PYTHON &&
+             cbm_pipeline_python_module_has_no_method(&lsp_index, &result->resolved_calls, call,
+                                                      &res, rc->registry)) ||
             cbm_suppress_external_import_shadow(call->callee_name, res.strategy, &result->imports,
                                                 imp_keys, imp_count, cbm_pipeline_get_pkgmap(),
                                                 cbm_pipeline_get_nsmap()) ||
@@ -5078,7 +5145,7 @@ static void resolve_file_semantic(resolve_ctx_t *rc, resolve_worker_state_t *ws,
         const cbm_gbuf_node_t *tn = cbm_gbuf_find_by_qn(rc->main_gbuf, tqn);
         const cbm_gbuf_node_t *sn = cbm_gbuf_find_by_qn(rc->main_gbuf, sqn);
         if (tn && sn && tn->id != sn->id) {
-            cbm_gbuf_insert_edge(ws->local_edge_buf, sn->id, tn->id, "IMPLEMENTS", "{}");
+            cbm_semantic_impl_trait_edge(ws->local_edge_buf, sn, tn, rel);
             ws->semantic_resolved++;
         }
     }
