@@ -1842,6 +1842,99 @@ TEST(cpp_class_explicit_instantiation_parses_issue3233) {
     PASS();
 }
 
+/* #2482: an empty braced default argument, `Options options = {}`, read as a
+ * compound literal with a MISSING type, so the file was parse_partial, and a
+ * function whose rvalue reference parameter had one was no Function. */
+TEST(cpp_empty_brace_default_argument_parses_issue2482) {
+    static const char *const defs[] = {"configure", "tune", "resize", "main", NULL};
+    const char *src = "struct Options { int level; };\n"
+                      "void configure(Options options = {}) { (void)options; }\n"
+                      "void tune(int a, std::vector<int> values = {}, const Options &b = { }) {}\n"
+                      "void take(Options &&options = {}) {}\n"
+                      "struct Widget {\n"
+                      "  void resize(int width = {}, int height = {}) {}\n"
+                      "};\n"
+                      "int main() {\n"
+                      "  configure();\n"
+                      "  return 0;\n"
+                      "}\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_CPP, "src/options.cpp", src, defs), 0);
+    CBMFileResult *r = do_extract(src, CBM_LANG_CPP, "src/options.cpp");
+    ASSERT_NOT_NULL(r);
+    bool take_is_function = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        take_is_function = take_is_function || (d->name && strcmp(d->name, "take") == 0 &&
+                                                d->label && strcmp(d->label, "Function") == 0);
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(take_is_function);
+    PASS();
+}
+
+/* GUARD (#2482): the default argument rule takes only the empty list. This file
+ * has no such default, but its macro line is a parse error. With a full
+ * initializer list as the default, the parser resumed at the `{` of a later
+ * function (`auto state = value ... {`) and lost every definition. */
+TEST(cpp_empty_brace_default_keeps_broken_file_issue2482) {
+    const char *src = "namespace app::config {\n"
+                      "Result<std::vector<int>> read_ports(Value list, std::string_view name) {\n"
+                      "  std::vector<int> ports;\n"
+                      "  for (auto item : list) {\n"
+                      "    ASSIGN_OR_RETURN(auto port, read_int(item, name, \"ports\"));\n"
+                      "    ports.push_back(port);\n"
+                      "  }\n"
+                      "  return ports;\n"
+                      "}\n"
+                      "Result<bool> is_missing(Value& value) {\n"
+                      "  bool missing = false;\n"
+                      "  auto state = value.check().get(missing);\n"
+                      "  return missing;\n"
+                      "}\n"
+                      "int64_t remaining(std::string_view view, size_t pos) {\n"
+                      "  return static_cast<int64_t>(pos == std::string_view::npos\n"
+                      "                                  ? view.size()\n"
+                      "                                  : view.size() - pos - 1);\n"
+                      "}\n"
+                      "}  // namespace app::config\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_CPP, "src/config.cpp");
+    ASSERT_NOT_NULL(r);
+    bool named = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        named = named || (d->name && strcmp(d->name, "read_ports") == 0 && d->qualified_name &&
+                          strstr(d->qualified_name, "app::config.read_ports"));
+    }
+    cbm_free_result(r);
+    ASSERT_TRUE(named);
+    PASS();
+}
+
+/* GUARD (#2482): `{}` is one token in that rule. As two tokens, a default with
+ * values, `= {{"key", "value"}}`, was no longer repaired as a missing type: the
+ * class around it and the method disappeared. */
+TEST(cpp_nonempty_brace_default_keeps_class_issue2482) {
+    const char *src = "namespace app {\n"
+                      "class SinkTest : public Base {\n"
+                      "  void add_gauge(const std::string& name, uint64_t value, bool used = true,\n"
+                      "                 const TagVector& tags = {{\"key\", \"value\"}}) {\n"
+                      "    snapshot(name, value);\n"
+                      "  }\n"
+                      "  void after() {}\n"
+                      "};\n"
+                      "}  // namespace app\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_CPP, "src/sink_test.cpp");
+    ASSERT_NOT_NULL(r);
+    bool cls = has_def(r, "SinkTest");
+    bool method = has_def(r, "add_gauge");
+    bool after = has_def(r, "after");
+    cbm_free_result(r);
+    ASSERT_TRUE(cls);
+    ASSERT_TRUE(method);
+    ASSERT_TRUE(after);
+    PASS();
+}
+
 /* GUARD (#3233, #949): Godot's GDCLASS(Name, Base) line in a class body stays
  * flagged -- a macro whose expansion can define members the graph does not see
  * -- while the class and its written members are still read. */
@@ -3383,6 +3476,9 @@ SUITE(parse_coverage) {
     RUN_TEST(json_plus_signed_exponent_parses_issue3235);
     RUN_TEST(rust_attribute_on_tuple_element_parses_issue3237);
     RUN_TEST(cpp_class_explicit_instantiation_parses_issue3233);
+    RUN_TEST(cpp_empty_brace_default_argument_parses_issue2482);
+    RUN_TEST(cpp_empty_brace_default_keeps_broken_file_issue2482);
+    RUN_TEST(cpp_nonempty_brace_default_keeps_class_issue2482);
     RUN_TEST(cpp_godot_gdclass_line_stays_flagged_issue3233);
     RUN_TEST(css_named_container_query_parses_issue3234);
     RUN_TEST(css_custom_variant_selector_parses_issue3234);

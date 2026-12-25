@@ -6,8 +6,9 @@
  * of edge got lost there, and a full index of the same tree has them:
  *   - edges a KEPT file makes onto a node the repair re-creates: the
  *     file-scope references of a header that shares its source's Module node
- *     (foo.h and foo.cc), and DEFINES_METHOD from a type to a method in
- *     another file (C++ out-of-line definitions; Go is left out, see below);
+ *     (foo.h and foo.cc), DEFINES_METHOD from a type to a method in another
+ *     file (C++ out-of-line definitions, Go methods), and IMPLEMENTS of a
+ *     Rust `impl` away from its type's file;
  *   - edges a pass reads from kept files: OVERRIDE needs the DEFINES_METHOD
  *     edges of a kept base.
  * Each case removes or re-types a definition that a file calls, which pulls
@@ -188,6 +189,13 @@ static bool ur_case_run(const ur_case_t *c, bool parallel) {
 }
 
 #define UR_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* A character JSON escapes, where a file name may hold it. */
+#ifdef _WIN32
+#define UR_QUOTE "'"
+#else
+#define UR_QUOTE "\""
+#endif
 
 /* ── C++: all three shapes ──────────────────────────────────────── */
 
@@ -401,11 +409,8 @@ TEST(update_repair_php_parallel) {
  * Server re-creates Server: it satisfies a kept interface (IMPLEMENTS,
  * OVERRIDE through the kept interface's method set), calls through a field
  * typed in a kept package and through an embedded kept type, and the edited
- * file declares an interface that a kept type satisfies.
- * Not covered yet: the other method files of a re-created Go type. An update
- * does not re-parse them (store.c, variant partner files), because a closure
- * of up to 8 files resolves each file against its own imports only, and a
- * method file would lose the calls whose types only a sibling file imports. ── */
+ * file declares an interface that a kept type satisfies. The next case
+ * re-parses another method file of the re-created type. ── */
 
 #define GO_SERVER(area)                                                \
     "package app\n\nimport (\n\t\"demo/base\"\n\t\"demo/read\"\n)\n\n" \
@@ -447,6 +452,51 @@ TEST(update_repair_go_parallel) {
     PASS();
 }
 
+/* A method file that reaches a type only its sibling imports (etcd:
+ * `s.read.LinearizableReadNotify` in v3_server.go, the field and its import
+ * in server.go). A body edit of server.go re-parses both files; a closure of
+ * up to 8 files resolved each against its own imports, and sync.go imports
+ * util, not read. The field's package lies under the type's own package
+ * (server/etcdserver/read), so the type's scope records no identity for it
+ * (the module-local spelling already names it) and nothing pulls it in. */
+#define GO_SIB_SERVER(area)                          \
+    "package app\n\nimport \"demo/app/read\"\n\n"    \
+    "type Server struct {\n\tread *read.Read\n}\n\n" \
+    "func (s *Server) Area() int { return " area " }\n"
+
+static const ur_file_t go_sib_files[] = {
+    {"go.mod", "module demo\n\ngo 1.21\n"},
+    {"app/read/read.go",
+     "package read\n\ntype Read struct{}\n\nfunc (r *Read) Notify() int { return 1 }\n"},
+    {"util/util.go", "package util\n\nfunc Crop(x int) int { return x - 1 }\n"},
+    {"app/server.go", GO_SIB_SERVER("1")},
+    {"app/sync.go", "package app\n\nimport \"demo/util\"\n\n"
+                    "func (s *Server) Sync() int { return s.read.Notify() + util.Crop(1) }\n"},
+};
+static const char *const go_sib_wanted[] = {
+    "DEFINES_METHOD urinc.app.Server>urinc.app.Server.Sync\n",
+    "CALLS urinc.app.Server.Sync>urinc.app.read.Read.Notify\n",
+    "CALLS urinc.app.Server.Sync>urinc.util.Crop\n", NULL};
+static const ur_case_t go_sib_case = {go_sib_files,
+                                      UR_COUNT(go_sib_files),
+                                      "app/server.go",
+                                      GO_SIB_SERVER("2"),
+                                      "pad/pad%d.go",
+                                      "package pad\n\nfunc Pad%d() int { return %d }\n",
+                                      false,
+                                      go_sib_wanted,
+                                      0};
+
+TEST(update_repair_go_sibling_import) {
+    ASSERT_TRUE(ur_case_run(&go_sib_case, false));
+    PASS();
+}
+
+TEST(update_repair_go_sibling_import_parallel) {
+    ASSERT_TRUE(ur_case_run(&go_sib_case, true));
+    PASS();
+}
+
 /* ── Rust: a trait implementation over a kept default (a removal falls
  *    back to a full rebuild in Rust, a re-typed definition repairs) ── */
 
@@ -479,6 +529,44 @@ TEST(update_repair_rust) {
 
 TEST(update_repair_rust_parallel) {
     ASSERT_TRUE(ur_case_run(&rust_case, true));
+    PASS();
+}
+
+/* ── Rust: the file that defines a type is edited; its trait implementations
+ *    stand next to the trait and in a third file, whose name is not ASCII
+ *    and needs an escape in JSON ───────────────────────────────────── */
+
+static const ur_file_t rust_impl_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod ext;\npub mod mark;\npub mod sender;\n"},
+    {"src/sender.rs", "pub struct Sender;\nimpl Sender {\n    pub fn close(&self) {}\n}\n"},
+    {"src/ext.rs", "pub trait Ext {\n    fn extra(&self) {}\n}\n"},
+    {"src/mark.rs", "use crate::sender::Sender;\n\npub trait Mark {\n    fn mark(&self) {}\n}\n"
+                    "impl Mark for Sender {\n    fn mark(&self) {}\n}\n"},
+    {"src/gl\xc3\xbc" UR_QUOTE "e.rs", "use crate::ext::Ext;\nuse crate::sender::Sender;\n\n"
+                                       "impl Ext for Sender {\n    fn extra(&self) {}\n}\n"},
+};
+static const char *const rust_impl_wanted[] = {
+    "IMPLEMENTS urinc.src.sender.Sender>urinc.src.ext.Ext\n",
+    "IMPLEMENTS urinc.src.sender.Sender>urinc.src.mark.Mark\n", NULL};
+static const ur_case_t rust_impl_case = {
+    rust_impl_files,
+    UR_COUNT(rust_impl_files),
+    "src/sender.rs",
+    "pub struct Sender;\nimpl Sender {\n    pub fn close(&self) {}\n}\n// edited\n",
+    "src/pad%d.rs",
+    "pub fn pad%d() -> i32 {\n    %d\n}\n",
+    false,
+    rust_impl_wanted,
+    0};
+
+TEST(update_repair_rust_impl_in_other_file) {
+    ASSERT_TRUE(ur_case_run(&rust_impl_case, false));
+    PASS();
+}
+
+TEST(update_repair_rust_impl_in_other_file_parallel) {
+    ASSERT_TRUE(ur_case_run(&rust_impl_case, true));
     PASS();
 }
 
@@ -636,8 +724,12 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_php_parallel);
     RUN_TEST(update_repair_go);
     RUN_TEST(update_repair_go_parallel);
+    RUN_TEST(update_repair_go_sibling_import);
+    RUN_TEST(update_repair_go_sibling_import_parallel);
     RUN_TEST(update_repair_rust);
     RUN_TEST(update_repair_rust_parallel);
+    RUN_TEST(update_repair_rust_impl_in_other_file);
+    RUN_TEST(update_repair_rust_impl_in_other_file_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
 }
