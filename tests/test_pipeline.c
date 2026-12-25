@@ -56331,9 +56331,8 @@ TEST(pipeline_c_include_lookup_stays_in_repo_root) {
 
 /* Three headers with a class of the same name: the one the caller includes is
  * called, and an update that swaps the include follows it, as a full index
- * does. A small update resolves the edited file by itself, with only the
- * modules it includes loaded; two of them have the class in a namespace, so
- * that route needs to know the includes as well. */
+ * does. Two more headers it always includes have the class in a namespace; the
+ * name written without a qualifier means the one at the top level. */
 TEST(pipeline_cpp_receiver_follows_a_swapped_include_on_update) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "%s/cbm_incrcv_XXXXXX", cbm_tmpdir());
