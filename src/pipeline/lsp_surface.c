@@ -32,7 +32,7 @@
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
 #include "foundation/sha256.h"
-#include "pipeline/doc_links.h"  /* cbm_doclinks_storable_scope */
+#include "pipeline/doc_links.h" /* cbm_doclinks_storable_scope */
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/type_scope.h" /* the type labels identities may name */
 #include "pipeline/worker_pool.h"

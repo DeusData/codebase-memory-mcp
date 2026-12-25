@@ -3001,10 +3001,11 @@ TEST(ei_ts_every_value_of_a_row_counts) {
     PASS();
 }
 
-/* The update tells an edit that importers see from one of a body or a comment by a
- * fingerprint of the declarations. An edit of each kind: every one that can change
- * what a call in another file reaches has to count. Class E has a base and types
- * from another file, which the update does not know when it looks at a.ts. */
+/* The update compares the row of the edited file with the stored one, to tell an
+ * edit that importers see from one of a body or a comment. An edit of each kind:
+ * every one that can change what a call in another file reaches has to count.
+ * Class E has a base and types from another file, which the update does not know
+ * when it looks at a.ts. */
 TEST(ei_ts_every_change_that_importers_see_counts) {
 #define EI_CLASS(deco, exp, base, impl, field, made, getter, param, ret, dep, body)              \
     "import { Base, Other, Shape, Form } from './base';\n" deco "\n" exp "class E extends " base \
