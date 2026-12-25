@@ -8,6 +8,10 @@
 #include "../cbm.h"
 #include "go_lsp.h" // CBMLSPDef, CBMResolvedCallArray reused across languages
 
+// The method_names_str of a PyStarImport record that leaves out the same names
+// as the module's star record before it (pass_lsp_cross.c writes them once).
+#define CBM_PY_STAR_SAME_NAMES "|"
+
 // Lambda body record. When a lambda is assigned to a name (`fn =
 // lambda x: x.method()`), we stash its parameter list + body so the
 // next call site (`fn(arg)`) can do call-site driven inference.

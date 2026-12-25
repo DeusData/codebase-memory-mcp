@@ -1922,10 +1922,11 @@ static void pp_add_file_doc(cbm_gbuf_t *gb, const cbm_gbuf_node_t *file_node, co
     cbm_free(CBM_MEM_CLASS_GBUF_STRING, neu);
 }
 
-/* Create IMPORTS edges for one file's imports (parallel path). */
+/* Create IMPORTS edges for one file's imports (parallel path), recording each
+ * JS/TS named import's barrel request in `barrels` (nullable). */
 static int create_imports_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
                                 const char *rel, CBMLanguage language, CBMHashTable *namespace_map,
-                                const cbm_scala_index_t *scala_index) {
+                                const cbm_scala_index_t *scala_index, CBMTsBarrels *barrels) {
     int count = 0;
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
     const cbm_gbuf_node_t *source_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
@@ -1945,11 +1946,7 @@ static int create_imports_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *re
             const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
                 ctx, rel, file_qn, language, imp, namespace_map, scala_index);
             if (target && target->id != source_node->id) {
-                char esc_ln[CBM_SZ_128];
-                cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
-                char imp_props[CBM_SZ_256];
-                snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"}", esc_ln);
-                cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS", imp_props);
+                cbm_pipeline_insert_import_edge(ctx, rel, imp, source_node, target, barrels);
                 count++;
             }
         }
@@ -2031,10 +2028,13 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
                                        &scala_index);
         cbm_free(CBM_MEM_CLASS_OTHER, namespaces);
     }
+    /* JS/TS barrel requests, answered once every IMPORTS edge exists. */
+    CBMTsBarrels *barrels = cbm_pxc_ts_barrels_new();
 
     for (int i = 0; i < file_count; i++) {
         if (cbm_pipeline_check_cancel(ctx)) {
             cbm_pipeline_import_maps_free(namespace_map, scala_index);
+            cbm_pxc_ts_barrels_free(barrels);
             return CBM_NOT_FOUND;
         }
 
@@ -2046,6 +2046,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             if (!cbm_pipeline_test_extraction_ok(ctx, files[i].language, result)) {
                 cbm_pipeline_result_release(result, loaded);
                 cbm_pipeline_import_maps_free(namespace_map, scala_index);
+                cbm_pxc_ts_barrels_free(barrels);
                 return CBM_PIPELINE_ABORT_PRESERVE_DB;
             }
         }
@@ -2056,6 +2057,7 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         if (!cbm_pipeline_test_result_ok(ctx, result)) {
             cbm_pipeline_result_release(result, loaded);
             cbm_pipeline_import_maps_free(namespace_map, scala_index);
+            cbm_pxc_ts_barrels_free(barrels);
             return CBM_PIPELINE_ABORT_PRESERVE_DB;
         }
 
@@ -2077,8 +2079,9 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             }
         }
 
-        imports_edges +=
-            create_imports_edges(ctx, result, rel, files[i].language, namespace_map, scala_index);
+        imports_edges += create_imports_edges(ctx, result, rel, files[i].language, namespace_map,
+                                              scala_index, barrels);
+        cbm_pxc_ts_barrels_scope(barrels, rel, result->doc_scope);
         create_channel_edges(ctx, result, rel);
         cbm_pipeline_diagram_arrows(ctx, result);
         cbm_pipeline_create_env_configures_for_file(ctx, result, rel);
@@ -2096,6 +2099,10 @@ int cbm_build_registry_from_cache(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
     cbm_pipeline_import_maps_free(NULL, scala_index);
     cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
     cbm_pipeline_set_nsmap(namespace_map);
+    /* Every IMPORTS edge exists: answer each barrel request once; the
+     * resolve workers only read the answers. */
+    cbm_pxc_ts_barrels_resolve(barrels, ctx);
+    cbm_pxc_ts_barrels_publish(barrels);
 
     cbm_registry_build_swift_owners(ctx->registry, ctx->gbuf, ctx->repo_path, ctx->excluded_dirs,
                                     ctx->excluded_count);
@@ -2559,29 +2566,11 @@ static bool emit_route_registration(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
     char rp[CBM_SZ_256];
     snprintf(rp, sizeof(rp), "{\"method\":\"%s\"}", method ? method : "ANY");
     int64_t rid = cbm_gbuf_upsert_node(gbuf, "Route", route_path, rqn, "", 0, 0, rp);
-    char esc_cn[CBM_SZ_256]; /* sliced source text: escape quotes/newlines */
-    char esc_rp[CBM_SZ_512];
-    cbm_json_escape(esc_cn, sizeof(esc_cn), call->callee_name);
-    cbm_json_escape(esc_rp, sizeof(esc_rp), route_path);
-    char props[CBM_SZ_1K];
-    snprintf(props, sizeof(props),
-             "{\"callee\":\"%s\",\"url_path\":\"%s\",\"via\":\"route_registration\"}", esc_cn,
-             esc_rp);
-    bool emitted = cbm_gbuf_insert_edge(gbuf, source->id, rid, "CALLS", props) > 0;
-    if (handler_ref && handler_ref[0] != '\0') {
-        const cbm_gbuf_node_t *h =
-            cbm_pipeline_resolve_route_handler(registry, main_gbuf, project_name, source, call,
-                                               handler_ref, module_qn, result, ik, iv, ic, lang);
-        if (h && h->qualified_name) {
-            char hp[CBM_SZ_1K]; /* must exceed escaped value + wrapper or snprintf cuts the
-                                   closing brace */
-            char esc_h2[CBM_SZ_512];
-            cbm_json_escape(esc_h2, sizeof(esc_h2), h->qualified_name);
-            snprintf(hp, sizeof(hp), "{\"handler\":\"%s\"}", esc_h2);
-            cbm_gbuf_insert_edge(gbuf, h->id, rid, "HANDLES", hp);
-        }
-    }
-    return emitted;
+    const cbm_gbuf_node_t *handler =
+        cbm_pipeline_resolve_route_handler(registry, main_gbuf, project_name, source, call,
+                                           handler_ref, module_qn, result, ik, iv, ic, lang);
+    return cbm_pipeline_emit_route_registration(gbuf, source->id, rid, call->callee_name,
+                                                route_path, handler);
 }
 
 /* Reject regex metacharacters, spaces, double-slashes in URL candidates. */
@@ -4267,7 +4256,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 /* Python LEGB fallback first (MUST match pass_calls.c). */
                 res = cbm_pipeline_resolve_bound_call(
                     rc->registry, rc->main_gbuf, call, module_qn, imp_keys, imp_vals, imp_count,
-                    lang, &result->imports, cbm_pipeline_caller_is_test(source_node, rel, lang));
+                    lang, result, cbm_pipeline_caller_is_test(source_node, rel, lang));
             }
         }
         /* VB.NET member call with receiver-type evidence (the file
@@ -4873,9 +4862,10 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                 (lang == CBM_LANG_SQL)
                     ? cbm_registry_resolve_lineage(rc->registry, usage->ref_name, module_qn,
                                                    imp_keys, imp_vals, imp_count)
-                    : cbm_registry_resolve_ref(rc->registry, usage->ref_name, module_qn, imp_keys,
-                                               imp_vals, imp_count, lang,
-                                               cbm_pipeline_caller_is_test(src, rel, lang));
+                    : cbm_registry_resolve_ref_scoped(
+                          rc->registry, rc->main_gbuf, usage->ref_name, cbm_usage_own_first(usage),
+                          usage->enclosing_func_qn, module_qn, imp_keys, imp_vals, imp_count, lang,
+                          cbm_pipeline_caller_is_test(src, rel, lang));
             if (!res.qualified_name || res.qualified_name[0] == '\0') {
                 continue;
             }
@@ -5065,9 +5055,10 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
             }
             continue;
         }
-        cbm_resolution_t res =
-            cbm_registry_resolve_ref(rc->registry, rw->var_name, module_qn, imp_keys, imp_vals,
-                                     imp_count, lang, cbm_pipeline_caller_is_test(src, rel, lang));
+        cbm_resolution_t res = cbm_registry_resolve_ref_scoped(
+            rc->registry, rc->main_gbuf, rw->var_name, !rw->of_other_type, rw->enclosing_func_qn,
+            module_qn, imp_keys, imp_vals, imp_count, lang,
+            cbm_pipeline_caller_is_test(src, rel, lang));
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
             continue;
         }

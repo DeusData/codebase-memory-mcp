@@ -346,6 +346,19 @@ static void ts_emit_unresolved_call_at(TSLSPContext *ctx, const char *expr_text,
     cbm_resolvedcall_push(ctx->resolved_calls, ctx->arena, rc);
 }
 
+const char *cbm_ts_type_keyword(const char *text, size_t len) {
+    static const char *const keywords[] = {
+        "string", "number", "boolean",   "bigint", "any",    "unknown", "void",
+        "never",  "null",   "undefined", "object", "symbol", NULL,
+    };
+    for (int i = 0; keywords[i]; i++) {
+        if (strlen(keywords[i]) == len && memcmp(text, keywords[i], len) == 0) {
+            return keywords[i];
+        }
+    }
+    return NULL;
+}
+
 // Parse a textual TS type into a CBMType. Pragmatic v1: handle the common cases
 // (identifier, qualified.identifier, T[], T<U,V>, Promise<T>, T | U, T & U, predefined).
 // Anything more complex falls back to NAMED with the original text.
@@ -619,15 +632,9 @@ static const CBMType *parse_ts_type_text(CBMArena *arena, const char *text, cons
     }
 
     // Builtins / predefined type keywords.
-    static const char *const builtins[] = {
-        "string", "number", "boolean",   "bigint", "any",    "unknown", "void",
-        "never",  "null",   "undefined", "object", "symbol", NULL,
-    };
-    for (int i = 0; builtins[i]; i++) {
-        size_t bl = strlen(builtins[i]);
-        if (len == bl && memcmp(text, builtins[i], bl) == 0) {
-            return cbm_type_builtin(arena, builtins[i]);
-        }
+    const char *keyword = cbm_ts_type_keyword(text, len);
+    if (keyword) {
+        return cbm_type_builtin(arena, keyword);
     }
 
     // Trailing `[]` → Array<elem>. Strip and recurse.

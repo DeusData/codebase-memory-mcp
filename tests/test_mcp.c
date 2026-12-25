@@ -22637,6 +22637,125 @@ TEST(tool_cross_repo_status_and_wildcard_skipped_projects) {
     PASS();
 }
 
+/* Add a call of `url` that no project has a route for. */
+static bool mcp_cross_repo_add_call(const char *cache, const char *project, const char *url) {
+    char db_path[CBM_SZ_1K];
+    char props[CBM_SZ_256];
+    snprintf(db_path, sizeof(db_path), "%s/%s.db", cache, project);
+    snprintf(props, sizeof(props), "{\"url_path\":\"%s\",\"method\":\"POST\"}", url);
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    cbm_node_t caller = {.project = project,
+                         .label = "Function",
+                         .name = "call_proxy",
+                         .qualified_name = "cross.source.call_proxy",
+                         .file_path = "client.c"};
+    cbm_node_t route = {.project = project,
+                        .label = "Route",
+                        .name = url,
+                        .qualified_name = "__route__POST__proxied",
+                        .file_path = "client.c"};
+    int64_t caller_id = store ? cbm_store_upsert_node(store, &caller) : 0;
+    int64_t route_id = store ? cbm_store_upsert_node(store, &route) : 0;
+    cbm_edge_t call = {.project = project,
+                       .source_id = caller_id,
+                       .target_id = route_id,
+                       .type = "HTTP_CALLS",
+                       .properties_json = props};
+    bool ok = caller_id > 0 && route_id > 0 && cbm_store_insert_edge(store, &call) > 0;
+    cbm_store_close(store);
+    return ok;
+}
+
+/* What is wrong with public_paths is in the answer of the run, not only in the
+ * daemon's log: a skipped entry, a key that is there twice, one that two
+ * projects have, and one that takes calls from a shorter one of another project.
+ * The answer names the first ones and counts them all. */
+TEST(tool_cross_repo_reports_public_path_warnings_issue3569) {
+    char cache[256];
+    snprintf(cache, sizeof(cache), "%s/cbm-mcp-cross-paths-XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(cache));
+    const char *saved_cache = getenv("CBM_CACHE_DIR");
+    char *saved_cache_copy = saved_cache ? strdup(saved_cache) : NULL;
+    cbm_setenv("CBM_CACHE_DIR", cache, 1);
+
+    const char *web = "cross-paths-web";
+    const char *cart = "cross-paths-cart";
+    char root[CBM_SZ_512];
+    char web_file[CBM_SZ_1K];
+    char cart_file[CBM_SZ_1K];
+    char db_path[CBM_SZ_1K];
+    snprintf(root, sizeof(root), "%s/cart", cache);
+    snprintf(web_file, sizeof(web_file), "%s/.codebase-memory.json", cache);
+    snprintf(cart_file, sizeof(cart_file), "%s/.codebase-memory.json", root);
+    snprintf(db_path, sizeof(db_path), "%s/%s.db", cache, cart);
+    bool ready = mcp_cross_repo_seed_http_match(cache, web, cart, cache) &&
+                 mcp_cross_repo_add_call(cache, web, "/api/cart/v1/items");
+    cbm_store_t *store = cbm_store_open_path(db_path);
+    ready = ready && store && cbm_store_upsert_project(store, cart, root) == CBM_STORE_OK;
+    cbm_store_close(store);
+
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    ASSERT_TRUE(cbm_mcp_server_set_session_context(srv, cache, NULL));
+    char args[CBM_SZ_2K];
+    snprintf(args, sizeof(args),
+             "{\"repo_path\":\"%s\",\"name\":\"%s\",\"mode\":\"cross-repo-intelligence\","
+             "\"target_projects\":[\"%s\"]}",
+             cache, web, cart);
+
+    char *quiet = cbm_mcp_handle_tool(srv, "index_repository", args);
+    bool no_warnings = response_contains_json_fragment(quiet, "\"cross_http_calls\":1") &&
+                       !response_contains_json_fragment(quiet, "\"warnings");
+
+    ready = ready &&
+            th_write_file(web_file, "{\"public_paths\":{\"/api/\":\"/\",\"/shop/\":\"/\","
+                                    "\"/a\\u0000b/\":\"/\"}}") == 0 &&
+            th_write_file(cart_file, "{\"public_paths\":{\"/api/cart/\":\"/v2/\","
+                                     "\"/api/cart/\":\"/\",\"/shop\":\"/\"}}") == 0;
+    char *told = cbm_mcp_handle_tool(srv, "index_repository", args);
+    bool invalid = response_contains_json_fragment(
+        told, "{\"code\":\"public_path_invalid\",\"project\":\"cross-paths-web\",\"path\":\"/a\"}");
+    bool repeated = response_contains_json_fragment(
+        told, "{\"code\":\"public_path_repeated\",\"project\":\"cross-paths-cart\","
+              "\"path\":\"/api/cart/\",\"other_path\":\"/api/cart/\"}");
+    bool twice = response_contains_json_fragment(
+        told,
+        "{\"code\":\"public_path_claimed_twice\",\"project\":\"cross-paths-web\","
+        "\"path\":\"/shop/\",\"other_project\":\"cross-paths-cart\",\"other_path\":\"/shop\"}");
+    bool first = response_contains_json_fragment(
+        told, "{\"code\":\"public_path_goes_first\",\"project\":\"cross-paths-cart\","
+              "\"path\":\"/api/cart/\",\"other_project\":\"cross-paths-web\","
+              "\"other_path\":\"/api/\"}");
+
+    char many[CBM_SZ_1K] = "{\"public_paths\":{\"0\":\"/\"";
+    for (int i = 1; i < 30; i++) {
+        snprintf(many + strlen(many), sizeof(many) - strlen(many), ",\"%d\":\"/\"", i);
+    }
+    snprintf(many + strlen(many), sizeof(many) - strlen(many), "}}");
+    ready = ready && th_write_file(web_file, many) == 0 && th_write_file(cart_file, "{}") == 0;
+    char *cut = cbm_mcp_handle_tool(srv, "index_repository", args);
+    bool counted = response_contains_json_fragment(cut, "\"path\":\"19\"") &&
+                   !response_contains_json_fragment(cut, "\"path\":\"20\"") &&
+                   response_contains_json_fragment(cut, "\"warnings_total\":30");
+
+    free(quiet);
+    free(told);
+    free(cut);
+    cbm_mcp_server_free(srv);
+    restore_cache_dir(saved_cache_copy);
+    free(saved_cache_copy);
+    th_rmtree(cache);
+
+    ASSERT_TRUE(ready);
+    ASSERT_TRUE(no_warnings);
+    ASSERT_TRUE(invalid);
+    ASSERT_TRUE(repeated);
+    ASSERT_TRUE(twice);
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(counted);
+    PASS();
+}
+
 /* `name` is the documented index project-name override and must identify the
  * cross-repo source too. Deriving from repo_path here makes custom-named
  * projects impossible to rescan even though ordinary indexing created them. */
@@ -35711,6 +35830,7 @@ SUITE(mcp_mutation_guard) {
     RUN_TEST(tool_cross_repo_missing_inputs_fail_without_creating_ghost_databases);
     RUN_TEST(tool_cross_repo_dedupes_targets_before_scanning_and_counting);
     RUN_TEST(tool_cross_repo_status_and_wildcard_skipped_projects);
+    RUN_TEST(tool_cross_repo_reports_public_path_warnings_issue3569);
     RUN_TEST(tool_cross_repo_honors_source_name_override);
     RUN_TEST(tool_corrupt_store_cleanup_guard_is_balanced_and_not_nested);
     RUN_TEST(tool_corrupt_store_cleanup_guard_denial_preserves_db_and_wal);

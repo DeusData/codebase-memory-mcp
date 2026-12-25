@@ -1562,7 +1562,8 @@ TEST(reach_cache_memo_matches_uncached_across_files) {
         int nimports = io ? 1 : 2;
         bool expect[NCANDS];
         for (int i = 0; i < NCANDS; i++) {
-            expect[i] = cbm_registry_is_import_reachable(cands[i], imports, nimports);
+            expect[i] =
+                cbm_registry_is_import_reachable(cands[i], imports, nimports, CBM_LANG_COUNT);
         }
         /* the uncached answers really differ between the files */
         ASSERT_EQ(expect[0], io);
@@ -1571,7 +1572,9 @@ TEST(reach_cache_memo_matches_uncached_across_files) {
         cbm_registry_reach_cache_begin(8);
         for (int pass = 0; pass < 2; pass++) { /* the second pass is served by the memo */
             for (int i = 0; i < NCANDS; i++) {
-                ASSERT_EQ(cbm_registry_is_import_reachable(cands[i], imports, nimports), expect[i]);
+                ASSERT_EQ(
+                    cbm_registry_is_import_reachable(cands[i], imports, nimports, CBM_LANG_COUNT),
+                    expect[i]);
             }
         }
         cbm_registry_reach_cache_end();
@@ -5636,7 +5639,37 @@ TEST(registry_relabel_changes_one_symbol) {
     PASS();
 }
 
+/* A Java or Kotlin import reaches a candidate by whole segments of the names,
+ * an import of another language also by a part of one. */
+TEST(import_reach_ends_at_segments) {
+    const CBMLanguage jvm[] = {CBM_LANG_JAVA, CBM_LANG_KOTLIN};
+    const char *order[] = {"proj.p.Order"};
+    const char *part[] = {"p.Order"};
+    /* The value can be the longer name, and can be a part of the path. */
+    const char *file[] = {"proj.p.Order.__file__"};
+    const char *package[] = {"com.x.p"};
+    for (int i = 0; i < 2; i++) {
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.id", order, 1, jvm[i]));
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.Line.id", order, 1, jvm[i]));
+        ASSERT_FALSE(cbm_registry_is_import_reachable("proj.p.OrderItem.id", order, 1, jvm[i]));
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.id", part, 1, jvm[i]));
+        ASSERT_FALSE(cbm_registry_is_import_reachable("proj.pp.Order.id", part, 1, jvm[i]));
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.Order.id", file, 1, jvm[i]));
+        ASSERT_FALSE(cbm_registry_is_import_reachable("proj.p.Ord.id", file, 1, jvm[i]));
+        ASSERT_TRUE(
+            cbm_registry_is_import_reachable("proj.src.com.x.p.Order.id", package, 1, jvm[i]));
+        ASSERT_FALSE(
+            cbm_registry_is_import_reachable("proj.src.com.x.pay.Order.id", package, 1, jvm[i]));
+        /* The first place the text stands in is not a whole name, a later one is. */
+        ASSERT_TRUE(cbm_registry_is_import_reachable("proj.com.x.pay.com.x.p.Order.id", package, 1,
+                                                     jvm[i]));
+    }
+    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.p.OrderItem.id", order, 1, CBM_LANG_RUST));
+    PASS();
+}
+
 SUITE(registry) {
+    RUN_TEST(import_reach_ends_at_segments);
     RUN_TEST(python_symbol_scope_len_preserves_file_identity);
     RUN_TEST(registry_python_package_scope_is_explicit);
     RUN_TEST(registry_python_scope_keeps_import_precedence_and_raw_scoring);

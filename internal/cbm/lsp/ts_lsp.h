@@ -89,6 +89,10 @@ typedef struct {
     struct TsEvalMemo *eval_memo;
 } TSLSPContext;
 
+/* The type word of the TypeScript language that `text` is (`string`, `any`, ...), or
+ * NULL. Where a type is written, such a word never means a class or interface. */
+const char *cbm_ts_type_keyword(const char *text, size_t len);
+
 /* The imports with this local name, in table order (lsp_name_rows.h). */
 static inline int ts_import_first(TSLSPContext *ctx, const char *name) {
     return cbm_name_rows_first(&ctx->import_rows, ctx->arena, ctx->import_local_names,

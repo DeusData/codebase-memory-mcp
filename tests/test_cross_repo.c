@@ -6,6 +6,7 @@
 #include "test_helpers.h"
 
 #include "foundation/compat.h"
+#include "foundation/log.h"
 #include "pipeline/pass_cross_repo.h"
 #include "pipeline/pipeline_internal.h"
 
@@ -2956,6 +2957,210 @@ TEST(cross_repo_links_do_not_depend_on_the_order_of_runs) {
     PASS();
 }
 
+/* Give `project` its own root with this .codebase-memory.json (NULL: none). */
+static bool cross_repo_set_config(const cross_repo_fixture_t *fixture, const char *project,
+                                  const char *json) {
+    char root[320];
+    char file[400];
+    char sql[512];
+    snprintf(root, sizeof(root), "%s/root-%s", fixture->cache, project);
+    snprintf(file, sizeof(file), "%s/.codebase-memory.json", root);
+    snprintf(sql, sizeof(sql), "UPDATE projects SET root_path = '%s'", root);
+    return (!json || th_write_file(file, json) == 0) && cross_repo_exec(fixture, project, sql);
+}
+
+/* A web app calls three carts through a proxy; `cart` serves the paths without
+ * the prefix, and `other` serves the same ones. */
+static bool cross_repo_seed_public_paths(const cross_repo_fixture_t *fixture, const char *cart,
+                                         const char *other) {
+    return cross_repo_seed_client_call(fixture, "web", "add_item", "requests.post",
+                                       "http://cart.example/api/cart/v1/items", "POST") &&
+           cross_repo_seed_client_call(fixture, "web", "get_item", "requests.get",
+                                       "/api/cart/v1/items/{id}", "GET") &&
+           cross_repo_seed_client_call(fixture, "web", "draw", "requests.post",
+                                       "/api/cartoon/v1/items", "POST") &&
+           cross_repo_seed_server_route(fixture, "cart", "POST", "/v1/items", "create") &&
+           cross_repo_seed_server_route(fixture, "cart", "GET", "/v1/items/{}", "read") &&
+           cross_repo_seed_server_route(fixture, "other", "POST", "/v1/items", "store") &&
+           cross_repo_set_config(fixture, "web", NULL) &&
+           cross_repo_set_config(fixture, "cart", cart) &&
+           cross_repo_set_config(fixture, "other", other);
+}
+
+/* A service that says which public path a proxy maps to its routes gets the
+ * calls of that path, from whichever side the pass runs. Without the setting
+ * there is no link; a prefix ends where a segment does; the longest one wins;
+ * and when two projects have the same one, neither gets a link. */
+TEST(cross_repo_public_path_links_calls_through_a_proxy_issue3569) {
+#define CART_PATH "{\"public_paths\":{\"/api/cart/\":\"/\"}}"
+    static const struct {
+        const char *cart;
+        const char *other;
+        int cart_links; /* of web's calls to `cart` */
+        int other_links;
+    } cases[] = {
+        {NULL, NULL, 0, 0},
+        {"{\"extra_extensions\":{}}", NULL, 0, 0},
+        {CART_PATH, NULL, 2, 0},
+        {"{\"public_paths\":{\"/api/cart\":\"/\"}}", NULL, 2, 0},
+        {"{\"public_paths\":{\"/api/cart/v1/\":\"/v1/\"}}", NULL, 2, 0},
+        {"{\"public_paths\":{\"/api/cart/\":\"/v2/\"}}", NULL, 0, 0},
+        {CART_PATH, CART_PATH, 0, 0},
+        {CART_PATH, "{\"public_paths\":{\"/api/cart\":\"/v1\"}}", 0, 0},
+        {CART_PATH, "{\"public_paths\":{\"/api/\":\"/\"}}", 2, 0},
+        {CART_PATH, "{\"public_paths\":{\"/api/cartoon/\":\"/\"}}", 2, 1},
+    };
+#undef CART_PATH
+    static const char *const runs[] = {"web", "cart", "other"};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int k = 0; k < 3; k++) {
+            cross_repo_fixture_t fixture;
+            bool ok = cross_repo_fixture_begin(&fixture) &&
+                      cross_repo_seed_public_paths(&fixture, cases[i].cart, cases[i].other) &&
+                      cross_repo_link_all(runs[k]) >= 0;
+            /* a run from one server links that server only */
+            int cart_links = k == 2 ? 0 : cases[i].cart_links;
+            int other_links = k == 1 ? 0 : cases[i].other_links;
+            const char *type = "CROSS_HTTP_CALLS";
+            const char *marked = "%\"public_path\":\"/api/cart%";
+            ok = ok &&
+                 cross_repo_count_edges_like(&fixture, "web", type, "%\"cart\"%") == cart_links &&
+                 cross_repo_count_edges_like(&fixture, "web", type, "%\"other\"%") == other_links &&
+                 cross_repo_count_edges(&fixture, "cart", type) == cart_links &&
+                 cross_repo_count_edges(&fixture, "other", type) == other_links &&
+                 cross_repo_count_edges_like(&fixture, "web", type, marked) ==
+                     cart_links + other_links &&
+                 cross_repo_count_edges_like(&fixture, "cart", type, marked) == cart_links;
+            cross_repo_fixture_end(&fixture);
+            if (!ok) {
+                printf("  case %d from %s\n", (int)i, runs[k]);
+                wrong++;
+            }
+        }
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A route the service has under the public path itself needs no setting, and a
+ * call that the caller's own project gets through the proxy leaves it to none. */
+TEST(cross_repo_public_path_changes_no_other_link_issue3569) {
+    static const char setting[] = "{\"public_paths\":{\"/api/cart/\":\"/\"}}";
+    cross_repo_fixture_t fixture;
+    bool ok = cross_repo_fixture_begin(&fixture) &&
+              cross_repo_seed_public_paths(&fixture, NULL, NULL) &&
+              cross_repo_seed_server_route(&fixture, "cart", "POST", "/api/cart/v1/items", "raw") &&
+              cross_repo_set_config(&fixture, "cart", setting) &&
+              cross_repo_link_all("web") == 2;
+    int raw = cross_repo_count_props_equal(&fixture, "web", "CROSS_HTTP_CALLS", "$.target_function",
+                                           "raw");
+    int marked =
+        cross_repo_count_edges_like(&fixture, "web", "CROSS_HTTP_CALLS", "%\"public_path\"%");
+    /* the setting moves to the caller: the calls are its own */
+    int own =
+        ok && cross_repo_set_config(&fixture, "web", setting) &&
+                cross_repo_set_config(&fixture, "cart", "{\"public_paths\":{\"/api/\":\"/\"}}")
+            ? cross_repo_link_all("web")
+            : -1;
+    cross_repo_fixture_end(&fixture);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(raw, 1);
+    ASSERT_EQ(marked, 1);
+    ASSERT_EQ(own, 1);
+    PASS();
+}
+
+/* A project that has a route with the public path as it is, such as a gateway,
+ * gets the request. The service behind it does not, whichever side the pass runs
+ * from; a call with another method is still the service's. */
+TEST(cross_repo_public_path_leaves_a_call_to_its_full_path_issue3569) {
+    static const char setting[] = "{\"public_paths\":{\"/api/cart/\":\"/\"}}";
+    static const struct {
+        const char *from;
+        int cart_links;
+        int gateway_links;
+    } runs[] = {{"web", 1, 1}, {"cart", 1, 0}, {"gateway", 0, 1}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+        cross_repo_fixture_t fixture;
+        bool ok = cross_repo_fixture_begin(&fixture) &&
+                  cross_repo_seed_public_paths(&fixture, setting, NULL) &&
+                  cross_repo_seed_server_route(&fixture, "gateway", "POST", "/api/cart/v1/items",
+                                               "forward") &&
+                  cross_repo_link_all(runs[i].from) >= 0;
+        const char *type = "CROSS_HTTP_CALLS";
+        int cart = cross_repo_count_edges_like(&fixture, "web", type, "%\"cart\"%");
+        int gateway = cross_repo_count_edges_like(&fixture, "web", type, "%\"gateway\"%");
+        ok = ok && cart == runs[i].cart_links && gateway == runs[i].gateway_links &&
+             cross_repo_count_edges(&fixture, "cart", type) == cart &&
+             cross_repo_count_edges(&fixture, "gateway", type) == gateway;
+        cross_repo_fixture_end(&fixture);
+        if (!ok) {
+            printf("  from %s: cart %d, gateway %d\n", runs[i].from, cart, gateway);
+            wrong++;
+        }
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+static int cross_repo_public_path_lines;
+
+static void cross_repo_count_public_path_lines(const char *line) {
+    cross_repo_public_path_lines += strstr(line, "public_path") != NULL;
+}
+
+/* Two copies of a project have all their public paths twice. The log gets the
+ * first of the warnings and their number, not a line for each. */
+TEST(cross_repo_public_path_warnings_do_not_fill_the_log_issue3569) {
+    enum { MANY = 100 };
+    char setting[CBM_SZ_4K] = "{\"public_paths\":{\"/api/cart/\":\"/\"";
+    size_t len = strlen(setting);
+    for (int i = 0; i < MANY; i++) {
+        len += (size_t)snprintf(setting + len, sizeof(setting) - len, ",\"/api/%d/\":\"/\"", i);
+    }
+    snprintf(setting + len, sizeof(setting) - len, "}}");
+    cross_repo_fixture_t fixture;
+    bool ok = cross_repo_fixture_begin(&fixture) &&
+              cross_repo_seed_public_paths(&fixture, setting, setting);
+    cross_repo_public_path_lines = 0;
+    cbm_log_set_sink(cross_repo_count_public_path_lines);
+    int links = ok ? cross_repo_link_all("web") : -1;
+    cbm_log_set_sink(NULL);
+    cross_repo_fixture_end(&fixture);
+    ASSERT_EQ(links, 0);
+    ASSERT_EQ(cross_repo_public_path_lines, 21);
+    PASS();
+}
+
+/* The number of public paths does not matter: the last of many links too. */
+TEST(cross_repo_public_path_is_found_among_many_issue3569) {
+    enum { MANY = 1500, ROOM = 64 * 1024 };
+    char *cart = malloc(ROOM);
+    char *other = malloc(ROOM);
+    ASSERT_TRUE(cart && other);
+    int cart_len = snprintf(cart, ROOM, "{\"public_paths\":{");
+    int other_len = snprintf(other, ROOM, "{\"public_paths\":{");
+    for (int i = 0; i < MANY; i++) {
+        cart_len +=
+            snprintf(cart + cart_len, ROOM - (size_t)cart_len, "\"/api/cart%d/\":\"/\",", i);
+        other_len += snprintf(other + other_len, ROOM - (size_t)other_len,
+                              "%s\"/api/other%d/\":\"/\"", i ? "," : "", i);
+    }
+    snprintf(cart + cart_len, ROOM - (size_t)cart_len, "\"/api/cart/\":\"/\"}}");
+    snprintf(other + other_len, ROOM - (size_t)other_len, "}}");
+    cross_repo_fixture_t fixture;
+    bool ok =
+        cross_repo_fixture_begin(&fixture) && cross_repo_seed_public_paths(&fixture, cart, other);
+    int links = ok ? cross_repo_link_all("web") : -1;
+    cross_repo_fixture_end(&fixture);
+    free(cart);
+    free(other);
+    ASSERT_EQ(links, 2);
+    PASS();
+}
+
 /* A call that is gone loses its link on both sides, whichever side runs, and
  * the other caller keeps its own. */
 TEST(cross_repo_rerun_removes_links_of_a_removed_call) {
@@ -3037,6 +3242,29 @@ TEST(cross_repo_writes_the_edge_of_a_handler_once_for_all_callers) {
     ASSERT_EQ(in_order, CALLERS * (CROSS_REPO_KINDS - 1));
     ASSERT_EQ(writes, CROSS_REPO_KINDS - 1);
     ASSERT_STR_EQ(first, next);
+    PASS();
+}
+
+/* A Route with two handlers: a link names the first one by its name, not the
+ * one whose edge came first. An update gives the edges new ids. */
+TEST(cross_repo_takes_the_first_handler_by_name) {
+    const cross_repo_kind_t *kind = &cross_repo_kinds[0];
+    for (int order = 0; order < 2; order++) {
+        cross_repo_fixture_t fixture;
+        bool ok = cross_repo_fixture_begin(&fixture) &&
+                  cross_repo_seed_edge(&fixture, "client-a", "show", kind->call, kind->point,
+                                       kind->props) &&
+                  cross_repo_seed_edge(&fixture, "server", order ? "serve_b" : "serve_a",
+                                       "HANDLES", kind->point, "{}") &&
+                  cross_repo_seed_edge(&fixture, "server", order ? "serve_a" : "serve_b",
+                                       "HANDLES", kind->point, "{}") &&
+                  cross_repo_link_all("client-a") == 1;
+        int first = cross_repo_count_props_equal(&fixture, "client-a", kind->cross,
+                                                 "$.target_function", "serve_a");
+        cross_repo_fixture_end(&fixture);
+        ASSERT_TRUE(ok);
+        ASSERT_EQ(first, 1);
+    }
     PASS();
 }
 
@@ -3245,6 +3473,7 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_links_do_not_depend_on_the_order_of_runs);
     RUN_TEST(cross_repo_rerun_removes_links_of_a_removed_call);
     RUN_TEST(cross_repo_writes_the_edge_of_a_handler_once_for_all_callers);
+    RUN_TEST(cross_repo_takes_the_first_handler_by_name);
     RUN_TEST(cross_repo_grpc_unknown_package_from_the_server_side);
     RUN_TEST(cross_repo_grpc_code_goes_before_the_proto_in_targets_issue953);
     RUN_TEST(python_grpc_server_methods_handle_their_rpcs_issue953);
@@ -3254,6 +3483,11 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_caller_local_handler_blocks_cross_http_issue1459);
     RUN_TEST(cross_repo_methodless_call_to_local_get_route_blocks_cross_http_issue1459);
     RUN_TEST(cross_repo_caller_without_local_handler_keeps_cross_http_issue1459);
+    RUN_TEST(cross_repo_public_path_links_calls_through_a_proxy_issue3569);
+    RUN_TEST(cross_repo_public_path_changes_no_other_link_issue3569);
+    RUN_TEST(cross_repo_public_path_leaves_a_call_to_its_full_path_issue3569);
+    RUN_TEST(cross_repo_public_path_is_found_among_many_issue3569);
+    RUN_TEST(cross_repo_public_path_warnings_do_not_fill_the_log_issue3569);
     RUN_TEST(cross_repo_angular_http_client_exact_verb_matching_issue2768);
     RUN_TEST(cross_repo_accepts_project_with_missed_shadow_row_issue1609);
     RUN_TEST(cross_repo_null_target_fails_without_dereference);

@@ -1041,14 +1041,23 @@ bool cbm_is_call_site(CBMLanguage lang, TSNode node, const char **call_types) {
 }
 
 int cbm_find_children_by_kind(TSNode parent, const char *kind, TSNode *out, int max) {
-    int n = 0;
-    uint32_t count = ts_node_child_count(parent);
-    for (uint32_t i = 0; i < count && n < max; i++) {
-        TSNode child = ts_node_child(parent, i);
-        if (strcmp(ts_node_type(child), kind) == 0) {
-            out[n++] = child;
-        }
+    if (ts_node_is_null(parent) || max <= 0) {
+        return 0;
     }
+    int n = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(parent);
+    bool more = ts_tree_cursor_goto_first_child(&cur);
+    while (more && n < max) {
+        TSNode child = ts_tree_cursor_current_node(&cur);
+        if (strcmp(ts_node_type(child), kind) == 0) {
+            if (out) {
+                out[n] = child;
+            }
+            n++;
+        }
+        more = ts_tree_cursor_goto_next_sibling(&cur);
+    }
+    ts_tree_cursor_delete(&cur);
     return n;
 }
 
@@ -1311,6 +1320,35 @@ bool cbm_is_loop_node_type(const char *kind) {
         }
     }
     return false;
+}
+
+bool cbm_jvm_other_type(const CBMExtractCtx *ctx, TSNode receiver, const char *scope_qn) {
+    if (ts_node_is_null(receiver)) {
+        return false;
+    }
+    const char *text = ctx->source + ts_node_start_byte(receiver);
+    size_t len = ts_node_end_byte(receiver) - ts_node_start_byte(receiver);
+    size_t last = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char ch = (unsigned char)text[i];
+        if (ch == '.') {
+            last = i + 1;
+        } else if (!isalnum(ch) && ch != '_' && ch != '$' && ch < 0x80) {
+            return false; /* a call, an element, a cast */
+        }
+    }
+    if (last == len || !isupper((unsigned char)text[last])) {
+        return false;
+    }
+    size_t name_len = len - last;
+    for (const char *seg = scope_qn; seg; seg = strchr(seg, '.')) {
+        seg += *seg == '.';
+        if (strncmp(seg, text + last, name_len) == 0 &&
+            (seg[name_len] == '.' || seg[name_len] == '\0')) {
+            return false;
+        }
+    }
+    return true;
 }
 
 // Is `kind` a chained member/subscript access node? Language-agnostic generic

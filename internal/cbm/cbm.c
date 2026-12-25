@@ -128,11 +128,20 @@ static bool py_namespace_fact_valid(const CBMPyNamespaceFact *f) {
         (f->name_count == 0 ? f->names != NULL : f->names == NULL))
         return false;
     bool literal = f->kind == CBM_PY_NS_ALL_SET || f->kind == CBM_PY_NS_ALL_APPEND;
-    if (!literal && (f->names || f->name_count || f->sequence_kind != CBM_PY_NS_SEQUENCE_NONE))
+    bool settled = (f->flags & CBM_PY_NS_SETTLED) != 0;
+    if (!literal && f->sequence_kind != CBM_PY_NS_SEQUENCE_NONE)
         return false;
+    if (f->name_count && !literal && !(settled && f->kind == CBM_PY_NS_IMPORT_STAR))
+        return false;
+    for (int i = 0; i < f->name_count; i++) {
+        if (!f->names[i])
+            return false;
+    }
     if (f->kind != CBM_PY_NS_OWN_DEF && f->def_kind != CBM_PY_NS_DEF_NONE)
         return false;
-    if (f->kind != CBM_PY_NS_IMPORT_MODULE && f->flags)
+    if (settled && !literal && f->kind != CBM_PY_NS_IMPORT_NAME && f->kind != CBM_PY_NS_IMPORT_STAR)
+        return false;
+    if (f->kind != CBM_PY_NS_IMPORT_MODULE && (f->flags & ~CBM_PY_NS_SETTLED))
         return false;
     if (f->kind != CBM_PY_NS_IMPORT_NAME && f->kind != CBM_PY_NS_IMPORT_STAR && f->relative_level)
         return false;
@@ -177,10 +186,6 @@ static bool py_namespace_fact_valid(const CBMPyNamespaceFact *f) {
             (f->sequence_kind != CBM_PY_NS_SEQUENCE_LIST &&
              f->sequence_kind != CBM_PY_NS_SEQUENCE_TUPLE))
             return false;
-        for (int i = 0; i < f->name_count; i++) {
-            if (!f->names[i])
-                return false;
-        }
         return true;
     case CBM_PY_NS_ALL_DELETE:
         return !f->local_name && !f->module_name && !f->member_name;

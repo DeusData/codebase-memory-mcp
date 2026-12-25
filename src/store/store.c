@@ -6911,8 +6911,21 @@ int cbm_store_get_dependent_files(cbm_store_t *s, const char *project,
          * decline on a "dependent" no discovery can ever produce. */
         ") AND src.file_path <> '' AND src.file_path IS NOT NULL"
         " AND src.label NOT IN ('Folder','Project')"
-        " AND e.type NOT IN ('CONTAINS_FILE','CONTAINS_FOLDER')"};
-    return file_query(s, parts, 2, "dependent_files prepare", project, target_files, target_count,
+        " AND e.type NOT IN ('CONTAINS_FILE','CONTAINS_FOLDER')"
+        /* The files that register a Route with a handler in the file. A
+         * framework may name it in a string ('UserController@show'), and then
+         * no edge leads into the handler's file. Each Route is looked at once,
+         * and each name by its index: every handler against every registration
+         * of its Route would be quadratic in the handlers of one path. */
+        " UNION SELECT reg.file_path FROM (SELECT DISTINCT e.target_id AS id FROM nodes h"
+        " CROSS JOIN edges e ON e.source_id = h.id"
+        " WHERE h.project = ?1 AND e.type = 'HANDLES' AND h.file_path IN (",
+        ")) route CROSS JOIN edges e ON e.target_id = route.id AND e.type = 'CALLS'"
+        " CROSS JOIN " CBM_SQL_REGISTERED_HANDLERS " name"
+        " CROSS JOIN nodes h ON h.project = ?1 AND h.qualified_name = name.value"
+        " CROSS JOIN nodes reg ON reg.id = e.source_id WHERE h.file_path IN (",
+        ")"};
+    return file_query(s, parts, 4, "dependent_files prepare", project, target_files, target_count,
                       out, out_count);
 }
 
