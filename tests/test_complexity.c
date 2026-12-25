@@ -107,6 +107,10 @@ enum {
     CX_TSBARREL_MODULES_PER_K = 20,
     /* A chain of TS barrels: per k, this many levels, one importer each. */
     CX_TSCHAIN_LEVELS_PER_K = 10,
+    /* One TS module that many barrels star-export: per k, this many barrels
+     * and this many functions in the module. */
+    CX_TSSTAR_BARRELS_PER_K = 20,
+    CX_TSSTAR_DEFS_PER_K = 40,
 };
 
 /* Linear growth bounds for a 2x input doubling. Fixed structural overhead
@@ -473,6 +477,44 @@ static int cx_build_tschain(const char *root, int k) {
     return 0;
 }
 
+/* Corpus shape #5: many TypeScript barrels over one module. tsstar/big.ts
+ * defines functions, each tsstar/bI.ts is `export * from './big'`, the index
+ * star-exports every bI, and one importer takes one function through it. A copy
+ * of the module's definitions per barrel is definitions x barrels (~4 per
+ * doubling); looked up by name they cost each barrel one step. */
+static int cx_build_tsstar(const char *root, int k) {
+    char path[1200];
+    if (th_write_file(TH_PATH(root, "tsstar/app.ts"),
+                      "import { starredFn0 } from './index';\n"
+                      "export function useStarred0(): number {\n  return starredFn0();\n}\n") != 0)
+        return -1;
+    int n = snprintf(path, sizeof(path), "%s/tsstar/big.ts", root);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return -1;
+    FILE *f = fopen(path, "w");
+    if (!f)
+        return -1;
+    bool written = true;
+    for (int j = 0; written && j < k * CX_TSSTAR_DEFS_PER_K; j++)
+        written =
+            fprintf(f, "export function starredFn%d(): number {\n  return %d;\n}\n", j, j) >= 0;
+    if (fclose(f) != 0 || !written)
+        return -1;
+    n = snprintf(path, sizeof(path), "%s/tsstar/index.ts", root);
+    if (n < 0 || (size_t)n >= sizeof(path))
+        return -1;
+    f = fopen(path, "w");
+    if (!f)
+        return -1;
+    for (int i = 0; written && i < k * CX_TSSTAR_BARRELS_PER_K; i++) {
+        char rel[64];
+        snprintf(rel, sizeof(rel), "tsstar/b%d.ts", i);
+        written = fprintf(f, "export * from './b%d';\n", i) >= 0 &&
+                  th_write_file(TH_PATH(root, rel), "export * from './big';\n") == 0;
+    }
+    return fclose(f) == 0 && written ? 0 : -1;
+}
+
 /* ── Metrics ─────────────────────────────────────────────────────────── */
 
 /* Per-pass timing capture: a TEE log sink parses `pass.timing` lines during a
@@ -570,6 +612,7 @@ typedef struct {
     uint64_t barrel_steps;    /* barrel walk work: states, index entries, edges */
     int tsbarrel_calls;       /* importer calls bound to the defining module */
     int tschain_calls;        /* chain importer calls bound to the bottom level */
+    int tsstar_calls;         /* the importer's call bound to the starred module */
     int errors;
     double wall_s;
 } CxMetrics;
@@ -608,8 +651,10 @@ static bool cx_tsbarrel_population(cbm_store_t *store, const char *project, CxMe
     return true;
 }
 
-/* Count the chain importer calls that bound to tschain/l0/base.ts's baseFn. */
-static bool cx_tschain_population(cbm_store_t *store, const char *project, CxMetrics *out) {
+/* Count the calls of the functions `caller_name` ("useChain%d") that bound to
+ * `name` in the file `path`. */
+static bool cx_calls_to(cbm_store_t *store, const char *project, const char *caller_name,
+                        const char *name, const char *path, int *out) {
     cbm_node_t *nodes = NULL;
     int count = 0;
     if (cbm_store_find_nodes_by_label(store, project, "Function", &nodes, &count) != CBM_STORE_OK)
@@ -617,7 +662,7 @@ static bool cx_tschain_population(cbm_store_t *store, const char *project, CxMet
     for (int i = 0; i < count; i++) {
         const cbm_node_t *caller = &nodes[i];
         int j = -1;
-        if (!caller->name || sscanf(caller->name, "useChain%d", &j) != 1 || j < 0)
+        if (!caller->name || sscanf(caller->name, caller_name, &j) != 1 || j < 0)
             continue;
         cbm_edge_t *edges = NULL;
         int edge_count = 0;
@@ -627,9 +672,9 @@ static bool cx_tschain_population(cbm_store_t *store, const char *project, CxMet
         for (int e = 0; e < edge_count; e++) {
             cbm_node_t target = {0};
             if (cbm_store_find_node_by_id(store, edges[e].target_id, &target) == CBM_STORE_OK &&
-                target.name && target.file_path && strcmp(target.name, "baseFn") == 0 &&
-                strcmp(target.file_path, "tschain/l0/base.ts") == 0)
-                out->tschain_calls++;
+                target.name && target.file_path && strcmp(target.name, name) == 0 &&
+                strcmp(target.file_path, path) == 0)
+                (*out)++;
             cbm_node_free_fields(&target);
         }
         cbm_store_free_edges(edges, edge_count);
@@ -909,7 +954,7 @@ static bool cx_swift_extension_population(cbm_store_t *store, const char *projec
 }
 
 static int cx_run(const char *root, const char *db_path, CxMetrics *out, bool pyext, bool pyrange,
-                  bool tsbarrel, bool tschain) {
+                  bool tsbarrel, bool tschain, bool tsstar) {
     memset(out, 0, sizeof(*out));
     uint64_t br0;
     uint64_t bs0;
@@ -1016,7 +1061,10 @@ static int cx_run(const char *root, const char *db_path, CxMetrics *out, bool py
                     (!pyext || cx_pyext_population(s, project, out)) &&
                     (!pyrange || cx_pyrange_population(s, project, out)) &&
                     (!tsbarrel || cx_tsbarrel_population(s, project, out)) &&
-                    (!tschain || cx_tschain_population(s, project, out));
+                    (!tschain || cx_calls_to(s, project, "useChain%d", "baseFn",
+                                             "tschain/l0/base.ts", &out->tschain_calls)) &&
+                    (!tsstar || cx_calls_to(s, project, "useStarred%d", "starredFn0",
+                                            "tsstar/big.ts", &out->tsstar_calls));
     cbm_store_close(s);
     return extra_ok ? 0 : -1;
 }
@@ -1062,8 +1110,9 @@ static int cx_measure(CxCorpusBuilder build, const char *prefix_a, const char *p
         bool pyrange = build == cx_build_pyrange;
         bool tsbarrel = build == cx_build_tsbarrel;
         bool tschain = build == cx_build_tschain;
-        if (paths && cx_run(root_a, db_a, out_a, pyext, pyrange, tsbarrel, tschain) == 0 &&
-            cx_run(root_b, db_b, out_b, pyext, pyrange, tsbarrel, tschain) == 0) {
+        bool tsstar = build == cx_build_tsstar;
+        if (paths && cx_run(root_a, db_a, out_a, pyext, pyrange, tsbarrel, tschain, tsstar) == 0 &&
+            cx_run(root_b, db_b, out_b, pyext, pyrange, tsbarrel, tschain, tsstar) == 0) {
             rc = 0;
         }
     }
@@ -1328,6 +1377,26 @@ TEST(complexity_ts_barrel_chain_stays_linear) {
     printf("    chain requests ratio %.2f  steps ratio %.2f (linear ~2, levels x levels ~4)\n",
            req_r, steps_r);
     ASSERT_TRUE(req_r >= CX_RATIO_LO && req_r <= CX_RATIO_HI);
+    ASSERT_TRUE(steps_r >= CX_RATIO_LO && steps_r <= CX_RATIO_HI);
+    PASS();
+}
+
+/* Many TS barrels over one module, both growing with k (shape #5), and one
+ * import. The walk visits every barrel and looks one name up in each; a copy of
+ * the module's definitions per barrel would be ~4 per doubling. */
+TEST(complexity_ts_barrels_share_a_star_target) {
+    CxMetrics a = {0};
+    CxMetrics b = {0};
+    ASSERT_EQ(cx_measure(cx_build_tsstar, "cbm_cxstar_a", "cbm_cxstar_b", &a, &b), 0);
+    const int barrels = CX_K_BASE * CX_TSSTAR_BARRELS_PER_K;
+    ASSERT_GT(barrels, 50); /* both legs take the parallel driver */
+    double steps_r = cx_ratio((double)b.barrel_steps, (double)a.barrel_steps);
+    printf("    starred steps %llu -> %llu  ratio %.2f (linear ~2, definitions x barrels ~4)\n",
+           (unsigned long long)a.barrel_steps, (unsigned long long)b.barrel_steps, steps_r);
+    /* Non-vacuous: the call bound through every barrel, and each was visited. */
+    ASSERT_EQ(a.tsstar_calls, 1);
+    ASSERT_EQ(b.tsstar_calls, 1);
+    ASSERT_GTE(a.barrel_steps, (uint64_t)barrels);
     ASSERT_TRUE(steps_r >= CX_RATIO_LO && steps_r <= CX_RATIO_HI);
     PASS();
 }
@@ -2720,6 +2789,7 @@ SUITE(complexity) {
     RUN_TEST(complexity_shared_package_growth_stays_linear);
     RUN_TEST(complexity_ts_shared_barrel_stays_linear);
     RUN_TEST(complexity_ts_barrel_chain_stays_linear);
+    RUN_TEST(complexity_ts_barrels_share_a_star_target);
     RUN_TEST(complexity_py_submodule_probe_avoids_registry_scan);
     RUN_TEST(complexity_throughput_report_written);
     RUN_TEST(complexity_csharp_namespace_lookup_is_linear);

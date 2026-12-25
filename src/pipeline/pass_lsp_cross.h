@@ -223,11 +223,11 @@ typedef struct CBMStoredEdge {
 
 /* The edges a closure repair's graph lacks. That repair resolves against
  * proxies of the unchanged files' nodes, which carry their database ids but
- * no edges, so a barrel walk from a re-parsed importer reads the re-export
- * IMPORTS and the DEFINES of the unchanged files here, one node at a time as
- * it reaches them. `edges` writes the `type` edges out of `source_id` into
- * *out (allocated in `arena`, strings too) and returns their count, -1 on a
- * failure. A partial update that loads the whole graph lacks only the edges
+ * no edges, so a barrel walk from a re-parsed importer reads the IMPORTS of
+ * the unchanged files here, one node at a time as it reaches them. `edges`
+ * writes the `type` edges out of `source_id` into *out (allocated in `arena`,
+ * strings too) and returns their count, -1 on a failure. A partial update that
+ * loads the whole graph lacks only the edges
  * the purge removed, and uses it for those. NULL in a full build: there the
  * graph holds every edge. */
 typedef struct CBMTsBarrelStore {
