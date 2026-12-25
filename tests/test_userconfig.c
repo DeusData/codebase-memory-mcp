@@ -464,6 +464,10 @@ TEST(userconfig_public_paths) {
     } cases[] = {
         {"{\"public_paths\":{\"/api/cart/\":\"/\",\"/shop\":\"/v1/shop\"}}", 2},
         {"{\"public_paths\":{\"api\":\"/\",\"/a\":\"b\",\"/b\":7,\"/api/cart/\":\"/\"}}", 1},
+        /* a NUL must not cut a path to another one; no path has control characters */
+        {"{\"public_paths\":{\"/api/cart\\u0000junk/\":\"/\"}}", 0},
+        {"{\"public_paths\":{\"/shop/\":\"/v1\\u0000junk\",\"/api/cart/\":\"/\"}}", 1},
+        {"{\"public_paths\":{\"/shop\\u001f/\":\"/\",\"/new/\":\"/\\n\"}}", 0},
         {"{\"public_paths\":[\"/api/cart/\"]}", 0},
         {"{\"extra_extensions\":{\".mjs\":\"javascript\"}}", 0},
         {"{\"public_paths\":", 0},
@@ -478,7 +482,8 @@ TEST(userconfig_public_paths) {
     int wrong = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         bool ok = write_json(f.path, cases[i].json) == 0 &&
-                  cbm_userconfig_public_paths(f.dir, &arena, &paths) == cases[i].count;
+                  cbm_userconfig_public_paths(f.dir, &arena, &paths) ==
+                      cases[i].count;
         ok = ok && (cases[i].count == 0 || (strcmp(paths[0].public_path, "/api/cart/") == 0 &&
                                             strcmp(paths[0].local_path, "/") == 0));
         wrong += !ok;

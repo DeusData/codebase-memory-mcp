@@ -84,7 +84,8 @@ typedef struct {
 
 /* The public paths in the project config of `repo_path`: their number, or -1 on
  * allocation failure. The strings and *out live in `arena`. An absent or bad
- * file has none; an entry that is not a pair of "/..." strings is skipped. */
+ * file has none; an entry that is not a pair of "/..." strings
+ * without control characters is skipped. */
 int cbm_userconfig_public_paths(const char *repo_path, CBMArena *arena, cbm_public_path_t **out);
 
 /* Free a cbm_userconfig_t returned by cbm_userconfig_load. NULL-safe. */

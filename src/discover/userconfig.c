@@ -537,8 +537,19 @@ cbm_userconfig_source_state_t cbm_userconfig_project_source(const cbm_userconfig
 /* Project setting read by cbm_userconfig_public_paths. */
 #define PUBLIC_PATHS_KEY "public_paths"
 
-static bool is_url_path(const char *text) {
-    return text && text[0] == '/';
+/* A path is copied as a C string, so a NUL would cut it to another path. */
+static bool is_url_path(yyjson_val *val) {
+    const char *text = yyjson_get_str(val);
+    size_t len = yyjson_get_len(val);
+    if (!text || text[0] != '/') {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        if ((unsigned char)text[i] < ' ') {
+            return false;
+        }
+    }
+    return true;
 }
 
 int cbm_userconfig_public_paths(const char *repo_path, CBMArena *arena, cbm_public_path_t **out) {
@@ -568,8 +579,9 @@ int cbm_userconfig_public_paths(const char *repo_path, CBMArena *arena, cbm_publ
     yyjson_val *key;
     while (count >= 0 && (key = yyjson_obj_iter_next(&iter)) != NULL) {
         const char *public_path = yyjson_get_str(key);
-        const char *local_path = yyjson_get_str(yyjson_obj_iter_get_val(key));
-        if (!is_url_path(public_path) || !is_url_path(local_path)) {
+        yyjson_val *local = yyjson_obj_iter_get_val(key);
+        const char *local_path = yyjson_get_str(local);
+        if (!is_url_path(key) || !is_url_path(local)) {
             cbm_log_warn("userconfig.skip_bad_public_path", "repo", repo_path, "path", public_path);
             continue;
         }
