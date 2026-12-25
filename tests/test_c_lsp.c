@@ -17713,8 +17713,9 @@ TEST(clsp_issue1527_depth_failure_reports_all_entry_points) {
     PASS();
 }
 
-/* Receiver candidates must declare this member; forward declarations and
- * unrelated homonyms must not hide the single usable definition. */
+/* Same-named classes and the file's includes: the class of an included header
+ * answers, also when the answer is that it has no such member; among several
+ * included ones a class that has it goes first. */
 TEST(clsp_duplicate_receiver_member_candidates) {
     for (int reverse = 0; reverse < 2; reverse++) {
         CBMArena arena;
@@ -17742,16 +17743,22 @@ TEST(clsp_duplicate_receiver_member_candidates) {
         CBMResolvedCallArray out = {0};
         CLSPContext ctx;
         c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
-        ASSERT_NULL(c_lookup_member(&ctx, "test.caller.Beacon", "Fire"));
-        const CBMRegisteredFunc *f = c_lookup_member(&ctx, "test.caller.Beacon", "Idle");
+        c_lsp_add_include(&ctx, "forward.h", "test.forward");
+        ASSERT_NULL(c_lookup_call_target(&ctx, "test.caller.Beacon", "Fire"));
+        c_lsp_add_include(&ctx, "idle.h", "test.idle");
+        const CBMRegisteredFunc *f = c_lookup_call_target(&ctx, "test.caller.Beacon", "Idle");
         ASSERT_NOT_NULL(f);
         ASSERT_STR_EQ(f->qualified_name, "test.idle.Beacon.Idle");
+        ASSERT_NULL(c_lookup_call_target(&ctx, "test.caller.Beacon", "Fire"));
         c_lsp_add_include(&ctx, "primary.h", "test.primary");
-        f = c_lookup_member(&ctx, "test.caller.Beacon", "Fire");
+        f = c_lookup_call_target(&ctx, "test.caller.Beacon", "Fire");
         ASSERT_NOT_NULL(f);
         ASSERT_STR_EQ(f->qualified_name, "test.primary.Beacon.Fire");
         c_lsp_add_include(&ctx, "mirror.h", "test.mirror");
-        ASSERT_NULL(c_lookup_member(&ctx, "test.caller.Beacon", "Fire"));
+        f = c_lookup_call_target(&ctx, "test.caller.Beacon", "Fire");
+        ASSERT_NOT_NULL(f);
+        ASSERT_TRUE(strcmp(f->qualified_name, "test.primary.Beacon.Fire") == 0 ||
+                    strcmp(f->qualified_name, "test.mirror.Beacon.Fire") == 0);
         cbm_arena_destroy(&arena);
     }
     PASS();
@@ -17785,7 +17792,6 @@ TEST(clsp_duplicate_receiver_include_selection) {
         CLSPContext ctx;
         CBMResolvedCallArray out = {0};
         c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
-        ASSERT_NULL(c_lookup_member(&ctx, "test.caller.FixtureLatch", "Acquire"));
         c_lsp_add_include(&ctx, "fixture_latch.h", "test.fixture_latch");
         const CBMRegisteredFunc *f = c_lookup_member(&ctx, "North.FixtureLatch", "Acquire");
         ASSERT_NOT_NULL(f);
@@ -17793,14 +17799,189 @@ TEST(clsp_duplicate_receiver_include_selection) {
         f = c_lookup_member(&ctx, "test.caller.South.FixtureLatch", "Acquire");
         ASSERT_NOT_NULL(f);
         ASSERT_STR_EQ(f->qualified_name, "test.fixture_latch.South.FixtureLatch.Acquire");
-        ASSERT_NULL(c_lookup_member(&ctx, "Absent.FixtureLatch", "Acquire"));
+        ASSERT_NULL(c_lookup_call_target(&ctx, "Absent.FixtureLatch", "Acquire"));
+        // The same name may still tell which type comes out of the call.
+        ASSERT_NOT_NULL(c_lookup_member(&ctx, "Absent.FixtureLatch", "Acquire"));
         // Directly declared FixtureLatch outranks namespaced homonyms and the
         // textual-prefix sibling fixture_latch_extra.
         f = c_lookup_member(&ctx, "test.caller.FixtureLatch", "Acquire");
         ASSERT_NOT_NULL(f);
         ASSERT_STR_EQ(f->qualified_name, "test.fixture_latch.FixtureLatch.Acquire");
         c_lsp_add_include(&ctx, "mirror/fixture_latch.h", "test.mirror.fixture_latch");
-        ASSERT_NULL(c_lookup_member(&ctx, "test.caller.FixtureLatch", "Acquire"));
+        f = c_lookup_member(&ctx, "test.caller.FixtureLatch", "Acquire");
+        ASSERT_NOT_NULL(f);
+        ASSERT_TRUE(
+            strcmp(f->qualified_name, "test.fixture_latch.FixtureLatch.Acquire") == 0 ||
+            strcmp(f->qualified_name, "test.mirror.fixture_latch.FixtureLatch.Acquire") == 0);
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
+/* Two unrelated classes `iterator`, one with the member: a name that only the
+ * short name ties to them (a typedef of a pointer, say) is no reason to look for
+ * the one that has it. The later one stands, whichever that is. Seen through a
+ * shared registry, whose misses are remembered: a miss for a call must not
+ * answer the question which type comes out, nor the other way round. */
+TEST(clsp_short_name_alone_prefers_no_member) {
+    int answered = 0;
+    for (int reverse = 0; reverse < 2; reverse++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        const char *qns[] = {"test.range.Range.iterator", "test.list.List.iterator"};
+        for (int n = 0; n < 2; n++) {
+            CBMRegisteredType t = {0};
+            t.qualified_name = qns[reverse ? 1 - n : n];
+            t.short_name = "iterator";
+            cbm_registry_add_type(&reg, t);
+        }
+        CBMRegisteredFunc f = {0};
+        f.qualified_name = "test.range.Range.iterator.step";
+        f.receiver_type = qns[0];
+        f.short_name = "step";
+        cbm_registry_add_func(&reg, f);
+        cbm_registry_finalize(&reg);
+        CLSPContext ctx;
+        CBMResolvedCallArray out = {0};
+        c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
+        answered += c_lookup_call_target(&ctx, "test.context.iterator", "step") != NULL;
+
+        ctx.registry_shared = true;
+        for (int round = 0; round < 2; round++) {
+            ASSERT_NULL(c_lookup_call_target(&ctx, "Other.Range", "step"));
+            ASSERT_NULL(c_lookup_call_target(&ctx, "std.map.iterator", "step"));
+            bool typed = c_lookup_member(&ctx, "std.map.iterator", "step") != NULL;
+            ASSERT_EQ(typed, c_lookup_call_target(&ctx, "test.context.iterator", "step") != NULL);
+        }
+        free(ctx.neg_memo);
+        cbm_arena_destroy(&arena);
+    }
+    ASSERT_EQ(answered, 1);
+    PASS();
+}
+
+/* Two classes in the included header, one at its top level and one in a namespace:
+ * the one that has the member is called, and the top level decides only between
+ * two that have it. */
+TEST(clsp_member_goes_before_the_top_level_of_a_header) {
+    for (int reverse = 0; reverse < 2; reverse++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        const char *qns[] = {"test.gauge.Gauge", "test.gauge.v6.Gauge"};
+        for (int n = 0; n < 2; n++) {
+            int i = reverse ? 1 - n : n;
+            CBMRegisteredType t = {0};
+            t.qualified_name = qns[i];
+            t.short_name = "Gauge";
+            cbm_registry_add_type(&reg, t);
+            const char *members[] = {"Level", i == 1 ? "Read" : NULL};
+            for (int m = 0; m < 2 && members[m]; m++) {
+                CBMRegisteredFunc f = {0};
+                f.qualified_name = cbm_arena_sprintf(&arena, "%s.%s", qns[i], members[m]);
+                f.receiver_type = qns[i];
+                f.short_name = members[m];
+                cbm_registry_add_func(&reg, f);
+            }
+        }
+        cbm_registry_finalize(&reg);
+        CLSPContext ctx;
+        CBMResolvedCallArray out = {0};
+        c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
+        c_lsp_add_include(&ctx, "gauge.h", "test.gauge");
+        const CBMRegisteredFunc *f = c_lookup_call_target(&ctx, "test.caller.Gauge", "Read");
+        ASSERT_NOT_NULL(f);
+        ASSERT_STR_EQ(f->qualified_name, "test.gauge.v6.Gauge.Read");
+        f = c_lookup_call_target(&ctx, "test.caller.Gauge", "Level");
+        ASSERT_NOT_NULL(f);
+        ASSERT_STR_EQ(f->qualified_name, "test.gauge.Gauge.Level");
+        cbm_arena_destroy(&arena);
+    }
+    PASS();
+}
+
+/* latch.h is included, latch_extra.h is not: a longer file name that starts alike
+ * is no evidence, so the later class stands in both orders. */
+TEST(clsp_include_names_a_whole_module) {
+    int extra = 0;
+    for (int reverse = 0; reverse < 2; reverse++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        const char *qns[] = {"test.latch_extra.Twin", "test.other.Twin"};
+        for (int n = 0; n < 2; n++) {
+            const char *qn = qns[reverse ? 1 - n : n];
+            CBMRegisteredType t = {0};
+            t.qualified_name = qn;
+            t.short_name = "Twin";
+            cbm_registry_add_type(&reg, t);
+            CBMRegisteredFunc f = {0};
+            f.qualified_name = cbm_arena_sprintf(&arena, "%s.Acquire", qn);
+            f.receiver_type = qn;
+            f.short_name = "Acquire";
+            cbm_registry_add_func(&reg, f);
+        }
+        cbm_registry_finalize(&reg);
+        CLSPContext ctx;
+        CBMResolvedCallArray out = {0};
+        c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
+        c_lsp_add_include(&ctx, "latch.h", "test.latch");
+        const CBMRegisteredFunc *f = c_lookup_call_target(&ctx, "test.caller.Twin", "Acquire");
+        ASSERT_NOT_NULL(f);
+        extra += strcmp(f->qualified_name, "test.latch_extra.Twin.Acquire") == 0;
+        cbm_arena_destroy(&arena);
+    }
+    ASSERT_EQ(extra, 1);
+    PASS();
+}
+
+/* Which class a written type name can mean: one of its qualifiers has to stand
+ * in the class's own name, template arguments left out. */
+TEST(clsp_written_type_name_limits_call_targets) {
+    static const struct {
+        const char *type_qn;
+        const char *short_name;
+        const char *class_qn;
+        bool fits;
+    } cases[] = {
+        {"std.map.iterator", "iterator", "test.tree.Tree.iterator", false},
+        {"std.vector<test.tree.Tree>.iterator", "iterator", "test.tree.Tree.iterator", false},
+        {"cm.optional", "optional", "test.own.dap.optional", false},
+        {"Tree.iterator", "iterator", "test.tree.ns.Tree.iterator", true},
+        {"SkipList<Key, Cmp>.Iterator", "Iterator", "test.skiplist.db.SkipList.Iterator", true},
+        {"fmt.buffer", "buffer", "test.core.fmt.v12.detail.buffer", true},
+        {".apache.thrift.Proto", "Proto", "test.proto.my_apache.thrift.Proto", true},
+        {"iterator", "iterator", "test.tree.Tree.iterator", true},
+        {"test.caller.iterator", "iterator", "test.tree.Tree.iterator", true},
+        {"testing.iterator", "iterator", "test.tree.Tree.iterator", false},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMArena arena;
+        cbm_arena_init(&arena);
+        CBMTypeRegistry reg;
+        cbm_registry_init(&reg, &arena);
+        CBMRegisteredType t = {0};
+        t.qualified_name = cases[i].class_qn;
+        t.short_name = cases[i].short_name;
+        cbm_registry_add_type(&reg, t);
+        CBMRegisteredFunc f = {0};
+        f.qualified_name = cbm_arena_sprintf(&arena, "%s.step", cases[i].class_qn);
+        f.receiver_type = cases[i].class_qn;
+        f.short_name = "step";
+        cbm_registry_add_func(&reg, f);
+        cbm_registry_finalize(&reg);
+        CLSPContext ctx;
+        CBMResolvedCallArray out = {0};
+        c_lsp_init(&ctx, &arena, "", 0, &reg, "test.caller", true, &out);
+        bool got = c_lookup_call_target(&ctx, cases[i].type_qn, "step") != NULL;
+        if (got != cases[i].fits) {
+            printf("  %s for %s: got %d\n", cases[i].class_qn, cases[i].type_qn, got);
+        }
+        ASSERT_EQ(got, cases[i].fits);
         cbm_arena_destroy(&arena);
     }
     PASS();
@@ -17809,6 +17990,10 @@ TEST(clsp_duplicate_receiver_include_selection) {
 SUITE(c_lsp) {
     RUN_TEST(clsp_duplicate_receiver_include_selection);
     RUN_TEST(clsp_duplicate_receiver_member_candidates);
+    RUN_TEST(clsp_written_type_name_limits_call_targets);
+    RUN_TEST(clsp_short_name_alone_prefers_no_member);
+    RUN_TEST(clsp_include_names_a_whole_module);
+    RUN_TEST(clsp_member_goes_before_the_top_level_of_a_header);
     RUN_TEST(clsp_issue1527_depth_failure_reports_all_entry_points);
     RUN_TEST(scope_issue1527_recovery_sizes_from_all_bindings);
     RUN_TEST(clsp_issue1527_memo_allocation_failure_is_reported);

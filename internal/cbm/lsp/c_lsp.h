@@ -174,6 +174,9 @@ void c_process_statement(CLSPContext *ctx, TSNode node);
 // Look up a member (method/field) on a type, traversing base classes.
 const CBMRegisteredFunc *c_lookup_member(CLSPContext *ctx, const char *type_qn,
                                          const char *member_name);
+// The same for a call to bind: a class the written type name cannot mean is no answer.
+const CBMRegisteredFunc *c_lookup_call_target(CLSPContext *ctx, const char *type_qn,
+                                              const char *member_name);
 
 // Type simplification: unwrap refs, aliases, pointers (like clangd simplifyType).
 const CBMType *c_simplify_type(CLSPContext *ctx, const CBMType *t, bool unwrap_pointer);

@@ -2598,8 +2598,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      both nodes exist (extract_defs.c, registry.c). An index built before
  *      holds the old targets for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  67: C and C++: where several classes or structs share a receiver's short
+ *      name, a call or field access takes the one a header the file includes
+ *      declares, and a call never binds a class its written type name cannot
+ *      mean (`std::map<K, V>::iterator` is not a project class's `iterator`)
+ *      (c_lsp.c, pass_lsp_cross.c). An index built before holds the old
+ *      targets for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 66 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 67 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

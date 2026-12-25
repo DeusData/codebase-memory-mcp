@@ -3777,12 +3777,46 @@ static bool pxc_py_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── C, C++, CUDA ── */
 
+/* The resolver compares its include list with type QNs, which live in the
+ * filename-stem module (proj.dir.foo), while an include binds the included
+ * File node (proj.dir.foo.h.__file__). Convert only this list: the import map
+ * also feeds base-class, usage and write resolution and keeps its values. The
+ * segment before __file__ is the file's extension; other values (Module
+ * targets) are module QNs already and pass unchanged. */
+static const char **pxc_c_include_modules(CBMArena *arena, const char **qns, int count) {
+    static const char file_suffix[] = ".__file__";
+    const size_t suffix_len = sizeof(file_suffix) - SKIP_ONE;
+    const char **modules =
+        count > 0 ? (const char **)cbm_arena_alloc(arena, (size_t)count * sizeof(*modules)) : NULL;
+    if (!modules) {
+        return qns;
+    }
+    for (int i = 0; i < count; i++) {
+        modules[i] = qns[i];
+        size_t len = qns[i] ? strlen(qns[i]) : 0;
+        if (len <= suffix_len || strcmp(qns[i] + len - suffix_len, file_suffix) != 0) {
+            continue;
+        }
+        size_t stem_len = len - suffix_len;
+        while (stem_len > 0 && qns[i][stem_len - SKIP_ONE] != '.') {
+            stem_len--;
+        }
+        char *module =
+            stem_len > SKIP_ONE ? cbm_arena_strndup(arena, qns[i], stem_len - SKIP_ONE) : NULL;
+        if (module) {
+            modules[i] = module;
+        }
+    }
+    return modules;
+}
+
 static bool pxc_c_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     bool cpp_mode = (f->lang != CBM_LANG_C);
+    const char **includes = pxc_c_include_modules(w->scratch, f->imp_vals, f->imp_count);
     if (f->result->has_test_definition_owners) {
         if (!cbm_run_c_lsp_cross_with_registry_with_test_owners(
                 w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys,
-                f->imp_vals, f->imp_count, f->result->cached_tree, w->out, CBM_SOURCE_ORIGIN_RAW,
+                includes, f->imp_count, f->result->cached_tree, w->out, CBM_SOURCE_ORIGIN_RAW,
                 f->result, f->result->cpp_test_macro_names)) {
             cbm_pipeline_test_owner_error(f->result);
             return false; /* no append and no fallback on an invalid proof */
@@ -3790,8 +3824,8 @@ static bool pxc_c_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
         return true;
     }
     CBMLSPStatus status = cbm_run_c_lsp_cross_with_registry_status(
-        w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys,
-        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, f->result->cpp_test_macro_names,
+        w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys, includes,
+        f->imp_count, f->result->cached_tree, w->out, f->result->cpp_test_macro_names,
         &f->result->scope_moves);
     if (status != CBM_LSP_COMPLETE)
         cbm_c_lsp_record_failure(f->result, status);

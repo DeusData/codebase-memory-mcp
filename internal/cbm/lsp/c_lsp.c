@@ -489,7 +489,7 @@ static void c_resolve_pending_template_calls(CLSPContext *ctx, const CBMRegister
             if (!concrete_qn)
                 continue;
             // Look up the method on the concrete type
-            const CBMRegisteredFunc *m = c_lookup_member(ctx, concrete_qn, method);
+            const CBMRegisteredFunc *m = c_lookup_call_target(ctx, concrete_qn, method);
             if (m) {
                 c_emit_resolved_call(ctx, m->qualified_name, "lsp_template_instantiation", 0.90f);
             }
@@ -3052,6 +3052,10 @@ static const char *c_build_module_prefixed(const CLSPContext *ctx, const char *t
     return buf;
 }
 
+/* A miss of c_lookup_member_depth that only a call target has: the class found was
+ * not one the written name can mean. Any other miss holds for both questions. */
+#define C_CALL_TARGET_SALT 0x9e3779b97f4a7c15ULL
+
 // FNV-1a over (type_qn, 0xff separator, member_name) for the negative-lookup memo.
 // 0 is remapped to 1 so it can serve as the empty-slot sentinel.
 static uint64_t c_neg_memo_hash(const char *type_qn, const char *member_name) {
@@ -3149,6 +3153,109 @@ static void c_neg_memo_free(CLSPContext *ctx) {
     c_u64_set_free(&ctx->field_ref_seen, &ctx->field_ref_seen_cap, &ctx->field_ref_seen_count);
 }
 
+// True when qn is `prefix` followed by a '.' segment boundary.
+static bool c_qn_in_module(const char *qn, const char *prefix) {
+    size_t plen = prefix ? strlen(prefix) : 0;
+    return plen > 0 && strncmp(qn, prefix, plen) == 0 && qn[plen] == '.';
+}
+
+/* 0: no header the file includes itself declares qn; 1: one does, inside a
+ * namespace or a class; 2: one does, at its top level, which a name written
+ * without a qualifier means first. */
+static int c_qn_included(const CLSPContext *ctx, const char *qn) {
+    int found = 0;
+    for (int i = 0; i < ctx->include_count && found < 2; i++) {
+        const char *module = ctx->include_ns_qns[i];
+        if (c_qn_in_module(qn, module)) {
+            found = strchr(qn + strlen(module) + 1, '.') ? 1 : 2;
+        }
+    }
+    return found;
+}
+
+// True when qn starts with the project's name: not a built-in library type.
+static bool c_qn_in_project(const CLSPContext *ctx, const char *qn) {
+    size_t root = ctx->module_qn ? strcspn(ctx->module_qn, ".") : 0;
+    return root > 0 && strncmp(qn, ctx->module_qn, root) == 0 && qn[root] == '.';
+}
+
+/* The next part of a dotted type name, template arguments left out:
+ * `SkipList<Key, Cmp>.Iterator` gives SkipList, then Iterator. */
+static bool c_next_name_part(const char **at, const char **part, size_t *len) {
+    const char *s = *at;
+    while (*s == '.' || *s == ' ') {
+        s++;
+    }
+    *part = s;
+    *len = strcspn(s, ". <");
+    s += *len;
+    int depth = 0;
+    while (*s == '<' || (depth > 0 && *s)) {
+        depth += *s == '<' ? 1 : *s == '>' ? -1 : 0;
+        s++;
+    }
+    *at = s;
+    return *len > 0;
+}
+
+/* Whether the class `cand` can be the one the source wrote as `type_qn`. A
+ * name the project's own modules prefix was completed by this resolver and
+ * says nothing. Any other qualifier was written, and then one of its parts must
+ * stand in the candidate: `std::map<K, V>::iterator` is not a project class's
+ * `iterator`. One is enough, since the others may differ rightly (an inline or
+ * renamed namespace, an alias, a macro). */
+static bool c_written_name_fits(const CLSPContext *ctx, const char *type_qn, const char *cand) {
+    if (!strchr(type_qn, '.') || c_qn_in_project(ctx, type_qn)) {
+        return true;
+    }
+    const char *want;
+    const char *next;
+    size_t want_len;
+    size_t next_len;
+    bool qualified = false;
+    bool more = c_next_name_part(&type_qn, &want, &want_len);
+    while (more && (more = c_next_name_part(&type_qn, &next, &next_len))) {
+        const char *at = cand;
+        const char *have;
+        size_t have_len;
+        while (c_next_name_part(&at, &have, &have_len)) {
+            if (have_len == want_len && strncmp(have, want, want_len) == 0) {
+                return true;
+            }
+        }
+        qualified = true;
+        want = next;
+        want_len = next_len;
+    }
+    return !qualified;
+}
+
+/* A class of the right short name and what speaks for it. */
+typedef struct {
+    const char *qn;
+    size_t shared;  /* trailing part shared with the name known at the use */
+    bool written;   /* the written name can mean it (c_written_name_fits) */
+    bool origin;    /* in the module the type's name was completed with */
+    bool in_module; /* in the calling file's module */
+    int included;   /* c_qn_included, or C_NOT_ASKED */
+} c_class_t;
+
+enum { C_NOT_ASKED = -1 };
+
+/* > 0: a stands above b; 0: nothing in their names tells them apart. */
+static int c_class_order(const c_class_t *a, const c_class_t *b) {
+    if (a->written != b->written) {
+        return a->written ? 1 : -1;
+    }
+    if (a->origin != b->origin) {
+        return a->origin ? 1 : -1;
+    }
+    if (a->shared != b->shared) {
+        return a->shared > b->shared ? 1 : -1;
+    }
+    return (int)a->in_module - (int)b->in_module;
+}
+
 static const char *c_short_name_candidate(CBMTypeShortIter *it, const char *shortn,
                                           const char *type_qn) {
     size_t slen = strlen(shortn);
@@ -3165,7 +3272,42 @@ static const char *c_short_name_candidate(CBMTypeShortIter *it, const char *shor
 }
 
 static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const char *type_qn,
-                                                      const char *member_name, int depth) {
+                                                      const char *member_name, int depth,
+                                                      bool call_target);
+
+/* Whether `cls`, met after `best` and tied with it by name, takes its place. The
+ * include decides, then -- where more than the short name speaks for the two --
+ * a project class that has the member, then the top level of the header; else
+ * the later one stands. All of it costs lookups, so a class without a rival is
+ * never asked. */
+static bool c_class_wins_tie(CLSPContext *ctx, c_class_t *best, c_class_t *cls, size_t short_len,
+                             const char *member_name, bool call_target) {
+    if (best->included == C_NOT_ASKED) {
+        best->included = c_qn_included(ctx, best->qn);
+    }
+    cls->included = c_qn_included(ctx, cls->qn);
+    if ((cls->included > 0) != (best->included > 0)) {
+        return cls->included > 0;
+    }
+    if (cls->origin || cls->in_module || cls->included > 0 || cls->shared > short_len) {
+        bool best_has = c_qn_in_project(ctx, best->qn) &&
+                        c_lookup_member_depth(ctx, best->qn, member_name, 1, call_target) != NULL;
+        bool cls_has = c_qn_in_project(ctx, cls->qn) &&
+                       c_lookup_member_depth(ctx, cls->qn, member_name, 1, call_target) != NULL;
+        if (cls_has != best_has) {
+            return cls_has;
+        }
+    }
+    return cls->included >= best->included;
+}
+
+/* call_target: the answer is what a call binds to, so a class the written name
+ * cannot mean is refused. Without it the caller only asks which type comes out,
+ * and there a look-alike still helps: the `operator->` of the project's own
+ * `optional` tells what a `cm::optional<Item>` points to. */
+static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const char *type_qn,
+                                                      const char *member_name, int depth,
+                                                      bool call_target) {
     if (!type_qn || !member_name)
         return NULL;
     if (depth > CBM_LSP_MAX_LOOKUP_DEPTH)
@@ -3189,7 +3331,8 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
     uint64_t neg_h = 0;
     if (depth == 0 && ctx->registry_shared) {
         neg_h = c_neg_memo_hash(type_qn, member_name);
-        neg_memo_hit = c_neg_memo_contains(ctx, neg_h);
+        neg_memo_hit = c_neg_memo_contains(ctx, neg_h) ||
+                       (call_target && c_neg_memo_contains(ctx, neg_h ^ C_CALL_TARGET_SALT));
     }
 
     // Try module-prefixed QN (e.g., "Container" -> "test.main.Container").
@@ -3214,7 +3357,8 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
             if (underlying && !cbm_type_is_unknown(underlying)) {
                 const char *alias_target_qn = type_to_qn(underlying);
                 if (alias_target_qn) {
-                    f = c_lookup_member_depth(ctx, alias_target_qn, member_name, depth + 1);
+                    f = c_lookup_member_depth(ctx, alias_target_qn, member_name, depth + 1,
+                                              call_target);
                     if (f)
                         return f;
                 }
@@ -3252,7 +3396,7 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
     if (rt) {
         // Alias chain
         if (rt->alias_of) {
-            f = c_lookup_member_depth(ctx, rt->alias_of, member_name, depth + 1);
+            f = c_lookup_member_depth(ctx, rt->alias_of, member_name, depth + 1, call_target);
             if (f)
                 return f;
         }
@@ -3260,7 +3404,8 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
         // Base classes (embedded_types stores base class QNs)
         if (rt->embedded_types) {
             for (int i = 0; rt->embedded_types[i]; i++) {
-                f = c_lookup_member_depth(ctx, rt->embedded_types[i], member_name, depth + 1);
+                f = c_lookup_member_depth(ctx, rt->embedded_types[i], member_name, depth + 1,
+                                          call_target);
                 if (f)
                     return f;
             }
@@ -3273,18 +3418,24 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
      * file-scoped "<module>.Logger" or the bare "Logger" (e.g. the return type of
      * a namespace-scoped factory used outside that namespace). Resolve by the
      * SHORT name (last segment) against the registry and retry with the full QN.
-     * Reached only after the direct/module/alias/base lookups all miss; prefers
-     * a candidate from the written name's own module, then the one sharing the
-     * most trailing segments with it (Scalar.ExecInput, not Table.ExecInput),
-     * then an in-module match. Mirrors the C# short-name type fallback. */
+     * Reached only after the direct/module/alias/base lookups all miss. Of the
+     * classes the written name can mean, the one in the written name's own
+     * module comes first, then the one sharing the most trailing segments with
+     * it (Scalar.ExecInput, not Table.ExecInput), then one of this module, then
+     * one of a header this file includes. That class answers, also when the
+     * answer is that it has no such member: an interface's pure virtual method
+     * has no node, and the next class of that name is not its stand-in. Only
+     * among equals that more than the short name speaks for does a project
+     * class that has the member go first; otherwise the last one stands, since
+     * refusing the tie loses far more right calls than wrong ones. Mirrors the
+     * C# short-name type fallback. */
+    bool refused = false;
     if (depth == 0 && ctx->registry) {
         const char *dot = strrchr(type_qn, '.');
         const char *shortn = dot ? dot + 1 : type_qn;
         size_t origin_len = dot ? (size_t)(dot - type_qn) : 0;
-        const char *best_qn = NULL;
-        size_t best_shared = 0;
-        bool best_in_module = false;
-        bool best_origin = false;
+        const size_t short_len = strlen(shortn);
+        c_class_t best = {0};
         const char *ns_hints[16];
         int ns_hint_count = 0;
         const char *bare_for_ns = c_module_bare_name(ctx, type_qn);
@@ -3299,31 +3450,30 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
         cbm_registry_types_by_short_name_chain(ctx->registry, shortn, &it);
         const char *q;
         while ((q = c_short_name_candidate(&it, shortn, type_qn))) {
-            size_t shared = cbm_qn_shared_tail(q, type_qn);
+            c_class_t cls = {
+                .qn = q, .written = c_written_name_fits(ctx, type_qn, q), .included = C_NOT_ASKED};
+            if (call_target && !cls.written) {
+                refused = true;
+                continue;
+            }
+            cls.shared = cbm_qn_shared_tail(q, type_qn);
             for (int hi = 0; hi < ns_hint_count; hi++) {
                 size_t ns_shared = cbm_qn_shared_tail(q, ns_hints[hi]);
-                if (ns_shared > shared) {
-                    shared = ns_shared;
+                if (ns_shared > cls.shared) {
+                    cls.shared = ns_shared;
                 }
             }
-            bool in_module =
-                ctx->module_qn && strncmp(q, ctx->module_qn, strlen(ctx->module_qn)) == 0;
-            bool origin =
+            cls.in_module = c_qn_in_module(q, ctx->module_qn);
+            cls.origin =
                 origin_len > 0 && strncmp(q, type_qn, origin_len) == 0 && q[origin_len] == '.';
-            if (best_qn && origin != best_origin && !origin) {
-                continue;
+            int order = best.qn ? c_class_order(&cls, &best) : 1;
+            if (order > 0 || (order == 0 && c_class_wins_tie(ctx, &best, &cls, short_len,
+                                                             member_name, call_target))) {
+                best = cls;
             }
-            if (best_qn && origin == best_origin &&
-                (shared < best_shared || (shared == best_shared && best_in_module))) {
-                continue;
-            }
-            best_qn = q;
-            best_shared = shared;
-            best_in_module = in_module;
-            best_origin = origin;
         }
-        if (best_qn) {
-            f = c_lookup_member_depth(ctx, best_qn, member_name, depth + 1);
+        if (best.qn) {
+            f = c_lookup_member_depth(ctx, best.qn, member_name, 1, call_target);
             if (f) {
                 return f;
             }
@@ -3333,13 +3483,18 @@ static const CBMRegisteredFunc *c_lookup_member_depth(CLSPContext *ctx, const ch
     // Whole cascade missed: record the negative result so a repeat of this exact
     // (type_qn, member) can skip the module-prefix/base-class/short-name work.
     if (depth == 0 && ctx->registry_shared)
-        c_neg_memo_insert(ctx, neg_h);
+        c_neg_memo_insert(ctx, refused ? neg_h ^ C_CALL_TARGET_SALT : neg_h);
     return NULL;
 }
 
 const CBMRegisteredFunc *c_lookup_member(CLSPContext *ctx, const char *type_qn,
                                          const char *member_name) {
-    return c_lookup_member_depth(ctx, type_qn, member_name, 0);
+    return c_lookup_member_depth(ctx, type_qn, member_name, 0, false);
+}
+
+const CBMRegisteredFunc *c_lookup_call_target(CLSPContext *ctx, const char *type_qn,
+                                              const char *member_name) {
+    return c_lookup_member_depth(ctx, type_qn, member_name, 0, true);
 }
 
 /* A member of a class c_resolve_scope_class_qn already pinned down: direct,
@@ -3348,7 +3503,7 @@ const CBMRegisteredFunc *c_lookup_member(CLSPContext *ctx, const char *type_qn,
  * class elsewhere -- the scope names exactly this class. */
 static const CBMRegisteredFunc *c_lookup_scope_member(CLSPContext *ctx, const char *class_qn,
                                                       const char *member_name) {
-    return c_lookup_member_depth(ctx, class_qn, member_name, 1);
+    return c_lookup_member_depth(ctx, class_qn, member_name, 1, true);
 }
 
 // True if any BASE class of type_qn (not type_qn itself) declares member_name —
@@ -3425,12 +3580,6 @@ static const CBMType *c_lookup_field_type(CLSPContext *ctx, const char *type_qn,
     return NULL;
 }
 
-// True when qn is `prefix` followed by a '.' segment boundary.
-static bool c_qn_in_module(const char *qn, const char *prefix) {
-    size_t plen = prefix ? strlen(prefix) : 0;
-    return plen > 0 && strncmp(qn, prefix, plen) == 0 && qn[plen] == '.';
-}
-
 // The registered type a member access is made on: as written, then
 // module-qualified, then by short name -- a C use site names `struct Alpha`
 // while the struct is registered under the header that declares it.
@@ -3488,13 +3637,10 @@ static const CBMRegisteredType *c_field_owner_by_short_name(CLSPContext *ctx, co
         if (only && strcmp(only->qualified_name, q) != 0)
             only_ambiguous = true;
         only = cand;
-        for (int inc = 0; inc < ctx->include_count; inc++) {
-            if (!c_qn_in_module(q, ctx->include_ns_qns[inc]))
-                continue;
+        if (c_qn_included(ctx, q) > 0) {
             if (included && strcmp(included->qualified_name, q) != 0)
                 included_ambiguous = true;
             included = cand;
-            break;
         }
     }
     if (included)
@@ -4467,7 +4613,7 @@ static const CBMRegisteredFunc *c_lookup_member_operator_by_arity(CLSPContext *c
             return candidate;
         }
     }
-    candidate = c_lookup_member(ctx, type_qn, operator_name);
+    candidate = c_lookup_call_target(ctx, type_qn, operator_name);
     return candidate && c_operator_param_count(candidate) == explicit_arg_count ? candidate : NULL;
 }
 
@@ -4931,9 +5077,9 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
                             // Use type-aware overload scoring
                             const CBMRegisteredFunc *method = cbm_registry_lookup_method_by_types(
                                 ctx->registry, type_qn, field_name, arg_types, arg_count);
-                            // Fall back to c_lookup_member for base class traversal
+                            // Fall back to c_lookup_call_target for base class traversal
                             if (!method)
-                                method = c_lookup_member(ctx, type_qn, field_name);
+                                method = c_lookup_call_target(ctx, type_qn, field_name);
                             if (ctx->debug)
                                 fprintf(stderr, "  [clsp] member call result: %s\n",
                                         method ? method->qualified_name : "NULL");
@@ -5201,7 +5347,7 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
                         const char *type_qn = type_to_qn(base);
                         if (type_qn) {
                             const CBMRegisteredFunc *op =
-                                c_lookup_member(ctx, type_qn, "operator()");
+                                c_lookup_call_target(ctx, type_qn, "operator()");
                             if (op) {
                                 c_emit_resolved_call_at(ctx, op->qualified_name, "lsp_operator",
                                                         0.90f, node);
@@ -5375,7 +5521,7 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
                         if (base && base->kind != CBM_TYPE_BUILTIN && !cbm_type_is_unknown(base)) {
                             const char *type_qn = type_to_qn(base);
                             if (type_qn) {
-                                m = c_lookup_member(ctx, type_qn, op_name);
+                                m = c_lookup_call_target(ctx, type_qn, op_name);
                                 if (m)
                                     c_emit_resolved_call_at(ctx, m->qualified_name, "lsp_operator",
                                                             0.90f, node);
@@ -5607,7 +5753,8 @@ static void c_resolve_calls_in_node_inner(CLSPContext *ctx, TSNode node) {
                 base->kind != CBM_TYPE_POINTER) {
                 const char *type_qn = type_to_qn(base);
                 if (type_qn) {
-                    const CBMRegisteredFunc *m = c_lookup_member(ctx, type_qn, "operator bool");
+                    const CBMRegisteredFunc *m =
+                        c_lookup_call_target(ctx, type_qn, "operator bool");
                     if (m) {
                         c_emit_resolved_call_at(ctx, m->qualified_name, "lsp_conversion", 0.85f,
                                                 node);

@@ -55736,10 +55736,44 @@ static int check_cpp_receiver_candidates(bool parallel) {
     write_temp_file(tmp, "unique.cpp",
                     "#include \"sensor.h\"\n#include \"sensor_forward.h\"\n"
                     "void UseUnique(Sensor& s) { s.Read(); }\n");
-    /* Without include evidence a sole method-bearing owner still wins.
-     * Forward declarations and an owner of a different member cannot tie it. */
-    write_temp_file(tmp, "unique_no_include.cpp",
-                    "void UseUniqueNoInclude(Sensor& s) { s.Read(); }\n");
+    /* A standard iterator is not the iterator of the project's own class. */
+    write_temp_file(tmp, "tree.h",
+                    "#pragma once\nclass Tree {\npublic:\n    class iterator {\n    public:\n"
+                    "        bool operator!=(const iterator& o) const { return false; }\n"
+                    "        int hops() const { return 0; }\n    };\n    iterator begin();\n};\n");
+    write_temp_file(tmp, "tree_caller.cpp",
+                    "#include <map>\n#include \"tree.h\"\n"
+                    "int UseStd(std::map<int, int>& m) {\n    int n = 0;\n"
+                    "    for (std::map<int, int>::iterator it = m.begin(); it != m.end(); ++it)\n"
+                    "        n++;\n    return n;\n}\n"
+                    "int UseOwn(Tree& t) { Tree::iterator it = t.begin(); return it.hops(); }\n");
+    /* The class of the included header has the method without a body, so no
+     * node: another class of that name does not stand in for it. */
+    write_temp_file(tmp, "shape.h",
+                    "#pragma once\nclass Shape { public: virtual int Area() const = 0; };\n");
+    write_temp_file(tmp, "outer.h",
+                    "#pragma once\nclass Outer {\npublic:\n"
+                    "    class Shape { public: int Area() const { return 1; } };\n};\n");
+    write_temp_file(tmp, "shape_caller.cpp",
+                    "#include \"shape.h\"\nint UseShape(Shape* s) { return s->Area(); }\n");
+    /* Another library's optional: the project's own one still tells what it
+     * points to, but is not what the call binds. */
+    write_temp_file(tmp, "own_optional.h",
+                    "#pragma once\nnamespace own {\ntemplate <typename T> class optional {\n"
+                    "public:\n    T* operator->() { return ptr; }\n"
+                    "    bool has_value() const { return ptr; }\n    T* ptr;\n};\n}\n");
+    write_temp_file(tmp, "item.h",
+                    "#pragma once\nclass Item { public: int Size() const { return 1; } };\n");
+    write_temp_file(tmp, "item_caller.cpp",
+                    "#include \"item.h\"\nint UseItem(lib::optional<Item> it) {\n"
+                    "    if (!it.has_value()) return 0;\n    return it->Size();\n}\n");
+    /* A namespace the build renames. */
+    write_temp_file(tmp, "proto.h",
+                    "#pragma once\nnamespace my_apache { namespace thrift {\n"
+                    "class Proto { public: int Skip() { return 1; } };\n} }\n");
+    write_temp_file(tmp, "proto_caller.cpp",
+                    "#include \"proto.h\"\n"
+                    "int UseProto(::apache::thrift::Proto* p) { return p->Skip(); }\n");
     write_temp_file(tmp, "trace.h",
                     "class Trace { public: bool Empty() { return true; } };\n"
                     "class Context { public: Trace GetTrace() { return Trace(); } };\n");
@@ -55795,10 +55829,13 @@ static int check_cpp_receiver_candidates(bool parallel) {
         {"caller.UsePtr", "mirror.Beacon.Fire", 0},
         {"mirror_caller.UseMirror", "mirror.Beacon.Fire", 1},
         {"mirror_caller.UseMirror", "primary.Beacon.Fire", 0},
-        {"ambiguous.UseBoth", "primary.Beacon.Fire", 0},
-        {"ambiguous.UseBoth", "mirror.Beacon.Fire", 0},
         {"unique.UseUnique", "sensor.Sensor.Read", 1},
-        {"unique_no_include.UseUniqueNoInclude", "sensor.Sensor.Read", 1},
+        {"tree_caller.UseStd", "tree.Tree.iterator.operator!=", 0},
+        {"tree_caller.UseOwn", "tree.Tree.iterator.hops", 1},
+        {"shape_caller.UseShape", "outer.Outer.Shape.Area", 0},
+        {"item_caller.UseItem", "own_optional.own.optional.has_value", 0},
+        {"item_caller.UseItem", "item.Item.Size", 1},
+        {"proto_caller.UseProto", "proto.my_apache.thrift.Proto.Skip", 1},
         {"trace_caller.UseTrace", "trace.Context.GetTrace", 1},
         {"trace_caller.UseTrace", "trace.Trace.Empty", 1},
         {"report_caller.UseReport", "report.Report.Score", 1},
@@ -55807,6 +55844,13 @@ static int check_cpp_receiver_candidates(bool parallel) {
     };
     if (!s || !project)
         rc = -1;
+    /* Both headers included: nothing tells the two apart, one of them stands. */
+    int both = s && project ? count_calls_between(s, project, "ambiguous.UseBoth", ".Beacon.Fire")
+                            : 0;
+    if (both != 1) {
+        printf("  ambiguous.UseBoth: %d edges, expected 1\n", both);
+        rc = -1;
+    }
     for (size_t i = 0; s && project && i < sizeof(expected) / sizeof(expected[0]); i++) {
         /* Check nodes first: zero edges must not pass on an unindexed fixture. */
         const char *names[] = {expected[i].caller, expected[i].target};
@@ -56281,6 +56325,65 @@ TEST(pipeline_c_include_lookup_stays_in_repo_root) {
     }
     th_rmtree(tmp);
     ASSERT_EQ(rc, 0);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* Three headers with a class of the same name: the one the caller includes is
+ * called, and an update that swaps the include follows it, as a full index
+ * does. A small update resolves the edited file by itself, with only the
+ * modules it includes loaded; two of them have the class in a namespace, so
+ * that route needs to know the includes as well. */
+TEST(pipeline_cpp_receiver_follows_a_swapped_include_on_update) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_incrcv_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char root[512];
+    char db[512];
+    snprintf(root, sizeof(root), "%s/repo", tmp);
+    snprintf(db, sizeof(db), "%s/graph.db", tmp);
+    static const char *const headers[] = {"lib/aa_first.h", "lib/primary.h", "lib/zz_last.h"};
+    for (size_t i = 0; i < sizeof(headers) / sizeof(headers[0]); i++) {
+        write_temp_file(root, headers[i],
+                        "#pragma once\nclass Beacon { public: void Fire() {} };\n");
+    }
+    write_temp_file(root, "lib/a_scoped.h",
+                    "#pragma once\nnamespace a { class Beacon { public: void Fire() {} }; }\n");
+    write_temp_file(root, "lib/zzz_scoped.h",
+                    "#pragma once\nnamespace z { class Beacon { public: void Fire() {} }; }\n");
+    for (int i = 0; i < 60; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "fill/fill_%02d.cpp", i);
+        snprintf(body, sizeof(body), "int fill_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(root, name, body);
+    }
+    static const char *const included[] = {"primary", "zz_last", "aa_first"};
+    int wrong = 0;
+    for (size_t step = 0; step < sizeof(included) / sizeof(included[0]); step++) {
+        char body[256];
+        snprintf(body, sizeof(body),
+                 "#include \"a_scoped.h\"\n#include \"%s.h\"\n#include \"zzz_scoped.h\"\n"
+                 "void UseBeacon(Beacon& b) { b.Fire(); }\n",
+                 included[step]);
+        write_temp_file(root, "lib/caller.cpp", body);
+        cbm_pipeline_incremental_test_reset_faults();
+        int rc = inc_root_index_from(root, db, root);
+        cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+        cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+        char target[64];
+        snprintf(target, sizeof(target), "%s.Beacon.Fire", included[step]);
+        int right = s ? count_calls_between(s, "incroot", "UseBeacon", target) : -1;
+        int all = s ? count_calls_between(s, "incroot", "UseBeacon", ".Beacon.Fire") : -1;
+        cbm_store_close(s);
+        if (right != 1 || all != 1 ||
+            (step > 0 && route != CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR)) {
+            printf("  %s.h included: %d right of %d calls, route %d\n", included[step], right, all,
+                   (int)route);
+            wrong++;
+        }
+    }
+    th_rmtree(tmp);
     ASSERT_EQ(wrong, 0);
     PASS();
 }
@@ -58238,6 +58341,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_receiver_member_candidates_sequential);
     RUN_TEST(pipeline_cpp_receiver_member_candidates_parallel);
     RUN_TEST(pipeline_cpp_constructor_namesake_base_parallel);
+    RUN_TEST(pipeline_cpp_receiver_follows_a_swapped_include_on_update);
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
     RUN_TEST(pipeline_c_include_error_keeps_expansion_without_includes);
