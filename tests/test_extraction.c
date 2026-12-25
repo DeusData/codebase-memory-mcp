@@ -25012,11 +25012,87 @@ TEST(grpc_go_client_carries_its_service_issue953) {
     PASS();
 }
 
+static const char *axios_base_url_of(const CBMFileResult *r, const char *name) {
+    if (!r) {
+        return NULL;
+    }
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, name) == 0 && d->http_client) {
+            return d->http_base_url ? d->http_base_url : "";
+        }
+    }
+    return NULL;
+}
+
+/* #3366: static baseURL resolution for axios.create({ baseURL: ... }). */
+TEST(axios_baseurl_static_expressions_issue3366) {
+    const char *src =
+        "import axios from 'axios';\n"
+        "const API_PREFIX = '/api';\n"
+        "export const ORIGIN = 'https://api.example.com';\n"
+        "const baseURL = '/shorthand';\n"
+        "let MUTABLE = '/mutable';\n"
+        "export const litClient = axios.create({ baseURL: '/api' });\n"
+        "export const tplPlain = axios.create({ baseURL: `/v1` });\n"
+        "export const tplEnv = axios.create({ baseURL: `${process.env.API_ORIGIN}/api` });\n"
+        "export const tplScheme = axios.create({ baseURL: `https://${host}/api/v2` });\n"
+        "export const tplHostPort = axios.create({ baseURL: `http://${host}:${port}/api` });\n"
+        "export const tplConst = axios.create({ baseURL: `${ORIGIN}/api` });\n"
+        "export const nullishClient = axios.create({ baseURL: process.env.API_BASE ?? '/api' });\n"
+        "export const orClient = axios.create({ baseURL: import.meta.env.VITE_API || '/v3' });\n"
+        "export const chainFallback = axios.create({ baseURL: process.env.A ?? process.env.B ?? "
+        "API_PREFIX });\n"
+        "export const constClient = axios.create({ baseURL: API_PREFIX });\n"
+        "export const shortClient = axios.create({ baseURL });\n"
+        "export const plusEnv = axios.create({ baseURL: process.env.API_ORIGIN + '/api' });\n"
+        "export const plusConst = axios.create({ baseURL: ORIGIN + '/v4' });\n"
+        "export const castClient = axios.create({ baseURL: (process.env.API_BASE ?? '/cast') as "
+        "string });\n"
+        "export const envOnly = axios.create({ baseURL: process.env.API_BASE_URL });\n"
+        "export const dynSlashOnly = axios.create({ baseURL: `${process.env.API_ORIGIN}/` });\n"
+        "export const dynNoSlash = axios.create({ baseURL: `${process.env.API_ORIGIN}api` });\n"
+        "export const dynTrailing = axios.create({ baseURL: `/api/${version}` });\n"
+        "export const dynMidPath = axios.create({ baseURL: `${host}/v1/${tenant}/items` });\n"
+        "export const letClient = axios.create({ baseURL: MUTABLE });\n"
+        "export const badFallback = axios.create({ baseURL: process.env.X ?? 'not-a-path' });\n"
+        "export const emptyFallback = axios.create({ baseURL: process.env.X ?? '' });\n";
+
+    CBMFileResult *r = extract(src, CBM_LANG_TYPESCRIPT, "t", "src/clients.ts");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(axios_base_url_of(r, "litClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplPlain"), "/v1");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplEnv"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplScheme"), "/api/v2");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplHostPort"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "tplConst"), "https://api.example.com/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "nullishClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "orClient"), "/v3");
+    ASSERT_STR_EQ(axios_base_url_of(r, "chainFallback"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "constClient"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "shortClient"), "/shorthand");
+    ASSERT_STR_EQ(axios_base_url_of(r, "plusEnv"), "/api");
+    ASSERT_STR_EQ(axios_base_url_of(r, "plusConst"), "https://api.example.com/v4");
+    ASSERT_STR_EQ(axios_base_url_of(r, "castClient"), "/cast");
+    /* Negative controls: dynamic or invalid baseURLs must remain unset. */
+    ASSERT_STR_EQ(axios_base_url_of(r, "envOnly"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynSlashOnly"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynNoSlash"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynTrailing"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "dynMidPath"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "letClient"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "badFallback"), "");
+    ASSERT_STR_EQ(axios_base_url_of(r, "emptyFallback"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
 SUITE(extraction) {
     RUN_TEST(grpc_proto_service_carries_its_package_issue953);
     RUN_TEST(grpc_go_client_carries_its_service_issue953);
     RUN_TEST(go_kit_grpc_client_names_issue3537);
     RUN_TEST(go_constant_carries_its_grpc_service_issue3537);
+    RUN_TEST(axios_baseurl_static_expressions_issue3366);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif

@@ -14430,11 +14430,321 @@ static bool js_is_axios_create_call(TSNode value, const char *source) {
            js_node_text_is(obj, source, "axios") && js_node_text_is(prop, source, "create");
 }
 
-/* The literal `baseURL` of `axios.create({ baseURL: '<lit>' })`, or NULL when
- * the config is absent, not an object literal, or the value is not a plain
- * string literal (process.env.X, a template with substitutions, an escape):
- * an unknown base is never guessed. */
-static const char *js_axios_create_base_url(CBMArena *a, TSNode call, const char *source) {
+enum {
+    JS_BASE_URL_MAX_DEPTH = 6,
+    JS_BASE_URL_MAX_LEN = 256,
+    JS_SCHEME_SEP_LEN = 3,
+    JS_MIN_DYNAMIC_SUFFIX_LEN = 2
+};
+
+/* Unquote a plain JS/TS string literal (no escapes or embedded double quotes). */
+static const char *js_plain_string_text(CBMArena *a, TSNode node, const char *source) {
+    if (ts_node_is_null(node) || strcmp(ts_node_type(node), "string") != 0) {
+        return NULL;
+    }
+    char *text = cbm_node_text(a, node, source);
+    size_t len = text ? strlen(text) : 0;
+    if (len < PAIR_LEN || strchr(text, '\\') != NULL) {
+        return NULL;
+    }
+    text[len - SKIP_ONE] = '\0';
+    const char *inner = text + SKIP_ONE;
+    if (strchr(inner, '"') != NULL) {
+        return NULL;
+    }
+    return inner;
+}
+
+/* Whether a resolved baseURL candidate is safe and well-formed for JSON/URL
+ * composition: non-empty, bounded, no escapes/quotes/whitespace, and either a
+ * '/'-leading path or an explicit scheme (`http://...`). */
+static bool js_base_url_is_valid(const char *s) {
+    if (!s || !s[0]) {
+        return false;
+    }
+    size_t len = strlen(s);
+    if (len >= JS_BASE_URL_MAX_LEN) {
+        return false;
+    }
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)s[i];
+        if (c <= ' ' || c == '\\' || c == '"') {
+            return false;
+        }
+    }
+    return s[0] == '/' || strstr(s, "://") != NULL;
+}
+
+/* Unwrap parentheses and TypeScript type assertions around an expression. */
+static TSNode js_unwrap_expr(TSNode node) {
+    for (int i = 0; i < JS_BASE_URL_MAX_DEPTH && !ts_node_is_null(node); i++) {
+        const char *k = ts_node_type(node);
+        if (strcmp(k, "parenthesized_expression") == 0 || strcmp(k, "as_expression") == 0 ||
+            strcmp(k, "satisfies_expression") == 0 || strcmp(k, "non_null_expression") == 0) {
+            if (ts_node_named_child_count(node) == 0) {
+                break;
+            }
+            node = ts_node_named_child(node, 0);
+        } else if (strcmp(k, "type_assertion") == 0 &&
+                   ts_node_named_child_count(node) >= PAIR_LEN) {
+            node = ts_node_named_child(node, SKIP_ONE);
+        } else {
+            break;
+        }
+    }
+    return node;
+}
+
+/* Find the unique top-level `const <name> = <init>` initializer in `root`.
+ * Only `const` (never `let`/`var`) is resolved; duplicate declarations fail closed. */
+static TSNode js_find_module_const_init(TSNode root, const char *name, const char *source) {
+    TSNode found = {0};
+    if (ts_node_is_null(root) || !name || !name[0]) {
+        return found;
+    }
+    int matches = 0;
+    uint32_t nc = ts_node_named_child_count(root);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode stmt = ts_node_named_child(root, i);
+        if (strcmp(ts_node_type(stmt), "export_statement") == 0) {
+            stmt = ts_node_child_by_field_name(stmt, TS_FIELD("declaration"));
+        }
+        if (ts_node_is_null(stmt) || strcmp(ts_node_type(stmt), "lexical_declaration") != 0) {
+            continue;
+        }
+        TSNode kw = ts_node_child(stmt, 0);
+        if (ts_node_is_null(kw) || !js_node_text_is(kw, source, "const")) {
+            continue;
+        }
+        uint32_t dn = ts_node_named_child_count(stmt);
+        for (uint32_t j = 0; j < dn; j++) {
+            TSNode decl = ts_node_named_child(stmt, j);
+            if (strcmp(ts_node_type(decl), "variable_declarator") != 0) {
+                continue;
+            }
+            TSNode vname = ts_node_child_by_field_name(decl, TS_FIELD("name"));
+            if (ts_node_is_null(vname) || strcmp(ts_node_type(vname), "identifier") != 0 ||
+                !js_node_text_is(vname, source, name)) {
+                continue;
+            }
+            matches++;
+            if (matches > SKIP_ONE) {
+                return (TSNode){0};
+            }
+            found = ts_node_child_by_field_name(decl, TS_FIELD("value"));
+        }
+    }
+    return matches == SKIP_ONE ? found : (TSNode){0};
+}
+
+static const char *js_static_base_url_expr(CBMArena *a, TSNode root, TSNode node,
+                                           const char *source, int depth,
+                                           bool allow_dynamic_suffix);
+
+static bool js_append_buf(char *buf, size_t cap, size_t *len, const char *s) {
+    size_t slen = strlen(s);
+    if (*len + slen >= cap) {
+        return false;
+    }
+    memcpy(buf + *len, s, slen);
+    *len += slen;
+    buf[*len] = '\0';
+    return true;
+}
+
+static bool js_prefix_is_empty_or_scheme(const char *s, size_t len) {
+    if (len == 0) {
+        return true;
+    }
+    return len >= JS_SCHEME_SEP_LEN &&
+           memcmp(s + len - JS_SCHEME_SEP_LEN, "://", JS_SCHEME_SEP_LEN) == 0 &&
+           memchr(s, '/', len - JS_SCHEME_SEP_LEN) == NULL;
+}
+
+/* Resolve a JS/TS template_string:
+ *   - All static (plain `/api` or `${CONST}/api`) -> full concatenated string.
+ *   - Leading dynamic origin + static '/'-leading suffix (`${env}/api`,
+ *     `https://${host}/api`, `http://${host}:${port}/api`) -> static suffix
+ *     `/api` when allow_dynamic_suffix is true.
+ *   - Any escape, trailing substitution (`/api/${v}`), or mid-path substitution
+ *     (`${host}/v1/${tenant}/items`) -> NULL. */
+static const char *js_template_base_url(CBMArena *a, TSNode root, TSNode node, const char *source,
+                                        int depth, bool allow_dynamic_suffix) {
+    char full[JS_BASE_URL_MAX_LEN];
+    char tail[JS_BASE_URL_MAX_LEN];
+    size_t full_len = 0;
+    size_t tail_len = 0;
+    full[0] = '\0';
+    tail[0] = '\0';
+    bool seen_dynamic = false;
+    bool prefix_ok = true;
+
+    uint32_t nc = ts_node_named_child_count(node);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode child = ts_node_named_child(node, i);
+        const char *ck = ts_node_type(child);
+        if (strcmp(ck, "escape_sequence") == 0) {
+            return NULL;
+        }
+        if (strcmp(ck, "string_fragment") == 0) {
+            char *frag = cbm_node_text(a, child, source);
+            if (!frag || strchr(frag, '\\') != NULL || strchr(frag, '"') != NULL) {
+                return NULL;
+            }
+            if (!seen_dynamic) {
+                if (!js_append_buf(full, sizeof(full), &full_len, frag)) {
+                    return NULL;
+                }
+            } else {
+                if (!js_append_buf(tail, sizeof(tail), &tail_len, frag)) {
+                    return NULL;
+                }
+            }
+            continue;
+        }
+        if (strcmp(ck, "template_substitution") == 0) {
+            TSNode inner =
+                ts_node_named_child_count(child) > 0 ? ts_node_named_child(child, 0) : (TSNode){0};
+            const char *sub =
+                js_static_base_url_expr(a, root, inner, source, depth + SKIP_ONE, false);
+            if (sub) {
+                if (!seen_dynamic) {
+                    if (!js_append_buf(full, sizeof(full), &full_len, sub)) {
+                        return NULL;
+                    }
+                } else {
+                    if (!js_append_buf(tail, sizeof(tail), &tail_len, sub)) {
+                        return NULL;
+                    }
+                }
+                continue;
+            }
+            /* Unresolved (dynamic) substitution. */
+            if (!seen_dynamic) {
+                prefix_ok = js_prefix_is_empty_or_scheme(full, full_len);
+                seen_dynamic = true;
+            } else {
+                /* A second dynamic substitution after a static '/' segment
+                 * means the later text is not a root path prefix. */
+                if (memchr(tail, '/', tail_len) != NULL) {
+                    prefix_ok = false;
+                }
+            }
+            tail_len = 0;
+            tail[0] = '\0';
+            continue;
+        }
+        return NULL;
+    }
+
+    if (!seen_dynamic) {
+        return full_len > 0 ? cbm_arena_strdup(a, full) : NULL;
+    }
+    if (allow_dynamic_suffix && prefix_ok && tail_len >= JS_MIN_DYNAMIC_SUFFIX_LEN &&
+        tail[0] == '/') {
+        return cbm_arena_strdup(a, tail);
+    }
+    return NULL;
+}
+
+/* Resolve the static baseURL (or static '/'-leading path suffix) of an
+ * expression inside `axios.create({ baseURL: ... })` (#1916, #3366).
+ * Purely opaque expressions (e.g. `process.env.API_BASE`) return NULL. */
+static const char *js_static_base_url_expr(CBMArena *a, TSNode root, TSNode node,
+                                           const char *source, int depth,
+                                           bool allow_dynamic_suffix) {
+    if (depth >= JS_BASE_URL_MAX_DEPTH) {
+        return NULL;
+    }
+    node = js_unwrap_expr(node);
+    if (ts_node_is_null(node)) {
+        return NULL;
+    }
+    const char *k = ts_node_type(node);
+    if (strcmp(k, "string") == 0) {
+        return js_plain_string_text(a, node, source);
+    }
+    if (strcmp(k, "template_string") == 0) {
+        return js_template_base_url(a, root, node, source, depth, allow_dynamic_suffix);
+    }
+    if (strcmp(k, "identifier") == 0) {
+        char *id = cbm_node_text(a, node, source);
+        TSNode init = js_find_module_const_init(root, id, source);
+        if (ts_node_is_null(init)) {
+            return NULL;
+        }
+        return js_static_base_url_expr(a, root, init, source, depth + SKIP_ONE,
+                                       allow_dynamic_suffix);
+    }
+    if (strcmp(k, "binary_expression") == 0) {
+        TSNode left = ts_node_child_by_field_name(node, TS_FIELD("left"));
+        TSNode right = ts_node_child_by_field_name(node, TS_FIELD("right"));
+        TSNode op = ts_node_child_by_field_name(node, TS_FIELD("operator"));
+        if (ts_node_is_null(left) || ts_node_is_null(right) || ts_node_is_null(op)) {
+            return NULL;
+        }
+        if (js_node_text_is(op, source, "??") || js_node_text_is(op, source, "||")) {
+            const char *lv = js_static_base_url_expr(a, root, left, source, depth + SKIP_ONE,
+                                                     allow_dynamic_suffix);
+            if (lv && lv[0] != '\0') {
+                return lv;
+            }
+            return js_static_base_url_expr(a, root, right, source, depth + SKIP_ONE,
+                                           allow_dynamic_suffix);
+        }
+        if (js_node_text_is(op, source, "+")) {
+            const char *lv =
+                js_static_base_url_expr(a, root, left, source, depth + SKIP_ONE, false);
+            const char *rv =
+                js_static_base_url_expr(a, root, right, source, depth + SKIP_ONE, false);
+            if (lv && rv) {
+                char joined[JS_BASE_URL_MAX_LEN];
+                size_t jlen = 0;
+                joined[0] = '\0';
+                if (js_append_buf(joined, sizeof(joined), &jlen, lv) &&
+                    js_append_buf(joined, sizeof(joined), &jlen, rv)) {
+                    return cbm_arena_strdup(a, joined);
+                }
+                return NULL;
+            }
+            if (allow_dynamic_suffix && !lv && rv && rv[0] == '/' &&
+                strlen(rv) >= JS_MIN_DYNAMIC_SUFFIX_LEN) {
+                TSNode l_unwrapped = js_unwrap_expr(left);
+                if (!ts_node_is_null(l_unwrapped) &&
+                    strcmp(ts_node_type(l_unwrapped), "binary_expression") == 0) {
+                    TSNode lop = ts_node_child_by_field_name(l_unwrapped, TS_FIELD("operator"));
+                    if (!ts_node_is_null(lop) && js_node_text_is(lop, source, "+")) {
+                        return NULL;
+                    }
+                }
+                return rv;
+            }
+        }
+        return NULL;
+    }
+    if (strcmp(k, "ternary_expression") == 0) {
+        TSNode cons = ts_node_child_by_field_name(node, TS_FIELD("consequence"));
+        TSNode alt = ts_node_child_by_field_name(node, TS_FIELD("alternative"));
+        const char *cv =
+            js_static_base_url_expr(a, root, cons, source, depth + SKIP_ONE, allow_dynamic_suffix);
+        const char *av =
+            js_static_base_url_expr(a, root, alt, source, depth + SKIP_ONE, allow_dynamic_suffix);
+        if (cv && av && strcmp(cv, av) == 0) {
+            return cv;
+        }
+        return NULL;
+    }
+    return NULL;
+}
+
+/* The static `baseURL` of `axios.create({ baseURL: ... })`, or NULL when the
+ * config is absent, not an object literal, or purely dynamic (e.g. bare
+ * `process.env.API_BASE`): an unknown base is never guessed. Handles plain
+ * strings, template literals (including `${origin}/api` static path suffixes),
+ * `??`/`||` fallback literals, `+` concatenation, and same-file top-level
+ * `const` references (#1916, #3366). */
+static const char *js_axios_create_base_url(CBMArena *a, TSNode root, TSNode call,
+                                            const char *source) {
     TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
     if (ts_node_is_null(args) || ts_node_named_child_count(args) == 0) {
         return NULL;
@@ -14445,35 +14755,34 @@ static const char *js_axios_create_base_url(CBMArena *a, TSNode call, const char
     }
     uint32_t n = ts_node_named_child_count(cfg);
     for (uint32_t i = 0; i < n; i++) {
-        TSNode pair = ts_node_named_child(cfg, i);
-        if (strcmp(ts_node_type(pair), "pair") != 0) {
+        TSNode entry = ts_node_named_child(cfg, i);
+        const char *ek = ts_node_type(entry);
+        TSNode val = {0};
+        if (strcmp(ek, "pair") == 0) {
+            TSNode key = ts_node_child_by_field_name(entry, TS_FIELD("key"));
+            if (!js_node_text_is(key, source, "baseURL") &&
+                !js_node_text_is(key, source, "'baseURL'") &&
+                !js_node_text_is(key, source, "\"baseURL\"")) {
+                continue;
+            }
+            val = ts_node_child_by_field_name(entry, TS_FIELD("value"));
+        } else if (strcmp(ek, "shorthand_property_identifier") == 0 &&
+                   js_node_text_is(entry, source, "baseURL")) {
+            val = js_find_module_const_init(root, "baseURL", source);
+        } else {
             continue;
         }
-        TSNode key = ts_node_child_by_field_name(pair, TS_FIELD("key"));
-        if (!js_node_text_is(key, source, "baseURL") &&
-            !js_node_text_is(key, source, "'baseURL'") &&
-            !js_node_text_is(key, source, "\"baseURL\"")) {
-            continue;
-        }
-        TSNode val = ts_node_child_by_field_name(pair, TS_FIELD("value"));
-        if (ts_node_is_null(val) || strcmp(ts_node_type(val), "string") != 0) {
-            return NULL;
-        }
-        char *text = cbm_node_text(a, val, source);
-        size_t len = text ? strlen(text) : 0;
-        if (len < PAIR_LEN || strchr(text, '\\') != NULL) {
-            return NULL;
-        }
-        text[len - SKIP_ONE] = '\0';
-        return text + SKIP_ONE;
+        const char *resolved = js_static_base_url_expr(a, root, val, source, 0, true);
+        return js_base_url_is_valid(resolved) ? resolved : NULL;
     }
     return NULL;
 }
 
 /* Mark `def` as an axios client instance created by `call` (#1916). */
-static void js_mark_axios_client(CBMArena *a, CBMDefinition *def, TSNode call, const char *source) {
+static void js_mark_axios_client(CBMArena *a, TSNode root, CBMDefinition *def, TSNode call,
+                                 const char *source) {
     def->http_client = "axios";
-    def->http_base_url = js_axios_create_base_url(a, call, source);
+    def->http_base_url = js_axios_create_base_url(a, root, call, source);
 }
 
 /* #1916: `export default api;` (api an axios instance declared above) or
@@ -14499,7 +14808,7 @@ static void js_mark_default_export_client(CBMExtractCtx *ctx, int mod_idx) {
         }
         CBMDefinition *mod = &ctx->result->defs.items[mod_idx];
         if (js_is_axios_create_call(val, ctx->source)) {
-            js_mark_axios_client(ctx->arena, mod, val, ctx->source);
+            js_mark_axios_client(ctx->arena, ctx->root, mod, val, ctx->source);
             continue;
         }
         if (strcmp(ts_node_type(val), "identifier") != 0) {
@@ -14562,7 +14871,8 @@ static void extract_js_vars(CBMExtractCtx *ctx, TSNode node, CBMArena *a) {
         int before = ctx->result->defs.count;
         push_var_def(ctx, cbm_node_text(a, vname, ctx->source), child);
         if (ctx->result->defs.count > before && js_is_axios_create_call(value, ctx->source)) {
-            js_mark_axios_client(a, &ctx->result->defs.items[before], value, ctx->source);
+            js_mark_axios_client(a, ctx->root, &ctx->result->defs.items[before], value,
+                                 ctx->source);
         }
     }
 }

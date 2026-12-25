@@ -2891,8 +2891,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      comment behind a Kotlin import is no part of the name (pass_pkgmap.c,
  *      extract_imports.c). An index built before lacks these imports and the
  *      packages of the .proto and Groovy files, so it rebuilds once on upgrade.
+ *  91: axios.create({ baseURL }) resolves static template path suffixes,
+ *      nullish/logical-OR fallbacks, `+` concatenations, and top-level `const`
+ *      bindings in addition to plain string literals (extract_defs.c, #3366).
+ *      An index built before left http_base_url empty for those clients, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 90 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 91 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
