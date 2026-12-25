@@ -67,7 +67,7 @@ src/pipeline/pass_githistory.c	27
 src/pipeline/pass_importance.c	4
 src/pipeline/pass_infrascan.c	2
 src/pipeline/pass_k8s.c	6
-src/pipeline/pass_lsp_cross.c	45
+src/pipeline/pass_lsp_cross.c	44
 src/pipeline/pass_parallel.c	22
 src/pipeline/pass_pkgmap.c	80
 src/pipeline/pass_semantic.c	3

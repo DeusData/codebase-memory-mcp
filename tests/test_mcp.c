@@ -6466,7 +6466,7 @@ TEST(tool_search_graph_semantic_pagination_is_lossless_and_independent) {
     cbm_store_t *store = cbm_mcp_server_store(srv);
     ASSERT_NOT_NULL(store);
     const char *project = "semantic-pagination";
-    const char *token = "semantic-page-token";
+    const char *token = "semanticpage"; /* one index word: the index splits on dashes */
     cbm_mcp_server_set_project(srv, project);
     ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/semantic-pagination"), CBM_STORE_OK);
     ASSERT_EQ(cbm_store_exec(store,
@@ -6682,8 +6682,8 @@ TEST(tool_search_graph_semantic_pagination_is_lossless_and_independent) {
      * decoys put the genuinely balanced result just beyond the initial 5x
      * window; every small page must still equal the corresponding full ranks. */
     const char *stable_project = "semantic-page-stability";
-    const char *first_token = "semantic-rank-first";
-    const char *second_token = "semantic-rank-second";
+    const char *first_token = "rankfirst"; /* index words: no dashes */
+    const char *second_token = "ranksecond";
     ASSERT_EQ(cbm_store_upsert_project(store, stable_project, "/tmp/semantic-page-stability"),
               CBM_STORE_OK);
     cbm_mcp_server_set_project(srv, stable_project);
@@ -6844,7 +6844,7 @@ TEST(tool_search_graph_semantic_store_error_fails_closed) {
 
     /* No node_vectors table at all: an empty page with the reindex hint. */
     const char *semantic_only_args =
-        "{\"project\":\"semantic-store-error\",\"semantic_query\":[\"semantic-error-token\"],"
+        "{\"project\":\"semantic-store-error\",\"semantic_query\":[\"semanticerror\"],"
         "\"format\":\"json\"}";
     char *response = cbm_mcp_handle_tool(srv, "search_graph", semantic_only_args);
     ASSERT_NOT_NULL(response);
@@ -6852,9 +6852,18 @@ TEST(tool_search_graph_semantic_store_error_fails_closed) {
     ASSERT_NOT_NULL(strstr(response, "moderate/full index"));
     free(response);
 
-    /* The table exists and holds a vector, but scoring fails mid-scan. */
-    ASSERT_EQ(cbm_store_exec(store, "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
-                                    "project TEXT NOT NULL,vector BLOB NOT NULL);"),
+    /* The table exists and holds a vector, but scoring fails mid-scan. The
+     * scan only runs for a query word the index knows, so the token table
+     * holds it. */
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
+              CBM_STORE_OK);
+    ASSERT_EQ(mcp_test_insert_semantic_vector(store, "token_vectors", project, 0, "semanticerror",
+                                              127, 0),
               CBM_STORE_OK);
     ASSERT_EQ(mcp_test_insert_semantic_vector(store, "node_vectors", project, id, NULL, 127, 0),
               CBM_STORE_OK);
@@ -6878,11 +6887,258 @@ TEST(tool_search_graph_semantic_store_error_fails_closed) {
      * structural page pretends the semantic half simply found nothing. */
     response = cbm_mcp_handle_tool(
         srv, "search_graph",
-        "{\"project\":\"semantic-store-error\",\"semantic_query\":[\"semantic-error-token\"],"
+        "{\"project\":\"semantic-store-error\",\"semantic_query\":[\"semanticerror\"],"
         "\"name_pattern\":\"semantic_error\",\"format\":\"json\"}");
     ASSERT_NOT_NULL(response);
     ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
     ASSERT_NULL(strstr(response, "semantic_error_probe"));
+    free(response);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* One token or node vector along up to three axes (value 127 there, 0
+ * elsewhere; -1 = no axis): a node made of several words has one per word. */
+static int mcp_test_insert_axis_vector(cbm_store_t *store, const char *table, const char *project,
+                                       int64_t node_id, const char *token, int axis_a, int axis_b,
+                                       int axis_c) {
+    static const char digits[] = "0123456789abcdef";
+    char hex[MCP_TEST_SEMANTIC_VECTOR_DIM * 2 + 1];
+    for (int i = 0; i < MCP_TEST_SEMANTIC_VECTOR_DIM; i++) {
+        unsigned char v = (i == axis_a || i == axis_b || i == axis_c) ? 127 : 0;
+        hex[i * 2] = digits[v >> 4];
+        hex[i * 2 + 1] = digits[v & 0x0f];
+    }
+    hex[sizeof(hex) - 1] = '\0';
+    char sql[CBM_SZ_4K];
+    if (strcmp(table, "token_vectors") == 0) {
+        snprintf(sql, sizeof(sql),
+                 "INSERT INTO token_vectors(project,token,vector,idf) VALUES('%s','%s',X'%s',1);",
+                 project, token, hex);
+    } else {
+        snprintf(sql, sizeof(sql),
+                 "INSERT INTO node_vectors(node_id,project,vector) VALUES(%lld,'%s',X'%s');",
+                 (long long)node_id, project, hex);
+    }
+    return cbm_store_exec(store, sql);
+}
+
+/* The first semantic row's QN ("" when there is none) and the hint, if any. */
+static void mcp_test_semantic_first(cbm_mcp_server_t *srv, const char *project,
+                                    const char *query_json, char *first, size_t first_size,
+                                    char *hint, size_t hint_size) {
+    char args[CBM_SZ_512];
+    snprintf(args, sizeof(args), "{\"project\":\"%s\",\"semantic_query\":%s,\"format\":\"json\"}",
+             project, query_json);
+    char *response = NULL;
+    char *inner = NULL;
+    yyjson_doc *doc = mcp_test_semantic_page(srv, args, &response, &inner);
+    first[0] = '\0';
+    hint[0] = '\0';
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *semantic = root ? yyjson_obj_get(root, "semantic") : NULL;
+    yyjson_val *rows = semantic ? yyjson_obj_get(semantic, "rows") : NULL;
+    yyjson_val *row0 = rows ? yyjson_arr_get(rows, 0) : NULL;
+    const char *qn = row0 ? yyjson_get_str(yyjson_arr_get(row0, 0)) : NULL;
+    snprintf(first, first_size, "%s", qn ? qn : "");
+    const char *h = root ? yyjson_get_str(yyjson_obj_get(root, "hint")) : NULL;
+    snprintf(hint, hint_size, "%s", h ? h : "");
+    yyjson_doc_free(doc);
+    free(inner);
+    free(response);
+}
+
+/* #1417 / #2783: the index stores a name's words (url_for is url + for,
+ * FindGreaterOrEqual is find + greater + equal), so a query keyword is split
+ * the same way and composed from the words the index knows. A keyword of
+ * which no word is known is left out and named; it never ranks by a random
+ * vector. A one-letter word and non-Latin text keep working or say why not. */
+TEST(tool_search_graph_semantic_query_uses_index_words_issue1417) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "semantic-words";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/semantic-words"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
+              CBM_STORE_OK);
+    static const struct {
+        const char *token;
+        int axis;
+    } words[] = {{"url", 0},   {"for", 1}, {"find", 2},   {"greater", 3}, {"equal", 4},
+                 {"flash", 5}, {"x", 6},   {"camera", 7}, {"decoy", 8}};
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, words[i].token,
+                                              words[i].axis, -1, -1),
+                  CBM_STORE_OK);
+    }
+    static const struct {
+        const char *name;
+        int axis_a;
+        int axis_b;
+        int axis_c;
+    } nodes[] = {{"url_for", 0, 1, -1}, {"find_greater", 2, 3, -1}, {"FindGreaterOrEqual", 2, 3, 4},
+                 {"flash", 5, -1, -1},  {"x", 6, -1, -1},           {"camera", 7, -1, -1},
+                 {"decoy", 8, -1, -1}};
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+        char qn[64];
+        char path[64];
+        snprintf(qn, sizeof(qn), "words.%s", nodes[i].name);
+        snprintf(path, sizeof(path), "src/words_%zu.c", i);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = nodes[i].name,
+                           .qualified_name = qn,
+                           .file_path = path,
+                           .start_line = 1,
+                           .end_line = 2};
+        int64_t id = cbm_store_upsert_node(store, &node);
+        ASSERT_GT(id, 0);
+        ASSERT_EQ(mcp_test_insert_axis_vector(store, "node_vectors", project, id, NULL,
+                                              nodes[i].axis_a, nodes[i].axis_b, nodes[i].axis_c),
+                  CBM_STORE_OK);
+    }
+    char first[CBM_SZ_256];
+    char hint[CBM_SZ_1K];
+
+    /* An identifier is its words. */
+    mcp_test_semantic_first(srv, project, "[\"url_for\"]", first, sizeof(first), hint,
+                            sizeof(hint));
+    ASSERT_STR_EQ(first, "words.url_for");
+    mcp_test_semantic_first(srv, project, "[\"FindGreaterOrEqual\"]", first, sizeof(first), hint,
+                            sizeof(hint));
+    ASSERT_STR_EQ(first, "words.FindGreaterOrEqual");
+    /* A capital letter, a phrase (\"or\" is no word of the index), one letter. */
+    mcp_test_semantic_first(srv, project, "[\"Flash\"]", first, sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "words.flash");
+    mcp_test_semantic_first(srv, project, "[\"find greater or equal\"]", first, sizeof(first), hint,
+                            sizeof(hint));
+    ASSERT_STR_EQ(first, "words.FindGreaterOrEqual");
+    ASSERT_EQ(hint[0], '\0');
+    mcp_test_semantic_first(srv, project, "[\"x\"]", first, sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "words.x");
+
+    /* #1417's control: a word the index never saw ranks nothing; it is named. */
+    mcp_test_semantic_first(srv, project, "[\"camera\"]", first, sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "words.camera");
+    mcp_test_semantic_first(srv, project, "[\"xyzzy\"]", first, sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "");
+    ASSERT_NOT_NULL(strstr(hint, "No semantic matches"));
+    ASSERT_NOT_NULL(strstr(hint, "\"xyzzy\""));
+    /* Half known: the known keyword ranks, the unknown one is left out by name. */
+    mcp_test_semantic_first(srv, project, "[\"xyzzy\",\"camera\"]", first, sizeof(first), hint,
+                            sizeof(hint));
+    ASSERT_STR_EQ(first, "words.camera");
+    ASSERT_NOT_NULL(strstr(hint, "left out keywords with no word in this index: \"xyzzy\""));
+    /* #1402: text with no Latin letter has no index word; it is named, not
+     * ranked by a vector that scored every node negative. */
+    mcp_test_semantic_first(srv, project, "[\"\xe3\x82\xab\xe3\x83\xa1\xe3\x83\xa9\"]", first,
+                            sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "");
+    ASSERT_NOT_NULL(strstr(hint, "No semantic matches"));
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* The left-out keywords come from outside: a line break or control character
+ * in one is shown as '?' so the tree text stays one line per field, and a list
+ * longer than the hint is cut after a whole keyword with one "...". A token
+ * table that exists but cannot be read fails the call: it is never zero
+ * matches. */
+TEST(tool_search_graph_semantic_left_out_hint_is_safe) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "semantic-hint";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/semantic-hint"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
+              CBM_STORE_OK);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "camera", 0, -1, -1),
+              CBM_STORE_OK);
+    cbm_node_t node = {.project = project,
+                       .label = "Function",
+                       .name = "camera",
+                       .qualified_name = "hint.camera",
+                       .file_path = "src/camera.c",
+                       .start_line = 1,
+                       .end_line = 2};
+    int64_t id = cbm_store_upsert_node(store, &node);
+    ASSERT_GT(id, 0);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "node_vectors", project, id, NULL, 0, -1, -1),
+              CBM_STORE_OK);
+
+    /* Tree output: the keyword's line break and control byte never reach it raw. */
+    char *response =
+        cbm_mcp_handle_tool(srv, "search_graph",
+                            "{\"project\":\"semantic-hint\","
+                            "\"semantic_query\":[\"camera\",\"zq\\nxj\",\"vq\\u0001wk\"]}");
+    ASSERT_NOT_NULL(response);
+    char *tree = extract_text_content(response);
+    ASSERT_NOT_NULL(tree);
+    const char *hint = strstr(tree, "left out keywords with no word in this index:");
+    ASSERT_NOT_NULL(hint);
+    const char *eol = strchr(hint, '\n');
+    size_t line = eol ? (size_t)(eol - hint) : strlen(hint);
+    char shown[CBM_SZ_256];
+    snprintf(shown, sizeof(shown), "%.*s", (int)line, hint);
+    ASSERT_NOT_NULL(strstr(shown, "zq?xj"));
+    ASSERT_NOT_NULL(strstr(shown, "vq?wk"));
+    ASSERT_NULL(strstr(tree, "\nxj"));
+    free(tree);
+    free(response);
+
+    /* More unknown keywords than the hint holds: whole keywords, then "...". */
+    char args[CBM_SZ_4K];
+    size_t at = (size_t)snprintf(args, sizeof(args),
+                                 "{\"project\":\"semantic-hint\",\"format\":\"json\","
+                                 "\"semantic_query\":[\"camera\"");
+    for (int i = 0; i < 30; i++) {
+        at += (size_t)snprintf(args + at, sizeof(args) - at, ",\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzz%c\"",
+                               'a' + (i % 26));
+    }
+    snprintf(args + at, sizeof(args) - at, "]}");
+    char *inner = NULL;
+    yyjson_doc *doc = mcp_test_semantic_page(srv, args, &response, &inner);
+    ASSERT_NOT_NULL(doc);
+    const char *h = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "hint"));
+    ASSERT_NOT_NULL(h);
+    size_t hl = strlen(h);
+    ASSERT_TRUE(hl > 6 && strcmp(h + hl - 6, ", ....") == 0);
+    int quotes = 0;
+    for (const char *c = h; *c; c++) {
+        quotes += *c == '"';
+    }
+    ASSERT_EQ(quotes % 2, 0);
+    yyjson_doc_free(doc);
+    free(inner);
+    free(response);
+
+    /* A token table that exists but cannot be read is an error. */
+    ASSERT_EQ(cbm_store_exec(store, "DROP TABLE token_vectors;"
+                                    "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                                    "project TEXT NOT NULL,token TEXT NOT NULL);"),
+              CBM_STORE_OK);
+    response = cbm_mcp_handle_tool(srv, "search_graph",
+                                   "{\"project\":\"semantic-hint\",\"semantic_query\":[\"camera\"],"
+                                   "\"format\":\"json\"}");
+    ASSERT_NOT_NULL(response);
+    ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(response, "semantic search failed"));
     free(response);
 
     cbm_mcp_server_free(srv);
@@ -34446,6 +34702,8 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_semantic_pagination_is_lossless_and_independent);
     RUN_TEST(tool_search_graph_semantic_query_rejects_non_string_elements);
     RUN_TEST(tool_search_graph_semantic_store_error_fails_closed);
+    RUN_TEST(tool_search_graph_semantic_query_uses_index_words_issue1417);
+    RUN_TEST(tool_search_graph_semantic_left_out_hint_is_safe);
     RUN_TEST(tool_search_graph_budget_preserves_long_values_and_continuation);
     RUN_TEST(mcp_resource_discovery_methods_return_empty_lists);
     RUN_TEST(tool_query_graph_basic);

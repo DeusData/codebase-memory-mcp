@@ -2562,6 +2562,30 @@ TEST(type_scope_incremental_caller_edit_per_file_go) {
     PASS();
 }
 
+/* A field's package moves out of the project and back while its type text stays:
+ * the caller in another file, which is not edited, loses the call of the
+ * project's namesake and gets it again. */
+TEST(type_scope_incremental_go_field_import_leaves_the_project) {
+    const char *project =
+        "package svc\n\nimport \"example.com/demo/cart\"\n\ntype Handler struct{ c cart.Client }\n";
+    const char *foreign =
+        "package svc\n\nimport \"example.com/other/cart\"\n\ntype Handler struct{ c cart.Client }\n";
+    const ts_file_t inside[] = {
+        {"go.mod", "module example.com/demo\n\ngo 1.21\n"},
+        {"cart/cart.go", "package cart\n\ntype Client struct{}\n\nfunc (c Client) Load() {}\n"},
+        {"svc/handler.go", project},
+        {"svc/call.go", "package svc\n\nfunc (h *Handler) Show() { h.c.Load() }\n"},
+        {NULL, NULL}};
+    ts_file_t outside[] = {inside[0], inside[1], {"svc/handler.go", foreign}, inside[3], inside[4]};
+    const ts_file_t leave[] = {{"svc/handler.go", foreign}, {NULL, NULL}};
+    const ts_file_t come_back[] = {{"svc/handler.go", project}, {NULL, NULL}};
+    ASSERT_TRUE(
+        ts_incremental(inside, CBM_LANG_GO, 0, leave, "go field import leaves").same_graph);
+    ASSERT_TRUE(
+        ts_incremental(outside, CBM_LANG_GO, 0, come_back, "go field import returns").same_graph);
+    PASS();
+}
+
 /* The same through package-level values: the per-file Go registrar types
  * `conf.Default` from conf.go's stored row. */
 TEST(type_scope_incremental_caller_edit_per_file_go_values) {
@@ -3026,6 +3050,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_go_embedded_text_work_grows_linearly);
     RUN_TEST(type_scope_go_struct_fields_have_no_limit);
     RUN_TEST(type_scope_incremental_caller_edit_per_file_go);
+    RUN_TEST(type_scope_incremental_go_field_import_leaves_the_project);
     RUN_TEST(type_scope_incremental_caller_edit_per_file_go_values);
     RUN_TEST(type_scope_incremental_body_edit_stays_one_file);
     RUN_TEST(type_scope_incremental_named_type_field_change_matches_full);

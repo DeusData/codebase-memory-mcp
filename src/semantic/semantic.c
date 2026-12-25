@@ -494,6 +494,19 @@ void cbm_sem_vec_add_scaled(cbm_sem_vec_t *dst, const cbm_sem_vec_t *src, float 
     }
 }
 
+int cbm_sem_compose(cbm_sem_vec_t *out, int count, cbm_sem_token_vec_fn get, const void *ud) {
+    int known = 0;
+    for (int i = 0; out && get && i < count; i++) {
+        const cbm_sem_vec_t *vec = NULL;
+        float weight = 0.0F;
+        if (get(ud, i, &vec, &weight) && vec) {
+            cbm_sem_vec_add_scaled(out, vec, weight);
+            known++;
+        }
+    }
+    return known;
+}
+
 /* ── Corpus (IDF + Random Indexing enrichment) ───────────────────── */
 
 typedef struct {

@@ -120,8 +120,8 @@ static bool is_checked_exception(const char *name) {
 static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
                             const CBMFileResult *result, const char ***out_keys,
                             const char ***out_vals, int *out_count, CBMLanguage lang) {
-    return cbm_pxc_build_import_map(ctx->gbuf, ctx->project_name, rel_path, lang, result, out_keys,
-                                    out_vals, out_count);
+    return cbm_pxc_build_import_map(ctx->gbuf, ctx->python_packages, ctx->project_name, rel_path,
+                                    lang, result, out_keys, out_vals, out_count);
 }
 
 static void free_import_map(const char **keys, const char **vals, int count) {
@@ -233,6 +233,12 @@ static int resolve_usage_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
             if (semantic_reference &&
                 !cbm_pipeline_usage_allows_semantic_reference(usage, semantic_reference)) {
                 semantic_reference = NULL;
+            }
+            if (cbm_pipeline_emit_grpc_stub(ctx->gbuf, src, semantic_reference, usage->ref_name,
+                                            cbm_pipeline_caller_is_test(src, rel, lang), ctx->gbuf,
+                                            ctx->project_name)) {
+                resolved++;
+                continue;
             }
             if (semantic_reference) {
                 tgt = cbm_pipeline_lsp_target_node(ctx->gbuf, ctx->project_name,

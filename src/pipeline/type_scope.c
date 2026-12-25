@@ -879,6 +879,26 @@ static bool type_scope_needs_def(const cbm_type_scope_lang_t *lang) {
     return lang->scope_source == CBM_TYPE_SCOPE_LEXICAL_NESTING;
 }
 
+/* `pkg.T` of a package outside the project: "<import path>.T", by the file's own
+ * import of `pkg`. NULL when it has none, or the package is the project's. */
+static const char *type_scope_via_external(cbm_type_scope_file_t *f, const char *dotted,
+                                           size_t head_len) {
+    const CBMImportArray *imports = f->scope.file_imports;
+    for (int i = 0; imports && dotted[head_len] == '.' && i < imports->count; i++) {
+        const CBMImport *imp = &imports->items[i];
+        TYPE_SCOPE_WORK(1);
+        if (imp->function_scope || !imp->local_name || !imp->module_path ||
+            strlen(imp->local_name) != head_len || memcmp(imp->local_name, dotted, head_len) != 0) {
+            continue;
+        }
+        const char *path =
+            cbm_go_external_import_path(imp->module_path, imports, (const char **)f->scope.imp_keys,
+                                        f->scope.imp_count, f->scope.indexed_packages);
+        return path ? cbm_arena_sprintf(&f->keys, "%s%s", path, dotted + head_len) : NULL;
+    }
+    return NULL;
+}
+
 const char *cbm_type_scope_resolve(cbm_type_scope_file_t *f, const char *spelling, size_t len) {
     char probe[CBM_SZ_512];
     if (!f || !spelling || !type_scope_key(spelling, len, probe, sizeof(probe))) {
@@ -941,6 +961,9 @@ const char *cbm_type_scope_resolve(cbm_type_scope_file_t *f, const char *spellin
         }
         if (!result && f->lang->qualified_names) {
             result = type_scope_via_packages(f, dotted, dotted_len, head_len);
+        }
+        if (!result) {
+            result = type_scope_via_external(f, dotted, head_len);
         }
     }
     cbm_ht_set(f->memo, key, result ? (void *)result : TYPE_SCOPE_MISS);
