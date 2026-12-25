@@ -4523,6 +4523,57 @@ static void py_resolve_class_comprehension(PyLSPContext *ctx, TSNode node) {
     py_scope_restore(ctx, saved_scope);
 }
 
+/* The parameters of a lambda: each hides the name outside, and has the type of
+ * its default (`lambda cart=cart: cart.pay()`) or none. Defaults are evaluated
+ * where the lambda stands, so they are read before the scope is entered. */
+static void py_bind_lambda_params(PyLSPContext *ctx, TSNode params, CBMScope *scope) {
+    CBMScope *outside = ctx->current_scope;
+    PyKids kids = py_kids(ctx->arena, params);
+    for (uint32_t i = 0; i < kids.n && !ctx->eval_failure; i++) {
+        TSNode name = py_kid(&kids, i);
+        const CBMType *type = cbm_type_unknown();
+        if (strcmp(ts_node_type(name), "default_parameter") == 0) {
+            TSNode value = ts_node_child_by_field_name(name, "value", 5);
+            py_resolve_calls_in(ctx, value);
+            type = py_eval_expr_type(ctx, value);
+            name = ts_node_child_by_field_name(name, "name", 4);
+        } else if (strstr(ts_node_type(name), "splat_pattern") &&
+                   ts_node_named_child_count(name) > 0) {
+            name = ts_node_named_child(name, 0);
+        }
+        if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0)
+            continue;
+        char *text = py_node_text(ctx, name);
+        if (!text)
+            continue;
+        py_scope_restore(ctx, scope);
+        py_scope_bind(ctx, text, type);
+        py_scope_restore(ctx, outside);
+    }
+}
+
+/* The body of a lambda, where it stands: its calls belong to the function
+ * around it. It reads the names around it, but in a class body not those of the
+ * class, like a comprehension. */
+static void py_walk_lambda(PyLSPContext *ctx, TSNode node) {
+    CBMScope *saved = ctx->current_scope;
+    bool saved_nested = ctx->class_body_in_comprehension;
+    CBMScope *scope = ctx->class_body_outer_scope && !saved_nested
+                          ? py_class_frame_push(ctx, ctx->class_body_outer_scope)
+                          : py_scope_push_checked(ctx);
+    if (!scope)
+        return;
+    TSNode params = ts_node_child_by_field_name(node, "parameters", 10);
+    if (!ts_node_is_null(params))
+        py_bind_lambda_params(ctx, params, scope);
+    py_scope_restore(ctx, scope);
+    /* What stands inside sees the parameters, a comprehension too. */
+    ctx->class_body_in_comprehension = ctx->class_body_outer_scope != NULL;
+    py_resolve_calls_in(ctx, ts_node_child_by_field_name(node, "body", 4));
+    ctx->class_body_in_comprehension = saved_nested;
+    py_scope_restore(ctx, saved);
+}
+
 static void py_resolve_calls_in_inner(PyLSPContext *ctx, TSNode node) {
     if (!ctx || ts_node_is_null(node))
         return;
@@ -4758,10 +4809,26 @@ static void py_resolve_calls_in_inner(PyLSPContext *ctx, TSNode node) {
         return;
     }
 
+    /* A lambda with a name is walked at each call of the name instead, with the
+     * types of the arguments (py_register_lambda). */
+    if (strcmp(k, "assignment") == 0 && !ctx->class_body_outer_scope) {
+        TSNode left = ts_node_child_by_field_name(node, "left", 4);
+        TSNode right = ts_node_child_by_field_name(node, "right", 5);
+        if (!ts_node_is_null(left) && !ts_node_is_null(right) &&
+            strcmp(ts_node_type(left), "identifier") == 0 &&
+            strcmp(ts_node_type(right), "lambda") == 0)
+            return;
+    }
+
+    if (strcmp(k, "lambda") == 0) {
+        py_walk_lambda(ctx, node);
+        return;
+    }
+
     // Recurse: children. We don't push scope for control-flow blocks
     // here (Python scoping is function-level apart from comprehension /
     // lambda / class), but we do for nested function / class / lambda.
-    if (strcmp(k, "function_definition") == 0 || strcmp(k, "lambda") == 0) {
+    if (strcmp(k, "function_definition") == 0) {
         // These are processed by the top-level pass; skip recursion to
         // avoid double-walking their bodies.
         return;

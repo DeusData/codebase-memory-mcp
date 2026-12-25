@@ -3335,6 +3335,68 @@ TEST(pylsp_dunder_same_leaf_occurrences_join_by_exact_site) {
     PASS();
 }
 
+/* A lambda handed on where it stands: its calls belong to the function around it. */
+TEST(pylsp_lambda_body) {
+    CBMFileResult *r = extract_py("class Cart:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "class Shop:\n"
+                                  "    def __init__(self, cart: Cart):\n"
+                                  "        self._cart = cart\n"
+                                  "    def by_field(self):\n"
+                                  "        return run(lambda: self._cart.pay())\n"
+                                  "def by_name(cart: Cart):\n"
+                                  "    return run(key=lambda x, *rest: cart.pay())\n"
+                                  "def by_default(carts: list[Cart]):\n"
+                                  "    return [lambda c=c: c.pay() for c in carts]\n"
+                                  "def by_nested(cart: Cart):\n"
+                                  "    return run(lambda: run(lambda: cart.pay()))\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "Shop.by_field", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "by_name", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "by_default", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "by_nested", "Cart.pay"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A parameter hides the name outside, also in a comprehension of a lambda in a
+ * class body. That body's own names are not seen in the lambda. After it the
+ * name outside is back. */
+TEST(pylsp_lambda_body_scope) {
+    CBMFileResult *r = extract_py("class Cart:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "class Order:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "def hidden(cart: Cart):\n"
+                                  "    return run(lambda cart: cart.pay())\n"
+                                  "def hidden_rest(cart: Cart):\n"
+                                  "    return run(lambda *cart: cart.pay())\n"
+                                  "def after(cart: Cart):\n"
+                                  "    run(lambda cart: 1)\n"
+                                  "    cart.pay()\n"
+                                  "def in_class(item: Order):\n"
+                                  "    class Local:\n"
+                                  "        item = Cart()\n"
+                                  "        go = run(lambda: item.pay())\n"
+                                  "    return Local\n"
+                                  "def in_class_hidden(item: Order):\n"
+                                  "    class Local:\n"
+                                  "        go = run(lambda item: [item.pay() for _ in range(3)])\n"
+                                  "    return Local\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "hidden", "pay"), 0);
+    ASSERT_LT(find_resolved(r, "hidden_rest", "pay"), 0);
+    ASSERT_GTE(require_resolved(r, "after", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "in_class", "Order.pay"), 0);
+    ASSERT_LT(find_resolved(r, "in_class", "Cart.pay"), 0);
+    ASSERT_LT(find_resolved(r, "in_class_hidden", "pay"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* A named lambda body is re-walked once per invocation so its parameters can
  * inherit the call-site argument types. Both walks below visit the same single
  * `a + b` AST occurrence. That occurrence must produce one semantic record and
@@ -6431,6 +6493,8 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_round5_list_subscript_value_type);
     RUN_TEST(pylsp_round5_super_init);
     RUN_TEST(pylsp_dunder_same_leaf_occurrences_join_by_exact_site);
+    RUN_TEST(pylsp_lambda_body);
+    RUN_TEST(pylsp_lambda_body_scope);
     RUN_TEST(pylsp_lambda_rewalk_dedupes_dunder_occurrence);
     RUN_TEST(pylsp_recursive_lambda_rewalk_is_bounded);
     RUN_TEST(pylsp_lambda_rewalk_guard_released_between_calls);
