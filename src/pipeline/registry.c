@@ -8990,18 +8990,18 @@ static const cbm_gbuf_node_t *go_exact_handler_ref(const cbm_gbuf_t *gbuf, const
     return found;
 }
 
-/* Whether a field is declared to hold an HTTP handler: http.Handler,
- * http.HandlerFunc, or a function of a ResponseWriter. */
+bool cbm_go_type_holds_handler(const char *type) {
+    return strcmp(type, "http.Handler") == 0 || strcmp(type, "http.HandlerFunc") == 0 ||
+           (strncmp(type, "func(", strlen("func(")) == 0 && strstr(type, "http.ResponseWriter"));
+}
+
 static bool go_field_holds_handler(const cbm_gbuf_node_t *node) {
     if (!node->label || strcmp(node->label, "Field") != 0 || !node->properties_json) {
         return false;
     }
     yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
     const char *type = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "return_type"));
-    bool holds =
-        type && (strcmp(type, "http.Handler") == 0 || strcmp(type, "http.HandlerFunc") == 0 ||
-                 (strncmp(type, "func(", strlen("func(")) == 0 &&
-                  strstr(type, "http.ResponseWriter") != NULL));
+    bool holds = type && cbm_go_type_holds_handler(type);
     yyjson_doc_free(doc);
     return holds;
 }

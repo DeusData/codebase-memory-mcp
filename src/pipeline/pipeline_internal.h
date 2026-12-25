@@ -1020,6 +1020,10 @@ cbm_resolution_t cbm_registry_resolve_handler(const cbm_registry_t *r, const cha
 /* Shared route-handler node resolver for pass_calls.c and pass_parallel.c:
  * applies Python lexical resolution, Rust non-project crate abstention, and Go
  * call-handler project/wrapper rules (#2883). */
+/* Whether a Go field of this declared type holds an HTTP handler: http.Handler,
+ * http.HandlerFunc, or a function of a ResponseWriter. */
+bool cbm_go_type_holds_handler(const char *type);
+
 const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
     const cbm_registry_t *r, const cbm_gbuf_t *gbuf, const char *project_name,
     const cbm_gbuf_node_t *source_node, const CBMCall *call, const char *handler_ref,

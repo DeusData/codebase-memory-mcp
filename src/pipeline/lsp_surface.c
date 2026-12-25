@@ -724,6 +724,123 @@ const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const cha
     return why;
 }
 
+/* The next `name:type` of a struct's "fd" that holds a handler, from *at on; the
+ * length of its name in *len, or NULL at the end. */
+static const char *surface_next_handler_field(const char **at, size_t *len) {
+    while (*at && **at) {
+        const char *field = *at;
+        size_t entry = strcspn(field, "|");
+        *at = field + entry + (field[entry] == '|' ? SKIP_ONE : 0);
+        const char *type = memchr(field, ':', entry);
+        char text[CBM_SZ_512];
+        size_t n = type ? entry - (size_t)(type + SKIP_ONE - field) : sizeof(text);
+        if (n >= sizeof(text)) {
+            continue;
+        }
+        memcpy(text, type + SKIP_ONE, n);
+        text[n] = '\0';
+        if (cbm_go_type_holds_handler(text)) {
+            *len = (size_t)(type - field);
+            return field;
+        }
+    }
+    return NULL;
+}
+
+/* Whether the fields `fd` have a handler of the name. */
+static bool surface_has_handler_field(const char *fd, const char *name, size_t len) {
+    size_t n = 0;
+    for (const char *f; (f = surface_next_handler_field(&fd, &n)) != NULL;) {
+        if (n == len && memcmp(f, name, len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* How the handler fields of the structs of an old row changed: SURFACE_FIELD_CAME
+ * when a new one has a name some field had, SURFACE_FIELD_WENT when one is gone;
+ * with `other`, one that the struct `other_qn` has in its fields `other` too. */
+enum { SURFACE_FIELD_SAME, SURFACE_FIELD_CAME, SURFACE_FIELD_WENT };
+static int surface_go_handler_change(yyjson_doc *old_doc, const CBMHashTable *after,
+                                     const char *other_qn, const char *other) {
+    int change = SURFACE_FIELD_SAME;
+    yyjson_arr_iter it = yyjson_arr_iter_with(yyjson_obj_get(yyjson_doc_get_root(old_doc), "lsp"));
+    for (yyjson_val *d = yyjson_arr_iter_next(&it); d && change != SURFACE_FIELD_CAME;
+         d = yyjson_arr_iter_next(&it)) {
+        yyjson_val *lang = yyjson_obj_get(d, "lg");
+        const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+        const char *was = yyjson_get_str(yyjson_obj_get(d, "fd"));
+        const char *is = qn ? yyjson_get_str(yyjson_obj_get(cbm_ht_get(after, qn), "fd")) : NULL;
+        if (!qn || !yyjson_is_int(lang) || yyjson_get_int(lang) != (int)CBM_LANG_GO) {
+            continue;
+        }
+        size_t len = 0;
+        const char *f;
+        for (const char *at = is; (f = surface_next_handler_field(&at, &len)) != NULL && !other;) {
+            if (!surface_has_handler_field(was, f, len)) {
+                change = SURFACE_FIELD_CAME;
+            }
+        }
+        for (const char *at = was; (f = surface_next_handler_field(&at, &len)) != NULL;) {
+            if (change == SURFACE_FIELD_SAME && !surface_has_handler_field(is, f, len) &&
+                (!other ||
+                 (strcmp(other_qn, qn) != 0 && surface_has_handler_field(other, f, len)))) {
+                change = SURFACE_FIELD_WENT;
+            }
+        }
+    }
+    return change;
+}
+
+static bool surface_imports_mux(const cbm_lsp_surface_row_t *stored, int stored_count) {
+    for (int r = 0; r < stored_count; r++) {
+        const char *json = stored[r].defs_json;
+        if (json &&
+            (strstr(json, "github.com/gorilla/mux") || strstr(json, "github.com/minio/mux"))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+const char *cbm_lsp_surface_go_handler_field_decline(const char *old_json, const char *new_json,
+                                                     const cbm_lsp_surface_row_t *stored,
+                                                     int stored_count) {
+    yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
+    yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
+    CBMHashTable *after = new_doc ? surface_defs_by_qn(new_doc) : NULL;
+    const char *why = !old_doc || !new_doc ? "surface_row_unreadable" : !after ? "alloc" : NULL;
+    int change = why ? SURFACE_FIELD_SAME : surface_go_handler_change(old_doc, after, NULL, NULL);
+    if (change != SURFACE_FIELD_SAME && !surface_imports_mux(stored, stored_count)) {
+        change = SURFACE_FIELD_SAME;
+    }
+    if (change == SURFACE_FIELD_CAME) {
+        why = "go_handler_field_came";
+    }
+    for (int r = 0; r < stored_count && change == SURFACE_FIELD_WENT && !why; r++) {
+        const char *json = stored[r].defs_json;
+        if (!json || !(strstr(json, ":http.Handler") || strstr(json, "http.ResponseWriter"))) {
+            continue;
+        }
+        yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+        yyjson_arr_iter it = yyjson_arr_iter_with(yyjson_obj_get(yyjson_doc_get_root(doc), "lsp"));
+        for (yyjson_val *d = yyjson_arr_iter_next(&it); d && !why; d = yyjson_arr_iter_next(&it)) {
+            const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+            const char *fd = yyjson_get_str(yyjson_obj_get(d, "fd"));
+            if (qn && fd &&
+                surface_go_handler_change(old_doc, after, qn, fd) == SURFACE_FIELD_WENT) {
+                why = "go_handler_field_went";
+            }
+        }
+        yyjson_doc_free(doc);
+    }
+    cbm_ht_free(after);
+    yyjson_doc_free(old_doc);
+    yyjson_doc_free(new_doc);
+    return why;
+}
+
 int cbm_lsp_surface_python_change(const char *old_json, const char *new_json) {
     if (!old_json) {
         return -1;

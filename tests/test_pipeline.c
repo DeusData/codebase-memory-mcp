@@ -49780,6 +49780,79 @@ TEST(incremental_routes_python_grpc_module_key) {
     PASS();
 }
 
+/* A gorilla/mux route whose handler is a struct field. Another route in the file
+ * of the registrations finds the field in a file that did not change. Of two
+ * fields of a name the last one left is the handler, for a route in any file, and
+ * so is a field that becomes a handler: app/late.go has its struct from a function,
+ * no other package names it, and the only edge to a field `Later` is by name, to
+ * the other one. A field no other struct has goes without an index from scratch. */
+#define RTI_MUX_ROUTES(more)                                                                      \
+    "package app\n\nimport (\n\t\"example.com/m/types\"\n\t\"github.com/gorilla/mux\"\n)\n\n"     \
+    "func Routes(r *mux.Router, set *types.HandlerSet) {\n"                                       \
+    "\tr.HandleFunc(\"/info\", set.Info).Methods(\"GET\")\n"                                      \
+    "\tr.HandleFunc(\"/alert\", set.Alert).Methods(\"POST\")\n" more "}\n"
+#define RTI_MUX_LATE(later)                                                                       \
+    "package types\n\nimport \"net/http\"\n\ntype LateSet struct {\n\tLater " later "\n}\n\n"     \
+    "var _ http.Handler\n"
+#define RTI_MUX_ADMIN(field)                                                                      \
+    "package admin\n\nimport \"net/http\"\n\ntype Admin struct {\n\tLater string\n" field "}\n\n" \
+    "var _ http.Handler\n"
+TEST(incremental_routes_go_mux_field_handler) {
+    const rti_edit_t files[] = {
+        {"go.mod", "module example.com/m\n\ngo 1.22\n\nrequire github.com/gorilla/mux v1.8.1\n"},
+        {"types/set.go", "package types\n\nimport \"net/http\"\n\ntype HandlerSet struct {\n"
+                         "\tInfo  http.HandlerFunc\n\tAlert http.HandlerFunc\n}\n"},
+        {"types/late.go", RTI_MUX_LATE("chan int")},
+        {"types/get.go", "package types\n\nfunc Late() *LateSet { return nil }\n"},
+        {"admin/admin.go", RTI_MUX_ADMIN("\tAlert http.HandlerFunc\n\tStop  http.HandlerFunc\n")},
+        {"app/late.go", "package app\n\nimport (\n\t_ \"example.com/m/admin\"\n"
+                        "\t\"example.com/m/types\"\n"
+                        "\t\"github.com/gorilla/mux\"\n)\n\nfunc Late(r *mux.Router) {\n"
+                        "\tset := types.Late()\n"
+                        "\tr.HandleFunc(\"/later\", set.Later).Methods(\"GET\")\n}\n"},
+        {"app/routes.go", RTI_MUX_ROUTES("")}};
+    const rti_edit_t one_more = {
+        "app/routes.go", RTI_MUX_ROUTES("\tr.HandleFunc(\"/about\", set.Info).Methods(\"GET\")\n")};
+    const rti_edit_t one_left = {
+        "admin/admin.go", RTI_MUX_ADMIN("\tAlert chan int\n\tStop  http.HandlerFunc\n")};
+    const rti_edit_t came = {"types/late.go", RTI_MUX_LATE("http.HandlerFunc")};
+    const rti_edit_t went = {"admin/admin.go", RTI_MUX_ADMIN("\tAlert http.HandlerFunc\n")};
+    const struct {
+        const rti_edit_t *edit;
+        int route;
+        const char *after;
+    } cases[] = {{&one_more, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                  "HANDLES fdinc.types.HandlerSet.Info -> __route__GET__/about "},
+                 {&one_left, RTI_ANY_ROUTE,
+                  "HANDLES fdinc.types.HandlerSet.Alert -> __route__POST__/alert "},
+                 {&came, RTI_ANY_ROUTE,
+                  "HANDLES fdinc.types.LateSet.Later -> __route__GET__/later "},
+                 {&went, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                  "HANDLES fdinc.types.HandlerSet.Info -> __route__GET__/info "}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const rti_case_t c = {.name = cases[i].after,
+                              .fillers = 60,
+                              .extra = files,
+                              .n_extra = sizeof(files) / sizeof(files[0]),
+                              .edits = cases[i].edit,
+                              .n_edits = 1,
+                              .want_route = cases[i].route,
+                              .base_qn = "__route__GET__/info",
+                              .after_qn = "__route__GET__/info",
+                              .after_present = true,
+                              .base_call = "HANDLES fdinc.types.HandlerSet.Info -> "
+                                           "__route__GET__/info ",
+                              .after_call = cases[i].after};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+#undef RTI_MUX_ADMIN
+#undef RTI_MUX_LATE
+#undef RTI_MUX_ROUTES
+
 /* The package lies below src/ and its generated files are not in the project: the
  * module keeps the name the import gives it, without the source root, as no
  * .proto lies at src/shop/gen/. The same holds without any __init__.py. Once
@@ -60108,6 +60181,7 @@ SUITE(pipeline_c) {
     RUN_TEST(python_grpc_module_key_needs_the_path_of_the_proto);
     RUN_TEST(incremental_routes_python_grpc_module_key);
     RUN_TEST(incremental_routes_python_grpc_module_key_below_src);
+    RUN_TEST(incremental_routes_go_mux_field_handler);
     RUN_TEST(incremental_routes_python_grpc_client);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
