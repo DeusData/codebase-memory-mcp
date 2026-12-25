@@ -32,6 +32,8 @@
 #include "../helpers.h"
 #include "../../../src/foundation/log.h"
 #include "../../../src/foundation/mem_core.h"
+#include "../../../src/foundation/hash_table.h"
+#include "../../../src/foundation/constants.h"
 #include <limits.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -4069,81 +4071,171 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
     }
 }
 
-/* Issue #3515: an untyped parameter of a plain top-level function declaration
- * takes its type from the array literals the same file passes for it. Every
- * mention of the function name must be a direct call whose argument at this
- * position is an array literal of one element type. A second declaration, a
- * reference that is not a call (the function escapes), an export, or callers
- * that disagree leave the parameter unknown. */
-enum { TS_ARG_INFER_MAX_SOURCE = 262144 };
+/* Issue #3515: what a file passes for the plain parameters of its top-level
+ * functions, `headings(["title", "date"])`: one entry per function name, noted in
+ * one walk over the file. Only what the array itself shows counts, strings,
+ * numbers and booleans. An element that names something means what it means in the
+ * calling function, and its type is that function's to find (ts_eval_expr_type
+ * remembers one type per node). A function that is named other than in a direct
+ * call, or whose callers disagree, tells nothing. */
+typedef struct {
+    const void *func; /* TSNode.id of the declaration */
+    const void *name; /* and of its name */
+    uint32_t params;
+    const CBMType **types; /* per parameter; NULL: no call yet, unknown: no answer */
+} TsLiteralArgs;
 
-static const CBMType *ts_infer_param_from_array_calls(TSLSPContext *ctx, TSNode func_node,
-                                                      uint32_t param_index) {
-    if (!ctx->source || ctx->source_len <= 0 || ctx->source_len > TS_ARG_INFER_MAX_SOURCE)
-        return NULL;
-    if (strcmp(ts_node_type(func_node), "function_declaration") != 0)
-        return NULL;
-    TSNode name_node = ts_node_child_by_field_name(func_node, "name", TS_LSP_FIELD_LEN("name"));
-    TSNode parent = ts_node_parent(func_node);
-    if (ts_node_is_null(name_node) || ts_node_is_null(parent) ||
-        strcmp(ts_node_type(parent), "program") != 0)
-        return NULL;
-    char *fname = node_text(ctx, name_node);
-    if (!fname || !*fname)
-        return NULL;
+/* No answer for the parameters from `from` on. */
+static void ts_literal_args_unknown(TsLiteralArgs *a, uint32_t from) {
+    for (uint32_t i = from; i < a->params; i++)
+        a->types[i] = cbm_type_unknown();
+}
 
-    const CBMType *found = NULL;
-    bool ok = true;
-    TSTreeCursor cursor = ts_tree_cursor_new(parent);
-    bool descend = true;
-    for (;;) {
-        TSNode cur = ts_tree_cursor_current_node(&cursor);
-        if (descend && strcmp(ts_node_type(cur), "identifier") == 0 &&
-            ts_node_start_byte(cur) != ts_node_start_byte(name_node)) {
-            char *t = node_text(ctx, cur);
-            if (t && strcmp(t, fname) == 0) {
-                TSNode call = ts_node_parent(cur);
-                TSNode callee = ts_node_is_null(call)
-                                    ? call
-                                    : ts_node_child_by_field_name(call, "function",
-                                                                  TS_LSP_FIELD_LEN("function"));
-                TSNode args = ts_node_is_null(call)
-                                  ? call
-                                  : ts_node_child_by_field_name(call, "arguments",
-                                                                TS_LSP_FIELD_LEN("arguments"));
-                if (ts_node_is_null(call) || strcmp(ts_node_type(call), "call_expression") != 0 ||
-                    ts_node_is_null(callee) ||
-                    ts_node_start_byte(callee) != ts_node_start_byte(cur) ||
-                    ts_node_is_null(args) || param_index >= ts_node_named_child_count(args)) {
-                    ok = false;
-                    break;
-                }
-                TSNode arg = ts_node_named_child(args, param_index);
-                if (strcmp(ts_node_type(arg), "array") != 0) {
-                    ok = false;
-                    break;
-                }
-                const CBMType *at = ts_eval_expr_type(ctx, arg);
-                if (!at || at->kind != CBM_TYPE_TEMPLATE || !at->data.template_type.template_args ||
-                    cbm_type_is_unknown(at->data.template_type.template_args[0]) ||
-                    (found && !cbm_type_equal(found, at))) {
-                    ok = false;
-                    break;
-                }
-                found = at;
-            }
-        }
-        if (descend && ts_tree_cursor_goto_first_child(&cursor))
+/* The type a literal of this kind has, or NULL for anything else. */
+static const char *ts_literal_type_name(const char *kind) {
+    if (strcmp(kind, "string") == 0 || strcmp(kind, "template_string") == 0)
+        return "string";
+    if (strcmp(kind, "number") == 0)
+        return "number";
+    if (strcmp(kind, "true") == 0 || strcmp(kind, "false") == 0)
+        return "boolean";
+    return NULL;
+}
+
+/* Array<string>, Array<number> or Array<boolean> for an array of such literals. */
+static const CBMType *ts_literal_array_type(TSLSPContext *ctx, TSNode array) {
+    const char *element = NULL;
+    bool one = node_kind_is(array, "array");
+    TSTreeCursor cursor = ts_tree_cursor_new(array);
+    for (bool more = one && ts_tree_cursor_goto_first_child(&cursor); one && more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        CBM_LSP_WORK(1);
+        if (!ts_node_is_named(child) || node_kind_is(child, "comment"))
             continue;
-        descend = true;
-        if (ts_tree_cursor_goto_next_sibling(&cursor))
-            continue;
-        descend = false;
-        if (!ts_tree_cursor_goto_parent(&cursor))
-            break;
+        const char *type = ts_literal_type_name(ts_node_type(child));
+        one = type && (!element || strcmp(element, type) == 0);
+        element = type;
     }
     ts_tree_cursor_delete(&cursor);
-    return ok ? found : NULL;
+    if (!one || !element)
+        return cbm_type_unknown();
+    const CBMType *args[2] = {cbm_type_builtin(ctx->arena, element), NULL};
+    return cbm_type_template(ctx->arena, "Array", args, 1);
+}
+
+/* Note what one direct call passes. */
+static void ts_literal_args_call(TSLSPContext *ctx, TsLiteralArgs *a, TSNode arguments) {
+    uint32_t at = 0;
+    TSTreeCursor cursor = ts_tree_cursor_new(arguments);
+    bool more = node_kind_is(arguments, "arguments") && ts_tree_cursor_goto_first_child(&cursor);
+    for (; more && at < a->params; more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode arg = ts_tree_cursor_current_node(&cursor);
+        if (!ts_node_is_named(arg) || node_kind_is(arg, "comment"))
+            continue;
+        if (node_kind_is(arg, "spread_element"))
+            break;
+        const CBMType *type = ts_literal_array_type(ctx, arg);
+        const CBMType *was = a->types[at];
+        a->types[at++] = !was || (!cbm_type_is_unknown(was) && cbm_type_equal(was, type))
+                             ? type
+                             : cbm_type_unknown();
+    }
+    ts_tree_cursor_delete(&cursor);
+    ts_literal_args_unknown(a, at);
+}
+
+/* The entry of the function that `name` spells, or NULL. */
+static TsLiteralArgs *ts_literal_args_of(TSLSPContext *ctx, const CBMHashTable *all, TSNode name) {
+    char text[CBM_SZ_128];
+    uint32_t start = ts_node_start_byte(name);
+    uint32_t len = ts_node_end_byte(name) - start;
+    if (len >= sizeof(text)) {
+        const char *longer = node_text(ctx, name);
+        return longer ? cbm_ht_get(all, longer) : NULL;
+    }
+    memcpy(text, ctx->source + start, len);
+    text[len] = '\0';
+    return cbm_ht_get(all, text);
+}
+
+/* Add the top-level function `func` to `*all` when it has a plain parameter: a
+ * bare name, as only JavaScript has it. */
+static void ts_literal_args_add(TSLSPContext *ctx, CBMHashTable **all, TSNode func) {
+    TSNode name = ts_node_child_by_field_name(func, "name", TS_LSP_FIELD_LEN("name"));
+    TSNode params = ts_node_child_by_field_name(func, "parameters", TS_LSP_FIELD_LEN("parameters"));
+    if (ts_node_is_null(name) || ts_node_is_null(params))
+        return;
+    uint32_t count = ts_node_named_child_count(params);
+    bool plain = false;
+    for (uint32_t i = 0; i < count && !plain; i++)
+        plain = node_kind_is(ts_node_named_child(params, i), "identifier");
+    const char *text = plain ? node_text(ctx, name) : NULL;
+    TsLiteralArgs *a = text ? cbm_arena_alloc(ctx->arena, sizeof(*a)) : NULL;
+    const CBMType **types = a ? cbm_arena_alloc(ctx->arena, count * sizeof(*types)) : NULL;
+    if (!types)
+        return;
+    memset(types, 0, count * sizeof(*types));
+    *a = (TsLiteralArgs){.func = func.id, .name = name.id, .params = count, .types = types};
+    *all = *all ? *all : cbm_ht_create(0);
+    /* Of two functions with one name the later one stays, and the name of the
+     * other is a mention that ends it (ts_literal_args_note). */
+    cbm_ht_set(*all, text, a);
+}
+
+/* The entries of the file, or NULL when no function has a plain parameter. */
+static CBMHashTable *ts_literal_args_note(TSLSPContext *ctx, TSNode root, const TSNode *kids,
+                                          uint32_t count) {
+    CBMHashTable *all = NULL;
+    for (uint32_t i = 0; i < count; i++) {
+        if (node_kind_is(kids[i], "function_declaration"))
+            ts_literal_args_add(ctx, &all, kids[i]);
+    }
+    if (!all)
+        return NULL;
+    const void *callee = NULL; /* the name in the call that was noted last */
+    TSTreeCursor cursor = ts_tree_cursor_new(root);
+    for (bool more = true; more;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        CBM_LSP_WORK(1);
+        if (strcmp(kind, "call_expression") == 0) {
+            TSNode fn = ts_node_child_by_field_name(node, "function", TS_LSP_FIELD_LEN("function"));
+            TsLiteralArgs *a =
+                node_kind_is(fn, "identifier") ? ts_literal_args_of(ctx, all, fn) : NULL;
+            if (a) {
+                callee = fn.id;
+                ts_literal_args_call(
+                    ctx, a,
+                    ts_node_child_by_field_name(node, "arguments", TS_LSP_FIELD_LEN("arguments")));
+            }
+        } else if (node.id != callee &&
+                   (strcmp(kind, "identifier") == 0 ||
+                    strcmp(kind, "shorthand_property_identifier") == 0 ||
+                    strcmp(kind, "shorthand_property_identifier_pattern") == 0)) {
+            TsLiteralArgs *a = ts_literal_args_of(ctx, all, node);
+            if (a && a->name != node.id)
+                ts_literal_args_unknown(a, 0);
+        }
+        more = ts_tree_cursor_goto_first_child(&cursor);
+        while (!more) {
+            more = ts_tree_cursor_goto_next_sibling(&cursor);
+            if (!more && !ts_tree_cursor_goto_parent(&cursor))
+                break;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return all;
+}
+
+/* What the file passes for parameter `at` of `func`: a known type, or NULL. */
+static const CBMType *ts_literal_arg_type(TSLSPContext *ctx, TSNode func, uint32_t at) {
+    TSNode name = ts_node_child_by_field_name(func, "name", TS_LSP_FIELD_LEN("name"));
+    const TsLiteralArgs *a = ctx->literal_args && !ts_node_is_null(name)
+                                 ? ts_literal_args_of(ctx, ctx->literal_args, name)
+                                 : NULL;
+    const CBMType *type = a && a->func == func.id && at < a->params ? a->types[at] : NULL;
+    return type && !cbm_type_is_unknown(type) ? type : NULL;
 }
 
 static void process_function_body(TSLSPContext *ctx, TSNode func_node, const char *func_qn,
@@ -4192,18 +4284,19 @@ static void process_function_body(TSLSPContext *ctx, TSNode func_node, const cha
             }
         }
 
-        // Still-unknown plain identifier params: infer from array-literal callers.
-        for (uint32_t i = 0; i < nc; i++) {
+        // Still-unknown plain identifier params: what the calls in this file pass.
+        uint32_t at = 0;
+        for (uint32_t i = 0; ctx->literal_args && i < nc; i++) {
             TSNode p = ts_node_named_child(params, i);
-            if (strcmp(ts_node_type(p), "identifier") != 0)
+            if (node_kind_is(p, "comment"))
                 continue;
-            char *pn = node_text(ctx, p);
+            const CBMType *passed =
+                node_kind_is(p, "identifier") ? ts_literal_arg_type(ctx, func_node, at) : NULL;
+            at++;
+            char *pn = passed ? node_text(ctx, p) : NULL;
             const CBMType *cur = pn ? cbm_scope_lookup(ctx->current_scope, pn) : NULL;
-            if (!pn || (cur && !cbm_type_is_unknown(cur)))
-                continue;
-            const CBMType *inf = ts_infer_param_from_array_calls(ctx, func_node, i);
-            if (inf)
-                cbm_scope_bind(ctx->current_scope, pn, inf);
+            if (pn && (!cur || cbm_type_is_unknown(cur)))
+                cbm_scope_bind(ctx->current_scope, pn, passed);
         }
     }
 
@@ -4291,6 +4384,8 @@ void ts_lsp_process_file(TSLSPContext *ctx, TSNode root) {
         }
     }
 
+    ctx->literal_args = ts_literal_args_note(ctx, root, kids, kn);
+
     // Pass 2: process functions, methods, and class bodies.
     for (uint32_t i = 0; i < kn; i++) {
         TSNode child = kids[i];
@@ -4349,6 +4444,8 @@ void ts_lsp_process_file(TSLSPContext *ctx, TSNode root) {
         }
         // Other top-level expression_statement bodies are not graphed as functions.
     }
+    cbm_ht_free(ctx->literal_args);
+    ctx->literal_args = NULL;
 }
 
 // ── Initialization ────────────────────────────────────────────────────────────

@@ -87,6 +87,9 @@ typedef struct {
     // first completed eval; see TsEvalMemo in ts_lsp.c). Kills the exponential
     // re-evaluation of shared subexpressions under overload resolution.
     struct TsEvalMemo *eval_memo;
+    /* While a file is processed: what it passes for the untyped parameters of its
+     * functions, by function name (TsLiteralArgs in ts_lsp.c); NULL otherwise. */
+    struct CBMHashTable *literal_args;
 } TSLSPContext;
 
 /* The imports with this local name, in table order (lsp_name_rows.h). */

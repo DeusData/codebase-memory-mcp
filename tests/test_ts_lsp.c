@@ -26,6 +26,7 @@
 #include "../src/foundation/compat.h"
 #include "../src/pipeline/lsp_resolve.h"
 #include "lsp/ts_lsp.h"
+#include "lsp/lsp_work.h"
 #include <limits.h>
 
 /* ── Helpers ───────────────────────────────────────────────────────────────── */
@@ -793,6 +794,216 @@ TEST(tslsp_js_array_arg_escaping_function_stays_unknown_issue3515) {
                                   "const keep = headings;\n");
     ASSERT_NOT_NULL(r);
     ASSERT_TRUE(find_resolved(r, "headings", "map") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Types belong to the scope that wrote the expression: looking at the argument
+ * for `items` must not change what the caller's own `svc` is. */
+TEST(tslsp_js_array_arg_keeps_the_callers_own_types_issue3515) {
+    CBMFileResult *r =
+        extract_js("class A { run() { return 'a'; } }\n"
+                   "class B { run() { return 'b'; } }\n"
+                   "const svc = new B();\n"
+                   "function each(items) { return items.map(i => i); }\n"
+                   "function render() { const svc = new A(); return each([svc.run()]); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(require_resolved(r, "render", "A.run") >= 0);
+    ASSERT_TRUE(find_resolved(r, "render", "B.run") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `x` is the caller's, an A. */
+TEST(tslsp_js_array_arg_type_comes_from_the_callers_scope_issue3515) {
+    CBMFileResult *r = extract_js("class A { run() { return 'a'; } }\n"
+                                  "class B { run() { return 'b'; } }\n"
+                                  "const x = new B();\n"
+                                  "function each(items) { items.forEach(i => { i.run(); }); }\n"
+                                  "function render() { const x = new A(); each([x]); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(find_resolved(r, "each", "B.run") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The call reaches the function that render() gets passed, not the one above. */
+TEST(tslsp_js_array_arg_other_function_of_the_same_name_issue3515) {
+    CBMFileResult *r = extract_js("class B { run() { return 'b'; } }\n"
+                                  "function each(items) { items.forEach(i => { i.run(); }); }\n"
+                                  "function render({ each }) { each([new B()]); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(find_resolved(r, "each", "B.run") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `{ headings }` hands the function on, whichever way it is written. */
+TEST(tslsp_js_array_arg_shorthand_mention_stays_unknown_issue3515) {
+    CBMFileResult *r = extract_js("function headings(columns) { return columns.map(c => c); }\n"
+                                  "function render() { return headings([\"x\"]); }\n"
+                                  "module.exports = { headings };\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(find_resolved(r, "headings", "map") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Two functions of one name: a call reaches the later one, and which one a reader
+ * means is not for this rule to say. */
+TEST(tslsp_js_array_arg_two_functions_of_one_name_stay_unknown_issue3515) {
+    CBMFileResult *r = extract_js("function headings(columns) { return columns.map(c => c); }\n"
+                                  "function render() { return headings([\"x\"]); }\n"
+                                  "function headings(rows) { return rows.map(c => c); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(find_resolved(r, "headings", "map") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The array has to show one type for all its elements. */
+TEST(tslsp_js_array_arg_needs_literals_of_one_type_issue3515) {
+    static const struct {
+        const char *args;
+        bool known;
+    } calls[] = {
+        {"[\"x\", 'y', `z`]", true},
+        {"[1, 2.5]", true},
+        {"[true, false]", true},
+        {"/* all */ [\"x\", /* and */ \"y\"]", true},
+        {"[\"x\", 1]", false},
+        {"[\"x\", other]", false},
+        {"[\"x\", ...others]", false},
+        {"[]", false},
+        {"...[[\"x\"]]", false},
+        {"", false},
+        {"\"x\"", false},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(calls) / sizeof(calls[0]); i++) {
+        char src[256];
+        snprintf(src, sizeof(src),
+                 "function headings(columns) { return columns.map(c => c); }\n"
+                 "function render(other, others) { return headings(%s); }\n",
+                 calls[i].args);
+        CBMFileResult *r = extract_js(src);
+        ASSERT_NOT_NULL(r);
+        if ((find_resolved(r, "headings", "map") >= 0) != calls[i].known) {
+            printf("  headings(%s): %s\n", calls[i].args, calls[i].known ? "unknown" : "known");
+            wrong++;
+        }
+        cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* Each parameter has its own place, comments aside. */
+TEST(tslsp_js_array_arg_of_a_later_parameter_issue3515) {
+    CBMFileResult *r =
+        extract_js("function table(rows, /* names */ columns) {\n"
+                   "  rows.pop();\n"
+                   "  return columns.map(c => c);\n"
+                   "}\n"
+                   "function render(rows) { return table(rows, /* two */ [\"a\", \"b\"]); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(require_resolved(r, "table", "map") >= 0);
+    ASSERT_TRUE(find_resolved(r, "table", "pop") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A file with `count` functions, each called once, below `filler` bytes of
+ * comment: how much of it is resolved, and the work for it. */
+static uint64_t js_array_arg_work(int count, size_t filler, int *resolved) {
+    enum { LINE = 128 };
+    size_t size = (size_t)count * LINE + filler + LINE;
+    char *src = malloc(size);
+    if (!src) {
+        *resolved = -1;
+        return 0;
+    }
+    memset(src, 'x', filler);
+    if (filler > 4) {
+        memcpy(src, "/*", 2);
+        memcpy(src + filler - 3, "*/\n", 3);
+    }
+    size_t at = filler;
+    for (int i = 0; i < count; i++) {
+        at += (size_t)snprintf(src + at, size - at,
+                               "function show%d(a) { return a.map(x => x); }\n"
+                               "function use%d() { return show%d(['x']); }\n",
+                               i, i, i);
+    }
+    src[at] = '\0';
+    (void)cbm_lsp_work_take();
+    CBMFileResult *r = extract_js(src);
+    uint64_t work = cbm_lsp_work_take();
+    free(src);
+    *resolved = 0;
+    for (int i = 0; r && i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        *resolved += rc->confidence > 0 && rc->callee_qn && strstr(rc->callee_qn, "map") != NULL;
+    }
+    cbm_free_result(r);
+    return work;
+}
+
+/* One walk over the file, not one per parameter: four times the functions are
+ * four times the work. And no size of a file decides what is known about it. */
+TEST(tslsp_js_array_arg_work_is_linear_issue3515) {
+    int few = 0;
+    int many = 0;
+    int large = 0;
+    uint64_t one = js_array_arg_work(100, 0, &few);
+    uint64_t four = js_array_arg_work(400, 0, &many);
+    (void)js_array_arg_work(1, 300000, &large);
+    printf("    work: 100 functions %llu, 400 functions %llu\n", (unsigned long long)one,
+           (unsigned long long)four);
+    ASSERT_EQ(few, 100);
+    ASSERT_EQ(many, 400);
+    ASSERT_EQ(large, 1);
+    ASSERT_TRUE(one > 0 && four < 5 * one);
+    PASS();
+}
+
+/* A method of the same name is another function. */
+TEST(tslsp_js_array_arg_is_not_for_a_method_of_the_same_name_issue3515) {
+    CBMFileResult *r = extract_js("function headings(columns) { return columns.map(c => c); }\n"
+                                  "class Table { headings(columns) { return columns.sort(); } }\n"
+                                  "function render() { return headings([\"x\"]); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(require_resolved(r, "headings", "map") >= 0);
+    ASSERT_TRUE(find_resolved(r, "Table.headings", "sort") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* What the function says about its parameter goes before what a call passes. */
+TEST(tslsp_js_array_arg_gives_way_to_a_documented_type_issue3515) {
+    CBMFileResult *r = extract_js("class Table { draw() { return 1; } }\n"
+                                  "/** @param {Table} columns */\n"
+                                  "function headings(columns) { return columns.draw(); }\n"
+                                  "function render() { return headings([\"x\"]); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(require_resolved(r, "headings", "Table.draw") >= 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A name of any length is a name. */
+TEST(tslsp_js_array_arg_of_a_function_with_a_long_name_issue3515) {
+    char name[301];
+    memset(name, 'n', sizeof(name) - 1);
+    name[sizeof(name) - 1] = '\0';
+    char src[1024];
+    snprintf(src, sizeof(src),
+             "function %s(columns) { return columns.map(c => c); }\n"
+             "function render() { return %s([\"x\"]); }\n",
+             name, name);
+    CBMFileResult *r = extract_js(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(require_resolved(r, "nnn", "map") >= 0);
     cbm_free_result(r);
     PASS();
 }
@@ -6645,6 +6856,17 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_js_array_arg_informs_param_issue3515);
     RUN_TEST(tslsp_js_array_arg_conflicting_callers_stay_unknown_issue3515);
     RUN_TEST(tslsp_js_array_arg_escaping_function_stays_unknown_issue3515);
+    RUN_TEST(tslsp_js_array_arg_keeps_the_callers_own_types_issue3515);
+    RUN_TEST(tslsp_js_array_arg_type_comes_from_the_callers_scope_issue3515);
+    RUN_TEST(tslsp_js_array_arg_other_function_of_the_same_name_issue3515);
+    RUN_TEST(tslsp_js_array_arg_shorthand_mention_stays_unknown_issue3515);
+    RUN_TEST(tslsp_js_array_arg_two_functions_of_one_name_stay_unknown_issue3515);
+    RUN_TEST(tslsp_js_array_arg_needs_literals_of_one_type_issue3515);
+    RUN_TEST(tslsp_js_array_arg_of_a_later_parameter_issue3515);
+    RUN_TEST(tslsp_js_array_arg_work_is_linear_issue3515);
+    RUN_TEST(tslsp_js_array_arg_is_not_for_a_method_of_the_same_name_issue3515);
+    RUN_TEST(tslsp_js_array_arg_gives_way_to_a_documented_type_issue3515);
+    RUN_TEST(tslsp_js_array_arg_of_a_function_with_a_long_name_issue3515);
 
     /* Category 26: crash safety */
     RUN_TEST(tslsp_nocrash_unclosed_string);
