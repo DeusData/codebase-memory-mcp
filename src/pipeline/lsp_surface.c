@@ -1140,18 +1140,23 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         yyjson_mut_obj_add_val(doc, root, "http", http);
     }
 
-    /* A generated Go client's proto service keys the Route of every call made
-     * through it (emit_grpc_edge), so a changed proto package changes edges of
-     * other files (cbm_lsp_surface_key_changed). So do the services a struct
-     * serves and the methods of a generated server base: they decide the HANDLES
-     * of methods that may be in any file of the package (create_go_grpc_handles).
-     * And a constant with such a name, which goes with its own: two may swap
-     * theirs. Written only when a file has one of these. */
+    /* A generated Go or Python client's proto service keys the Route of every
+     * call made through it (emit_grpc_edge, cbm_pipeline_emit_grpc_stub), so a
+     * changed proto package changes edges of other files
+     * (cbm_lsp_surface_key_changed). So do the services a type serves and the
+     * methods of a generated server base: they decide the HANDLES of methods that
+     * may be in any file of the package (create_grpc_handles). And a constant
+     * with such a name, which goes with its own: two may swap theirs. Written
+     * only when a file has one of these. */
+    bool python = language == CBM_LANG_PYTHON;
+    bool grpc_language = language == CBM_LANG_GO || python;
     yyjson_mut_val *grpc = NULL;
-    for (int i = 0; result && language == CBM_LANG_GO && i < result->defs.count; i++) {
+    for (int i = 0; result && grpc_language && i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
         const char *owner = d->parent_class ? strrchr(d->parent_class, '.') : NULL;
-        if (owner && d->name && cbm_go_grpc_server_base(owner + 1)) {
+        if (owner && d->name &&
+            (python ? cbm_py_grpc_server_base(d->parent_class)
+                    : cbm_go_grpc_server_base(owner + 1))) {
             grpc = grpc ? grpc : yyjson_mut_arr(doc);
             yyjson_mut_arr_add_str(doc, grpc, d->name);
         }
