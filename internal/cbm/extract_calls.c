@@ -5390,30 +5390,53 @@ static const char *extract_handler_arg(CBMExtractCtx *ctx, TSNode args) {
     return NULL;
 }
 
-// Extract JSX component refs (uppercase tags) as CALLS edges.
-static void extract_jsx_component_ref(CBMExtractCtx *ctx, TSNode node, const char *kind,
-                                      const char *enclosing_func_qn) {
-    if (strcmp(kind, "jsx_self_closing_element") != 0 && strcmp(kind, "jsx_opening_element") != 0) {
-        return;
+static TSNode terminal_callee_leaf(const CBMExtractCtx *ctx, TSNode expr);
+
+// Extract JSX component refs (uppercase tags and member-expression tags like
+// `<Ns.Part />` or `<low.Panel />`) as CALLS edges and return an invocation
+// descriptor so the terminal tag leaf is not also emitted as a stray USAGE.
+// Closing tags (`</Ns.Part>`) emit no second CALLS edge, but still consume
+// their tag leaf so the closing identifier does not fall back to USAGE.
+static CBMInvocationDescriptor extract_jsx_component_ref(CBMExtractCtx *ctx, TSNode node,
+                                                         const char *kind,
+                                                         const char *enclosing_func_qn) {
+    CBMInvocationDescriptor invocation = {0};
+    bool is_closing = strcmp(kind, "jsx_closing_element") == 0;
+    if (!is_closing && strcmp(kind, "jsx_self_closing_element") != 0 &&
+        strcmp(kind, "jsx_opening_element") != 0) {
+        return invocation;
     }
     TSNode name_node = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ts_node_is_null(name_node) && is_closing) {
+        name_node = ts_node_named_child(node, 0);
+    }
     if (ts_node_is_null(name_node)) {
-        return;
+        return invocation;
     }
+    bool is_member = strcmp(ts_node_type(name_node), "member_expression") == 0;
     char *name = cbm_node_text(ctx->arena, name_node, ctx->source);
-    if (name && name[0] >= 'A' && name[0] <= 'Z') {
-        CBMCall call = {0};
-        call.callee_name = name;
-        call.enclosing_func_qn = enclosing_func_qn;
-        call.site_start_byte = ts_node_start_byte(node);
-        call.site_end_byte = ts_node_end_byte(node);
-        /* An uppercase tag is only a component invocation when the TS resolver
-         * proves which lexical value owns it.  In particular, a parameter or
-         * local named like a module component must not fall through to the
-         * textual call resolver. */
-        call.requires_lsp_resolution = true;
-        cbm_calls_push(&ctx->result->calls, ctx->arena, call);
+    if (name && (is_member || (name[0] >= 'A' && name[0] <= 'Z'))) {
+        if (!is_closing) {
+            CBMCall call = {0};
+            call.callee_name = name;
+            call.enclosing_func_qn = enclosing_func_qn;
+            call.site_start_byte = ts_node_start_byte(node);
+            call.site_end_byte = ts_node_end_byte(node);
+            /* A component tag is only a component invocation when the TS
+             * resolver proves which lexical value owns it.  In particular, a
+             * parameter, local, or unresolved namespace member must not fall
+             * through to the textual call resolver. */
+            call.requires_lsp_resolution = true;
+            cbm_calls_push(&ctx->result->calls, ctx->arena, call);
+        }
+        invocation.kind = CBM_INVOCATION_PRIMARY;
+        invocation.site = node;
+        invocation.callee_name = name;
+        invocation.raw_call_emitted = true;
+        invocation.callee_expr = name_node;
+        invocation.callee_leaf = terminal_callee_leaf(ctx, name_node);
     }
+    return invocation;
 }
 
 static bool kotlin_direct_unnamed_token(TSNode node, const char *token) {
@@ -7126,7 +7149,11 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
     }
 
     if (ctx->language == CBM_LANG_TSX || ctx->language == CBM_LANG_JAVASCRIPT) {
-        extract_jsx_component_ref(ctx, node, ts_node_type(node), state->enclosing_func_qn);
+        CBMInvocationDescriptor jsx_inv =
+            extract_jsx_component_ref(ctx, node, ts_node_type(node), state->enclosing_func_qn);
+        if (jsx_inv.raw_call_emitted) {
+            invocation = jsx_inv;
+        }
     }
 
     if (ctx->language == CBM_LANG_KOTLIN) {

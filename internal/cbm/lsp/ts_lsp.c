@@ -2111,30 +2111,40 @@ static const CBMRegisteredFunc *ts_lookup_symbol_for_call(TSLSPContext *ctx, con
         return NULL;
 
     /* Import maps may carry either a module QN or an already-qualified symbol
-     * QN.  The registry overload APIs accept the former, so strip one exact
-     * trailing `.symbol` before lookup instead of producing x.symbol.symbol. */
-    const char *lookup_module = module_qn;
+     * QN.  When a file shares its stem with its exported symbol (`MenuPanel.tsx`
+     * exporting `MenuPanel`: module `x.MenuPanel`, symbol `x.MenuPanel.MenuPanel`),
+     * `module_qn` ends in `.symbol_name` yet is still the module. Try `module_qn`
+     * first; only strip one trailing `.symbol_name` when no symbol is registered
+     * under `module_qn` directly (matching ts_import_symbol_qn, #1354). */
+    int arg_count = ts_node_is_null(args) ? 0 : (int)ts_node_named_child_count(args);
+    const CBMType *arg_types[16] = {0};
+    if (arg_count > 0 && arg_count <= 16) {
+        for (int i = 0; i < arg_count; i++)
+            arg_types[i] = ts_eval_expr_type(ctx, ts_node_named_child(args, (uint32_t)i));
+    }
+
+    const char *lookup_modules[2] = {module_qn, NULL};
     size_t module_len = strlen(module_qn);
     size_t symbol_len = strlen(symbol_name);
     if (module_len > symbol_len + 1 && module_qn[module_len - symbol_len - 1] == '.' &&
         strcmp(module_qn + module_len - symbol_len, symbol_name) == 0) {
-        lookup_module = cbm_arena_strndup(ctx->arena, module_qn, module_len - symbol_len - 1);
+        lookup_modules[1] = cbm_arena_strndup(ctx->arena, module_qn, module_len - symbol_len - 1);
     }
 
-    int arg_count = ts_node_is_null(args) ? 0 : (int)ts_node_named_child_count(args);
-    const CBMRegisteredFunc *selected = NULL;
-    if (arg_count > 0 && arg_count <= 16) {
-        const CBMType *arg_types[16] = {0};
-        for (int i = 0; i < arg_count; i++)
-            arg_types[i] = ts_eval_expr_type(ctx, ts_node_named_child(args, (uint32_t)i));
-        selected = cbm_registry_lookup_symbol_by_types(ctx->registry, lookup_module, symbol_name,
-                                                       arg_types, arg_count);
+    for (int m = 0; m < 2 && lookup_modules[m]; m++) {
+        const CBMRegisteredFunc *selected = NULL;
+        if (arg_count > 0 && arg_count <= 16) {
+            selected = cbm_registry_lookup_symbol_by_types(ctx->registry, lookup_modules[m],
+                                                           symbol_name, arg_types, arg_count);
+        }
+        if (!selected) {
+            selected = cbm_registry_lookup_symbol_by_args(ctx->registry, lookup_modules[m],
+                                                          symbol_name, arg_count);
+        }
+        if (selected)
+            return selected;
     }
-    if (!selected) {
-        selected = cbm_registry_lookup_symbol_by_args(ctx->registry, lookup_module, symbol_name,
-                                                      arg_count);
-    }
-    return selected;
+    return NULL;
 }
 
 /* Map one local import binding to its module.  Duplicate bindings from
@@ -3170,6 +3180,29 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
                 if (node_kind_is(obj, "identifier")) {
                     char *on = node_text(ctx, obj);
                     if (on && !ts_scope_has_binding(ctx->current_scope, on)) {
+                        const char *dotted = cbm_arena_sprintf(ctx->arena, "%s.%s", on, mname);
+                        bool dotted_imported = false;
+                        const char *dotted_target =
+                            dotted ? ts_import_module_for_local(ctx, dotted, &dotted_imported)
+                                   : NULL;
+                        if (dotted_imported && dotted_target) {
+                            const CBMRegisteredFunc *df =
+                                cbm_registry_lookup_func(ctx->registry, dotted_target);
+                            if (df) {
+                                const char *dot =
+                                    df->qualified_name ? strrchr(df->qualified_name, '.') : NULL;
+                                const char *rleaf = dot ? dot + 1 : df->qualified_name;
+                                if (rleaf && strcmp(rleaf, mname) != 0) {
+                                    ts_emit_resolved_call_reason_at(ctx, df->qualified_name,
+                                                                    "lsp_import_alias", 0.95f,
+                                                                    dotted, call_node);
+                                } else {
+                                    ts_emit_resolved_call_at(ctx, df->qualified_name,
+                                                             "lsp_ts_namespace", 0.95f, call_node);
+                                }
+                                return;
+                            }
+                        }
                         bool is_import = false;
                         const CBMRegisteredFunc *f =
                             ts_lookup_namespace_call(ctx, on, mname, args, &is_import);
@@ -3179,9 +3212,8 @@ static void resolve_call_at(TSLSPContext *ctx, TSNode call_node) {
                             return;
                         }
                         if (is_import) {
-                            ts_emit_unresolved_call_at(
-                                ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", on, mname),
-                                "module_symbol_not_in_registry", call_node);
+                            ts_emit_unresolved_call_at(ctx, dotted ? dotted : mname,
+                                                       "module_symbol_not_in_registry", call_node);
                             return;
                         }
                     }
@@ -3536,9 +3568,26 @@ static const CBMType *narrow_discriminated_union(TSLSPContext *ctx, TSNode condi
     return NULL;
 }
 
-// Resolve a JSX element opening — emits a resolved call edge for component invocations.
-// `<Foo prop={x}/>` and `<Foo>...</Foo>` both invoke the component as a function.
-// Lowercase first letter is treated as a JSX intrinsic (HTML element) and ignored.
+/* Emit a resolved JSX component call, using `lsp_import_alias` when the
+ * resolved definition leaf differs from the written tag leaf (aliased import
+ * or renamed barrel re-export such as `export { ListRoot as Root }`). */
+static void ts_emit_jsx_resolved(TSLSPContext *ctx, const CBMRegisteredFunc *f,
+                                 const char *tag_name, const char *written_leaf,
+                                 const char *direct_strategy, TSNode tag) {
+    const char *dot = f->qualified_name ? strrchr(f->qualified_name, '.') : NULL;
+    const char *rleaf = dot ? dot + 1 : f->qualified_name;
+    if (rleaf && written_leaf && strcmp(rleaf, written_leaf) != 0) {
+        ts_emit_resolved_call_reason_at(ctx, f->qualified_name, "lsp_import_alias", 0.95f, tag_name,
+                                        tag);
+    } else {
+        ts_emit_resolved_call_at(ctx, f->qualified_name, direct_strategy, 0.95f, tag);
+    }
+}
+
+// Resolve a JSX element opening - emits a resolved call edge for component invocations.
+// `<Foo prop={x}/>`, `<Foo>...</Foo>`, and `<Ns.Part />` (including lowercase
+// namespace receivers like `<low.Panel />`) all invoke the component as a function.
+// A bare lowercase tag (`<div />`) is a JSX intrinsic (HTML element) and ignored.
 static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
     if (!ctx->jsx_mode)
         return;
@@ -3558,7 +3607,63 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
     char *tag_name = node_text(ctx, name_node);
     if (!tag_name || !tag_name[0])
         return;
-    // Lowercase first → intrinsic (HTML element). Skip emission.
+
+    bool is_member = node_kind_is(name_node, "member_expression");
+    if (is_member) {
+        TSNode obj = ts_node_child_by_field_name(name_node, "object", TS_LSP_FIELD_LEN("object"));
+        TSNode prop =
+            ts_node_child_by_field_name(name_node, "property", TS_LSP_FIELD_LEN("property"));
+        if (ts_node_is_null(obj) || ts_node_is_null(prop))
+            return;
+        char *mname = node_text(ctx, prop);
+        if (!mname || !mname[0])
+            return;
+        TSNode empty_args = {0};
+
+        if (node_kind_is(obj, "identifier")) {
+            char *on = node_text(ctx, obj);
+            if (on && !ts_scope_has_binding(ctx->current_scope, on)) {
+                /* 1. Barrel-resolved dotted namespace entry (`"List.Root" -> def QN`). */
+                bool dotted_imported = false;
+                const char *dotted_target =
+                    ts_import_module_for_local(ctx, tag_name, &dotted_imported);
+                if (dotted_imported && dotted_target) {
+                    const CBMRegisteredFunc *df =
+                        cbm_registry_lookup_func(ctx->registry, dotted_target);
+                    if (df) {
+                        ts_emit_jsx_resolved(ctx, df, tag_name, mname, "lsp_ts_jsx_import", tag);
+                        return;
+                    }
+                }
+                /* 2. Direct namespace import (`import * as Parts from './MenuPanel'`)
+                 * or local TypeScript namespace (`namespace UI { ... }`). */
+                bool is_import = false;
+                const CBMRegisteredFunc *f =
+                    ts_lookup_namespace_call(ctx, on, mname, empty_args, &is_import);
+                if (f) {
+                    ts_emit_jsx_resolved(ctx, f, tag_name, mname,
+                                         is_import ? "lsp_ts_jsx_import" : "lsp_ts_jsx", tag);
+                    return;
+                }
+                if (is_import || ts_is_namespace_import(ctx, on)) {
+                    ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
+                    return;
+                }
+            }
+        }
+        /* 3. Typed local/chained receiver (`ui.Button`, `a.b.Card`); fail closed
+         * when unresolved so member names never bind across unrelated modules. */
+        const CBMType *recv = ts_eval_expr_type(ctx, obj);
+        const CBMRegisteredFunc *f = ts_lookup_method_for_call(ctx, recv, mname, empty_args);
+        if (f) {
+            ts_emit_resolved_call_at(ctx, f->qualified_name, "lsp_ts_method", 0.95f, tag);
+            return;
+        }
+        ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
+        return;
+    }
+
+    // Bare lowercase first -> intrinsic (HTML element). Skip emission.
     if (tag_name[0] >= 'a' && tag_name[0] <= 'z')
         return;
 
@@ -3583,14 +3688,18 @@ static void resolve_jsx_element(TSLSPContext *ctx, TSNode element_node) {
     const char *member = imported ? ts_import_export_name(ctx, tag_name) : tag_name;
     const CBMRegisteredFunc *f =
         module ? cbm_registry_lookup_symbol(ctx->registry, module, member) : NULL;
+    if (!f && imported && module && !ts_is_namespace_import(ctx, tag_name)) {
+        /* Barrel re-export maps the import directly to the target definition QN. */
+        f = cbm_registry_lookup_func(ctx->registry, module);
+    }
     if (!f) {
         ts_emit_unresolved_call_at(ctx, tag_name, "jsx_component_not_in_registry", tag);
     } else if (member != tag_name) {
         ts_emit_resolved_call_reason_at(ctx, f->qualified_name, "lsp_import_alias", 0.95f, tag_name,
                                         tag);
     } else {
-        ts_emit_resolved_call_at(ctx, f->qualified_name,
-                                 imported ? "lsp_ts_jsx_import" : "lsp_ts_jsx", 0.95f, tag);
+        ts_emit_jsx_resolved(ctx, f, tag_name, tag_name,
+                             imported ? "lsp_ts_jsx_import" : "lsp_ts_jsx", tag);
     }
 }
 
