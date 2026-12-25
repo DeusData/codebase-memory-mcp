@@ -7564,13 +7564,22 @@ static void search_where_advanced(const cbm_search_params_t *params, char *where
         where_bind_text(binds, bind_idx, params->relationship);
     }
     if (params->exclude_entry_points) {
-        /* Exclude nodes with no inbound CALLS but at least one outbound CALLS.
-         * Dead code (degree=0) is NOT excluded — only true entry points. */
-        *wlen = where_append(where, where_sz, *wlen, nparams,
-                             "NOT (NOT EXISTS(SELECT 1 FROM edges e WHERE e.target_id = n.id "
-                             "AND e.type = 'CALLS') "
-                             "AND EXISTS(SELECT 1 FROM edges e2 WHERE e2.source_id = n.id "
-                             "AND e2.type = 'CALLS'))");
+        /* Exclude:
+         * 1. Nodes explicitly marked is_entry_point or is_test in properties
+         *    (covers main, JS/TS exports, and test functions even when max_degree=0).
+         * 2. Unmarked call-graph roots with no inbound CALLS and at least one
+         *    outbound CALLS. Unmarked isolated nodes (degree=0) remain visible. */
+        *wlen =
+            where_append(where, where_sz, *wlen, nparams,
+                         "NOT (CASE WHEN n.properties IS NOT NULL AND n.properties != '{}' "
+                         "AND json_valid(n.properties) "
+                         "THEN (COALESCE(json_extract(n.properties, '$.is_entry_point'), 0) = 1 "
+                         "OR COALESCE(json_extract(n.properties, '$.is_test'), 0) = 1) "
+                         "ELSE 0 END) "
+                         "AND NOT (NOT EXISTS(SELECT 1 FROM edges e WHERE e.target_id = n.id "
+                         "AND e.type = 'CALLS') "
+                         "AND EXISTS(SELECT 1 FROM edges e2 WHERE e2.source_id = n.id "
+                         "AND e2.type = 'CALLS'))");
     }
     if (params->exclude_labels) {
         char excl_clause[CBM_SZ_512];
