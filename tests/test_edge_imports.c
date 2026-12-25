@@ -1397,6 +1397,22 @@ static int ei_pkgcall_edges(cbm_store_t *store, const char *project, const char 
     return n;
 }
 
+static bool ei_pkgcall_right(cbm_store_t *store, const char *project, const char *title, int pad,
+                             const EIPkgCall *want, int want_count) {
+    bool ok = store != NULL;
+    for (int i = 0; store && i < want_count; i++) {
+        int hits = 0;
+        int calls = ei_pkgcall_edges(store, project, want[i].caller, want[i].target, &hits);
+        bool right = want[i].target ? calls >= 1 && hits == calls : calls == 0;
+        if (!right) {
+            fprintf(stderr, "  [%s pad=%d] %s(): %d CALLS, %d onto %s\n", title, pad,
+                    want[i].caller, calls, hits, want[i].target ? want[i].target : "(want none)");
+            ok = false;
+        }
+    }
+    return ok;
+}
+
 static bool ei_pkgcall_case(const char *title, const EILangFile *files, int nfiles,
                             const EIPkgCall *want, int want_count, int pad) {
     static char names[EI_PKGCALL_PAD][32];
@@ -1411,17 +1427,7 @@ static bool ei_pkgcall_case(const char *title, const EILangFile *files, int nfil
     }
     EILangProj lp;
     cbm_store_t *store = ei_index_files(&lp, f, n);
-    bool ok = store != NULL;
-    for (int i = 0; store && i < want_count; i++) {
-        int hits = 0;
-        int calls = ei_pkgcall_edges(store, lp.project, want[i].caller, want[i].target, &hits);
-        bool right = want[i].target ? calls >= 1 && hits == calls : calls == 0;
-        if (!right) {
-            fprintf(stderr, "  [%s pad=%d] %s(): %d CALLS, %d onto %s\n", title, pad,
-                    want[i].caller, calls, hits, want[i].target ? want[i].target : "(want none)");
-            ok = false;
-        }
-    }
+    bool ok = ei_pkgcall_right(store, lp.project, title, pad, want, want_count);
     ei_cleanup(&lp, store);
     return ok;
 }
@@ -1544,6 +1550,7 @@ TEST(ei_py_top_package_lookup) {
         const char *module;
         const char *dir; /* what the module path stands for, NULL: unknown */
     } want[] = {{"src/app/use.py", "pkg", "src/pkg"},
+                {"src/use.py", "pkg", "src/pkg"},
                 {"src/pkg/m.py", "pkg.m", "src/pkg/m"},
                 {"src-old/use.py", "pkg", "src-old/pkg"},
                 {"src.bak/a/b/use.py", "pkg as p", "src.bak/pkg"},
@@ -2231,6 +2238,28 @@ TEST(ei_scala_incremental_reindex_keeps_imports_into_unchanged_packages) {
     ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
               (int)CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL);
     ASSERT_TRUE(ei_scala_incr_consumer_edges_ok(store, lp.project));
+
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
+/* An update that reads only the edited caller again finds the package among
+ * all files of the project. */
+TEST(ei_py_package_call_after_an_update) {
+    static const EILangFile files[] = {EI_PKGCALL_PACKAGE("src/")};
+    static const EILangFile edit = {"tests/app.py", EI_PKGCALL_APP "    pkg = None\n"};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, sizeof(files) / sizeof(files[0]));
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(
+        ei_pkgcall_right(store, lp.project, "new", 0, EI_PKGCALL_WANT, EI_PKGCALL_WANTS));
+
+    store = ei_rewrite_and_reindex(&lp, store, &edit);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+              (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_TRUE(
+        ei_pkgcall_right(store, lp.project, "repair", 0, EI_PKGCALL_WANT, EI_PKGCALL_WANTS));
 
     ei_cleanup(&lp, store);
     PASS();
@@ -4003,6 +4032,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_package_call_declared_package);
     RUN_TEST(ei_py_package_call_which_package);
     RUN_TEST(ei_py_top_package_lookup);
+    RUN_TEST(ei_py_package_call_after_an_update);
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 
