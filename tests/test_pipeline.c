@@ -50226,6 +50226,47 @@ TEST(incremental_routes_decorator_counts_for_its_own_route) {
     PASS();
 }
 
+/* A routes file names its handler in a string, so no edge leads from it into
+ * the handler's file. When the method goes, the file is read again: the name
+ * leads to another controller now, or nowhere. */
+TEST(incremental_routes_of_a_handler_named_in_a_string) {
+#define RTI_CONTROLLER(name, methods)                                      \
+    "<?php\nnamespace App\\Http\\Controllers;\nclass " name " {\n" methods "}\n"
+#define RTI_PHP_METHOD(name) "    public function " name "() { return 1; }\n"
+    static const char ITEMS[] = "app/Http/Controllers/ItemController.php";
+    const rti_edit_t files[] = {
+        {ITEMS, RTI_CONTROLLER("ItemController", RTI_PHP_METHOD("edit") RTI_PHP_METHOD("show"))},
+        {"app/Http/Controllers/UserController.php",
+         RTI_CONTROLLER("UserController", RTI_PHP_METHOD("show"))},
+        {"routes/web.php", "<?php\nuse Illuminate\\Support\\Facades\\Route;\n"
+                           "Route::get('/items', 'ItemController@show');\n"}};
+    const rti_edit_t gone = {ITEMS, RTI_CONTROLLER("ItemController", RTI_PHP_METHOD("edit"))};
+#undef RTI_PHP_METHOD
+#undef RTI_CONTROLLER
+    int wrong = 0;
+    for (int fillers = 0; fillers <= 60; fillers += 60) {
+        const rti_case_t c = {
+            .name = "the method goes",
+            .fillers = fillers,
+            .extra = files,
+            .n_extra = sizeof(files) / sizeof(files[0]),
+            .edits = &gone,
+            .n_edits = 1,
+            .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+            .base_qn = "__route__GET__/items",
+            .after_qn = "__route__GET__/items",
+            .after_present = true,
+            .all_props = true,
+            .base_call = "HANDLES fdinc.app.Http.Controllers.ItemController.ItemController.show -> "
+                         "__route__GET__/items ",
+            .after_call = "HANDLES fdinc.app.Http.Controllers.UserController.UserController.show "
+                          "-> __route__GET__/items "};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* One name in two files, as build tags have it, is one node. Each file is read
  * by some worker and registers the path with its own handler: the CALLS edge
  * names both, in every full index, and so an edit of either keeps its edge. */
@@ -60793,6 +60834,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_keep_the_other_handlers);
     RUN_TEST(incremental_routes_decorator_and_registration_move_together);
     RUN_TEST(incremental_routes_decorator_counts_for_its_own_route);
+    RUN_TEST(incremental_routes_of_a_handler_named_in_a_string);
     RUN_TEST(route_handlers_of_one_name_in_two_files_are_the_same_in_every_index);
     RUN_TEST(incremental_routes_of_one_name_in_two_files);
     RUN_TEST(route_registration_memory_is_linear_in_the_handlers);
