@@ -552,7 +552,8 @@ static bool is_url_path(yyjson_val *val) {
     return true;
 }
 
-int cbm_userconfig_public_paths(const char *repo_path, CBMArena *arena, cbm_public_path_t **out) {
+int cbm_userconfig_public_paths(const char *repo_path, CBMArena *arena, cbm_public_path_t **out,
+                                cbm_userconfig_warn_fn warn, void *warn_ctx) {
     *out = NULL;
     if (!repo_path || !repo_path[0]) {
         return 0;
@@ -566,8 +567,8 @@ int cbm_userconfig_public_paths(const char *repo_path, CBMArena *arena, cbm_publ
     (void)cbm_userconfig_project_source(cfg, &bytes, &len);
     yyjson_doc *doc = bytes ? yyjson_read(bytes, len, 0) : NULL;
     yyjson_val *paths = yyjson_obj_get(yyjson_doc_get_root(doc), PUBLIC_PATHS_KEY);
-    if (paths && !yyjson_is_obj(paths)) {
-        cbm_log_warn("userconfig.bad_public_paths", "repo", repo_path);
+    if (paths && !yyjson_is_obj(paths) && warn) {
+        warn(warn_ctx, "public_paths_not_an_object", NULL);
     }
     int count = 0;
     size_t size = yyjson_obj_size(paths);
@@ -582,7 +583,9 @@ int cbm_userconfig_public_paths(const char *repo_path, CBMArena *arena, cbm_publ
         yyjson_val *local = yyjson_obj_iter_get_val(key);
         const char *local_path = yyjson_get_str(local);
         if (!is_url_path(key) || !is_url_path(local)) {
-            cbm_log_warn("userconfig.skip_bad_public_path", "repo", repo_path, "path", public_path);
+            if (warn) {
+                warn(warn_ctx, "public_path_invalid", public_path);
+            }
             continue;
         }
         cbm_public_path_t one = {.public_path = cbm_arena_strdup(arena, public_path),

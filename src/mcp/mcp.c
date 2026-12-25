@@ -14223,6 +14223,37 @@ static bool cross_repo_project_lock_keys_equivalent(const char *left, const char
     return *left_cursor == *right_cursor;
 }
 
+/* What the run has to say about public_paths. Only emitted when non-empty. */
+static void add_cross_repo_warnings(yyjson_mut_doc *doc, yyjson_mut_val *root,
+                                    const cbm_cross_repo_result_t *result) {
+    if (result->warning_count == 0) {
+        return;
+    }
+    yyjson_mut_val *warnings = yyjson_mut_arr(doc);
+    for (int i = 0; i < result->warning_count; i++) {
+        const cbm_cross_repo_warning_t *one = &result->warnings[i];
+        yyjson_mut_val *item = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_str(doc, item, "code", one->code);
+        const struct {
+            const char *key;
+            const char *text;
+        } texts[] = {{"project", one->project},
+                     {"path", one->path},
+                     {"other_project", one->other_project},
+                     {"other_path", one->other_path}};
+        for (size_t k = 0; k < sizeof(texts) / sizeof(texts[0]); k++) {
+            if (texts[k].text) {
+                yyjson_mut_obj_add_strcpy(doc, item, texts[k].key, texts[k].text);
+            }
+        }
+        yyjson_mut_arr_append(warnings, item);
+    }
+    yyjson_mut_obj_add_val(doc, root, "warnings", warnings);
+    if (result->warnings_total > result->warning_count) {
+        yyjson_mut_obj_add_int(doc, root, "warnings_total", result->warnings_total);
+    }
+}
+
 /* Handle mode="cross-repo-intelligence" — extract to reduce complexity. */
 static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path,
                                     const char *name_override, const char *args) {
@@ -14406,6 +14437,7 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
         }
         yyjson_mut_obj_add_val(doc, root, "skipped_projects", skipped);
     }
+    add_cross_repo_warnings(doc, root, &result);
 
     char *json = yy_doc_to_str(doc);
     yyjson_mut_doc_free(doc);

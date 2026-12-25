@@ -80,11 +80,21 @@ A cross-repo run (`index_repository` with `mode="cross-repo-intelligence"`) then
 
 Notes:
 
-- Both sides start with `/`. A prefix ends where a path segment does: `/api/cart/` does not cover `/api/cartoon/1`.
+- Both sides start with `/` and have no control characters; other entries are skipped. When a key is there twice, the first one counts. A prefix ends where a path segment does: `/api/cart/` does not cover `/api/cartoon/1`.
 - The setting is used only when no project of the run has a route with the called path as it is. When one has, such as a gateway with its own route for `POST /api/cart/v1/items`, the call links to that project only.
-- When several prefixes fit a call, the longest one decides. If two projects of the run have the same prefix, neither gets a link by it, and the log has a warning.
+- When several prefixes fit a call, the longest one decides. If two projects of the run have the same prefix, neither gets a link by it.
 - The file is read when the cross-repo run starts, so a change needs a new run, not a new index.
 - The global config has no such key.
+
+The response of the run lists what is wrong with the settings in `warnings`, the first 20 of them (`warnings_total` has the number when there are more). The log has them all. Each has a `code`, the `project`, the `path`, and, when two are involved, `other_project` and `other_path`:
+
+| Code | Meaning |
+|------|---------|
+| `public_paths_not_an_object` | The setting is not a JSON object. |
+| `public_path_invalid` | An entry is skipped: not two paths that start with `/`, or a control character in them. |
+| `public_path_repeated` | A project has the same prefix twice; the first one counts. |
+| `public_path_claimed_twice` | Two projects have the same prefix; neither gets a link by it. |
+| `public_path_goes_first` | A call fits prefixes of two projects; `path` is the longer one and decides, `other_path` is left out. |
 
 ## 2. CLI-Managed Runtime Settings
 

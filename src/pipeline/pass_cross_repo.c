@@ -82,6 +82,7 @@ typedef struct {
     const char *project; /* borrowed: outlives the run */
     cbm_public_path_t path;
     bool shared; /* another project has it too: it links nothing */
+    bool told;   /* that it goes before a shorter one of another project */
 } cr_public_path_t;
 
 /* A call whose path is below a public path. */
@@ -97,7 +98,8 @@ typedef struct {
     bool cancellation_observed;
     bool mutated;
     cr_pending_t pending;
-    CBMArena arena; /* of the public paths and calls */
+    cbm_cross_repo_result_t *result; /* gets the warnings */
+    CBMArena arena;                  /* of the public paths and calls */
     CBM_DYN_ARRAY(cr_public_path_t) public_paths;
     CBMHashTable *path_index; /* public path, last slash cut -> its index, plus one */
     CBM_DYN_ARRAY(cr_public_call_t) public_calls;
@@ -1038,10 +1040,66 @@ static bool cr_http_call_read(const char *props, cr_http_call_t *call) {
     return call->url_path[0] != '\0';
 }
 
+/* A copy of `text` for a warning, cut between characters when very long. */
+static char *cr_warning_text(const char *text) {
+    char buf[CBM_SZ_256];
+    if (!text) {
+        return NULL;
+    }
+    size_t len = strlen(text);
+    if (len >= sizeof(buf)) {
+        len = sizeof(buf) - SKIP_ONE;
+        while (len > 0 && ((unsigned char)text[len] & 0xC0) == 0x80) {
+            len--;
+        }
+    }
+    memcpy(buf, text, len);
+    buf[len] = '\0';
+    return cbm_mem_strdup(CBM_MEM_CLASS_OTHER, buf);
+}
+
+/* Tell the user something about the public paths: in the log, and in the result
+ * of the run, which is what a caller of the tool sees. */
+static void cr_public_path_warn(cr_run_context_t *ctx, const char *code, const char *project,
+                                const char *path, const char *other_project,
+                                const char *other_path) {
+    cbm_log_warn("cross_repo.public_paths", "code", code, "project", project, "path",
+                 path ? path : "", "other_project", other_project ? other_project : "",
+                 "other_path", other_path ? other_path : "");
+    cbm_cross_repo_result_t *result = ctx->result;
+    result->warnings_total++;
+    if (result->warning_count == CBM_CROSS_REPO_MAX_WARNINGS) {
+        return;
+    }
+    if (!result->warnings) {
+        result->warnings =
+            cbm_alloc(CBM_MEM_CLASS_OTHER, CBM_CROSS_REPO_MAX_WARNINGS * sizeof(*result->warnings));
+    }
+    if (result->warnings) {
+        result->warnings[result->warning_count++] =
+            (cbm_cross_repo_warning_t){.code = code,
+                                       .project = cr_warning_text(project),
+                                       .path = cr_warning_text(path),
+                                       .other_project = cr_warning_text(other_project),
+                                       .other_path = cr_warning_text(other_path)};
+    }
+}
+
 /* Length of a public or local path without its last slash. */
 static size_t cr_prefix_len(const char *prefix) {
     size_t len = strlen(prefix);
     return len - (len > 0 && prefix[len - SKIP_ONE] == '/');
+}
+
+/* What reading the setting of one project needs. */
+typedef struct {
+    cr_run_context_t *ctx;
+    const char *project;
+} cr_setting_t;
+
+static void cr_setting_warn(void *setting, const char *code, const char *public_path) {
+    const cr_setting_t *of = setting;
+    cr_public_path_warn(of->ctx, code, of->project, public_path, NULL, NULL);
 }
 
 /* Add one public path of `project`. The first of two equal ones stays. */
@@ -1057,10 +1115,9 @@ static bool cr_public_path_add(cr_run_context_t *ctx, const char *project,
         cr_public_path_t *first = &ctx->public_paths.items[known - SKIP_ONE];
         bool same = strcmp(first->project, project) == 0;
         first->shared = first->shared || !same;
-        if (!same) {
-            cbm_log_warn("cross_repo.public_path_claimed_twice", "path", path->public_path,
-                         "project", first->project, "other", project);
-        }
+        cr_public_path_warn(ctx, same ? "public_path_repeated" : "public_path_claimed_twice",
+                            first->project, first->path.public_path, same ? NULL : project,
+                            path->public_path);
         return true;
     }
     int before = ctx->public_paths.count;
@@ -1080,7 +1137,9 @@ static bool cr_public_paths_read(cr_run_context_t *ctx, cbm_store_t *store, cons
         return false;
     }
     cbm_public_path_t *paths = NULL;
-    int count = cbm_userconfig_public_paths(info.root_path, &ctx->arena, &paths);
+    cr_setting_t setting = {.ctx = ctx, .project = project};
+    int count =
+        cbm_userconfig_public_paths(info.root_path, &ctx->arena, &paths, cr_setting_warn, &setting);
     cbm_project_free_fields(&info);
     bool ok = count >= 0;
     for (int i = 0; ok && i < count; i++) {
@@ -1190,6 +1249,31 @@ static bool cr_each_project(cr_run_context_t *ctx, cbm_store_t *src_store, const
     return ok;
 }
 
+/* Tell when a public path takes a call from a shorter one of another project. */
+static void cr_public_calls_check(cr_run_context_t *ctx) {
+    for (int i = 0; i < ctx->public_calls.count; i++) {
+        const cr_public_call_t *call = &ctx->public_calls.items[i];
+        cr_public_path_t *rule = &ctx->public_paths.items[call->rule];
+        size_t len = cr_prefix_len(rule->path.public_path);
+        while (!call->served && !rule->shared && !rule->told && len > 0) {
+            do {
+                len--;
+            } while (call->path[len] != '/');
+            int next = cr_public_path_find(ctx, call->path, &len);
+            if (next < 0) {
+                break;
+            }
+            const cr_public_path_t *other = &ctx->public_paths.items[next];
+            if (strcmp(other->project, rule->project) != 0) {
+                rule->told = true;
+                cr_public_path_warn(ctx, "public_path_goes_first", rule->project,
+                                    rule->path.public_path, other->project,
+                                    other->path.public_path);
+            }
+        }
+    }
+}
+
 /* Prepare the public paths of the run, before the first pair is matched: which
  * of them applies to a call depends on all projects, not on the pair. */
 static bool cr_public_paths_load(cr_run_context_t *ctx, cbm_store_t *src_store, const char *source,
@@ -1203,6 +1287,9 @@ static bool cr_public_paths_load(cr_run_context_t *ctx, cbm_store_t *src_store, 
                              cr_public_calls_collect) &&
              (ctx->public_calls.count == 0 || cr_each_project(ctx, src_store, source, targets,
                                                               target_count, cr_public_calls_serve));
+    }
+    if (ok && !cr_cancel_requested(ctx)) {
+        cr_public_calls_check(ctx);
     }
     return ok;
 }
@@ -2265,6 +2352,15 @@ void cbm_cross_repo_result_free(cbm_cross_repo_result_t *result) {
     cbm_free(CBM_MEM_CLASS_OTHER, result->skipped_projects);
     result->skipped_projects = NULL;
     result->skipped_count = 0;
+    for (int i = 0; i < result->warning_count; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, result->warnings[i].project);
+        cbm_free(CBM_MEM_CLASS_OTHER, result->warnings[i].path);
+        cbm_free(CBM_MEM_CLASS_OTHER, result->warnings[i].other_project);
+        cbm_free(CBM_MEM_CLASS_OTHER, result->warnings[i].other_path);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, result->warnings);
+    result->warnings = NULL;
+    result->warning_count = 0;
 }
 
 static cr_run_status_t add_match_count(int *total, cr_match_result_t matched) {
@@ -2316,7 +2412,7 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
                                                          int target_count,
                                                          const atomic_int *cancelled) {
     cbm_cross_repo_result_t result = {0};
-    cr_run_context_t run = {.cancelled = cancelled};
+    cr_run_context_t run = {.cancelled = cancelled, .result = &result};
     struct timespec t0;
     clock_gettime(CLOCK_MONOTONIC, &t0);
 
