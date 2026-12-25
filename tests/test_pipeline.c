@@ -1800,7 +1800,47 @@ TEST(pipeline_structure_edges) {
     teardown_test_repo();
 
     ASSERT_GTE(cf_count, 3); /* project->main.go, pkg->service.go, util->helper.go */
-    ASSERT_GTE(cd_count, 1); /* project->pkg (pkg->util may merge on some platforms) */
+    ASSERT_EQ(cd_count, 2);  /* project->pkg, pkg->util */
+    PASS();
+}
+
+/* Every folder hangs on its parent, whichever file the walk meets first: the
+ * folders above a deep file exist before the edges between them are made. */
+TEST(pipeline_every_folder_has_its_parent) {
+    char repo[256];
+    snprintf(repo, sizeof(repo), "%s", th_mktempdir("cbm-folders"));
+    ASSERT_TRUE(repo[0] != '\0');
+    static const char *const files[] = {"a/b/c/deep.py", "a/b/d/other.py", "a/e/f/third.py",
+                                        "g/h/fourth.py", "g/fifth.py",     "top.py"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        ASSERT_EQ(th_write_file(TH_PATH(repo, files[i]), "x = 1\n"), 0);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/test.db", repo);
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    char got[512] = "";
+    sqlite3_stmt *st = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+                                 "SELECT coalesce(group_concat(l, ' '), '') FROM (SELECT "
+                                 "iif(s.label = 'Folder', s.file_path, '') || '>' || t.file_path "
+                                 "AS l FROM edges e JOIN nodes s ON s.id = e.source_id JOIN nodes "
+                                 "t ON t.id = e.target_id WHERE e.type = 'CONTAINS_FOLDER' "
+                                 "ORDER BY t.file_path)",
+                                 -1, &st, NULL),
+              SQLITE_OK);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        snprintf(got, sizeof(got), "%s", (const char *)sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(repo);
+    ASSERT_STR_EQ(got, ">a a>a/b a/b>a/b/c a/b>a/b/d a>a/e a/e>a/e/f >g g>g/h");
     PASS();
 }
 
@@ -56243,6 +56283,105 @@ TEST(pipeline_c_header_edit_refreshes_includers_incrementally) {
     PASS();
 }
 
+/* The graph's content digest of a full index whose directory walk delivers
+ * the files in the order `seed` gives. */
+static bool listing_order_digest(const char *root, const char *db, uint32_t seed,
+                                 unsigned char digest[32]) {
+    cbm_discover_set_shuffle_for_testing(seed);
+    int rc = inc_root_index_from(root, db, root);
+    cbm_discover_set_shuffle_for_testing(0);
+    cbm_store_t *s = rc == 0 ? cbm_store_open_path(db) : NULL;
+    bool ok = s && cbm_store_graph_content_digest(s, "incroot", digest) == CBM_STORE_OK;
+    cbm_store_close(s);
+    return ok;
+}
+
+/* One tree, whose choices all have several equal candidates: a method five
+ * unrelated types have, called on a value of an unknown type (Rust, Java, C#),
+ * and an import of a package that several files declare (Java, Kotlin). */
+static bool listing_order_same_graph(const char *workers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_listorder_XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(tmp)) {
+        return false;
+    }
+    char root[512];
+    snprintf(root, sizeof(root), "%s/repo", tmp);
+    write_temp_file(root, "Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n");
+    for (int i = 0; i < 5; i++) {
+        char name[64];
+        char body[256];
+        snprintf(name, sizeof(name), "src/m%d.rs", i);
+        write_temp_file(root, name,
+                        "pub struct Target;\nimpl Target {\n    pub fn kind(&self) {}\n}\n");
+        snprintf(name, sizeof(name), "java/com/demo/dto/Dto%d.java", i);
+        snprintf(body, sizeof(body),
+                 "package com.demo.dto;\n\npublic class Dto%d {\n    public long getId() {\n"
+                 "        return %d;\n    }\n}\n",
+                 i, i);
+        write_temp_file(root, name, body);
+        snprintf(name, sizeof(name), "cs/Part%d.cs", i);
+        snprintf(body, sizeof(body),
+                 "namespace Demo.P%d {\n    public class Store {\n        public void Put() {}\n"
+                 "    }\n}\n",
+                 i);
+        write_temp_file(root, name, body);
+        snprintf(name, sizeof(name), "kt/util%d.kt", i);
+        snprintf(body, sizeof(body), "package com.demo.util\n\nfun helper%d(): Int = %d\n", i, i);
+        write_temp_file(root, name, body);
+    }
+    write_temp_file(root, "src/run.rs",
+                    "pub fn run(target: &Unknown) {\n    target.kind();\n}\n");
+    write_temp_file(root, "java/com/demo/app/Caller.java",
+                    "package com.demo.app;\n\nimport com.demo.dto.Missing;\n\n"
+                    "public class Caller {\n    public long run(Missing m) {\n"
+                    "        return m.getId();\n    }\n}\n");
+    write_temp_file(root, "cs/Use.cs",
+                    "namespace Demo.Use {\n    public class Keep {\n        private Store store;\n"
+                    "        public void Run() {\n            store.Put();\n        }\n    }\n}\n");
+    write_temp_file(root, "kt/main.kt",
+                    "package com.demo.app\n\nimport com.demo.util.*\n\nfun main() {\n"
+                    "    helper3()\n}\n");
+    for (int i = 0; i < 40; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "fill/fill_%02d.c", i);
+        snprintf(body, sizeof(body), "int fill_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(root, name, body);
+    }
+
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    cbm_setenv("CBM_WORKERS", workers, 1);
+    unsigned char first[32] = {0};
+    char db[512];
+    snprintf(db, sizeof(db), "%s/order0.db", tmp);
+    bool ok = listing_order_digest(root, db, 0, first);
+    for (uint32_t seed = 1; ok && seed <= 3; seed++) {
+        unsigned char digest[32] = {0};
+        snprintf(db, sizeof(db), "%s/order%u.db", tmp, seed);
+        ok = listing_order_digest(root, db, seed, digest);
+        if (ok && memcmp(first, digest, sizeof(first)) != 0) {
+            printf("  workers %s, order %u: another graph\n", workers, seed);
+            ok = false;
+        }
+    }
+    saved ? cbm_setenv("CBM_WORKERS", saved, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved);
+    th_rmtree(tmp);
+    return ok;
+}
+
+TEST(pipeline_graph_does_not_follow_listing_order) {
+    ASSERT_TRUE(listing_order_same_graph("1"));
+    PASS();
+}
+
+TEST(pipeline_graph_does_not_follow_listing_order_parallel) {
+    ASSERT_TRUE(listing_order_same_graph("4"));
+    PASS();
+}
+
 /* The sequential resolver looked each call's engine row up by scanning every
  * row of the file: O(calls x rows) per file, 13.4 s for one generated
  * file of 16,000 tests. It now uses the parallel resolver's per-file index.
@@ -58101,6 +58240,8 @@ TEST(pipeline_cpp_namespace_includers_over_budget_decline_to_full) {
 SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_update_keeps_calls_onto_unclear_class);
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
+    RUN_TEST(pipeline_graph_does_not_follow_listing_order);
+    RUN_TEST(pipeline_graph_does_not_follow_listing_order_parallel);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
     RUN_TEST(pipeline_c_include_error_keeps_expansion_without_includes);
     RUN_TEST(pipeline_c_header_body_stays_with_the_header);
@@ -58215,6 +58356,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_ts_namespace_qualified_class_sequential);
     RUN_TEST(pipeline_ts_namespace_qualified_class_parallel);
     RUN_TEST(pipeline_structure_edges);
+    RUN_TEST(pipeline_every_folder_has_its_parent);
     RUN_TEST(pipeline_branch_root_structure);
     RUN_TEST(pipeline_project_name_derived);
     RUN_TEST(pipeline_fast_mode);

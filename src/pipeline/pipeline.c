@@ -2049,51 +2049,47 @@ const char *cbm_stem_marks_folder_qn(const cbm_stem_marks_t *m, const char *proj
     return n >= 0 && (size_t)n < buf_size ? buf : NULL;
 }
 
-/* Create Project, Folder/Package, and File nodes in the graph buffer. */
-/* Walk directory chain upward, creating Folder nodes and CONTAINS_FOLDER edges. */
+/* Create the Folder nodes of `dir` and of the directories above it, each with
+ * the CONTAINS_FOLDER edge from its parent: from the top down, because the
+ * edge needs the parent's node. A directory in `seen_dirs` is done, and so is
+ * everything above it. */
 static void create_folder_chain(cbm_pipeline_t *p, const cbm_stem_marks_t *marks, const char *dir,
                                 CBMHashTable *seen_dirs) {
+    if (dir[0] == '\0' || cbm_ht_get(seen_dirs, dir)) {
+        return;
+    }
+    const cbm_gbuf_node_t *parent =
+        cbm_gbuf_find_by_qn(p->gbuf, p->branch_qn ? p->branch_qn : p->project_name);
     char *walk = strdup(dir);
-    while (walk[0] != '\0' && !cbm_ht_get(seen_dirs, walk)) {
-        cbm_ht_set(seen_dirs, strdup(walk), intptr_to_ptr(SKIP_ONE));
-        char folder_buf[CBM_SZ_8K];
-        const char *folder_qn =
-            cbm_stem_marks_folder_qn(marks, p->project_name, walk, folder_buf, sizeof(folder_buf));
-        const char *dir_base = strrchr(walk, '/');
-        dir_base = dir_base ? dir_base + SKIP_ONE : walk;
-        cbm_gbuf_upsert_node(p->gbuf, "Folder", dir_base, folder_qn, walk, 0, 0, "{}");
-
-        char *pdir = strdup(walk);
-        char *ps = strrchr(pdir, '/');
-        if (ps) {
-            *ps = '\0';
-        } else {
-            free(pdir);
-            pdir = strdup("");
+    char *base = walk;
+    while (base) {
+        char *slash = strchr(base, '/');
+        if (slash) {
+            *slash = '\0'; /* `walk` is now the directory at this depth */
         }
-        const char *pqn;
-        char pqn_buf[CBM_SZ_8K];
-        if (pdir[0] == '\0') {
-            pqn = p->branch_qn ? p->branch_qn : p->project_name;
-        } else {
-            pqn = cbm_stem_marks_folder_qn(marks, p->project_name, pdir, pqn_buf, sizeof(pqn_buf));
+        char qn_buf[CBM_SZ_8K];
+        const char *qn =
+            cbm_stem_marks_folder_qn(marks, p->project_name, walk, qn_buf, sizeof(qn_buf));
+        bool is_new = !cbm_ht_get(seen_dirs, walk);
+        if (is_new) {
+            cbm_ht_set(seen_dirs, strdup(walk), intptr_to_ptr(SKIP_ONE));
+            cbm_gbuf_upsert_node(p->gbuf, "Folder", base, qn, walk, 0, 0, "{}");
         }
-        const cbm_gbuf_node_t *fn = folder_qn ? cbm_gbuf_find_by_qn(p->gbuf, folder_qn) : NULL;
-        const cbm_gbuf_node_t *pn = pqn ? cbm_gbuf_find_by_qn(p->gbuf, pqn) : NULL;
-        if (fn && pn) {
-            cbm_gbuf_insert_edge(p->gbuf, pn->id, fn->id, "CONTAINS_FOLDER", "{}");
+        const cbm_gbuf_node_t *folder = qn ? cbm_gbuf_find_by_qn(p->gbuf, qn) : NULL;
+        if (is_new && folder && parent) {
+            cbm_gbuf_insert_edge(p->gbuf, parent->id, folder->id, "CONTAINS_FOLDER", "{}");
         }
-        char *up = strrchr(walk, '/');
-        if (up) {
-            *up = '\0';
-        } else {
-            walk[0] = '\0';
+        parent = folder;
+        base = NULL;
+        if (slash) {
+            *slash = '/';
+            base = slash + SKIP_ONE;
         }
-        free(pdir);
     }
     free(walk);
 }
 
+/* Create Project, Folder/Package, and File nodes in the graph buffer. */
 static int pass_structure(cbm_pipeline_t *p, const cbm_stem_marks_t *marks,
                           const cbm_file_info_t *files, int file_count) {
     cbm_log_info("pass.start", "pass", "structure", "files", itoa_buf(file_count));
