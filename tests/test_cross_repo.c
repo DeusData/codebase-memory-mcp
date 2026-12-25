@@ -1971,12 +1971,6 @@ static void go_link_end(go_link_case_t *c) {
     cross_repo_fixture_end(&c->cache);
 }
 
-/* CROSS_IMPORTS edges in repo `at` whose other side is repo `to`. */
-static int go_links(const go_link_case_t *c, int at, int to) {
-    return cross_repo_count_props_equal(&c->cache, c->project[at], "CROSS_IMPORTS",
-                                        "$.target_project", c->project[to]);
-}
-
 /* The integer `sql` yields in repo `at`, -1 on an error. */
 static int go_link_query(const go_link_case_t *c, int at, const char *sql) {
     char path[512];
@@ -1992,6 +1986,26 @@ static int go_link_query(const go_link_case_t *c, int at, const char *sql) {
     sqlite3_finalize(s);
     cbm_store_close(store);
     return value;
+}
+
+/* CROSS_IMPORTS edges in repo `at` with repo `to` among their far ends. */
+static int go_links(const go_link_case_t *c, int at, int to) {
+    char sql[1024];
+    snprintf(sql, sizeof(sql),
+             "SELECT COUNT(*) FROM edges e, json_each(coalesce("
+             "json_extract(e.properties, '$.targets'), json_array(json(e.properties)))) far "
+             "WHERE e.type = 'CROSS_IMPORTS' "
+             "AND json_extract(far.value, '$.target_project') = '%s'",
+             c->project[to]);
+    return go_link_query(c, at, sql);
+}
+
+/* Packages of repo `at` with the name of `module`. */
+static int go_packages(const go_link_case_t *c, int at, const char *module) {
+    char sql[256];
+    snprintf(sql, sizeof(sql), "SELECT COUNT(*) FROM nodes WHERE label = 'Package' AND name = '%s'",
+             module);
+    return go_link_query(c, at, sql);
 }
 
 /* Packages this pass added to repo `at`. */
@@ -2058,9 +2072,7 @@ TEST(cross_repo_go_import_links_declaring_project_issue969) {
                                                "AND " GO_PROP("package") " = 'example.com/org/lib' "
                                                                          "AND " GO_PROP(
                                                                              "imports") " IS NULL");
-    int lib_packages = go_link_query(
-        &c, 0,
-        "SELECT COUNT(*) FROM nodes WHERE label = 'Package' AND name = 'example.com/org/lib'");
+    int lib_packages = go_packages(&c, 0, "example.com/org/lib");
     /* Run again from the library: same edges, none lost or doubled. */
     const char *app = c.project[0];
     cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[1], &app, 1);
@@ -2277,8 +2289,8 @@ TEST(cross_repo_go_left_out_files_link_nothing_issue969) {
     PASS();
 }
 
-/* An import that is gone takes its edge and its stand-in along, in each project
- * with the next run from it. */
+/* A run from either of the two projects clears a removed import from both
+ * graphs, with the stand-ins it leaves behind. */
 TEST(cross_repo_go_removed_import_removes_link_issue969) {
     static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib"};
     static const go_link_file_t files[GO_LINK_MAX_FILES] = {
@@ -2287,29 +2299,34 @@ TEST(cross_repo_go_removed_import_removes_link_issue969) {
         GO_LIB_MOD,
         GO_LIB_PKG,
     };
-    go_link_case_t c;
-    go_link_begin(&c, repos, files, "*");
-    int before = go_links(&c, 0, 1) + go_links(&c, 1, 0);
-    int stand_ins = go_stand_ins(&c, 0) + go_stand_ins(&c, 1);
-    /* As a reindex stores the file without the import, edges kept. */
-    bool ok = c.ready && cross_repo_exec(&c.cache, c.project[0],
-                                         "UPDATE lsp_surface SET defs_json = "
-                                         "replace(defs_json, 'example.com/org/lib/pkg', 'fmt')");
-    for (int i = 0; ok && i < 2; i++) {
-        const char *target = c.project[1 - i];
-        cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[i], &target, 1);
-        ok = !again.failed && again.import_edges == 0;
+    for (int from = 0; from < 2; from++) {
+        go_link_case_t c;
+        go_link_begin(&c, repos, files, "*");
+        int before = go_links(&c, 0, 1) + go_links(&c, 1, 0);
+        int stand_ins = go_stand_ins(&c, 0) + go_stand_ins(&c, 1);
+        /* As a reindex stores the file without the import, edges kept. */
+        bool ok =
+            c.ready && cross_repo_exec(&c.cache, c.project[0],
+                                       "UPDATE lsp_surface SET defs_json = "
+                                       "replace(defs_json, 'example.com/org/lib/pkg', 'fmt')");
+        const char *target = c.project[1 - from];
+        cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[from], &target, 1);
+        ok = ok && !again.failed && again.import_edges == 0;
         cbm_cross_repo_result_free(&again);
-    }
-    int after = go_links(&c, 0, 1) + go_links(&c, 1, 0);
-    int stand_ins_after = go_stand_ins(&c, 0) + go_stand_ins(&c, 1);
-    go_link_end(&c);
+        int in_app = go_links(&c, 0, 1);
+        int in_lib = go_links(&c, 1, 0);
+        int app_stand_ins = go_stand_ins(&c, 0);
+        int lib_stand_ins = go_stand_ins(&c, 1);
+        go_link_end(&c);
 
-    ASSERT_TRUE(ok);
-    ASSERT_EQ(before, 2);
-    ASSERT_EQ(stand_ins, 2);
-    ASSERT_EQ(after, 0);
-    ASSERT_EQ(stand_ins_after, 0);
+        ASSERT_TRUE(ok);
+        ASSERT_EQ(before, 2);
+        ASSERT_EQ(stand_ins, 2);
+        ASSERT_EQ(in_app, 0);
+        ASSERT_EQ(in_lib, 0);
+        ASSERT_EQ(app_stand_ins, 0);
+        ASSERT_EQ(lib_stand_ins, 0);
+    }
     PASS();
 }
 
@@ -2460,6 +2477,50 @@ TEST(cross_repo_go_import_names_the_nested_go_mod_issue969) {
     PASS();
 }
 
+/* The files of a nested importing module sort between those of the outer one
+ * (a.go, sub/s.go, z.go). The library has one edge from each module, with one
+ * far end, also when a run repeats. */
+TEST(cross_repo_go_nested_importing_module_issue969) {
+    static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib"};
+    static const go_link_file_t files[GO_LINK_MAX_FILES] = {
+        GO_APP_MOD,
+        {"app/a.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/z.go", GO_IMPORT("example.com/org/lib/pkg")},
+        {"app/sub/go.mod", "module example.com/org/app/sub\n\ngo 1.23\n"},
+        {"app/sub/s.go", GO_IMPORT("example.com/org/lib/pkg")},
+        GO_LIB_MOD,
+        GO_LIB_PKG,
+    };
+    go_link_case_t c;
+    go_link_begin(&c, repos, files, "*");
+    int edges = c.result.import_edges;
+    int ends = 0;
+    int outer = 0;
+    int nested = 0;
+    for (int run = 0; run < 2; run++) {
+        ends += go_links(&c, 1, 0);
+        outer += go_link_query(&c, 1,
+                               GO_EDGES "AND s.name = 'example.com/org/app' AND " GO_PROP(
+                                   "target_file") " = 'a.go' AND " GO_PROP("targets") " IS NULL");
+        nested +=
+            go_link_query(&c, 1,
+                          GO_EDGES "AND s.name = 'example.com/org/app/sub' AND " GO_PROP(
+                              "target_file") " = 'sub/s.go' AND " GO_PROP("targets") " IS NULL");
+        const char *app = c.project[0];
+        cbm_cross_repo_result_t again = cbm_cross_repo_match(c.project[1], &app, 1);
+        cbm_cross_repo_result_free(&again);
+    }
+    bool ready = c.ready;
+    go_link_end(&c);
+
+    ASSERT_TRUE(ready);
+    ASSERT_EQ(edges, 3);
+    ASSERT_EQ(ends, 2 * 2);
+    ASSERT_EQ(outer, 2);
+    ASSERT_EQ(nested, 2);
+    PASS();
+}
+
 /* Two repositories that import each other: both directions, in both graphs. */
 TEST(cross_repo_go_mutual_imports_issue969) {
     static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "lib"};
@@ -2477,10 +2538,8 @@ TEST(cross_repo_go_mutual_imports_issue969) {
     int edges = c.result.import_edges;
     int in_app = go_links(&c, 0, 1);
     int in_lib = go_links(&c, 1, 0);
-    /* The app that lib requires, and the app that imports lib. */
-    int app_packages = go_link_query(
-        &c, 1,
-        "SELECT COUNT(*) FROM nodes WHERE label = 'Package' AND name = 'example.com/org/app'");
+    /* The app that lib requires is the app that imports lib. */
+    int app_packages = go_packages(&c, 1, "example.com/org/app");
     bool ready = c.ready;
     go_link_end(&c);
 
@@ -2488,7 +2547,7 @@ TEST(cross_repo_go_mutual_imports_issue969) {
     ASSERT_EQ(edges, 2);
     ASSERT_EQ(in_app, 2);
     ASSERT_EQ(in_lib, 2);
-    ASSERT_EQ(app_packages, 2);
+    ASSERT_EQ(app_packages, 1);
     PASS();
 }
 
@@ -2555,8 +2614,9 @@ TEST(cross_repo_go_reports_unreadable_project_list_issue969) {
 }
 
 /* Two checkouts of one importing module, indexed as two projects: the library
- * keeps an edge from each. */
-TEST(cross_repo_go_two_copies_of_an_importer_stay_apart_issue969) {
+ * has one Package for the module, and its edge lists both projects. When one of
+ * them drops the import, the other one stays. */
+TEST(cross_repo_go_two_copies_of_an_importer_share_an_edge_issue969) {
     static const char *const repos[GO_LINK_MAX_REPOS] = {"app", "fork", "lib"};
     static const go_link_file_t files[GO_LINK_MAX_FILES] = {
         GO_APP_MOD,
@@ -2574,11 +2634,25 @@ TEST(cross_repo_go_two_copies_of_an_importer_stay_apart_issue969) {
     cbm_cross_repo_result_free(&again);
     int from_app = go_links(&c, 2, 0);
     int from_fork = go_links(&c, 2, 1);
+    int packages = go_packages(&c, 2, "example.com/org/app");
+    int edges = go_link_query(&c, 2, GO_EDGES "AND json_array_length(" GO_PROP("targets") ") = 2");
+    ok = ok && cross_repo_exec(&c.cache, c.project[0],
+                               "UPDATE lsp_surface SET defs_json = "
+                               "replace(defs_json, 'example.com/org/lib/pkg', 'fmt')");
+    again = cbm_cross_repo_match(c.project[0], &lib, 1);
+    ok = ok && !again.failed;
+    cbm_cross_repo_result_free(&again);
+    int app_left = go_links(&c, 2, 0);
+    int fork_left = go_links(&c, 2, 1);
     go_link_end(&c);
 
     ASSERT_TRUE(ok);
     ASSERT_EQ(from_app, 1);
     ASSERT_EQ(from_fork, 1);
+    ASSERT_EQ(packages, 1);
+    ASSERT_EQ(edges, 1);
+    ASSERT_EQ(app_left, 0);
+    ASSERT_EQ(fork_left, 1);
     PASS();
 }
 
@@ -4018,10 +4092,11 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_go_work_applies_replace_of_its_modules_issue969);
     RUN_TEST(cross_repo_go_work_with_missing_member_issue969);
     RUN_TEST(cross_repo_go_import_names_the_nested_go_mod_issue969);
+    RUN_TEST(cross_repo_go_nested_importing_module_issue969);
     RUN_TEST(cross_repo_go_mutual_imports_issue969);
     RUN_TEST(cross_repo_go_file_without_node_is_skipped_issue969);
     RUN_TEST(cross_repo_go_reports_unreadable_project_list_issue969);
-    RUN_TEST(cross_repo_go_two_copies_of_an_importer_stay_apart_issue969);
+    RUN_TEST(cross_repo_go_two_copies_of_an_importer_share_an_edge_issue969);
     RUN_TEST(cross_repo_go_names_projects_with_unreadable_modules_issue969);
     RUN_TEST(cross_repo_go_work_below_the_project_root_issue969);
     RUN_TEST(cross_repo_grpc_package_picks_the_service_issue953);

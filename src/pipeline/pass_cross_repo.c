@@ -304,9 +304,11 @@ static const char *const cr_edge_types[] = {
 #define CR_STAND_IN_PROPS "{\"source\":\"cross_repo\",\"external\":true}"
 
 /* Delete the stand-ins no edge reaches any more. */
-static bool delete_unused_stand_ins(cbm_store_t *store, const char *project) {
+static bool delete_unused_stand_ins(cbm_store_t *store, const char *project,
+                                    cr_run_context_t *ctx) {
+    struct sqlite3 *db = cbm_store_get_db(store);
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(cbm_store_get_db(store),
+    if (sqlite3_prepare_v2(db,
                            "DELETE FROM nodes WHERE project = ?1 AND label = 'Package' "
                            "AND properties = '" CR_STAND_IN_PROPS "' "
                            "AND NOT EXISTS (SELECT 1 FROM edges e WHERE e.source_id = nodes.id) "
@@ -316,6 +318,7 @@ static bool delete_unused_stand_ins(cbm_store_t *store, const char *project) {
     }
     bool ok = sqlite3_bind_text(s, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK &&
               sqlite3_step(s) == SQLITE_DONE;
+    ctx->mutated = ctx->mutated || (ok && sqlite3_changes(db) > 0);
     return sqlite3_finalize(s) == SQLITE_OK && ok;
 }
 
@@ -343,10 +346,7 @@ static cr_run_status_t delete_cross_edges(cbm_store_t *store, const char *projec
     if (cr_cancel_requested(ctx)) {
         return CR_RUN_CANCELLED;
     }
-    if (!delete_unused_stand_ins(store, project)) {
-        return CR_RUN_FAILED;
-    }
-    return cr_cancel_requested(ctx) ? CR_RUN_CANCELLED : CR_RUN_OK;
+    return delete_unused_stand_ins(store, project, ctx) ? CR_RUN_OK : CR_RUN_FAILED;
 }
 
 /* One far end of a CROSS_* edge: the properties build_cross_props writes for it. */
@@ -478,8 +478,9 @@ static bool cr_edge_rewrite(struct sqlite3 *db, int64_t id, const char *props) {
     return sqlite3_finalize(s) == SQLITE_OK && ok;
 }
 
-/* Remove what the CROSS_* edges of `project` say about the project `other`, so
- * that matching the pair again leaves nothing of an earlier run. */
+/* Remove what the CROSS_* edges of `project` say about the project `other`, and
+ * the stand-ins left without an edge, so that matching the pair again leaves
+ * nothing of an earlier run. */
 static cr_run_status_t cr_forget_project(cbm_store_t *store, const char *project, const char *other,
                                          cr_run_context_t *ctx) {
     struct sqlite3 *db = cbm_store_get_db(store);
@@ -513,6 +514,7 @@ static cr_run_status_t cr_forget_project(cbm_store_t *store, const char *project
         ok = sqlite3_finalize(s) == SQLITE_OK && ok &&
              (step_rc == SQLITE_DONE || cr_cancel_requested(ctx));
     }
+    ok = ok && (cr_cancel_requested(ctx) || delete_unused_stand_ins(store, project, ctx));
     return !ok ? CR_RUN_FAILED : (cr_cancel_requested(ctx) ? CR_RUN_CANCELLED : CR_RUN_OK);
 }
 
@@ -2277,14 +2279,11 @@ static bool cr_go_load_declared(const char *project, cbm_go_modules_t *mods, boo
         while (ok && sqlite3_step(s) == SQLITE_ROW) {
             const char *rel = (const char *)sqlite3_column_text(s, 0);
             const char *json = (const char *)sqlite3_column_text(s, SKIP_ONE);
-            char *scope = NULL;
             char module[CBM_SZ_1K];
             if (rel && cbm_go_path_is_built(rel) &&
-                cbm_doclinks_scope_from_surface_json(json, &scope) == 0 && scope &&
-                cr_go_next(&(cr_go_records_t){scope}, 'G', module, sizeof(module))) {
+                cr_go_module_path(json, module, sizeof(module))) {
                 ok = cbm_go_modules_add_declared(mods, module, project, info.root_path, rel);
             }
-            cbm_free(CBM_MEM_CLASS_OTHER, scope);
         }
     }
     sqlite3_finalize(s);
@@ -2348,16 +2347,13 @@ static bool cr_go_load_required(cbm_store_t *store, const char *project, cbm_go_
     return sqlite3_finalize(s) == SQLITE_OK && ok && step_rc == SQLITE_DONE;
 }
 
-/* The node standing for module `path` in `project`'s graph. An imported module
- * (`importer` NULL) is the Package its go.mod requires (pass_k8s.c
- * emit_dep_edge), else a Package made here: a go.work module needs no
- * requirement. A module of the project `importer` has a Package of its own, so
- * two importing copies of one module stay apart. */
-static int64_t cr_go_module_node(cbm_store_t *store, const char *project, const char *importer,
-                                 const char *path, cr_run_context_t *ctx) {
+/* The node standing for module `path` in `project`'s graph, one for the module
+ * it imports and the module that imports it: the Package its go.mod requires
+ * (pass_k8s.c emit_dep_edge), else a Package made here. */
+static int64_t cr_go_module_node(cbm_store_t *store, const char *project, const char *path,
+                                 cr_run_context_t *ctx) {
     char qn[CR_PATH_BUF];
-    int n = importer ? snprintf(qn, sizeof(qn), "%s.__go_importer__.%s.%s", project, importer, path)
-                     : snprintf(qn, sizeof(qn), "%s.__gomod_dep__.%s", project, path);
+    int n = snprintf(qn, sizeof(qn), "%s.__gomod_dep__.%s", project, path);
     if (n <= 0 || n >= (int)sizeof(qn) || cr_cancel_requested(ctx)) {
         return 0;
     }
@@ -2468,8 +2464,9 @@ static bool cr_go_file_node(const cr_go_side_t *side, const char *rel_path, int6
 
 /* Link the file `rel_path` of module `from` to the module it imports: file ->
  * module in the importing project, importing module -> go.mod in the exporting
- * one. Returns 1, 0 when a graph lacks one of the two files (the surface rows
- * and the nodes are stored apart), CBM_STORE_ERR on failure or cancellation. */
+ * one, with every project that holds the importing module in its `targets`.
+ * Returns 1, 0 when a graph lacks one of the two files (the surface rows and
+ * the nodes are stored apart), CBM_STORE_ERR on failure or cancellation. */
 static int cr_go_link(const cr_go_pair_t *pair, const cbm_go_module_t *from, const char *rel_path,
                       cr_go_export_t *to, yyjson_mut_doc *doc) {
     const cr_go_side_t *src = pair->src;
@@ -2491,15 +2488,14 @@ static int cr_go_link(const cr_go_pair_t *pair, const cbm_go_module_t *from, con
     const bool by_workspace =
         cbm_go_workspace_has(cbm_go_workspace_of(&src->importer, from), module);
     char *props = cr_go_props(tgt->project, gomod, module->path, by_workspace, doc, to->imports);
-    int64_t node =
-        props ? cr_go_module_node(src->store, src->project, NULL, module->path, pair->run) : 0;
+    int64_t node = props ? cr_go_module_node(src->store, src->project, module->path, pair->run) : 0;
     bool ok = node > 0 && cr_pending_add(src->store, src->project, file_id, node, "CROSS_IMPORTS",
                                          props, pair->run);
     cbm_free(CBM_MEM_CLASS_OTHER, props);
     if (!ok) {
         return CBM_STORE_ERR;
     }
-    node = cr_go_module_node(tgt->store, tgt->project, src->project, from->path, pair->run);
+    node = cr_go_module_node(tgt->store, tgt->project, from->path, pair->run);
     if (node > 0 && cr_pending_has(&pair->run->pending, tgt->store, node, gomod_id)) {
         return 1; /* another file of the module: its edge names one of them */
     }
