@@ -2787,6 +2787,41 @@ TEST(lrp_cpp_class_explicit_instantiation_one_class_node_issue3233) {
     PASS();
 }
 
+/* #2482: an empty braced default argument in a header's declaration, where
+ * C++ code usually puts it. No definition covers that line, so the header
+ * was parse_partial; the function and its two callers stay linked. */
+TEST(lrp_cpp_empty_brace_default_keeps_calls_issue2482) {
+    const LRP_File f[] = {
+        {"src/options.h", "struct Options {\n"
+                          "  int level;\n"
+                          "};\n"
+                          "void configure(Options options = {});\n"},
+        {"src/options.cpp", "#include \"options.h\"\n"
+                            "void configure(Options options) {\n"
+                            "  (void)options;\n"
+                            "}\n"
+                            "void run() {\n"
+                            "  configure();\n"
+                            "}\n"
+                            "void later() {\n"
+                            "  configure(Options{2});\n"
+                            "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    int from_run = lrp_calls_named(store, lp.project, "run", "configure");
+    int from_later = lrp_calls_named(store, lp.project, "later", "configure");
+    printf("  [cpp/2482] parse_partial=%d run->configure=%d later->configure=%d\n", partial,
+           from_run, from_later);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    ASSERT_EQ(from_run, 1);
+    ASSERT_EQ(from_later, 1);
+    PASS();
+}
+
 /* ── CSS and PowerShell grammar fixes: the graph side ── */
 
 /* #3234: a stylesheet with a named container query is no longer parse_partial. */
@@ -3174,6 +3209,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_json_plus_signed_exponent_not_partial_issue3235);
     RUN_TEST(lrp_rust_tuple_element_attribute_keeps_references_issue3237);
     RUN_TEST(lrp_cpp_class_explicit_instantiation_one_class_node_issue3233);
+    RUN_TEST(lrp_cpp_empty_brace_default_keeps_calls_issue2482);
     RUN_TEST(lrp_css_named_container_not_partial_issue3234);
     RUN_TEST(lrp_css_custom_variant_not_partial_issue3234);
     RUN_TEST(lrp_powershell_native_arguments_keep_calls_issue3236);

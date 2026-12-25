@@ -1382,6 +1382,58 @@ TEST(ei_py_external_import_never_binds_project_symbol) {
     PASS();
 }
 
+/* #3549: under a src/ layout, `from pkg import add_resource` (pkg/__init__.py
+ * re-exports it from pkg/_context.py) misses the module resolver, which has no
+ * src/ root, and Strategy 3's symbol-name fallback picked the lexicographically
+ * smallest same-named hit: ComponentContext.add_resource, a method of a class
+ * in pkg/_component.py. A class-body member is no module attribute, so no
+ * import can name it; the call must reach the re-exported function. `pad` >
+ * MIN_FILES_FOR_PARALLEL(50) covers the parallel pipeline too. */
+static int ei_py_src_layout_reexport_case(int pad) {
+    enum { EI_3549_BASE = 4, EI_3549_MAX = EI_3549_BASE + 64 };
+    static char names[EI_3549_MAX][32];
+    EILangFile f[EI_3549_MAX];
+    int n = 0;
+    f[n++] = (EILangFile){"src/pkg/__init__.py", "from ._context import add_resource\n"};
+    f[n++] = (EILangFile){"src/pkg/_context.py", "def add_resource(value):\n    return value\n"};
+    f[n++] = (EILangFile){"src/pkg/_component.py", "class ComponentContext:\n"
+                                                   "    def add_resource(self, value):\n"
+                                                   "        return value\n"};
+    f[n++] = (EILangFile){"app.py", "from pkg import add_resource\n\n\n"
+                                    "def main():\n"
+                                    "    add_resource(\"hello\")\n"};
+    for (int i = 0; i < pad && n < EI_3549_MAX; i++) {
+        snprintf(names[n], sizeof(names[n]), "pad/mod_%02d.py", i);
+        f[n] = (EILangFile){names[n], "def filler():\n    return 0\n"};
+        n++;
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int bad_imports =
+        store ? ei_inbound_edges_on(store, lp.project, "add_resource", "Method", "IMPORTS") : -1;
+    int bad_calls =
+        store ? ei_inbound_edges_on(store, lp.project, "add_resource", "Method", "CALLS") : -1;
+    int good_calls =
+        store ? ei_inbound_edges_on(store, lp.project, "add_resource", "Function", "CALLS") : -1;
+    int ok = bad_imports == 0 && bad_calls == 0 && good_calls >= 1;
+    if (!ok) {
+        fprintf(stderr,
+                "  [#3549 pad=%d] ComponentContext.add_resource IMPORTS=%d CALLS=%d (want 0/0); "
+                "_context.add_resource CALLS=%d (want >=1)\n",
+                pad, bad_imports, bad_calls, good_calls);
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(ei_py_src_layout_reexport_never_binds_method_issue3549) {
+    int sequential_ok = ei_py_src_layout_reexport_case(0);
+    int parallel_ok = ei_py_src_layout_reexport_case(60);
+    ASSERT_TRUE(sequential_ok);
+    ASSERT_TRUE(parallel_ok);
+    PASS();
+}
+
 /* Base-class helper: INHERITS edges out of the (single) Class named `src`
  * (return value), and how many land on a node whose QN ends with
  * `want_qn_suffix` (*to_want); -1 when the class is missing. */
@@ -4047,6 +4099,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_go_two_consumers_same_package);
     RUN_TEST(ei_go_import_never_binds_symbol);
     RUN_TEST(ei_py_external_import_never_binds_project_symbol);
+    RUN_TEST(ei_py_src_layout_reexport_never_binds_method_issue3549);
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 

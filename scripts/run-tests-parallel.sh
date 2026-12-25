@@ -288,6 +288,7 @@ shard_filter() {
             w["artifact"] = 48
             w["stack_overflow_a"] = 42
             w["conditional_variants"] = 42
+            w["update_repair"] = 30
             w["site_bind"] = 42
             w["watcher"] = 40
             w["grammar_probe_g"] = 38

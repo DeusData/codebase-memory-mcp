@@ -1489,6 +1489,27 @@ static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     }
 }
 
+/* The staging store a repair reads stand-in edges from (ctx.load_standin_edges). */
+typedef struct {
+    cbm_store_t *store;
+    const char *project;
+    const cbm_delta_saved_edge_t *snapshot; /* edges the purge took into the closure */
+    int snapshot_count;
+} incr_standin_src_t;
+
+static int incr_load_standin_edges(const void *ud, cbm_gbuf_t *gb, const int64_t *node_ids,
+                                   int count) {
+    const incr_standin_src_t *src = (const incr_standin_src_t *)ud;
+    if (!src) {
+        return -1;
+    }
+    int stored = cbm_delta_load_standin_edges(src->store, src->project, gb, node_ids, count);
+    int inbound = stored < 0 ? -1
+                             : cbm_delta_load_standin_snapshot_edges(
+                                   src->snapshot, src->snapshot_count, gb, node_ids, count);
+    return inbound < 0 ? -1 : stored + inbound;
+}
+
 /* Seed the registry from every registry symbol in the graph buffer, with
  * languages taken from the discovered files (see registry_visitor). */
 static void registry_seed_from_gbuf(cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
@@ -1978,6 +1999,23 @@ static void legacy_doc_free(legacy_doc_t *d) {
     memset(d, 0, sizeof(*d));
 }
 
+/* The shared cross-LSP registries of the engines whose languages the closure
+ * re-resolves, built over every definition (the kept files' surfaces and the
+ * closure's fresh ones), as the full pipeline builds them. */
+static void closure_build_registries(CBMArena *arena, const cbm_file_info_t *files, int count,
+                                     CBMLSPDef *defs, int def_count, CBMCrossLspRegistries *out) {
+    int engines = cbm_pxc_engine_count();
+    for (int engine = 0; engine < engines; engine++) {
+        bool wanted = false;
+        for (int i = 0; i < count && !wanted; i++) {
+            wanted = cbm_pxc_engine_of_lang(files[i].language) == engine;
+        }
+        if (wanted) {
+            (void)cbm_pxc_build_engine_registry(engine, arena, defs, def_count, out);
+        }
+    }
+}
+
 /* Run parallel or sequential extract+resolve for changed files. Any failure
  * aborts before persistence: the caller discards this in-memory graph and
  * preserves the old on-disk database and its retryable hashes. */
@@ -2141,32 +2179,14 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                            (size_t)fresh_count * sizeof(CBMLSPDef));
                 }
                 cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, all_def_count);
-                /* Tier-2 shared registries are an amortization: the full
-                 * pipeline pays one build over all defs to make 85k per-file
-                 * resolves O(1). A floor-sized closure resolves a handful of
-                 * files, so the build (minutes-scale over multi-million-def
-                 * corpora) can never pay for itself — the per-file fallback
-                 * path, filtered through module_def_index, is the SAME
-                 * pre-Tier-2 resolution code the full pipeline still uses
-                 * for languages without a shared registry, so convergence
-                 * is unaffected; only the amortization strategy changes.
-                 * Ruby's fallback (cbm_run_ruby_lsp_cross) is exempt from the
-                 * def filter and so rebuilds the whole project table for each
-                 * changed Ruby file: at most CLOSURE_BUDGET_FLOOR_FILES
-                 * builds here, which is bounded and left as is. */
-                if (ci > CLOSURE_BUDGET_FLOOR_FILES) {
-                    cbm_pxc_build_cross_registries(&closure->arena, all_defs, all_def_count,
-                                                   &cross_registries);
-                } else {
-                    /* A per-file registry sees one file's view; what the
-                     * shared registry decides from every def (a C++ base's
-                     * one type in the project, and out-of-line method owners)
-                     * is decided here, once, over all of them BEFORE the
-                     * module index is built, so the filter pulls in exactly
-                     * the resolved out-of-line methods and the update names
-                     * what a full build names. */
-                    cbm_pxc_prepare_subset_defs(&closure->arena, all_defs, all_def_count);
-                }
+                /* Every closure resolves against the shared registries a full
+                 * build uses: a per-file view holds only the file's own
+                 * module and imports, so a member typed through a sibling
+                 * file's import (etcd: s.read.X in v3_server.go, the field
+                 * and its import in server.go) found no type. Only the
+                 * engines of the closure's languages are built. */
+                closure_build_registries(&closure->arena, changed_files, ci, all_defs,
+                                         all_def_count, &cross_registries);
                 module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
             } else {
                 all_def_count = 0;
@@ -2680,7 +2700,11 @@ static bool closure_path_listed(char **paths, int count, const char *path) {
  * them, with a DEFINES edge from every file that writes a variant.
  * Re-parsing one of those files alone rebuilds the node without the others'
  * spans and outbound edges, or leaves a changed partner's stale span behind;
- * so every file of such a node joins the closure, to a fixpoint. `paths` is
+ * so every file of such a node joins the closure, to a fixpoint. So do the
+ * other files that write edges onto a node this repair re-creates: the
+ * header of a source sharing its Module node (its file-scope references hang
+ * on it), and the files holding methods of a re-created type (the method's
+ * file makes the DEFINES_METHOD edge). `paths` is
  * the delta (changed, then deleted from index n_changed on); `dependents`
  * already joined. A deleted partner is in the delta already; any other
  * partner outside the discovery declines, as a dependent would. Returns the
@@ -4707,6 +4731,10 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     if (!barrel_store) {
         goto out;
     }
+    incr_standin_src_t standin_src = {.store = staging,
+                                      .project = project,
+                                      .snapshot = snapshot,
+                                      .snapshot_count = snapshot_count};
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
         .project_name = project,
@@ -4737,6 +4765,9 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .stem_marks = &stem_marks,
         .envjoin_base = &envjoin_base,
         .ts_barrel_store = barrel_store,
+        .load_standin_edges = incr_load_standin_edges,
+        .standin_ud = &standin_src,
+        .standin_max_id = max_db_id,
     };
     for (int i = 0; i < ci; i++) {
         char *file_qn = cbm_pipeline_fqn_compute(project, changed_files[i].rel_path, "__file__");
@@ -4792,6 +4823,12 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     /* A repository split differently (pass_docker.c P4.2b) leaves the
      * references of files not repaired here on the old component Images:
      * only a full rebuild re-points them. */
+    /* A pass that could not read its stand-in edges made fewer edges than a
+     * full build: rebuild instead. */
+    if (ctx.standin_failed) {
+        cbm_log_info("delta.fallback", "reason", "standin_edges_failed");
+        goto out;
+    }
     if (!incr_image_components_equal(gbuf, hub_images, hub_count, &decl_arena)) {
         cbm_log_info("delta.fallback", "reason", "image_components_changed");
         goto out;
