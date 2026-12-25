@@ -1691,7 +1691,7 @@ enum { EI_SETTLED_WANTS = sizeof(EI_SETTLED_WANT) / sizeof(EI_SETTLED_WANT[0]) }
 static bool ei_settled_typed(cbm_store_t *store, const char *project, const char *caller,
                              const char *method) {
     int hits = 0;
-    (void)ei_pkgcall_edges(store, project, caller, method, &hits);
+    (void)ei_pkgcall_edges(store, project, "CALLS", caller, method, &hits);
     return hits == 1;
 }
 
