@@ -4195,7 +4195,10 @@ static bool go_name_of(CBMExtractCtx *ctx, TSNode use, const char *name, go_name
 typedef struct {
     const char *name;
     TSNode use;
-    TSNode step; /* the call, null for a return */
+    TSNode step;  /* the call, null for a return */
+    TSNode bound; /* what the name stands for here, once `asked` */
+    bool asked;
+    bool known;
 } go_router_use_t;
 
 typedef struct {
@@ -4237,11 +4240,11 @@ static void go_router_use_add(CBMExtractCtx *ctx, go_router_uses_t *uses, TSNode
         uses->cap = cap;
     }
     uses->failed = uses->failed || !name;
-    uses->rows[uses->count++] = (go_router_use_t){name, use, step};
+    uses->rows[uses->count++] = (go_router_use_t){.name = name, .use = use, .step = step};
 }
 
-static const go_router_uses_t *go_router_uses_of(CBMExtractCtx *ctx, const go_router_lib_t *lib,
-                                                 TSNode fn) {
+static go_router_uses_t *go_router_uses_of(CBMExtractCtx *ctx, const go_router_lib_t *lib,
+                                           TSNode fn) {
     go_router_uses_t *uses = ctx->go_router_uses;
     if (uses && uses->fn == fn.id) {
         return uses->failed ? NULL : uses;
@@ -4410,7 +4413,7 @@ static bool go_router_follow(go_router_walk_t *w, TSNode value, TSNode *next) {
         while (name && !ts_node_is_null(top) && strcmp(ts_node_type(top), "func_literal") == 0) {
             top = go_enclosing_function(top);
         }
-        const go_router_uses_t *uses =
+        go_router_uses_t *uses =
             name && !ts_node_is_null(top) && strcmp(ts_node_type(top), "source_file") != 0
                 ? go_router_uses_of(ctx, w->lib, top)
                 : NULL;
@@ -4419,16 +4422,22 @@ static bool go_router_follow(go_router_walk_t *w, TSNode value, TSNode *next) {
             return false;
         }
         for (int i = 0; uses && i < uses->count; i++) {
-            const go_router_use_t *use = &uses->rows[i];
-            go_name_t bound;
+            go_router_use_t *use = &uses->rows[i];
             if (strcmp(use->name, name) != 0) {
                 continue;
             }
-            if (!go_name_of(ctx, use->use, name, &bound)) {
+            if (!use->asked) {
+                /* once: every call bound to `err` meets every `return err` */
+                go_name_t bound = {0};
+                use->asked = true;
+                use->known = go_name_of(ctx, use->use, name, &bound);
+                use->bound = bound.value;
+            }
+            if (!use->known) {
                 w->scope.unknown = true;
                 return false;
             }
-            if (ts_node_is_null(bound.value) || !ts_node_eq(bound.value, value)) {
+            if (ts_node_is_null(use->bound) || !ts_node_eq(use->bound, value)) {
                 continue;
             }
             bool again = !ts_node_is_null(returned) && ts_node_is_null(use->step);

@@ -2514,7 +2514,7 @@ static void predump_deco(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_pass_decorator_tags(ctx->gbuf, ctx->project_name);
 }
 static void predump_route(cbm_pipeline_ctx_t *ctx) {
-    cbm_pipeline_create_route_nodes(ctx->gbuf);
+    ctx->routes_failed = cbm_pipeline_create_route_nodes(ctx->gbuf) != 0;
 }
 static void predump_sim(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_pass_similarity(ctx);
@@ -2834,7 +2834,7 @@ static void run_predump_passes(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx) {
      * impossible. */
     enum { PREDUMP_PASS_COUNT = (int)(sizeof(passes) / sizeof(passes[0])) };
     struct timespec t;
-    for (int i = 0; i < PREDUMP_PASS_COUNT && !check_cancel(p); i++) {
+    for (int i = 0; i < PREDUMP_PASS_COUNT && !check_cancel(p) && !ctx->routes_failed; i++) {
         if (!predump_pass_runs(p, passes[i].gate)) {
             continue;
         }
@@ -4416,7 +4416,7 @@ static int run_post_extraction(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     }
 #endif
 
-    if (check_cancel(p)) {
+    if (check_cancel(p) || ctx->routes_failed) {
         return CBM_PIPELINE_ABORT_PRESERVE_DB;
     }
 

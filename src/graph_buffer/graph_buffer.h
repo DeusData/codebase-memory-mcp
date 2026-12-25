@@ -186,12 +186,16 @@ void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, vo
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json);
 
-/* Insert an edge whose properties end in a list, `<head><item>]}`, or add the
- * item to the list of the edge that is there: several facts of one pair of
- * nodes stay together, in the order they come. `head` is the JSON text up to
- * and with the list's '['. Returns the edge's ID, 0 on error. */
-int64_t cbm_gbuf_insert_edge_item(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
-                                  const char *type, const char *head, const char *item);
+/* Note an item, JSON text, of the list property `list` of the edge source_id ->
+ * target_id of `type`; with `type` NULL, of the node source_id. The items are
+ * gathered, also over a merge, and written once, on export: sorted, each once,
+ * in the place of the list that is there. A NULL item only says that this list
+ * is made anew: with no other item it goes. */
+void cbm_gbuf_note_item(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
+                        const char *list, const char *item);
+
+/* Write the lists of the items noted so far now, for a pass that reads them. */
+void cbm_gbuf_settle_items(cbm_gbuf_t *gb);
 
 /* Note that `source_id`, a function, registers the function `handler` (a QN)
  * for the Route `route_id`. The names are gathered, also over a merge, and
@@ -294,8 +298,8 @@ int cbm_gbuf_node_set_properties_json(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, con
 int cbm_gbuf_node_set_properties_json_mark_unchanged(cbm_gbuf_node_t *node, const char *json);
 
 /* Write the definition spans gathered from same-QN collisions into each
- * surviving node's `variants` property, and the names of cbm_gbuf_note_handler
- * into the `handlers` of their edges. The dump, flush and merge entry
+ * surviving node's `variants` property, and the items of cbm_gbuf_note_item
+ * into their lists. The dump, flush and merge entry
  * points do it themselves; call it directly only to read a node's
  * properties_json from the buffer after collisions. */
 void cbm_gbuf_settle_variants(cbm_gbuf_t *gb);

@@ -50485,7 +50485,8 @@ TEST(incremental_routes_keep_the_links_of_other_projects) {
     "package app\n\nimport (\n" imports "\t\"example.com/m/orders\"\n" \
     "\t\"github.com/go-chi/chi/v5\"\n)\n\n"                            \
     "func Server(api *orders.API) chi.Router {\n\tr := chi.NewRouter()\n" body "\treturn r\n}\n"
-#define RTI_CHI_MOUNT(prefix) "\tr.Route(" prefix ", func(r chi.Router) { api.Register(r) })\n"
+#define RTI_CHI_MOUNT(prefix) \
+    "\tr.Route(" prefix ", func(r chi.Router) { api.Register(r); orders.Platform(r) })\n"
 #define RTI_CHI_ORDERS(path)                                                                   \
     "package orders\n\nimport (\n\t\"net/http\"\n\n\t\"github.com/go-chi/chi/v5\"\n)\n\n"      \
     "type API struct{ set *Set }\n\nfunc Up(w http.ResponseWriter, r *http.Request) {}\n\n"    \
@@ -50493,6 +50494,11 @@ TEST(incremental_routes_keep_the_links_of_other_projects) {
     "func (a *API) Register(r chi.Router) {\n\tr.Get(\"/fixed\", a.list)\n\tr.Get(\"/held\", " \
     "a.set.Held)\n"                                                                            \
     "\tr.Get(\"" path "\", a.list)\n}\n"
+/* One function for two systems: a function name in two files. */
+#define RTI_CHI_OS(handler, path)                                                         \
+    "package orders\n\nimport (\n\t\"net/http\"\n\n\t\"github.com/go-chi/chi/v5\"\n)\n\n" \
+    "func " handler "(w http.ResponseWriter, r *http.Request) {}\n\n"                     \
+    "func Platform(r chi.Router) { r.Get(\"" path "\", " handler ") }\n"
 #define RTI_CHI_SET(held)                                                      \
     "package orders\n\nimport \"net/http\"\n\ntype Set struct {\n\tHeld " held \
     "\n}\n\nvar _ http.Handler\n"
@@ -50552,6 +50558,20 @@ TEST(incremental_routes_go_chi_prefix) {
          "__route__GET__/v1/fixed",
          true,
          RTI_CHI_LIST "__route__GET__/v1/list "},
+        {"one of two files",
+         known,
+         {"orders/os_linux.go", RTI_CHI_OS("Linux", "/volume")},
+         "__route__GET__/v1/disk",
+         "__route__GET__/v1/volume",
+         true,
+         "HANDLES fdinc.orders.Windows -> __route__GET__/v1/disk "},
+        {"one of two files, no prefix",
+         unread,
+         {"orders/os_linux.go", RTI_CHI_OS("Linux", "/volume")},
+         "__route__GET__/up",
+         "__route__GET__/v1/volume",
+         false,
+         NULL},
         {"field handler",
          known,
          {"orders/set.go", RTI_CHI_SET("http.HandlerFunc")},
@@ -50573,6 +50593,10 @@ TEST(incremental_routes_go_chi_prefix) {
              "module example.com/m\n\ngo 1.22\n\nrequire github.com/go-chi/chi/v5 v5.1.0\n"},
             {"orders/orders.go", RTI_CHI_ORDERS("/list")},
             {"orders/set.go", RTI_CHI_SET("chan int")},
+            {"orders/os_linux.go", RTI_CHI_OS("Linux", "/disk")},
+            {"orders/os_windows.go", RTI_CHI_OS("Windows", "/disk")},
+            {"openapi.yaml", "openapi: 3.0.0\nservers:\n  - url: /v1\npaths:\n  /list:\n"
+                             "    get:\n      responses: {}\n"},
             {"web/load.ts", "export async function load() {\n  return axios.get('/v3/list');\n}\n"},
             {"app/main.go", cases[i].main}};
         const rti_case_t c = {.name = cases[i].name,
@@ -50582,7 +50606,7 @@ TEST(incremental_routes_go_chi_prefix) {
                               .edits = &cases[i].edit,
                               .n_edits = 1,
                               .want_route =
-                                  i < 6 ? CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR : RTI_ANY_ROUTE,
+                                  i < 8 ? CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR : RTI_ANY_ROUTE,
                               .base_qn = cases[i].base,
                               .after_qn = cases[i].after,
                               .after_present = cases[i].present,
@@ -50593,7 +50617,44 @@ TEST(incremental_routes_go_chi_prefix) {
     PASS();
 #undef RTI_CHI_LIST
 }
+
+/* A route moves to another prefix while a cross-repo run has linked its handler to
+ * the Route: the Route under the old prefix goes, with the link to it. */
+TEST(incremental_routes_go_chi_prefix_with_a_link_of_another_project) {
+    static const char LIST[] = "fdinc.orders.API.list";
+    static const char OLD[] = "__route__GET__/v1/list";
+    const rti_edit_t files[] = {
+        {"go.mod", "module example.com/m\n\ngo 1.22\n\nrequire github.com/go-chi/chi/v5 v5.1.0\n"},
+        {"orders/orders.go", RTI_CHI_ORDERS("/list")},
+        {"orders/set.go", RTI_CHI_SET("chan int")},
+        {"orders/os_linux.go", RTI_CHI_OS("Linux", "/disk")},
+        {"app/main.go", RTI_CHI_MAIN("", RTI_CHI_MOUNT("\"/v1\""))}};
+    const rti_edit_t edit = {"app/main.go", RTI_CHI_MAIN("", RTI_CHI_MOUNT("\"/v2\""))};
+    char tmp[256];
+    char repo[512];
+    char db[512];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rtinc_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    snprintf(db, sizeof(db), "%s/inc.db", tmp);
+    rti_write_project(repo, 0);
+    rti_apply(repo, files, sizeof(files) / sizeof(files[0]));
+    ASSERT_EQ(fdi_index(repo, db), 0);
+    ASSERT_TRUE(rti_cross_edge(db, LIST, OLD, true));
+    rti_apply(repo, &edit, 1);
+    cbm_pipeline_incremental_test_reset_faults();
+    ASSERT_EQ(fdi_index(repo, db), 0);
+    ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    char *sig = rti_signature(db, "fdinc");
+    ASSERT_NOT_NULL(sig);
+    ASSERT_FALSE(rti_has_route(sig, OLD));
+    ASSERT_TRUE(rti_has_route(sig, "__route__GET__/v2/list"));
+    free(sig);
+    th_rmtree(tmp);
+    PASS();
+}
 #undef RTI_CHI_SET
+#undef RTI_CHI_OS
 #undef RTI_CHI_ORDERS
 #undef RTI_CHI_MOUNT
 #undef RTI_CHI_MAIN
@@ -59161,7 +59222,10 @@ static int go_mux_chain_case(bool parallel) {
  * with either handler. A function mounted twice serves two paths, one that nobody
  * mounts the path it writes; a test mounts nothing. What is only served under a
  * prefix the source does not say, or a path too long to keep, has no Route. `Route`
- * and `Mount` are neither a Route nor a request. */
+ * and `Mount` are neither a Route nor a request. Two files that define one function,
+ * for two systems, both count; so does each way to functions that mount each other,
+ * once. A Route an API description wrote stays when the function with the same path
+ * is mounted elsewhere. */
 static int go_chi_scopes_case(bool parallel) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_chi_XXXXXX");
@@ -59226,6 +59290,8 @@ static int go_chi_scopes_case(bool parallel) {
                     "\tr.Handle(\"GET /split\", http.HandlerFunc(put))\n"
                     "\tr.Route(\"/dropped/" GO_CHI_LONG "\", shared)\n"
                     "\tr.Route(\"/dropped/" GO_CHI_HALF "\", half)\n"
+                    "\tr.Route(\"/game\", func(r chi.Router) { ping(r, 3) })\n"
+                    "\tr.Route(\"/os\", func(r chi.Router) { platform(r) })\n"
                     "\treturn r\n"
                     "}\n"
                     "\n"
@@ -59244,6 +59310,21 @@ static int go_chi_scopes_case(bool parallel) {
                     "\n"
                     "func NotMounted(r chi.Router) { r.Get(\"/alone\", alone) }\n"
                     "\n"
+                    "func play(w http.ResponseWriter, r *http.Request) {}\n"
+                    "\n"
+                    "func ping(r chi.Router, n int) {\n"
+                    "\tr.Get(\"/ping\", play)\n"
+                    "\tif n > 0 {\n"
+                    "\t\tr.Route(\"/a\", func(r chi.Router) { pong(r, n-1) })\n"
+                    "\t}\n"
+                    "}\n"
+                    "\n"
+                    "func pong(r chi.Router, n int) {\n"
+                    "\tr.Get(\"/pong\", play)\n"
+                    "\tr.Route(\"/b\", func(r chi.Router) { ping(r, n) })\n"
+                    "\tr.Route(\"/c\", func(r chi.Router) { pong(r, n) })\n"
+                    "}\n"
+                    "\n"
                     "func Serve() {\n"
                     "\tr := chi.NewRouter()\n"
                     "\tr.Route(\"/run\", func(r chi.Router) { r.Route(\"/late\", late(1)) })\n"
@@ -59253,6 +59334,30 @@ static int go_chi_scopes_case(bool parallel) {
                     "func late(n int) func(r chi.Router) {\n"
                     "\treturn func(r chi.Router) { r.Get(\"/{id}\", item) }\n"
                     "}\n");
+    static const char *const systems[] = {"linux", "windows"};
+    for (int i = 0; i < 2; i++) {
+        char rel[64];
+        char body[512];
+        snprintf(rel, sizeof(rel), "os_%s.go", systems[i]);
+        snprintf(body, sizeof(body),
+                 "package app\n\nimport (\n\t\"net/http\"\n\n"
+                 "\t\"github.com/go-chi/chi/v5\"\n)\n\n"
+                 "func %s(w http.ResponseWriter, r *http.Request) {}\n\n"
+                 "func platform(r chi.Router) { r.Get(\"/disk\", %s) }\n",
+                 systems[i], systems[i]);
+        write_temp_file(tmp, rel, body);
+    }
+    write_temp_file(tmp, "openapi.yaml",
+                    "openapi: 3.0.0\n"
+                    "servers:\n"
+                    "  - url: /left\n"
+                    "paths:\n"
+                    "  /share:\n"
+                    "    get:\n"
+                    "      responses: {}\n"
+                    "  /alone:\n"
+                    "    get:\n"
+                    "      responses: {}\n");
     write_temp_file(tmp, "main_test.go",
                     "package app\n"
                     "\n"
@@ -59332,7 +59437,9 @@ static int go_chi_scopes_case(bool parallel) {
         {"put", "__route__PUT__/sub/one"},           {"put", "__route__GET__/split"},
         {"item", "__route__GET__/by/{}/item"},       {"share", "__route__GET__/left/share"},
         {"share", "__route__GET__/right/share"},     {"alone", "__route__GET__/alone"},
-        {"item", "__route__GET__/run/late/{}"},
+        {"item", "__route__GET__/run/late/{}"},      {"play", "__route__GET__/game/ping"},
+        {"play", "__route__GET__/game/a/pong"},      {"linux", "__route__GET__/os/disk"},
+        {"windows", "__route__GET__/os/disk"},
     };
     int wanted = (int)(sizeof(want) / sizeof(want[0]));
     int wrong = 0;
@@ -59352,7 +59459,16 @@ static int go_chi_scopes_case(bool parallel) {
     }
     cbm_store_free_nodes(routes, route_count);
     ASSERT_EQ(wrong, 0);
+    /* one Route has two handlers; the description's own Route has none */
     ASSERT_EQ(route_count, wanted);
+    static const char *const described[] = {"__route__GET__/share", "__route__GET__/alone"};
+    for (int i = 0; i < 2; i++) {
+        cbm_node_t route = {0};
+        ASSERT_EQ(cbm_store_find_node_by_qn(s, project, described[i], &route), CBM_STORE_OK);
+        ASSERT_STR_EQ(route.label, "Route");
+        ASSERT_STR_EQ(route.file_path, "openapi.yaml");
+        cbm_node_free_fields(&route);
+    }
     ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HANDLES"), wanted);
     ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HTTP_CALLS"), 0);
 
@@ -59368,6 +59484,139 @@ TEST(pipeline_go_chi_router_scopes) {
 
 TEST(pipeline_go_chi_router_scopes_parallel) {
     return go_chi_scopes_case(true);
+}
+
+/* What two workers note on one function comes together in the merge, and a
+ * handler's name is kept whole. */
+TEST(router_routes_join_after_a_merge) {
+    enum { LONG = 600 };
+    char qn[LONG + 1];
+    memset(qn, 'n', LONG);
+    qn[LONG] = '\0';
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    int64_t fn = cbm_gbuf_upsert_node(gb, "Function", "Reg", "p.Reg", "a.go", 1, 2, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "n", qn, "a.go", 3, 4, "{}");
+    cbm_gbuf_upsert_node(gb, "Function", "b", "p.b", "b.go", 3, 4, "{}");
+    const char *const handlers[] = {qn, "p.b"};
+    CBMCall call = {.callee_name = "r.Get"};
+    for (int i = 0; i < 2; i++) {
+        cbm_gbuf_t *worker = cbm_gbuf_new("test", "/tmp");
+        ASSERT_TRUE(cbm_pipeline_emit_router_route(worker, fn, &call, "GET", "/x", 0,
+                                                   cbm_gbuf_find_by_qn(gb, handlers[i])));
+        ASSERT_EQ(cbm_gbuf_merge(gb, worker), 0);
+        cbm_gbuf_free(worker);
+    }
+    ASSERT_EQ(cbm_pipeline_join_router_routes(gb), 1);
+    ASSERT_EQ(cbm_pipeline_join_router_routes(gb), 1); /* again, on its own output */
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_gbuf_find_edges_by_type(gb, "HANDLES", &edges, &count), 0);
+    ASSERT_EQ(count, 2);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_type(gb, "CALLS", &edges, &count), 0);
+    ASSERT_EQ(count, 1);
+    ASSERT_NOT_NULL(strstr(edges[0]->properties_json, qn));
+    ASSERT_NOT_NULL(strstr(edges[0]->properties_json, "\"p.b\""));
+    ASSERT_STR_EQ(cbm_gbuf_find_by_id(gb, fn)->properties_json, "{}");
+
+    /* A mount that comes later moves the route; the Route itself stays a Route
+     * as long as an API description defines it. */
+    const cbm_gbuf_node_t *route = cbm_gbuf_find_by_qn(gb, "__route__GET__/x");
+    ASSERT_NOT_NULL(route);
+    int64_t described = route->id;
+    int64_t file = cbm_gbuf_upsert_node(gb, "File", "api.yaml", "p.api", "api.yaml", 0, 0, "{}");
+    int64_t outer = cbm_gbuf_upsert_node(gb, "Function", "Main", "p.Main", "m.go", 1, 2, "{}");
+    ASSERT_GT(cbm_gbuf_insert_edge(gb, file, described, "DEFINES", "{}"), 0);
+    ASSERT_GT(cbm_gbuf_insert_edge(gb, outer, fn, "CALLS",
+                                   "{\"mounts\":[{\"of\":0,\"on\":-2,\"at\":\"/v1\"}]}"),
+              0);
+    ASSERT_EQ(cbm_pipeline_join_router_routes(gb), 1);
+    ASSERT_STR_EQ(cbm_gbuf_find_by_id(gb, described)->label, "Route");
+    ASSERT_EQ(cbm_gbuf_find_edges_by_target_type(gb, described, "HANDLES", &edges, &count), 0);
+    ASSERT_EQ(count, 0);
+    route = cbm_gbuf_find_by_qn(gb, "__route__GET__/v1/x");
+    ASSERT_NOT_NULL(route);
+    ASSERT_EQ(cbm_gbuf_find_edges_by_target_type(gb, route->id, "HANDLES", &edges, &count), 0);
+    ASSERT_EQ(count, 2);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+/* Sizes: a function that returns `err` 1000 times, 1000 registrations that wait for
+ * a prefix on one function, and a router handed on 40 times. Behind the 32nd function
+ * the prefix is not told, whichever function is asked for first. */
+TEST(pipeline_go_chi_large) {
+    enum { MANY = 1000, CHAIN = 40, KNOWN = 32 };
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_chi_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    size_t cap = (size_t)MANY * 128;
+    char *src = malloc(cap);
+    ASSERT_NOT_NULL(src);
+    int n = snprintf(src, cap,
+                     "package app\n\nimport (\n\t\"net/http\"\n\t\"os\"\n\n"
+                     "\t\"github.com/go-chi/chi/v5\"\n)\n\n"
+                     "func h(w http.ResponseWriter, r *http.Request) {}\n\n"
+                     "func step() error { return nil }\n\n"
+                     "func Server() error {\n\tr := chi.NewRouter()\n"
+                     "\tr.Route(os.Getenv(\"P\"), func(r chi.Router) { waits(r) })\n"
+                     "\tr.Route(\"/chain\", func(r chi.Router) { c0(r) })\n");
+    for (int i = 0; i < MANY; i++) {
+        n += snprintf(src + n, cap - (size_t)n,
+                      "\tif err := step(); err != nil {\n\t\treturn err\n\t}\n");
+    }
+    n += snprintf(src + n, cap - (size_t)n,
+                  "\tr.Get(\"/last\", h)\n\treturn nil\n}\n\nfunc waits(r chi.Router) {\n");
+    for (int i = 0; i < MANY; i++) {
+        n += snprintf(src + n, cap - (size_t)n, "\tr.Get(\"/w%d\", h)\n", i);
+    }
+    n += snprintf(src + n, cap - (size_t)n, "}\n");
+    for (int i = 0; i < CHAIN; i++) {
+        n += snprintf(src + n, cap - (size_t)n,
+                      "\nfunc c%d(r chi.Router) {\n\tr.Get(\"/c%d\", h)\n\tc%d(r)\n}\n", i, i,
+                      i + 1);
+    }
+    n += snprintf(src + n, cap - (size_t)n, "\nfunc c%d(r chi.Router) {}\n", CHAIN);
+    ASSERT_LT(n, (int)cap);
+    write_temp_file(tmp, "go.mod",
+                    "module example.com/shop\n\ngo 1.22\n\n"
+                    "require github.com/go-chi/chi/v5 v5.1.0\n");
+    write_temp_file(tmp, "main.go", src);
+    free(src);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/chi.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    ASSERT_EQ(handles_to_route(s, project, "h", "__route__GET__/last"), 1);
+    for (int i = 0; i < CHAIN; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "__route__GET__/chain/c%d", i);
+        ASSERT_EQ(handles_to_route(s, project, "h", qn), i < KNOWN);
+    }
+    cbm_node_t *routes = NULL;
+    int route_count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_label(s, project, "Route", &routes, &route_count),
+              CBM_STORE_OK);
+    cbm_store_free_nodes(routes, route_count);
+    ASSERT_EQ(route_count, KNOWN + 1);
+    cbm_node_t *found = NULL;
+    int found_count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_name(s, project, "waits", &found, &found_count),
+              CBM_STORE_OK);
+    ASSERT_EQ(found_count, 1);
+    int waiting = 0;
+    for (const char *at = found[0].properties_json; (at = strstr(at, "\"path\":\"/w")); at++) {
+        waiting++;
+    }
+    cbm_store_free_nodes(found, found_count);
+    ASSERT_EQ(waiting, MANY);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
 }
 
 TEST(pipeline_go_mux_route_chain) {
@@ -60772,6 +61021,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_mux_route_chain_parallel);
     RUN_TEST(pipeline_go_chi_router_scopes);
     RUN_TEST(pipeline_go_chi_router_scopes_parallel);
+    RUN_TEST(pipeline_go_chi_large);
+    RUN_TEST(router_routes_join_after_a_merge);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel);
 }
@@ -61148,6 +61399,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_python_grpc_module_key_below_src);
     RUN_TEST(incremental_routes_go_mux_field_handler);
     RUN_TEST(incremental_routes_go_chi_prefix);
+    RUN_TEST(incremental_routes_go_chi_prefix_with_a_link_of_another_project);
     RUN_TEST(incremental_routes_follow_the_registering_file);
     RUN_TEST(incremental_routes_follow_the_registering_file_parallel);
     RUN_TEST(incremental_routes_keep_the_other_handlers);

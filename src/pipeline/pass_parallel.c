@@ -2553,6 +2553,13 @@ static bool emit_route_registration(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
     const char *method = cbm_pipeline_route_reg_method(call, lang, mux_method, sizeof(mux_method));
     char mounted[CBM_SZ_256];
     route_path = cbm_laravel_mount_route(route_mount, route_path, mounted, sizeof(mounted));
+    const cbm_gbuf_node_t *handler =
+        cbm_pipeline_resolve_route_handler(registry, main_gbuf, project_name, source, call,
+                                           handler_ref, module_qn, result, ik, iv, ic, lang);
+    if (router) { /* its path is not known yet: no Route */
+        return cbm_pipeline_emit_router_route(gbuf, source->id, call, method, route_path,
+                                              router->on, handler);
+    }
     char rqn[CBM_ROUTE_QN_SIZE];
     char cpath[CBM_SZ_256];
     snprintf(rqn, sizeof(rqn), "__route__%s__%s", method ? method : "ANY",
@@ -2560,13 +2567,6 @@ static bool emit_route_registration(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
     char rp[CBM_SZ_256];
     snprintf(rp, sizeof(rp), "{\"method\":\"%s\"}", method ? method : "ANY");
     int64_t rid = cbm_gbuf_upsert_node(gbuf, "Route", route_path, rqn, "", 0, 0, rp);
-    const cbm_gbuf_node_t *handler =
-        cbm_pipeline_resolve_route_handler(registry, main_gbuf, project_name, source, call,
-                                           handler_ref, module_qn, result, ik, iv, ic, lang);
-    if (router) {
-        return cbm_pipeline_emit_router_route(gbuf, source->id, rid, call, route_path, router->on,
-                                              handler);
-    }
     return cbm_pipeline_emit_route_registration(gbuf, source->id, rid, call->callee_name,
                                                 route_path, handler);
 }

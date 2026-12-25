@@ -705,6 +705,9 @@ typedef struct {
     /* Set by a pass whose stand-in load failed: its edges would be short of a
      * full build's, so the repair declines to a full rebuild. */
     bool standin_failed;
+    /* Set by the route pass when it could not finish: Routes may be missing, so
+     * a full build is not published. */
+    bool routes_failed;
 
     /* Sequential cross-LSP registry arena. The lsp_cross pass builds its
      * shared per-language registries here; resolved_calls entries may BORROW
@@ -1654,12 +1657,17 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
                          void *cross_registries);
 
 /* Routes whose router crosses functions (pass_router_mounts.c). The first two
- * record, on edges, what a call does with a router (CBMRouterFact): register a
- * route on it (the CALLS and HANDLES edges of the Route), or hand it to a
- * function whose type-resolved node is known (a MOUNTS_ROUTES edge). `nodes`
- * holds the nodes, `gbuf` takes the edges. Both resolve passes call them. */
-bool cbm_pipeline_emit_router_route(cbm_gbuf_t *gbuf, int64_t source_id, int64_t route_id,
-                                    const CBMCall *call, const char *path, int on,
+ * record what a call does with a router (CBMRouterFact): register a route on it
+ * (the `waiting_routes` of the function: the path is known once all calls are
+ * resolved), or hand it to a function whose type-resolved node is known (the `mounts` of the CALLS
+ * edge to it, or of the CALL_REFERENCE edge when it is handed over by its name). `nodes` holds the
+ * nodes, `gbuf` takes the edges. Both resolve passes call them. */
+#define CBM_ROUTER_MOUNTS_KEY "\"mounts\":["
+/* In the finished graph only a function mounted under a prefix the source does
+ * not say has such registrations. */
+#define CBM_ROUTER_WAITING_KEY "\"waiting_routes\":["
+bool cbm_pipeline_emit_router_route(cbm_gbuf_t *gbuf, int64_t source_id, const CBMCall *call,
+                                    const char *method, const char *path, int on,
                                     const cbm_gbuf_node_t *handler);
 void cbm_pipeline_emit_router_mounts(cbm_gbuf_t *gbuf, const cbm_gbuf_t *nodes, const char *project,
                                      const cbm_gbuf_node_t *source, const CBMCall *call,
@@ -1680,7 +1688,7 @@ const cbm_gbuf_node_t *cbm_pipeline_go_handler_by_type(const cbm_gbuf_t *gbuf,
  * have url_path in properties but point to library functions instead of routes.
  * Re-targets these edges to Route nodes for cross-service traversal. Ends with
  * cbm_pipeline_post_resolve_routes_all. */
-void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
+int cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
 
 /* -- Post-resolve file step --
  * The edges and Route nodes that one file's own content decides once its calls
@@ -2798,7 +2806,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      cbm_delta_unlink_handlers). An index built before lacks the names and
  *      may hold Routes of changed paths, so it rebuilds once on upgrade.
  *  84: Go: a chi route has the prefixes of the Route and Mount calls around it,
- *      also when another function makes them (MOUNTS_ROUTES edges,
+ *      also when another function makes them (`mounts` of CALLS edges,
  *      extract_calls.c, pass_router_mounts.c), and those calls are no routes
  *      themselves. An index built before lacks the edges for its unchanged
  *      files, so it rebuilds once on upgrade.
