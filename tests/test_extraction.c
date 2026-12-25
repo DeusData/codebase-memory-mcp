@@ -2367,11 +2367,7 @@ TEST(dart_call_bound_with_and_without_an_error) {
         uint64_t fallbacks = cbm_usage_slow_parent_fallback_test_count();
         ASSERT_NOT_NULL(r);
         ASSERT_EQ(r->tree_has_error, k == 1);
-        if (k == 0) {
-            ASSERT_EQ(fallbacks, 0);
-        } else {
-            ASSERT_TRUE(fallbacks > 0);
-        }
+        ASSERT_EQ(fallbacks, 0);
         for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
             const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
             ASSERT_NOT_NULL(c);
@@ -19694,9 +19690,9 @@ TEST(extract_python_deep_default_parent_climbs_are_linear) {
  * or to the root: is it a parameter, a function's name, a class's name? With
  * ts_node_parent each step descends from the ROOT, so in a chain
  * `n0 = n1 = ... = 1`, whose names stand each a level deeper than the one before,
- * a line of 8.5 KB took 27 s and one of 31 KB did not end. The climb takes the
- * walk's own path; the counter records every climb that does not. In a tree with
- * an error it still does not. */
+ * a line of 8.5 KB took 34 s and one of 31 KB did not end. The climb takes the
+ * walk's own path, with an error in the file too; the counter records every climb
+ * that does not. */
 TEST(extract_binding_climbs_use_the_walk_cursor) {
     enum { NAMES = 200 };
     static const struct {
@@ -19740,8 +19736,7 @@ TEST(extract_binding_climbs_use_the_walk_cursor) {
                     usage->ref_name && usage->semantic_reference_local_shadow &&
                     (strcmp(usage->ref_name, "n0") == 0 || strcmp(usage->ref_name, "n199") == 0);
             }
-            bool ok = r->tree_has_error == (error != 0) && bound == 2 &&
-                      (error ? slow >= NAMES : slow == 0);
+            bool ok = r->tree_has_error == (error != 0) && bound == 2 && slow == 0;
             if (!ok) {
                 printf("  %s: error %d, bound %d, slow climbs %llu\n", cases[i].file,
                        r->tree_has_error, bound, (unsigned long long)slow);

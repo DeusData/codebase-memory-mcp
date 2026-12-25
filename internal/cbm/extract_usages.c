@@ -345,21 +345,18 @@ static bool occurrence_parent(TSTreeCursor *cursor, TSNode current, TSNode *pare
     return true;
 }
 
-/* In a tree without an error: the occurrence cursor reset to the walk's path to
- * `node`, for a climb from it. ts_node_parent descends from the ROOT at every
- * step, and a binding's parameter, function-name and class-name climbs run up to
- * the function around it or to the root, once per climb and binding: in a chain
- * `n0 = n1 = ... = 1` each name is a level deeper than the one before, and names
- * times levels times descent stopped an index on one line of 31 KB. The reset
- * copies the walk's path, one entry per level above the node; each step up from
- * there is a pop. NULL keeps the node-based climb: a tree with an error (as
- * python_default_value_reference keeps ts_node_parent there), or a node the walk
- * is not on (no caller passes one today). A climb left to that is counted as a
- * slow parent fallback, as the other node-based climbs of this file are. A climb
- * consumes the cursor, so each climb takes its own. */
+/* The occurrence cursor reset to the walk's path to `node`, for a climb from it.
+ * ts_node_parent descends from the ROOT at every step, and a binding's parameter,
+ * function-name and class-name climbs run up to the function around it or to the
+ * root, once per climb and binding: in a chain `n0 = n1 = ... = 1` each name is a
+ * level deeper than the one before, and names times levels times descent stopped
+ * an index on one line of 31 KB. The reset copies the walk's path, one entry per
+ * level above the node; each step up from there is a pop, in a tree with an error
+ * too. NULL, for a node the walk is not on, keeps the node-based climb; it is
+ * counted as a slow parent fallback, as the other node-based climbs of this file
+ * are. A climb consumes the cursor, so each climb takes its own. */
 static TSTreeCursor *binding_climb_cursor(const CBMExtractCtx *ctx, WalkState *state, TSNode node) {
-    TSTreeCursor *cursor =
-        ts_node_has_error(ctx->root) ? NULL : reset_occurrence_cursor(state, node);
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
     if (!cursor) {
         usage_slow_parent_fallback_test_note();
     }
@@ -2031,11 +2028,9 @@ static TSNode usage_parent_step(TSTreeCursor *cursor, TSNode current) {
 }
 
 /* Asked for every Python usage, and a deep expression puts O(depth) parents
- * above each one. A tree without errors climbs them on the walk cursor, like
- * python_scope_directive_kind; a tree with errors keeps ts_node_parent. */
-static bool python_default_value_reference(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
-    TSTreeCursor *cursor =
-        ts_node_has_error(ctx->root) ? NULL : reset_occurrence_cursor(state, node);
+ * above each one: climbed on the walk cursor. */
+static bool python_default_value_reference(WalkState *state, TSNode node) {
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
     for (TSNode parent = usage_parent_step(cursor, node); !ts_node_is_null(parent);
          parent = usage_parent_step(cursor, parent)) {
         const char *kind = ts_node_type(parent);
@@ -2060,8 +2055,7 @@ static bool python_default_value_reference(CBMExtractCtx *ctx, WalkState *state,
 
 static uint32_t usage_lexical_scope_id_for_node(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
     uint32_t scope_id = active_lexical_scope_id(state);
-    if (!ctx || ctx->language != CBM_LANG_PYTHON ||
-        !python_default_value_reference(ctx, state, node)) {
+    if (!ctx || ctx->language != CBM_LANG_PYTHON || !python_default_value_reference(state, node)) {
         return scope_id;
     }
     uint32_t function_id = lexical_ancestor_of_kind(state, scope_id, true, false);
@@ -2136,9 +2130,9 @@ static bool ensure_lexical_binding_capacity(WalkState *state) {
     return true;
 }
 
-static bool lexical_ancestor_kind(TSNode node, const char *kind) {
-    for (TSNode parent = usage_parent_step(NULL, node); !ts_node_is_null(parent);
-         parent = usage_parent_step(NULL, parent)) {
+static bool lexical_ancestor_kind(TSNode node, const char *kind, TSTreeCursor *cursor) {
+    for (TSNode parent = usage_parent_step(cursor, node); !ts_node_is_null(parent);
+         parent = usage_parent_step(cursor, parent)) {
         if (strcmp(ts_node_type(parent), kind) == 0) {
             return true;
         }
@@ -2148,19 +2142,21 @@ static bool lexical_ancestor_kind(TSNode node, const char *kind) {
 
 /* Is `node` a name listed by a Python global/nonlocal statement? The grammar
  * makes those names direct children of the statement, so in a tree without
- * errors one parent step on the walk cursor answers it. The full climb above
- * steps with ts_node_parent, which descends from the ROOT each time: O(depth^2)
- * per identifier, asked for every Python identifier, so one deep arithmetic
- * expression went cubic. Error recovery can put a name under an ERROR child of
- * the statement, so a tree with errors keeps the full climb. */
+ * errors one parent step on the walk cursor answers it. Error recovery can put a
+ * name under an ERROR child of the statement, so a tree with errors climbs all
+ * the way, on the cursor as well: asked for every Python identifier, a climb by
+ * ts_node_parent, which descends from the ROOT each time, is cubic in one deep
+ * expression. */
 static CBMPythonDirectiveKind python_scope_directive_kind(CBMExtractCtx *ctx, WalkState *state,
                                                           TSNode node) {
     if (ts_node_has_error(ctx->root)) {
-        if (lexical_ancestor_kind(node, "global_statement")) {
+        if (lexical_ancestor_kind(node, "global_statement", reset_occurrence_cursor(state, node))) {
             return CBM_PYTHON_DIRECTIVE_GLOBAL;
         }
-        return lexical_ancestor_kind(node, "nonlocal_statement") ? CBM_PYTHON_DIRECTIVE_NONLOCAL
-                                                                 : 0;
+        return lexical_ancestor_kind(node, "nonlocal_statement",
+                                     reset_occurrence_cursor(state, node))
+                   ? CBM_PYTHON_DIRECTIVE_NONLOCAL
+                   : 0;
     }
     TSNode parent;
     const char *field;
