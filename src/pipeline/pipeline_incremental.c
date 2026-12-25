@@ -4648,6 +4648,14 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         purge_paths[ci + i] = deleted[i];
     }
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    /* Without a Python file in the update no such edge can change. */
+    bool py_protocols = false;
+    for (int i = 0; i < purge_count; i++) {
+        py_protocols = py_protocols || cbm_py_protocols_is_python(purge_paths[i]);
+    }
+    if (py_protocols && cbm_delta_unlink_py_protocols(staging, project) < 0) {
+        goto out;
+    }
     if (cbm_delta_unlink_handlers(staging, project, purge_paths, purge_count, &handlers) != 0 ||
         cbm_delta_snapshot_inbound(staging, project, purge_paths, purge_count, &snapshot,
                                    &snapshot_count) != 0) {
@@ -4967,6 +4975,13 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         cbm_delta_link_grpc_short_routes(staging, project) < 0) {
         goto out;
     }
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    if (py_protocols && cbm_delta_link_py_protocols(staging, project) < 0) {
+        cbm_log_error("delta.err", "phase", "py_protocols");
+        goto out;
+    }
+    cbm_log_info("pass.timing", "pass", "delta_py_protocols", "elapsed_ms",
+                 itoa_buf((int)elapsed_ms(t)));
 
     /* DATA_FLOWS of the Routes this update touched: only the patched graph
      * holds the unchanged callers and handlers they pair with. The purge
@@ -5575,6 +5590,9 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     (void)cbm_gbuf_delete_edges_from_label(existing, CBM_ENVJOIN_EDGE_TYPE,
                                            CBM_ENVJOIN_EDGE_SOURCE);
 
+    /* Before the snapshot, which would put an inferred edge back. */
+    cbm_pipeline_unlink_py_protocols(existing);
+
     /* Snapshot inbound cross-file edges into changed files BEFORE purging, so
      * the cascade delete doesn't permanently drop edges whose source lives in
      * an unchanged (never-re-parsed) file. Re-linked after re-resolution. */
@@ -5719,6 +5737,9 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         (void)cbm_gbuf_delete_edgeless(existing, "Route");
         phase_rc = run_postpasses(&ctx, changed_files, ci, project, true);
         cbm_pipeline_link_grpc_short_routes(existing);
+        if (cbm_pipeline_link_py_protocols(existing) < 0) {
+            phase_rc = CBM_NOT_FOUND;
+        }
     }
 
     /* Free ObjectScript tables built by pass_calls during run_extract_resolve. */

@@ -11738,6 +11738,156 @@ static const char *go_embedded_text(CBMArena *a, TSNode spec, const char *source
     return out;
 }
 
+/* ── Python: the attributes of a class ────────────────────────────── */
+
+/* The attributes one class has, as CBM_PROP_PY_ATTRS carries them. */
+typedef struct {
+    CBMArena *a;
+    const char *source;
+    CBMHashTable *seen;
+    char *buf;
+    size_t len;
+    size_t cap;
+} py_attrs_t;
+
+/* A longer type text says nothing a comparison by name could use. */
+enum { PY_ATTR_TYPE_MAX = 160, PY_ATTRS_MAX_DEPTH = 128 };
+
+static void py_attrs_append(py_attrs_t *out, const char *text, size_t n) {
+    if (out->len + n + SKIP_ONE > out->cap) {
+        size_t cap = (out->cap + n) * PAIR_LEN + CBM_SZ_64;
+        char *grown = cbm_arena_alloc(out->a, cap);
+        if (!grown) {
+            return;
+        }
+        if (out->len) {
+            memcpy(grown, out->buf, out->len);
+        }
+        out->buf = grown;
+        out->cap = cap;
+    }
+    memcpy(out->buf + out->len, text, n);
+    out->len += n;
+    out->buf[out->len] = '\0';
+}
+
+/* The type text without whitespace, quotes and the separator. */
+static void py_attrs_append_type(py_attrs_t *out, TSNode type) {
+    uint32_t from = ts_node_start_byte(type);
+    uint32_t to = ts_node_end_byte(type);
+    if (to - from > PY_ATTR_TYPE_MAX) {
+        return;
+    }
+    py_attrs_append(out, ":", SKIP_ONE);
+    for (uint32_t i = from; i < to; i++) {
+        if (!strchr(" \t\r\n\"\';\\", out->source[i])) {
+            py_attrs_append(out, out->source + i, SKIP_ONE);
+        }
+    }
+}
+
+/* `x = Name(...)` and `x = Name.member` name a class the value may be of. */
+static void py_attrs_append_value(py_attrs_t *out, TSNode value) {
+    const char *kind = ts_node_is_null(value) ? "" : ts_node_type(value);
+    bool call = strcmp(kind, "call") == 0;
+    TSNode head = {0};
+    if (call) {
+        head = ts_node_child_by_field_name(value, TS_FIELD("function"));
+    } else if (strcmp(kind, "attribute") == 0) {
+        head = ts_node_child_by_field_name(value, TS_FIELD("object"));
+    }
+    if (ts_node_is_null(head) || strcmp(ts_node_type(head), "identifier") != 0) {
+        return;
+    }
+    uint32_t from = ts_node_start_byte(head);
+    py_attrs_append(out, "=", SKIP_ONE);
+    py_attrs_append(out, out->source + from, ts_node_end_byte(head) - from);
+    py_attrs_append(out, call ? "(" : ".", SKIP_ONE);
+}
+
+/* One assignment: `x = ...` / `x: T` in the class body, `self.x = ...` in a
+ * method. The first binding of a name counts. */
+static void py_attrs_assignment(py_attrs_t *out, TSNode node, bool in_method) {
+    TSNode left = ts_node_child_by_field_name(node, TS_FIELD("left"));
+    if (ts_node_is_null(left)) {
+        return;
+    }
+    TSNode name = left;
+    if (in_method) {
+        TSNode object = ts_node_child_by_field_name(left, TS_FIELD("object"));
+        if (strcmp(ts_node_type(left), "attribute") != 0 || ts_node_is_null(object) ||
+            ts_node_end_byte(object) - ts_node_start_byte(object) != sizeof("self") - SKIP_ONE ||
+            memcmp(out->source + ts_node_start_byte(object), "self", sizeof("self") - SKIP_ONE) !=
+                0) {
+            return;
+        }
+        name = ts_node_child_by_field_name(left, TS_FIELD("attribute"));
+    }
+    if (ts_node_is_null(name) || strcmp(ts_node_type(name), "identifier") != 0) {
+        return;
+    }
+    char *text = cbm_node_text(out->a, name, out->source);
+    if (!text || !text[0] || cbm_ht_has(out->seen, text)) {
+        return;
+    }
+    cbm_ht_set(out->seen, text, (void *)out);
+    if (out->len) {
+        py_attrs_append(out, ";", SKIP_ONE);
+    }
+    if (in_method) {
+        py_attrs_append(out, ".", SKIP_ONE);
+    }
+    py_attrs_append(out, text, strlen(text));
+    TSNode type = ts_node_child_by_field_name(node, TS_FIELD("type"));
+    if (!ts_node_is_null(type)) {
+        py_attrs_append_type(out, type);
+    } else if (!in_method) {
+        py_attrs_append_value(out, ts_node_child_by_field_name(node, TS_FIELD("right")));
+    }
+}
+
+/* `methods`: read the assignments inside the methods, else those outside. */
+static void py_attrs_visit(py_attrs_t *out, TSNode node, bool methods, bool in_method, int depth) {
+    if (depth > PY_ATTRS_MAX_DEPTH) {
+        return;
+    }
+    TSTreeCursor cur = ts_tree_cursor_new(node);
+    for (bool ok = ts_tree_cursor_goto_first_child(&cur); ok;
+         ok = ts_tree_cursor_goto_next_sibling(&cur)) {
+        TSNode child = ts_tree_cursor_current_node(&cur);
+        const char *kind = ts_node_type(child);
+        if (!ts_node_is_named(child) || strcmp(kind, "class_definition") == 0 ||
+            strcmp(kind, "lambda") == 0) {
+            continue;
+        }
+        bool method = strcmp(kind, "function_definition") == 0;
+        if (method && !methods) {
+            continue;
+        }
+        if (strcmp(kind, "assignment") == 0 && in_method == methods) {
+            py_attrs_assignment(out, child, in_method);
+        }
+        py_attrs_visit(out, child, methods, in_method || method, depth + SKIP_ONE);
+    }
+    ts_tree_cursor_delete(&cur);
+}
+
+/* The attributes of a Python class (CBM_PROP_PY_ATTRS), or NULL. */
+static const char *py_class_attrs(CBMArena *a, TSNode node, const char *source) {
+    TSNode body = py_def_body(node);
+    py_attrs_t out = {.a = a, .source = source, .seen = cbm_ht_create(CBM_SZ_32)};
+    if (!out.seen) {
+        return NULL;
+    }
+    if (!ts_node_is_null(body)) {
+        /* What the class body declares comes before what a method assigns. */
+        py_attrs_visit(&out, body, false, false, 0);
+        py_attrs_visit(&out, body, true, false, 0);
+    }
+    cbm_ht_free(out.seen);
+    return out.buf;
+}
+
 static void extract_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec) {
     CBMArena *a = ctx->arena;
     const char *kind = ts_node_type(node);
@@ -12316,7 +12466,16 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     def.decorators = extract_decorators(a, node, ctx->source, ctx->language, spec);
     def.docstring = extract_docstring(ctx, node, name);
     if (ctx->language == CBM_LANG_PYTHON) {
-        def_set_type_params(a, &def, py_type_param_names(a, node, ctx->source));
+        const char *type_params = py_type_param_names(a, node, ctx->source);
+        def_set_type_params(a, &def, type_params);
+        const char *attrs = py_class_attrs(a, node, ctx->source);
+        if (attrs) {
+            def.extra_props = cbm_props_with_pair(a, def.extra_props, CBM_PROP_PY_ATTRS, attrs);
+        }
+        if (type_params) {
+            def.extra_props =
+                cbm_props_with_pair(a, def.extra_props, CBM_PROP_PY_TYPE_PARAMS, type_params);
+        }
         def_set_global_names(a, &def, py_body_global_names(a, node, ctx->source));
         const char *bound = py_class_body_bindings(a, node, ctx->source);
         CBMDefTypeFacts *facts = bound ? def_type_facts(a, &def) : NULL;
@@ -12865,6 +13024,10 @@ static void push_method_def_named(CBMExtractCtx *ctx, TSNode child, TSNode class
     if (ctx->language == CBM_LANG_PHP && strcmp(ts_node_type(child), "method_declaration") == 0 &&
         ts_node_is_null(ts_node_child_by_field_name(child, TS_FIELD("body")))) {
         def.is_abstract = true;
+    }
+    if (ctx->language == CBM_LANG_PYTHON && ts_node_child_count(child) > 0 &&
+        strcmp(ts_node_type(ts_node_child(child, 0)), "async") == 0) {
+        def.extra_props = cbm_props_with_pair(a, def.extra_props, CBM_PROP_PY_ASYNC, "true");
     }
     if (ctx->language == CBM_LANG_RUBY) {
         def.is_singleton = ruby_def_is_singleton(child);

@@ -1717,6 +1717,32 @@ void cbm_pipeline_grpc_route_qn(char *out, size_t out_size, const char *full_nam
 void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb);
 void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
 
+/* Python classes that satisfy a typing.Protocol without naming it
+ * (pass_py_protocols.c): IMPLEMENTS and OVERRIDE edges with these properties.
+ * Unlink drops them; link makes them from the whole graph and returns the number
+ * of (class, Protocol) pairs, or -1. */
+#define CBM_PY_PROTOCOL_EDGE_PROPS "{\"via\":\"protocol\"}"
+void cbm_pipeline_unlink_py_protocols(cbm_gbuf_t *gb);
+int cbm_pipeline_link_py_protocols(cbm_gbuf_t *gb);
+
+/* The same step fed by hand, for a graph that is in a store: every Python class,
+ * classes_done, then the methods and the INHERITS edges of the classes, then
+ * link, which calls `fn` for each edge (one edge may come twice). */
+typedef struct cbm_py_protocols cbm_py_protocols_t;
+typedef void (*cbm_py_protocol_edge_fn)(int64_t from, int64_t to, const char *type, void *ud);
+cbm_py_protocols_t *cbm_py_protocols_new(void);
+void cbm_py_protocols_free(cbm_py_protocols_t *pp);
+void cbm_py_protocols_add_class(cbm_py_protocols_t *pp, int64_t id, const char *qn,
+                                const char *name, const char *file, const char *props);
+/* Whether a class added so far is a Protocol: without one the rest is idle. */
+bool cbm_py_protocols_any(const cbm_py_protocols_t *pp);
+void cbm_py_protocols_classes_done(cbm_py_protocols_t *pp);
+void cbm_py_protocols_add_method(cbm_py_protocols_t *pp, int64_t cls, int64_t id, const char *name,
+                                 const char *props);
+void cbm_py_protocols_add_base(cbm_py_protocols_t *pp, int64_t cls, int64_t base);
+int cbm_py_protocols_link(cbm_py_protocols_t *pp, cbm_py_protocol_edge_fn fn, void *ud);
+bool cbm_py_protocols_is_python(const char *path);
+
 /* A call through a Python client whose generated file is not in the project knows
  * the file's module, and its Route has the module key
  * __grpc__<module>_pb2_grpc.<Service>/<Method>. protoc names the module after the
@@ -2774,8 +2800,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      update knows which file a HANDLES edge comes from (pipeline_delta.c,
  *      cbm_delta_unlink_handlers). An index built before lacks the names and
  *      may hold Routes of changed paths, so it rebuilds once on upgrade.
+ *  87: Python: a class that satisfies a typing.Protocol without naming it has
+ *      IMPLEMENTS and OVERRIDE edges to it (pass_py_protocols.c). An index built
+ *      before lacks the attributes of a class and the `async` of a method, which
+ *      the comparison reads, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 83 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 87 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2883,6 +2913,11 @@ int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char 
  * project. 0, or CBM_NOT_FOUND on a store failure. */
 int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project);
 int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
+/* cbm_pipeline_unlink_py_protocols and cbm_pipeline_link_py_protocols over the
+ * staging graph. The unlink stands before the snapshot, which would keep the
+ * inferred edges into a parsed file. 0, or CBM_NOT_FOUND on a store failure. */
+int cbm_delta_unlink_py_protocols(cbm_store_t *store, const char *project);
+int cbm_delta_link_py_protocols(cbm_store_t *store, const char *project);
 /* The HANDLES edges of route registrations that an update of `paths` (parsed
  * again or deleted) touches. Before the snapshot and the purge, unlink deletes
  * those of a kept handler that only files in `paths` register (`gone`): the run

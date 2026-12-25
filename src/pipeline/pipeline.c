@@ -2516,6 +2516,9 @@ static void predump_deco(cbm_pipeline_ctx_t *ctx) {
 static void predump_route(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_create_route_nodes(ctx->gbuf);
 }
+static void predump_py_protocols(cbm_pipeline_ctx_t *ctx) {
+    (void)cbm_pipeline_link_py_protocols(ctx->gbuf);
+}
 static void predump_sim(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_pass_similarity(ctx);
 }
@@ -2820,6 +2823,7 @@ static void run_predump_passes(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx) {
         {predump_route, "route_match", PREDUMP_EVERY_MODE},
         {predump_ensemble, "ensemble_routing", PREDUMP_EVERY_MODE},
         {predump_route_tests, "route_tests", PREDUMP_EVERY_MODE},
+        {predump_py_protocols, "py_protocols", PREDUMP_EVERY_MODE},
         {predump_sim, "similarity", PREDUMP_SKIP_FAST},
         {predump_sem, "semantic_edges", PREDUMP_FAST_DOC_CANDIDATES},
         {predump_complexity, "complexity", PREDUMP_EVERY_MODE},

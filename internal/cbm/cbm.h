@@ -492,6 +492,16 @@ bool cbm_py_grpc_server_base(const char *qn);
  * (cbm_cpp_suppress_bare_method_call keeps every edge it touches). */
 #define CBM_PROP_PARSE_UNCERTAIN "parse_uncertain"
 
+/* extra_props keys of a Python class and method, for the step that finds which
+ * class satisfies which typing.Protocol (pass_py_protocols.c): the attributes
+ * of a class, ';'-separated, each `name`, `name:type`, or, by the value a class
+ * body gives it, `name=Class(` / `name=Class.`, with a '.' before it when only a
+ * method assigns it (`self.name = ...`); the names of its type parameters
+ * (`class Box[T]`), '|'-separated; and "true" on an `async def`. */
+#define CBM_PROP_PY_ATTRS "attrs"
+#define CBM_PROP_PY_TYPE_PARAMS "type_params"
+#define CBM_PROP_PY_ASYNC "is_async"
+
 /* `props` (a NULL-terminated key, value list, or NULL) with the pair `key`,
  * `value` added at its end, in `a`; `props` itself when the arena is full. */
 const char **cbm_props_with_pair(CBMArena *a, const char **props, const char *key,
