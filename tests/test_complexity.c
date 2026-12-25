@@ -2065,6 +2065,19 @@ TEST(complexity_python_pass_import_join_is_linear) {
     ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
     PASS();
 }
+/* Every elif sees what the conditions before it bound; each bound them all again. */
+static const char *cx_line_py_elif(char *out, size_t cap, int i) {
+    snprintf(out, cap, "    elif (y%d := x):\n        y%d.go()\n", i, i);
+    return out;
+}
+TEST(complexity_python_pass_elif_chain_is_linear) {
+    uint64_t base = 0;
+    double ratio = cx_pass_ratio(CBM_LANG_PYTHON, "elif.py", "def f(x):\n    if x:\n        pass\n",
+                                 cx_line_py_elif, "", &base);
+    ASSERT_GTE(base, (uint64_t)CX_BINDING_LINES);
+    ASSERT_TRUE(ratio >= CX_RATIO_LO && ratio <= CX_RATIO_HI);
+    PASS();
+}
 /* One statement can hold them all: generated SDK packages re-export thousands of names. */
 TEST(complexity_python_pass_wide_from_import_is_linear) {
     uint64_t base = 0;
@@ -2506,6 +2519,7 @@ SUITE(complexity) {
 /* Second half of complexity, split so the 41-test scaling battery runs across
  * two parallel workers/shards instead of straggling on sanitizer legs. */
 SUITE(complexity_b) {
+    RUN_TEST(complexity_python_pass_elif_chain_is_linear);
     RUN_TEST(complexity_python_pass_wide_from_import_is_linear);
     RUN_TEST(complexity_go_import_uses_are_linear);
     RUN_TEST(complexity_go_pass_registration_is_linear);

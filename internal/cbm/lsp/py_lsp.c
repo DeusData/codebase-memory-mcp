@@ -4279,22 +4279,26 @@ static bool py_is_alternative_clause(TSNode node) {
 /* Walk the elif / else clauses of an if_statement behind the first one, which
  * is the only one the field "alternative" answers. At most one clause runs, so
  * each gets a scope of its own and never sees what another one binds. The
- * conditions before it did run: a walrus in them stays bound. */
+ * conditions before it did run: a walrus in them stays bound, in one scope that
+ * grows along the chain (binding them anew for each clause made a chain of
+ * thousands of elif quadratic). */
 static void py_walk_later_alternatives(PyLSPContext *ctx, const PyKids *kids, TSNode first) {
+    CBMScope *saved = ctx->current_scope;
+    CBMScope *conditions = py_scope_push_checked(ctx);
+    ctx->current_scope = conditions;
     for (uint32_t i = 0; i < kids->n && !ctx->eval_failure; i++) {
         TSNode clause = py_kid(kids, i);
-        if (!py_is_alternative_clause(clause) || ts_node_eq(clause, first))
+        if (!py_is_alternative_clause(clause))
             continue;
-        CBMScope *saved = ctx->current_scope;
-        ctx->current_scope = py_scope_push_checked(ctx);
-        for (uint32_t j = 0; j < i; j++) {
-            TSNode before = py_kid(kids, j);
-            if (strcmp(ts_node_type(before), "elif_clause") == 0)
-                py_bind_walrus_in(ctx, ts_node_child_by_field_name(before, "condition", 9));
+        if (!ts_node_eq(clause, first)) {
+            ctx->current_scope = py_scope_push_checked(ctx);
+            py_resolve_calls_in(ctx, clause);
+            py_scope_restore(ctx, conditions);
         }
-        py_resolve_calls_in(ctx, clause);
-        py_scope_restore(ctx, saved);
+        if (strcmp(ts_node_type(clause), "elif_clause") == 0)
+            py_bind_walrus_in(ctx, ts_node_child_by_field_name(clause, "condition", 9));
     }
+    py_scope_restore(ctx, saved);
 }
 
 /* Walk if_statement: push scope for consequence body when narrowing
