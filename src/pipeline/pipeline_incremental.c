@@ -2004,6 +2004,23 @@ static void legacy_doc_free(legacy_doc_t *d) {
     memset(d, 0, sizeof(*d));
 }
 
+/* The shared cross-LSP registries of the engines whose languages the closure
+ * re-resolves, built over every definition (the kept files' surfaces and the
+ * closure's fresh ones), as the full pipeline builds them. */
+static void closure_build_registries(CBMArena *arena, const cbm_file_info_t *files, int count,
+                                     CBMLSPDef *defs, int def_count, CBMCrossLspRegistries *out) {
+    int engines = cbm_pxc_engine_count();
+    for (int engine = 0; engine < engines; engine++) {
+        bool wanted = false;
+        for (int i = 0; i < count && !wanted; i++) {
+            wanted = cbm_pxc_engine_of_lang(files[i].language) == engine;
+        }
+        if (wanted) {
+            (void)cbm_pxc_build_engine_registry(engine, arena, defs, def_count, out);
+        }
+    }
+}
+
 /* Run parallel or sequential extract+resolve for changed files. Any failure
  * aborts before persistence: the caller discards this in-memory graph and
  * preserves the old on-disk database and its retryable hashes. */
@@ -2167,32 +2184,14 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
                            (size_t)fresh_count * sizeof(CBMLSPDef));
                 }
                 cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, all_def_count);
-                /* Tier-2 shared registries are an amortization: the full
-                 * pipeline pays one build over all defs to make 85k per-file
-                 * resolves O(1). A floor-sized closure resolves a handful of
-                 * files, so the build (minutes-scale over multi-million-def
-                 * corpora) can never pay for itself — the per-file fallback
-                 * path, filtered through module_def_index, is the SAME
-                 * pre-Tier-2 resolution code the full pipeline still uses
-                 * for languages without a shared registry, so convergence
-                 * is unaffected; only the amortization strategy changes.
-                 * Ruby's fallback (cbm_run_ruby_lsp_cross) is exempt from the
-                 * def filter and so rebuilds the whole project table for each
-                 * changed Ruby file: at most CLOSURE_BUDGET_FLOOR_FILES
-                 * builds here, which is bounded and left as is. */
-                if (ci > CLOSURE_BUDGET_FLOOR_FILES) {
-                    cbm_pxc_build_cross_registries(&closure->arena, all_defs, all_def_count,
-                                                   &cross_registries);
-                } else {
-                    /* A per-file registry sees one file's view; what the
-                     * shared registry decides from every def (a C++ base's
-                     * one type in the project, and out-of-line method owners)
-                     * is decided here, once, over all of them BEFORE the
-                     * module index is built, so the filter pulls in exactly
-                     * the resolved out-of-line methods and the update names
-                     * what a full build names. */
-                    cbm_pxc_prepare_subset_defs(&closure->arena, all_defs, all_def_count);
-                }
+                /* Every closure resolves against the shared registries a full
+                 * build uses: a per-file view holds only the file's own
+                 * module and imports, so a member typed through a sibling
+                 * file's import (etcd: s.read.X in v3_server.go, the field
+                 * and its import in server.go) found no type. Only the
+                 * engines of the closure's languages are built. */
+                closure_build_registries(&closure->arena, changed_files, ci, all_defs,
+                                         all_def_count, &cross_registries);
                 module_def_index = cbm_pxc_build_module_def_index(all_defs, all_def_count);
             } else {
                 all_def_count = 0;
@@ -2708,12 +2707,13 @@ static bool closure_path_listed(char **paths, int count, const char *path) {
  * so every file of such a node joins the closure, to a fixpoint. So do the
  * other files that write edges onto a node this repair re-creates: the
  * header of a source sharing its Module node (its file-scope references hang
- * on it), and the files holding methods of a re-created type (the method's
- * file makes the DEFINES_METHOD edge). `paths` is
- * the delta (changed, then deleted from index n_changed on); `dependents`
- * already joined. A deleted partner is in the delta already; any other
- * partner outside the discovery declines, as a dependent would. Returns the
- * decline reason, or NULL.
+ * on it), the files holding methods of a re-created type (the method's file
+ * makes the DEFINES_METHOD edge), and the files with a trait implementation
+ * of it (a Rust `impl` makes the type's IMPLEMENTS edge). `paths` is the
+ * delta (changed, then deleted from index n_changed on); `dependents` already
+ * joined. A deleted partner is in the delta already; any other partner
+ * outside the discovery declines, as a dependent would. Returns the decline
+ * reason, or NULL.
  * C-family platform files (foo_win.c / foo_posix.c) are no partners: each
  * definition is its own node with its own path QN, and the `variant_key` that
  * relates them is a function of the definition's own path, name and linkage,

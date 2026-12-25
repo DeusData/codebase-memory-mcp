@@ -986,6 +986,27 @@ static const CBMType *py_canonical_named_import(PyLSPContext *ctx, int index, co
     return named;
 }
 
+static bool py_names_submodule(PyLSPContext *ctx, const char *qn);
+
+/* The module an unaliased `import a.b` binds its root `a` to. The import's own
+ * QN tells where the project holds it (`P.src.a.b` -> `P.src.a`). A root the
+ * registry knows by its spelling (the standard library) and one the project
+ * does not hold keep the spelling. */
+static const char *py_unaliased_root(PyLSPContext *ctx, const char *local, const char *qn) {
+    if (!ctx->registry || py_names_submodule(ctx, local))
+        return local;
+    size_t len = strlen(local);
+    const char *end = NULL;
+    for (const char *at = strstr(qn, local); at; at = strstr(at + 1, local)) {
+        if ((at == qn || at[-1] == '.') && (at[len] == '.' || at[len] == '\0'))
+            end = at + len;
+    }
+    const char *root = end ? cbm_arena_strndup(ctx->arena, qn, (size_t)(end - qn)) : NULL;
+    bool held =
+        root && (cbm_registry_is_module(ctx->registry, root) || py_names_submodule(ctx, root));
+    return held ? root : local;
+}
+
 static void py_bind_import_index(PyLSPContext *ctx, int index, bool synthetic_fallback) {
     if (!ctx || !ctx->current_scope || index < 0 || index >= ctx->import_count)
         return;
@@ -1001,7 +1022,7 @@ static void py_bind_import_index(PyLSPContext *ctx, int index, bool synthetic_fa
     const CBMType *t;
     if (direct_kind == PY_DIRECT_IMPORT_UNALIASED) {
         // Python binds only the root of an unaliased dotted import.
-        t = cbm_type_module(ctx->arena, local);
+        t = cbm_type_module(ctx->arena, py_unaliased_root(ctx, local, qn));
     } else if (direct_kind == PY_DIRECT_IMPORT_ALIASED) {
         t = cbm_type_module(ctx->arena, qn);
     } else if (from_style) {

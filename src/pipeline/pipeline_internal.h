@@ -1298,6 +1298,14 @@ static inline int cbm_pipeline_check_cancel(const cbm_pipeline_ctx_t *ctx) {
  * ei_go_import_never_binds_symbol. */
 bool cbm_import_symbol_fallback_allowed(CBMLanguage lang);
 
+/* The QN an absolute Python import spells, its top-level package looked up in
+ * the graph, also below a source root: `click.testing` with
+ * src/click/__init__.py is `proj.src.click.testing`. Of several packages of the
+ * name the one nearest to the importing file counts. NULL when the graph holds
+ * none, or two that are equally near. The caller frees it. */
+char *cbm_pipeline_python_import_qn(const cbm_gbuf_t *gbuf, const char *project,
+                                    const char *source_rel, const char *module_path);
+
 /* #2127: true when the module segments preceding `name` in a Python import
  * path (`unittest.mock.patch` -> unittest, mock) occur, in order, among the
  * enclosing segments of `hit_qn`. Leading relative dots and ` as alias` are
@@ -1405,6 +1413,14 @@ typedef struct {
 int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
                             const CBMDefinition *def, const cbm_gbuf_node_t *node,
                             const cbm_base_scope_t *scope);
+
+/* The IMPLEMENTS edge of a Rust `impl Trait for Type` written in file `rel`.
+ * Such a block may stand in any file of the crate. Away from the type's file
+ * the edge names its file as `impl_file`: an update that re-creates the type
+ * re-parses that file too, else the edge would be lost
+ * (cbm_store_get_variant_partner_files). */
+void cbm_semantic_impl_trait_edge(cbm_gbuf_t *edges, const cbm_gbuf_node_t *type,
+                                  const cbm_gbuf_node_t *trait, const char *rel);
 
 /* Edge type for an explicit base-class relation, keyed off the resolved
  * TARGET node's label: Interface → IMPLEMENTS, anything else → INHERITS.
@@ -2587,22 +2603,72 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_semantic.c, stand-in edges), so a type it re-creates keeps its
  *      IMPLEMENTS and OVERRIDE edges to them. An index that went through
  *      updates before can lack those edges, so it rebuilds once on upgrade.
- *  64: Python: a call on a gRPC Servicer, the serving side, is a plain CALLS
+ *  62: C++: a default argument may be an empty braced list
+ *      (void f(Options o = {})), and a function with an rvalue reference
+ *      parameter like that is a Function (cpp/parser.c). An index built
+ *      before holds these files as partial parses, so it rebuilds once on
+ *      upgrade.
+ *  63: an update resolves every closure against the shared cross-LSP
+ *      registries of its languages, as a full build does, instead of a
+ *      per-file view of each file's own imports (pipeline_incremental.c),
+ *      and re-parses the other method files of a re-created Go type
+ *      (store.c). An update before could miss typed calls in C#, PHP and Go
+ *      (a member typed through a sibling file's import), so an index that
+ *      went through updates rebuilds once on upgrade.
+ *  64: Scala: a named infix call (`xs contains n`) is recorded as the method
+ *      call it stands for (`xs.contains`), so its receiver is judged as the
+ *      dotted form's is: a value nothing ties to a class of the project no
+ *      longer binds one of several members of that name, an object's member
+ *      is proven, and a call on another object is no self-recursion
+ *      (extract_calls.c). An index built before holds the old edges for its
+ *      unchanged Scala files, so it rebuilds once on upgrade.
+ *  65: Python: an import never takes a member of a class (a method, a nested
+ *      class) by its bare name. Where the package lies below src/ or lib/,
+ *      `from pkg import f` and the calls of f reach the module-level f
+ *      instead of a method f (pass_pkgmap.c). An index built before holds
+ *      the old targets for its unchanged files, so it rebuilds once on
+ *      upgrade.
+ *  66: Rust: more receivers have a type. A `match` used as a value has the
+ *      type of its first arm that does not diverge, read with the arm's
+ *      pattern bound; `x.name` without a call is the field even when a method
+ *      has that name, also through a lock guard; the types of a signature are
+ *      read through its file's imports, to the project types they name, as
+ *      those of a field are; a bare call that no
+ *      import explains has the type of the one function of that name in its
+ *      crate; and a call in an `impl` block away from its type is joined to
+ *      its caller (rust_lsp.c, pass_lsp_cross.c). A field named like a method
+ *      of its type in the same file is fenced as `<Owner>.<name>#field`, so
+ *      both nodes exist (extract_defs.c, registry.c). An index built before
+ *      holds the old targets for its unchanged files, so it rebuilds once on
+ *      upgrade.
+ *  67: Rust: the IMPLEMENTS edge of an `impl Trait for Type` outside the
+ *      type's file names the file it stands in (`impl_file`), and an update
+ *      that re-creates the type re-parses that file (pass_semantic.c,
+ *      store.c). An update before lost the edge, and the OVERRIDE edges that
+ *      rest on it, so an index built before rebuilds once on upgrade.
+ *  68: Python: `import pkg` and `from pkg import mod` reach the package also
+ *      where it lies below src/ or lib/ or is declared by a manifest, so
+ *      `pkg.f()` binds what the package exports as f and an object made
+ *      through it has its type (pass_pkgmap.c, pass_lsp_cross.c, py_lsp.c). A
+ *      call on a module is no longer bound to a method by its name
+ *      (pass_calls.c, pass_parallel.c). An index built before holds the old
+ *      targets for its unchanged files, so it rebuilds once on upgrade.
+ *  71: Python: a call on a gRPC Servicer, the serving side, is a plain CALLS
  *      edge and no GRPC_CALLS to a service named after the class
  *      (pass_parallel.c). An index built before keeps such edges for its
  *      unchanged files, so it rebuilds once on upgrade.
- *  65: Python: a call of a method of a gRPC client, <Service>Stub of a
+ *  72: Python: a call of a method of a gRPC client, <Service>Stub of a
  *      *_pb2_grpc module, gets its GRPC_CALLS edge (py_lsp.c,
  *      cbm_pipeline_emit_grpc_stub), to a Route with a module key when the
  *      generated file is not in the project (cbm_grpc_protos_t). An index built
  *      before lacks these edges for its unchanged files, so it rebuilds once on
  *      upgrade.
- *  66: Python: a method of a class whose base is a generated <Service>Servicer
+ *  73: Python: a method of a class whose base is a generated <Service>Servicer
  *      HANDLES the Route of its rpc (create_grpc_handles). An index built before
  *      lacks the edges and the services on the classes they need, so it rebuilds
  *      once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 66 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 73 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2981,6 +3047,14 @@ bool cbm_pipeline_go_name_guess_foreign(const cbm_pipeline_lsp_index_t *idx,
                                         const char **imp_keys, int imp_count,
                                         const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
                                         const char *project_name);
+/* Python: a name guess onto a method for a call whose receiver the engine knows
+ * to be a module (`click.command()` onto Group.command). A module has functions,
+ * classes and variables; it exports a method only through a variable of that
+ * name (`register = registry.register`), and then the guess stands. */
+bool cbm_pipeline_python_module_has_no_method(const cbm_pipeline_lsp_index_t *idx,
+                                              const CBMResolvedCallArray *arr, const CBMCall *call,
+                                              const cbm_resolution_t *res,
+                                              const cbm_registry_t *registry);
 void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx);
 
 #if defined(CBM_COVERAGE_MARKER_TEST_API) && CBM_COVERAGE_MARKER_TEST_API
