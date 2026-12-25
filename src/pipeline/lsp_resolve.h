@@ -354,16 +354,20 @@ static inline int cbm_pipeline_invocation_site_rank(const CBMResolvedCall *resol
 
 /* A resolver row that proves the call's receiver is a type OUTSIDE the project:
  * PHP `$r->m()` / `R::m()` where `R` is imported from a vendor namespace
- * (#1186). When its target has no graph node, it rules out every name-only
- * fallback: the method of a vendor class is not a same-named project method. */
+ * (#1186), or a Python request on the client class of an HTTP library
+ * (`self._client.post()` on an httpx.AsyncClient). When its target has no graph
+ * node, it rules out every name-only fallback: the method of a vendor class is
+ * not a same-named project method. */
 static inline bool cbm_pipeline_lsp_external_receiver(const CBMResolvedCall *resolved) {
     return resolved && resolved->strategy &&
-           strcmp(resolved->strategy, "php_external_receiver") == 0;
+           (strcmp(resolved->strategy, "php_external_receiver") == 0 ||
+            strcmp(resolved->strategy, "py_external_receiver") == 0);
 }
 
 /* The service-pattern name of a call: its callee text, or, when that names no
  * service and the LSP proved the receiver/target is an external client library
- * — PHP vendor class (`GuzzleClient::get` -> `GuzzleHttp.Client.get`, #1186)
+ * — PHP vendor class (`GuzzleClient::get` -> `GuzzleHttp.Client.get`, #1186),
+ * Python client class (`client.get` -> `httpx.AsyncClient.get`)
  * or Rust external crate client (`c.get` -> `reqwest.Client.get`, #3114) —
  * that external QN. For Rust external HTTP targets, require a known HTTP verb
  * suffix so non-request helpers (`reqwest.Url.parse`) do not mint HTTP_CALLS. */
@@ -372,8 +376,8 @@ static inline const char *cbm_pipeline_service_name(const CBMCall *call,
                                                     bool rust_external, cbm_svc_kind_t *kind) {
     *kind = cbm_service_pattern_match(call->callee_name);
     if (*kind == CBM_SVC_NONE && external && external->callee_qn && external->callee_qn[0]) {
-        bool php_ext = cbm_pipeline_lsp_external_receiver(external);
-        if (php_ext || rust_external) {
+        bool vendor = cbm_pipeline_lsp_external_receiver(external);
+        if (vendor || rust_external) {
             cbm_svc_kind_t ext_kind = cbm_service_pattern_match(external->callee_qn);
             if (ext_kind != CBM_SVC_NONE &&
                 (!rust_external || ext_kind != CBM_SVC_HTTP ||

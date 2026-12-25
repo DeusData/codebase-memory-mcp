@@ -32505,6 +32505,104 @@ TEST(pipeline_scala_infix_call_follows_the_dotted_rule_parallel) {
     PASS();
 }
 
+/* A Python request on a client object sends HTTP; the bare verb made it a route
+ * registration. The object's type decides, in whichever file it is made. The
+ * controls stay as they were: a server's routes, a receiver of unknown type and
+ * a dict. */
+static int py_http_client_not_route_case(int pad_files, const char *db_name) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_py_client_route_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "shop/net.py",
+                    "import httpx\n\n\n"
+                    "def make_client(url: str) -> httpx.AsyncClient:\n"
+                    "    return httpx.AsyncClient(base_url=url)\n");
+    write_temp_file(tmp, "shop/client.py",
+                    "import aiohttp\n"
+                    "import httpx2\n"
+                    "import requests\n"
+                    "from httpx import AsyncClient\n"
+                    "from shop.net import make_client\n\n"
+                    "CART = \"/v1/cart/constant\"\n\n\n"
+                    "class Cart:\n"
+                    "    def __init__(self, other: AsyncClient | None = None):\n"
+                    "        self._made = make_client(\"http://cart\")\n"
+                    "        self._own = httpx2.AsyncClient(base_url=\"http://cart\")\n"
+                    "        self._other = other\n\n"
+                    "    async def by_factory(self):\n"
+                    "        return await self._made.post(\"/v1/cart/factory\")\n\n"
+                    "    async def by_field(self, cart_id: str):\n"
+                    "        return await self._own.get(f\"/v1/cart/{cart_id}\")\n\n"
+                    "    async def by_optional(self):\n"
+                    "        return await self._other.delete(CART)\n\n\n"
+                    "async def by_with():\n"
+                    "    async with aiohttp.ClientSession() as session:\n"
+                    "        return await session.put(\"/v1/cart/with\")\n\n\n"
+                    "def by_local():\n"
+                    "    s = requests.Session()\n"
+                    "    return s.get(\"/v1/cart/local\")\n\n\n"
+                    "def by_import():\n"
+                    "    c = AsyncClient()\n"
+                    "    return c.get(\"/v1/cart/import\")\n\n\n"
+                    "def not_typed(thing):\n"
+                    "    return thing.get(\"/v1/cart/unknown\")\n\n\n"
+                    "def from_dict(found: dict):\n"
+                    "    return found.get(\"/v1/cart/dict\")\n");
+    write_temp_file(tmp, "shop/server.py",
+                    "from fastapi import FastAPI\n\n"
+                    "app = FastAPI()\n\n\n"
+                    "def show():\n    return 1\n\n\n"
+                    "def register():\n"
+                    "    app.get(\"/v1/show\")(show)\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, db_name, &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const struct {
+        const char *caller;
+        const char *route;
+    } sends[] = {
+        {"by_factory", "__route__POST__/v1/cart/factory"},
+        {"by_field", "__route__GET__/v1/cart/{}"},
+        {"by_optional", "__route__DELETE__/v1/cart/constant"},
+        {"by_with", "__route__PUT__/v1/cart/with"},
+        {"by_local", "__route__GET__/v1/cart/local"},
+        {"by_import", "__route__GET__/v1/cart/import"},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(sends) / sizeof(sends[0]); i++) {
+        int http = http_calls_to_route(s, project, sends[i].caller, sends[i].route);
+        int registered = calls_into_route_count(s, project, sends[i].caller);
+        if (http != 1 || registered != 0) {
+            printf("  %s: http %d (want 1), registered %d (want 0)\n", sends[i].caller, http,
+                   registered);
+            wrong++;
+        }
+    }
+    int server = calls_into_route_count(s, project, "register");
+    int server_http = http_calls_to_route(s, project, "register", "__route__GET__/v1/show");
+    int untyped = http_calls_to_route(s, project, "not_typed", "__route__GET__/v1/cart/unknown");
+    int dict = http_calls_to_route(s, project, "from_dict", "__route__GET__/v1/cart/dict");
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_EQ(server, 1);
+    ASSERT_EQ(server_http, 0);
+    ASSERT_EQ(untyped, 0);
+    ASSERT_EQ(dict, 0);
+    PASS();
+}
+
+TEST(pipeline_py_http_client_not_route_sequential) {
+    return py_http_client_not_route_case(0, "py_client_seq.db");
+}
+TEST(pipeline_py_http_client_not_route_parallel) {
+    return py_http_client_not_route_case(52, "py_client_par.db");
+}
+
 static int rust_struct_field_uses_seed_only_case(int pad_files, const char *db_name) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_uses_XXXXXX");
@@ -48572,7 +48670,7 @@ TEST(incremental_fastapi_depends_dependency_moved_endpoint_unchanged) {
  * purges the re-parsed files' rows, so it must make them again for those
  * files, and only for those. Each case indexes a small project, applies one
  * edit or deletion, indexes again, and compares the HANDLES, HTTP_CALLS,
- * ASYNC_CALLS, DATA_FLOWS, CALLS, DEFINES, DEFINES_METHOD and GRPC_CALLS edges and every
+ * ASYNC_CALLS, DATA_FLOWS, CALLS, DEFINES, DEFINES_METHOD, GRPC_CALLS and TESTS edges and every
  * Route node with a fresh full index of the edited tree. Same repository path
  * and project name both times, so every QN matches. */
 static const char RTI_API_TS[] = "export async function loadItems() {\n"
@@ -48624,7 +48722,8 @@ static char *rti_signature_ex(const char *db, const char *project, bool all_prop
         return NULL;
     }
     static const char *const types[] = {"HANDLES", "HTTP_CALLS", "ASYNC_CALLS",    "DATA_FLOWS",
-                                        "CALLS",   "DEFINES",    "DEFINES_METHOD", "GRPC_CALLS"};
+                                        "CALLS",   "DEFINES",    "DEFINES_METHOD", "GRPC_CALLS",
+                                        "TESTS"};
     enum { RTI_TYPES = (int)(sizeof(types) / sizeof(types[0])), RTI_ROUTE_TYPES = 4 };
     char **lines = NULL;
     int n = 0;
@@ -48794,6 +48893,9 @@ typedef struct {
     int flows;
     const char *base_call;  /* a GRPC_CALLS row the base index holds; NULL: not checked */
     const char *after_call; /* and one the second index holds */
+    bool check_tests;       /* the base and the second index hold these many TESTS */
+    int base_tests;
+    int tests;
 } rti_case_t;
 
 /* 0 when the base index holds `base_qn`'s Route, the second index took
@@ -48856,6 +48958,10 @@ static int rti_run_case(const rti_case_t *c, int *handles_out) {
         verdict = 12; /* the base index must hold the call, or nothing is tested */
     } else if (c->after_call && rti_count_rows(repair_sig, c->after_call) != 1) {
         verdict = 13;
+    } else if (c->check_tests && rti_count_rows(base_sig, "TESTS ") != c->base_tests) {
+        verdict = 14; /* the base index must hold the TESTS, or nothing is tested */
+    } else if (c->check_tests && rti_count_rows(repair_sig, "TESTS ") != c->tests) {
+        verdict = 15;
     }
     if (verdict != 0) {
         printf("  %s: verdict %d (route %d, HANDLES %d vs %d)\n  repair:\n%s  full:\n%s", c->name,
@@ -49768,7 +49874,10 @@ static int dfi_run(const char *name, const rti_edit_t *edits, int n_edits, int w
                           .all_props = true,
                           .check_flows = true,
                           .base_flows = DFI_BASE_FLOWS,
-                          .flows = flows};
+                          .flows = flows,
+                          .check_tests = true,
+                          .base_tests = 1, /* test_items -> /items */
+                          .tests = 1};
     return rti_run_case(&c, NULL);
 }
 
@@ -49849,6 +49958,164 @@ TEST(incremental_data_flows_handler_body_edit_legacy) {
                       DFI_ITEMS_ROUTE, DFI_BASE_FLOWS, true),
               0);
     PASS();
+}
+
+/* TESTS of a route follow its handler, while the test's file stays as it was:
+ * they go with the handler's route and come with it. The planner decides how
+ * to update for a changed decorator. */
+static const char DFI_API_NO_ROUTE_PY[] = "def list_items(limit=10):\n"
+                                          "    return {\"items\": [], \"limit\": limit}\n";
+
+static int dfi_run_tests(const char *name, const char *before, const char *after, int want_route,
+                         int base_tests, int tests) {
+    rti_edit_t files[sizeof(DFI_FILES) / sizeof(DFI_FILES[0])];
+    memcpy(files, DFI_FILES, sizeof(files));
+    files[1].content = before; /* app/api.py */
+    const rti_edit_t edits[] = {{"app/api.py", after}};
+    const rti_case_t c = {.name = name,
+                          .extra = files,
+                          .n_extra = (int)(sizeof(files) / sizeof(files[0])),
+                          .edits = edits,
+                          .n_edits = 1,
+                          .want_route = want_route,
+                          .base_qn = DFI_KIT_ROUTE,
+                          .after_qn = DFI_ITEMS_ROUTE,
+                          .after_present = tests > 0,
+                          .check_tests = true,
+                          .base_tests = base_tests,
+                          .tests = tests};
+    return rti_run_case(&c, NULL);
+}
+
+TEST(incremental_route_tests_handler_gone) {
+    ASSERT_EQ(dfi_run_tests("route gone", DFI_API_PY, DFI_API_NO_ROUTE_PY, RTI_ANY_ROUTE, 1, 0), 0);
+    PASS();
+}
+
+TEST(incremental_route_tests_handler_arrives) {
+    ASSERT_EQ(dfi_run_tests("route arrives", DFI_API_NO_ROUTE_PY, DFI_API_PY, RTI_ANY_ROUTE, 0, 1), 0);
+    PASS();
+}
+
+/* The registration leaves or enters a function's body, which is repaired in
+ * place: the update itself drops or makes the TESTS of the unchanged test. */
+#define RTT_ROUTES_GO(line)                                   \
+    "package shop\n\nimport \"github.com/gin-gonic/gin\"\n\n" \
+    "func ListItems(c *gin.Context) {}\n\n"                   \
+    "func Setup(r *gin.Engine) {\n\tprintln(\"setup\")\n" line "}\n"
+#define RTT_REGISTRATION "\tr.GET(\"/v1/items\", ListItems)\n"
+
+static int rtt_registration_case(const char *name, const char *before, const char *after,
+                                 int base_tests, int tests) {
+    static const char route[] = "__route__GET__/v1/items";
+    const rti_edit_t files[] = {
+        {"go.mod", "module example.com/shop\n\ngo 1.22\n"},
+        {"routes.go", before},
+        {"items_test.go", "package shop\n\nimport (\n\t\"net/http\"\n\t\"testing\"\n)\n\n"
+                          "func TestItems(t *testing.T) {\n\thttp.Get(\"/v1/items\")\n}\n"},
+    };
+    const rti_edit_t edits[] = {{"routes.go", after}};
+    const rti_case_t c = {.name = name,
+                          .extra = files,
+                          .n_extra = 3,
+                          .edits = edits,
+                          .n_edits = 1,
+                          .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                          .base_qn = RTI_SVELTE_GET, /* always there */
+                          .after_qn = route,
+                          .after_present = tests > 0,
+                          .check_tests = true,
+                          .base_tests = base_tests,
+                          .tests = tests};
+    return rti_run_case(&c, NULL);
+}
+
+TEST(incremental_route_tests_registration_removed) {
+    ASSERT_EQ(rtt_registration_case("registration removed", RTT_ROUTES_GO(RTT_REGISTRATION),
+                                    RTT_ROUTES_GO(""), 1, 0),
+              0);
+    PASS();
+}
+
+TEST(incremental_route_tests_registration_added) {
+    ASSERT_EQ(rtt_registration_case("registration added", RTT_ROUTES_GO(""),
+                                    RTT_ROUTES_GO(RTT_REGISTRATION), 0, 1),
+              0);
+    PASS();
+}
+
+/* A test's request is a TESTS edge onto the route only when production code of
+ * the project handles it and the address names no host. */
+static int route_tests_case(int pad_files, const char *db_name) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_route_tests_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "app/api.py",
+                    "from flask import Flask\n\napp = Flask(__name__)\n\n\n"
+                    "@app.get(\"/v1/items\")\ndef list_items():\n    return []\n");
+    write_temp_file(tmp, "app/client.py",
+                    "import requests\n\n\n"
+                    "def test_connection():\n    return 1\n\n\n"
+                    "def fetch():\n    return requests.get(\"/v1/items\")\n");
+    write_temp_file(tmp, "app/log.py",
+                    "from x import CONF_PATH\n\nDEFAULT_LOG = \"/var/log/app.log\"\n\n\n"
+                    "def setup(config):\n    return config.get(CONF_PATH, DEFAULT_LOG)\n");
+    write_temp_file(tmp, "tests/test_api.py",
+                    "import requests\nfrom flask import Flask\n\nown = Flask(__name__)\n\n\n"
+                    "@own.get(\"/v1/own\")\ndef own_handler():\n    return []\n\n\n"
+                    "def test_served():\n    requests.get(\"/v1/items\")\n\n\n"
+                    "def test_other_host():\n"
+                    "    requests.get(\"https://example.com/v1/items\")\n\n\n"
+                    "def test_own_app():\n    requests.get(\"/v1/own\")\n\n\n"
+                    "def test_unserved():\n    requests.get(\"/v1/nobody\")\n\n\n"
+                    "def test_constant():\n    requests.get(\"/var/log/app.log\")\n\n\n"
+                    "def helper():\n    requests.get(\"/v1/items\")\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, db_name, &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int requests = http_calls_to_route(s, project, "test_own_app", "__route__GET__/v1/own") +
+                   http_calls_to_route(s, project, "test_unserved", "__route__GET__/v1/nobody") +
+                   http_calls_to_route(s, project, "fetch", "__route__GET__/v1/items") +
+                   http_calls_to_route(s, project, "test_constant",
+                                       "__route__GET__/var/log/app.log") +
+                   http_calls_to_route(s, project, "helper", "__route__GET__/v1/items");
+    int served = 0;
+    int total = 0;
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    if (cbm_store_find_edges_by_type(s, project, "TESTS", &edges, &count) == CBM_STORE_OK) {
+        for (int i = 0; i < count; i++) {
+            cbm_node_t src = {0};
+            cbm_node_t tgt = {0};
+            cbm_store_find_node_by_id(s, edges[i].source_id, &src);
+            cbm_store_find_node_by_id(s, edges[i].target_id, &tgt);
+            if (tgt.label && strcmp(tgt.label, "Route") == 0) {
+                total++;
+                served += src.name && strcmp(src.name, "test_served") == 0 &&
+                          strcmp(tgt.qualified_name, "__route__GET__/v1/items") == 0;
+            }
+            cbm_node_free_fields(&src);
+            cbm_node_free_fields(&tgt);
+        }
+        cbm_store_free_edges(edges, count);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(requests, 5); /* the controls request something, or nothing is tested */
+    ASSERT_EQ(served, 1);
+    ASSERT_EQ(total, 1);
+    PASS();
+}
+
+TEST(pipeline_route_tests_over_http_sequential) {
+    return route_tests_case(0, "route_tests_seq.db");
+}
+TEST(pipeline_route_tests_over_http_parallel) {
+    return route_tests_case(52, "route_tests_par.db");
 }
 
 static int dfi_flows_between(const cbm_gbuf_t *gb, int64_t src, int64_t tgt) {
@@ -58632,6 +58899,8 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_rust_url_helper_no_fabrication_issue3115);
     RUN_TEST(pipeline_rust_http_client_not_route_sequential_issue3114);
     RUN_TEST(pipeline_rust_http_client_not_route_parallel_issue3114);
+    RUN_TEST(pipeline_py_http_client_not_route_sequential);
+    RUN_TEST(pipeline_py_http_client_not_route_parallel);
     RUN_TEST(pipeline_rust_struct_field_uses_seed_only_issue3114);
     RUN_TEST(pipeline_url_constant_folding_http_calls_issue706_1147);
     RUN_TEST(pipeline_folded_topics_preserve_identity_sequential_parallel);
@@ -58966,6 +59235,12 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_data_flows_sveltekit_handler_edit);
     RUN_TEST(incremental_data_flows_sveltekit_caller_edit);
     RUN_TEST(incremental_data_flows_handler_body_edit_legacy);
+    RUN_TEST(incremental_route_tests_handler_gone);
+    RUN_TEST(incremental_route_tests_handler_arrives);
+    RUN_TEST(incremental_route_tests_registration_removed);
+    RUN_TEST(incremental_route_tests_registration_added);
+    RUN_TEST(pipeline_route_tests_over_http_sequential);
+    RUN_TEST(pipeline_route_tests_over_http_parallel);
     RUN_TEST(incremental_data_flows_scoped_contract);
     /* Incremental */
     RUN_TEST(incremental_full_then_noop);
