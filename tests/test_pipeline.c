@@ -56044,6 +56044,88 @@ TEST(pipeline_c_include_lookup_stays_in_repo_root) {
  * the fixture past MIN_FILES_FOR_PARALLEL, so the fresh full index resolves
  * calls on the same parallel path as the repair: the sequential path writes
  * the same CALLS properties in another key order. */
+/* inc_root_graph_digest compares properties as text, and one worker writes some
+ * keys in another order than the repair: the update tests below fix the count. */
+static char *inc_four_workers(void) {
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    return saved;
+}
+
+static void inc_restore_workers(char *saved) {
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    free(saved);
+}
+
+static int inc_method_calls(const char *db, const char *from, const char *to) {
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+             "t.id=e.target_id WHERE e.type='CALLS' AND s.name='%s' AND t.name='%s' AND "
+             "t.label='Method'",
+             from, to);
+    return k8s_inc_count(db, sql);
+}
+
+/* Only the calling file changes. The class it calls into was read with a parse
+ * error, so a full index keeps the call (#3475): the class's stand-in must carry
+ * that mark too. The class read clean is the control. */
+TEST(pipeline_cpp_update_keeps_calls_onto_unclear_class) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_unclear_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char root[512];
+    snprintf(root, sizeof(root), "%s/repo", tmp);
+    write_temp_file(root, "lib/odd.h",
+                    "class Odd {\n public:\n  void helper(int n) { int x = ; }\n};\n"
+                    "class Even {\n public:\n  void calm(int n) {}\n};\n");
+    write_temp_file(root, "lib/use.cpp",
+                    "#include \"odd.h\"\nvoid run() {\n  helper(1);\n  calm(1);\n}\n");
+    for (int i = 0; i < 60; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "fill/fill_%02d.cpp", i);
+        snprintf(body, sizeof(body), "int fill_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(root, name, body);
+    }
+    char db[512];
+    char fresh_db[512];
+    snprintf(db, sizeof(db), "%s/graph.db", tmp);
+    snprintf(fresh_db, sizeof(fresh_db), "%s/fresh.db", tmp);
+    char *workers = inc_four_workers();
+    int rc_full = inc_root_index_from(root, db, root);
+    int before = inc_method_calls(db, "run", "helper");
+    write_temp_file(root, "lib/use.cpp",
+                    "#include \"odd.h\"\nvoid run() {\n  helper(2);\n  calm(1);\n}\n");
+    cbm_pipeline_incremental_test_reset_faults();
+    int rc_incr = inc_root_index_from(root, db, root);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    int rc_fresh = inc_root_index_from(root, fresh_db, root);
+    inc_restore_workers(workers);
+    int helper = inc_method_calls(db, "run", "helper");
+    int calm = inc_method_calls(db, "run", "calm");
+    int incr_rows = 0;
+    int fresh_rows = 0;
+    uint64_t incr_digest = inc_root_graph_digest(db, &incr_rows);
+    uint64_t fresh_digest = inc_root_graph_digest(fresh_db, &fresh_rows);
+    th_rmtree(tmp);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_EQ(before, 1);
+    ASSERT_EQ(rc_incr, 0);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(rc_fresh, 0);
+    ASSERT_EQ(helper, 1);
+    ASSERT_EQ(calm, 0);
+    ASSERT_EQ(incr_rows, fresh_rows);
+    ASSERT(incr_digest == fresh_digest);
+    PASS();
+}
+
 TEST(pipeline_c_header_edit_refreshes_includers_incrementally) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "%s/cbm_incedit_XXXXXX", cbm_tmpdir());
@@ -57986,6 +58068,7 @@ TEST(pipeline_cpp_namespace_includers_over_budget_decline_to_full) {
 }
 
 SUITE(pipeline) {
+    RUN_TEST(pipeline_cpp_update_keeps_calls_onto_unclear_class);
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
     RUN_TEST(pipeline_c_include_error_keeps_expansion_without_includes);
