@@ -785,25 +785,26 @@ static CBMFileResult *sem_get_or_extract(cbm_pipeline_ctx_t *ctx, int file_idx,
 
 void cbm_semantic_impl_trait_edge(cbm_gbuf_t *edges, const cbm_gbuf_node_t *type,
                                   const cbm_gbuf_node_t *trait, const char *rel) {
-    static const char fmt[] = "{\"impl_file\":\"%s\"}";
     if (!rel || !type->file_path || strcmp(type->file_path, rel) == 0) {
         cbm_gbuf_insert_edge(edges, type->id, trait->id, "IMPLEMENTS", "{}");
         return;
     }
     /* An escape writes up to six bytes for one; a path cut short would name
-     * another file, so both buffers hold the whole of it. */
-    size_t esc_cap = (strlen(rel) * strlen("\\u0000")) + SKIP_ONE;
-    size_t cap = esc_cap + sizeof(fmt);
-    char *buf = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, esc_cap + cap);
-    if (!buf) {
+     * another file, so the buffer holds the whole of it. */
+    static const char head[] = "{\"impl_file\":\"";
+    static const char tail[] = "\"}";
+    size_t cap = sizeof(head) + (strlen(rel) * strlen("\\u0000")) + sizeof(tail);
+    char *props = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, cap);
+    if (!props) {
         cbm_gbuf_insert_edge(edges, type->id, trait->id, "IMPLEMENTS", "{}");
         return;
     }
-    char *props = buf + esc_cap;
-    cbm_json_escape(buf, (int)esc_cap, rel);
-    snprintf(props, cap, fmt, buf);
+    memcpy(props, head, sizeof(head));
+    size_t at = sizeof(head) - SKIP_ONE;
+    at += (size_t)cbm_json_escape(props + at, (int)(cap - at), rel);
+    memcpy(props + at, tail, sizeof(tail));
     cbm_gbuf_insert_edge(edges, type->id, trait->id, "IMPLEMENTS", props);
-    cbm_free(CBM_MEM_CLASS_SEMANTIC, buf);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, props);
 }
 
 /* Resolve Rust impl traits for the extraction results of one file, `rel`. */
