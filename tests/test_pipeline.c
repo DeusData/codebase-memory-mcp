@@ -21379,7 +21379,8 @@ TEST(pipeline_go_multi_return_receiver_is_typed_parallel) {
  * does not know the type, or cannot rule the project out. The project has a type
  * named like the foreign one: the imports of the file that declares the field
  * tell them apart, whichever file the call is in. The project also has a
- * directory named like a foreign package (lib/stock). With `go_mod` false
+ * directory named like a foreign package (lib/stock), and types named like the
+ * fields: the owners a guess would take. With `go_mod` false
  * only a package.json says which packages are the project's. pad_files > 0
  * forces the parallel resolver. */
 static int go_foreign_receiver_case(bool go_mod, int pad_files) {
@@ -21402,8 +21403,10 @@ static int go_foreign_receiver_case(bool go_mod, int pad_files) {
                     "package model\n\n"
                     "type CartClient struct{}\n\n"
                     "func (c *CartClient) Refresh() {}\n\n"
-                    "func (c *CartClient) Unpack() {}\n\n"
-                    "func (c *CartClient) Open(name string) {}\n\n"
+                    "type Basket struct{}\n\n"
+                    "func (b *Basket) Unpack() {}\n\n"
+                    "type Files struct{}\n\n"
+                    "func (f *Files) Open(name string) {}\n\n"
                     "type Store interface{ Keep(id string) }\n");
     /* The one type of the project with the methods of context.Context. */
     write_temp_file(tmp, "lib/fake/context.go",
@@ -21438,7 +21441,7 @@ static int go_foreign_receiver_case(bool go_mod, int pad_files) {
                     "package svc\n\n"
                     "func (h *Handler) NoImport() { h.carts.GetCart(\"1\") }\n\n"
                     "func (h *holder) ProjectField() { h.model.Refresh() }\n\n"
-                    "func (h *holder) SameDirName() { h.item.Unpack() }\n\n"
+                    "func (h *holder) SameDirName() { h.basket.Unpack() }\n\n"
                     "func (h *holder) Interface() { h.files.Open(\"a\") }\n\n"
                     "func (h *holder) OneImplementer() error { return h.ctx.Err() }\n\n"
                     "func (h *holder) ProjectInterface() { h.store.Keep(\"a\") }\n");
@@ -21453,12 +21456,12 @@ static int go_foreign_receiver_case(bool go_mod, int pad_files) {
                     "\t\"example.com/shop/lib/refs\"\n"
                     ")\n\n"
                     "type holder struct {\n"
-                    "\tref   *refs.Ref[cartpb.Cart]\n"
-                    "\tmodel *model.CartClient\n"
-                    "\titem  *stock.Item\n"
-                    "\tfiles http.FileSystem\n"
-                    "\tctx   context.Context\n"
-                    "\tstore model.Store\n"
+                    "\tref    *refs.Ref[cartpb.Cart]\n"
+                    "\tmodel  *model.CartClient\n"
+                    "\tbasket *stock.Item\n"
+                    "\tfiles  http.FileSystem\n"
+                    "\tctx    context.Context\n"
+                    "\tstore  model.Store\n"
                     "}\n\n"
                     "func (h *holder) GenericField() { h.ref.Release() }\n\n"
                     "func ProjectPackage() { refs.OpenRefs() }\n");
