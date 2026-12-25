@@ -21403,7 +21403,17 @@ static int go_foreign_receiver_case(bool go_mod, int pad_files) {
                     "type CartClient struct{}\n\n"
                     "func (c *CartClient) Refresh() {}\n\n"
                     "func (c *CartClient) Unpack() {}\n\n"
-                    "func (c *CartClient) Open(name string) {}\n");
+                    "func (c *CartClient) Open(name string) {}\n\n"
+                    "type Store interface{ Keep(id string) }\n");
+    /* The one type of the project with the methods of context.Context. */
+    write_temp_file(tmp, "lib/fake/context.go",
+                    "package fake\n\n"
+                    "import \"time\"\n\n"
+                    "type Context struct{}\n\n"
+                    "func (c *Context) Deadline() (time.Time, bool) { return time.Time{}, false }\n\n"
+                    "func (c *Context) Done() <-chan struct{} { return nil }\n\n"
+                    "func (c *Context) Err() error { return nil }\n\n"
+                    "func (c *Context) Value(key any) any { return nil }\n");
     write_temp_file(tmp, "lib/stock/stock.go", "package stock\n\nfunc Count() int { return 1 }\n");
     /* No project import in these two: with one, the guess is already weak. */
     write_temp_file(tmp, "svc/handler.go",
@@ -21429,10 +21439,13 @@ static int go_foreign_receiver_case(bool go_mod, int pad_files) {
                     "func (h *Handler) NoImport() { h.carts.GetCart(\"1\") }\n\n"
                     "func (h *holder) ProjectField() { h.model.Refresh() }\n\n"
                     "func (h *holder) SameDirName() { h.item.Unpack() }\n\n"
-                    "func (h *holder) Interface() { h.files.Open(\"a\") }\n");
+                    "func (h *holder) Interface() { h.files.Open(\"a\") }\n\n"
+                    "func (h *holder) OneImplementer() error { return h.ctx.Err() }\n\n"
+                    "func (h *holder) ProjectInterface() { h.store.Keep(\"a\") }\n");
     write_temp_file(tmp, "svc/refs.go",
                     "package svc\n\n"
                     "import (\n"
+                    "\t\"context\"\n"
                     "\t\"net/http\"\n\n"
                     "\t\"example.com/api/lib/stock\"\n"
                     "\t\"example.com/cart-client/gen/cartpb\"\n"
@@ -21444,6 +21457,8 @@ static int go_foreign_receiver_case(bool go_mod, int pad_files) {
                     "\tmodel *model.CartClient\n"
                     "\titem  *stock.Item\n"
                     "\tfiles http.FileSystem\n"
+                    "\tctx   context.Context\n"
+                    "\tstore model.Store\n"
                     "}\n\n"
                     "func (h *holder) GenericField() { h.ref.Release() }\n\n"
                     "func ProjectPackage() { refs.OpenRefs() }\n");
@@ -21476,6 +21491,7 @@ static int go_foreign_receiver_case(bool go_mod, int pad_files) {
         {".GenericField", ".Release", 1}, {".ProjectPackage", ".OpenRefs", 1},
         {".NoImport", ".GetCart", 0},     {".ProjectField", ".Refresh", 1},
         {".SameDirName", ".Unpack", 0},   {".Interface", ".Open", 0},
+        {".OneImplementer", ".Err", 0},   {".ProjectInterface", ".Store.Keep", 1},
     };
     int wrong = 0;
     for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
