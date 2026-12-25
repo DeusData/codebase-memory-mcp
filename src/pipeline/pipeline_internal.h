@@ -2598,8 +2598,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      both nodes exist (extract_defs.c, registry.c). An index built before
  *      holds the old targets for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  68: Go: a declared type from outside the project keeps the import path the
+ *      declaring file gives it (type_scope.c), so a call on it is no longer
+ *      bound by name where the project has a type of the same name. An index
+ *      built before keeps such CALLS edges for its unchanged files, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 66 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 68 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
