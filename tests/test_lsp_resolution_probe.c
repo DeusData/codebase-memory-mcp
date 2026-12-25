@@ -1629,6 +1629,9 @@ TEST(lrp_ts_barrel_explicit_export_wins_over_star) {
         {"export declare const safe: any;\n", NULL},
         {"export namespace safe { export const x = 1; }\n", NULL},
         {"import * as ns from './evil';\nexport import safe = ns.evil;\n", NULL},
+        /* a comment between the words */
+        {"export * as /* c */ safe from './evil';\n", NULL},
+        {"import * as ns from './evil';\nexport import /* c */ safe = ns.evil;\n", NULL},
         /* nothing explicit: the star answers */
         {"export { evil as other } from './evil';\n", "good.safe"},
     };

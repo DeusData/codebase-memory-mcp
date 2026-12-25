@@ -25,7 +25,9 @@
  *   S name spec          export * as name from spec
  *   F name spec orig     export { orig as name } from spec
  *   L name local         export { local as name } (and `export default x;`:
- *                        name "default")
+ *                        name "default"). F and L end in one more field, t,
+ *                        when the export is a type only (`export type { x }`,
+ *                        `export { type x }`)
  *   D name flags         a top-level declaration: e exported, d the default
  *                        export (flags "-" for none)
  *   E name               a name exported without a D record: one that an
@@ -710,7 +712,29 @@ static bool ts_has_default(TSNode stmt) {
     return false;
 }
 
-static void ts_walk_export_clause(ts_walk_t *w, TSNode clause, TSNode src) {
+/* The first named child that is no comment. */
+static TSNode ts_first_word(TSNode n) {
+    uint32_t nc = ts_node_named_child_count(n);
+    for (uint32_t i = 0; i < nc; i++) {
+        TSNode c = ts_node_named_child(n, i);
+        if (!ts_kind(c, "comment")) {
+            return c;
+        }
+    }
+    return (TSNode){0};
+}
+
+static bool ts_has_type_word(TSNode n) {
+    uint32_t nc = ts_node_child_count(n);
+    for (uint32_t i = 0; i < nc; i++) {
+        if (ts_kind(ts_node_child(n, i), "type")) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ts_walk_export_clause(ts_walk_t *w, TSNode clause, TSNode src, bool types) {
     TSTreeCursor cur = ts_tree_cursor_new(clause);
     for (bool more = ts_tree_cursor_goto_first_child(&cur); more;
          more = ts_tree_cursor_goto_next_sibling(&cur)) {
@@ -734,6 +758,9 @@ static void ts_walk_export_clause(ts_walk_t *w, TSNode clause, TSNode src) {
             ts_string_field(w, src);
             ts_node_field(w, name);
         }
+        if (types || ts_has_type_word(spec)) {
+            ts_sb_field(w->sb, "t", SKIP_ONE);
+        }
     }
     ts_tree_cursor_delete(&cur);
 }
@@ -745,7 +772,7 @@ static void ts_walk_export(ts_walk_t *w, TSNode stmt) {
     bool dflt = ts_has_default(stmt);
     if (!ts_node_is_null(decl)) {
         if (ts_kind(decl, "import_alias")) {
-            ts_export_rec(w, ts_node_named_child(decl, 0));
+            ts_export_rec(w, ts_first_word(decl));
         } else {
             ts_walk_decl(w, decl, true, dflt, NULL, 0);
         }
@@ -756,11 +783,11 @@ static void ts_walk_export(ts_walk_t *w, TSNode stmt) {
     for (uint32_t i = 0; i < nc; i++) {
         TSNode c = ts_node_child(stmt, i);
         if (ts_kind(c, "export_clause")) {
-            ts_walk_export_clause(w, c, src);
+            ts_walk_export_clause(w, c, src, ts_has_type_word(stmt));
             return;
         }
         if (ts_kind(c, "namespace_export") && !ts_node_is_null(src)) {
-            TSNode id = ts_node_named_child(c, 0);
+            TSNode id = ts_first_word(c);
             if (!ts_node_is_null(id)) {
                 ts_sb_puts(w->sb, "\nS");
                 ts_node_field(w, id);

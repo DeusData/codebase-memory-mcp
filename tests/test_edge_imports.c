@@ -744,13 +744,14 @@ TEST(ei_typescript_alias_import_spelling_index_targets_index_module) {
 
 /* `export * as ns from './m'` keeps the module dependency: one IMPORTS edge
  * from the barrel, named `ns`, of the namespace kind (no name of m is walked
- * through it). */
+ * through it), also with a comment between the words. */
 TEST(ei_typescript_namespace_reexport_keeps_imports_edge) {
     static const EILangFile f[] = {
         {"src/m.ts", "export function one(): number {\n"
                      "  return 1;\n"
                      "}\n"},
-        {"src/barrel.ts", "export * as ns from './m';\n"},
+        {"src/barrel.ts", "export * as ns from './m';\n"
+                          "export * as /* c */ other from './m';\n"},
     };
 
     EILangProj lp;
@@ -768,12 +769,13 @@ TEST(ei_typescript_namespace_reexport_keeps_imports_edge) {
     for (int i = 0; i < edge_count; i++) {
         const char *props = edges[i].properties_json ? edges[i].properties_json : "";
         bool ns = strstr(props, "\"local_name\":\"ns\"") != NULL;
-        named += ns && strstr(props, "\"reexport\":\"namespace\"") ? 1 : 0;
+        bool other = strstr(props, "\"local_name\":\"other\"") != NULL;
+        named += (ns || other) && strstr(props, "\"reexport\":\"namespace\"") ? 1 : 0;
     }
     cbm_store_free_edges(edges, edge_count);
     ei_cleanup(&lp, store);
 
-    ASSERT_EQ(named, 1);
+    ASSERT_EQ(named, 2);
     PASS();
 }
 

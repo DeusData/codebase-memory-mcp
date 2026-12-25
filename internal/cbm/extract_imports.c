@@ -1983,6 +1983,10 @@ static void process_es_export_statement(CBMExtractCtx *ctx, TSNode node) {
              * one name, `ns`, so the module dependency stays and no name of
              * the module is re-exported. `ns` may be a string name. */
             TSNode name = ts_node_named_child(child, 0);
+            for (uint32_t j = SKIP_ONE;
+                 !ts_node_is_null(name) && strcmp(ts_node_type(name), "comment") == 0; j++) {
+                name = ts_node_named_child(child, j);
+            }
             const char *ns =
                 ts_node_is_null(name) ? NULL : strip_quotes(a, cbm_node_text(a, name, ctx->source));
             if (ns && ns[0]) {
