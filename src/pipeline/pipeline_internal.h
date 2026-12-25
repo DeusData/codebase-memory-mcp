@@ -2924,8 +2924,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      read (c_sharp/scanner.c, #1801), and a call in a nested Java block has
  *      one record (java_lsp.c). An index built before lacks the first two for
  *      its unchanged files, so it rebuilds once on upgrade.
+ *  95: axios.create({ baseURL }) resolves static template path suffixes,
+ *      nullish/logical-OR fallbacks, `+` concatenations, and top-level `const`
+ *      bindings in addition to plain string literals (extract_defs.c, #3366).
+ *      An index built before left http_base_url empty for those clients, so it
+ *      rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 94 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 95 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
