@@ -4187,7 +4187,9 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
              * the callers whose Route key follows it are not its dependents. Nor
              * are the methods of a server, in another file than its struct. */
             why = "grpc_service_changed";
-        } else {
+        } else if ((why = cbm_lsp_surface_go_interface_decline(
+                        stored_row->defs_json, fresh_row->defs_json, plan->stored_rows,
+                        plan->stored_count)) == NULL) {
             n_surface_changed++;
             dep_targets[dep_target_count++] = changed_paths[i];
             identity_old[identity_count] = stored_row->defs_json;

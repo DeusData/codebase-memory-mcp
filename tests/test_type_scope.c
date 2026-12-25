@@ -2947,6 +2947,71 @@ TEST(type_scope_incremental_embedded_interface_change_matches_full) {
     PASS();
 }
 
+/* What an interface has changes, and the caller, which gets it from a function
+ * of a third file, has no edge to the changed file: S embeds another interface,
+ * or J loses the method that kept Two's from being one declaration. No index from
+ * scratch when Solo, which no interface embeds, loses the same method, or when I
+ * loses one that Apart has too, as no interface embeds both. */
+static int go_iface_methods_after(cbm_store_t *s, const char *project, const char *label) {
+    int one = ts_calls_to(s, project, "CallOne", "cart.J.List", TS_LSP);
+    int two = ts_calls_to(s, project, "CallTwo", "cart.I.List", TS_LSP);
+    printf("  go interface methods change (%s): one=%d two=%d\n", label, one, two);
+    return !((one == 1 && two == 0) || (one == 0 && two == 1));
+}
+
+static int go_iface_methods_before(cbm_store_t *s, const char *project, const char *label) {
+    (void)label;
+    return ts_calls_to(s, project, "CallOne", "cart.I.List", TS_LSP) != 1 ||
+           ts_calls_to(s, project, "CallTwo", "List", TS_LSP) != 0;
+}
+
+TEST(type_scope_incremental_go_interface_methods_change_matches_full) {
+    const ts_file_t files[] = {
+        {"go.mod", "module example.com/shop\n\ngo 1.21\n"},
+        {"cart/ij.go", "package cart\n\ntype I interface {\n\tList()\n\tKeep()\n}\n\n"
+                       "type J interface{ List() }\n"},
+        {"cart/s.go", "package cart\n\ntype S interface{ I }\n"},
+        {"cart/solo.go", "package cart\n\ntype Solo interface {\n\tList()\n\tKeep()\n}\n"},
+        {"cart/apart.go", "package cart\n\ntype Apart interface{ Keep() }\n\n"
+                          "type Shell interface{ Apart }\n"},
+        {"cart/two.go", "package cart\n\ntype Mid interface{ J }\n\n"
+                        "type Two interface {\n\tI\n\tMid\n}\n"},
+        {"cart/get.go", "package cart\n\nfunc GetS() S { return nil }\n\nfunc GetTwo() Two { return nil }\n"},
+        {"app/one.go", "package app\n\nimport \"example.com/shop/cart\"\n\n"
+                       "func CallOne() { cart.GetS().List() }\n"},
+        {"app/two.go", "package app\n\nimport \"example.com/shop/cart\"\n\n"
+                       "func CallTwo() { cart.GetTwo().List() }\n"},
+        {NULL, NULL}};
+    const ts_file_t edits[][2] = {
+        {{"cart/s.go", "package cart\n\ntype S interface{ J }\n"}, {NULL, NULL}},
+        {{"cart/ij.go", "package cart\n\ntype I interface {\n\tList()\n\tKeep()\n}\n\n"
+                        "type J interface{}\n"},
+         {NULL, NULL}}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(edits) / sizeof(edits[0]); i++) {
+        ts_incr_result_t r =
+            ts_incremental_checked(files, CBM_LANG_GO, 0, edits[i], "go interface methods change",
+                                   NULL, go_iface_methods_after);
+        wrong += !r.same_graph || r.after_bad != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    const ts_file_t repairs[][2] = {
+        {{"cart/solo.go", "package cart\n\ntype Solo interface {\n\tKeep()\n}\n"}, {NULL, NULL}},
+        {{"cart/ij.go", "package cart\n\ntype I interface {\n\tList()\n}\n\n"
+                        "type J interface{ List() }\n"},
+         {NULL, NULL}}};
+    for (size_t i = 0; i < sizeof(repairs) / sizeof(repairs[0]); i++) {
+        ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_GO, 0, repairs[i],
+                                                    "go interface method without a twin",
+                                                    go_iface_methods_before,
+                                                    go_iface_methods_before);
+        ASSERT_EQ(r.route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        ASSERT_TRUE(r.same_graph);
+        ASSERT_EQ(r.before_bad + r.after_bad, 0);
+    }
+    PASS();
+}
+
 /* Round 3, N4 (the review's go-emb16): a body edit of the file declaring a
  * struct of 17 embedded types is a one-file repair, and the repaired graph is
  * the full index's: the per-file route takes the struct's embedded types from
@@ -3252,6 +3317,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_incremental_named_type_field_change_matches_full);
     RUN_TEST(type_scope_incremental_named_type_embed_change_matches_full);
     RUN_TEST(type_scope_incremental_embedded_interface_change_matches_full);
+    RUN_TEST(type_scope_incremental_go_interface_methods_change_matches_full);
     RUN_TEST(type_scope_incremental_many_embedded_types_match_full);
     RUN_TEST(type_scope_incremental_many_fields_match_full);
     RUN_TEST(type_scope_incremental_python_class_body_binding_matches_full);

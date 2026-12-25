@@ -502,6 +502,228 @@ int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, cons
     return changed;
 }
 
+/* The defs of a row by qualified name, or NULL; both borrowed from `doc`. */
+static CBMHashTable *surface_defs_by_qn(yyjson_doc *doc) {
+    yyjson_val *lsp = yyjson_obj_get(yyjson_doc_get_root(doc), "lsp");
+    CBMHashTable *defs = cbm_ht_create((uint32_t)yyjson_arr_size(lsp) * PAIR_LEN + CBM_SZ_16);
+    yyjson_arr_iter it = yyjson_arr_iter_with(lsp);
+    for (yyjson_val *d = defs ? yyjson_arr_iter_next(&it) : NULL; d;
+         d = yyjson_arr_iter_next(&it)) {
+        const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+        if (qn) {
+            cbm_ht_set(defs, qn, d);
+        }
+    }
+    return defs;
+}
+
+static bool surface_go_interface(const CBMHashTable *defs, const char *qn) {
+    yyjson_val *d = qn ? (yyjson_val *)cbm_ht_get(defs, qn) : NULL;
+    yyjson_val *lang = yyjson_obj_get(d, "lg");
+    return yyjson_is_int(lang) && yyjson_get_int(lang) == (int)CBM_LANG_GO &&
+           yyjson_get_bool(yyjson_obj_get(d, "ii"));
+}
+
+/* The QN a def's stored identities ("spelling=QN|...") give the spelling. */
+static const char *surface_identity(CBMArena *a, const char *ty, const char *spelling, size_t len) {
+    for (const char *p = ty; p && *p;) {
+        size_t entry = strcspn(p, "|");
+        if (entry > len && p[len] == '=' && memcmp(p, spelling, len) == 0) {
+            return cbm_arena_strndup(a, p + len + SKIP_ONE, entry - len - SKIP_ONE);
+        }
+        p += entry + (p[entry] == '|' ? SKIP_ONE : 0);
+    }
+    return NULL;
+}
+
+/* An interface and a type it embeds, or an interface and a method of its own. */
+typedef struct {
+    const char *owner;
+    const char *name;
+} go_pair_t;
+
+typedef struct {
+    CBMArena arena;
+    go_pair_t *items;
+    int count;
+    int cap;
+} go_pairs_t;
+
+static bool go_pairs_add(go_pairs_t *p, const char *owner, const char *name) {
+    if (p->count == p->cap) {
+        int cap = p->cap ? p->cap * PAIR_LEN : CBM_SZ_16;
+        go_pair_t *grown = cbm_arena_alloc(&p->arena, (size_t)cap * sizeof(*grown));
+        if (!grown) {
+            return false;
+        }
+        if (p->count) {
+            memcpy(grown, p->items, (size_t)p->count * sizeof(*grown));
+        }
+        p->items = grown;
+        p->cap = cap;
+    }
+    owner = cbm_arena_strdup(&p->arena, owner);
+    name = cbm_arena_strdup(&p->arena, name);
+    p->items[p->count] = (go_pair_t){owner, name};
+    p->count += owner && name;
+    return owner && name;
+}
+
+/* Add the types the interface `def` embeds: a bare name is one of its own
+ * package, and what is outside the project has no QN. */
+static bool surface_go_embeds(go_pairs_t *embeds, yyjson_val *def) {
+    CBMArena *a = &embeds->arena;
+    const char *package = yyjson_get_str(yyjson_obj_get(def, "dm"));
+    const char *ty = yyjson_get_str(yyjson_obj_get(def, "ty"));
+    for (const char *p = yyjson_get_str(yyjson_obj_get(def, "emb")); p && *p;) {
+        size_t len = strcspn(p, "|["); /* without type arguments */
+        const char *qn = NULL;
+        if (memchr(p, '.', len)) {
+            qn = surface_identity(a, ty, p, len);
+        } else if (package) {
+            qn = cbm_arena_sprintf(a, "%s.%.*s", package, (int)len, p);
+        }
+        if (qn && !go_pairs_add(embeds, yyjson_get_str(yyjson_obj_get(def, "qn")), qn)) {
+            return false;
+        }
+        p += strcspn(p, "|");
+        p += *p == '|' ? SKIP_ONE : 0;
+    }
+    return true;
+}
+
+/* The interfaces that have the methods of `qn` by embedding, at any depth. */
+static CBMHashTable *go_outer_interfaces(const go_pairs_t *embeds, const char *qn) {
+    CBMHashTable *outer = cbm_ht_create(CBM_SZ_16);
+    for (bool more = outer != NULL; more;) {
+        more = false;
+        for (int i = 0; i < embeds->count; i++) {
+            const go_pair_t *e = &embeds->items[i];
+            if ((strcmp(e->name, qn) == 0 || cbm_ht_get(outer, e->name)) &&
+                !cbm_ht_get(outer, e->owner)) {
+                cbm_ht_set(outer, e->owner, (void *)e->owner);
+                more = true;
+            }
+        }
+    }
+    return outer;
+}
+
+/* Whether some interface has the `lost` method from another one as well. */
+static const char *go_lost_twin(const go_pair_t *lost, const go_pairs_t *embeds,
+                                const go_pairs_t *methods) {
+    CBMHashTable *outer = go_outer_interfaces(embeds, lost->owner);
+    const char *why = outer ? NULL : "alloc";
+    int twins = why || cbm_ht_count(outer) == 0 ? 0 : methods->count;
+    for (int m = 0; m < twins && !why; m++) {
+        const go_pair_t *twin = &methods->items[m];
+        if (strcmp(twin->name, lost->name) != 0 || strcmp(twin->owner, lost->owner) == 0) {
+            continue;
+        }
+        CBMHashTable *others = go_outer_interfaces(embeds, twin->owner);
+        why = others ? NULL : "alloc";
+        for (int i = 0; i < embeds->count && !why; i++) {
+            const char *owner = embeds->items[i].owner;
+            if (cbm_ht_get(outer, owner) && cbm_ht_get(others, owner)) {
+                why = "go_embedded_method_lost";
+            }
+        }
+        cbm_ht_free(others);
+    }
+    cbm_ht_free(outer);
+    return why;
+}
+
+/* Read what the interfaces of the stored rows embed, and which of them declare a
+ * method of a `lost` name; then ask for each lost one. */
+static const char *surface_go_lost_twin(const go_pair_t *lost, int lost_count,
+                                        const cbm_lsp_surface_row_t *stored, int stored_count) {
+    go_pairs_t embeds = {0};
+    go_pairs_t methods = {0};
+    cbm_arena_init(&embeds.arena);
+    cbm_arena_init(&methods.arena);
+    CBMHashTable *names = cbm_ht_create(CBM_SZ_64);
+    const char *why = names ? NULL : "alloc";
+    for (int i = 0; i < lost_count && !why; i++) {
+        cbm_ht_set(names, lost[i].name, (void *)lost[i].name);
+    }
+    for (int r = 0; r < stored_count && !why; r++) {
+        const char *json = stored[r].defs_json;
+        if (!json || !strstr(json, "\"ii\":true")) {
+            continue;
+        }
+        yyjson_doc *doc = yyjson_read(json, strlen(json), 0);
+        CBMHashTable *defs = doc ? surface_defs_by_qn(doc) : NULL;
+        why = !doc ? "surface_row_unreadable" : !defs ? "alloc" : NULL;
+        yyjson_arr_iter it =
+            yyjson_arr_iter_with(doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "lsp") : NULL);
+        for (yyjson_val *d = why ? NULL : yyjson_arr_iter_next(&it); d && !why;
+             d = yyjson_arr_iter_next(&it)) {
+            const char *owner = yyjson_get_str(yyjson_obj_get(d, "rt"));
+            const char *name = yyjson_get_str(yyjson_obj_get(d, "sn"));
+            bool ok = true;
+            if (surface_go_interface(defs, yyjson_get_str(yyjson_obj_get(d, "qn")))) {
+                ok = surface_go_embeds(&embeds, d);
+            } else if (name && cbm_ht_get(names, name) && surface_go_interface(defs, owner)) {
+                ok = go_pairs_add(&methods, owner, name);
+            }
+            why = ok ? NULL : "alloc";
+        }
+        cbm_ht_free(defs);
+        yyjson_doc_free(doc);
+    }
+    for (int i = 0; i < lost_count && !why; i++) {
+        why = go_lost_twin(&lost[i], &embeds, &methods);
+    }
+    cbm_ht_free(names);
+    cbm_arena_destroy(&embeds.arena);
+    cbm_arena_destroy(&methods.arena);
+    return why;
+}
+
+const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const char *new_json,
+                                                 const cbm_lsp_surface_row_t *stored,
+                                                 int stored_count) {
+    yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
+    yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
+    CBMHashTable *before = old_doc ? surface_defs_by_qn(old_doc) : NULL;
+    CBMHashTable *after = new_doc ? surface_defs_by_qn(new_doc) : NULL;
+    const char *why = !old_doc || !new_doc ? "surface_row_unreadable"
+                      : !before || !after  ? "alloc"
+                                           : NULL;
+    yyjson_val *lsp = why ? NULL : yyjson_obj_get(yyjson_doc_get_root(old_doc), "lsp");
+    go_pair_t *lost =
+        why ? NULL
+            : cbm_alloc(CBM_MEM_CLASS_OTHER, (yyjson_arr_size(lsp) + SKIP_ONE) * sizeof(*lost));
+    why = why || lost ? why : "alloc";
+    int lost_count = 0;
+    yyjson_arr_iter it = yyjson_arr_iter_with(lsp);
+    for (yyjson_val *d = why ? NULL : yyjson_arr_iter_next(&it); d && !why;
+         d = yyjson_arr_iter_next(&it)) {
+        const char *qn = yyjson_get_str(yyjson_obj_get(d, "qn"));
+        const char *name = yyjson_get_str(yyjson_obj_get(d, "sn"));
+        const char *owner = yyjson_get_str(yyjson_obj_get(d, "rt")); /* a method's interface */
+        yyjson_val *now = qn ? (yyjson_val *)cbm_ht_get(after, qn) : NULL;
+        if (surface_go_interface(before, owner)) {
+            if (name && !now && surface_go_interface(after, owner)) {
+                lost[lost_count++] = (go_pair_t){owner, name};
+            }
+        } else if (surface_go_interface(before, qn) && surface_go_interface(after, qn) &&
+                   !yyjson_equals(yyjson_obj_get(d, "emb"), yyjson_obj_get(now, "emb"))) {
+            why = "go_interface_embeds_changed";
+        }
+    }
+    if (!why && lost_count > 0) {
+        why = surface_go_lost_twin(lost, lost_count, stored, stored_count);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, lost);
+    cbm_ht_free(before);
+    cbm_ht_free(after);
+    yyjson_doc_free(old_doc);
+    yyjson_doc_free(new_doc);
+    return why;
+}
+
 int cbm_lsp_surface_python_change(const char *old_json, const char *new_json) {
     if (!old_json) {
         return -1;

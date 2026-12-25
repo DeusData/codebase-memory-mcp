@@ -103,6 +103,18 @@ int cbm_lsp_surface_python_change(const char *old_json, const char *new_json);
  * 0 when both are absent or equal, -1 when either row is unreadable. */
 int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, const char *key);
 
+/* Why a repair cannot follow a change of a Go interface, or NULL when it can. A
+ * call of a method an interface has from one it embeds ends at the declaration
+ * there; its file need not have an edge to the file that changed. So a repair
+ * would miss such a call when the interface embeds other types now, and when a
+ * method goes that an interface has from a second embedded one too: until then the
+ * call had two declarations, and now it has one. An interface that nothing embeds
+ * keeps the repair, as every call of its own methods is an edge to its file.
+ * `stored` are the previous generation's rows. */
+const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const char *new_json,
+                                                 const cbm_lsp_surface_row_t *stored,
+                                                 int stored_count);
+
 /* Whether a closure repair keeps every stored declared-type identity valid.
  * An identity depends on the writing file's own content, which the surface
  * hash covers, and on which project definitions are types of the label its
