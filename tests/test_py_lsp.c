@@ -3010,6 +3010,45 @@ TEST(pylsp_round2_isinstance_no_false_positive_in_else) {
     PASS();
 }
 
+/* dishka's `FromDishka[X]` is an X (for a type checker an alias of Union[T, T]).
+ * The library is outside the index, so the import tells it. */
+static int from_dishka_resolved(const char *import_line, const char *annotation) {
+    char source[1024];
+    snprintf(source, sizeof(source),
+             "%s\n"
+             "class Cart:\n"
+             "    def pay(self):\n"
+             "        return 1\n"
+             "async def handler(cart: %s):\n"
+             "    cart.pay()\n",
+             import_line, annotation);
+    CBMFileResult *r = extract_py(source);
+    if (!r)
+        return -2;
+    int found = find_resolved(r, "handler", "Cart.pay");
+    cbm_free_result(r);
+    return found;
+}
+
+TEST(pylsp_from_dishka_param) {
+    ASSERT_GTE(from_dishka_resolved("from dishka import FromDishka", "FromDishka[Cart]"), 0);
+    ASSERT_GTE(from_dishka_resolved("from dishka import FromDishka", "FromDishka[\"Cart\"]"), 0);
+    ASSERT_GTE(from_dishka_resolved("from dishka.integrations.fastapi import FromDishka",
+                                    "FromDishka[Cart]"),
+               0);
+    ASSERT_GTE(from_dishka_resolved("import dishka", "dishka.FromDishka[Cart]"), 0);
+    PASS();
+}
+
+/* The name alone proves nothing, and neither does another name of the library. */
+TEST(pylsp_from_dishka_other_names) {
+    ASSERT_EQ(from_dishka_resolved("from box import FromDishka", "FromDishka[Cart]"), -1);
+    ASSERT_EQ(from_dishka_resolved("from mydishka import FromDishka", "FromDishka[Cart]"), -1);
+    ASSERT_EQ(from_dishka_resolved("class FromDishka: ...", "FromDishka[Cart]"), -1);
+    ASSERT_EQ(from_dishka_resolved("from dishka import Provider", "Provider[Cart]"), -1);
+    PASS();
+}
+
 /* ── Round 2/3 — walrus, comprehension, optional-narrow ──────── */
 
 TEST(pylsp_round2_narrow_after_call) {
@@ -6413,6 +6452,8 @@ SUITE(py_lsp) {
     /* Round 2 — narrowing */
     RUN_TEST(pylsp_round2_isinstance_narrow);
     RUN_TEST(pylsp_round2_is_not_none_narrow);
+    RUN_TEST(pylsp_from_dishka_param);
+    RUN_TEST(pylsp_from_dishka_other_names);
     RUN_TEST(pylsp_round2_isinstance_no_false_positive_in_else);
     /* Round 2/3 — walrus, comprehension, optional-narrow */
     RUN_TEST(pylsp_round2_narrow_after_call);
