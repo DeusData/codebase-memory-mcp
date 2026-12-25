@@ -2208,6 +2208,62 @@ TEST(dart_mixin_members) {
     PASS();
 }
 
+/* #3011: Dart typedef declarations (modern `typedef Name = RHS;` and legacy
+ * function typedefs `typedef [Ret] Name<T>(...);`) are indexed as Type nodes,
+ * never misread as the return type, and do not emit a self-USAGE on the
+ * declared alias name while keeping RHS type references intact. */
+TEST(dart_typedef_extraction_issue3011) {
+    const char *src = "class Payload {}\n"
+                      "class Result {}\n"
+                      "/// Handles incoming messages.\n"
+                      "typedef Handler = void Function(String message);\n"
+                      "typedef JsonMap<T> = Map<String, T>;\n"
+                      "typedef PayloadList = List<Payload>;\n"
+                      "typedef void VoidCallback(String msg);\n"
+                      "typedef Result Transform<T>(Payload input, T extra);\n"
+                      "typedef BareCallback(int x);\n";
+    CBMFileResult *r = extract(src, CBM_LANG_DART, "t", "lib/repro.dart");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+
+    static const char *const want_types[] = {
+        "Handler", "JsonMap", "PayloadList", "VoidCallback", "Transform", "BareCallback",
+    };
+    for (size_t i = 0; i < sizeof(want_types) / sizeof(want_types[0]); i++) {
+        ASSERT(has_def(r, "Type", want_types[i]));
+    }
+    /* Return types must never be emitted as typedef names. */
+    ASSERT_FALSE(has_def(r, "Type", "Result"));
+    ASSERT_FALSE(has_def(r, "Type", "void"));
+    ASSERT_FALSE(has_def(r, "Type", "int"));
+    /* Qualified names follow the file's module prefix. */
+    bool handler_qn_ok = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->name && strcmp(d->name, "Handler") == 0) {
+            ASSERT_STR_EQ(d->label, "Type");
+            ASSERT_STR_EQ(d->qualified_name, "t.lib.repro.Handler");
+            handler_qn_ok = true;
+        }
+    }
+    ASSERT_TRUE(handler_qn_ok);
+    /* Declared typedef names must not emit self-USAGE entries, while RHS
+     * references to Payload/Result remain present. */
+    bool payload_used = false;
+    for (int i = 0; i < r->usages.count; i++) {
+        const char *rn = r->usages.items[i].ref_name;
+        for (size_t k = 0; k < sizeof(want_types) / sizeof(want_types[0]); k++) {
+            ASSERT_FALSE(rn && strcmp(rn, want_types[k]) == 0);
+        }
+        if (rn && strcmp(rn, "Payload") == 0) {
+            payload_used = true;
+        }
+    }
+    ASSERT_TRUE(payload_used);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* The call named `callee` that starts on `line`, or NULL. */
 static const CBMCall *dart_call_at(const CBMFileResult *r, const char *callee, int line) {
     for (int i = 0; i < r->calls.count; i++) {
@@ -25268,6 +25324,7 @@ SUITE(extraction) {
     RUN_TEST(dart_class);
     RUN_TEST(dart_extension_members);
     RUN_TEST(dart_mixin_members);
+    RUN_TEST(dart_typedef_extraction_issue3011);
     RUN_TEST(dart_call_bare_shape);
     RUN_TEST(dart_call_locally_bound);
     RUN_TEST(dart_call_bound_with_and_without_an_error);
