@@ -5426,6 +5426,12 @@ static cbm_scala_index_t *scala_index_build(const cbm_pipeline_ctx_t *ctx,
 
 /* ── Import maps ─────────────────────────────────────────────────── */
 
+static int file_namespace_cmp(const void *left, const void *right) {
+    const cbm_file_namespace_t *a = left;
+    const cbm_file_namespace_t *b = right;
+    return strcmp(a->rel_path, b->rel_path);
+}
+
 void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
                                     int file_count, const char *const *namespaces,
                                     CBMHashTable **namespace_map, cbm_scala_index_t **scala_index) {
@@ -5434,28 +5440,37 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
     if (!ctx || !ctx->gbuf || !files || !namespaces) {
         return;
     }
-    /* The fresh files first, then the previous generation's clauses for the
-     * files this pass does not re-extract (incremental routes only; the
-     * caller guarantees the two sets are disjoint). */
+    /* The fresh files and the previous generation's clauses for the files this
+     * pass does not re-extract (incremental routes only; the caller guarantees
+     * the two sets are disjoint), by path as a full index lists them: an
+     * import of a package takes the first of its files. */
     int stored = ctx->stored_namespaces ? ctx->stored_namespace_count : 0;
     size_t total = (size_t)file_count + (size_t)stored;
+    cbm_file_namespace_t *all =
+        cbm_calloc(CBM_MEM_CLASS_OTHER, (total ? total : SKIP_ONE) * sizeof(*all));
     const char **all_ns = cbm_calloc(CBM_MEM_CLASS_OTHER, (total ? total : 1) * sizeof(char *));
     const char **all_rels = cbm_calloc(CBM_MEM_CLASS_OTHER, (total ? total : 1) * sizeof(char *));
-    if (!all_ns || !all_rels) {
+    if (!all || !all_ns || !all_rels) {
+        cbm_free(CBM_MEM_CLASS_OTHER, all);
         cbm_free(CBM_MEM_CLASS_OTHER, all_ns);
         cbm_free(CBM_MEM_CLASS_OTHER, all_rels);
         return;
     }
     bool scala_importer = false;
     for (int i = 0; i < file_count; i++) {
-        all_ns[i] = namespaces[i];
-        all_rels[i] = files[i].rel_path;
+        all[i].namespace_name = (char *)namespaces[i];
+        all[i].rel_path = files[i].rel_path;
         scala_importer = scala_importer || files[i].language == CBM_LANG_SCALA;
     }
-    for (int i = 0; i < stored; i++) {
-        all_ns[file_count + i] = ctx->stored_namespaces[i].namespace_name;
-        all_rels[file_count + i] = ctx->stored_namespaces[i].rel_path;
+    if (stored > 0) {
+        memcpy(all + file_count, ctx->stored_namespaces, (size_t)stored * sizeof(*all));
+        qsort(all, total, sizeof(*all), file_namespace_cmp);
     }
+    for (size_t i = 0; i < total; i++) {
+        all_ns[i] = all[i].namespace_name;
+        all_rels[i] = all[i].rel_path;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, all);
     *namespace_map = namespace_map_build(ctx, ctx->project_name, all_ns, all_rels, (int)total);
     /* Only the Scala resolver reads the index; a corpus without a Scala
      * importer pays nothing for it. */

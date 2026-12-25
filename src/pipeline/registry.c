@@ -172,6 +172,10 @@ struct cbm_registry {
 
     /* byName: simpleName → qn_array_t* (heap-owned) */
     CBMHashTable *by_name;
+    /* An update's graph: each name's candidates then stand in the order of
+     * their files' paths (cbm_registry_keep_path_order). NULL in a full index,
+     * which registers in that order. Borrowed. */
+    const cbm_gbuf_t *path_order;
     CBMHashTable *swift_signatures; /* borrowed exact-map keys; owned values */
     CBMHashTable *swift_overloads;  /* base callable QN -> overloads */
     swift_owners_t *swift_owners;
@@ -2467,6 +2471,45 @@ void cbm_registry_free(cbm_registry_t *r) {
 
 /* ── Registration ────────────────────────────────────────────────── */
 
+void cbm_registry_keep_path_order(cbm_registry_t *r, const cbm_gbuf_t *gbuf) {
+    r->path_order = gbuf;
+}
+
+static const char *path_order_key(const cbm_registry_t *r, const char *qualified_name) {
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(r->path_order, qualified_name);
+    return node && node->file_path ? node->file_path : "";
+}
+
+/* Move the bucket's last entry behind those of its own file and of the files
+ * whose paths come before (cbm_registry_keep_path_order). */
+static void place_last_by_path(const cbm_registry_t *r, qn_array_t *arr) {
+    int last = arr->count - SKIP_ONE;
+    char *qn = arr->items[last];
+    const char *path = path_order_key(r, qn);
+    int lo = 0;
+    int hi = last;
+    while (lo < hi) {
+        int mid = lo + ((hi - lo) / PAIR_LEN);
+        if (strcmp(path_order_key(r, arr->items[mid]), path) <= 0) {
+            lo = mid + SKIP_ONE;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo == last) {
+        return;
+    }
+    size_t moved = (size_t)(last - lo);
+    uint8_t is_test = arr->is_test[last];
+    uint8_t lang = arr->lang[last];
+    memmove(&arr->items[lo + SKIP_ONE], &arr->items[lo], moved * sizeof(*arr->items));
+    memmove(&arr->is_test[lo + SKIP_ONE], &arr->is_test[lo], moved);
+    memmove(&arr->lang[lo + SKIP_ONE], &arr->lang[lo], moved);
+    arr->items[lo] = qn;
+    arr->is_test[lo] = is_test;
+    arr->lang[lo] = lang;
+}
+
 /* Record `owned_qn` in the by-name bucket for `key`, keeping the bucket's
  * is_test and lang side arrays in step with its entries.
  *
@@ -2512,6 +2555,9 @@ static void index_under_name(cbm_registry_t *r, const char *key, const char *own
     arr->is_test[arr->count - SKIP_ONE] = is_test ? 1 : 0;
     arr->lang[arr->count - SKIP_ONE] =
         (uint8_t)(lang >= 0 && lang < CBM_LANG_COUNT ? lang : CBM_LANG_COUNT);
+    if (r->path_order) {
+        place_last_by_path(r, arr);
+    }
 }
 
 static bool registry_label_is_callable(const char *label) {
