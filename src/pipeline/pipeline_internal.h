@@ -692,6 +692,19 @@ typedef struct {
      * files (pass_envjoin.c). Borrowed; NULL in a full run. */
     const cbm_envjoin_base_t *envjoin_base;
 
+    /* An incremental repair: the buffer holds the unchanged files' nodes as
+     * stand-ins (ids at or below standin_max_id) without their edges. A pass
+     * that reads those edges loads them with load_standin_edges: the stored
+     * INHERITS, IMPLEMENTS and DEFINES_METHOD edges out of `node_ids`, as
+     * read-only stand-ins (cbm_gbuf_insert_standin_edge) that no writer
+     * persists. Returns the number loaded, -1 on failure. NULL in a full run. */
+    int (*load_standin_edges)(const void *ud, cbm_gbuf_t *gb, const int64_t *node_ids, int count);
+    const void *standin_ud;
+    int64_t standin_max_id;
+    /* Set by a pass whose stand-in load failed: its edges would be short of a
+     * full build's, so the repair declines to a full rebuild. */
+    bool standin_failed;
+
     /* Sequential cross-LSP registry arena. The lsp_cross pass builds its
      * shared per-language registries here; resolved_calls entries may BORROW
      * strings owned by these registries, and the later calls pass still
@@ -2536,7 +2549,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (powershell/parser.c, powershell/scanner.c). An index built before
  *      holds these files as partial parses that miss what the error took,
  *      so it rebuilds once on upgrade.
- *  61: Rust: more receivers have a type. A `match` used as a value has the
+ *  60: an update re-parses the files that write edges onto a node it
+ *      re-creates (the header that shares a source's Module node, the files
+ *      holding a re-created type's methods, Go not yet; store.c partner
+ *      files), and reads the methods of unchanged bases for OVERRIDE
+ *      (pass_semantic.c, stand-in edges). An index that went through updates
+ *      before can lack such USAGE, DEFINES_METHOD and OVERRIDE edges, so it
+ *      rebuilds once on upgrade.
+ *  62: Rust: more receivers have a type. A `match` used as a value has the
  *      type of its first arm that does not diverge, read with the arm's
  *      pattern bound; `x.name` without a call is the field even when a method
  *      has that name, also through a lock guard; the types of a signature are
@@ -2550,7 +2570,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      holds the old targets for its unchanged files, so it rebuilds once on
  *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 61 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 62 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2720,6 +2740,18 @@ int cbm_delta_drop_edges_from_label(cbm_store_t *store, const char *project, con
 /* Pre-seed proxy nodes with their REAL database ids and move the gbuf id
  * watermark above MAX(id); returns that max id, or -1 on failure. */
 int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf);
+/* Read the stored INHERITS, IMPLEMENTS and DEFINES_METHOD edges out of the
+ * stand-in nodes `node_ids` into gbuf as stand-in edges
+ * (cbm_gbuf_insert_standin_edge), where both ends stand in; returns how many,
+ * or -1 on failure. The patch never writes them. */
+int cbm_delta_load_standin_edges(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf,
+                                 const int64_t *node_ids, int count);
+/* The same edges where they ran from a stand-in into a file the repair
+ * re-creates: the purge moved them into the inbound snapshot, which names both
+ * ends by QN; a target re-created under its QN gets the stand-in edge. */
+int cbm_delta_load_standin_snapshot_edges(const cbm_delta_saved_edge_t *snapshot,
+                                          int snapshot_count, cbm_gbuf_t *gbuf,
+                                          const int64_t *node_ids, int count);
 int cbm_delta_patch(cbm_store_t *store, const char *project, cbm_gbuf_t *gbuf, int64_t max_db_id,
                     const cbm_delta_saved_edge_t *snapshot, int snapshot_count);
 /* discard helper shared with the delta executor (unlink stage + sidecars). */
@@ -2939,6 +2971,8 @@ void cbm_pipeline_incremental_test_force_legacy_partial_once(void);
 /* Paths the delta repair binds per statement (pipeline_delta.c), lowered so a
  * test crosses chunk boundaries with a few files; 0 restores the default. */
 void cbm_delta_test_set_in_chunk(int paths_per_chunk);
+/* The next stand-in edge load of a repair fails (pipeline_delta.c). */
+void cbm_delta_test_fail_standin_load_once(void);
 void cbm_pipeline_incremental_test_fail_after_stage_dump_once(void);
 void cbm_pipeline_incremental_test_cancel_after_predump_once(void);
 void cbm_pipeline_incremental_test_cancel_after_destination_prepare_once(void);
