@@ -861,6 +861,34 @@ TEST(tslsp_js_array_arg_two_functions_of_one_name_stay_unknown_issue3515) {
     PASS();
 }
 
+/* Every use of the name counts, and every argument has to be at its place. */
+TEST(tslsp_js_array_arg_calls_that_tell_nothing_issue3515) {
+    static const char *const sources[] = {
+        /* the call reaches the function that render() gets passed */
+        "function headings(columns) { return columns.map(c => c); }\n"
+        "function render({ headings }) { return headings([\"x\"]); }\n",
+        /* one of two calls leaves the argument out */
+        "function headings(columns) { return columns.map(c => c); }\n"
+        "function render() { return headings([\"x\"]); }\n"
+        "function empty() { return headings(); }\n",
+        /* nobody knows how many arguments come before the array */
+        "function headings(rows, columns) { return columns.map(c => c); }\n"
+        "function render(first) { return headings(...first, [\"x\"]); }\n",
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
+        CBMFileResult *r = extract_js(sources[i]);
+        ASSERT_NOT_NULL(r);
+        if (find_resolved(r, "headings", "map") >= 0) {
+            printf("  source %d tells a type\n", (int)i);
+            wrong++;
+        }
+        cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* The array has to show one type for all its elements. */
 TEST(tslsp_js_array_arg_needs_literals_of_one_type_issue3515) {
     static const struct {
@@ -6861,6 +6889,7 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_js_array_arg_other_function_of_the_same_name_issue3515);
     RUN_TEST(tslsp_js_array_arg_shorthand_mention_stays_unknown_issue3515);
     RUN_TEST(tslsp_js_array_arg_two_functions_of_one_name_stay_unknown_issue3515);
+    RUN_TEST(tslsp_js_array_arg_calls_that_tell_nothing_issue3515);
     RUN_TEST(tslsp_js_array_arg_needs_literals_of_one_type_issue3515);
     RUN_TEST(tslsp_js_array_arg_of_a_later_parameter_issue3515);
     RUN_TEST(tslsp_js_array_arg_work_is_linear_issue3515);
