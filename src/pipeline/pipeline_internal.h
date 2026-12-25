@@ -1298,6 +1298,14 @@ static inline int cbm_pipeline_check_cancel(const cbm_pipeline_ctx_t *ctx) {
  * ei_go_import_never_binds_symbol. */
 bool cbm_import_symbol_fallback_allowed(CBMLanguage lang);
 
+/* The QN an absolute Python import spells, its top-level package looked up in
+ * the graph, also below a source root: `click.testing` with
+ * src/click/__init__.py is `proj.src.click.testing`. Of several packages of the
+ * name the one nearest to the importing file counts. NULL when the graph holds
+ * none, or two that are equally near. The caller frees it. */
+char *cbm_pipeline_python_import_qn(const cbm_gbuf_t *gbuf, const char *project,
+                                    const char *source_rel, const char *module_path);
+
 /* #2127: true when the module segments preceding `name` in a Python import
  * path (`unittest.mock.patch` -> unittest, mock) occur, in order, among the
  * enclosing segments of `hit_qn`. Leading relative dots and ` as alias` are
@@ -1405,6 +1413,14 @@ typedef struct {
 int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
                             const CBMDefinition *def, const cbm_gbuf_node_t *node,
                             const cbm_base_scope_t *scope);
+
+/* The IMPLEMENTS edge of a Rust `impl Trait for Type` written in file `rel`.
+ * Such a block may stand in any file of the crate. Away from the type's file
+ * the edge names its file as `impl_file`: an update that re-creates the type
+ * re-parses that file too, else the edge would be lost
+ * (cbm_store_get_variant_partner_files). */
+void cbm_semantic_impl_trait_edge(cbm_gbuf_t *edges, const cbm_gbuf_node_t *type,
+                                  const cbm_gbuf_node_t *trait, const char *rel);
 
 /* Edge type for an explicit base-class relation, keyed off the resolved
  * TARGET node's label: Interface → IMPLEMENTS, anything else → INHERITS.
@@ -2598,8 +2614,20 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      both nodes exist (extract_defs.c, registry.c). An index built before
  *      holds the old targets for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  67: Rust: the IMPLEMENTS edge of an `impl Trait for Type` outside the
+ *      type's file names the file it stands in (`impl_file`), and an update
+ *      that re-creates the type re-parses that file (pass_semantic.c,
+ *      store.c). An update before lost the edge, and the OVERRIDE edges that
+ *      rest on it, so an index built before rebuilds once on upgrade.
+ *  68: Python: `import pkg` and `from pkg import mod` reach the package also
+ *      where it lies below src/ or lib/ or is declared by a manifest, so
+ *      `pkg.f()` binds what the package exports as f and an object made
+ *      through it has its type (pass_pkgmap.c, pass_lsp_cross.c, py_lsp.c). A
+ *      call on a module is no longer bound to a method by its name
+ *      (pass_calls.c, pass_parallel.c). An index built before holds the old
+ *      targets for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 66 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 68 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2969,6 +2997,14 @@ bool cbm_pipeline_go_name_guess_foreign(const cbm_pipeline_lsp_index_t *idx,
                                         const char **imp_keys, int imp_count,
                                         const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
                                         const char *project_name);
+/* Python: a name guess onto a method for a call whose receiver the engine knows
+ * to be a module (`click.command()` onto Group.command). A module has functions,
+ * classes and variables; it exports a method only through a variable of that
+ * name (`register = registry.register`), and then the guess stands. */
+bool cbm_pipeline_python_module_has_no_method(const cbm_pipeline_lsp_index_t *idx,
+                                              const CBMResolvedCallArray *arr, const CBMCall *call,
+                                              const cbm_resolution_t *res,
+                                              const cbm_registry_t *registry);
 void cbm_pipeline_lsp_index_free(cbm_pipeline_lsp_index_t *idx);
 
 #if defined(CBM_COVERAGE_MARKER_TEST_API) && CBM_COVERAGE_MARKER_TEST_API

@@ -206,9 +206,10 @@ void cbm_store_free_dependent_files(char **files, int count);
  * variant of a definition written in any of `files` (one node for a
  * definition's platform files, header declaration and source definition, Go
  * build-tagged files; a DEFINES edge from each file's File node), the other
- * files of a Module node one of `files` defines too (foo.h and foo.cc), and
- * the files holding methods (DEFINES_METHOD targets) of a definition in one of
- * `files`. Each of them writes edges onto a node the repair re-creates.
+ * files of a Module node one of `files` defines too (foo.h and foo.cc), the
+ * files holding methods (DEFINES_METHOD targets) of a definition in one of
+ * `files`, and the files an IMPLEMENTS edge of such a definition names as its
+ * `impl_file`. Each of them writes edges onto a node the repair re-creates.
  * Excludes `files` themselves; served by idx_nodes_file + the edge
  * source/target indexes. Free with cbm_store_free_dependent_files. */
 int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
