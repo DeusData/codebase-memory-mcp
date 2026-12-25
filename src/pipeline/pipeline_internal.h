@@ -705,6 +705,9 @@ typedef struct {
     /* Set by a pass whose stand-in load failed: its edges would be short of a
      * full build's, so the repair declines to a full rebuild. */
     bool standin_failed;
+    /* Set by the route pass when it could not finish: Routes may be missing, so
+     * a full build is not published. */
+    bool routes_failed;
 
     /* Sequential cross-LSP registry arena. The lsp_cross pass builds its
      * shared per-language registries here; resolved_calls entries may BORROW
@@ -1653,11 +1656,40 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
                           * problem — pass_parallel.c casts back to CBMCrossLspRegistries*. */
                          void *cross_registries);
 
+/* Routes whose router crosses functions (pass_router_mounts.c). The first two
+ * record what a call does with a router (CBMRouterFact): register a route on it
+ * (the `waiting_routes` of the function: the path is known once all calls are
+ * resolved), or hand it to a function whose type-resolved node is known (the
+ * `mounts` of the CALLS edge to it, or of the CALL_REFERENCE edge when it is
+ * handed over by its name). `nodes` holds the nodes, `gbuf` takes the edges.
+ * Both resolve passes call them. */
+#define CBM_ROUTER_MOUNTS_KEY "\"mounts\":["
+/* In the finished graph only a function mounted under a prefix the source does
+ * not say has such registrations. */
+#define CBM_ROUTER_WAITING_KEY "\"waiting_routes\":["
+bool cbm_pipeline_emit_router_route(cbm_gbuf_t *gbuf, int64_t source_id, const CBMCall *call,
+                                    const char *method, const char *path, int on,
+                                    const cbm_gbuf_node_t *handler);
+void cbm_pipeline_emit_router_mounts(cbm_gbuf_t *gbuf, const cbm_gbuf_t *nodes, const char *project,
+                                     const cbm_gbuf_node_t *source, const CBMCall *call,
+                                     const CBMFileResult *result, const CBMResolvedCall *lsp);
+/* Give every such Route the path it is served under: the prefixes its function
+ * is mounted at, joined over the whole graph. Running it again on its own
+ * output changes nothing. Returns 1 when the graph has such Routes, 0 when it
+ * has none, -1 when memory ran out. */
+int cbm_pipeline_join_router_routes(cbm_gbuf_t *gb);
+/* The function or method the type resolver found for the reference `ref` inside
+ * `call`; NULL when it found none or several (registry.c). */
+const cbm_gbuf_node_t *cbm_pipeline_go_handler_by_type(const cbm_gbuf_t *gbuf,
+                                                       const char *project_name,
+                                                       const CBMCall *call, const char *ref,
+                                                       const CBMFileResult *fr);
+
 /* Post-merge: create Route nodes for HTTP_CALLS/ASYNC_CALLS edges that
  * have url_path in properties but point to library functions instead of routes.
  * Re-targets these edges to Route nodes for cross-service traversal. Ends with
  * cbm_pipeline_post_resolve_routes_all. */
-void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
+int cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb);
 
 /* -- Post-resolve file step --
  * The edges and Route nodes that one file's own content decides once its calls
@@ -2774,8 +2806,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      update knows which file a HANDLES edge comes from (pipeline_delta.c,
  *      cbm_delta_unlink_handlers). An index built before lacks the names and
  *      may hold Routes of changed paths, so it rebuilds once on upgrade.
+ *  84: Go: a chi route has the prefixes of the Route and Mount calls around it,
+ *      also when another function makes them (`mounts` of CALLS edges,
+ *      extract_calls.c, pass_router_mounts.c), and those calls are no routes
+ *      themselves. An index built before lacks them for its unchanged
+ *      files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 83 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 84 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2883,6 +2920,13 @@ int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char 
  * project. 0, or CBM_NOT_FOUND on a store failure. */
 int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project);
 int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
+/* cbm_pipeline_join_router_routes over the patched staging graph: the Routes of
+ * unchanged files move when a changed file mounts them elsewhere. Returns 0; or
+ * -1 on failure, and also when a Route that requests, tests or an ingress lead
+ * to got or lost a handler of an unchanged file, whose DATA_FLOWS an update
+ * does not make: the caller then rebuilds. */
+int cbm_delta_router_routes(cbm_store_t *store, const char *project, const char *repo_path,
+                            const cbm_file_info_t *files, int file_count);
 /* The HANDLES edges of route registrations that an update of `paths` (parsed
  * again or deleted) touches. Before the snapshot and the purge, unlink deletes
  * those of a kept handler that only files in `paths` register (`gone`): the run

@@ -2240,9 +2240,15 @@ int cbm_pipeline_post_resolve_routes(cbm_gbuf_t *gb, const cbm_file_info_t *file
     return rc;
 }
 
-void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb) {
+int cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb) {
     if (!gb) {
-        return;
+        return 0;
+    }
+
+    /* First: every later phase reads the Routes by their full paths. */
+    if (cbm_pipeline_join_router_routes(gb) < 0) {
+        cbm_log_error("pass.route_nodes.err", "phase", "router_mounts");
+        return CBM_NOT_FOUND;
     }
 
     route_ctx_t ctx = {.gb = gb, .created = 0};
@@ -2274,4 +2280,5 @@ void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb) {
      * the same code for the files it re-parsed. They stay after phase 3, which
      * never pairs callers with them in a full build. */
     cbm_pipeline_post_resolve_routes_all(gb);
+    return 0;
 }

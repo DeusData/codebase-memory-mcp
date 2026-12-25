@@ -567,8 +567,8 @@ typedef struct {
 
 /* The literal for a stored edge type this step reads (NULL for any other). */
 static const char *delta_flow_type(const unsigned char *type) {
-    static const char *const types[] = {"HTTP_CALLS", "ASYNC_CALLS", "HANDLES", "INFRA_MAPS",
-                                        "CALLS"};
+    static const char *const types[] = {"HTTP_CALLS", "ASYNC_CALLS", "HANDLES",
+                                        "INFRA_MAPS", "CALLS",       "CALL_REFERENCE"};
     for (size_t i = 0; type && i < sizeof(types) / sizeof(types[0]); i++) {
         if (strcmp((const char *)type, types[i]) == 0) {
             return types[i];
@@ -909,6 +909,329 @@ int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *re
 done:
     cbm_gbuf_free(gb);
     delta_flows_free(&df);
+    return rc;
+}
+
+/* -- Routes whose router crosses functions (pass_router_mounts.c) ---------- */
+
+/* The functions whose registrations wait for a prefix (go_router facts: Go only,
+ * so that the properties of no other file are read). */
+#define DELTA_ROUTER_WAITING_SQL                                        \
+    "SELECT id FROM nodes WHERE project = ?1 AND file_path GLOB '*.go'" \
+    " AND instr(properties, '" CBM_ROUTER_WAITING_KEY "') > 0"
+#define DELTA_ROUTER_MOUNT_SQL                                    \
+    "e.target_id = f.id AND e.type IN ('CALLS','CALL_REFERENCE')" \
+    " AND instr(e.properties, '" CBM_ROUTER_MOUNTS_KEY "') > 0"
+
+/* The rows of `sql` (?1 = the project): source, target, type and properties of
+ * an edge, or, with one column, a node the scratch buffer needs. */
+static bool delta_router_read(delta_flows_t *df, const char *sql) {
+    sqlite3_stmt *stmt = NULL;
+    if (!delta_flows_prepare(df, sql, &stmt)) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, DELTA_BIND_1, df->project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        int64_t first = sqlite3_column_int64(stmt, 0);
+        delta_ids_add(&df->nodes, first);
+        if (sqlite3_column_count(stmt) > 1) {
+            int64_t target = sqlite3_column_int64(stmt, 1);
+            delta_ids_add(&df->nodes, target);
+            delta_flows_edge(df, first, target, delta_flow_type(sqlite3_column_text(stmt, 2)),
+                             sqlite3_column_text(stmt, 3));
+        }
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE && !df->failed && !df->nodes.failed;
+}
+
+typedef struct {
+    delta_flows_t *df;
+    const cbm_gbuf_t *gb;
+    CBMHashTable *before;  /* "source:target:type" -> the edge as it was read */
+    CBMHashTable *waited;  /* node QN -> its properties as they were read */
+    CBMHashTable *changed; /* the paths of the re-parsed files */
+    sqlite3_stmt *add;
+    sqlite3_stmt *drop;
+    sqlite3_stmt *unlink; /* what a cross-repo run hung on a dropped edge */
+    sqlite3_stmt *used;   /* whether a Route is requested, tested or mapped onto */
+    sqlite3_stmt *node;
+    sqlite3_stmt *props; /* new properties of a node that is there */
+    int64_t max_id;
+    bool failed;
+} delta_router_t;
+
+static void delta_router_key(char *key, size_t cap, int64_t source, int64_t target,
+                             const char *type) {
+    snprintf(key, cap, "%lld:%lld:%s", (long long)source, (long long)target, type);
+}
+
+/* A handler of an unchanged file came to, or left, a Route with other users. */
+static void delta_router_check(delta_router_t *w, int64_t handler, int64_t route,
+                               const char *type) {
+    const cbm_gbuf_node_t *h =
+        strcmp(type, "HANDLES") == 0 ? cbm_gbuf_find_by_id(w->gb, handler) : NULL;
+    if (!h || (h->file_path && cbm_ht_get(w->changed, h->file_path))) {
+        return;
+    }
+    sqlite3_reset(w->used);
+    sqlite3_bind_int64(w->used, DELTA_BIND_1, route);
+    w->failed = w->failed || sqlite3_step(w->used) != SQLITE_DONE;
+}
+
+static void delta_router_write_node(const cbm_gbuf_node_t *node, void *userdata) {
+    delta_router_t *w = userdata;
+    if (w->failed) {
+        return;
+    }
+    if (node->id <= w->max_id) {
+        /* registrations that wait now, or do not wait any more */
+        const char *was = cbm_ht_get(w->waited, node->qualified_name);
+        if (was && node->properties_json && strcmp(was, node->properties_json) != 0) {
+            sqlite3_reset(w->props);
+            sqlite3_bind_int64(w->props, DELTA_BIND_1, node->id);
+            sqlite3_bind_text(w->props, DELTA_BIND_2, node->properties_json, CBM_NOT_FOUND,
+                              DELTA_SQLITE_TRANSIENT);
+            w->failed = sqlite3_step(w->props) != SQLITE_DONE;
+        }
+        return;
+    }
+    sqlite3_reset(w->node);
+    sqlite3_bind_int64(w->node, DELTA_BIND_1, node->id);
+    sqlite3_bind_text(w->node, DELTA_BIND_2, w->df->project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_text(w->node, DELTA_BIND_3, node->name, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_text(w->node, DELTA_BIND_4, node->qualified_name, CBM_NOT_FOUND,
+                      DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_text(w->node, DELTA_BIND_5, node->properties_json, CBM_NOT_FOUND,
+                      DELTA_SQLITE_TRANSIENT);
+    w->failed = sqlite3_step(w->node) != SQLITE_DONE;
+}
+
+static void delta_router_write_edge(const cbm_gbuf_edge_t *edge, void *userdata) {
+    delta_router_t *w = userdata;
+    char key[CBM_SZ_128];
+    delta_router_key(key, sizeof(key), edge->source_id, edge->target_id, edge->type);
+    delta_flow_edge_t *was = cbm_ht_get(w->before, key);
+    const char *props = edge->properties_json ? edge->properties_json : "{}";
+    if (was && was->props && strcmp(was->props, props) == 0) {
+        was->type = NULL; /* as it is stored */
+        return;
+    }
+    if (w->failed) {
+        return;
+    }
+    if (was) {
+        was->type = NULL;
+    } else {
+        delta_router_check(w, edge->source_id, edge->target_id, edge->type);
+    }
+    sqlite3_reset(w->add);
+    sqlite3_bind_text(w->add, DELTA_BIND_1, w->df->project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_int64(w->add, DELTA_BIND_2, edge->source_id);
+    sqlite3_bind_int64(w->add, DELTA_BIND_3, edge->target_id);
+    sqlite3_bind_text(w->add, DELTA_BIND_4, props, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_text(w->add, DELTA_BIND_5, edge->type, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    w->failed = w->failed || sqlite3_step(w->add) != SQLITE_DONE;
+}
+
+/* Write what the join changed: the new Routes and edges, less the old edges. */
+static bool delta_router_write(delta_router_t *w) {
+    delta_flows_t *df = w->df;
+    if (!delta_flows_prepare(df,
+                             "INSERT OR REPLACE INTO edges (project, source_id, target_id, type,"
+                             " properties) VALUES (?1, ?2, ?3, ?5, ?4)",
+                             &w->add) ||
+        !delta_flows_prepare(df,
+                             "DELETE FROM edges WHERE source_id = ?1 AND target_id = ?2"
+                             " AND type = ?3",
+                             &w->drop) ||
+        !delta_flows_prepare(df,
+                             "DELETE FROM edges WHERE source_id = ?1 AND target_id = ?2"
+                             " AND type GLOB 'CROSS_*' AND NOT EXISTS (SELECT 1 FROM edges j"
+                             " WHERE j.source_id = ?1 AND j.target_id = ?2"
+                             " AND j.type NOT GLOB 'CROSS_*')",
+                             &w->unlink) ||
+        !delta_flows_prepare(df,
+                             "SELECT 1 FROM edges WHERE target_id = ?1 AND type IN"
+                             " ('HTTP_CALLS','ASYNC_CALLS','INFRA_MAPS','TESTS') LIMIT 1",
+                             &w->used) ||
+        !delta_flows_prepare(df,
+                             "INSERT INTO nodes (id, project, label, name, qualified_name,"
+                             " file_path, start_line, end_line, properties)"
+                             " VALUES (?1, ?2, 'Route', ?3, ?4, '', 0, 0, ?5)",
+                             &w->node) ||
+        !delta_flows_prepare(df, "UPDATE nodes SET properties = ?2 WHERE id = ?1", &w->props)) {
+        return false;
+    }
+    cbm_gbuf_foreach_node(w->gb, delta_router_write_node, w);
+    cbm_gbuf_foreach_edge(w->gb, delta_router_write_edge, w);
+    for (int i = 0; !w->failed && i < df->edge_count; i++) {
+        const delta_flow_edge_t *gone = &df->edges[i];
+        if (!gone->type) {
+            continue;
+        }
+        delta_router_check(w, gone->source_id, gone->target_id, gone->type);
+        sqlite3_reset(w->drop);
+        sqlite3_bind_int64(w->drop, DELTA_BIND_1, gone->source_id);
+        sqlite3_bind_int64(w->drop, DELTA_BIND_2, gone->target_id);
+        sqlite3_bind_text(w->drop, DELTA_BIND_3, gone->type, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+        w->failed = w->failed || sqlite3_step(w->drop) != SQLITE_DONE;
+        sqlite3_reset(w->unlink);
+        sqlite3_bind_int64(w->unlink, DELTA_BIND_1, gone->source_id);
+        sqlite3_bind_int64(w->unlink, DELTA_BIND_2, gone->target_id);
+        w->failed = w->failed || sqlite3_step(w->unlink) != SQLITE_DONE;
+    }
+    return !w->failed;
+}
+
+typedef struct {
+    CBMHashTable *to;
+    CBMArena *arena;
+    bool failed;
+} delta_router_keep_t;
+
+/* Keep the properties of a function, which the join may change. */
+static void delta_router_keep(const cbm_gbuf_node_t *node, void *userdata) {
+    delta_router_keep_t *k = userdata;
+    if (node->properties_json && strcmp(node->label, "Route") != 0) {
+        const char *qn = cbm_arena_strdup(k->arena, node->qualified_name);
+        char *props = cbm_arena_strdup(k->arena, node->properties_json);
+        k->failed = k->failed || !qn || !props;
+        if (qn && props) {
+            (void)cbm_ht_set(k->to, qn, props);
+        }
+    }
+}
+
+/* The highest node id of the store, every project's; -1 on failure. */
+static int64_t delta_max_node_id(delta_flows_t *df) {
+    sqlite3_stmt *stmt = NULL;
+    int64_t id = CBM_NOT_FOUND;
+    if (delta_flows_prepare(df, "SELECT COALESCE(MAX(id), 0) FROM nodes", &stmt) &&
+        sqlite3_step(stmt) == SQLITE_ROW) {
+        id = sqlite3_column_int64(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return id;
+}
+
+int cbm_delta_router_routes(cbm_store_t *store, const char *project, const char *repo_path,
+                            const cbm_file_info_t *files, int file_count) {
+    delta_flows_t df = {.db = cbm_store_get_db(store), .project = project};
+    delta_router_t w = {.df = &df};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    cbm_gbuf_t *gb = NULL;
+    bool begun = false;
+    int rc = CBM_NOT_FOUND;
+    if (!df.db || !project ||
+        !delta_router_read(&df, "SELECT e.source_id, e.target_id, e.type, e.properties"
+                                " FROM nodes r JOIN edges e ON e.target_id = r.id"
+                                " AND e.type IN ('CALLS','HANDLES')"
+                                " WHERE r.project = ?1 AND r.label = 'Route'"
+                                " AND (instr(e.properties, '\"routers\":[') > 0"
+                                " OR instr(e.properties, '\"via\":\"router\"') > 0)") ||
+        !delta_router_read(&df, DELTA_ROUTER_WAITING_SQL)) {
+        goto done;
+    }
+    if (df.nodes.count == 0) {
+        rc = 0;
+        goto done;
+    }
+    /* From the functions read so far out to those that mount them. */
+    if (!delta_router_read(&df, "WITH RECURSIVE f(id) AS ("
+                                "SELECT e.source_id FROM nodes r JOIN edges e ON e.target_id = r.id"
+                                " AND e.type = 'CALLS' AND instr(e.properties, '\"routers\":[') > 0"
+                                " WHERE r.project = ?1 AND r.label = 'Route'"
+                                " UNION " DELTA_ROUTER_WAITING_SQL
+                                " UNION SELECT e.source_id FROM f CROSS JOIN edges e"
+                                " ON " DELTA_ROUTER_MOUNT_SQL ")"
+                                " SELECT e.source_id, e.target_id, e.type, e.properties"
+                                " FROM f CROSS JOIN edges e ON " DELTA_ROUTER_MOUNT_SQL)) {
+        goto done;
+    }
+    /* All Routes, so that a joined path finds the one it has; the handlers, which an unchanged
+     * registration names and whose file may have been read again. */
+    if (!delta_router_read(&df, "SELECT id FROM nodes WHERE project = ?1 AND label = 'Route'") ||
+        !delta_router_read(&df, "SELECT h.id FROM nodes n"
+                                " JOIN json_each(n.properties, '$.waiting_routes') f"
+                                " JOIN nodes h ON h.project = ?1"
+                                " AND h.qualified_name = json_extract(f.value, '$.handler')"
+                                " WHERE n.id IN (" DELTA_ROUTER_WAITING_SQL ")") ||
+        !delta_router_read(&df, "SELECT h.id FROM nodes r JOIN edges e ON e.target_id = r.id"
+                                " AND e.type = 'CALLS'"
+                                " AND instr(e.properties, '\"routers\":[') > 0"
+                                " JOIN json_each(e.properties, '$.routers') f"
+                                " JOIN nodes h ON h.project = ?1"
+                                " AND h.qualified_name = json_extract(f.value, '$.handler')"
+                                " WHERE r.project = ?1 AND r.label = 'Route'")) {
+        goto done;
+    }
+    delta_ids_unique(&df.nodes);
+    w.max_id = delta_max_node_id(&df);
+    gb = cbm_gbuf_new(project, repo_path ? repo_path : "");
+    w.gb = gb;
+    w.before = cbm_ht_create((uint32_t)df.edge_count * 2);
+    w.waited = cbm_ht_create(CBM_SZ_64);
+    w.changed = cbm_ht_create(CBM_SZ_64);
+    if (!gb || !w.before || !w.waited || !w.changed || w.max_id < 0 || !delta_flows_load(&df, gb)) {
+        goto done;
+    }
+    cbm_gbuf_raise_next_id(gb, w.max_id + 1);
+    for (int i = 0; i < df.edge_count; i++) {
+        char key[CBM_SZ_128];
+        delta_router_key(key, sizeof(key), df.edges[i].source_id, df.edges[i].target_id,
+                         df.edges[i].type);
+        const char *kept = cbm_arena_strdup(&arena, key);
+        if (!kept) {
+            goto done;
+        }
+        (void)cbm_ht_set(w.before, kept, &df.edges[i]);
+    }
+    delta_router_keep_t keep = {.to = w.waited, .arena = &arena};
+    cbm_gbuf_foreach_node(gb, delta_router_keep, &keep);
+    if (keep.failed) {
+        goto done;
+    }
+    for (int i = 0; files && i < file_count; i++) {
+        if (files[i].rel_path) {
+            (void)cbm_ht_set(w.changed, files[i].rel_path, (void *)files[i].rel_path);
+        }
+    }
+    if (cbm_pipeline_join_router_routes(gb) < 0) {
+        goto done;
+    }
+    if (cbm_store_begin(store) != CBM_STORE_OK) {
+        goto done;
+    }
+    begun = true;
+    if (!delta_router_write(&w)) {
+        goto done;
+    }
+    int fts = cbm_store_fts_rebuild(store, project, w.max_id);
+    if ((fts != CBM_STORE_OK && fts != CBM_STORE_NOT_FOUND) ||
+        cbm_delta_drop_edgeless(store, project, "Route") < 0) {
+        goto done;
+    }
+    begun = false;
+    rc = cbm_store_commit(store) == CBM_STORE_OK ? 0 : CBM_NOT_FOUND;
+done:
+    sqlite3_finalize(w.add);
+    sqlite3_finalize(w.drop);
+    sqlite3_finalize(w.unlink);
+    sqlite3_finalize(w.used);
+    sqlite3_finalize(w.node);
+    sqlite3_finalize(w.props);
+    if (begun) {
+        cbm_store_rollback(store);
+    }
+    cbm_ht_free(w.before);
+    cbm_ht_free(w.waited);
+    cbm_ht_free(w.changed);
+    cbm_gbuf_free(gb);
+    delta_flows_free(&df);
+    cbm_arena_destroy(&arena);
     return rc;
 }
 

@@ -81,12 +81,15 @@ typedef CBM_DYN_ARRAY(const cbm_gbuf_edge_t *) edge_ptr_array_t;
 /* Per-label or per-name node list */
 typedef CBM_DYN_ARRAY(const cbm_gbuf_node_t *) node_ptr_array_t;
 
-/* One handler that a function registers for a Route (cbm_gbuf_note_handler). */
+/* One item of a list property (cbm_gbuf_note_item); the texts are interned in
+ * the buffer's pool. */
 typedef struct {
     int64_t source_id;
-    int64_t route_id;
-    const char *handler; /* interned in the buffer's pool */
-} gb_handler_t;
+    int64_t target_id;
+    const char *type; /* of the edge; NULL: the list is the node source_id's */
+    const char *list;
+    const char *item; /* JSON text; NULL: there is a list to replace */
+} gb_item_t;
 
 struct cbm_gbuf {
     char *project;
@@ -130,12 +133,12 @@ struct cbm_gbuf {
      * ids are handed out in order. Empty outside an update. */
     CBM_DYN_ARRAY(int64_t) standin_edge_ids;
 
-    /* The handlers of route registrations, written into the `handlers` of their
-     * CALLS edges on export (cbm_gbuf_settle_variants). An edge that a second
-     * registration meets would else keep one of two lists, in the order the
-     * workers' buffers merge; and a list that grows with each registration is
-     * quadratic in the handlers of one path. */
-    CBM_DYN_ARRAY(gb_handler_t) handlers;
+    /* The items of list properties, such as the `handlers` of the CALLS edges of
+     * route registrations, written on export (cbm_gbuf_settle_variants). An edge
+     * that a second registration meets would else keep one of two lists, in the
+     * order the workers' buffers merge; and a list that grows with each
+     * registration is quadratic in the handlers of one path. */
+    CBM_DYN_ARRAY(gb_item_t) items;
 
     /* Edge dedup index: "srcID:tgtID:type" → cbm_gbuf_edge_t* */
     edge_key_map_t edge_by_key; /* dedup: 128-bit key hash -> edge */
@@ -1006,7 +1009,7 @@ void cbm_gbuf_free(cbm_gbuf_t *gb) {
     }
     cbm_da_free(&gb->edges);
     cbm_da_free(&gb->standin_edge_ids);
-    cbm_da_free(&gb->handlers);
+    cbm_da_free(&gb->items);
 
     /* Free hash tables — may be NULL if already released by dump_to_sqlite */
     if (gb->node_by_qn) {
@@ -1513,82 +1516,148 @@ void cbm_gbuf_foreach_span(const cbm_gbuf_t *gb, const cbm_gbuf_node_t *n, cbm_g
     }
 }
 
-static int gb_handler_cmp(const void *left, const void *right) {
-    const gb_handler_t *a = left;
-    const gb_handler_t *b = right;
+static int gb_text_cmp(const char *a, const char *b) {
+    return a && b ? strcmp(a, b) : (a != NULL) - (b != NULL);
+}
+
+/* The order of the lists; 0 for two items of one list. */
+static int gb_list_cmp(const gb_item_t *a, const gb_item_t *b) {
     if (a->source_id != b->source_id) {
         return a->source_id < b->source_id ? -1 : 1;
     }
-    if (a->route_id != b->route_id) {
-        return a->route_id < b->route_id ? -1 : 1;
+    if (a->target_id != b->target_id) {
+        return a->target_id < b->target_id ? -1 : 1;
     }
-    return strcmp(a->handler, b->handler);
+    int order = gb_text_cmp(a->type, b->type);
+    return order ? order : strcmp(a->list, b->list);
 }
 
-/* Append `"handlers":["a","b"]` to the properties of the CALLS edge that the
- * `count` rows from `h` on are for; the rest of them keeps its bytes. */
-static void gb_write_handlers(cbm_gbuf_t *gb, const gb_handler_t *h, int count) {
-    enum { ESCAPED_MAX = 6 }; /* \u0001 */
-    static const char open[] = ",\"handlers\":[";
-    char key[EDGE_KEY_BUF];
-    uint64_t h0;
-    uint64_t h1;
-    make_edge_key(key, sizeof(key), h->source_id, h->route_id, "CALLS", NULL);
-    edge_key_hash(key, &h0, &h1);
-    edge_key_slot_t *hit = edge_key_map_find(&gb->edge_by_key, h0, h1);
-    const char *props = hit ? hit->edge->properties_json : NULL;
-    size_t at = props ? strlen(props) : 0;
-    if (at < sizeof("{}") || props[at - SKIP_ONE] != '}') {
+static int gb_item_cmp(const void *left, const void *right) {
+    const gb_item_t *a = left;
+    const gb_item_t *b = right;
+    int order = gb_list_cmp(a, b);
+    return order ? order : gb_text_cmp(a->item, b->item);
+}
+
+/* Find `"list":[...]` among the keys of the object `props` itself: where it
+ * starts and where it ends. Both are the closing brace when it has none. */
+static void gb_find_list(const char *props, const char *list, size_t *from, size_t *to) {
+    size_t name = strlen(list);
+    size_t start = 0;
+    int depth = 0;
+    *from = *to = strlen(props) - SKIP_ONE;
+    if (!strstr(props, list)) {
         return;
     }
-    size_t size = at + sizeof(open) + sizeof("]}");
+    for (size_t i = 0; props[i]; i++) {
+        char c = props[i];
+        if (c == '"') {
+            if (depth == 1 && !start && strncmp(props + i + 1, list, name) == 0 &&
+                strncmp(props + i + 1 + name, "\":[", strlen("\":[")) == 0) {
+                start = i;
+            }
+            for (i++; props[i] && props[i] != '"'; i++) {
+                i += props[i] == '\\' && props[i + 1];
+            }
+            if (!props[i]) {
+                return;
+            }
+        } else if (c == '{' || c == '[') {
+            depth++;
+        } else if ((c == '}' || c == ']') && --depth == 1 && start) {
+            *from = start;
+            *to = i + 1;
+            return;
+        }
+    }
+}
+
+/* Write the list that the `count` sorted items from `h` on make into the
+ * properties of its edge or node: in the place of the list it has, else at the
+ * end. The rest of them keeps its bytes. */
+static void gb_write_list(cbm_gbuf_t *gb, const gb_item_t *h, int count) {
+    edge_key_slot_t *hit = NULL;
+    const cbm_gbuf_node_t *node = NULL;
+    if (h->type) {
+        char key[EDGE_KEY_BUF];
+        uint64_t h0;
+        uint64_t h1;
+        make_edge_key(key, sizeof(key), h->source_id, h->target_id, h->type, NULL);
+        edge_key_hash(key, &h0, &h1);
+        hit = edge_key_map_find(&gb->edge_by_key, h0, h1);
+    } else {
+        node = cbm_gbuf_find_by_id(gb, h->source_id);
+    }
+    if (!hit && !node) {
+        return;
+    }
+    const char *props = hit ? hit->edge->properties_json : node->properties_json;
+    props = props && props[0] ? props : "{}";
+    size_t len = strlen(props);
+    if (len < strlen("{}") || props[len - SKIP_ONE] != '}') {
+        return;
+    }
+    size_t from;
+    size_t to;
+    gb_find_list(props, h->list, &from, &to);
+    size_t size = len + strlen(h->list) + sizeof(",\"\":[]");
     for (int i = 0; i < count; i++) {
-        size += (strlen(h[i].handler) * ESCAPED_MAX) + sizeof("\"\",");
+        size += h[i].item ? strlen(h[i].item) + SKIP_ONE : 0;
     }
     char *out = cbm_alloc(CBM_MEM_CLASS_GBUF_STRING, size);
     if (!out) {
         return;
     }
-    at--; /* over the closing brace */
-    memcpy(out, props, at);
-    memcpy(out + at, open, sizeof(open) - SKIP_ONE);
-    at += sizeof(open) - SKIP_ONE;
+    memcpy(out, props, from);
+    size_t at = from;
+    int written = 0;
     for (int i = 0; i < count; i++) {
-        if (i > 0 && strcmp(h[i].handler, h[i - SKIP_ONE].handler) == 0) {
+        if (!h[i].item || (i > 0 && gb_text_cmp(h[i].item, h[i - SKIP_ONE].item) == 0)) {
             continue;
         }
-        if (i > 0) {
-            out[at++] = ',';
-        }
-        out[at++] = '"';
-        at += (size_t)cbm_json_escape(out + at, (int)(size - at), h[i].handler);
-        out[at++] = '"';
+        at += (size_t)(written++
+                           ? snprintf(out + at, size - at, ",%s", h[i].item)
+                           : snprintf(out + at, size - at, "%s\"%s\":[%s",
+                                      out[at - SKIP_ONE] == '{' || out[at - SKIP_ONE] == ',' ? ""
+                                                                                             : ",",
+                                      h->list, h[i].item));
     }
-    memcpy(out + at, "]}", sizeof("]}"));
-    hit->edge->properties_json = (char *)gb_intern(gb, out);
+    if (written) {
+        out[at++] = ']';
+    } else if (out[at - SKIP_ONE] == ',') {
+        at--; /* the list is gone, and the comma before it */
+    } else if (props[to] == ',') {
+        to++;
+    }
+    memcpy(out + at, props + to, len - to + SKIP_ONE);
+    if (hit) {
+        hit->edge->properties_json = (char *)gb_intern(gb, out);
+    } else {
+        (void)cbm_gbuf_node_set_properties_json(gb, (cbm_gbuf_node_t *)node, out);
+    }
     cbm_free(CBM_MEM_CLASS_GBUF_STRING, out);
 }
 
-static void gb_settle_handlers(cbm_gbuf_t *gb) {
-    gb_handler_t *h = gb->handlers.items;
-    int count = gb->handlers.count;
+void cbm_gbuf_settle_items(cbm_gbuf_t *gb) {
+    if (!gb) {
+        return;
+    }
+    gb_item_t *h = gb->items.items;
+    int count = gb->items.count;
     if (count > 0) {
-        qsort(h, (size_t)count, sizeof(*h), gb_handler_cmp);
+        qsort(h, (size_t)count, sizeof(*h), gb_item_cmp);
     }
     for (int from = 0, to = 0; from < count; from = to) {
-        while (to < count && h[to].source_id == h[from].source_id &&
-               h[to].route_id == h[from].route_id) {
+        while (to < count && gb_list_cmp(&h[to], &h[from]) == 0) {
             to++;
         }
-        gb_write_handlers(gb, h + from, to - from);
+        gb_write_list(gb, h + from, to - from);
     }
-    cbm_da_free(&gb->handlers);
+    cbm_da_free(&gb->items);
 }
 
 void cbm_gbuf_settle_variants(cbm_gbuf_t *gb) {
-    if (gb) {
-        gb_settle_handlers(gb);
-    }
+    cbm_gbuf_settle_items(gb);
     if (!gb || !gb->variant_spans) {
         return;
     }
@@ -2768,13 +2837,32 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
     return gbuf_insert_edge(gb, source_id, target_id, type, properties_json, false);
 }
 
+void cbm_gbuf_note_item(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
+                        const char *list, const char *item) {
+    if (!gb || !list) {
+        return;
+    }
+    gb_item_t one = {source_id, target_id, type ? gb_intern(gb, type) : NULL, gb_intern(gb, list),
+                     item ? gb_intern(gb, item) : NULL};
+    cbm_da_push(&gb->items, one);
+}
+
 void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
                            const char *handler) {
+    enum { ESCAPED_MAX = 6 }; /* \u0001 */
     if (!gb || !handler) {
         return;
     }
-    gb_handler_t one = {source_id, route_id, gb_intern(gb, handler)};
-    cbm_da_push(&gb->handlers, one);
+    size_t size = (strlen(handler) * ESCAPED_MAX) + CBM_SZ_8;
+    char *item = cbm_alloc(CBM_MEM_CLASS_GBUF_STRING, size);
+    if (!item) {
+        return;
+    }
+    item[0] = '"';
+    int n = cbm_json_escape(item + SKIP_ONE, (int)size - PAIR_LEN, handler);
+    memcpy(item + SKIP_ONE + n, "\"", sizeof("\""));
+    cbm_gbuf_note_item(gb, source_id, route_id, "CALLS", "handlers", item);
+    cbm_free(CBM_MEM_CLASS_GBUF_STRING, item);
 }
 
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
@@ -3140,10 +3228,10 @@ static void merge_remap_edges(cbm_gbuf_t *dst, cbm_gbuf_t *src, CBMHashTable *re
         cbm_gbuf_insert_edge(dst, merge_remap_id(remap, se->source_id),
                              merge_remap_id(remap, se->target_id), se->type, se->properties_json);
     }
-    for (int i = 0; i < src->handlers.count; i++) {
-        const gb_handler_t *h = &src->handlers.items[i];
-        cbm_gbuf_note_handler(dst, merge_remap_id(remap, h->source_id),
-                              merge_remap_id(remap, h->route_id), h->handler);
+    for (int i = 0; i < src->items.count; i++) {
+        const gb_item_t *h = &src->items.items[i];
+        cbm_gbuf_note_item(dst, merge_remap_id(remap, h->source_id),
+                           merge_remap_id(remap, h->target_id), h->type, h->list, h->item);
     }
 }
 
@@ -3151,7 +3239,7 @@ int cbm_gbuf_merge(cbm_gbuf_t *dst, cbm_gbuf_t *src) {
     if (!dst || !src) {
         return CBM_NOT_FOUND;
     }
-    if (src->nodes.count == 0 && src->edges.count == 0) {
+    if (src->nodes.count == 0 && src->edges.count == 0 && src->items.count == 0) {
         return 0;
     }
 

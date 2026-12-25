@@ -797,7 +797,8 @@ static bool surface_imports_mux(const cbm_lsp_surface_row_t *stored, int stored_
     for (int r = 0; r < stored_count; r++) {
         const char *json = stored[r].defs_json;
         if (json &&
-            (strstr(json, "github.com/gorilla/mux") || strstr(json, "github.com/minio/mux"))) {
+            (strstr(json, "github.com/gorilla/mux") || strstr(json, "github.com/minio/mux") ||
+             strstr(json, "github.com/go-chi/chi"))) {
             return true;
         }
     }

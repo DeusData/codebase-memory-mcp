@@ -9036,6 +9036,13 @@ static const cbm_gbuf_node_t *go_exact_handler_ref(const cbm_gbuf_t *gbuf, const
     return found;
 }
 
+const cbm_gbuf_node_t *cbm_pipeline_go_handler_by_type(const cbm_gbuf_t *gbuf,
+                                                       const char *project_name,
+                                                       const CBMCall *call, const char *ref,
+                                                       const CBMFileResult *fr) {
+    return go_exact_handler_ref(gbuf, project_name, call, ref, fr);
+}
+
 bool cbm_go_type_holds_handler(const char *type) {
     return strcmp(type, "http.Handler") == 0 || strcmp(type, "http.HandlerFunc") == 0 ||
            (strncmp(type, "func(", strlen("func(")) == 0 && strstr(type, "http.ResponseWriter"));

@@ -4023,6 +4023,676 @@ static void go_mux_route(CBMExtractCtx *ctx, TSNode node, TSNode args, CBMCall *
     call->mux_route = true;
 }
 
+/* ── Routers with nested scopes (chi) ───────────────────────────────
+ *
+ * chi nests routes in closures and across functions:
+ *   r.Route("/v1", func(r chi.Router) { r.Group(func(r chi.Router) { orders.Register(r) }) })
+ *   r.Mount("/admin", admin.Routes())
+ * The scope of a router is read here as far as its function goes: the prefix
+ * the function adds, and where the router comes from. What crosses a function
+ * is recorded per call (CBMRouterFact) and joined once every call is resolved
+ * (pass_router_mounts.c). A library is one row of each table. */
+typedef struct {
+    const char *name;
+    int path_arg;   /* the argument with the prefix, -1 for none */
+    int router_arg; /* the argument that is given or makes the inner router, -1 for none */
+} go_router_step_t;
+
+typedef struct {
+    const char *name;
+    const char *method; /* NULL: the first argument names it */
+} go_router_verb_t;
+
+typedef struct {
+    const char *import; /* the module path, with or without a /vN */
+    const char *package;
+    const char *const *types;        /* what a parameter or a result must be declared as */
+    const char *const *constructors; /* package functions that make a router */
+    const go_router_step_t *steps;   /* methods that give a router inside this one */
+    const go_router_verb_t *verbs;   /* methods that register a route */
+} go_router_lib_t;
+
+static const char *const go_chi_types[] = {"Router", "Mux", NULL};
+static const char *const go_chi_constructors[] = {"NewRouter", "NewMux", NULL};
+static const go_router_step_t go_chi_steps[] = {
+    {"Route", 0, 1}, {"Mount", 0, 1}, {"Group", -1, 0}, {"With", -1, -1}, {NULL, 0, 0}};
+static const go_router_verb_t go_chi_verbs[] = {
+    {"Get", "GET"},         {"Post", "POST"},  {"Put", "PUT"},        {"Patch", "PATCH"},
+    {"Delete", "DELETE"},   {"Head", "HEAD"},  {"Trace", "TRACE"},    {"Options", "OPTIONS"},
+    {"Connect", "CONNECT"}, {"Handle", "ANY"}, {"HandleFunc", "ANY"}, {"Method", NULL},
+    {"MethodFunc", NULL},   {NULL, NULL}};
+static const go_router_lib_t go_router_libs[] = {{"github.com/go-chi/chi", "chi", go_chi_types,
+                                                  go_chi_constructors, go_chi_steps, go_chi_verbs}};
+
+/* The router library this file imports, or NULL; `*package` is its name here. */
+static const go_router_lib_t *go_router_lib(const CBMExtractCtx *ctx, const char **package) {
+    const CBMImportArray *imports = &ctx->result->imports;
+    for (int i = 0; i < imports->count; i++) {
+        const char *path = imports->items[i].module_path;
+        for (size_t l = 0; path && l < sizeof(go_router_libs) / sizeof(go_router_libs[0]); l++) {
+            const go_router_lib_t *lib = &go_router_libs[l];
+            size_t len = strlen(lib->import);
+            const char *rest = strncmp(path, lib->import, len) == 0 ? path + len : NULL;
+            if (!rest || (rest[0] && (strncmp(rest, "/v", 2) != 0 || strchr(rest + 2, '/') ||
+                                      rest[strspn(rest + 2, "0123456789") + 2]))) {
+                continue;
+            }
+            /* without an alias the import is recorded under its last element, "v5" */
+            const char *local = imports->items[i].local_name;
+            *package = local && local[0] && !(rest[0] && strcmp(local, rest + 1) == 0)
+                           ? local
+                           : lib->package;
+            return lib;
+        }
+    }
+    return NULL;
+}
+
+/* True for `pkg.Name`, or `*pkg.Name`, with a name of the list. */
+static bool go_router_name_in(CBMExtractCtx *ctx, TSNode node, const char *package,
+                              const char *const *names) {
+    const char *text = ts_node_is_null(node) ? NULL : cbm_node_text(ctx->arena, node, ctx->source);
+    size_t len = strlen(package);
+    if (!text) {
+        return false;
+    }
+    text += text[0] == '*';
+    if (strncmp(text, package, len) != 0 || text[len] != '.') {
+        return false;
+    }
+    for (int i = 0; names[i]; i++) {
+        if (strcmp(names[i], text + len + 1) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* The argument at `index`, comments not counted, or a null node. */
+static TSNode go_arg_at(TSNode args, int index) {
+    uint32_t count = index < 0 || ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode arg = ts_node_named_child(args, i);
+        if (strcmp(ts_node_type(arg), "comment") != 0 && index-- == 0) {
+            return arg;
+        }
+    }
+    return (TSNode){0};
+}
+
+/* The position of the parameter `name` in a parameter list, -1 when it has none. */
+static int go_param_index(CBMExtractCtx *ctx, TSNode list, const char *name, TSNode *type) {
+    int index = 0;
+    uint32_t count = ts_node_is_null(list) ? 0 : ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode param = ts_node_named_child(list, i);
+        if (strcmp(ts_node_type(param), "comment") == 0) {
+            continue;
+        }
+        uint32_t parts = ts_node_named_child_count(param);
+        int named = 0;
+        for (uint32_t j = 0; j < parts; j++) {
+            TSNode part = ts_node_named_child(param, j);
+            if (strcmp(ts_node_type(part), "identifier") != 0) {
+                continue;
+            }
+            if (go_text_is(ctx, part, name)) {
+                *type = ts_node_child_by_field_name(param, TS_FIELD("type"));
+                return index + named;
+            }
+            named++;
+        }
+        index += named ? named : 1;
+    }
+    return -1;
+}
+
+static TSNode go_enclosing_function(TSNode node) {
+    TSNode fn = ts_node_parent(node);
+    while (!ts_node_is_null(fn) && !go_is_function_boundary(ts_node_type(fn))) {
+        fn = ts_node_parent(fn);
+    }
+    return fn;
+}
+
+/* What a name means at its use: a value bound in an enclosing function, or a
+ * parameter of one. Neither: a receiver, a package-level name. */
+typedef struct {
+    TSNode value;
+    TSNode fn; /* the function whose parameter it is */
+    TSNode type;
+    int param;
+} go_name_t;
+
+/* False when memory ran out and the answer is unknown. */
+static bool go_name_of(CBMExtractCtx *ctx, TSNode use, const char *name, go_name_t *out) {
+    *out = (go_name_t){.param = -1};
+    TSNode from = use;
+    for (;;) {
+        if (!go_find_binding(ctx, from, name, &out->value)) {
+            return false;
+        }
+        TSNode fn = go_enclosing_function(from);
+        if (!ts_node_is_null(out->value) || ts_node_is_null(fn) ||
+            strcmp(ts_node_type(fn), "source_file") == 0) {
+            return true;
+        }
+        out->param = go_param_index(ctx, ts_node_child_by_field_name(fn, TS_FIELD("parameters")),
+                                    name, &out->type);
+        if (out->param >= 0) {
+            out->fn = fn;
+            return true;
+        }
+        if (strcmp(ts_node_type(fn), "func_literal") != 0) {
+            return true;
+        }
+        from = fn;
+    }
+}
+
+/* Where a function hands its local names on: `return r` and `x.Mount("/p", r)`,
+ * read once per top-level function. */
+typedef struct {
+    const char *name;
+    TSNode use;
+    TSNode step;  /* the call, null for a return */
+    TSNode bound; /* what the name stands for here, once `asked` */
+    bool asked;
+    bool known;
+} go_router_use_t;
+
+typedef struct {
+    const void *fn;
+    go_router_use_t *rows;
+    int count;
+    int cap;
+    bool failed;
+} go_router_uses_t;
+
+static const go_router_step_t *go_router_step(CBMExtractCtx *ctx, const go_router_lib_t *lib,
+                                              TSNode call, TSNode *recv, TSNode *args) {
+    const char *name = go_method_call(ctx->arena, call, ctx->source, recv, args);
+    for (const go_router_step_t *step = lib->steps; name && step->name; step++) {
+        if (strcmp(step->name, name) == 0) {
+            return step;
+        }
+    }
+    return NULL;
+}
+
+static void go_router_use_add(CBMExtractCtx *ctx, go_router_uses_t *uses, TSNode use, TSNode step) {
+    if (ts_node_is_null(use) || strcmp(ts_node_type(use), "identifier") != 0) {
+        return;
+    }
+    CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+    const char *name = cbm_node_text(a, use, ctx->source);
+    if (uses->count == uses->cap) {
+        int cap = uses->cap ? uses->cap * 2 : 16;
+        go_router_use_t *rows = cbm_arena_alloc(a, (size_t)cap * sizeof(*rows));
+        if (!rows) {
+            uses->failed = true;
+            return;
+        }
+        if (uses->count) {
+            memcpy(rows, uses->rows, (size_t)uses->count * sizeof(*rows));
+        }
+        uses->rows = rows;
+        uses->cap = cap;
+    }
+    uses->failed = uses->failed || !name;
+    uses->rows[uses->count++] = (go_router_use_t){.name = name, .use = use, .step = step};
+}
+
+static go_router_uses_t *go_router_uses_of(CBMExtractCtx *ctx, const go_router_lib_t *lib,
+                                           TSNode fn) {
+    go_router_uses_t *uses = ctx->go_router_uses;
+    if (uses && uses->fn == fn.id) {
+        return uses->failed ? NULL : uses;
+    }
+    if (!uses) {
+        uses = cbm_arena_calloc(ctx->scratch ? ctx->scratch : ctx->arena, sizeof(*uses));
+        if (!uses) {
+            return NULL;
+        }
+        ctx->go_router_uses = uses;
+    }
+    uses->fn = fn.id;
+    uses->count = 0;
+    uses->failed = false;
+    TSTreeCursor cursor = ts_tree_cursor_new(fn);
+    int depth = 0;
+    for (;;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        TSNode recv = {0};
+        TSNode args = {0};
+        if (strcmp(kind, "return_statement") == 0 && ts_node_named_child_count(node) > 0) {
+            TSNode values = ts_node_named_child(node, 0);
+            go_router_use_add(ctx, uses, go_arg_at(values, 0), (TSNode){0});
+        } else if (strcmp(kind, "call_expression") == 0) {
+            const go_router_step_t *step = go_router_step(ctx, lib, node, &recv, &args);
+            if (step && step->router_arg >= 0) {
+                go_router_use_add(ctx, uses, go_arg_at(args, step->router_arg), node);
+            }
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            depth++;
+            continue;
+        }
+        while (depth > 0 && !ts_tree_cursor_goto_next_sibling(&cursor)) {
+            (void)ts_tree_cursor_goto_parent(&cursor);
+            depth--;
+        }
+        if (depth == 0) {
+            break;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    return uses->failed ? NULL : uses;
+}
+
+/* The path template of a route or a prefix, or NULL when it is not known. In
+ * `fmt.Sprintf("/{%s}/items", ParamID)` only the name of a variable is open,
+ * and a template is the same under any name: "/{}/items". */
+static const char *go_router_path(CBMExtractCtx *ctx, TSNode expr) {
+    TSNode fn = ts_node_is_null(expr) || strcmp(ts_node_type(expr), "call_expression") != 0
+                    ? (TSNode){0}
+                    : ts_node_child_by_field_name(expr, TS_FIELD("function"));
+    if (!go_text_is(ctx, fn, "fmt.Sprintf")) {
+        return go_mux_template(ctx->arena, go_exact_string(ctx, expr, 0));
+    }
+    TSNode args = ts_node_child_by_field_name(expr, TS_FIELD("arguments"));
+    const char *format = go_exact_string(ctx, go_arg_at(args, 0), 0);
+    char *out = format ? cbm_arena_strndup(ctx->arena, format, strlen(format)) : NULL;
+    size_t n = 0;
+    int depth = 0;
+    for (const char *p = format; out && *p; p++) {
+        depth += *p == '{' ? 1 : *p == '}' ? -1 : 0;
+        if (*p == '%') {
+            if (depth != 1 || (p[1] != 's' && p[1] != 'v')) {
+                return NULL;
+            }
+            p++;
+            continue;
+        }
+        out[n++] = *p;
+    }
+    if (out) {
+        out[n] = '\0';
+    }
+    return go_mux_template(ctx->arena, out);
+}
+
+/* A router as its function knows it. */
+typedef struct {
+    const char *prefix; /* what the function puts before its paths, "" for nothing */
+    int on;             /* CBM_ROUTER_HERE, CBM_ROUTER_RESULT or a parameter's position */
+    bool router;        /* declared or made as a router of the library */
+    bool handed;        /* mounted or returned by the function */
+    bool unknown;       /* a prefix or an owner that could not be read */
+} go_router_scope_t;
+
+typedef struct {
+    CBMExtractCtx *ctx;
+    const go_router_lib_t *lib;
+    const char *package;
+    const char *parts[GO_GROUP_HOPS_MAX];
+    int count;
+    go_router_scope_t scope;
+} go_router_walk_t;
+
+/* Go out of `call`, a step, to the router it is made on; a null node when its
+ * prefix is not known. */
+static TSNode go_router_out(go_router_walk_t *w, TSNode call) {
+    TSNode recv = {0};
+    TSNode args = {0};
+    const go_router_step_t *step = go_router_step(w->ctx, w->lib, call, &recv, &args);
+    if (step && step->path_arg >= 0) {
+        const char *part = go_router_path(w->ctx, go_arg_at(args, step->path_arg));
+        if (!part || w->count >= GO_GROUP_HOPS_MAX) {
+            return (TSNode){0};
+        }
+        w->parts[w->count++] = part;
+    }
+    return step ? recv : (TSNode){0};
+}
+
+/* The name a statement binds to `value`, or NULL. */
+static const char *go_bound_name(CBMExtractCtx *ctx, TSNode value) {
+    TSNode list = ts_node_parent(value);
+    TSNode stmt = ts_node_is_null(list) ? list : ts_node_parent(list);
+    if (ts_node_is_null(stmt) || strcmp(ts_node_type(list), "expression_list") != 0) {
+        return NULL;
+    }
+    const char *kind = ts_node_type(stmt);
+    bool var = strcmp(kind, "var_spec") == 0;
+    if (!var && strcmp(kind, "short_var_declaration") != 0 &&
+        strcmp(kind, "assignment_statement") != 0) {
+        return NULL;
+    }
+    TSNode names = var ? stmt : ts_node_child_by_field_name(stmt, TS_FIELD("left"));
+    uint32_t count = ts_node_named_child_count(list);
+    for (uint32_t i = 0; i < count; i++) {
+        if (ts_node_eq(ts_node_named_child(list, i), value)) {
+            TSNode name =
+                i < ts_node_named_child_count(names) ? ts_node_named_child(names, i) : (TSNode){0};
+            return !ts_node_is_null(name) && strcmp(ts_node_type(name), "identifier") == 0
+                       ? cbm_node_text(ctx->arena, name, ctx->source)
+                       : NULL;
+        }
+    }
+    return NULL;
+}
+
+/* `value` makes a router, or a function that is given one: follow what the
+ * function does with it. True with the router to go on from in `*next`; false
+ * when the walk ends here, with the answer in the scope. */
+static bool go_router_follow(go_router_walk_t *w, TSNode value, TSNode *next) {
+    CBMExtractCtx *ctx = w->ctx;
+    TSNode step = {0};
+    TSNode returned = {0};
+    int uses_found = 0;
+    TSNode up = ts_node_parent(value);
+    TSNode over = ts_node_is_null(up) ? up : ts_node_parent(up);
+    const char *up_kind = ts_node_is_null(over) ? "" : ts_node_type(up);
+    TSNode recv = {0};
+    TSNode args = {0};
+    if (strcmp(up_kind, "argument_list") == 0) {
+        const go_router_step_t *row = go_router_step(ctx, w->lib, over, &recv, &args);
+        if (row && row->router_arg >= 0 && ts_node_eq(go_arg_at(args, row->router_arg), value)) {
+            step = over;
+            uses_found = 1;
+        }
+    } else if (strcmp(up_kind, "expression_list") == 0 &&
+               strcmp(ts_node_type(over), "return_statement") == 0) {
+        returned = value;
+        uses_found = ts_node_eq(ts_node_named_child(up, 0), value);
+    } else {
+        const char *name = go_bound_name(ctx, value);
+        TSNode top = go_enclosing_function(value);
+        while (name && !ts_node_is_null(top) && strcmp(ts_node_type(top), "func_literal") == 0) {
+            top = go_enclosing_function(top);
+        }
+        go_router_uses_t *uses =
+            name && !ts_node_is_null(top) && strcmp(ts_node_type(top), "source_file") != 0
+                ? go_router_uses_of(ctx, w->lib, top)
+                : NULL;
+        if (name && !uses) {
+            w->scope.unknown = true;
+            return false;
+        }
+        for (int i = 0; uses && i < uses->count; i++) {
+            go_router_use_t *use = &uses->rows[i];
+            if (strcmp(use->name, name) != 0) {
+                continue;
+            }
+            if (!use->asked) {
+                /* once: every call bound to `err` meets every `return err` */
+                go_name_t bound = {0};
+                use->asked = true;
+                use->known = go_name_of(ctx, use->use, name, &bound);
+                use->bound = bound.value;
+            }
+            if (!use->known) {
+                w->scope.unknown = true;
+                return false;
+            }
+            if (ts_node_is_null(use->bound) || !ts_node_eq(use->bound, value)) {
+                continue;
+            }
+            bool again = !ts_node_is_null(returned) && ts_node_is_null(use->step);
+            uses_found += !again; /* several `return r` are one way out */
+            if (ts_node_is_null(use->step)) {
+                returned = use->use;
+            } else {
+                step = use->step;
+            }
+        }
+    }
+    bool function = strcmp(ts_node_type(value), "func_literal") == 0;
+    if (uses_found != 1) {
+        w->scope.unknown = uses_found > 1 || function;
+        w->scope.handed = w->scope.handed || uses_found > 1;
+        return false;
+    }
+    if (!ts_node_is_null(step)) {
+        w->scope.handed = true;
+        *next = go_router_out(w, step);
+        w->scope.unknown = ts_node_is_null(*next);
+        return !w->scope.unknown;
+    }
+    TSNode fn = go_enclosing_function(returned);
+    if (strcmp(ts_node_type(fn), "func_literal") == 0) {
+        w->scope.unknown = true; /* the result of a closure: who calls it is not read */
+        return false;
+    }
+    /* A call that makes no router by itself does when the function says so. */
+    w->scope.router = w->scope.router ||
+                      go_router_name_in(ctx, ts_node_child_by_field_name(fn, TS_FIELD("result")),
+                                        w->package, w->lib->types);
+    w->scope.handed = w->scope.router;
+    w->scope.on = w->scope.router ? CBM_ROUTER_RESULT : CBM_ROUTER_HERE;
+    return false;
+}
+
+/* The prefix the walk collected, "" for none, NULL when it is too long to keep. */
+static const char *go_router_prefix(go_router_walk_t *w) {
+    const char *prefix = w->count ? route_prefix_compose(w->ctx->arena, w->parts, w->count) : NULL;
+    for (int i = 0; !prefix && i < w->count; i++) {
+        if (w->parts[i][strspn(w->parts[i], "/")] != '\0') {
+            return NULL;
+        }
+    }
+    return prefix ? prefix : "";
+}
+
+/* The scope of a router: of the expression `at`, or, with `made`, of the router
+ * the call or closure `at` makes. */
+static go_router_scope_t go_router_scope(CBMExtractCtx *ctx, const go_router_lib_t *lib,
+                                         const char *package, TSNode at, bool made) {
+    go_router_walk_t w = {.ctx = ctx, .lib = lib, .package = package};
+    w.scope.on = CBM_ROUTER_HERE;
+    TSNode next = {0};
+    for (int hop = 0; !ts_node_is_null(at) && !w.scope.unknown; hop++) {
+        if (hop >= GO_GROUP_HOPS_MAX) {
+            w.scope.unknown = true;
+            break;
+        }
+        const char *kind = ts_node_type(at);
+        if (!made && strcmp(kind, "parenthesized_expression") == 0) {
+            at = ts_node_named_child(at, 0);
+            continue;
+        }
+        if (!made && strcmp(kind, "identifier") == 0) {
+            const char *name = cbm_node_text(ctx->arena, at, ctx->source);
+            go_name_t found;
+            if (!name || !go_name_of(ctx, at, name, &found)) {
+                w.scope.unknown = true;
+                break;
+            }
+            if (!ts_node_is_null(found.value)) {
+                at = found.value;
+                continue;
+            }
+            if (found.param < 0 || !go_router_name_in(ctx, found.type, package, lib->types)) {
+                break; /* a receiver, a package variable, or no router at all */
+            }
+            w.scope.router = true;
+            if (strcmp(ts_node_type(found.fn), "func_literal") != 0) {
+                w.scope.on = found.param;
+                break;
+            }
+            made = true;
+            at = found.fn;
+            continue;
+        }
+        TSNode recv = {0};
+        TSNode args = {0};
+        const go_router_step_t *step = made || strcmp(kind, "call_expression") != 0
+                                           ? NULL
+                                           : go_router_step(ctx, lib, at, &recv, &args);
+        if (step) {
+            at = go_router_out(&w, at);
+            w.scope.unknown = ts_node_is_null(at);
+            continue;
+        }
+        if (strcmp(kind, "call_expression") != 0 && !made) {
+            break;
+        }
+        w.scope.router =
+            w.scope.router ||
+            go_router_name_in(ctx, ts_node_child_by_field_name(at, TS_FIELD("function")), package,
+                              lib->constructors);
+        made = false;
+        if (!go_router_follow(&w, at, &next)) {
+            break;
+        }
+        at = next;
+    }
+    w.scope.prefix = w.scope.unknown ? NULL : go_router_prefix(&w);
+    w.scope.unknown = !w.scope.prefix;
+    w.scope.prefix = w.scope.prefix ? w.scope.prefix : "";
+    if (w.scope.unknown) {
+        w.scope.on = CBM_ROUTER_HERE;
+    }
+    return w.scope;
+}
+
+/* Record what `node`, call number `index`, does with the routers of this file:
+ * the one it is made on (a registration), those it is given, and the one it makes. */
+static void go_router_facts(CBMExtractCtx *ctx, TSNode node, TSNode args, CBMCall *call,
+                            uint32_t index) {
+    const char *package = NULL;
+    const go_router_lib_t *lib = go_router_lib(ctx, &package);
+    if (!lib) {
+        return;
+    }
+    CBMRouterFactArray *facts = &ctx->result->router_facts;
+    TSNode recv = {0};
+    TSNode own_args = {0};
+    const char *name = go_method_call(ctx->arena, node, ctx->source, &recv, &own_args);
+    const go_router_step_t *step = go_router_step(ctx, lib, node, &recv, &own_args);
+    if (step) {
+        TSNode inner = go_arg_at(args, step->router_arg);
+        const char *kind = ts_node_is_null(inner) ? "" : ts_node_type(inner);
+        /* `Get("/x")` of an HTTP client may be named like a step; a router's
+         * own step is no route and no request */
+        if (step->path_arg >= 0 && (strcmp(kind, "func_literal") == 0 ||
+                                    go_router_scope(ctx, lib, package, recv, false).router)) {
+            call->first_string_arg = NULL;
+            call->second_arg_name = NULL;
+            call->arg_count = 0;
+        }
+        /* `r.Route("/x", h.Register)`: a function by name is given the router */
+        const char *ref =
+            strcmp(kind, "identifier") == 0 || strcmp(kind, "selector_expression") == 0
+                ? go_mux_handler_ref(ctx, inner)
+                : NULL;
+        if (ref && strcmp(step->name, "Mount") != 0) {
+            go_router_walk_t w = {.ctx = ctx, .lib = lib, .package = package};
+            TSNode out = go_router_out(&w, node);
+            go_router_scope_t scope = ts_node_is_null(out)
+                                          ? (go_router_scope_t){.unknown = true}
+                                          : go_router_scope(ctx, lib, package, out, false);
+            const char *own = go_router_prefix(&w);
+            const char *at = scope.unknown || !own
+                                 ? CBM_ROUTER_AT_UNKNOWN
+                                 : cbm_arena_sprintf(ctx->arena, "%s%s", scope.prefix, own);
+            cbm_router_fact_push(facts, ctx->arena,
+                                 (CBMRouterFact){index, 0, (int16_t)scope.on, at, ref});
+        }
+        return;
+    }
+    for (const go_router_verb_t *verb = lib->verbs; name && verb->name; verb++) {
+        if (strcmp(verb->name, name) != 0) {
+            continue;
+        }
+        go_router_scope_t scope = go_router_scope(ctx, lib, package, recv, false);
+        int first = verb->method ? 0 : 1;
+        TSNode handler = go_arg_at(args, first + 1);
+        if (!scope.router || ts_node_is_null(handler) ||
+            !ts_node_is_null(go_arg_at(args, first + 2))) {
+            break;
+        }
+        const char *method = verb->method;
+        if (!method) {
+            TSNode at = go_arg_at(args, 0);
+            const char *text = cbm_node_text(ctx->arena, at, ctx->source);
+            method = text && strncmp(text, "http.Method", strlen("http.Method")) == 0
+                         ? text + strlen("http.Method")
+                         : go_exact_string(ctx, at, 0);
+        }
+        TSNode path_arg = go_arg_at(args, first);
+        const char *path = go_router_path(ctx, path_arg);
+        if (!path && verb->method && strcmp(verb->method, "ANY") == 0) {
+            /* `Handle("GET /x", h)` */
+            char split[CBM_SZ_16] = "";
+            path = go_mux_template(ctx->arena,
+                                   cbm_service_pattern_mux_split(go_exact_string(ctx, path_arg, 0),
+                                                                 split, sizeof(split)));
+            method = split[0] ? cbm_arena_strndup(ctx->arena, split, strlen(split)) : method;
+        }
+        if (scope.unknown || !method || !path || !path[0]) {
+            /* a route whose path, prefix or method cannot be read: a part of
+             * its path would be the path of another route */
+            call->first_string_arg = NULL;
+            call->second_arg_name = NULL;
+            call->arg_count = 0;
+            return;
+        }
+        char *upper = cbm_arena_strndup(ctx->arena, method, strlen(method));
+        for (char *c = upper; c && *c; c++) {
+            *c = (char)(*c >= 'a' && *c <= 'z' ? *c - 'a' + 'A' : *c);
+        }
+        call->http_method = strcmp(method, "ANY") == 0 ? NULL : upper;
+        call->first_string_arg =
+            scope.prefix[0] ? route_path_with_prefix(ctx->arena, scope.prefix, path) : path;
+        call->second_arg_name = go_mux_handler_ref(ctx, handler);
+        call->mux_route = true;
+        if (first && call->arg_count > first) {
+            call->args += first;
+            call->arg_count = (int16_t)(call->arg_count - first);
+        }
+        cbm_router_fact_push(facts, ctx->arena,
+                             (CBMRouterFact){index, CBM_ROUTER_ROUTE, (int16_t)scope.on, "", NULL});
+        return;
+    }
+    /* `orders.Register(r)`: the callee is given a router. */
+    enum { GO_ROUTER_ARGS_MAX = 16 };
+    for (int i = 0; i < GO_ROUTER_ARGS_MAX; i++) {
+        TSNode arg = go_arg_at(args, i);
+        if (ts_node_is_null(arg)) {
+            break;
+        }
+        const char *kind = ts_node_type(arg);
+        TSNode inner = {0};
+        TSNode inner_args = {0};
+        if (strcmp(kind, "identifier") != 0 &&
+            (strcmp(kind, "call_expression") != 0 ||
+             !go_router_step(ctx, lib, arg, &inner, &inner_args))) {
+            continue;
+        }
+        go_router_scope_t scope = go_router_scope(ctx, lib, package, arg, false);
+        if (scope.router) {
+            const char *at = scope.unknown ? CBM_ROUTER_AT_UNKNOWN : scope.prefix;
+            cbm_router_fact_push(facts, ctx->arena,
+                                 (CBMRouterFact){index, (int16_t)i, (int16_t)scope.on, at, NULL});
+        }
+    }
+    /* `r.Mount("/x", h.Routes())`: the callee makes a router, or a function
+     * that is given one, and this function mounts or returns it. */
+    if (!go_router_name_in(ctx, ts_node_child_by_field_name(node, TS_FIELD("function")), package,
+                           lib->constructors)) {
+        go_router_scope_t scope = go_router_scope(ctx, lib, package, node, true);
+        if (scope.handed) {
+            const char *at = scope.unknown ? CBM_ROUTER_AT_UNKNOWN : scope.prefix;
+            cbm_router_fact_push(
+                facts, ctx->arena,
+                (CBMRouterFact){index, CBM_ROUTER_RESULT, (int16_t)scope.on, at, NULL});
+        }
+    }
+}
+
 /* Routes registered inside router groups must carry the composed path — the
  * resolve passes only see the flat CBMCall, so the enclosing group chain can
  * only be read here where the AST still exists. Laravel `prefix()->group()`
@@ -7077,6 +7747,7 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                 if (ctx->language == CBM_LANG_GO) {
                     go_kit_grpc_mark(ctx, node, args, &call);
                     go_mux_route(ctx, node, args, &call);
+                    go_router_facts(ctx, node, args, &call, (uint32_t)ctx->result->calls.count);
                 }
             }
 
