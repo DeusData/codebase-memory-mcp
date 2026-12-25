@@ -25692,6 +25692,239 @@ TEST(detect_changes_seeds_only_touched_symbol_issue1363) {
     PASS();
 }
 
+/* Staged-only, mixed (staged + unstaged), and committed+staged (merge_base !=
+ * HEAD) edits must keep hunk scoping instead of falling back to whole-file
+ * seeding, and must not rewrite `.git/index` even when stat-dirty (#3466). */
+TEST(detect_changes_staged_hunks_scope_touched_symbol) {
+    char repo[512];
+    snprintf(repo, sizeof(repo), "%s/cbm-detect-staged-hunks-XXXXXX", cbm_tmpdir());
+    if (!cbm_mkdtemp(repo)) {
+        FAIL("cbm_mkdtemp failed");
+    }
+
+    char src[600];
+    snprintf(src, sizeof(src), "%s/mod.py", repo);
+    char clean_src[600];
+    snprintf(clean_src, sizeof(clean_src), "%s/clean.py", repo);
+    const char *v0 = "def callee():\n"
+                     "    x = 1\n"
+                     "    return x\n"
+                     "\n"
+                     "\n"
+                     "def caller():\n"
+                     "    return callee()\n"
+                     "\n"
+                     "\n"
+                     "def untouched():\n"
+                     "    y = 2\n"
+                     "    return y\n"
+                     "\n"
+                     "\n"
+                     "def committed_fn():\n"
+                     "    z = 3\n"
+                     "    return z\n";
+
+    cbm_mcp_server_t *srv = NULL;
+    char *project = NULL;
+    char *staged_resp = NULL;
+    char *mixed_resp = NULL;
+    char *branch_resp = NULL;
+    bool setup_ok = false;
+    bool staged_ok = false;
+    bool mixed_ok = false;
+    bool branch_ok = false;
+    bool mtime_ok = false;
+    bool ino_ok = true;
+
+#define DCSTAGED_GITCFG \
+    "-c user.name=t -c user.email=t@t.io -c init.defaultBranch=main -c commit.gpgsign=false"
+    char cmd[1200];
+    if (th_write_file(src, v0) == 0 &&
+        th_write_file(clean_src, "def keep():\n    return 0\n") == 0) {
+        const char *steps[] = {"init -q", "add -A", "commit -q -m init"};
+        setup_ok = true;
+        for (size_t s = 0; s < sizeof(steps) / sizeof(steps[0]); s++) {
+            snprintf(cmd, sizeof(cmd), "git -C \"%s\" " DCSTAGED_GITCFG " %s", repo, steps[s]);
+            if (system(cmd) != 0) {
+                setup_ok = false;
+                break;
+            }
+        }
+    }
+
+    if (setup_ok) {
+        srv = cbm_mcp_server_new(NULL);
+        setup_ok = srv != NULL;
+    }
+    if (setup_ok) {
+        char idx_args[700];
+        snprintf(idx_args, sizeof(idx_args), "{\"repo_path\":\"%s\",\"mode\":\"full\"}", repo);
+        char *idx_resp = cbm_mcp_handle_tool(srv, "index_repository", idx_args);
+        setup_ok = idx_resp != NULL;
+        free(idx_resp);
+    }
+
+    /* (a) Staged-only edit inside callee(); caller(), untouched(), committed_fn() untouched. */
+    const char *v_staged = "def callee():\n"
+                           "    x = 11\n"
+                           "    return x\n"
+                           "\n"
+                           "\n"
+                           "def caller():\n"
+                           "    return callee()\n"
+                           "\n"
+                           "\n"
+                           "def untouched():\n"
+                           "    y = 2\n"
+                           "    return y\n"
+                           "\n"
+                           "\n"
+                           "def committed_fn():\n"
+                           "    z = 3\n"
+                           "    return z\n";
+    if (setup_ok) {
+        snprintf(cmd, sizeof(cmd), "git -C \"%s\" " DCSTAGED_GITCFG " add mod.py", repo);
+        setup_ok = th_write_file(src, v_staged) == 0 && system(cmd) == 0;
+    }
+
+    /* Make untouched clean.py and staged mod.py stat-dirty while keeping identical
+     * content to their index entries, and backdate .git/index so any refresh
+     * changes its mtime/inode (#3466). */
+    char git_index[600];
+    snprintf(git_index, sizeof(git_index), "%s/.git/index", repo);
+    struct stat before = {0}, after_staged = {0}, after_mixed = {0};
+    if (setup_ok) {
+        setup_ok = stat(git_index, &before) == 0 &&
+                   mcp_owned_set_mtime(repo, ".git/index", (int64_t)before.st_mtime - 3600) &&
+                   mcp_owned_set_mtime(repo, "clean.py", (int64_t)before.st_mtime + 10) &&
+                   mcp_owned_set_mtime(repo, "mod.py", (int64_t)before.st_mtime + 10) &&
+                   stat(git_index, &before) == 0;
+    }
+
+    char dc_args[700] = {0};
+    if (setup_ok) {
+        project = cbm_project_name_from_path(repo);
+        setup_ok = project != NULL;
+    }
+    if (setup_ok) {
+        snprintf(dc_args, sizeof(dc_args), "{\"project\":\"%s\",\"depth\":1,\"seeds\":\"list\"}",
+                 project);
+        staged_resp = cbm_mcp_handle_tool(srv, "detect_changes", dc_args);
+        setup_ok = staged_resp != NULL && stat(git_index, &after_staged) == 0;
+    }
+
+    /* (b) Mixed staged (callee) + unstaged (committed_fn) edits in the same file;
+     * untouched() and caller() are not edited. */
+    const char *v_mixed = "def callee():\n"
+                          "    x = 11\n"
+                          "    return x\n"
+                          "\n"
+                          "\n"
+                          "def caller():\n"
+                          "    return callee()\n"
+                          "\n"
+                          "\n"
+                          "def untouched():\n"
+                          "    y = 2\n"
+                          "    return y\n"
+                          "\n"
+                          "\n"
+                          "def committed_fn():\n"
+                          "    z = 33\n"
+                          "    return z\n";
+    if (setup_ok) {
+        setup_ok = th_write_file(src, v_mixed) == 0;
+    }
+    if (setup_ok) {
+        mixed_resp = cbm_mcp_handle_tool(srv, "detect_changes", dc_args);
+        setup_ok = mixed_resp != NULL && stat(git_index, &after_mixed) == 0;
+    }
+
+    /* (c) Committed branch change (merge_base != HEAD on committed_fn) plus a
+     * staged edit (callee): both diff legs must parse into 2 seeds + 1 caller. */
+    const char *v_commit = "def callee():\n"
+                           "    x = 1\n"
+                           "    return x\n"
+                           "\n"
+                           "\n"
+                           "def caller():\n"
+                           "    return callee()\n"
+                           "\n"
+                           "\n"
+                           "def untouched():\n"
+                           "    y = 2\n"
+                           "    return y\n"
+                           "\n"
+                           "\n"
+                           "def committed_fn():\n"
+                           "    z = 33\n"
+                           "    return z\n";
+    if (setup_ok) {
+        snprintf(cmd, sizeof(cmd), "git -C \"%s\" " DCSTAGED_GITCFG " checkout -q -b feat", repo);
+        setup_ok = system(cmd) == 0 && th_write_file(src, v_commit) == 0;
+    }
+    if (setup_ok) {
+        snprintf(cmd, sizeof(cmd),
+                 "git -C \"%s\" " DCSTAGED_GITCFG " add mod.py && "
+                 "git -C \"%s\" " DCSTAGED_GITCFG " commit -q -m feat",
+                 repo, repo);
+        setup_ok = system(cmd) == 0 && th_write_file(src, v_mixed) == 0;
+    }
+    if (setup_ok) {
+        snprintf(cmd, sizeof(cmd), "git -C \"%s\" " DCSTAGED_GITCFG " add mod.py", repo);
+        setup_ok = system(cmd) == 0;
+    }
+    if (setup_ok) {
+        char branch_args[700];
+        snprintf(branch_args, sizeof(branch_args),
+                 "{\"project\":\"%s\",\"base_branch\":\"main\",\"depth\":1,\"seeds\":\"list\"}",
+                 project);
+        branch_resp = cbm_mcp_handle_tool(srv, "detect_changes", branch_args);
+        setup_ok = branch_resp != NULL;
+    }
+#undef DCSTAGED_GITCFG
+
+    if (setup_ok) {
+        staged_ok =
+            strstr(staged_resp, "seed_symbols: 1\\n") != NULL &&
+            strstr(staged_resp, "impacted_total: 1\\n") != NULL &&
+            strstr(staged_resp, "callee") != NULL && strstr(staged_resp, "caller") != NULL &&
+            strstr(staged_resp, "committed_fn") == NULL && strstr(staged_resp, "untouched") == NULL;
+        mixed_ok = strstr(mixed_resp, "seed_symbols: 2\\n") != NULL &&
+                   strstr(mixed_resp, "impacted_total: 1\\n") != NULL &&
+                   strstr(mixed_resp, "callee") != NULL &&
+                   strstr(mixed_resp, "committed_fn") != NULL &&
+                   strstr(mixed_resp, "caller") != NULL && strstr(mixed_resp, "untouched") == NULL;
+        branch_ok =
+            strstr(branch_resp, "seed_symbols: 2\\n") != NULL &&
+            strstr(branch_resp, "impacted_total: 1\\n") != NULL &&
+            strstr(branch_resp, "callee") != NULL && strstr(branch_resp, "committed_fn") != NULL &&
+            strstr(branch_resp, "caller") != NULL && strstr(branch_resp, "untouched") == NULL;
+        mtime_ok =
+            before.st_mtime == after_staged.st_mtime && before.st_mtime == after_mixed.st_mtime;
+#ifndef _WIN32
+        ino_ok = before.st_ino == after_staged.st_ino && before.st_ino == after_mixed.st_ino;
+#endif
+    }
+
+    free(branch_resp);
+    free(mixed_resp);
+    free(staged_resp);
+    free(project);
+    if (srv) {
+        cbm_mcp_server_free(srv);
+    }
+    th_rmtree(repo);
+
+    ASSERT_TRUE(setup_ok);
+    ASSERT_TRUE(mtime_ok);
+    ASSERT_TRUE(ino_ok);
+    ASSERT_TRUE(staged_ok);
+    ASSERT_TRUE(mixed_ok);
+    ASSERT_TRUE(branch_ok);
+    PASS();
+}
+
 /* Recall guard for the zero-overlap case (#1363 review): an import-only edit
  * changes lines that lie outside every definition's range. Scoping alone would
  * drop the file from the seed set — worse recall than the whole-file behavior
@@ -35659,6 +35892,7 @@ SUITE(mcp) {
     RUN_TEST(detect_changes_node_in_hunks_overlap_issue1363);
     RUN_TEST(detect_changes_does_not_rewrite_git_index_issue3466);
     RUN_TEST(detect_changes_seeds_only_touched_symbol_issue1363);
+    RUN_TEST(detect_changes_staged_hunks_scope_touched_symbol);
     RUN_TEST(detect_changes_zero_overlap_falls_back_issue1363);
     RUN_TEST(detect_changes_seed_list_reports_hunk_without_walk);
     RUN_TEST(detect_changes_seed_pages_bind_semantics_and_snapshot);
