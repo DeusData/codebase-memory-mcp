@@ -2357,6 +2357,73 @@ TEST(ei_py_package_call_after_an_update) {
     PASS();
 }
 
+/* The project is an HTTP library itself. A file of its tests, seen alone, uses
+ * the installed library; the package beside it says otherwise, so a call on the
+ * client reaches the project's method. A project module of a library's name that
+ * is no HTTP client keeps its class as well. */
+#define EI_OWN_CLIENT_USE                                          \
+    "import httpx\nimport requests\nfrom httpx import Client\n"    \
+    "from office import aiohttp\n\n"                               \
+    "CLIENT = httpx.Client()\nSESSION = requests.Session()\n"      \
+    "SHIFT = aiohttp.ClientSession()\n\n\n"                        \
+    "def by_module(url):\n    CLIENT.get(url)\n\n\n"               \
+    "def by_name(client: Client, url):\n    client.get(url)\n\n\n" \
+    "def below_src(url):\n    SESSION.get(url)\n\n\n"              \
+    "def no_http(day):\n    SHIFT.get(day)\n"
+#define EI_GET_CLASS(name) "class " name ":\n    def get(self, key):\n        return key\n"
+
+TEST(ei_py_http_library_calls_its_own_client) {
+    static const EILangFile files[] = {
+        {"httpx/__init__.py", "from ._client import Client\n"},
+        {"httpx/_client.py", EI_GET_CLASS("Client")},
+        {"src/requests/__init__.py", "from .sessions import Session\n"},
+        {"src/requests/sessions.py", EI_GET_CLASS("Session")},
+        {"office/__init__.py", ""},
+        {"office/aiohttp.py", EI_GET_CLASS("ClientSession")},
+        {"office/cache.py", EI_GET_CLASS("Cache")},
+        {"tests/use.py", EI_OWN_CLIENT_USE}};
+    static const EIPkgCall want[] = {{"by_module", ".httpx._client.Client.get"},
+                                     {"by_name", ".httpx._client.Client.get"},
+                                     {"below_src", ".src.requests.sessions.Session.get"},
+                                     {"no_http", ".office.aiohttp.ClientSession.get"}};
+    static const EILangFile edit = {"tests/use.py", EI_OWN_CLIENT_USE "    shift = None\n"};
+    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    bool seq = ei_pkgcall_case("own client", files, FILES, want, WANTS, 0);
+    bool par = ei_pkgcall_case("own client", files, FILES, want, WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, FILES);
+    ASSERT_NOT_NULL(store);
+    store = ei_rewrite_and_reindex(&lp, store, &edit);
+    ASSERT_NOT_NULL(store);
+    ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+              (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_TRUE(ei_pkgcall_right(store, lp.project, "own client, repair", 0, want, WANTS));
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
+/* The control: the same code in a project that only uses the libraries. Its own
+ * classes with a method of that name are no answer. */
+TEST(ei_py_installed_http_client_is_no_project_class) {
+    static const EILangFile files[] = {{"office/__init__.py", ""},
+                                       {"office/aiohttp.py", EI_GET_CLASS("ClientSession")},
+                                       {"office/cache.py", EI_GET_CLASS("Cache")},
+                                       {"tests/use.py", EI_OWN_CLIENT_USE}};
+    static const EIPkgCall want[] = {{"by_module", NULL},
+                                     {"by_name", NULL},
+                                     {"below_src", NULL},
+                                     {"no_http", ".office.aiohttp.ClientSession.get"}};
+    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    bool seq = ei_pkgcall_case("installed", files, FILES, want, WANTS, 0);
+    bool par = ei_pkgcall_case("installed", files, FILES, want, WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
 /* Rewrite every file of `files` and index the same repository again, closing
  * `store` first: one update holds all of them. Returns the reopened store. */
 static cbm_store_t *ei_rewrite_files_and_reindex(EILangProj *lp, cbm_store_t *store,
@@ -4729,6 +4796,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_package_call_which_package);
     RUN_TEST(ei_py_top_package_lookup);
     RUN_TEST(ei_py_package_call_after_an_update);
+    RUN_TEST(ei_py_http_library_calls_its_own_client);
+    RUN_TEST(ei_py_installed_http_client_is_no_project_class);
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 
