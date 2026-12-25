@@ -2884,14 +2884,14 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf,
     const char *last_dot = strrchr(module_path, '.');
     if (last_dot && last_dot > module_path) {
         size_t module_len = (size_t)(last_dot - module_path);
-        char *module = (char *)malloc(module_len + 1);
+        char *module = cbm_alloc(CBM_MEM_CLASS_RESOLVE, module_len + 1);
         if (!module)
             return NULL;
         memcpy(module, module_path, module_len);
         module[module_len] = '\0';
         const cbm_gbuf_node_t *module_node =
             cbm_pipeline_lsp_target_node(gbuf, project_name, module, false);
-        free(module);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, module);
         if (module_node && module_node->qualified_name && module_node->label &&
             (strcmp(module_node->label, "Module") == 0 ||
              strcmp(module_node->label, "Folder") == 0)) {
