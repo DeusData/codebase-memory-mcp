@@ -2265,6 +2265,27 @@ TEST(go_bare_init_never_binds_init_namesake) {
     PASS();
 }
 
+TEST(python_guess_into_tests_is_production_code_and_name_only) {
+    ASSERT_TRUE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "tests/test_db.py",
+                                                     "unique_name"));
+    ASSERT_TRUE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "shop/test_db.py",
+                                                     "suffix_match"));
+    /* A test may use test code; an import or a type is no guess. */
+    ASSERT_FALSE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, true, "tests/test_db.py",
+                                                      "unique_name"));
+    ASSERT_FALSE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "tests/test_db.py",
+                                                      "import_map"));
+    ASSERT_FALSE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "tests/test_db.py",
+                                                      "lsp_method"));
+    ASSERT_FALSE(
+        cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "shop/db.py", "unique_name"));
+    ASSERT_FALSE(
+        cbm_python_suppress_guess_into_tests(CBM_LANG_RUBY, false, "test/db.rb", "unique_name"));
+    ASSERT_FALSE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, NULL, "unique_name"));
+    ASSERT_FALSE(cbm_python_suppress_guess_into_tests(CBM_LANG_PYTHON, false, "tests/a.py", NULL));
+    PASS();
+}
+
 TEST(go_non_test_never_binds_test_file) {
     /* #2037: non-_test.go files cannot reference symbols in _test.go files. */
     ASSERT_TRUE(cbm_go_suppress_non_test_to_test(CBM_LANG_GO, "pkg/prod.go", "pkg/prod_test.go",
@@ -5765,6 +5786,7 @@ SUITE(registry) {
     RUN_TEST(resolve_vb6_own_class_first);
     RUN_TEST(go_bare_ref_never_binds_field);
     RUN_TEST(go_bare_init_never_binds_init_namesake);
+    RUN_TEST(python_guess_into_tests_is_production_code_and_name_only);
     RUN_TEST(go_non_test_never_binds_test_file);
     RUN_TEST(c_bare_ref_never_binds_field);
     RUN_TEST(registry_receiver_gate_judges_value_receivers);

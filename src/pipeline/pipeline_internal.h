@@ -3182,6 +3182,19 @@ bool cbm_pipeline_go_name_guess_foreign(const cbm_pipeline_lsp_index_t *idx,
                                         const char **imp_keys, int imp_count,
                                         const cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
                                         const char *project_name);
+/* Python: whether `super().m()` in `caller_qn` was bound by name alone to a
+ * method of a class that is no base of the caller's class, nor of a class that
+ * inherits both (`class Repo(Mixin, Base)`: super() of Mixin goes on to Base).
+ * The bases are read by name through the classes of the project, so a base
+ * outside it (`class QuotaError(RuntimeError)`) leads nowhere. An imported base
+ * may have another name in the calling file: the import map tells it. Both call
+ * resolvers MUST apply it the same way. */
+bool cbm_registry_python_super_guess_is_foreign(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                                const char *caller_qn, const char *callee_name,
+                                                const cbm_resolution_t *res,
+                                                const char **import_map_keys,
+                                                const char **import_map_vals, int import_map_count);
+
 /* Python: a name guess onto a method for a call whose receiver the engine knows
  * to be a module (`click.command()` onto Group.command). A module has functions,
  * classes and variables; it exports a method only through a variable of that

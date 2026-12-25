@@ -4432,6 +4432,11 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             (lang == CBM_LANG_PYTHON &&
              cbm_pipeline_python_module_has_no_method(&lsp_index, &result->resolved_calls, call,
                                                       &res, rc->registry)) ||
+            /* MUST match pass_calls.c exactly. */
+            (lang == CBM_LANG_PYTHON &&
+             cbm_registry_python_super_guess_is_foreign(
+                 rc->registry, rc->main_gbuf, source_node->qualified_name, call->callee_name, &res,
+                 imp_keys, imp_vals, imp_count)) ||
             cbm_suppress_external_import_shadow(call->callee_name, res.strategy, &result->imports,
                                                 imp_keys, imp_count, cbm_pipeline_get_pkgmap(),
                                                 cbm_pipeline_get_nsmap()) ||
@@ -4701,6 +4706,12 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             }
             continue;
         }
+        /* Same guard as pass_calls.c: Python production code is not bound to a
+         * test by name alone, and an HTTP call keeps its Route. */
+        drop_plain_call =
+            drop_plain_call || cbm_python_suppress_guess_into_tests(
+                                   lang, cbm_pipeline_caller_is_test(source_node, rel, lang),
+                                   target_node->file_path, res.strategy);
         site_evidence->candidate_qn = target_node->qualified_name;
         _rc_t0 = extract_now_ns();
         site_evidence->calls_emitted |=
