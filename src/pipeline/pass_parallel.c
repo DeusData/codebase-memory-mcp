@@ -1947,6 +1947,7 @@ static int create_imports_edges(cbm_pipeline_ctx_t *ctx, const CBMFileResult *re
                 ctx, rel, file_qn, language, imp, namespace_map, scala_index);
             if (target && target->id != source_node->id) {
                 cbm_pipeline_insert_import_edge(ctx, rel, imp, source_node, target, barrels);
+                cbm_pxc_ts_barrels_request_namespace_calls(barrels, rel, result, imp, target);
                 count++;
             }
         }

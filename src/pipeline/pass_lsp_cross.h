@@ -223,6 +223,12 @@ void cbm_pxc_ts_barrels_free(CBMTsBarrels *barrels);
  * languages, are ignored. NULL barrels is a no-op. */
 void cbm_pxc_ts_barrels_request(CBMTsBarrels *barrels, const char *rel_path, const CBMImport *imp,
                                 const cbm_gbuf_node_t *target);
+/* Record barrel requests for `<Ns>.<Member>` calls made through a JS/TS
+ * namespace import (`import * as Ns from './folder'`). Ignored for non-JS/TS
+ * files or non-namespace imports. NULL barrels/result is a no-op. */
+void cbm_pxc_ts_barrels_request_namespace_calls(CBMTsBarrels *barrels, const char *rel_path,
+                                                const CBMFileResult *result, const CBMImport *imp,
+                                                const cbm_gbuf_node_t *target);
 /* One stored edge out of a node: its target (a database id) and properties. */
 typedef struct CBMStoredEdge {
     int64_t target_id;

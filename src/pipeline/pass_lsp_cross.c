@@ -3854,14 +3854,31 @@ static bool pxc_import_binds_member(const CBMImport *imp) {
            !imp->is_default && imp->member && imp->member[0] && strcmp(imp->member, "default") != 0;
 }
 
-void cbm_pxc_ts_barrels_request(CBMTsBarrels *b, const char *rel_path, const CBMImport *imp,
-                                const cbm_gbuf_node_t *target) {
-    if (!b || !rel_path || !imp || !target || !pxc_label_is_container(target->label) ||
-        !pxc_import_binds_member(imp) || !pxc_is_js_family(cbm_language_for_filename(rel_path))) {
-        return;
+/* True when `imp` is a JS/TS namespace import (`import * as Ns from '...'`):
+ * binds a local name directly to the target module/folder with no member. */
+static bool pxc_import_binds_namespace(const CBMImport *imp) {
+    return cbm_import_binds_local(imp) && imp->kind == CBM_IMPORT_KIND_DEFAULT &&
+           !imp->is_default && (!imp->member || !imp->member[0]);
+}
+
+/* If `callee_name` is a single-level member access `<local>.<member>`, return
+ * the pointer to `<member>`, else NULL. */
+static const char *pxc_namespace_call_member(const char *callee_name, const char *local,
+                                             size_t local_len) {
+    if (!callee_name || !local || local_len == 0 || strncmp(callee_name, local, local_len) != 0 ||
+        callee_name[local_len] != '.') {
+        return NULL;
     }
+    const char *member = callee_name + local_len + SKIP_ONE;
+    if (!member[0] || strchr(member, '.') != NULL) {
+        return NULL;
+    }
+    return member;
+}
+
+static void pxc_ts_barrels_add_request(CBMTsBarrels *b, int64_t target_id, const char *member) {
     char key[CBM_SZ_512];
-    if (!pxc_rx_key(key, sizeof(key), target->id, imp->member) || cbm_ht_has(b->requests, key)) {
+    if (!pxc_rx_key(key, sizeof(key), target_id, member) || cbm_ht_has(b->requests, key)) {
         return;
     }
     pxc_barrel_req_t *r = (pxc_barrel_req_t *)cbm_arena_calloc(&b->arena, sizeof(*r));
@@ -3869,10 +3886,37 @@ void cbm_pxc_ts_barrels_request(CBMTsBarrels *b, const char *rel_path, const CBM
     if (!r || !stored) {
         return; /* no request: the import keeps its target */
     }
-    r->target_id = target->id;
+    r->target_id = target_id;
     r->member = strchr(stored, '\x1f') + SKIP_ONE;
     cbm_ht_set(b->requests, stored, r);
     cbm_da_push(&b->order, r);
+}
+
+void cbm_pxc_ts_barrels_request(CBMTsBarrels *b, const char *rel_path, const CBMImport *imp,
+                                const cbm_gbuf_node_t *target) {
+    if (!b || !rel_path || !imp || !target || !pxc_label_is_container(target->label) ||
+        !pxc_import_binds_member(imp) || !pxc_is_js_family(cbm_language_for_filename(rel_path))) {
+        return;
+    }
+    pxc_ts_barrels_add_request(b, target->id, imp->member);
+}
+
+void cbm_pxc_ts_barrels_request_namespace_calls(CBMTsBarrels *b, const char *rel_path,
+                                                const CBMFileResult *result, const CBMImport *imp,
+                                                const cbm_gbuf_node_t *target) {
+    if (!b || !rel_path || !result || !imp || !target || !pxc_label_is_container(target->label) ||
+        !pxc_import_binds_namespace(imp) ||
+        !pxc_is_js_family(cbm_language_for_filename(rel_path))) {
+        return;
+    }
+    size_t local_len = strlen(imp->local_name);
+    for (int i = 0; i < result->calls.count; i++) {
+        const char *member = pxc_namespace_call_member(result->calls.items[i].callee_name,
+                                                       imp->local_name, local_len);
+        if (member) {
+            pxc_ts_barrels_add_request(b, target->id, member);
+        }
+    }
 }
 
 void cbm_pxc_ts_barrels_scope(CBMTsBarrels *b, const char *rel_path, const char *scope) {
@@ -4051,6 +4095,58 @@ static const cbm_gbuf_node_t *pxc_ts_barrel_value(const cbm_gbuf_t *gbuf,
     module_qn[len] = '\0';
     const cbm_gbuf_node_t *module = cbm_gbuf_find_by_qn(gbuf, module_qn);
     return module && pxc_label_is_container(module->label) ? module : NULL;
+}
+
+static bool pxc_local_is_namespace_import(const CBMFileResult *result, const char *local) {
+    if (!result || !local) {
+        return false;
+    }
+    bool found = false;
+    for (int i = 0; i < result->imports.count; i++) {
+        const CBMImport *it = &result->imports.items[i];
+        if (!cbm_import_binds_local(it) || !it->local_name || strcmp(it->local_name, local) != 0) {
+            continue;
+        }
+        if (!pxc_import_binds_namespace(it)) {
+            return false;
+        }
+        found = true;
+    }
+    return found;
+}
+
+static const cbm_gbuf_node_t *pxc_ts_barrel_namespace_def(const cbm_gbuf_t *gbuf,
+                                                          const cbm_gbuf_node_t *target,
+                                                          const char *member) {
+    const CBMTsBarrels *b = g_pxc_ts_barrels;
+    if (!b || !gbuf || !target || !member) {
+        return NULL;
+    }
+    char key[CBM_SZ_512];
+    if (!pxc_rx_key(key, sizeof(key), target->id, member)) {
+        return NULL;
+    }
+    const pxc_barrel_req_t *r = (const pxc_barrel_req_t *)cbm_ht_get(b->requests, key);
+    if (!r || !r->def_id) {
+        return NULL;
+    }
+    const cbm_gbuf_node_t *def = cbm_gbuf_find_by_id(gbuf, r->def_id);
+    if (!def || !def->qualified_name || !def->label) {
+        return NULL;
+    }
+    return (strcmp(def->label, "Function") == 0 || strcmp(def->label, "Class") == 0) ? def : NULL;
+}
+
+static void pxc_import_map_push_owned(const char **keys, const char **vals, int *count, char *key,
+                                      char *val) {
+    if (key && val) {
+        keys[*count] = key;
+        vals[*count] = val;
+        (*count)++;
+        return;
+    }
+    free(key);
+    free(val);
 }
 
 static bool pxc_import_map_has_local(const char *const *keys, int count, const char *local_name) {
@@ -4318,7 +4414,18 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
     if (edge_count == 0 && metadata_count == 0 && !authoritative_empty)
         return 0;
 
-    size_t capacity = (size_t)edge_count + (size_t)metadata_count;
+    /* Reserve space for dotted `<Ns>.<Member>` entries resolved through JS/TS
+     * barrel re-exports for namespace imports (`import * as Ns from './dir'`). */
+    size_t ns_barrel_cap = 0;
+    if (pxc_is_js_family(lang) && result && g_pxc_ts_barrels && edge_count > 0) {
+        for (int i = 0; i < result->calls.count; i++) {
+            const char *cn = result->calls.items[i].callee_name;
+            if (cn && strchr(cn, '.') != NULL) {
+                ns_barrel_cap++;
+            }
+        }
+    }
+    size_t capacity = (size_t)edge_count + (size_t)metadata_count + ns_barrel_cap;
     if (capacity == 0)
         capacity = 1;
     const char **keys = (const char **)calloc(capacity, sizeof(const char *));
@@ -4377,13 +4484,34 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
         }
         char *value =
             binds ? pxc_import_value_qn(gbuf, lang, result, local, value_node, calls_reach) : NULL;
-        if (!value) {
-            free(local);
+        int before = count;
+        pxc_import_map_push_owned(keys, vals, &count, local, value);
+        if (count == before) {
             continue;
         }
-        keys[count] = local;
-        vals[count] = value;
-        count++;
+
+        /* JS/TS namespace imports through barrels: materialize dotted
+         * `"<Ns>.<Member>" -> def->qualified_name` entries so the TS resolver
+         * and def filter see renamed and star re-exported components/functions
+         * without disturbing the bare `<Ns> -> <module>` entry. */
+        if (binds && pxc_is_js_family(lang) && result && g_pxc_ts_barrels &&
+            pxc_local_is_namespace_import(result, local)) {
+            size_t local_len = strlen(local);
+            for (int c = 0; c < result->calls.count && (size_t)count < capacity; c++) {
+                const char *cn = result->calls.items[c].callee_name;
+                const char *member = pxc_namespace_call_member(cn, local, local_len);
+                if (!member || pxc_import_map_has_local(keys, count, cn)) {
+                    continue;
+                }
+                const cbm_gbuf_node_t *def = pxc_ts_barrel_namespace_def(gbuf, target, member);
+                if (!def) {
+                    continue;
+                }
+                char *dk = cbm_strndup(cn, strlen(cn));
+                char *dv = cbm_strndup(def->qualified_name, strlen(def->qualified_name));
+                pxc_import_map_push_owned(keys, vals, &count, dk, dv);
+            }
+        }
     }
 
     /* IMPORTS edges are best-effort graph relationships. The cross-LSP still
@@ -4414,14 +4542,7 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
         }
         if (!value)
             continue;
-        char *local = strdup(imp->local_name);
-        if (!local) {
-            free(value);
-            continue;
-        }
-        keys[count] = local;
-        vals[count] = value;
-        count++;
+        pxc_import_map_push_owned(keys, vals, &count, strdup(imp->local_name), value);
     }
     *out_keys = keys;
     *out_vals = vals;
