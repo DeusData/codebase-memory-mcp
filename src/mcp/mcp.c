@@ -10048,9 +10048,9 @@ static void append_cross_repo_summary(yyjson_mut_doc *doc, yyjson_mut_val *root,
     /* Scan edge types for any CROSS_* edges and sum them */
     int cross_total = 0;
     yyjson_mut_val *cr = yyjson_mut_obj(doc);
-    static const char *cross_types[] = {"CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS",
-                                        "CROSS_CHANNEL",       "CROSS_GRPC_CALLS",
-                                        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS"};
+    static const char *cross_types[] = {
+        "CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS", "CROSS_CHANNEL", "CROSS_GRPC_CALLS",
+        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS"};
     for (int t = 0; t < (int)(sizeof(cross_types) / sizeof(cross_types[0])); t++) {
         for (int i = 0; i < schema->edge_type_count; i++) {
             if (strcmp(schema->edge_types[i].type, cross_types[t]) == 0) {
@@ -10599,9 +10599,9 @@ static char *handle_get_architecture(cbm_mcp_server_t *srv, const char *args) {
         }
         /* Cross-repo edge summary (mirrors append_cross_repo_summary). */
         {
-            static const char *const cross_types[] = {"CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS",
-                                                      "CROSS_CHANNEL",       "CROSS_GRPC_CALLS",
-                                                      "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS"};
+            static const char *const cross_types[] = {
+                "CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS", "CROSS_CHANNEL", "CROSS_GRPC_CALLS",
+                "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS"};
             int cross_total = 0;
             for (int t = 0; t < (int)(sizeof(cross_types) / sizeof(cross_types[0])); t++) {
                 for (int i = 0; i < schema.edge_type_count; i++) {
@@ -14388,6 +14388,23 @@ static bool cross_repo_project_lock_keys_equivalent(const char *left, const char
     return *left_cursor == *right_cursor;
 }
 
+/* Add the projects a cross-repo run left out as `key`; nothing when none. */
+static void add_cross_repo_skips(yyjson_mut_doc *doc, yyjson_mut_val *root, const char *key,
+                                 const cbm_cross_repo_skip_t *skips, int count) {
+    if (count == 0) {
+        return;
+    }
+    yyjson_mut_val *list = yyjson_mut_arr(doc);
+    for (int i = 0; i < count; i++) {
+        yyjson_mut_val *item = yyjson_mut_obj(doc);
+        yyjson_mut_obj_add_strcpy(doc, item, "name", skips[i].project);
+        yyjson_mut_obj_add_str(doc, item, "reason", skips[i].reason);
+        yyjson_mut_obj_add_str(doc, item, "hint", "reindex this project");
+        yyjson_mut_arr_append(list, item);
+    }
+    yyjson_mut_obj_add_val(doc, root, key, list);
+}
+
 /* Handle mode="cross-repo-intelligence" — extract to reduce complexity. */
 static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path,
                                     const char *name_override, const char *args) {
@@ -14533,7 +14550,7 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
     }
 
     int total = result.http_edges + result.async_edges + result.channel_edges + result.grpc_edges +
-                result.graphql_edges + result.trpc_edges;
+                result.graphql_edges + result.trpc_edges + result.import_edges;
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = yyjson_mut_obj(doc);
     yyjson_mut_doc_set_root(doc, root);
@@ -14556,20 +14573,40 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
     yyjson_mut_obj_add_int(doc, root, "cross_grpc_calls", result.grpc_edges);
     yyjson_mut_obj_add_int(doc, root, "cross_graphql_calls", result.graphql_edges);
     yyjson_mut_obj_add_int(doc, root, "cross_trpc_calls", result.trpc_edges);
+    yyjson_mut_obj_add_int(doc, root, "cross_imports", result.import_edges);
     yyjson_mut_obj_add_int(doc, root, "total_cross_edges", total);
     yyjson_mut_obj_add_real(doc, root, "elapsed_ms", result.elapsed_ms);
     /* ["*"] skips stores it cannot link (#2133); name them so a partial fleet
      * is visible instead of silently smaller. Only emitted when non-empty. */
-    if (result.skipped_count > 0) {
-        yyjson_mut_val *skipped = yyjson_mut_arr(doc);
-        for (int i = 0; i < result.skipped_count; i++) {
+    add_cross_repo_skips(doc, root, "skipped_projects", result.skipped_projects,
+                         result.skipped_count);
+    /* Projects whose Go modules are unknown (#969): one of them may declare a
+     * module that was linked as declared once. */
+    add_cross_repo_skips(doc, root, "cross_imports_unchecked", result.unchecked_projects,
+                         result.unchecked_count);
+    /* Imports were not checked at all (#969): zero links then say nothing. */
+    if (result.imports_unavailable) {
+        yyjson_mut_obj_add_str(doc, root, "cross_imports_unavailable",
+                               "the list of indexed projects could not be read");
+    }
+    /* A package several projects declare is linked to none (#969); name two of
+     * them so a missing link is explained. Only emitted when non-empty. */
+    if (result.ambiguous_count > 0) {
+        yyjson_mut_val *ambiguous = yyjson_mut_arr(doc);
+        for (int i = 0; i < result.ambiguous_count; i++) {
+            const cbm_cross_repo_ambiguous_t *row = &result.ambiguous_packages[i];
             yyjson_mut_val *item = yyjson_mut_obj(doc);
-            yyjson_mut_obj_add_strcpy(doc, item, "name", result.skipped_projects[i].project);
-            yyjson_mut_obj_add_str(doc, item, "reason", result.skipped_projects[i].reason);
-            yyjson_mut_obj_add_str(doc, item, "hint", "reindex this project");
-            yyjson_mut_arr_append(skipped, item);
+            yyjson_mut_obj_add_str(doc, item, "ecosystem", row->ecosystem);
+            yyjson_mut_obj_add_strcpy(doc, item, "package", row->package);
+            yyjson_mut_val *projects = yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_strcpy(doc, projects, row->projects[0]);
+            if (row->projects[1]) {
+                yyjson_mut_arr_add_strcpy(doc, projects, row->projects[1]);
+            }
+            yyjson_mut_obj_add_val(doc, item, "projects", projects);
+            yyjson_mut_arr_append(ambiguous, item);
         }
-        yyjson_mut_obj_add_val(doc, root, "skipped_projects", skipped);
+        yyjson_mut_obj_add_val(doc, root, "ambiguous_packages", ambiguous);
     }
 
     char *json = yy_doc_to_str(doc);

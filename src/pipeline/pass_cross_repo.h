@@ -9,11 +9,19 @@
 
 #include <stdatomic.h>
 
-/* A store the ["*"] enumeration skipped instead of linking. */
+/* A project left out: by the ["*"] enumeration, or by the Go import check. */
 typedef struct {
     char *project;      /* heap-owned */
     const char *reason; /* static, e.g. "pre_768_schema" (reindex required) */
 } cbm_cross_repo_skip_t;
+
+/* A package (a Go module) some import needs but more than one indexed project
+ * declares, so it is linked to none of them. */
+typedef struct {
+    const char *ecosystem; /* static: "gomod" */
+    char *package;         /* heap-owned */
+    char *projects[2];     /* two of them, heap-owned; [1] is NULL when go.work lists it twice */
+} cbm_cross_repo_ambiguous_t;
 
 /* Result of a cross-repo matching run. */
 typedef struct {
@@ -23,6 +31,7 @@ typedef struct {
     int grpc_edges;    /* CROSS_GRPC_CALLS edges created */
     int graphql_edges; /* CROSS_GRAPHQL_CALLS edges created */
     int trpc_edges;    /* CROSS_TRPC_CALLS edges created */
+    int import_edges;  /* CROSS_IMPORTS edges created (Go) */
     int projects_scanned;
     double elapsed_ms;
     bool failed;          /* source/target validation, open, or allocation failed */
@@ -31,6 +40,11 @@ typedef struct {
     bool partial_results; /* committed writes before cancellation were retained */
     cbm_cross_repo_skip_t *skipped_projects; /* ["*"] only; free with ..._result_free */
     int skipped_count;
+    cbm_cross_repo_ambiguous_t *ambiguous_packages; /* free with ..._result_free */
+    int ambiguous_count;
+    cbm_cross_repo_skip_t *unchecked_projects; /* their Go modules are unknown; same free */
+    int unchecked_count;
+    bool imports_unavailable; /* the project list could not be read: no import was checked */
 } cbm_cross_repo_result_t;
 
 /* Release the heap-owned parts of a result (safe on a zeroed result). */
