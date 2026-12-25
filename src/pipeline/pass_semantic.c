@@ -1074,17 +1074,69 @@ static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w) {
     return created;
 }
 
+/* An update holds the unchanged files' nodes as stand-ins without their edges
+ * (pipeline_incremental.c), so a re-created class would find no methods on a
+ * kept ancestor. Load the kept part of every chain before the walk, breadth
+ * first and each stand-in once: its own bases and its methods, as read-only
+ * stand-in edges. A no-op in a full build. Returns false on failure. */
+static bool ovr_load_kept_ancestors(cbm_pipeline_ctx_t *ctx, const ovr_id_list_t *classes) {
+    if (!ctx->load_standin_edges || classes->count == 0) {
+        return true;
+    }
+    cbm_gbuf_t *gb = ctx->gbuf;
+    ovr_id_list_t seen = {0};
+    ovr_id_list_t level = {0};
+    ovr_id_list_t fresh = {0};
+    ovr_id_list_t kept = {0};
+    bool ok = true;
+    for (int i = 0; i < classes->count && ok; i++) {
+        ok = ovr_push_bases(gb, classes->ids[i], &level);
+    }
+    while (ok && level.count > 0) {
+        ovr_ids_normalize(&level);
+        fresh.count = 0;
+        kept.count = 0;
+        for (int i = 0; i < level.count && ok; i++) {
+            int64_t id = level.ids[i];
+            if (ovr_ids_has(&seen, id)) {
+                continue;
+            }
+            ok = ovr_ids_push(&fresh, id) && (id > ctx->standin_max_id || ovr_ids_push(&kept, id));
+        }
+        for (int i = 0; i < fresh.count && ok; i++) {
+            ok = ovr_ids_push(&seen, fresh.ids[i]);
+        }
+        ovr_ids_normalize(&seen);
+        if (ok && kept.count > 0) {
+            ok = ctx->load_standin_edges(ctx->standin_ud, gb, kept.ids, kept.count) >= 0;
+        }
+        level.count = 0;
+        for (int i = 0; i < fresh.count && ok; i++) {
+            ok = ovr_push_bases(gb, fresh.ids[i], &level);
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, seen.ids);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, level.ids);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, fresh.ids);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, kept.ids);
+    return ok;
+}
+
 int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx) {
     if (!ctx || !ctx->gbuf) {
         return 0;
     }
-    /* Every class with at least one explicit base, once, in id order. */
+    /* Every class with at least one explicit base, once, in id order. A
+     * stand-in edge is a kept class's own, whose overrides stand already. */
     ovr_id_list_t classes = {0};
     for (int t = 0; t < OVR_BASE_EDGE_TYPE_COUNT; t++) {
         const cbm_gbuf_edge_t **edges = NULL;
         int edge_count = 0;
         cbm_gbuf_find_edges_by_type(ctx->gbuf, ovr_base_edge_types[t], &edges, &edge_count);
         for (int e = 0; e < edge_count; e++) {
+            if (cbm_gbuf_edge_is_standin(ctx->gbuf, edges[e])) {
+                continue;
+            }
             if (!ovr_ids_push(&classes, edges[e]->source_id)) {
                 cbm_free(CBM_MEM_CLASS_SEMANTIC, classes.ids);
                 return 0;
@@ -1092,6 +1144,11 @@ int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx) {
         }
     }
     ovr_ids_normalize(&classes);
+    if (!ovr_load_kept_ancestors(ctx, &classes)) {
+        /* Overrides of kept bases would go missing: the repair declines. */
+        ctx->standin_failed = true;
+        cbm_log_warn("pass.overrides.standin_failed", "classes", itoa_log(classes.count));
+    }
 
     int created = 0;
     ovr_walk_t walk = {0};
