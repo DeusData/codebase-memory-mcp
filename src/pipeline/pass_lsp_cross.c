@@ -3582,9 +3582,12 @@ void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *b, const cbm_gbuf_t *gbuf, const c
             if (!target || !target->label || !target->file_path) {
                 continue;
             }
-            /* A module that defines the member keeps its own QN. */
-            if (strcmp(target->label, "Module") == 0 &&
-                pxc_defined_symbol(gbuf, project_name, target->file_path, r->member)) {
+            /* A module, or a folder's index file, that defines the member is no
+             * barrel for it: the import keeps its target, under whose QN every
+             * reader finds the member. */
+            const cbm_gbuf_node_t *file = pxc_barrel_file_of(gbuf, project_name, target);
+            if (file && file->file_path &&
+                pxc_defined_symbol(gbuf, project_name, file->file_path, r->member)) {
                 continue;
             }
             r->def_id = pxc_rx_walk(&c, target, r->member);

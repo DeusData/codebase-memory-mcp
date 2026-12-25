@@ -1581,6 +1581,32 @@ TEST(lrp_ts_barrel_named_reexport_wins_over_star) {
     PASS();
 }
 
+/* A component that ui/Button/index.tsx defines itself is imported from the
+ * folder, but the folder is no barrel for it: `<Button />` keeps its edge, as a
+ * call of a function defined there does. A JSX element is found under its
+ * module's QN alone, so the import must keep naming the module. */
+TEST(lrp_ts_folder_index_own_component_keeps_jsx_edge) {
+    static const LRP_File f[] = {
+        {"src/ui/Button/index.tsx", "export function Button() { return null; }\n"
+                                    "export function label(): string { return ''; }\n"},
+        {"src/app/main.tsx", "import { Button, label } from '../ui/Button';\n"
+                             "export function Screen() { return <Button />; }\n"
+                             "export function useLabel(): string { return label(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int jsx =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.Screen", "ui.Button.Button");
+    int call =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useLabel", "ui.Button.label");
+    printf("  [ts/folder-own-component] jsx=%d call=%d\n", jsx, call);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(jsx, 1);
+    ASSERT_EQ(call, 1);
+    PASS();
+}
+
 /* `server/render.ts` and a function `render` in server/index.ts have one QN, so
  * a re-export from './server/render' lands on that function. It is not what
  * the names mean: they reach the definitions of render.ts, and a name that
@@ -3062,6 +3088,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_renamed_value_is_not_the_modules_member);
     RUN_TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing);
     RUN_TEST(lrp_ts_barrel_named_reexport_wins_over_star);
+    RUN_TEST(lrp_ts_folder_index_own_component_keeps_jsx_edge);
     RUN_TEST(lrp_ts_barrel_module_sharing_a_function_qn);
     RUN_TEST(lrp_ts_barrel_star_cycle_shares_answer);
     RUN_TEST(lrp_ts_barrel_long_rename_chain_binds_definition);
