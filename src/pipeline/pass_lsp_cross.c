@@ -3351,6 +3351,11 @@ static bool pxc_is_any_row(const CBMResolvedCall *rc) {
     return rc != NULL;
 }
 
+/* A Python request on a class taken for an HTTP library's (py_lsp.c). */
+static bool pxc_is_py_external(const CBMResolvedCall *rc) {
+    return rc->strategy && strcmp(rc->strategy, "py_external_receiver") == 0;
+}
+
 static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
     return cbm_arena_sprintf(keys, "%u\x1f%s\x1f%u:%u\x1f%u", (unsigned)rc->kind, rc->caller_qn,
                              rc->site_start_byte, rc->site_end_byte, (unsigned)rc->source_origin);
@@ -3371,6 +3376,11 @@ static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
  * takes the file's own function of that name for a call through a re-export. A
  * cross row those items decided replaces whatever the per-file pass answered at
  * its occurrence.
+ *
+ * In the project of an HTTP library (httpx, requests) the per-file pass takes
+ * `httpx.Client()` for the installed library's, as it does not see the package.
+ * The cross pass sees it and answers `client.get(url)` with the project's method;
+ * that row, or the external one again, is then the only evidence.
  *
  * Drops the rows of `dst_calls` that `stale` accepts at an occurrence where
  * `src_out` has a row that `evidence` accepts. One hash pass per side keeps this
@@ -3452,6 +3462,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
     }
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_kt_any_placeholder, pxc_is_not_kt_any);
     pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_any_row, pxc_is_reexport);
+    pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_py_external, pxc_is_any_row);
 
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *rc = &dst_calls->items[i];

@@ -605,7 +605,8 @@ static const tool_def_t TOOLS[] = {
      "\"include_connected\":{\"type\":\"boolean\"},\"semantic_query\":{"
      "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keywords; [] ignored; "
      "else omit query. Ranked by meaning and by name and docstring words, fused; names and "
-     "phrases are split into words; a keyword neither can use is left out and named in hint.\"},"
+     "phrases are split into words; a keyword neither can use is left out and named in hint. "
+     "Code first, then tests, unless a keyword asks for tests.\"},"
      "\"semantic_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":0,"
      "\"maximum\":500},"
      "\"semantic_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0,"
@@ -4890,6 +4891,65 @@ static bool sq_name_keyword(char *buf, size_t size, size_t *used, bool comma, co
     return true;
 }
 
+/* The rule for test code that trace_path's include_tests and semantic_query's
+ * order share (defined with the trace helpers below). */
+static bool trace_node_is_test(const cbm_node_t *node);
+
+static bool sq_is_alnum(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+/* text[0..len) equals the lowercase word `lit`, ASCII case ignored. */
+static bool sq_word_is(const char *text, size_t len, const char *lit) {
+    size_t i = 0;
+    for (; i < len && lit[i]; i++) {
+        char c = text[i] >= 'A' && text[i] <= 'Z' ? (char)(text[i] - 'A' + 'a') : text[i];
+        if (c != lit[i]) {
+            return false;
+        }
+    }
+    return i == len && lit[i] == '\0';
+}
+
+/* Does the query ask for tests? One of its words, split at delimiters and
+ * camelCase boundaries, is test, tests, testing, unittest, spec or specs (the
+ * words #2783 proposed). Then tests keep their rank among the code. */
+static bool sq_query_asks_for_tests(const char **keywords, int keyword_count) {
+    static const char *const words[] = {"test", "tests", "testing", "unittest",
+                                        "spec", "specs", NULL};
+    for (int k = 0; k < keyword_count; k++) {
+        const char *text = keywords[k] ? keywords[k] : "";
+        size_t start = 0;
+        bool in_word = false;
+        for (size_t i = 0;; i++) {
+            char c = text[i];
+            bool alnum = c != '\0' && sq_is_alnum(c);
+            bool upper = c >= 'A' && c <= 'Z';
+            bool camel = alnum && in_word && upper &&
+                         ((text[i - SKIP_ONE] >= 'a' && text[i - SKIP_ONE] <= 'z') ||
+                          (text[i - SKIP_ONE] >= 'A' && text[i - SKIP_ONE] <= 'Z' &&
+                           text[i + SKIP_ONE] >= 'a' && text[i + SKIP_ONE] <= 'z'));
+            if (in_word && (!alnum || camel)) {
+                size_t len = i - start;
+                for (int w = 0; words[w]; w++) {
+                    if (sq_word_is(text + start, len, words[w])) {
+                        return true;
+                    }
+                }
+                in_word = false;
+            }
+            if (alnum && !in_word) {
+                start = i;
+                in_word = true;
+            }
+            if (c == '\0') {
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 /* Run the semantic_query search from raw args. Sets *out_vresults /
  * *out_vcount (caller frees via cbm_store_free_vector_results when vcount>0).
  * A store without a vector table (lean index) is an empty result; a failed
@@ -4930,8 +4990,10 @@ static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *st
             cbm_vector_result_t *vresults = NULL;
             int vcount = 0;
             cbm_vector_search_info_t info = {0};
+            cbm_node_test_fn tests_last =
+                sq_query_asks_for_tests(keywords, ki) ? NULL : trace_node_is_test;
             int rc = cbm_store_vector_search(store, project, keywords, ki, materialize_limit,
-                                             &vresults, &vcount, &info);
+                                             tests_last, &vresults, &vcount, &info);
             uint32_t unknown = info.left_out;
             *out_lexical = info.lexical;
             int left = 0;
@@ -10959,7 +11021,8 @@ static yyjson_doc *resolve_trace_edge_types(const char *args, const char *mode,
     return NULL;
 }
 
-/* Same rule as TESTS edges and importance, plus the node's is_test property. */
+/* Same rule as TESTS edges and importance, plus the node's is_test property.
+ * semantic_query orders its answer by the same rule: code first, then tests. */
 static bool trace_node_is_test(const cbm_node_t *node) {
     return cbm_is_test_path(node->file_path) ||
            (node->properties_json && cbm_mcp_get_bool_arg(node->properties_json, "is_test"));
