@@ -1104,6 +1104,12 @@ const char *cbm_pipeline_mux_route_path(const CBMCall *call, CBMLanguage lang);
 const char *cbm_pipeline_route_reg_method(const CBMCall *call, CBMLanguage lang, char *buf,
                                           size_t buf_sz);
 
+/* The methods of a gorilla/mux route (CBMCall.mux_route) one at a time: each
+ * call copies the next into `buf` (CBM_SZ_16) and points `one`, a copy of the
+ * registration, at it. Starts with *rest = call->http_method; the last one
+ * leaves *rest NULL. A route for any method gives one copy without a method. */
+void cbm_pipeline_mux_route_next(CBMCall *one, const char **rest, char *buf, size_t buf_sz);
+
 /* Per-file index of the names a file's imports bind onto EXTERNAL modules:
  * local name -> the binding import. Built lazily, on the first call that
  * asks, from the file's extraction imports and its IMPORTS edges; one hash
@@ -2720,8 +2726,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      module keeps the import path of that code (pass_route_nodes.c), which
  *      tells two services of one name apart across projects. An index built
  *      before lacks it for its unchanged files, so it rebuilds once on upgrade.
+ *  78: Go: a gorilla/mux chain (`r.Path("/x").Methods("POST").Handler(h)`)
+ *      registers its Route with the chain's methods and the prefix of its
+ *      subrouters, and its path is no longer read as a request
+ *      (extract_calls.c, pass_calls.c, pass_parallel.c, registry.c). An index
+ *      built before lacks those Routes for its unchanged files, so it rebuilds
+ *      once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 77 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 78 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

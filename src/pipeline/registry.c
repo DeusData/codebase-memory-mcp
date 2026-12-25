@@ -8724,6 +8724,89 @@ static bool go_props_has_param_name(const cbm_gbuf_node_t *node, const char *ide
     return hit;
 }
 
+/* The top-level comma-separated item of `list` at `index`, trimmed; false when
+ * there is none. Brackets and string literals are skipped as a whole. */
+static bool go_list_item(const char *list, size_t len, int index, const char **out,
+                         size_t *out_len) {
+    int depth = 0;
+    char quote = 0;
+    size_t start = 0;
+    for (size_t i = 0; i <= len; i++) {
+        char c = i < len ? list[i] : ',';
+        if (quote && i < len) {
+            if (c == '\\' && quote != '`') {
+                i++;
+            } else if (c == quote) {
+                quote = 0;
+            }
+            continue;
+        }
+        if (c == '"' || c == '`' || c == '\'') {
+            quote = c;
+        } else if (c == '(' || c == '[' || c == '{') {
+            depth++;
+        } else if (c == ')' || c == ']' || c == '}') {
+            depth--;
+        } else if (c == ',' && (depth == 0 || i == len)) {
+            if (index-- == 0) {
+                size_t end = i;
+                while (start < end && ascii_is_space(list[start])) {
+                    start++;
+                }
+                while (end > start && ascii_is_space(list[end - SKIP_ONE])) {
+                    end--;
+                }
+                *out = list + start;
+                *out_len = end - start;
+                return end > start;
+            }
+            start = i + SKIP_ONE;
+        }
+    }
+    return false;
+}
+
+/* The position of the one net/http handler among a Go function's parameters, -1
+ * when it has none, -2 when it has several. */
+static int go_handler_param_index(const cbm_gbuf_node_t *node) {
+    enum { GO_NO_HANDLER = -1, GO_MANY_HANDLERS = -2 };
+    if (!node || !node->properties_json) {
+        return GO_NO_HANDLER;
+    }
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    if (!doc) {
+        return GO_NO_HANDLER;
+    }
+    int found = GO_NO_HANDLER;
+    const char *sig = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "signature"));
+    size_t len = sig ? strlen(sig) : 0;
+    if (len > PAIR_LEN && sig[0] == '(' && sig[len - SKIP_ONE] == ')') {
+        const char *item = NULL;
+        size_t item_len = 0;
+        for (int i = 0; go_list_item(sig + SKIP_ONE, len - PAIR_LEN, i, &item, &item_len); i++) {
+            const char *type = memchr(item, ' ', item_len);
+            size_t type_len = type ? item_len - (size_t)(type - item) - SKIP_ONE : 0;
+            type = type ? type + SKIP_ONE : item;
+            bool handler = (type_len == strlen("http.Handler") &&
+                            memcmp(type, "http.Handler", type_len) == 0) ||
+                           (type_len == strlen("http.HandlerFunc") &&
+                            memcmp(type, "http.HandlerFunc", type_len) == 0);
+            if (handler) {
+                /* `a, b http.Handler`: the item before has no type of its own */
+                const char *prev = NULL;
+                size_t prev_len = 0;
+                bool shared =
+                    i > 0 &&
+                    go_list_item(sig + SKIP_ONE, len - PAIR_LEN, i - SKIP_ONE, &prev, &prev_len) &&
+                    !memchr(prev, ' ', prev_len);
+                found = found == GO_NO_HANDLER && !shared ? i : GO_MANY_HANDLERS;
+            }
+        }
+    }
+    yyjson_doc_free(doc);
+    return found;
+}
+
 static bool go_node_takes_handler_param(const cbm_gbuf_node_t *node) {
     if (!node || !node->properties_json) {
         return false;
@@ -8741,7 +8824,7 @@ static bool go_node_takes_handler_param(const cbm_gbuf_node_t *node) {
         }
     }
     yyjson_doc_free(doc);
-    return wrapper;
+    return wrapper || go_handler_param_index(node) != -1;
 }
 
 static bool go_is_ident_or_selector(const char *s, size_t len) {
@@ -8872,6 +8955,44 @@ static const cbm_gbuf_node_t *go_resolve_wrapped_ref(
     return go_unique_pkg_callable(r, gbuf, member, rel_path, "Method");
 }
 
+/* The function or method the type resolver found for `ref` (`list`, `api.List`)
+ * inside `route_call`; NULL when it found none or several. A field, a constant
+ * or a variable holding a handler is none: no name is guessed at. */
+static const cbm_gbuf_node_t *go_exact_handler_ref(const cbm_gbuf_t *gbuf, const char *project_name,
+                                                   const CBMCall *route_call, const char *ref,
+                                                   const CBMFileResult *fr) {
+    const char *dot = strrchr(ref, '.');
+    const char *leaf = dot ? dot + SKIP_ONE : ref;
+    const cbm_gbuf_node_t *found = NULL;
+    for (int i = 0; fr && i < fr->resolved_calls.count; i++) {
+        const CBMResolvedCall *row = &fr->resolved_calls.items[i];
+        if (row->kind != CBM_RESOLVED_CALL_REFERENCE || !row->callee_qn ||
+            row->confidence < CBM_LSP_CONFIDENCE_FLOOR ||
+            row->site_start_byte < route_call->site_start_byte ||
+            row->site_end_byte > route_call->site_end_byte) {
+            continue;
+        }
+        const char *end = strrchr(row->callee_qn, '.');
+        if (strcmp(end ? end + SKIP_ONE : row->callee_qn, leaf) != 0) {
+            continue;
+        }
+        const cbm_gbuf_node_t *node =
+            cbm_pipeline_lsp_target_node(gbuf, project_name, row->callee_qn, false);
+        if (!node || !node->label ||
+            (strcmp(node->label, "Function") != 0 && strcmp(node->label, "Method") != 0)) {
+            continue;
+        }
+        if (found && found->id != node->id) {
+            return NULL;
+        }
+        found = node;
+    }
+    return found;
+}
+
+/* `http.HandlerFunc(f)` converts f to a handler: no wrapper, the handler is f. */
+static const char GO_HANDLER_CONVERSION[] = "http.HandlerFunc";
+
 static const cbm_gbuf_node_t *go_resolve_call_handler(
     const cbm_registry_t *r, const cbm_gbuf_t *gbuf, const char *project_name, const char *rel_path,
     const cbm_gbuf_node_t *source_node, const CBMCall *call, const char *handler_ref,
@@ -8883,12 +9004,15 @@ static const cbm_gbuf_node_t *go_resolve_call_handler(
     /* Inspect the call's argument text (`api.ready(api.searchLabelNames)`,
      * `withAuth(h)`): peel up to 4 nested 1-arg calls to check for a wrapped
      * handler reference or an external inner call. */
-    const char *expr = call->args[SKIP_ONE].expr;
+    const char *expr = call->args[call->arg_count - SKIP_ONE].expr;
     const char *cur = expr;
     size_t cur_len = strlen(expr);
     char cur_callee[CBM_SZ_256];
     snprintf(cur_callee, sizeof(cur_callee), "%s", handler_ref);
     enum { GO_MAX_WRAP_DEPTH = 4 };
+    const cbm_gbuf_node_t *level_node = outer_node;
+    const cbm_gbuf_node_t *made_by = NULL; /* factory under wrappers: `withAuth(newCart(d))` */
+    bool wrapped_only = true;              /* every level so far takes a handler */
     for (int depth = 0; depth < GO_MAX_WRAP_DEPTH; depth++) {
         while (cur_len > 0 && ascii_is_space(cur[0])) {
             cur++;
@@ -8911,10 +9035,21 @@ static const cbm_gbuf_node_t *go_resolve_call_handler(
         memcpy(cur_callee, cur, fn_len);
         cur_callee[fn_len] = '\0';
         const char *fn_dot = strchr(cur_callee, '.');
-        if (fn_dot && go_is_external_import_pkg(cur_callee, (size_t)(fn_dot - cur_callee), fr,
-                                                import_keys, import_count)) {
+        bool conversion = strcmp(cur_callee, GO_HANDLER_CONVERSION) == 0;
+        if (fn_dot && !conversion &&
+            go_is_external_import_pkg(cur_callee, (size_t)(fn_dot - cur_callee), fr, import_keys,
+                                      import_count)) {
             return NULL;
         }
+        if (depth > 0) {
+            level_node =
+                go_resolve_call_outer(r, gbuf, project_name, rel_path, source_node, call,
+                                      cur_callee, fr, import_keys, import_vals, import_count);
+            if (wrapped_only && !conversion && !go_node_takes_handler_param(level_node)) {
+                made_by = level_node;
+            }
+        }
+        wrapped_only = wrapped_only && (conversion || go_node_takes_handler_param(level_node));
         const char *inner = lp + SKIP_ONE;
         size_t inner_len = (size_t)((cur + cur_len - SKIP_ONE) - inner);
         while (inner_len > 0 && ascii_is_space(inner[0])) {
@@ -8927,36 +9062,27 @@ static const cbm_gbuf_node_t *go_resolve_call_handler(
         if (inner_len == 0) {
             break; /* 0-arg call such as `makeHandler()` */
         }
-        /* Reject multi-arg calls at top level of `inner`. */
-        int pdepth = 0;
-        bool has_top_comma = false;
-        for (size_t i = 0; i < inner_len; i++) {
-            char ch = inner[i];
-            if (ch == '(' || ch == '[' || ch == '{') {
-                pdepth++;
-            } else if ((ch == ')' || ch == ']' || ch == '}') && pdepth > 0) {
-                pdepth--;
-            } else if (ch == ',' && pdepth == 0) {
-                has_top_comma = true;
+        /* Of several arguments the handler is the one the wrapper declares as
+         * its http.Handler parameter; no such parameter, no answer. */
+        const char *item = NULL;
+        size_t item_len = 0;
+        if (go_list_item(inner, inner_len, SKIP_ONE, &item, &item_len)) {
+            int at = go_handler_param_index(level_node);
+            if (at < 0 || !go_list_item(inner, inner_len, at, &inner, &inner_len)) {
                 break;
             }
-        }
-        if (has_top_comma) {
-            break;
         }
         if (go_is_ident_or_selector(inner, inner_len) && inner_len < CBM_SZ_256) {
             char inner_buf[CBM_SZ_256];
             memcpy(inner_buf, inner, inner_len);
             inner_buf[inner_len] = '\0';
             bool abstain = false;
-            const cbm_gbuf_node_t *inner_outer =
-                depth == 0
-                    ? outer_node
-                    : go_resolve_call_outer(r, gbuf, project_name, rel_path, source_node, call,
-                                            cur_callee, fr, import_keys, import_vals, import_count);
-            const cbm_gbuf_node_t *wrapped = go_resolve_wrapped_ref(
-                r, gbuf, rel_path, source_node, cur_callee, inner_outer, inner_buf, fr, import_keys,
-                import_vals, import_count, &abstain);
+            const cbm_gbuf_node_t *wrapped =
+                conversion || call->mux_route
+                    ? go_exact_handler_ref(gbuf, project_name, call, inner_buf, fr)
+                    : go_resolve_wrapped_ref(r, gbuf, rel_path, source_node, cur_callee, level_node,
+                                             inner_buf, fr, import_keys, import_vals, import_count,
+                                             &abstain);
             if (abstain) {
                 return NULL;
             }
@@ -8969,10 +9095,9 @@ static const cbm_gbuf_node_t *go_resolve_call_handler(
         cur_len = inner_len;
     }
 
-    if (outer_node && go_node_takes_handler_param(outer_node)) {
-        return NULL;
-    }
-    return outer_node;
+    bool outer_wraps = strcmp(handler_ref, GO_HANDLER_CONVERSION) == 0 ||
+                       (outer_node && go_node_takes_handler_param(outer_node));
+    return outer_wraps ? made_by : outer_node;
 }
 
 const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
@@ -8995,13 +9120,19 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
     }
     if (lang == CBM_LANG_GO) {
         const char *dot = strchr(handler_ref, '.');
-        if (dot && go_is_external_import_pkg(handler_ref, (size_t)(dot - handler_ref), file_result,
-                                             import_map_keys, import_map_count)) {
+        if (dot && strcmp(handler_ref, GO_HANDLER_CONVERSION) != 0 &&
+            go_is_external_import_pkg(handler_ref, (size_t)(dot - handler_ref), file_result,
+                                      import_map_keys, import_map_count)) {
             return NULL;
         }
-        bool is_go_call = call && call->arg_count == PAIR_LEN && call->args &&
-                          call->args[SKIP_ONE].expr &&
-                          strchr(call->args[SKIP_ONE].expr, '(') != NULL;
+        /* `.Handler(h)` of a mux chain carries the handler alone. */
+        int handler_args = call && call->mux_route && call->arg_count == SKIP_ONE ? 1 : PAIR_LEN;
+        bool is_go_call = call && call->arg_count == handler_args && call->args &&
+                          call->args[handler_args - SKIP_ONE].expr &&
+                          strchr(call->args[handler_args - SKIP_ONE].expr, '(') != NULL;
+        if (call && call->mux_route && !is_go_call) {
+            return go_exact_handler_ref(gbuf, project_name, call, handler_ref, file_result);
+        }
         if (is_go_call) {
             const char *rel_path = source_node ? source_node->file_path : NULL;
             return go_resolve_call_handler(r, gbuf, project_name, rel_path, source_node, call,
