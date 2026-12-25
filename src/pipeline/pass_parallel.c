@@ -2566,29 +2566,11 @@ static bool emit_route_registration(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
     char rp[CBM_SZ_256];
     snprintf(rp, sizeof(rp), "{\"method\":\"%s\"}", method ? method : "ANY");
     int64_t rid = cbm_gbuf_upsert_node(gbuf, "Route", route_path, rqn, "", 0, 0, rp);
-    char esc_cn[CBM_SZ_256]; /* sliced source text: escape quotes/newlines */
-    char esc_rp[CBM_SZ_512];
-    cbm_json_escape(esc_cn, sizeof(esc_cn), call->callee_name);
-    cbm_json_escape(esc_rp, sizeof(esc_rp), route_path);
-    char props[CBM_SZ_1K];
-    snprintf(props, sizeof(props),
-             "{\"callee\":\"%s\",\"url_path\":\"%s\",\"via\":\"route_registration\"}", esc_cn,
-             esc_rp);
-    bool emitted = cbm_gbuf_insert_edge(gbuf, source->id, rid, "CALLS", props) > 0;
-    if (handler_ref && handler_ref[0] != '\0') {
-        const cbm_gbuf_node_t *h =
-            cbm_pipeline_resolve_route_handler(registry, main_gbuf, project_name, source, call,
-                                               handler_ref, module_qn, result, ik, iv, ic, lang);
-        if (h && h->qualified_name) {
-            char hp[CBM_SZ_1K]; /* must exceed escaped value + wrapper or snprintf cuts the
-                                   closing brace */
-            char esc_h2[CBM_SZ_512];
-            cbm_json_escape(esc_h2, sizeof(esc_h2), h->qualified_name);
-            snprintf(hp, sizeof(hp), "{\"handler\":\"%s\"}", esc_h2);
-            cbm_gbuf_insert_edge(gbuf, h->id, rid, "HANDLES", hp);
-        }
-    }
-    return emitted;
+    const cbm_gbuf_node_t *handler =
+        cbm_pipeline_resolve_route_handler(registry, main_gbuf, project_name, source, call,
+                                           handler_ref, module_qn, result, ik, iv, ic, lang);
+    return cbm_pipeline_emit_route_registration(gbuf, source->id, rid, call->callee_name,
+                                                route_path, handler);
 }
 
 /* Reject regex metacharacters, spaces, double-slashes in URL candidates. */

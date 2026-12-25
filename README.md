@@ -1131,7 +1131,9 @@ export CBM_CACHE_DIR=~/my-projects/cbm-data
 
 ## Custom File Extensions
 
-The JSON config files support a single key, `extra_extensions`, which maps additional file extensions to supported languages. Useful for framework-specific extensions like `.blade.php` (Laravel) or `.mjs` (ES modules). (For other tunables, see [Environment Variables](#environment-variables) and the `config` subcommand above.)
+The JSON config files support the key `extra_extensions`, which maps additional file extensions to supported languages. Useful for framework-specific extensions like `.blade.php` (Laravel) or `.mjs` (ES modules). (For other tunables, see [Environment Variables](#environment-variables) and the `config` subcommand above.)
+
+A project's own file can also have `public_paths`, for a service behind a proxy that removes a part of the URL path: `{"public_paths": {"/api/cart/": "/"}}` lets cross-repo runs link a call of `/api/cart/v1/items` to the service's route `/v1/items`.
 
 Need the full config-file reference? See [docs/CONFIGURATION.md](docs/CONFIGURATION.md).
 
