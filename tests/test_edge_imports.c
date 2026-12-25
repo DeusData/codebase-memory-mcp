@@ -2638,6 +2638,74 @@ TEST(ei_ts_export_under_another_name_full_equals_update) {
     PASS();
 }
 
+/* A name that two star targets of one index export comes from neither. When one
+ * of them loses it, the other one is the answer for files that have no edge to
+ * the changed one, so the update rebuilds. A file that nobody star-exports loses
+ * a function without that. */
+TEST(ei_ts_star_target_that_loses_a_name_rebuilds) {
+    static const EILangFile f[] = {
+        {"src/one.ts", "export function dup(): number { return 1; }\n"
+                       "export function twin(): number { return 1; }\n"},
+        {"src/two.ts", "export function dup(): number { return 2; }\n"
+                       "export function rest(): number { return 2; }\n"},
+        {"src/three/index.ts", "export function twin(): number { return 3; }\n"
+                               "export function more(): number { return 3; }\n"},
+        {"src/alone.ts", "export function kept(): number { return 4; }\n"
+                         "export function gone(): number { return 4; }\n"},
+        {"src/api/index.ts", "export * from '../one';\n"
+                             "export * from '../two';\n"
+                             "export * from '../three';\n"},
+        {"src/main.ts", "import { dup, twin } from './api';\n"
+                        "import { kept } from './alone';\n"
+                        "export function useDup(): number { return dup(); }\n"
+                        "export function useTwin(): number { return twin(); }\n"
+                        "export function useKept(): number { return kept(); }\n"},
+    };
+    static const struct {
+        EILangFile file;
+        cbm_incremental_route_t route;
+        int dup;
+        int twin;
+    } edits[] = {
+        {{"src/alone.ts", "export function kept(): number { return 4; }\n"},
+         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+         0,
+         0},
+        {{"src/two.ts", "export function rest(): number { return 2; }\n"},
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL,
+         1,
+         0},
+        {{"src/three/index.ts", "export function more(): number { return 3; }\n"},
+         CBM_INCREMENTAL_ROUTE_FORCED_FULL,
+         1,
+         1},
+    };
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    for (int i = 0; i < (int)(sizeof(edits) / sizeof(edits[0])); i++) {
+        store = ei_rewrite_and_reindex(&lp, store, &edits[i].file);
+        ASSERT_NOT_NULL(store);
+        const ei_barrel_call_t calls[] = {{"useDup", "src.one.dup", "none"},
+                                          {"useTwin", "src.one.twin", "none"},
+                                          {"useKept", "src.alone.kept", "none"}};
+        const int want[] = {edits[i].dup, edits[i].twin, 1};
+        printf("  [ts/star-target-loses] %s: route %d\n", edits[i].file.name,
+               (int)cbm_pipeline_incremental_test_last_route());
+        ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(), (int)edits[i].route);
+        for (int c = 0; c < 3; c++) {
+            int right = 0;
+            int decoy = 0;
+            char strategy[64];
+            ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &calls[c], &right, &decoy, strategy,
+                                            sizeof(strategy)));
+            /* a guess by name may point anywhere: only an import's answer counts */
+            ASSERT_EQ(right && strcmp(strategy, "suffix_match") != 0, want[c]);
+        }
+    }
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * RED REPRODUCTION — Rust
  *
@@ -4423,6 +4491,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_barrel_incremental_reindex_keeps_targets);
     RUN_TEST(ei_ts_explicit_export_update_keeps_targets);
     RUN_TEST(ei_ts_export_under_another_name_full_equals_update);
+    RUN_TEST(ei_ts_star_target_that_loses_a_name_rebuilds);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
 
     /* ── RED REPRODUCTIONS — Rust (expected to FAIL until pipeline fixed) ── */

@@ -1812,9 +1812,10 @@ static int surface_removed_names(const char *stored_json, const char *fresh_json
 /* The doc-link view of one changed (fresh_json set) or deleted (fresh_json
  * NULL) file: the names it no longer declares go to `removed`. false when the
  * change cannot be repaired file by file (the rules above) or the stored data
- * cannot be read -- either way the caller declines. */
+ * cannot be read -- either way the caller declines. *lost (when given): the
+ * file's scope no longer has all its declarations. */
 static bool doc_scope_repairable(const char *stored_json, const char *fresh_json,
-                                 CBMHashTable *removed) {
+                                 CBMHashTable *removed, bool *lost) {
     char *stored_dl = NULL;
     char *fresh_dl = NULL;
     bool ok = surface_dl_scope(stored_json, &stored_dl) &&
@@ -1822,6 +1823,9 @@ static bool doc_scope_repairable(const char *stored_json, const char *fresh_json
               cbm_doclinks_scope_delta(stored_dl, fresh_dl, removed_name_put, removed) ==
                   CBM_DOCLINK_DELTA_LOCAL &&
               surface_removed_names(stored_json, fresh_json, removed) == 0;
+    if (lost) { /* a local change only takes lines away */
+        *lost = stored_dl && fresh_dl && strcmp(stored_dl, fresh_dl) != 0;
+    }
     cbm_free(CBM_MEM_CLASS_OTHER, stored_dl);
     cbm_free(CBM_MEM_CLASS_OTHER, fresh_dl);
     return ok;
@@ -3201,6 +3205,56 @@ static const char *closure_ansible_dependent_decline(cbm_store_t *store, const c
     return NULL;
 }
 
+/* Does a JS/TS file have `export * from` the file `path`, or from the folder
+ * `path`? -1 on a lookup error. */
+static int closure_star_exported_as(cbm_store_t *store, const char *project, const char *path) {
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    if (cbm_store_find_nodes_by_file(store, project, path, &nodes, &count) != CBM_STORE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    int star = 0;
+    for (int i = 0; i < count && star == 0; i++) {
+        const char *label = nodes[i].label;
+        if (!label || (strcmp(label, "File") != 0 && strcmp(label, "Module") != 0 &&
+                       strcmp(label, "Folder") != 0)) {
+            continue;
+        }
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_target_type(store, nodes[i].id, "IMPORTS", &edges,
+                                                &edge_count) != CBM_STORE_OK) {
+            star = CBM_NOT_FOUND;
+        }
+        for (int j = 0; j < edge_count && star == 0; j++) {
+            star = edges[j].properties_json &&
+                   strstr(edges[j].properties_json, "\"reexport\":\"star\"") != NULL;
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    cbm_store_free_nodes(nodes, count);
+    return star;
+}
+
+/* A name that two star targets of one barrel export comes from neither
+ * (pass_lsp_cross.c). When one of them loses it, the files that import it from
+ * the barrel get the other one, and nothing in the graph leads from the
+ * changed file to them: a file that lost a declaration while another one has
+ * `export *` from it declines to the full rebuild. Returns the reason, or
+ * NULL. */
+static const char *closure_star_target_decline(cbm_store_t *store, const char *project,
+                                               const char *rel) {
+    int star = closure_star_exported_as(store, project, rel);
+    const char *slash = strrchr(rel, '/');
+    if (star == 0 && slash && strncmp(slash + SKIP_ONE, "index.", strlen("index.")) == 0) {
+        char dir[CBM_SZ_1K];
+        int n = snprintf(dir, sizeof(dir), "%.*s", (int)(slash - rel), rel);
+        star = n > 0 && (size_t)n < sizeof(dir) ? closure_star_exported_as(store, project, dir)
+                                                : CBM_NOT_FOUND;
+    }
+    return star < 0 ? "star_target_lookup_failed" : star > 0 ? "star_target_lost_name" : NULL;
+}
+
 /* The env join (pass_envjoin.c) reads each image's files from its
  * Dockerfile's Module, stored with the ignore patterns of its context: an
  * ignore file changing, or a deletion of a file an image copies (which
@@ -4168,12 +4222,16 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
             continue;
         }
         bool added = false;
+        bool lost = false;
         if (surface_added_names(stored_row->defs_json, fresh_row->defs_json, &added) != 0 ||
             added) {
             why = "added_definition_names";
-        } else if (!doc_scope_repairable(stored_row->defs_json, fresh_row->defs_json,
-                                         removed_names)) {
+        } else if (!doc_scope_repairable(stored_row->defs_json, fresh_row->defs_json, removed_names,
+                                         &lost)) {
             why = "doc_scope_changed";
+        } else if (lost &&
+                   (why = closure_star_target_decline(store, project, changed_paths[i])) != NULL) {
+            break;
         } else if (closure_vb_types_decline(changed_paths[i], stored_row->defs_json,
                                             fresh_row->defs_json)) {
             why = "vb_declared_type_changed";
@@ -4198,7 +4256,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
             break;
         }
         dep_targets[dep_target_count++] = changed_paths[n_changed + i];
-        if (gone && !doc_scope_repairable(gone->defs_json, NULL, removed_names)) {
+        if (gone && !doc_scope_repairable(gone->defs_json, NULL, removed_names, NULL)) {
             gone_scope_changed = true;
         }
         if (gone) {
