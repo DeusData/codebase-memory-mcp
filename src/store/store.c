@@ -13672,10 +13672,14 @@ static int vs_lex_match(const vs_lex_words_t *w, char *out, size_t out_size) {
     out[0] = '\0';
     for (int i = 0; i < w->count; i++) {
         const char *sep = emitted > 0 ? " OR " : "";
-        if (pos + strlen(sep) + strlen(w->word[i]) + SKIP_ONE > out_size) {
+        size_t sep_len = strlen(sep);
+        size_t word_len = strlen(w->word[i]);
+        if (pos + sep_len + word_len + SKIP_ONE > out_size) {
             break;
         }
-        pos += (size_t)snprintf(out + pos, out_size - pos, "%s%s", sep, w->word[i]);
+        memcpy(out + pos, sep, sep_len);
+        memcpy(out + pos + sep_len, w->word[i], word_len + SKIP_ONE);
+        pos += sep_len + word_len;
         emitted++;
     }
     return emitted;
