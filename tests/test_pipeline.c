@@ -12459,6 +12459,7 @@ TEST(pipeline_incremental_barrel_reexport_switch_matches_full) {
     printf("  [barrel-switch] route=%d base a=%d b=%d incr a=%d b=%d full a=%d b=%d\n", (int)route,
            base_a, base_b, incr_a, incr_b, full_a, full_b);
 
+    ASSERT_EQ((int)route, (int)CBM_INCREMENTAL_ROUTE_FORCED_FULL);
     /* the baseline really bound through the barrel (non-vacuous) */
     ASSERT_EQ(base_a, 1);
     ASSERT_EQ(base_b, 0);

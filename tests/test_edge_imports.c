@@ -2225,7 +2225,9 @@ static bool ei_long_reexport_read(size_t len, int *whole, int *right) {
 
 /* Two long names (generated API clients have them) must still give whole
  * properties, never a cut text that is no JSON, and at a length names do reach
- * the call finds the definition. */
+ * the call finds the definition. At 900 characters the imported name is not asked
+ * for (cbm_pxc_ts_barrels_request: its key would not fit), so the call has no
+ * edge to the definition today. */
 TEST(ei_typescript_long_reexport_names_keep_whole_properties) {
     int whole = 0;
     int right = 0;
@@ -2234,6 +2236,7 @@ TEST(ei_typescript_long_reexport_names_keep_whole_properties) {
     ASSERT_EQ(right, 1);
     ASSERT_TRUE(ei_long_reexport_read(900, &whole, &right));
     ASSERT_EQ(whole, 1);
+    ASSERT_EQ(right, 0);
     PASS();
 }
 

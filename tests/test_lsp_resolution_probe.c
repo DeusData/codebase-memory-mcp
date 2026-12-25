@@ -1505,7 +1505,8 @@ TEST(lrp_ts_barrel_renamed_value_is_not_the_modules_member) {
  * definition wins over `export *`, and a name two `export *` lines both bring,
  * from two definitions, is exported by neither (an error in TypeScript): the
  * import binds none of them. A decoy beside the importers takes the name guess
- * that is left, so a guess cannot pass for an answer. `own` is asked through a
+ * that is left, so a guess cannot pass for an answer; `twice` gets that guess
+ * today, and the count shows when it no longer does. `own` is asked through a
  * second barrel, where only the search can tell the two apart. The barrels are
  * index.js files, a folder's index as index.ts is. */
 TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing) {
@@ -1538,14 +1539,17 @@ TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing) {
         lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "second.useTwice", "one.twice");
     int twice_two =
         lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "second.useTwice", "two.twice");
+    int twice_guess =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "second.useTwice", "decoy.twice");
     int once = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useOnce", "one.once");
-    printf("  [ts/barrel-rules] own=%d/%d twice=%d/%d once=%d\n", own, own_star, twice_one,
-           twice_two, once);
+    printf("  [ts/barrel-rules] own=%d/%d twice=%d/%d guess=%d once=%d\n", own, own_star, twice_one,
+           twice_two, twice_guess, once);
     lrp_cleanup(&lp, store);
     ASSERT_EQ(own, 1);
     ASSERT_EQ(own_star, 0);
     ASSERT_EQ(twice_one, 0);
     ASSERT_EQ(twice_two, 0);
+    ASSERT_EQ(twice_guess, 1);
     ASSERT_EQ(once, 1);
     PASS();
 }
@@ -1612,6 +1616,8 @@ TEST(lrp_ts_barrel_explicit_export_wins_over_star) {
         /* a package that is not indexed: no IMPORTS edge at all */
         {"export { safe } from 'lodash';\n", NULL},
         {"import { safe } from 'lodash';\nexport { safe };\n", NULL},
+        /* the import of that name is another module's */
+        {"import { safe } from './good';\nexport { safe } from 'lodash';\n", NULL},
         /* the barrel's own */
         {"export function safe(): number { return 5; }\n", "lib.safe"},
         {"export const safe = (): number => 5;\n", "lib.safe"},
@@ -1676,6 +1682,47 @@ TEST(lrp_ts_barrel_explicit_export_wins_over_star) {
     saved ? cbm_setenv("CBM_WORKERS", saved, 1) : cbm_unsetenv("CBM_WORKERS");
     free(saved);
     ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* An index that star-exports other barrels asks each of them for a name before it
+ * searches there. A barrel's own definition counts (`solo`), and so does a file
+ * that only imports a name and exports it (`passed`), without a re-export line. A
+ * name one of them exports from a package that is not indexed (`gone`) has no
+ * answer: good.ts, a star target beside it, exports another function. */
+TEST(lrp_ts_barrel_star_over_small_barrels) {
+    static const LRP_File f[] = {
+        {"src/impl.ts", "export function deepFn(): number { return 1; }\n"},
+        {"src/pad.ts", "export function padFn(): number { return 2; }\n"},
+        {"src/good.ts", "export function gone(): number { return 3; }\n"},
+        {"src/ext/index.ts", "export { gone } from 'lodash';\nexport * from '../pad';\n"},
+        {"src/own/index.ts", "export function solo(): number { return 4; }\n"
+                             "export * from '../pad';\n"},
+        {"src/pass/index.ts", "import { deepFn as passed } from '../impl';\nexport { passed };\n"},
+        {"src/top/index.ts", "export * from '../ext';\n"
+                             "export * from '../own';\n"
+                             "export * from '../pass';\n"
+                             "export * from '../good';\n"},
+        {"src/app/decoy.ts", "export function gone(): number { return 9; }\n"
+                             "export function solo(): number { return 9; }\n"
+                             "export function passed(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { gone, solo, passed } from '../top';\n"
+                            "export function useGone(): number { return gone(); }\n"
+                            "export function useSolo(): number { return solo(); }\n"
+                            "export function usePassed(): number { return passed(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int gone = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useGone", "good.gone");
+    int solo = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useSolo", "own.solo");
+    int passed =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.usePassed", "impl.deepFn");
+    printf("  [ts/barrel-small] gone=%d solo=%d passed=%d\n", gone, solo, passed);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(gone, 0);
+    ASSERT_EQ(solo, 1);
+    ASSERT_EQ(passed, 1);
     PASS();
 }
 
@@ -1755,8 +1802,9 @@ TEST(lrp_ts_folder_index_own_component_keeps_jsx_edge) {
 /* `server/render.ts` and a function `render` in server/index.ts have one QN, so
  * a re-export from './server/render' lands on that function. It is not what
  * the names mean: they reach the definitions of render.ts, and a name that
- * file does not have reaches nothing. A type stands for its module, whose QN is
- * the function's here, so its use is left to its name, which is unique. */
+ * file does not have reaches nothing: `gone` is left to the name guess, which
+ * finds the decoy today. A type stands for its module, whose QN is the
+ * function's here, so its use is left to its name, which is unique. */
 TEST(lrp_ts_barrel_module_sharing_a_function_qn) {
     static const LRP_File f[] = {
         {"src/server/index.ts", "export function render(): number { return 0; }\n"},
@@ -1786,15 +1834,18 @@ TEST(lrp_ts_barrel_module_sharing_a_function_qn) {
                                             "server.render");
     int gone =
         lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useGone", "server.render");
+    int gone_guess =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useGone", "decoy.gone");
     int opts = lrp_exact_edge_by_qn_suffix(store, lp.project, "USAGE", "main.useOpts",
                                            "server.render.Opts");
-    printf("  [ts/barrel-shared-qn] helper=%d show=%d wrong=%d gone=%d opts=%d\n", helper, show,
-           wrong, gone, opts);
+    printf("  [ts/barrel-shared-qn] helper=%d show=%d wrong=%d gone=%d guess=%d opts=%d\n", helper,
+           show, wrong, gone, gone_guess, opts);
     lrp_cleanup(&lp, store);
     ASSERT_EQ(helper, 1);
     ASSERT_EQ(show, 1);
     ASSERT_EQ(wrong, 0);
     ASSERT_EQ(gone, 0);
+    ASSERT_EQ(gone_guess, 1);
     ASSERT_EQ(opts, 1);
     PASS();
 }
@@ -3297,6 +3348,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing);
     RUN_TEST(lrp_ts_barrel_named_reexport_wins_over_star);
     RUN_TEST(lrp_ts_barrel_explicit_export_wins_over_star);
+    RUN_TEST(lrp_ts_barrel_star_over_small_barrels);
     RUN_TEST(lrp_ts_barrel_long_name_costs_no_other_answer);
     RUN_TEST(lrp_ts_folder_index_own_component_keeps_jsx_edge);
     RUN_TEST(lrp_ts_barrel_module_sharing_a_function_qn);
