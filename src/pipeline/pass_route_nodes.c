@@ -457,6 +457,61 @@ void cbm_pipeline_emit_def_route(cbm_gbuf_t *gb, int64_t func_id, const CBMDefin
     cbm_gbuf_insert_edge(gb, func_id, route_id, "HANDLES", hprops);
 }
 
+bool cbm_pipeline_emit_route_registration(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
+                                          const char *callee, const char *path,
+                                          const cbm_gbuf_node_t *handler) {
+    static const char key[] = ",\"handlers\":[";
+    char esc_callee[CBM_SZ_256]; /* sliced source text: escape quotes/newlines */
+    char esc_path[CBM_SZ_512];
+    char head[CBM_SZ_1K];
+    char name[CBM_SZ_1K] = ""; /* must exceed escaped value + wrapper or snprintf cuts the quote */
+    cbm_json_escape(esc_callee, sizeof(esc_callee), callee);
+    cbm_json_escape(esc_path, sizeof(esc_path), path);
+    (void)snprintf(head, sizeof(head),
+                   "{\"callee\":\"%s\",\"url_path\":\"%s\"," CBM_ROUTE_REGISTRATION_PROP,
+                   esc_callee, esc_path);
+    if (handler && handler->qualified_name) {
+        char esc_handler[CBM_SZ_512];
+        cbm_json_escape(esc_handler, sizeof(esc_handler), handler->qualified_name);
+        (void)snprintf(name, sizeof(name), "\"%s\"", esc_handler);
+    }
+    /* A function that registers the path twice, on two routers, has one edge:
+     * it names both handlers. */
+    const cbm_gbuf_edge_t *known = cbm_gbuf_find_edge(gb, source_id, route_id, "CALLS");
+    /* The head that sorts last stays, as for any two equal edges. */
+    const char *props_known = known ? known->properties_json : "";
+    const char *list = strstr(props_known, key); /* `,"handlers":["a","b"]}` */
+    const char *names = list ? list + strlen(key) : "";
+    int listed = list ? (int)strlen(names) - PAIR_LEN : 0;
+    bool add = name[0] && !strstr(names, name);
+    const char *first = head;
+    int first_len = (int)strlen(head);
+    if (strcmp(props_known, head) > 0) {
+        first = props_known;
+        first_len = list ? (int)(list - props_known) : (int)strlen(props_known) - SKIP_ONE;
+    }
+    size_t size = strlen(head) + strlen(props_known) + strlen(name) + CBM_SZ_32;
+    char *props = cbm_alloc(CBM_MEM_CLASS_OTHER, size);
+    if (!props) {
+        return false;
+    }
+    bool any = listed > 0 || add;
+    (void)snprintf(props, size, "%.*s%s%.*s%s%s%s}", first_len, first, any ? key : "", listed,
+                   names, listed > 0 && add ? "," : "", add ? name : "", any ? "]" : "");
+    bool emitted = true;
+    if (known) {
+        cbm_gbuf_edge_set_properties_json(gb, known, props);
+    } else {
+        emitted = cbm_gbuf_insert_edge(gb, source_id, route_id, "CALLS", props) > 0;
+    }
+    if (name[0]) {
+        (void)snprintf(props, size, "{\"handler\":%s}", name);
+        cbm_gbuf_insert_edge(gb, handler->id, route_id, "HANDLES", props);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, props);
+    return emitted;
+}
+
 /* Phase 2a: Ensure all functions with route_path properties have Route+HANDLES edges.
  * During incremental indexing, only changed files get Route nodes from extraction.
  * This pass scans ALL Function/Method nodes and creates missing Route+HANDLES. */

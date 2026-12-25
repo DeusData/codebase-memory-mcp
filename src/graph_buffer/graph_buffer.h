@@ -186,6 +186,15 @@ void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, vo
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json);
 
+/* The edge cbm_gbuf_insert_edge would merge into, or NULL (not for a type whose
+ * properties tell two edges apart, IMPORTS). Works in a worker buffer too. */
+const cbm_gbuf_edge_t *cbm_gbuf_find_edge(const cbm_gbuf_t *gb, int64_t source_id,
+                                          int64_t target_id, const char *type);
+
+/* Replace an edge's properties_json with a buffer-owned copy of json. */
+void cbm_gbuf_edge_set_properties_json(cbm_gbuf_t *gb, const cbm_gbuf_edge_t *edge,
+                                       const char *json);
+
 /* Insert a read-only stand-in edge: an edge an unchanged file made, which an
  * update loads so that a pass reads what a full build sees (pipeline_delta.c
  * cbm_delta_load_standin_edges). Readers see it like any edge; no writer may

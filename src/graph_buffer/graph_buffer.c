@@ -2677,6 +2677,22 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
     return gbuf_insert_edge(gb, source_id, target_id, type, properties_json, false);
 }
 
+const cbm_gbuf_edge_t *cbm_gbuf_find_edge(const cbm_gbuf_t *gb, int64_t source_id,
+                                          int64_t target_id, const char *type) {
+    char key[EDGE_KEY_BUF];
+    make_edge_key(key, sizeof(key), source_id, target_id, type, NULL);
+    uint64_t h0;
+    uint64_t h1;
+    edge_key_hash(key, &h0, &h1);
+    const edge_key_slot_t *hit = edge_key_map_find(&gb->edge_by_key, h0, h1);
+    return hit ? hit->edge : NULL;
+}
+
+void cbm_gbuf_edge_set_properties_json(cbm_gbuf_t *gb, const cbm_gbuf_edge_t *edge,
+                                       const char *json) {
+    ((cbm_gbuf_edge_t *)edge)->properties_json = (char *)gb_intern(gb, json);
+}
+
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
                                      const char *type) {
     if (!gb) {

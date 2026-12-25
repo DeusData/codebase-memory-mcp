@@ -4581,6 +4581,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_store_t *staging = NULL;
     cbm_delta_saved_edge_t *snapshot = NULL;
     int snapshot_count = 0;
+    cbm_delta_handlers_t handlers = {0};
     cbm_gbuf_t *gbuf = NULL;
     cbm_registry_t *registry = NULL;
     cbm_path_alias_collection_t *path_aliases = NULL;
@@ -4647,7 +4648,8 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         purge_paths[ci + i] = deleted[i];
     }
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    if (cbm_delta_snapshot_inbound(staging, project, purge_paths, purge_count, &snapshot,
+    if (cbm_delta_unlink_handlers(staging, project, purge_paths, purge_count, &handlers) != 0 ||
+        cbm_delta_snapshot_inbound(staging, project, purge_paths, purge_count, &snapshot,
                                    &snapshot_count) != 0) {
         goto out;
     }
@@ -4948,6 +4950,12 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         goto out;
     }
     cbm_log_info("delta.patch_done", "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
+    cbm_file_info_t *flow_files = NULL;
+    int flow_file_count = cbm_delta_relink_handlers(staging, project, purge_paths, purge_count,
+                                                    &handlers, &decl_arena, &flow_files);
+    if (flow_file_count < 0) {
+        goto out;
+    }
     /* The proxy buffer holds no edges, so only the patched staging graph can
      * tell a Process node no SPAWNS reaches any more (its last spawner was
      * purged), an Image nothing builds on, builds or runs, or a file-less
@@ -4963,11 +4971,13 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     /* DATA_FLOWS of the Routes this update touched: only the patched graph
      * holds the unchanged callers and handlers they pair with. The purge
      * dropped every flow with an end in a re-parsed file and the snapshot
-     * does not restore them; this makes exactly those again, as the route
+     * does not restore them; the relink dropped those into a handler whose
+     * Routes may have changed. This makes exactly those again, as the route
      * pass's phase 3 makes them in a full build. A failure is a delta-route
      * failure, like the steps below. */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    if (cbm_delta_data_flows(staging, project, cbm_pipeline_repo_path(p), changed_files, ci) < 0) {
+    if (cbm_delta_data_flows(staging, project, cbm_pipeline_repo_path(p), flow_files,
+                             flow_file_count) < 0) {
         cbm_log_error("delta.err", "phase", "data_flows");
         goto out;
     }
@@ -5173,6 +5183,7 @@ out:
 #endif
     }
     cbm_delta_free_snapshot(snapshot, snapshot_count);
+    cbm_delta_free_handlers(&handlers);
     cbm_arena_destroy(&decl_arena);
     cbm_stem_marks_free(&stem_marks);
     cbm_envjoin_base_free(&envjoin_base);
