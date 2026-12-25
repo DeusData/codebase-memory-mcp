@@ -11,6 +11,7 @@
  */
 #include "pipeline/pass_cross_repo.h"
 #include "pipeline/pipeline_internal.h" // cbm_route_canon_path
+#include "pipeline/doc_links.h"
 #include "foundation/constants.h"
 #include "foundation/dyn_array.h"
 #include "foundation/hash_table.h"
@@ -42,6 +43,7 @@ enum {
     CR_MAX_CACHE_ENTRIES = 16384,
     CR_COL_3 = 3,
     CR_COL_4 = 4,
+    CR_COL_5 = 5,
     CR_SCHEME_SKIP = 3,      /* strlen("://") */
     CR_ROUTE_PREFIX_LEN = 9, /* strlen("__route__") */
     CR_ANY_LEN = 3,          /* strlen("ANY") */
@@ -1400,14 +1402,30 @@ static bool lookup_node_qn(struct sqlite3 *db, int64_t node_id, char *out, size_
 /* The gRPC services of one project, by short Route key
  * (__grpc__<Service>/<Method>): the one full key behind it, or "" when several
  * services share the name, as its .proto files declare them (full_by_short) and
- * as its Go servers tell them (by_code); and in how many Routes code serves
- * one. `protos` tells which service a module key belongs to. */
+ * as its Go servers tell them (by_code); and how many servers code has for a key,
+ * short or, when the server's package is known, full.
+ * `foreign` are the servers whose generated code is in another module, by its
+ * import path, and `by_path` those of them whose service the run knows, by full
+ * key; `generated` is the generated code the project holds:
+ * "<import path> <Service>" -> full proto name. `protos` tells which service a
+ * module key belongs to. */
+typedef struct cr_grpc_foreign {
+    const char *key;
+    const char *path;
+    int64_t method; /* the node that serves the rpc */
+    struct cr_grpc_foreign *next;
+} cr_grpc_foreign_t;
+
 typedef struct {
     CBMArena arena;
     CBMHashTable *full_by_short;
     CBMHashTable *by_code;
     CBMHashTable *servers;
     cbm_grpc_protos_t protos;
+    CBMHashTable *generated;
+    CBMHashTable *by_path;
+    cr_grpc_foreign_t *foreign;
+    const char *project;
 } cr_grpc_names_t;
 
 static void cr_grpc_names_free(cr_grpc_names_t *names) {
@@ -1416,11 +1434,11 @@ static void cr_grpc_names_free(cr_grpc_names_t *names) {
         cbm_ht_free(names->full_by_short);
         cbm_ht_free(names->by_code);
         cbm_ht_free(names->servers);
+        cbm_ht_free(names->generated);
+        cbm_ht_free(names->by_path);
         cbm_arena_destroy(&names->arena);
     }
-    names->full_by_short = NULL;
-    names->by_code = NULL;
-    names->servers = NULL;
+    memset(names, 0, sizeof(*names));
 }
 
 /* Note in `table` that `key` means `full`: "" once two services share it. */
@@ -1441,6 +1459,17 @@ static bool cr_grpc_names_put(cr_grpc_names_t *names, CBMHashTable *table, const
     return own_key && own_full;
 }
 
+/* Count one more server for `key`. */
+static bool cr_grpc_names_count(cr_grpc_names_t *names, const char *key) {
+    const char *own_key = cbm_ht_get_key(names->servers, key);
+    uintptr_t count = (uintptr_t)cbm_ht_get(names->servers, key);
+    own_key = own_key ? own_key : cbm_arena_strdup(&names->arena, key);
+    if (own_key) {
+        cbm_ht_set(names->servers, own_key, (void *)(count + SKIP_ONE));
+    }
+    return own_key != NULL;
+}
+
 /* The full key a short `key` means in `names`: by its .proto files, and with
  * `by_code` by its servers too; "" when they differ, NULL when neither knows. */
 static const char *cr_grpc_names_full(const cr_grpc_names_t *names, const char *key, bool by_code) {
@@ -1454,6 +1483,111 @@ static uintptr_t cr_grpc_names_servers(const cr_grpc_names_t *names, const char 
     return names->servers ? (uintptr_t)cbm_ht_get(names->servers, key) : 0;
 }
 
+/* The module path of a go.mod in its stored scope (doclink_go.c: tab-separated
+ * records, one per line), "G\t<path>". */
+static bool cr_go_module_path(const char *defs_json, char *out, size_t size) {
+    char *scope = NULL;
+    out[0] = '\0';
+    if (cbm_doclinks_scope_from_surface_json(defs_json, &scope) == 0 && scope) {
+        const char *line = scope;
+        while (line && strncmp(line, "G\t", PAIR_LEN) != 0) {
+            line = strchr(line, '\n');
+            line = line ? line + SKIP_ONE : NULL;
+        }
+        size_t len = line ? strcspn(line + PAIR_LEN, "\t\n") : 0;
+        if (len > 0 && len < size) {
+            memcpy(out, line + PAIR_LEN, len);
+            out[len] = '\0';
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, scope);
+    return out[0] != '\0';
+}
+
+/* The import path of the package in directory `dir` ("" is the root) of a
+ * project: the module of the nearest go.mod at or above it, and the rest. */
+static bool cr_go_import_path(struct sqlite3 *db, const char *project, const char *dir, char *out,
+                              size_t size, bool *failed) {
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT defs_json FROM lsp_surface WHERE project = ?1 AND rel_path = ?2",
+                           CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+        *failed = true;
+        return false;
+    }
+    bool found = false;
+    size_t len = strlen(dir);
+    while (!found && !*failed) {
+        char rel[CBM_SZ_1K];
+        snprintf(rel, sizeof(rel), "%.*s%sgo.mod", (int)len, dir, len ? "/" : "");
+        sqlite3_reset(s);
+        *failed =
+            sqlite3_bind_text(s, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_text(s, PAIR_LEN, rel, CBM_NOT_FOUND, SQLITE_TRANSIENT) != SQLITE_OK;
+        int rc = *failed ? SQLITE_ERROR : sqlite3_step(s);
+        *failed = rc != SQLITE_ROW && rc != SQLITE_DONE;
+        if (rc == SQLITE_ROW) {
+            char module[CBM_SZ_1K];
+            /* A go.mod that does not tell its module still ends the one above. */
+            found =
+                cr_go_module_path((const char *)sqlite3_column_text(s, 0), module, sizeof(module));
+            const char *rest = dir + len + (len && dir[len] ? SKIP_ONE : 0);
+            snprintf(out, size, "%s%s%s", module, rest[0] ? "/" : "", rest);
+            break;
+        }
+        if (len == 0) {
+            break;
+        }
+        while (len > 0 && dir[len - SKIP_ONE] != '/') {
+            len--;
+        }
+        len -= len > 0;
+    }
+    sqlite3_finalize(s);
+    return found && !*failed;
+}
+
+/* Add the generated gRPC servers of `db` to `names->generated`: which proto
+ * service an import path means is a fact of the code behind it. */
+static bool cr_grpc_generated_add(cr_grpc_names_t *names, struct sqlite3 *db) {
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT file_path, name, json_extract(properties, '$." CBM_PROP_GRPC_SERVICE
+            "'), project FROM nodes WHERE label = 'Struct' AND name GLOB "
+            "'Unimplemented?*Server' AND instr(properties, '\"" CBM_PROP_GRPC_SERVICE
+            "\"') > 0 ORDER BY id",
+            CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+        return false;
+    }
+    enum { BASE_HEAD = sizeof("Unimplemented") - 1, BASE_TAIL = sizeof("Server") - 1 };
+    int step_rc;
+    bool ok = true;
+    while (ok && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+        const char *file = (const char *)sqlite3_column_text(s, 0);
+        const char *type = (const char *)sqlite3_column_text(s, SKIP_ONE);
+        const char *full = (const char *)sqlite3_column_text(s, PAIR_LEN);
+        const char *slash = file ? strrchr(file, '/') : NULL;
+        char dir[CBM_SZ_1K];
+        char path[CBM_SZ_2K];
+        const char *project = (const char *)sqlite3_column_text(s, CR_COL_3);
+        if (!file || !type || !full || !project || strlen(file) >= sizeof(dir)) {
+            continue;
+        }
+        snprintf(dir, sizeof(dir), "%.*s", slash ? (int)(slash - file) : 0, file);
+        bool failed = false;
+        if (cr_go_import_path(db, project, dir, path, sizeof(path), &failed)) {
+            char key[CBM_SZ_4K];
+            snprintf(key, sizeof(key), "%s %.*s", path, (int)(strlen(type) - BASE_HEAD - BASE_TAIL),
+                     type + BASE_HEAD);
+            ok = cr_grpc_names_put(names, names->generated, key, full);
+        }
+        ok = ok && !failed;
+    }
+    ok = ok && step_rc == SQLITE_DONE;
+    return sqlite3_finalize(s) == SQLITE_OK && ok;
+}
+
 /* Add the services of `store`: those its .proto files declare, and apart from
  * them those whose package only its Go server tells. False on a query or memory
  * failure. */
@@ -1463,14 +1597,17 @@ static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store) {
         names->full_by_short = cbm_ht_create(CBM_SZ_64);
         names->by_code = cbm_ht_create(CBM_SZ_64);
         names->servers = cbm_ht_create(CBM_SZ_64);
-        if (!names->full_by_short || !names->by_code || !names->servers) {
+        names->generated = cbm_ht_create(CBM_SZ_64);
+        names->by_path = cbm_ht_create(CBM_SZ_64);
+        if (!names->full_by_short || !names->by_code || !names->servers || !names->generated ||
+            !names->by_path) {
             cbm_ht_free(names->full_by_short);
             cbm_ht_free(names->by_code);
             cbm_ht_free(names->servers);
-            names->full_by_short = NULL;
-            names->by_code = NULL;
-            names->servers = NULL;
+            cbm_ht_free(names->generated);
+            cbm_ht_free(names->by_path);
             cbm_arena_destroy(&names->arena);
+            memset(names, 0, sizeof(*names));
             return false;
         }
     }
@@ -1479,13 +1616,15 @@ static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store) {
     /* An index from before version 51 has no 'short' on a service without a
      * package: the key itself was the short one. */
     if (!db || sqlite3_prepare_v2(db,
-                                  "SELECT DISTINCT r.qualified_name, COALESCE(json_extract("
+                                  "SELECT r.qualified_name, COALESCE(json_extract("
                                   "e.properties, '$.short'), r.qualified_name), "
                                   "json_extract(e.properties, '$.via') = '" CBM_GRPC_VIA_SERVER
-                                  "' FROM edges e "
+                                  "', json_extract(e.properties, '$." CBM_GRPC_GO_PACKAGE
+                                  "'), MIN(e.id), e.source_id FROM edges e "
                                   "JOIN nodes r ON r.id = e.target_id WHERE e.type = 'HANDLES' "
                                   "AND (instr(e.properties, '\"via\":\"proto_rpc\"') > 0 OR "
-                                  "instr(e.properties, '\"via\":\"" CBM_GRPC_VIA_SERVER "\"') > 0)",
+                                  "instr(e.properties, '\"via\":\"" CBM_GRPC_VIA_SERVER "\"') > 0) "
+                                  "GROUP BY 1, 2, 3, 4",
                                   CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
         return false;
     }
@@ -1498,22 +1637,29 @@ static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store) {
             continue;
         }
         if (sqlite3_column_int(s, PAIR_LEN) != 0) {
-            const char *own_key = cbm_ht_get_key(names->servers, key);
-            uintptr_t count = (uintptr_t)cbm_ht_get(names->servers, key);
-            own_key = own_key ? own_key : cbm_arena_strdup(&names->arena, key);
-            ok = own_key != NULL;
-            if (ok) {
-                cbm_ht_set(names->servers, own_key, (void *)(count + SKIP_ONE));
+            ok = cr_grpc_names_count(names, key);
+            /* a short key: the server's package is not known here */
+            const char *path = (const char *)sqlite3_column_text(s, CR_COL_3);
+            if (ok && strcmp(full, key) != 0) {
+                ok = cr_grpc_names_put(names, names->by_code, key, full) &&
+                     cr_grpc_names_count(names, full);
+            } else if (ok && path) {
+                cr_grpc_foreign_t *server = cbm_arena_alloc(&names->arena, sizeof(*server));
+                char *own_path = cbm_arena_strdup(&names->arena, path);
+                const char *own_key = cbm_ht_get_key(names->servers, key);
+                ok = server && own_path && own_key;
+                if (ok) {
+                    *server = (cr_grpc_foreign_t){
+                        own_key, own_path, sqlite3_column_int64(s, CR_COL_5), names->foreign};
+                    names->foreign = server;
+                }
             }
-            /* a short key: the server's package is not known */
-            ok = ok &&
-                 (strcmp(full, key) == 0 || cr_grpc_names_put(names, names->by_code, key, full));
             continue;
         }
         ok = cr_grpc_names_put(names, names->full_by_short, key, full);
     }
     ok = ok && step_rc == SQLITE_DONE;
-    return sqlite3_finalize(s) == SQLITE_OK && ok;
+    return sqlite3_finalize(s) == SQLITE_OK && ok && cr_grpc_generated_add(names, db);
 }
 
 /* The services a call without a proto package may mean: the .proto files of the
@@ -1531,6 +1677,54 @@ static void cr_grpc_scope_free(cr_grpc_scope_t *scope) {
     cbm_free(CBM_MEM_CLASS_OTHER, scope->names);
 }
 
+/* The full key of the rpc a short `key` means for a server that takes its
+ * generated code from Go package `path`. The projects of the run that hold the
+ * package tell; false when none does, or two disagree. */
+static bool cr_grpc_full_by_path(const cr_grpc_scope_t *scope, const char *key, const char *path,
+                                 char *out, size_t size) {
+    const char *service = key + strlen(CBM_GRPC_ROUTE_PREFIX);
+    const char *slash = strchr(service, '/');
+    char generated[CBM_SZ_4K];
+    if (!slash) {
+        return false;
+    }
+    snprintf(generated, sizeof(generated), "%s %.*s", path, (int)(slash - service), service);
+    const char *full = NULL;
+    for (int i = 0; i < scope->count; i++) {
+        const CBMHashTable *table = scope->names[i].generated;
+        const char *one = table ? cbm_ht_get(table, generated) : NULL;
+        if (one && (!one[0] || (full && strcmp(full, one) != 0))) {
+            return false;
+        }
+        full = one ? one : full;
+    }
+    if (full) {
+        cbm_pipeline_grpc_route_qn(out, size, full, slash + SKIP_ONE);
+    }
+    return full != NULL;
+}
+
+/* Once every project is loaded: a server whose generated code one of them holds
+ * knows its package, like one that has the code itself. */
+static bool cr_grpc_scope_resolve(cr_grpc_scope_t *scope) {
+    bool ok = true;
+    for (int i = 0; i < scope->count; i++) {
+        cr_grpc_names_t *names = &scope->names[i];
+        for (const cr_grpc_foreign_t *f = names->foreign; ok && f; f = f->next) {
+            char full[CR_QN_BUF];
+            if (!cr_grpc_full_by_path(scope, f->key, f->path, full, sizeof(full))) {
+                continue;
+            }
+            ok = cr_grpc_names_put(names, names->by_code, f->key, full) &&
+                 cr_grpc_names_count(names, full);
+            if (ok) {
+                cbm_ht_set(names->by_path, cbm_ht_get_key(names->servers, full), (void *)f);
+            }
+        }
+    }
+    return ok;
+}
+
 /* Load the names of `project`, last in the scope, and of its targets, in their
  * order. */
 static bool cr_grpc_scope_load(cr_grpc_scope_t *scope, cbm_store_t *src_store, const char *project,
@@ -1541,6 +1735,7 @@ static bool cr_grpc_scope_load(cr_grpc_scope_t *scope, cbm_store_t *src_store, c
         return false;
     }
     scope->count = target_count + 1;
+    scope->names[target_count].project = project;
     bool ok = cr_grpc_names_add(&scope->names[target_count], src_store) &&
               cbm_grpc_protos_load(&scope->names[target_count].protos, src_store, project);
     for (int i = 0; ok && i < target_count && !cr_cancel_requested(ctx); i++) {
@@ -1548,11 +1743,12 @@ static bool cr_grpc_scope_load(cr_grpc_scope_t *scope, cbm_store_t *src_store, c
             continue;
         }
         cbm_store_t *store = cr_open_existing_project(targets[i]);
+        scope->names[i].project = targets[i];
         ok = store && cr_grpc_names_add(&scope->names[i], store) &&
              cbm_grpc_protos_load(&scope->names[i].protos, store, targets[i]);
         cbm_store_close(store);
     }
-    return ok;
+    return ok && cr_grpc_scope_resolve(scope);
 }
 
 /* The full key of the service that the module key `route_qn` of project `caller`
@@ -1568,17 +1764,50 @@ static const char *cr_grpc_module_service(const cr_grpc_scope_t *scope, int call
     return service && service[0] ? service : NULL;
 }
 
-/* The handler in `store` of the gRPC call of project `caller` of the scope whose
- * Route is `route_qn`, and the Route it is found at. A key without a package
- * means the one service of the run that has the name: the .proto files of the
- * caller's own project tell it, and every other project of the run with its
- * .proto files and the packages its servers know. A server that does not know
- * its package (its generated code is in another module) has the name's short
- * key: it answers when no other server and no second service has the name. A
- * module key means the service its .proto files tell, or none. */
+/* The server in `store`, the project `target`, that by the import path of its
+ * generated code serves the rpc of the full key `full`; none when the run has
+ * another server of the same rpc: nothing tells which of them a call reaches. */
+static int64_t cr_grpc_server_by_path(const cr_grpc_scope_t *scope, cbm_store_t *store,
+                                      const char *target, const char *full, char *name,
+                                      size_t name_sz, char *file, size_t file_sz, bool *failed) {
+    *failed = false;
+    uintptr_t same = 0;
+    const cr_grpc_foreign_t *server = NULL;
+    for (int i = 0; i < scope->count; i++) {
+        const cr_grpc_names_t *names = &scope->names[i];
+        same += cr_grpc_names_servers(names, full);
+        if (names->by_path && strcmp(names->project, target) == 0) {
+            server = cbm_ht_get(names->by_path, full);
+        }
+    }
+    if (same != SKIP_ONE || !server) {
+        return 0;
+    }
+    cbm_node_t node = {0};
+    int rc = cbm_store_find_node_by_id(store, server->method, &node);
+    *failed = rc != CBM_STORE_OK;
+    if (rc == CBM_STORE_OK) {
+        snprintf(name, name_sz, "%s", node.name ? node.name : "");
+        snprintf(file, file_sz, "%s", node.file_path ? node.file_path : "");
+    }
+    cbm_node_free_fields(&node);
+    return *failed ? 0 : server->method;
+}
+
+/* The handler in `store`, the project `target`, of the gRPC call of project
+ * `caller` of the scope whose Route is `route_qn`, and the Route it is found at.
+ * A key without a package means the one service of the run that has the name: the
+ * .proto files of the caller's own project tell it, and every other project of
+ * the run with its .proto files and the packages its servers know. A server whose
+ * generated code is in another module has the name's short key. It answers when
+ * that code is in a project of the run and is of the called service; else its
+ * package is not known, and it answers when no other server and no second
+ * service has the name. A module key means the service its .proto files
+ * tell, or none. */
 static int64_t cr_grpc_handler(const cr_grpc_scope_t *scope, int caller, cbm_store_t *store,
-                               char *route_qn, size_t size, char *name, size_t name_sz, char *file,
-                               size_t file_sz, bool *declared, bool *failed) {
+                               const char *target, char *route_qn, size_t size, char *name,
+                               size_t name_sz, char *file, size_t file_sz, bool *declared,
+                               bool *failed) {
     *failed = false;
     *declared = false;
     if (cbm_grpc_module_key(route_qn)) {
@@ -1623,6 +1852,23 @@ static int64_t cr_grpc_handler(const cr_grpc_scope_t *scope, int caller, cbm_sto
     if (full[0]) {
         handler = find_route_handler(store, full, name, name_sz, file, file_sz, declared, failed);
         snprintf(route_qn, size, "%s", full);
+    }
+    /* A call whose own project does not tell the package may as well mean a server
+     * nothing is known of. */
+    bool told = dot || (sets[0] && sets[0][0]);
+    if (full[0] && (told || servers == SKIP_ONE) && !*failed && (!handler || *declared)) {
+        char by_path_name[CBM_SZ_256];
+        char by_path_file[CBM_SZ_512];
+        int64_t server =
+            cr_grpc_server_by_path(scope, store, target, full, by_path_name, sizeof(by_path_name),
+                                   by_path_file, sizeof(by_path_file), failed);
+        if (server) {
+            snprintf(name, name_sz, "%s", by_path_name);
+            snprintf(file, file_sz, "%s", by_path_file);
+            snprintf(route_qn, size, "%s", key);
+            *declared = false;
+            return server;
+        }
     }
     if (*failed || (handler && !*declared) || !sole || servers != SKIP_ONE) {
         return handler;
@@ -1704,7 +1950,7 @@ static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *
         char handler_file[CBM_SZ_512] = {0};
         bool declared = false;
         int64_t handler_id =
-            grpc ? cr_grpc_handler(grpc, caller, tgt_store, route_qn, sizeof(route_qn),
+            grpc ? cr_grpc_handler(grpc, caller, tgt_store, tgt_project, route_qn, sizeof(route_qn),
                                    handler_name, sizeof(handler_name), handler_file,
                                    sizeof(handler_file), &declared, &query_failed)
                  : find_route_handler(tgt_store, route_qn, handler_name, sizeof(handler_name),
