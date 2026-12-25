@@ -8486,6 +8486,31 @@ static void py_ns_publish(PyNsBuild *b, CBMTypeRegistry *reg) {
     reg->export_count = n;
 }
 
+/* What a base class spelled by one name is, by the imports of the module the
+ * class is in: the class itself where a package re-exports it (`from pkg import
+ * Base`), so that what it declares is inherited. A name of the module's own, or
+ * one that leads outside the project, stays as it is. */
+static void py_ns_link_bases(PyNsBuild *b, CBMTypeRegistry *reg) {
+    for (int i = 0; i < reg->type_count; i++) {
+        const char **bases = reg->types[i].embedded_types;
+        int module = -1;
+        for (int k = 0; bases && bases[k]; k++) {
+            if (strchr(bases[k], '.'))
+                continue;
+            char *scope =
+                module < 0 ? py_ns_parent(b->scratch, reg->types[i].qualified_name) : NULL;
+            while (scope && (module = py_ns_module_index(b, scope)) < 0)
+                scope = py_ns_parent(b->scratch, scope);
+            if (module < 0)
+                break;
+            const PyNsSlot *slot = py_ns_find(&b->mods[module].ns, bases[k]);
+            if (slot && slot->name && !slot->own && slot->target &&
+                cbm_registry_lookup_type(reg, slot->target))
+                bases[k] = cbm_arena_strdup(reg->arena, slot->target);
+        }
+    }
+}
+
 /* Build reg's module set and export table from defs[]. reg must be
  * finalized and not yet sealed. check_lang: defs[] is mixed-language. */
 static void py_build_module_namespaces(CBMTypeRegistry *reg, CBMLSPDef *defs, int def_count,
@@ -8510,6 +8535,7 @@ static void py_build_module_namespaces(CBMTypeRegistry *reg, CBMLSPDef *defs, in
             for (int m = 0; m < mod_count; m++)
                 py_ns_compute(&b, m, 0);
             py_ns_publish(&b, reg);
+            py_ns_link_bases(&b, reg);
         }
     }
     cbm_ht_free(b.by_suffix);
