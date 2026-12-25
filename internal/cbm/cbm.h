@@ -797,12 +797,14 @@ static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
  * another version does not decode: an incremental run then re-extracts in full,
  * so stored facts of an older extraction never mix with fresh ones.
  * 2: string-literal statements are no effect; `from __future__` imports bind.
+ * 3: CBM_PY_NS_SETTLED. Without the flag a version-2 fact says nothing about
+ * the name, a version-3 fact says that something may change it.
  * The reason CBM_PY_NS_REASON_IMPORT came without a new number: the facts are
  * read only inside the lsp_surface envelope, whose version is checked first,
  * and the same change moved that envelope to version 7, so no surface written
  * without that reason is ever read. A change to the facts that does not move
  * the envelope must move this number. */
-#define CBM_PY_NAMESPACE_FACTS_VERSION 2u
+#define CBM_PY_NAMESPACE_FACTS_VERSION 3u
 
 typedef enum {
     CBM_PY_NS_NOT_CAPTURED = 0,
@@ -853,7 +855,15 @@ typedef enum {
      * unsupported statement, whose import list entries have no import fact. */
     CBM_PY_NS_REASON_IMPORT = 8
 } CBMPyNamespaceUnknownReason;
-enum { CBM_PY_NS_IMPORT_BINDS_ROOT = 1u << 0 };
+/* The flags of a fact. BINDS_ROOT: an IMPORT_MODULE without an alias.
+ * SETTLED, on an IMPORT_NAME, an IMPORT_STAR, an ALL_SET or an ALL_APPEND: an
+ * UNKNOWN after it does not touch it. No other place of the module binds the
+ * name, and none can write the module's namespace without naming the target
+ * (extract_imports.c, "Imports that keep their name", lists what counts). The
+ * module's first IMPORT_STAR then lists in `names` what the module also binds in
+ * another way, for all of them.
+ * Set only in a module where an UNKNOWN follows an import or __all__. */
+enum { CBM_PY_NS_IMPORT_BINDS_ROOT = 1u << 0, CBM_PY_NS_SETTLED = 1u << 1 };
 
 typedef struct {
     CBMPyNamespaceFactKind kind;

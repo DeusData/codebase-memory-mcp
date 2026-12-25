@@ -1535,6 +1535,115 @@ TEST(ei_py_package_call_which_package) {
     PASS();
 }
 
+/* A package that runs code after its imports keeps them, as long as nothing in
+ * it can take the name away. `helper` has a fallback, `private` is not in the
+ * __all__ of the module the star names, `pick` is chosen by a branch: all three
+ * stay unknown, and the method of that name is no answer. So does `Tone`: the
+ * second star brings it, the block may replace it. `High` is appended to the
+ * __all__ of its module: which names that exports is not known, so a star takes
+ * every public one. */
+#define EI_SETTLED_CORE                                                       \
+    "class Group:\n    def command(self):\n        return 1\n\n"               \
+    "    def helper(self):\n        return 2\n\n"                             \
+    "    def private(self):\n        return 3\n\n"                            \
+    "    def pick(self):\n        return 4\n"
+#define EI_SETTLED_INIT                                                       \
+    "import logging\nimport sys\n\nfrom .api import command\n"                 \
+    "from .shapes import *\nfrom .more import *\nfrom .extra import *\n"        \
+    "from .slow import helper\n\n"                                           \
+    "try:\n    from .fast import helper, Tone\nexcept ImportError:\n    pass\n\n" \
+    "if sys.version_info >= (3, 11):\n    from .fast import pick\n"           \
+    "else:\n    from .slow import pick\n\n"                                   \
+    "logger = logging.getLogger(__name__)\n"
+#define EI_SETTLED_APP                                                       \
+    "import pkg\nfrom pkg import command as imported\n\n\n"                   \
+    "def whole():\n    pkg.command()\n\n\ndef by_name():\n    imported()\n\n\n" \
+    "def made():\n    shape = pkg.Shape()\n    shape.area()\n\n\n"             \
+    "def overruled():\n    tone = pkg.Tone()\n    tone.ring()\n\n\n"           \
+    "def appended():\n    high = pkg.High()\n    high.climb()\n\n\n"           \
+    "def fallback():\n    pkg.helper()\n\n\n"                                 \
+    "def not_exported():\n    pkg.private()\n\n\n"                            \
+    "def by_version():\n    pkg.pick()\n"
+/* clang-format off */
+#define EI_SETTLED_PACKAGE(init)                                                            \
+    {"src/pkg/__init__.py", init},                                                          \
+    {"src/pkg/api.py", "from .deco import command\n\n\nclass Error(Exception):\n    pass\n"}, \
+    {"src/pkg/core.py", EI_SETTLED_CORE},                                                   \
+    {"src/pkg/deco.py", "def command():\n    return 1\n"},                                  \
+    {"src/pkg/fast.py", "from outside.fast import helper, pick, Tone\n"},                   \
+    {"src/pkg/slow.py", "from outside.slow import helper, pick\n"},                         \
+    {"src/pkg/shapes.py", "from .deco import command as private\n\n__all__ = [\"Shape\"]\n" \
+                          "\n\nclass Shape(Exception):\n    def area(self):\n        return 1\n"}, \
+    {"src/pkg/more.py", "__all__ = [\"Tone\"]\n\n\nclass Tone(Exception):\n"                \
+                        "    def ring(self):\n        return 1\n"},                         \
+    {"src/pkg/extra.py", "__all__ = [\"Low\"]\n\n\nclass Low(Exception):\n    pass\n\n\n"    \
+                         "class High(Low):\n    def climb(self):\n        return 1\n\n\n"      \
+                         "__all__.append(\"High\")\n"},                                       \
+    {"tests/app.py", EI_SETTLED_APP}
+/* clang-format on */
+static const EIPkgCall EI_SETTLED_WANT[] = {
+    {"whole", ".pkg.deco.command"}, {"by_name", ".pkg.deco.command"},
+    {"fallback", NULL},             {"not_exported", NULL},
+    {"by_version", NULL},
+};
+enum { EI_SETTLED_WANTS = sizeof(EI_SETTLED_WANT) / sizeof(EI_SETTLED_WANT[0]) };
+
+/* Whether `caller` reaches the method of the object it made: its class is known. */
+static bool ei_settled_typed(cbm_store_t *store, const char *project, const char *caller,
+                             const char *method) {
+    int hits = 0;
+    (void)ei_pkgcall_edges(store, project, caller, method, &hits);
+    return hits == 1;
+}
+
+static bool ei_settled_shape(cbm_store_t *store, const char *project) {
+    return ei_settled_typed(store, project, "made", ".pkg.shapes.Shape.area");
+}
+
+TEST(ei_py_package_call_after_an_effect) {
+    static const EILangFile files[] = {EI_SETTLED_PACKAGE(EI_SETTLED_INIT)};
+    enum { FILES = sizeof(files) / sizeof(files[0]) };
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, FILES);
+    bool typed = store && ei_settled_shape(store, lp.project);
+    bool overruled =
+        store && ei_settled_typed(store, lp.project, "overruled", ".pkg.more.Tone.ring");
+    bool appended =
+        store && ei_settled_typed(store, lp.project, "appended", ".pkg.extra.High.climb");
+    ei_cleanup(&lp, store);
+    bool seq = ei_pkgcall_case("effect", files, FILES, EI_SETTLED_WANT, EI_SETTLED_WANTS, 0);
+    bool par = ei_pkgcall_case("effect", files, FILES, EI_SETTLED_WANT, EI_SETTLED_WANTS,
+                               EI_PKGCALL_PAD);
+    ASSERT_TRUE(typed);
+    ASSERT_FALSE(overruled);
+    ASSERT_TRUE(appended);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+/* An edit of the package that may rebind the name takes the answer away from a
+ * file that did not change, and the edit back gives it again. */
+TEST(ei_py_package_call_unsettled_by_an_edit) {
+    static const EILangFile files[] = {EI_SETTLED_PACKAGE(EI_SETTLED_INIT)};
+    static const EILangFile open = {"src/pkg/__init__.py",
+                                    EI_SETTLED_INIT "globals()['command'] = None\n"};
+    static const EILangFile back = {"src/pkg/__init__.py", EI_SETTLED_INIT};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, files, sizeof(files) / sizeof(files[0]));
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(ei_pkgcall_right(store, lp.project, "new", 0, EI_SETTLED_WANT, EI_SETTLED_WANTS));
+    store = ei_rewrite_and_reindex(&lp, store, &open);
+    ASSERT_NOT_NULL(store);
+    ASSERT_FALSE(ei_settled_shape(store, lp.project)); /* a guess may still find command */
+    store = ei_rewrite_and_reindex(&lp, store, &back);
+    ASSERT_NOT_NULL(store);
+    ASSERT_TRUE(ei_pkgcall_right(store, lp.project, "back", 0, EI_SETTLED_WANT, EI_SETTLED_WANTS));
+    ASSERT_TRUE(ei_settled_shape(store, lp.project));
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
 /* The table those imports are looked up in: the package of the name that shares
  * the most leading directories with the importing file, none when two share
  * equally many. A folder whose name sorts around the slash (`src-old`,
@@ -4098,6 +4207,8 @@ SUITE(edge_imports) {
     RUN_TEST(ei_py_package_call_at_repository_root);
     RUN_TEST(ei_py_package_call_declared_package);
     RUN_TEST(ei_py_package_call_which_package);
+    RUN_TEST(ei_py_package_call_after_an_effect);
+    RUN_TEST(ei_py_package_call_unsettled_by_an_edit);
     RUN_TEST(ei_py_top_package_lookup);
     RUN_TEST(ei_py_package_call_after_an_update);
     RUN_TEST(ei_py_http_library_calls_its_own_client);

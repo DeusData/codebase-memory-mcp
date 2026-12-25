@@ -2216,7 +2216,9 @@ static int pxc_build_rust_impl_relation(CBMArena *arena, const CBMImplTrait *imp
  *                 level: short_name = the bound local, receiver_type = the
  *                 import's RAW module spec (one '.' per relative level, then
  *                 the dotted module), method_names_str = the imported member
- *   PyStarImport  `from X import *`: receiver_type = X's raw module spec
+ *   PyStarImport  `from X import *`: receiver_type = X's raw module spec,
+ *                 method_names_str = "a|b", names it does not bring;
+ *                 CBM_PY_STAR_SAME_NAMES: those of the module's star before
  *   PyAll         a literal `__all__`: method_names_str = "a|b|c"
  * Records are content-only -- built from the facts alone, with no import map
  * and no graph -- so every driver, the incremental surface probe and the
@@ -2226,15 +2228,19 @@ static int pxc_build_rust_impl_relation(CBMArena *arena, const CBMImplTrait *imp
  * into its export table (py_build_module_namespaces). The replay is
  * conservative: a later own definition, module import, shadow or delete drops
  * a name; a whole-namespace UNKNOWN fact (an effect, a compound statement)
- * drops everything recorded before it, and later exact facts record again;
+ * drops what was recorded before it unless the fact is settled
+ * (CBM_PY_NS_SETTLED), and later exact facts record again; a star import that
+ * outlives one leaves out the names its module binds otherwise;
  * `__all__` is published only as a literal. Facts that are not COMPLETE
  * publish nothing. */
 typedef struct {
     bool star;
     bool live;
+    bool outlived;      /* an UNKNOWN came after it */
     const char *name;   /* bound local (PyReexport) */
     const char *spec;   /* raw module spec */
     const char *member; /* imported member (PyReexport) */
+    const CBMPyNamespaceFact *fact;
 } PxcPyNsOp;
 
 /* `level` dots followed by `module` ("..pkg.mod", ".", "app.db"). */
@@ -2248,6 +2254,26 @@ static const char *pxc_py_module_spec(CBMArena *arena, uint32_t level, const cha
     memset(dots, '.', level);
     dots[level] = '\0';
     return cbm_arena_sprintf(arena, "%s%s", dots, mod);
+}
+
+/* "a|b|c", or NULL for no name or without memory. */
+static const char *pxc_py_join_names(CBMArena *arena, const char *const *items, int count) {
+    size_t len = 1;
+    for (int k = 0; k < count; k++)
+        len += strlen(items[k]) + 1;
+    char *names = count > 0 ? (char *)cbm_arena_alloc(arena, len) : NULL;
+    if (!names)
+        return NULL;
+    size_t pos = 0;
+    for (int k = 0; k < count; k++) {
+        if (pos > 0)
+            names[pos++] = '|';
+        size_t l = strlen(items[k]);
+        memcpy(names + pos, items[k], l);
+        pos += l;
+    }
+    names[pos] = '\0';
+    return names;
 }
 
 /* Number of records pxc_build_py_namespace_records can write for `fr` (one
@@ -2280,6 +2306,8 @@ static int pxc_build_py_namespace_records(CBMArena *arena, const CBMFileResult *
     const char **all_names = NULL;
     int all_count = 0;
     int all_cap = 0;
+    bool all_settled = true;
+    int asked = 0; /* the records an UNKNOWN has judged already */
     for (int i = 0; i < facts->count; i++) {
         const CBMPyNamespaceFact *f = &facts->items[i];
         bool barrier = false;
@@ -2303,12 +2331,13 @@ static int pxc_build_py_namespace_records(CBMArena *arena, const CBMFileResult *
             if (!spec) {
                 barrier = true;
             } else {
-                ops[n++] = (PxcPyNsOp){.star = true, .live = true, .spec = spec};
+                ops[n++] = (PxcPyNsOp){.star = true, .live = true, .spec = spec, .fact = f};
             }
             break;
         }
         case CBM_PY_NS_ALL_SET:
         case CBM_PY_NS_ALL_APPEND:
+            all_settled = (f->flags & CBM_PY_NS_SETTLED) != 0; /* one answer for the module */
             if (f->kind == CBM_PY_NS_ALL_SET) {
                 all_state = PXC_ALL_LITERAL;
                 all_count = 0;
@@ -2346,9 +2375,13 @@ static int pxc_build_py_namespace_records(CBMArena *arena, const CBMFileResult *
             break;
         }
         if (barrier) {
-            for (int k = 0; k < n; k++)
-                ops[k].live = false;
-            all_state = PXC_ALL_UNKNOWN;
+            for (; asked < n; asked++) {
+                ops[asked].live =
+                    ops[asked].live && (ops[asked].fact->flags & CBM_PY_NS_SETTLED) != 0;
+                ops[asked].outlived = true;
+            }
+            if (all_state != PXC_ALL_LITERAL || !all_settled)
+                all_state = PXC_ALL_UNKNOWN;
             continue;
         }
         if (!bind_name)
@@ -2357,8 +2390,11 @@ static int pxc_build_py_namespace_records(CBMArena *arena, const CBMFileResult *
         if (prev)
             ops[(uintptr_t)prev - 1].live = false;
         if (bind_spec) {
-            ops[n] = (PxcPyNsOp){
-                .name = bind_name, .live = true, .spec = bind_spec, .member = f->member_name};
+            ops[n] = (PxcPyNsOp){.name = bind_name,
+                                 .live = true,
+                                 .spec = bind_spec,
+                                 .member = f->member_name,
+                                 .fact = f};
             cbm_ht_set(by_name, bind_name, (void *)(uintptr_t)(n + 1));
             n++;
         } else if (prev) {
@@ -2368,7 +2404,10 @@ static int pxc_build_py_namespace_records(CBMArena *arena, const CBMFileResult *
     cbm_ht_free(by_name);
 
     int written = 0;
+    const char *star_names = NULL; /* what the module's stars do not bring */
     for (int k = 0; k < n; k++) {
+        if (ops[k].star && ops[k].fact->name_count > 0)
+            star_names = pxc_py_join_names(arena, ops[k].fact->names, ops[k].fact->name_count);
         if (!ops[k].live)
             continue;
         CBMLSPDef *d = &out[written];
@@ -2380,6 +2419,10 @@ static int pxc_build_py_namespace_records(CBMArena *arena, const CBMFileResult *
             d->label = "PyStarImport";
             d->qualified_name = scope;
             d->short_name = "*";
+            if (ops[k].outlived && star_names) {
+                d->method_names_str = star_names;
+                star_names = CBM_PY_STAR_SAME_NAMES;
+            }
         } else {
             d->label = "PyReexport";
             d->short_name = cbm_arena_strdup(arena, ops[k].name);
@@ -2392,20 +2435,8 @@ static int pxc_build_py_namespace_records(CBMArena *arena, const CBMFileResult *
             written++;
     }
     if (all_state == PXC_ALL_LITERAL) {
-        size_t len = 1;
-        for (int k = 0; k < all_count; k++)
-            len += strlen(all_names[k]) + 1;
-        char *names = (char *)cbm_arena_alloc(arena, len);
+        const char *names = all_count ? pxc_py_join_names(arena, all_names, all_count) : "";
         if (names) {
-            size_t pos = 0;
-            for (int k = 0; k < all_count; k++) {
-                if (pos > 0)
-                    names[pos++] = '|';
-                size_t l = strlen(all_names[k]);
-                memcpy(names + pos, all_names[k], l);
-                pos += l;
-            }
-            names[pos] = '\0';
             CBMLSPDef *d = &out[written++];
             memset(d, 0, sizeof(*d));
             d->qualified_name = scope;

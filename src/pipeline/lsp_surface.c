@@ -131,8 +131,11 @@
  * project type in them is its QN, as in "fd" (15). A version-17 row holds them
  * as written: a call in an edited file on what `table()` of an unchanged file
  * returns would miss the dispatch a full index gives; it must be
- * re-extracted. */
-enum { SURFACE_CODEC_VERSION = 18 };
+ * re-extracted.
+ * 19: the "py" facts mark the imports that keep their name (facts version 3,
+ * CBM_PY_NS_SETTLED). A version-18 row has no mark: a package of an unchanged
+ * file would forget names a full index keeps; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 19 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
