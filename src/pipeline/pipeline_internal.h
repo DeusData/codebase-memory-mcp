@@ -2895,8 +2895,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      another file (py_lsp.c), so its CALLS edge is there, and not one to an
  *      __init__ found by name. An index built before keeps the old edges for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  92: Python: a package that imports a module of its own under another name
+ *      hands it on (py_lsp.c, py_ns_resolve), so the calls and the base classes
+ *      through that name have their edges. An index built before lacks them for
+ *      its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 91 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 92 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
