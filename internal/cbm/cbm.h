@@ -733,6 +733,15 @@ typedef enum {
     CBM_IMPORT_KIND_HTML_URL, // HTML src/href attribute, not an inline JS import
 } CBMImportKind;
 
+typedef enum {
+    CBM_REEXPORT_NONE = 0,
+    CBM_REEXPORT_NAMED,
+    CBM_REEXPORT_STAR,
+    /* `export * as ns from './m'`: exports the one name `ns` (the module
+     * object), so a barrel walk never follows it for other names. */
+    CBM_REEXPORT_NAMESPACE,
+} CBMReexportKind;
+
 /* #3446: the name of the Function an anonymous `module.exports = function…` or
  * `= (…) => …` at the top of a JS/TS file defines. A call through a whole-module
  * `require` of that file binds it under any local name. It holds no `.`: a QN
@@ -742,8 +751,9 @@ typedef enum {
 
 typedef struct {
     /* JS/TS: the statement binds no local name (side-effect `import './x'`,
-     * re-export, bare `require('x').y`), so local_name is the path's last segment,
-     * not a binding the file can call through (#1128). Default false. */
+     * re-export, bare `require('x').y`), so local_name is not a binding the
+     * file can call through (#1128): the path's last segment, or for a
+     * re-export (`reexport` below) the name it exports. Default false. */
     bool local_name_synthesized;
     /* Byte offset of the import statement in the source, recorded by the
      * spec-driven import parser (parse_spec_imports); 0 where no parser sets
@@ -772,6 +782,9 @@ typedef struct {
      * before). Scala: an OPEN row's module_path is the prefix whose members
      * it brings, NAMED binds local_name to module_path. */
     uint8_t vis;
+    /* CBMReexportKind: ES `export {a as b} from` or `export * from`; NONE
+     * otherwise. Fills padding: the struct does not grow. */
+    uint8_t reexport;
 } CBMImport;
 
 /* CBMImport.vis */
@@ -781,15 +794,23 @@ enum {
     CBM_VIS_NAMED = 2, /* local_name is module_path */
 };
 
+/* True when an import binds its local name in the importing file. An ES
+ * re-export (`export { x } from './m'`, `export * from './m'`) binds nothing
+ * there: `x` is exported, not in scope. */
+static inline bool cbm_import_binds_local(const CBMImport *imp) {
+    return imp && imp->reexport == CBM_REEXPORT_NONE;
+}
+
 /* True when an import binds its local name in the module scope at runtime. A
  * Python import under `if TYPE_CHECKING:` exists for annotations only: a call
  * through that name cannot happen. A Python import inside a def binds a local
  * of that function only: a call elsewhere in the file never goes through it.
  * Either way no file-wide CALLS import map may bind it (an import_map edge
- * through it would be fabricated by construction). THE one rule every CALLS
- * import-map builder applies; the Python LSP binds both where they stand. */
+ * through it would be fabricated by construction). A re-export binds no local
+ * name at all. THE one rule every CALLS import-map builder applies; the
+ * Python LSP binds both where they stand. */
 static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
-    return imp && !imp->type_checking_only && !imp->function_scope;
+    return cbm_import_binds_local(imp) && !imp->type_checking_only && !imp->function_scope;
 }
 
 /* Content-only ordered Python namespace facts; no resolved target identities.

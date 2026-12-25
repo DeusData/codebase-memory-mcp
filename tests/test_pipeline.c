@@ -12409,6 +12409,109 @@ TEST(pipeline_closure_repair_body_edit_converges_with_fresh_full) {
     PASS();
 }
 
+/* A barrel's `export *` moves to another module; no definition changes. The
+ * importer's CALLS follow the barrel's re-export lines, so after the
+ * incremental run they must equal a clean rebuild: run() calls b.ts's pick,
+ * and no longer a.ts's. The barrel defines nothing, so its LSP definitions
+ * are unchanged; what keeps the closure repair from treating the edit as a
+ * body edit is the TS doc-link scope, which records every `export ... from`
+ * line and counts a changed one as a change for every file (the route is a
+ * full rebuild). The importer is no direct dependent of the barrel, so a
+ * repair that missed it would keep the stale edge to a.ts. */
+static void barrel_switch_counts(const char *db, const char *project, int *to_a, int *to_b) {
+    *to_a = -1;
+    *to_b = -1;
+    cbm_store_t *store = cbm_store_open_path(db);
+    if (!store) {
+        return;
+    }
+    *to_a = named_edge_to_file_count(store, project, "CALLS", "run", "pick", "lib/a.ts");
+    *to_b = named_edge_to_file_count(store, project, "CALLS", "run", "pick", "lib/b.ts");
+    cbm_store_close(store);
+}
+
+TEST(pipeline_incremental_barrel_reexport_switch_matches_full) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_barrel_switch_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "lib/a.ts", "export function pick(): number {\n  return 1;\n}\n");
+    write_temp_file(tmp, "lib/b.ts", "export function pick(): number {\n  return 2;\n}\n");
+    write_temp_file(tmp, "lib/index.ts", "export * from './a';\n");
+    write_temp_file(tmp, "app.ts",
+                    "import { pick } from './lib';\n"
+                    "export function run(): number {\n"
+                    "  return pick();\n"
+                    "}\n");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/barrel.db", tmp);
+
+    cbm_pipeline_t *baseline = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(baseline);
+    ASSERT_EQ(cbm_pipeline_run(baseline), 0);
+    char project[256];
+    snprintf(project, sizeof(project), "%s", cbm_pipeline_project_name(baseline));
+    cbm_pipeline_free(baseline);
+    int base_a;
+    int base_b;
+    barrel_switch_counts(db, project, &base_a, &base_b);
+
+    write_temp_file(tmp, "lib/index.ts", "export * from './b';\n");
+    cbm_pipeline_incremental_test_reset_faults();
+    cbm_pipeline_t *incr = cbm_pipeline_new(tmp, db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(incr);
+    ASSERT_EQ(cbm_pipeline_run(incr), 0);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    cbm_pipeline_free(incr);
+    int incr_a;
+    int incr_b;
+    barrel_switch_counts(db, project, &incr_a, &incr_b);
+    int incr_nodes = -1;
+    int incr_edges = -1;
+    cbm_store_t *store = cbm_store_open_path(db);
+    if (store) {
+        incr_nodes = cbm_store_count_nodes(store, project);
+        incr_edges = cbm_store_count_edges(store, project);
+        cbm_store_close(store);
+    }
+
+    char full_db[512];
+    snprintf(full_db, sizeof(full_db), "%s/reference-full.db", tmp);
+    cbm_unlink(full_db);
+    cbm_remove_db_sidecars(full_db);
+    cbm_pipeline_t *full = cbm_pipeline_new(tmp, full_db, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(full);
+    ASSERT_EQ(cbm_pipeline_run(full), 0);
+    char full_project[256];
+    snprintf(full_project, sizeof(full_project), "%s", cbm_pipeline_project_name(full));
+    cbm_pipeline_free(full);
+    int full_a;
+    int full_b;
+    barrel_switch_counts(full_db, full_project, &full_a, &full_b);
+    int full_nodes = -1;
+    int full_edges = -1;
+    store = cbm_store_open_path(full_db);
+    if (store) {
+        full_nodes = cbm_store_count_nodes(store, full_project);
+        full_edges = cbm_store_count_edges(store, full_project);
+        cbm_store_close(store);
+    }
+    th_rmtree(tmp);
+    printf("  [barrel-switch] route=%d base a=%d b=%d incr a=%d b=%d full a=%d b=%d\n", (int)route,
+           base_a, base_b, incr_a, incr_b, full_a, full_b);
+
+    ASSERT_EQ((int)route, (int)CBM_INCREMENTAL_ROUTE_FORCED_FULL);
+    /* the baseline really bound through the barrel (non-vacuous) */
+    ASSERT_EQ(base_a, 1);
+    ASSERT_EQ(base_b, 0);
+    ASSERT_EQ(full_a, 0);
+    ASSERT_EQ(full_b, 1);
+    ASSERT_EQ(incr_a, full_a);
+    ASSERT_EQ(incr_b, full_b);
+    ASSERT_EQ(incr_nodes, full_nodes);
+    ASSERT_EQ(incr_edges, full_edges);
+    PASS();
+}
+
 /* Companion to pipeline_adr_written_during_reindex_survives (the full route):
  * an ADR written from the publication hook mid-reindex must also survive the
  * closure-DELTA route (item 7a — "both the full and the delta route"). The
@@ -33166,6 +33269,9 @@ static int imports_binding_count(cbm_store_t *s, const char *project, const char
  *     `from paho.mqtt import publish as send`; `relay` rebound as a parameter
  *     shadows `... as relay` (a name no project function has, so only the
  *     parameter binding stands between the call and the import);
+ *   - a re-export (`export { noop as grab } from './noop'`) binds no name in
+ *     its file: it neither hides axios's `get` imported as `grab`, nor makes a
+ *     parameter `push` axios's `post`;
  *   - `httpx` is a PROJECT package here: its import is materialized (the
  *     precondition is asserted), so a call it cannot resolve stays unresolved
  *     instead of becoming the external httpx.post.
@@ -33184,6 +33290,21 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
         "  return lodashGet(o, '/api/lodash');\n"
         "}\n"
         "export function viaMqtt(): void { emitIt('tenant/ts', 'payload'); }\n");
+    write_temp_file(tmp, "src/noop.ts", "export function noop(): void {}\n");
+    write_temp_file(tmp, "src/ext_reexport.ts",
+                    "import { get as grab } from 'axios';\n"
+                    "export { noop as grab } from './noop';\n"
+                    "export { post as push } from 'axios';\n"
+                    "export function viaGrab(): unknown { return grab('/api/grab'); }\n"
+                    "export function viaPushParam(push: (url: string) => void): void {\n"
+                    "  push('/api/push');\n"
+                    "}\n");
+    /* `import './grab'` binds no name, so `grab` is axios's */
+    write_temp_file(tmp, "src/grab.ts", "export const loaded = 1;\n");
+    write_temp_file(tmp, "src/ext_beside.ts",
+                    "import './grab';\n"
+                    "import { get as grab } from 'axios';\n"
+                    "export function viaBeside(): unknown { return grab('/api/beside'); }\n");
     write_temp_file(tmp, "src/ext_py.py",
                     "from requests import post as http_post\n"
                     "from urllib.parse import urljoin\n"
@@ -33209,8 +33330,9 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
         snprintf(body, sizeof(body), "export function padding%d() { return %d; }\n", i, i);
         write_temp_file(tmp, name, body);
     }
-    static const char *const silent[] = {"viaLodashAlias", "join_url",     "join_abs", "to_json",
-                                         "shadowed",       "param_shadow", "proj_post"};
+    static const char *const silent[] = {"viaLodashAlias", "join_url",    "join_abs",
+                                         "to_json",        "shadowed",    "param_shadow",
+                                         "proj_post",      "viaPushParam"};
     enum { SILENT = sizeof(silent) / sizeof(silent[0]) };
     const char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
     char *saved_single = old_single ? strdup(old_single) : NULL;
@@ -33219,6 +33341,8 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
     int run_rc[2] = {-1, -1};
     bool opened[2] = {false, false};
     int typed_get[2] = {-1, -1};
+    int beside_reexport[2] = {-1, -1};
+    int beside_unbound[2] = {-1, -1};
     int typed_post[2] = {-1, -1};
     int published[2] = {-1, -1};
     int shadow_calls[2] = {-1, -1};
@@ -33243,6 +33367,8 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
         opened[mode] = s != NULL;
         if (s && project) {
             typed_get[mode] = http_calls_to_route(s, project, "viaAxiosAlias", "__route__GET__");
+            beside_reexport[mode] = http_calls_to_route(s, project, "viaGrab", "__route__GET__");
+            beside_unbound[mode] = http_calls_to_route(s, project, "viaBeside", "__route__GET__");
             typed_post[mode] = http_calls_to_route(s, project, "py_post", "__route__POST__");
             published[mode] = named_edge_count(s, project, "ASYNC_CALLS", "viaMqtt", "tenant/ts");
             shadow_calls[mode] = named_edge_count(s, project, "CALLS", "shadowed", "send");
@@ -33274,6 +33400,8 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
         ASSERT_EQ(run_rc[mode], 0);
         ASSERT_TRUE(opened[mode]);
         ASSERT_EQ(typed_get[mode], 1);
+        ASSERT_EQ(beside_reexport[mode], 1);
+        ASSERT_EQ(beside_unbound[mode], 1);
         ASSERT_EQ(typed_post[mode], 1);
         ASSERT_EQ(published[mode], 1);
         ASSERT_GTE(shadow_calls[mode], 1);
@@ -61139,6 +61267,7 @@ SUITE(pipeline_semantic_manifest_repro_b) {
     RUN_TEST(pipeline_dbt_jinja_lineage);
     RUN_TEST(pipeline_parallel_manifest_is_byte_stable_above_threshold);
     RUN_TEST(pipeline_closure_repair_body_edit_converges_with_fresh_full);
+    RUN_TEST(pipeline_incremental_barrel_reexport_switch_matches_full);
     RUN_TEST(pipeline_incremental_root_path_refreshed_across_directories);
     RUN_TEST(pipeline_closure_repair_removed_def_drops_dependent_edge);
     RUN_TEST(pipeline_closure_repair_added_name_declines_to_full);

@@ -29,6 +29,7 @@
  * looked perfect (#518/#519).
  */
 #include "foundation/constants.h"
+#include "pipeline/pass_lsp_cross.h" /* CBMTsBarrelStore */
 #include "pipeline/pipeline_internal.h"
 
 #include <stdint.h> /* intptr_t — SQLITE_TRANSIENT wrapper */
@@ -275,6 +276,156 @@ void cbm_delta_free_snapshot(cbm_delta_saved_edge_t *items, int count) {
         free(items[i].props);
     }
     free(items);
+}
+
+/* -- The JS/TS barrel walk's stored edges (closure repair) -----------------
+ *
+ * The repair resolves against proxies of the unchanged files' nodes, which
+ * carry their database ids but no edges, so the barrel walk (pass_lsp_cross.c)
+ * asks here for the edges of one node as it reaches it: the stored ones of
+ * the asked type through the (source, type) index, and for IMPORTS also the
+ * inbound snapshot's rows out of that node. Those lost their target
+ * in the purge (a node of a re-parsed file), and the re-parse made it again
+ * in the graph under the same QN. The work follows the barrels the re-parsed
+ * importers reach, not the project. */
+
+typedef struct {
+    CBMTsBarrelStore iface;
+    sqlite3_stmt *stmt; /* the stored edges of one type out of one node; NULL: snapshot only */
+    const char *project;
+    const cbm_gbuf_t *gbuf;
+    const cbm_delta_saved_edge_t *snapshot;
+    CBMHashTable *snap_first; /* source QN -> its first IMPORTS row + 1 */
+    int *snap_next;           /* row -> the next row of the same source + 1, 0: none */
+} delta_barrel_store_t;
+
+typedef struct {
+    CBMStoredEdge *items;
+    int count;
+    int cap;
+} delta_barrel_edges_t;
+
+/* Append one edge, its properties copied, all in `arena`; false on failure. */
+static bool delta_barrel_push(delta_barrel_edges_t *v, CBMArena *arena, int64_t target_id,
+                              const char *props) {
+    if (v->count >= v->cap) {
+        int ncap = v->cap ? v->cap * 2 : CBM_SZ_16;
+        CBMStoredEdge *grown =
+            (CBMStoredEdge *)cbm_arena_alloc(arena, (size_t)ncap * sizeof(CBMStoredEdge));
+        if (!grown) {
+            return false;
+        }
+        if (v->count > 0) {
+            memcpy(grown, v->items, (size_t)v->count * sizeof(CBMStoredEdge));
+        }
+        v->items = grown;
+        v->cap = ncap;
+    }
+    const char *copy = props ? cbm_arena_strdup(arena, props) : NULL;
+    if (props && !copy) {
+        return false;
+    }
+    v->items[v->count++] = (CBMStoredEdge){.target_id = target_id, .properties_json = copy};
+    return true;
+}
+
+/* The stored `type` edges out of source_id; false on a failure. */
+static bool delta_barrel_stored(delta_barrel_store_t *bs, int64_t source_id, const char *type,
+                                CBMArena *arena, delta_barrel_edges_t *v) {
+    sqlite3_reset(bs->stmt);
+    sqlite3_bind_text(bs->stmt, DELTA_BIND_1, bs->project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_int64(bs->stmt, DELTA_BIND_2, source_id);
+    sqlite3_bind_text(bs->stmt, DELTA_BIND_3, type, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    int rc;
+    while ((rc = sqlite3_step(bs->stmt)) == SQLITE_ROW) {
+        if (!delta_barrel_push(v, arena, sqlite3_column_int64(bs->stmt, 0),
+                               (const char *)sqlite3_column_text(bs->stmt, 1))) {
+            sqlite3_reset(bs->stmt);
+            return false;
+        }
+    }
+    sqlite3_reset(bs->stmt);
+    return rc == SQLITE_DONE;
+}
+
+static int delta_barrel_edges(void *ud, int64_t source_id, const char *type, CBMArena *arena,
+                              const CBMStoredEdge **out) {
+    delta_barrel_store_t *bs = (delta_barrel_store_t *)ud;
+    *out = NULL;
+    delta_barrel_edges_t v = {0};
+    if (bs->stmt && !delta_barrel_stored(bs, source_id, type, arena, &v)) {
+        return CBM_NOT_FOUND;
+    }
+    const cbm_gbuf_node_t *source = bs->snap_first && strcmp(type, "IMPORTS") == 0
+                                        ? cbm_gbuf_find_by_id(bs->gbuf, source_id)
+                                        : NULL;
+    int row = source && source->qualified_name
+                  ? (int)(intptr_t)cbm_ht_get(bs->snap_first, source->qualified_name)
+                  : 0;
+    for (; row > 0; row = bs->snap_next[row - SKIP_ONE]) {
+        const cbm_delta_saved_edge_t *e = &bs->snapshot[row - SKIP_ONE];
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_qn(bs->gbuf, e->target_qn);
+        if (target && !delta_barrel_push(&v, arena, target->id, e->props)) {
+            return CBM_NOT_FOUND;
+        }
+    }
+    *out = v.items;
+    return v.count;
+}
+
+void cbm_delta_barrel_store_free(struct CBMTsBarrelStore *stored) {
+    if (!stored) {
+        return;
+    }
+    delta_barrel_store_t *bs = (delta_barrel_store_t *)stored->ud;
+    sqlite3_finalize(bs->stmt);
+    cbm_ht_free(bs->snap_first);
+    cbm_free(CBM_MEM_CLASS_OTHER, bs->snap_next);
+    cbm_free(CBM_MEM_CLASS_OTHER, bs);
+}
+
+struct CBMTsBarrelStore *cbm_delta_barrel_store_new(cbm_store_t *store, const char *project,
+                                                    const cbm_gbuf_t *gbuf,
+                                                    const cbm_delta_saved_edge_t *snapshot,
+                                                    int snapshot_count) {
+    sqlite3 *db = store ? cbm_store_get_db(store) : NULL;
+    if ((store && !db) || !project || !gbuf) {
+        return NULL;
+    }
+    delta_barrel_store_t *bs =
+        (delta_barrel_store_t *)cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(delta_barrel_store_t));
+    if (!bs) {
+        return NULL;
+    }
+    bs->iface = (CBMTsBarrelStore){.edges = delta_barrel_edges, .ud = bs};
+    bs->project = project;
+    bs->gbuf = gbuf;
+    bs->snapshot = snapshot;
+    if (db && sqlite3_prepare_v2(db,
+                                 "SELECT target_id, properties FROM edges WHERE project = ?1"
+                                 " AND source_id = ?2 AND type = ?3",
+                                 CBM_NOT_FOUND, &bs->stmt, NULL) != SQLITE_OK) {
+        cbm_delta_barrel_store_free(&bs->iface);
+        return NULL;
+    }
+    for (int i = 0; i < snapshot_count; i++) {
+        const cbm_delta_saved_edge_t *e = &snapshot[i];
+        if (!e->type || strcmp(e->type, "IMPORTS") != 0 || !e->source_qn || !e->target_qn) {
+            continue;
+        }
+        if (!bs->snap_first) {
+            bs->snap_first = cbm_ht_create(CBM_SZ_64);
+            bs->snap_next =
+                (int *)cbm_calloc(CBM_MEM_CLASS_OTHER, (size_t)snapshot_count * sizeof(int));
+            if (!bs->snap_first || !bs->snap_next) {
+                cbm_delta_barrel_store_free(&bs->iface);
+                return NULL;
+            }
+        }
+        bs->snap_next[i] =
+            (int)(intptr_t)cbm_ht_set(bs->snap_first, e->source_qn, (void *)(intptr_t)(i + 1));
+    }
+    return &bs->iface;
 }
 
 int cbm_delta_purge(cbm_store_t *store, const char *project, const char *const *paths,
@@ -986,6 +1137,38 @@ static int delta_each_row(cbm_store_t *store, const char *project, const char *s
     }
     sqlite3_finalize(stmt);
     return rc == SQLITE_DONE ? n : CBM_NOT_FOUND;
+}
+
+int cbm_delta_importers(cbm_store_t *store, const char *project, const char *rel,
+                        void (*fn)(void *ud, const char *path, const char *props), void *ud) {
+    /* CROSS JOIN: from the target's few nodes (see cbm_store_get_dependent_files) */
+    static const char sql[] =
+        "SELECT s.file_path, e.properties FROM nodes t CROSS JOIN edges e ON e.target_id = t.id"
+        " CROSS JOIN nodes s ON s.id = e.source_id WHERE t.project = ?1 AND e.type = 'IMPORTS'"
+        " AND t.file_path IN (?2, ?3) AND (t.label = 'Folder') = (t.file_path = ?3)"
+        " AND t.label IN ('File', 'Module', 'Folder') ORDER BY s.file_path";
+    const char *slash = strrchr(rel, '/');
+    bool index = slash && strncmp(slash + SKIP_ONE, "index.", strlen("index.")) == 0;
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *stmt = NULL;
+    if (!db || sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, rel, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    /* no node has a path that ends in a slash: a file that is no index */
+    sqlite3_bind_text(stmt, CBM_SZ_3, index ? rel : "/", index ? (int)(slash - rel) : 1,
+                      SQLITE_TRANSIENT);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *path = (const char *)sqlite3_column_text(stmt, 0);
+        const char *props = (const char *)sqlite3_column_text(stmt, 1);
+        if (path && props) {
+            fn(ud, path, props);
+        }
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? 0 : CBM_NOT_FOUND;
 }
 
 /* Room for one more of `size` bytes in arena array *items (count n). */

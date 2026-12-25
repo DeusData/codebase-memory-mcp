@@ -332,6 +332,23 @@ int cbm_doclinks_scope_delta_lines(const char *stored, const char *fresh,
 bool cbm_doclinks_scope_field(const char *line, size_t len, int k, const char **field,
                               size_t *field_len);
 
+/* Give `name` every name under which a JS/TS scope (doclink_ts.c) exports a
+ * definition of its own file: not the default export, which no `export *` passes
+ * on. A file without module syntax counts as exporting all its declarations.
+ * False when `name` returned false; a scope of another language, or none, has
+ * no names. */
+bool cbm_doclink_ts_exported_names(const char *scope, cbm_doclink_name_fn name, void *ud);
+
+/* `local` (n bytes) in a JS/TS scope: *imported is what it is called where it is
+ * imported from. False when the file does not import it by name. */
+bool cbm_doclink_ts_imported_name(const char *scope, const char *local, size_t n,
+                                  const char **imported, size_t *imported_len);
+
+/* Give `name` every name under which a JS/TS scope exports its own `local` (n
+ * bytes), which may be an import. False when `name` returned false. */
+bool cbm_doclink_ts_public_names(const char *scope, const char *local, size_t n,
+                                 cbm_doclink_name_fn name, void *ud);
+
 /* What is stored for a scope blob written in this run (the surface row's
  * `dl`, lsp_surface.c): the blob itself, or its language's rejected-scope
  * marker when that language's reader refuses it (scope_accepted), made into

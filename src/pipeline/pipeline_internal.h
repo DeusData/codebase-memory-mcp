@@ -617,6 +617,8 @@ typedef struct cbm_tf_release {
     char *values;  /* owned (cbm_free); NULL: unknown */
 } cbm_tf_release_t;
 
+struct CBMTsBarrelStore; /* pass_lsp_cross.h */
+
 /* Shared context passed to each pass function.
  * Derived from cbm_pipeline_t fields during run. */
 typedef struct {
@@ -692,6 +694,12 @@ typedef struct {
     /* An incremental repair: the env join's inputs held by the unchanged
      * files (pass_envjoin.c). Borrowed; NULL in a full run. */
     const cbm_envjoin_base_t *envjoin_base;
+
+    /* An incremental update: the stored edges its graph lacks while it
+     * resolves, for the JS/TS barrel walk (pass_lsp_cross.h
+     * CBMTsBarrelStore). Borrowed; NULL in a full build, whose graph holds
+     * every edge. */
+    const struct CBMTsBarrelStore *ts_barrel_store;
 
     /* An incremental repair: the buffer holds the unchanged files' nodes as
      * stand-ins (ids at or below standin_max_id) without their edges. A pass
@@ -1217,6 +1225,21 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
                                                         CBMLanguage language, const CBMImport *imp,
                                                         CBMHashTable *namespace_map,
                                                         const cbm_scala_index_t *scala_index);
+/* Create the IMPORTS edge source -> target of one import row, for both routes:
+ * its local name, and for `export ... from` how it re-exports and the name it
+ * takes from the module. A name is written whole, whatever its length. A JS/TS
+ * named import also records its request in `barrels` (pass_lsp_cross.h;
+ * nullable). */
+struct CBMTsBarrels;
+/* In the properties of an IMPORTS edge: the import binds no name
+ * (`import './x'`), its local_name is the path's last segment
+ * (CBMImport.local_name_synthesized). When a re-export or an import of that
+ * very name has the same target, the two share one edge, and this one gives way:
+ * the graph buffer keeps the greater text (edge_props_should_replace). */
+#define CBM_IMPORT_PROP_STAND_IN "\"binds\":false"
+void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
+                                     const CBMImport *imp, const cbm_gbuf_node_t *source,
+                                     const cbm_gbuf_node_t *target, struct CBMTsBarrels *barrels);
 const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_ctx_t *ctx,
                                                              const char *source_rel,
                                                              const char *path);
@@ -2781,8 +2804,22 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      `httpx.Client()` and `models.CharField()` reach their definitions, and
  *      an object made that way has its type. An index built before holds the
  *      old targets for its unchanged files, so it rebuilds once on upgrade.
+ *  85: JavaScript and TypeScript: a named import through a file that only
+ *      re-exports the name (`export * from './button'`,
+ *      `export { X as Y } from './x'`, `import { X } from './x'; export { X }`)
+ *      reaches the definition behind it, over any number of files, and a
+ *      re-export statement has one IMPORTS edge per exported name instead of one
+ *      for the statement. The edge of an import that binds no name says so
+ *      (`binds`), and the stored scope of a file also lists the names an
+ *      exported pattern binds, which exports are types only and whether there
+ *      is an export line that could not be read
+ *      (extract_imports.c, doclink_ts.c, pass_pkgmap.c, pass_lsp_cross.c,
+ *      pass_calls.c); its surface row has a fingerprint of what it declares
+ *      (lsp_surface.c). An index built before holds the old
+ *      targets and edges for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 84 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 85 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2945,10 +2982,28 @@ int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *re
  * on failure. cbm_envjoin_base_free releases it. */
 int cbm_delta_envjoin_base(cbm_store_t *store, const char *project, cbm_envjoin_base_t *out);
 void cbm_envjoin_base_free(cbm_envjoin_base_t *b);
+/* The JS/TS barrel walk's stored edges for a closure repair
+ * (ctx->ts_barrel_store): the edges of the unchanged files, read from
+ * `store` as the walk reaches each node, and the inbound snapshot's
+ * IMPORTS rows, whose targets the purge removed and the re-parse
+ * made again in `gbuf` under the same QN. NULL `store`: `gbuf` holds the
+ * unchanged files' edges itself (the whole-graph partial update), and only the
+ * snapshot's rows are missing there. `store`, `gbuf` and `snapshot` must
+ * outlive it. NULL on an allocation or SQL failure. */
+struct CBMTsBarrelStore *cbm_delta_barrel_store_new(cbm_store_t *store, const char *project,
+                                                    const cbm_gbuf_t *gbuf,
+                                                    const cbm_delta_saved_edge_t *snapshot,
+                                                    int snapshot_count);
+void cbm_delta_barrel_store_free(struct CBMTsBarrelStore *stored);
 /* The store's IMPORTS edges between files that leave a C, C++ or CUDA file,
  * into arena `a`; 0, or -1 on failure. */
 int cbm_delta_cpp_includes(cbm_store_t *store, const char *project, CBMArena *a,
                            const cbm_cpp_include_t **out, int *out_count);
+/* The stored IMPORTS edges that end in the file `rel`, or, when it is the index
+ * file of its folder, in the folder: `fn` gets the importing file and the
+ * properties, the edges of one file in a row. 0, or -1 on failure. */
+int cbm_delta_importers(cbm_store_t *store, const char *project, const char *rel,
+                        void (*fn)(void *ud, const char *path, const char *props), void *ud);
 /* 1 when a stored image copies one of `paths` (a deletion then changes
  * which context the Dockerfile's sources resolve in), 0 when none, -1 on
  * failure. */

@@ -1272,6 +1272,984 @@ TEST(lrp_ts_s8_field_type_hint) {
     PASS();
 }
 
+/* Barrels: a type imported through an index.ts that re-exports it must resolve
+ * to the defining module. Covers a dotted folder imported by alias (B1), a lib
+ * barrel with a named re-export (B2), a relative import of a barrel folder
+ * (B3) and a nested `export *` barrel (B4). The import used to stop at the
+ * Folder/barrel module, so every DI call below had no CALLS edge. */
+TEST(lrp_ts_barrel_reexport_member_calls) {
+    static const LRP_File f[] = {
+        {"apps/api/tsconfig.json", "{\"compilerOptions\":{\"baseUrl\":\"./\",\"paths\":{"
+                                   "\"@acme/shipping\":[\"libs/shipping/src\"],"
+                                   "\"@acme/shipping/*\":[\"libs/shipping/src/*\"]}}}\n"},
+        {"apps/api/libs/shipping/src/application/service/label-print.service/"
+         "label-print.service.ts",
+         "import { LabelPrintParams } from \"./label-print.interface\";\n"
+         "export class LabelPrintService {\n"
+         "  printStream(params: LabelPrintParams): string {\n"
+         "    return this.printWithStats(params).body;\n"
+         "  }\n"
+         "  printWithStats(params: LabelPrintParams): { body: string; pages: number } {\n"
+         "    return { body: params.shipmentId, pages: 1 };\n"
+         "  }\n"
+         "}\n"},
+        {"apps/api/libs/shipping/src/application/service/label-print.service/"
+         "label-print.interface.ts",
+         "export interface LabelPrintParams {\n"
+         "  shipmentId: string;\n"
+         "}\n"},
+        {"apps/api/libs/shipping/src/application/service/label-print.service/index.ts",
+         "export * from \"./label-print.service\";\n"
+         "export * from \"./label-print.interface\";\n"},
+        {"apps/api/libs/shipping/src/domain/tracking/tracking-code.service.ts",
+         "export class TrackingCodeService {\n"
+         "  generate(shipmentId: string): string {\n"
+         "    return shipmentId;\n"
+         "  }\n"
+         "}\n"},
+        {"apps/api/libs/shipping/src/domain/tracking/index.ts",
+         "export * from \"./tracking-code.service\";\n"},
+        {"apps/api/libs/shipping/src/domain/carrier.service.ts",
+         "export class CarrierService {\n"
+         "  quote(weightKg: number): number {\n"
+         "    return weightKg * 2;\n"
+         "  }\n"
+         "}\n"},
+        {"apps/api/libs/shipping/src/domain/internal.service.ts",
+         "export function internalCall(): number { return 7; }\n"},
+        {"apps/api/libs/shipping/src/domain/public.ts",
+         "export { internalCall as publicCall } from './internal.service.js';\n"},
+        {"apps/api/libs/shipping/src/index.ts",
+         "export * from \"./domain/tracking\";\n"
+         "export {\n"
+         "  CarrierService,\n"
+         "} from \"./domain/carrier.service\";\n"
+         "export { publicCall as apiCall } from './domain/public.js';\n"
+         "export type { LabelPrintParams } from \"./application/service/label-print.service\";\n"},
+        {"apps/api/libs/invoice/src/application/command/handler/ship-invoice.handler.ts",
+         "import { LabelPrintService } from "
+         "\"@acme/shipping/application/service/label-print.service\";\n"
+         "import { apiCall, CarrierService, TrackingCodeService } from \"@acme/shipping\";\n"
+         "export class ShipInvoiceHandler {\n"
+         "  constructor(\n"
+         "    private readonly labelPrintService: LabelPrintService,\n"
+         "    private readonly carrierService: CarrierService,\n"
+         "    private readonly trackingCodeService: TrackingCodeService,\n"
+         "  ) {}\n"
+         "  execute(shipmentId: string): string {\n"
+         "    const cost = this.carrierService.quote(3);\n"
+         "    const code = this.trackingCodeService.generate(shipmentId);\n"
+         "    const renamed = apiCall();\n"
+         "    const label = this.labelPrintService.printStream({ shipmentId });\n"
+         "    return `${label}:${code}:${cost}:${renamed}`;\n"
+         "  }\n"
+         "}\n"},
+        {"apps/api/libs/invoice/src/application/service/label-preview.service.ts",
+         "import { LabelPrintService } from "
+         "\"../../../../shipping/src/application/service/label-print.service\";\n"
+         "export class LabelPreviewService {\n"
+         "  constructor(private readonly labelPrintService: LabelPrintService) {}\n"
+         "  preview(shipmentId: string): number {\n"
+         "    return this.labelPrintService.printWithStats({ shipmentId }).pages;\n"
+         "  }\n"
+         "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+
+    int b1 = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "ShipInvoiceHandler.execute",
+                                         "LabelPrintService.printStream");
+    int b2 = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "ShipInvoiceHandler.execute",
+                                         "CarrierService.quote");
+    int b3 = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "LabelPreviewService.preview",
+                                         "LabelPrintService.printWithStats");
+    int b4 = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "ShipInvoiceHandler.execute",
+                                         "TrackingCodeService.generate");
+    int renamed = lrp_exact_edge_by_qn_suffix(
+        store, lp.project, "CALLS", "ShipInvoiceHandler.execute", "internal.service.internalCall");
+    int self =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "LabelPrintService.printStream",
+                                    "LabelPrintService.printWithStats");
+    printf("  [ts/barrel] B1=%d B2=%d B3=%d B4=%d renamed=%d self=%d\n", b1, b2, b3, b4, renamed,
+           self);
+    lrp_cleanup(&lp, store);
+
+    ASSERT_EQ(b1, 1);
+    ASSERT_EQ(b2, 1);
+    ASSERT_EQ(b3, 1);
+    ASSERT_EQ(b4, 1);
+    ASSERT_EQ(renamed, 1);
+    ASSERT_EQ(self, 1);
+    PASS();
+}
+
+/* One barrel re-exports the same module twice: `export *` and a renamed
+ * `export { innerFn as renamedFn }`. The walk searches impl for renamedFn
+ * through the star edge first; it must still search impl for innerFn
+ * through the renamed edge, so the call binds to impl's innerFn. */
+TEST(lrp_ts_barrel_star_and_renamed_same_module) {
+    static const LRP_File f[] = {
+        {"src/lib/impl.ts", "export function innerFn(x: number): number { return x - 1; }\n"
+                            "export function starFn(x: number): number { return x * 2; }\n"},
+        {"src/lib/barrel.ts", "export * from './impl';\n"
+                              "export { innerFn as renamedFn } from './impl';\n"},
+        {"src/app.ts", "import { renamedFn, starFn } from './lib/barrel';\n"
+                       "export function run(x: number): number {\n"
+                       "  return renamedFn(x) + starFn(x);\n"
+                       "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+
+    int renamed =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "impl.innerFn");
+    int star = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "impl.starFn");
+    printf("  [ts/barrel-same-module] renamed=%d star=%d\n", renamed, star);
+    lrp_cleanup(&lp, store);
+
+    ASSERT_EQ(renamed, 1);
+    ASSERT_EQ(star, 1);
+    PASS();
+}
+
+/* An aliased named import binds the member, never its local alias. The barrel
+ * star-exports two modules: `helpers` defines helper, `format` defines a
+ * function named like the alias. `import { helper as format }` must bind the
+ * call to helpers.helper; searching the barrel for the alias would reach
+ * format.format instead. */
+TEST(lrp_ts_barrel_alias_binds_member_not_alias) {
+    static const LRP_File f[] = {
+        {"src/lib/helpers.ts", "export function helper(): number { return 1; }\n"},
+        {"src/lib/format.ts", "export function format(): number { return 2; }\n"},
+        {"src/lib/index.ts", "export * from './helpers';\n"
+                             "export * from './format';\n"},
+        {"src/app.ts", "import { helper as format } from './lib';\n"
+                       "export function run(): number {\n"
+                       "  return format();\n"
+                       "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int member =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "helpers.helper");
+    int alias = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "format.format");
+    printf("  [ts/barrel-alias] member=%d alias=%d\n", member, alias);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(member, 1);
+    ASSERT_EQ(alias, 0);
+    PASS();
+}
+
+/* A value exported through a barrel binds its defining module, as an import
+ * from that module would: `svc.run()` then reaches Service.run among that
+ * module's members. Standing for the value itself, the import named no
+ * member of any module, and the call fell to the weak name fallback, where
+ * the decoy beside the caller wins or nothing binds. The barrel sits outside
+ * the defining module's folder, so its own folder cannot reach Service. */
+TEST(lrp_ts_barrel_value_binds_defining_module) {
+    static const LRP_File f[] = {
+        {"src/lib/impl.ts", "export class Service {\n"
+                            "  run(): number { return 1; }\n"
+                            "}\n"
+                            "export const svc = new Service();\n"},
+        {"src/api/index.ts", "export * from '../lib/impl';\n"},
+        {"src/app/other.ts", "export class Other {\n"
+                             "  run(): number { return 2; }\n"
+                             "}\n"},
+        {"src/app/main.ts", "import { svc } from '../api';\n"
+                            "export function go(): number {\n"
+                            "  return svc.run();\n"
+                            "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int def =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.go", "impl.Service.run");
+    int decoy =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.go", "other.Other.run");
+    printf("  [ts/barrel-value] def=%d decoy=%d\n", def, decoy);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(def, 1);
+    ASSERT_EQ(decoy, 0);
+    PASS();
+}
+
+/* `export { svc as tool } from '../lib/impl'` gives svc, a value. It stands for
+ * the module that defines it, but that module's own `tool` is another function:
+ * a call of the imported name must not take it. */
+TEST(lrp_ts_barrel_renamed_value_is_not_the_modules_member) {
+    static const LRP_File f[] = {
+        {"src/lib/impl.ts", "export function tool(): number { return 1; }\n"
+                            "export const svc = [tool][0];\n"},
+        {"src/api/index.ts", "export { svc as tool } from '../lib/impl';\n"},
+        {"src/app/decoy.ts", "export function tool(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { tool } from '../api';\n"
+                            "export function useTool(): number { return tool(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int wrong =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useTool", "impl.tool");
+    printf("  [ts/barrel-renamed-value] wrong=%d\n", wrong);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* What a barrel gives for one name when more than one line could: its own
+ * definition wins over `export *`, and a name two `export *` lines both bring,
+ * from two definitions, is exported by neither (an error in TypeScript): the
+ * import binds none of them. A decoy beside the importers takes the name guess
+ * that is left, so a guess cannot pass for an answer; `twice` gets that guess
+ * today, and the count shows when it no longer does. `own` is asked through a
+ * second barrel, where only the search can tell the two apart. The barrels are
+ * index.js files, a folder's index as index.ts is. */
+TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing) {
+    static const LRP_File f[] = {
+        {"src/one.js", "export function own() { return 1; }\n"
+                       "export function twice() { return 1; }\n"
+                       "export function once() { return 1; }\n"},
+        {"src/two.js", "export function twice() { return 2; }\n"},
+        {"src/api/index.js", "export * from '../one.js';\n"
+                             "export * from '../two.js';\n"
+                             "export function own() { return 3; }\n"},
+        {"src/top/index.js", "export * from '../api';\n"},
+        {"src/app/decoy.js", "export function own() { return 9; }\n"
+                             "export function twice() { return 9; }\n"
+                             "export function once() { return 9; }\n"},
+        {"src/app/main.js", "import { own } from '../top';\n"
+                            "import { once } from '../api';\n"
+                            "export function useOwn() { return own(); }\n"
+                            "export function useOnce() { return once(); }\n"},
+        {"src/app/second.js", "import { twice } from '../api';\n"
+                              "export function useTwice() { return twice(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int own = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useOwn", "api.own");
+    int own_star =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useOwn", "one.own");
+    int twice_one =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "second.useTwice", "one.twice");
+    int twice_two =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "second.useTwice", "two.twice");
+    int twice_guess =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "second.useTwice", "decoy.twice");
+    int once = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useOnce", "one.once");
+    printf("  [ts/barrel-rules] own=%d/%d twice=%d/%d guess=%d once=%d\n", own, own_star, twice_one,
+           twice_two, twice_guess, once);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(own, 1);
+    ASSERT_EQ(own_star, 0);
+    ASSERT_EQ(twice_one, 0);
+    ASSERT_EQ(twice_two, 0);
+    ASSERT_EQ(twice_guess, 1);
+    ASSERT_EQ(once, 1);
+    PASS();
+}
+
+/* A name the barrel re-exports by name comes from that line alone, though an
+ * `export *` beside it brings another definition of the same name: that is the
+ * ES rule, and how a barrel replaces one function of a module. */
+TEST(lrp_ts_barrel_named_reexport_wins_over_star) {
+    static const LRP_File f[] = {
+        {"src/base.ts", "export function load(): number { return 1; }\n"
+                        "export function save(): number { return 1; }\n"},
+        {"src/patched.ts", "export function load(): number { return 2; }\n"},
+        {"src/api/index.ts", "export * from '../base';\n"
+                             "export { load } from '../patched';\n"},
+        {"src/app/decoy.ts", "export function load(): number { return 9; }\n"
+                             "export function save(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { load, save } from '../api';\n"
+                            "export function useLoad(): number { return load(); }\n"
+                            "export function useSave(): number { return save(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int named =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useLoad", "patched.load");
+    int star = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useLoad", "base.load");
+    int save = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useSave", "base.save");
+    printf("  [ts/barrel-named-over-star] named=%d star=%d save=%d\n", named, star, save);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(named, 1);
+    ASSERT_EQ(star, 0);
+    ASSERT_EQ(save, 1);
+    PASS();
+}
+
+/* The CALLS edges of the one function that `run` names: *right counts those to
+ * the definition `right` (NULL: there is none), and the result is the number of
+ * wrong ones, those to anything else. The guess by name alone (suffix_match),
+ * which every call without an answer is left with, is no answer of an import and
+ * counts as neither. -1 when the store cannot be read. */
+static int lrp_wrong_calls(cbm_store_t *store, const char *project, const char *run,
+                           const char *right, int *right_count) {
+    cbm_node_t *callers = NULL;
+    int caller_count = 0;
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    int wrong = -1;
+    *right_count = 0;
+    if (store &&
+        cbm_store_find_nodes_by_qn_suffix(store, project, run, &callers, &caller_count) ==
+            CBM_STORE_OK &&
+        caller_count == 1 &&
+        cbm_store_find_edges_by_source_type(store, callers[0].id, "CALLS", &edges, &edge_count) ==
+            CBM_STORE_OK) {
+        wrong = 0;
+        for (int i = 0; i < edge_count; i++) {
+            cbm_node_t target = {0};
+            const char *props = edges[i].properties_json ? edges[i].properties_json : "";
+            (void)cbm_store_find_node_by_id(store, edges[i].target_id, &target);
+            size_t n = target.qualified_name ? strlen(target.qualified_name) : 0;
+            size_t m = right ? strlen(right) : 0;
+            if (strstr(props, "\"strategy\":\"suffix_match\"")) {
+                /* a guess */
+            } else if (right && n > m && strcmp(target.qualified_name + n - m, right) == 0) {
+                (*right_count)++;
+            } else {
+                wrong++;
+            }
+            cbm_node_free_fields(&target);
+        }
+    }
+    cbm_store_free_edges(edges, edge_count);
+    cbm_store_free_nodes(callers, caller_count);
+    return wrong;
+}
+
+/* A name a file exports explicitly never comes from its `export *` (the ES rule),
+ * in whatever way the export is written. Every barrel here also has
+ * `export * from './good'`, and good.ts defines the name. The call must reach
+ * what the export means, and nothing else; where that is no definition of the
+ * graph (`right` NULL) the import has no answer. One project holds all shapes, a
+ * folder each. */
+TEST(lrp_ts_barrel_explicit_export_wins_over_star) {
+    static const struct {
+        const char *lines;
+        const char *right;
+    } shapes[] = {
+        /* imported, then exported */
+        {"import { evil as safe } from './evil';\nexport { safe };\n", "evil.evil"},
+        {"import { safe } from './evil';\nexport { safe };\n", "evil.safe"},
+        {"import { evil } from './evil';\nexport { evil as safe };\n", "evil.evil"},
+        {"import dflt from './evil';\nexport { dflt as safe };\n", NULL},
+        /* both statements share one IMPORTS edge */
+        {"import { safe } from './evil';\nexport { safe } from './evil';\n", "evil.safe"},
+        {"import { evil as safe } from './evil';\nexport { evil as safe } from './evil';\n",
+         "evil.evil"},
+        /* a string name and an escaped one */
+        {"export { \"evil\" as safe } from './evil';\n", "evil.evil"},
+        {"export { evil as \"safe\" } from './evil';\n", "evil.evil"},
+        {"export { \\u0065vil as safe } from './evil';\n", NULL},
+        {"export { evil as s\\u0061fe } from './evil';\n", NULL},
+        /* a module object */
+        {"export * as safe from './evil';\n", NULL},
+        {"import * as safe from './evil';\nexport { safe };\n", NULL},
+        /* a package that is not indexed: no IMPORTS edge at all */
+        {"export { safe } from 'lodash';\n", NULL},
+        {"import { safe } from 'lodash';\nexport { safe };\n", NULL},
+        /* the import of that name is another module's */
+        {"import { safe } from './good';\nexport { safe } from 'lodash';\n", NULL},
+        /* the barrel's own */
+        {"export function safe(): number { return 5; }\n", "lib.safe"},
+        {"export const safe = (): number => 5;\n", "lib.safe"},
+        {"function safe(): number { return 5; }\nexport { safe };\n", "lib.safe"},
+        {"function mine(): number { return 5; }\nexport { mine as safe };\n", "lib.mine"},
+        {"declare const o: any;\nexport const { safe } = o;\n", "lib.safe"},
+        {"declare const o: any;\nexport const { x: { safe } } = o;\n", NULL},
+        {"declare const o: any;\nexport const { x: [, safe = 1] } = o;\n", NULL},
+        {"export declare const safe: any;\n", NULL},
+        {"export namespace safe { export const x = 1; }\n", NULL},
+        {"import * as ns from './evil';\nexport import safe = ns.evil;\n", NULL},
+        /* a comment between the words */
+        {"export * as /* c */ safe from './evil';\n", NULL},
+        {"import * as ns from './evil';\nexport import /* c */ safe = ns.evil;\n", NULL},
+        /* a type is no value, and hides the star's */
+        {"export type { safe } from './evil';\n", NULL},
+        {"export { type safe } from './evil';\n", NULL},
+        /* nothing explicit: the star answers */
+        {"export { evil as other } from './evil';\n", "good.safe"},
+    };
+    enum { SHAPES = sizeof(shapes) / sizeof(shapes[0]), PER_SHAPE = 4 };
+    static LRP_File files[SHAPES * PER_SHAPE];
+    static char names[SHAPES * PER_SHAPE][32];
+    static char barrels[SHAPES][256];
+    for (int i = 0; i < SHAPES; i++) {
+        static const char *const parts[PER_SHAPE] = {"good", "evil", "lib", "app"};
+        snprintf(barrels[i], sizeof(barrels[i]), "%sexport * from './good';\n", shapes[i].lines);
+        const char *text[PER_SHAPE] = {
+            "export function safe(): number { return 1; }\n",
+            "export function evil(): number { return 3; }\n"
+            "export function safe(): number { return 4; }\n"
+            "export default function dflt(): number { return 5; }\n",
+            barrels[i],
+            "import { safe } from './lib';\nexport function run(): number { return safe(); }\n"};
+        for (int j = 0; j < PER_SHAPE; j++) {
+            int at = (i * PER_SHAPE) + j;
+            snprintf(names[at], sizeof(names[at]), "s%02d/%s.ts", i, parts[j]);
+            files[at] = (LRP_File){names[at], text[j]};
+        }
+    }
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    int wrong = 0;
+    for (int w = 0; w < 2; w++) {
+        cbm_setenv("CBM_WORKERS", w ? "4" : "1", 1);
+        LRP_Proj lp;
+        cbm_store_t *store = lrp_index(&lp, files, SHAPES * PER_SHAPE);
+        for (int i = 0; i < SHAPES; i++) {
+            char run[64];
+            char right[64];
+            snprintf(run, sizeof(run), "s%02d.app.run", i);
+            snprintf(right, sizeof(right), "s%02d.%s", i, shapes[i].right ? shapes[i].right : "");
+            int to_right = 0;
+            int others =
+                lrp_wrong_calls(store, lp.project, run, shapes[i].right ? right : NULL, &to_right);
+            if (others != 0 || to_right != (shapes[i].right ? 1 : 0)) {
+                printf("  %s workers, shape %d: right %d, wrong %d: %s", w ? "4" : "1", i, to_right,
+                       others, shapes[i].lines);
+                wrong++;
+            }
+        }
+        lrp_cleanup(&lp, store);
+    }
+    saved ? cbm_setenv("CBM_WORKERS", saved, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* What a file gives to an import is what it exports. A definition that a file
+ * keeps to itself is no export, neither its own nor a star target's; an import
+ * that binds no name (`import './a/safe'`) says nothing about one; and a star
+ * target that exports the name from a place nobody can follow still exports it,
+ * so the other star target is not the answer. app.ts imports `safe` from
+ * `./lib` in every shape. */
+TEST(lrp_ts_barrel_gives_only_what_files_export) {
+    enum { OTHERS = 3 };
+    static const char star_ab[] = "export * from './a';\nexport * from './b';\n";
+    static const char private_safe[] = "function safe(): number { return 2; }\n"
+                                       "export const used = safe();\n";
+    static const char exported_safe[] = "export function safe(): number { return 1; }\n";
+    static const struct {
+        const char *lib;
+        const char *right;
+        const char *other[OTHERS][2];
+    } shapes[] = {
+        /* an import that binds no name */
+        {"import './x/safe';\nimport { safe } from './b';\nexport { safe };\n",
+         "b.safe",
+         {{"x/safe.ts", exported_safe}, {"b.ts", exported_safe}}},
+        {"import './x/safe';\nimport { safe } from 'lodash';\nexport { safe };\n",
+         NULL,
+         {{"x/safe.ts", exported_safe}}},
+        {"import './x/safe';\nexport { safe } from './x/safe';\n",
+         "x.safe.safe",
+         {{"x/safe.ts", exported_safe}}},
+        /* one name, two targets: the graph does not tell which */
+        {"import { safe } from './b';\n"
+         "function f() { const safe = require('./x/safe'); return safe; }\nexport { safe };\n",
+         NULL,
+         {{"x/safe.ts", exported_safe}, {"b.ts", exported_safe}}},
+        /* a star target's private definition */
+        {star_ab,
+         "a.mine",
+         {{"a.ts", "function mine(): number { return 1; }\nexport { mine as safe };\n"},
+          {"b.ts", private_safe}}},
+        {"export * from './b';\n", NULL, {{"b.ts", private_safe}}},
+        {star_ab, "a.safe", {{"a.ts", exported_safe}, {"b.ts", private_safe}}},
+        {star_ab,
+         "a.safe",
+         {{"a.ts", exported_safe},
+          {"b.ts", "export default function safe(): number { return 2; }\n"}}},
+        /* the barrel's own private definition */
+        {"function safe(): number { return 6; }\nexport const used = safe();\n"
+         "export * from './a';\n",
+         "a.safe",
+         {{"a.ts", exported_safe}}},
+        {"function safe(): number { return 6; }\nexport const used = safe();\n"
+         "export { mine as safe } from './a';\n",
+         "a.mine",
+         {{"a.ts", "export function mine(): number { return 1; }\n"}}},
+        {"function safe(): number { return 6; }\nfunction mine(): number { return 7; }\n"
+         "export { mine as safe };\nexport const used = safe();\n",
+         "lib.mine",
+         {{NULL, NULL}}},
+        {"export default function safe(): number { return 6; }\nexport * from './a';\n",
+         "a.safe",
+         {{"a.ts", exported_safe}}},
+        /* no module syntax: every definition counts */
+        {"export * from './b.js';\n",
+         "b.safe",
+         {{"b.js", "exports.safe = function safe() { return 1; };\n"}}},
+        /* the same function by two ways, and round in a circle */
+        {star_ab,
+         "x.safe",
+         {{"x.ts", exported_safe},
+          {"a.ts", "export { safe } from './x';\n"},
+          {"b.ts", "export { safe } from './a';\n"}}},
+        {"export * from './x';\nexport * from './b';\n",
+         "x.safe",
+         {{"x.ts", exported_safe}, {"b.ts", "export { safe } from './lib';\n"}}},
+        {"export * from './a';\n",
+         "x.real",
+         {{"x.ts", "export function real(): number { return 1; }\n"},
+          {"a.ts", "export { two as safe } from './b';\n"},
+          {"b.ts", "export { safe as three } from './a';\nexport { real as two } from './x';\n"}}},
+        /* `export *` brings no default export */
+        {"export { default as safe } from './a';\n",
+         NULL,
+         {{"a.ts", "export * from './b';\n"},
+          {"b.ts", "export { mine as default } from './x';\n"},
+          {"x.ts", "export function mine(): number { return 1; }\n"}}},
+        /* a line that the parser does not know: an export, of what nobody knows */
+        {"export { mine as safe } fro './a';\nexport * from './b';\n",
+         NULL,
+         {{"a.ts", "export function mine(): number { return 1; }\n"}, {"b.ts", exported_safe}}},
+        {"export { mine as safe } from './a' with { type: 'x' };\nexport * from './b';\n",
+         NULL,
+         {{"a.ts", "export function mine(): number { return 1; }\n"}, {"b.ts", exported_safe}}},
+        /* a star target exports a name with an escape, which is not read */
+        {star_ab,
+         NULL,
+         {{"a.ts", "function mine(): number { return 1; }\nexport { mine as s\\u0061fe };\n"},
+          {"b.ts", exported_safe}}},
+        /* a star target has it by name, from outside or from a file without it */
+        {star_ab, NULL, {{"a.ts", "export { safe } from 'lodash';\n"}, {"b.ts", exported_safe}}},
+        {star_ab,
+         NULL,
+         {{"a.ts", "export { safe } from './x.js';\n"},
+          {"b.ts", exported_safe},
+          {"x.js", "module.exports = Object.assign({}, require('elsewhere'));\n"}}},
+    };
+    enum { SHAPES = sizeof(shapes) / sizeof(shapes[0]), PER_SHAPE = OTHERS + 2 };
+    static LRP_File files[SHAPES * PER_SHAPE];
+    static char names[SHAPES * PER_SHAPE][32];
+    int count = 0;
+    for (int i = 0; i < SHAPES; i++) {
+        for (int j = 0; j < PER_SHAPE; j++) {
+            const char *const app[2] = {"app.ts", "import { safe } from './lib';\nexport function "
+                                                  "run(): number { return safe(); }\n"};
+            const char *const lib[2] = {"lib.ts", shapes[i].lib};
+            const char *const *part = j == 0 ? app : j == 1 ? lib : shapes[i].other[j - 2];
+            if (part[0]) {
+                snprintf(names[count], sizeof(names[count]), "s%02d/%s", i, part[0]);
+                files[count] = (LRP_File){names[count], part[1]};
+                count++;
+            }
+        }
+    }
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    int wrong = 0;
+    for (int w = 0; w < 2; w++) {
+        cbm_setenv("CBM_WORKERS", w ? "4" : "1", 1);
+        LRP_Proj lp;
+        cbm_store_t *store = lrp_index(&lp, files, count);
+        for (int i = 0; i < SHAPES; i++) {
+            char run[64];
+            char right[64];
+            snprintf(run, sizeof(run), "s%02d.app.run", i);
+            snprintf(right, sizeof(right), "s%02d.%s", i, shapes[i].right ? shapes[i].right : "");
+            int to_right = 0;
+            int others =
+                lrp_wrong_calls(store, lp.project, run, shapes[i].right ? right : NULL, &to_right);
+            if (others != 0 || to_right != (shapes[i].right ? 1 : 0)) {
+                printf("  %s workers, shape %d: right %d, wrong %d: %s", w ? "4" : "1", i, to_right,
+                       others, shapes[i].lib);
+                wrong++;
+            }
+        }
+        lrp_cleanup(&lp, store);
+    }
+    saved ? cbm_setenv("CBM_WORKERS", saved, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* An index that star-exports other barrels asks each of them for a name before it
+ * searches there. A barrel's own definition counts (`solo`), and so does a file
+ * that only imports a name and exports it (`passed`), without a re-export line. A
+ * name one of them exports from a package that is not indexed (`gone`) has no
+ * answer: good.ts, a star target beside it, exports another function. */
+TEST(lrp_ts_barrel_star_over_small_barrels) {
+    static const LRP_File f[] = {
+        {"src/impl.ts", "export function deepFn(): number { return 1; }\n"},
+        {"src/pad.ts", "export function padFn(): number { return 2; }\n"},
+        {"src/good.ts", "export function gone(): number { return 3; }\n"},
+        {"src/ext/index.ts", "export { gone } from 'lodash';\nexport * from '../pad';\n"},
+        {"src/own/index.ts", "export function solo(): number { return 4; }\n"
+                             "export * from '../pad';\n"},
+        {"src/pass/index.ts", "import { deepFn as passed } from '../impl';\nexport { passed };\n"},
+        {"src/top/index.ts", "export * from '../ext';\n"
+                             "export * from '../own';\n"
+                             "export * from '../pass';\n"
+                             "export * from '../good';\n"},
+        {"src/app/decoy.ts", "export function gone(): number { return 9; }\n"
+                             "export function solo(): number { return 9; }\n"
+                             "export function passed(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { gone, solo, passed } from '../top';\n"
+                            "export function useGone(): number { return gone(); }\n"
+                            "export function useSolo(): number { return solo(); }\n"
+                            "export function usePassed(): number { return passed(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int gone = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useGone", "good.gone");
+    int solo = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useSolo", "own.solo");
+    int passed =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.usePassed", "impl.deepFn");
+    printf("  [ts/barrel-small] gone=%d solo=%d passed=%d\n", gone, solo, passed);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(gone, 0);
+    ASSERT_EQ(solo, 1);
+    ASSERT_EQ(passed, 1);
+    PASS();
+}
+
+/* One very long name costs at most its own answer. A star target defines one of
+ * 600 characters, longer than a search key on the stack; the search for other
+ * names goes on. And the long name itself is found where a barrel gives it a
+ * short one. */
+TEST(lrp_ts_barrel_long_name_costs_no_other_answer) {
+    enum { LONG = 600 };
+    static char name[LONG + 1];
+    static char big[LONG + 128];
+    static char lib[LONG + 128];
+    memset(name, 'n', LONG);
+    snprintf(big, sizeof(big),
+             "export function %s(): number { return 1; }\n"
+             "export function plain(): number { return 2; }\n",
+             name);
+    snprintf(lib, sizeof(lib), "export { %s as shortFn } from '../big';\n", name);
+    const LRP_File f[] = {
+        {"src/big.ts", big},
+        {"src/star/index.ts", "export * from '../big';\n"},
+        {"src/lib/index.ts", lib},
+        {"src/impl.ts", "export function deepFn(): number { return 3; }\n"},
+        {"src/other/index.ts", "export { deepFn as pub } from '../impl';\n"},
+        {"src/app/decoy.ts", "export function plain(): number { return 9; }\n"
+                             "export function pub(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { plain } from '../star';\n"
+                            "import { shortFn } from '../lib';\n"
+                            "import { pub } from '../other';\n"
+                            "export function usePlain(): number { return plain(); }\n"
+                            "export function useShort(): number { return shortFn(); }\n"
+                            "export function usePub(): number { return pub(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    char long_qn[LONG + 16];
+    snprintf(long_qn, sizeof(long_qn), "big.%s", name);
+    int plain =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.usePlain", "big.plain");
+    int pub = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.usePub", "impl.deepFn");
+    int renamed = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useShort", long_qn);
+    printf("  [ts/barrel-long-name] plain=%d pub=%d renamed=%d\n", plain, pub, renamed);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(plain, 1);
+    ASSERT_EQ(pub, 1);
+    ASSERT_EQ(renamed, 1);
+    PASS();
+}
+
+/* A component that ui/Button/index.tsx defines itself is imported from the
+ * folder, but the folder is no barrel for it: `<Button />` keeps its edge, as a
+ * call of a function defined there does. A JSX element is found under its
+ * module's QN alone, so the import must keep naming the module. */
+TEST(lrp_ts_folder_index_own_component_keeps_jsx_edge) {
+    static const LRP_File f[] = {
+        {"src/ui/Button/index.tsx", "export function Button() { return null; }\n"
+                                    "export function label(): string { return ''; }\n"},
+        {"src/app/main.tsx", "import { Button, label } from '../ui/Button';\n"
+                             "export function Screen() { return <Button />; }\n"
+                             "export function useLabel(): string { return label(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int jsx =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.Screen", "ui.Button.Button");
+    int call =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useLabel", "ui.Button.label");
+    printf("  [ts/folder-own-component] jsx=%d call=%d\n", jsx, call);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(jsx, 1);
+    ASSERT_EQ(call, 1);
+    PASS();
+}
+
+/* `server/render.ts` and a function `render` in server/index.ts have one QN, so
+ * a re-export from './server/render' lands on that function. It is not what
+ * the names mean: they reach the definitions of render.ts, and a name that
+ * file does not have reaches nothing: `gone` is left to the name guess, which
+ * finds the decoy today. A type stands for its module, whose QN is the
+ * function's here, so its use is left to its name, which is unique. */
+TEST(lrp_ts_barrel_module_sharing_a_function_qn) {
+    static const LRP_File f[] = {
+        {"src/server/index.ts", "export function render(): number { return 0; }\n"},
+        {"src/server/render.ts", "export function helper(): number { return 1; }\n"
+                                 "export class Page {\n"
+                                 "  show(): number { return 1; }\n"
+                                 "}\n"
+                                 "export interface Opts { size: number; }\n"},
+        {"src/api/index.ts", "export { helper as apiHelper, Page, gone } from '../server/render';\n"
+                             "export type { Opts } from '../server/render';\n"},
+        {"src/app/decoy.ts", "export function apiHelper(): number { return 9; }\n"
+                             "export function gone(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { apiHelper, Page, gone, type Opts } from '../api';\n"
+                            "export function useHelper(): number { return apiHelper(); }\n"
+                            "export function usePage(): number { return new Page().show(); }\n"
+                            "export function useGone(): number { return gone(); }\n"
+                            "export function useOpts(o: Opts): number { return o.size; }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int helper = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useHelper",
+                                             "server.render.helper");
+    int show = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.usePage",
+                                           "server.render.Page.show");
+    int wrong = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useHelper",
+                                            "server.render");
+    int gone =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useGone", "server.render");
+    int gone_guess =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useGone", "decoy.gone");
+    int opts = lrp_exact_edge_by_qn_suffix(store, lp.project, "USAGE", "main.useOpts",
+                                           "server.render.Opts");
+    printf("  [ts/barrel-shared-qn] helper=%d show=%d wrong=%d gone=%d guess=%d opts=%d\n", helper,
+           show, wrong, gone, gone_guess, opts);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(helper, 1);
+    ASSERT_EQ(show, 1);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_EQ(gone, 0);
+    ASSERT_EQ(gone_guess, 1);
+    ASSERT_EQ(opts, 1);
+    PASS();
+}
+
+/* Star re-exports that form a cycle (a -> b -> a) share one answer: what b
+ * gets from e, which re-exports d's function under a new name, is what a, and
+ * c above a, export too, whichever importer asks first. The search for viaB at
+ * a returns to a while a is still open; a state may not be fixed as "nothing
+ * found" then. (b may not name viaB itself: a named line ends the search
+ * there, and with it the cycle.) The rename keeps the TypeScript resolver's
+ * own `export *` chase out, so only the barrel walk can bind these calls, and
+ * a decoy defines the same name. */
+TEST(lrp_ts_barrel_star_cycle_shares_answer) {
+    static const LRP_File f[] = {
+        {"src/cyc/d.ts", "export function deepFn(): number { return 4; }\n"},
+        {"src/cyc/a.ts", "export * from './b';\n"},
+        {"src/cyc/b.ts", "export * from './a';\n"
+                         "export * from './e';\n"},
+        {"src/cyc/e.ts", "export { deepFn as viaB } from './d';\n"},
+        {"src/cyc/c.ts", "export * from './a';\n"},
+        {"src/other/decoy.ts", "export function viaB(): number { return 99; }\n"},
+        {"src/app.ts", "import { viaB } from './cyc/c';\n"
+                       "import { viaB as again } from './cyc/a';\n"
+                       "export function runC(): number { return viaB(); }\n"
+                       "export function runA(): number { return again(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int via_c = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.runC", "d.deepFn");
+    int via_a = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.runA", "d.deepFn");
+    int decoy_c = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.runC", "decoy.viaB");
+    int decoy_a = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.runA", "decoy.viaB");
+    printf("  [ts/barrel-cycle] c=%d a=%d decoy=%d/%d\n", via_c, via_a, decoy_c, decoy_a);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(via_c, 1);
+    ASSERT_EQ(via_a, 1);
+    ASSERT_EQ(decoy_c, 0);
+    ASSERT_EQ(decoy_a, 0);
+    PASS();
+}
+
+/* A chain of 12 re-export hops, longer than the old depth cap of 8, each
+ * renaming what the previous one exports (deepFn -> hop1 -> ... -> hop11 ->
+ * deepFn). The TypeScript resolver follows a plain `export *` chain by
+ * itself, but no rename, so only the barrel walk binds this; each (file,
+ * name) state is answered once and no depth cap stops the walk, so the call
+ * still reaches the defining file. A decoy defines the same name, so a name
+ * guess cannot pass this test. */
+TEST(lrp_ts_barrel_long_rename_chain_binds_definition) {
+    enum { HOPS = 12 };
+    LRP_File f[HOPS + 3];
+    char names[HOPS + 3][64];
+    char bodies[HOPS + 3][128];
+    int n = 0;
+    snprintf(names[n], sizeof(names[n]), "src/chain/b0.ts");
+    snprintf(bodies[n], sizeof(bodies[n]), "export function deepFn(): number { return 0; }\n");
+    f[n].name = names[n];
+    f[n].content = bodies[n];
+    n++;
+    for (int i = 1; i <= HOPS; i++) {
+        char from[32];
+        char to[32];
+        if (i == 1) {
+            snprintf(from, sizeof(from), "deepFn");
+        } else {
+            snprintf(from, sizeof(from), "hop%d", i - 1);
+        }
+        if (i == HOPS) {
+            snprintf(to, sizeof(to), "deepFn");
+        } else {
+            snprintf(to, sizeof(to), "hop%d", i);
+        }
+        snprintf(names[n], sizeof(names[n]), "src/chain/b%d.ts", i);
+        snprintf(bodies[n], sizeof(bodies[n]), "export { %s as %s } from './b%d';\n", from, to,
+                 i - 1);
+        f[n].name = names[n];
+        f[n].content = bodies[n];
+        n++;
+    }
+    f[n].name = "src/other/decoy.ts";
+    f[n].content = "export function deepFn(): number { return 99; }\n";
+    n++;
+    snprintf(bodies[n], sizeof(bodies[n]),
+             "import { deepFn } from './chain/b%d';\n"
+             "export function run(): number { return deepFn(); }\n",
+             HOPS);
+    f[n].name = "src/app.ts";
+    f[n].content = bodies[n];
+    n++;
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, n);
+    ASSERT_NOT_NULL(store);
+    int def = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "b0.deepFn");
+    int decoy = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "decoy.deepFn");
+    printf("  [ts/barrel-rename-chain-12] def=%d decoy=%d\n", def, decoy);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(def, 1);
+    ASSERT_EQ(decoy, 0);
+    PASS();
+}
+
+/* `export { getX as x } from './impl'` exports x; it binds no local x in the
+ * barrel. A call to x() inside the barrel must not bind through the
+ * re-export record. Nor may it when the file also imports the same name from
+ * another module: `run` and `Base` are a.ts's here, though the file exports
+ * b.ts's. */
+TEST(lrp_ts_reexport_binds_no_local_name) {
+    static const LRP_File f[] = {
+        {"src/lib/impl.ts", "export function getX(): number { return 1; }\n"},
+        {"src/lib/index.ts", "export { getX as x } from './impl';\n"
+                             "export function useLocal(): number {\n"
+                             "  return x();\n"
+                             "}\n"},
+        {"src/both/a.ts", "export function run(): number { return 1; }\n"
+                          "export class Base { n = 1; }\n"},
+        {"src/both/b.ts", "export function run(): number { return 2; }\n"
+                          "export class Base { n = 2; }\n"},
+        {"src/both/index.ts", "export { run, Base } from './b';\n"
+                              "import { run, Base } from './a';\n"
+                              "export function useBoth(): number { return run(); }\n"
+                              "export class Kid extends Base {}\n"},
+        {"tsconfig.json", "{\"compilerOptions\":{\"baseUrl\":\".\"}}\n"},
+        {"src/both/rooted.ts", "export { Base } from 'src/both/b';\n"
+                               "import { Base } from './a';\n"
+                               "export class RootedKid extends Base {}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int bound = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "useLocal", "impl.getX");
+    int own = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "useBoth", "both.a.run");
+    int other = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "useBoth", "both.b.run");
+    int base =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "INHERITS", "both.Kid", "both.a.Base");
+    int rooted =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "INHERITS", "RootedKid", "both.a.Base");
+    printf("  [ts/reexport-local] bound=%d own=%d other=%d base=%d rooted=%d\n", bound, own, other,
+           base, rooted);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(bound, 0);
+    ASSERT_EQ(own, 1);
+    ASSERT_EQ(other, 0);
+    ASSERT_EQ(base, 1);
+    ASSERT_EQ(rooted, 1);
+    PASS();
+}
+
+/* The same barrel fixtures above the 50-file threshold, so the parallel
+ * resolver reads the barrel registry: the alias binds its member, the
+ * 12-hop chain reaches its definition, and a renamed re-export keeps its
+ * rename. */
+TEST(lrp_ts_barrel_parallel_resolver) {
+    enum { HOPS = 12, PAD = 60, MAXF = HOPS + PAD + 16 };
+    LRP_File f[MAXF];
+    static char names[MAXF][64];
+    static char bodies[MAXF][160];
+    int n = 0;
+#define LRP_ADD(path, ...)                                   \
+    do {                                                     \
+        snprintf(names[n], sizeof(names[n]), "%s", path);    \
+        snprintf(bodies[n], sizeof(bodies[n]), __VA_ARGS__); \
+        f[n].name = names[n];                                \
+        f[n].content = bodies[n];                            \
+        n++;                                                 \
+    } while (0)
+    LRP_ADD("src/lib/helpers.ts", "export function helper(): number { return 1; }\n");
+    LRP_ADD("src/lib/format.ts", "export function format(): number { return 2; }\n");
+    LRP_ADD("src/lib/impl.ts", "export function getState(): number { return 3; }\n");
+    LRP_ADD("src/lib/index.ts", "export * from './helpers';\nexport * from './format';\n"
+                                "export { getState as state } from './impl';\n");
+    LRP_ADD("src/chain/b0.ts", "export function deepFn(): number { return 0; }\n");
+    for (int i = 1; i <= HOPS; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "src/chain/b%d.ts", i);
+        LRP_ADD(path, "export * from './b%d';\n", i - 1);
+    }
+    LRP_ADD("src/other/decoy.ts", "export function deepFn(): number { return 99; }\n"
+                                  "export function state(): number { return 98; }\n");
+    LRP_ADD("src/app.ts",
+            "import { helper as format, state } from './lib';\n"
+            "import { deepFn } from './chain/b%d';\n"
+            "export function run(): number { return format() + state() + deepFn(); }\n",
+            HOPS);
+    for (int i = 0; i < PAD; i++) {
+        char path[64];
+        snprintf(path, sizeof(path), "src/pad/p%d.ts", i);
+        LRP_ADD(path, "export function pad%d(): number { return %d; }\n", i, i);
+    }
+#undef LRP_ADD
+    ASSERT_GT(n, 50);
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, n);
+    ASSERT_NOT_NULL(store);
+    int member =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "helpers.helper");
+    int alias = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "format.format");
+    int renamed =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "impl.getState");
+    int chain = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "b0.deepFn");
+    int decoy = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "app.run", "decoy.deepFn");
+    printf("  [ts/barrel-parallel] member=%d alias=%d renamed=%d chain=%d decoy=%d\n", member,
+           alias, renamed, chain, decoy);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(member, 1);
+    ASSERT_EQ(alias, 0);
+    ASSERT_EQ(renamed, 1);
+    ASSERT_EQ(chain, 1);
+    ASSERT_EQ(decoy, 0);
+    PASS();
+}
+
 /* ══════════════════════════════════════════════════════════════════════
  * ─── GROUP 7: JAVA (lsp_cross NOT WIRED) ─────────────────────────────
  * ══════════════════════════════════════════════════════════════════════
@@ -2554,6 +3532,23 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_s6_inherited_method);
     RUN_TEST(lrp_ts_s7_generic);
     RUN_TEST(lrp_ts_s8_field_type_hint);
+    RUN_TEST(lrp_ts_barrel_reexport_member_calls);
+    RUN_TEST(lrp_ts_barrel_star_and_renamed_same_module);
+    RUN_TEST(lrp_ts_barrel_alias_binds_member_not_alias);
+    RUN_TEST(lrp_ts_barrel_value_binds_defining_module);
+    RUN_TEST(lrp_ts_barrel_renamed_value_is_not_the_modules_member);
+    RUN_TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing);
+    RUN_TEST(lrp_ts_barrel_named_reexport_wins_over_star);
+    RUN_TEST(lrp_ts_barrel_explicit_export_wins_over_star);
+    RUN_TEST(lrp_ts_barrel_gives_only_what_files_export);
+    RUN_TEST(lrp_ts_barrel_star_over_small_barrels);
+    RUN_TEST(lrp_ts_barrel_long_name_costs_no_other_answer);
+    RUN_TEST(lrp_ts_folder_index_own_component_keeps_jsx_edge);
+    RUN_TEST(lrp_ts_barrel_module_sharing_a_function_qn);
+    RUN_TEST(lrp_ts_barrel_star_cycle_shares_answer);
+    RUN_TEST(lrp_ts_barrel_long_rename_chain_binds_definition);
+    RUN_TEST(lrp_ts_reexport_binds_no_local_name);
+    RUN_TEST(lrp_ts_barrel_parallel_resolver);
 
     /* ── Java (lsp_cross NOT WIRED) — S1 GREEN, S2–S8 RED reproductions ── */
     RUN_TEST(lrp_java_s1_crossfile_call);

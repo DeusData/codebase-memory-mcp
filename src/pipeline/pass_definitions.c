@@ -21,6 +21,7 @@ enum { PD_SWIFT_PROPS_MARGIN = 80 };
 #include <stdint.h>
 #include <ctype.h>
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/pass_lsp_cross.h"
 #include "pipeline/lsp_surface.h"
 #include "pipeline/site_bind.h"
 #include "pipeline/rust_scope.h"
@@ -973,12 +974,14 @@ int cbm_pipeline_create_env_configures_for_file(cbm_pipeline_ctx_t *ctx,
     return count;
 }
 
-/* Create IMPORTS edges for one file's imports.  Mirrors the resolution
+/* Create IMPORTS edges for one file's imports, recording each JS/TS named
+ * import's barrel request in `barrels` (nullable).  Mirrors the resolution
  * logic in pass_parallel.c register_and_link_def — keep the two in sync. */
 static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
                                         const char *rel, CBMLanguage language,
                                         CBMHashTable *namespace_map,
-                                        const cbm_scala_index_t *scala_index) {
+                                        const cbm_scala_index_t *scala_index,
+                                        CBMTsBarrels *barrels) {
     int count = 0;
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
     const cbm_gbuf_node_t *source_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
@@ -998,11 +1001,7 @@ static int create_import_edges_for_file(cbm_pipeline_ctx_t *ctx, const CBMFileRe
             const cbm_gbuf_node_t *target = cbm_pipeline_resolve_import_node(
                 ctx, rel, file_qn, language, imp, namespace_map, scala_index);
             if (target && target->id != source_node->id) {
-                char esc_ln[CBM_SZ_128];
-                cbm_json_escape(esc_ln, sizeof(esc_ln), imp->local_name ? imp->local_name : "");
-                char imp_props[CBM_SZ_256];
-                snprintf(imp_props, sizeof(imp_props), "{\"local_name\":\"%s\"}", esc_ln);
-                cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, target->id, "IMPORTS", imp_props);
+                cbm_pipeline_insert_import_edge(ctx, rel, imp, source_node, target, barrels);
                 count++;
             }
         }
@@ -1473,7 +1472,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
              * own defs are now persisted before the lookup. No namespace
              * map is available without the cache (single-file scope). */
             total_imports +=
-                create_import_edges_for_file(ctx, result, rel, files[i].language, NULL, NULL);
+                create_import_edges_for_file(ctx, result, rel, files[i].language, NULL, NULL, NULL);
             create_channel_edges_for_file(ctx, result, rel);
             cbm_pipeline_diagram_arrows(ctx, result);
             cbm_pipeline_create_env_configures_for_file(ctx, result, rel);
@@ -1508,6 +1507,8 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
                                            &scala_index);
             cbm_free(CBM_MEM_CLASS_OTHER, namespaces);
         }
+        /* JS/TS barrel requests, answered once every IMPORTS edge exists. */
+        CBMTsBarrels *barrels = cbm_pxc_ts_barrels_new();
         /* freed with site_scope below, by the route that runs the resolvers */
         cbm_rust_scope_begin(ctx, files, file_count, local_cache);
         for (int i = 0; i < file_count; i++) {
@@ -1518,8 +1519,10 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             if (!result) {
                 continue;
             }
-            total_imports += create_import_edges_for_file(
-                ctx, result, files[i].rel_path, files[i].language, namespace_map, scala_index);
+            total_imports +=
+                create_import_edges_for_file(ctx, result, files[i].rel_path, files[i].language,
+                                             namespace_map, scala_index, barrels);
+            cbm_pxc_ts_barrels_scope(barrels, files[i].rel_path, result->doc_scope);
             create_channel_edges_for_file(ctx, result, files[i].rel_path);
             cbm_pipeline_diagram_arrows(ctx, result);
             cbm_pipeline_create_env_configures_for_file(ctx, result, files[i].rel_path);
@@ -1548,6 +1551,10 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         cbm_pipeline_import_maps_free(NULL, scala_index);
         cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
         cbm_pipeline_set_nsmap(namespace_map);
+        /* Every IMPORTS edge exists: answer each barrel request once; the
+         * later passes only read the answers. */
+        cbm_pxc_ts_barrels_resolve(barrels, ctx);
+        cbm_pxc_ts_barrels_publish(barrels);
         if (owns_local_cache) {
             for (int i = 0; i < file_count; i++) {
                 if (local_cache[i]) {
