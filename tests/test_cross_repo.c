@@ -2405,6 +2405,7 @@ TEST(cross_repo_grpc_server_is_told_by_its_generated_package) {
         {0, {OLD, NEW}, 2, -1},
         {0, {OLD, TWIN, OLD_CODE}, 3, -1},
         {0, {OLD, NEW, OLD_CODE, FORK}, 4, -1},
+        {1, {OLD, NEW, OLD_CODE, FORK}, 4, -1}, /* OLD is not of the last one's service */
     };
     cross_repo_fixture_t fixture;
     if (!cross_repo_fixture_begin(&fixture)) {
