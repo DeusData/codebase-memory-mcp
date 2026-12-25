@@ -3327,7 +3327,10 @@ static const char *extract_module_doc(CBMExtractCtx *ctx) {
     return ctx->language == CBM_LANG_RUST ? doc_rust_inner(ctx) : NULL;
 }
 
+static const char *jvm_wrapper_kind(CBMLanguage lang);
 static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int max);
+static TSNode *wrapper_nodes(CBMArena *a, TSNode node, const char *kind, TSNode *inline_nodes,
+                             int *count);
 
 /* HTTP method names recognized in decorator calls (e.g., @router.post → "POST") */
 static const char *decorator_method_name(const char *attr_text) {
@@ -4591,8 +4594,9 @@ static void aspnet_note_attr(CBMArena *a, TSNode attr, const char *source, aspne
 
 static void aspnet_scan_attrs(CBMArena *a, TSNode owner, const char *source, aspnet_attrs_t *out) {
     memset(out, 0, sizeof(*out));
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
-    int wn = find_jvm_modifiers(owner, CBM_LANG_CSHARP, wrappers, MAX_ATTR_WRAPPERS);
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    int wn = 0;
+    TSNode *wrappers = wrapper_nodes(a, owner, "attribute_list", inline_wrappers, &wn);
     for (int w = 0; w < wn; w++) {
         uint32_t cc = ts_node_named_child_count(wrappers[w]);
         for (uint32_t ci = 0; ci < cc; ci++) {
@@ -4807,23 +4811,49 @@ static int count_modifier_annotations(TSNode modifiers, const CBMLangSpec *spec)
 // it here silently dropped every attribute after the first bracket group
 // (#1692). Scanning all children by kind fixes that for C#/PHP and is a
 // no-op change for Java/Kotlin/Swift, where `modifiers` never repeats.
-// Writes up to `max` wrapper nodes into `out`; returns how many were found.
-static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int max) {
-    const char *wrapper = NULL;
+static const char *jvm_wrapper_kind(CBMLanguage lang) {
     switch (lang) {
     case CBM_LANG_JAVA:
     case CBM_LANG_KOTLIN:
     case CBM_LANG_SWIFT:
-        wrapper = "modifiers";
-        break;
+        return "modifiers";
     case CBM_LANG_CSHARP:
     case CBM_LANG_PHP:
-        wrapper = "attribute_list";
-        break;
+        return "attribute_list";
     default:
-        return 0;
+        return NULL;
     }
-    return cbm_find_children_by_kind(node, wrapper, out, max);
+}
+
+/* Writes up to `max` wrapper nodes into `out`; returns how many were found. */
+static int find_jvm_modifiers(TSNode node, CBMLanguage lang, TSNode *out, int max) {
+    const char *wrapper = jvm_wrapper_kind(lang);
+    return wrapper ? cbm_find_children_by_kind(node, wrapper, out, max) : 0;
+}
+
+/* Every `kind` wrapper of a declaration, however many are stacked. A stack
+ * that fits the caller's MAX_ATTR_WRAPPERS inline slots costs one walk; a
+ * longer one is counted and read into an arena array, so the number of
+ * attribute lists in front of an attribute never decides graph content
+ * (#2388). Only a failed arena allocation (the arena is already out of
+ * memory) falls back to the inline slots. */
+static TSNode *wrapper_nodes(CBMArena *a, TSNode node, const char *kind, TSNode *inline_nodes,
+                             int *count) {
+    int room = MAX_ATTR_WRAPPERS;
+    *count = kind ? cbm_find_children_by_kind(node, kind, inline_nodes, room) : 0;
+    if (*count < room) {
+        return inline_nodes;
+    }
+    int total = cbm_find_children_by_kind(node, kind, NULL, INT_MAX);
+    if (total > room) {
+        TSNode *out = (TSNode *)cbm_arena_alloc(a, sizeof(TSNode) * (size_t)total);
+        if (!out) {
+            return inline_nodes;
+        }
+        *count = cbm_find_children_by_kind(node, kind, out, total);
+        return out;
+    }
+    return inline_nodes;
 }
 
 static bool node_text_is(TSNode n, const char *source, const char *word) {
@@ -4989,12 +5019,13 @@ static const char **extract_decorators(CBMArena *a, TSNode node, const char *sou
         prev = ts_node_prev_sibling(prev);
     }
 
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    TSNode *wrappers = inline_wrappers;
     int wn = 0;
     int mod_count = 0;
     int child_count = 0;
     if (count == 0) {
-        wn = find_jvm_modifiers(node, lang, wrappers, MAX_ATTR_WRAPPERS);
+        wrappers = wrapper_nodes(a, node, jvm_wrapper_kind(lang), inline_wrappers, &wn);
         for (int w = 0; w < wn; w++) {
             mod_count += count_modifier_annotations(wrappers[w], spec);
         }
@@ -16096,8 +16127,9 @@ static char *vb_as_clause_type(CBMArena *a, TSNode as_clause, const char *source
  * for a receiver outside the index. */
 static void vb_set_extension_props(CBMArena *a, TSNode decl, const char *source,
                                    CBMDefinition *def) {
-    TSNode wrappers[MAX_ATTR_WRAPPERS];
-    int nw = cbm_find_children_by_kind(decl, "attribute_list", wrappers, MAX_ATTR_WRAPPERS);
+    TSNode inline_wrappers[MAX_ATTR_WRAPPERS];
+    int nw = 0;
+    TSNode *wrappers = wrapper_nodes(a, decl, "attribute_list", inline_wrappers, &nw);
     bool is_ext = false;
     for (int i = 0; i < nw && !is_ext; i++) {
         uint32_t n = ts_node_named_child_count(wrappers[i]);

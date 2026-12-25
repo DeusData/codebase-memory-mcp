@@ -1041,14 +1041,23 @@ bool cbm_is_call_site(CBMLanguage lang, TSNode node, const char **call_types) {
 }
 
 int cbm_find_children_by_kind(TSNode parent, const char *kind, TSNode *out, int max) {
-    int n = 0;
-    uint32_t count = ts_node_child_count(parent);
-    for (uint32_t i = 0; i < count && n < max; i++) {
-        TSNode child = ts_node_child(parent, i);
-        if (strcmp(ts_node_type(child), kind) == 0) {
-            out[n++] = child;
-        }
+    if (ts_node_is_null(parent) || max <= 0) {
+        return 0;
     }
+    int n = 0;
+    TSTreeCursor cur = ts_tree_cursor_new(parent);
+    bool more = ts_tree_cursor_goto_first_child(&cur);
+    while (more && n < max) {
+        TSNode child = ts_tree_cursor_current_node(&cur);
+        if (strcmp(ts_node_type(child), kind) == 0) {
+            if (out) {
+                out[n] = child;
+            }
+            n++;
+        }
+        more = ts_tree_cursor_goto_next_sibling(&cur);
+    }
+    ts_tree_cursor_delete(&cur);
     return n;
 }
 
