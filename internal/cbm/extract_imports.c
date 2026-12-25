@@ -1697,7 +1697,7 @@ static bool py_ns_statement(PyNamespaceBuilder *b, TSNode node) {
  *    another name, changing sys.modules as a whole, and a star import in a block.
  *    One write is harmless: `globals()[name] = v` in the module's own
  *    `def __getattr__(name)`. Python calls it for a name the module lacks, so
- *    the name is none of the settled.
+ *    the name is none of the settled, unless it is called by hand.
  *
  * Not counted: `__name__` handed to a call (getLogger(__name__)), a decorator or
  * a callee of another module that finds this one through sys.modules or is given
@@ -1705,6 +1705,14 @@ static bool py_ns_statement(PyNamespaceBuilder *b, TSNode node) {
  * `pkg.x = y`, the submodule x that `from .x import y` makes an attribute of the
  * package, and a module __getattr__, which Python asks only for a name that is
  * not bound.
+ *
+ * Not seen either, with or without the mark:
+ *  - The module a name comes from gives it another value after its def (`f =
+ *    wrap(f)` in m, for `from .m import f`): the import still ends at the def.
+ *  - A module without a statement that withdraws its imports is not looked at.
+ *    What its functions do to them goes unseen there: `global f` with an
+ *    assignment or `del f`, and `own.f = v`.
+ *  - An import under `if TYPE_CHECKING:` wins over an earlier one that runs.
  *
  * A literal __all__ is settled in the same way: written by top-level assignments
  * only, and never handed on or changed through a method. */
