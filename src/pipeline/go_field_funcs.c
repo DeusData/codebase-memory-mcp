@@ -441,10 +441,10 @@ static const char *go_field_answer(const go_field_value_t *values, int count,
 static void go_field_answers(CBMHashTable *answers, const go_field_value_t *values, int count,
                              const CBMHashTable *unowned) {
     for (int at = 0; at < count;) {
-        const char *field = values[at].field;
+        const int first = at;
         const char *func = go_field_answer(values, count, unowned, &at);
         if (func && func[0]) {
-            cbm_ht_set(answers, field, (void *)func);
+            cbm_ht_set(answers, values[first].field, (void *)func);
         }
     }
 }
