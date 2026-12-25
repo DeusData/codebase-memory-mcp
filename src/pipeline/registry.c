@@ -8957,7 +8957,7 @@ static const cbm_gbuf_node_t *go_resolve_wrapped_ref(
 
 /* The function or method the type resolver found for `ref` (`list`, `api.List`)
  * inside `route_call`; NULL when it found none or several. A field, a constant
- * or a variable holding a handler is none: no name is guessed at. */
+ * or a variable holding a handler is none. */
 static const cbm_gbuf_node_t *go_exact_handler_ref(const cbm_gbuf_t *gbuf, const char *project_name,
                                                    const CBMCall *route_call, const char *ref,
                                                    const CBMFileResult *fr) {
@@ -8986,6 +8986,44 @@ static const cbm_gbuf_node_t *go_exact_handler_ref(const cbm_gbuf_t *gbuf, const
             return NULL;
         }
         found = node;
+    }
+    return found;
+}
+
+/* Whether a field is declared to hold an HTTP handler: http.Handler,
+ * http.HandlerFunc, or a function of a ResponseWriter. */
+static bool go_field_holds_handler(const cbm_gbuf_node_t *node) {
+    if (!node->label || strcmp(node->label, "Field") != 0 || !node->properties_json) {
+        return false;
+    }
+    yyjson_doc *doc = yyjson_read(node->properties_json, strlen(node->properties_json), 0);
+    const char *type = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "return_type"));
+    bool holds =
+        type && (strcmp(type, "http.Handler") == 0 || strcmp(type, "http.HandlerFunc") == 0 ||
+                 (strncmp(type, "func(", strlen("func(")) == 0 &&
+                  strstr(type, "http.ResponseWriter") != NULL));
+    yyjson_doc_free(doc);
+    return holds;
+}
+
+/* `s.InfoHandler`, a struct field that holds the handler: no one function, but
+ * the field is what the project registers. The one field of that name whose
+ * declared type is a handler, else NULL. */
+static const cbm_gbuf_node_t *go_handler_field(const cbm_gbuf_t *gbuf, const char *ref) {
+    const cbm_gbuf_node_t **nodes = NULL;
+    const cbm_gbuf_node_t *found = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_by_name(gbuf, strrchr(ref, '.') + SKIP_ONE, &nodes, &count) != 0) {
+        return NULL;
+    }
+    for (int i = 0; i < count; i++) {
+        if (!go_field_holds_handler(nodes[i])) {
+            continue;
+        }
+        if (found) {
+            return NULL;
+        }
+        found = nodes[i];
     }
     return found;
 }
@@ -9131,7 +9169,9 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
                           call->args[handler_args - SKIP_ONE].expr &&
                           strchr(call->args[handler_args - SKIP_ONE].expr, '(') != NULL;
         if (call && call->mux_route && !is_go_call) {
-            return go_exact_handler_ref(gbuf, project_name, call, handler_ref, file_result);
+            const cbm_gbuf_node_t *exact =
+                go_exact_handler_ref(gbuf, project_name, call, handler_ref, file_result);
+            return exact || !dot ? exact : go_handler_field(gbuf, handler_ref);
         }
         if (is_go_call) {
             const char *rel_path = source_node ? source_node->file_path : NULL;

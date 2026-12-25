@@ -58138,7 +58138,8 @@ TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883) {
  * whole, with the prefix and methods of its subrouters, in the sequential and
  * the parallel pass alike. A path or method the file does not state gives no
  * Route; a handler that is a variable, a parameter or one of several gives a
- * Route without HANDLES; a wrapper is never the handler. */
+ * Route without HANDLES; a wrapper is never the handler. A struct field that holds
+ * the handler is one, when no other field that may is named like it. */
 static int go_mux_chain_case(bool parallel) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_mux_XXXXXX");
@@ -58159,7 +58160,14 @@ static int go_mux_chain_case(bool parallel) {
                     "\n"
                     "const basePath = \"/cart/v1\"\n"
                     "\n"
-                    "type API struct{ health http.HandlerFunc }\n"
+                    "type API struct {\n"
+                    "\thealth  http.HandlerFunc\n"
+                    "\tonReady http.HandlerFunc\n"
+                    "\ttwice   http.HandlerFunc\n"
+                    "\tonDone  chan int\n"
+                    "}\n"
+                    "\n"
+                    "type Admin struct{ twice http.HandlerFunc }\n"
                     "\n"
                     "func (a *API) remove(w http.ResponseWriter, r *http.Request) {}\n"
                     "\n"
@@ -58189,6 +58197,9 @@ static int go_mux_chain_case(bool parallel) {
                     "\tr.Path(\"/cart/v1/any\").HandlerFunc(item)\n"
                     "\tr.PathPrefix(\"/files/\").HandlerFunc(files)\n"
                     "\tr.HandleFunc(\"/cart/v1/search\", search).Methods(\"get\")\n"
+                    "\tr.HandleFunc(\"/cart/v1/ready\", api.onReady).Methods(\"GET\")\n"
+                    "\tr.HandleFunc(\"/cart/v1/twice\", api.twice).Methods(\"GET\")\n"
+                    "\tr.HandleFunc(\"/cart/v1/done\", other.onDone).Methods(\"GET\")\n"
                     "\tr.HandleFunc(basePath+\"/recent\", withAuth(search))\n"
                     "\tr.Path(\"/cart/v1/checkout\").Methods(\"POST\").Handler(withAuth(newCheckout(1)))\n"
                     "\tr.Path(\"/cart/v1/limited\").Methods(\"GET\").Handler(withLimit(5, withAuth(http.HandlerFunc(list)), []string{\"a,b\"}))\n"
@@ -58203,7 +58214,7 @@ static int go_mux_chain_case(bool parallel) {
                     "\n"
                     "\tlocal := newCheckout(2)\n"
                     "\tr.Path(\"/none/local\").Methods(\"GET\").Handler(local)\n"
-                    "\tr.Path(\"/none/field\").Methods(\"GET\").Handler(api.health)\n"
+                    "\tr.Path(\"/cart/v1/field\").Methods(\"GET\").Handler(api.health)\n"
                     "\tr.Path(\"/none/param\").Methods(\"GET\").Handler(given)\n"
                     "\tr.Path(\"/none/wrapped\").Methods(\"GET\").Handler(withLimit(5, local, nil))\n"
                     "\tr.Path(\"/none/two\").Methods(\"GET\").Handler(merge(list, create))\n"
@@ -58258,6 +58269,7 @@ static int go_mux_chain_case(bool parallel) {
         {"files", "__route__ANY__/files/"},
         {"search", "__route__GET__/cart/v1/search"},
         {"search", "__route__ANY__/cart/v1/recent"},
+        {"onReady", "__route__GET__/cart/v1/ready"},
         {"newCheckout", "__route__POST__/cart/v1/checkout"},
         {"health", "__route__GET__/cart/v1/limit2"},
         {"health", "__route__GET__/admin/health"},
@@ -58265,7 +58277,9 @@ static int go_mux_chain_case(bool parallel) {
         {"list", "__route__GET__/admin"},
         {"list", "__route__GET__/cart/v1/limited"},
         {NULL, "__route__GET__/none/local"},
-        {NULL, "__route__GET__/none/field"},
+        {"health", "__route__GET__/cart/v1/field"},
+        {NULL, "__route__GET__/cart/v1/twice"},
+        {NULL, "__route__GET__/cart/v1/done"},
         {NULL, "__route__GET__/none/param"},
         {NULL, "__route__GET__/none/wrapped"},
         {NULL, "__route__GET__/none/two"},
@@ -58299,6 +58313,20 @@ static int go_mux_chain_case(bool parallel) {
     cbm_store_free_nodes(routes, route_count);
     ASSERT_EQ(route_count, routes_wanted);
     ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HANDLES"), handles_wanted);
+    /* `api.health` is the field, not the function of that name */
+    cbm_edge_t *handles = NULL;
+    int handle_count = 0;
+    int fields = 0;
+    ASSERT_EQ(cbm_store_find_edges_by_type(s, project, "HANDLES", &handles, &handle_count),
+              CBM_STORE_OK);
+    for (int i = 0; i < handle_count; i++) {
+        cbm_node_t from = {0};
+        fields += cbm_store_find_node_by_id(s, handles[i].source_id, &from) == CBM_STORE_OK &&
+                  strcmp(from.label, "Field") == 0;
+        cbm_node_free_fields(&from);
+    }
+    cbm_store_free_edges(handles, handle_count);
+    ASSERT_EQ(fields, 2);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
