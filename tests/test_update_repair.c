@@ -6,8 +6,9 @@
  * of edge got lost there, and a full index of the same tree has them:
  *   - edges a KEPT file makes onto a node the repair re-creates: the
  *     file-scope references of a header that shares its source's Module node
- *     (foo.h and foo.cc), and DEFINES_METHOD from a type to a method in
- *     another file (C++ out-of-line definitions, Go methods);
+ *     (foo.h and foo.cc), DEFINES_METHOD from a type to a method in another
+ *     file (C++ out-of-line definitions, Go methods), and IMPLEMENTS of a
+ *     Rust `impl` away from its type's file;
  *   - edges a pass reads from kept files: OVERRIDE needs the DEFINES_METHOD
  *     edges of a kept base.
  * Each case removes or re-types a definition that a file calls, which pulls
@@ -188,6 +189,13 @@ static bool ur_case_run(const ur_case_t *c, bool parallel) {
 }
 
 #define UR_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* A character JSON escapes, where a file name may hold it. */
+#ifdef _WIN32
+#define UR_QUOTE "'"
+#else
+#define UR_QUOTE "\""
+#endif
 
 /* ── C++: all three shapes ──────────────────────────────────────── */
 
@@ -524,6 +532,44 @@ TEST(update_repair_rust_parallel) {
     PASS();
 }
 
+/* ── Rust: the file that defines a type is edited; its trait implementations
+ *    stand next to the trait and in a third file, whose name is not ASCII
+ *    and needs an escape in JSON ───────────────────────────────────── */
+
+static const ur_file_t rust_impl_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod ext;\npub mod mark;\npub mod sender;\n"},
+    {"src/sender.rs", "pub struct Sender;\nimpl Sender {\n    pub fn close(&self) {}\n}\n"},
+    {"src/ext.rs", "pub trait Ext {\n    fn extra(&self) {}\n}\n"},
+    {"src/mark.rs", "use crate::sender::Sender;\n\npub trait Mark {\n    fn mark(&self) {}\n}\n"
+                    "impl Mark for Sender {\n    fn mark(&self) {}\n}\n"},
+    {"src/gl\xc3\xbc" UR_QUOTE "e.rs", "use crate::ext::Ext;\nuse crate::sender::Sender;\n\n"
+                                       "impl Ext for Sender {\n    fn extra(&self) {}\n}\n"},
+};
+static const char *const rust_impl_wanted[] = {
+    "IMPLEMENTS urinc.src.sender.Sender>urinc.src.ext.Ext\n",
+    "IMPLEMENTS urinc.src.sender.Sender>urinc.src.mark.Mark\n", NULL};
+static const ur_case_t rust_impl_case = {
+    rust_impl_files,
+    UR_COUNT(rust_impl_files),
+    "src/sender.rs",
+    "pub struct Sender;\nimpl Sender {\n    pub fn close(&self) {}\n}\n// edited\n",
+    "src/pad%d.rs",
+    "pub fn pad%d() -> i32 {\n    %d\n}\n",
+    false,
+    rust_impl_wanted,
+    0};
+
+TEST(update_repair_rust_impl_in_other_file) {
+    ASSERT_TRUE(ur_case_run(&rust_impl_case, false));
+    PASS();
+}
+
+TEST(update_repair_rust_impl_in_other_file_parallel) {
+    ASSERT_TRUE(ur_case_run(&rust_impl_case, true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -682,6 +728,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_go_sibling_import_parallel);
     RUN_TEST(update_repair_rust);
     RUN_TEST(update_repair_rust_parallel);
+    RUN_TEST(update_repair_rust_impl_in_other_file);
+    RUN_TEST(update_repair_rust_impl_in_other_file_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
 }

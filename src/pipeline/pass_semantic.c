@@ -784,10 +784,34 @@ static CBMFileResult *sem_get_or_extract(cbm_pipeline_ctx_t *ctx, int file_idx,
     return r;
 }
 
-/* Resolve Rust impl traits for one file's extraction results. */
+void cbm_semantic_impl_trait_edge(cbm_gbuf_t *edges, const cbm_gbuf_node_t *type,
+                                  const cbm_gbuf_node_t *trait, const char *rel) {
+    if (!rel || !type->file_path || strcmp(type->file_path, rel) == 0) {
+        cbm_gbuf_insert_edge(edges, type->id, trait->id, "IMPLEMENTS", "{}");
+        return;
+    }
+    /* An escape writes up to six bytes for one; a path cut short would name
+     * another file, so the buffer holds the whole of it. */
+    static const char head[] = "{\"impl_file\":\"";
+    static const char tail[] = "\"}";
+    size_t cap = sizeof(head) + (strlen(rel) * strlen("\\u0000")) + sizeof(tail);
+    char *props = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, cap);
+    if (!props) {
+        cbm_gbuf_insert_edge(edges, type->id, trait->id, "IMPLEMENTS", "{}");
+        return;
+    }
+    memcpy(props, head, sizeof(head));
+    size_t at = sizeof(head) - SKIP_ONE;
+    at += (size_t)cbm_json_escape(props + at, (int)(cap - at), rel);
+    memcpy(props + at, tail, sizeof(tail));
+    cbm_gbuf_insert_edge(edges, type->id, trait->id, "IMPLEMENTS", props);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, props);
+}
+
+/* Resolve Rust impl traits for the extraction results of one file, `rel`. */
 static int resolve_impl_traits(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
-                               const char *module_qn, const char **imp_keys, const char **imp_vals,
-                               int imp_count) {
+                               const char *rel, const char *module_qn, const char **imp_keys,
+                               const char **imp_vals, int imp_count) {
     int count = 0;
     for (int t = 0; t < result->impl_traits.count; t++) {
         CBMImplTrait *it = &result->impl_traits.items[t];
@@ -807,7 +831,7 @@ static int resolve_impl_traits(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
         const cbm_gbuf_node_t *tn = cbm_gbuf_find_by_qn(ctx->gbuf, trait_qn);
         const cbm_gbuf_node_t *sn = cbm_gbuf_find_by_qn(ctx->gbuf, struct_qn);
         if (tn && sn && tn->id != sn->id) {
-            cbm_gbuf_insert_edge(ctx->gbuf, sn->id, tn->id, "IMPLEMENTS", "{}");
+            cbm_semantic_impl_trait_edge(ctx->gbuf, sn, tn, rel);
             count++;
         }
     }
@@ -871,7 +895,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
 
         /* ── IMPLEMENTS from impl_traits (Rust) ─────────────────── */
         implements_count +=
-            resolve_impl_traits(ctx, result, module_qn, imp_keys, imp_vals, imp_count);
+            resolve_impl_traits(ctx, result, rel, module_qn, imp_keys, imp_vals, imp_count);
         cbm_registry_caller_file_end();
 
         free(module_qn);

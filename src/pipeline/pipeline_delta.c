@@ -1489,7 +1489,14 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
             " instr(properties, '\"is_test\":true') > 0,"
             " instr(properties, '\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"') > 0,"
             " CASE WHEN instr(properties, '\"" CBM_PROP_VB6_MEMBER "\"') > 0"
-            " THEN json_extract(properties, '$." CBM_PROP_VB6_MEMBER "') END"
+            " THEN json_extract(properties, '$." CBM_PROP_VB6_MEMBER "') END,"
+            " CASE WHEN instr(properties, '\"" CBM_PROP_PARSE_UNCERTAIN "\"') > 0"
+            " THEN CASE WHEN instr(properties, '\"" CBM_PROP_BASES_UNREAD "\"') > 0"
+            " THEN '\"" CBM_PROP_PARSE_UNCERTAIN "\":\"true\",\"" CBM_PROP_BASES_UNREAD
+            "\":\"true\"'"
+            " ELSE '\"" CBM_PROP_PARSE_UNCERTAIN "\":\"true\"' END"
+            " WHEN instr(properties, '\"" CBM_PROP_BASES_UNREAD "\"') > 0"
+            " THEN '\"" CBM_PROP_BASES_UNREAD "\":\"true\"' END"
             " FROM nodes"
             " WHERE project = ?1 AND label NOT IN"
             " ('Macro','Comment','Section','Branch','Commit','Tag')"
@@ -1518,6 +1525,9 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         bool typed_only = sqlite3_column_int(stmt, 11) != 0;
         const char *vb6_kind = (const char *)sqlite3_column_text(stmt, 12);
         bool vb6_member = delta_vb6_member_kind(vb6_kind);
+        /* What the bare-call rule for C++ takes for unclear: a definition the
+         * parser may have misread, a class whose bases it could not read. */
+        const char *cpp_marks = (const char *)sqlite3_column_text(stmt, 13);
         char *owner_props =
             parent ? delta_owner_props(project, name, qn, parent, client_props) : NULL;
         const char *props = owner_props ? owner_props : (client_props ? client_props : "{}");
@@ -1528,12 +1538,15 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         char *test_props = is_test ? delta_test_props(seed_props) : NULL;
         const char *verdict_props = test_props ? test_props : seed_props;
         char *vb6_props = vb6_member ? delta_vb6_member_props(verdict_props, vb6_kind) : NULL;
+        char *marked =
+            cpp_marks ? delta_props_with(vb6_props ? vb6_props : verdict_props, cpp_marks) : NULL;
         if ((is_test && !test_props) || (typed_only && !typed_props) ||
-            (vb6_member && !vb6_props)) {
+            (vb6_member && !vb6_props) || (cpp_marks && !marked)) {
             /* A proxy without its verdict would rank as production code, one
              * without its exclusion would join the name strategies, a VB6
              * member without its kind would take any call; the run cannot be
              * trusted, as with an id mismatch below. */
+            cbm_free(CBM_MEM_CLASS_OTHER, marked);
             cbm_free(CBM_MEM_CLASS_OTHER, vb6_props);
             cbm_free(CBM_MEM_CLASS_OTHER, test_props);
             cbm_free(CBM_MEM_CLASS_OTHER, typed_props);
@@ -1545,8 +1558,10 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
         }
         /* Pin the gbuf id to the database id: proxies ARE their rows. */
         cbm_gbuf_set_next_id(gbuf, id);
-        int64_t got = cbm_gbuf_upsert_node(gbuf, label, name, qn, fp ? fp : "", start_line,
-                                           end_line, vb6_props ? vb6_props : verdict_props);
+        int64_t got =
+            cbm_gbuf_upsert_node(gbuf, label, name, qn, fp ? fp : "", start_line, end_line,
+                                 marked ? marked : (vb6_props ? vb6_props : verdict_props));
+        cbm_free(CBM_MEM_CLASS_OTHER, marked);
         cbm_free(CBM_MEM_CLASS_OTHER, vb6_props);
         cbm_free(CBM_MEM_CLASS_OTHER, test_props);
         cbm_free(CBM_MEM_CLASS_OTHER, typed_props);

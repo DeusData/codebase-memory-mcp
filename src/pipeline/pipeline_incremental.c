@@ -2703,12 +2703,13 @@ static bool closure_path_listed(char **paths, int count, const char *path) {
  * so every file of such a node joins the closure, to a fixpoint. So do the
  * other files that write edges onto a node this repair re-creates: the
  * header of a source sharing its Module node (its file-scope references hang
- * on it), and the files holding methods of a re-created type (the method's
- * file makes the DEFINES_METHOD edge). `paths` is
- * the delta (changed, then deleted from index n_changed on); `dependents`
- * already joined. A deleted partner is in the delta already; any other
- * partner outside the discovery declines, as a dependent would. Returns the
- * decline reason, or NULL.
+ * on it), the files holding methods of a re-created type (the method's file
+ * makes the DEFINES_METHOD edge), and the files with a trait implementation
+ * of it (a Rust `impl` makes the type's IMPLEMENTS edge). `paths` is the
+ * delta (changed, then deleted from index n_changed on); `dependents` already
+ * joined. A deleted partner is in the delta already; any other partner
+ * outside the discovery declines, as a dependent would. Returns the decline
+ * reason, or NULL.
  * C-family platform files (foo_win.c / foo_posix.c) are no partners: each
  * definition is its own node with its own path QN, and the `variant_key` that
  * relates them is a function of the definition's own path, name and linkage,
