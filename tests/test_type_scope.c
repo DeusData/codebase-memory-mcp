@@ -2191,6 +2191,107 @@ TEST(type_scope_go_promotion_takes_the_shallowest_depth) {
     return ts_twins("godepth", go_depth_files, CBM_LANG_GO, go_depth_check);
 }
 
+/* A call through an interface to a method it has from an interface it embeds
+ * goes to the declaration there: embedded from the same file, from another
+ * package, two levels down, along two ways to one interface, and through a
+ * struct that embeds the outer interface. `Own` declares List itself. No edge
+ * where two embedded interfaces declare the method (`Both`, and `Split`, whose
+ * second one another file declares), or where the only one is outside the
+ * project (`Ext.Close`, `Fault.Error`); decoy/ declares every name once more. */
+static const ts_file_t go_iface_embed_files[] = {
+    {"go.mod", "module example.com/shop\n\ngo 1.21\n"},
+    {"stock/stock.go", "package stock\n\ntype Stock interface {\n\tReserve(id string) error\n}\n"},
+    {"cart/cart.go",
+     "package cart\n\nimport (\n\t\"io\"\n\n\t\"example.com/shop/stock\"\n)\n\n"
+     "type Person struct{ n string }\n\nfunc (p *Person) Label() string { return p.n }\n\n"
+     "type Items interface {\n\tList() []string\n\tOwner() *Person\n}\n\n"
+     "type Service interface {\n\tItems\n\tstock.Stock\n\tClear() error\n}\n\n"
+     "type Shop interface {\n\tService\n}\n\n"
+     "type Left interface{ Items }\n\ntype Right interface{ Items }\n\n"
+     "type Diamond interface {\n\tLeft\n\tRight\n}\n\n"
+     "type Own interface {\n\tItems\n\tList() []string\n}\n\n"
+     "type CountA interface{ Count() int }\n\ntype CountB interface{ Count() int }\n\n"
+     "type Both interface {\n\tCountA\n\tCountB\n}\n\n"
+     "type Holder interface{ Reserve(id string) error }\n\n"
+     "type Split interface {\n\tHolder\n\tstock.Stock\n}\n\n"
+     "type Ext interface {\n\tio.Closer\n\tItems\n}\n\n"
+     "type Fault interface {\n\terror\n\tItems\n}\n\n"
+     "type Handler struct{ Service }\n\n"
+     "func HereFault(f Fault) { f.List() }\n\n"
+     "func HereError(f Fault) string { return f.Error() }\n\n"
+     "func HereSame(s Service) { s.List() }\n\n"
+     "func HereOther(s Service) { s.Reserve(\"1\") }\n\n"
+     "func HereOwn(s Own) { s.List() }\n\n"
+     "func HereBoth(s Both) { s.Count() }\n\n"
+     "func HereSplit(s Split) { s.Reserve(\"1\") }\n\n"
+     "func HereStruct(h Handler) { h.List() }\n\n"
+     "func HereExt(e Ext) { e.List() }\n\n"
+     "func HereClose(e Ext) { e.Close() }\n"},
+    {"decoy/decoy.go", "package decoy\n\ntype Items interface {\n\tList() []string\n}\n\n"
+                       "type Stock interface {\n\tReserve(id string) error\n}\n\n"
+                       "type Counter interface{ Count() int }\n\n"
+                       "type Door interface{ Close() error }\n\n"
+                       "type Bad struct{}\n\nfunc (b *Bad) Error() string { return \"\" }\n\n"
+                       "type Tag struct{}\n\nfunc (t *Tag) Label() string { return \"\" }\n"},
+    {"app/app.go", "package app\n\nimport \"example.com/shop/cart\"\n\n"
+                   "func Same(s cart.Service) { s.List() }\n\n"
+                   "func Direct(s cart.Service) { s.Clear() }\n\n"
+                   "func Other(s cart.Service) { s.Reserve(\"1\") }\n\n"
+                   "func Deep(s cart.Shop) { s.Reserve(\"1\") }\n\n"
+                   "func Twice(s cart.Diamond) { s.List() }\n\n"
+                   "func OwnList(s cart.Own) { s.List() }\n\n"
+                   "func Tied(s cart.Both) { s.Count() }\n\n"
+                   "func SplitTied(s cart.Split) { s.Reserve(\"1\") }\n\n"
+                   "func InStruct(h *cart.Handler) { h.Reserve(\"1\") }\n\n"
+                   "func Close(e cart.Ext) { e.Close() }\n\n"
+                   "func Result(s cart.Shop) string { return s.Owner().Label() }\n"},
+    {NULL, NULL}};
+
+static int go_iface_embed_check(cbm_store_t *s, const char *project, const char *label) {
+    static const struct {
+        const char *from;
+        const char *to; /* the one declaration reached; NULL: none of `leaf` */
+        const char *leaf;
+    } want[] = {
+        {"HereSame", "cart.Items.List", "List"},
+        {"HereOther", "stock.Stock.Reserve", "Reserve"},
+        {"HereOwn", "cart.Own.List", "List"},
+        {"HereBoth", NULL, "Count"},
+        {"HereSplit", NULL, "Reserve"},
+        {"HereStruct", "cart.Items.List", "List"},
+        {"HereExt", "cart.Items.List", "List"},
+        {"HereClose", NULL, "Close"},
+        {"HereFault", "cart.Items.List", "List"},
+        {"HereError", NULL, "Error"},
+        {"Same", "cart.Items.List", "List"},
+        {"Direct", "cart.Service.Clear", "Clear"},
+        {"Other", "stock.Stock.Reserve", "Reserve"},
+        {"Deep", "stock.Stock.Reserve", "Reserve"},
+        {"Twice", "cart.Items.List", "List"},
+        {"OwnList", "cart.Own.List", "List"},
+        {"Tied", NULL, "Count"},
+        {"SplitTied", NULL, "Reserve"},
+        {"InStruct", "stock.Stock.Reserve", "Reserve"},
+        {"Close", NULL, "Close"},
+        {"Result", "cart.Person.Label", "Label"},
+    };
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
+        int all = ts_calls_to(s, project, want[i].from, want[i].leaf, NULL);
+        int hit = want[i].to ? ts_calls_to(s, project, want[i].from, want[i].to, TS_LSP) : 0;
+        if (all != (want[i].to ? 1 : 0) || hit != all) {
+            printf("  go interface embedding (%s): %s -> %s: %d of %d\n", label, want[i].from,
+                   want[i].to ? want[i].to : "none", hit, all);
+            bad = 1;
+        }
+    }
+    return bad;
+}
+
+TEST(type_scope_go_embedded_interface_methods) {
+    return ts_twins("goiface", go_iface_embed_files, CBM_LANG_GO, go_iface_embed_check);
+}
+
 /* Round 3, N1: the unqualified type name of an embedded field is a field of
  * its depth (Go spec). srv.Server{ Config; base.Handler } with Handler's own
  * field `Config *base.Config`: s.Config is srv.Config at depth 0, in another
@@ -2729,6 +2830,45 @@ TEST(type_scope_incremental_named_type_embed_change_matches_full) {
     PASS();
 }
 
+/* An update that changes what an interface embeds: the callers of the outer
+ * interface are in files that did not change. */
+static int go_iface_embed_after(cbm_store_t *s, const char *project, const char *label) {
+    int old_target = ts_calls_to(s, project, "Run", "p1.Items.List", NULL);
+    int new_target = ts_calls_to(s, project, "Run", "p2.Items.List", TS_LSP);
+    printf("  go embedded interface change (%s): old=%d new=%d\n", label, old_target, new_target);
+    return !(old_target == 0 && new_target == 1);
+}
+
+TEST(type_scope_incremental_embedded_interface_change_matches_full) {
+    const ts_file_t files[] = {
+        {"go.mod", "module example.com/shop\n\ngo 1.21\n"},
+        {"p1/items.go", "package p1\n\ntype Items interface{ List() []string }\n"},
+        {"p2/items.go", "package p2\n\ntype Items interface{ List() []string }\n"},
+        {"cart/cart.go", "package cart\n\nimport (\n\t\"example.com/shop/p1\"\n\t\"example.com/shop/p2\"\n)\n\n"
+                         "var _ p2.Items\n\ntype Service interface{ p1.Items }\n"},
+        {"app/app.go", "package app\n\nimport \"example.com/shop/cart\"\n\n"
+                       "func Run(s cart.Service) { s.List() }\n"},
+        {NULL, NULL}};
+    const ts_file_t edit[] = {
+        {"cart/cart.go", "package cart\n\nimport (\n\t\"example.com/shop/p1\"\n\t\"example.com/shop/p2\"\n)\n\n"
+                         "var _ p1.Items\n\ntype Service interface{ p2.Items }\n"},
+        {NULL, NULL}};
+    ts_incr_result_t r = ts_incremental_checked(files, CBM_LANG_GO, 0, edit,
+                                                "go embedded interface change", NULL,
+                                                go_iface_embed_after);
+    ASSERT_TRUE(r.same_graph);
+    ASSERT_EQ(r.after_bad, 0);
+    /* The interface's own file and its callers re-read, with 40 files around. */
+    const ts_file_t body[] = {
+        {"app/app.go", "package app\n\nimport \"example.com/shop/cart\"\n\n"
+                       "func Run(s cart.Service) {\n\ts.List()\n\ts.List()\n}\n"},
+        {NULL, NULL}};
+    r = ts_incremental(files, CBM_LANG_GO, 40, body, "go embedded interface, caller edit");
+    ASSERT_EQ(r.route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_TRUE(r.same_graph);
+    PASS();
+}
+
 /* Round 3, N4 (the review's go-emb16): a body edit of the file declaring a
  * struct of 17 embedded types is a one-file repair, and the repaired graph is
  * the full index's: the per-file route takes the struct's embedded types from
@@ -3020,6 +3160,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_go_build_variant_values_stay_typed);
     RUN_TEST(type_scope_go_embedded_members_promote);
     RUN_TEST(type_scope_go_promotion_takes_the_shallowest_depth);
+    RUN_TEST(type_scope_go_embedded_interface_methods);
     RUN_TEST(type_scope_go_embedded_field_names_are_fields);
     RUN_TEST(type_scope_go_function_declared_types_are_not_the_package_types);
     RUN_TEST(type_scope_go_local_types_shadow_only_their_block);
@@ -3030,6 +3171,7 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_incremental_body_edit_stays_one_file);
     RUN_TEST(type_scope_incremental_named_type_field_change_matches_full);
     RUN_TEST(type_scope_incremental_named_type_embed_change_matches_full);
+    RUN_TEST(type_scope_incremental_embedded_interface_change_matches_full);
     RUN_TEST(type_scope_incremental_many_embedded_types_match_full);
     RUN_TEST(type_scope_incremental_many_fields_match_full);
     RUN_TEST(type_scope_incremental_python_class_body_binding_matches_full);

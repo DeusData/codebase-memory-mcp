@@ -2650,8 +2650,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      WRITES edges with "value" (go_lsp.c, go_field_funcs.c). An index built
  *      before lacks them for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  76: Go: a call to a method an interface has from an interface it embeds
+ *      leads to its declaration there (go_lsp.c, extract_defs.c). An index
+ *      built before lacks those calls for its unchanged files, so it rebuilds
+ *      once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 75 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 76 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
