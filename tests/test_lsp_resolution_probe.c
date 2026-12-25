@@ -1655,17 +1655,20 @@ TEST(lrp_ts_barrel_module_sharing_a_function_qn) {
 }
 
 /* Star re-exports that form a cycle (a -> b -> a) share one answer: what b
- * re-exports from d under a new name is what a, and c above a, export too,
- * whichever importer asks first. The search for viaB at a returns to a while a
- * is still open; a state may not be fixed as "nothing found" then. The rename
- * keeps the TypeScript resolver's own `export *` chase out, so only the
- * barrel walk can bind these calls, and a decoy defines the same name. */
+ * gets from e, which re-exports d's function under a new name, is what a, and
+ * c above a, export too, whichever importer asks first. The search for viaB at
+ * a returns to a while a is still open; a state may not be fixed as "nothing
+ * found" then. (b may not name viaB itself: a named line ends the search
+ * there, and with it the cycle.) The rename keeps the TypeScript resolver's
+ * own `export *` chase out, so only the barrel walk can bind these calls, and
+ * a decoy defines the same name. */
 TEST(lrp_ts_barrel_star_cycle_shares_answer) {
     static const LRP_File f[] = {
         {"src/cyc/d.ts", "export function deepFn(): number { return 4; }\n"},
         {"src/cyc/a.ts", "export * from './b';\n"},
         {"src/cyc/b.ts", "export * from './a';\n"
-                         "export { deepFn as viaB } from './d';\n"},
+                         "export * from './e';\n"},
+        {"src/cyc/e.ts", "export { deepFn as viaB } from './d';\n"},
         {"src/cyc/c.ts", "export * from './a';\n"},
         {"src/other/decoy.ts", "export function viaB(): number { return 99; }\n"},
         {"src/app.ts", "import { viaB } from './cyc/c';\n"
@@ -1769,6 +1772,10 @@ TEST(lrp_ts_reexport_binds_no_local_name) {
                               "import { run, Base } from './a';\n"
                               "export function useBoth(): number { return run(); }\n"
                               "export class Kid extends Base {}\n"},
+        {"tsconfig.json", "{\"compilerOptions\":{\"baseUrl\":\".\"}}\n"},
+        {"src/both/rooted.ts", "export { Base } from 'src/both/b';\n"
+                               "import { Base } from './a';\n"
+                               "export class RootedKid extends Base {}\n"},
     };
     LRP_Proj lp;
     cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
@@ -1778,12 +1785,16 @@ TEST(lrp_ts_reexport_binds_no_local_name) {
     int other = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "useBoth", "both.b.run");
     int base =
         lrp_exact_edge_by_qn_suffix(store, lp.project, "INHERITS", "both.Kid", "both.a.Base");
-    printf("  [ts/reexport-local] bound=%d own=%d other=%d base=%d\n", bound, own, other, base);
+    int rooted =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "INHERITS", "RootedKid", "both.a.Base");
+    printf("  [ts/reexport-local] bound=%d own=%d other=%d base=%d rooted=%d\n", bound, own, other,
+           base, rooted);
     lrp_cleanup(&lp, store);
     ASSERT_EQ(bound, 0);
     ASSERT_EQ(own, 1);
     ASSERT_EQ(other, 0);
     ASSERT_EQ(base, 1);
+    ASSERT_EQ(rooted, 1);
     PASS();
 }
 
