@@ -2756,8 +2756,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      struct on the File (go_lsp.c, go_field_funcs.c). An index built
  *      before lacks them for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  81: Go: `s.create.ServeGRPC(...)` calls the endpoint of the go-kit server the
+ *      field holds: its WRITES edge names that method in "method", and "value"
+ *      may be another field (go_lsp.c, go_field_funcs.c). An index built before
+ *      has neither for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 80 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 81 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2904,7 +2908,8 @@ typedef struct cbm_go_field_funcs cbm_go_field_funcs_t;
 
 typedef struct {
     const char *field;
-    const char *func; /* "" when the value names no function */
+    const char *func;   /* "" when the value names no function */
+    const char *method; /* of a server made from it: the one that calls it, or "" */
     const char *caller;
     bool reread; /* set in a file the repair re-reads or drops */
 } cbm_go_field_value_row_t;

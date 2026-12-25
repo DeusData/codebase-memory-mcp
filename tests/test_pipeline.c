@@ -58818,6 +58818,229 @@ TEST(pipeline_go_field_func_parallel) {
     return go_field_func_case(true);
 }
 
+/* A go-kit server kept in a struct field: `s.create.ServeGRPC(ctx, req)` calls
+ * the endpoint its NewServer was given, itself often a field; the same for the
+ * HTTP transport, another line of the table. A server the project makes itself
+ * is not one: its ServeGRPC does not run the function that makes it. */
+static int go_kit_server_check(const char *db_path, const char *project, bool swapped) {
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    const char *make = swapped ? ".makeList" : ".makeCreate";
+    const char *other = swapped ? ".makeCreate" : ".makeList";
+    ASSERT_EQ(go_calls_between(s, project, ".server.Create", make, "go_field_func"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".server.Create", other, NULL), 0);
+    ASSERT_EQ(go_calls_between(s, project, ".server.Ping", ".MakePing", "go_field_func"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".server.Traced", ".MakePing", "go_field_func"), 1);
+    ASSERT_EQ(go_calls_between(s, project, ".server.Page", make, "go_field_func"), 1);
+    /* two functions, none, one behind unknown code, two servers, another
+     * package's server, a name that is not go-kit's there, a parameter, three
+     * servers of the project's own, a method the server does not have */
+    static const char *const silent[] = {".server.Two",     ".server.Bare",   ".server.Wrapped",
+                                         ".server.Twice",   ".server.Foreign", ".server.Shadow",
+                                         ".server.Given",   ".server.Logged",  ".server.Own",
+                                         ".server.Crossed", ".server.Plain"};
+    static const char *const makers[] = {".makeList", ".makeCreate", ".MakePing",
+                                         ".newLogged", ".newOwn",     ".newPlain"};
+    for (size_t i = 0; i < sizeof(silent) / sizeof(silent[0]); i++) {
+        for (size_t m = 0; m < sizeof(makers) / sizeof(makers[0]); m++) {
+            ASSERT_EQ(go_calls_between(s, project, silent[i], makers[m], NULL), 0);
+        }
+    }
+    cbm_store_close(s);
+    return 0;
+}
+
+static int go_kit_server_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_kit_server_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    write_temp_file(tmp, "cart/endpoints.go",
+                    "package cart\n"
+                    "\n"
+                    "import \"github.com/go-kit/kit/endpoint\"\n"
+                    "\n"
+                    "type Endpoints struct {\n"
+                    "\tList   endpoint.Endpoint\n"
+                    "\tCreate endpoint.Endpoint\n"
+                    "\tTwo    endpoint.Endpoint\n"
+                    "\tBare   endpoint.Endpoint\n"
+                    "}\n"
+                    "\n"
+                    "func MakeEndpoints(s *Service) *Endpoints {\n"
+                    "\treturn &Endpoints{List: makeList(s), Create: makeCreate(s), Two: makeList(s)}\n"
+                    "}\n"
+                    "\n"
+                    "func Swap(s *Service, e *Endpoints) { e.Two = makeCreate(s) }\n");
+    write_temp_file(tmp, "cart/make.go",
+                    "package cart\n"
+                    "\n"
+                    "import \"github.com/go-kit/kit/endpoint\"\n"
+                    "\n"
+                    "type Service struct{}\n"
+                    "\n"
+                    "func makeList(s *Service) endpoint.Endpoint { return nil }\n"
+                    "\n"
+                    "func makeCreate(s *Service) endpoint.Endpoint { return nil }\n"
+                    "\n"
+                    "func MakePing(s *Service) endpoint.Endpoint { return nil }\n");
+    write_temp_file(tmp, "rpc/server.go",
+                    "package rpc\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/go-kit/kit/endpoint\"\n"
+                    "\tkitot \"github.com/go-kit/kit/tracing/opentracing\"\n"
+                    "\tkitgrpc \"github.com/go-kit/kit/transport/grpc\"\n"
+                    "\tkithttp \"github.com/go-kit/kit/transport/http\"\n"
+                    "\n"
+                    "\t\"example.com/other\"\n"
+                    "\t\"example.com/shop/cart\"\n"
+                    ")\n"
+                    "\n"
+                    "type server struct {\n"
+                    "\tcreate  kitgrpc.Handler\n"
+                    "\tping    kitgrpc.Handler\n"
+                    "\ttraced  kitgrpc.Handler\n"
+                    "\ttwo     kitgrpc.Handler\n"
+                    "\tbare    kitgrpc.Handler\n"
+                    "\twrapped kitgrpc.Handler\n"
+                    "\ttwice   kitgrpc.Handler\n"
+                    "\tforeign kitgrpc.Handler\n"
+                    "\tshadow  kitgrpc.Handler\n"
+                    "\tgiven   kitgrpc.Handler\n"
+                    "\tlogged  kitgrpc.Handler\n"
+                    "\town     kitgrpc.Handler\n"
+                    "\tpage    http.Handler\n"
+                    "\tplain   http.Handler\n"
+                    "\tcrossed kitgrpc.Handler\n"
+                    "}\n"
+                    "\n"
+                    "func NewServer(e *cart.Endpoints, s *cart.Service, given kitgrpc.Handler) *server {\n"
+                    "\tsrv := &server{\n"
+                    "\t\tcreate:  kitgrpc.NewServer(e.Create, decode, encode),\n"
+                    "\t\tping:    kitgrpc.NewServer(cart.MakePing(s), decode, encode),\n"
+                    "\t\ttraced:  kitgrpc.NewServer(kitot.TraceServer(nil, \"ping\")(cart.MakePing(s)), decode, encode),\n"
+                    "\t\ttwo:     kitgrpc.NewServer(e.Two, decode, encode),\n"
+                    "\t\tbare:    kitgrpc.NewServer(e.Bare, decode, encode),\n"
+                    "\t\twrapped: kitgrpc.NewServer(other.Limit(cart.MakePing(s)), decode, encode),\n"
+                    "\t\ttwice:   kitgrpc.NewServer(e.Create, decode, encode),\n"
+                    "\t\tforeign: other.NewServer(e.Create, decode, encode),\n"
+                    "\t\tgiven:   given,\n"
+                    "\t\tlogged:  newLogged(e.Create),\n"
+                    "\t\town:     newOwn(s),\n"
+                    "\t\tpage:    kithttp.NewServer(e.Create, decode, encode),\n"
+                    "\t\tplain:   newPlain(s),\n"
+                    "\t\tcrossed: kithttp.NewServer(e.Create, decode, encode),\n"
+                    "\t}\n"
+                    "\tsrv.twice = kitgrpc.NewServer(cart.MakePing(s), decode, encode)\n"
+                    "\treturn srv\n"
+                    "}\n"
+                    "\n"
+                    "func shadowed(e *cart.Endpoints, kitgrpc other.Kit) *server {\n"
+                    "\treturn &server{shadow: kitgrpc.NewServer(e.Create, decode, encode)}\n"
+                    "}\n"
+                    "\n"
+                    "func newLogged(list endpoint.Endpoint) kitgrpc.Handler { return nil }\n"
+                    "\n"
+                    "func newOwn(s *cart.Service) kitgrpc.Handler { return nil }\n"
+                    "\n"
+                    "func newPlain(s *cart.Service) http.Handler { return nil }\n"
+                    "\n"
+                    "func decode(ctx, r interface{}) (interface{}, error) { return r, nil }\n"
+                    "\n"
+                    "func encode(ctx, r interface{}) (interface{}, error) { return r, nil }\n");
+    static const char methods[] =
+                    "package rpc\n"
+                    "\n"
+                    "func (s *server) Create(ctx, req interface{}) { s.create.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Ping(ctx, req interface{}) { s.ping.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Traced(ctx, req interface{}) { s.traced.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Two(ctx, req interface{}) { s.two.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Bare(ctx, req interface{}) { s.bare.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Wrapped(ctx, req interface{}) { s.wrapped.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Twice(ctx, req interface{}) { s.twice.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Foreign(ctx, req interface{}) { s.foreign.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Shadow(ctx, req interface{}) { s.shadow.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Given(ctx, req interface{}) { s.given.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Logged(ctx, req interface{}) { s.logged.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Own(ctx, req interface{}) { s.own.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func (s *server) Page(w, r interface{}) { s.page.ServeHTTP(w, r) }\n"
+                    "\n"
+                    "func (s *server) Plain(w, r interface{}) { s.plain.ServeHTTP(w, r) }\n"
+                    "\n"
+                    "func (s *server) Crossed(ctx, req interface{}) { s.crossed.ServeGRPC(ctx, req) }\n"
+                    "\n"
+                    "func rest() {";
+    char edited[sizeof(methods) + 16];
+    snprintf(edited, sizeof(edited), "%s}\n", methods);
+    write_temp_file(tmp, "rpc/methods.go", edited);
+    for (int i = 0; i < (parallel ? 52 : 12); i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    char db_path[512];
+    char project[256];
+    snprintf(db_path, sizeof(db_path), "%s/server.db", tmp);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_kit_server_check(db_path, project, false), 0);
+
+    /* a body in the methods' file changes: it alone is read again */
+    snprintf(edited, sizeof(edited), "%s _ = 1 }\n", methods);
+    write_temp_file(tmp, "rpc/methods.go", edited);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_kit_server_check(db_path, project, false), 0);
+
+    /* the function changes two fields away from the method */
+    write_temp_file(tmp, "cart/endpoints.go",
+                    "package cart\n"
+                    "\n"
+                    "import \"github.com/go-kit/kit/endpoint\"\n"
+                    "\n"
+                    "type Endpoints struct {\n"
+                    "\tList   endpoint.Endpoint\n"
+                    "\tCreate endpoint.Endpoint\n"
+                    "\tTwo    endpoint.Endpoint\n"
+                    "\tBare   endpoint.Endpoint\n"
+                    "}\n"
+                    "\n"
+                    "func MakeEndpoints(s *Service) *Endpoints {\n"
+                    "\treturn &Endpoints{List: makeList(s), Create: makeList(s), Two: makeList(s)}\n"
+                    "}\n"
+                    "\n"
+                    "func Swap(s *Service, e *Endpoints) { e.Two = makeCreate(s) }\n");
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    ASSERT_EQ(go_kit_server_check(db_path, project, true), 0);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_kit_grpc_server) {
+    return go_kit_server_case(false);
+}
+
+TEST(pipeline_go_kit_grpc_server_parallel) {
+    return go_kit_server_case(true);
+}
+
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
 /* #1172: legacy partial incremental purge must scan the loaded graph buffer
  * ONCE for the whole batch of changed + deleted files, not once per file. */
@@ -60214,6 +60437,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_field_func_parallel);
     RUN_TEST(pipeline_go_field_func_unowned_set);
     RUN_TEST(pipeline_go_field_func_unowned_set_parallel);
+    RUN_TEST(pipeline_go_kit_grpc_server);
+    RUN_TEST(pipeline_go_kit_grpc_server_parallel);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel);
 }

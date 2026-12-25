@@ -1168,7 +1168,8 @@ static void delta_gf_value(sqlite3_stmt *st, void *ud) {
     const char *rel = delta_col(&b->arena, st, CBM_SZ_3);
     b->values[b->value_count++] = (cbm_go_field_value_row_t){
         delta_col(&b->arena, st, 0), delta_col(&b->arena, st, SKIP_ONE),
-        delta_col(&b->arena, st, PAIR_LEN), rel && cbm_ht_get(g->paths, rel) != NULL};
+        delta_col(&b->arena, st, CBM_SZ_4), delta_col(&b->arena, st, PAIR_LEN),
+        rel && cbm_ht_get(g->paths, rel) != NULL};
 }
 
 static void delta_gf_unowned(sqlite3_stmt *st, void *ud) {
@@ -1218,7 +1219,8 @@ int cbm_delta_go_field_base(cbm_store_t *store, const char *project, const char 
     bool ok =
         delta_each_row(store, project,
                        "SELECT t.qualified_name, json_extract(e.properties, '$.value'),"
-                       " s.qualified_name, s.file_path FROM edges e"
+                       " s.qualified_name, s.file_path,"
+                       " json_extract(e.properties, '$.method') FROM edges e"
                        " JOIN nodes s ON s.id = e.source_id JOIN nodes t ON t.id = e.target_id"
                        " WHERE e.project = ?1 AND e.type = 'WRITES'"
                        " AND instr(e.properties, '\"strategy\":\"go_field_func\"') > 0"

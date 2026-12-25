@@ -6,7 +6,10 @@
  * value a field is given and for each use (CBM_RESOLVED_FIELD_FUNC_*); the
  * workers collect them here, and the post-resolve step joins them: a field
  * whose every value outside the tests is one project function leads its uses to
- * that function. Two functions, or a value that names none, lead nowhere.
+ * that function. Two functions, or a value that names none, lead nowhere. A
+ * server made from a function (GO_SERVER_MAKERS, go_lsp.c) stands for it, also
+ * for `x.f.ServeGRPC(...)`, the "method" of the value; and as the function may
+ * be taken from another field, what that one holds answers for both.
  *
  * The values stay in the graph as WRITES edges onto the Field, with the
  * function in "value" ("" for a value that names none).
@@ -42,6 +45,7 @@ typedef enum { GO_FIELD_SET, GO_FIELD_UNOWNED, GO_FIELD_USE } go_field_row_kind_
 typedef struct {
     const char *field;  /* unowned: its name alone */
     const char *func;   /* a set: the function, NULL when it names none */
+    const char *method; /* a set: what calls func, when a server holds it; a use of that */
     const char *caller; /* a set or a call: the function it stands in */
     const char *route;  /* a route's handler: the Route */
     const char *rel;
@@ -199,9 +203,12 @@ static void go_field_gather(go_field_file_t *file, const char *rel, const CBMFil
             out.site = 0;
         } else if (row->kind == CBM_RESOLVED_FIELD_FUNC_SET ||
                    (row->kind == CBM_RESOLVED_FIELD_FUNC_USE &&
-                    strcmp(row->strategy, "lsp_field_call") == 0)) {
-            out.kind = row->kind == CBM_RESOLVED_FIELD_FUNC_SET ? GO_FIELD_SET : GO_FIELD_USE;
-            out.func = row->reason;
+                    strcmp(row->strategy, "lsp_field_argument") != 0)) {
+            bool is_set = row->kind == CBM_RESOLVED_FIELD_FUNC_SET;
+            bool served = is_set && strcmp(row->strategy, "lsp_field_value") != 0;
+            out.kind = is_set ? GO_FIELD_SET : GO_FIELD_USE;
+            out.func = is_set ? row->reason : NULL;
+            out.method = served ? row->strategy : is_set ? NULL : row->reason;
             out.caller = row->caller_qn;
         } else {
             continue;
@@ -240,12 +247,13 @@ static void go_field_gather(go_field_file_t *file, const char *rel, const CBMFil
 
 /* The gathered rows with copies of their texts, or NULL. */
 static go_field_batch_t *go_field_pack(const go_field_file_t *file) {
-    enum { GO_ROW_TEXTS = 5 };
+    enum { GO_ROW_TEXTS = 6 };
     size_t size = sizeof(go_field_batch_t) + ((size_t)file->count * sizeof(go_field_row_t));
     size_t at = size;
     for (int i = 0; i < file->count; i++) {
         const go_field_row_t *r = &file->rows[i];
-        const char *const texts[GO_ROW_TEXTS] = {r->field, r->func, r->caller, r->route, r->rel};
+        const char *const texts[GO_ROW_TEXTS] = {r->field,  r->func,  r->method,
+                                                 r->caller, r->route, r->rel};
         for (int t = 0; t < GO_ROW_TEXTS; t++) {
             size += texts[t] ? strlen(texts[t]) + SKIP_ONE : 0;
         }
@@ -258,8 +266,8 @@ static go_field_batch_t *go_field_pack(const go_field_file_t *file) {
     for (int i = 0; i < file->count; i++) {
         go_field_row_t *r = &batch->rows[i];
         *r = file->rows[i];
-        const char **const texts[GO_ROW_TEXTS] = {&r->field, &r->func, &r->caller, &r->route,
-                                                  &r->rel};
+        const char **const texts[GO_ROW_TEXTS] = {&r->field,  &r->func,  &r->method,
+                                                  &r->caller, &r->route, &r->rel};
         for (int t = 0; t < GO_ROW_TEXTS; t++) {
             if (*texts[t]) {
                 size_t len = strlen(*texts[t]) + SKIP_ONE;
@@ -344,11 +352,23 @@ static const cbm_gbuf_node_t *go_project_func(const cbm_pipeline_ctx_t *ctx, con
                : NULL;
 }
 
+/* The function or the field a value names, or NULL. */
+static const cbm_gbuf_node_t *go_project_value(const cbm_pipeline_ctx_t *ctx, const char *qn) {
+    const cbm_gbuf_node_t *n = go_project_func(ctx, qn);
+    if (!n && qn) {
+        n = cbm_gbuf_find_by_qn(ctx->gbuf, qn);
+        n = n && n->label && strcmp(n->label, "Field") == 0 ? n : NULL;
+    }
+    return n;
+}
+
 /* What the graph holds of one field given values by one function: the function
- * every value names, "" when they do not agree on one. */
+ * (or field) every value names and the method of a server that calls it, both ""
+ * when they do not agree on one. */
 typedef struct {
     const char *field;
     const char *func;
+    const char *method;
     const char *caller; /* the function, or the File for a package variable */
 } go_field_value_t;
 
@@ -357,7 +377,12 @@ static int go_field_value_cmp(const void *left, const void *right) {
     const go_field_value_t *b = right;
     int c = strcmp(a->field, b->field);
     c = c ? c : strcmp(a->caller, b->caller);
-    return c ? c : strcmp(a->func, b->func);
+    c = c ? c : strcmp(a->func, b->func);
+    return c ? c : strcmp(a->method, b->method);
+}
+
+static bool go_field_same_value(const go_field_value_t *a, const go_field_value_t *b) {
+    return strcmp(a->func, b->func) == 0 && strcmp(a->method, b->method) == 0;
 }
 
 /* Sort the values and leave one per field and caller. */
@@ -371,15 +396,16 @@ static int go_field_merge_values(go_field_value_t *values, int count) {
         if (!last || strcmp(last->field, values[i].field) != 0 ||
             strcmp(last->caller, values[i].caller) != 0) {
             values[n++] = values[i];
-        } else if (strcmp(last->func, values[i].func) != 0) {
+        } else if (!go_field_same_value(last, &values[i])) {
             last->func = "";
+            last->method = "";
         }
     }
     return n;
 }
 
 /* The values among the sorted rows, one per field and caller, of the fields
- * that hold a project function somewhere (`stored`: or did). */
+ * that hold a project function or field somewhere (`stored`: or did). */
 static int go_field_values(const cbm_pipeline_ctx_t *ctx, cbm_go_field_funcs_t *f,
                            const CBMHashTable *stored, go_field_value_t *out) {
     int n = 0;
@@ -388,7 +414,7 @@ static int go_field_values(const cbm_pipeline_ctx_t *ctx, cbm_go_field_funcs_t *
         bool holds = stored && cbm_ht_get(stored, f->rows[i].field);
         while (end < f->count && f->rows[end].kind == GO_FIELD_SET &&
                strcmp(f->rows[end].field, f->rows[i].field) == 0) {
-            holds = holds || go_project_func(ctx, f->rows[end].func);
+            holds = holds || go_project_value(ctx, f->rows[end].func);
             end++;
         }
         for (int r = i; r < end && holds; r++) {
@@ -397,7 +423,7 @@ static int go_field_values(const cbm_pipeline_ctx_t *ctx, cbm_go_field_funcs_t *
                 strcmp(row->rel, f->rows[r - 1].rel) == 0) {
                 continue; /* the same place, read again */
             }
-            const cbm_gbuf_node_t *func = go_project_func(ctx, row->func);
+            const cbm_gbuf_node_t *func = go_project_value(ctx, row->func);
             const cbm_gbuf_node_t *caller = go_project_func(ctx, row->caller);
             if (!caller) {
                 caller = cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, row->rel);
@@ -406,8 +432,9 @@ static int go_field_values(const cbm_pipeline_ctx_t *ctx, cbm_go_field_funcs_t *
                 f->failed = true;
                 continue;
             }
-            out[n++] = (go_field_value_t){row->field, func ? func->qualified_name : "",
-                                          caller->qualified_name};
+            out[n++] =
+                (go_field_value_t){row->field, func ? func->qualified_name : "",
+                                   func && row->method ? row->method : "", caller->qualified_name};
         }
         i = end;
     }
@@ -419,34 +446,55 @@ static const char *go_field_name(const char *field_qn) {
     return dot ? dot + SKIP_ONE : field_qn;
 }
 
-/* The values of one field, from *at on in the sorted `values`: the function all
- * of them name, "" when they do not agree on one or its name is `unowned`;
- * NULL when none names one. *at moves behind them. */
-static const char *go_field_answer(const go_field_value_t *values, int count,
-                                   const CBMHashTable *unowned, int *at) {
-    const char *field = values[*at].field;
-    const char *func = values[*at].func;
+/* The values of one field, from *at on in the sorted `values`: the one value all
+ * of them are, one without a function when they do not agree or the field's name
+ * is `unowned`. False when none names a function. *at moves behind them. */
+static bool go_field_answer(const go_field_value_t *values, int count, const CBMHashTable *unowned,
+                            int *at, go_field_value_t *answer) {
     bool holds = false;
-    for (; *at < count && strcmp(values[*at].field, field) == 0; (*at)++) {
+    *answer = values[*at];
+    for (; *at < count && strcmp(values[*at].field, answer->field) == 0; (*at)++) {
         holds = holds || values[*at].func[0];
-        func = strcmp(func, values[*at].func) == 0 ? func : "";
-    }
-    if (!holds) {
-        return NULL;
-    }
-    return cbm_ht_get(unowned, go_field_name(field)) ? "" : func;
-}
-
-/* field -> its one function, for the fields that have one. */
-static void go_field_answers(CBMHashTable *answers, const go_field_value_t *values, int count,
-                             const CBMHashTable *unowned) {
-    for (int at = 0; at < count;) {
-        const char *field = values[at].field;
-        const char *func = go_field_answer(values, count, unowned, &at);
-        if (func && func[0]) {
-            cbm_ht_set(answers, field, (void *)func);
+        if (!go_field_same_value(answer, &values[*at])) {
+            answer->func = "";
+            answer->method = "";
         }
     }
+    if (cbm_ht_get(unowned, go_field_name(answer->field))) {
+        answer->func = "";
+        answer->method = "";
+    }
+    return holds;
+}
+
+/* field -> its one value, for the fields that have one; kept in `out`. */
+static void go_field_answers(CBMHashTable *answers, const go_field_value_t *values, int count,
+                             const CBMHashTable *unowned, go_field_value_t *out) {
+    for (int at = 0; at < count; out++) {
+        if (go_field_answer(values, count, unowned, &at, out) && out->func[0]) {
+            cbm_ht_set(answers, out->field, out);
+        }
+    }
+}
+
+/* The function a use of `field` runs, through the fields its value is taken
+ * from, or NULL. A `method` of the value counts for a server that calls the
+ * function from it. */
+static const char *go_field_func(const cbm_pipeline_ctx_t *ctx, const CBMHashTable *answers,
+                                 const char *field, const char *method) {
+    enum { MAX_FIELDS = 8 };
+    const go_field_value_t *at = cbm_ht_get(answers, field);
+    if (!at || (method && strcmp(at->method, method) != 0)) {
+        return NULL;
+    }
+    for (int i = 0; at && i < MAX_FIELDS; i++) {
+        if (go_project_func(ctx, at->func)) {
+            return at->func;
+        }
+        at = cbm_ht_get(answers, at->func);
+        at = at && !at->method[0] ? at : NULL; /* a server is no function to serve */
+    }
+    return NULL;
 }
 
 /* Whether both have the same fields, each of which holds a function and leads
@@ -460,9 +508,11 @@ static bool go_field_same_answers(const go_field_value_t *before, int before_cou
         if (strcmp(before[b].field, after[a].field) != 0) {
             return false;
         }
-        const char *was = go_field_answer(before, before_count, unowned_before, &b);
-        const char *is = go_field_answer(after, after_count, unowned_after, &a);
-        if (!was || !is || strcmp(was, is) != 0) {
+        go_field_value_t was;
+        go_field_value_t is;
+        if (!go_field_answer(before, before_count, unowned_before, &b, &was) ||
+            !go_field_answer(after, after_count, unowned_after, &a, &is) ||
+            !go_field_same_value(&was, &is)) {
             return false;
         }
     }
@@ -480,8 +530,10 @@ static void go_field_write_values(cbm_pipeline_ctx_t *ctx, const go_field_value_
         char esc[CBM_SZ_512];
         char props[CBM_SZ_1K];
         cbm_json_escape(esc, sizeof(esc), values[i].func);
-        snprintf(props, sizeof(props), "{\"strategy\":\"%s\",\"value\":\"%s\"}", GO_FIELD_STRATEGY,
-                 esc);
+        const char *method = values[i].method;
+        snprintf(props, sizeof(props), "{\"strategy\":\"%s\",\"value\":\"%s\"%s%s%s}",
+                 GO_FIELD_STRATEGY, esc, method[0] ? ",\"method\":\"" : "", method,
+                 method[0] ? "\"" : "");
         cbm_gbuf_insert_edge(ctx->gbuf, caller->id, field->id, "WRITES", props);
     }
 }
@@ -546,7 +598,7 @@ static void go_field_drop_handlers(cbm_pipeline_ctx_t *ctx, const cbm_go_field_f
     int cap = 0;
     for (int i = 0; i < f->count; i++) {
         const go_field_row_t *use = &f->rows[i];
-        const cbm_gbuf_node_t *route = use->route && cbm_ht_get(answers, use->field)
+        const cbm_gbuf_node_t *route = use->route && go_field_func(ctx, answers, use->field, NULL)
                                            ? cbm_gbuf_find_by_qn(ctx->gbuf, use->route)
                                            : NULL;
         const cbm_gbuf_node_t *field = route ? cbm_gbuf_find_by_qn(ctx->gbuf, use->field) : NULL;
@@ -649,7 +701,8 @@ static void go_field_add_stored(go_field_state_t *st, const cbm_go_field_base_t 
     for (int i = 0; i < base->value_count; i++) {
         const cbm_go_field_value_row_t *row = &base->values[i];
         if (all || !row->reread) {
-            st->values[st->count++] = (go_field_value_t){row->field, row->func, row->caller};
+            st->values[st->count++] =
+                (go_field_value_t){row->field, row->func, row->method, row->caller};
         }
     }
     for (int i = 0; i < base->unowned_count; i++) {
@@ -710,14 +763,18 @@ void cbm_pipeline_go_field_funcs_link(cbm_pipeline_ctx_t *ctx) {
     go_field_state_t now = {0};
     CBMHashTable *answers = go_field_join(ctx, f, &fresh, &now) ? cbm_ht_create(CBM_SZ_64) : NULL;
     int linked = 0;
-    if (answers && go_field_write_unowned(ctx, f, now.values, now.count)) {
-        go_field_answers(answers, now.values, now.count, now.unowned);
+    go_field_value_t *held =
+        cbm_calloc(CBM_MEM_CLASS_RESOLVE, ((size_t)now.count + SKIP_ONE) * sizeof(*held));
+    if (answers && held && go_field_write_unowned(ctx, f, now.values, now.count)) {
+        go_field_answers(answers, now.values, now.count, now.unowned, held);
         go_field_write_values(ctx, fresh.values, fresh.count);
         go_field_drop_handlers(ctx, f, answers);
         for (int i = 0; i < f->count; i++) {
-            const char *func =
-                f->rows[i].kind == GO_FIELD_USE ? cbm_ht_get(answers, f->rows[i].field) : NULL;
-            linked += func ? go_field_link_use(ctx, &f->rows[i], func) : 0;
+            const go_field_row_t *use = &f->rows[i];
+            const char *func = use->kind == GO_FIELD_USE
+                                   ? go_field_func(ctx, answers, use->field, use->method)
+                                   : NULL;
+            linked += func ? go_field_link_use(ctx, use, func) : 0;
         }
         if (base) {
             go_field_restore_handles(ctx, base);
@@ -731,6 +788,7 @@ void cbm_pipeline_go_field_funcs_link(cbm_pipeline_ctx_t *ctx) {
     snprintf(num, sizeof(num), "%d", linked);
     cbm_log_info("pass.done", "pass", "go_field_funcs", "linked", num);
     cbm_ht_free(answers);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, held);
     go_field_state_free(&now);
     go_field_state_free(&fresh);
     cbm_go_field_funcs_free(f);
