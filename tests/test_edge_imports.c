@@ -3074,6 +3074,14 @@ TEST(ei_ts_every_change_that_importers_see_counts) {
          EI_PLAIN("export function E() { return 1; }"), true},
         {"interface to class", EI_PLAIN("export interface E { a: number }"),
          EI_PLAIN("export class E { a: number }"), true},
+        {"field of any gets a class", EI_PLAIN("export interface E { part: any }"),
+         EI_PLAIN("export interface E { part: Base }"), true},
+        {"field type of the file's own",
+         EI_PLAIN("class P {}\nclass Q {}\nexport interface E { part: P; base: Base }"),
+         EI_PLAIN("class P {}\nclass Q {}\nexport interface E { part: Q; base: Base }"), true},
+        {"field type of a namespace",
+         EI_PLAIN("import * as ns from './base';\nexport interface E { part: ns.Base }"),
+         EI_PLAIN("import * as ns from './base';\nexport interface E { part: ns.Other }"), true},
         {"base address of requests",
          EI_PLAIN("import axios from 'axios';\n"
                   "export const E = axios.create({ baseURL: '/v1' });"),
@@ -3096,6 +3104,13 @@ TEST(ei_ts_every_change_that_importers_see_counts) {
         {"function's body", EI_PLAIN("export function E(x: Base): Base { return x; }"),
          EI_PLAIN("export function E(x: Base): Base { return x.base(); }"), false},
         {"value", EI_PLAIN("export const E = 1;"), EI_PLAIN("export const E = 2;"), false},
+        {"parameter's name",
+         EI_PLAIN("export class E extends Base { go(a: number) { return 1; } }"),
+         EI_PLAIN("export class E extends Base { go(b: number) { return 1; } }"), false},
+        {"default value", EI_PLAIN("export function E(a: number) { return 1; }"),
+         EI_PLAIN("export function E(a: number = 1) { return 1; }"), false},
+        {"fields of built-in types", EI_PLAIN("export interface E { part: Base; a: string }"),
+         EI_PLAIN("export interface E { part: Base; a?: any; b: number; c: Date }"), false},
     };
 #undef EI_CLASS
 #undef EI_PLAIN

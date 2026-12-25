@@ -33,6 +33,7 @@
 #include "foundation/mem_core.h"
 #include "foundation/sha256.h"
 #include "pipeline/doc_links.h"  /* cbm_doclinks_storable_scope */
+#include "pipeline/pass_lsp_cross.h"
 #include "pipeline/type_scope.h" /* the type labels identities may name */
 #include "pipeline/worker_pool.h"
 #define XXH_INLINE_ALL
@@ -1326,42 +1327,53 @@ int cbm_lsp_surface_scope_from_json(CBMArena *arena, const char *json, cbm_lsp_s
     return SKIP_ONE;
 }
 
-/* What a file declares, as its source text has it: names, kinds, bases,
- * signatures, types of fields, decorators, no bodies. It has to hold what stands
- * behind the two values of a JS/TS row that cbm_lsp_surface_same_declarations
- * leaves out. */
 static uint64_t surface_declared_text(uint64_t hash, const char *text) {
     text = text ? text : "";
     return XXH3_64bits_withSeed(text, strlen(text) + SKIP_ONE, hash);
 }
 
+/* What stands behind the two values of a JS/TS row that other files decide
+ * (surface_same_defs), as the source text has it: the bases of the definitions,
+ * and the fields whose type is one name that the file imports or declares. No
+ * other name resolves (pxc_resolve_base_qn), so a field of a built-in type counts
+ * as little here as in the row. The number is hashed with the row: a field that
+ * gets a class of another file for its type is missing from the row of the file
+ * read alone, just as it was from the stored one. */
 static uint64_t surface_declared(const CBMFileResult *result) {
     uint64_t hash = 0;
     for (int i = 0; i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
-        const char *const texts[] = {
-            d->label,     d->qualified_name, d->parent_class,
-            d->signature, d->return_type,    d->is_getter ? "get" : d->is_setter ? "set" : ""};
-        for (size_t t = 0; t < sizeof(texts) / sizeof(texts[0]); t++) {
-            hash = surface_declared_text(hash, texts[t]);
+        for (int b = 0; d->base_classes && d->base_classes[b]; b++) {
+            hash = surface_declared_text(hash, d->qualified_name);
+            hash = surface_declared_text(hash, d->base_classes[b]);
         }
-        const char *const *const lists[] = {d->base_classes, d->decorators};
-        for (size_t l = 0; l < sizeof(lists) / sizeof(lists[0]); l++) {
-            for (const char *const *text = lists[l]; text && *text; text++) {
-                hash = surface_declared_text(hash, *text);
-            }
-            hash = surface_declared_text(hash, NULL);
-        }
-        for (int p = 0; d->signature_param_types && p < d->signature_param_count; p++) {
-            hash = surface_declared_text(hash, d->signature_param_types[p]);
-        }
+    }
+    if (result->field_types.count == 0) {
+        return hash;
+    }
+    CBMArena names;
+    cbm_arena_init(&names);
+    CBMHashTable *known = cbm_ht_create((uint32_t)(result->imports.count + result->defs.count));
+    for (int i = 0; i < result->imports.count; i++) {
+        const char *name = result->imports.items[i].local_name;
+        cbm_ht_set(known, name, (void *)name);
+    }
+    for (int i = 0; i < result->defs.count; i++) {
+        const char *name = result->defs.items[i].name;
+        cbm_ht_set(known, name, (void *)name);
     }
     for (int i = 0; i < result->field_types.count; i++) {
         const CBMFieldType *field = &result->field_types.items[i];
-        hash = surface_declared_text(hash, field->class_qn);
-        hash = surface_declared_text(hash, field->field_name);
-        hash = surface_declared_text(hash, field->type_text);
+        const char *type = cbm_pxc_ts_annotation_type_name(&names, field->type_text);
+        const char *first = type ? cbm_arena_strndup(&names, type, strcspn(type, ".")) : NULL;
+        if (first && (!known || cbm_ht_get(known, first))) {
+            hash = surface_declared_text(hash, field->class_qn);
+            hash = surface_declared_text(hash, field->field_name);
+            hash = surface_declared_text(hash, type);
+        }
     }
+    cbm_ht_free(known);
+    cbm_arena_destroy(&names);
     return hash;
 }
 

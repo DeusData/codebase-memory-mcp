@@ -1997,11 +1997,7 @@ static const char *pxc_py_annotation_type_name(CBMArena *arena, const char *text
     return cbm_arena_strndup(arena, text, n);
 }
 
-/* TypeScript: the one type a field annotation names, for the base-class
- * resolver: `RendererOptions<HostNode, HostElement>` -> RendererOptions,
- * `Foo | null` / `Foo | undefined` -> Foo. Anything else (a union of types,
- * a function or object type, an array) names no single type: NULL. */
-static const char *pxc_ts_annotation_type_name(CBMArena *arena, const char *text) {
+const char *cbm_pxc_ts_annotation_type_name(CBMArena *arena, const char *text) {
     if (!text) {
         return NULL;
     }
@@ -5612,7 +5608,7 @@ static const pxc_engine_t pxc_engines[] = {
      .field_source = PXC_FIELDS_ANNOTATIONS,
      .field_owner_label = "Class",
      .field_owner_label_alt = "Interface",
-     .field_type_name = pxc_ts_annotation_type_name,
+     .field_type_name = cbm_pxc_ts_annotation_type_name,
      .field_langs = {CBM_LANG_TYPESCRIPT, CBM_LANG_TSX},
      .field_lang_count = 2},
     /* The JVM def universe, Kotlin defs included. Its imports name members of
