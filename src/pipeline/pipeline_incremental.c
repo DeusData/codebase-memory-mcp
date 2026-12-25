@@ -4550,6 +4550,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_registry_t *registry = NULL;
     cbm_path_alias_collection_t *path_aliases = NULL;
     cbm_include_universe_t *include_universe = NULL;
+    cbm_python_packages_t *python_packages = NULL;
     CBMHashTable *indexed_files = NULL;
     CBMHashTable *stale_surface_set = NULL;
     closure_resolve_t cr = {0};
@@ -4784,6 +4785,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         goto out;
     }
     include_universe = cbm_include_universe_new(files, file_count);
+    python_packages = cbm_python_packages_new(files, file_count);
     /* The proxies carry no edges: a barrel walk from a re-parsed importer
      * reads those of the unchanged files from the store. */
     barrel_store = cbm_delta_barrel_store_new(staging, project, gbuf, snapshot, snapshot_count);
@@ -4796,6 +4798,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
                                       .snapshot_count = snapshot_count};
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
+        .python_packages = python_packages,
         .project_name = project,
         .repo_path = cbm_pipeline_repo_path(p),
         .indexed_files = indexed_files,
@@ -5178,6 +5181,7 @@ out:
     }
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
+    cbm_python_packages_free(python_packages);
     cbm_ht_free(indexed_files); /* keys borrowed from files */
     if (gbuf) {
         cbm_gbuf_free(gbuf);
@@ -5615,10 +5619,12 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_path_alias_collection_t *path_aliases =
         cbm_load_path_aliases_excluded(cbm_pipeline_repo_path(p), excluded_dirs, excluded_count);
     cbm_include_universe_t *include_universe = cbm_include_universe_new(files, file_count);
+    cbm_python_packages_t *python_packages = cbm_python_packages_new(files, file_count);
     CBMHashTable *indexed_files = cbm_pipeline_indexed_files_new(files, file_count);
 
     cbm_pipeline_ctx_t ctx = {
         .include_universe = include_universe,
+        .python_packages = python_packages,
         .project_name = project,
         .repo_path = cbm_pipeline_repo_path(p),
         .indexed_files = indexed_files,
@@ -5722,6 +5728,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
         cbm_registry_free(registry);
         cbm_path_alias_collection_free(path_aliases);
         cbm_include_universe_free(include_universe);
+        cbm_python_packages_free(python_packages);
         cbm_ht_free(indexed_files); /* keys borrowed from files */
         incr_free_edge_capture(&edge_cap);
         cbm_store_free_coverage(old_cov, old_cov_count);
@@ -5822,6 +5829,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_registry_free(registry);
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
+    cbm_python_packages_free(python_packages);
     cbm_ht_free(indexed_files); /* keys borrowed from files */
 
     /* Re-link inbound cross-file edges that the purge orphaned. Runs after
@@ -5844,6 +5852,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
      * update through the manifest check below. */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     bool flows_ok = cbm_pipeline_route_data_flows_scoped(existing, changed_files, ci) >= 0;
+    (void)cbm_pipeline_tests_over_routes(existing);
     if (flows_ok) {
         cbm_log_info("pass.timing", "pass", "incr_data_flows", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));

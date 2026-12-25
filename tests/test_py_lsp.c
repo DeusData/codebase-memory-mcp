@@ -6065,6 +6065,43 @@ TEST(pylsp_range_direct_subtree_pruning_has_absolute_bound) {
 }
 
 /* Test scratch storage must be gone before these retained bindings are read. */
+/* A verb on the client class of an HTTP library has a row of its own: the
+ * pipeline reads the external name from it. Any other method, class or package
+ * has none, and neither has a class the file declares itself, or a receiver that
+ * may be of another type. */
+TEST(pylsp_external_http_client_verb_row) {
+    CBMFileResult *r = extract_py("import httpx\n"
+                                  "import httpx as h\n"
+                                  "import redis\n"
+                                  "from requests import Session\n\n"
+                                  "def verb():\n    c = httpx.Client()\n    c.get('/a')\n\n"
+                                  "def alias():\n    c = h.AsyncClient()\n    c.post('/a')\n\n"
+                                  "def imported(s: Session):\n    s.put('/a')\n\n"
+                                  "def either(s: Session | redis.Client):\n    s.get('/a')\n\n"
+                                  "def not_verb():\n    c = httpx.Client()\n    c.close()\n\n"
+                                  "def not_client():\n    c = httpx.Headers()\n    c.get('/a')\n\n"
+                                  "def not_http():\n    c = redis.Client()\n    c.get('/a')\n\n"
+                                  "class Client:\n    def get(self, key):\n        return key\n\n"
+                                  "def own():\n    c = Client()\n    c.get('/a')\n");
+    ASSERT(r);
+    int verb = find_resolved(r, "verb", "httpx.Client.get");
+    int alias = find_resolved(r, "alias", "httpx.AsyncClient.post");
+    int imported = find_resolved(r, "imported", "requests.Session.put");
+    bool rows = verb >= 0 && alias >= 0 && imported >= 0 &&
+                strcmp(r->resolved_calls.items[verb].strategy, "py_external_receiver") == 0;
+    int external = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const char *strategy = r->resolved_calls.items[i].strategy;
+        external += strategy && strcmp(strategy, "py_external_receiver") == 0;
+    }
+    int own = find_resolved(r, "own", "test.main.Client.get");
+    cbm_free_result(r);
+    ASSERT(rows);
+    ASSERT_EQ(external, 3);
+    ASSERT_GTE(own, 0);
+    PASS();
+}
+
 TEST(pylsp_range_class_binding_keeps_order_shadow_and_package_filters) {
     static const char source[] = "class Local:\n    pass\n";
     TSParser *parser = ts_parser_new();
@@ -6240,6 +6277,7 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_range_invalid_snapshot_uses_complete_scan);
     RUN_TEST(pylsp_range_block_failure_preserves_each_link_and_tail);
     RUN_TEST(pylsp_range_direct_subtree_pruning_has_absolute_bound);
+    RUN_TEST(pylsp_external_http_client_verb_row);
     RUN_TEST(pylsp_range_class_binding_keeps_order_shadow_and_package_filters);
     RUN_TEST(pylsp_range_wildcard_and_scratch_failures_keep_exact_later_calls);
 

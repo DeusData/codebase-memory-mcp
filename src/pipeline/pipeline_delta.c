@@ -509,13 +509,82 @@ static int delta_exec_project(cbm_store_t *store, const char *project, const cha
 int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project) {
     return delta_exec_project(store, project,
                               "DELETE FROM edges WHERE project = ?1 AND type = 'HANDLES'"
-                              " AND instr(properties, '\"via\":\"" CBM_GRPC_VIA_NAME "\"') > 0");
+                              " AND (instr(properties, '\"via\":\"" CBM_GRPC_VIA_NAME "\"') > 0"
+                              " OR instr(properties, '\"via\":\"" CBM_GRPC_VIA_PATH "\"') > 0)");
+}
+
+bool cbm_grpc_protos_load(cbm_grpc_protos_t *protos, cbm_store_t *store, const char *project) {
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *stmt = NULL;
+    if (!db ||
+        sqlite3_prepare_v2(db,
+                           "SELECT json_extract(e.properties, '$.short'), r.qualified_name,"
+                           " rpc.file_path FROM edges e JOIN nodes r ON r.id = e.target_id"
+                           " JOIN nodes rpc ON rpc.id = e.source_id WHERE e.project = ?1"
+                           " AND e.type = 'HANDLES'"
+                           " AND instr(e.properties, '\"via\":\"proto_rpc\",\"short\":') > 0",
+                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    bool ok = true;
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW && ok) {
+        const char *key = (const char *)sqlite3_column_text(stmt, 0);
+        const char *route = (const char *)sqlite3_column_text(stmt, 1);
+        const char *path = (const char *)sqlite3_column_text(stmt, 2);
+        ok = !key || !route || !path || cbm_grpc_protos_add(protos, key, route, path);
+    }
+    sqlite3_finalize(stmt);
+    return ok && rc == SQLITE_DONE;
+}
+
+/* The twin of link_grpc_module_routes. */
+static int delta_link_grpc_module_routes(cbm_store_t *store, const char *project) {
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *routes = NULL;
+    sqlite3_stmt *link = NULL;
+    cbm_grpc_protos_t protos = {0};
+    bool loaded = false;
+    bool ok = sqlite3_prepare_v2(db,
+                                 "SELECT id, qualified_name FROM nodes WHERE project = ?1"
+                                 " AND label = 'Route' AND instr(qualified_name, '_pb2_grpc.') > 0",
+                                 CBM_NOT_FOUND, &routes, NULL) == SQLITE_OK &&
+              sqlite3_prepare_v2(
+                  db,
+                  "INSERT OR IGNORE INTO edges (project, source_id, target_id, type, properties)"
+                  " SELECT ?1, e.source_id, ?2, 'HANDLES', '{\"via\":\"" CBM_GRPC_VIA_PATH "\"}'"
+                  " FROM nodes r JOIN edges e ON e.target_id = r.id AND e.type = 'HANDLES'"
+                  " WHERE r.project = ?1 AND r.qualified_name = ?3",
+                  CBM_NOT_FOUND, &link, NULL) == SQLITE_OK;
+    int rc = SQLITE_DONE;
+    if (ok) {
+        sqlite3_bind_text(routes, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+        sqlite3_bind_text(link, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    }
+    while (ok && (rc = sqlite3_step(routes)) == SQLITE_ROW) {
+        if (!loaded) {
+            loaded = ok = cbm_grpc_protos_load(&protos, store, project);
+        }
+        const char *full =
+            ok ? cbm_grpc_protos_find(&protos, (const char *)sqlite3_column_text(routes, 1)) : NULL;
+        if (full && full[0]) {
+            sqlite3_bind_int64(link, 2, sqlite3_column_int64(routes, 0));
+            sqlite3_bind_text(link, 3, full, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+            ok = sqlite3_step(link) == SQLITE_DONE;
+            sqlite3_reset(link);
+        }
+    }
+    sqlite3_finalize(routes);
+    sqlite3_finalize(link);
+    cbm_grpc_protos_free(&protos);
+    return ok && rc == SQLITE_DONE ? 0 : CBM_NOT_FOUND;
 }
 
 int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project) {
     /* The SQL twin of cbm_pipeline_link_grpc_short_routes. `one` holds the
      * short names exactly one full Route has. */
-    return delta_exec_project(
+    int rc = delta_exec_project(
         store, project,
         "WITH rpc AS MATERIALIZED (SELECT source_id, target_id,"
         " json_extract(properties, '$.short') AS short FROM edges"
@@ -528,6 +597,7 @@ int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project) {
         " SELECT ?1, rpc.source_id, r.id, 'HANDLES', '{\"via\":\"" CBM_GRPC_VIA_NAME "\"}'"
         " FROM one JOIN rpc ON rpc.short = one.short"
         " JOIN nodes r ON r.project = ?1 AND r.qualified_name = one.short");
+    return rc < 0 ? rc : delta_link_grpc_module_routes(store, project);
 }
 
 int cbm_delta_drop_unreferenced(cbm_store_t *store, const char *project, const char *label,
@@ -881,7 +951,8 @@ typedef struct {
 
 static void delta_write_flow(const cbm_gbuf_edge_t *edge, void *userdata) {
     delta_flow_write_t *w = (delta_flow_write_t *)userdata;
-    if (w->failed || !edge->type || strcmp(edge->type, "DATA_FLOWS") != 0) {
+    if (w->failed || !edge->type ||
+        (strcmp(edge->type, "DATA_FLOWS") != 0 && strcmp(edge->type, "TESTS") != 0)) {
         return;
     }
     sqlite3_reset(w->stmt);
@@ -890,6 +961,7 @@ static void delta_write_flow(const cbm_gbuf_edge_t *edge, void *userdata) {
     sqlite3_bind_int64(w->stmt, DELTA_BIND_3, edge->target_id);
     sqlite3_bind_text(w->stmt, DELTA_BIND_4, edge->properties_json ? edge->properties_json : "{}",
                       CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_text(w->stmt, DELTA_BIND_5, edge->type, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
     if (sqlite3_step(w->stmt) != SQLITE_DONE) {
         w->failed = true;
         return;
@@ -897,7 +969,7 @@ static void delta_write_flow(const cbm_gbuf_edge_t *edge, void *userdata) {
     w->written++;
 }
 
-/* The scratch buffer's flows into the store, in one transaction. */
+/* The scratch buffer's flows and TESTS into the store, in one transaction. */
 static int delta_flows_write(cbm_store_t *store, const char *project, const cbm_gbuf_t *gb) {
     sqlite3 *db = cbm_store_get_db(store);
     if (cbm_store_begin(store) != CBM_STORE_OK) {
@@ -906,7 +978,7 @@ static int delta_flows_write(cbm_store_t *store, const char *project, const cbm_
     delta_flow_write_t w = {.project = project};
     if (sqlite3_prepare_v2(db,
                            "INSERT OR IGNORE INTO edges (project, source_id, target_id, type,"
-                           " properties) VALUES (?1, ?2, ?3, 'DATA_FLOWS', ?4)",
+                           " properties) VALUES (?1, ?2, ?3, ?5, ?4)",
                            CBM_NOT_FOUND, &w.stmt, NULL) != SQLITE_OK) {
         cbm_store_rollback(store);
         return CBM_NOT_FOUND;
@@ -920,10 +992,31 @@ static int delta_flows_write(cbm_store_t *store, const char *project, const cbm_
     return cbm_store_commit(store) == CBM_STORE_OK ? w.written : CBM_NOT_FOUND;
 }
 
+/* Drop the TESTS made over HTTP whose Route no production code handles any
+ * more: the test itself was not re-parsed, so the purge kept them. */
+static bool delta_drop_unhandled_route_tests(sqlite3 *db, const char *project) {
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "DELETE FROM edges WHERE project = ?1 AND type = 'TESTS'"
+                           " AND properties = ?2 AND NOT EXISTS (SELECT 1 FROM edges h"
+                           " JOIN nodes n ON n.id = h.source_id WHERE h.target_id ="
+                           " edges.target_id AND h.type = 'HANDLES' AND n.label <> 'Variable'"
+                           " AND instr(n.properties, '\"is_test\":true') = 0)",
+                           CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_text(stmt, DELTA_BIND_1, project, CBM_NOT_FOUND, DELTA_SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, DELTA_BIND_2, CBM_TESTS_OVER_HTTP_PROPS, CBM_NOT_FOUND,
+                      DELTA_SQLITE_TRANSIENT);
+    bool ok = sqlite3_step(stmt) == SQLITE_DONE;
+    sqlite3_finalize(stmt);
+    return ok;
+}
+
 int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *repo_path,
                          const cbm_file_info_t *files, int file_count) {
     sqlite3 *db = cbm_store_get_db(store);
-    if (!db || !project) {
+    if (!db || !project || !delta_drop_unhandled_route_tests(db, project)) {
         return CBM_NOT_FOUND;
     }
     if (!files || file_count <= 0) {
@@ -949,6 +1042,7 @@ int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *re
     if (cbm_pipeline_route_data_flows_scoped(gb, files, file_count) < 0) {
         goto done;
     }
+    (void)cbm_pipeline_tests_over_routes(gb);
     rc = delta_flows_write(store, project, gb);
     {
         char routes_buf[CBM_SZ_32];
@@ -1441,8 +1535,8 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      *
      * And the proto service of a generated Go client (CBM_PROP_GRPC_SERVICE):
      * a re-resolved call keys its Route by it (emit_grpc_edge). And the ones a
-     * Go struct serves (CBM_PROP_GRPC_SERVES): a re-parsed file's methods get
-     * their HANDLES by it (create_go_grpc_handles). */
+     * Go struct or a Python class serves (CBM_PROP_GRPC_SERVES): a re-parsed
+     * file's methods get their HANDLES by it (create_grpc_handles). */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,

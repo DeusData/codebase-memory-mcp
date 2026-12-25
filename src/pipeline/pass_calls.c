@@ -157,8 +157,8 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
         const char **keys = NULL;
         const char **vals = NULL;
         int count = 0;
-        cbm_pxc_build_import_map(ctx->gbuf, ctx->project_name, rel_path, language, result, &keys,
-                                 &vals, &count);
+        cbm_pxc_build_import_map(ctx->gbuf, ctx->python_packages, ctx->project_name, rel_path,
+                                 language, result, &keys, &vals, &count);
         if (count > 0) {
             *out_keys = keys;
             *out_vals = vals;
@@ -1421,6 +1421,12 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     bool allow_tail = cbm_pipeline_lsp_allow_tail_match(lang);
     const CBMResolvedCall *lsp = cbm_pipeline_lsp_index_find(lsp_index, lsp_calls, call, allow_tail,
                                                              ctx->gbuf, ctx->project_name);
+    /* Before the service patterns, which read a method named Get as a route
+     * verb. MUST match pass_parallel.c. */
+    if (cbm_pipeline_emit_grpc_stub(ctx->gbuf, source_node, lsp, call->callee_name, false,
+                                    ctx->gbuf, ctx->project_name)) {
+        return SKIP_ONE;
+    }
     /* #1186: a PHP call on a vendor type (`new Request`, or a receiver the LSP
      * typed as an imported vendor class) takes the LSP result or no target: a
      * same-named project symbol found by name alone is never the vendor's.

@@ -34,6 +34,7 @@ static const lib_pattern_t http_libraries[] = {
     /* Python */
     {"requests", CBM_SVC_HTTP, NULL},
     {"httpx", CBM_SVC_HTTP, NULL},
+    {"httpx2", CBM_SVC_HTTP, NULL},
     {"aiohttp", CBM_SVC_HTTP, NULL},
     {"urllib", CBM_SVC_HTTP, NULL},
     {"urllib3", CBM_SVC_HTTP, NULL},

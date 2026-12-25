@@ -452,21 +452,26 @@ typedef struct CBMDefTypeFacts {
 #define CBM_TYPED_ONLY_TRUE "true"
 
 /* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
- * on a .proto service that has a package and on what generated Go code declares
- * for one: the client interface and Unimplemented<X>Server. It keys the
- * service's Routes, so two services that share a name in different packages stay
- * apart. Also on a Go constant that is spelled like one ("shop.v1.Cart"), for the
- * clients that take the name as a string (CBMCall.go_kit_grpc_client). */
+ * on a .proto service that has a package and on what generated code declares for
+ * one: in Go the client interface and Unimplemented<X>Server, in Python the
+ * classes <X>Stub and <X>Servicer. It keys the service's Routes, so two services
+ * that share a name in different packages stay apart. Also on a Go constant that
+ * is spelled like one ("shop.v1.Cart"), for the clients that take the name as a
+ * string (CBMCall.go_kit_grpc_client). */
 #define CBM_PROP_GRPC_SERVICE "grpc_service"
 
 /* extra_props key, on a Go struct, of the gRPC services it serves: those whose
  * generated Unimplemented<X>Server or Unsafe<X>Server it embeds. '|'-joined, each
- * "<X> <alias> <import path>", or "<X>" when the type is of its own package. */
+ * "<X> <alias> <import path>", or "<X>" when the type is of its own package.
+ * Also on a Python class with a base <X>Servicer of a *_pb2_grpc module. */
 #define CBM_PROP_GRPC_SERVES "grpc_serves"
 
 /* Whether a Go type name is the server base protoc-gen-go-grpc generates,
  * Unimplemented<X>Server: its exported methods are the rpcs of the service. */
 bool cbm_go_grpc_server_base(const char *type);
+
+/* The same for the QN of a Python class: <module>_pb2_grpc.<X>Servicer. */
+bool cbm_py_grpc_server_base(const char *qn);
 
 /* extra_props key of a C++/CUDA GoogleTest body (TEST_F, TEST_P, TYPED_TEST,
  * TYPED_TEST_P): its fixture class, the macro's first argument. The body is
@@ -1070,6 +1075,11 @@ typedef enum {
      * span: the join is by enclosing function and member name. */
     CBM_RESOLVED_FIELD_REFERENCE,
 } CBMResolvedKind;
+
+/* Strategy of a row whose callee_qn is a method of a Python gRPC client,
+ * "...cart_pb2_grpc.CartServiceStub.GetCart". No node has that QN: the row
+ * becomes a GRPC_CALLS edge (cbm_pipeline_emit_grpc_stub). */
+#define CBM_LSP_GRPC_STUB "lsp_grpc_stub"
 
 // LSP-resolved invocation/reference: high-confidence type-aware resolution.
 typedef struct {
