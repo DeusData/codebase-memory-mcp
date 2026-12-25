@@ -2708,8 +2708,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      import of a class not named like its file reaches the members of that
  *      class. An index built before may hold calls to a namesake, so it
  *      rebuilds once on upgrade.
+ *  76: Java and Kotlin imports reach the .proto a class is generated from, a
+ *      Groovy class and the class of a Kotlin file's functions (NamesKt); a
+ *      comment behind a Kotlin import is no part of the name (pass_pkgmap.c,
+ *      extract_imports.c). An index built before lacks these imports and the
+ *      packages of the .proto and Groovy files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 75 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 76 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

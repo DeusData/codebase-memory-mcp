@@ -733,6 +733,53 @@ TEST(update_repair_java_base_field_parallel) {
     PASS();
 }
 
+/* ── Java: a message a .proto gains is the target of the import of the class
+ *    generated from it ─────────────────────────────────────────── */
+
+#define UR_PROTO(more)                                                                             \
+    "syntax = \"proto3\";\noption java_package = \"com.x.proto\";\nmessage Order {\n  int32 id = " \
+    "1;\n}\n" more
+static const ur_file_t proto_files[] = {
+    {"p/a.proto", UR_PROTO("")},
+    {"p/b.proto", "syntax = \"proto3\";\noption java_package = \"com.x.proto\";\nmessage Other {\n"
+                  "  int32 id = 1;\n}\n"},
+    {"app/Main.java", "package com.x.app;\n\nimport com.x.proto.Late;\n\npublic class Main {\n"
+                      "    Object one;\n}\n"}};
+static const char *const proto_wanted[] = {"IMPORTS urinc.app.Main.java.__file__>urinc.p.a.proto.",
+                                           NULL};
+static const ur_case_t proto_case = {proto_files,
+                                     UR_COUNT(proto_files),
+                                     "p/a.proto",
+                                     UR_PROTO("message Late {\n  int32 id = 1;\n}\n"),
+                                     "pad/Pad%d.java",
+                                     "package com.x.pad;\n\nclass Pad%d {\n    int v = %d;\n}\n",
+                                     true,
+                                     proto_wanted,
+                                     0};
+/* The importer is edited, the .proto is not: its package comes from the store. */
+static const ur_case_t proto_kept_case = {
+    proto_files,
+    UR_COUNT(proto_files),
+    "app/Main.java",
+    "package com.x.app;\n\nimport com.x.proto.Order;\n\npublic class Main {\n    Object one;\n}\n",
+    "pad/Pad%d.java",
+    "package com.x.pad;\n\nclass Pad%d {\n    int v = %d;\n}\n",
+    false,
+    proto_wanted,
+    20};
+
+TEST(update_repair_java_generated_class) {
+    ASSERT_TRUE(ur_case_run(&proto_case, false));
+    ASSERT_TRUE(ur_case_run(&proto_kept_case, false));
+    PASS();
+}
+
+TEST(update_repair_java_generated_class_parallel) {
+    ASSERT_TRUE(ur_case_run(&proto_case, true));
+    ASSERT_TRUE(ur_case_run(&proto_kept_case, true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -903,6 +950,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_import_follows_the_declaration_parallel);
     RUN_TEST(update_repair_java_base_field);
     RUN_TEST(update_repair_java_base_field_parallel);
+    RUN_TEST(update_repair_java_generated_class);
+    RUN_TEST(update_repair_java_generated_class_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
 }

@@ -1840,8 +1840,9 @@ TEST(ei_java_import_ignores_scala_package_prefix) {
 /* A Java or Kotlin import names a declaration by its package: the edge goes to
  * the file declaring the name, whatever the file is called, and not to the
  * first file of the package. A package or a name nobody in the project
- * declares gives no edge, though a class of the same name exists. One importer
- * per line; `pad` above MIN_FILES_FOR_PARALLEL(50) takes the parallel route. */
+ * declares gives no edge, though a class of the same name exists; a .proto
+ * declares the package its classes are generated into. One importer per line;
+ * `pad` above MIN_FILES_FOR_PARALLEL(50) takes the parallel route. */
 static int ei_declared_import_case(int pad) {
     static const struct {
         const char *dir; /* the importer's */
@@ -1865,8 +1866,32 @@ static int ei_declared_import_case(int pad) {
         {"app", "kt", "import com.x.kt.Shape as S", "kt/Names.kt"},
         {"app", "kt", "import com.x.kt.*", "kt/Aaa.kt"},
         {"app", "kt", "import org.lib.helper", NULL},
+        /* a comment behind the import, blanks around `as` */
+        {"app", "kt", "import com.x.kt.helper // why", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.Shape /* why */", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.*   // all", "kt/Aaa.kt"},
+        {"app", "kt", "import com.x.kt.helper   as\th", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.*\n\n/** Doc. */\nabstract", "kt/Aaa.kt"},
+        /* the class that holds a Kotlin file's functions for Java */
+        {"app", "java", "import com.x.kt.NamesKt;", "kt/Names.kt"},
+        {"app", "java", "import static com.x.kt.NamesKt.helper;", "kt/Names.kt"},
+        {"app", "java", "import com.x.g.Gr;", "groovy/Gr.groovy"},
+        {"app", "kt", "import com.x.g.Gr", "groovy/Gr.groovy"},
+        {"app", "groovy", "import com.x.g.Gr", "groovy/Gr.groovy"},
+        /* classes generated from a .proto; its own package without the option */
+        {"app", "java", "import com.x.proto.Order;", "proto/order.proto"},
+        {"app", "java", "import com.x.proto.OrderSvcGrpc;", "proto/order.proto"},
+        {"app", "java", "import com.x.proto.*;", "proto/order.proto"},
+        {"app", "java", "import com.x.inv.InvProto.Invoice;", "proto/inv.proto"},
+        {"app", "java", "import com.x.inv.Payment;", "proto/pay.proto"},
+        {"app", "java", "import com.x.inv.Unclear;", NULL},
+        {"app", "java", "import x.y.Order;", NULL},
+        {"app", "java", "import own.pkg.Plain;", "proto/plain.proto"},
+        /* a package Kotlin files declare too: the names of the .proto, no more */
+        {"app", "java", "import com.x.kt.Mixed;", "proto/mixed.proto"},
+        {"app", "java", "import com.x.kt.Gone;", NULL},
     };
-    enum { ROWS = sizeof(rows) / sizeof(rows[0]), FIXED = 6, MOST = FIXED + ROWS + 64 };
+    enum { ROWS = sizeof(rows) / sizeof(rows[0]), FIXED = 13, MOST = FIXED + ROWS + 64 };
     static char names[MOST][48];
     static char bodies[MOST][256];
     EILangFile f[MOST];
@@ -1883,10 +1908,29 @@ static int ei_declared_import_case(int pad) {
     f[n++] = (EILangFile){"kt/Names.kt",
                           "package com.x.kt\n\nval LIMIT = 3\n\nclass Shape\n\nfun helper(): Int = 1\n"
                           "\nfun over(a: Int): Int = a\n\nfun over(a: String): Int = 2\n"};
+    f[n++] = (EILangFile){"groovy/Aaa.groovy", "package com.x.g\n\nclass Aaa {\n}\n"};
+    f[n++] = (EILangFile){"groovy/Gr.groovy", "package com.x.g\n\nclass Gr {\n}\n"};
+    f[n++] =
+        (EILangFile){"proto/inv.proto",
+                     "syntax = \"proto3\";\npackage x.z;\noption java_package = \"com.x.inv\";\n"
+                     "option java_outer_classname = \"InvProto\";\nmessage Invoice {\n"
+                     "  int32 id = 1;\n}\n"};
+    f[n++] = (EILangFile){"proto/mixed.proto",
+                          "syntax = \"proto3\";\noption java_package = \"com.x.kt\";\n"
+                          "message Mixed {\n  int32 id = 1;\n}\n"};
+    f[n++] = (EILangFile){"proto/order.proto",
+                          "syntax = \"proto3\";\npackage x.y;\noption java_package = "
+                          "\"com.x.proto\";\nmessage Order {\n  int32 id = 1;\n}\n"
+                          "service OrderSvc {\n  rpc Get(Order) returns (Order);\n}\n"};
+    f[n++] =
+        (EILangFile){"proto/pay.proto", "syntax = \"proto3\";\noption java_package = 'com.x.inv';\n"
+                                        "message Payment {\n  int32 id = 1;\n}\n"};
+    f[n++] = (EILangFile){"proto/plain.proto", "syntax = \"proto3\";\npackage own.pkg;\n"
+                                               "message Plain {\n  int32 id = 1;\n}\n"};
     for (int i = 0; i < ROWS; i++, n++) {
         snprintf(names[n], sizeof(names[n]), "%s/Use%02d.%s", rows[i].dir, i, rows[i].ext);
         snprintf(bodies[n], sizeof(bodies[n]),
-                 strcmp(rows[i].ext, "java") == 0
+                 strcmp(rows[i].ext, "kt") != 0
                      ? "package com.x.app;\n\n%s\n\npublic class Use%02d {}\n"
                      : "package com.x.app\n\n%s\n\nclass Use%02d\n",
                  rows[i].line, i);
