@@ -1849,6 +1849,122 @@ static int go_shadow_import_check(const CBMResolvedCallArray *out) {
     return 0;
 }
 
+/* The rows of `kind` on `field` in order: each function (`-` when the value
+ * names none) or, for a use, its strategy; "" when there is none. */
+static const char *field_func_rows(const CBMFileResult *r, CBMResolvedKind kind,
+                                   const char *field) {
+    static char buf[512];
+    buf[0] = '\0';
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (rc->kind != kind || strcmp(rc->callee_qn, field) != 0) {
+            continue;
+        }
+        const char *text = kind == CBM_RESOLVED_FIELD_FUNC_USE ? rc->strategy : rc->reason;
+        size_t len = strlen(buf);
+        snprintf(buf + len, sizeof(buf) - len, "%s%s", len ? " " : "", text ? text : "-");
+    }
+    return buf;
+}
+
+TEST(golsp_field_func_rows) {
+    CBMFileResult *r = extract_go(
+        "package main\n\n"
+        "import (\n\t\"time\"\n\n\t\"github.com/go-kit/kit/endpoint\"\n)\n\n"
+        "type Handler func(int) int\n"
+        "type Base struct{ Inner Handler }\n"
+        "type Set struct {\n"
+        "\tBase\n\tMade endpoint.Endpoint\n\tPlain Handler\n\tOpen Handler\n"
+        "\tWait time.Duration\n\tName string\n}\n"
+        "type Pair struct {\n\tFirst Handler\n\tSecond Handler\n}\n\n"
+        "func one(x int) int { return x }\n"
+        "func two(x int) int { return x }\n"
+        "func makeOne() Handler { return one }\n"
+        "func serve(h Handler) {}\n\n"
+        "var global = Set{Open: two}\n\n"
+        "func build(cb Handler) *Set {\n"
+        "\ts := &Set{Made: makeOne(), Plain: one, Name: \"a\"}\n"
+        "\ts.Inner = two\n"
+        "\ts.Open = cb\n"
+        "\ts.Plain = nil\n"
+        "\t_ = []Pair{{one, two}, {First: func(x int) int { return x }}}\n"
+        "\treturn s\n"
+        "}\n\n"
+        "func use(s *Set) {\n"
+        "\ts.Plain(1)\n"
+        "\ts.Inner(2)\n"
+        "\tserve(s.Open)\n"
+        "\ttime.Sleep(s.Wait)\n"
+        "\ts.reset()\n"
+        "}\n\n"
+        "func (s *Set) reset() { p := &s.Open; _ = p }\n");
+    ASSERT_NOT_NULL(r);
+    const CBMResolvedKind set = CBM_RESOLVED_FIELD_FUNC_SET;
+    const CBMResolvedKind use = CBM_RESOLVED_FIELD_FUNC_USE;
+    /* the function itself, the one that makes it, nil is none */
+    ASSERT_STR_EQ(field_func_rows(r, set, "test.Set.Plain"), "test.one");
+    ASSERT_STR_EQ(field_func_rows(r, set, "test.Set.Made"), "test.makeOne");
+    /* a promoted field belongs to the struct that declares it */
+    ASSERT_STR_EQ(field_func_rows(r, set, "test.Base.Inner"), "test.two");
+    /* a package variable, a parameter, an address: the last two name none */
+    ASSERT_STR_EQ(field_func_rows(r, set, "test.Set.Open"), "test.two - -");
+    /* by position, and in an element that leaves its type out */
+    ASSERT_STR_EQ(field_func_rows(r, set, "test.Pair.First"), "test.one -");
+    ASSERT_STR_EQ(field_func_rows(r, set, "test.Pair.Second"), "test.two");
+    ASSERT_STR_EQ(field_func_rows(r, set, "test.Set.Name"), "");
+
+    ASSERT_STR_EQ(field_func_rows(r, use, "test.Set.Plain"), "lsp_field_call");
+    ASSERT_STR_EQ(field_func_rows(r, use, "test.Base.Inner"), "lsp_field_call");
+    ASSERT_STR_EQ(field_func_rows(r, use, "test.Set.Open"), "lsp_field_argument");
+    /* a duration is no handler, a method no field */
+    ASSERT_STR_EQ(field_func_rows(r, use, "test.Set.Wait"), "");
+    ASSERT_STR_EQ(field_func_rows(r, use, "test.Set.reset"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A field set on a struct the resolver does not know: the row names the field
+ * alone, for every way to write it, and none for a value that is no function. */
+TEST(golsp_field_func_unknown_struct) {
+    CBMFileResult *r =
+        extract_go("package main\n\n"
+                   "import \"example.com/di\"\n\n"
+                   "type Handler func(int) int\n"
+                   "type Set struct{ Known Handler }\n\n"
+                   "func one(x int) int { return x }\n\n"
+                   "var hook func(*Set) = func(s *Set) { s.Hook = one }\n\n"
+                   "func setup(all []Handler, ch chan Handler) {\n"
+                   "\ts := di.Load()\n"
+                   "\ts.Known = one\n"
+                   "\t(s.Paren), s.Pair = one, one\n"
+                   "\tp := &s.Addr\n"
+                   "\tfor _, s.Range = range all {\n\t}\n"
+                   "\tselect {\n\tcase s.Recv = <-ch:\n\t}\n"
+                   "\ts.Nil = nil\n"
+                   "\ts.Text = \"a\"\n"
+                   "\ts.Sum = 1 + 2\n"
+                   "\ts.Count += one(1)\n"
+                   "\ts.Items = append(s.Items, 1)\n"
+                   "\tk := &Set{}\n"
+                   "\tk.Known = one\n"
+                   "\t_ = p\n"
+                   "}\n");
+    ASSERT_NOT_NULL(r);
+    const CBMResolvedKind set = CBM_RESOLVED_FIELD_FUNC_SET;
+    ASSERT_STR_EQ(field_func_rows(r, set, "test.Set.Known"), "test.one");
+    static const char *const unknown[] = {"Known", "Paren", "Pair", "Addr", "Range", "Recv",
+                                          "Hook"};
+    for (size_t i = 0; i < sizeof(unknown) / sizeof(unknown[0]); i++) {
+        ASSERT_STR_EQ(field_func_rows(r, set, unknown[i]), "-");
+    }
+    static const char *const none[] = {"Nil", "Text", "Sum", "Count", "Items"};
+    for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+        ASSERT_STR_EQ(field_func_rows(r, set, none[i]), "");
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(golsp_local_shadows_import) {
     const char *source = "package main\n\n"
                          "import (\n"
@@ -2085,4 +2201,6 @@ SUITE(go_lsp) {
 
     /* Local variable shadowing imported package name (#2032) */
     RUN_TEST(golsp_local_shadows_import);
+    RUN_TEST(golsp_field_func_rows);
+    RUN_TEST(golsp_field_func_unknown_struct);
 }

@@ -583,7 +583,13 @@ typedef struct {
     uint32_t site_end_byte;   // exclusive byte offset in the source file
     /* JS family: 1 + the file's call index of make() in `const { f } = make(); f()`.
      * Zero for ordinary calls. Indices survive growth, compaction and spill. */
-    int js_producer_call;
+    union {
+        int js_producer_call;
+        /* Go, a mux_route call whose handler may come from a struct field: where
+         * that field's expression starts (`e.List` of `newServer(e.List, dec)`),
+         * else 0. */
+        uint32_t go_handler_field_byte;
+    };
     int16_t arg_count;                   // captured arguments (<= CBM_MAX_CALL_ARGS)
     uint8_t source_origin;               // CBMSourceOrigin; avoid a 4-byte Windows enum bitfield
     bool is_method : 1;                  // method/member call with an UNRESOLVED receiver. Perl:
@@ -1059,6 +1065,19 @@ typedef enum {
      * type of `a`. One row per (caller, field), not per occurrence, and no site
      * span: the join is by enclosing function and member name. */
     CBM_RESOLVED_FIELD_REFERENCE,
+    /* Go: a struct field is given a value at this site. callee_qn is the field
+     * (`<struct>.<field>`), reason the function the value is or is made by, NULL
+     * when the value names none. The name of the field alone when its struct is
+     * not known (strategy "lsp_unowned_field"): it may be any field so named.
+     * For a server that a constructor of go_lsp.c's table makes from a function,
+     * reason is that function, or the field it is taken from, and strategy the
+     * method that calls it ("ServeGRPC"). */
+    CBM_RESOLVED_FIELD_FUNC_SET,
+    /* Go: the function held in the field callee_qn is called at this site
+     * (strategy "lsp_field_call") or passed on as an argument
+     * ("lsp_field_argument"); "lsp_field_method": the method `reason` of the
+     * value is called. */
+    CBM_RESOLVED_FIELD_FUNC_USE,
 } CBMResolvedKind;
 
 /* Strategy of a row whose callee_qn is a method of a Python gRPC client,
@@ -1744,6 +1763,9 @@ typedef struct {
     /* Go: the file's package-level constants (extract_calls.c), NULL until a gorilla/mux path
      * names one; allocated in `scratch`. */
     void *go_file_consts;
+    /* Go: the names the file assigns again or takes the address of (extract_calls.c), NULL until
+     * a gorilla/mux handler is a local variable; allocated in `scratch`. */
+    void *go_reassigned;
     /* Go: the last `r.Path(...)` asked for whether its chain goes on to a route (extract_calls.c),
      * and the answer, which is that of every step inside it. */
     const void *go_mux_step_asked;

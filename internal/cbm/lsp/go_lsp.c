@@ -1854,6 +1854,541 @@ static void go_resolve_value_references_at(GoLSPContext *ctx, TSNode call) {
     }
 }
 
+/* ── Functions held in struct fields ──────────────────────────────
+ * `Endpoints{Create: makeCreate(s)}` sets a field, `e.Create(ctx, req)` calls
+ * what it holds. The walk records both with the struct that declares the field;
+ * the pipeline joins them over the whole project (go_field_funcs.c). */
+
+/* The field `name` selects on `type`, as `<declaring struct>.<name>`, with its
+ * declared type; NULL for a method, an ambiguous or an unknown member. */
+static const char *go_selected_field(GoLSPContext *ctx, const CBMType *type, const char *name,
+                                     const CBMType **field_type) {
+    if (type && type->kind == CBM_TYPE_POINTER) {
+        type = cbm_type_deref(type);
+    }
+    if (!type || type->kind != CBM_TYPE_NAMED || !name) {
+        return NULL;
+    }
+    go_member_t m =
+        go_select_member(ctx, type->data.named.qualified_name, name, GO_FIELD_LOOKUP_DEPTH);
+    if (!m.field || !m.field_owner) {
+        return NULL;
+    }
+    *field_type = m.field;
+    return cbm_arena_sprintf(ctx->arena, "%s.%s", m.field_owner, name);
+}
+
+/* The field a selector expression `x.f` names, or NULL. */
+static const char *go_selector_field(GoLSPContext *ctx, TSNode sel, const CBMType **field_type) {
+    TSNode operand = ts_node_child_by_field_name(sel, "operand", 7);
+    TSNode field = ts_node_child_by_field_name(sel, "field", 5);
+    if (ts_node_is_null(operand) || ts_node_is_null(field)) {
+        return NULL;
+    }
+    if (strcmp(ts_node_type(operand), "identifier") == 0) {
+        char *pkg = lsp_node_text(ctx, operand);
+        if (pkg && resolve_unshadowed_import(ctx, pkg)) {
+            return NULL; /* a package's member, no field */
+        }
+    }
+    return go_selected_field(ctx, go_eval_expr_type(ctx, operand), lsp_node_text(ctx, field),
+                             field_type);
+}
+
+/* False for a field that cannot hold a function: a built-in value, a
+ * container, or a struct or interface the registry knows. */
+static bool go_may_hold_func(GoLSPContext *ctx, const CBMType *type) {
+    if (type->kind == CBM_TYPE_FUNC || type->kind == CBM_TYPE_UNKNOWN) {
+        return true;
+    }
+    if (type->kind != CBM_TYPE_NAMED) {
+        return false;
+    }
+    const CBMRegisteredType *rt =
+        cbm_registry_lookup_type(ctx->registry, type->data.named.qualified_name);
+    return !rt || (!rt->is_interface && !(rt->field_names && rt->field_names[0]));
+}
+
+/* True for a type that names a handler: a func type, or one called Endpoint
+ * (go-kit), Handler or HandlerFunc. */
+static bool go_is_handler_type(const CBMType *type) {
+    if (type->kind == CBM_TYPE_FUNC) {
+        return true;
+    }
+    if (type->kind != CBM_TYPE_NAMED || !type->data.named.qualified_name) {
+        return false;
+    }
+    const char *leaf = strrchr(type->data.named.qualified_name, '.');
+    leaf = leaf ? leaf + 1 : type->data.named.qualified_name;
+    return strcmp(leaf, "Endpoint") == 0 || strcmp(leaf, "Handler") == 0 ||
+           strcmp(leaf, "HandlerFunc") == 0;
+}
+
+/* The constructors of servers that keep the function they are given and call it
+ * from one of their methods. A field holding such a server stands for that
+ * function, and `x.f.<method>(...)` calls it. One line per constructor; a new one
+ * needs no other code. */
+typedef struct {
+    const char *package;     /* its import path */
+    const char *constructor; /* its name there */
+    int argument;            /* the place of the function among the arguments, from 1 */
+    const char *method;      /* what calls the function */
+    /* `TraceServer(tracer, "x")(f)` calls f too and is taken off: the packages,
+     * by the start of their path, and the names, by their start */
+    const char *wrapper_packages;
+    const char *wrappers;
+} go_server_maker_t;
+
+static const go_server_maker_t GO_SERVER_MAKERS[] = {
+    {"github.com/go-kit/kit/transport/grpc", "NewServer", 1, "ServeGRPC",
+     "github.com/go-kit/kit/tracing/", "Trace"},
+    {"github.com/go-kit/kit/transport/http", "NewServer", 1, "ServeHTTP",
+     "github.com/go-kit/kit/tracing/", "Trace"},
+};
+enum { GO_SERVER_MAKER_COUNT = sizeof(GO_SERVER_MAKERS) / sizeof(GO_SERVER_MAKERS[0]) };
+
+/* Whether a server of GO_SERVER_MAKERS calls its function from `name`. */
+static bool go_is_server_method(const char *name) {
+    for (int i = 0; name && i < GO_SERVER_MAKER_COUNT; i++) {
+        if (strcmp(name, GO_SERVER_MAKERS[i].method) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* True for an interface that such a server fits (`http.Handler`): a field of it
+ * holds no function, but it may hold the server. */
+static bool go_may_hold_server(GoLSPContext *ctx, const CBMType *type) {
+    const CBMRegisteredType *rt =
+        type->kind == CBM_TYPE_NAMED
+            ? cbm_registry_lookup_type(ctx->registry, type->data.named.qualified_name)
+            : NULL;
+    for (int i = 0; rt && rt->is_interface && rt->method_names && rt->method_names[i]; i++) {
+        if (go_is_server_method(rt->method_names[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Keep the name and the path of every import below `node`. */
+static void go_note_file_imports(GoLSPContext *ctx, TSNode node) {
+    uint32_t count = 0;
+    TSNode *items = cbm_lsp_collect_named_children(ctx->arena, node, &count);
+    for (uint32_t i = 0; i < count; i++) {
+        if (strcmp(ts_node_type(items[i]), "import_spec_list") == 0) {
+            go_note_file_imports(ctx, items[i]);
+            continue;
+        }
+        TSNode path_node = ts_node_child_by_field_name(items[i], "path", 4);
+        TSNode name_node = ts_node_child_by_field_name(items[i], "name", 4);
+        const char *quoted = ts_node_is_null(path_node) ? NULL : lsp_node_text(ctx, path_node);
+        size_t len = quoted ? strlen(quoted) : 0;
+        if (len < 3) {
+            continue;
+        }
+        const char *path = cbm_arena_strndup(ctx->arena, quoted + 1, len - 2);
+        const char *slash = path ? strrchr(path, '/') : NULL;
+        const char *name = !ts_node_is_null(name_node) ? lsp_node_text(ctx, name_node)
+                           : slash                     ? slash + 1
+                                                       : path;
+        int n = ctx->file_import_count;
+        if ((n & (n - 1)) == 0) { /* full: room for twice as many */
+            size_t size = (size_t)(n ? n * 2 : 1) * sizeof(char *);
+            const char **names = (const char **)cbm_arena_alloc(ctx->arena, size);
+            const char **paths = (const char **)cbm_arena_alloc(ctx->arena, size);
+            if (!names || !paths) {
+                return;
+            }
+            if (n) {
+                memcpy(names, ctx->file_import_names, (size_t)n * sizeof(char *));
+                memcpy(paths, ctx->file_import_paths, (size_t)n * sizeof(char *));
+            }
+            ctx->file_import_names = names;
+            ctx->file_import_paths = paths;
+        }
+        ctx->file_import_names[n] = name;
+        ctx->file_import_paths[n] = path;
+        ctx->file_import_count++;
+    }
+}
+
+/* The member of a package that `callee` names (`kitgrpc.NewServer`), with the
+ * import path of the package in *path; NULL for anything else. */
+static const char *go_package_member(GoLSPContext *ctx, TSNode callee, const char **path) {
+    if (ts_node_is_null(callee) || strcmp(ts_node_type(callee), "selector_expression") != 0) {
+        return NULL;
+    }
+    TSNode operand = ts_node_child_by_field_name(callee, "operand", 7);
+    TSNode field = ts_node_child_by_field_name(callee, "field", 5);
+    if (ts_node_is_null(operand) || ts_node_is_null(field) ||
+        strcmp(ts_node_type(operand), "identifier") != 0) {
+        return NULL;
+    }
+    const char *name = lsp_node_text(ctx, operand);
+    int row = name && !cbm_scope_contains(ctx->current_scope, name)
+                  ? cbm_name_rows_first(&ctx->file_import_rows, ctx->arena, ctx->file_import_names,
+                                        ctx->file_import_count, name)
+                  : -1;
+    *path = row >= 0 ? ctx->file_import_paths[row] : NULL;
+    return *path ? lsp_node_text(ctx, field) : NULL;
+}
+
+static TSNode go_unparenthesized(TSNode value) {
+    while (strcmp(ts_node_type(value), "parenthesized_expression") == 0 &&
+           ts_node_named_child_count(value) == 1) {
+        value = ts_node_named_child(value, 0);
+    }
+    return value;
+}
+
+/* The argument of a call at `place` (from 1), or a null node. */
+static TSNode go_argument(TSNode call, int place) {
+    TSNode args = ts_node_child_by_field_name(call, "arguments", 9);
+    uint32_t count = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode arg = ts_node_named_child(args, i);
+        if (strcmp(ts_node_type(arg), "comment") != 0 && --place == 0) {
+            return go_unparenthesized(arg);
+        }
+    }
+    return (TSNode){0};
+}
+
+/* The function the server `value` is made from and calls from its method
+ * *method, by GO_SERVER_MAKERS; a null node for any other value. */
+static TSNode go_served_function(GoLSPContext *ctx, TSNode value, const char **method) {
+    const char *path = NULL;
+    const char *name =
+        go_package_member(ctx, ts_node_child_by_field_name(value, "function", 8), &path);
+    const go_server_maker_t *maker = NULL;
+    for (int i = 0; name && !maker && i < GO_SERVER_MAKER_COUNT; i++) {
+        const go_server_maker_t *m = &GO_SERVER_MAKERS[i];
+        maker = strcmp(name, m->constructor) == 0 && strcmp(path, m->package) == 0 ? m : NULL;
+    }
+    TSNode func = maker ? go_argument(value, maker->argument) : (TSNode){0};
+    if (ts_node_is_null(func)) {
+        return func;
+    }
+    *method = maker->method;
+    TSNode wrap = strcmp(ts_node_type(func), "call_expression") == 0
+                      ? ts_node_child_by_field_name(func, "function", 8)
+                      : (TSNode){0};
+    if (!ts_node_is_null(wrap) && strcmp(ts_node_type(wrap), "call_expression") == 0) {
+        name = go_package_member(ctx, ts_node_child_by_field_name(wrap, "function", 8), &path);
+        if (name && strncmp(name, maker->wrappers, strlen(maker->wrappers)) == 0 &&
+            strncmp(path, maker->wrapper_packages, strlen(maker->wrapper_packages)) == 0) {
+            func = go_argument(func, 1);
+        }
+    }
+    return func;
+}
+
+/* The function `value` is (`list`, `s.List`), or the one that makes it
+ * (`makeList(s)`); NULL when it names none. A call that is given a function
+ * (`logged(makeList(s))`) wraps it: neither of the two is the value. A server of
+ * GO_SERVER_MAKERS stands for its function, which *method calls; that may be a
+ * field in turn (`NewServer(e.List, ...)`): then the value is that field. */
+static const char *go_func_value(GoLSPContext *ctx, TSNode value, const char **method) {
+    value = go_unparenthesized(value);
+    TSNode served = strcmp(ts_node_type(value), "call_expression") == 0
+                        ? go_served_function(ctx, value, method)
+                        : (TSNode){0};
+    if (!ts_node_is_null(served)) {
+        value = served;
+        const CBMType *field_type = NULL;
+        const char *field_qn = strcmp(ts_node_type(value), "selector_expression") == 0
+                                   ? go_selector_field(ctx, value, &field_type)
+                                   : NULL;
+        if (field_qn) {
+            return go_may_hold_func(ctx, field_type) ? field_qn : NULL;
+        }
+    }
+    if (strcmp(ts_node_type(value), "call_expression") == 0) {
+        TSNode args = ts_node_child_by_field_name(value, "arguments", 9);
+        uint32_t count = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+        for (uint32_t i = 0; i < count; i++) {
+            TSNode arg = ts_node_named_child(args, i);
+            if (strcmp(ts_node_type(arg), "func_literal") == 0 ||
+                go_is_handler_type(go_eval_expr_type(ctx, arg)) ||
+                go_exact_callable_target(ctx, arg)) {
+                return NULL;
+            }
+        }
+        value = ts_node_child_by_field_name(value, "function", 8);
+    }
+    return go_exact_callable_target(ctx, value);
+}
+
+static void go_emit_field_func(GoLSPContext *ctx, CBMResolvedKind kind, const char *strategy,
+                               const char *field_qn, const char *func_qn, TSNode site) {
+    const char *caller = ctx->enclosing_func_qn;
+    if (!caller) {
+        ctx->enclosing_func_qn = ctx->package_qn; /* a package variable's value */
+    }
+    /* a value that names no function yet: the project-wide run may read it */
+    float confidence = kind == CBM_RESOLVED_FIELD_FUNC_SET && !func_qn ? 0.0f : 0.95f;
+    go_emit_resolved_kind(ctx, field_qn, strategy, confidence, func_qn, kind, site);
+    ctx->enclosing_func_qn = caller;
+}
+
+/* False for a value that is certainly no function and holds none: a literal, an
+ * operator's result, or one whose type is a built-in or a container. */
+static bool go_value_may_be_func(GoLSPContext *ctx, TSNode value) {
+    if (ts_node_is_null(value)) {
+        return true;
+    }
+    const char *kind = ts_node_type(value);
+    if (strcmp(kind, "func_literal") == 0) {
+        return true;
+    }
+    if (strcmp(kind, "nil") == 0 || strcmp(kind, "true") == 0 || strcmp(kind, "false") == 0 ||
+        strcmp(kind, "binary_expression") == 0 || strcmp(kind, "literal_value") == 0 ||
+        (strstr(kind, "_literal") && strcmp(kind, "composite_literal") != 0)) {
+        return false;
+    }
+    if (strcmp(kind, "call_expression") == 0) {
+        TSNode fn = ts_node_child_by_field_name(value, "function", 8);
+        char *name = ts_node_is_null(fn) ? NULL : lsp_node_text(ctx, fn);
+        if (name && strcmp(name, "append") == 0 && !cbm_scope_contains(ctx->current_scope, name)) {
+            return false; /* a slice, also of elements not known */
+        }
+    }
+    const CBMType *type = go_eval_expr_type(ctx, value);
+    return !type || (type->kind != CBM_TYPE_BUILTIN && type->kind != CBM_TYPE_SLICE &&
+                     type->kind != CBM_TYPE_MAP && type->kind != CBM_TYPE_CHANNEL);
+}
+
+/* Record that a field `name` of a struct the resolver does not know is given a
+ * value: it may be any field of that name. */
+static void go_note_unowned_set(GoLSPContext *ctx, const char *name, TSNode value, TSNode site) {
+    if (name && strcmp(name, "_") != 0 && go_value_may_be_func(ctx, value)) {
+        go_emit_field_func(ctx, CBM_RESOLVED_FIELD_FUNC_SET, "lsp_unowned_field", name, NULL, site);
+    }
+}
+
+/* True for a type that has no fields: a write through it, or a key in its
+ * literal, names none. */
+static bool go_has_no_fields(const CBMType *type) {
+    return type && (type->kind == CBM_TYPE_BUILTIN || type->kind == CBM_TYPE_SLICE ||
+                    type->kind == CBM_TYPE_MAP || type->kind == CBM_TYPE_CHANNEL);
+}
+
+/* Record `field = value`; a null `value` node is one that cannot be read. */
+static void go_note_field_set(GoLSPContext *ctx, const char *field_qn, const CBMType *field_type,
+                              TSNode value, TSNode site) {
+    bool holds_func = field_qn && go_may_hold_func(ctx, field_type);
+    if (!field_qn || (!holds_func && !go_may_hold_server(ctx, field_type))) {
+        return;
+    }
+    if (!ts_node_is_null(value) && strcmp(ts_node_type(value), "nil") == 0) {
+        return; /* no function */
+    }
+    const char *method = NULL;
+    const char *func_qn = ts_node_is_null(value) ? NULL : go_func_value(ctx, value, &method);
+    if (!holds_func && !method) {
+        func_qn = NULL; /* what makes another handler is not what that runs */
+    }
+    go_emit_field_func(ctx, CBM_RESOLVED_FIELD_FUNC_SET, method ? method : "lsp_field_value",
+                       field_qn, func_qn, site);
+}
+
+/* `{Create: f}` or `{f, g}` of a literal of `type`. An element that leaves its
+ * type out (`[]T{{Create: f}}`) is read here too; one that names it is a
+ * composite literal the walk reaches itself. */
+static void go_note_literal_sets(GoLSPContext *ctx, const CBMType *type, TSNode body, int depth) {
+    if (type && type->kind == CBM_TYPE_POINTER) {
+        type = cbm_type_deref(type);
+    }
+    if (ts_node_is_null(body) || depth > CBM_LSP_MAX_LOOKUP_DEPTH) {
+        return;
+    }
+    const CBMTypeKind type_kind = type ? type->kind : CBM_TYPE_UNKNOWN;
+    const CBMType *elem = type_kind == CBM_TYPE_SLICE ? type->data.slice.elem
+                          : type_kind == CBM_TYPE_MAP ? type->data.map.value
+                                                      : NULL;
+    const CBMRegisteredType *rt =
+        type_kind == CBM_TYPE_NAMED
+            ? cbm_registry_lookup_type(ctx->registry, type->data.named.qualified_name)
+            : NULL;
+    const char **next_field = rt ? rt->field_names : NULL; /* of an element without a key */
+    uint32_t count = 0;
+    TSNode *items = cbm_lsp_collect_named_children(ctx->arena, body, &count);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode item = items[i];
+        const char *kind = ts_node_type(item);
+        if (strcmp(kind, "comment") == 0) {
+            continue;
+        }
+        bool keyed = strcmp(kind, "keyed_element") == 0;
+        TSNode key = keyed ? ts_node_named_child(item, 0) : (TSNode){0};
+        TSNode value =
+            keyed ? ts_node_named_child(item, ts_node_named_child_count(item) - 1) : item;
+        if (!ts_node_is_null(key) && strcmp(ts_node_type(key), "literal_element") == 0) {
+            key = ts_node_named_child(key, 0);
+        }
+        if (!ts_node_is_null(value) && strcmp(ts_node_type(value), "literal_element") == 0) {
+            value = ts_node_named_child(value, 0);
+        }
+        if (ts_node_is_null(value)) {
+            continue;
+        }
+        const CBMType *field_type = NULL;
+        if (!go_has_no_fields(type)) {
+            const char *name = NULL;
+            if (!keyed) {
+                name = next_field && *next_field ? *next_field++ : NULL;
+            } else if (!ts_node_is_null(key) && strcmp(ts_node_type(key), "identifier") == 0) {
+                name = lsp_node_text(ctx, key);
+            }
+            const char *field_qn = go_selected_field(ctx, type, name, &field_type);
+            if (field_qn) {
+                go_note_field_set(ctx, field_qn, field_type, value, value);
+            } else {
+                go_note_unowned_set(ctx, name, value, value);
+            }
+        }
+        if (strcmp(ts_node_type(value), "literal_value") == 0) {
+            go_note_literal_sets(ctx, elem ? elem : field_type, value, depth + 1);
+        }
+    }
+}
+
+/* Record that the expression `lhs` is given `value` when it is a field. `blind`:
+ * the names in it are not bound here, so its struct is not known. */
+static void go_note_selector_set(GoLSPContext *ctx, TSNode lhs, TSNode value, bool blind) {
+    while (strcmp(ts_node_type(lhs), "parenthesized_expression") == 0 &&
+           ts_node_named_child_count(lhs) == 1) {
+        lhs = ts_node_named_child(lhs, 0);
+    }
+    if (strcmp(ts_node_type(lhs), "selector_expression") != 0) {
+        return;
+    }
+    const CBMType *field_type = NULL;
+    const char *field_qn = blind ? NULL : go_selector_field(ctx, lhs, &field_type);
+    if (field_qn) {
+        go_note_field_set(ctx, field_qn, field_type, value, lhs);
+        return;
+    }
+    TSNode operand = ts_node_child_by_field_name(lhs, "operand", 7);
+    TSNode field = ts_node_child_by_field_name(lhs, "field", 5);
+    if (ts_node_is_null(operand) || ts_node_is_null(field)) {
+        return;
+    }
+    if (!blind) {
+        bool is_name = strcmp(ts_node_type(operand), "identifier") == 0;
+        char *pkg = is_name ? lsp_node_text(ctx, operand) : NULL;
+        const CBMType *type = go_eval_expr_type(ctx, operand);
+        if ((pkg && resolve_unshadowed_import(ctx, pkg)) || go_has_no_fields(type)) {
+            return; /* a package's variable, no field */
+        }
+    }
+    go_note_unowned_set(ctx, lsp_node_text(ctx, field), value, lhs);
+}
+
+/* The fields a statement or expression sets: a struct literal, `x.f = v`,
+ * `for _, x.f = range v`, `case x.f = <-v`, or `&x.f`, through which any
+ * function may be stored. */
+static void go_note_field_sets_at(GoLSPContext *ctx, TSNode node, const char *kind, bool blind) {
+    if (strcmp(kind, "composite_literal") == 0) {
+        go_note_literal_sets(ctx, go_eval_expr_type(ctx, node),
+                             ts_node_child_by_field_name(node, "body", 4), 0);
+    } else if (strcmp(kind, "assignment_statement") == 0 || strcmp(kind, "range_clause") == 0 ||
+               strcmp(kind, "receive_statement") == 0) {
+        TSNode left = ts_node_child_by_field_name(node, "left", 4);
+        TSNode right = ts_node_child_by_field_name(node, "right", 5);
+        TSNode op = ts_node_child_by_field_name(node, "operator", 8);
+        if (ts_node_is_null(left) || ts_node_is_null(right) ||
+            (!ts_node_is_null(op) && strcmp(ts_node_type(op), "=") != 0)) {
+            return; /* `x.n += 1` keeps what x.n is */
+        }
+        uint32_t count = 0;
+        uint32_t values = 0;
+        TSNode *targets = cbm_lsp_collect_named_children(ctx->arena, left, &count);
+        TSNode *given = strcmp(kind, "assignment_statement") == 0
+                            ? cbm_lsp_collect_named_children(ctx->arena, right, &values)
+                            : NULL;
+        for (uint32_t i = 0; i < count; i++) {
+            go_note_selector_set(ctx, targets[i], values == count ? given[i] : (TSNode){0}, blind);
+        }
+    } else if (strcmp(kind, "unary_expression") == 0) {
+        TSNode op = ts_node_child_by_field_name(node, "operator", 8);
+        TSNode operand = ts_node_child_by_field_name(node, "operand", 7);
+        if (!ts_node_is_null(op) && strcmp(ts_node_type(op), "&") == 0 &&
+            !ts_node_is_null(operand)) {
+            go_note_selector_set(ctx, operand, (TSNode){0}, blind);
+        }
+    }
+}
+
+/* `x.f(...)` calls the function in f, `g(x.f)` hands it on; `x.f.ServeGRPC(...)`
+ * calls it when f holds a server of GO_SERVER_MAKERS with that method. */
+static void go_note_field_uses_at(GoLSPContext *ctx, TSNode call) {
+    const CBMType *field_type = NULL;
+    TSNode fn = ts_node_child_by_field_name(call, "function", 8);
+    if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "selector_expression") == 0) {
+        const char *field_qn = go_selector_field(ctx, fn, &field_type);
+        TSNode held = ts_node_child_by_field_name(fn, "operand", 7);
+        TSNode member = ts_node_child_by_field_name(fn, "field", 5);
+        const char *name = field_qn || ts_node_is_null(member) || ts_node_is_null(held) ||
+                                   strcmp(ts_node_type(held), "selector_expression") != 0
+                               ? NULL
+                               : lsp_node_text(ctx, member);
+        const char *method = go_is_server_method(name) ? name : NULL;
+        field_qn = method ? go_selector_field(ctx, held, &field_type) : field_qn;
+        if (field_qn && (go_may_hold_func(ctx, field_type) ||
+                         (method && go_may_hold_server(ctx, field_type)))) {
+            go_emit_field_func(ctx, CBM_RESOLVED_FIELD_FUNC_USE,
+                               method ? "lsp_field_method" : "lsp_field_call", field_qn, method,
+                               call);
+        }
+    }
+    TSNode args = ts_node_child_by_field_name(call, "arguments", 9);
+    uint32_t count = 0;
+    TSNode *given =
+        ts_node_is_null(args) ? NULL : cbm_lsp_collect_named_children(ctx->arena, args, &count);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode arg = given[i];
+        if (strcmp(ts_node_type(arg), "selector_expression") != 0) {
+            continue;
+        }
+        const char *field_qn = go_selector_field(ctx, arg, &field_type);
+        if (field_qn && go_is_handler_type(field_type)) {
+            go_emit_field_func(ctx, CBM_RESOLVED_FIELD_FUNC_USE, "lsp_field_argument", field_qn,
+                               NULL, arg);
+        }
+    }
+}
+
+/* The fields a package variable's value sets. The names in the body of a
+ * function literal there are not bound here; where the variable takes its type
+ * from the literal, that has read the body with them bound, and the join takes
+ * its rows first. */
+static void go_note_package_sets(GoLSPContext *ctx, TSNode decl) {
+    uint32_t blind_end = 0; /* where the outermost function literal ends */
+    int depth = 0;
+    TSTreeCursor cursor = ts_tree_cursor_new(decl);
+    for (bool more = true; more;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        bool blind = ts_node_start_byte(node) < blind_end;
+        if (!blind && strcmp(kind, "func_literal") == 0) {
+            blind_end = ts_node_end_byte(node);
+        }
+        go_note_field_sets_at(ctx, node, kind, blind);
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            depth++;
+            continue;
+        }
+        while (!(more = ts_tree_cursor_goto_next_sibling(&cursor)) && depth > 0) {
+            (void)ts_tree_cursor_goto_parent(&cursor);
+            depth--;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
 /* Any assignment that is guarded by a branch/loop makes the post-construct
  * callable identity a join of at least two paths. Clear the outer exact
  * identity before walking the construct; assignments inside its temporary
@@ -1928,9 +2463,12 @@ static void resolve_calls_in_node_inner(GoLSPContext *ctx, TSNode node) {
         go_invalidate_control_flow_aliases(ctx, node, 0);
     }
 
+    go_note_field_sets_at(ctx, node, kind, false);
+
     // Resolve call expressions
     if (strcmp(kind, "call_expression") == 0) {
         go_resolve_value_references_at(ctx, node);
+        go_note_field_uses_at(ctx, node);
         TSNode func_node = ts_node_child_by_field_name(node, "function", 8);
         if (!ts_node_is_null(func_node)) {
             const char *fk = ts_node_type(func_node);
@@ -2314,6 +2852,7 @@ recurse:;
                     const char *cc_kind = ts_node_type(cc_child);
 
                     if (strcmp(cc_kind, "receive_statement") == 0) {
+                        go_note_field_sets_at(ctx, cc_child, cc_kind, false);
                         // receive_statement: left := <-right
                         // tree-sitter Go: right field is the channel expression (after <-)
                         // The receive value type is the channel's element type
@@ -2583,6 +3122,17 @@ void go_lsp_process_file(GoLSPContext *ctx, TSNode root) {
                     continue;
                 go_process_statement(ctx, spec);
             }
+        }
+    }
+
+    for (uint32_t i = 0; i < kn; i++) {
+        if (strcmp(ts_node_type(kids[i]), "import_declaration") == 0) {
+            go_note_file_imports(ctx, kids[i]);
+        }
+    }
+    for (uint32_t i = 0; i < kn; i++) {
+        if (strcmp(ts_node_type(kids[i]), "var_declaration") == 0) {
+            go_note_package_sets(ctx, kids[i]);
         }
     }
 

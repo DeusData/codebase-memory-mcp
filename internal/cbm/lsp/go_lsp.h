@@ -29,6 +29,13 @@ typedef struct {
     const char* package_qn;  // module QN for this file
     const char* rel_path;    // repo-relative file path: init() QN suffix (#1910); NULL = flat
 
+    // Every import of the file as written: its name here and its path (the
+    // import map may lack outside packages)
+    const char** file_import_names;
+    const char** file_import_paths;
+    int file_import_count;
+    CBMNameRows file_import_rows;
+
     // Output: resolved calls accumulate here
     CBMResolvedCallArray* resolved_calls;
 
