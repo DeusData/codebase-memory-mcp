@@ -1147,18 +1147,39 @@ static bool calls_emit_lsp_target(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     return true;
 }
 
+/* Whether the type resolver, asked for `call`, names a member of another class
+ * than `own_qn`. Its rows for one place can disagree, and then none is taken:
+ * inside `x.apply { run() }` Kotlin means x's `run` before the class's own. */
+static bool resolver_names_another(const CBMFileResult *result, const CBMCall *call,
+                                   const char *own_qn) {
+    const char *own = cbm_pipeline_qn_class_method_tail(own_qn);
+    enum { EXACT_SITE = 2 };
+    for (int i = 0; result && own && i < result->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &result->resolved_calls.items[i];
+        if (cbm_pipeline_invocation_row(rc) &&
+            cbm_pipeline_invocation_site_rank(rc, call) == EXACT_SITE &&
+            cbm_pipeline_invocation_leaf_matches(rc, call, EXACT_SITE) &&
+            !cbm_pipeline_qn_class_method_tail_eq(rc->callee_qn, own)) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* The one binding-precedence choice of both call resolvers (MUST match
  * pass_parallel.c): a flat `require` member binding (#3406), then a whole-module
  * binding of an anonymous `module.exports` function (#3446), before generic
  * name resolution, then the VB6 step (cbm_registry_resolve_vb6_call), then
- * OCaml's enclosing modules' binding written before the call, else
- * cbm_registry_resolve_call_scoped. */
+ * OCaml's enclosing modules' binding written before the call, then a member of
+ * the caller's own class (Java and Kotlin, cbm_registry_resolve_own_member),
+ * else cbm_registry_resolve_call_scoped. */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
                                                  const char **import_map_vals, int import_map_count,
-                                                 CBMLanguage lang, const CBMImportArray *imports,
+                                                 CBMLanguage lang, const CBMFileResult *result,
                                                  bool caller_test) {
+    const CBMImportArray *imports = result ? &result->imports : NULL;
     cbm_resolution_t member = {0};
     if (cbm_registry_resolve_require_member(r, call, lang, imports, import_map_keys,
                                             import_map_vals, import_map_count, &member) ||
@@ -1175,6 +1196,14 @@ cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const 
             r, gb, call->callee_name, call->enclosing_func_qn, module_qn, call->start_line);
         if (enclosing.qualified_name && enclosing.qualified_name[0]) {
             return enclosing;
+        }
+    }
+    if (lang == CBM_LANG_JAVA || lang == CBM_LANG_KOTLIN) {
+        cbm_resolution_t own = cbm_registry_resolve_own_member(
+            r, gb, call->callee_name, true, call->enclosing_func_qn, module_qn, import_map_keys,
+            import_map_vals, import_map_count, lang);
+        if (own.qualified_name && !resolver_names_another(result, call, own.qualified_name)) {
+            return own;
         }
     }
     cbm_resolution_t res = cbm_registry_resolve_call_scoped(
@@ -1284,7 +1313,7 @@ static cbm_resolution_t calls_registry_resolution(
     cbm_pipeline_ctx_t *ctx, const CBMCall *call, const char *module_qn, const char **imp_keys,
     const char **imp_vals, int imp_count, CBMLanguage lang, bool rust_external,
     bool php_vendor_call, bool java_external, bool caller_test, const cbm_site_answer_t *scoped,
-    const CBMImportArray *imports, const char *vb_receiver_type, int64_t call_source_id) {
+    const CBMFileResult *result, const char *vb_receiver_type, int64_t call_source_id) {
     cbm_resolution_t res = {0};
     if (!rust_external && !php_vendor_call && !java_external) {
         /* MUST match pass_parallel.c. */
@@ -1293,7 +1322,7 @@ static cbm_resolution_t calls_registry_resolution(
         }
         /* Python LEGB fallback first (MUST match pass_parallel.c). */
         res = cbm_pipeline_resolve_bound_call(ctx->registry, ctx->gbuf, call, module_qn, imp_keys,
-                                              imp_vals, imp_count, lang, imports, caller_test);
+                                              imp_vals, imp_count, lang, result, caller_test);
         /* #3006: the parallel resolver re-picks a multi-candidate member call by
          * its receiver's name before the veto. Rust runs the same step here so
          * both routes pick the same owner. MUST match pass_parallel.c. */
@@ -1537,7 +1566,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         res = calls_registry_resolution(ctx, call, module_qn, imp_keys, imp_vals, imp_count, lang,
                                         rust_external, php_vendor_call, java_external,
                                         cbm_pipeline_caller_is_test(source_node, rel, lang),
-                                        &scoped, imports, vb_receiver_type, source_node->id);
+                                        &scoped, result, vb_receiver_type, source_node->id);
     }
     /* `p->open(fd)`: the registry does not split a callee on the arrow, and a
      * member is not a name it could resolve anyway. The object's type decides,

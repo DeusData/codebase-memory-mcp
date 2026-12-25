@@ -937,6 +937,8 @@ typedef struct {
                                    // (Go x.f — field_identifier). The extractor strips
                                    // the receiver, so this is the only surviving record
                                    // of selector shape (#1962). Default false.
+    unsigned of_other_type : 1;    // Java and Kotlin, `X.f`: f is a member of the type X, which
+                                   // is none of the classes around the reference
 } CBMUsage;
 
 typedef struct {
@@ -954,6 +956,7 @@ typedef struct {
     bool local_shadow;             // VB6 only: a local or parameter of the enclosing
                                    // procedure binds var_name here (`Dim FontName`), so
                                    // the write names no module member. Default false.
+    bool of_other_type;            // Java and Kotlin: as CBMUsage.of_other_type
     uint32_t site_start_byte;      // the written name's start byte; 0 when not recorded
 } CBMReadWrite;
 

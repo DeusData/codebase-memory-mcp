@@ -702,6 +702,37 @@ TEST(update_repair_import_follows_the_declaration_parallel) {
     PASS();
 }
 
+/* ── Java: a field a base gains in another file takes over the uses of its
+ *    name in the class that extends it, from a class the file imports ── */
+
+#define UR_BASE(fields) "package com.x.a;\n\nclass Base {\n" fields "}\n"
+static const ur_file_t base_field_files[] = {
+    {"a/Base.java", UR_BASE("  int other;\n")},
+    {"b/Extra.java", "package com.x.b;\n\npublic class Extra {\n  public int total;\n}\n"},
+    {"b/More.java", "package com.x.b;\n\npublic class More {\n  public int total;\n}\n"},
+    {"a/Main.java", "package com.x.a;\n\nimport com.x.b.Extra;\n\npublic class Main extends Base {\n"
+                    "  int go() { return total; }\n}\n"}};
+static const char *const base_field_wanted[] = {"USAGE urinc.a.Main.go>urinc.a.Base.total\n", NULL};
+static const ur_case_t base_field_case = {base_field_files,
+                                          UR_COUNT(base_field_files),
+                                          "a/Base.java",
+                                          UR_BASE("  int other;\n  int total;\n"),
+                                          "pad/Pad%d.java",
+                                          "package com.x.pad;\n\nclass Pad%d {\n    int v = %d;\n}\n",
+                                          true,
+                                          base_field_wanted,
+                                          0};
+
+TEST(update_repair_java_base_field) {
+    ASSERT_TRUE(ur_case_run(&base_field_case, false));
+    PASS();
+}
+
+TEST(update_repair_java_base_field_parallel) {
+    ASSERT_TRUE(ur_case_run(&base_field_case, true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -870,6 +901,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_keeps_package_file_order_parallel);
     RUN_TEST(update_repair_import_follows_the_declaration);
     RUN_TEST(update_repair_import_follows_the_declaration_parallel);
+    RUN_TEST(update_repair_java_base_field);
+    RUN_TEST(update_repair_java_base_field_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
 }

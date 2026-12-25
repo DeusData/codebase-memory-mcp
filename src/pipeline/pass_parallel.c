@@ -4173,7 +4173,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 /* Python LEGB fallback first (MUST match pass_calls.c). */
                 res = cbm_pipeline_resolve_bound_call(
                     rc->registry, rc->main_gbuf, call, module_qn, imp_keys, imp_vals, imp_count,
-                    lang, &result->imports, cbm_pipeline_caller_is_test(source_node, rel, lang));
+                    lang, result, cbm_pipeline_caller_is_test(source_node, rel, lang));
             }
         }
         /* VB.NET member call with receiver-type evidence (the file
@@ -4773,9 +4773,10 @@ static void resolve_file_usages(resolve_ctx_t *rc, resolve_worker_state_t *ws,
                 (lang == CBM_LANG_SQL)
                     ? cbm_registry_resolve_lineage(rc->registry, usage->ref_name, module_qn,
                                                    imp_keys, imp_vals, imp_count)
-                    : cbm_registry_resolve_ref(rc->registry, usage->ref_name, module_qn, imp_keys,
-                                               imp_vals, imp_count, lang,
-                                               cbm_pipeline_caller_is_test(src, rel, lang));
+                    : cbm_registry_resolve_ref_scoped(
+                          rc->registry, rc->main_gbuf, usage->ref_name, cbm_usage_own_first(usage),
+                          usage->enclosing_func_qn, module_qn, imp_keys, imp_vals, imp_count, lang,
+                          cbm_pipeline_caller_is_test(src, rel, lang));
             if (!res.qualified_name || res.qualified_name[0] == '\0') {
                 continue;
             }
@@ -4965,9 +4966,10 @@ static void resolve_file_rw(resolve_ctx_t *rc, resolve_worker_state_t *ws, CBMFi
             }
             continue;
         }
-        cbm_resolution_t res =
-            cbm_registry_resolve_ref(rc->registry, rw->var_name, module_qn, imp_keys, imp_vals,
-                                     imp_count, lang, cbm_pipeline_caller_is_test(src, rel, lang));
+        cbm_resolution_t res = cbm_registry_resolve_ref_scoped(
+            rc->registry, rc->main_gbuf, rw->var_name, !rw->of_other_type, rw->enclosing_func_qn,
+            module_qn, imp_keys, imp_vals, imp_count, lang,
+            cbm_pipeline_caller_is_test(src, rel, lang));
         if (!res.qualified_name || res.qualified_name[0] == '\0') {
             continue;
         }

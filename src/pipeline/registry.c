@@ -6909,6 +6909,135 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
     return res;
 }
 
+/* ── Java and Kotlin: a name inside a class ──────────────────────────
+ *
+ * A class body reads a simple name, and `this.name`, as a member: of the class
+ * around it, else of a base of that class, else of the classes outside it
+ * (JLS 6.4.1), before anything an import brings in and never as a member of an
+ * unrelated class. The strategies above know the imports of the file only, so
+ * a class's own `count` lost to the `count` of a class its file imports. The
+ * type of x in `x.count` is not known here; that x is of the class itself
+ * (`other.count` in equals) is more frequent by far than that it is of an
+ * imported one with a field of that name. */
+
+/* The next name of a class node's base_classes list; *at walks the list. */
+static bool next_base_class(const char **at, char *out, size_t cap) {
+    const char *open = *at ? strpbrk(*at, "\"]") : NULL;
+    const char *close = open && *open == '"' ? strchr(open + SKIP_ONE, '"') : NULL;
+    if (!close) {
+        return false;
+    }
+    size_t len = (size_t)(close - open) - SKIP_ONE;
+    *at = close + SKIP_ONE;
+    snprintf(out, cap, "%.*s", len < cap ? (int)len : 0, open + SKIP_ONE);
+    return true;
+}
+
+const char *cbm_registry_nested_type(const cbm_registry_t *r, const char *name,
+                                     const char *class_qn, const char *module_qn) {
+    char qn[CBM_SZ_512];
+    const char *end = class_qn ? strrchr(class_qn, '.') : NULL;
+    size_t floor = module_qn ? strlen(module_qn) : 0;
+    while (r && name && floor > 0 && end && (size_t)(end - class_qn) > floor) {
+        int len = (int)(end - class_qn);
+        int n = snprintf(qn, sizeof(qn), "%.*s.%s", len, class_qn, name);
+        const char *key = n > 0 && n < (int)sizeof(qn) ? cbm_ht_get_key(r->exact, qn) : NULL;
+        if (key && cbm_label_is_type_like(cbm_ht_get(r->exact, key))) {
+            return key;
+        }
+        do {
+            end--;
+        } while (end > class_qn && *end != '.');
+    }
+    return NULL;
+}
+
+/* The member `name` of the class `owner`: with `call` a method or constructor,
+ * else a field or a type (a value's name is never a method's; a field beside a
+ * method of its name is found through cbm_registry_value_target). */
+static const char *member_named(const cbm_registry_t *r, const char *owner, const char *name,
+                                bool call) {
+    char qn[CBM_SZ_512];
+    int n = snprintf(qn, sizeof(qn), "%s.%s", owner, name);
+    const char *key = n > 0 && n < (int)sizeof(qn) ? cbm_ht_get_key(r->exact, qn) : NULL;
+    const char *label = key ? cbm_ht_get(r->exact, key) : NULL;
+    if (!label || registry_is_typed_only(r, key)) {
+        return NULL;
+    }
+    bool value = !registry_label_is_callable(label) ||
+                 (!call && strcmp(cbm_registry_value_target(r, key), key) != 0);
+    return value != call ? key : NULL;
+}
+
+cbm_resolution_t cbm_registry_resolve_own_member(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const char *name, bool call, const char *scope_qn,
+                                                 const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang) {
+    char scope[CBM_SZ_512];
+    size_t len = scope_qn ? strlen(scope_qn) : 0;
+    size_t floor = module_qn ? strlen(module_qn) : 0;
+    bool inside = r && name && floor > 0 && len > floor && len < sizeof(scope) &&
+                  strncmp(scope_qn, module_qn, floor) == 0 && scope_qn[floor] == '.';
+    const qn_array_t *arr = inside ? cbm_ht_get(r->by_name, name) : NULL;
+    if (!arr || arr->count <= SKIP_ONE) {
+        return empty_result();
+    }
+    memcpy(scope, scope_qn, len + SKIP_ONE);
+    for (; strlen(scope) > floor; *strrchr(scope, '.') = '\0') {
+        const char *label = cbm_ht_get(r->exact, scope);
+        if (!label || !cbm_label_is_type_like(label)) {
+            continue;
+        }
+        const char *hit = member_named(r, scope, name, call);
+        const cbm_gbuf_node_t *node = hit || !gb ? NULL : cbm_gbuf_find_by_qn(gb, scope);
+        const char *bases = node && node->properties_json
+                                ? strstr(node->properties_json, "\"base_classes\":[")
+                                : NULL;
+        bases = bases ? strchr(bases, '[') : NULL;
+        char base[CBM_SZ_256];
+        while (!hit && next_base_class(&bases, base, sizeof(base))) {
+            const char *owner = cbm_registry_nested_type(r, base, scope, module_qn);
+            if (!owner) { /* imported or of the same package, not a guess by name */
+                cbm_resolution_t found = cbm_registry_resolve_base(
+                    r, base, module_qn, import_map_keys, import_map_vals, import_map_count, lang);
+                owner = weak_short_name_strategy(found.strategy) ? NULL : found.qualified_name;
+            }
+            hit = owner ? member_named(r, owner, name, call) : NULL;
+        }
+        if (hit) {
+            /* The definition's own name says nothing, but in `int size() { return
+             * size; }` it is the field's (`Box.size#field`, found as the value
+             * of the method's QN). */
+            bool own_name = strcmp(hit, scope_qn) == 0 &&
+                            (call || strcmp(cbm_registry_value_target(r, hit), hit) == 0);
+            return own_name
+                       ? empty_result()
+                       : (cbm_resolution_t){hit, "same_module", CONF_SAME_MODULE, REG_RESOLVED};
+        }
+    }
+    return empty_result();
+}
+
+cbm_resolution_t cbm_registry_resolve_ref_scoped(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const char *ref_name, bool own_first,
+                                                 const char *scope_qn, const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang, bool caller_test) {
+    if ((lang == CBM_LANG_JAVA || lang == CBM_LANG_KOTLIN) && own_first) {
+        cbm_resolution_t own = cbm_registry_resolve_own_member(
+            r, gb, ref_name, false, scope_qn, module_qn, import_map_keys, import_map_vals,
+            import_map_count, lang);
+        if (own.qualified_name) {
+            return own;
+        }
+    }
+    return cbm_registry_resolve_ref(r, ref_name, module_qn, import_map_keys, import_map_vals,
+                                    import_map_count, lang, caller_test);
+}
+
 static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *callee_name,
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,

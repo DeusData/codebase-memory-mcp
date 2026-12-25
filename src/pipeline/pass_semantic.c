@@ -696,6 +696,14 @@ static const cbm_gbuf_node_t *sem_resolve_base(const cbm_pipeline_ctx_t *ctx,
     if (cbm_pipeline_php_vendor_bound(scope->php_vendor, name)) {
         return NULL;
     }
+    /* `class Item extends Base` beside a class Base, both inside Outer. */
+    if (scope->lang == CBM_LANG_JAVA || scope->lang == CBM_LANG_KOTLIN) {
+        const char *nested =
+            cbm_registry_nested_type(ctx->registry, name, def->qualified_name, scope->module_qn);
+        if (nested) {
+            return cbm_gbuf_find_by_qn(ctx->gbuf, nested);
+        }
+    }
     /* A fully named PHP base (#3124) or Java import (#1233) may have no
      * project target. Never replace it with a short-name guess. */
     const cbm_gbuf_node_t *bound = NULL;

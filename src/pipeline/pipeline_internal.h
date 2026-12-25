@@ -288,6 +288,37 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
                                           CBMLanguage lang, bool caller_test);
+/* A value named by its bare name or through an object (own_first below). */
+static inline bool cbm_usage_own_first(const CBMUsage *usage) {
+    return usage->kind == CBM_USAGE_VALUE && !usage->may_be_call_reference && !usage->of_other_type;
+}
+/* The registry step of BOTH reference resolvers (pass_usages.c,
+ * pass_parallel.c). Java and Kotlin, with `own_first`: a member of the class
+ * around the reference (cbm_registry_resolve_own_member; `scope_qn` is the
+ * definition that makes the reference). Otherwise, and when the class has none,
+ * cbm_registry_resolve_ref. `own_first` is wrong for a member of another type
+ * (CBMUsage.of_other_type) and for a reference to a callable. */
+cbm_resolution_t cbm_registry_resolve_ref_scoped(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const char *ref_name, bool own_first,
+                                                 const char *scope_qn, const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang, bool caller_test);
+/* Java and Kotlin: the member `name` (a callable one with `call`) of the class
+ * around `scope_qn`, else of the bases that class names, else of the classes
+ * outside it. Empty when they have none, when it is `scope_qn` itself, and for
+ * a name only one definition has. */
+cbm_resolution_t cbm_registry_resolve_own_member(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const char *name, bool call, const char *scope_qn,
+                                                 const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang);
+/* Java and Kotlin: the type `name` nested in one of the classes around the class
+ * `class_qn`, the innermost first, or NULL. It hides an imported type and any
+ * other of that name (JLS 6.4.1). */
+const char *cbm_registry_nested_type(const cbm_registry_t *r, const char *name,
+                                     const char *class_qn, const char *module_qn);
 /* The CALLS variant: as cbm_registry_resolve_lang, except that a bare C call
  * (no `.` / `->`) does not consider Field or Method nodes, which it can never
  * call, and that in a C# file a built-in type keyword root (`int.TryParse`)
@@ -397,13 +428,16 @@ bool cbm_registry_resolve_require_exports(const cbm_registry_t *r, const CBMCall
 /* The one binding-precedence choice of BOTH call resolvers, before generic name
  * resolution: the require-member answer when it claims the call, then the
  * require-exports one, then for OCaml the enclosing modules' binding written
- * before the call (`gb` holds the candidates' lines), otherwise
- * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope. */
+ * before the call (`gb` holds the candidates' lines), for Java and Kotlin a
+ * member of the caller's class (cbm_registry_resolve_own_member) unless a row of
+ * `result` ties the call to another class, otherwise
+ * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope.
+ * `result` is the calling file's; NULL when it is not at hand. */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
                                                  const char **import_map_vals, int import_map_count,
-                                                 CBMLanguage lang, const CBMImportArray *imports,
+                                                 CBMLanguage lang, const CBMFileResult *result,
                                                  bool caller_test);
 /* The field-type hint of both call resolvers: a member call `obj.m()` left with
  * several candidates re-picks the one whose owner segment is `obj` capitalized
@@ -2659,8 +2693,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_pkgmap.c). The calls that rest on the imports change with them.
  *      An index built before holds the old edges for its unchanged files, so
  *      it rebuilds once on upgrade.
+ *  73: Java and Kotlin: a name in a class is a member of that class, of its
+ *      bases or of the classes around it before it is one of a class the file
+ *      imports (registry.c, cbm_registry_resolve_own_member), and its base is
+ *      a class nested beside it before one of that name elsewhere. An index
+ *      built before links uses and writes of a class's own fields, and such
+ *      bases, to other classes, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 72 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 73 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
