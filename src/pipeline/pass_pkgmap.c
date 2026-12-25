@@ -2247,6 +2247,75 @@ bool cbm_import_symbol_fallback_allowed(CBMLanguage lang) {
     return lang != CBM_LANG_GO;
 }
 
+/* Whether `dir` is a Python package: the graph holds its __init__.py. */
+static bool python_package_dir(const cbm_gbuf_t *gbuf, const char *project, const char *dir) {
+    char path[PKGMAP_PATH_BUF];
+    int n = snprintf(path, sizeof(path), "%s%s__init__.py", dir, dir[0] ? "/" : "");
+    return n > 0 && (size_t)n < sizeof(path) && cbm_pipeline_file_node(gbuf, project, path) != NULL;
+}
+
+/* The directory of the top-level package `name` an absolute import of
+ * `source_rel` means: a package whose parent directory is no package itself, so
+ * that the parent is a source root (the repository root, src/, lib/, a
+ * service's own directory). Of several the one nearest to the importing file;
+ * NULL when two are equally near. */
+static const char *python_top_package(const cbm_gbuf_t *gbuf, const char *project,
+                                      const char *source_rel, const char *name) {
+    const cbm_gbuf_node_t **hits = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_by_name(gbuf, name, &hits, &count) != 0) {
+        return NULL;
+    }
+    const char *best = NULL;
+    int best_dirs = CBM_NOT_FOUND;
+    for (int i = 0; i < count; i++) {
+        const cbm_gbuf_node_t *hit = hits[i];
+        const char *dir =
+            hit && hit->label && strcmp(hit->label, "Folder") == 0 ? hit->file_path : NULL;
+        const char *slash = dir ? strrchr(dir, '/') : NULL;
+        size_t parent_len = slash ? (size_t)(slash - dir) : 0;
+        char parent[PKGMAP_PATH_BUF];
+        if (!dir || parent_len >= sizeof(parent) || !python_package_dir(gbuf, project, dir)) {
+            continue;
+        }
+        snprintf(parent, sizeof(parent), "%.*s", (int)parent_len, dir);
+        if (python_package_dir(gbuf, project, parent)) {
+            continue;
+        }
+        int dirs = import_shared_dirs(dir, source_rel);
+        if (dirs >= best_dirs) {
+            best = dirs > best_dirs ? dir : NULL;
+            best_dirs = dirs;
+        }
+    }
+    return best;
+}
+
+char *cbm_pipeline_python_import_qn(const cbm_gbuf_t *gbuf, const char *project,
+                                    const char *source_rel, const char *module_path) {
+    char name[PKGMAP_PATH_BUF];
+    size_t top_len = module_path ? strcspn(module_path, ". ") : 0;
+    if (!gbuf || !project || !source_rel || top_len == 0 || top_len >= sizeof(name)) {
+        return NULL;
+    }
+    snprintf(name, sizeof(name), "%.*s", (int)top_len, module_path);
+    const char *dir = python_top_package(gbuf, project, source_rel, name);
+    if (!dir) {
+        return NULL;
+    }
+    const char *as = strstr(module_path, " as ");
+    size_t rest = (as ? (size_t)(as - module_path) : strlen(module_path)) - top_len;
+    char path[PKGMAP_PATH_BUF];
+    int n = snprintf(path, sizeof(path), "%s%.*s", dir, (int)rest, module_path + top_len);
+    if (n < 0 || (size_t)n >= sizeof(path)) {
+        return NULL;
+    }
+    for (char *c = path + strlen(dir); *c; c++) {
+        *c = *c == '.' ? '/' : *c;
+    }
+    return cbm_pipeline_fqn_folder(project, path);
+}
+
 /* A Python def or class declared inside a function body -- a closure, a
  * decorator's `wrapper`, a test's local class -- is a local of that function:
  * no import can name it. Its QN extends a Function/Method node's
@@ -2256,7 +2325,11 @@ bool cbm_import_symbol_fallback_allowed(CBMLanguage lang) {
  * __init__.py function can share a submodule's QN (poetry: layouts/__init__.py
  * `def layout` vs layouts/layout.py `class Layout`). Mirrors
  * cbm_registry_add_lang_in_module, which keeps the same symbols out of the call
- * resolver's short-name index. */
+ * resolver's short-name index.
+ * A member of a class body (a method, a nested class) is no module attribute
+ * either, so no import names it: under a src/ layout the module resolver
+ * misses `from pkg import add_resource`, and the fallback bound it to a
+ * same-named method of a class in another module of pkg (#3549). */
 static bool import_candidate_is_python_local(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *cand) {
     const char *qn = cand->qualified_name;
     const char *slash = cand->file_path ? strrchr(cand->file_path, '/') : NULL;
@@ -2272,7 +2345,8 @@ static bool import_candidate_is_python_local(const cbm_gbuf_t *gbuf, const cbm_g
         const cbm_gbuf_node_t *outer = cbm_gbuf_find_by_qn(gbuf, scope);
         if (outer && outer->label && outer->file_path &&
             strcmp(outer->file_path, cand->file_path) == 0 &&
-            (strcmp(outer->label, "Function") == 0 || strcmp(outer->label, "Method") == 0)) {
+            (strcmp(outer->label, "Function") == 0 || strcmp(outer->label, "Method") == 0 ||
+             strcmp(outer->label, "Class") == 0)) {
             return true;
         }
     }

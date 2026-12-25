@@ -5,7 +5,7 @@
  * upstream's "regenerate with ABI 15", MIT), the pin our vendored cpp parser comes from;
  * this file is its grammar.js with the C base required from ./c-grammar (tree-sitter-c
  * 0.24.1, the version upstream's package-lock pins). Copyright (c) 2014 Max Brunsfeld.
- * See internal/cbm/vendored/grammars/cpp/LICENSE. The cbm rule (#3233)
+ * See internal/cbm/vendored/grammars/cpp/LICENSE. The cbm rules (#2482, #3233)
  * (c) 2026 DeusData.
  *
  * Regenerate (ABI 15, upstream's own generator for this grammar):
@@ -519,12 +519,23 @@ module.exports = grammar(C, {
       $.parameter_declaration,
     ),
 
+    // cbm (#2482, after Kiborgik's #3260; upstream issue
+    // tree-sitter/tree-sitter-cpp#381): a default argument may be an empty
+    // braced list, `void f(Options o = {})`. It is one token on purpose: a `{`
+    // alone after the `=` would let error recovery resume at the `{` of a later
+    // function, and a file with another parse error (a macro call like
+    // `ASSIGN_OR_RETURN(auto x, f("a"));`) could lose the definitions after it.
     optional_parameter_declaration: $ => seq(
       $._declaration_specifiers,
       field('declarator', optional(choice($._declarator, $.abstract_reference_declarator))),
       '=',
-      field('default_value', $.expression),
+      field('default_value', choice(
+        $.expression,
+        alias($._empty_initializer_list, $.initializer_list),
+      )),
     ),
+
+    _empty_initializer_list: _ => token(seq('{', /\s*/, '}')),
 
     variadic_parameter_declaration: $ => seq(
       $._declaration_specifiers,
