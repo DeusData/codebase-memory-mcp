@@ -7024,6 +7024,13 @@ TEST(tool_search_graph_semantic_query_uses_index_words_issue1417) {
     ASSERT_EQ(hint[0], '\0');
     mcp_test_semantic_first(srv, project, "[\"x\"]", first, sizeof(first), hint, sizeof(hint));
     ASSERT_STR_EQ(first, "words.x");
+    /* Stopwords: dropped beside another known word, kept when alone. */
+    mcp_test_semantic_first(srv, project, "[\"the camera\"]", first, sizeof(first), hint,
+                            sizeof(hint));
+    ASSERT_STR_EQ(first, "words.camera");
+    mcp_test_semantic_first(srv, project, "[\"for\"]", first, sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "words.url_for");
+    ASSERT_EQ(hint[0], '\0');
 
     /* #1417's control: a word the index never saw ranks nothing; it is named. */
     mcp_test_semantic_first(srv, project, "[\"camera\"]", first, sizeof(first), hint, sizeof(hint));

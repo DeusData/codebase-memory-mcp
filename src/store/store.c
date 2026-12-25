@@ -13212,11 +13212,33 @@ static bool vs_stored_token(const void *ud, int i, const cbm_sem_vec_t **vec, fl
     return found;
 }
 
+/* English function words a description shares with nearly every symbol's
+ * docstring ("the", "of", "for", ...), from #2783. English only: the tokenizer
+ * keeps nothing but ASCII letters and digits, so no word of another script
+ * reaches this list (#1402). */
+static const char *const vs_stopwords[] = {
+    "a",    "an",  "the",    "of",   "to",  "for",   "in",    "on",    "and",   "or",
+    "so",   "is",  "are",    "be",   "by",  "with",  "from",  "into",  "that",  "this",
+    "it",   "its", "as",     "at",   "how", "what",  "which", "when",  "where", "whether",
+    "only", "can", "cannot", "does", "do",  "using", "use",   "given", "like",  NULL,
+};
+
+static bool vs_is_stopword(const char *word) {
+    for (int i = 0; vs_stopwords[i]; i++) {
+        if (strcmp(word, vs_stopwords[i]) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* One keyword's query vector: the index's words of it (cbm_sem_tokenize:
  * snake_case, camelCase, case, abbreviations — url_for is url + for), composed
- * from the stored vectors of the known ones as a node's vector is. Returns 1,
- * 0 when no word is known (the keyword then contributes nothing), or -1 when
- * a lookup failed. */
+ * from the stored vectors of the known ones as a node's vector is. Its stopwords
+ * are left out when another known word of it remains, so "the lock" means
+ * lock, while "for" alone, or "is it", keeps its words. Returns 1, 0 when no
+ * word is known (the keyword then contributes nothing), or -1 when a lookup
+ * failed. */
 static int vs_keyword_vector(sqlite3_stmt *lookup, const char *keyword, cbm_sem_vec_t *out) {
     char *tokens[VS_MAX_TOKENS];
     int n = cbm_sem_tokenize(keyword, tokens, VS_MAX_TOKENS);
@@ -13224,8 +13246,24 @@ static int vs_keyword_vector(sqlite3_stmt *lookup, const char *keyword, cbm_sem_
     int step_error = SQLITE_OK;
     vs_token_src_t src = {
         .lookup = lookup, .tokens = tokens, .vec = &scratch, .step_error = &step_error};
+    char *content[VS_MAX_TOKENS];
+    int nc = 0;
+    for (int i = 0; i < n; i++) {
+        if (!vs_is_stopword(tokens[i])) {
+            content[nc++] = tokens[i];
+        }
+    }
     memset(out, 0, sizeof(*out));
-    int known = cbm_sem_compose(out, n, vs_stored_token, &src);
+    int known = 0;
+    if (nc > 0 && nc < n) {
+        src.tokens = content;
+        known = cbm_sem_compose(out, nc, vs_stored_token, &src);
+    }
+    if (known == 0 && step_error == SQLITE_OK) {
+        memset(out, 0, sizeof(*out));
+        src.tokens = tokens;
+        known = cbm_sem_compose(out, n, vs_stored_token, &src);
+    }
     for (int i = 0; i < n; i++) {
         cbm_free(CBM_MEM_CLASS_SEMANTIC, tokens[i]);
     }
