@@ -2790,19 +2790,28 @@ static char *pxc_import_value_qn(CBMLanguage lang, const CBMFileResult *result,
     const char *path = pxc_unique_import_path(result, local_name, &ambiguous);
     if (ambiguous)
         return NULL;
+    /* A package a manifest declares is imported through its own file: the node
+     * P.src.click.__init__ is the module P.src.click. */
+    const char *target_qn = target->qualified_name;
+    size_t target_len = strlen(target_qn);
+    const size_t init_len = strlen(".__init__");
+    if (target_len > init_len && strcmp(target_qn + target_len - init_len, ".__init__") == 0)
+        target_len -= init_len;
     const char *source_leaf = pxc_import_leaf(path);
-    const char *target_leaf = pxc_import_leaf(target->qualified_name);
-    if (!path || !source_leaf || !target_leaf || strcmp(source_leaf, local_name) != 0 ||
-        strcmp(source_leaf, target_leaf) == 0 || !target->label ||
+    size_t leaf_len = source_leaf ? strlen(source_leaf) : 0;
+    bool names_target = target_len > leaf_len && target_qn[target_len - leaf_len - 1] == '.' &&
+                        strncmp(target_qn + target_len - leaf_len, source_leaf, leaf_len) == 0;
+    if (!path || !source_leaf || strcmp(source_leaf, local_name) != 0 || names_target ||
+        !target->label ||
         (strcmp(target->label, "Module") != 0 && strcmp(target->label, "Folder") != 0)) {
-        return strdup(target->qualified_name);
+        return cbm_strndup(target_qn, target_len);
     }
 
-    size_t need = strlen(target->qualified_name) + 1 + strlen(source_leaf) + 1;
+    size_t need = target_len + 1 + leaf_len + 1;
     char *qualified = (char *)malloc(need);
     if (!qualified)
         return NULL;
-    snprintf(qualified, need, "%s.%s", target->qualified_name, source_leaf);
+    snprintf(qualified, need, "%.*s.%s", (int)target_len, target_qn, source_leaf);
     return qualified;
 }
 
@@ -2818,17 +2827,22 @@ static bool pxc_import_map_has_local(const char *const *keys, int count, const c
 
 /* Recover a Python import directly from extraction metadata when graph import
  * materialization produced no edge. Prefer an already materialized exact node
- * (including the shared project-prefix rule); otherwise accept only the
+ * (including the shared project-prefix rule), then the top-level package as
+ * the graph holds it (cbm_pipeline_python_import_qn; the only answer for an
+ * aliased import and for `import a.b`, which binds `a`); otherwise accept the
  * ordinary non-aliased dotted spelling and let the sealed Python registry
  * decide whether that QN denotes a class/function. A wrong candidate cannot
  * earn a semantic edge because the resolver requires registry materialization. */
 static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf, const char *project_name,
-                                             const char *local_name, const char *module_path) {
+                                             const char *rel_path, const char *local_name,
+                                             const char *module_path) {
     if (!gbuf || !local_name || !module_path)
         return NULL;
     const char *source_leaf = pxc_import_leaf(module_path);
-    if (!source_leaf || strcmp(source_leaf, local_name) != 0 || module_path[0] == '.')
+    if (!source_leaf || module_path[0] == '.')
         return NULL;
+    if (strcmp(source_leaf, local_name) != 0)
+        return cbm_pipeline_python_import_qn(gbuf, project_name, rel_path, module_path);
 
     const cbm_gbuf_node_t *exact =
         cbm_pipeline_lsp_target_node(gbuf, project_name, module_path, false);
@@ -2858,6 +2872,9 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf, const char 
         }
     }
 
+    char *package_qn = cbm_pipeline_python_import_qn(gbuf, project_name, rel_path, module_path);
+    if (package_qn)
+        return package_qn;
     if (!project_name || !project_name[0])
         return strdup(module_path);
     size_t need = strlen(project_name) + 1 + strlen(module_path) + 1;
@@ -3102,7 +3119,8 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project
                 pxc_python_import_reach_node(gbuf, project_name, imp->local_name, path);
             value = pxc_import_value_qn(lang, result, imp->local_name, node, true);
         } else {
-            value = pxc_python_import_from_metadata(gbuf, project_name, imp->local_name, path);
+            value = pxc_python_import_from_metadata(gbuf, project_name, rel_path, imp->local_name,
+                                                    path);
         }
         if (!value)
             continue;

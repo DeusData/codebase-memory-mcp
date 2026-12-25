@@ -642,9 +642,11 @@ TEST(cross_repo_failed_bidirectional_insert_is_not_counted) {
     }
     const char *target = "insert-target";
     cbm_cross_repo_result_t result = cbm_cross_repo_match("insert-source", &target, 1);
+    int one_sided = cross_repo_count_edges(&fixture, "insert-source", "CROSS_HTTP_CALLS");
     cross_repo_fixture_end(&fixture);
     cbm_cross_repo_result_free(&result);
 
+    ASSERT_EQ(one_sided, 0); /* no link on the caller's side alone */
     ASSERT_TRUE(result.failed);
     ASSERT_EQ(result.http_edges, 0);
     ASSERT_EQ(result.projects_scanned, 0);
@@ -2304,6 +2306,14 @@ TEST(go_grpc_server_methods_handle_their_rpcs_issue953) {
              "(*emptypb.Empty, error) {\n\treturn nil, nil\n}\n\n"
              "func (h *Handler) Put(ctx context.Context, c *cartpb.Cart) error {\n"
              "\treturn nil\n}\n\n"
+             /* each of these three lacks one thing, the error or the context */
+             "func (h *Handler) Find(ctx context.Context, r *cartpb.FindRequest) "
+             "(*cartpb.Cart, bool) {\n\treturn nil, false\n}\n\n"
+             "func (h *Handler) Follow("
+             "s grpc.BidiStreamingServer[cartpb.SyncRequest, cartpb.SyncResponse]) bool {\n"
+             "\treturn false\n}\n\n"
+             "func (h *Handler) Merge(c *cartpb.Cart, r *cartpb.MergeRequest) "
+             "(*cartpb.Cart, error) {\n\treturn nil, nil\n}\n\n"
              "func (h *Handler) fill(ctx context.Context, r *cartpb.Cart) "
              "(*cartpb.Cart, error) {\n\treturn nil, nil\n}\n\n"
              "func (h *Handler) Close() error {\n\treturn nil\n}\n",
@@ -2340,8 +2350,15 @@ TEST(go_grpc_server_methods_handle_their_rpcs_issue953) {
              "type Handler struct {\n\tcartpb.UnimplementedCartServiceServer\n}\n\n"
              "func (h *Handler) %s",
              HEAD, RPC);
-    ok = ok && th_write_file(TH_PATH(dir, "mocks/cart.go"), body) == 0 &&
-         th_write_file(TH_PATH(dir, "cart/server_test.go"), body) == 0;
+    ok = ok && th_write_file(TH_PATH(dir, "mocks/cart.go"), body) == 0;
+    /* The test's type has a name of its own: a second cart.Handler would be the
+     * same node as the real one, whose edge would hide the test's. */
+    snprintf(body, sizeof(body),
+             "package cart\n\n%s"
+             "type stubHandler struct {\n\tcartpb.UnimplementedCartServiceServer\n}\n\n"
+             "func (h *stubHandler) %s",
+             HEAD, RPC);
+    ok = ok && th_write_file(TH_PATH(dir, "cart/server_test.go"), body) == 0;
 
     /* The generated code is in the project: it lists the rpcs and names the
      * package, so a helper with the signature of an rpc is told apart. */
@@ -2738,6 +2755,62 @@ TEST(cross_repo_rerun_removes_links_of_a_removed_call) {
     PASS();
 }
 
+/* Counts the writes of CROSS_* edges into project "server". */
+static void cross_repo_count_server_write(const char *project, const char *edge_type,
+                                          void *opaque) {
+    (void)edge_type;
+    *(int *)opaque += strcmp(project, "server") == 0;
+}
+
+/* Many callers of one handler: its edge is written once for all of them, not
+ * once for each with the whole list read again. It names every caller, in text
+ * order whatever the order of the calls, and a second run changes nothing. */
+TEST(cross_repo_writes_the_edge_of_a_handler_once_for_all_callers) {
+    enum { CALLERS = 12, DUMP_SIZE = 65536 };
+    static char first[DUMP_SIZE];
+    static char next[DUMP_SIZE];
+    cross_repo_fixture_t fixture;
+    bool ok = cross_repo_fixture_begin(&fixture);
+    for (int k = 0; ok && k < CROSS_REPO_KINDS; k++) {
+        const cross_repo_kind_t *kind = &cross_repo_kinds[k];
+        const char *serves = strcmp(kind->call, "EMITS") == 0 ? "LISTENS_ON" : "HANDLES";
+        ok = cross_repo_seed_edge(&fixture, "server", "serve", serves, kind->point, "{}");
+        for (int i = CALLERS - 1; ok && i >= 0; i--) {
+            char name[32];
+            snprintf(name, sizeof(name), "show_%02d", i);
+            ok = cross_repo_seed_edge(&fixture, "client-a", name, kind->call, kind->point,
+                                      kind->props);
+        }
+    }
+    int writes = 0;
+    cbm_cross_repo_set_after_insert_hook_for_tests(cross_repo_count_server_write, &writes);
+    int links = ok ? cross_repo_link_all("client-a") : -1;
+    cbm_cross_repo_set_after_insert_hook_for_tests(NULL, NULL);
+    cross_repo_dump(&fixture, first, DUMP_SIZE);
+    int in_order = 0;
+    for (int i = 0; i < CALLERS; i++) {
+        char path[64];
+        char name[32];
+        snprintf(path, sizeof(path), "$.targets[%d].target_function", i);
+        snprintf(name, sizeof(name), "show_%02d", i);
+        for (int k = 0; k < CROSS_REPO_KINDS; k++) {
+            in_order += cross_repo_count_props_equal(&fixture, "server", cross_repo_kinds[k].cross,
+                                                     path, name);
+        }
+    }
+    int again = ok ? cross_repo_link_all("server") : -1;
+    cross_repo_dump(&fixture, next, DUMP_SIZE);
+    cross_repo_fixture_end(&fixture);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(links, CALLERS * CROSS_REPO_KINDS);
+    ASSERT_EQ(again, links);
+    /* An async link is written on the caller's side only. */
+    ASSERT_EQ(in_order, CALLERS * (CROSS_REPO_KINDS - 1));
+    ASSERT_EQ(writes, CROSS_REPO_KINDS - 1);
+    ASSERT_STR_EQ(first, next);
+    PASS();
+}
+
 /* A gRPC call that names no package is linked from the server's side as from
  * the caller's: when one service of the run has the name, not when two do. */
 TEST(cross_repo_grpc_unknown_package_from_the_server_side) {
@@ -2845,6 +2918,7 @@ SUITE(cross_repo) {
     RUN_TEST(go_grpc_server_of_a_service_without_package_shares_its_route_issue953);
     RUN_TEST(cross_repo_links_do_not_depend_on_the_order_of_runs);
     RUN_TEST(cross_repo_rerun_removes_links_of_a_removed_call);
+    RUN_TEST(cross_repo_writes_the_edge_of_a_handler_once_for_all_callers);
     RUN_TEST(cross_repo_grpc_unknown_package_from_the_server_side);
     RUN_TEST(cross_repo_grpc_code_goes_before_the_proto_in_targets_issue953);
     RUN_TEST(cross_repo_quoted_url_path_yields_valid_props_issue3266);
