@@ -1364,6 +1364,72 @@ TEST(type_scope_python_return_types) {
     return ts_twins("py", py_scope_files, CBM_LANG_PYTHON, py_scope_check);
 }
 
+/* Python: `Box[int]` is a value of the project's class Box, as a parameter, a
+ * field and a result, and `Box[int]()` makes one. */
+static const ts_file_t py_generic_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/box.py", "class Box[T]:\n    def __init__(self, item):\n        self.item = item\n\n"
+                   "    def open(self):\n        return self.item\n"},
+    {"pkg/decoy.py", "class Box:\n    def open(self):\n        return 0\n"},
+    {"pkg/shop.py", "from pkg.box import Box\n\n\n"
+                    "class Shop:\n    box: Box[int]\n    other: Box[str] | None\n\n\n"
+                    "def find() -> Box[int]:\n    return Box(1)\n"},
+    {"pkg/app.py",
+     "from pkg import box\nfrom pkg.box import Box\nfrom pkg.box import Box as Crate\n"
+     "from pkg.shop import Shop, find\n\n\n"
+     "def by_param(b: 'Box[int]'):\n    return b.open()\n\n\n"
+     "def by_field(shop: Shop):\n    return shop.box.open()\n\n\n"
+     "def by_optional_field(shop: Shop):\n    return shop.other.open()\n\n\n"
+     "def by_result():\n    return find().open()\n\n\n"
+     "def by_made():\n    b = Box[int](1)\n    return b.open()\n\n\n"
+     "def by_alias():\n    return Crate[int](1).open()\n\n\n"
+     "def by_module():\n    return box.Box[int](1).open()\n"},
+    {NULL, NULL}};
+
+static int py_generic_check(cbm_store_t *s, const char *project, const char *label) {
+    static const char *const callers[] = {"by_param", "by_field", "by_optional_field", "by_result",
+                                          "by_made",  "by_alias", "by_module"};
+    int bad = 0;
+    for (size_t i = 0; i < sizeof(callers) / sizeof(callers[0]); i++) {
+        int hit = ts_calls_to(s, project, callers[i], "pkg.box.Box.open", TS_LSP);
+        bool makes = i >= 4;
+        int made = makes ? ts_calls_to(s, project, callers[i], "pkg.box.Box.__init__", TS_LSP) : 1;
+        if (hit != 1 || made != 1) {
+            printf("  python generic class (%s): %s open=%d __init__=%d\n", label, callers[i], hit,
+                   made);
+            bad++;
+        }
+    }
+    return bad;
+}
+
+TEST(type_scope_python_generic_class) {
+    return ts_twins("pygen", py_generic_files, CBM_LANG_PYTHON, py_generic_check);
+}
+
+/* `boxes[0]()` calls an element, whatever class the variable or the list has. */
+static const ts_file_t py_element_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/box.py", "class Box:\n    def __init__(self):\n        self.items = []\n\n"
+                   "    def open(self):\n        return 0\n"},
+    {"pkg/app.py", "from pkg.box import Box\n\n\n"
+                   "def by_value(box: Box):\n    return box[0]()\n\n\n"
+                   "def by_shelf(boxes: list[Box]):\n    return boxes.open()\n\n\n"
+                   "def by_table(BOX: Box):\n    return BOX[0]()\n"},
+    {NULL, NULL}};
+
+static int py_element_check(cbm_store_t *s, const char *project, const char *label) {
+    int value = ts_calls_to(s, project, "by_value", "pkg.box.Box.__init__", NULL);
+    int shelf = ts_calls_to(s, project, "by_shelf", "pkg.box.Box.open", TS_LSP);
+    int table = ts_calls_to(s, project, "by_table", "pkg.box.Box.__init__", NULL);
+    printf("  python element call (%s): value=%d shelf=%d table=%d\n", label, value, shelf, table);
+    return value + shelf + table;
+}
+
+TEST(type_scope_python_element_is_no_generic_class) {
+    return ts_twins("pyelem", py_element_files, CBM_LANG_PYTHON, py_element_check);
+}
+
 /* Finding 3: `def cfg(self) -> Config` in a class with a nested `Config`
  * names Model.Config, never the module-level Config. */
 static const ts_file_t py_nested_files[] = {
@@ -3284,6 +3350,8 @@ SUITE(type_scope) {
     RUN_TEST(type_scope_go_return_and_field_types);
     RUN_TEST(type_scope_go_type_parameter_is_no_import);
     RUN_TEST(type_scope_python_return_types);
+    RUN_TEST(type_scope_python_generic_class);
+    RUN_TEST(type_scope_python_element_is_no_generic_class);
     RUN_TEST(type_scope_python_nested_class_is_not_the_module_class);
     RUN_TEST(type_scope_python_class_body_bindings_shadow_the_module);
     RUN_TEST(type_scope_python_class_and_module_of_one_qn);

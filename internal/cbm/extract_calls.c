@@ -2554,6 +2554,33 @@ static TSNode objectscript_routine_callee_container(TSNode node) {
     return (TSNode){0};
 }
 
+/* Python: the class that `Box[int](...)` or `shop.Box[int](...)` makes, as
+ * written, or NULL. A name is taken for a class's when it is in CapWords:
+ * `handlers[i]()` and `HANDLERS[i]()` call an element of a container. */
+static char *py_generic_class_callee(CBMArena *a, TSNode subscripted, const char *source) {
+    TSNode name = subscripted;
+    TSNode head = subscripted;
+    if (strcmp(ts_node_type(head), "attribute") == 0) {
+        name = ts_node_child_by_field_name(head, TS_FIELD("attribute"));
+        while (!ts_node_is_null(head) && strcmp(ts_node_type(head), "attribute") == 0) {
+            head = ts_node_child_by_field_name(head, TS_FIELD("object"));
+        }
+    }
+    if (ts_node_is_null(head) || strcmp(ts_node_type(head), "identifier") != 0) {
+        return NULL;
+    }
+    const char *text = cbm_node_text(a, name, source);
+    while (text && *text == '_') {
+        text++;
+    }
+    bool cap_words = text && isupper((unsigned char)text[0]);
+    bool lower = false;
+    for (const char *p = text; cap_words && *p; p++) {
+        lower = lower || islower((unsigned char)*p);
+    }
+    return cap_words && lower ? cbm_node_text(a, subscripted, source) : NULL;
+}
+
 static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *source,
                                           CBMLanguage lang) {
     const char *nk = ts_node_type(node);
@@ -2580,6 +2607,10 @@ static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *
                 strcmp(ts_node_type(val), "identifier") == 0 &&
                 strcmp(ts_node_type(idx), "string") == 0) {
                 return cbm_node_text(a, val, source);
+            }
+            char *made = ts_node_is_null(val) ? NULL : py_generic_class_callee(a, val, source);
+            if (made) {
+                return made;
             }
         }
     }
