@@ -843,20 +843,48 @@ const char *cbm_lsp_surface_go_handler_field_decline(const char *old_json, const
     return why;
 }
 
-/* A JS/TS row's key for what its file declares (surface_declared). */
+/* A JS/TS row's key for the type names its file writes (surface_declared). */
 #define SURFACE_DECLARED "see"
 
+/* Whether the definitions of two rows are equal in everything but the two values
+ * that other files decide: the bases ("emb") and the types of the fields ("fd").
+ * A file read alone has a base as written and a field's type not at all;
+ * SURFACE_DECLARED stands for both. */
+static bool surface_same_defs(yyjson_val *old_defs, yyjson_val *new_defs) {
+    bool same = yyjson_arr_size(old_defs) == yyjson_arr_size(new_defs);
+    yyjson_arr_iter was = yyjson_arr_iter_with(old_defs);
+    yyjson_arr_iter now = yyjson_arr_iter_with(new_defs);
+    yyjson_val *old_def;
+    while (same && (old_def = yyjson_arr_iter_next(&was))) {
+        yyjson_val *new_def = yyjson_arr_iter_next(&now);
+        same = yyjson_obj_size(old_def) == yyjson_obj_size(new_def);
+        yyjson_obj_iter it = yyjson_obj_iter_with(old_def);
+        yyjson_val *key;
+        while (same && (key = yyjson_obj_iter_next(&it))) {
+            const char *name = yyjson_get_str(key);
+            same = strcmp(name, "emb") == 0 || strcmp(name, "fd") == 0 ||
+                   yyjson_equals(yyjson_obj_iter_get_val(key), yyjson_obj_get(new_def, name));
+        }
+    }
+    return same;
+}
+
 bool cbm_lsp_surface_same_declarations(const char *old_json, const char *new_json) {
-    static const char *const keys[] = {SURFACE_DECLARED, "dl", "grpc"};
     yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
     yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
     yyjson_val *old_root = yyjson_doc_get_root(old_doc);
     yyjson_val *new_root = yyjson_doc_get_root(new_doc);
-    bool same = yyjson_obj_get(old_root, SURFACE_DECLARED) != NULL;
-    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
-        yyjson_val *ov = yyjson_obj_get(old_root, keys[i]);
-        yyjson_val *nv = yyjson_obj_get(new_root, keys[i]);
-        same = same && (ov && nv ? yyjson_equals(ov, nv) : ov == nv);
+    /* Every key counts, one that the writer gets later as well: a change that
+     * this hides leaves the edges of other files as they were. */
+    bool same = yyjson_obj_get(old_root, SURFACE_DECLARED) &&
+                yyjson_obj_size(old_root) == yyjson_obj_size(new_root);
+    yyjson_obj_iter it = yyjson_obj_iter_with(old_root);
+    yyjson_val *key;
+    while (same && (key = yyjson_obj_iter_next(&it))) {
+        const char *name = yyjson_get_str(key);
+        yyjson_val *was = yyjson_obj_iter_get_val(key);
+        yyjson_val *now = yyjson_obj_get(new_root, name);
+        same = strcmp(name, "lsp") == 0 ? surface_same_defs(was, now) : yyjson_equals(was, now);
     }
     yyjson_doc_free(old_doc);
     yyjson_doc_free(new_doc);
@@ -1299,10 +1327,9 @@ int cbm_lsp_surface_scope_from_json(CBMArena *arena, const char *json, cbm_lsp_s
 }
 
 /* What a file declares, as its source text has it: names, kinds, bases,
- * signatures, types of fields, decorators, no bodies. Everything that a JS/TS
- * row is made of (cbm_pxc_collect_all_defs) belongs here, or stands in the export
- * and import lines ("dl"): an edit that keeps both must keep the row of a full
- * index (cbm_lsp_surface_same_declarations). */
+ * signatures, types of fields, decorators, no bodies. It has to hold what stands
+ * behind the two values of a JS/TS row that cbm_lsp_surface_same_declarations
+ * leaves out. */
 static uint64_t surface_declared_text(uint64_t hash, const char *text) {
     text = text ? text : "";
     return XXH3_64bits_withSeed(text, strlen(text) + SKIP_ONE, hash);

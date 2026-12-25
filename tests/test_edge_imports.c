@@ -51,6 +51,7 @@
 #include <store/store.h>
 #include <pipeline/pipeline.h>
 #include <pipeline/pipeline_internal.h>
+#include <pipeline/lsp_surface.h>
 #include <foundation/log.h>
 
 #include <string.h>
@@ -58,6 +59,7 @@
 #include <stdio.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include "yyjson/yyjson.h"
 
 /* ── Harness (mirrors test_lang_contract.c) ─────────────────────────────── */
 
@@ -2898,6 +2900,107 @@ TEST(ei_ts_importers_through_an_index_follow_an_update) {
     PASS();
 }
 
+/* A row in which `key` has another value: of the row itself, or of its first
+ * definition. A key that it does not have is added; without a key, the first
+ * definition is there twice. */
+static char *ei_row_with(const char *row, bool of_def, const char *key) {
+    yyjson_doc *read = yyjson_read(row, strlen(row), 0);
+    yyjson_mut_doc *doc = read ? yyjson_doc_mut_copy(read, NULL) : NULL;
+    yyjson_mut_val *root = yyjson_mut_doc_get_root(doc);
+    yyjson_mut_val *defs = yyjson_mut_obj_get(root, "lsp");
+    yyjson_mut_val *def = yyjson_mut_arr_get_first(defs);
+    bool done = key ? yyjson_mut_obj_put(of_def ? def : root, yyjson_mut_strcpy(doc, key),
+                                         yyjson_mut_str(doc, "changed"))
+                    : yyjson_mut_arr_append(defs, yyjson_mut_val_mut_copy(doc, def));
+    char *out = done ? yyjson_mut_write(doc, 0, NULL) : NULL;
+    yyjson_mut_doc_free(doc);
+    yyjson_doc_free(read);
+    return out;
+}
+
+/* What an update hides of a changed file is a list of two values: the bases and
+ * the field types of a definition, for which the row has a number. Any other
+ * value counts, whatever the writer writes: this row has one of each kind that a
+ * JS/TS row can have, and a key that no row has yet. The base address of an
+ * axios client was missing from the list of keys that this replaced. */
+TEST(ei_ts_every_value_of_a_row_counts) {
+    static const char src[] = "import axios from 'axios';\n"
+                              "import { Base } from './base';\n"
+                              "export const api = axios.create({ baseURL: '/v1' });\n"
+                              "export class E extends Base { part: Base; go(x: Base) {} }\n";
+    CBMFileResult *result = cbm_extract_file(src, (int)sizeof(src) - 1, CBM_LANG_TYPESCRIPT, "p",
+                                             "src/a.ts", 0, NULL, NULL);
+    ASSERT_NOT_NULL(result);
+    static const char *types[] = {"Base"};
+    static const char *decorators[] = {"@deco", NULL};
+    CBMLSPDef defs[] = {{.qualified_name = "p.src.a.E",
+                         .short_name = "E",
+                         .label = "Class",
+                         .receiver_type = "p.src.a",
+                         .def_module_qn = "p.src.a",
+                         .return_types = "Base",
+                         .embedded_types = "Base",
+                         .field_defs = "part:p.src.base.Base",
+                         .method_names_str = "go",
+                         .signature_param_types = types,
+                         .signature_param_count = 1,
+                         .signature_param_marks = "p",
+                         .lang = CBM_LANG_TYPESCRIPT,
+                         .namespace_name = "n",
+                         .trait_qn = "t",
+                         .decorators = decorators,
+                         .alias_target = "a",
+                         .is_override = true,
+                         .mixin_refs = "i:M",
+                         .type_scope = "Base=p.src.base.Base",
+                         .supertype_kinds = "e",
+                         .member_rules = "r",
+                         .members_unread = true,
+                         .type_params = "T"}};
+    CBMFileResult *cache[] = {result};
+    const cbm_file_info_t files[] = {{.rel_path = "src/a.ts", .language = CBM_LANG_TYPESCRIPT}};
+    const int starts[] = {0, 1};
+    cbm_lsp_surface_row_t *rows = NULL;
+    int count = 0;
+    int rc = cbm_lsp_surface_build_rows(NULL, "p", cache, files, 1, defs, starts, &rows, &count);
+    const char *row = rc == 0 && count == 1 ? rows[0].defs_json : NULL;
+    yyjson_doc *doc = row ? yyjson_read(row, strlen(row), 0) : NULL;
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *of[] = {root, yyjson_arr_get_first(yyjson_obj_get(root, "lsp"))};
+    bool whole = yyjson_obj_get(root, "http") && yyjson_obj_get(root, "dl") &&
+                 yyjson_obj_get(root, "see") && yyjson_obj_size(of[1]) > 25 &&
+                 cbm_lsp_surface_same_declarations(row, row);
+    char *twice = row ? ei_row_with(row, true, NULL) : NULL;
+    bool number = twice && !cbm_lsp_surface_same_declarations(row, twice) &&
+                  !cbm_lsp_surface_same_declarations(twice, row);
+    free(twice);
+    int wrong = 0;
+    for (int part = 0; part < 2; part++) {
+        yyjson_obj_iter it = yyjson_obj_iter_with(of[part]);
+        yyjson_val *key = NULL;
+        do {
+            key = yyjson_obj_iter_next(&it);
+            const char *name = key ? yyjson_get_str(key) : "one that no row has yet";
+            bool hidden = part == 1 && (strcmp(name, "emb") == 0 || strcmp(name, "fd") == 0);
+            char *changed = row ? ei_row_with(row, part == 1, name) : NULL;
+            if (!changed || cbm_lsp_surface_same_declarations(row, changed) != hidden ||
+                cbm_lsp_surface_same_declarations(changed, row) != hidden) {
+                printf("  [ts/row] %s of the %s: %s\n", name, part ? "definition" : "row",
+                       hidden ? "counts" : "is hidden");
+                wrong++;
+            }
+            free(changed);
+        } while (key);
+    }
+    yyjson_doc_free(doc);
+    cbm_store_free_lsp_surfaces(rows, count);
+    cbm_free_result(result);
+    ASSERT_TRUE(whole);
+    ASSERT_TRUE(number);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* The update tells an edit that importers see from one of a body or a comment by a
  * fingerprint of the declarations. An edit of each kind: every one that can change
  * what a call in another file reaches has to count. Class E has a base and types
@@ -2971,6 +3074,12 @@ TEST(ei_ts_every_change_that_importers_see_counts) {
          EI_PLAIN("export function E() { return 1; }"), true},
         {"interface to class", EI_PLAIN("export interface E { a: number }"),
          EI_PLAIN("export class E { a: number }"), true},
+        {"base address of requests",
+         EI_PLAIN("import axios from 'axios';\n"
+                  "export const E = axios.create({ baseURL: '/v1' });"),
+         EI_PLAIN("import axios from 'axios';\n"
+                  "export const E = axios.create({ baseURL: '/v2' });"),
+         true},
         {"one of two overloads",
          EI_PLAIN("export function E(x: Base): Base;\nexport function E(x: Other): Other;\n"
                   "export function E(x: any) { return x; }"),
@@ -4816,6 +4925,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_explicit_export_update_keeps_targets);
     RUN_TEST(ei_ts_export_under_another_name_full_equals_update);
     RUN_TEST(ei_ts_importers_through_an_index_follow_an_update);
+    RUN_TEST(ei_ts_every_value_of_a_row_counts);
     RUN_TEST(ei_ts_every_change_that_importers_see_counts);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
 
