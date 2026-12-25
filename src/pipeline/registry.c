@@ -4718,12 +4718,21 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
             resolve_multi_with_imports(r, arr, module_qn, import_vals, import_count, caller_test);
         /* An answer the file's imports do not reach came from the fallback
          * that ranks every candidate: a name-only guess like the exits here,
-         * so on the CALLS path it passes the same receiver gates. */
-        if (gate != GATE_OFF && res.qualified_name && res.qualified_name[0] &&
+         * so on the CALLS path it passes the same receiver gates. Python has no
+         * gate, but its guess passes the check the exit below makes: the
+         * receiver of `Author.objects.create()` names a class, and a `create`
+         * of any other class is not its method. The other languages without a
+         * gate keep the guess: there the check took right links away too
+         * (Kotlin: a nested class inherited through a subclass). */
+        if (res.qualified_name && res.qualified_name[0] &&
             !is_import_reachable(res.qualified_name, import_vals, import_count) &&
-            (type_receiver_blind(r, arr, callee_name, res.qualified_name, lang) ||
-             value_receiver_blind(r, arr, callee_name, res.qualified_name, module_qn, import_vals,
-                                  import_count, lang))) {
+            (gate == GATE_OFF
+                 ? lang == CBM_LANG_PYTHON &&
+                       !receiver_chain_admits(r, callee_name, res.qualified_name, lang, false,
+                                              false)
+                 : (type_receiver_blind(r, arr, callee_name, res.qualified_name, lang) ||
+                    value_receiver_blind(r, arr, callee_name, res.qualified_name, module_qn,
+                                         import_vals, import_count, lang)))) {
             return empty_result();
         }
         return res;
