@@ -23853,6 +23853,155 @@ TEST(vb_extension_method_marks_extension_props) {
     PASS();
 }
 
+/* Stacked attribute lists on one declaration: a C#/VB/PHP declaration carries
+ * one attribute_list per bracket group, and no count of them may decide graph
+ * content (#2388). Lists are built as `[Late00]`/`[Late01]`/... lines. */
+enum { WRAP_LISTS = 40 };
+
+static size_t wrap_lists(char *buf, size_t cap, size_t pos, const char *open, const char *close,
+                         const char *stem, int n, const char *eol) {
+    for (int i = 0; i < n; i++) {
+        int w = snprintf(buf + pos, cap - pos, "    %s%s%02d%s%s", open, stem, i, close, eol);
+        if (w < 0 || pos + (size_t)w >= cap) {
+            return cap;
+        }
+        pos += (size_t)w;
+    }
+    return pos;
+}
+
+static int wrap_decorator_count(const CBMDefinition *d) {
+    int n = 0;
+    while (d && d->decorators && d->decorators[n]) {
+        n++;
+    }
+    return n;
+}
+
+TEST(csharp_decorators_keep_every_stacked_attribute_list) {
+    char src[8192];
+    size_t pos = (size_t)snprintf(src, sizeof(src), "class C {\n");
+    pos = wrap_lists(src, sizeof(src), pos, "[", "]", "Late", WRAP_LISTS, "\n");
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "    [PairA, PairB]\n"
+                     "    public void Stacked() {}\n"
+                     "    [Early0]\n    [Early1]\n    public void Decoy() {}\n}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_CSHARP, "t", "C.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *stacked = find_def_by_name(r, "Stacked");
+    const CBMDefinition *decoy = find_def_by_name(r, "Decoy");
+    ASSERT_NOT_NULL(stacked);
+    ASSERT_NOT_NULL(decoy);
+    ASSERT_EQ(wrap_decorator_count(stacked), WRAP_LISTS + 2);
+    ASSERT_TRUE(decorators_contain(stacked, "Late00"));
+    ASSERT_TRUE(decorators_contain(stacked, "Late39"));
+    ASSERT_TRUE(decorators_contain(stacked, "PairB"));
+    ASSERT_EQ(wrap_decorator_count(decoy), 2);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The inline/arena switch sits at MAX_ATTR_WRAPPERS (16) lists. */
+TEST(csharp_decorators_count_is_exact_around_sixteen_lists) {
+    for (int n = 15; n <= 18; n++) {
+        char src[4096];
+        size_t pos = (size_t)snprintf(src, sizeof(src), "class C {\n");
+        pos = wrap_lists(src, sizeof(src), pos, "[", "]", "Edge", n, "\r\n");
+        int w = snprintf(src + pos, sizeof(src) - pos, "    public void Stacked() {}\n}\n");
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+        CBMFileResult *r = extract(src, CBM_LANG_CSHARP, "t", "C.cs");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        const CBMDefinition *stacked = find_def_by_name(r, "Stacked");
+        ASSERT_NOT_NULL(stacked);
+        ASSERT_EQ(wrap_decorator_count(stacked), n);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+TEST(php_decorators_keep_every_stacked_attribute_list) {
+    char src[8192];
+    size_t pos = (size_t)snprintf(src, sizeof(src), "<?php\nclass C {\n");
+    pos = wrap_lists(src, sizeof(src), pos, "#[", "]", "Late", WRAP_LISTS, "\n");
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "    public function stacked() {}\n"
+                     "    #[Early0]\n    public function decoy() {}\n}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_PHP, "t", "C.php");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *stacked = find_def_by_name(r, "stacked");
+    const CBMDefinition *decoy = find_def_by_name(r, "decoy");
+    ASSERT_NOT_NULL(stacked);
+    ASSERT_NOT_NULL(decoy);
+    ASSERT_EQ(wrap_decorator_count(stacked), WRAP_LISTS);
+    ASSERT_TRUE(decorators_contain(stacked, "Late39"));
+    ASSERT_EQ(wrap_decorator_count(decoy), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(csharp_aspnet_route_attributes_read_past_sixteen_lists) {
+    char src[8192];
+    size_t pos = (size_t)snprintf(src, sizeof(src), "class ItemsController : ControllerBase {\n");
+    pos = wrap_lists(src, sizeof(src), pos, "[", "]", "Filter", 17, "\n");
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "    [HttpGet(\"late/{id}\")]\n"
+                     "    public IActionResult Stacked(int id) {}\n"
+                     "    [HttpGet(\"early\")]\n"
+                     "    public IActionResult Decoy() {}\n}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_CSHARP, "t", "ItemsController.cs");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *stacked = find_def_by_name(r, "Stacked");
+    const CBMDefinition *decoy = find_def_by_name(r, "Decoy");
+    ASSERT_NOT_NULL(stacked);
+    ASSERT_NOT_NULL(decoy);
+    ASSERT_STR_EQ(stacked->route_path, "/late/{id}");
+    ASSERT_STR_EQ(stacked->route_method, "GET");
+    ASSERT_STR_EQ(decoy->route_path, "/early");
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A VB module whose <Extension()> sits behind 17 other attribute lists. */
+static bool vb_stacked_extension_found(const char *eol) {
+    char src[8192];
+    size_t pos = (size_t)snprintf(src, sizeof(src), "Module M%s", eol);
+    pos = wrap_lists(src, sizeof(src), pos, "<", "()>", "Mark", 17, eol);
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "    <Extension()>%s"
+                     "    Public Function Stacked(value As String) As String%s"
+                     "        Return value%s    End Function%s"
+                     "    Public Function Decoy(value As String) As String%s"
+                     "        Return value%s    End Function%sEnd Module%s",
+                     eol, eol, eol, eol, eol, eol, eol, eol);
+    if (w <= 0 || pos + (size_t)w >= sizeof(src)) {
+        return false;
+    }
+    CBMFileResult *r = extract(src, CBM_LANG_VISUALBASIC, "t", "M.vb");
+    if (!r) {
+        return false;
+    }
+    const CBMDefinition *stacked = find_def_by_name(r, "Stacked");
+    const CBMDefinition *decoy = find_def_by_name(r, "Decoy");
+    bool ok = !r->has_error && stacked && decoy && vb_def_has_prop(stacked, "extension", "true") &&
+              vb_def_has_prop(stacked, "extension_recv", "String") &&
+              !vb_def_has_prop(decoy, "extension", "true");
+    cbm_free_result(r);
+    return ok;
+}
+
+TEST(vb_extension_marker_found_past_sixteen_attribute_lists) {
+    ASSERT_TRUE(vb_stacked_extension_found("\n"));
+    ASSERT_TRUE(vb_stacked_extension_found("\r\n"));
+    PASS();
+}
+
 TEST(vb_receiver_type_untyped_dim_does_not_hide_typed_one) {
     /* An untyped declaration answers nothing, so the search moved on and a
      * later typed declaration of the same name could win (review #3367). */
@@ -24658,6 +24807,11 @@ SUITE(extraction) {
     RUN_TEST(vb_receiver_type_cast_root);
     RUN_TEST(vb_receiver_type_cast_root_member_chain);
     RUN_TEST(vb_extension_method_marks_extension_props);
+    RUN_TEST(csharp_decorators_keep_every_stacked_attribute_list);
+    RUN_TEST(csharp_decorators_count_is_exact_around_sixteen_lists);
+    RUN_TEST(php_decorators_keep_every_stacked_attribute_list);
+    RUN_TEST(csharp_aspnet_route_attributes_read_past_sixteen_lists);
+    RUN_TEST(vb_extension_marker_found_past_sixteen_attribute_lists);
     RUN_TEST(vb_receiver_type_bare_call_absent);
     RUN_TEST(vb_receiver_type_mybase_from_inherits);
     RUN_TEST(vb_receiver_type_mybase_without_inherits_absent);

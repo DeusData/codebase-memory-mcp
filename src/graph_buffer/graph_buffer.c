@@ -38,6 +38,7 @@ enum {
 #include "foundation/profile.h"
 #include "foundation/mem.h"
 #include "foundation/mem_core.h"
+#include "foundation/str_util.h"
 #include <sqlite3.h>
 
 #include <errno.h>
@@ -80,6 +81,13 @@ typedef CBM_DYN_ARRAY(const cbm_gbuf_edge_t *) edge_ptr_array_t;
 /* Per-label or per-name node list */
 typedef CBM_DYN_ARRAY(const cbm_gbuf_node_t *) node_ptr_array_t;
 
+/* One handler that a function registers for a Route (cbm_gbuf_note_handler). */
+typedef struct {
+    int64_t source_id;
+    int64_t route_id;
+    const char *handler; /* interned in the buffer's pool */
+} gb_handler_t;
+
 struct cbm_gbuf {
     char *project;
     char *root_path;
@@ -121,6 +129,13 @@ struct cbm_gbuf {
     /* Stand-in edges (cbm_gbuf_insert_standin_edge): their ids, ascending, as
      * ids are handed out in order. Empty outside an update. */
     CBM_DYN_ARRAY(int64_t) standin_edge_ids;
+
+    /* The handlers of route registrations, written into the `handlers` of their
+     * CALLS edges on export (cbm_gbuf_settle_variants). An edge that a second
+     * registration meets would else keep one of two lists, in the order the
+     * workers' buffers merge; and a list that grows with each registration is
+     * quadratic in the handlers of one path. */
+    CBM_DYN_ARRAY(gb_handler_t) handlers;
 
     /* Edge dedup index: "srcID:tgtID:type" → cbm_gbuf_edge_t* */
     edge_key_map_t edge_by_key; /* dedup: 128-bit key hash -> edge */
@@ -991,6 +1006,7 @@ void cbm_gbuf_free(cbm_gbuf_t *gb) {
     }
     cbm_da_free(&gb->edges);
     cbm_da_free(&gb->standin_edge_ids);
+    cbm_da_free(&gb->handlers);
 
     /* Free hash tables — may be NULL if already released by dump_to_sqlite */
     if (gb->node_by_qn) {
@@ -1497,7 +1513,82 @@ void cbm_gbuf_foreach_span(const cbm_gbuf_t *gb, const cbm_gbuf_node_t *n, cbm_g
     }
 }
 
+static int gb_handler_cmp(const void *left, const void *right) {
+    const gb_handler_t *a = left;
+    const gb_handler_t *b = right;
+    if (a->source_id != b->source_id) {
+        return a->source_id < b->source_id ? -1 : 1;
+    }
+    if (a->route_id != b->route_id) {
+        return a->route_id < b->route_id ? -1 : 1;
+    }
+    return strcmp(a->handler, b->handler);
+}
+
+/* Append `"handlers":["a","b"]` to the properties of the CALLS edge that the
+ * `count` rows from `h` on are for; the rest of them keeps its bytes. */
+static void gb_write_handlers(cbm_gbuf_t *gb, const gb_handler_t *h, int count) {
+    enum { ESCAPED_MAX = 6 }; /* \u0001 */
+    static const char open[] = ",\"handlers\":[";
+    char key[EDGE_KEY_BUF];
+    uint64_t h0;
+    uint64_t h1;
+    make_edge_key(key, sizeof(key), h->source_id, h->route_id, "CALLS", NULL);
+    edge_key_hash(key, &h0, &h1);
+    edge_key_slot_t *hit = edge_key_map_find(&gb->edge_by_key, h0, h1);
+    const char *props = hit ? hit->edge->properties_json : NULL;
+    size_t at = props ? strlen(props) : 0;
+    if (at < sizeof("{}") || props[at - SKIP_ONE] != '}') {
+        return;
+    }
+    size_t size = at + sizeof(open) + sizeof("]}");
+    for (int i = 0; i < count; i++) {
+        size += (strlen(h[i].handler) * ESCAPED_MAX) + sizeof("\"\",");
+    }
+    char *out = cbm_alloc(CBM_MEM_CLASS_GBUF_STRING, size);
+    if (!out) {
+        return;
+    }
+    at--; /* over the closing brace */
+    memcpy(out, props, at);
+    memcpy(out + at, open, sizeof(open) - SKIP_ONE);
+    at += sizeof(open) - SKIP_ONE;
+    for (int i = 0; i < count; i++) {
+        if (i > 0 && strcmp(h[i].handler, h[i - SKIP_ONE].handler) == 0) {
+            continue;
+        }
+        if (i > 0) {
+            out[at++] = ',';
+        }
+        out[at++] = '"';
+        at += (size_t)cbm_json_escape(out + at, (int)(size - at), h[i].handler);
+        out[at++] = '"';
+    }
+    memcpy(out + at, "]}", sizeof("]}"));
+    hit->edge->properties_json = (char *)gb_intern(gb, out);
+    cbm_free(CBM_MEM_CLASS_GBUF_STRING, out);
+}
+
+static void gb_settle_handlers(cbm_gbuf_t *gb) {
+    gb_handler_t *h = gb->handlers.items;
+    int count = gb->handlers.count;
+    if (count > 0) {
+        qsort(h, (size_t)count, sizeof(*h), gb_handler_cmp);
+    }
+    for (int from = 0, to = 0; from < count; from = to) {
+        while (to < count && h[to].source_id == h[from].source_id &&
+               h[to].route_id == h[from].route_id) {
+            to++;
+        }
+        gb_write_handlers(gb, h + from, to - from);
+    }
+    cbm_da_free(&gb->handlers);
+}
+
 void cbm_gbuf_settle_variants(cbm_gbuf_t *gb) {
+    if (gb) {
+        gb_settle_handlers(gb);
+    }
     if (!gb || !gb->variant_spans) {
         return;
     }
@@ -2715,6 +2806,15 @@ int64_t cbm_gbuf_insert_edge_item(cbm_gbuf_t *gb, int64_t source_id, int64_t tar
     return id;
 }
 
+void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
+                           const char *handler) {
+    if (!gb || !handler) {
+        return;
+    }
+    gb_handler_t one = {source_id, route_id, gb_intern(gb, handler)};
+    cbm_da_push(&gb->handlers, one);
+}
+
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
                                      const char *type) {
     if (!gb) {
@@ -3060,30 +3160,28 @@ static void merge_copy_new_node(cbm_gbuf_t *dst, const cbm_gbuf_node_t *sn) {
     }
 }
 
+/* A node id of src as the collision remap table has it in dst. */
+static int64_t merge_remap_id(const CBMHashTable *remap, int64_t id) {
+    if (!remap) {
+        return id;
+    }
+    char key[CBM_SZ_32];
+    make_id_key(key, sizeof(key), id);
+    const int64_t *remapped = cbm_ht_get(remap, key);
+    return remapped ? *remapped : id;
+}
+
 /* Remap edge IDs using the collision remap table and insert into dst. */
 static void merge_remap_edges(cbm_gbuf_t *dst, cbm_gbuf_t *src, CBMHashTable *remap) {
     for (int i = 0; i < src->edges.count; i++) {
         cbm_gbuf_edge_t *se = src->edges.items[i];
-
-        int64_t new_src = se->source_id;
-        int64_t new_tgt = se->target_id;
-
-        if (remap) {
-            char key[CBM_SZ_32];
-            make_id_key(key, sizeof(key), se->source_id);
-            int64_t *remapped = cbm_ht_get(remap, key);
-            if (remapped) {
-                new_src = *remapped;
-            }
-
-            make_id_key(key, sizeof(key), se->target_id);
-            remapped = cbm_ht_get(remap, key);
-            if (remapped) {
-                new_tgt = *remapped;
-            }
-        }
-
-        cbm_gbuf_insert_edge(dst, new_src, new_tgt, se->type, se->properties_json);
+        cbm_gbuf_insert_edge(dst, merge_remap_id(remap, se->source_id),
+                             merge_remap_id(remap, se->target_id), se->type, se->properties_json);
+    }
+    for (int i = 0; i < src->handlers.count; i++) {
+        const gb_handler_t *h = &src->handlers.items[i];
+        cbm_gbuf_note_handler(dst, merge_remap_id(remap, h->source_id),
+                              merge_remap_id(remap, h->route_id), h->handler);
     }
 }
 

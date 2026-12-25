@@ -1030,6 +1030,20 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
     const char *module_qn, const CBMFileResult *file_result, const char **import_map_keys,
     const char **import_map_vals, int import_map_count, CBMLanguage lang);
 
+/* The edges of one route registration: the registering function CALLS the Route
+ * and, when the registration names one the project has, `handler` HANDLES it.
+ * The CALLS edge names each such handler too (`handlers`,
+ * cbm_gbuf_note_handler): an update learns from it which file a HANDLES edge
+ * comes from (cbm_delta_unlink_handlers). */
+#define CBM_ROUTE_REGISTRATION_PROP "\"via\":\"route_registration\""
+bool cbm_pipeline_emit_route_registration(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
+                                          const char *callee, const char *path,
+                                          const cbm_gbuf_node_t *handler);
+
+/* Whether the decorator, annotation or file of a definition with these node
+ * properties makes the Route `route_qn` by itself. */
+bool cbm_pipeline_decorates_route(const char *properties_json, const char *route_qn);
+
 /* Where composer's PSR-4 autoloader places a PHP class member. Tri-state, so
  * "no prefix covers the class" (another strategy may answer) is never
  * confused with "a prefix covers it but places nothing" (final). */
@@ -2775,13 +2789,21 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      SIMILAR_TO and SEMANTICALLY_RELATED edges can change. An index built
  *      before holds the old fingerprint for its unchanged files, so it rebuilds
  *      once on upgrade.
- *  82: Go: a chi route has the prefixes of the Route and Mount calls around it,
+ *  82: C# and VB.NET: a declaration with more than 16 attribute lists keeps
+ *      the attributes behind the sixteenth too (extract_defs.c): decorators,
+ *      ASP.NET routes and the <Extension()> marker. An index built before
+ *      lacks them for its unchanged files, so it rebuilds once on upgrade.
+ *  83: the CALLS edge of a route registration names its handlers, so that an
+ *      update knows which file a HANDLES edge comes from (pipeline_delta.c,
+ *      cbm_delta_unlink_handlers). An index built before lacks the names and
+ *      may hold Routes of changed paths, so it rebuilds once on upgrade.
+ *  84: Go: a chi route has the prefixes of the Route and Mount calls around it,
  *      also when another function makes them (MOUNTS_ROUTES edges,
  *      extract_calls.c, pass_router_mounts.c), and those calls are no routes
  *      themselves. An index built before lacks the edges for its unchanged
  *      files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 82 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 84 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2896,6 +2918,32 @@ int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
  * does not make: the caller then rebuilds. */
 int cbm_delta_router_routes(cbm_store_t *store, const char *project, const char *repo_path,
                             const cbm_file_info_t *files, int file_count);
+/* The HANDLES edges of route registrations that an update of `paths` (parsed
+ * again or deleted) touches. Before the snapshot and the purge, unlink deletes
+ * those of a kept handler that only files in `paths` register (`gone`): the run
+ * makes the ones that stand again. After the patch, relink adds those of a
+ * parsed handler that a kept file registers (`again`), and drops what followed
+ * from a `gone` edge the run did not make: the handler's CROSS_* edges onto the
+ * Route. It adds the CROSS_* edges of the parsed files' nodes (`cross`) where
+ * another edge still joins the two. It deletes the DATA_FLOWS into every
+ * handler whose Routes may have
+ * changed, for cbm_delta_data_flows to make over `files` (in arena `a`: `paths`
+ * and the files of these handlers), and returns their number. Both return
+ * CBM_NOT_FOUND on failure. */
+typedef struct {
+    cbm_delta_saved_edge_t *gone;
+    int gone_count;
+    cbm_delta_saved_edge_t *again;
+    int again_count;
+    cbm_delta_saved_edge_t *cross;
+    int cross_count;
+} cbm_delta_handlers_t;
+int cbm_delta_unlink_handlers(cbm_store_t *store, const char *project, const char *const *paths,
+                              int path_count, cbm_delta_handlers_t *out);
+int cbm_delta_relink_handlers(cbm_store_t *store, const char *project, const char *const *paths,
+                              int path_count, const cbm_delta_handlers_t *handlers, CBMArena *a,
+                              cbm_file_info_t **files);
+void cbm_delta_free_handlers(cbm_delta_handlers_t *handlers);
 /* The DATA_FLOWS of the Routes an update touched, on the patched staging
  * graph (the closure route's proxy buffer holds no edges of the unchanged
  * files): the Routes a node of one of `files` calls or handles, and those

@@ -49870,6 +49870,612 @@ TEST(incremental_routes_go_mux_field_handler) {
 #undef RTI_MUX_LATE
 #undef RTI_MUX_ROUTES
 
+/* A route that one file registers and another one handles, as most web projects
+ * have it. The HANDLES edge comes from the registering file: it stays over an
+ * edit of the handler's file, and it follows a new path or another handler. A
+ * caller of each path and a test of the first one show what depends on it. */
+typedef struct {
+    const char *name;
+    const char *handler_rel;
+    const char *handlers;
+    const char *handlers_edited;
+    const char *register_rel;
+    const char *registers;
+    const char *registers_path;
+    const char *registers_other;
+    const char *list; /* the HANDLES rows: the handler, up to the Route */
+    const char *show;
+    const char *method;
+    bool called; /* the callers' GET meets the Route's method */
+} rti_web_t;
+#define RTI_GO_LIST(body)                                                         \
+    "package web\n\nimport \"net/http\"\n\n"                                      \
+    "func List(w http.ResponseWriter, r *http.Request) {" body "}\n\n"            \
+    "func Show(w http.ResponseWriter, r *http.Request) {}\n"
+#define RTI_GO_PLAIN(path, handler)                                                 \
+    "package web\n\nimport \"net/http\"\n\nfunc Routes() { http.HandleFunc(\"" path \
+    "\", " handler ") }\n"
+#define RTI_GO_MUX(path, handler)                                           \
+    "package web\n\nimport \"github.com/gorilla/mux\"\n\n"                  \
+    "func Routes(r *mux.Router) {\n\tr.Path(\"" path                        \
+    "\").Methods(\"GET\").HandlerFunc(" handler ")\n}\n"
+#define RTI_GO_FIELDS(body)                                                         \
+    "package web\n\nimport \"net/http\"\n\ntype Set struct {\n\tList http.HandlerFunc\n" \
+    "\tShow http.HandlerFunc\n}\n\nfunc size() int { return " body " }\n"
+#define RTI_GO_FIELD(path, handler)                                         \
+    "package web\n\nimport \"github.com/gorilla/mux\"\n\n"                  \
+    "func Routes(r *mux.Router, s *Set) {\n\tr.HandleFunc(\"" path          \
+    "\", s." handler ").Methods(\"GET\")\n}\n"
+#define RTI_JS_LIST(body)                                                           \
+    "function list(req, res) { res.send(" body "); }\n"                             \
+    "function show(req, res) { res.send('y'); }\nmodule.exports = { list, show };\n"
+#define RTI_JS_ROUTES(lines)                                                     \
+    "const express = require('express');\nconst { list, show } = require('./list');\n" \
+    "const app = express();\n" lines "\n"
+#define RTI_PHP_LIST(body)                                                       \
+    "<?php\nnamespace App\\Http\\Controllers;\nclass ItemController {\n"         \
+    "    public function index() { return " body "; }\n"                         \
+    "    public function show() { return 2; }\n}\n"
+#define RTI_PHP_ROUTES(path, handler)                                             \
+    "<?php\nuse App\\Http\\Controllers\\ItemController;\n"                        \
+    "use Illuminate\\Support\\Facades\\Route;\nRoute::get('" path                 \
+    "', [ItemController::class, '" handler "']);\n"
+#define RTI_PY_LIST(body) \
+    "def list_things():\n    return " body "\n\n\ndef show_things():\n    return 2\n"
+#define RTI_PY_ROUTES(path, handler)                                       \
+    "from flask import Flask\n\nfrom shop.views import list_things, show_things\n\n" \
+    "app = Flask(__name__)\napp.add_url_rule('" path "', 'things', " handler ")\n"
+static const rti_web_t RTI_WEB[] = {
+    {"net/http", "web/list.go", RTI_GO_LIST(""), RTI_GO_LIST(" _ = 1 "), "web/routes.go",
+     RTI_GO_PLAIN("/things", "List"), RTI_GO_PLAIN("/goods", "List"),
+     RTI_GO_PLAIN("/things", "Show"), "fdinc.web.List", "fdinc.web.Show", "ANY", false},
+    {"gorilla/mux", "web/list.go", RTI_GO_LIST(""), RTI_GO_LIST(" _ = 1 "), "web/routes.go",
+     RTI_GO_MUX("/things", "List"), RTI_GO_MUX("/goods", "List"), RTI_GO_MUX("/things", "Show"),
+     "fdinc.web.List", "fdinc.web.Show", "GET", true},
+    {"gorilla/mux, a field", "web/list.go", RTI_GO_FIELDS("1"),
+     RTI_GO_FIELDS("2"), "web/routes.go",
+     RTI_GO_FIELD("/things", "List"), RTI_GO_FIELD("/goods", "List"),
+     RTI_GO_FIELD("/things", "Show"), "fdinc.web.Set.List", "fdinc.web.Set.Show", "GET", true},
+    {"express", "web/list.js", RTI_JS_LIST("'x'"), RTI_JS_LIST("'xx'"), "web/routes.js",
+     RTI_JS_ROUTES("app.get('/things', list);"), RTI_JS_ROUTES("app.get('/goods', list);"),
+     RTI_JS_ROUTES("app.get('/things', show);"), "fdinc.web.list.list", "fdinc.web.list.show",
+     "GET", true},
+    {"laravel", "app/Http/Controllers/ItemController.php", RTI_PHP_LIST("1"), RTI_PHP_LIST("11"),
+     "routes/web.php", RTI_PHP_ROUTES("/things", "index"), RTI_PHP_ROUTES("/goods", "index"),
+     RTI_PHP_ROUTES("/things", "show"),
+     "fdinc.app.Http.Controllers.ItemController.ItemController.index",
+     "fdinc.app.Http.Controllers.ItemController.ItemController.show", "GET", true},
+    {"flask add_url_rule", "shop/views.py", RTI_PY_LIST("1"), RTI_PY_LIST("11"), "shop/app.py",
+     RTI_PY_ROUTES("/things", "list_things"), RTI_PY_ROUTES("/goods", "list_things"),
+     RTI_PY_ROUTES("/things", "show_things"), "fdinc.shop.views.list_things",
+     "fdinc.shop.views.show_things", "ANY", false},
+};
+enum { RTI_WEB_COUNT = sizeof(RTI_WEB) / sizeof(RTI_WEB[0]) };
+#define RTI_JS_CALLER(name, path)                                      \
+    "const axios = require('axios');\nfunction " name "() { return axios.get('" path "'); }\n"
+static const char RTI_PY_CALL_TEST[] =
+    "import requests\n\n\ndef test_things():\n    assert requests.get('/things')\n";
+
+enum { RTI_EDIT_HANDLER, RTI_EDIT_PATH, RTI_EDIT_OTHER, RTI_EDITS };
+
+static int rti_run_web(const rti_web_t *w, int edit, int fillers) {
+    static const char *const edits[] = {"the handler's file", "another path", "another handler"};
+    const rti_edit_t files[] = {{"go.mod", "module example.com/m\n\ngo 1.22\n"},
+                                {"shop/__init__.py", ""},
+                                {w->handler_rel, w->handlers},
+                                {w->register_rel, w->registers},
+                                {"client/old.js", RTI_JS_CALLER("callThings", "/things")},
+                                {"client/new.js", RTI_JS_CALLER("callGoods", "/goods")},
+                                {"tests/test_things.py", RTI_PY_CALL_TEST}};
+    const rti_edit_t change[] = {{w->handler_rel, w->handlers_edited},
+                                 {w->register_rel, w->registers_path},
+                                 {w->register_rel, w->registers_other}};
+    char name[128];
+    char old_route[64];
+    char base_row[256];
+    char after_row[256];
+    snprintf(name, sizeof(name), "%s, %s, %d fillers", w->name, edits[edit], fillers);
+    snprintf(old_route, sizeof(old_route), "__route__%s__/things", w->method);
+    snprintf(base_row, sizeof(base_row), "HANDLES %s -> %s ", w->list, old_route);
+    snprintf(after_row, sizeof(after_row), "HANDLES %s -> __route__%s__/%s ",
+             edit == RTI_EDIT_OTHER ? w->show : w->list, w->method,
+             edit == RTI_EDIT_PATH ? "goods" : "things");
+    /* A field takes part in no TESTS; else the test's Route needs a handler. */
+    const int tested = w->called;
+    const rti_case_t c = {.name = name,
+                          .fillers = fillers,
+                          .extra = files,
+                          .n_extra = sizeof(files) / sizeof(files[0]),
+                          .edits = &change[edit],
+                          .n_edits = 1,
+                          .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                          .base_qn = old_route,
+                          .after_qn = old_route,
+                          .after_present = edit != RTI_EDIT_PATH,
+                          .all_props = true,
+                          .check_flows = true,
+                          .base_flows = w->called, /* callThings */
+                          .flows = w->called,      /* or callGoods */
+                          .base_call = base_row,
+                          .after_call = after_row,
+                          .check_tests = true,
+                          .base_tests = tested,
+                          .tests = edit == RTI_EDIT_PATH ? 0 : tested};
+    return rti_run_case(&c, NULL);
+}
+
+/* The full build of these small projects is sequential. */
+TEST(incremental_routes_follow_the_registering_file) {
+    int wrong = 0;
+    for (int i = 0; i < RTI_WEB_COUNT * RTI_EDITS; i++) {
+        wrong += rti_run_web(&RTI_WEB[i / RTI_EDITS], i % RTI_EDITS, 0) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* And that of these is parallel. */
+TEST(incremental_routes_follow_the_registering_file_parallel) {
+    int wrong = 0;
+    for (int i = 0; i < RTI_WEB_COUNT * RTI_EDITS; i++) {
+        wrong += rti_run_web(&RTI_WEB[i / RTI_EDITS], i % RTI_EDITS, 60) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* An update touches no HANDLES edge that another registration, a decorator or a
+ * file convention makes on the same Route. */
+#define RTI_PY_DECORATED(path, body)                                                \
+    "from flask import Flask\n\napp = Flask(__name__)\n\n\n@app.get('" path         \
+    "')\ndef own():\n    return " body "\n"
+#define RTI_TS_DECORATED(path, body)                                                      \
+    "import { Controller, Get } from '@nestjs/common';\n\n@Controller('" path       \
+    "')\nexport class OwnController {\n  @Get()\n  own() { return " body "; }\n}\n"
+TEST(incremental_routes_keep_the_other_handlers) {
+    static const char MOVED[] = RTI_JS_ROUTES("app.get('/goods', list);");
+    static const char OWN_ROW[] = "HANDLES fdinc.own.own -> __route__GET__/things ";
+    static const char LIST_ROW[] = "HANDLES fdinc.web.list.list -> __route__GET__/things ";
+    static const char SHOW_ROW[] = "HANDLES fdinc.web.list.show -> __route__GET__/things ";
+    const struct {
+        const char *name;
+        rti_edit_t beside; /* what else handles or registers GET /things */
+        const char *routes;
+        rti_edit_t edit;
+        const char *row;   /* the one checked, before and after */
+        const char *after; /* NULL: the same */
+    } cases[] = {
+        {"another file registers another handler",
+         {"web/more.js", RTI_JS_ROUTES("app.get('/things', show);")},
+         RTI_JS_ROUTES("app.get('/things', list);"),
+         {"web/routes.js", MOVED},
+         SHOW_ROW,
+         NULL},
+        {"another file registers the same handler",
+         {"web/more.js", RTI_JS_ROUTES("app.get('/things', list);")},
+         RTI_JS_ROUTES("app.get('/things', list);"),
+         {"web/routes.js", MOVED},
+         LIST_ROW,
+         NULL},
+        {"two files register two handlers, one of them edited",
+         {"web/more.js", RTI_JS_ROUTES("app.get('/things', show);")},
+         RTI_JS_ROUTES("app.get('/things', list);"),
+         {"web/list.js", RTI_JS_LIST("'xx'")},
+         LIST_ROW,
+         NULL},
+        {"a handler of a third file takes over",
+         {"web/more.js", "function more(req, res) { res.send('m'); }\nmodule.exports = { more };\n"},
+         RTI_JS_ROUTES("app.get('/things', list);"),
+         {"web/routes.js",
+          RTI_JS_ROUTES("const { more } = require('./more');\napp.get('/things', more);")},
+         LIST_ROW,
+         "HANDLES fdinc.web.more.more -> __route__GET__/things "},
+        {"one file registers two handlers, the first one",
+         {"web/more.js", "const more = 1;\n"},
+         RTI_JS_ROUTES("app.get('/things', list);\napp.get('/things', show);"),
+         {"web/list.js", RTI_JS_LIST("'xx'")},
+         LIST_ROW,
+         NULL},
+        {"one file registers two handlers, the second one",
+         {"web/more.js", "const more = 1;\n"},
+         RTI_JS_ROUTES("app.get('/things', list);\napp.get('/things', show);"),
+         {"web/list.js", RTI_JS_LIST("'xx'")},
+         SHOW_ROW,
+         NULL},
+        {"one file registers two handlers, the first one goes",
+         {"web/more.js", "const more = 1;\n"},
+         RTI_JS_ROUTES("app.get('/things', list);\napp.get('/things', show);"),
+         {"web/routes.js", RTI_JS_ROUTES("app.get('/things', show);")},
+         SHOW_ROW,
+         NULL},
+        {"one file registers two handlers, the second one goes",
+         {"web/more.js", "const more = 1;\n"},
+         RTI_JS_ROUTES("app.get('/things', list);\napp.get('/things', show);"),
+         {"web/routes.js", RTI_JS_ROUTES("app.get('/things', list);")},
+         LIST_ROW,
+         NULL},
+        {"a decorator beside a registration that moves",
+         {"own.py", RTI_PY_DECORATED("/things", "1")},
+         RTI_JS_ROUTES("app.get('/things', list);"),
+         {"web/routes.js", MOVED},
+         OWN_ROW,
+         NULL},
+        {"a decorator beside a registration, edited",
+         {"own.py", RTI_PY_DECORATED("/things", "1")},
+         RTI_JS_ROUTES("app.get('/things', list);"),
+         {"own.py", RTI_PY_DECORATED("/things", "11")},
+         OWN_ROW,
+         NULL},
+        {"a registration beside a decorator that moves",
+         {"src/own.controller.ts", RTI_TS_DECORATED("things", "1")},
+         RTI_JS_ROUTES("app.get('/things', list);"),
+         {"src/own.controller.ts", RTI_TS_DECORATED("goods", "1")},
+         LIST_ROW,
+         NULL},
+        {"a decorated handler that a file registers on the same path, until it moves",
+         {"src/own.controller.ts", RTI_TS_DECORATED("things", "1")},
+         RTI_JS_ROUTES("const { own } = require('../src/own.controller');\n"
+                       "app.get('/things', own);"),
+         {"web/routes.js", RTI_JS_ROUTES("app.get('/goods', list);")},
+         "HANDLES fdinc.src.own.controller.OwnController.own -> __route__GET__/things ",
+         NULL},
+        {"a decorated handler that a file registers beside another one, edited",
+         {"src/own.controller.ts", RTI_TS_DECORATED("own", "1")},
+         RTI_JS_ROUTES("const { own } = require('../src/own.controller');\n"
+                       "app.get('/things', own);\napp.get('/things', show);"),
+         {"src/own.controller.ts", RTI_TS_DECORATED("own", "11")},
+         "HANDLES fdinc.src.own.controller.OwnController.own -> __route__GET__/things ",
+         NULL},
+        {"a SvelteKit handler beside a registration that moves",
+         {"src/routes/things/+server.ts", RTI_SERVER_TS},
+         RTI_JS_ROUTES("app.get('/things', list);"),
+         {"web/routes.js", MOVED},
+         "HANDLES fdinc.src.routes.things.+server.GET -> __route__GET__/things ",
+         NULL},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); i++) {
+        const size_t k = i / 2;
+        const rti_edit_t files[] = {{"web/list.js", RTI_JS_LIST("'x'")},
+                                    {"web/routes.js", cases[k].routes},
+                                    cases[k].beside,
+                                    {"client/old.js", RTI_JS_CALLER("callThings", "/things")}};
+        const rti_case_t c = {.name = cases[k].name,
+                              .fillers = i % 2 ? 60 : 0,
+                              .extra = files,
+                              .n_extra = sizeof(files) / sizeof(files[0]),
+                              .edits = &cases[k].edit,
+                              .n_edits = 1,
+                              .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                              .base_qn = "__route__GET__/things",
+                              .after_qn = "__route__GET__/things",
+                              .after_present = true,
+                              .all_props = true,
+                              .base_call = cases[k].row,
+                              .after_call = cases[k].after ? cases[k].after : cases[k].row};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A handler that its decorator and another file put on one path, and both take
+ * it away in one update: the edge goes with them. */
+TEST(incremental_routes_decorator_and_registration_move_together) {
+    const rti_edit_t files[] = {
+        {"web/list.js", RTI_JS_LIST("'x'")},
+        {"src/own.controller.ts", RTI_TS_DECORATED("things", "1")},
+        {"web/routes.js", RTI_JS_ROUTES("const { own } = require('../src/own.controller');\n"
+                                        "app.get('/things', own);")},
+        {"web/more.js", RTI_JS_ROUTES("app.get('/things', show);")}};
+    const rti_edit_t edits[] = {{"src/own.controller.ts", RTI_TS_DECORATED("goods", "1")},
+                                {"web/routes.js", RTI_JS_ROUTES("app.get('/goods', list);")}};
+    int wrong = 0;
+    for (int fillers = 0; fillers <= 60; fillers += 60) {
+        const rti_case_t c = {
+            .name = "a decorator and a registration move together",
+            .fillers = fillers,
+            .extra = files,
+            .n_extra = sizeof(files) / sizeof(files[0]),
+            .edits = edits,
+            .n_edits = 2,
+            .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+            .base_qn = "__route__GET__/things",
+            .after_qn = "__route__GET__/things",
+            .after_present = true,
+            .all_props = true,
+            .base_call = "HANDLES fdinc.src.own.controller.OwnController.own -> "
+                         "__route__GET__/things ",
+            .after_call = "HANDLES fdinc.src.own.controller.OwnController.own -> "
+                          "__route__GET__/goods "};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A decorator makes its own Route and no other: not the one of the same path
+ * with another method, and the same one however the path spells its parameter. */
+TEST(incremental_routes_decorator_counts_for_its_own_route) {
+#define RTI_MOUNTS(call) "from api import h\n\n\ndef setup(app):\n    app.state = 1\n" call
+    const struct {
+        const char *name;
+        const char *own;
+        const char *mounts;
+        const char *route;
+        bool stays;
+        const char *own_row;
+    } cases[] = {
+        {"another method",
+         "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n"
+         "@router.get('/items')\ndef items():\n    return 1\n",
+         RTI_MOUNTS("    app.add_api_route('/items', h.items, methods=['HEAD'])\n"),
+         "__route__ANY__/items", false, "HANDLES fdinc.api.h.items -> __route__GET__/items "},
+        {"another spelling",
+         "from flask import Flask\n\napp = Flask(__name__)\n\n\n"
+         "@app.route('/items/<id>')\ndef items(id):\n    return 1\n",
+         RTI_MOUNTS("    app.add_url_rule('/items/<int:id>', 'x', h.items)\n"),
+         "__route__ANY__/items/{}", true, "HANDLES fdinc.api.h.items -> __route__ANY__/items/{} "},
+    };
+    const rti_edit_t unmounted = {"api/r.py", RTI_MOUNTS("")};
+    int wrong = 0;
+    for (size_t i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); i++) {
+        const size_t k = i / 2;
+        const rti_edit_t files[] = {
+            {"api/__init__.py", ""}, {"api/h.py", cases[k].own}, {"api/r.py", cases[k].mounts}};
+        const rti_case_t c = {.name = cases[k].name,
+                              .fillers = i % 2 ? 60 : 0,
+                              .extra = files,
+                              .n_extra = sizeof(files) / sizeof(files[0]),
+                              .edits = &unmounted,
+                              .n_edits = 1,
+                              .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                              .base_qn = cases[k].route,
+                              .after_qn = cases[k].route,
+                              .after_present = cases[k].stays,
+                              .all_props = true,
+                              .base_call = cases[k].own_row,
+                              .after_call = cases[k].own_row};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+#undef RTI_MOUNTS
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* One name in two files, as build tags have it, is one node. Each file is read
+ * by some worker and registers the path with its own handler: the CALLS edge
+ * names both, in every full index, and so an edit of either keeps its edge. */
+#define RTI_TAGGED(tag, handler)                                                    \
+    "//go:build " tag "\n\npackage srv\n\nimport \"net/http\"\n\nfunc Setup() {\n"     \
+    "\thttp.HandleFunc(\"/x\", " handler ")\n}\n"
+#define RTI_TAG_HANDLER(name, body)                                                 \
+    "package srv\n\nimport \"net/http\"\n\nfunc " name                               \
+    "(w http.ResponseWriter, r *http.Request) {\n\t_ = " body "\n}\n"
+static const rti_edit_t RTI_TAGS[] = {{"go.mod", "module example.com/m\n\ngo 1.22\n"},
+                                      {"srv/a.go", RTI_TAG_HANDLER("A", "1")},
+                                      {"srv/b.go", RTI_TAG_HANDLER("B", "1")},
+                                      {"srv/s_linux.go", RTI_TAGGED("linux", "A")},
+                                      {"srv/s_darwin.go", RTI_TAGGED("darwin", "B")}};
+enum { RTI_TAG_FILES = sizeof(RTI_TAGS) / sizeof(RTI_TAGS[0]) };
+TEST(route_handlers_of_one_name_in_two_files_are_the_same_in_every_index) {
+    enum { RUNS = 12 };
+    char tmp[256] = "/tmp/cbm_rtinc_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char repo[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    rti_write_project(repo, 60);
+    rti_apply(repo, RTI_TAGS, RTI_TAG_FILES);
+    XlangEnvSave env = xlang_env_select(true);
+    int right = 0;
+    for (int run = 0; run < RUNS; run++) {
+        char db[512];
+        snprintf(db, sizeof(db), "%s/full%d.db", tmp, run);
+        cbm_store_t *s = fdi_index(repo, db) == 0 ? cbm_store_open_path(db) : NULL;
+        cbm_edge_t *edges = NULL;
+        int count = 0;
+        if (s && cbm_store_find_edges_by_type(s, "fdinc", "CALLS", &edges, &count) == CBM_STORE_OK) {
+            for (int i = 0; i < count; i++) {
+                right += strstr(edges[i].properties_json,
+                                "\"handlers\":[\"fdinc.srv.A\",\"fdinc.srv.B\"]") != NULL;
+            }
+            cbm_store_free_edges(edges, count);
+        }
+        if (s) {
+            cbm_store_close(s);
+        }
+    }
+    xlang_env_restore(&env);
+    th_rmtree(tmp);
+    ASSERT_EQ(right, RUNS);
+    PASS();
+}
+
+TEST(incremental_routes_of_one_name_in_two_files) {
+    const rti_edit_t edits[] = {{"srv/a.go", RTI_TAG_HANDLER("A", "2")},
+                                {"srv/b.go", RTI_TAG_HANDLER("B", "2")}};
+    XlangEnvSave env = xlang_env_select(true);
+    int wrong = 0;
+    for (int i = 0; i < 2; i++) {
+        const rti_case_t c = {.name = i ? "the second handler" : "the first handler",
+                              .fillers = 60,
+                              .extra = RTI_TAGS,
+                              .n_extra = RTI_TAG_FILES,
+                              .edits = &edits[i],
+                              .n_edits = 1,
+                              .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                              .base_qn = "__route__ANY__/x",
+                              .after_qn = "__route__ANY__/x",
+                              .after_present = true,
+                              .all_props = true,
+                              .base_call = "HANDLES fdinc.srv.A -> __route__ANY__/x ",
+                              .after_call = "HANDLES fdinc.srv.B -> __route__ANY__/x "};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    xlang_env_restore(&env);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+#undef RTI_TAG_HANDLER
+#undef RTI_TAGGED
+
+/* The memory a function takes that registers `count` handlers for one path. */
+static size_t rti_registration_bytes(int count) {
+    cbm_mem_class_flush_thread();
+    size_t before = cbm_mem_tracked_live_bytes();
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    int64_t source = cbm_gbuf_upsert_node(gb, "Function", "setup", "p.setup", "a.js", 1, 2, "{}");
+    int64_t route = cbm_gbuf_upsert_node(gb, "Route", "/x", "__route__GET__/x", "", 0, 0, "{}");
+    for (int i = 0; i < count; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "a_project.a_folder.a_file.handler_%05d", i);
+        int64_t id = cbm_gbuf_upsert_node(gb, "Function", qn, qn, "h.js", i + 1, i + 1, "{}");
+        cbm_pipeline_emit_route_registration(gb, source, route, "app.get", "/x",
+                                             cbm_gbuf_find_by_id(gb, id));
+    }
+    cbm_gbuf_settle_variants(gb);
+    cbm_mem_class_flush_thread();
+    size_t after = cbm_mem_tracked_live_bytes();
+    cbm_gbuf_free(gb);
+    return after - before;
+}
+
+TEST(route_registration_memory_is_linear_in_the_handlers) {
+    size_t half = rti_registration_bytes(1000);
+    size_t whole = rti_registration_bytes(2000);
+    printf("  1000 handlers %zu bytes, 2000 handlers %zu bytes\n", half, whole);
+    ASSERT_GT(half, 0);
+    ASSERT_LT(whole, 3 * half); /* about 2; a list written anew for each of them gives 4 */
+    PASS();
+}
+
+/* Whether the store holds the CROSS_HTTP_CALLS edge source -> target; with
+ * `add`, puts it there first, as a cross-repo run does. */
+static bool rti_cross_edge(const char *db, const char *source, const char *target, bool add) {
+    cbm_store_t *s = cbm_store_open_path(db);
+    cbm_node_t src = {0};
+    cbm_node_t tgt = {0};
+    bool ends = s && cbm_store_find_node_by_qn(s, "fdinc", source, &src) == CBM_STORE_OK &&
+                cbm_store_find_node_by_qn(s, "fdinc", target, &tgt) == CBM_STORE_OK;
+    if (ends && add) {
+        const cbm_edge_t e = {.project = "fdinc",
+                              .source_id = src.id,
+                              .target_id = tgt.id,
+                              .type = "CROSS_HTTP_CALLS",
+                              .properties_json = "{\"target_project\":\"other\"}"};
+        ends = cbm_store_insert_edge(s, &e) > 0;
+    }
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    bool found = false;
+    if (ends && cbm_store_find_edges_by_type(s, "fdinc", "CROSS_HTTP_CALLS", &edges, &count) ==
+                    CBM_STORE_OK) {
+        for (int i = 0; i < count; i++) {
+            found = found || (edges[i].source_id == src.id && edges[i].target_id == tgt.id &&
+                              strstr(edges[i].properties_json, "\"other\"") != NULL);
+        }
+        cbm_store_free_edges(edges, count);
+    }
+    cbm_node_free_fields(&src);
+    cbm_node_free_fields(&tgt);
+    if (s) {
+        cbm_store_close(s);
+    }
+    return found;
+}
+
+/* A cross-repo run puts CROSS_* edges beside the HANDLES of a called Route and
+ * beside the HTTP_CALLS of a caller. An update keeps each as long as the edge
+ * it belongs to stands, also when the file of its source is parsed again. */
+TEST(incremental_routes_keep_the_links_of_other_projects) {
+    static const char LIST[] = "fdinc.web.list.list";
+    static const char OWN[] = "fdinc.own.own";
+    static const char CALLER[] = "fdinc.client.old.callThings";
+    static const char THINGS[] = "__route__GET__/things";
+    static const char OWNED[] = "__route__GET__/own";
+    const struct {
+        const char *name;
+        rti_edit_t edit;
+        const char *source;
+        const char *route;
+        bool stays;
+    } cases[] = {
+        {"the handler's file", {"web/list.js", RTI_JS_LIST("'xx'")}, LIST, THINGS, true},
+        {"the registering file",
+         {"web/routes.js", RTI_JS_ROUTES("app.get('/things', list); // the list")},
+         LIST,
+         THINGS,
+         true},
+        {"another path",
+         {"web/routes.js", RTI_JS_ROUTES("app.get('/goods', list);")},
+         LIST,
+         THINGS,
+         false},
+        {"another handler",
+         {"web/routes.js", RTI_JS_ROUTES("app.get('/things', show);")},
+         LIST,
+         THINGS,
+         false},
+        {"a decorated handler", {"own.py", RTI_PY_DECORATED("/own", "11")}, OWN, OWNED, true},
+        {"the caller's file",
+         {"client/old.js", "// again\n" RTI_JS_CALLER("callThings", "/things")},
+         CALLER,
+         THINGS,
+         true},
+        {"the caller's path",
+         {"client/old.js", RTI_JS_CALLER("callThings", "/own")},
+         CALLER,
+         THINGS,
+         false},
+    };
+    const rti_edit_t files[] = {{"web/list.js", RTI_JS_LIST("'x'")},
+                                {"web/routes.js", RTI_JS_ROUTES("app.get('/things', list);")},
+                                {"own.py", RTI_PY_DECORATED("/own", "1")},
+                                {"client/old.js", RTI_JS_CALLER("callThings", "/things")},
+                                {"client/new.js", RTI_JS_CALLER("again", "/things")}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        char tmp[256];
+        char repo[512];
+        char db[512];
+        snprintf(tmp, sizeof(tmp), "/tmp/cbm_rtinc_XXXXXX");
+        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        snprintf(repo, sizeof(repo), "%s/repo", tmp);
+        snprintf(db, sizeof(db), "%s/inc.db", tmp);
+        rti_write_project(repo, 0);
+        rti_apply(repo, files, sizeof(files) / sizeof(files[0]));
+        bool ok = fdi_index(repo, db) == 0 &&
+                  rti_cross_edge(db, cases[i].source, cases[i].route, true);
+        rti_apply(repo, &cases[i].edit, 1);
+        cbm_pipeline_incremental_test_reset_faults();
+        ok = ok && fdi_index(repo, db) == 0 &&
+             cbm_pipeline_incremental_test_last_route() == CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR;
+        bool there = ok && rti_cross_edge(db, cases[i].source, cases[i].route, false);
+        if (!ok || there != cases[i].stays) {
+            printf("  %s: %s, the link %s\n", cases[i].name, ok ? "indexed" : "failed",
+                   there ? "stays" : "is gone");
+            wrong++;
+        }
+        th_rmtree(tmp);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+#undef RTI_TS_DECORATED
+#undef RTI_PY_DECORATED
+#undef RTI_JS_CALLER
+#undef RTI_PY_ROUTES
+#undef RTI_PY_LIST
+#undef RTI_PHP_ROUTES
+#undef RTI_PHP_LIST
+#undef RTI_JS_ROUTES
+#undef RTI_JS_LIST
+#undef RTI_GO_FIELD
+#undef RTI_GO_FIELDS
+#undef RTI_GO_MUX
+#undef RTI_GO_PLAIN
+#undef RTI_GO_LIST
+
 /* The prefix of a chi route is in the file that mounts it, the route in another.
  * An update of either file joins them again: a new prefix, a new path, a mount
  * that goes or that cannot be read any more, and one that can be read again. A field
@@ -58546,14 +59152,6 @@ static int go_mux_chain_case(bool parallel) {
     PASS();
 }
 
-TEST(pipeline_go_mux_route_chain) {
-    return go_mux_chain_case(false);
-}
-
-TEST(pipeline_go_mux_route_chain_parallel) {
-    return go_mux_chain_case(true);
-}
-
 #define GO_CHI_LONG_10 "long/long/long/long/long/long/long/long/long/long/"
 #define GO_CHI_HALF GO_CHI_LONG_10 GO_CHI_LONG_10 GO_CHI_LONG_10
 #define GO_CHI_LONG GO_CHI_HALF GO_CHI_HALF
@@ -58770,6 +59368,14 @@ TEST(pipeline_go_chi_router_scopes) {
 
 TEST(pipeline_go_chi_router_scopes_parallel) {
     return go_chi_scopes_case(true);
+}
+
+TEST(pipeline_go_mux_route_chain) {
+    return go_mux_chain_case(false);
+}
+
+TEST(pipeline_go_mux_route_chain_parallel) {
+    return go_mux_chain_case(true);
 }
 
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
@@ -60542,6 +61148,15 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_python_grpc_module_key_below_src);
     RUN_TEST(incremental_routes_go_mux_field_handler);
     RUN_TEST(incremental_routes_go_chi_prefix);
+    RUN_TEST(incremental_routes_follow_the_registering_file);
+    RUN_TEST(incremental_routes_follow_the_registering_file_parallel);
+    RUN_TEST(incremental_routes_keep_the_other_handlers);
+    RUN_TEST(incremental_routes_decorator_and_registration_move_together);
+    RUN_TEST(incremental_routes_decorator_counts_for_its_own_route);
+    RUN_TEST(route_handlers_of_one_name_in_two_files_are_the_same_in_every_index);
+    RUN_TEST(incremental_routes_of_one_name_in_two_files);
+    RUN_TEST(route_registration_memory_is_linear_in_the_handlers);
+    RUN_TEST(incremental_routes_keep_the_links_of_other_projects);
     RUN_TEST(incremental_routes_python_grpc_client);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);

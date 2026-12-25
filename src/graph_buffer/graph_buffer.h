@@ -193,6 +193,13 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
 int64_t cbm_gbuf_insert_edge_item(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
                                   const char *type, const char *head, const char *item);
 
+/* Note that `source_id`, a function, registers the function `handler` (a QN)
+ * for the Route `route_id`. The names are gathered, also over a merge, and
+ * written once, on export, into the `handlers` of the CALLS edge between the
+ * two: each name once, in their order. */
+void cbm_gbuf_note_handler(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
+                           const char *handler);
+
 /* Insert a read-only stand-in edge: an edge an unchanged file made, which an
  * update loads so that a pass reads what a full build sees (pipeline_delta.c
  * cbm_delta_load_standin_edges). Readers see it like any edge; no writer may
@@ -287,7 +294,8 @@ int cbm_gbuf_node_set_properties_json(cbm_gbuf_t *gb, cbm_gbuf_node_t *node, con
 int cbm_gbuf_node_set_properties_json_mark_unchanged(cbm_gbuf_node_t *node, const char *json);
 
 /* Write the definition spans gathered from same-QN collisions into each
- * surviving node's `variants` property. The dump, flush and merge entry
+ * surviving node's `variants` property, and the names of cbm_gbuf_note_handler
+ * into the `handlers` of their edges. The dump, flush and merge entry
  * points do it themselves; call it directly only to read a node's
  * properties_json from the buffer after collisions. */
 void cbm_gbuf_settle_variants(cbm_gbuf_t *gb);
