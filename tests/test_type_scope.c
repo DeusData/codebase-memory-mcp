@@ -1366,7 +1366,8 @@ TEST(type_scope_python_return_types) {
 
 /* Python: super().__init__() reaches the __init__ of a base class of another
  * file: through a class without one, through a module, and through a package
- * that re-exports the class; not that of pkg/decoy.py. */
+ * that re-exports the class. With a base of a library it has no edge: the
+ * __init__ of pkg/decoy.py is there by name only. */
 static const ts_file_t py_super_files[] = {
     {"pkg/__init__.py", ""},
     {"pkg/base.py", "class Error(Exception):\n    def __init__(self, text):\n"
@@ -1386,6 +1387,9 @@ static const ts_file_t py_super_files[] = {
                      "        super().__init__('again')\n\n"
                      "    def by_super(self):\n        return super().show()\n\n"
                      "    def by_self(self):\n        return self.show()\n"},
+    {"pkg/outside.py", "from lib import Model\nfrom pkg.decoy import Decoy\n\n\n"
+                       "class Outside(Model):\n    def __init__(self):\n"
+                       "        super().__init__('outside')\n"},
     {NULL, NULL}};
 
 static int py_super_check(cbm_store_t *s, const char *project, const char *label) {
