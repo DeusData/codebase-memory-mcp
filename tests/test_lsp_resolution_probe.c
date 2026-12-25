@@ -1751,7 +1751,9 @@ TEST(lrp_ts_barrel_long_rename_chain_binds_definition) {
 
 /* `export { getX as x } from './impl'` exports x; it binds no local x in the
  * barrel. A call to x() inside the barrel must not bind through the
- * re-export record. */
+ * re-export record. Nor may it when the file also imports the same name from
+ * another module: `run` and `Base` are a.ts's here, though the file exports
+ * b.ts's. */
 TEST(lrp_ts_reexport_binds_no_local_name) {
     static const LRP_File f[] = {
         {"src/lib/impl.ts", "export function getX(): number { return 1; }\n"},
@@ -1759,14 +1761,29 @@ TEST(lrp_ts_reexport_binds_no_local_name) {
                              "export function useLocal(): number {\n"
                              "  return x();\n"
                              "}\n"},
+        {"src/both/a.ts", "export function run(): number { return 1; }\n"
+                          "export class Base { n = 1; }\n"},
+        {"src/both/b.ts", "export function run(): number { return 2; }\n"
+                          "export class Base { n = 2; }\n"},
+        {"src/both/index.ts", "export { run, Base } from './b';\n"
+                              "import { run, Base } from './a';\n"
+                              "export function useBoth(): number { return run(); }\n"
+                              "export class Kid extends Base {}\n"},
     };
     LRP_Proj lp;
     cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
     ASSERT_NOT_NULL(store);
     int bound = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "useLocal", "impl.getX");
-    printf("  [ts/reexport-local] bound=%d\n", bound);
+    int own = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "useBoth", "both.a.run");
+    int other = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "useBoth", "both.b.run");
+    int base =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "INHERITS", "both.Kid", "both.a.Base");
+    printf("  [ts/reexport-local] bound=%d own=%d other=%d base=%d\n", bound, own, other, base);
     lrp_cleanup(&lp, store);
     ASSERT_EQ(bound, 0);
+    ASSERT_EQ(own, 1);
+    ASSERT_EQ(other, 0);
+    ASSERT_EQ(base, 1);
     PASS();
 }
 
