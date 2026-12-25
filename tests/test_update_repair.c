@@ -397,12 +397,55 @@ TEST(update_repair_php_parallel) {
     PASS();
 }
 
-/* ── Go: left out. An update does not re-parse the other method files of a
- * re-created Go type yet (store.c, variant partner files): Go's interface
- * pass is implicit, and the update does not have the method sets of kept
- * interfaces, so each method file it re-parsed would lose its IMPLEMENTS and
- * OVERRIDE edges. Until then, an update that re-creates a type loses the
- * DEFINES_METHOD edges of its methods in kept files, as before. */
+/* ── Go: the implicit interfaces. A body edit of the file that defines
+ * Server re-creates Server: it satisfies a kept interface (IMPLEMENTS,
+ * OVERRIDE through the kept interface's method set), calls through a field
+ * typed in a kept package and through an embedded kept type, and the edited
+ * file declares an interface that a kept type satisfies.
+ * Not covered yet: the other method files of a re-created Go type. An update
+ * does not re-parse them (store.c, variant partner files), because a closure
+ * of up to 8 files resolves each file against its own imports only, and a
+ * method file would lose the calls whose types only a sibling file imports. ── */
+
+#define GO_SERVER(area)                                                \
+    "package app\n\nimport (\n\t\"demo/base\"\n\t\"demo/read\"\n)\n\n" \
+    "type Closer interface {\n\tClose() int\n}\n\n"                    \
+    "type Server struct {\n\t*base.Base\n\tread *read.Read\n}\n\n"     \
+    "func (s *Server) Area() int { return " area " }\n\n"              \
+    "func (s *Server) Sync() int { return s.read.Notify() + s.Ping() }\n"
+
+static const ur_file_t go_files[] = {
+    {"go.mod", "module demo\n\ngo 1.21\n"},
+    {"shape/shape.go", "package shape\n\ntype Shape interface {\n\tArea() int\n}\n"},
+    {"read/read.go",
+     "package read\n\ntype Read struct{}\n\nfunc (r *Read) Notify() int { return 1 }\n"},
+    {"base/base.go",
+     "package base\n\ntype Base struct{}\n\nfunc (b *Base) Ping() int { return 2 }\n"},
+    {"impl/impl.go",
+     "package impl\n\ntype File struct{}\n\nfunc (f *File) Close() int { return 0 }\n"},
+    {"app/server.go", GO_SERVER("1")},
+};
+static const char *const go_wanted[] = {"IMPLEMENTS urinc.app.Server>urinc.shape.Shape\n",
+                                        "OVERRIDE urinc.app.Server.Area>urinc.shape.Shape.Area\n",
+                                        "CALLS urinc.app.Server.Sync>urinc.read.Read.Notify\n",
+                                        "CALLS urinc.app.Server.Sync>urinc.base.Base.Ping\n",
+                                        "IMPLEMENTS urinc.impl.File>urinc.app.Closer\n",
+                                        "OVERRIDE urinc.impl.File.Close>urinc.app.Closer.Close\n",
+                                        NULL};
+static const ur_case_t go_case = {
+    go_files,       UR_COUNT(go_files), "app/server.go",
+    GO_SERVER("2"), "pad/pad%d.go",     "package pad\n\nfunc Pad%d() int { return %d }\n",
+    false,          go_wanted,          0};
+
+TEST(update_repair_go) {
+    ASSERT_TRUE(ur_case_run(&go_case, false));
+    PASS();
+}
+
+TEST(update_repair_go_parallel) {
+    ASSERT_TRUE(ur_case_run(&go_case, true));
+    PASS();
+}
 
 /* ── Rust: a trait implementation over a kept default (a removal falls
  *    back to a full rebuild in Rust, a re-typed definition repairs) ── */
@@ -591,6 +634,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_typescript_parallel);
     RUN_TEST(update_repair_php);
     RUN_TEST(update_repair_php_parallel);
+    RUN_TEST(update_repair_go);
+    RUN_TEST(update_repair_go_parallel);
     RUN_TEST(update_repair_rust);
     RUN_TEST(update_repair_rust_parallel);
     RUN_TEST(update_repair_python);

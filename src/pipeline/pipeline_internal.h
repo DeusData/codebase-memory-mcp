@@ -2556,6 +2556,10 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_semantic.c, stand-in edges). An index that went through updates
  *      before can lack such USAGE, DEFINES_METHOD and OVERRIDE edges, so it
  *      rebuilds once on upgrade.
+ *  61: Go: an update reads the method sets of unchanged interfaces
+ *      (pass_semantic.c, stand-in edges), so a type it re-creates keeps its
+ *      IMPLEMENTS and OVERRIDE edges to them. An index that went through
+ *      updates before can lack those edges, so it rebuilds once on upgrade.
  *  62: Rust: more receivers have a type. A `match` used as a value has the
  *      type of its first arm that does not diverge, read with the arm's
  *      pattern bound; `x.name` without a call is the field even when a method
