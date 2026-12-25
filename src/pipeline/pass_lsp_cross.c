@@ -1923,6 +1923,10 @@ static cbm_type_scope_file_t *pxc_file_scope_begin(
                               .imp_count = imp_count,
                               .open_package = open_ud ? pxc_open_package : NULL,
                               .open_package_ud = open_ud};
+    if (row->lang == CBM_LANG_GO) {
+        scope.file_imports = &fr->imports;
+        scope.indexed_packages = cbm_pipeline_get_pkgmap();
+    }
     if (row->lexical_scopes) {
         /* The file's own scopes: its definitions and the module's ordered
          * namespace facts. */

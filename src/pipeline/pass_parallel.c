@@ -3702,7 +3702,12 @@ static bool go_row_package(const CBMResolvedCall *rc, char *package, size_t size
                            const char **type) {
     bool unresolved = rc->strategy && strcmp(rc->strategy, "lsp_unresolved") == 0;
     const char *how = unresolved ? rc->reason : rc->strategy;
-    bool method = how && strcmp(how, unresolved ? "method_not_found" : "lsp_type_dispatch") == 0;
+    /* An interface's method, or that of its only implementer, is as much an
+     * answer about the receiver's type as a concrete one. */
+    bool method =
+        how && (unresolved ? strcmp(how, "method_not_found") == 0
+                           : strcmp(how, "lsp_type_dispatch") == 0 ||
+                                 strncmp(how, "lsp_interface_", strlen("lsp_interface_")) == 0);
     if (!how ||
         (!method && strcmp(how, unresolved ? "symbol_not_in_registry" : "lsp_direct") != 0) ||
         strlen(rc->callee_qn) >= size || strpbrk(rc->callee_qn, "[](){}* ")) {
@@ -3783,7 +3788,11 @@ static bool go_call_foreign(const cbm_pipeline_lsp_index_t *idx, const CBMResolv
         } else {
             const char *path = cbm_go_external_import_path(package, imports, imp_keys, imp_count,
                                                            cbm_pipeline_get_pkgmap());
-            if (!path || go_path_ends_in_project_dir(path, gbuf, project_name)) {
+            /* Where the path does not tell, a method is still foreign when the
+             * project has no type named like its receiver. */
+            bool method = rc->callee_qn[strlen(package) + SKIP_ONE + strlen(type)] == '.';
+            if ((!path || go_path_ends_in_project_dir(path, gbuf, project_name)) &&
+                (!method || cbm_registry_has_type_named(registry, type))) {
                 return false;
             }
         }
