@@ -716,7 +716,8 @@ static bool lookup_node_info(struct sqlite3 *db, int64_t node_id, char *name_out
 /* Find a Route node in target_store by QN and return the handler function's
  * node id, name, and file_path via HANDLES edges. Returns 0 if not found. The
  * code that serves a gRPC rpc goes before its .proto declaration; `declared`,
- * when given, is set when there is only the declaration. */
+ * when given, is set when there is only the declaration. Of several handlers it
+ * is the first by QN: an update gives the edges new ids. */
 static int64_t find_route_handler(cbm_store_t *target_store, const char *route_qn,
                                   char *handler_name, size_t name_sz, char *handler_file,
                                   size_t file_sz, bool *declared, bool *failed) {
@@ -762,7 +763,7 @@ static int64_t find_route_handler(cbm_store_t *target_store, const char *route_q
                            " instr(e.properties, '\"via\":\"proto_') > 0 AS declared FROM edges e "
                            "JOIN nodes n ON n.id = e.source_id "
                            "WHERE e.target_id = ?1 AND e.type = 'HANDLES' "
-                           "ORDER BY declared, e.id LIMIT 1",
+                           "ORDER BY declared, n.qualified_name LIMIT 1",
                            CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
         *failed = true;
         return 0;

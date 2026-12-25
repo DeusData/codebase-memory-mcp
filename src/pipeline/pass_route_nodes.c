@@ -457,6 +457,28 @@ void cbm_pipeline_emit_def_route(cbm_gbuf_t *gb, int64_t func_id, const CBMDefin
     cbm_gbuf_insert_edge(gb, func_id, route_id, "HANDLES", hprops);
 }
 
+bool cbm_pipeline_emit_route_registration(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
+                                          const char *callee, const char *path,
+                                          const cbm_gbuf_node_t *handler) {
+    char esc_callee[CBM_SZ_256]; /* sliced source text: escape quotes/newlines */
+    char esc_path[CBM_SZ_512];
+    char props[CBM_SZ_1K];
+    cbm_json_escape(esc_callee, sizeof(esc_callee), callee);
+    cbm_json_escape(esc_path, sizeof(esc_path), path);
+    (void)snprintf(props, sizeof(props),
+                   "{\"callee\":\"%s\",\"url_path\":\"%s\"," CBM_ROUTE_REGISTRATION_PROP "}",
+                   esc_callee, esc_path);
+    bool emitted = cbm_gbuf_insert_edge(gb, source_id, route_id, "CALLS", props) > 0;
+    if (handler && handler->qualified_name) {
+        char esc_handler[CBM_SZ_512];
+        cbm_json_escape(esc_handler, sizeof(esc_handler), handler->qualified_name);
+        (void)snprintf(props, sizeof(props), "{\"handler\":\"%s\"}", esc_handler);
+        cbm_gbuf_insert_edge(gb, handler->id, route_id, "HANDLES", props);
+        cbm_gbuf_note_handler(gb, source_id, route_id, handler->qualified_name);
+    }
+    return emitted;
+}
+
 /* Phase 2a: Ensure all functions with route_path properties have Route+HANDLES edges.
  * During incremental indexing, only changed files get Route nodes from extraction.
  * This pass scans ALL Function/Method nodes and creates missing Route+HANDLES. */
@@ -474,38 +496,53 @@ static bool extract_json_prop(yyjson_val *root, const char *key, char *buf, size
     return true;
 }
 
+/* The Route a definition's own decorator, annotation or file makes. */
+typedef struct {
+    char path[CBM_SZ_256];
+    char method[CBM_SZ_16];
+    char qn[CBM_ROUTE_QN_SIZE];
+} decorator_route_t;
+
+/* Read it from the properties of the definition's node; false for none. */
+static bool decorator_route(const char *properties_json, decorator_route_t *out) {
+    /* Most nodes carry no route: skip them before parsing their properties. */
+    if (!properties_json || !strstr(properties_json, "\"route_path\"")) {
+        return false;
+    }
+    /* Properties hold source text as its bytes, which need not be UTF-8. */
+    yyjson_doc *doc =
+        yyjson_read(properties_json, strlen(properties_json), YYJSON_READ_ALLOW_INVALID_UNICODE);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    (void)snprintf(out->method, sizeof(out->method), "ANY");
+    bool routed =
+        extract_json_prop(root, "route_path", out->path, sizeof(out->path)) && out->path[0] == '/';
+    if (routed) {
+        extract_json_prop(root, "route_method", out->method, sizeof(out->method));
+    }
+    yyjson_doc_free(doc);
+    char cpath[CBM_SZ_256];
+    (void)snprintf(out->qn, sizeof(out->qn), "__route__%s__%s", out->method,
+                   routed ? cbm_route_canon_path(out->path, cpath, sizeof(cpath)) : "");
+    return routed;
+}
+
+bool cbm_pipeline_decorates_route(const char *properties_json, const char *route_qn) {
+    decorator_route_t route;
+    return route_qn && decorator_route(properties_json, &route) && strcmp(route.qn, route_qn) == 0;
+}
+
 /* Process a single Function/Method node: create Route+HANDLES if it has route_path.
  * Returns 1 if a new HANDLES edge was created, 0 otherwise. */
 static int ensure_one_decorator_route(cbm_gbuf_t *gb, const cbm_gbuf_node_t *func) {
-    /* Most nodes carry no route: skip them before parsing their properties. */
-    if (!func->properties_json || !strstr(func->properties_json, "\"route_path\"")) {
-        return 0;
-    }
     /* A Route shares its QN with the Routes of unmarked handlers: a node only
      * typed rules reach adds none (cbm.h CBM_PROP_TYPED_ONLY). */
-    if (!cbm_gbuf_node_name_lookup(func)) {
+    decorator_route_t route;
+    if (!cbm_gbuf_node_name_lookup(func) || !decorator_route(func->properties_json, &route)) {
         return 0;
     }
-
-    /* Properties hold source text as its bytes, which need not be UTF-8. */
-    yyjson_doc *doc = yyjson_read(func->properties_json, strlen(func->properties_json),
-                                  YYJSON_READ_ALLOW_INVALID_UNICODE);
-    yyjson_val *root = yyjson_doc_get_root(doc);
-    char path[CBM_SZ_256];
-    char method[CBM_SZ_16] = "ANY";
-    bool routed = extract_json_prop(root, "route_path", path, sizeof(path)) && path[0] == '/';
-    if (routed) {
-        extract_json_prop(root, "route_method", method, sizeof(method));
-    }
-    yyjson_doc_free(doc);
-    if (!routed) {
-        return 0;
-    }
-
-    char route_qn[CBM_ROUTE_QN_SIZE];
-    char cpath[CBM_SZ_256];
-    snprintf(route_qn, sizeof(route_qn), "__route__%s__%s", method,
-             cbm_route_canon_path(path, cpath, sizeof(cpath)));
+    const char *path = route.path;
+    const char *method = route.method;
+    const char *route_qn = route.qn;
     const cbm_gbuf_node_t *existing = cbm_gbuf_find_by_qn(gb, route_qn);
 
     char rprops[CBM_SZ_256];
