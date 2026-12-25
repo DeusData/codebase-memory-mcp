@@ -705,6 +705,13 @@ typedef struct {
     /* Set by a pass whose stand-in load failed: its edges would be short of a
      * full build's, so the repair declines to a full rebuild. */
     bool standin_failed;
+    /* Go functions held in struct fields (go_field_funcs.c): the rows the
+     * resolve step collects, joined and freed by the post-resolve step; a
+     * repair's stored values (borrowed, NULL in a full run), and whether the
+     * re-read files changed them, which only a full build can follow. */
+    struct cbm_go_field_funcs *go_field_funcs;
+    const struct cbm_go_field_base *go_field_base;
+    bool go_field_values_changed;
 
     /* Sequential cross-LSP registry arena. The lsp_cross pass builds its
      * shared per-language registries here; resolved_calls entries may BORROW
@@ -2743,8 +2750,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (extract_calls.c, pass_calls.c, pass_parallel.c, registry.c). An index
  *      built before lacks those Routes for its unchanged files, so it rebuilds
  *      once on upgrade.
+ *  80: Go: a call through a struct field that holds one project function, and
+ *      a route handed such a field, lead to that function; the values stay as
+ *      WRITES edges with "value", the names of the fields set on an unknown
+ *      struct on the File (go_lsp.c, go_field_funcs.c). An index built
+ *      before lacks them for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 79 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 80 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2880,6 +2893,57 @@ int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *re
  * repair, read after the purge), into `out` (its arena owns them); 0, or -1
  * on failure. cbm_envjoin_base_free releases it. */
 int cbm_delta_envjoin_base(cbm_store_t *store, const char *project, cbm_envjoin_base_t *out);
+
+/* ── Go functions held in struct fields (go_field_funcs.c) ───────── */
+
+typedef struct cbm_go_field_funcs cbm_go_field_funcs_t;
+
+/* File: the names of the Go fields that hold a function and that the file gives
+ * a value on a struct the resolver does not know. */
+#define CBM_PROP_GO_UNOWNED_SETS "go_unowned_sets"
+
+typedef struct {
+    const char *field;
+    const char *func; /* "" when the value names no function */
+    const char *caller;
+    bool reread; /* set in a file the repair re-reads or drops */
+} cbm_go_field_value_row_t;
+
+/* A name in a File's CBM_PROP_GO_UNOWNED_SETS. */
+typedef struct {
+    const char *name;
+    bool reread;
+} cbm_go_field_unowned_row_t;
+
+typedef struct {
+    const char *func;
+    const char *route;
+    const char *properties;
+} cbm_go_field_handler_row_t;
+
+typedef struct cbm_go_field_base {
+    CBMArena arena;
+    cbm_go_field_value_row_t *values;
+    int value_count;
+    cbm_go_field_unowned_row_t *unowned;
+    int unowned_count;
+    /* HANDLES the purge drops with their function while the file that registers
+     * the route stays */
+    cbm_go_field_handler_row_t *handlers;
+    int handler_count;
+} cbm_go_field_base_t;
+
+cbm_go_field_funcs_t *cbm_go_field_funcs_new(void);
+void cbm_go_field_funcs_free(cbm_go_field_funcs_t *f);
+/* One Go file's rows, once its calls are resolved; any thread. */
+void cbm_go_field_funcs_collect(cbm_go_field_funcs_t *f, const char *rel,
+                                const CBMFileResult *result);
+/* Join ctx->go_field_funcs over the project and free it. */
+void cbm_pipeline_go_field_funcs_link(cbm_pipeline_ctx_t *ctx);
+/* What the store holds of them, read before the purge of `paths`; 0, or -1 on
+ * failure. The caller destroys out->arena. */
+int cbm_delta_go_field_base(cbm_store_t *store, const char *project, const char *const *paths,
+                            int path_count, cbm_go_field_base_t *out);
 void cbm_envjoin_base_free(cbm_envjoin_base_t *b);
 /* The store's IMPORTS edges between files that leave a C, C++ or CUDA file,
  * into arena `a`; 0, or -1 on failure. */

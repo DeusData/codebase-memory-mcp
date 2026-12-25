@@ -3979,6 +3979,159 @@ static bool go_mux_is_step(CBMExtractCtx *ctx, TSNode call) {
     return step;
 }
 
+/* Whether an assignment, a `range` or a `case x = <-ch` gives values to names
+ * that exist: `=`, not `:=`. */
+static bool go_assigns_again(TSNode node, const char *kind) {
+    if (strcmp(kind, "assignment_statement") == 0) {
+        return true;
+    }
+    if (strcmp(kind, "range_clause") != 0 && strcmp(kind, "receive_statement") != 0) {
+        return false;
+    }
+    TSNode left = ts_node_child_by_field_name(node, TS_FIELD("left"));
+    TSNode next = ts_node_is_null(left) ? left : ts_node_next_sibling(left);
+    return !ts_node_is_null(next) && strcmp(ts_node_type(next), "=") == 0;
+}
+
+/* Every name the file assigns again or takes the address of, with its place;
+ * read once, the first time a route's handler is a local variable. */
+static const go_block_bindings_t *go_reassigned_of(CBMExtractCtx *ctx) {
+    if (ctx->go_reassigned) {
+        return ctx->go_reassigned;
+    }
+    CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+    go_block_bindings_t *names = cbm_arena_calloc(a, sizeof(*names));
+    bool ok = names != NULL;
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    int depth = 0;
+    for (bool more = true; ok && more;) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        TSNode targets = {0};
+        if (go_assigns_again(node, kind)) {
+            targets = ts_node_child_by_field_name(node, TS_FIELD("left"));
+        } else if (strcmp(kind, "unary_expression") == 0) {
+            TSNode op = ts_node_child_by_field_name(node, TS_FIELD("operator"));
+            targets = !ts_node_is_null(op) && strcmp(ts_node_type(op), "&") == 0 ? node : targets;
+        }
+        uint32_t count = ts_node_is_null(targets) ? 0 : ts_node_named_child_count(targets);
+        for (uint32_t i = 0; ok && i < count; i++) {
+            TSNode target = ts_node_named_child(targets, i);
+            if (strcmp(ts_node_type(target), "identifier") == 0) {
+                const char *name = cbm_node_text(a, target, ctx->source);
+                ok = name && go_binding_row_add(a, names, target, name, target);
+            }
+        }
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            depth++;
+            continue;
+        }
+        while (!(more = ts_tree_cursor_goto_next_sibling(&cursor)) && depth > 0) {
+            (void)ts_tree_cursor_goto_parent(&cursor);
+            depth--;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+    if (!ok) {
+        return NULL;
+    }
+    if (names->count > 1) {
+        qsort(names->rows, names->count, sizeof(*names->rows), go_binding_order);
+    }
+    ctx->go_reassigned = names;
+    return names;
+}
+
+/* True when `name` is assigned again, or its address taken, inside `block`. */
+static bool go_name_reassigned(CBMExtractCtx *ctx, TSNode block, const char *name) {
+    const go_block_bindings_t *names = go_reassigned_of(ctx);
+    if (!names) {
+        return true; /* out of memory: no variable is certain */
+    }
+    const uint32_t start = ts_node_start_byte(block);
+    size_t low = 0;
+    size_t high = names->count;
+    while (low < high) {
+        size_t mid = low + ((high - low) / 2);
+        int order = strcmp(names->rows[mid].name, name);
+        if (order < 0 || (order == 0 && names->rows[mid].statement_start < start)) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return low < names->count && strcmp(names->rows[low].name, name) == 0 &&
+           names->rows[low].statement_start < ts_node_end_byte(block);
+}
+
+/* The value a local variable is declared with (`h := newServer(...)`) when it is
+ * never assigned again, or a null node. */
+static TSNode go_local_value(CBMExtractCtx *ctx, TSNode use) {
+    const char *name = cbm_node_text(ctx->arena, use, ctx->source);
+    TSNode value = {0};
+    if (!name || !go_find_binding(ctx, use, name, &value) || ts_node_is_null(value)) {
+        return (TSNode){0};
+    }
+    TSNode block = ts_node_parent(value);
+    while (!ts_node_is_null(block) && strcmp(ts_node_type(block), "statement_list") != 0 &&
+           strcmp(ts_node_type(block), "block") != 0) {
+        block = ts_node_parent(block);
+    }
+    return ts_node_is_null(block) || go_name_reassigned(ctx, block, name) ? (TSNode){0} : value;
+}
+
+/* The one argument of a middleware call that can be the handler it wraps: the
+ * others are literals or nil; a null node when several can. */
+static TSNode go_wrapped_arg(TSNode call) {
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    uint32_t count = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+    TSNode only = {0};
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode arg = ts_node_named_child(args, i);
+        const char *kind = ts_node_type(arg);
+        if (strcmp(kind, "nil") == 0 || strcmp(kind, "true") == 0 || strcmp(kind, "false") == 0 ||
+            strcmp(kind, "comment") == 0 || strcmp(kind, "composite_literal") == 0 ||
+            strcmp(kind, "binary_expression") == 0 || /* 5 * time.Second */
+            strstr(kind, "_literal")) {
+            if (strcmp(kind, "func_literal") != 0) {
+                continue;
+            }
+        }
+        if (!ts_node_is_null(only)) {
+            return (TSNode){0};
+        }
+        only = arg;
+    }
+    return only;
+}
+
+/* The expression that hands on a struct field as the route's handler: the field
+ * itself (`e.Ping`) or the call that takes it first (`newServer(e.List, dec)`),
+ * read through middleware and local variables; a null node when there is none. */
+static TSNode go_mux_handler_value(CBMExtractCtx *ctx, TSNode expr) {
+    enum { GO_HANDLER_DEPTH = 16 };
+    for (int depth = 0; depth < GO_HANDLER_DEPTH && !ts_node_is_null(expr); depth++) {
+        const char *kind = ts_node_type(expr);
+        if (strcmp(kind, "selector_expression") == 0) {
+            return expr;
+        }
+        if (strcmp(kind, "identifier") == 0) {
+            expr = go_local_value(ctx, expr);
+            continue;
+        }
+        if (strcmp(kind, "call_expression") != 0) {
+            break;
+        }
+        TSNode args = ts_node_child_by_field_name(expr, TS_FIELD("arguments"));
+        TSNode first = ts_node_is_null(args) ? args : ts_node_named_child(args, 0);
+        if (!ts_node_is_null(first) && strcmp(ts_node_type(first), "selector_expression") == 0) {
+            return first;
+        }
+        expr = go_wrapped_arg(expr);
+    }
+    return (TSNode){0};
+}
+
 /* Fill in the route a gorilla/mux chain registers with this call. */
 static void go_mux_route(CBMExtractCtx *ctx, TSNode node, TSNode args, CBMCall *call) {
     TSNode recv = {0};
@@ -4019,6 +4172,10 @@ static void go_mux_route(CBMExtractCtx *ctx, TSNode node, TSNode args, CBMCall *
     call->first_string_arg =
         scope.prefix ? route_path_with_prefix(ctx->arena, scope.prefix, scope.path) : scope.path;
     call->second_arg_name = go_mux_handler_ref(ctx, handler);
+    TSNode value = go_mux_handler_value(ctx, handler);
+    if (!ts_node_is_null(value)) {
+        call->go_handler_field_byte = ts_node_start_byte(value);
+    }
     call->http_method = scope.methods;
     call->mux_route = true;
 }
