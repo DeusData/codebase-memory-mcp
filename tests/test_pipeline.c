@@ -50106,6 +50106,10 @@ TEST(incremental_routes_go_grpc_server_issue953) {
     static const char EMBED[] = RTI_GO_SERVER("\tcartpb.UnimplementedCartServiceServer\n");
     const rti_edit_t method = {"web/cart.go", RTI_GO_RPC("&cartpb.Resp{}")};
     const rti_edit_t dropped = {"web/server.go", RTI_GO_SERVER("\tconn *cartpb.Conn\n")};
+    /* the struct takes its generated code from another module; the method's file stays */
+    const rti_edit_t reimported = {
+        "web/server.go", "package web\n\nimport \"example.com/other/gen/cartpb\"\n\n"
+                         "type Server struct {\n\tcartpb.UnimplementedCartServiceServer\n}\n"};
     const rti_edit_t moved = {RTI_GO_CLIENT_REL, RTI_GO_BASE("cart.v2", RTI_GO_BASE_GET)};
     const rti_edit_t unlisted = {RTI_GO_CLIENT_REL, RTI_GO_BASE("cart.v1", "")};
     const rti_edit_t gone = {RTI_GO_CLIENT_REL, NULL};
@@ -50147,6 +50151,21 @@ TEST(incremental_routes_go_grpc_server_issue953) {
                               .after_present = cases[i].present};
         ASSERT_EQ(rti_run_case(&c, NULL), 0);
     }
+    const rti_case_t path = {
+        .name = "foreign server, another import path",
+        .extra = with_base,
+        .n_extra = 3,
+        .edits = &reimported,
+        .n_edits = 1,
+        .want_route = RTI_ANY_ROUTE,
+        .base_qn = RTI_GRPC_SHORT,
+        .after_qn = RTI_GRPC_SHORT,
+        .after_present = true,
+        .base_call = "HANDLES fdinc.web.Server.GetCart -> __grpc__CartService/GetCart "
+                     "{\"via\":\"grpc_server\",\"go_package\":\"example.com/m/gen/cartpb\"}",
+        .after_call = "HANDLES fdinc.web.Server.GetCart -> __grpc__CartService/GetCart "
+                      "{\"via\":\"grpc_server\",\"go_package\":\"example.com/other/gen/cartpb\"}"};
+    ASSERT_EQ(rti_run_case(&path, NULL), 0);
     PASS();
 }
 
