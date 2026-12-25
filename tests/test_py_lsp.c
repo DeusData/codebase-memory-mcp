@@ -2987,6 +2987,100 @@ TEST(pylsp_round2_is_not_none_narrow) {
     PASS();
 }
 
+/* A union written with bars as the declared result: `x` is the class once None is
+ * ruled out, wherever None stands and whatever the members are. */
+TEST(pylsp_union_result) {
+    CBMFileResult *r = extract_py("class Cart:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "def first() -> None | Cart: ...\n"
+                                  "def last() -> \"int | str | bytes | float | None | Cart\": ...\n"
+                                  "def many() -> list[Cart] | None: ...\n"
+                                  "def either() -> list[int] | list[Cart]: ...\n"
+                                  "def use_first():\n"
+                                  "    cart = first()\n"
+                                  "    if cart is None:\n"
+                                  "        return\n"
+                                  "    cart.pay()\n"
+                                  "def use_last():\n"
+                                  "    cart = last()\n"
+                                  "    cart.pay()\n"
+                                  "def use_many():\n"
+                                  "    carts = many()\n"
+                                  "    if carts is not None:\n"
+                                  "        for cart in carts:\n"
+                                  "            cart.pay()\n"
+                                  "def use_either():\n"
+                                  "    for cart in either():\n"
+                                  "        cart.pay()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_GTE(require_resolved(r, "use_first", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "use_last", "Cart.pay"), 0);
+    ASSERT_GTE(require_resolved(r, "use_many", "Cart.pay"), 0);
+    /* Which of the two lists it is stays open: no guess. */
+    ASSERT_LT(find_resolved(r, "use_either", "Cart.pay"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Two classes of the union have the method: neither is taken, although one of
+ * them stands behind the fourth bar. */
+TEST(pylsp_union_result_with_two_candidates) {
+    CBMFileResult *r = extract_py("class Cart:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "class Order:\n"
+                                  "    def pay(self):\n"
+                                  "        return 1\n"
+                                  "def pick() -> Cart | int | str | bytes | Order: ...\n"
+                                  "def use_result():\n"
+                                  "    pick().pay()\n"
+                                  "def use_param(x: Cart | int | str | bytes | Order):\n"
+                                  "    x.pay()\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_LT(find_resolved(r, "use_result", "pay"), 0);
+    ASSERT_LT(find_resolved(r, "use_param", "pay"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The function is in another file, its class in a third one. */
+TEST(pylsp_crossfile_union_result) {
+    const char *source = "from repo import find\n"
+                         "def use():\n"
+                         "    cart = find()\n"
+                         "    if cart is None:\n"
+                         "        return\n"
+                         "    cart.pay()\n";
+    CBMLSPDef defs[3];
+    memset(defs, 0, sizeof(defs));
+    defs[0].qualified_name = "shop.Cart";
+    defs[0].short_name = "Cart";
+    defs[0].label = "Class";
+    defs[0].def_module_qn = "shop";
+    defs[1].qualified_name = "shop.Cart.pay";
+    defs[1].short_name = "pay";
+    defs[1].label = "Method";
+    defs[1].receiver_type = "shop.Cart";
+    defs[1].def_module_qn = "shop";
+    defs[2].qualified_name = "repo.find";
+    defs[2].short_name = "find";
+    defs[2].label = "Function";
+    defs[2].def_module_qn = "repo";
+    defs[2].return_types = "Cart | None";
+    defs[2].type_scope = "Cart=shop.Cart";
+    const char *imp_names[] = {"find"};
+    const char *imp_qns[] = {"repo.find"};
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    CBMResolvedCallArray out = {0};
+    cbm_run_py_lsp_cross(&arena, source, (int)strlen(source), "test.main", defs, 3, imp_names,
+                         imp_qns, 1, NULL, &out, NULL);
+    ASSERT_GTE(find_resolved_arr(&out, "use", "shop.Cart.pay"), 0);
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 TEST(pylsp_round2_isinstance_no_false_positive_in_else) {
     /* In the else branch, narrowing must NOT apply. */
     CBMFileResult *r = extract_py(
@@ -6420,6 +6514,9 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_round3_listcomp_element_method);
     RUN_TEST(pylsp_round3_for_loop_element_method);
     RUN_TEST(pylsp_round3_optional_narrow_with_union);
+    RUN_TEST(pylsp_union_result);
+    RUN_TEST(pylsp_union_result_with_two_candidates);
+    RUN_TEST(pylsp_crossfile_union_result);
     /* Round 3 — match/case + async */
     RUN_TEST(pylsp_round3_match_case_class_pattern);
     RUN_TEST(pylsp_round3_async_await_pass_through);
