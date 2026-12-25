@@ -347,6 +347,52 @@ static void free_alias_map(cbm_path_alias_map_t *map) {
     cbm_free(ALIAS_MEM, map);
 }
 
+static cbm_path_alias_map_t *clone_alias_map(const cbm_path_alias_map_t *src) {
+    if (!src) {
+        return NULL;
+    }
+    cbm_path_alias_map_t *dst = cbm_calloc(ALIAS_MEM, sizeof(*dst));
+    if (!dst) {
+        return NULL;
+    }
+    if (src->base_url) {
+        dst->base_url = cbm_mem_strdup(ALIAS_MEM, src->base_url);
+        if (!dst->base_url) {
+            free_alias_map(dst);
+            return NULL;
+        }
+    }
+    if (src->count > 0) {
+        dst->entries = cbm_calloc(ALIAS_MEM, (size_t)src->count * sizeof(cbm_path_alias_t));
+        if (!dst->entries) {
+            free_alias_map(dst);
+            return NULL;
+        }
+        for (int i = 0; i < src->count; i++) {
+            const cbm_path_alias_t *se = &src->entries[i];
+            cbm_path_alias_t *de = &dst->entries[i];
+            de->has_wildcard = se->has_wildcard;
+            de->alias_prefix =
+                se->alias_prefix ? cbm_mem_strdup(ALIAS_MEM, se->alias_prefix) : NULL;
+            de->alias_suffix =
+                se->alias_suffix ? cbm_mem_strdup(ALIAS_MEM, se->alias_suffix) : NULL;
+            de->target_prefix =
+                se->target_prefix ? cbm_mem_strdup(ALIAS_MEM, se->target_prefix) : NULL;
+            de->target_suffix =
+                se->target_suffix ? cbm_mem_strdup(ALIAS_MEM, se->target_suffix) : NULL;
+            dst->count++;
+            if ((se->alias_prefix && !de->alias_prefix) ||
+                (se->alias_suffix && !de->alias_suffix) ||
+                (se->target_prefix && !de->target_prefix) ||
+                (se->target_suffix && !de->target_suffix)) {
+                free_alias_map(dst);
+                return NULL;
+            }
+        }
+    }
+    return dst;
+}
+
 void cbm_path_alias_collection_free(cbm_path_alias_collection_t *coll) {
     if (!coll) {
         return;
@@ -495,32 +541,61 @@ static void find_alias_files(const char *abs_dir, const char *rel_dir, alias_con
 /* ── Solution-style tsconfig references ────────────────────────── */
 
 /* A root config with "files": [] and "references" to sibling configs owns no
- * sources itself. Each referenced sibling that has a paths map governs the
- * single literal directory it includes, nothing else. A literal file include
- * that does not exist in the snapshot (vite.config.ts without that file)
- * claims nothing yet still proves the sibling cannot own another path. Any
- * other unproven shape (glob, exclude, files, extends, several includes, a
- * backslash in an include, overlap, a missing or unreadable sibling config,
- * a link or an unreadable include path) yields no reference-derived scope
- * for the whole solution: ownership is never guessed or taken from reference
- * order. Only forward-slash spellings are accepted. The names
- * of the referenced siblings are recorded regardless, so a later edit or
- * removal of one is recognised as an alias config change. */
-enum { ALIAS_MAX_REFS = 16, ALIAS_ONE_INCLUDE = 1, JSON_EXT_LEN = sizeof(".json") - SKIP_ONE };
+ * sources itself. Each referenced sibling governs the literal include paths
+ * it declares (directories, files, or absent literal paths), and may extend
+ * another directly referenced sibling in the same solution (`"extends":
+ * "./tsconfig.app.json"`). A literal file include or absent include claims no
+ * directory scope yet still proves the sibling cannot own another path and
+ * still conflicts if it falls inside another sibling's include. Any unproven
+ * shape (glob, exclude, files, non-sibling or chained extends, a backslash in
+ * an include, overlap between siblings, a missing or unreadable sibling config,
+ * a link or an unreadable include path) yields no reference-derived scope for
+ * the whole solution: ownership is never guessed or taken from reference
+ * order. Only forward-slash spellings are accepted. The names of the
+ * referenced siblings are recorded regardless, so a later edit or removal of
+ * one is recognised as an alias config change. */
+enum { ALIAS_MAX_REFS = 16, ALIAS_MAX_INCLUDES = 16, JSON_EXT_LEN = sizeof(".json") - SKIP_ONE };
 
 /* INC_ABSENT: a literal include that is proven not to exist. */
 typedef enum { INC_DIR, INC_FILE, INC_ABSENT } alias_include_kind_t;
 
 typedef struct {
     alias_include_kind_t kind;
-    char include_rel[CBM_SZ_256]; /* repo-relative literal include, no trailing '/' */
-    char config_rel[CBM_SZ_256];  /* repo-relative sibling config */
-    cbm_path_alias_map_t *map;    /* sibling's own map (targets relative to its config) */
+    char rel[CBM_SZ_256]; /* repo-relative literal include, no trailing '/' */
+} alias_include_t;
+
+typedef struct {
+    alias_include_t includes[ALIAS_MAX_INCLUDES];
+    int include_count;
+    char ref_name[CBM_SZ_128];     /* direct sibling filename (e.g. "tsconfig.app.json") */
+    char extends_name[CBM_SZ_128]; /* extended sibling filename, or "" */
+    char config_rel[CBM_SZ_256];   /* repo-relative sibling config */
+    bool has_own_paths;
+    bool has_own_base_url;
+    bool has_non_dot_base_url;
+    cbm_path_alias_map_t *map; /* sibling's own map (targets relative to its config) */
 } alias_ref_t;
 
 static bool is_path_under(const char *path, const char *dir) {
     size_t n = strlen(dir);
     return strncmp(path, dir, n) == 0 && (path[n] == '/' || path[n] == '\0');
+}
+
+/* Strip a single leading "./" and verify `path` names a direct sibling `.json`
+ * file with no path separators. Returns the bare filename, or NULL. */
+static const char *direct_sibling_json_name(const char *path) {
+    if (!path) {
+        return NULL;
+    }
+    if (strncmp(path, "./", PAIR_LEN) == 0) {
+        path += PAIR_LEN;
+    }
+    size_t plen = strlen(path);
+    if (plen <= JSON_EXT_LEN || strcmp(path + plen - JSON_EXT_LEN, ".json") != 0 ||
+        strpbrk(path, "/\\") != NULL) {
+        return NULL;
+    }
+    return path;
 }
 
 /* Classify an include that exists, or is proven absent, as a plain directory
@@ -539,35 +614,55 @@ static bool include_kind_of(const char *abs, alias_include_kind_t *kind) {
     return info.is_directory || info.is_regular;
 }
 
-/* Record the one literal include of a sibling config in ref (kind and
- * include_rel). False when the shape is unsupported or ownership unprovable. */
+/* Record the literal includes (and optional direct-sibling extends) of a
+ * sibling config in ref. False when the shape is unsupported or ownership
+ * unprovable. */
 static bool classify_sibling_include(const char *repo_path, const char *dir_rel, yyjson_val *root,
                                      char *const *excluded_dirs, int excluded_count,
                                      alias_ref_t *ref) {
     yyjson_val *include = yyjson_obj_get(root, "include");
-    const char *inc = yyjson_arr_size(include) == ALIAS_ONE_INCLUDE
-                          ? yyjson_get_str(yyjson_arr_get_first(include))
-                          : NULL;
-    if (!inc || inc[0] == '/' || strstr(inc, "..") || strpbrk(inc, "*?[{\\") ||
-        yyjson_obj_get(root, "files") || yyjson_obj_get(root, "exclude") ||
-        yyjson_obj_get(root, "extends")) {
+    size_t ninc = yyjson_is_arr(include) ? yyjson_arr_size(include) : 0;
+    if (ninc == 0 || ninc > ALIAS_MAX_INCLUDES || yyjson_obj_get(root, "files") ||
+        yyjson_obj_get(root, "exclude")) {
         return false;
     }
-    char *rel = resolve_target_relative(dir_rel, inc);
-    size_t len = rel ? strlen(rel) : 0;
-    while (len > 0 && rel[len - SKIP_ONE] == '/') {
-        rel[--len] = '\0';
+    yyjson_val *ext_val = yyjson_obj_get(root, "extends");
+    if (ext_val) {
+        const char *ext_name = direct_sibling_json_name(yyjson_get_str(ext_val));
+        if (!ext_name || strlen(ext_name) >= sizeof(ref->extends_name)) {
+            return false;
+        }
+        snprintf(ref->extends_name, sizeof(ref->extends_name), "%s", ext_name);
     }
-    bool ok = len > 0 && len < sizeof(ref->include_rel) &&
-              !cbm_pipeline_relpath_is_excluded(rel, excluded_dirs, excluded_count);
-    if (ok) {
-        char inc_abs[CBM_SZ_512];
-        snprintf(inc_abs, sizeof(inc_abs), "%s/%s", repo_path, rel);
-        ok = include_kind_of(inc_abs, &ref->kind);
-        snprintf(ref->include_rel, sizeof(ref->include_rel), "%s", rel);
+    size_t idx;
+    size_t max;
+    yyjson_val *item;
+    yyjson_arr_foreach(include, idx, max, item) {
+        const char *inc = yyjson_get_str(item);
+        if (!inc || inc[0] == '/' || strstr(inc, "..") || strpbrk(inc, "*?[{\\")) {
+            return false;
+        }
+        char *rel = resolve_target_relative(dir_rel, inc);
+        size_t len = rel ? strlen(rel) : 0;
+        while (len > 0 && rel[len - SKIP_ONE] == '/') {
+            rel[--len] = '\0';
+        }
+        alias_include_t *slot = &ref->includes[ref->include_count];
+        bool ok = len > 0 && len < sizeof(slot->rel) &&
+                  !cbm_pipeline_relpath_is_excluded(rel, excluded_dirs, excluded_count);
+        if (ok) {
+            char inc_abs[CBM_SZ_512];
+            snprintf(inc_abs, sizeof(inc_abs), "%s/%s", repo_path, rel);
+            ok = include_kind_of(inc_abs, &slot->kind);
+            snprintf(slot->rel, sizeof(slot->rel), "%s", rel);
+        }
+        cbm_free(ALIAS_MEM, rel);
+        if (!ok) {
+            return false;
+        }
+        ref->include_count++;
     }
-    cbm_free(ALIAS_MEM, rel);
-    return ok;
+    return ref->include_count > 0;
 }
 
 /* Fill ref from a referenced sibling. False when ownership is not provable:
@@ -576,6 +671,10 @@ static bool classify_sibling_include(const char *repo_path, const char *dir_rel,
  * recorded as INC_ABSENT and claims nothing. */
 static bool read_sibling_ref(const char *repo_path, const char *dir_rel, const char *name,
                              char *const *excluded_dirs, int excluded_count, alias_ref_t *ref) {
+    if (strlen(name) >= sizeof(ref->ref_name)) {
+        return false;
+    }
+    snprintf(ref->ref_name, sizeof(ref->ref_name), "%s", name);
     char abs[CBM_SZ_512];
     snprintf(ref->config_rel, sizeof(ref->config_rel), "%s%s%s", dir_rel, dir_rel[0] ? "/" : "",
              name);
@@ -584,29 +683,70 @@ static bool read_sibling_ref(const char *repo_path, const char *dir_rel, const c
     if (!doc) {
         return false;
     }
-    bool ok = classify_sibling_include(repo_path, dir_rel, yyjson_doc_get_root(doc), excluded_dirs,
-                                       excluded_count, ref);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    bool ok =
+        classify_sibling_include(repo_path, dir_rel, root, excluded_dirs, excluded_count, ref);
     if (ok) {
+        yyjson_val *co = yyjson_obj_get(root, "compilerOptions");
+        if (co && yyjson_is_obj(co)) {
+            yyjson_val *bu = yyjson_obj_get(co, "baseUrl");
+            const char *bu_str = bu ? yyjson_get_str(bu) : NULL;
+            ref->has_own_paths = yyjson_obj_get(co, "paths") != NULL;
+            ref->has_own_base_url = bu != NULL;
+            ref->has_non_dot_base_url = bu_str && bu_str[0] != '\0' && strcmp(bu_str, ".") != 0;
+        }
         ref->map = load_tsconfig_doc(doc, abs, dir_rel);
     }
     yyjson_doc_free(doc);
     return ok;
 }
 
-/* The claims must be disjoint: no equal or nested paths. An existing file
- * only conflicts inside a claimed directory; an absent include may still
- * become either kind, so it conflicts in both directions. */
+static bool alias_includes_conflict(const alias_include_t *a, const alias_include_t *b) {
+    bool a_wide = a->kind != INC_FILE;
+    bool b_wide = b->kind != INC_FILE;
+    return strcmp(a->rel, b->rel) == 0 || (a_wide && is_path_under(b->rel, a->rel)) ||
+           (b_wide && is_path_under(a->rel, b->rel));
+}
+
+/* The claims of distinct siblings must be disjoint: no equal or nested paths.
+ * An existing file only conflicts inside a claimed directory; an absent include
+ * may still become either kind, so it conflicts in both directions. */
 static bool alias_refs_disjoint(const alias_ref_t *refs, int n) {
     for (int i = 0; i < n; i++) {
         for (int j = i + SKIP_ONE; j < n; j++) {
-            bool i_wide = refs[i].kind != INC_FILE;
-            bool j_wide = refs[j].kind != INC_FILE;
-            if (strcmp(refs[i].include_rel, refs[j].include_rel) == 0 ||
-                (i_wide && is_path_under(refs[j].include_rel, refs[i].include_rel)) ||
-                (j_wide && is_path_under(refs[i].include_rel, refs[j].include_rel))) {
-                return false;
+            for (int a = 0; a < refs[i].include_count; a++) {
+                for (int b = 0; b < refs[j].include_count; b++) {
+                    if (alias_includes_conflict(&refs[i].includes[a], &refs[j].includes[b])) {
+                        return false;
+                    }
+                }
             }
         }
+    }
+    return true;
+}
+
+/* Verify every sibling `extends` targets another directly referenced sibling
+ * that itself has no `extends` (single-hop, no cycles, and its ownership shape
+ * was already proven to have no `files` or `exclude`). Return the parent index
+ * or -1 if `ref` has no extends. */
+static bool alias_refs_validate_extends(const alias_ref_t *refs, int n, int *parent_idx) {
+    for (int i = 0; i < n; i++) {
+        parent_idx[i] = CBM_NOT_FOUND;
+        if (!refs[i].extends_name[0]) {
+            continue;
+        }
+        int found = CBM_NOT_FOUND;
+        for (int j = 0; j < n; j++) {
+            if (j != i && strcmp(refs[j].ref_name, refs[i].extends_name) == 0) {
+                found = j;
+                break;
+            }
+        }
+        if (found == CBM_NOT_FOUND || refs[found].extends_name[0] != '\0') {
+            return false;
+        }
+        parent_idx[i] = found;
     }
     return true;
 }
@@ -681,13 +821,8 @@ static void add_solution_scopes(cbm_path_alias_collection_t *coll, const char *r
     size_t max;
     yyjson_val *item;
     yyjson_arr_foreach(refs_val, idx, max, item) {
-        const char *path = yyjson_get_str(yyjson_obj_get(item, "path"));
-        if (path && strncmp(path, "./", PAIR_LEN) == 0) {
-            path += PAIR_LEN;
-        }
-        size_t plen = path ? strlen(path) : 0;
-        bool named = plen > JSON_EXT_LEN && strcmp(path + plen - JSON_EXT_LEN, ".json") == 0 &&
-                     !strpbrk(path, "/\\");
+        const char *path = direct_sibling_json_name(yyjson_get_str(yyjson_obj_get(item, "path")));
+        bool named = path != NULL;
         if (named) {
             add_solution_ref(coll, dir_rel, path);
         }
@@ -698,18 +833,45 @@ static void add_solution_scopes(cbm_path_alias_collection_t *coll, const char *r
         }
     }
     yyjson_doc_free(doc);
-    ok = ok && alias_refs_disjoint(refs, n);
+    int parent_idx[ALIAS_MAX_REFS];
+    ok = ok && alias_refs_disjoint(refs, n) && alias_refs_validate_extends(refs, n, parent_idx);
 
     size_t dir_len = strlen(dir_rel);
     for (int i = 0; i < n; i++) {
-        bool take = ok && refs[i].kind == INC_DIR && refs[i].map;
-        for (int s = 0; take && s < coll->count; s++) {
-            const char *prefix = coll->scopes[s].dir_prefix;
-            take = !(strlen(prefix) > dir_len && is_path_under(refs[i].include_rel, prefix));
+        const cbm_path_alias_map_t *effective = refs[i].map;
+        if (ok && !effective && parent_idx[i] != CBM_NOT_FOUND && !refs[i].has_own_paths &&
+            !refs[i].has_own_base_url) {
+            const alias_ref_t *parent = &refs[parent_idx[i]];
+            /* Skip inheriting paths when the parent has a non-dot baseUrl:
+             * the loader resolves path targets relative to the config dir,
+             * not the baseUrl subdir. */
+            if (parent->map && !parent->has_non_dot_base_url) {
+                effective = parent->map;
+            }
         }
-        if (!take || !add_scope(coll, refs[i].include_rel, refs[i].config_rel, refs[i].map)) {
-            free_alias_map(refs[i].map);
+        if (ok && effective) {
+            for (int inc = 0; inc < refs[i].include_count; inc++) {
+                if (refs[i].includes[inc].kind != INC_DIR) {
+                    continue;
+                }
+                const char *inc_rel = refs[i].includes[inc].rel;
+                bool take = true;
+                for (int s = 0; take && s < coll->count; s++) {
+                    const char *prefix = coll->scopes[s].dir_prefix;
+                    take = !(strlen(prefix) > dir_len && is_path_under(inc_rel, prefix));
+                }
+                if (!take) {
+                    continue;
+                }
+                cbm_path_alias_map_t *copy = clone_alias_map(effective);
+                if (copy && !add_scope(coll, inc_rel, refs[i].config_rel, copy)) {
+                    free_alias_map(copy);
+                }
+            }
         }
+    }
+    for (int i = 0; i < n; i++) {
+        free_alias_map(refs[i].map);
     }
 }
 
