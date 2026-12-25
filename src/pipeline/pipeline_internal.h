@@ -2536,8 +2536,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (powershell/parser.c, powershell/scanner.c). An index built before
  *      holds these files as partial parses that miss what the error took,
  *      so it rebuilds once on upgrade.
+ *  61: C++: a default argument may be an empty braced list
+ *      (void f(Options o = {})), and a function with an rvalue reference
+ *      parameter like that is a Function (cpp/parser.c). An index built
+ *      before holds these files as partial parses, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 59 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 61 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

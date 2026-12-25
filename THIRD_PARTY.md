@@ -115,8 +115,9 @@ License summary:
   rule that accepts an attribute before any tuple element; `cpp`
   ([tree-sitter/tree-sitter-cpp](https://github.com/tree-sitter/tree-sitter-cpp),
   MIT, (c) 2014 Max Brunsfeld, on tree-sitter-c's grammar) is the upstream grammar
-  with one (c) 2026 DeusData rule for the explicit instantiation of a class
-  template. Both rules were contributed by Kiborgik;
+  with two (c) 2026 DeusData rules, for the explicit instantiation of a class
+  template and for an empty braced default argument. All three rules were
+  contributed by Kiborgik;
   their grammar sources live in `tools/tree-sitter-rust/` and `tools/tree-sitter-cpp/`.
   `css` ([tree-sitter/tree-sitter-css](https://github.com/tree-sitter/tree-sitter-css),
   MIT, (c) 2018 Max Brunsfeld) is the upstream grammar with two (c) 2026 DeusData rules,
