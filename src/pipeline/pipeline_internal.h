@@ -2743,8 +2743,17 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (extract_calls.c, pass_calls.c, pass_parallel.c, registry.c). An index
  *      built before lacks those Routes for its unchanged files, so it rebuilds
  *      once on upgrade.
+ *  80: Python: in the project of an HTTP library a call on its client class
+ *      reaches the project's own method (`httpx.Client().get(url)` in httpx;
+ *      pass_lsp_cross.c, pxc_is_py_external). An index built before lacks those
+ *      calls for its unchanged files, so it rebuilds once on upgrade.
+ *  81: the fingerprint of a very wide function body (more than 2047 syntax
+ *      nodes waiting at once) covers its first statements too (minhash.c): its
+ *      SIMILAR_TO and SEMANTICALLY_RELATED edges can change. An index built
+ *      before holds the old fingerprint for its unchanged files, so it rebuilds
+ *      once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 79 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 81 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
