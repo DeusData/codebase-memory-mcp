@@ -6961,8 +6961,16 @@ int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
         " WHERE s.project = ?1 AND e.type = 'DEFINES_METHOD'"
         " AND t.file_path <> s.file_path AND t.file_path <> ''"
         " AND s.file_path IN (",
+        /* The files that implement a trait for a type the file defines, where
+         * the `impl` stands elsewhere: next to the trait or in a third file,
+         * which only the edge itself names. */
+        ") UNION SELECT json_extract(e.properties, '$.impl_file') FROM nodes s"
+        " CROSS JOIN edges e ON e.source_id = s.id"
+        " WHERE s.project = ?1 AND e.type = 'IMPLEMENTS'"
+        " AND json_extract(e.properties, '$.impl_file') IS NOT NULL"
+        " AND s.file_path IN (",
         ")"};
-    return file_query(s, parts, 5, "variant_partner_files prepare", project, files, count, out,
+    return file_query(s, parts, 6, "variant_partner_files prepare", project, files, count, out,
                       out_count);
 }
 

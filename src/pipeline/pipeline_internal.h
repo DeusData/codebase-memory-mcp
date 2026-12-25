@@ -1406,6 +1406,14 @@ int cbm_semantic_base_edges(const cbm_pipeline_ctx_t *ctx, cbm_gbuf_t *edges,
                             const CBMDefinition *def, const cbm_gbuf_node_t *node,
                             const cbm_base_scope_t *scope);
 
+/* The IMPLEMENTS edge of a Rust `impl Trait for Type` written in file `rel`.
+ * Such a block may stand in any file of the crate. Away from the type's file
+ * the edge names its file as `impl_file`: an update that re-creates the type
+ * re-parses that file too, else the edge would be lost
+ * (cbm_store_get_variant_partner_files). */
+void cbm_semantic_impl_trait_edge(cbm_gbuf_t *edges, const cbm_gbuf_node_t *type,
+                                  const cbm_gbuf_node_t *trait, const char *rel);
+
 /* Edge type for an explicit base-class relation, keyed off the resolved
  * TARGET node's label: Interface → IMPLEMENTS, anything else → INHERITS.
  * The single decision point for BOTH the sequential semantic pass and the
@@ -2598,8 +2606,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      both nodes exist (extract_defs.c, registry.c). An index built before
  *      holds the old targets for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  67: Rust: the IMPLEMENTS edge of an `impl Trait for Type` outside the
+ *      type's file names the file it stands in (`impl_file`), and an update
+ *      that re-creates the type re-parses that file (pass_semantic.c,
+ *      store.c). An update before lost the edge, and the OVERRIDE edges that
+ *      rest on it, so an index built before rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 66 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 67 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
