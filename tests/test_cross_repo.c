@@ -642,9 +642,11 @@ TEST(cross_repo_failed_bidirectional_insert_is_not_counted) {
     }
     const char *target = "insert-target";
     cbm_cross_repo_result_t result = cbm_cross_repo_match("insert-source", &target, 1);
+    int one_sided = cross_repo_count_edges(&fixture, "insert-source", "CROSS_HTTP_CALLS");
     cross_repo_fixture_end(&fixture);
     cbm_cross_repo_result_free(&result);
 
+    ASSERT_EQ(one_sided, 0); /* no link on the caller's side alone */
     ASSERT_TRUE(result.failed);
     ASSERT_EQ(result.http_edges, 0);
     ASSERT_EQ(result.projects_scanned, 0);

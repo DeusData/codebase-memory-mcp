@@ -65,7 +65,6 @@ typedef struct {
     int64_t from_id;
     int64_t to_id;
     char *key; /* of cr_pending_t.by_key */
-    bool written;
     CBM_DYN_ARRAY(char *) far;
 } cr_pending_edge_t;
 
@@ -599,37 +598,35 @@ static bool cr_write_edge(const cr_pending_edge_t *edge) {
     return ok;
 }
 
-/* Write the edges of a matcher, those of one store in one transaction. */
+/* Write the edges of a matcher into the caller's store and the server's, in one
+ * transaction each. Both commit once every edge is written, so an edge that
+ * fails in one store leaves no link on the other side alone. */
 static bool cr_pending_write(cr_run_context_t *ctx) {
-    cr_pending_t *pending = &ctx->pending;
+    const cr_pending_t *pending = &ctx->pending;
+    cbm_store_t *begun[PAIR_LEN] = {NULL, NULL};
+    int begun_count = 0;
     bool ok = true;
-    for (int first = 0; ok && first < pending->edges.count; first++) {
-        cbm_store_t *store = pending->edges.items[first].store;
-        if (pending->edges.items[first].written) {
-            continue;
-        }
-        if (cbm_store_begin(store) != CBM_STORE_OK) {
-            return false;
-        }
-        for (int i = first; ok && i < pending->edges.count; i++) {
-            cr_pending_edge_t *edge = &pending->edges.items[i];
-            if (edge->store == store) {
-                ok = cr_write_edge(edge);
-                edge->written = true;
+    for (int i = 0; ok && i < pending->edges.count; i++) {
+        const cr_pending_edge_t *edge = &pending->edges.items[i];
+        if (edge->store != begun[0] && edge->store != begun[SKIP_ONE]) {
+            ok = begun_count < PAIR_LEN && cbm_store_begin(edge->store) == CBM_STORE_OK;
+            if (ok) {
+                begun[begun_count++] = edge->store;
             }
         }
-        ok = ok && cbm_store_commit(store) == CBM_STORE_OK;
-        if (!ok) {
-            (void)cbm_store_rollback(store);
-            return false;
+        ok = ok && cr_write_edge(edge);
+    }
+    for (int i = 0; i < begun_count; i++) {
+        ok = ok && cbm_store_commit(begun[i]) == CBM_STORE_OK;
+        if (ok) {
+            ctx->mutated = true;
+        } else {
+            (void)cbm_store_rollback(begun[i]);
         }
-        ctx->mutated = true;
-        for (int i = first; cr_after_insert_test_hook && i < pending->edges.count; i++) {
-            const cr_pending_edge_t *edge = &pending->edges.items[i];
-            if (edge->store == store) {
-                cr_after_insert_test_hook(edge->project, edge->type, cr_after_insert_test_context);
-            }
-        }
+    }
+    for (int i = 0; ok && cr_after_insert_test_hook && i < pending->edges.count; i++) {
+        const cr_pending_edge_t *edge = &pending->edges.items[i];
+        cr_after_insert_test_hook(edge->project, edge->type, cr_after_insert_test_context);
     }
     return ok;
 }
