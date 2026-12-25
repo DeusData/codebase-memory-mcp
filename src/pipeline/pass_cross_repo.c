@@ -53,6 +53,10 @@ enum {
 #define CR_MS_PER_SEC 1000.0
 #define CR_NS_PER_MS 1000000.0
 
+/* For a query over a whole store: the indexes by label, name, qualified name and
+ * edge type start with the project, so without this it reads the whole table. */
+#define CR_ANY_PROJECT "project IN (SELECT name FROM projects) AND "
+
 typedef enum {
     CR_RUN_OK = 0,
     CR_RUN_FAILED,
@@ -732,9 +736,10 @@ static int64_t find_route_handler(cbm_store_t *target_store, const char *route_q
 
     /* Find Route node by QN */
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(
-            db, "SELECT id FROM nodes WHERE qualified_name = ?1 AND label = 'Route' LIMIT 1",
-            CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(db,
+                           "SELECT id FROM nodes WHERE " CR_ANY_PROJECT
+                           "qualified_name = ?1 AND label = 'Route' LIMIT 1",
+                           CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
         *failed = true;
         return 0;
     }
@@ -863,7 +868,9 @@ static int64_t find_route_handler_fuzzy(cbm_store_t *target_store, const char *c
         return 0;
     }
     sqlite3_stmt *s = NULL;
-    if (sqlite3_prepare_v2(db, "SELECT qualified_name FROM nodes WHERE label = 'Route' ORDER BY id",
+    if (sqlite3_prepare_v2(db,
+                           "SELECT qualified_name FROM nodes WHERE " CR_ANY_PROJECT
+                           "label = 'Route' ORDER BY id",
                            CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
         *failed = true;
         return 0;
@@ -949,8 +956,9 @@ static bool emit_cross_route_bidirectional(
         return false;
     }
     sqlite3_stmt *rq = NULL;
-    if (sqlite3_prepare_v2(tgt_db, "SELECT id FROM nodes WHERE qualified_name = ?1 LIMIT 1",
-                           CBM_NOT_FOUND, &rq, NULL) != SQLITE_OK) {
+    if (sqlite3_prepare_v2(
+            tgt_db, "SELECT id FROM nodes WHERE " CR_ANY_PROJECT "qualified_name = ?1 LIMIT 1",
+            CBM_NOT_FOUND, &rq, NULL) != SQLITE_OK) {
         return false;
     }
     if (sqlite3_bind_text(rq, SKIP_ONE, route_qn, CBM_NOT_FOUND, SQLITE_STATIC) != SQLITE_OK) {
@@ -1905,7 +1913,7 @@ static bool cr_grpc_generated_add(cr_grpc_names_t *names, struct sqlite3 *db) {
     if (sqlite3_prepare_v2(
             db,
             "SELECT file_path, name, json_extract(properties, '$." CBM_PROP_GRPC_SERVICE
-            "'), project FROM nodes WHERE label = 'Struct' AND name GLOB "
+            "'), project FROM nodes WHERE " CR_ANY_PROJECT "label = 'Struct' AND name GLOB "
             "'Unimplemented?*Server' AND instr(properties, '\"" CBM_PROP_GRPC_SERVICE
             "\"') > 0 ORDER BY id",
             CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
@@ -1972,7 +1980,8 @@ static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store) {
                                   "json_extract(e.properties, '$.via') = '" CBM_GRPC_VIA_SERVER
                                   "', json_extract(e.properties, '$." CBM_GRPC_GO_PACKAGE
                                   "'), MIN(e.id), e.source_id FROM edges e "
-                                  "JOIN nodes r ON r.id = e.target_id WHERE e.type = 'HANDLES' "
+                                  "JOIN nodes r ON r.id = e.target_id WHERE e." CR_ANY_PROJECT
+                                  "e.type = 'HANDLES' "
                                   "AND (instr(e.properties, '\"via\":\"proto_rpc\"') > 0 OR "
                                   "instr(e.properties, '\"via\":\"" CBM_GRPC_VIA_SERVER "\"') > 0) "
                                   "GROUP BY 1, 2, 3, 4",
