@@ -1921,21 +1921,17 @@ static bool jts_incremental_append(const char *rel, const char *append, jts_chec
     return ok;
 }
 
-/* 34: the closure repair lacks a supertype the run's index holds (its QN two
- * source trees define, so it has no identity): rule (i)'s closure arm gives
- * no engine answer there (counted: java.unseen closure) and the name chain
- * draws, where a full index walks the registered type and answers. A defect
- * of the closure, shown, not hidden. */
-TEST(java_type_scope_incremental_closure_lacks_supertype) {
-    char tmp[256];
-    jts_index_t inc = {0};
-    jts_index_t full = {0};
-    bool ok = jts_incremental_pair("src/main/java/q34/Sub34.java", "\n", tmp, sizeof(tmp), &inc,
-                                   &full);
-    ok = ok && jts_expect_engine(&full, "m34", "ping34", "q34.Help34.ping34");
-    ok = ok && jts_expect_no_engine(&inc, "m34", "ping34");
-    jts_incremental_close(tmp, &inc, &full);
-    ASSERT_TRUE(ok);
+/* 34: a supertype whose QN two source trees define has no identity, so a file
+ * resolved on its own did not see it, and an update lost the call that a full
+ * index finds. An update resolves against the shared registries of a full
+ * index: the call keeps its engine answer, and the engine edges are equal. */
+static int jts_check_supertype_without_identity(jts_index_t *ix) {
+    return jts_expect_engine(ix, "m34", "ping34", "q34.Help34.ping34");
+}
+
+TEST(java_type_scope_incremental_supertype_without_identity) {
+    ASSERT_TRUE(jts_incremental_append("src/main/java/q34/Sub34.java", "\n",
+                                       jts_check_supertype_without_identity));
     PASS();
 }
 
@@ -2978,7 +2974,7 @@ SUITE(java_type_scope_b) {
     RUN_TEST(java_type_scope_incremental_jvm_packages_only);
     RUN_TEST(java_type_scope_incremental_scala_receiver);
     RUN_TEST(java_type_scope_incremental_member_beside_method);
-    RUN_TEST(java_type_scope_incremental_closure_lacks_supertype);
+    RUN_TEST(java_type_scope_incremental_supertype_without_identity);
 #if defined(CBM_ENABLE_TEST_SEAMS) && CBM_ENABLE_TEST_SEAMS
     RUN_TEST(java_type_scope_growth_package_table);
     RUN_TEST(java_type_scope_growth_many_imports);

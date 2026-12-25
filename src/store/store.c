@@ -6952,20 +6952,25 @@ int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
         " AND other.file_path <> f.file_path AND other.file_path <> ''"
         " AND f.file_path IN (",
         /* The files that hold methods of a type the file defines: the method's
-         * file makes the DEFINES_METHOD edge (C++ out-of-line definitions),
-         * so re-creating the type alone would lose it. Not Go yet: its
-         * interface pass is implicit, and an update does not have the method
-         * sets of kept interfaces, so every method file it re-parses would
-         * lose its IMPLEMENTS and OVERRIDE edges instead. */
+         * file makes the DEFINES_METHOD edge (C++ out-of-line definitions, Go
+         * methods in another file of the package), so re-creating the type
+         * alone would lose it. */
         ") UNION SELECT t.file_path FROM nodes s"
         " CROSS JOIN edges e ON e.source_id = s.id"
         " CROSS JOIN nodes t ON t.id = e.target_id"
         " WHERE s.project = ?1 AND e.type = 'DEFINES_METHOD'"
         " AND t.file_path <> s.file_path AND t.file_path <> ''"
-        " AND s.file_path NOT LIKE '%.go'"
+        " AND s.file_path IN (",
+        /* The files that implement a trait for a type the file defines, where
+         * the `impl` stands elsewhere: next to the trait or in a third file,
+         * which only the edge itself names. */
+        ") UNION SELECT json_extract(e.properties, '$.impl_file') FROM nodes s"
+        " CROSS JOIN edges e ON e.source_id = s.id"
+        " WHERE s.project = ?1 AND e.type = 'IMPLEMENTS'"
+        " AND json_extract(e.properties, '$.impl_file') IS NOT NULL"
         " AND s.file_path IN (",
         ")"};
-    return file_query(s, parts, 5, "variant_partner_files prepare", project, files, count, out,
+    return file_query(s, parts, 6, "variant_partner_files prepare", project, files, count, out,
                       out_count);
 }
 

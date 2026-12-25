@@ -13,6 +13,8 @@
 #include "pipeline/pipeline_internal.h" // cbm_route_canon_path
 #include "pipeline/doc_links.h"
 #include "foundation/constants.h"
+#include "foundation/dyn_array.h"
+#include "foundation/hash_table.h"
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
@@ -56,10 +58,31 @@ typedef enum {
     CR_RUN_CANCELLED,
 } cr_run_status_t;
 
+/* A CROSS_* edge to write, with the far ends found for it so far, each as the
+ * properties build_cross_props writes. */
+typedef struct {
+    cbm_store_t *store;
+    const char *project; /* borrowed: outlives the matcher, as `type` does */
+    const char *type;
+    int64_t from_id;
+    int64_t to_id;
+    char *key; /* of cr_pending_t.by_key */
+    CBM_DYN_ARRAY(char *) far_ends;
+} cr_pending_edge_t;
+
+/* The edges of one matcher, in the order they were found. They are written when
+ * it ends (cr_match_finish), each once: a handler has one edge for all its
+ * callers, and adding them one by one read and wrote the whole list each time. */
+typedef struct {
+    CBM_DYN_ARRAY(cr_pending_edge_t) edges;
+    CBMHashTable *by_key; /* key -> index in `edges`, plus one */
+} cr_pending_t;
+
 typedef struct {
     const atomic_int *cancelled;
     bool cancellation_observed;
     bool mutated;
+    cr_pending_t pending;
 } cr_run_context_t;
 
 static CBM_TLS cbm_cross_repo_after_insert_test_hook_t cr_after_insert_test_hook = NULL;
@@ -87,9 +110,17 @@ static bool cr_cancel_requested(cr_run_context_t *ctx) {
     return ctx->cancellation_observed;
 }
 
+static bool cr_pending_write(cr_run_context_t *ctx);
+static void cr_pending_clear(cr_pending_t *pending);
+
+/* End a matcher that found `count` links: write its edges, or none of them when
+ * it failed or was cancelled. */
 static cr_match_result_t cr_match_finish(cr_run_context_t *ctx, int count, bool failed) {
+    bool written = !failed && !cr_cancel_requested(ctx) && cr_pending_write(ctx);
+    cr_pending_clear(&ctx->pending);
+    failed = failed || (!written && !cr_cancel_requested(ctx));
     cr_match_result_t result = {
-        .count = count,
+        .count = written ? count : 0,
         .status =
             failed ? CR_RUN_FAILED : (cr_cancel_requested(ctx) ? CR_RUN_CANCELLED : CR_RUN_OK),
     };
@@ -290,68 +321,69 @@ static cr_run_status_t delete_cross_edges(cbm_store_t *store, const char *projec
     return cr_cancel_requested(ctx) ? CR_RUN_CANCELLED : CR_RUN_OK;
 }
 
-/* The far ends of one CROSS_* edge, each as the properties build_cross_props
- * writes for it. */
+/* One far end of a CROSS_* edge: the properties build_cross_props writes for it. */
 typedef struct {
-    char **items;
+    char *text;
+    int rank; /* cr_target_rank */
+} cr_target_t;
+
+typedef struct {
+    cr_target_t *items;
     int count;
     bool failed; /* out of memory, or unreadable properties */
 } cr_targets_t;
 
 static void cr_targets_free(cr_targets_t *t) {
     for (int i = 0; i < t->count; i++) {
-        cbm_free(CBM_MEM_CLASS_OTHER, t->items[i]);
+        cbm_free(CBM_MEM_CLASS_OTHER, t->items[i].text);
     }
     cbm_free(CBM_MEM_CLASS_OTHER, t->items);
 }
 
 /* 1 for a far end in a .proto file: the declaration of an rpc, which goes
  * after the code that serves it. */
-static int cr_target_rank(const char *one) {
-    yyjson_doc *doc = cr_props_parse(one);
-    const char *file = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "target_file"));
+static int cr_target_rank(yyjson_val *one) {
+    const char *file = yyjson_get_str(yyjson_obj_get(one, "target_file"));
     size_t len = file ? strlen(file) : 0;
-    int rank = len > strlen(".proto") && strcmp(file + len - strlen(".proto"), ".proto") == 0;
-    yyjson_doc_free(doc);
-    return rank;
+    return len > strlen(".proto") && strcmp(file + len - strlen(".proto"), ".proto") == 0;
 }
 
-/* Add `one` once: the code before a .proto (cr_target_rank), else in text
- * order. */
-static void cr_targets_add(cr_targets_t *t, const char *one) {
-    int rank = cr_target_rank(one);
-    int at = 0;
-    while (at < t->count) {
-        int other = cr_target_rank(t->items[at]);
-        if (other > rank || (other == rank && strcmp(t->items[at], one) >= 0)) {
-            break;
+/* The code before a .proto (cr_target_rank), else in text order. */
+static int cr_target_cmp(const void *left, const void *right) {
+    const cr_target_t *a = left;
+    const cr_target_t *b = right;
+    return a->rank != b->rank ? a->rank - b->rank : strcmp(a->text, b->text);
+}
+
+/* Put the far ends in their fixed order, each once. */
+static void cr_targets_sort(cr_targets_t *t) {
+    if (t->count > SKIP_ONE) {
+        qsort(t->items, (size_t)t->count, sizeof(*t->items), cr_target_cmp);
+    }
+    int kept = 0;
+    for (int i = 0; i < t->count; i++) {
+        if (kept > 0 && strcmp(t->items[kept - SKIP_ONE].text, t->items[i].text) == 0) {
+            cbm_free(CBM_MEM_CLASS_OTHER, t->items[i].text);
+        } else {
+            t->items[kept++] = t->items[i];
         }
-        at++;
     }
-    if (t->failed || (at < t->count && strcmp(t->items[at], one) == 0)) {
-        return;
-    }
-    char **grown =
-        cbm_realloc(CBM_MEM_CLASS_OTHER, t->items, ((size_t)t->count + 1U) * sizeof(*t->items));
-    t->items = grown ? grown : t->items;
-    char *copy = grown ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, one) : NULL;
-    if (!copy) {
-        t->failed = true;
-        return;
-    }
-    memmove(&t->items[at + 1], &t->items[at], (size_t)(t->count - at) * sizeof(*t->items));
-    t->items[at] = copy;
-    t->count++;
+    t->count = kept;
 }
 
 /* Add the far ends in the edge properties `props`, except those in project
- * `without` (NULL: all). */
+ * `without` (NULL: all). cr_targets_sort gives the list its order. */
 static void cr_targets_read(cr_targets_t *t, const char *props, const char *without) {
     yyjson_doc *doc = cr_props_parse(props);
     yyjson_val *root = yyjson_doc_get_root(doc);
     yyjson_val *list = yyjson_obj_get(root, "targets");
     size_t count = list ? yyjson_arr_size(list) : (root ? 1U : 0U);
-    t->failed = t->failed || count == 0;
+    cr_target_t *grown = count > 0 && !t->failed
+                             ? cbm_realloc(CBM_MEM_CLASS_OTHER, t->items,
+                                           ((size_t)t->count + count) * sizeof(*t->items))
+                             : NULL;
+    t->items = grown ? grown : t->items;
+    t->failed = t->failed || !grown;
     yyjson_val *one = list ? yyjson_arr_get_first(list) : root;
     for (size_t i = 0; i < count && !t->failed; i++, one = unsafe_yyjson_get_next(one)) {
         const char *project = yyjson_get_str(yyjson_obj_get(one, "target_project"));
@@ -361,11 +393,10 @@ static void cr_targets_read(cr_targets_t *t, const char *props, const char *with
         char *text = yyjson_val_write_opts(one, YYJSON_WRITE_ALLOW_INVALID_UNICODE,
                                            cbm_json_writer_allocator(), NULL, NULL);
         if (text) {
-            cr_targets_add(t, text);
+            t->items[t->count++] = (cr_target_t){.text = text, .rank = cr_target_rank(one)};
         } else {
             t->failed = true;
         }
-        cbm_free(CBM_MEM_CLASS_OTHER, text);
     }
     yyjson_doc_free(doc);
 }
@@ -384,20 +415,20 @@ static char *cr_targets_props(const cr_targets_t *t) {
     if (t->failed || t->count == 0) {
         return NULL;
     }
-    size_t size = strlen(t->items[0]) + sizeof(open) + PAIR_LEN;
+    size_t size = strlen(t->items[0].text) + sizeof(open) + PAIR_LEN;
     for (int i = 0; i < t->count; i++) {
-        size += strlen(t->items[i]) + SKIP_ONE;
+        size += strlen(t->items[i].text) + SKIP_ONE;
     }
     char *out = cbm_alloc(CBM_MEM_CLASS_OTHER, size);
     if (!out) {
         return NULL;
     }
-    char *end = cr_text_append(out, t->items[0]);
+    char *end = cr_text_append(out, t->items[0].text);
     if (t->count > SKIP_ONE) {
         end--; /* reopen the object */
         for (int i = 0; i < t->count; i++) {
             end = cr_text_append(end, i ? "," : open);
-            end = cr_text_append(end, t->items[i]);
+            end = cr_text_append(end, t->items[i].text);
         }
         end = cr_text_append(end, "]}");
     }
@@ -440,6 +471,7 @@ static cr_run_status_t cr_forget_project(cbm_store_t *store, const char *project
             const char *props = (const char *)sqlite3_column_text(s, SKIP_ONE);
             cr_targets_t kept = {0};
             cr_targets_read(&kept, props, other);
+            cr_targets_sort(&kept);
             char *left = cr_targets_props(&kept);
             if (kept.failed || (kept.count > 0 && !left)) {
                 ok = false;
@@ -456,17 +488,75 @@ static cr_run_status_t cr_forget_project(cbm_store_t *store, const char *project
     return !ok ? CR_RUN_FAILED : (cr_cancel_requested(ctx) ? CR_RUN_CANCELLED : CR_RUN_OK);
 }
 
-/* Insert a CROSS_* edge into a store. The edges table is UNIQUE(source_id,
- * target_id, type), and a handler has one edge to its Route whoever calls it,
- * so a second far end joins the edge that is there. A pair reached again, from
- * the other direction or on a repeat run, changes nothing. (#523) */
-static bool insert_cross_edge(cbm_store_t *store, const char *project, int64_t from_id,
-                              int64_t to_id, const char *edge_type, const char *props,
-                              cr_run_context_t *ctx) {
+/* Note a far end of a CROSS_* edge for cr_match_finish to write. False when the
+ * run is cancelled or out of memory. */
+static bool cr_pending_add(cbm_store_t *store, const char *project, int64_t from_id, int64_t to_id,
+                           const char *type, const char *props, cr_run_context_t *ctx) {
+    cr_pending_t *pending = &ctx->pending;
     if (cr_cancel_requested(ctx)) {
         return false;
     }
-    struct sqlite3 *db = cbm_store_get_db(store);
+    if (!pending->by_key) {
+        pending->by_key = cbm_ht_create(0);
+    }
+    /* A matcher writes edges of one type, into the caller's store and the
+     * server's. */
+    char key[CBM_SZ_128];
+    snprintf(key, sizeof(key), "%p %lld %lld", (void *)store, (long long)from_id, (long long)to_id);
+    uintptr_t at = pending->by_key ? (uintptr_t)cbm_ht_get(pending->by_key, key) : 0;
+    if (at == 0) {
+        cr_pending_edge_t edge = {
+            .store = store,
+            .project = project,
+            .type = type,
+            .from_id = from_id,
+            .to_id = to_id,
+            .key = pending->by_key ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, key) : NULL,
+        };
+        int before = pending->edges.count;
+        if (edge.key) {
+            cbm_da_push(&pending->edges, edge);
+        }
+        if (pending->edges.count == before) {
+            cbm_free(CBM_MEM_CLASS_OTHER, edge.key);
+            return false;
+        }
+        at = (uintptr_t)pending->edges.count;
+        (void)cbm_ht_set(pending->by_key, edge.key, (void *)at);
+    }
+    cr_pending_edge_t *edge = &pending->edges.items[at - SKIP_ONE];
+    int before = edge->far_ends.count;
+    char *copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, props);
+    if (copy) {
+        cbm_da_push_min(&edge->far_ends, copy, SKIP_ONE);
+    }
+    if (edge->far_ends.count == before) {
+        cbm_free(CBM_MEM_CLASS_OTHER, copy);
+        return false;
+    }
+    return true;
+}
+
+static void cr_pending_clear(cr_pending_t *pending) {
+    for (int i = 0; i < pending->edges.count; i++) {
+        cr_pending_edge_t *edge = &pending->edges.items[i];
+        for (int k = 0; k < edge->far_ends.count; k++) {
+            cbm_free(CBM_MEM_CLASS_OTHER, edge->far_ends.items[k]);
+        }
+        cbm_da_free(&edge->far_ends);
+        cbm_free(CBM_MEM_CLASS_OTHER, edge->key);
+    }
+    cbm_da_free(&pending->edges);
+    cbm_ht_free(pending->by_key);
+    pending->by_key = NULL;
+}
+
+/* Write one CROSS_* edge. The edges table is UNIQUE(source_id, target_id,
+ * type), and a handler has one edge to its Route whoever calls it, so the far
+ * ends join those of the edge that is there. A pair reached again, from the
+ * other direction or on a repeat run, changes nothing. (#523) */
+static bool cr_write_edge(const cr_pending_edge_t *edge) {
+    struct sqlite3 *db = cbm_store_get_db(edge->store);
     sqlite3_stmt *s = NULL;
     if (sqlite3_prepare_v2(db,
                            "SELECT id, properties FROM edges WHERE source_id = ?1 "
@@ -474,41 +564,73 @@ static bool insert_cross_edge(cbm_store_t *store, const char *project, int64_t f
                            CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
         return false;
     }
-    sqlite3_bind_int64(s, SKIP_ONE, from_id);
-    sqlite3_bind_int64(s, PAIR_LEN, to_id);
-    sqlite3_bind_text(s, CR_COL_3, edge_type, CBM_NOT_FOUND, SQLITE_STATIC);
-    int step_rc = sqlite3_step(s);
+    sqlite3_bind_int64(s, SKIP_ONE, edge->from_id);
+    sqlite3_bind_int64(s, PAIR_LEN, edge->to_id);
+    sqlite3_bind_text(s, CR_COL_3, edge->type, CBM_NOT_FOUND, SQLITE_STATIC);
     int64_t id = 0;
-    char *merged = NULL;
-    if (step_rc == SQLITE_ROW) {
+    cr_targets_t targets = {0};
+    if (sqlite3_step(s) == SQLITE_ROW) {
         id = sqlite3_column_int64(s, 0);
-        cr_targets_t targets = {0};
         cr_targets_read(&targets, (const char *)sqlite3_column_text(s, SKIP_ONE), NULL);
-        cr_targets_read(&targets, props, NULL);
-        merged = cr_targets_props(&targets);
-        cr_targets_free(&targets);
     }
-    bool inserted = sqlite3_finalize(s) == SQLITE_OK;
-    if (inserted && id > 0) {
-        inserted = merged && cr_edge_rewrite(db, id, merged);
-    } else if (inserted) {
-        cbm_edge_t edge = {
-            .project = project,
-            .source_id = from_id,
-            .target_id = to_id,
-            .type = edge_type,
-            .properties_json = props,
+    bool ok = sqlite3_finalize(s) == SQLITE_OK;
+    char *merged = NULL;
+    if (ok && (id > 0 || edge->far_ends.count > SKIP_ONE)) {
+        for (int i = 0; i < edge->far_ends.count; i++) {
+            cr_targets_read(&targets, edge->far_ends.items[i], NULL);
+        }
+        cr_targets_sort(&targets);
+        merged = cr_targets_props(&targets);
+        ok = merged != NULL;
+    }
+    cr_targets_free(&targets);
+    if (ok && id > 0) {
+        ok = cr_edge_rewrite(db, id, merged);
+    } else if (ok) {
+        cbm_edge_t added = {
+            .project = edge->project,
+            .source_id = edge->from_id,
+            .target_id = edge->to_id,
+            .type = edge->type,
+            .properties_json = merged ? merged : edge->far_ends.items[0],
         };
-        inserted = cbm_store_insert_edge(store, &edge) > 0;
+        ok = cbm_store_insert_edge(edge->store, &added) > 0;
     }
     cbm_free(CBM_MEM_CLASS_OTHER, merged);
-    if (inserted) {
-        ctx->mutated = true;
-        if (cr_after_insert_test_hook) {
-            cr_after_insert_test_hook(project, edge_type, cr_after_insert_test_context);
+    return ok;
+}
+
+/* Write the edges of a matcher into the caller's store and the server's, in one
+ * transaction each. Both commit once every edge is written, so an edge that
+ * fails in one store leaves no link on the other side alone. */
+static bool cr_pending_write(cr_run_context_t *ctx) {
+    const cr_pending_t *pending = &ctx->pending;
+    cbm_store_t *begun[PAIR_LEN] = {NULL, NULL};
+    int begun_count = 0;
+    bool ok = true;
+    for (int i = 0; ok && i < pending->edges.count; i++) {
+        const cr_pending_edge_t *edge = &pending->edges.items[i];
+        if (edge->store != begun[0] && edge->store != begun[SKIP_ONE]) {
+            ok = begun_count < PAIR_LEN && cbm_store_begin(edge->store) == CBM_STORE_OK;
+            if (ok) {
+                begun[begun_count++] = edge->store;
+            }
+        }
+        ok = ok && cr_write_edge(edge);
+    }
+    for (int i = 0; i < begun_count; i++) {
+        ok = ok && cbm_store_commit(begun[i]) == CBM_STORE_OK;
+        if (ok) {
+            ctx->mutated = true;
+        } else {
+            (void)cbm_store_rollback(begun[i]);
         }
     }
-    return inserted;
+    for (int i = 0; ok && cr_after_insert_test_hook && i < pending->edges.count; i++) {
+        const cr_pending_edge_t *edge = &pending->edges.items[i];
+        cr_after_insert_test_hook(edge->project, edge->type, cr_after_insert_test_context);
+    }
+    return ok;
 }
 
 /* Strip "scheme://host[:port]" from a stored HTTP_CALLS url, returning the
@@ -778,11 +900,11 @@ static bool emit_cross_route_bidirectional(
     const char *route_qn, const char *handler_name, const char *handler_file, const char *url_path,
     const char *method, const char *edge_type, cr_run_context_t *ctx) {
     /* Forward: caller → local Route in source DB. The edge keeps every far end
-     * (insert_cross_edge). */
+     * (cr_write_edge). */
     char *fwd =
         build_cross_props(tgt_project, handler_name, handler_file, url_path, "url_path", method);
-    bool fwd_inserted = fwd && insert_cross_edge(src_store, src_project, caller_id, local_route_id,
-                                                 edge_type, fwd, ctx);
+    bool fwd_inserted = fwd && cr_pending_add(src_store, src_project, caller_id, local_route_id,
+                                              edge_type, fwd, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, fwd);
     if (!fwd_inserted) {
         return false;
@@ -826,8 +948,8 @@ static bool emit_cross_route_bidirectional(
 
     char *rev =
         build_cross_props(src_project, caller_name, caller_file, url_path, "url_path", method);
-    bool rev_inserted = rev && insert_cross_edge(tgt_store, tgt_project, handler_id, tgt_route_id,
-                                                 edge_type, rev, ctx);
+    bool rev_inserted = rev && cr_pending_add(tgt_store, tgt_project, handler_id, tgt_route_id,
+                                              edge_type, rev, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, rev);
     return rev_inserted;
 }
@@ -1067,8 +1189,8 @@ static cr_match_result_t match_async_routes(cbm_store_t *src_store, const char *
 
         char *edge_props = build_cross_props(tgt_project, handler_name, handler_file, url_path,
                                              "url_path", broker);
-        bool inserted = edge_props && insert_cross_edge(src_store, src_project, caller_id, route_id,
-                                                        "CROSS_ASYNC_CALLS", edge_props, ctx);
+        bool inserted = edge_props && cr_pending_add(src_store, src_project, caller_id, route_id,
+                                                     "CROSS_ASYNC_CALLS", edge_props, ctx);
         cbm_free(CBM_MEM_CLASS_OTHER, edge_props);
         if (!inserted) {
             failed = !cr_cancel_requested(ctx);
@@ -1148,8 +1270,8 @@ static int try_match_channel_listener(cbm_store_t *src_store, const char *src_pr
     /* Forward edge: emitter → local Channel */
     char *fwd = build_cross_props(tgt_project, listener_name, listener_file, channel_name,
                                   "channel_name", transport);
-    bool fwd_inserted = fwd && insert_cross_edge(src_store, src_project, emitter_id, channel_id,
-                                                 "CROSS_CHANNEL", fwd, ctx);
+    bool fwd_inserted = fwd && cr_pending_add(src_store, src_project, emitter_id, channel_id,
+                                              "CROSS_CHANNEL", fwd, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, fwd);
     if (!fwd_inserted) {
         return cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR;
@@ -1161,8 +1283,8 @@ static int try_match_channel_listener(cbm_store_t *src_store, const char *src_pr
     /* Reverse edge: listener → target Channel */
     char *rev = build_cross_props(src_project, caller_name, caller_file, channel_name,
                                   "channel_name", transport);
-    bool rev_inserted = rev && insert_cross_edge(tgt_store, tgt_project, listener_id,
-                                                 tgt_channel_id, "CROSS_CHANNEL", rev, ctx);
+    bool rev_inserted = rev && cr_pending_add(tgt_store, tgt_project, listener_id, tgt_channel_id,
+                                              "CROSS_CHANNEL", rev, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, rev);
     return rev_inserted ? 1 : (cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR);
 }
