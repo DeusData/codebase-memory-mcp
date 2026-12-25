@@ -1028,6 +1028,10 @@ cbm_resolution_t cbm_registry_resolve_handler(const cbm_registry_t *r, const cha
 /* Shared route-handler node resolver for pass_calls.c and pass_parallel.c:
  * applies Python lexical resolution, Rust non-project crate abstention, and Go
  * call-handler project/wrapper rules (#2883). */
+/* Whether a Go field of this declared type holds an HTTP handler: http.Handler,
+ * http.HandlerFunc, or a function of a ResponseWriter. */
+bool cbm_go_type_holds_handler(const char *type);
+
 const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
     const cbm_registry_t *r, const cbm_gbuf_t *gbuf, const char *project_name,
     const cbm_gbuf_node_t *source_node, const CBMCall *call, const char *handler_ref,
@@ -1111,6 +1115,12 @@ const char *cbm_pipeline_mux_route_path(const CBMCall *call, CBMLanguage lang);
  * passes so their Routes stay byte-identical (pass_parallel.c). */
 const char *cbm_pipeline_route_reg_method(const CBMCall *call, CBMLanguage lang, char *buf,
                                           size_t buf_sz);
+
+/* The methods of a gorilla/mux route (CBMCall.mux_route) one at a time: each
+ * call copies the next into `buf` (CBM_SZ_16) and points `one`, a copy of the
+ * registration, at it. Starts with *rest = call->http_method; the last one
+ * leaves *rest NULL. A route for any method gives one copy without a method. */
+void cbm_pipeline_mux_route_next(CBMCall *one, const char **rest, char *buf, size_t buf_sz);
 
 /* Per-file index of the names a file's imports bind onto EXTERNAL modules:
  * local name -> the binding import. Built lazily, on the first call that
@@ -1709,6 +1719,10 @@ void cbm_pipeline_grpc_route_qn(char *out, size_t out_size, const char *full_nam
  * the short key when the proto package is not known (generated code of another
  * module). */
 #define CBM_GRPC_VIA_SERVER "grpc_server"
+/* On such an edge, the Go import path of that generated code. It is not the proto
+ * package; the project that holds the code tells which one it is
+ * (pass_cross_repo.c). */
+#define CBM_GRPC_GO_PACKAGE "go_package"
 void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb);
 void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
 
@@ -2731,7 +2745,28 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      HANDLES the Route of its rpc (create_grpc_handles). An index built before
  *      lacks the edges and the services on the classes they need, so it rebuilds
  *      once on upgrade.
- *  76: JavaScript and TypeScript: a named import through a file that only
+ *  76: an update takes the first of several equal candidates by path too, as a
+ *      full index does: it registers the kept and the re-parsed definitions,
+ *      and the files of a package, in the order of the paths
+ *      (pipeline_incremental.c, registry.c, pass_pkgmap.c). Before, it took the
+ *      stored order, which differs from run to run, and the re-parsed files
+ *      last or first. An index that went through updates may hold those
+ *      choices, so it rebuilds once on upgrade.
+ *  77: Go: a call to a method an interface has from an interface it embeds
+ *      leads to its declaration there (go_lsp.c, extract_defs.c). An index
+ *      built before lacks those calls for its unchanged files, so it rebuilds
+ *      once on upgrade.
+ *  78: Go: the HANDLES edge of a gRPC server whose generated code is in another
+ *      module keeps the import path of that code (pass_route_nodes.c), which
+ *      tells two services of one name apart across projects. An index built
+ *      before lacks it for its unchanged files, so it rebuilds once on upgrade.
+ *  79: Go: a gorilla/mux chain (`r.Path("/x").Methods("POST").Handler(h)`)
+ *      registers its Route with the chain's methods and the prefix of its
+ *      subrouters, and its path is no longer read as a request
+ *      (extract_calls.c, pass_calls.c, pass_parallel.c, registry.c). An index
+ *      built before lacks those Routes for its unchanged files, so it rebuilds
+ *      once on upgrade.
+ *  80: JavaScript and TypeScript: a named import through a file that only
  *      re-exports the name (`export * from './button'`,
  *      `export { X as Y } from './x'`, `import { X } from './x'; export { X }`)
  *      reaches the definition behind it, over any number of files, and a
@@ -2746,7 +2781,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      targets and edges for its unchanged files, so it rebuilds once on
  *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 76 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 80 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

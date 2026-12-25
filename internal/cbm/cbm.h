@@ -382,7 +382,7 @@ typedef struct CBMDefTypeFacts {
      * const block's bare spec repeats the previous one's): the Variable's
      * type in the cross-file LSP (go_lsp.c, package-level values). */
     const char *value_type;
-    /* Go: the types a struct embeds, '|'-joined as written
+    /* Go: the types a struct or an interface embeds, '|'-joined as written
      * ("logging.LogHolder|*Base"): the cross-file LSP promotes their members
      * and names them as fields (go_lsp.c, embedded-member hook). */
     const char *go_embedded;
@@ -567,7 +567,8 @@ typedef struct {
     const char *callee_name;       // raw callee text ("pkg.Func", "foo")
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
     const char *first_string_arg;  // first string literal argument (URL, topic, key) or NULL
-    const char *http_method;       // literal HTTP verb from JS/TS options object, or NULL
+    const char *http_method;       // literal HTTP verb from JS/TS options object, or NULL; of a
+                                   // mux_route call its methods, comma-separated, NULL for any
     const char *second_arg_name;   // second argument identifier (handler ref) or NULL
     /* First arg_count captured arguments, arena-allocated on first capture;
      * NULL when arg_count == 0. Was an inline args[CBM_MAX_CALL_ARGS] (256 of
@@ -618,6 +619,11 @@ typedef struct {
                                          // guard's unique-name exemption. Default false.
     bool has_trailing_closure : 1;
     bool args_truncated : 1;
+    /* Go only: the call registers a gorilla/mux route whose facts were read
+     * from the whole builder chain (`r.Path("/x").Methods("POST").Handler(h)`):
+     * first_string_arg is its path, http_method its methods and the last
+     * argument its handler. */
+    bool mux_route : 1;
     /* Swift multi-trailing-closure capture (#2061). `has_trailing_closure`
      * stays the "there is at least one trailing closure" flag manual callers
      * and existing tests set; `trailing_closure_count` is the actual number
@@ -1756,6 +1762,13 @@ typedef struct {
     /* Go: what each block's statements bind (extract_calls.c), NULL until a route call asks;
      * allocated in `scratch`. */
     void *go_block_bindings;
+    /* Go: the file's package-level constants (extract_calls.c), NULL until a gorilla/mux path
+     * names one; allocated in `scratch`. */
+    void *go_file_consts;
+    /* Go: the last `r.Path(...)` asked for whether its chain goes on to a route (extract_calls.c),
+     * and the answer, which is that of every step inside it. */
+    const void *go_mux_step_asked;
+    bool go_mux_step;
     /* VB.NET: the per-method/per-class declared-type tables every member
      * call's receiver lookup shares (extract_calls.c), NULL until the first
      * VB member call asks; allocated in `arena` (the receiver_type strings

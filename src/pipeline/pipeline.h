@@ -308,6 +308,13 @@ void cbm_registry_free(cbm_registry_t *r);
 void cbm_registry_add(cbm_registry_t *r, const char *name, const char *qualified_name,
                       const char *label, bool is_test);
 
+/* From here on a new entry goes among its name's candidates where the path of
+ * its file, read from `gbuf`, belongs, not last. A full index registers the
+ * files by path, and the first of several equal candidates is taken; an update
+ * registers the re-parsed files after all others and would take another one.
+ * The entries registered so far must be in that order. */
+void cbm_registry_keep_path_order(cbm_registry_t *r, const cbm_gbuf_t *gbuf);
+
 /* The test-double path rule, for the registry's ranking only: true when the
  * repo-relative path of a symbol's defining file has a directory segment named
  * exactly `fake`, `mock`, `mocks`, `testing` or `testutil`, or its file name
