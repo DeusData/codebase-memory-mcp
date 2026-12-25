@@ -24101,7 +24101,9 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
         int hunk_len;
         /* Disable autoRefreshIndex on the worktree hunk diff so git compares
          * file content without rewriting `.git/index` when stat metadata is
-         * stale (#3466). */
+         * stale (#3466). Diff against head_oid rather than the index so staged,
+         * unstaged, and mixed edits share one worktree-side line coordinate
+         * system instead of falling back to whole-file seeding on staged edits. */
 #ifdef _WIN32
         hunk_len =
             snprintf(hunk_cmd, sizeof(hunk_cmd),
@@ -24109,8 +24111,8 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
                      " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " \"%s\" \"%s\" -- 2>NUL && "
                      "git -C \"%s\" " CBM_TEST_IMPACT_GIT_PINS
                      " -c diff.autoRefreshIndex=false diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS
-                     " -- 2>NUL",
-                     root_path, merge_base, head_oid, root_path);
+                     " \"%s\" -- 2>NUL",
+                     root_path, merge_base, head_oid, root_path, head_oid);
 #else
         hunk_len =
             snprintf(hunk_cmd, sizeof(hunk_cmd),
@@ -24118,8 +24120,8 @@ static char *handle_detect_changes(cbm_mcp_server_t *srv, const char *args) {
                      " diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS " '%s' '%s' -- 2>/dev/null && "
                      "git -C '%s' " CBM_TEST_IMPACT_GIT_PINS
                      " -c diff.autoRefreshIndex=false diff --relative " CBM_TEST_IMPACT_DIFF_FLAGS
-                     " -- 2>/dev/null",
-                     root_path, merge_base, head_oid, root_path);
+                     " '%s' -- 2>/dev/null",
+                     root_path, merge_base, head_oid, root_path, head_oid);
 #endif
         /* A root path long enough to truncate the command would run a cut-off
          * git command (an error, or a flag list without --unified=0): skip hunk
