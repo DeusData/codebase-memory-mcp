@@ -119,8 +119,14 @@
  * 16: a C# method carries its own type parameters in "tp" (`T Get<T>()`,
  * #3457). A version-15 row has none: a call with written type arguments in an
  * edited file (`var w = reg.Get<Widget>()`) would lose the return type a full
- * index gives through an unchanged file's method; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 16 };
+ * index gives through an unchanged file's method; it must be re-extracted.
+ * 17: a C++ row carries in "cns" the namespaces its file opens and in "inc" a
+ * digest of its #include lines (#3474), both outside the surface hash: they
+ * matter only to the files that include it (closure_add_cpp_includers), not to
+ * every file with an edge into it. A version-16 row has no "cns": an
+ * edited file defining `ns::f()` would not see that an unchanged header opens
+ * `ns`, and keep the function a Method; it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 17 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still
@@ -927,12 +933,12 @@ int cbm_lsp_surface_scope_from_json(CBMArena *arena, const char *json, cbm_lsp_s
 
 /* Serialize one file's surface: its slice of all_defs plus the registry-only
  * symbols from its raw extraction defs. Returns the JSON string (malloc'd, or
- * from `alc` when given) and its length. With identities, each def's
- * declared-type identities ("ty") are written as well: the stored row carries
- * them, the hashed bytes do not. */
+ * from `alc` when given) and its length. With `stored`, each def's
+ * declared-type identities ("ty") and the C++ namespaces ("cns") are written as
+ * well: the stored row carries them, the hashed bytes do not. */
 static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage language,
                                   const char *rel_path, const CBMLSPDef *defs, int def_count,
-                                  bool identities, const yyjson_alc *alc, size_t *out_len) {
+                                  bool stored, const yyjson_alc *alc, size_t *out_len) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     if (!doc) {
         return NULL;
@@ -944,6 +950,13 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         !yyjson_mut_obj_add_int(doc, root, "lang", (int)language)) {
         yyjson_mut_doc_free(doc);
         return NULL;
+    }
+    /* The C++ namespaces the file opens decide the label of `ns::f` in the
+     * files that include it (#3474). Right after "lang", where the reader looks
+     * for it; written only when there are some, so every other row stays as
+     * before. Never hashed (see SURFACE_CODEC_VERSION). */
+    if (stored && result && result->cpp_namespaces) {
+        yyjson_mut_obj_add_str(doc, root, "cns", result->cpp_namespaces);
     }
 
     yyjson_mut_val *lsp = yyjson_mut_arr(doc);
@@ -992,7 +1005,7 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         }
         /* Stored for the routes that resolve against this row without
          * re-extracting it; never hashed (see SURFACE_CODEC_VERSION). */
-        if (identities && d->type_scope) {
+        if (stored && d->type_scope) {
             yyjson_mut_obj_add_str(doc, o, "ty", d->type_scope);
         }
         yyjson_mut_arr_add_val(lsp, o);
@@ -1123,17 +1136,27 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
 
     /* A generated Go client's proto service keys the Route of every call made
      * through it (emit_grpc_edge), so a changed proto package changes edges of
-     * other files (cbm_lsp_surface_key_changed). Written only when a file has
-     * such a client. */
+     * other files (cbm_lsp_surface_key_changed). So do the services a struct
+     * serves and the methods of a generated server base: they decide the HANDLES
+     * of methods that may be in any file of the package (create_go_grpc_handles).
+     * And a constant with such a name, which goes with its own: two may swap
+     * theirs. Written only when a file has one of these. */
     yyjson_mut_val *grpc = NULL;
     for (int i = 0; result && language == CBM_LANG_GO && i < result->defs.count; i++) {
         const CBMDefinition *d = &result->defs.items[i];
+        const char *owner = d->parent_class ? strrchr(d->parent_class, '.') : NULL;
+        if (owner && d->name && cbm_go_grpc_server_base(owner + 1)) {
+            grpc = grpc ? grpc : yyjson_mut_arr(doc);
+            yyjson_mut_arr_add_str(doc, grpc, d->name);
+        }
         for (const char **kv = d->extra_props; kv && kv[0] && kv[1]; kv += 2) {
-            if (strcmp(kv[0], CBM_PROP_GRPC_SERVICE) != 0) {
+            if (strcmp(kv[0], CBM_PROP_GRPC_SERVICE) != 0 &&
+                strcmp(kv[0], CBM_PROP_GRPC_SERVES) != 0) {
                 continue;
             }
-            if (!grpc) {
-                grpc = yyjson_mut_arr(doc);
+            grpc = grpc ? grpc : yyjson_mut_arr(doc);
+            if (d->label && d->name && strcmp(d->label, "Variable") == 0) {
+                yyjson_mut_arr_add_str(doc, grpc, d->name);
             }
             yyjson_mut_arr_add_str(doc, grpc, kv[1]);
         }
@@ -1233,6 +1256,32 @@ static char *surface_row_included_files(const CBMFileResult *fr) {
     return out;
 }
 
+/* A C++ file's row `json` with the digest of the file's #include lines ("inc")
+ * added: a header that gains or loses one changes what its includers see
+ * (closure_add_cpp_includers). Made after the hash is taken, which leaves it
+ * out: the includes of a file are no part of its surface. */
+static char *surface_row_with_includes(const char *json, size_t len, const CBMFileResult *fr) {
+    cbm_sha256_ctx sha;
+    cbm_sha256_init(&sha);
+    for (int i = 0; i < fr->imports.count; i++) {
+        const char *path = fr->imports.items[i].module_path;
+        if (path) {
+            cbm_sha256_update(&sha, path, strlen(path) + 1);
+        }
+    }
+    uint8_t digest[CBM_SHA256_DIGEST_LEN];
+    cbm_sha256_final(&sha, digest);
+    unsigned long long head = 0;
+    memcpy(&head, digest, sizeof(head));
+    char *out = surface_row_alloc(len + CBM_SZ_64);
+    if (out) {
+        memcpy(out, json, len);
+        /* over the closing brace */
+        (void)snprintf(out + len - 1, CBM_SZ_64, ",\"inc\":\"%016llx\"}", head);
+    }
+    return out;
+}
+
 static void surface_row_build(int i, void *arg) {
     surface_job_t *job = (surface_job_t *)arg;
     if (atomic_load_explicit(&job->failed, memory_order_relaxed)) {
@@ -1250,25 +1299,34 @@ static void surface_row_build(int i, void *arg) {
     int start = job->def_starts ? job->def_starts[i] : 0;
     int end = job->def_starts ? job->def_starts[i + 1] : 0;
     const CBMLSPDef *slice = job->all_defs ? job->all_defs + start : NULL;
-    bool identities = false;
-    for (int d = 0; slice && d < end - start && !identities; d++) {
-        identities = slice[d].type_scope != NULL;
+    bool unhashed = fr->cpp_namespaces != NULL;
+    for (int d = 0; slice && d < end - start && !unhashed; d++) {
+        unhashed = slice[d].type_scope != NULL;
     }
+    CBMLanguage lang = job->files[i].language;
+    bool includes = (lang == CBM_LANG_CPP || lang == CBM_LANG_CUDA) && fr->imports.count > 0;
     size_t json_len = 0;
-    /* The hash covers the row without identities; a row that has some is
-     * written a second time with them, for storage (the hashed text is then
-     * a memory-core buffer, released here). */
-    char *json =
-        surface_file_to_json(fr, job->files[i].language, job->files[i].rel_path, slice, end - start,
-                             false, identities ? cbm_json_writer_allocator() : NULL, &json_len);
+    /* The hash covers the row without identities and C++ namespaces; a row that
+     * has some is written a second time with them, for storage, and one with
+     * includes is copied (the text before is then a memory-core buffer, released here). */
+    char *json = surface_file_to_json(
+        fr, job->files[i].language, job->files[i].rel_path, slice, end - start, false,
+        unhashed || includes ? cbm_json_writer_allocator() : NULL, &json_len);
     char sha[CBM_SHA256_HEX_LEN + 1];
     if (json) {
         cbm_sha256_hex(json, json_len, sha);
     }
-    if (json && identities) {
+    if (json && unhashed) {
         size_t stored_len = 0;
-        char *stored = surface_file_to_json(fr, job->files[i].language, job->files[i].rel_path,
-                                            slice, end - start, true, NULL, &stored_len);
+        char *stored = surface_file_to_json(
+            fr, job->files[i].language, job->files[i].rel_path, slice, end - start, true,
+            includes ? cbm_json_writer_allocator() : NULL, &stored_len);
+        cbm_free(CBM_MEM_CLASS_OTHER, json);
+        json = stored;
+        json_len = stored_len;
+    }
+    if (json && includes) {
+        char *stored = surface_row_with_includes(json, json_len, fr);
         cbm_free(CBM_MEM_CLASS_OTHER, json);
         json = stored;
     }
@@ -1384,6 +1442,19 @@ int cbm_lsp_surface_build_rows(const cbm_pipeline_ctx_t *ctx, const char *projec
     *out_rows = rows;
     *out_count = n;
     return 0;
+}
+
+const char *cbm_lsp_surface_cpp_namespaces(const char *defs_json) {
+    static const char lang[] = "\"lang\":";
+    static const char key[] = ",\"cns\":\"";
+    const char *at = defs_json ? strstr(defs_json, lang) : NULL;
+    if (!at) {
+        return NULL;
+    }
+    at += sizeof(lang) - 1;
+    at += strspn(at, "0123456789");
+    /* C++ identifiers need no JSON escape. */
+    return strncmp(at, key, sizeof(key) - 1) == 0 ? at + sizeof(key) - 1 : NULL;
 }
 
 static const char *arena_str_or_null(CBMArena *arena, yyjson_val *v) {

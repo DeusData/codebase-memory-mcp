@@ -3073,6 +3073,196 @@ static TSNode go_stmt_binding(CBMArena *a, TSNode stmt, const char *name, const 
     return none;
 }
 
+/* ── go-kit gRPC clients (CBMCall.go_kit_grpc_client) ───────────────── */
+
+/* Where the file declares a name: how often, and the last one's spec and value
+ * when it is a constant. */
+typedef struct {
+    int count;
+    TSNode spec;
+    TSNode value;
+} go_declaration_t;
+
+static bool go_text_is(const CBMExtractCtx *ctx, TSNode node, const char *text) {
+    if (ts_node_is_null(node)) {
+        return false;
+    }
+    size_t len = strlen(text);
+    uint32_t start = ts_node_start_byte(node);
+    return ts_node_end_byte(node) - start == len && memcmp(ctx->source + start, text, len) == 0;
+}
+
+/* Add `node` to `out` when it is a statement or a parameter that declares `name`. */
+static void go_declaration_add(CBMExtractCtx *ctx, TSNode node, const char *name,
+                               go_declaration_t *out) {
+    const char *k = ts_node_type(node);
+    bool constant = strcmp(k, "const_spec") == 0;
+    TSNode names = node;
+    if (strcmp(k, "short_var_declaration") == 0 || strcmp(k, "range_clause") == 0 ||
+        strcmp(k, "receive_statement") == 0) {
+        names = ts_node_child_by_field_name(node, TS_FIELD("left"));
+    } else if (strcmp(k, "type_switch_statement") == 0) {
+        names = ts_node_child_by_field_name(node, TS_FIELD("alias"));
+    } else if (!constant && strcmp(k, "var_spec") != 0 && strcmp(k, "parameter_declaration") != 0 &&
+               strcmp(k, "variadic_parameter_declaration") != 0) {
+        return;
+    }
+    uint32_t n = ts_node_is_null(names) ? 0 : ts_node_named_child_count(names);
+    for (uint32_t i = 0; i < n; i++) {
+        TSNode child = ts_node_named_child(names, i);
+        if (strcmp(ts_node_type(child), "identifier") == 0 && go_text_is(ctx, child, name)) {
+            out->count++;
+            out->spec = node;
+            out->value =
+                constant ? go_var_spec_binding(ctx->arena, node, name, ctx->source) : (TSNode){0};
+        }
+    }
+}
+
+/* Every declaration of `name` in the tree of `top`. */
+static void go_declarations_in(CBMExtractCtx *ctx, TSNode top, const char *name,
+                               go_declaration_t *out) {
+    TSTreeCursor cursor = ts_tree_cursor_new(top);
+    int depth = 0;
+    for (;;) {
+        go_declaration_add(ctx, ts_tree_cursor_current_node(&cursor), name, out);
+        if (ts_tree_cursor_goto_first_child(&cursor)) {
+            depth++;
+            continue;
+        }
+        while (depth > 0 && !ts_tree_cursor_goto_next_sibling(&cursor)) {
+            (void)ts_tree_cursor_goto_parent(&cursor);
+            depth--;
+        }
+        if (depth == 0) {
+            break;
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+/* The declarations of `name` in the top-level declaration around `site`
+ * (`local`), and among the file's other package-level constants and variables. */
+static void go_declarations_of(CBMExtractCtx *ctx, TSNode site, const char *name,
+                               go_declaration_t *local, go_declaration_t *package) {
+    uint32_t at = ts_node_start_byte(site);
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    for (; more; more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode decl = ts_tree_cursor_current_node(&cursor);
+        const char *k = ts_node_type(decl);
+        if (ts_node_start_byte(decl) <= at && at < ts_node_end_byte(decl)) {
+            go_declarations_in(ctx, decl, name, local);
+        } else if (strcmp(k, "const_declaration") == 0 || strcmp(k, "var_declaration") == 0) {
+            go_declarations_in(ctx, decl, name, package);
+        }
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+/* The text of a Go string literal, NULL for any other expression. */
+static const char *go_string_literal(CBMExtractCtx *ctx, TSNode node) {
+    if (ts_node_is_null(node) || (strcmp(ts_node_type(node), "interpreted_string_literal") != 0 &&
+                                  strcmp(ts_node_type(node), "raw_string_literal") != 0)) {
+        return NULL;
+    }
+    uint32_t start = ts_node_start_byte(node);
+    uint32_t len = ts_node_end_byte(node) - start;
+    return len >= CBM_QUOTE_PAIR
+               ? cbm_arena_strndup(ctx->arena, ctx->source + start + SKIP_ONE, len - CBM_QUOTE_PAIR)
+               : NULL;
+}
+
+/* Whether a constant declared inside a function is in scope at `site`. */
+static bool go_local_constant_reaches(TSNode spec, TSNode site) {
+    TSNode block = ts_node_parent(ts_node_parent(spec));
+    return !ts_node_is_null(block) && ts_node_end_byte(spec) <= ts_node_start_byte(site) &&
+           ts_node_end_byte(site) <= ts_node_end_byte(block);
+}
+
+/* Read a name argument of `site`. False when it is no literal and no constant.
+ * `*value` stays NULL for a name this file does not declare. A name declared
+ * more than once around the call is not told apart: false. */
+static bool go_name_argument(CBMExtractCtx *ctx, TSNode site, TSNode arg, const char **value) {
+    *value = go_string_literal(ctx, arg);
+    if (*value) {
+        return true;
+    }
+    const char *k = ts_node_type(arg);
+    bool selector = strcmp(k, "selector_expression") == 0;
+    TSNode root = selector ? ts_node_child_by_field_name(arg, TS_FIELD("operand")) : arg;
+    if (ts_node_is_null(root) || strcmp(ts_node_type(root), "identifier") != 0) {
+        return false;
+    }
+    const char *name = cbm_node_text(ctx->arena, root, ctx->source);
+    if (!name) {
+        return false;
+    }
+    go_declaration_t local = {0};
+    go_declaration_t package = {0};
+    go_declarations_of(ctx, site, name, &local, &package);
+    if (local.count == 0 && package.count == 0) {
+        return true;
+    }
+    if (selector || (local.count > 0 && (local.count > 1 || ts_node_is_null(local.value) ||
+                                         !go_local_constant_reaches(local.spec, site)))) {
+        return false;
+    }
+    if (local.count == 0 && package.count > 1) {
+        return false;
+    }
+    TSNode bound = local.count > 0 ? local.value : package.value;
+    *value = go_string_literal(ctx, bound);
+    return *value != NULL;
+}
+
+/* Mark `call` when it is NewClient of go-kit's gRPC transport and both names can
+ * be known, and leave exactly what is known in its arguments. */
+static void go_kit_grpc_mark(CBMExtractCtx *ctx, TSNode site, TSNode args, CBMCall *call) {
+    enum { SERVICE = 1, METHOD = 2, NAMES_END = 3 };
+    TSNode fn = ts_node_child_by_field_name(site, TS_FIELD("function"));
+    if (call->arg_count < NAMES_END || ts_node_is_null(fn) ||
+        strcmp(ts_node_type(fn), "selector_expression") != 0 ||
+        !go_text_is(ctx, ts_node_child_by_field_name(fn, TS_FIELD("field")), "NewClient")) {
+        return;
+    }
+    TSNode package = ts_node_child_by_field_name(fn, TS_FIELD("operand"));
+    const char *alias = NULL;
+    const CBMImportArray *imports = &ctx->result->imports;
+    for (int i = 0; i < imports->count && !alias; i++) {
+        const CBMImport *imp = &imports->items[i];
+        if (strcmp(imp->module_path, "github.com/go-kit/kit/transport/grpc") == 0 &&
+            imp->local_name && go_text_is(ctx, package, imp->local_name)) {
+            alias = imp->local_name;
+        }
+    }
+    if (!alias) {
+        return;
+    }
+    go_declaration_t local = {0};
+    go_declaration_t other = {0};
+    go_declarations_of(ctx, site, alias, &local, &other);
+    if (local.count > 0) {
+        return;
+    }
+    const char *names[NAMES_END] = {0};
+    int position = 0;
+    uint32_t n = ts_node_named_child_count(args);
+    for (uint32_t i = 0; i < n && position < NAMES_END; i++) {
+        TSNode arg = ts_node_named_child(args, i);
+        if (strcmp(ts_node_type(arg), "comment") == 0) {
+            continue;
+        }
+        if (position >= SERVICE && !go_name_argument(ctx, site, arg, &names[position])) {
+            return;
+        }
+        position++;
+    }
+    call->args[SERVICE].value = names[SERVICE];
+    call->args[METHOD].value = names[METHOD];
+    call->go_kit_grpc_client = position == NAMES_END;
+}
+
 static bool go_is_function_boundary(const char *k) {
     return strcmp(k, "function_declaration") == 0 || strcmp(k, "method_declaration") == 0 ||
            strcmp(k, "func_literal") == 0 || strcmp(k, "source_file") == 0;
@@ -6400,6 +6590,9 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
                     }
                 } else {
                     extract_call_args(ctx, args, &call);
+                }
+                if (ctx->language == CBM_LANG_GO) {
+                    go_kit_grpc_mark(ctx, node, args, &call);
                 }
             }
 
