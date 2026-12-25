@@ -29,6 +29,11 @@ typedef struct {
     const char* package_qn;  // module QN for this file
     const char* rel_path;    // repo-relative file path: init() QN suffix (#1910); NULL = flat
 
+    // The file's names for go-kit's gRPC transport and tracing packages, NULL
+    // when it does not import them (the import map may lack outside packages)
+    const char* go_kit_grpc;
+    const char* go_kit_tracing;
+
     // Output: resolved calls accumulate here
     CBMResolvedCallArray* resolved_calls;
 

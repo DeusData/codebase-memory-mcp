@@ -2654,8 +2654,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      leads to its declaration there (go_lsp.c, extract_defs.c). An index
  *      built before lacks those calls for its unchanged files, so it rebuilds
  *      once on upgrade.
+ *  77: Go: `s.create.ServeGRPC(...)` calls the endpoint of the go-kit gRPC
+ *      server the field holds, and that server's field has a WRITES edge whose
+ *      "value" may be another field (go_lsp.c, go_field_funcs.c). An index
+ *      built before has neither for its unchanged files, so it rebuilds once
+ *      on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 76 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 77 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

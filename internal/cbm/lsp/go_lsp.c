@@ -1895,13 +1895,118 @@ static bool go_is_handler_type(const CBMType *type) {
            strcmp(leaf, "HandlerFunc") == 0;
 }
 
-/* The function `value` is (`list`, `s.List`), or the one that makes it
- * (`makeList(s)`); NULL when it names none. A call that is given a function
- * (`logged(makeList(s))`) wraps it: neither of the two is the value. */
-static const char *go_func_value(GoLSPContext *ctx, TSNode value) {
+/* Keep the names an import gives go-kit's gRPC transport and tracing packages. */
+static void go_note_kit_imports(GoLSPContext *ctx, TSNode node) {
+    if (strcmp(ts_node_type(node), "import_spec") != 0) {
+        uint32_t count = ts_node_named_child_count(node);
+        for (uint32_t i = 0; i < count; i++) {
+            go_note_kit_imports(ctx, ts_node_named_child(node, i));
+        }
+        return;
+    }
+    static const char grpc[] = "\"github.com/go-kit/kit/transport/grpc\"";
+    static const char tracing[] = "\"github.com/go-kit/kit/tracing/";
+    TSNode path_node = ts_node_child_by_field_name(node, "path", 4);
+    TSNode name_node = ts_node_child_by_field_name(node, "name", 4);
+    const char *path = ts_node_is_null(path_node) ? NULL : lsp_node_text(ctx, path_node);
+    const char **slot = !path                                              ? NULL
+                        : strcmp(path, grpc) == 0                          ? &ctx->go_kit_grpc
+                        : strncmp(path, tracing, sizeof(tracing) - 1) == 0 ? &ctx->go_kit_tracing
+                                                                           : NULL;
+    if (!slot) {
+        return;
+    }
+    if (!ts_node_is_null(name_node)) {
+        *slot = lsp_node_text(ctx, name_node);
+        return;
+    }
+    const char *leaf = strrchr(path, '/') + 1;
+    *slot = cbm_arena_strndup(ctx->arena, leaf, strlen(leaf) - 1); /* less the quote */
+}
+
+/* The member of the package `package` (its name in this file) that `callee`
+ * names, or NULL. */
+static const char *go_package_member(GoLSPContext *ctx, TSNode callee, const char *package) {
+    if (!package || ts_node_is_null(callee) ||
+        strcmp(ts_node_type(callee), "selector_expression") != 0) {
+        return NULL;
+    }
+    TSNode operand = ts_node_child_by_field_name(callee, "operand", 7);
+    TSNode field = ts_node_child_by_field_name(callee, "field", 5);
+    if (ts_node_is_null(operand) || ts_node_is_null(field) ||
+        strcmp(ts_node_type(operand), "identifier") != 0) {
+        return NULL;
+    }
+    const char *name = lsp_node_text(ctx, operand);
+    return name && strcmp(name, package) == 0 && !cbm_scope_contains(ctx->current_scope, name)
+               ? lsp_node_text(ctx, field)
+               : NULL;
+}
+
+static TSNode go_unparenthesized(TSNode value) {
     while (strcmp(ts_node_type(value), "parenthesized_expression") == 0 &&
            ts_node_named_child_count(value) == 1) {
         value = ts_node_named_child(value, 0);
+    }
+    return value;
+}
+
+/* The first argument of a call, or a null node. */
+static TSNode go_first_argument(TSNode call) {
+    TSNode args = ts_node_child_by_field_name(call, "arguments", 9);
+    uint32_t count = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
+    for (uint32_t i = 0; i < count; i++) {
+        TSNode arg = ts_node_named_child(args, i);
+        if (strcmp(ts_node_type(arg), "comment") != 0) {
+            return go_unparenthesized(arg);
+        }
+    }
+    return (TSNode){0};
+}
+
+/* The endpoint of `NewServer(endpoint, dec, enc, ...)` of go-kit's gRPC
+ * transport, which the server's ServeGRPC calls; a null node for any other
+ * value. go-kit's own tracing around it, `TraceServer(tracer, "x")(endpoint)`,
+ * calls it too and is taken off. */
+static TSNode go_kit_server_endpoint(GoLSPContext *ctx, TSNode value) {
+    const char *made =
+        go_package_member(ctx, ts_node_child_by_field_name(value, "function", 8), ctx->go_kit_grpc);
+    if (!made || strcmp(made, "NewServer") != 0) {
+        return (TSNode){0};
+    }
+    TSNode endpoint = go_first_argument(value);
+    if (!ts_node_is_null(endpoint) && strcmp(ts_node_type(endpoint), "call_expression") == 0) {
+        TSNode wrap = ts_node_child_by_field_name(endpoint, "function", 8);
+        if (!ts_node_is_null(wrap) && strcmp(ts_node_type(wrap), "call_expression") == 0) {
+            const char *trace = go_package_member(
+                ctx, ts_node_child_by_field_name(wrap, "function", 8), ctx->go_kit_tracing);
+            if (trace && strncmp(trace, "Trace", 5) == 0) {
+                endpoint = go_first_argument(endpoint);
+            }
+        }
+    }
+    return endpoint;
+}
+
+/* The function `value` is (`list`, `s.List`), or the one that makes it
+ * (`makeList(s)`); NULL when it names none. A call that is given a function
+ * (`logged(makeList(s))`) wraps it: neither of the two is the value. A go-kit
+ * gRPC server stands for its endpoint, which may be a field in turn
+ * (`NewServer(e.List, ...)`): then the value is that field. */
+static const char *go_func_value(GoLSPContext *ctx, TSNode value) {
+    value = go_unparenthesized(value);
+    if (strcmp(ts_node_type(value), "call_expression") == 0) {
+        TSNode endpoint = go_kit_server_endpoint(ctx, value);
+        if (!ts_node_is_null(endpoint)) {
+            value = endpoint;
+            if (strcmp(ts_node_type(value), "selector_expression") == 0) {
+                const CBMType *field_type = NULL;
+                const char *field_qn = go_selector_field(ctx, value, &field_type);
+                if (field_qn) {
+                    return go_may_hold_func(ctx, field_type) ? field_qn : NULL;
+                }
+            }
+        }
     }
     if (strcmp(ts_node_type(value), "call_expression") == 0) {
         TSNode args = ts_node_child_by_field_name(value, "arguments", 9);
@@ -2037,12 +2142,18 @@ static void go_note_field_sets_at(GoLSPContext *ctx, TSNode node, const char *ki
     }
 }
 
-/* `x.f(...)` calls the function in f, `g(x.f)` hands it on. */
+/* `x.f(...)` calls the function in f, `g(x.f)` hands it on;
+ * `x.f.ServeGRPC(...)` calls the endpoint of the go-kit server in f. */
 static void go_note_field_uses_at(GoLSPContext *ctx, TSNode call) {
     const CBMType *field_type = NULL;
     TSNode fn = ts_node_child_by_field_name(call, "function", 8);
     if (!ts_node_is_null(fn) && strcmp(ts_node_type(fn), "selector_expression") == 0) {
-        const char *field_qn = go_selector_field(ctx, fn, &field_type);
+        TSNode held = ts_node_child_by_field_name(fn, "operand", 7);
+        TSNode method = ts_node_child_by_field_name(fn, "field", 5);
+        const char *name = ts_node_is_null(method) ? NULL : lsp_node_text(ctx, method);
+        bool serves = name && strcmp(name, "ServeGRPC") == 0 && !ts_node_is_null(held) &&
+                      strcmp(ts_node_type(held), "selector_expression") == 0;
+        const char *field_qn = go_selector_field(ctx, serves ? held : fn, &field_type);
         if (field_qn && go_may_hold_func(ctx, field_type)) {
             go_emit_field_func(ctx, CBM_RESOLVED_FIELD_FUNC_USE, "lsp_field_call", field_qn, NULL,
                                call);
@@ -2800,6 +2911,11 @@ void go_lsp_process_file(GoLSPContext *ctx, TSNode root) {
         }
     }
 
+    for (uint32_t i = 0; i < kn; i++) {
+        if (strcmp(ts_node_type(kids[i]), "import_declaration") == 0) {
+            go_note_kit_imports(ctx, kids[i]);
+        }
+    }
     for (uint32_t i = 0; i < kn; i++) {
         if (strcmp(ts_node_type(kids[i]), "var_declaration") == 0) {
             go_note_package_sets(ctx, kids[i], 0);

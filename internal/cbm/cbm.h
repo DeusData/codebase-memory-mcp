@@ -1061,8 +1061,9 @@ typedef enum {
      * span: the join is by enclosing function and member name. */
     CBM_RESOLVED_FIELD_REFERENCE,
     /* Go: a struct field is given a value at this site. callee_qn is the field
-     * (`<struct>.<field>`), reason the function the value is or is made by, NULL
-     * when the value names none. */
+     * (`<struct>.<field>`), reason the function the value is or is made by, or the
+     * field a go-kit gRPC server takes its endpoint from; NULL when the value
+     * names none. */
     CBM_RESOLVED_FIELD_FUNC_SET,
     /* Go: the function held in the field callee_qn is called at this site
      * (strategy "lsp_field_call") or passed on as an argument
