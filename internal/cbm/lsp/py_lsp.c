@@ -3960,12 +3960,14 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                             if (strcmp(attr_name, "__init__") == 0) {
                                 const CBMRegisteredFunc *fi = py_lookup_attribute(
                                     ctx, enclosing->embedded_types[i], attr_name);
-                                const char *init_qn =
-                                    fi ? fi->qualified_name
-                                       : cbm_arena_sprintf(ctx->arena, "%s.__init__",
-                                                           enclosing->embedded_types[i]);
-                                py_emit_resolved_call(ctx, init_qn, "lsp_super_init", 0.90f,
-                                                      call_node);
+                                /* No __init__ here: the base may be of another
+                                 * file, which the walk with every file's classes
+                                 * knows. A name made up from the base's would
+                                 * stand before that answer. */
+                                if (!fi)
+                                    continue;
+                                py_emit_resolved_call(ctx, fi->qualified_name, "lsp_super_init",
+                                                      0.90f, call_node);
                                 return;
                             }
                             const CBMRegisteredFunc *f =
@@ -3977,6 +3979,9 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                             }
                         }
                     }
+                    /* Not a method of the class `super` itself: its __init__ would
+                     * stand beside the base's and leave the call undecided. */
+                    return;
                 }
             }
         }
