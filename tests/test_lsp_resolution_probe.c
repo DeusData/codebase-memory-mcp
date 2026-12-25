@@ -1585,12 +1585,53 @@ TEST(lrp_ts_barrel_named_reexport_wins_over_star) {
     PASS();
 }
 
+/* The CALLS edges of the one function that `run` names: *right counts those to
+ * the definition `right` (NULL: there is none), and the result is the number of
+ * wrong ones, those to anything else. The guess by name alone (suffix_match),
+ * which every call without an answer is left with, is no answer of an import and
+ * counts as neither. -1 when the store cannot be read. */
+static int lrp_wrong_calls(cbm_store_t *store, const char *project, const char *run,
+                           const char *right, int *right_count) {
+    cbm_node_t *callers = NULL;
+    int caller_count = 0;
+    cbm_edge_t *edges = NULL;
+    int edge_count = 0;
+    int wrong = -1;
+    *right_count = 0;
+    if (store &&
+        cbm_store_find_nodes_by_qn_suffix(store, project, run, &callers, &caller_count) ==
+            CBM_STORE_OK &&
+        caller_count == 1 &&
+        cbm_store_find_edges_by_source_type(store, callers[0].id, "CALLS", &edges, &edge_count) ==
+            CBM_STORE_OK) {
+        wrong = 0;
+        for (int i = 0; i < edge_count; i++) {
+            cbm_node_t target = {0};
+            const char *props = edges[i].properties_json ? edges[i].properties_json : "";
+            (void)cbm_store_find_node_by_id(store, edges[i].target_id, &target);
+            size_t n = target.qualified_name ? strlen(target.qualified_name) : 0;
+            size_t m = right ? strlen(right) : 0;
+            if (strstr(props, "\"strategy\":\"suffix_match\"")) {
+                /* a guess */
+            } else if (right && n > m && strcmp(target.qualified_name + n - m, right) == 0) {
+                (*right_count)++;
+            } else {
+                wrong++;
+            }
+            cbm_node_free_fields(&target);
+        }
+    }
+    cbm_store_free_edges(edges, edge_count);
+    cbm_store_free_nodes(callers, caller_count);
+    return wrong;
+}
+
 /* A name a file exports explicitly never comes from its `export *` (the ES rule),
  * in whatever way the export is written. Every barrel here also has
  * `export * from './good'`, and good.ts defines the name. The call must reach
- * what the export means; where that is no definition of the graph (`right`
- * NULL) the search gives no answer, and the name guess that is left takes
- * evil.ts's own `safe`. One project holds all shapes, a folder each. */
+ * what the export means, and nothing else; where that is no definition of the
+ * graph (`right` NULL) the import has no answer. One project holds all shapes, a
+ * folder each. */
 TEST(lrp_ts_barrel_explicit_export_wins_over_star) {
     static const struct {
         const char *lines;
@@ -1632,6 +1673,9 @@ TEST(lrp_ts_barrel_explicit_export_wins_over_star) {
         /* a comment between the words */
         {"export * as /* c */ safe from './evil';\n", NULL},
         {"import * as ns from './evil';\nexport import /* c */ safe = ns.evil;\n", NULL},
+        /* a type is no value, and hides the star's */
+        {"export type { safe } from './evil';\n", NULL},
+        {"export { type safe } from './evil';\n", NULL},
         /* nothing explicit: the star answers */
         {"export { evil as other } from './evil';\n", "good.safe"},
     };
@@ -1664,19 +1708,157 @@ TEST(lrp_ts_barrel_explicit_export_wins_over_star) {
         cbm_store_t *store = lrp_index(&lp, files, SHAPES * PER_SHAPE);
         for (int i = 0; i < SHAPES; i++) {
             char run[64];
-            char good[64];
             char right[64];
             snprintf(run, sizeof(run), "s%02d.app.run", i);
-            snprintf(good, sizeof(good), "s%02d.good.safe", i);
             snprintf(right, sizeof(right), "s%02d.%s", i, shapes[i].right ? shapes[i].right : "");
-            bool star = shapes[i].right && strcmp(shapes[i].right, "good.safe") == 0;
-            int to_good = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", run, good);
-            int to_right = shapes[i].right
-                               ? lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", run, right)
-                               : 1;
-            if (to_good != (star ? 1 : 0) || to_right != 1) {
-                printf("  %s workers, shape %d: right %d, star target %d: %s", w ? "4" : "1", i,
-                       to_right, to_good, shapes[i].lines);
+            int to_right = 0;
+            int others =
+                lrp_wrong_calls(store, lp.project, run, shapes[i].right ? right : NULL, &to_right);
+            if (others != 0 || to_right != (shapes[i].right ? 1 : 0)) {
+                printf("  %s workers, shape %d: right %d, wrong %d: %s", w ? "4" : "1", i, to_right,
+                       others, shapes[i].lines);
+                wrong++;
+            }
+        }
+        lrp_cleanup(&lp, store);
+    }
+    saved ? cbm_setenv("CBM_WORKERS", saved, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* What a file gives to an import is what it exports. A definition that a file
+ * keeps to itself is no export, neither its own nor a star target's; an import
+ * that binds no name (`import './a/safe'`) says nothing about one; and a star
+ * target that exports the name from a place nobody can follow still exports it,
+ * so the other star target is not the answer. app.ts imports `safe` from
+ * `./lib` in every shape. */
+TEST(lrp_ts_barrel_gives_only_what_files_export) {
+    enum { OTHERS = 3 };
+    static const char star_ab[] = "export * from './a';\nexport * from './b';\n";
+    static const char private_safe[] = "function safe(): number { return 2; }\n"
+                                       "export const used = safe();\n";
+    static const char exported_safe[] = "export function safe(): number { return 1; }\n";
+    static const struct {
+        const char *lib;
+        const char *right;
+        const char *other[OTHERS][2];
+    } shapes[] = {
+        /* an import that binds no name */
+        {"import './x/safe';\nimport { safe } from './b';\nexport { safe };\n",
+         "b.safe",
+         {{"x/safe.ts", exported_safe}, {"b.ts", exported_safe}}},
+        {"import './x/safe';\nimport { safe } from 'lodash';\nexport { safe };\n",
+         NULL,
+         {{"x/safe.ts", exported_safe}}},
+        {"import './x/safe';\nexport { safe } from './x/safe';\n",
+         "x.safe.safe",
+         {{"x/safe.ts", exported_safe}}},
+        /* one name, two targets: the graph does not tell which */
+        {"import { safe } from './b';\n"
+         "function f() { const safe = require('./x/safe'); return safe; }\nexport { safe };\n",
+         NULL,
+         {{"x/safe.ts", exported_safe}, {"b.ts", exported_safe}}},
+        /* a star target's private definition */
+        {star_ab,
+         "a.mine",
+         {{"a.ts", "function mine(): number { return 1; }\nexport { mine as safe };\n"},
+          {"b.ts", private_safe}}},
+        {"export * from './b';\n", NULL, {{"b.ts", private_safe}}},
+        {star_ab, "a.safe", {{"a.ts", exported_safe}, {"b.ts", private_safe}}},
+        {star_ab,
+         "a.safe",
+         {{"a.ts", exported_safe},
+          {"b.ts", "export default function safe(): number { return 2; }\n"}}},
+        /* the barrel's own private definition */
+        {"function safe(): number { return 6; }\nexport const used = safe();\n"
+         "export * from './a';\n",
+         "a.safe",
+         {{"a.ts", exported_safe}}},
+        {"function safe(): number { return 6; }\nexport const used = safe();\n"
+         "export { mine as safe } from './a';\n",
+         "a.mine",
+         {{"a.ts", "export function mine(): number { return 1; }\n"}}},
+        {"function safe(): number { return 6; }\nfunction mine(): number { return 7; }\n"
+         "export { mine as safe };\nexport const used = safe();\n",
+         "lib.mine",
+         {{NULL, NULL}}},
+        {"export default function safe(): number { return 6; }\nexport * from './a';\n",
+         "a.safe",
+         {{"a.ts", exported_safe}}},
+        /* no module syntax: every definition counts */
+        {"export * from './b.js';\n",
+         "b.safe",
+         {{"b.js", "exports.safe = function safe() { return 1; };\n"}}},
+        /* the same function by two ways, and round in a circle */
+        {star_ab,
+         "x.safe",
+         {{"x.ts", exported_safe},
+          {"a.ts", "export { safe } from './x';\n"},
+          {"b.ts", "export { safe } from './a';\n"}}},
+        {"export * from './x';\nexport * from './b';\n",
+         "x.safe",
+         {{"x.ts", exported_safe}, {"b.ts", "export { safe } from './lib';\n"}}},
+        {"export * from './a';\n",
+         "x.real",
+         {{"x.ts", "export function real(): number { return 1; }\n"},
+          {"a.ts", "export { two as safe } from './b';\n"},
+          {"b.ts", "export { safe as three } from './a';\nexport { real as two } from './x';\n"}}},
+        /* `export *` brings no default export */
+        {"export { default as safe } from './a';\n",
+         NULL,
+         {{"a.ts", "export * from './b';\n"},
+          {"b.ts", "export { mine as default } from './x';\n"},
+          {"x.ts", "export function mine(): number { return 1; }\n"}}},
+        /* a star target exports a name with an escape, which is not read */
+        {star_ab,
+         NULL,
+         {{"a.ts", "function mine(): number { return 1; }\nexport { mine as s\\u0061fe };\n"},
+          {"b.ts", exported_safe}}},
+        /* a star target has it by name, from outside or from a file without it */
+        {star_ab, NULL, {{"a.ts", "export { safe } from 'lodash';\n"}, {"b.ts", exported_safe}}},
+        {star_ab,
+         NULL,
+         {{"a.ts", "export { safe } from './x.js';\n"},
+          {"b.ts", exported_safe},
+          {"x.js", "module.exports = Object.assign({}, require('elsewhere'));\n"}}},
+    };
+    enum { SHAPES = sizeof(shapes) / sizeof(shapes[0]), PER_SHAPE = OTHERS + 2 };
+    static LRP_File files[SHAPES * PER_SHAPE];
+    static char names[SHAPES * PER_SHAPE][32];
+    int count = 0;
+    for (int i = 0; i < SHAPES; i++) {
+        for (int j = 0; j < PER_SHAPE; j++) {
+            const char *const app[2] = {"app.ts", "import { safe } from './lib';\nexport function "
+                                                  "run(): number { return safe(); }\n"};
+            const char *const lib[2] = {"lib.ts", shapes[i].lib};
+            const char *const *part = j == 0 ? app : j == 1 ? lib : shapes[i].other[j - 2];
+            if (part[0]) {
+                snprintf(names[count], sizeof(names[count]), "s%02d/%s", i, part[0]);
+                files[count] = (LRP_File){names[count], part[1]};
+                count++;
+            }
+        }
+    }
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    int wrong = 0;
+    for (int w = 0; w < 2; w++) {
+        cbm_setenv("CBM_WORKERS", w ? "4" : "1", 1);
+        LRP_Proj lp;
+        cbm_store_t *store = lrp_index(&lp, files, count);
+        for (int i = 0; i < SHAPES; i++) {
+            char run[64];
+            char right[64];
+            snprintf(run, sizeof(run), "s%02d.app.run", i);
+            snprintf(right, sizeof(right), "s%02d.%s", i, shapes[i].right ? shapes[i].right : "");
+            int to_right = 0;
+            int others =
+                lrp_wrong_calls(store, lp.project, run, shapes[i].right ? right : NULL, &to_right);
+            if (others != 0 || to_right != (shapes[i].right ? 1 : 0)) {
+                printf("  %s workers, shape %d: right %d, wrong %d: %s", w ? "4" : "1", i, to_right,
+                       others, shapes[i].lib);
                 wrong++;
             }
         }
@@ -3351,6 +3533,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing);
     RUN_TEST(lrp_ts_barrel_named_reexport_wins_over_star);
     RUN_TEST(lrp_ts_barrel_explicit_export_wins_over_star);
+    RUN_TEST(lrp_ts_barrel_gives_only_what_files_export);
     RUN_TEST(lrp_ts_barrel_star_over_small_barrels);
     RUN_TEST(lrp_ts_barrel_long_name_costs_no_other_answer);
     RUN_TEST(lrp_ts_folder_index_own_component_keeps_jsx_edge);

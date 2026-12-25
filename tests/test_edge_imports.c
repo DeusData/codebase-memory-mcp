@@ -2601,6 +2601,43 @@ TEST(ei_ts_explicit_export_update_keeps_targets) {
     PASS();
 }
 
+/* An update and a full index give an import the same answer, also when the file
+ * it leads to has neither a star line nor an import: p.ts exports a function
+ * under another name, in one line of its own. */
+TEST(ei_ts_export_under_another_name_full_equals_update) {
+    static const EILangFile f[] = {
+        {"src/p.ts", "function mine(): number { return 5; }\nexport { mine as safe };\n"},
+        {"src/decoy.ts", "export function safe(): number { return 9; }\n"},
+        {"src/main.ts", "import { safe } from './p';\n"
+                        "export function useSafe(): number { return safe(); }\n"},
+    };
+    static const EILangFile edit = {"src/main.ts",
+                                    "import { safe } from './p';\n"
+                                    "export function useSafe(): number { return safe() * 1; }\n"};
+    static const ei_barrel_call_t call = {"useSafe", "src.p.mine", "src.decoy.safe"};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    for (int round = 0; round < 2; round++) {
+        if (round > 0) {
+            store = ei_rewrite_and_reindex(&lp, store, &edit);
+            ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+                      (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        }
+        ASSERT_NOT_NULL(store);
+        int right = 0;
+        int decoy = 0;
+        char strategy[64];
+        ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &call, &right, &decoy, strategy,
+                                        sizeof(strategy)));
+        printf("  [ts/other-name] round %d: right=%d decoy=%d strategy=%s\n", round, right, decoy,
+               strategy);
+        ASSERT_EQ(right, 1);
+        ASSERT_EQ(decoy, 0);
+    }
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * RED REPRODUCTION — Rust
  *
@@ -4385,6 +4422,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_scala_incremental_reindex_keeps_imports_into_unchanged_packages);
     RUN_TEST(ei_ts_barrel_incremental_reindex_keeps_targets);
     RUN_TEST(ei_ts_explicit_export_update_keeps_targets);
+    RUN_TEST(ei_ts_export_under_another_name_full_equals_update);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
 
     /* ── RED REPRODUCTIONS — Rust (expected to FAIL until pipeline fixed) ── */

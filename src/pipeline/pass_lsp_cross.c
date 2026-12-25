@@ -2824,29 +2824,28 @@ static char *pxc_import_value_qn(CBMLanguage lang, const CBMFileResult *result,
  * An import that lands on a Folder (`./svc` -> svc/index.ts) or on a module
  * that only re-exports the name never reaches the declaring module, so
  * `module.Name` is not in the registry and calls through the imported name
- * stay unresolved. The barrel registry answers (barrel, name) -> definition
- * by following only re-export IMPORTS edges, carrying
- * `export { original as public }` names across each hop. The definition
- * node is the proof; two different definitions fail closed. Which names a file
- * exports by name is read from its stored scope (doclink_ts.c), not from the
- * edges: `export *` never gives one of those.
+ * stay unresolved. The barrel registry answers what a file exports under a
+ * name: one definition of the graph, or nothing. What it exports is read from
+ * its stored scope (doclink_ts.c): a definition that a file keeps to itself is
+ * no answer, and a name it exports by name never comes from its `export *` (the
+ * ES rules). Two different definitions have no answer.
  *
  * Shape (the one the shared cross-file registries use): while the IMPORTS
  * passes create the edges, they record each JS/TS named import's (target,
- * member) request. Once every IMPORTS edge exists, each distinct request is
- * answered once and the registry is published; the import-map builders of
- * both drivers only read it. A (file, name) search is a state answered once
- * per pass, whichever requests reach it: an iterative depth-first walk with
- * Tarjan's components, so a re-export cycle shares one answer. There is no
- * recursion, and no depth or count cap decides what lands in the graph. A
- * chain of barrels entered at every level costs its length once, not once
- * per entry. A file is read once per pass, however many barrels name it: its
- * re-exports by public name and its star targets. The definitions of a star
- * target are looked up by name and never copied, so the memory is the files
- * and their re-export lines, not definitions times barrels. One step of a walk
- * costs the entries that carry the name, the fewer of the barrel's plain star
- * targets and the definitions of that name, and its star targets that are
- * barrels themselves. */
+ * member) request and each file's scope. Once every IMPORTS edge exists, each
+ * distinct request is answered once and the registry is published; the
+ * import-map builders of both drivers only read it.
+ *
+ * The answers: every file a request can lead to is read once, for the names it
+ * exports and its star lines. Then one name is taken after the other. What the
+ * files export under it moves up the star lines, to every file that does not
+ * export the name itself, in one value per file that the next name uses again.
+ * A name taken from another file (`export { a as b } from`) is a question to
+ * that file; when its answer changes, the names that asked have another turn.
+ * An answer changes twice at most (nothing, a definition, no single one), so
+ * the turns are bounded by the names and the export lines. The memory is the
+ * files, their export lines and the questions, never names times files. There
+ * is no recursion, and no depth or count cap decides what lands in the graph. */
 
 static bool pxc_is_js_family(CBMLanguage lang) {
     return lang == CBM_LANG_JAVASCRIPT || lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX;
@@ -2986,8 +2985,8 @@ static const cbm_gbuf_node_t *pxc_barrel_file_of(const cbm_gbuf_t *gbuf, const c
     return NULL;
 }
 
-/* Work counters for the complexity guard: requests answered, and walk steps
- * (states expanded, index entries, successors and edges examined). */
+/* Work counters for the complexity guard: requests answered, and search steps
+ * (import edges and exported names read, files a name moves up to). */
 static _Atomic uint64_t g_pxc_barrel_requests = 0;
 static _Atomic uint64_t g_pxc_barrel_steps = 0;
 
@@ -3011,515 +3010,163 @@ typedef struct {
 } pxc_barrel_req_t;
 
 struct CBMTsBarrels {
-    CBMArena arena;         /* requests, scopes and their keys */
-    CBMHashTable *scopes;   /* rel_path -> the scope of a file that may pass names on */
+    CBMArena arena;         /* requests and their keys */
     CBMHashTable *requests; /* "target id\x1fmember" -> pxc_barrel_req_t */
     CBM_DYN_ARRAY(pxc_barrel_req_t *) order;
+    CBMArena scope_arena; /* lives until the requests are answered */
+    CBMHashTable *scopes; /* rel_path -> the export and import lines of the file's scope */
 };
 
-/* What a name that a file exports by name stands for: `imported` at the import
- * target node_id, or the definition node_id itself (imported NULL); node_id 0:
- * nobody can tell, so the name has no answer. */
-typedef struct pxc_rx_entry {
-    struct pxc_rx_entry *next;
-    int64_t node_id;
-    const char *imported;
-} pxc_rx_entry_t;
+/* What a name stands for: the node id of a definition (> 0), or one of these.
+ * A value only ever goes up: nothing, a definition, PXC_RX_UNKNOWN. */
+#define PXC_RX_NOTHING ((int64_t)0)
+/* It is exported, but not as one definition that the graph has. */
+#define PXC_RX_UNKNOWN ((int64_t)-1)
 
-/* A record of a file's scope: an import binding (I) or a name the file exports
- * (F S L D E), its fields as doclink_ts.c lists them, "" for a missing one. */
-enum { PXC_TS_FIELDS = 4 };
+static int64_t pxc_rx_join(int64_t a, int64_t b) {
+    if (a == b || b == PXC_RX_NOTHING) {
+        return a;
+    }
+    return a == PXC_RX_NOTHING ? b : PXC_RX_UNKNOWN;
+}
+
+/* One name that one file exports. */
 typedef struct {
-    char kind;
-    const char *field[PXC_TS_FIELDS];
-} pxc_ts_rec_t;
+    int next; /* the name's next export, -1 */
+    int file;
+    int name;
+    const char *own; /* a definition of the file, by its name there, not looked up yet */
+    int question;    /* it is what another file exports, -1 */
+    int next_asker;  /* the next export with the same question, -1 */
+    int64_t value;   /* without a question */
+    bool type_only;  /* `export type { x }`: no value, so `export *` may still bring one */
+} pxc_rx_export_t;
 
-/* A name the file imports, and the target of the import's edge. */
+/* What does `file` export as `name`? */
 typedef struct {
-    const char *local;
-    int64_t target_id;
-} pxc_rx_bind_t;
+    int next; /* the name's next question, -1 */
+    int file;
+    int name;
+    int askers; /* the first export that asks it, -1 */
+    int64_t value;
+} pxc_rx_question_t;
 
-/* What the search knows of a file it reached. */
-typedef struct pxc_rx_file {
-    const cbm_gbuf_node_t *node;
-    const CBMStoredEdge *imports; /* its IMPORTS edges */
-    int import_count;
-    const pxc_ts_rec_t *recs; /* its scope, sorted (pxc_ts_cmp_rec) */
-    int rec_count;
-    bool reexports;       /* it exports something it imports */
-    bool indexed;         /* its exported names are in `named`, and the fields below are set */
-    bool names;           /* it has names there */
-    bool unread;          /* it exports a name that cannot be read: `export *` gives none */
-    pxc_rx_bind_t *binds; /* its imports, sorted by local name */
-    int bind_count;
-    const char **plain; /* paths of the star targets that re-export nothing, sorted */
-    int plain_count;
-    struct pxc_rx_file **barrels; /* the star targets that re-export too */
-    int barrel_count;
-} pxc_rx_file_t;
-
-/* One state of the walk: the search for `name` at a barrel file. Its answer
- * is what every state it reaches finds: no definition, one, or several (no
- * answer). It is the same for whichever request reaches it, so it is
- * computed once per pass. States that reach each other (a star cycle) form
- * one strongly connected component and share one answer. */
-typedef struct {
-    int64_t file_id;
-    const char *name;
-    const int *succ; /* the states this one continues in */
-    int succ_count;
-    int order; /* depth-first order, -1 before the first visit */
-    int low;   /* the smallest order reachable on the stack */
-    bool on_stack;
-    bool many;   /* two different definitions, or an incomplete expansion */
-    int64_t def; /* the one definition found, 0 = none */
-} pxc_rx_state_t;
-
-/* One frame of the depth-first walk: a state and its next successor. */
-typedef struct {
-    int state;
-    int next;
-} pxc_rx_frame_t;
-
-/* One resolve: the per-barrel index and the answered states, both living
- * through every request of the pass. */
-typedef struct {
-    const cbm_gbuf_t *gbuf;
-    const CBMTsBarrelStore *stored; /* a closure repair's stored edges, else NULL */
-    const cbm_pipeline_ctx_t *ctx;  /* an update's scopes of the files it does not re-parse */
-    CBMHashTable *scopes;           /* this run's (CBMTsBarrels) */
-    CBMHashTable *stored_scopes;    /* ctx's by path, made on first use */
-    const char *project;
-    CBMArena arena;         /* index entries, state keys and successor lists */
-    CBMHashTable *files;    /* "file id" -> pxc_rx_file_t */
-    CBMHashTable *named;    /* "file id\x1fpublic name" -> pxc_rx_entry_t list */
-    CBMHashTable *state_ix; /* "file id\x1fname" -> state index + 1 */
-    CBM_DYN_ARRAY(pxc_rx_state_t) states;
-    CBM_DYN_ARRAY(pxc_rx_frame_t) frames; /* the depth-first path */
-    CBM_DYN_ARRAY(int) stack;             /* states of components not yet complete */
-    CBM_DYN_ARRAY(int) succ;              /* one expansion's successors */
-    int next_order;
-    bool failed; /* an allocation failed: the index or the states are incomplete */
-} pxc_rx_ctx_t;
-
-/* The key of (file id, name) in buf, or in the arena when the name is too long
- * for it; NULL when memory ran out. */
-static const char *pxc_rx_name_key(pxc_rx_ctx_t *c, char buf[CBM_SZ_512], int64_t file_id,
-                                   const char *name) {
-    if (pxc_rx_key(buf, CBM_SZ_512, file_id, name)) {
-        return buf;
-    }
-    size_t size = strlen(name) + CBM_SZ_32;
-    char *key = (char *)cbm_arena_alloc(&c->arena, size);
-    if (!key || !pxc_rx_key(key, size, file_id, name)) {
-        c->failed = true;
-        return NULL;
-    }
-    return key;
-}
-
-/* Enter what f exports as `name`. */
-static void pxc_rx_enter_name(pxc_rx_ctx_t *c, pxc_rx_file_t *f, const char *name, int64_t node_id,
-                              const char *imported) {
-    char buf[CBM_SZ_512];
-    const char *key = pxc_rx_name_key(c, buf, f->node->id, name);
-    if (!key) {
-        return;
-    }
-    f->names = true;
-    pxc_rx_entry_t *e = (pxc_rx_entry_t *)cbm_arena_alloc(&c->arena, sizeof(*e));
-    const char *stored = cbm_ht_get_key(c->named, key);
-    if (!stored) {
-        stored = cbm_arena_strdup(&c->arena, key);
-    }
-    if (!e || !stored) {
-        c->failed = true;
-        return;
-    }
-    e->node_id = node_id;
-    e->imported = imported;
-    e->next = (pxc_rx_entry_t *)cbm_ht_get(c->named, stored);
-    cbm_ht_set(c->named, stored, e);
-}
-
-/* The `type` edges out of node id, in c->arena: the graph's, then on a
- * closure repair the stored ones its graph lacks (c->stored). The union is
- * exact: a repair's graph holds the edges of the files it re-parses, which
- * the store no longer has, and the store those of every other file. 0 when
- * there are none, -1 on a failure (c->failed is set). */
-static int pxc_rx_edges(pxc_rx_ctx_t *c, int64_t id, const char *type, const CBMStoredEdge **out) {
-    *out = NULL;
-    const cbm_gbuf_edge_t **edges = NULL;
-    int count = 0;
-    if (cbm_gbuf_find_edges_by_source_type(c->gbuf, id, type, &edges, &count) != 0) {
-        count = 0;
-    }
-    const CBMStoredEdge *stored = NULL;
-    int stored_count = 0;
-    if (c->stored && c->stored->edges) {
-        stored_count = c->stored->edges(c->stored->ud, id, type, &c->arena, &stored);
-        if (stored_count < 0) {
-            c->failed = true;
-            return CBM_NOT_FOUND;
-        }
-    }
-    if (count + stored_count == 0) {
-        return 0;
-    }
-    CBMStoredEdge *all = (CBMStoredEdge *)cbm_arena_alloc(
-        &c->arena, (size_t)(count + stored_count) * sizeof(CBMStoredEdge));
-    if (!all) {
-        c->failed = true;
-        return CBM_NOT_FOUND;
-    }
-    for (int i = 0; i < count; i++) {
-        all[i] = (CBMStoredEdge){.target_id = edges[i]->target_id,
-                                 .properties_json = edges[i]->properties_json};
-    }
-    for (int i = 0; i < stored_count; i++) {
-        all[count + i] = stored[i];
-    }
-    *out = all;
-    return count + stored_count;
-}
-
-/* Whether pxc_rx_scope gave the file a scope. */
-static bool pxc_rx_has_scope(const pxc_rx_ctx_t *c, const char *rel_path) {
-    return cbm_ht_has(c->scopes, rel_path) ||
-           (c->stored_scopes && cbm_ht_has(c->stored_scopes, rel_path));
-}
-
-/* The scope of a file, for the caller to cut up; NULL when it has none that
- * matters here. */
-static char *pxc_rx_scope(pxc_rx_ctx_t *c, const char *rel_path) {
-    char *text = (char *)cbm_ht_get(c->scopes, rel_path);
-    if (text || c->ctx->doc_link_base_count == 0) {
-        return text;
-    }
-    if (!c->stored_scopes) {
-        c->stored_scopes = cbm_ht_create(CBM_SZ_1K);
-        for (int i = 0; c->stored_scopes && i < c->ctx->doc_link_base_count; i++) {
-            const cbm_doclink_scope_t *base = &c->ctx->doc_link_base[i];
-            if (base->rel_path && base->scope) {
-                cbm_ht_set(c->stored_scopes, base->rel_path, (void *)base->scope);
-            }
-        }
-    }
-    const char *stored =
-        c->stored_scopes ? (const char *)cbm_ht_get(c->stored_scopes, rel_path) : NULL;
-    text = stored ? cbm_arena_strdup(&c->arena, stored) : NULL;
-    c->failed = c->failed || !c->stored_scopes || (stored && !text);
-    return text;
-}
-
-static int pxc_ts_cmp_rec(const void *a, const void *b) {
-    const pxc_ts_rec_t *ra = (const pxc_ts_rec_t *)a;
-    const pxc_ts_rec_t *rb = (const pxc_ts_rec_t *)b;
-    int order = (int)ra->kind - (int)rb->kind;
-    for (int i = 0; order == 0 && i < PXC_TS_FIELDS; i++) {
-        order = strcmp(ra->field[i], rb->field[i]);
-    }
-    return order;
-}
-
-/* Read the records of a file's scope, cutting `text` at its tabs and line ends.
- * False when memory ran out. */
-static bool pxc_ts_read_scope(CBMArena *a, char *text, pxc_rx_file_t *f) {
-    size_t lines = 0;
-    for (const char *p = text; *p; p++) {
-        lines += *p == '\n';
-    }
-    pxc_ts_rec_t *recs = (pxc_ts_rec_t *)cbm_arena_alloc(a, (lines + SKIP_ONE) * sizeof(*recs));
-    if (!recs) {
-        return false;
-    }
-    char *line = strchr(text, '\n'); /* the tag line has no record */
-    while (line) {
-        char *field = line + SKIP_ONE;
-        pxc_ts_rec_t rec = {.kind = field[0]};
-        line = strchr(field, '\n');
-        if (line) {
-            *line = '\0';
-        }
-        for (int i = 0; i < PXC_TS_FIELDS; i++) {
-            field = field ? strchr(field, '\t') : NULL;
-            if (field) {
-                *field++ = '\0';
-            }
-            rec.field[i] = field ? field : "";
-        }
-        bool exported = rec.kind != 'D' || strchr(rec.field[SKIP_ONE], 'e');
-        if (rec.kind && strchr("IFSLDE", rec.kind) && exported && rec.field[0][0]) {
-            recs[f->rec_count++] = rec;
-        }
-    }
-    qsort(recs, (size_t)f->rec_count, sizeof(*recs), pxc_ts_cmp_rec);
-    f->recs = recs;
-    return true;
-}
-
-/* The import record that binds `local` in the file, else NULL. */
-static const pxc_ts_rec_t *pxc_rx_import(const pxc_rx_file_t *f, const char *local) {
-    const pxc_ts_rec_t first = {.kind = 'I', .field = {local, "", "", ""}};
-    int lo = 0;
-    int hi = f->rec_count;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / PAIR_LEN;
-        if (pxc_ts_cmp_rec(&f->recs[mid], &first) < 0) {
-            lo = mid + SKIP_ONE;
-        } else {
-            hi = mid;
-        }
-    }
-    const pxc_ts_rec_t *rec = lo < f->rec_count ? &f->recs[lo] : NULL;
-    return rec && rec->kind == 'I' && strcmp(rec->field[0], local) == 0 ? rec : NULL;
-}
-
-/* The record of a file, made on first use; NULL when memory ran out. */
-static pxc_rx_file_t *pxc_rx_file(pxc_rx_ctx_t *c, const cbm_gbuf_node_t *node) {
-    char key[CBM_SZ_32];
-    snprintf(key, sizeof(key), "%lld", (long long)node->id);
-    pxc_rx_file_t *f = (pxc_rx_file_t *)cbm_ht_get(c->files, key);
-    if (f) {
-        return f;
-    }
-    f = (pxc_rx_file_t *)cbm_arena_calloc(&c->arena, sizeof(*f));
-    char *stored = cbm_arena_strdup(&c->arena, key);
-    if (!f || !stored) {
-        c->failed = true;
-        return NULL;
-    }
-    cbm_ht_set(c->files, stored, f);
-    f->node = node;
-    f->import_count = pxc_rx_edges(c, node->id, "IMPORTS", &f->imports);
-    for (int i = 0; i < f->import_count && !f->reexports; i++) {
-        pxc_barrel_step();
-        f->reexports = pxc_edge_is_reexport(f->imports[i].properties_json);
-    }
-    char *scope = pxc_rx_scope(c, node->file_path);
-    if (scope && !pxc_ts_read_scope(&c->arena, scope, f)) {
-        c->failed = true;
-        return NULL;
-    }
-    for (int i = 0; i < f->rec_count && !f->reexports; i++) {
-        f->reexports = f->recs[i].kind == 'L' && pxc_rx_import(f, f->recs[i].field[SKIP_ONE]);
-    }
-    return f;
-}
-
-static int pxc_rx_cmp_path(const void *a, const void *b) {
-    return strcmp(*(const char *const *)a, *(const char *const *)b);
-}
-
-static int pxc_rx_cmp_bind(const void *a, const void *b) {
-    const pxc_rx_bind_t *ba = (const pxc_rx_bind_t *)a;
-    const pxc_rx_bind_t *bb = (const pxc_rx_bind_t *)b;
-    int order = strcmp(ba->local, bb->local);
-    return order ? order : (ba->target_id > bb->target_id) - (ba->target_id < bb->target_id);
-}
-
-/* The target of the file's import of `local`: 0 when the import has no edge (a
- * package of no indexed file). */
-static int64_t pxc_rx_bound(const pxc_rx_file_t *f, const char *local) {
-    int lo = 0;
-    int hi = f->bind_count;
-    while (lo < hi) {
-        int mid = lo + (hi - lo) / PAIR_LEN;
-        if (strcmp(f->binds[mid].local, local) < 0) {
-            lo = mid + SKIP_ONE;
-        } else {
-            hi = mid;
-        }
-    }
-    return lo < f->bind_count && strcmp(f->binds[lo].local, local) == 0 ? f->binds[lo].target_id
-                                                                        : 0;
-}
-
-/* Index one name the file exports, unless the file defines it or a re-export
- * edge said already what it stands for. An imported name is what the import
- * binds: `import { a as b } from './m'; export { b as c }` exports m's `a`, and
- * so does `import { a } from './m'; export { a } from './m'`, whose two lines
- * share one edge. */
-static void pxc_rx_index_export(pxc_rx_ctx_t *c, pxc_rx_file_t *f, const pxc_ts_rec_t *rec) {
-    const char *name = pxc_ts_name(&c->arena, rec->field[0]);
-    char buf[CBM_SZ_512];
-    const char *key = name ? pxc_rx_name_key(c, buf, f->node->id, name) : NULL;
-    if (!key) {
-        f->unread = true;
-        return;
-    }
-    if (strcmp(name, "default") == 0 || cbm_ht_has(c->named, key) ||
-        pxc_defined_symbol(c->gbuf, c->project, f->node->file_path, name)) {
-        return;
-    }
-    const char *local = rec->kind == 'L' ? rec->field[SKIP_ONE] : rec->field[0];
-    const pxc_ts_rec_t *import =
-        rec->kind == 'L' || rec->kind == 'F' ? pxc_rx_import(f, local) : NULL;
-    int64_t node_id = 0;
-    const char *imported = NULL;
-    if (import && rec->kind == 'F') {
-        bool same_line = strcmp(import->field[PAIR_LEN], rec->field[SKIP_ONE]) == 0;
-        imported = same_line ? rec->field[PAIR_LEN] : NULL;
-    } else if (import) {
-        char kind = import->field[SKIP_ONE][0];
-        imported = kind == 'd' ? "default" : kind == 'n' ? import->field[PXC_TS_FIELDS - 1] : NULL;
-    } else if (rec->kind == 'L') {
-        const char *own = pxc_ts_name(&c->arena, local);
-        const cbm_gbuf_node_t *def =
-            own ? pxc_defined_symbol(c->gbuf, c->project, f->node->file_path, own) : NULL;
-        node_id = def ? def->id : 0;
-    }
-    imported = pxc_ts_name(&c->arena, imported);
-    pxc_rx_enter_name(c, f, name, imported ? pxc_rx_bound(f, local) : node_id, imported);
-}
-
-/* Fill the index of a file the search looks into, on first use. False when
- * memory ran out. */
-static bool pxc_rx_index(pxc_rx_ctx_t *c, pxc_rx_file_t *f) {
-    if (f->indexed || (!f->reexports && f->rec_count == 0)) {
-        return true;
-    }
-    f->indexed = true;
-    size_t cap = (size_t)f->import_count + SKIP_ONE;
-    f->plain = cbm_arena_alloc(&c->arena, cap * sizeof(*f->plain));
-    f->barrels = cbm_arena_alloc(&c->arena, cap * sizeof(*f->barrels));
-    f->binds = cbm_arena_alloc(&c->arena, cap * sizeof(*f->binds));
-    if (!f->plain || !f->barrels || !f->binds) {
-        c->failed = true;
-        return false;
-    }
-    bool star_line = false;
-    for (int i = 0; i < f->import_count; i++) {
-        char kind[CBM_SZ_16];
-        const char *props = f->imports[i].properties_json;
-        pxc_barrel_step();
-        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(c->gbuf, f->imports[i].target_id);
-        if (!target) {
-            continue;
-        }
-        if (!pxc_edge_string_prop(props, "reexport", kind, sizeof(kind))) {
-            const char *local = pxc_edge_name(&c->arena, props, "local_name");
-            if (local) {
-                f->binds[f->bind_count++] = (pxc_rx_bind_t){local, target->id};
-            }
-        } else if (strcmp(kind, "named") == 0) {
-            const char *public_name =
-                pxc_ts_name(&c->arena, pxc_edge_name(&c->arena, props, "local_name"));
-            const char *imported =
-                pxc_ts_name(&c->arena, pxc_edge_name(&c->arena, props, "imported"));
-            if (public_name) {
-                pxc_rx_enter_name(c, f, public_name, imported ? target->id : 0, imported);
-            }
-        } else if (strcmp(kind, "star") == 0) {
-            star_line = true;
-            const cbm_gbuf_node_t *star = pxc_barrel_file_of(c->gbuf, c->project, target);
-            pxc_rx_file_t *to =
-                star && star->id != f->node->id && star->file_path ? pxc_rx_file(c, star) : NULL;
-            if (to && to->reexports) {
-                f->barrels[f->barrel_count++] = to;
-            } else if (to) {
-                f->plain[f->plain_count++] = star->file_path;
-            }
-        }
-    }
-    qsort(f->plain, (size_t)f->plain_count, sizeof(*f->plain), pxc_rx_cmp_path);
-    qsort(f->binds, (size_t)f->bind_count, sizeof(*f->binds), pxc_rx_cmp_bind);
-    f->unread =
-        f->unread || (star_line && f->rec_count == 0 && !pxc_rx_has_scope(c, f->node->file_path));
-    for (int i = 0; i < f->rec_count; i++) {
-        if (f->recs[i].kind != 'I') {
-            pxc_barrel_step();
-            pxc_rx_index_export(c, f, &f->recs[i]);
-        }
-    }
-    return !c->failed;
-}
-
-/* A searched name, with the nodes of the graph that bear it. */
 typedef struct {
     const char *text;
-    const cbm_gbuf_node_t **nodes;
-    int count;
+    int exports;   /* the first, -1 */
+    int questions; /* the first, -1 */
+    bool due;      /* it waits for a turn */
 } pxc_rx_name_t;
 
-/* The definition of the name in the plain star targets of f, else 0; *many when
- * they hold two. Asks the targets for the name, or the nodes of the name for
- * their file, whichever are fewer. */
-static int64_t pxc_rx_star_def(const pxc_rx_ctx_t *c, const pxc_rx_file_t *f,
-                               const pxc_rx_name_t *name, bool *many) {
-    bool by_name = name->count <= f->plain_count;
-    int64_t found = 0;
-    for (int i = 0; i < (by_name ? name->count : f->plain_count); i++) {
-        pxc_barrel_step();
-        const char *path = by_name ? name->nodes[i]->file_path : f->plain[i];
-        if (!path || (by_name && !bsearch(&path, f->plain, (size_t)f->plain_count,
-                                          sizeof(*f->plain), pxc_rx_cmp_path))) {
-            continue;
-        }
-        const cbm_gbuf_node_t *def = pxc_defined_symbol(c->gbuf, c->project, path, name->text);
-        if (def && !def->typed_only) { /* the name index leaves such a node out */
-            *many = *many || (found != 0 && found != def->id);
-            found = def->id;
-        }
-    }
-    return found;
-}
+typedef struct {
+    const cbm_gbuf_node_t *node;
+    bool loose; /* no module syntax: every definition counts as exported */
+    /* It, or a file it star-exports, exports a name that nobody can read: what
+     * its star lines bring may be exported twice. */
+    bool unread;
+    int above; /* its first entry in `above`: the files that star-export it */
+    int above_count;
+    /* The turn of one name (pxc_rx_turn): valid when `turn` is the present one. */
+    int turn;
+    int64_t value;
+    int exports_it; /* the turn in which it exports the name itself */
+    int asked;      /* the turn in which `question` asks it for the name */
+    int question;
+} pxc_rx_file_t;
 
-/* Join one finding into the answer of state i: a definition, or (many) an
- * answer that is already several definitions or incomplete. */
-static void pxc_rx_join(pxc_rx_ctx_t *c, int i, int64_t def, bool many) {
-    pxc_rx_state_t *s = &c->states.items[i];
-    if (many) {
-        s->many = true;
-    } else if (def != 0 && s->def == 0) {
-        s->def = def;
-    } else if (def != 0 && s->def != def) {
-        s->many = true;
-    }
-}
+/* `export * from` a file, by index. */
+typedef struct {
+    int from;
+    int to;
+} pxc_rx_star_t;
 
-/* The index of the state of (file, name), created unvisited on first use;
- * -1 when it cannot be stored (the caller's answer is then incomplete). */
-static int pxc_rx_state(pxc_rx_ctx_t *c, int64_t file_id, const char *name) {
-    char buf[CBM_SZ_512];
-    const char *key = pxc_rx_name_key(c, buf, file_id, name);
-    if (!key) {
-        return -1;
-    }
-    intptr_t known = (intptr_t)cbm_ht_get(c->state_ix, key);
+/* One resolve. Everything grows with the files read, their export lines and the
+ * questions; nothing is kept per name and file. */
+typedef struct {
+    const cbm_gbuf_t *gbuf;
+    const cbm_pipeline_ctx_t *ctx;
+    const char *project;
+    CBMHashTable *scopes;        /* this run's (CBMTsBarrels) */
+    CBMHashTable *stored_scopes; /* an update's, of the files it does not re-parse */
+    CBMArena arena;
+    CBMHashTable *file_ix;     /* rel_path -> index + 1 */
+    CBMHashTable *name_ix;     /* text -> index + 1 */
+    CBMHashTable *question_ix; /* "file name" -> index + 1 */
+    CBM_DYN_ARRAY(pxc_rx_file_t) files;
+    CBM_DYN_ARRAY(pxc_rx_name_t) names;
+    CBM_DYN_ARRAY(pxc_rx_export_t) exports;
+    CBM_DYN_ARRAY(pxc_rx_question_t) questions;
+    CBM_DYN_ARRAY(pxc_rx_star_t) stars;
+    CBM_DYN_ARRAY(int) work; /* the turn's files whose value went up */
+    CBM_DYN_ARRAY(int) due;  /* the names that have a turn, in order */
+    int *above;
+    int loose_count;
+    int turn;
+    bool failed; /* memory ran out: no request gets an answer */
+} pxc_rx_ctx_t;
+
+#define PXC_RX_PUSH(c, array, item)                             \
+    do {                                                        \
+        int had = (array)->count;                               \
+        cbm_da_push(array, item);                               \
+        (c)->failed = (c)->failed || (array)->count != had + 1; \
+    } while (0)
+
+/* The index of a file, given its File node; -1 when memory ran out. */
+static int pxc_rx_file(pxc_rx_ctx_t *c, const cbm_gbuf_node_t *node) {
+    intptr_t known = (intptr_t)cbm_ht_get(c->file_ix, node->file_path);
     if (known > 0) {
         return (int)(known - 1);
     }
-    char *stored = cbm_arena_strdup(&c->arena, key);
-    if (!stored) {
-        c->failed = true;
-        return -1;
+    pxc_rx_file_t file = {.node = node};
+    PXC_RX_PUSH(c, &c->files, file);
+    if (c->failed) {
+        return CBM_NOT_FOUND;
     }
-    pxc_rx_state_t st = {
-        .file_id = file_id, .name = strchr(stored, '\x1f') + SKIP_ONE, .order = -1};
-    int index = c->states.count;
-    cbm_da_push(&c->states, st);
-    if (c->states.count == index) {
-        c->failed = true;
-        return -1;
-    }
-    cbm_ht_set(c->state_ix, stored, (void *)(intptr_t)(index + 1));
-    return index;
+    cbm_ht_set(c->file_ix, node->file_path, (void *)(intptr_t)c->files.count);
+    return c->files.count - 1;
 }
 
-/* State i continues in the search for `name` at file_id. */
-static void pxc_rx_continue_file(pxc_rx_ctx_t *c, int i, int64_t file_id, const char *name) {
-    int to = pxc_rx_state(c, file_id, name);
-    if (to < 0) {
-        pxc_rx_join(c, i, 0, true);
-        return;
+static int pxc_rx_name(pxc_rx_ctx_t *c, const char *text) {
+    intptr_t known = (intptr_t)cbm_ht_get(c->name_ix, text);
+    if (known > 0) {
+        return (int)(known - 1);
     }
-    int before = c->succ.count;
-    cbm_da_push(&c->succ, to);
-    if (c->succ.count == before) {
-        c->failed = true;
+    pxc_rx_name_t name = {
+        .text = cbm_arena_strdup(&c->arena, text), .exports = -1, .questions = -1};
+    c->failed = c->failed || !name.text;
+    PXC_RX_PUSH(c, &c->names, name);
+    if (c->failed) {
+        return CBM_NOT_FOUND;
     }
+    cbm_ht_set(c->name_ix, name.text, (void *)(intptr_t)c->names.count);
+    return c->names.count - 1;
+}
+
+/* The question what `file` exports as `text`, asked once; -1 when memory ran
+ * out. */
+static int pxc_rx_ask(pxc_rx_ctx_t *c, int file, const char *text) {
+    int name = file < 0 ? CBM_NOT_FOUND : pxc_rx_name(c, text);
+    if (name < 0) {
+        return CBM_NOT_FOUND;
+    }
+    char key[CBM_SZ_32];
+    snprintf(key, sizeof(key), "%d %d", file, name);
+    intptr_t known = (intptr_t)cbm_ht_get(c->question_ix, key);
+    if (known > 0) {
+        return (int)(known - 1);
+    }
+    const char *stored = cbm_arena_strdup(&c->arena, key);
+    c->failed = c->failed || !stored;
+    pxc_rx_question_t question = {
+        .next = c->names.items[name].questions, .file = file, .name = name, .askers = -1};
+    PXC_RX_PUSH(c, &c->questions, question);
+    if (c->failed) {
+        return CBM_NOT_FOUND;
+    }
+    c->names.items[name].questions = c->questions.count - 1;
+    cbm_ht_set(c->question_ix, stored, (void *)(intptr_t)c->questions.count);
+    return c->questions.count - 1;
 }
 
 /* What `name` is at an IMPORTS target that is a definition, else NULL. A file
@@ -3544,228 +3191,545 @@ static const cbm_gbuf_node_t *pxc_rx_direct(const pxc_rx_ctx_t *c, const cbm_gbu
     return strcmp(target->name, name) == 0 ? target : NULL;
 }
 
-/* State i continues at an IMPORTS target: a definition, or a file. */
-static void pxc_rx_continue(pxc_rx_ctx_t *c, int i, const cbm_gbuf_node_t *target,
-                            const char *name) {
-    if (!target || !target->label) {
+/* Make `e` what an import of `name` from an IMPORTS target stands for; it stays
+ * PXC_RX_UNKNOWN when that is nothing the graph has. */
+static void pxc_rx_from(pxc_rx_ctx_t *c, pxc_rx_export_t *e, const cbm_gbuf_node_t *target,
+                        const char *name) {
+    if (!target || !target->label || !name) {
         return;
     }
     if (!pxc_label_is_container(target->label)) {
         const cbm_gbuf_node_t *def = pxc_rx_direct(c, target, name);
-        if (def) {
-            pxc_rx_join(c, i, def->id, false);
-        }
+        e->value = def ? def->id : PXC_RX_UNKNOWN;
         return;
     }
     const cbm_gbuf_node_t *file = pxc_barrel_file_of(c->gbuf, c->project, target);
     if (file && file->file_path) {
-        pxc_rx_continue_file(c, i, file->id, name);
+        e->question = pxc_rx_ask(c, pxc_rx_file(c, file), name);
     }
 }
 
-/* Whether the search for the name ends without a definition at the star target
- * f itself, so that it needs no state there: f has no star targets that
- * re-export too, does not re-export the name, and neither f nor its plain star
- * targets define it. An index that star-exports many small barrels asks each of
- * them for every name: that costs a comparison, not a state. */
-static bool pxc_rx_misses(pxc_rx_ctx_t *c, pxc_rx_file_t *f, const pxc_rx_name_t *name) {
-    if (!pxc_rx_index(c, f) || f->barrel_count > 0 || f->unread) {
+/* ── Reading a file ── */
+
+/* A line of a file's scope (doclink_ts.c) that the search reads: its imports (I,
+ * with `imports`), its `export *` lines (A), the names it exports (F S L E, D
+ * when it is exported under its own name) and whether it is a module (M). */
+static bool pxc_ts_line_counts(const char *line, size_t len, bool imports) {
+    if (len == 0 || !strchr(imports ? "IAFSLEDM" : "AFSLEDM", line[0])) {
         return false;
     }
-    if (f->names) {
-        char buf[CBM_SZ_512];
-        const char *key = pxc_rx_name_key(c, buf, f->node->id, name->text);
-        if (!key || cbm_ht_has(c->named, key)) {
-            return false;
-        }
+    if (line[0] != 'D') {
+        return true;
     }
-    bool by_name = name->count <= f->plain_count;
-    bool own =
-        !by_name && pxc_defined_symbol(c->gbuf, c->project, f->node->file_path, name->text) != NULL;
-    for (int i = 0; by_name && i < name->count && !own; i++) {
-        const char *path = name->nodes[i]->file_path;
-        own = path && strcmp(path, f->node->file_path) == 0;
+    const char *flags = line + len;
+    while (flags > line && flags[-1] != '\t') {
+        flags--;
     }
-    bool many = false;
-    return !own && pxc_rx_star_def(c, f, name, &many) == 0;
+    size_t n = (size_t)(line + len - flags);
+    return memchr(flags, 'e', n) != NULL && memchr(flags, 'd', n) == NULL;
 }
 
-/* The first visit of state i: the definitions it finds itself join its
- * answer, and the states it continues in become its successor list. A file
- * that defines the name answers with that definition and continues nowhere. */
-static void pxc_rx_expand(pxc_rx_ctx_t *c, int i) {
-    pxc_barrel_step();
-    cbm_da_clear(&c->succ);
-    const char *name = c->states.items[i].name; /* arena-owned: stable */
-    const cbm_gbuf_node_t *file = cbm_gbuf_find_by_id(c->gbuf, c->states.items[i].file_id);
-    if (!file || !file->file_path) {
-        return;
+/* A record of a file's scope, its fields as doclink_ts.c lists them, "" for a
+ * missing one. */
+enum { PXC_TS_FIELDS = 4 };
+typedef struct {
+    char kind;
+    const char *field[PXC_TS_FIELDS];
+} pxc_ts_rec_t;
+
+/* An import or a re-export of the file, from its edge: the local or the public
+ * name, for a re-export the name at the target. */
+typedef struct {
+    const char *name;
+    const char *imported; /* NULL: an import */
+    const cbm_gbuf_node_t *target;
+} pxc_rx_bind_t;
+
+/* A file while it is read. */
+typedef struct {
+    int file;
+    pxc_ts_rec_t *recs; /* sorted (pxc_ts_cmp_rec) */
+    int rec_count;
+    pxc_rx_bind_t *binds; /* sorted (pxc_rx_cmp_bind) */
+    int bind_count;
+} pxc_rx_reading_t;
+
+/* The scope of a file, for the caller to cut up; NULL when it has none. */
+static char *pxc_rx_scope(pxc_rx_ctx_t *c, const char *rel_path) {
+    static const char tag[] = CBM_DOCLINK_TS_SCOPE_TAG "\n";
+    char *text = (char *)cbm_ht_get(c->scopes, rel_path);
+    if (text || c->ctx->doc_link_base_count == 0) {
+        return text;
     }
-    const cbm_gbuf_node_t *def = pxc_defined_symbol(c->gbuf, c->project, file->file_path, name);
-    if (def) {
-        pxc_rx_join(c, i, def->id, false);
-        return;
-    }
-    pxc_rx_file_t *f = pxc_rx_file(c, file);
-    char buf[CBM_SZ_512];
-    const char *key = pxc_rx_name_key(c, buf, file->id, name);
-    if (!f || !key || !pxc_rx_index(c, f)) {
-        pxc_rx_join(c, i, 0, true);
-        return;
-    }
-    const pxc_rx_entry_t *entry = (const pxc_rx_entry_t *)cbm_ht_get(c->named, key);
-    /* A name the file exports by name comes from that line alone (the ES rule),
-     * and `export *` never re-exports a default export. */
-    bool star = !entry && strcmp(name, "default") != 0;
-    for (; entry; entry = entry->next) {
-        pxc_barrel_step();
-        if (entry->node_id == 0 || !entry->imported) {
-            pxc_rx_join(c, i, entry->node_id, entry->node_id == 0);
-        } else {
-            pxc_rx_continue(c, i, cbm_gbuf_find_by_id(c->gbuf, entry->node_id), entry->imported);
-        }
-    }
-    if (star && f->unread) {
-        pxc_rx_join(c, i, 0, true);
-    } else if (star) {
-        pxc_barrel_step();
-        pxc_rx_name_t searched = {.text = name};
-        (void)cbm_gbuf_find_by_name(c->gbuf, name, &searched.nodes, &searched.count);
-        bool many = false;
-        int64_t star_def = pxc_rx_star_def(c, f, &searched, &many);
-        pxc_rx_join(c, i, star_def, many);
-        for (int b = 0; b < f->barrel_count; b++) {
-            pxc_barrel_step();
-            if (!pxc_rx_misses(c, f->barrels[b], &searched)) {
-                pxc_rx_continue_file(c, i, f->barrels[b]->node->id, name);
+    if (!c->stored_scopes) {
+        c->stored_scopes = cbm_ht_create(CBM_SZ_1K);
+        for (int i = 0; c->stored_scopes && i < c->ctx->doc_link_base_count; i++) {
+            const cbm_doclink_scope_t *base = &c->ctx->doc_link_base[i];
+            if (base->rel_path && base->scope &&
+                strncmp(base->scope, tag, sizeof(tag) - SKIP_ONE) == 0) {
+                cbm_ht_set(c->stored_scopes, base->rel_path, (void *)base->scope);
             }
         }
     }
-    if (c->succ.count == 0) {
-        return;
+    const char *stored =
+        c->stored_scopes ? (const char *)cbm_ht_get(c->stored_scopes, rel_path) : NULL;
+    text = stored ? cbm_arena_strdup(&c->arena, stored) : NULL;
+    c->failed = c->failed || !c->stored_scopes || (stored && !text);
+    return text;
+}
+
+static int pxc_ts_cmp_rec(const void *a, const void *b) {
+    const pxc_ts_rec_t *ra = (const pxc_ts_rec_t *)a;
+    const pxc_ts_rec_t *rb = (const pxc_ts_rec_t *)b;
+    int order = (int)ra->kind - (int)rb->kind;
+    for (int i = 0; order == 0 && i < PXC_TS_FIELDS; i++) {
+        order = strcmp(ra->field[i], rb->field[i]);
     }
-    int *succ = (int *)cbm_arena_alloc(&c->arena, (size_t)c->succ.count * sizeof(int));
-    if (!succ) {
+    return order;
+}
+
+/* Read the records of a scope, cutting `text` at its tabs and line ends. */
+static void pxc_rx_read_scope(pxc_rx_ctx_t *c, char *text, pxc_rx_reading_t *r) {
+    size_t lines = 0;
+    for (const char *p = text; *p; p++) {
+        lines += *p == '\n';
+    }
+    r->recs = (pxc_ts_rec_t *)cbm_arena_alloc(&c->arena, (lines + SKIP_ONE) * sizeof(*r->recs));
+    if (!r->recs) {
         c->failed = true;
         return;
     }
-    memcpy(succ, c->succ.items, (size_t)c->succ.count * sizeof(int));
-    c->states.items[i].succ = succ;
-    c->states.items[i].succ_count = c->succ.count;
-}
-
-/* Enter state i: number it, put it on the component stack, expand it and
- * start its frame. */
-static void pxc_rx_enter(pxc_rx_ctx_t *c, int i) {
-    pxc_rx_state_t *s = &c->states.items[i];
-    s->order = c->next_order;
-    s->low = c->next_order;
-    s->on_stack = true;
-    c->next_order++;
-    int stacked = c->stack.count;
-    cbm_da_push(&c->stack, i);
-    pxc_rx_expand(c, i);
-    pxc_rx_frame_t frame = {.state = i, .next = 0};
-    int framed = c->frames.count;
-    cbm_da_push(&c->frames, frame);
-    if (c->stack.count == stacked || c->frames.count == framed) {
-        c->failed = true;
-    }
-}
-
-/* A state whose depth-first visit is done. When it is the first state of its
- * component, the component is complete: its states share the join of their
- * answers (each already holds the answers of the completed components it
- * reaches) and leave the stack. */
-static void pxc_rx_finish(pxc_rx_ctx_t *c, int i) {
-    if (c->states.items[i].low != c->states.items[i].order) {
-        return;
-    }
-    int first = c->stack.count;
-    int64_t def = 0;
-    bool many = false;
-    do {
-        first--;
-        const pxc_rx_state_t *m = &c->states.items[c->stack.items[first]];
-        if (m->many || (m->def != 0 && def != 0 && m->def != def)) {
-            many = true;
-        } else if (m->def != 0) {
-            def = m->def;
+    char *line = strchr(text, '\n'); /* the tag line has no record */
+    while (line) {
+        char *field = line + SKIP_ONE;
+        line = strchr(field, '\n');
+        if (line) {
+            *line = '\0';
         }
-    } while (first > 0 && c->stack.items[first] != i);
-    for (int k = first; k < c->stack.count; k++) {
-        pxc_rx_state_t *m = &c->states.items[c->stack.items[k]];
-        m->def = def;
-        m->many = many;
-        m->on_stack = false;
-    }
-    c->stack.count = first;
-}
-
-/* Answer state root and every state it reaches that has no answer yet: an
- * iterative depth-first walk (no recursion) over states created on first
- * use, with Tarjan's components, so a star cycle gets one answer instead of a
- * revisit. Every state is expanded once per pass and every successor examined
- * once, so the work of a pass is linear in the states and successors its
- * requests reach, however many requests share them; no depth or count limit
- * decides an answer. */
-static void pxc_rx_solve(pxc_rx_ctx_t *c, int root) {
-    if (c->states.items[root].order >= 0) {
-        return; /* answered for an earlier request */
-    }
-    cbm_da_clear(&c->frames);
-    pxc_rx_enter(c, root);
-    while (c->frames.count > 0 && !c->failed) {
-        pxc_rx_frame_t *top = &c->frames.items[c->frames.count - 1];
-        int s = top->state;
-        if (top->next < c->states.items[s].succ_count) {
-            int t = c->states.items[s].succ[top->next++]; /* before any push moves frames */
-            pxc_barrel_step();
-            if (c->states.items[t].order < 0) {
-                pxc_rx_enter(c, t);
-            } else if (c->states.items[t].on_stack) {
-                if (c->states.items[t].order < c->states.items[s].low) {
-                    c->states.items[s].low = c->states.items[t].order;
-                }
-            } else {
-                pxc_rx_join(c, s, c->states.items[t].def, c->states.items[t].many);
-            }
+        if (!pxc_ts_line_counts(field, strlen(field), true)) {
             continue;
         }
-        c->frames.count--;
-        pxc_rx_finish(c, s);
-        if (c->frames.count == 0) {
-            break;
-        }
-        int parent = c->frames.items[c->frames.count - 1].state;
-        if (c->states.items[s].on_stack) {
-            if (c->states.items[s].low < c->states.items[parent].low) {
-                c->states.items[parent].low = c->states.items[s].low;
+        pxc_ts_rec_t rec = {.kind = field[0]};
+        for (int i = 0; i < PXC_TS_FIELDS; i++) {
+            field = field ? strchr(field, '\t') : NULL;
+            if (field) {
+                *field++ = '\0';
             }
+            rec.field[i] = field ? field : "";
+        }
+        r->recs[r->rec_count++] = rec;
+    }
+    qsort(r->recs, (size_t)r->rec_count, sizeof(*r->recs), pxc_ts_cmp_rec);
+}
+
+/* The first record of `kind` whose first field is `text`, else NULL. */
+static const pxc_ts_rec_t *pxc_rx_record(const pxc_rx_reading_t *r, char kind, const char *text) {
+    const pxc_ts_rec_t first = {.kind = kind, .field = {text, "", "", ""}};
+    int lo = 0;
+    int hi = r->rec_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        if (pxc_ts_cmp_rec(&r->recs[mid], &first) < 0) {
+            lo = mid + SKIP_ONE;
         } else {
-            pxc_rx_join(c, parent, c->states.items[s].def, c->states.items[s].many);
+            hi = mid;
+        }
+    }
+    const pxc_ts_rec_t *rec = lo < r->rec_count ? &r->recs[lo] : NULL;
+    return rec && rec->kind == kind && strcmp(rec->field[0], text) == 0 ? rec : NULL;
+}
+
+/* The `type` edges out of node id, in c->arena: the graph's, then on a
+ * closure repair the stored ones its graph lacks (ctx->ts_barrel_store). The
+ * union is exact: a repair's graph holds the edges of the files it re-parses,
+ * which the store no longer has, and the store those of every other file. 0
+ * when there are none, or on a failure (c->failed is set). */
+static int pxc_rx_edges(pxc_rx_ctx_t *c, int64_t id, const char *type, const CBMStoredEdge **out) {
+    *out = NULL;
+    const cbm_gbuf_edge_t **edges = NULL;
+    int count = 0;
+    if (cbm_gbuf_find_edges_by_source_type(c->gbuf, id, type, &edges, &count) != 0) {
+        count = 0;
+    }
+    const CBMTsBarrelStore *store = c->ctx->ts_barrel_store;
+    const CBMStoredEdge *stored = NULL;
+    int stored_count = 0;
+    if (store && store->edges) {
+        stored_count = store->edges(store->ud, id, type, &c->arena, &stored);
+        if (stored_count < 0) {
+            c->failed = true;
+            return 0;
+        }
+    }
+    if (count + stored_count == 0) {
+        return 0;
+    }
+    CBMStoredEdge *all = (CBMStoredEdge *)cbm_arena_alloc(
+        &c->arena, (size_t)(count + stored_count) * sizeof(CBMStoredEdge));
+    if (!all) {
+        c->failed = true;
+        return 0;
+    }
+    for (int i = 0; i < count; i++) {
+        all[i] = (CBMStoredEdge){.target_id = edges[i]->target_id,
+                                 .properties_json = edges[i]->properties_json};
+    }
+    for (int i = 0; i < stored_count; i++) {
+        all[count + i] = stored[i];
+    }
+    *out = all;
+    return count + stored_count;
+}
+
+static int pxc_rx_cmp_bind(const void *a, const void *b) {
+    const pxc_rx_bind_t *ba = (const pxc_rx_bind_t *)a;
+    const pxc_rx_bind_t *bb = (const pxc_rx_bind_t *)b;
+    int order = strcmp(ba->name, bb->name);
+    return order ? order
+                 : strcmp(ba->imported ? ba->imported : "", bb->imported ? bb->imported : "");
+}
+
+/* The target of the file's import of `name` (`imported` NULL), or of its
+ * re-export of `imported` as `name`. NULL when there is none (a package of no
+ * indexed file has no edge), and when there are two: which one is meant, the
+ * edges do not tell. */
+static const cbm_gbuf_node_t *pxc_rx_bound(const pxc_rx_reading_t *r, const char *name,
+                                           const char *imported) {
+    const pxc_rx_bind_t first = {.name = name, .imported = imported};
+    int lo = 0;
+    int hi = r->bind_count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / PAIR_LEN;
+        if (pxc_rx_cmp_bind(&r->binds[mid], &first) < 0) {
+            lo = mid + SKIP_ONE;
+        } else {
+            hi = mid;
+        }
+    }
+    const cbm_gbuf_node_t *target = NULL;
+    for (; lo < r->bind_count && pxc_rx_cmp_bind(&r->binds[lo], &first) == 0; lo++) {
+        if (target && target != r->binds[lo].target) {
+            return NULL;
+        }
+        target = r->binds[lo].target;
+    }
+    return target;
+}
+
+/* Read the file's import edges: its star targets, and what its names are bound
+ * to. An import that binds no name (`import './x'`) carries the path's last
+ * segment for one: it is left out. Returns whether the file re-exports anything. */
+static bool pxc_rx_read_edges(pxc_rx_ctx_t *c, pxc_rx_reading_t *r) {
+    const CBMStoredEdge *edges = NULL;
+    const cbm_gbuf_node_t *node = c->files.items[r->file].node;
+    int count = pxc_rx_edges(c, node->id, "IMPORTS", &edges);
+    if (count == 0) {
+        return false;
+    }
+    r->binds = (pxc_rx_bind_t *)cbm_arena_alloc(&c->arena, (size_t)count * sizeof(*r->binds));
+    if (!r->binds) {
+        c->failed = true;
+        return false;
+    }
+    bool passes = false;
+    for (int i = 0; i < count; i++) {
+        pxc_barrel_step();
+        const char *props = edges[i].properties_json;
+        const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(c->gbuf, edges[i].target_id);
+        if (!target || !props || strstr(props, CBM_IMPORT_PROP_STAND_IN)) {
+            continue;
+        }
+        char kind[CBM_SZ_16] = "";
+        bool reexport = pxc_edge_string_prop(props, "reexport", kind, sizeof(kind));
+        passes = passes || reexport;
+        if (strcmp(kind, "star") == 0) {
+            const cbm_gbuf_node_t *to = pxc_barrel_file_of(c->gbuf, c->project, target);
+            int index = to && to->file_path ? pxc_rx_file(c, to) : CBM_NOT_FOUND;
+            if (index >= 0 && index != r->file) {
+                pxc_rx_star_t line = {.from = r->file, .to = index};
+                PXC_RX_PUSH(c, &c->stars, line);
+            }
+        } else if (!reexport || strcmp(kind, "named") == 0) {
+            pxc_rx_bind_t bind = {.name = pxc_edge_name(&c->arena, props, "local_name"),
+                                  .target = target};
+            bind.imported = reexport ? pxc_edge_name(&c->arena, props, "imported") : NULL;
+            if (bind.name && (bind.imported || !reexport)) {
+                r->binds[r->bind_count++] = bind;
+            }
+        }
+    }
+    qsort(r->binds, (size_t)r->bind_count, sizeof(*r->binds), pxc_rx_cmp_bind);
+    return passes;
+}
+
+/* Note one export of a file, in the lists of its name and of its question. */
+static void pxc_rx_export(pxc_rx_ctx_t *c, pxc_rx_export_t e, const char *text) {
+    pxc_barrel_step();
+    e.name = pxc_rx_name(c, text);
+    if (e.name < 0) {
+        return;
+    }
+    e.next = c->names.items[e.name].exports;
+    e.next_asker = e.question >= 0 ? c->questions.items[e.question].askers : -1;
+    PXC_RX_PUSH(c, &c->exports, e);
+    if (c->failed) {
+        return;
+    }
+    c->names.items[e.name].exports = c->exports.count - 1;
+    if (e.question >= 0) {
+        c->questions.items[e.question].askers = c->exports.count - 1;
+    }
+}
+
+/* One record of an exported name. An imported name is what its import binds:
+ * `import { a as b } from './m'; export { b as c }` exports m's `a`, and so does
+ * `import { c } from './m'; export { a as c } from './m'`, whose two lines share
+ * one edge. */
+static void pxc_rx_read_export(pxc_rx_ctx_t *c, const pxc_rx_reading_t *r,
+                               const pxc_ts_rec_t *rec) {
+    const char *text = pxc_ts_name(&c->arena, rec->field[0]);
+    if (!text) {
+        c->files.items[r->file].unread = true;
+        return;
+    }
+    if (strcmp(text, "default") == 0 && rec->kind != 'F') {
+        return; /* what a file exports by default is not looked up */
+    }
+    pxc_rx_export_t e = {.file = r->file, .question = -1, .value = PXC_RX_UNKNOWN};
+    const char *local = rec->kind == 'L' ? rec->field[SKIP_ONE] : rec->field[0];
+    const pxc_ts_rec_t *import =
+        rec->kind == 'F' || rec->kind == 'L' ? pxc_rx_record(r, 'I', local) : NULL;
+    if (rec->kind == 'F') {
+        const char *imported = rec->field[PAIR_LEN];
+        const cbm_gbuf_node_t *target = pxc_rx_bound(r, local, imported);
+        if (!target && import && strcmp(import->field[PAIR_LEN], rec->field[SKIP_ONE]) == 0) {
+            target = pxc_rx_bound(r, local, NULL);
+        }
+        e.type_only = rec->field[PXC_TS_FIELDS - 1][0] != '\0';
+        pxc_rx_from(c, &e, target, pxc_ts_name(&c->arena, imported));
+    } else if (rec->kind == 'L') {
+        e.type_only = rec->field[PAIR_LEN][0] != '\0';
+        char kind = import ? import->field[SKIP_ONE][0] : '\0';
+        if (!import) {
+            e.own = pxc_ts_name(&c->arena, local);
+        } else if (kind != 's') { /* 's' is the module itself, 'd' its default export */
+            pxc_rx_from(c, &e, pxc_rx_bound(r, local, NULL),
+                        kind == 'd' ? "default"
+                                    : pxc_ts_name(&c->arena, import->field[PXC_TS_FIELDS - 1]));
+        }
+    } else if (rec->kind != 'S') {
+        e.own = text;
+    }
+    pxc_rx_export(c, e, text);
+}
+
+/* Read what a file exports. The files its lines name join c->files, and are read
+ * in their turn. */
+static void pxc_rx_read(pxc_rx_ctx_t *c, int file) {
+    pxc_rx_reading_t r = {.file = file};
+    char *text = pxc_rx_scope(c, c->files.items[file].node->file_path);
+    if (text) {
+        pxc_rx_read_scope(c, text, &r);
+    }
+    bool module = false;
+    bool passes_on = !text;
+    for (int i = 0; i < r.rec_count; i++) {
+        char kind = r.recs[i].kind;
+        module = module || kind == 'M';
+        passes_on = passes_on || kind == 'A' || kind == 'F' ||
+                    (kind == 'L' && pxc_rx_record(&r, 'I', r.recs[i].field[SKIP_ONE]));
+    }
+    bool passes = passes_on && pxc_rx_read_edges(c, &r);
+    if (c->failed) {
+        return;
+    }
+    c->files.items[file].loose = !module;
+    c->loose_count += !module;
+    c->files.items[file].unread = !text && passes;
+    for (int i = 0; i < r.rec_count; i++) {
+        if (strchr("FSLED", r.recs[i].kind)) {
+            pxc_rx_read_export(c, &r, &r.recs[i]);
         }
     }
 }
 
-/* The one definition `name` reaches from target, else 0. */
-static int64_t pxc_rx_walk(pxc_rx_ctx_t *c, const cbm_gbuf_node_t *target, const char *name) {
-    if (!target || !target->label || c->failed) {
-        return 0;
+/* The star lines, by the file they name; and up those lines, which files export
+ * a name that nobody can read. */
+static bool pxc_rx_link_stars(pxc_rx_ctx_t *c) {
+    c->above = (int *)cbm_arena_alloc(&c->arena, ((size_t)c->stars.count + SKIP_ONE) * sizeof(int));
+    if (!c->above) {
+        return false;
     }
-    if (!pxc_label_is_container(target->label)) {
-        return target->qualified_name ? target->id : 0;
+    for (int i = 0; i < c->stars.count; i++) {
+        c->files.items[c->stars.items[i].to].above_count++;
     }
-    const cbm_gbuf_node_t *file = pxc_barrel_file_of(c->gbuf, c->project, target);
-    int s = file && file->file_path ? pxc_rx_state(c, file->id, name) : -1;
-    if (s < 0) {
-        return 0;
+    int above = 0;
+    for (int i = 0; i < c->files.count; i++) {
+        pxc_rx_file_t *f = &c->files.items[i];
+        f->above = above;
+        above += f->above_count;
+        f->above_count = 0;
+        if (f->unread) {
+            PXC_RX_PUSH(c, &c->work, i);
+        }
     }
-    pxc_rx_solve(c, s);
-    if (c->failed) {
-        return 0;
+    for (int i = 0; i < c->stars.count; i++) {
+        pxc_rx_file_t *to = &c->files.items[c->stars.items[i].to];
+        c->above[to->above + to->above_count++] = c->stars.items[i].from;
     }
-    return c->states.items[s].many ? 0 : c->states.items[s].def;
+    while (c->work.count > 0) {
+        const pxc_rx_file_t f = c->files.items[c->work.items[--c->work.count]];
+        for (int i = 0; i < f.above_count; i++) {
+            int up = c->above[f.above + i];
+            if (!c->files.items[up].unread) {
+                c->files.items[up].unread = true;
+                PXC_RX_PUSH(c, &c->work, up);
+            }
+        }
+    }
+    return !c->failed;
+}
+
+/* ── One name after the other ── */
+
+/* Let `name` have a turn, when anybody asks for it and it does not wait for one. */
+static void pxc_rx_due(pxc_rx_ctx_t *c, int name) {
+    if (c->names.items[name].questions >= 0 && !c->names.items[name].due) {
+        c->names.items[name].due = true;
+        PXC_RX_PUSH(c, &c->due, name);
+    }
+}
+
+/* Join `value` into what the file has for the present name; the file is looked at
+ * again when that changes it. */
+static void pxc_rx_raise(pxc_rx_ctx_t *c, int file, int64_t value) {
+    pxc_barrel_step();
+    pxc_rx_file_t *f = &c->files.items[file];
+    int64_t before = f->turn == c->turn ? f->value : PXC_RX_NOTHING;
+    int64_t after = pxc_rx_join(before, value);
+    if (after != before) {
+        f->turn = c->turn;
+        f->value = after;
+        PXC_RX_PUSH(c, &c->work, file);
+    }
+}
+
+/* The present name's question `q` has `value`: the exports that asked it take
+ * it over, those of the same name at once, the others in a turn of their name. */
+static void pxc_rx_answer(pxc_rx_ctx_t *c, int q, int64_t value) {
+    pxc_rx_question_t *question = &c->questions.items[q];
+    int64_t after = pxc_rx_join(question->value, value);
+    if (after == question->value) {
+        return;
+    }
+    question->value = after;
+    for (int i = question->askers; i >= 0; i = c->exports.items[i].next_asker) {
+        const pxc_rx_export_t *e = &c->exports.items[i];
+        if (e->name == question->name) {
+            pxc_rx_raise(c, e->file, after);
+        } else {
+            pxc_rx_due(c, e->name);
+        }
+    }
+}
+
+/* What an export stands for as far as it is known. A definition of its file is
+ * looked up now, when somebody asks for the name. */
+static int64_t pxc_rx_export_value(const pxc_rx_ctx_t *c, pxc_rx_export_t *e) {
+    if (e->question >= 0) {
+        return c->questions.items[e->question].value;
+    }
+    if (e->own) {
+        const cbm_gbuf_node_t *def = pxc_defined_symbol(
+            c->gbuf, c->project, c->files.items[e->file].node->file_path, e->own);
+        e->value = def ? def->id : PXC_RX_UNKNOWN;
+        e->own = NULL;
+    }
+    return e->value;
+}
+
+/* A file without module syntax counts as exporting all its definitions: raise
+ * those of the name `text`. */
+static void pxc_rx_raise_loose(pxc_rx_ctx_t *c, const char *text) {
+    const cbm_gbuf_node_t **nodes = NULL;
+    int count = 0;
+    if (c->loose_count == 0 || cbm_gbuf_find_by_name(c->gbuf, text, &nodes, &count) != 0) {
+        return;
+    }
+    for (int i = 0; i < count; i++) {
+        pxc_barrel_step();
+        const char *path = nodes[i]->file_path;
+        int file = path ? (int)(intptr_t)cbm_ht_get(c->file_ix, path) - 1 : CBM_NOT_FOUND;
+        if (file >= 0 && c->files.items[file].loose &&
+            pxc_defined_symbol(c->gbuf, c->project, path, text) == nodes[i]) {
+            c->files.items[file].exports_it = c->turn;
+            pxc_rx_raise(c, file, nodes[i]->id);
+        }
+    }
+}
+
+/* What every file has for one name: its own export of it, else what its star
+ * targets have. A name a file exports itself comes from that line alone (the ES
+ * rule); `export *` never brings a default export. */
+static void pxc_rx_turn(pxc_rx_ctx_t *c, int name) {
+    c->turn++;
+    cbm_da_clear(&c->work);
+    const pxc_rx_name_t *n = &c->names.items[name];
+    for (int q = n->questions; q >= 0; q = c->questions.items[q].next) {
+        c->files.items[c->questions.items[q].file].asked = c->turn;
+        c->files.items[c->questions.items[q].file].question = q;
+    }
+    for (int i = n->exports; i >= 0; i = c->exports.items[i].next) {
+        pxc_rx_export_t *e = &c->exports.items[i];
+        if (!e->type_only) {
+            c->files.items[e->file].exports_it = c->turn;
+        }
+        pxc_rx_raise(c, e->file, pxc_rx_export_value(c, e));
+    }
+    pxc_rx_raise_loose(c, n->text);
+    bool by_star = strcmp(n->text, "default") != 0;
+    while (c->work.count > 0) {
+        const pxc_rx_file_t f = c->files.items[c->work.items[--c->work.count]];
+        if (f.asked == c->turn) {
+            pxc_rx_answer(c, f.question, f.value);
+        }
+        for (int i = 0; by_star && i < f.above_count; i++) {
+            int up = c->above[f.above + i];
+            const pxc_rx_file_t *u = &c->files.items[up];
+            if (u->exports_it != c->turn) {
+                pxc_rx_raise(c, up, u->unread ? PXC_RX_UNKNOWN : f.value);
+            }
+        }
+    }
+}
+
+/* Every name that somebody asks for has its turns. When no answer changes any
+ * more, a file that takes a name from one that does not have it still exports
+ * that name: what it is, nobody knows. */
+static void pxc_rx_turns(pxc_rx_ctx_t *c) {
+    int at = 0;
+    for (int n = c->names.count; n-- > 0;) {
+        pxc_rx_due(c, n); /* the last first: a file is read before the ones it asks */
+    }
+    for (bool settled = false; !c->failed; settled = true) {
+        for (; at < c->due.count && !c->failed; at++) {
+            c->names.items[c->due.items[at]].due = false;
+            pxc_rx_turn(c, c->due.items[at]);
+        }
+        if (settled) {
+            return;
+        }
+        for (int q = 0; q < c->questions.count; q++) {
+            pxc_rx_question_t *question = &c->questions.items[q];
+            if (question->value != PXC_RX_NOTHING) {
+                continue;
+            }
+            question->value = PXC_RX_UNKNOWN;
+            for (int i = question->askers; i >= 0; i = c->exports.items[i].next_asker) {
+                pxc_rx_due(c, c->exports.items[i].name);
+            }
+        }
+    }
 }
 
 CBMTsBarrels *cbm_pxc_ts_barrels_new(void) {
@@ -3774,24 +3738,32 @@ CBMTsBarrels *cbm_pxc_ts_barrels_new(void) {
         return NULL;
     }
     cbm_arena_init(&b->arena);
+    cbm_arena_init(&b->scope_arena);
     b->requests = cbm_ht_create(CBM_SZ_64);
     b->scopes = cbm_ht_create(CBM_SZ_64);
     if (!b->requests || !b->scopes) {
         cbm_ht_free(b->requests);
         cbm_ht_free(b->scopes);
         cbm_arena_destroy(&b->arena);
+        cbm_arena_destroy(&b->scope_arena);
         cbm_free(CBM_MEM_CLASS_RESOLVE, b);
         return NULL;
     }
     return b;
 }
 
+static void pxc_ts_barrels_drop_scopes(CBMTsBarrels *b) {
+    cbm_ht_free(b->scopes);
+    b->scopes = NULL;
+    cbm_arena_destroy(&b->scope_arena);
+}
+
 void cbm_pxc_ts_barrels_free(CBMTsBarrels *b) {
     if (!b) {
         return;
     }
+    pxc_ts_barrels_drop_scopes(b);
     cbm_ht_free(b->requests);
-    cbm_ht_free(b->scopes);
     cbm_da_free(&b->order);
     cbm_arena_destroy(&b->arena);
     cbm_free(CBM_MEM_CLASS_RESOLVE, b);
@@ -3831,62 +3803,99 @@ void cbm_pxc_ts_barrels_request(CBMTsBarrels *b, const char *rel_path, const CBM
 
 void cbm_pxc_ts_barrels_scope(CBMTsBarrels *b, const char *rel_path, const char *scope) {
     static const char tag[] = CBM_DOCLINK_TS_SCOPE_TAG "\n";
-    if (!b || !rel_path || !scope || strncmp(scope, tag, sizeof(tag) - SKIP_ONE) != 0 ||
-        !(strstr(scope, "\nA\t") || strstr(scope, "\nF\t") ||
-          (strstr(scope, "\nI\t") && strstr(scope, "\nL\t")))) {
+    if (!b || !b->scopes || !rel_path || !scope ||
+        strncmp(scope, tag, sizeof(tag) - SKIP_ONE) != 0) {
         return;
     }
-    char *key = cbm_arena_strdup(&b->arena, rel_path);
-    char *text = cbm_arena_strdup(&b->arena, scope);
-    if (key && text) { /* a star line without a scope answers nothing (pxc_rx_index) */
-        cbm_ht_set(b->scopes, key, text);
+    /* only an export by name looks at the imports (pxc_rx_read_export) */
+    bool imports = strstr(scope, "\nL\t") || strstr(scope, "\nF\t");
+    size_t kept = sizeof(tag);
+    for (const char *line = strchr(scope, '\n'); line; line = strchr(line + SKIP_ONE, '\n')) {
+        size_t len = strcspn(line + SKIP_ONE, "\n");
+        kept += pxc_ts_line_counts(line + SKIP_ONE, len, imports) ? len + SKIP_ONE : 0;
+    }
+    char *key = cbm_arena_strdup(&b->scope_arena, rel_path);
+    char *text = (char *)cbm_arena_alloc(&b->scope_arena, kept);
+    if (!key || !text) {
+        return; /* a star line without a scope gives nothing (pxc_rx_read) */
+    }
+    size_t at = sizeof(tag) - PAIR_LEN; /* each line kept brings its line end */
+    memcpy(text, tag, at);
+    for (const char *line = strchr(scope, '\n'); line; line = strchr(line + SKIP_ONE, '\n')) {
+        size_t len = strcspn(line + SKIP_ONE, "\n");
+        if (pxc_ts_line_counts(line + SKIP_ONE, len, imports)) {
+            memcpy(text + at, line, len + SKIP_ONE);
+            at += len + SKIP_ONE;
+        }
+    }
+    text[at] = '\0';
+    cbm_ht_set(b->scopes, key, text);
+}
+
+/* Answer the requests of `b`. */
+static void pxc_rx_resolve(pxc_rx_ctx_t *c, CBMTsBarrels *b) {
+    int *asked =
+        (int *)cbm_arena_alloc(&c->arena, ((size_t)b->order.count + SKIP_ONE) * sizeof(int));
+    if (!asked) {
+        return;
+    }
+    for (int i = 0; i < b->order.count; i++) {
+        const pxc_barrel_req_t *r = b->order.items[i];
+        atomic_fetch_add_explicit(&g_pxc_barrel_requests, 1, memory_order_relaxed);
+        const cbm_gbuf_node_t *file =
+            pxc_barrel_file_of(c->gbuf, c->project, cbm_gbuf_find_by_id(c->gbuf, r->target_id));
+        const char *member = pxc_ts_name(&c->arena, r->member);
+        asked[i] = file && file->file_path && member ? pxc_rx_ask(c, pxc_rx_file(c, file), member)
+                                                     : CBM_NOT_FOUND;
+    }
+    for (int i = 0; i < c->files.count && !c->failed; i++) {
+        pxc_rx_read(c, i); /* the list grows while it is read */
+    }
+    if (c->failed || !pxc_rx_link_stars(c)) {
+        return;
+    }
+    pxc_rx_turns(c);
+    for (int i = 0; i < b->order.count && !c->failed; i++) {
+        const pxc_rx_question_t *q = asked[i] >= 0 ? &c->questions.items[asked[i]] : NULL;
+        if (!q || q->value <= 0) {
+            continue;
+        }
+        /* A module, or a folder's index file, that exports its own definition
+         * of the member is no barrel for it: the import keeps its target, under
+         * whose QN every reader finds the member. */
+        const cbm_gbuf_node_t *own =
+            pxc_defined_symbol(c->gbuf, c->project, c->files.items[q->file].node->file_path,
+                               c->names.items[q->name].text);
+        b->order.items[i]->def_id = own && own->id == q->value ? 0 : q->value;
     }
 }
 
 void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *b, const cbm_pipeline_ctx_t *ctx) {
-    if (!b || !ctx || !ctx->gbuf || b->order.count == 0) {
+    if (!b || !b->scopes || !ctx || !ctx->gbuf) {
         return;
     }
-    const cbm_gbuf_t *gbuf = ctx->gbuf;
-    const char *project_name = ctx->project_name;
-    pxc_rx_ctx_t c = {.gbuf = gbuf,
-                      .stored = ctx->ts_barrel_store,
-                      .ctx = ctx,
-                      .scopes = b->scopes,
-                      .project = project_name};
+    pxc_rx_ctx_t c = {
+        .gbuf = ctx->gbuf, .ctx = ctx, .project = ctx->project_name, .scopes = b->scopes};
     cbm_arena_init(&c.arena);
-    c.files = cbm_ht_create(CBM_SZ_64);
-    c.named = cbm_ht_create(CBM_SZ_64);
-    c.state_ix = cbm_ht_create(CBM_SZ_64);
-    if (c.files && c.named && c.state_ix) {
-        for (int i = 0; i < b->order.count; i++) {
-            pxc_barrel_req_t *r = b->order.items[i];
-            atomic_fetch_add_explicit(&g_pxc_barrel_requests, 1, memory_order_relaxed);
-            const cbm_gbuf_node_t *target = cbm_gbuf_find_by_id(gbuf, r->target_id);
-            r->def_id = 0;
-            if (!target || !target->label || !target->file_path) {
-                continue;
-            }
-            /* A module, or a folder's index file, that defines the member is no
-             * barrel for it: the import keeps its target, under whose QN every
-             * reader finds the member. */
-            const cbm_gbuf_node_t *file = pxc_barrel_file_of(gbuf, project_name, target);
-            if (file && file->file_path &&
-                pxc_defined_symbol(gbuf, project_name, file->file_path, r->member)) {
-                continue;
-            }
-            r->def_id = pxc_rx_walk(&c, target, r->member);
-        }
+    c.file_ix = cbm_ht_create(CBM_SZ_64);
+    c.name_ix = cbm_ht_create(CBM_SZ_64);
+    c.question_ix = cbm_ht_create(CBM_SZ_64);
+    if (c.file_ix && c.name_ix && c.question_ix && b->order.count > 0) {
+        pxc_rx_resolve(&c, b);
     }
-    cbm_ht_free(c.files);
-    cbm_ht_free(c.named);
-    cbm_ht_free(c.state_ix);
+    cbm_ht_free(c.file_ix);
+    cbm_ht_free(c.name_ix);
+    cbm_ht_free(c.question_ix);
     cbm_ht_free(c.stored_scopes);
-    cbm_da_free(&c.states);
-    cbm_da_free(&c.frames);
-    cbm_da_free(&c.stack);
-    cbm_da_free(&c.succ);
+    cbm_da_free(&c.files);
+    cbm_da_free(&c.names);
+    cbm_da_free(&c.exports);
+    cbm_da_free(&c.questions);
+    cbm_da_free(&c.stars);
+    cbm_da_free(&c.work);
+    cbm_da_free(&c.due);
     cbm_arena_destroy(&c.arena);
+    pxc_ts_barrels_drop_scopes(b); /* only the search reads them */
 }
 
 /* The published registry: set by the IMPORTS passes before resolve starts,

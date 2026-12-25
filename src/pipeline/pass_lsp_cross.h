@@ -223,7 +223,7 @@ typedef struct CBMStoredEdge {
 
 /* The edges a closure repair's graph lacks. That repair resolves against
  * proxies of the unchanged files' nodes, which carry their database ids but
- * no edges, so a barrel walk from a re-parsed importer reads the IMPORTS of
+ * no edges, so the search behind a re-parsed importer reads the IMPORTS of
  * the unchanged files here, one node at a time as it reaches them. `edges`
  * writes the `type` edges out of `source_id` into *out (allocated in `arena`,
  * strings too) and returns their count, -1 on a failure. A partial update that
@@ -236,12 +236,12 @@ typedef struct CBMTsBarrelStore {
     void *ud;
 } CBMTsBarrelStore;
 
-/* Keep a file's scope (CBMFileResult.doc_scope) when the file may pass names on:
- * it tells which names the file exports by name. */
+/* Keep the import and export lines of a JS/TS file's scope
+ * (CBMFileResult.doc_scope) until the requests are answered. */
 void cbm_pxc_ts_barrels_scope(CBMTsBarrels *barrels, const char *rel_path, const char *scope);
-/* Answer every recorded request from the re-export IMPORTS edges, the graph's
- * and those of ctx->ts_barrel_store, and from the scopes, this run's and those of
- * ctx->doc_link_base. */
+/* Answer every recorded request from the scopes, this run's and those of
+ * ctx->doc_link_base, and from the IMPORTS edges, the graph's and those of
+ * ctx->ts_barrel_store. */
 void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *barrels, const cbm_pipeline_ctx_t *ctx);
 /* Make `barrels` the registry the import-map builders read (takes ownership
  * and frees the previous one). */
