@@ -1072,7 +1072,7 @@ TEST(store_dependent_files_lookup) {
     const char *targets[] = {"b.py"};
     char **deps = NULL;
     int dep_count = 0;
-    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets, 1, &deps, &dep_count),
+    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets, 1, true, &deps, &dep_count),
               CBM_STORE_OK);
     ASSERT_EQ(dep_count, 2);
     bool saw_a = false;
@@ -1086,7 +1086,7 @@ TEST(store_dependent_files_lookup) {
 
     /* No inbound edges: an isolated target has no dependents. */
     const char *targets_d[] = {"d.py"};
-    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets_d, 1, &deps, &dep_count),
+    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets_d, 1, true, &deps, &dep_count),
               CBM_STORE_OK);
     ASSERT_EQ(dep_count, 0);
     cbm_store_free_dependent_files(deps, dep_count);
@@ -1094,7 +1094,7 @@ TEST(store_dependent_files_lookup) {
     /* A target list already containing the dependent excludes it: asking for
      * dependents of {a.py, b.py} returns only c.py. */
     const char *targets_ab[] = {"a.py", "b.py"};
-    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets_ab, 2, &deps, &dep_count),
+    ASSERT_EQ(cbm_store_get_dependent_files(s, "test", targets_ab, 2, true, &deps, &dep_count),
               CBM_STORE_OK);
     ASSERT_EQ(dep_count, 1);
     ASSERT_STR_EQ(deps[0], "c.py");

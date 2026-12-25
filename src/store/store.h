@@ -200,15 +200,15 @@ void cbm_store_free_lsp_surfaces(cbm_lsp_surface_row_t *rows, int count);
 
 /* Reverse-dependency lookup for closure-repair routing: the DISTINCT
  * file_paths of nodes with at least one edge INTO a node of any file in
- * target_files, or with a route registration that names a handler there,
- * excluding the target files themselves. This is "who consumed these files'
- * definitions" as recorded by the previous generation — served by
+ * target_files or, with `registrars`, with a route registration that names a
+ * handler there, excluding the target files themselves. This is "who consumed
+ * these files' definitions" as recorded by the previous generation — served by
  * idx_edges_target + idx_nodes_file, so cost tracks the result size, not the
  * graph size. out gets a malloc'd array of malloc'd strings; free with
  * cbm_store_free_dependent_files. */
 int cbm_store_get_dependent_files(cbm_store_t *s, const char *project,
-                                  const char *const *target_files, int target_count, char ***out,
-                                  int *out_count);
+                                  const char *const *target_files, int target_count,
+                                  bool registrars, char ***out, int *out_count);
 void cbm_store_free_dependent_files(char **files, int count);
 
 /* Variant partners for closure-repair routing: the files that write another
