@@ -3094,13 +3094,28 @@ typedef struct {
     bool failed; /* an allocation failed: the index or the states are incomplete */
 } pxc_rx_ctx_t;
 
-/* Enter what f exports as `name`. A name too long for a key is not entered, and
- * `export *` must not answer for it. */
+/* The key of (file id, name) in buf, or in the arena when the name is too long
+ * for it; NULL when memory ran out. */
+static const char *pxc_rx_name_key(pxc_rx_ctx_t *c, char buf[CBM_SZ_512], int64_t file_id,
+                                   const char *name) {
+    if (pxc_rx_key(buf, CBM_SZ_512, file_id, name)) {
+        return buf;
+    }
+    size_t size = strlen(name) + CBM_SZ_32;
+    char *key = (char *)cbm_arena_alloc(&c->arena, size);
+    if (!key || !pxc_rx_key(key, size, file_id, name)) {
+        c->failed = true;
+        return NULL;
+    }
+    return key;
+}
+
+/* Enter what f exports as `name`. */
 static void pxc_rx_enter_name(pxc_rx_ctx_t *c, pxc_rx_file_t *f, const char *name, int64_t node_id,
                               const char *imported) {
-    char key[CBM_SZ_512];
-    if (!pxc_rx_key(key, sizeof(key), f->node->id, name)) {
-        f->unread = true;
+    char buf[CBM_SZ_512];
+    const char *key = pxc_rx_name_key(c, buf, f->node->id, name);
+    if (!key) {
         return;
     }
     f->names = true;
@@ -3319,13 +3334,13 @@ static int64_t pxc_rx_bound(const pxc_rx_file_t *f, const char *local) {
  * share one edge. */
 static void pxc_rx_index_export(pxc_rx_ctx_t *c, pxc_rx_file_t *f, const pxc_ts_rec_t *rec) {
     const char *name = pxc_ts_name(&c->arena, rec->field[0]);
-    char key[CBM_SZ_512];
-    if (!name) {
+    char buf[CBM_SZ_512];
+    const char *key = name ? pxc_rx_name_key(c, buf, f->node->id, name) : NULL;
+    if (!key) {
         f->unread = true;
         return;
     }
-    if (strcmp(name, "default") == 0 ||
-        (pxc_rx_key(key, sizeof(key), f->node->id, name) && cbm_ht_has(c->named, key)) ||
+    if (strcmp(name, "default") == 0 || cbm_ht_has(c->named, key) ||
         pxc_defined_symbol(c->gbuf, c->project, f->node->file_path, name)) {
         return;
     }
@@ -3458,8 +3473,9 @@ static void pxc_rx_join(pxc_rx_ctx_t *c, int i, int64_t def, bool many) {
 /* The index of the state of (file, name), created unvisited on first use;
  * -1 when it cannot be stored (the caller's answer is then incomplete). */
 static int pxc_rx_state(pxc_rx_ctx_t *c, int64_t file_id, const char *name) {
-    char key[CBM_SZ_512];
-    if (!pxc_rx_key(key, sizeof(key), file_id, name)) {
+    char buf[CBM_SZ_512];
+    const char *key = pxc_rx_name_key(c, buf, file_id, name);
+    if (!key) {
         return -1;
     }
     intptr_t known = (intptr_t)cbm_ht_get(c->state_ix, key);
@@ -3544,11 +3560,15 @@ static void pxc_rx_continue(pxc_rx_ctx_t *c, int i, const cbm_gbuf_node_t *targe
  * targets define it. An index that star-exports many small barrels asks each of
  * them for every name: that costs a comparison, not a state. */
 static bool pxc_rx_misses(pxc_rx_ctx_t *c, pxc_rx_file_t *f, const pxc_rx_name_t *name) {
-    char key[CBM_SZ_512];
-    if (!pxc_rx_index(c, f) || f->barrel_count > 0 || f->unread ||
-        (f->names &&
-         (!pxc_rx_key(key, sizeof(key), f->node->id, name->text) || cbm_ht_has(c->named, key)))) {
+    if (!pxc_rx_index(c, f) || f->barrel_count > 0 || f->unread) {
         return false;
+    }
+    if (f->names) {
+        char buf[CBM_SZ_512];
+        const char *key = pxc_rx_name_key(c, buf, f->node->id, name->text);
+        if (!key || cbm_ht_has(c->named, key)) {
+            return false;
+        }
     }
     bool by_name = name->count <= f->plain_count;
     bool own =
@@ -3578,8 +3598,9 @@ static void pxc_rx_expand(pxc_rx_ctx_t *c, int i) {
         return;
     }
     pxc_rx_file_t *f = pxc_rx_file(c, file);
-    char key[CBM_SZ_512];
-    if (!f || !pxc_rx_index(c, f) || !pxc_rx_key(key, sizeof(key), file->id, name)) {
+    char buf[CBM_SZ_512];
+    const char *key = pxc_rx_name_key(c, buf, file->id, name);
+    if (!f || !key || !pxc_rx_index(c, f)) {
         pxc_rx_join(c, i, 0, true);
         return;
     }

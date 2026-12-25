@@ -1679,6 +1679,53 @@ TEST(lrp_ts_barrel_explicit_export_wins_over_star) {
     PASS();
 }
 
+/* One very long name costs at most its own answer. A star target defines one of
+ * 600 characters, longer than a search key on the stack; the search for other
+ * names goes on. And the long name itself is found where a barrel gives it a
+ * short one. */
+TEST(lrp_ts_barrel_long_name_costs_no_other_answer) {
+    enum { LONG = 600 };
+    static char name[LONG + 1];
+    static char big[LONG + 128];
+    static char lib[LONG + 128];
+    memset(name, 'n', LONG);
+    snprintf(big, sizeof(big),
+             "export function %s(): number { return 1; }\n"
+             "export function plain(): number { return 2; }\n",
+             name);
+    snprintf(lib, sizeof(lib), "export { %s as shortFn } from '../big';\n", name);
+    const LRP_File f[] = {
+        {"src/big.ts", big},
+        {"src/star/index.ts", "export * from '../big';\n"},
+        {"src/lib/index.ts", lib},
+        {"src/impl.ts", "export function deepFn(): number { return 3; }\n"},
+        {"src/other/index.ts", "export { deepFn as pub } from '../impl';\n"},
+        {"src/app/decoy.ts", "export function plain(): number { return 9; }\n"
+                             "export function pub(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { plain } from '../star';\n"
+                            "import { shortFn } from '../lib';\n"
+                            "import { pub } from '../other';\n"
+                            "export function usePlain(): number { return plain(); }\n"
+                            "export function useShort(): number { return shortFn(); }\n"
+                            "export function usePub(): number { return pub(); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    char long_qn[LONG + 16];
+    snprintf(long_qn, sizeof(long_qn), "big.%s", name);
+    int plain =
+        lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.usePlain", "big.plain");
+    int pub = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.usePub", "impl.deepFn");
+    int renamed = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", "main.useShort", long_qn);
+    printf("  [ts/barrel-long-name] plain=%d pub=%d renamed=%d\n", plain, pub, renamed);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(plain, 1);
+    ASSERT_EQ(pub, 1);
+    ASSERT_EQ(renamed, 1);
+    PASS();
+}
+
 /* A component that ui/Button/index.tsx defines itself is imported from the
  * folder, but the folder is no barrel for it: `<Button />` keeps its edge, as a
  * call of a function defined there does. A JSX element is found under its
@@ -3250,6 +3297,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing);
     RUN_TEST(lrp_ts_barrel_named_reexport_wins_over_star);
     RUN_TEST(lrp_ts_barrel_explicit_export_wins_over_star);
+    RUN_TEST(lrp_ts_barrel_long_name_costs_no_other_answer);
     RUN_TEST(lrp_ts_folder_index_own_component_keeps_jsx_edge);
     RUN_TEST(lrp_ts_barrel_module_sharing_a_function_qn);
     RUN_TEST(lrp_ts_barrel_star_cycle_shares_answer);
