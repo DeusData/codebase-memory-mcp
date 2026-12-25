@@ -65,7 +65,7 @@ typedef struct {
     int64_t from_id;
     int64_t to_id;
     char *key; /* of cr_pending_t.by_key */
-    CBM_DYN_ARRAY(char *) ends;
+    CBM_DYN_ARRAY(char *) far_ends;
 } cr_pending_edge_t;
 
 /* The edges of one matcher, in the order they were found. They are written when
@@ -523,12 +523,12 @@ static bool cr_pending_add(cbm_store_t *store, const char *project, int64_t from
         (void)cbm_ht_set(pending->by_key, edge.key, (void *)at);
     }
     cr_pending_edge_t *edge = &pending->edges.items[at - SKIP_ONE];
-    int before = edge->ends.count;
+    int before = edge->far_ends.count;
     char *copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, props);
     if (copy) {
-        cbm_da_push_min(&edge->ends, copy, SKIP_ONE);
+        cbm_da_push_min(&edge->far_ends, copy, SKIP_ONE);
     }
-    if (edge->ends.count == before) {
+    if (edge->far_ends.count == before) {
         cbm_free(CBM_MEM_CLASS_OTHER, copy);
         return false;
     }
@@ -538,10 +538,10 @@ static bool cr_pending_add(cbm_store_t *store, const char *project, int64_t from
 static void cr_pending_clear(cr_pending_t *pending) {
     for (int i = 0; i < pending->edges.count; i++) {
         cr_pending_edge_t *edge = &pending->edges.items[i];
-        for (int k = 0; k < edge->ends.count; k++) {
-            cbm_free(CBM_MEM_CLASS_OTHER, edge->ends.items[k]);
+        for (int k = 0; k < edge->far_ends.count; k++) {
+            cbm_free(CBM_MEM_CLASS_OTHER, edge->far_ends.items[k]);
         }
-        cbm_da_free(&edge->ends);
+        cbm_da_free(&edge->far_ends);
         cbm_free(CBM_MEM_CLASS_OTHER, edge->key);
     }
     cbm_da_free(&pending->edges);
@@ -573,9 +573,9 @@ static bool cr_write_edge(const cr_pending_edge_t *edge) {
     }
     bool ok = sqlite3_finalize(s) == SQLITE_OK;
     char *merged = NULL;
-    if (ok && (id > 0 || edge->ends.count > SKIP_ONE)) {
-        for (int i = 0; i < edge->ends.count; i++) {
-            cr_targets_read(&targets, edge->ends.items[i], NULL);
+    if (ok && (id > 0 || edge->far_ends.count > SKIP_ONE)) {
+        for (int i = 0; i < edge->far_ends.count; i++) {
+            cr_targets_read(&targets, edge->far_ends.items[i], NULL);
         }
         cr_targets_sort(&targets);
         merged = cr_targets_props(&targets);
@@ -590,7 +590,7 @@ static bool cr_write_edge(const cr_pending_edge_t *edge) {
             .source_id = edge->from_id,
             .target_id = edge->to_id,
             .type = edge->type,
-            .properties_json = merged ? merged : edge->ends.items[0],
+            .properties_json = merged ? merged : edge->far_ends.items[0],
         };
         ok = cbm_store_insert_edge(edge->store, &added) > 0;
     }
