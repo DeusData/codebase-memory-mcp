@@ -4271,6 +4271,32 @@ static bool py_block_terminates(TSNode block) {
            strcmp(k, "break_statement") == 0 || strcmp(k, "continue_statement") == 0;
 }
 
+static bool py_is_alternative_clause(TSNode node) {
+    const char *kind = ts_node_type(node);
+    return strcmp(kind, "elif_clause") == 0 || strcmp(kind, "else_clause") == 0;
+}
+
+/* Walk the elif / else clauses of an if_statement behind the first one, which
+ * is the only one the field "alternative" answers. At most one clause runs, so
+ * each gets a scope of its own and never sees what another one binds. The
+ * conditions before it did run: a walrus in them stays bound. */
+static void py_walk_later_alternatives(PyLSPContext *ctx, const PyKids *kids, TSNode first) {
+    for (uint32_t i = 0; i < kids->n && !ctx->eval_failure; i++) {
+        TSNode clause = py_kid(kids, i);
+        if (!py_is_alternative_clause(clause) || ts_node_eq(clause, first))
+            continue;
+        CBMScope *saved = ctx->current_scope;
+        ctx->current_scope = py_scope_push_checked(ctx);
+        for (uint32_t j = 0; j < i; j++) {
+            TSNode before = py_kid(kids, j);
+            if (strcmp(ts_node_type(before), "elif_clause") == 0)
+                py_bind_walrus_in(ctx, ts_node_child_by_field_name(before, "condition", 9));
+        }
+        py_resolve_calls_in(ctx, clause);
+        py_scope_restore(ctx, saved);
+    }
+}
+
 /* Walk if_statement: push scope for consequence body when narrowing
  * applies, then recurse. If the consequence terminates (return/raise),
  * apply the negated narrow to the *enclosing* scope so subsequent
@@ -4280,8 +4306,14 @@ static void py_walk_if_statement(PyLSPContext *ctx, TSNode if_node) {
     TSNode body = ts_node_child_by_field_name(if_node, "consequence", 11);
     TSNode alt = ts_node_child_by_field_name(if_node, "alternative", 11);
 
+    PyKids kids = py_kids(ctx->arena, if_node);
+
     py_invalidate_possible_bindings(ctx, body, 0);
-    py_invalidate_possible_bindings(ctx, alt, 0);
+    for (uint32_t i = 0; i < kids.n; i++) {
+        TSNode clause = py_kid(&kids, i);
+        if (py_is_alternative_clause(clause))
+            py_invalidate_possible_bindings(ctx, clause, 0);
+    }
 
     // Walrus bindings in the condition leak into the enclosing scope.
     py_bind_walrus_in(ctx, cond);
@@ -4351,7 +4383,10 @@ static void py_walk_if_statement(PyLSPContext *ctx, TSNode if_node) {
 
     // Alternative branch: include else / elif. Recurse without narrowing —
     // the else branch's narrowing is the negation, which we don't model in v1.
+    // The first clause leaves its bindings in the enclosing scope, so the
+    // later ones are walked before it.
     if (!ts_node_is_null(alt)) {
+        py_walk_later_alternatives(ctx, &kids, alt);
         py_resolve_calls_in(ctx, alt);
     }
 
