@@ -2829,6 +2829,33 @@ static bool pxc_import_map_has_local(const char *const *keys, int count, const c
     return false;
 }
 
+/* cbm_pipeline_python_import_qn, but not for a gRPC module (`*_pb2_grpc`, or a
+ * class of one) whose generated file is not in the project: that QN holds the
+ * source root (`P.src.shop.gen.cart_pb2_grpc`), and the key of the client's
+ * Route is compared with the path of a .proto, so the module keeps the name the
+ * import gives it (cbm_pipeline_emit_grpc_stub). */
+static char *pxc_python_package_import_qn(const cbm_gbuf_t *gbuf,
+                                          const cbm_python_packages_t *packages,
+                                          const char *project_name, const char *rel_path,
+                                          const char *module_path) {
+    char *qn = cbm_pipeline_python_import_qn(packages, project_name, rel_path, module_path);
+    static const char suffix[] = "_pb2_grpc";
+    char *end = qn ? strstr(qn, suffix) : NULL;
+    if (!end)
+        return qn;
+    end += sizeof(suffix) - 1;
+    if (*end != '\0' && *end != '.')
+        return qn;
+    char rest = *end;
+    *end = '\0';
+    bool held = cbm_pipeline_lsp_target_node(gbuf, project_name, qn, false) != NULL;
+    *end = rest;
+    if (held)
+        return qn;
+    free(qn);
+    return NULL;
+}
+
 /* Recover a Python import directly from extraction metadata when graph import
  * materialization produced no edge. Prefer an already materialized exact node
  * (including the shared project-prefix rule), then the top-level package as
@@ -2847,7 +2874,7 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf,
     if (!source_leaf || module_path[0] == '.')
         return NULL;
     if (strcmp(source_leaf, local_name) != 0)
-        return cbm_pipeline_python_import_qn(packages, project_name, rel_path, module_path);
+        return pxc_python_package_import_qn(gbuf, packages, project_name, rel_path, module_path);
 
     const cbm_gbuf_node_t *exact =
         cbm_pipeline_lsp_target_node(gbuf, project_name, module_path, false);
@@ -2877,7 +2904,8 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf,
         }
     }
 
-    char *package_qn = cbm_pipeline_python_import_qn(packages, project_name, rel_path, module_path);
+    char *package_qn =
+        pxc_python_package_import_qn(gbuf, packages, project_name, rel_path, module_path);
     if (package_qn)
         return package_qn;
     if (!project_name || !project_name[0])
