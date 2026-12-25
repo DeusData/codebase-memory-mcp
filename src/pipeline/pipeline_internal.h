@@ -1659,9 +1659,10 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
 /* Routes whose router crosses functions (pass_router_mounts.c). The first two
  * record what a call does with a router (CBMRouterFact): register a route on it
  * (the `waiting_routes` of the function: the path is known once all calls are
- * resolved), or hand it to a function whose type-resolved node is known (the `mounts` of the CALLS
- * edge to it, or of the CALL_REFERENCE edge when it is handed over by its name). `nodes` holds the
- * nodes, `gbuf` takes the edges. Both resolve passes call them. */
+ * resolved), or hand it to a function whose type-resolved node is known (the
+ * `mounts` of the CALLS edge to it, or of the CALL_REFERENCE edge when it is
+ * handed over by its name). `nodes` holds the nodes, `gbuf` takes the edges.
+ * Both resolve passes call them. */
 #define CBM_ROUTER_MOUNTS_KEY "\"mounts\":["
 /* In the finished graph only a function mounted under a prefix the source does
  * not say has such registrations. */
@@ -2808,7 +2809,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *  84: Go: a chi route has the prefixes of the Route and Mount calls around it,
  *      also when another function makes them (`mounts` of CALLS edges,
  *      extract_calls.c, pass_router_mounts.c), and those calls are no routes
- *      themselves. An index built before lacks the edges for its unchanged
+ *      themselves. An index built before lacks them for its unchanged
  *      files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
 enum { CBM_SEMANTIC_INDEX_VERSION = 84 };

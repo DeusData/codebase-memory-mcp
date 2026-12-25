@@ -460,6 +460,7 @@ static int router_cmp_route(const void *a, const void *b) {
 }
 
 /* A Route one of the old edges led to. */
+// cppcheck-suppress constParameterCallback
 static bool router_was_target(const cbm_gbuf_node_t *node, void *userdata) {
     const router_join_t *j = userdata;
     return node->qualified_name && cbm_ht_has(j->targets, node->qualified_name);

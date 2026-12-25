@@ -50619,7 +50619,7 @@ TEST(incremental_routes_go_chi_prefix) {
 }
 
 /* A route moves to another prefix while a cross-repo run has linked its handler to
- * the Route: the Route under the old prefix goes, with the link to it. */
+ * the Route: the link goes, and so does the old Route if nothing else has it. */
 TEST(incremental_routes_go_chi_prefix_with_a_link_of_another_project) {
     static const char LIST[] = "fdinc.orders.API.list";
     static const char OLD[] = "__route__GET__/v1/list";
@@ -50628,8 +50628,53 @@ TEST(incremental_routes_go_chi_prefix_with_a_link_of_another_project) {
         {"orders/orders.go", RTI_CHI_ORDERS("/list")},
         {"orders/set.go", RTI_CHI_SET("chan int")},
         {"orders/os_linux.go", RTI_CHI_OS("Linux", "/disk")},
-        {"app/main.go", RTI_CHI_MAIN("", RTI_CHI_MOUNT("\"/v1\""))}};
+        {"app/main.go", RTI_CHI_MAIN("", RTI_CHI_MOUNT("\"/v1\""))},
+        {"openapi.yaml", "openapi: 3.0.0\npaths:\n  /v1/list:\n"
+                         "    get:\n      responses: {}\n"}};
     const rti_edit_t edit = {"app/main.go", RTI_CHI_MAIN("", RTI_CHI_MOUNT("\"/v2\""))};
+    const int n_files = (int)(sizeof(files) / sizeof(files[0]));
+    /* `described`: an API description has the old path, too. */
+    for (int described = 0; described < 2; described++) {
+        char tmp[256];
+        char repo[512];
+        char db[512];
+        snprintf(tmp, sizeof(tmp), "/tmp/cbm_rtinc_XXXXXX");
+        ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+        snprintf(repo, sizeof(repo), "%s/repo", tmp);
+        snprintf(db, sizeof(db), "%s/inc.db", tmp);
+        rti_write_project(repo, 0);
+        rti_apply(repo, files, described ? n_files : n_files - 1);
+        ASSERT_EQ(fdi_index(repo, db), 0);
+        ASSERT_TRUE(rti_cross_edge(db, LIST, OLD, true));
+        rti_apply(repo, &edit, 1);
+        cbm_pipeline_incremental_test_reset_faults();
+        ASSERT_EQ(fdi_index(repo, db), 0);
+        ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        char *sig = rti_signature(db, "fdinc");
+        ASSERT_NOT_NULL(sig);
+        ASSERT_FALSE(rti_has_route(sig, OLD)); /* has no handler */
+        ASSERT_EQ(rti_count_rows(sig, "Route __route__GET__/v1/list file=openapi.yaml"), described);
+        ASSERT_EQ(rti_count_rows(sig, "Route __route__GET__/v1/list "), described);
+        ASSERT_TRUE(rti_has_route(sig, "__route__GET__/v2/list"));
+        free(sig);
+        ASSERT_FALSE(rti_cross_edge(db, LIST, OLD, false));
+        th_rmtree(tmp);
+    }
+    PASS();
+}
+
+/* A prefix the source stops to say, and then says again, in two updates that do not
+ * read the registering file: its routes wait in the stored graph in between. */
+TEST(incremental_routes_go_chi_prefix_unknown_and_back) {
+    const rti_edit_t files[] = {
+        {"go.mod", "module example.com/m\n\ngo 1.22\n\nrequire github.com/go-chi/chi/v5 v5.1.0\n"},
+        {"orders/orders.go", RTI_CHI_ORDERS("/list")},
+        {"orders/set.go", RTI_CHI_SET("chan int")},
+        {"orders/os_linux.go", RTI_CHI_OS("Linux", "/disk")},
+        {"app/main.go", RTI_CHI_MAIN("", RTI_CHI_MOUNT("\"/v1\""))}};
+    const rti_edit_t edits[] = {
+        {"app/main.go", RTI_CHI_MAIN("\t\"os\"\n\n", RTI_CHI_MOUNT("os.Getenv(\"P\")"))},
+        {"app/main.go", RTI_CHI_MAIN("", RTI_CHI_MOUNT("\"/v2\""))}};
     char tmp[256];
     char repo[512];
     char db[512];
@@ -50640,16 +50685,18 @@ TEST(incremental_routes_go_chi_prefix_with_a_link_of_another_project) {
     rti_write_project(repo, 0);
     rti_apply(repo, files, sizeof(files) / sizeof(files[0]));
     ASSERT_EQ(fdi_index(repo, db), 0);
-    ASSERT_TRUE(rti_cross_edge(db, LIST, OLD, true));
-    rti_apply(repo, &edit, 1);
-    cbm_pipeline_incremental_test_reset_faults();
-    ASSERT_EQ(fdi_index(repo, db), 0);
-    ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
-    char *sig = rti_signature(db, "fdinc");
-    ASSERT_NOT_NULL(sig);
-    ASSERT_FALSE(rti_has_route(sig, OLD));
-    ASSERT_TRUE(rti_has_route(sig, "__route__GET__/v2/list"));
-    free(sig);
+    for (int i = 0; i < 2; i++) {
+        rti_apply(repo, &edits[i], 1);
+        cbm_pipeline_incremental_test_reset_faults();
+        ASSERT_EQ(fdi_index(repo, db), 0);
+        ASSERT_EQ(cbm_pipeline_incremental_test_last_route(), CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        char *sig = rti_signature(db, "fdinc");
+        ASSERT_NOT_NULL(sig);
+        /* it serves /fixed, too */
+        ASSERT_EQ(rti_count_rows(sig, "HANDLES fdinc.orders.API.list -> "), 2 * i);
+        ASSERT_EQ(rti_has_route(sig, "__route__GET__/v2/list"), i == 1);
+        free(sig);
+    }
     th_rmtree(tmp);
     PASS();
 }
@@ -59283,6 +59330,7 @@ static int go_chi_scopes_case(bool parallel) {
                     "\tr.Route(path, func(r chi.Router) {\n"
                     "\t\tr.Get(\"/dropped/here\", hidden)\n"
                     "\t\tlost.Register(r)\n"
+                    "\t\tup(r, 3)\n"
                     "\t})\n"
                     "\tr.Get(path, hidden)\n"
                     "\tr.Get(fmt.Sprintf(\"/dropped/%s\", path), hidden)\n"
@@ -59323,6 +59371,17 @@ static int go_chi_scopes_case(bool parallel) {
                     "\tr.Get(\"/pong\", play)\n"
                     "\tr.Route(\"/b\", func(r chi.Router) { ping(r, n) })\n"
                     "\tr.Route(\"/c\", func(r chi.Router) { pong(r, n) })\n"
+                    "}\n"
+                    "\n"
+                    "func up(r chi.Router, n int) {\n"
+                    "\tr.Get(\"/dropped/up\", hidden)\n"
+                    "\tif n > 0 {\n"
+                    "\t\tr.Route(\"/a\", func(r chi.Router) { down(r, n-1) })\n"
+                    "\t}\n"
+                    "}\n"
+                    "\n"
+                    "func down(r chi.Router, n int) {\n"
+                    "\tr.Route(\"/b\", func(r chi.Router) { up(r, n) })\n"
                     "}\n"
                     "\n"
                     "func Serve() {\n"
@@ -61400,6 +61459,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_go_mux_field_handler);
     RUN_TEST(incremental_routes_go_chi_prefix);
     RUN_TEST(incremental_routes_go_chi_prefix_with_a_link_of_another_project);
+    RUN_TEST(incremental_routes_go_chi_prefix_unknown_and_back);
     RUN_TEST(incremental_routes_follow_the_registering_file);
     RUN_TEST(incremental_routes_follow_the_registering_file_parallel);
     RUN_TEST(incremental_routes_keep_the_other_handlers);

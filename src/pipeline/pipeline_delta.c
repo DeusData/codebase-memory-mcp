@@ -955,7 +955,7 @@ typedef struct {
     sqlite3_stmt *add;
     sqlite3_stmt *drop;
     sqlite3_stmt *unlink; /* what a cross-repo run hung on a dropped edge */
-    sqlite3_stmt *used; /* whether a Route is requested, tested or mapped onto */
+    sqlite3_stmt *used;   /* whether a Route is requested, tested or mapped onto */
     sqlite3_stmt *node;
     sqlite3_stmt *props; /* new properties of a node that is there */
     int64_t max_id;
