@@ -1202,7 +1202,7 @@ TEST(gbuf_handlers_travel_through_worker_merge) {
  * columns read them; the page writer of a full index does. Such an edge names
  * nothing, and the query answers beside it. */
 TEST(gbuf_dump_registered_handlers_make_dependent_files) {
-    char path[64] = "/tmp/cbm_handlers_XXXXXX";
+    char path[256] = "/tmp/cbm_handlers_XXXXXX"; /* Windows writes a longer path */
     int fd = cbm_mkstemp(path);
     ASSERT_TRUE(fd >= 0);
     (void)close(fd);

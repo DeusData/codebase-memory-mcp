@@ -61074,6 +61074,12 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_decorator_and_registration_move_together);
     RUN_TEST(incremental_routes_decorator_counts_for_its_own_route);
     RUN_TEST(route_decorator_of_a_long_path);
+}
+
+/* Fourth slice, split off pipeline_c at the middle of its running time: with the
+ * route updates in it, pipeline_c took 822 s of the 900 s a suite has on the
+ * Windows ASan shards. */
+SUITE(pipeline_e) {
     RUN_TEST(incremental_routes_of_a_handler_named_in_a_string);
     RUN_TEST(route_handlers_of_one_name_in_two_files_are_the_same_in_every_index);
     RUN_TEST(incremental_routes_of_one_name_in_two_files);
