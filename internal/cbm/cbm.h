@@ -1741,6 +1741,13 @@ typedef struct {
     /* Go: what each block's statements bind (extract_calls.c), NULL until a route call asks;
      * allocated in `scratch`. */
     void *go_block_bindings;
+    /* Go: the file's package-level constants (extract_calls.c), NULL until a gorilla/mux path
+     * names one; allocated in `scratch`. */
+    void *go_file_consts;
+    /* Go: the last `r.Path(...)` asked for whether its chain goes on to a route (extract_calls.c),
+     * and the answer, which is that of every step inside it. */
+    const void *go_mux_step_asked;
+    bool go_mux_step;
     /* VB.NET: the per-method/per-class declared-type tables every member
      * call's receiver lookup shares (extract_calls.c), NULL until the first
      * VB member call asks; allocated in `arena` (the receiver_type strings

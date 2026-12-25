@@ -3320,9 +3320,8 @@ typedef struct {
     size_t capacity, used;
 } go_bindings_table_t;
 
-static bool go_binding_add(CBMArena *a, go_block_bindings_t *block, TSNode statement,
-                           const char *name, const char *source) {
-    TSNode value = go_stmt_binding(a, statement, name, source);
+static bool go_binding_row_add(CBMArena *a, go_block_bindings_t *block, TSNode statement,
+                               const char *name, TSNode value) {
     if (ts_node_is_null(value)) {
         return true;
     }
@@ -3344,6 +3343,12 @@ static bool go_binding_add(CBMArena *a, go_block_bindings_t *block, TSNode state
                                                .value = value};
     block->count++;
     return true;
+}
+
+static bool go_binding_add(CBMArena *a, go_block_bindings_t *block, TSNode statement,
+                           const char *name, const char *source) {
+    return go_binding_row_add(a, block, statement, name,
+                              go_stmt_binding(a, statement, name, source));
 }
 
 /* Every name a `var` statement declares, through its specs and their lists. */
@@ -3637,26 +3642,54 @@ static bool go_name_is_local(CBMExtractCtx *ctx, TSNode use, const char *name) {
     }
 }
 
-/* The value this file's package-level `const name = value` gives, or a null node. */
-static TSNode go_file_const(CBMExtractCtx *ctx, const char *name) {
-    TSNode value = {0};
+/* The file's package-level constants by name, read the first time a path asks:
+ * a file of generated routes may have as many constants as routes. */
+static const go_block_bindings_t *go_file_consts_of(CBMExtractCtx *ctx) {
+    if (ctx->go_file_consts) {
+        return ctx->go_file_consts;
+    }
+    CBMArena *a = ctx->scratch ? ctx->scratch : ctx->arena;
+    go_block_bindings_t *consts = cbm_arena_calloc(a, sizeof(*consts));
+    bool ok = consts != NULL;
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     bool more = ts_tree_cursor_goto_first_child(&cursor);
-    while (more && ts_node_is_null(value)) {
+    while (ok && more) {
         TSNode decl = ts_tree_cursor_current_node(&cursor);
-        uint32_t specs = strcmp(ts_node_type(decl), "const_declaration") == 0
-                             ? ts_node_named_child_count(decl)
-                             : 0;
-        for (uint32_t i = 0; i < specs && ts_node_is_null(value); i++) {
-            TSNode spec = ts_node_named_child(decl, i);
-            if (strcmp(ts_node_type(spec), "const_spec") == 0) {
-                value = go_var_spec_binding(ctx->arena, spec, name, ctx->source);
+        bool in_const = strcmp(ts_node_type(decl), "const_declaration") == 0 &&
+                        ts_tree_cursor_goto_first_child(&cursor);
+        for (bool next = in_const; ok && next; next = ts_tree_cursor_goto_next_sibling(&cursor)) {
+            TSNode spec = ts_tree_cursor_current_node(&cursor);
+            bool is_spec = strcmp(ts_node_type(spec), "const_spec") == 0;
+            uint32_t parts = is_spec ? ts_node_named_child_count(spec) : 0;
+            for (uint32_t i = 0; ok && i < parts; i++) {
+                TSNode part = ts_node_named_child(spec, i);
+                const char *name = strcmp(ts_node_type(part), "identifier") == 0
+                                       ? cbm_node_text(a, part, ctx->source)
+                                       : NULL;
+                ok = !name || go_binding_row_add(a, consts, spec, name,
+                                                 go_var_spec_binding(a, spec, name, ctx->source));
             }
+        }
+        if (in_const) {
+            (void)ts_tree_cursor_goto_parent(&cursor);
         }
         more = ts_tree_cursor_goto_next_sibling(&cursor);
     }
     ts_tree_cursor_delete(&cursor);
-    return value;
+    if (!ok) {
+        return NULL;
+    }
+    if (consts->count > 1) {
+        qsort(consts->rows, consts->count, sizeof(*consts->rows), go_binding_order);
+    }
+    ctx->go_file_consts = consts;
+    return consts;
+}
+
+/* The value this file's package-level `const name = value` gives, or a null node. */
+static TSNode go_file_const(CBMExtractCtx *ctx, const char *name) {
+    const go_block_bindings_t *consts = go_file_consts_of(ctx);
+    return consts ? go_block_binding(consts, name, UINT32_MAX) : (TSNode){0};
 }
 
 /* The exact string of a path expression: a literal, a constant of this file, or
@@ -3911,8 +3944,11 @@ static const char *go_mux_handler_ref(CBMExtractCtx *ctx, TSNode arg) {
 }
 
 /* True for `r.Path("/x")` inside a chain that goes on to `.Handler(h)` or
- * `.Subrouter()`: its path declares a route, it is no request to that URL. */
+ * `.Subrouter()`: its path declares a route, it is no request to that URL. A call
+ * is asked before the calls it is made on, so the walk ends at the last one asked. */
 static bool go_mux_is_step(CBMExtractCtx *ctx, TSNode call) {
+    const void *asked = call.id;
+    bool step = false;
     for (;;) {
         TSNode sel = ts_node_parent(call);
         TSNode next = ts_node_is_null(sel) ? sel : ts_node_parent(sel);
@@ -3920,18 +3956,26 @@ static bool go_mux_is_step(CBMExtractCtx *ctx, TSNode call) {
         TSNode args = {0};
         const char *name = go_method_call(ctx->arena, next, ctx->source, &recv, &args);
         if (!name || !ts_node_eq(recv, call)) {
-            return false;
+            break;
         }
         if (strcmp(name, "Handler") == 0 || strcmp(name, "HandlerFunc") == 0 ||
             strcmp(name, "Subrouter") == 0) {
-            return true;
+            step = true;
+            break;
+        }
+        if (next.id == ctx->go_mux_step_asked) {
+            step = ctx->go_mux_step;
+            break;
         }
         if (strcmp(name, "Methods") != 0 && strcmp(name, "Path") != 0 &&
             strcmp(name, "PathPrefix") != 0 && !go_mux_is_matcher(name)) {
-            return false;
+            break;
         }
         call = next;
     }
+    ctx->go_mux_step_asked = asked;
+    ctx->go_mux_step = step;
+    return step;
 }
 
 /* Fill in the route a gorilla/mux chain registers with this call. */
