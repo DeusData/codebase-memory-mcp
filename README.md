@@ -1003,7 +1003,7 @@ mode. `index_status` keeps describing the published graph and its freshness.
 | Tool | Description |
 |------|-------------|
 | `search_graph` | Structural, BM25, and semantic search. Page structural rows with `offset`/`limit` and ranked semantic rows independently with `semantic_offset`/`semantic_limit`. |
-| `trace_path` | Trace callers, callees, data flow, or cross-service paths (alias: `trace_call_path`). Depth 1 to 15; tests are excluded by default. `mode`: `calls` (default), `data_flow`, `cross_service` (service edges; also lists the other side in linked projects: inbound the callers as `remote_callers`, outbound the functions that serve the calls as `remote_callees`, each with project, function and file), `topology` (Kubernetes objects, routes, controllers and what they deploy; start at a Resource or Route), `deploy` (what a CI job, script or Make rule runs and deploys; outbound from the job, inbound from a chart), `run` (what a Service or workload runs: workload → `Image` → Dockerfile → the program its container starts, with the environment each container is given; outbound from a Service, workload or compose service). |
+| `trace_path` | Trace callers, callees, data flow, or cross-service paths (alias: `trace_call_path`). Depth 1 to 15; tests are excluded by default. `mode`: `calls` (default), `data_flow`, `cross_service` (service edges; also lists the other side in linked projects: inbound the callers as `remote_callers`, outbound the functions that serve the calls as `remote_callees`, each with project, function and file; with `follow_projects`, the whole [path through linked projects](#a-path-through-several-services)), `topology` (Kubernetes objects, routes, controllers and what they deploy; start at a Resource or Route), `deploy` (what a CI job, script or Make rule runs and deploys; outbound from the job, inbound from a chart), `run` (what a Service or workload runs: workload → `Image` → Dockerfile → the program its container starts, with the environment each container is given; outbound from a Service, workload or compose service). |
 | `detect_changes` | Map git diff to affected symbols + blast radius with risk classification. |
 | `query_graph` | Execute Cypher-like graph queries (read-only). |
 | `get_graph_schema` | Node/edge counts, relationship patterns, property definitions per label. Run this first. |
@@ -1038,6 +1038,42 @@ Static `CALLS` indexing omits direct self-call edges; traces that include `CALLS
 `self_call_policy: omitted`. Caller/callee totals still count graph-reachable
 nodes, so a recursive function can have zero callees. Recursion metadata remains
 visible on continuation pages and when an output budget prevents rows from fitting.
+
+#### A path through several services
+
+`trace_path` with `mode="cross_service"` and `follow_projects=true` follows a call
+into the project that serves it and goes on there, through every project linked by
+`cross-repo-intelligence`:
+
+```
+callees_path_total: 6
+callees_path: 6  (rows under their project: row hop from via name [route]; ...)
+shop-web
+  1 1 0 CALLS .cart.format_item
+shop-gateway
+  2 1 0 CROSS_HTTP_CALLS .api.AddItem /cart/add
+  3 2 2 CALLS .carts.CartService.Add
+  4 3 3 OVERRIDE .carts.cartClient.Add
+shop-carts
+  5 4 4 CROSS_GRPC_CALLS .server.Server.Add cart.v1.CartService/Add
+  6 5 5 CALLS .store.Save
+```
+
+- `from` is the row a function was reached from, `0` the traced one. A name that
+  starts with `.` follows its project's name.
+- `via OVERRIDE` leads from a contract to an implementation. All of them are
+  listed, as possible ones: the graph does not say which one runs.
+- `depth` (10 by default with this option) and `limit` count over the whole path,
+  and a function is visited once. What `limit` or `max_output_tokens` leave out
+  is first the code beside the way to other services.
+- `direction="inbound"` follows the callers the same way, back to the first one.
+- `callees_path_stops` names where the path could not go on: `not_indexed`,
+  `old_index` (built by an older version), `declared_only` (only the `.proto` of
+  the call is indexed), `function_not_found` (the link is older than the index) or
+  `direction_unknown` (two proxies of one route). A call no project serves ends at
+  its route.
+- `cursor`, `edge_types`, `parameter_name`, `risk_labels` and `include_evidence`
+  do not go with this option.
 
 ## Graph Data Model
 
