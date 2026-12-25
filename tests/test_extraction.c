@@ -4147,6 +4147,83 @@ TEST(bash_heredoc_line_starting_with_delimiter_is_content) {
     PASS();
 }
 
+/* #1626: a block opened on the heredoc's own line starts after the heredoc. The
+ * grammar read the heredoc text as the block's commands and never closed the
+ * heredoc, so every later function was missing, often with no parse gap. */
+TEST(bash_heredoc_before_open_block_issue1626) {
+    static const char *const heads[] = {
+        "python3 <<PY | while IFS='|' read -r name value; do\n"
+        "for i in range(3):\n    print(f\"item{i}|{i}\")\nPY\n"
+        "  consume \"$name\"\ndone\n",
+        "cat <<'PY' | while read -r name\n$(ghost) it's\nPY\ndo\n  consume \"$name\"\ndone\n",
+        "cat <<PY | {\nghost (\nPY\n  consume x\n}\n",
+        "cat <<PY && {\nghost (\nPY\n  consume x\n}\n",
+        "cat <<PY || (\nghost (\nPY\n  consume x\n)\n",
+        "if cat <<PY; then\nghost (\nPY\n  consume x\nfi\n",
+        "cat <<PY | if read -r n; then\nghost (\nPY\n  consume x\nfi\n",
+        "cat <<PY |\nghost (\nPY\n  consume x\n",
+        "run() {\n\tcat <<-PY | while read -r n; do\n\t\tghost (\n\tPY\n\t\tconsume x\n\tdone\n}\n",
+        "cat <<PY 3<<\"B\" | while read n; do\nghost (\nPY\nghost )\nB\n  consume x\ndone\n",
+        "cat <<PY | while read -r n; do\r\nghost (\r\nPY\r\n  consume x\r\ndone\r\n",
+    };
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        char source[1024];
+        snprintf(source, sizeof(source), "%safter() {\n  tail_call\n}\n", heads[i]);
+        CBMFileResult *r = extract(source, CBM_LANG_BASH, "t", "feed.sh");
+        ASSERT_NOT_NULL(r);
+        ASSERT_FALSE(r->has_error);
+        ASSERT_FALSE(r->parse_incomplete);
+        ASSERT_FALSE(r->parse_unusable);
+        ASSERT(has_def(r, "Function", "after"));
+        ASSERT(has_call(r, "consume"));
+        ASSERT(has_call(r, "tail_call"));
+        ASSERT_FALSE(has_call(r, "ghost"));
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+/* The heredoc view keeps what bash runs inside a body, and leaves heredocs that
+ * already parse, and `<<` that is only text, alone. */
+TEST(bash_heredoc_view_keeps_the_rest_issue1626) {
+    CBMFileResult *r = extract("# usage: cat <<EOF | feed.sh\n"
+                               "before() {\n"
+                               "  cat <<EOF\n"
+                               "plain $(in_plain)\n"
+                               "EOF\n"
+                               "}\n"
+                               "cat <<EOF | while read -r n; do\n"
+                               "text $(in_piped a) \\$(ghost) $((1 + 2)) $(outer \"$(inner)\")\n"
+                               "at ${BRACED}/x$PLAIN\n"
+                               "$FIRST\n"
+                               "EOF\n"
+                               "  consume \"$n\"\n"
+                               "done\n"
+                               "wc -c <<<\"$n\" | cat\n"
+                               "after() {\n"
+                               "  echo ok\n"
+                               "}\n",
+                               CBM_LANG_BASH, "t", "feed.sh");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT(has_def(r, "Function", "before"));
+    ASSERT(has_def(r, "Function", "after"));
+    ASSERT(has_call(r, "in_plain"));
+    ASSERT(has_call(r, "in_piped"));
+    ASSERT(has_call(r, "outer"));
+    ASSERT(has_call(r, "inner"));
+    ASSERT_FALSE(has_call(r, "ghost"));
+    ASSERT(count_usages_named(r, "BRACED"));
+    ASSERT(count_usages_named(r, "PLAIN"));
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].name && strcmp(r->defs.items[i].name, "after") == 0) {
+            ASSERT_EQ(r->defs.items[i].start_line, 15);
+        }
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Perl --- */
 TEST(perl_function) {
     CBMFileResult *r = extract("sub greet {\n    my ($name) = @_;\n    return \"Hello "
@@ -25319,6 +25396,8 @@ SUITE(extraction) {
     RUN_TEST(lua_function);
     RUN_TEST(bash_function);
     RUN_TEST(bash_heredoc_line_starting_with_delimiter_is_content);
+    RUN_TEST(bash_heredoc_before_open_block_issue1626);
+    RUN_TEST(bash_heredoc_view_keeps_the_rest_issue1626);
     RUN_TEST(perl_function);
     RUN_TEST(r_function);
 
