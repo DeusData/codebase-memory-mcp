@@ -311,6 +311,109 @@ TEST(cslsp_generic_method_return_types_var_issue3457) {
     PASS();
 }
 
+/* #3457: cross-file field and property types registered via field_defs allow
+ * static chains (`Registry.Instance.Get<Widget>(true)`), properties, nullable
+ * fields, inherited fields, and generic class fields (`Box<Widget>.Value`). */
+TEST(cslsp_cross_file_field_and_property_types_issue3457) {
+    CBMArena arena;
+    cbm_arena_init(&arena);
+
+    CBMLSPDef defs[] = {
+        {.qualified_name = "p.Lib.Widget",
+         .short_name = "Widget",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo"},
+        {.qualified_name = "p.Lib.Widget.Refresh",
+         .short_name = "Refresh",
+         .label = "Method",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .receiver_type = "p.Lib.Widget"},
+        {.qualified_name = "p.Lib.Gadget",
+         .short_name = "Gadget",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo"},
+        {.qualified_name = "p.Lib.Gadget.Refresh",
+         .short_name = "Refresh",
+         .label = "Method",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .receiver_type = "p.Lib.Gadget"},
+        {.qualified_name = "p.Lib.Registry",
+         .short_name = "Registry",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo",
+         .field_defs = "Instance:Registry|Default:Registry|MaybeWidget:Widget?"},
+        {.qualified_name = "p.Lib.Registry.Get",
+         .short_name = "Get",
+         .label = "Method",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .receiver_type = "p.Lib.Registry",
+         .type_params = "T",
+         .return_types = "T"},
+        {.qualified_name = "p.Lib.BaseHolder",
+         .short_name = "BaseHolder",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo",
+         .field_defs = "Inherited:Widget"},
+        {.qualified_name = "p.Lib.SubHolder",
+         .short_name = "SubHolder",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo",
+         .embedded_types = "BaseHolder"},
+        {.qualified_name = "p.Lib.Box`1",
+         .short_name = "Box",
+         .label = "Class",
+         .lang = CBM_LANG_CSHARP,
+         .def_module_qn = "p.Lib",
+         .namespace_name = "Demo",
+         .type_params = "T",
+         .field_defs = "Value:T"},
+    };
+    int def_count = (int)(sizeof(defs) / sizeof(defs[0]));
+
+    const char *src =
+        "using Demo;\n"
+        "public class Use {\n"
+        "    void StaticField() { var w = Registry.Instance.Get<Widget>(true); w.Refresh(); }\n"
+        "    void StaticProp() { var w = Registry.Default.Get<Widget>(true); w.Refresh(); }\n"
+        "    void NullableField() { Registry.Instance.MaybeWidget.Refresh(); }\n"
+        "    void InheritedField(SubHolder h) { h.Inherited.Refresh(); }\n"
+        "    void GenericField() { var b = new Box<Widget>(); b.Value.Refresh(); }\n"
+        "}\n";
+
+    const char *usings[] = {"Demo"};
+    CBMTypeRegistry *shared = cbm_cs_build_cross_registry(&arena, defs, def_count);
+    ASSERT_NOT_NULL(shared);
+
+    CBMResolvedCallArray out = {0};
+    cbm_run_cs_lsp_cross_with_registry(&arena, src, (int)strlen(src), "p.Use", shared, usings, 1,
+                                       NULL, &out);
+
+    CBMFileResult fake = {0};
+    fake.resolved_calls = out;
+    ASSERT(require_resolved(&fake, "Use.StaticField", "Widget.Refresh") >= 0);
+    ASSERT(find_resolved(&fake, "Use.StaticField", "Gadget.Refresh") < 0);
+    ASSERT(require_resolved(&fake, "Use.StaticProp", "Widget.Refresh") >= 0);
+    ASSERT(require_resolved(&fake, "Use.NullableField", "Widget.Refresh") >= 0);
+    ASSERT(require_resolved(&fake, "Use.InheritedField", "Widget.Refresh") >= 0);
+    ASSERT(require_resolved(&fake, "Use.GenericField", "Widget.Refresh") >= 0);
+
+    cbm_arena_destroy(&arena);
+    PASS();
+}
+
 /* #3457 review: a method's own type parameter is its declared return type only
  * where the declaration spells exactly that name (`Other.TItem Find<TItem>()`
  * returns the class), and it shadows its class's parameter of the same name. */
@@ -1670,6 +1773,7 @@ SUITE(cs_lsp) {
     RUN_TEST(cslsp_generic_method);
     RUN_TEST(cslsp_generic_method_return_types_var_issue3457);
     RUN_TEST(cslsp_generic_method_own_type_params_issue3457);
+    RUN_TEST(cslsp_cross_file_field_and_property_types_issue3457);
     RUN_TEST(cslsp_inherited_method_via_field);
     RUN_TEST(cslsp_nameof);
     RUN_TEST(cslsp_typeof);
