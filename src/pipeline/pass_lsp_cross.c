@@ -2429,18 +2429,6 @@ static bool pxc_rust_type_param(const char *params, const char *name, size_t len
     return false;
 }
 
-static bool pxc_rust_has_type_param(const char *params) {
-    for (const char *p = params; p && *p;) {
-        const char *bar = strchr(p, '|');
-        size_t n = bar ? (size_t)(bar - p) : strlen(p);
-        if (n > 0 && !(n == 1 && p[0] == '?')) {
-            return true;
-        }
-        p = bar ? bar + 1 : p + n;
-    }
-    return false;
-}
-
 /* The path the file's imports give the name `head` (len bytes): NULL when
  * none binds it, "_" when two bind it differently. */
 static const char *pxc_rust_import_head(const CBMImportArray *imports, const char *head,
@@ -2464,62 +2452,8 @@ static bool pxc_rust_ident_char(char c) {
     return isalnum((unsigned char)c) || c == '_';
 }
 
-/* One type text with the head of every path in it resolved through the
- * file's imports: `&Table<K, V>` under `use std::collections::HashMap as
- * Table` reads `&std::collections::HashMap<K, V>`. A segment after `::`, a
- * lifetime and a type parameter are never import names. Returns `text`
- * itself when nothing changes. */
-static const char *pxc_rust_signature_text(CBMArena *arena, const char *text, const char *params,
-                                           const CBMImportArray *imports) {
-    if (!text || !text[0]) {
-        return text;
-    }
-    const char *out = NULL;
-    size_t copied = 0;
-    for (size_t i = 0; text[i];) {
-        char prev = i ? text[i - 1] : ' ';
-        bool head = (isalpha((unsigned char)text[i]) || text[i] == '_') &&
-                    !pxc_rust_ident_char(prev) && prev != ':' && prev != '\'';
-        if (!head) {
-            i++;
-            continue;
-        }
-        size_t len = 0;
-        while (pxc_rust_ident_char(text[i + len])) {
-            len++;
-        }
-        const char *path = pxc_rust_type_param(params, text + i, len)
-                               ? NULL
-                               : pxc_rust_import_head(imports, text + i, len);
-        if (path) {
-            out = cbm_arena_sprintf(arena, "%s%.*s%s", out ? out : "", (int)(i - copied),
-                                    text + copied, path);
-            if (!out) {
-                return text;
-            }
-            copied = i + len;
-        }
-        i += len;
-    }
-    return out ? cbm_arena_sprintf(arena, "%s%s", out, text + copied) : text;
-}
-
-/* Rust: a generic free function's signature is read where the shared
- * registry is built, away from its file, so the names in it are resolved
- * here through the declaring file's own imports. The resolved texts are the
- * ones the surface stores ("ret", "spt"), so an incremental run reads what a
- * full one reads, and an import edit changes the file's surface. */
-static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d,
-                                       const CBMImportArray *imports) {
-    if (!imports || imports->count == 0 || !pxc_rust_has_type_param(d->type_params)) {
-        return;
-    }
-    d->return_types = pxc_rust_signature_text(arena, d->return_types, d->type_params, imports);
-    for (int i = 0; d->signature_param_types && i < d->signature_param_count; i++) {
-        d->signature_param_types[i] =
-            pxc_rust_signature_text(arena, d->signature_param_types[i], d->type_params, imports);
-    }
-}
+static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d, const pxc_base_scope_t *scope,
+                                       const char *module_qn, CBMHashTable *memo);
 
 /* Collect a project-wide CBMLSPDef[] from all cached results. Returns a
  * malloc'd array (caller frees) of length *out_count. String fields are
@@ -2687,12 +2621,15 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         if (ctx) {
             cbm_registry_caller_file_begin(ctx->gbuf, files[fi].rel_path);
         }
+        /* Rust: one answer per distinct path of the file's signatures. */
+        CBMHashTable *rust_paths =
+            files[fi].language == CBM_LANG_RUST ? cbm_ht_create(CBM_SZ_16) : NULL;
         for (int di = 0; di < fr->defs.count; di++) {
             const CBMDefinition *src = &fr->defs.items[di];
             if (pxc_build_lsp_def(arena, src, def_modules[fi], namespace_name, files[fi].language,
                                   &defs[idx], bs.reg ? &bs : NULL) == 0) {
                 if (files[fi].language == CBM_LANG_RUST) {
-                    pxc_rust_resolve_signature(arena, &defs[idx], &fr->imports);
+                    pxc_rust_resolve_signature(arena, &defs[idx], &bs, def_modules[fi], rust_paths);
                 }
                 /* A Kotlin type whose declaration the parser broke (a class
                  * recovered from an ERROR region, or one around it) lists
@@ -2703,6 +2640,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
                 idx++;
             }
         }
+        cbm_ht_free(rust_paths);
         /* The file's fields onto their owner types, as the engine row says. */
         pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language, &bs, def_modules[fi]);
         cbm_py_base_index_free(py_ix.ix);
@@ -4795,23 +4733,20 @@ static const char *pxc_rust_wrapped_path(CBMArena *arena, const pxc_base_scope_t
     return NULL;
 }
 
-/* A Rust field type. A plain name resolves through the declaring file's
- * imports (pxc_rust_field_type_name). A type written through a wrapper
- * (`Arc<Session>`, `&'a Config`, `Option<Box<Node>>`) has every path in it
- * replaced by the QN it stands for (pxc_rust_wrapped_path), so the LSP's
- * smart-pointer and reference peel reaches the inner type and a std wrapper
- * is known as std. The owner's own generic parameters (`params`, the
- * '|'-joined list of CBMLSPDef.type_params), keywords, primitives and
- * lifetimes are never paths. `memo` keeps one answer per path of the file. */
-static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *scope,
-                                       const char *module_qn, const char *type, const char *params,
-                                       CBMHashTable *memo) {
-    if (!scope->pipeline || strcspn(type, "<&*[() \t\r\n") == strlen(type)) {
-        if (params && pxc_rust_type_param(params, type, strlen(type))) {
-            return type;
-        }
-        return pxc_rust_field_type_name(arena, scope, module_qn, type);
-    }
+/* What one path of a type text stands for: the text to write in its place, or
+ * NULL to leave it as written. */
+typedef const char *(*pxc_rust_path_fn)(CBMArena *arena, const pxc_base_scope_t *scope,
+                                        const char *module_qn, const char *path);
+
+/* `type` with every path in it replaced by what `stands_for` says. Generic
+ * parameters (`params`, the '|'-joined list of CBMLSPDef.type_params), also as
+ * the head of a path (`T::Item`), keywords, primitives and lifetimes are never
+ * paths. `memo` keeps one answer per path of the file; it may be NULL. Returns
+ * `type` itself when nothing changes. */
+static const char *pxc_rust_replace_paths(CBMArena *arena, const pxc_base_scope_t *scope,
+                                          const char *module_qn, const char *type,
+                                          const char *params, CBMHashTable *memo,
+                                          pxc_rust_path_fn stands_for) {
     const char *out = NULL;
     size_t copied = 0;
     char path[CBM_SZ_512];
@@ -4824,18 +4759,21 @@ static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *
             continue;
         }
         size_t len = 0;
+        size_t first = 0;
         while (pxc_rust_ident_char(type[i + len]) ||
                (type[i + len] == ':' && type[i + len + 1] == ':' &&
                 (isalpha((unsigned char)type[i + len + 2]) || type[i + len + 2] == '_'))) {
+            first = first == 0 && type[i + len] == ':' ? len : first;
             len += type[i + len] == ':' ? 2 : 1;
         }
+        first = first ? first : len;
         if (len < sizeof(path) && !pxc_rust_type_word_skipped(type + i, len) &&
-            !(params && pxc_rust_type_param(params, type + i, len))) {
+            !(params && pxc_rust_type_param(params, type + i, first))) {
             memcpy(path, type + i, len);
             path[len] = '\0';
             const char *qn = memo ? (const char *)cbm_ht_get(memo, path) : NULL;
             if (!qn) {
-                qn = pxc_rust_wrapped_path(arena, scope, module_qn, path);
+                qn = stands_for(arena, scope, module_qn, path);
                 char *key = memo ? cbm_arena_strdup(arena, path) : NULL;
                 if (key) {
                     cbm_ht_set(memo, key, (void *)(qn ? qn : key));
@@ -4855,6 +4793,79 @@ static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *
         i += len;
     }
     return out ? cbm_arena_sprintf(arena, "%s%s", out, type + copied) : type;
+}
+
+/* A Rust field type. A plain name resolves through the declaring file's
+ * imports (pxc_rust_field_type_name). A type written through a wrapper
+ * (`Arc<Session>`, `&'a Config`, `Option<Box<Node>>`) has every path in it
+ * replaced by the QN it stands for (pxc_rust_wrapped_path), so the LSP's
+ * smart-pointer and reference peel reaches the inner type and a std wrapper
+ * is known as std. */
+static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *scope,
+                                       const char *module_qn, const char *type, const char *params,
+                                       CBMHashTable *memo) {
+    if (!scope->pipeline || strcspn(type, "<&*[() \t\r\n") == strlen(type)) {
+        if (params && pxc_rust_type_param(params, type, strlen(type))) {
+            return type;
+        }
+        return pxc_rust_field_type_name(arena, scope, module_qn, type);
+    }
+    return pxc_rust_replace_paths(arena, scope, module_qn, type, params, memo,
+                                  pxc_rust_wrapped_path);
+}
+
+/* Whether the file's import `path` leads into the project's own crates. */
+static bool pxc_rust_import_in_project(const pxc_base_scope_t *scope, const char *path) {
+    CBMImport import = {.local_name = path, .module_path = path};
+    CBMImportArray one = {.items = &import, .count = 1, .cap = 1};
+    const char *name = NULL;
+    return scope->pipeline &&
+           cbm_pipeline_rust_project_import_names(scope->pipeline, scope->rel, &one, &name, 1) == 1;
+}
+
+/* What one path of a signature stands for:
+ *   - the QN of the project type it names (pxc_rust_field_type_name);
+ *   - else, with a head an import binds, the import's path (`Table<K, V>`
+ *     under `use std::collections::HashMap as Table`), `_` when two imports
+ *     bind it differently: the type of another crate is known as that;
+ *   - but an import of the project's own crates that leads to no type, as
+ *     through a re-export, stays as written: `tokio::runtime::Runtime` inside
+ *     tokio is not a type of another crate. */
+static const char *pxc_rust_signature_path(CBMArena *arena, const pxc_base_scope_t *scope,
+                                           const char *module_qn, const char *path) {
+    const char *resolved = pxc_rust_field_type_name(arena, scope, module_qn, path);
+    if (resolved != path && strcmp(resolved, path) != 0) {
+        return resolved;
+    }
+    size_t head = strcspn(path, ":");
+    const char *import = scope->imports ? pxc_rust_import_head(scope->imports, path, head) : NULL;
+    if (!import || pxc_rust_import_in_project(scope, import)) {
+        return NULL;
+    }
+    return path[head] ? cbm_arena_sprintf(arena, "%s%s", import, path + head) : import;
+}
+
+/* Rust: a function's signature is read where the shared registry is built,
+ * away from its file, so the types in it are resolved here, like the types of
+ * fields (pxc_rust_signature_path). The resolved texts are the ones the
+ * surface stores ("ret", "spt"), so an incremental run reads what a full one
+ * reads, and an import edit changes the file's surface. */
+static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d, const pxc_base_scope_t *scope,
+                                       const char *module_qn, CBMHashTable *memo) {
+    if (!scope->imports || scope->imports->count == 0) {
+        return;
+    }
+    if (d->return_types) {
+        d->return_types = pxc_rust_replace_paths(arena, scope, module_qn, d->return_types,
+                                                 d->type_params, memo, pxc_rust_signature_path);
+    }
+    for (int i = 0; d->signature_param_types && i < d->signature_param_count; i++) {
+        if (d->signature_param_types[i]) {
+            d->signature_param_types[i] =
+                pxc_rust_replace_paths(arena, scope, module_qn, d->signature_param_types[i],
+                                       d->type_params, memo, pxc_rust_signature_path);
+        }
+    }
 }
 
 /* The fields of one file, whose owner is one of the file's owner definitions,
