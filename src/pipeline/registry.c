@@ -36,6 +36,7 @@ enum { REG_MAX_CANDIDATES = 256 };
 #include "foundation/dyn_array.h"
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
+#include "helpers.h"      /* cbm_is_test_file */
 #include "callable_sig.h" /* cbm_qn_callable_base_len_named: overloads share the name key */
 #include "yyjson/yyjson.h"
 
@@ -1381,6 +1382,150 @@ bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
         return false;
     }
     return go_is_test_file_path(target_file) && !go_is_test_file_path(caller_file);
+}
+
+bool cbm_python_suppress_guess_into_tests(CBMLanguage lang, bool caller_is_test,
+                                          const char *target_file, const char *strategy) {
+    return lang == CBM_LANG_PYTHON && !caller_is_test && target_file && target_file[0] &&
+           weak_short_name_strategy(strategy) && cbm_is_test_file(target_file, lang);
+}
+
+enum { PY_SUPER_MAX_CLASSES = 64 };
+
+/* The classes to read for one super() call: the first one, then its bases. */
+typedef struct {
+    const char *items[PY_SUPER_MAX_CLASSES]; /* QNs, borrowed */
+    int count;
+    bool full;
+} py_super_classes_t;
+
+static bool py_is_class(const cbm_registry_t *r, const char *qn) {
+    const char *label = cbm_registry_label_of(r, qn);
+    return label && (strcmp(label, "Class") == 0 || strcmp(label, "Interface") == 0 ||
+                     strcmp(label, "Enum") == 0);
+}
+
+static void py_super_add_named(const cbm_registry_t *r, py_super_classes_t *classes,
+                               const char *name) {
+    const char **qns = NULL;
+    int count = 0;
+    (void)cbm_registry_find_by_name(r, name, &qns, &count);
+    for (int i = 0; i < count; i++) {
+        bool skip = !py_is_class(r, qns[i]);
+        for (int k = 0; k < classes->count && !skip; k++) {
+            skip = strcmp(classes->items[k], qns[i]) == 0;
+        }
+        if (skip) {
+            continue;
+        }
+        if (classes->count == PY_SUPER_MAX_CLASSES) {
+            classes->full = true;
+            return;
+        }
+        classes->items[classes->count++] = qns[i];
+    }
+}
+
+/* The name of the class a base is written as: `pkg.Base[T]` is Base. */
+static void py_base_name(const char *base, char *out, size_t size) {
+    size_t len = strcspn(base, "[(");
+    const char *start = base;
+    for (size_t i = 0; i < len; i++) {
+        if (base[i] == '.') {
+            start = base + i + SKIP_ONE;
+        }
+    }
+    snprintf(out, size, "%.*s", (int)(base + len - start), start);
+}
+
+/* Whether a class named `wanted` is a base of the class `qn`, directly or
+ * through classes of the project. The import map (of the file of `qn`, NULL:
+ * not known) tells the name of a base imported under another one. True too when
+ * there are more classes to read than the limit: then nothing is ruled out. */
+static bool py_class_has_base(const cbm_registry_t *r, const cbm_gbuf_t *gbuf, const char *qn,
+                              const char *wanted, const char **import_map_keys,
+                              const char **import_map_vals, int import_map_count) {
+    py_super_classes_t classes = {.items = {qn}, .count = 1};
+    bool found = false;
+    for (int c = 0; c < classes.count && !found; c++) {
+        const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(gbuf, classes.items[c]);
+        yyjson_doc *doc = node && node->properties_json
+                              ? yyjson_read(node->properties_json, strlen(node->properties_json), 0)
+                              : NULL;
+        yyjson_val *bases = doc ? yyjson_obj_get(yyjson_doc_get_root(doc), "base_classes") : NULL;
+        size_t i;
+        size_t max;
+        yyjson_val *base;
+        yyjson_arr_foreach(bases, i, max, base) {
+            char name[CBM_SZ_256];
+            py_base_name(yyjson_get_str(base) ? yyjson_get_str(base) : "", name, sizeof(name));
+            for (int k = 0; c == 0 && k < import_map_count; k++) {
+                if (import_map_keys[k] && import_map_vals[k] &&
+                    strcmp(import_map_keys[k], name) == 0) {
+                    snprintf(name, sizeof(name), "%s", simple_name(import_map_vals[k]));
+                    break;
+                }
+            }
+            found = found || strcmp(name, wanted) == 0;
+            py_super_add_named(r, &classes, name);
+        }
+        yyjson_doc_free(doc);
+    }
+    return found || classes.full;
+}
+
+bool cbm_registry_python_super_guess_is_foreign(const cbm_registry_t *r, const cbm_gbuf_t *gbuf,
+                                                const char *caller_qn, const char *callee_name,
+                                                const cbm_resolution_t *res,
+                                                const char **import_map_keys,
+                                                const char **import_map_vals,
+                                                int import_map_count) {
+    if (!r || !gbuf || !caller_qn || !callee_name || !res->qualified_name ||
+        strncmp(callee_name, "super(", strlen("super(")) != 0 ||
+        !weak_short_name_strategy(res->strategy)) {
+        return false;
+    }
+    char target[CBM_SZ_1K];
+    snprintf(target, sizeof(target), "%s", res->qualified_name);
+    char *method = strrchr(target, '.');
+    if (method) {
+        *method = '\0';
+    }
+    const char *wanted = simple_name(target);
+
+    /* A function in a method calls super() for the method's class. */
+    char owner[CBM_SZ_1K];
+    snprintf(owner, sizeof(owner), "%s", caller_qn);
+    char *cut = strrchr(owner, '.');
+    while (cut) {
+        *cut = '\0';
+        if (py_is_class(r, owner)) {
+            break;
+        }
+        cut = strrchr(owner, '.');
+    }
+    if (!cut) {
+        return true;
+    }
+    if (py_class_has_base(r, gbuf, owner, wanted, import_map_keys, import_map_vals,
+                          import_map_count)) {
+        return false;
+    }
+    /* In `class Repo(Mixin, Base)` super() of Mixin goes on to Base. */
+    const char *mixin = simple_name(owner);
+    const cbm_gbuf_node_t **nodes = NULL;
+    int count = 0;
+    (void)cbm_gbuf_find_by_label(gbuf, "Class", &nodes, &count);
+    for (int i = 0; i < count; i++) {
+        const char *props = nodes[i]->properties_json;
+        const char *bases = props ? strstr(props, "\"base_classes\":[") : NULL;
+        if (bases && strstr(bases, mixin) &&
+            py_class_has_base(r, gbuf, nodes[i]->qualified_name, mixin, NULL, NULL, 0) &&
+            py_class_has_base(r, gbuf, nodes[i]->qualified_name, wanted, NULL, NULL, 0)) {
+            return false;
+        }
+    }
+    return true;
 }
 
 /* Import-binding counterpart of the parameter guard above (#2127). An import

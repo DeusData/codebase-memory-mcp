@@ -648,6 +648,15 @@ bool cbm_go_suppress_bare_init_bind(bool is_go, bool is_member, const char *name
 bool cbm_go_suppress_non_test_to_test(CBMLanguage lang, const char *caller_file,
                                       const char *target_file, const char *strategy);
 
+/* Python: a guess by name alone (suffix_match / unique_name / field_type_hint /
+ * fuzzy) from production code onto a definition in a test file
+ * (cbm_is_test_file). Production code does not call its tests, and one that
+ * does imports them, which is no guess. `caller_is_test`:
+ * cbm_pipeline_caller_is_test of the caller. Pure; unit-tested in
+ * test_registry.c; wired in pass_calls.c and pass_parallel.c. */
+bool cbm_python_suppress_guess_into_tests(CBMLanguage lang, bool caller_is_test,
+                                          const char *target_file, const char *strategy);
+
 /* Import-binding counterpart (#2127). True when the callee's root identifier
  * is bound by an import of this file whose module chain contradicts the
  * resolved target (`from unittest.mock import patch; patch()` must not bind a
