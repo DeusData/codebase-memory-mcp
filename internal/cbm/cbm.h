@@ -382,7 +382,7 @@ typedef struct CBMDefTypeFacts {
      * const block's bare spec repeats the previous one's): the Variable's
      * type in the cross-file LSP (go_lsp.c, package-level values). */
     const char *value_type;
-    /* Go: the types a struct embeds, '|'-joined as written
+    /* Go: the types a struct or an interface embeds, '|'-joined as written
      * ("logging.LogHolder|*Base"): the cross-file LSP promotes their members
      * and names them as fields (go_lsp.c, embedded-member hook). */
     const char *go_embedded;
