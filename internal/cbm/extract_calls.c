@@ -3726,9 +3726,10 @@ static const char *go_exact_string(CBMExtractCtx *ctx, TSNode expr, int depth) {
 }
 
 /* A mux path template, its variables without their patterns: "/x/{id:[0-9]{3}}"
- * reads "/x/{id}". NULL unless it opens with a slash, as mux requires. */
+ * reads "/x/{id}". NULL unless it opens with a slash, as mux requires, or is
+ * empty: on a subrouter that is the subrouter's own path. */
 static const char *go_mux_template(CBMArena *a, const char *path) {
-    if (!path || path[0] != '/') {
+    if (!path || (path[0] && path[0] != '/')) {
         return NULL;
     }
     char *out = cbm_arena_strndup(a, path, strlen(path));
@@ -4012,7 +4013,7 @@ static void go_mux_route(CBMExtractCtx *ctx, TSNode node, TSNode args, CBMCall *
             go_mux_template(ctx->arena, go_exact_string(ctx, ts_node_named_child(args, 0), 0));
         handler = ts_node_named_child(args, SKIP_ONE);
     }
-    if (!scope.path || ts_node_is_null(handler)) {
+    if (!scope.path || (!scope.path[0] && !scope.prefix) || ts_node_is_null(handler)) {
         return;
     }
     call->first_string_arg =

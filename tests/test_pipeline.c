@@ -58198,6 +58198,8 @@ static int go_mux_chain_case(bool parallel) {
                     "\tsub.Path(\"/health\").Methods(\"GET\").HandlerFunc(health)\n"
                     "\tgets := sub.Methods(http.MethodGet).Subrouter()\n"
                     "\tgets.HandleFunc(\"/stats\", health)\n"
+                    "\tsub.HandleFunc(\"\", list).Methods(\"GET\")\n"
+                    "\tr.HandleFunc(\"\", hidden).Methods(\"GET\")\n"
                     "\n"
                     "\tlocal := newCheckout(2)\n"
                     "\tr.Path(\"/none/local\").Methods(\"GET\").Handler(local)\n"
@@ -58260,6 +58262,7 @@ static int go_mux_chain_case(bool parallel) {
         {"health", "__route__GET__/cart/v1/limit2"},
         {"health", "__route__GET__/admin/health"},
         {"health", "__route__GET__/admin/stats"},
+        {"list", "__route__GET__/admin"},
         {"list", "__route__GET__/cart/v1/limited"},
         {NULL, "__route__GET__/none/local"},
         {NULL, "__route__GET__/none/field"},
