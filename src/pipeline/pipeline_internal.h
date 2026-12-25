@@ -2565,8 +2565,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      parameter like that is a Function (cpp/parser.c). An index built
  *      before holds these files as partial parses, so it rebuilds once on
  *      upgrade.
+ *  63: an update resolves every closure against the shared cross-LSP
+ *      registries of its languages, as a full build does, instead of a
+ *      per-file view of each file's own imports (pipeline_incremental.c),
+ *      and re-parses the other method files of a re-created Go type
+ *      (store.c). An update before could miss typed calls in C#, PHP and Go
+ *      (a member typed through a sibling file's import), so an index that
+ *      went through updates rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 62 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 63 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
