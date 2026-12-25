@@ -2601,9 +2601,9 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         if (resolve_bases || (scope_lang && !scope_rows)) {
             /* Bases and field annotations resolve through annotation-only
              * imports too: `if TYPE_CHECKING:` exists for them (#1277). */
-            cbm_pxc_build_import_map_ex(ctx->gbuf, project_name, files[fi].rel_path,
-                                        files[fi].language, fr, true, &bs.imp_keys, &bs.imp_vals,
-                                        &bs.imp_count);
+            cbm_pxc_build_import_map_ex(ctx->gbuf, ctx->python_packages, project_name,
+                                        files[fi].rel_path, files[fi].language, fr, true,
+                                        &bs.imp_keys, &bs.imp_vals, &bs.imp_count);
         }
         if (resolve_bases) {
             bs.reg = ctx->registry;
@@ -2833,16 +2833,17 @@ static bool pxc_import_map_has_local(const char *const *keys, int count, const c
  * ordinary non-aliased dotted spelling and let the sealed Python registry
  * decide whether that QN denotes a class/function. A wrong candidate cannot
  * earn a semantic edge because the resolver requires registry materialization. */
-static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf, const char *project_name,
-                                             const char *rel_path, const char *local_name,
-                                             const char *module_path) {
+static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf,
+                                             const cbm_python_packages_t *packages,
+                                             const char *project_name, const char *rel_path,
+                                             const char *local_name, const char *module_path) {
     if (!gbuf || !local_name || !module_path)
         return NULL;
     const char *source_leaf = pxc_import_leaf(module_path);
     if (!source_leaf || module_path[0] == '.')
         return NULL;
     if (strcmp(source_leaf, local_name) != 0)
-        return cbm_pipeline_python_import_qn(gbuf, project_name, rel_path, module_path);
+        return cbm_pipeline_python_import_qn(packages, project_name, rel_path, module_path);
 
     const cbm_gbuf_node_t *exact =
         cbm_pipeline_lsp_target_node(gbuf, project_name, module_path, false);
@@ -2872,7 +2873,7 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf, const char 
         }
     }
 
-    char *package_qn = cbm_pipeline_python_import_qn(gbuf, project_name, rel_path, module_path);
+    char *package_qn = cbm_pipeline_python_import_qn(packages, project_name, rel_path, module_path);
     if (package_qn)
         return package_qn;
     if (!project_name || !project_name[0])
@@ -2972,20 +2973,22 @@ static bool pxc_python_row_binds_runtime(const CBMFileResult *result, const char
     return cbm_imports_local_binds_runtime_name(imports, local);
 }
 
-static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project_name,
-                                     const char *rel_path, CBMLanguage lang,
-                                     const CBMFileResult *result, bool include_type_only,
-                                     bool calls_reach, const char ***out_keys,
-                                     const char ***out_vals, int *out_count);
+static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                     const char *project_name, const char *rel_path,
+                                     CBMLanguage lang, const CBMFileResult *result,
+                                     bool include_type_only, bool calls_reach,
+                                     const char ***out_keys, const char ***out_vals,
+                                     int *out_count);
 
 /* Build per-file import map (local_name -> semantic import QN) from gbuf
  * IMPORTS edges. Both pipeline drivers call this implementation. Returns 0
  * with *out_count = 0 when the file has no IMPORTS edges. The CALLS map. */
-int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const char *project_name, const char *rel_path,
-                             CBMLanguage lang, const CBMFileResult *result, const char ***out_keys,
+int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                             const char *project_name, const char *rel_path, CBMLanguage lang,
+                             const CBMFileResult *result, const char ***out_keys,
                              const char ***out_vals, int *out_count) {
-    return cbm_pxc_build_import_map_ex(gbuf, project_name, rel_path, lang, result, false, out_keys,
-                                       out_vals, out_count);
+    return cbm_pxc_build_import_map_ex(gbuf, packages, project_name, rel_path, lang, result, false,
+                                       out_keys, out_vals, out_count);
 }
 
 bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result) {
@@ -2996,28 +2999,29 @@ bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result) {
     return false;
 }
 
-int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name,
-                                const char *rel_path, CBMLanguage lang, const CBMFileResult *result,
-                                bool include_type_only, const char ***out_keys,
-                                const char ***out_vals, int *out_count) {
-    return pxc_build_import_map_impl(gbuf, project_name, rel_path, lang, result, include_type_only,
-                                     false, out_keys, out_vals, out_count);
+int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                const char *project_name, const char *rel_path, CBMLanguage lang,
+                                const CBMFileResult *result, bool include_type_only,
+                                const char ***out_keys, const char ***out_vals, int *out_count) {
+    return pxc_build_import_map_impl(gbuf, packages, project_name, rel_path, lang, result,
+                                     include_type_only, false, out_keys, out_vals, out_count);
 }
 
-int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const char *project_name,
-                                   const char *rel_path, CBMLanguage lang,
+int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                   const char *project_name, const char *rel_path, CBMLanguage lang,
                                    const CBMFileResult *result, const char ***out_keys,
                                    const char ***out_vals, int *out_count) {
-    return pxc_build_import_map_impl(gbuf, project_name, rel_path, lang, result, false,
+    return pxc_build_import_map_impl(gbuf, packages, project_name, rel_path, lang, result, false,
                                      lang == CBM_LANG_PYTHON, out_keys, out_vals, out_count);
 }
 
 /* calls_reach (Python only): the values of cbm_pxc_build_calls_import_map. */
-static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project_name,
-                                     const char *rel_path, CBMLanguage lang,
-                                     const CBMFileResult *result, bool include_type_only,
-                                     bool calls_reach, const char ***out_keys,
-                                     const char ***out_vals, int *out_count) {
+static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                     const char *project_name, const char *rel_path,
+                                     CBMLanguage lang, const CBMFileResult *result,
+                                     bool include_type_only, bool calls_reach,
+                                     const char ***out_keys, const char ***out_vals,
+                                     int *out_count) {
     *out_keys = NULL;
     *out_vals = NULL;
     *out_count = 0;
@@ -3119,8 +3123,8 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project
                 pxc_python_import_reach_node(gbuf, project_name, imp->local_name, path);
             value = pxc_import_value_qn(lang, result, imp->local_name, node, true);
         } else {
-            value = pxc_python_import_from_metadata(gbuf, project_name, rel_path, imp->local_name,
-                                                    path);
+            value = pxc_python_import_from_metadata(gbuf, packages, project_name, rel_path,
+                                                    imp->local_name, path);
         }
         if (!value)
             continue;
@@ -5531,8 +5535,9 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         int imp_count = 0;
         /* The LSP map: annotation-only imports bind for annotations (#1277).
          * MUST match the LSP map of pass_parallel.c. */
-        cbm_pxc_build_import_map_ex(ctx->gbuf, ctx->project_name, files[i].rel_path, lang, cache[i],
-                                    true, &imp_keys, &imp_vals, &imp_count);
+        cbm_pxc_build_import_map_ex(ctx->gbuf, ctx->python_packages, ctx->project_name,
+                                    files[i].rel_path, lang, cache[i], true, &imp_keys, &imp_vals,
+                                    &imp_count);
 
         /* Journal around the resolve: a hang here must be attributed to THIS
          * file, not to a stale extraction marker (the innocent-quarantine

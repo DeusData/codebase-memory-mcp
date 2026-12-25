@@ -5457,8 +5457,8 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         const char **imp_vals = NULL;
         int imp_count = 0;
         uint64_t _imp_t0 = extract_now_ns();
-        cbm_pxc_build_import_map(rc->main_gbuf, rc->project_name, rel, lang, result, &imp_keys,
-                                 &imp_vals, &imp_count);
+        cbm_pxc_build_import_map(rc->main_gbuf, rc->pctx->python_packages, rc->project_name, rel,
+                                 lang, result, &imp_keys, &imp_vals, &imp_count);
         /* A Python file's CALLS resolve through the reach of the
          * sequential route's CALLS map (cbm_pxc_build_calls_import_map: a
          * re-exported `from pkg import X` reaches the package); the cross-LSP
@@ -5469,8 +5469,9 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
         int call_count = imp_count;
         bool own_calls_map = lang == CBM_LANG_PYTHON;
         if (own_calls_map) {
-            cbm_pxc_build_calls_import_map(rc->main_gbuf, rc->project_name, rel, lang, result,
-                                           &call_keys, &call_vals, &call_count);
+            cbm_pxc_build_calls_import_map(rc->main_gbuf, rc->pctx->python_packages,
+                                           rc->project_name, rel, lang, result, &call_keys,
+                                           &call_vals, &call_count);
         }
         atomic_fetch_add_explicit(&rc->time_ns_import_map, extract_now_ns() - _imp_t0,
                                   memory_order_relaxed);
@@ -5563,8 +5564,9 @@ static void resolve_worker(int worker_id, void *ctx_ptr) {
                 int lsp_count = 0;
                 bool own_lsp_map = cbm_pxc_result_has_type_only_import(result);
                 if (own_lsp_map) {
-                    cbm_pxc_build_import_map_ex(rc->main_gbuf, rc->project_name, rel, lang, result,
-                                                true, &lsp_keys, &lsp_vals, &lsp_count);
+                    cbm_pxc_build_import_map_ex(rc->main_gbuf, rc->pctx->python_packages,
+                                                rc->project_name, rel, lang, result, true,
+                                                &lsp_keys, &lsp_vals, &lsp_count);
                 }
                 cbm_pxc_dispatch_file_with_php_bindings(
                     lang, result, lsp_source, lsp_source_len, rel, def_module, rc->cross_registries,

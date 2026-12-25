@@ -36612,8 +36612,8 @@ static int python_typed_field_scope_case(bool external) {
         const char **keys = NULL;
         const char **vals = NULL;
         int import_count = 0;
-        cbm_pxc_build_import_map(gbuf, "proj", "models.py", CBM_LANG_PYTHON, result, &keys, &vals,
-                                 &import_count);
+        cbm_pxc_build_import_map(gbuf, NULL, "proj", "models.py", CBM_LANG_PYTHON, result, &keys,
+                                 &vals, &import_count);
         cbm_resolution_t raw =
             cbm_registry_resolve(reg, external ? "unittest.TestCase" : "TestCase", "proj.models",
                                  keys, vals, import_count);

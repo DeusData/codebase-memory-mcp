@@ -4486,6 +4486,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
     cbm_clock_gettime(CLOCK_MONOTONIC, &t0);
     cbm_path_alias_collection_t *path_aliases = NULL;
     cbm_include_universe_t *include_universe = NULL;
+    cbm_python_packages_t *python_packages = NULL;
     CBMHashTable *indexed_files = NULL;
     cbm_file_hash_t *baseline_manifest = NULL;
     int baseline_count = 0;
@@ -4654,6 +4655,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         cbm_load_path_aliases_excluded(p->repo_path, p->excluded_dirs, p->excluded_count);
     /* The path rule's universe (include_path.h): the run's indexed files. */
     include_universe = cbm_include_universe_new(files, file_count);
+    python_packages = cbm_python_packages_new(files, file_count);
     indexed_files = cbm_pipeline_indexed_files_new(files, file_count);
     if (!indexed_files) {
         rc = CBM_NOT_FOUND;
@@ -4678,6 +4680,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         .excluded_dirs = p->excluded_dirs,
         .excluded_count = p->excluded_count,
         .include_universe = include_universe,
+        .python_packages = python_packages,
     };
 
     rc = run_extraction_phase(p, &ctx, files, file_count);
@@ -4712,6 +4715,7 @@ cleanup:
     p->registry = NULL;
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
+    cbm_python_packages_free(python_packages);
     cbm_ht_free(indexed_files); /* keys borrowed from files */
     if (restore_requested_discovery) {
         cbm_discover_free_excluded(p->excluded_dirs, p->excluded_count);
