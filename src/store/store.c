@@ -102,8 +102,7 @@ enum {
 #include "foundation/str_util.h"
 #include "cbm.h" /* CBM_PROP_TYPED_ONLY: cbm_store_nodes_prefer_unmarked */
 
-#define XXH_INLINE_ALL
-#include "xxhash/xxhash.h"
+#include "semantic/semantic.h" /* cbm_sem_tokenize, cbm_sem_compose: the index's own words */
 
 #include <sqlite3.h>
 #include <stdio.h>
@@ -13172,50 +13171,68 @@ void cbm_store_free_vector_results(cbm_vector_result_t *results, int count) {
  * vector, then combine using min(cosine_k) across keywords.  This ensures
  * ALL keywords must be relevant, not just the average. */
 enum {
-    VS_VEC_DIM = 768,
-    VS_SPARSE_NNZE = 8,
-    VS_RI_SEED = 0x52494E44,
+    VS_VEC_DIM = CBM_SEM_DIM,
     VS_MAX_KW = 32,
+    VS_MAX_TOKENS = 64,   /* index words kept per keyword */
+    VS_LOOKUP_ERROR = -1, /* a token lookup failed: an error, not unknown */
     VS_STR_BUF = 16,
 };
 
-/* Try to look up an enriched int8 vector for `token` in the token_vectors
- * table.  On success, writes the de-quantized float representation to
- * `out` and returns true. */
-static bool vs_load_enriched_vector(cbm_store_t *s, const char *project, const char *token,
-                                    float *out) {
-    sqlite3_stmt *tv_stmt = NULL;
-    const char *tv_sql = "SELECT vector, idf FROM token_vectors"
-                         " WHERE project = ?1 AND token = ?2 LIMIT 1";
-    if (sqlite3_prepare_v2(s->db, tv_sql, SQLITE_AUTO_LEN, &tv_stmt, NULL) != SQLITE_OK) {
-        return false;
-    }
+/* A keyword's index words as cbm_sem_compose reads them: the vector and IDF
+ * the index stored for each (pass_semantic_edges.c, phase 3c). */
+typedef struct {
+    sqlite3_stmt *lookup; /* token_vectors by (project, token) */
+    char **tokens;
+    cbm_sem_vec_t *vec; /* the current token's vector, de-quantized */
+    int *step_error;    /* set to the SQLite code of a lookup that failed */
+} vs_token_src_t;
+
+static bool vs_stored_token(const void *ud, int i, const cbm_sem_vec_t **vec, float *weight) {
+    const vs_token_src_t *src = ud;
+    sqlite3_reset(src->lookup);
+    sqlite3_bind_text(src->lookup, ST_COL_2, src->tokens[i], SQLITE_AUTO_LEN, SQLITE_STATIC);
     bool found = false;
-    sqlite3_bind_text(tv_stmt, SKIP_ONE, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
-    sqlite3_bind_text(tv_stmt, ST_COL_2, token, SQLITE_AUTO_LEN, SQLITE_STATIC);
-    if (sqlite3_step(tv_stmt) == SQLITE_ROW) {
-        const int8_t *vec = (const int8_t *)sqlite3_value_blob(sqlite3_column_value(tv_stmt, 0));
-        int vec_len = sqlite3_column_bytes(tv_stmt, 0);
-        if (vec && vec_len == VS_VEC_DIM) {
+    int step_rc = sqlite3_step(src->lookup);
+    if (step_rc != SQLITE_ROW && step_rc != SQLITE_DONE) {
+        *src->step_error = step_rc; /* busy or damaged: not the same as unknown */
+    }
+    if (step_rc == SQLITE_ROW) {
+        const int8_t *blob = (const int8_t *)sqlite3_column_blob(src->lookup, 0);
+        if (blob && sqlite3_column_bytes(src->lookup, 0) == VS_VEC_DIM) {
             for (int d = 0; d < VS_VEC_DIM; d++) {
-                out[d] = (float)vec[d] / CBM_STORE_INT8_MAX;
+                src->vec->v[d] = (float)blob[d] / CBM_STORE_INT8_MAX;
             }
+            double idf = sqlite3_column_double(src->lookup, SKIP_ONE);
+            *vec = src->vec;
+            *weight = idf > 0.0 ? (float)idf : CBM_STORE_UNIT_POS_F;
             found = true;
         }
     }
-    sqlite3_finalize(tv_stmt);
+    sqlite3_reset(src->lookup);
     return found;
 }
 
-/* Sparse-random-index fallback for tokens not present in the enriched table. */
-static void vs_fill_sparse_random(const char *token, float *out) {
-    uint64_t seed = XXH3_64bits(token, strlen(token));
-    for (int i = 0; i < VS_SPARSE_NNZE; i++) {
-        uint64_t h = XXH3_64bits_withSeed(&i, sizeof(i), seed + VS_RI_SEED);
-        int pos = (int)(h % VS_VEC_DIM);
-        float sign = (h & SKIP_ONE) ? CBM_STORE_UNIT_POS_F : -CBM_STORE_UNIT_POS_F;
-        out[pos] += sign;
+/* One keyword's query vector: the index's words of it (cbm_sem_tokenize:
+ * snake_case, camelCase, case, abbreviations — url_for is url + for), composed
+ * from the stored vectors of the known ones as a node's vector is. Returns 1,
+ * 0 when no word is known (the keyword then contributes nothing), or -1 when
+ * a lookup failed. */
+static int vs_keyword_vector(sqlite3_stmt *lookup, const char *keyword, cbm_sem_vec_t *out) {
+    char *tokens[VS_MAX_TOKENS];
+    int n = cbm_sem_tokenize(keyword, tokens, VS_MAX_TOKENS);
+    cbm_sem_vec_t scratch;
+    int step_error = SQLITE_OK;
+    vs_token_src_t src = {
+        .lookup = lookup, .tokens = tokens, .vec = &scratch, .step_error = &step_error};
+    memset(out, 0, sizeof(*out));
+    int known = cbm_sem_compose(out, n, vs_stored_token, &src);
+    for (int i = 0; i < n; i++) {
+        cbm_free(CBM_MEM_CLASS_SEMANTIC, tokens[i]);
     }
+    if (step_error != SQLITE_OK) {
+        return VS_LOOKUP_ERROR;
+    }
+    return known > 0 ? SKIP_ONE : 0;
 }
 
 /* Clamp one float into the int8 representable range. */
@@ -13248,25 +13265,74 @@ static bool vs_normalize_and_quantize(const float *src, int8_t *dst) {
     return true;
 }
 
-/* Build int8 query vectors for each keyword.  Returns the number of
- * successfully built vectors (may be less than keyword_count when some
- * keywords produce zero-magnitude vectors). */
+/* Whether the store has table `name`: CBM_STORE_OK, CBM_STORE_NOT_FOUND, or
+ * CBM_STORE_ERR when the catalog itself cannot be read. */
+static int vs_probe_table(cbm_store_t *s, const char *name) {
+    sqlite3_stmt *probe = NULL;
+    const char *sql = "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1 LIMIT 1;";
+    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &probe, NULL) != SQLITE_OK) {
+        (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+        return CBM_STORE_ERR;
+    }
+    sqlite3_bind_text(probe, SKIP_ONE, name, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    int step_rc = sqlite3_step(probe);
+    sqlite3_finalize(probe);
+    if (step_rc == SQLITE_ROW) {
+        return CBM_STORE_OK;
+    }
+    if (step_rc == SQLITE_DONE) {
+        return CBM_STORE_NOT_FOUND;
+    }
+    (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+    return CBM_STORE_ERR;
+}
+
+/* Build int8 query vectors for each keyword.  Returns the number of vectors
+ * built, or -1 when the token table exists but cannot be read (busy, damaged):
+ * that is an error, never zero matches.  A keyword none of whose words the
+ * index knows gets no vector (bit k of *unknown, for k < 32); without a token
+ * table no keyword is known, and a query of only such keywords matches nothing. */
 static int vs_build_keyword_vectors(cbm_store_t *s, const char *project, const char **keywords,
-                                    int keyword_count, int8_t (*kw_vecs)[VS_VEC_DIM]) {
+                                    int keyword_count, int8_t (*kw_vecs)[VS_VEC_DIM],
+                                    uint32_t *unknown) {
+    *unknown = 0;
+    int table_rc = vs_probe_table(s, "token_vectors");
+    if (table_rc == CBM_STORE_ERR) {
+        return VS_LOOKUP_ERROR;
+    }
+    sqlite3_stmt *lookup = NULL;
+    if (table_rc == CBM_STORE_OK) {
+        const char *sql = "SELECT vector, idf FROM token_vectors"
+                          " WHERE project = ?1 AND token = ?2 LIMIT 1";
+        if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &lookup, NULL) != SQLITE_OK) {
+            (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+            return VS_LOOKUP_ERROR;
+        }
+        sqlite3_bind_text(lookup, SKIP_ONE, project, SQLITE_AUTO_LEN, SQLITE_STATIC);
+    }
     int actual_kw = 0;
     for (int k = 0; k < keyword_count && actual_kw < VS_MAX_KW; k++) {
         if (!keywords[k] || !keywords[k][0]) {
             continue;
         }
-        float kw_f[VS_VEC_DIM];
-        memset(kw_f, 0, sizeof(kw_f));
-        if (!vs_load_enriched_vector(s, project, keywords[k], kw_f)) {
-            vs_fill_sparse_random(keywords[k], kw_f);
+        cbm_sem_vec_t kw_f;
+        int known = lookup ? vs_keyword_vector(lookup, keywords[k], &kw_f) : 0;
+        if (known < 0) {
+            cbm_log_warn("vector_search.token_error", "msg", sqlite3_errmsg(s->db));
+            sqlite3_finalize(lookup);
+            return VS_LOOKUP_ERROR;
         }
-        if (vs_normalize_and_quantize(kw_f, kw_vecs[actual_kw])) {
+        if (known == 0) {
+            if (k < VS_MAX_KW) {
+                *unknown |= (uint32_t)1 << k;
+            }
+            continue;
+        }
+        if (vs_normalize_and_quantize(kw_f.v, kw_vecs[actual_kw])) {
             actual_kw++;
         }
     }
+    sqlite3_finalize(lookup);
     return actual_kw;
 }
 
@@ -13360,23 +13426,7 @@ static int vs_append_result(cbm_vector_result_t **results, int *count, int *cap,
  * the two apart — so probe the schema before preparing the scan.  Returns
  * CBM_STORE_OK (present), CBM_STORE_NOT_FOUND (absent) or CBM_STORE_ERR. */
 static int vs_probe_node_vectors_table(cbm_store_t *s) {
-    sqlite3_stmt *probe = NULL;
-    const char *sql =
-        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='node_vectors' LIMIT 1;";
-    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &probe, NULL) != SQLITE_OK) {
-        (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
-        return CBM_STORE_ERR;
-    }
-    int step_rc = sqlite3_step(probe);
-    sqlite3_finalize(probe);
-    if (step_rc == SQLITE_ROW) {
-        return CBM_STORE_OK;
-    }
-    if (step_rc == SQLITE_DONE) {
-        return CBM_STORE_NOT_FOUND;
-    }
-    (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
-    return CBM_STORE_ERR;
+    return vs_probe_table(s, "node_vectors");
 }
 
 static int vs_ranked_result_cmp(const void *lhs, const void *rhs) {
@@ -13392,10 +13442,13 @@ static int vs_ranked_result_cmp(const void *lhs, const void *rhs) {
 }
 
 int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **keywords,
-                            int keyword_count, int limit, cbm_vector_result_t **out,
-                            int *out_count) {
+                            int keyword_count, int limit, cbm_vector_result_t **out, int *out_count,
+                            uint32_t *out_unknown) {
     *out = NULL;
     *out_count = 0;
+    if (out_unknown) {
+        *out_unknown = 0;
+    }
     if (!s || !project || !keywords || keyword_count <= 0) {
         return CBM_STORE_ERR;
     }
@@ -13406,7 +13459,15 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
     }
 
     int8_t kw_vecs[VS_MAX_KW][VS_VEC_DIM];
-    int actual_kw = vs_build_keyword_vectors(s, project, keywords, keyword_count, kw_vecs);
+    uint32_t unknown = 0;
+    int actual_kw =
+        vs_build_keyword_vectors(s, project, keywords, keyword_count, kw_vecs, &unknown);
+    if (actual_kw < 0) {
+        return CBM_STORE_ERR;
+    }
+    if (out_unknown) {
+        *out_unknown = unknown;
+    }
     if (actual_kw == 0) {
         return CBM_STORE_OK;
     }

@@ -604,7 +604,8 @@ static const tool_def_t TOOLS[] = {
      "\"max_degree\":{\"type\":\"integer\"},\"exclude_entry_points\":{\"type\":\"boolean\"},"
      "\"include_connected\":{\"type\":\"boolean\"},\"semantic_query\":{"
      "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keywords; [] ignored; "
-     "else omit query.\"},"
+     "else omit query. Names and phrases are split into the index's words; a keyword with no "
+     "known word is left out and named in hint.\"},"
      "\"semantic_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":0,"
      "\"maximum\":500},"
      "\"semantic_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0,"
@@ -4864,17 +4865,48 @@ typedef enum {
     SQ_RUN_STORE_ERROR, /* the vector scan itself failed */
 } sq_run_status_t;
 
+/* Append `"keyword"` (after ", " unless first) to the hint list in `buf` when it
+ * fits whole, keeping room for a closing ", ..."; a keyword comes from outside,
+ * so a control character is shown as '?' and a quote as an apostrophe, and the
+ * line stays one line. False, with nothing written, when it does not fit. */
+static bool sq_name_keyword(char *buf, size_t size, size_t *used, bool comma, const char *kw) {
+    enum { SQ_CUT_ROOM = sizeof(", ...") };
+    size_t need = (comma ? 2 : 0) + 2 + strlen(kw);
+    if (*used + need + SQ_CUT_ROOM > size) {
+        return false;
+    }
+    char *p = buf + *used;
+    if (comma) {
+        *p++ = ',';
+        *p++ = ' ';
+    }
+    *p++ = '"';
+    for (const unsigned char *c = (const unsigned char *)kw; *c; c++) {
+        *p++ = (*c < 0x20 || *c == 0x7f) ? '?' : (*c == '"' ? '\'' : (char)*c);
+    }
+    *p++ = '"';
+    *p = '\0';
+    *used = (size_t)(p - buf);
+    return true;
+}
+
 /* Run the semantic_query vector search from raw args. Sets *out_vresults /
  * *out_vcount (caller frees via cbm_store_free_vector_results when vcount>0).
  * A store without a vector table (lean index) is an empty result; a failed
- * scan is SQ_RUN_STORE_ERROR and must never be rendered as zero matches. */
+ * scan is SQ_RUN_STORE_ERROR and must never be rendered as zero matches.
+ * `left_out` receives the keywords the index knows none of the words of, quoted
+ * and comma-separated ("" when every keyword is known); *out_all_left_out is
+ * set when that is every keyword. */
 static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *store,
                                                const char *project, int materialize_limit,
                                                cbm_vector_result_t **out_vresults, int *out_vcount,
-                                               bool *out_present) {
+                                               bool *out_present, char *left_out,
+                                               size_t left_out_size, bool *out_all_left_out) {
     enum { MAX_KW_SEARCH = 32 };
     *out_vresults = NULL;
     *out_vcount = 0;
+    left_out[0] = '\0';
+    *out_all_left_out = false;
     if (out_present) {
         *out_present = false;
     }
@@ -4895,8 +4927,29 @@ static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *st
         } else {
             cbm_vector_result_t *vresults = NULL;
             int vcount = 0;
+            uint32_t unknown = 0;
             int rc = cbm_store_vector_search(store, project, keywords, ki, materialize_limit,
-                                             &vresults, &vcount);
+                                             &vresults, &vcount, &unknown);
+            int left = 0;
+            int nonempty = 0;
+            size_t used = 0;
+            bool cut = false;
+            for (int k = 0; k < ki; k++) {
+                if (!keywords[k] || !keywords[k][0]) {
+                    continue;
+                }
+                nonempty++;
+                if (rc != CBM_STORE_OK || !(unknown & ((uint32_t)1 << k))) {
+                    continue;
+                }
+                cut =
+                    cut || !sq_name_keyword(left_out, left_out_size, &used, left > 0, keywords[k]);
+                left++;
+            }
+            if (cut) {
+                (void)snprintf(left_out + used, left_out_size - used, "%s...", used ? ", " : "");
+            }
+            *out_all_left_out = left > 0 && left == nonempty;
             if (rc == CBM_STORE_ERR) {
                 status = SQ_RUN_STORE_ERROR;
             } else if (rc == CBM_STORE_OK && vcount > 0) {
@@ -5792,8 +5845,11 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     cbm_vector_result_t *vresults = NULL;
     int vcount = 0;
     bool sq_present = false;
+    char sq_left_out[CBM_SZ_512];
+    bool sq_all_left_out = false;
     sq_run_status_t sq_status = run_semantic_query_core(
-        args, store, project, semantic_materialize_limit, &vresults, &vcount, &sq_present);
+        args, store, project, semantic_materialize_limit, &vresults, &vcount, &sq_present,
+        sq_left_out, sizeof(sq_left_out), &sq_all_left_out);
     if (sq_status != SQ_RUN_OK) {
         if (fields_owner) {
             yyjson_doc_free(fields_owner);
@@ -5845,8 +5901,18 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     }
 
     const char *diagnostic_hint = NULL;
+    char sq_hint[CBM_SZ_1K];
+    if (sq_left_out[0]) {
+        snprintf(sq_hint, sizeof(sq_hint),
+                 sq_all_left_out
+                     ? "No semantic matches: no word of semantic_query %s is in this index."
+                     : "semantic_query left out keywords with no word in this index: %s.",
+                 sq_left_out);
+    }
     if (semantic_only && vcount == 0) {
-        diagnostic_hint = "No semantic matches; use a moderate/full index or broader keywords.";
+        diagnostic_hint =
+            sq_left_out[0] ? sq_hint
+                           : "No semantic matches; use a moderate/full index or broader keywords.";
     } else if (!semantic_only && out.total == 0) {
         if (file_pattern && strpbrk(file_pattern, "^$|()")) {
             /* file_pattern is a glob; regex metacharacters match literally. */
@@ -5856,6 +5922,8 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
             diagnostic_hint =
                 "No results match the current filters; broaden or remove filters and retry.";
         }
+    } else if (sq_left_out[0]) {
+        diagnostic_hint = sq_hint;
     } else if (core_fields_requested) {
         diagnostic_hint = "Core qn/name/label/file/lines fields are already present.";
     }
