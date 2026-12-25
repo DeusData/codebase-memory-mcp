@@ -4214,6 +4214,12 @@ TEST(pipeline_index_file_keeps_own_names_when_a_sibling_changes) {
  *    and index.ts, one QN): the Svelte file's own call stands, whichever file
  *    registered last. */
 static const char *const IDXO_FILES[][2] = {
+    /* #3412: the barrel and direct import must reach the same default. */
+    {"ui/Pill/index.tsx", "const Pill = () => <span />; export default Pill;\n"},
+    {"ui/index.ts", "export { default as Pill } from './Pill';\n"},
+    {"Screen.tsx", "import { Pill } from './ui'; export function Screen(){ return <Pill />; }\n"},
+    {"Direct.tsx", "import Pill from './ui/Pill'; export function Direct(){ return <Pill />; }\n"},
+    {"decoy.tsx", "export function Pill(){ return <div />; }\n"},
     {"src/api/index.ts", "export function run(session: any) {\n    return session.load();\n}\n"},
     {"src/api/session.ts", "export function load() {\n    return 1;\n}\n"},
     {"src/auth/index.ts", "import session from 'express-session';\n"
@@ -4264,6 +4270,7 @@ typedef struct {
     int js_render;     /* web2/index.js -[CALLS]-> web2/app.js's render */
     int go_render;     /* web2/index.js -[CALLS]-> web2/web.go's render */
     int barrel_import; /* src/lib/index.ts -[CALLS]-> src/lib/loader.ts's load */
+    int pill_direct, pill_barrel, pill_decoy;
     int barrel_dir;    /* src/lib/index.ts -[CALLS]-> src/lib.ts's load */
     int stem_same;     /* web3/index.html -[CALLS same_module]-> web3/index.js's setData */
     int stem_any;      /* the same, any strategy (reported, not asserted) */
@@ -4275,7 +4282,9 @@ typedef struct {
 } IndexOwnerObservation;
 
 static IndexOwnerObservation run_index_owner_case(bool parallel, int pad) {
-    IndexOwnerObservation o = {-1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    IndexOwnerObservation o = {
+        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1,
+    };
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_idxowner_XXXXXX");
     if (!cbm_mkdtemp(tmp)) {
@@ -4316,6 +4325,9 @@ static IndexOwnerObservation run_index_owner_case(bool parallel, int pad) {
             o.go_render = idx_edges(s, project, "CALLS", "web2/index.js", "render", "web2/web.go");
             o.barrel_import =
                 idx_edges(s, project, "CALLS", "src/lib/index.ts", "load", "src/lib/loader.ts");
+            o.pill_direct = idx_edges(s, project, "CALLS", "Direct.tsx", "Pill", "ui/Pill/index.tsx");
+            o.pill_barrel = idx_edges(s, project, "CALLS", "Screen.tsx", "Pill", "ui/Pill/index.tsx");
+            o.pill_decoy = idx_edges(s, project, "CALLS", "Screen.tsx", "Pill", "decoy.tsx");
             o.barrel_dir = idx_edges(s, project, "CALLS", "src/lib/index.ts", "load", "src/lib.ts");
             o.stem_same = idx_edges_with(s, project, "CALLS", "web3/index.html", "setData",
                                          "web3/index.js", "\"strategy\":\"same_module\"");
@@ -4359,6 +4371,9 @@ static int check_index_owner(IndexOwnerObservation o) {
     ASSERT_EQ(o.go_render, 0);
     ASSERT_GTE(o.barrel_import, 1);
     ASSERT_EQ(o.barrel_dir, 0);
+    ASSERT_EQ(o.pill_direct, 1);
+    ASSERT_EQ(o.pill_barrel, 1);
+    ASSERT_EQ(o.pill_decoy, 0);
     ASSERT_EQ(o.stem_same, 0);
     ASSERT_EQ(o.nest_same, 0);
     ASSERT_GTE(o.sql_table, 1);

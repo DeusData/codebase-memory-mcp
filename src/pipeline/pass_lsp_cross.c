@@ -2491,6 +2491,73 @@ static bool pxc_rust_ident_char(char c) {
 static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d, const pxc_base_scope_t *scope,
                                        const char *module_qn, CBMHashTable *memo);
 
+/* The TS scope already records export specifiers, including their source
+ * spelling. Keep the alias separate from definitions, as for PyReexport.
+ * L default X / D X ed name a local default; F X ./mod default forwards it. */
+static bool pxc_ts_language(CBMLanguage lang) {
+    return lang == CBM_LANG_TYPESCRIPT || lang == CBM_LANG_TSX || lang == CBM_LANG_JAVASCRIPT;
+}
+
+static int pxc_ts_exports(const cbm_pipeline_ctx_t *ctx, CBMArena *arena,
+                          const cbm_file_info_t *file, const CBMFileResult *fr,
+                          CBMLSPDef *out, int room) {
+    if (!ctx || !ctx->gbuf || !fr->doc_scope || (!strstr(fr->doc_scope, "default") &&
+        !strstr(fr->doc_scope, "\ted")))
+        return 0;
+    const char *module = cbm_fqn_symbol_scope(arena, ctx->project_name, file->rel_path);
+    if (!module)
+        return 0;
+    int count = 0;
+    const char *line = fr->doc_scope;
+    while (count < room && (line = strchr(line, '\n')) != NULL) {
+        line++;
+        const char *end = line + strcspn(line, "\n");
+        const char *name = NULL;
+        const char *target = NULL;
+        if (strncmp(line, "L\tdefault\t", strlen("L\tdefault\t")) == 0) {
+            name = "default";
+            const char *local = line + strlen("L\tdefault\t");
+            target = cbm_arena_sprintf(arena, "%s.%.*s", module, (int)(end - local), local);
+        } else if (strncmp(line, "D\t", 2) == 0) {
+            const char *local = line + 2;
+            const char *flags = memchr(local, '\t', (size_t)(end - local));
+            if (!flags || end - flags != 3 || strncmp(flags, "\ted", 3) != 0)
+                continue;
+            name = "default";
+            target = cbm_arena_sprintf(arena, "%s.%.*s", module, (int)(flags - local), local);
+        } else if (strncmp(line, "F\t", 2) == 0) {
+            const char *alias = line + 2;
+            const char *sep = memchr(alias, '\t', (size_t)(end - alias));
+            if (!sep || sep == alias || sep[1] != '.')
+                continue;
+            const char *spec = sep + 1;
+            const char *orig = memchr(spec, '\t', (size_t)(end - spec));
+            if (!orig || end - orig != (ptrdiff_t)strlen("\tdefault") ||
+                strncmp(orig, "\tdefault", strlen("\tdefault")) != 0)
+                continue;
+            CBMImport imp = {.module_path = cbm_arena_strndup(arena, spec, (size_t)(orig - spec))};
+            char *qn = cbm_pipeline_fqn_compute(ctx->project_name, file->rel_path, "__file__");
+            if (!qn)
+                continue;
+            const cbm_gbuf_node_t *node = cbm_pipeline_resolve_import_node(
+                ctx, file->rel_path, qn, file->language, &imp, NULL, NULL);
+            free(qn);
+            if (!node || !node->qualified_name)
+                continue;
+            name = cbm_arena_strndup(arena, alias, (size_t)(sep - alias));
+            target = cbm_arena_strdup(arena, node->qualified_name);
+        }
+        if (!name || !target)
+            continue;
+        const char *key = cbm_arena_sprintf(arena, "%s.%s", module, name);
+        if (key)
+            out[count++] = (CBMLSPDef){.lang = file->language, .label = "TsExport",
+                                       .def_module_qn = module, .qualified_name = key,
+                                       .short_name = name, .receiver_type = target};
+    }
+    return count;
+}
+
 /* Collect a project-wide CBMLSPDef[] from all cached results. Returns a
  * malloc'd array (caller frees) of length *out_count. String fields are
  * borrowed from cache[i]->arena and from def_modules[i] (also borrowed).
@@ -2519,10 +2586,12 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
     for (int i = 0; i < file_count; i++) {
         int file_defs = 0;
         int impls = 0;
+        int imports = 0;
         int records = 0; /* a Python module's namespace records (re-exports) */
         if (cache[i]) {
             owner_walk_required = owner_walk_required || cache[i]->has_test_definition_owners;
             file_defs = cache[i]->defs.count;
+            imports = cache[i]->imports.count;
             impls = cache[i]->impl_traits.count;
             records = pxc_py_namespace_record_bound(cache[i]);
         } else if (spill && cbm_result_spill_has(spill, i)) {
@@ -2531,11 +2600,14 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
             CBMFileResult hdr;
             if (cbm_result_spill_peek_header(spill, i, &hdr)) {
                 file_defs = hdr.defs.count;
+                imports = hdr.imports.count;
                 impls = hdr.impl_traits.count;
                 records = pxc_py_namespace_record_bound(&hdr);
             }
         }
         total += file_defs;
+        if (pxc_ts_language(files[i].language))
+            total += (size_t)imports + 1;
         if (files[i].language == CBM_LANG_RUST) {
             total += impls;
         }
@@ -2730,6 +2802,9 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
                 pxc_jvm_rename(arena, &defs[di], namespace_name);
             }
         }
+        if (pxc_ts_language(files[fi].language))
+            idx += pxc_ts_exports(ctx, arena, &files[fi], fr, &defs[idx],
+                                  fr->imports.count + 1);
         cbm_pxc_free_import_map(bs.imp_keys, bs.imp_vals, bs.imp_count); /* NULL-safe */
         if (fr_loaded) {
             cbm_free_result(fr);
