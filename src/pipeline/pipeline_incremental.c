@@ -2317,6 +2317,7 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
         }
         cbm_clock_gettime(CLOCK_MONOTONIC, &t);
         cbm_doclinks_begin(ctx, changed_files, ci, cache);
+        ctx->go_field_funcs = cbm_go_field_funcs_new();
         rc = cbm_parallel_resolve(
             ctx, changed_files, ci, cache, &shared_ids, worker_count, all_defs, all_def_count,
             closure ? closure->def_modules : def_modules, module_def_index, &cross_registries);
@@ -2349,6 +2350,8 @@ static int run_extract_resolve(cbm_pipeline_ctx_t *ctx, cbm_file_info_t *changed
             cbm_pipeline_post_resolve_calls(ctx, changed_files, ci);
             ctx->result_cache = prior_cache;
         }
+        cbm_go_field_funcs_free(ctx->go_field_funcs); /* a failed resolve leaves it */
+        ctx->go_field_funcs = NULL;
         free_incremental_result_cache(cache, ci);
         if (legacy_cross_arena_live) {
             free(all_defs); /* array returned by the existing collect helper */
@@ -4602,6 +4605,8 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     /* The env join's inputs in the files the repair leaves alone. */
     cbm_envjoin_base_t envjoin_base = {0};
     cbm_arena_init_lazy(&envjoin_base.arena, CBM_SZ_4K);
+    cbm_go_field_base_t go_field_base = {0};
+    cbm_arena_init_lazy(&go_field_base.arena, CBM_SZ_4K);
     cbm_doclink_scope_t *doc_base = NULL;
     int doc_base_count = 0;
     cbm_doc_link_row_t *doc_fresh = NULL;
@@ -4647,6 +4652,9 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         purge_paths[ci + i] = deleted[i];
     }
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
+    if (cbm_delta_go_field_base(staging, project, purge_paths, purge_count, &go_field_base) != 0) {
+        goto out;
+    }
     if (cbm_delta_snapshot_inbound(staging, project, purge_paths, purge_count, &snapshot,
                                    &snapshot_count) != 0) {
         goto out;
@@ -4857,6 +4865,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .load_standin_edges = incr_load_standin_edges,
         .standin_ud = &standin_src,
         .standin_max_id = max_db_id,
+        .go_field_base = &go_field_base,
     };
     for (int i = 0; i < ci; i++) {
         char *file_qn = cbm_pipeline_fqn_compute(project, changed_files[i].rel_path, "__file__");
@@ -4915,6 +4924,11 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
     if (!incr_image_components_equal(gbuf, hub_images, hub_count, &decl_arena)) {
         cbm_log_info("delta.fallback", "reason", "image_components_changed");
+        goto out;
+    }
+    /* A field got another function: its uses stand in files not repaired here. */
+    if (ctx.go_field_values_changed) {
+        cbm_log_info("delta.fallback", "reason", "go_field_values_changed");
         goto out;
     }
     cbm_log_info("delta.repair", "files", itoa_buf(ci), "elapsed_ms", itoa_buf((int)elapsed_ms(t)));
@@ -5176,6 +5190,7 @@ out:
     cbm_arena_destroy(&decl_arena);
     cbm_stem_marks_free(&stem_marks);
     cbm_envjoin_base_free(&envjoin_base);
+    cbm_arena_destroy(&go_field_base.arena);
     surface_name_set_free(stale_surface_set);
     cbm_doclinks_free_scopes(doc_base, doc_base_count);
     cbm_doclinks_free_rows(doc_fresh, doc_fresh_count);
@@ -5643,7 +5658,10 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_python_packages_t *python_packages = cbm_python_packages_new(files, file_count);
     CBMHashTable *indexed_files = cbm_pipeline_indexed_files_new(files, file_count);
 
+    /* This route does not read the stored field values: no field leads on. */
+    static const cbm_go_field_base_t no_go_field_base;
     cbm_pipeline_ctx_t ctx = {
+        .go_field_base = &no_go_field_base,
         .include_universe = include_universe,
         .python_packages = python_packages,
         .project_name = project,
