@@ -1658,6 +1658,10 @@ void cbm_pipeline_grpc_route_qn(char *out, size_t out_size, const char *full_nam
  * the short key when the proto package is not known (generated code of another
  * module). */
 #define CBM_GRPC_VIA_SERVER "grpc_server"
+/* On such an edge, the Go import path of that generated code. It is not the proto
+ * package; the project that holds the code tells which one it is
+ * (pass_cross_repo.c). */
+#define CBM_GRPC_GO_PACKAGE "go_package"
 void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb);
 void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
 
@@ -2560,8 +2564,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_semantic.c, stand-in edges), so a type it re-creates keeps its
  *      IMPLEMENTS and OVERRIDE edges to them. An index that went through
  *      updates before can lack those edges, so it rebuilds once on upgrade.
+ *  70: Go: the HANDLES edge of a gRPC server whose generated code is in another
+ *      module keeps the import path of that code (pass_route_nodes.c), which
+ *      tells two services of one name apart across projects. An index built
+ *      before lacks it for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 61 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 70 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

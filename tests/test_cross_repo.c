@@ -2233,6 +2233,172 @@ TEST(cross_repo_grpc_call_reaches_the_go_server_issue953) {
     PASS();
 }
 
+/* One project of the test below. A server embeds the generated base of Go
+ * package `import`, and a second one that of `second`; a contract project holds
+ * generated code of proto package `package`, in module `module`, whose go.mod is
+ * at the root or in `dir` ("sub/"). */
+typedef struct {
+    const char *import;
+    const char *second;
+    const char *module;
+    const char *dir;
+    const char *package;
+} cross_repo_side_t;
+
+static bool cross_repo_write_side(const char *dir, const cross_repo_side_t *side) {
+    char body[1024];
+    char path[256];
+    const char *const imports[] = {side->import, side->second};
+    bool ok = !side->import ||
+              th_write_file(TH_PATH(dir, "go.mod"), "module example.com/cart\n\ngo 1.22\n") == 0;
+    for (int i = 0; ok && i < 2 && imports[i]; i++) {
+        snprintf(path, sizeof(path), "server%d/cart.go", i);
+        snprintf(body, sizeof(body),
+                 "package server\n\nimport (\n\t\"context\"\n\n\tcartpb \"%s\"\n)\n\n"
+                 "type Handler struct {\n\tcartpb.UnimplementedCartServiceServer\n}\n\n"
+                 "func (h *Handler) GetCart(ctx context.Context, req *cartpb.GetCartRequest) "
+                 "(*cartpb.GetCartResponse, error) {\n\treturn nil, nil\n}\n",
+                 imports[i]);
+        ok = th_write_file(TH_PATH(dir, path), body) == 0;
+    }
+    if (!ok || side->import) {
+        return ok;
+    }
+    const char *sub = side->dir ? side->dir : "";
+    snprintf(body, sizeof(body), "module %s\n\ngo 1.22\n", side->module);
+    snprintf(path, sizeof(path), "%sgo.mod", sub);
+    ok = th_write_file(TH_PATH(dir, path), body) == 0;
+    snprintf(body, sizeof(body),
+             "package cartpb\n\nimport \"context\"\n\n"
+             "const CartService_GetCart_FullMethodName = \"/%s.CartService/GetCart\"\n\n"
+             "type UnimplementedCartServiceServer struct{}\n\n"
+             "func (UnimplementedCartServiceServer) GetCart(context.Context, *GetCartRequest) "
+             "(*GetCartResponse, error) {\n\treturn nil, nil\n}\n",
+             side->package);
+    snprintf(path, sizeof(path), "%sgen/cartpb/cart_grpc.pb.go", sub);
+    return ok && th_write_file(TH_PATH(dir, path), body) == 0;
+}
+
+/* Two servers of a CartService, whose generated code is in other modules. The
+ * projects that hold it tell which service each one is, so a call that names its
+ * package reaches its server; what nothing tells gets no link. */
+TEST(cross_repo_grpc_server_is_told_by_its_generated_package) {
+    enum {
+        OLD,
+        NEW,
+        TWIN,
+        V2,
+        BOTH,
+        OLD_CODE,
+        NEW_CODE,
+        FORK,
+        V2_CODE,
+        SIDES,
+        CLIENTS = 3,
+        MAX_TARGETS = 5
+    };
+    static const cross_repo_side_t sides[SIDES] = {
+        [OLD] = {.import = "example.com/contracts/gen/cartpb"},
+        [NEW] = {.import = "example.com/cart-client/gen/cartpb"},
+        [TWIN] = {.import = "example.com/contracts/gen/cartpb"},
+        [V2] = {.import = "example.com/contracts/api/v2/gen/cartpb"},
+        /* one project with a server of each service */
+        [BOTH] = {.import = "example.com/contracts/gen/cartpb",
+                  .second = "example.com/cart-client/gen/cartpb"},
+        [OLD_CODE] = {.module = "example.com/contracts", .package = "shop.v1"},
+        [NEW_CODE] = {.module = "example.com/cart-client", .package = "depot.v1"},
+        /* the path of OLD_CODE, with another service behind it */
+        [FORK] = {.module = "example.com/contracts", .package = "depot.v1"},
+        [V2_CODE] = {
+            .module = "example.com/contracts/api/v2", .dir = "api/", .package = "depot.v1"}};
+    static const char *const packages[CLIENTS] = {"shop.v1", "depot.v1", NULL};
+    static const struct {
+        int client;
+        int targets[MAX_TARGETS];
+        int count;
+        int server; /* the one linked, or -1 */
+    } cases[] = {
+        {0, {OLD, NEW, OLD_CODE, NEW_CODE}, 4, OLD},
+        {1, {OLD, NEW, OLD_CODE, NEW_CODE}, 4, NEW},
+        {1, {NEW_CODE, OLD_CODE, NEW, OLD}, 4, NEW}, /* in any order */
+        /* The other server's package is not known: this one's is. */
+        {0, {OLD, NEW, OLD_CODE}, 3, OLD},
+        {1, {OLD, NEW, OLD_CODE}, 3, -1},
+        /* One server, and it is known to be of another service. */
+        {1, {OLD, OLD_CODE}, 2, -1},
+        /* A client that does not know the package means the one service there is. */
+        {2, {OLD, OLD_CODE}, 2, OLD},
+        {2, {OLD, NEW, OLD_CODE, NEW_CODE}, 4, -1},
+        {2, {OLD, NEW, OLD_CODE}, 3, -1},
+        /* A module in a directory of its repository, and of a later version. */
+        {1, {OLD, V2, OLD_CODE, V2_CODE}, 4, V2},
+        {0, {OLD, V2, OLD_CODE, V2_CODE}, 4, OLD},
+        {1, {OLD, V2, V2_CODE}, 3, V2},
+        {0, {BOTH, OLD_CODE, NEW_CODE}, 3, BOTH},
+        {1, {BOTH, OLD_CODE, NEW_CODE}, 3, BOTH},
+        {2, {BOTH, OLD_CODE, NEW_CODE}, 3, -1},
+        /* The packages are not known, are the same, or are told two ways. */
+        {0, {OLD, NEW}, 2, -1},
+        {0, {OLD, TWIN, OLD_CODE}, 3, -1},
+        {0, {OLD, NEW, OLD_CODE, FORK}, 4, -1},
+    };
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    const char *old_workers = getenv("CBM_WORKERS");
+    char *saved_workers = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", "2", 1); /* one worker takes the sequential route */
+
+    char names[SIDES + CLIENTS][256];
+    bool ok = true;
+    for (int i = 0; ok && i < SIDES + CLIENTS; i++) {
+        char dir[256] = "/tmp/cbm_crgopkg_XXXXXX";
+        ok = cbm_mkdtemp(dir) != NULL;
+        if (ok) {
+            ok = (i < SIDES ? cross_repo_write_side(dir, &sides[i])
+                            : cross_repo_write_grpc_client(dir, packages[i - SIDES])) &&
+                 cross_repo_index(dir, names[i], sizeof(names[i]));
+            th_rmtree(dir);
+        }
+    }
+    int wrong = 0;
+    for (size_t i = 0; ok && i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *client = names[SIDES + cases[i].client];
+        const char *targets[MAX_TARGETS];
+        for (int t = 0; t < cases[i].count; t++) {
+            targets[t] = names[cases[i].targets[t]];
+        }
+        cbm_cross_repo_result_t result = cbm_cross_repo_match(client, targets, cases[i].count);
+        ok = !result.failed;
+        cbm_cross_repo_result_free(&result);
+        /* Of two servers in one project the call reaches its own. */
+        if (cases[i].server == BOTH &&
+            cross_repo_count_props_equal(&fixture, client, "CROSS_GRPC_CALLS", "$.target_file",
+                                         cases[i].client == 0 ? "server0/cart.go"
+                                                              : "server1/cart.go") != 1) {
+            printf("  case %zu: the other server of the project\n", i);
+            wrong++;
+        }
+        for (int t = 0; t < cases[i].count; t++) {
+            int want = cases[i].targets[t] == cases[i].server;
+            int links = cross_repo_count_props_equal(&fixture, client, "CROSS_GRPC_CALLS",
+                                                     "$.target_project", targets[t]);
+            if (links != want) {
+                printf("  case %zu, target %d: %d links, want %d\n", i, t, links, want);
+                wrong++;
+            }
+        }
+    }
+    saved_workers ? cbm_setenv("CBM_WORKERS", saved_workers, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved_workers);
+    cross_repo_fixture_end(&fixture);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* The gRPC HANDLES of one Go project, "<method> <route>" a line, sorted. */
 static bool cross_repo_grpc_handles(const cross_repo_fixture_t *fixture, const char *project,
                                     char *out, size_t size) {
@@ -2841,6 +3007,7 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_grpc_service_is_named_by_the_client_type_issue953);
     RUN_TEST(cross_repo_grpc_service_without_package_issue953);
     RUN_TEST(cross_repo_grpc_call_reaches_the_go_server_issue953);
+    RUN_TEST(cross_repo_grpc_server_is_told_by_its_generated_package);
     RUN_TEST(go_grpc_server_methods_handle_their_rpcs_issue953);
     RUN_TEST(go_grpc_server_of_a_service_without_package_shares_its_route_issue953);
     RUN_TEST(cross_repo_links_do_not_depend_on_the_order_of_runs);

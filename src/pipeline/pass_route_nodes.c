@@ -1281,11 +1281,12 @@ static const cbm_gbuf_node_t *go_grpc_server_base(const cbm_gbuf_t *gb,
  * proto name the generated base gives, keyed as a .proto service and a client
  * of it are (cbm_pipeline_grpc_route_qn: a leading dot when it has no package);
  * NULL when the package is not known, and then the Route has the short key of
- * `name`, the service without its package. */
+ * `name`, the service without its package, and the edge keeps `path`, the import
+ * path of the generated code (CBM_GRPC_GO_PACKAGE), when there is one. */
 static void go_grpc_handle(cbm_gbuf_t *gb, const cbm_gbuf_node_t *method, const char *full,
-                           const char *name) {
+                           const char *name, const char *path) {
     char route_qn[CBM_ROUTE_QN_SIZE];
-    char handles[CBM_SZ_1K] = "{\"via\":\"" CBM_GRPC_VIA_SERVER "\"}";
+    char handles[CBM_SZ_2K] = "{\"via\":\"" CBM_GRPC_VIA_SERVER "\"}";
     if (full) {
         cbm_pipeline_grpc_route_qn(route_qn, sizeof(route_qn), full, method->name);
         snprintf(handles, sizeof(handles),
@@ -1294,6 +1295,11 @@ static void go_grpc_handle(cbm_gbuf_t *gb, const cbm_gbuf_node_t *method, const 
                  name, method->name);
     } else {
         snprintf(route_qn, sizeof(route_qn), CBM_GRPC_ROUTE_PREFIX "%s/%s", name, method->name);
+        if (path[0] && !strpbrk(path, "\"\\")) {
+            snprintf(handles, sizeof(handles),
+                     "{\"via\":\"" CBM_GRPC_VIA_SERVER "\",\"" CBM_GRPC_GO_PACKAGE "\":\"%s\"}",
+                     path);
+        }
     }
     int64_t method_id = method->id;
     /* A .proto rpc's Route keeps its file; a new one is as a call makes it. */
@@ -1313,6 +1319,7 @@ static int go_grpc_link_method(cbm_gbuf_t *gb, const cbm_gbuf_node_t *method,
                                const cbm_gbuf_node_t *server, char *serves) {
     int links = 0;
     char guess[CBM_SZ_256] = "";
+    char guess_path[CBM_SZ_1K] = "";
     int guesses = 0;
     char *save = NULL;
     for (char *row = strtok_r(serves, "|", &save); row; row = strtok_r(NULL, "|", &save)) {
@@ -1329,16 +1336,17 @@ static int go_grpc_link_method(cbm_gbuf_t *gb, const cbm_gbuf_node_t *method,
             if (cbm_gbuf_find_by_qn(gb, rpc)) {
                 char full[CBM_SZ_256];
                 bool packaged = cbm_pipeline_grpc_service(base, full, sizeof(full));
-                go_grpc_handle(gb, method, packaged ? full : NULL, name);
+                go_grpc_handle(gb, method, packaged ? full : NULL, name, "");
                 links++;
             }
         } else if (alias[0] && go_grpc_rpc_signature(method, name, alias)) {
             snprintf(guess, sizeof(guess), "%s", name);
+            snprintf(guess_path, sizeof(guess_path), "%s", path);
             guesses++;
         }
     }
     if (guesses == SKIP_ONE) {
-        go_grpc_handle(gb, method, NULL, guess);
+        go_grpc_handle(gb, method, NULL, guess, guess_path);
         links++;
     }
     return links;
