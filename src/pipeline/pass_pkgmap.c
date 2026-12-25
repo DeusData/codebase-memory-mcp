@@ -2267,7 +2267,7 @@ static const char *python_top_package(const cbm_gbuf_t *gbuf, const char *projec
         return NULL;
     }
     const char *best = NULL;
-    int near = CBM_NOT_FOUND;
+    int best_dirs = CBM_NOT_FOUND;
     for (int i = 0; i < count; i++) {
         const cbm_gbuf_node_t *hit = hits[i];
         const char *dir =
@@ -2283,9 +2283,9 @@ static const char *python_top_package(const cbm_gbuf_t *gbuf, const char *projec
             continue;
         }
         int dirs = import_shared_dirs(dir, source_rel);
-        if (dirs >= near) {
-            best = dirs > near ? dir : NULL;
-            near = dirs;
+        if (dirs >= best_dirs) {
+            best = dirs > best_dirs ? dir : NULL;
+            best_dirs = dirs;
         }
     }
     return best;

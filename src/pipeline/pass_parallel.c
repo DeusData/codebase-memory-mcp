@@ -3290,9 +3290,9 @@ static bool py_unresolved_module_row(const CBMResolvedCall *rc) {
  * what the engine knew of the receiver (cbm_pipeline_go_name_guess_foreign,
  * cbm_pipeline_python_module_has_no_method). */
 static bool lsp_idx_has_site(const CBMResolvedCall *rc) {
-    bool unresolved =
-        rc->kind == CBM_RESOLVED_INVOCATION && rc->caller_qn && rc->callee_qn && rc->strategy &&
-        (strcmp(rc->strategy, "lsp_unresolved") == 0 || py_unresolved_module_row(rc));
+    bool unresolved = rc->kind == CBM_RESOLVED_INVOCATION && rc->caller_qn && rc->callee_qn &&
+                      rc->strategy &&
+                      (strcmp(rc->strategy, "lsp_unresolved") == 0 || py_unresolved_module_row(rc));
     return (unresolved || cbm_pipeline_invocation_row(rc)) &&
            cbm_pipeline_source_site_present(rc->site_start_byte, rc->site_end_byte);
 }
@@ -3843,8 +3843,8 @@ static bool py_module_exports_variable(const cbm_registry_t *registry, const cha
         const char *dot = strrchr(qns[i], '.');
         char owner[CBM_SZ_1K];
         if (!label || strcmp(label, "Variable") != 0 || !dot ||
-            (size_t)(dot - qns[i]) >= sizeof(owner) ||
-            strncmp(qns[i], attr_qn, module_len) != 0 || qns[i][module_len] != '.') {
+            (size_t)(dot - qns[i]) >= sizeof(owner) || strncmp(qns[i], attr_qn, module_len) != 0 ||
+            qns[i][module_len] != '.') {
             continue;
         }
         snprintf(owner, sizeof(owner), "%.*s", (int)(dot - qns[i]), qns[i]);
