@@ -619,8 +619,8 @@ typedef struct {
                                          // guard's unique-name exemption. Default false.
     bool has_trailing_closure : 1;
     bool args_truncated : 1;
-    /* Go only: the call registers a gorilla/mux route whose facts were read
-     * from the whole builder chain (`r.Path("/x").Methods("POST").Handler(h)`):
+    /* Go only: the call registers a gorilla/mux or chi route whose facts were read
+     * from the source (`r.Path("/x").Methods("POST").Handler(h)`):
      * first_string_arg is its path, http_method its methods and the last
      * argument its handler. */
     bool mux_route : 1;
@@ -719,6 +719,30 @@ typedef struct {
     int count;
     int cap;
 } CBMVbCallReceiverArray;
+
+/* Go: what a call does with an HTTP router that comes from, or goes to, another
+ * function (extract_calls.c), one sparse entry per router in increasing
+ * call-index order; joined into full route paths by pass_router_mounts.c. A
+ * router is named by its place in a function: the position of a parameter, or: */
+enum {
+    CBM_ROUTER_RESULT = -1, /* the router the function returns */
+    CBM_ROUTER_HERE = -2,   /* one the function has from nowhere it says */
+    CBM_ROUTER_ROUTE = -3,  /* `of` only: the call itself registers a route on `on` */
+};
+#define CBM_ROUTER_AT_UNKNOWN "?" /* a prefix the source does not say */
+typedef struct {
+    uint32_t call_index; // index into the file result's calls
+    int16_t of;          // the callee's router
+    int16_t on;          // the router of the calling function it is part of
+    const char *at;      // the prefix between the two, "" for none, or CBM_ROUTER_AT_UNKNOWN
+    const char *ref;     // the callee, when it is an argument of the call, else NULL
+} CBMRouterFact;
+
+typedef struct {
+    CBMRouterFact *items;
+    int count;
+    int cap;
+} CBMRouterFactArray;
 
 // Syntax-specific import kinds. PHP's `use function` / `use const` name
 // namespace members and must never be mapped to a class file (#1186).
@@ -1440,6 +1464,7 @@ typedef struct CBMFileResult {
     CBMDefArray defs;
     CBMCallArray calls;
     CBMVbCallReceiverArray vb_call_receivers; // VB.NET only; keyed by calls index
+    CBMRouterFactArray router_facts;          // Go only; keyed by calls index
     CBMVbUsageMemberArray vb_usage_members;   // VB.NET only; keyed by usages index
     CBMVbRwMemberArray vb_rw_members;         // VB.NET only; keyed by rw index
     CBMImportArray imports;
@@ -1748,6 +1773,9 @@ typedef struct {
      * and the answer, which is that of every step inside it. */
     const void *go_mux_step_asked;
     bool go_mux_step;
+    /* Go: the last function asked for where it hands its routers on (extract_calls.c), and what
+     * it does; allocated in `scratch`. */
+    void *go_router_uses;
     /* VB.NET: the per-method/per-class declared-type tables every member
      * call's receiver lookup shares (extract_calls.c), NULL until the first
      * VB member call asks; allocated in `arena` (the receiver_type strings
@@ -2127,6 +2155,10 @@ void cbm_calls_push(CBMCallArray *arr, CBMArena *a, CBMCall call);
 void cbm_vb_call_receiver_push(CBMVbCallReceiverArray *arr, CBMArena *a, uint32_t call_index,
                                const char *receiver_type);
 const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_index);
+/* Go router side array (CBMRouterFact): record one, and find the first entry of
+ * a call, NULL when it has none; the call's others follow it. */
+void cbm_router_fact_push(CBMRouterFactArray *arr, CBMArena *a, CBMRouterFact fact);
+const CBMRouterFact *cbm_router_facts_of(const CBMFileResult *result, int call_index);
 /* VB.NET member-evidence side arrays (CBMVbUsageMember / CBMVbRwMember):
  * record the receiver pair for the usage/rw record about to occupy the given
  * index, and read it back. Entries are pushed in increasing record-index

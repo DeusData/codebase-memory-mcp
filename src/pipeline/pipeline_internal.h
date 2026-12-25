@@ -1639,6 +1639,29 @@ int cbm_parallel_resolve(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, 
                           * problem — pass_parallel.c casts back to CBMCrossLspRegistries*. */
                          void *cross_registries);
 
+/* Routes whose router crosses functions (pass_router_mounts.c). The first two
+ * record, on edges, what a call does with a router (CBMRouterFact): register a
+ * route on it (the CALLS and HANDLES edges of the Route), or hand it to a
+ * function whose type-resolved node is known (a MOUNTS_ROUTES edge). `nodes`
+ * holds the nodes, `gbuf` takes the edges. Both resolve passes call them. */
+bool cbm_pipeline_emit_router_route(cbm_gbuf_t *gbuf, int64_t source_id, int64_t route_id,
+                                    const CBMCall *call, const char *path, int on,
+                                    const cbm_gbuf_node_t *handler);
+void cbm_pipeline_emit_router_mounts(cbm_gbuf_t *gbuf, const cbm_gbuf_t *nodes, const char *project,
+                                     const cbm_gbuf_node_t *source, const CBMCall *call,
+                                     const CBMFileResult *result, const CBMResolvedCall *lsp);
+/* Give every such Route the path it is served under: the prefixes its function
+ * is mounted at, joined over the whole graph. Running it again on its own
+ * output changes nothing. Returns 1 when the graph has such Routes, 0 when it
+ * has none, -1 when memory ran out. */
+int cbm_pipeline_join_router_routes(cbm_gbuf_t *gb);
+/* The function or method the type resolver found for the reference `ref` inside
+ * `call`; NULL when it found none or several (registry.c). */
+const cbm_gbuf_node_t *cbm_pipeline_go_handler_by_type(const cbm_gbuf_t *gbuf,
+                                                       const char *project_name,
+                                                       const CBMCall *call, const char *ref,
+                                                       const CBMFileResult *fr);
+
 /* Post-merge: create Route nodes for HTTP_CALLS/ASYNC_CALLS edges that
  * have url_path in properties but point to library functions instead of routes.
  * Re-targets these edges to Route nodes for cross-service traversal. Ends with
@@ -2743,8 +2766,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (extract_calls.c, pass_calls.c, pass_parallel.c, registry.c). An index
  *      built before lacks those Routes for its unchanged files, so it rebuilds
  *      once on upgrade.
+ *  80: Go: a chi route has the prefixes of the Route and Mount calls around it,
+ *      also when another function makes them (MOUNTS_ROUTES edges,
+ *      extract_calls.c, pass_router_mounts.c), and those calls are no routes
+ *      themselves. An index built before lacks the edges for its unchanged
+ *      files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 79 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 80 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2852,6 +2880,13 @@ int cbm_delta_drop_edgeless(cbm_store_t *store, const char *project, const char 
  * project. 0, or CBM_NOT_FOUND on a store failure. */
 int cbm_delta_unlink_grpc_short_routes(cbm_store_t *store, const char *project);
 int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
+/* cbm_pipeline_join_router_routes over the patched staging graph: the Routes of
+ * unchanged files move when a changed file mounts them elsewhere. Returns 0; or
+ * -1 on failure, and also when a Route that requests, tests or an ingress lead
+ * to got or lost a handler of an unchanged file, whose DATA_FLOWS an update
+ * does not make: the caller then rebuilds. */
+int cbm_delta_router_routes(cbm_store_t *store, const char *project, const char *repo_path,
+                            const cbm_file_info_t *files, int file_count);
 /* The DATA_FLOWS of the Routes an update touched, on the patched staging
  * graph (the closure route's proxy buffer holds no edges of the unchanged
  * files): the Routes a node of one of `files` calls or handles, and those

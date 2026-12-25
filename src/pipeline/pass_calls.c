@@ -632,7 +632,7 @@ static bool handle_route_registration(cbm_pipeline_ctx_t *ctx, const CBMCall *ca
                                       const cbm_gbuf_node_t *source_node, const char *module_qn,
                                       const CBMFileResult *result, const char **imp_keys,
                                       const char **imp_vals, int imp_count, const char *route_mount,
-                                      CBMLanguage lang) {
+                                      const CBMRouterFact *router, CBMLanguage lang) {
     char mux_method[CBM_SZ_16];
     const char *method = cbm_pipeline_route_reg_method(call, lang, mux_method, sizeof(mux_method));
     char mounted[CBM_SZ_256];
@@ -654,12 +654,19 @@ static bool handle_route_registration(cbm_pipeline_ctx_t *ctx, const CBMCall *ca
     snprintf(props, sizeof(props),
              "{\"callee\":\"%s\",\"url_path\":\"%s\",\"via\":\"route_registration\"}", esc_cn,
              esc_fa);
-    bool emitted = cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, route_id, "CALLS", props) > 0;
+    const cbm_gbuf_node_t *handler = NULL;
     if (call->second_arg_name != NULL && call->second_arg_name[0] != '\0') {
-        const cbm_gbuf_node_t *handler = cbm_pipeline_resolve_route_handler(
+        handler = cbm_pipeline_resolve_route_handler(
             ctx->registry, ctx->gbuf, ctx->project_name, source_node, call, call->second_arg_name,
             module_qn, result, imp_keys, imp_vals, imp_count, lang);
-        if (handler != NULL && handler->qualified_name != NULL) {
+    }
+    if (router) {
+        return cbm_pipeline_emit_router_route(ctx->gbuf, source_node->id, route_id, call, path,
+                                              router->on, handler);
+    }
+    bool emitted = cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, route_id, "CALLS", props) > 0;
+    if (handler != NULL) {
+        if (handler->qualified_name != NULL) {
             char hprops[CBM_SZ_1K]; /* must exceed escaped value + wrapper or snprintf cuts the
                                        closing brace */
             char esc_h[CBM_SZ_512];
@@ -893,7 +900,7 @@ static bool emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     }
     if (svc == CBM_SVC_ROUTE_REG && route_reg_path(call, lang) != NULL) {
         return handle_route_registration(ctx, call, source, module_qn, result, imp_keys, imp_vals,
-                                         imp_count, route_mount, lang);
+                                         imp_count, route_mount, NULL, lang);
     }
     if (svc == CBM_SVC_HTTP || svc == CBM_SVC_ASYNC) {
         return emit_http_async_edge(ctx, call, source, target, res, svc, suppress_plain_calls);
@@ -1002,7 +1009,7 @@ static bool calls_emit_route_call(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
     }
     evidence->calls_emitted |=
         handle_route_registration(ctx, call, source_node, module_qn, result, imp_keys, imp_vals,
-                                  imp_count, route_mount, lang);
+                                  imp_count, route_mount, NULL, lang);
     return true;
 }
 
@@ -1384,6 +1391,8 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     /* The extractor read this route from its gorilla/mux chain; what its callee
      * resolves to adds nothing. MUST match pass_parallel.c. */
     if (call->mux_route) {
+        const CBMRouterFact *router =
+            cbm_router_facts_of(result, (int)(call - result->calls.items));
         CBMCall one = *call;
         const char *rest = call->http_method;
         char method[CBM_SZ_16];
@@ -1391,7 +1400,7 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
             cbm_pipeline_mux_route_next(&one, &rest, method, sizeof(method));
             evidence->calls_emitted |=
                 handle_route_registration(ctx, &one, source_node, module_qn, result, imp_keys,
-                                          imp_vals, imp_count, route_mount, lang);
+                                          imp_vals, imp_count, route_mount, router, lang);
         } while (rest);
         return SKIP_ONE;
     }
@@ -1401,6 +1410,9 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     bool allow_tail = cbm_pipeline_lsp_allow_tail_match(lang);
     const CBMResolvedCall *lsp = cbm_pipeline_lsp_index_find(lsp_index, lsp_calls, call, allow_tail,
                                                              ctx->gbuf, ctx->project_name);
+    /* MUST match pass_parallel.c. */
+    cbm_pipeline_emit_router_mounts(ctx->gbuf, ctx->gbuf, ctx->project_name, source_node, call,
+                                    result, lsp);
     /* Before the service patterns, which read a method named Get as a route
      * verb. MUST match pass_parallel.c. */
     if (cbm_pipeline_emit_grpc_stub(ctx->gbuf, source_node, lsp, call->callee_name, false,

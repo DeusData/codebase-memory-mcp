@@ -2677,6 +2677,44 @@ int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_i
     return gbuf_insert_edge(gb, source_id, target_id, type, properties_json, false);
 }
 
+int64_t cbm_gbuf_insert_edge_item(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
+                                  const char *type, const char *head, const char *item) {
+    if (!gb || !type || !head || !item) {
+        return 0;
+    }
+    char key[EDGE_KEY_BUF];
+    uint64_t h0;
+    uint64_t h1;
+    make_edge_key(key, sizeof(key), source_id, target_id, type, head);
+    edge_key_hash(key, &h0, &h1);
+    edge_key_slot_t *hit = edge_key_map_find(&gb->edge_by_key, h0, h1);
+    const char *was = hit ? hit->edge->properties_json : NULL;
+    size_t len = was ? strlen(was) : 0;
+    bool listed = len > 2 && strcmp(was + len - 2, "]}") == 0;
+    if (listed && strstr(was, item)) {
+        return hit->edge->id;
+    }
+    size_t cap = (listed ? len : strlen(head)) + strlen(item) + CBM_SZ_4;
+    char *props = cbm_calloc(CBM_MEM_CLASS_GBUF_STRING, cap);
+    if (!props) {
+        return 0;
+    }
+    if (listed) {
+        snprintf(props, cap, "%.*s,%s]}", (int)(len - 2), was, item);
+    } else {
+        snprintf(props, cap, "%s%s]}", head, item);
+    }
+    int64_t id = 0;
+    if (hit) {
+        hit->edge->properties_json = (char *)gb_intern(gb, props);
+        id = hit->edge->id;
+    } else {
+        id = gbuf_insert_edge(gb, source_id, target_id, type, props, false);
+    }
+    cbm_free(CBM_MEM_CLASS_GBUF_STRING, props);
+    return id;
+}
+
 int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
                                      const char *type) {
     if (!gb) {

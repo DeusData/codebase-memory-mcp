@@ -186,6 +186,13 @@ void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, vo
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json);
 
+/* Insert an edge whose properties end in a list, `<head><item>]}`, or add the
+ * item to the list of the edge that is there: several facts of one pair of
+ * nodes stay together, in the order they come. `head` is the JSON text up to
+ * and with the list's '['. Returns the edge's ID, 0 on error. */
+int64_t cbm_gbuf_insert_edge_item(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
+                                  const char *type, const char *head, const char *item);
+
 /* Insert a read-only stand-in edge: an edge an unchanged file made, which an
  * update loads so that a pass reads what a full build sees (pipeline_delta.c
  * cbm_delta_load_standin_edges). Readers see it like any edge; no writer may

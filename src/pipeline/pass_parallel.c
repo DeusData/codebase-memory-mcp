@@ -2547,7 +2547,8 @@ static bool emit_route_registration(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
                                     const char *project_name, const CBMFileResult *result,
                                     const cbm_registry_t *registry, const cbm_gbuf_t *main_gbuf,
                                     const char **ik, const char **iv, int ic,
-                                    const char *route_mount, CBMLanguage lang) {
+                                    const char *route_mount, const CBMRouterFact *router,
+                                    CBMLanguage lang) {
     char mux_method[CBM_SZ_16];
     const char *method = cbm_pipeline_route_reg_method(call, lang, mux_method, sizeof(mux_method));
     char mounted[CBM_SZ_256];
@@ -2567,12 +2568,18 @@ static bool emit_route_registration(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *sou
     snprintf(props, sizeof(props),
              "{\"callee\":\"%s\",\"url_path\":\"%s\",\"via\":\"route_registration\"}", esc_cn,
              esc_rp);
-    bool emitted = cbm_gbuf_insert_edge(gbuf, source->id, rid, "CALLS", props) > 0;
+    const cbm_gbuf_node_t *h = NULL;
     if (handler_ref && handler_ref[0] != '\0') {
-        const cbm_gbuf_node_t *h =
-            cbm_pipeline_resolve_route_handler(registry, main_gbuf, project_name, source, call,
+        h = cbm_pipeline_resolve_route_handler(registry, main_gbuf, project_name, source, call,
                                                handler_ref, module_qn, result, ik, iv, ic, lang);
-        if (h && h->qualified_name) {
+    }
+    if (router) {
+        return cbm_pipeline_emit_router_route(gbuf, source->id, rid, call, route_path, router->on,
+                                              h);
+    }
+    bool emitted = cbm_gbuf_insert_edge(gbuf, source->id, rid, "CALLS", props) > 0;
+    if (h) {
+        if (h->qualified_name) {
             char hp[CBM_SZ_1K]; /* must exceed escaped value + wrapper or snprintf cuts the
                                    closing brace */
             char esc_h2[CBM_SZ_512];
@@ -3059,7 +3066,7 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
         if (route_path) {
             return emit_route_registration(gbuf, source, call, route_path, handler_ref, module_qn,
                                            project_name, result, registry, main_gbuf, imp_keys,
-                                           imp_vals, imp_count, route_mount, lang);
+                                           imp_vals, imp_count, route_mount, NULL, lang);
         }
         /* No path found — fall through to normal CALLS edge */
     }
@@ -3119,7 +3126,7 @@ static bool emit_xlang_refused_route(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *so
     if (route_path) {
         return emit_route_registration(gbuf, source, call, route_path, handler_ref, module_qn,
                                        project_name, result, registry, main_gbuf, imp_keys,
-                                       imp_vals, imp_count, route_mount, lang);
+                                       imp_vals, imp_count, route_mount, NULL, lang);
     }
     return false;
 }
@@ -4150,6 +4157,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         /* The extractor read this route from its gorilla/mux chain; what its
          * callee resolves to adds nothing. MUST match pass_calls.c. */
         if (call->mux_route) {
+            const CBMRouterFact *router = cbm_router_facts_of(result, c);
             CBMCall one = *call;
             const char *rest = call->http_method;
             char method[CBM_SZ_16];
@@ -4158,7 +4166,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                 site_evidence->calls_emitted |= emit_route_registration(
                     ws->local_edge_buf, source_node, &one, call->first_string_arg,
                     call->second_arg_name, module_qn, rc->project_name, result, rc->registry,
-                    rc->main_gbuf, imp_keys, imp_vals, imp_count, route_mount, lang);
+                    rc->main_gbuf, imp_keys, imp_vals, imp_count, route_mount, router, lang);
             } while (rest);
             ws->calls_resolved++;
             continue;
@@ -4176,6 +4184,9 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
             &lsp_index, &result->resolved_calls, call, allow_tail, rc->main_gbuf, rc->project_name);
         atomic_fetch_add_explicit(&rc->time_ns_rc_lsp_lookup, extract_now_ns() - _rc_t0,
                                   memory_order_relaxed);
+        /* MUST match pass_calls.c. */
+        cbm_pipeline_emit_router_mounts(ws->local_edge_buf, rc->main_gbuf, rc->project_name,
+                                        source_node, call, result, lsp);
         /* Before the service patterns, which read a method named Get as a
          * route verb. MUST match pass_calls.c. */
         if (cbm_pipeline_emit_grpc_stub(ws->local_edge_buf, source_node, lsp, call->callee_name,

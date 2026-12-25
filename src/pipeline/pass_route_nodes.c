@@ -2208,6 +2208,9 @@ void cbm_pipeline_create_route_nodes(cbm_gbuf_t *gb) {
         return;
     }
 
+    /* First: every later phase reads the Routes by their full paths. */
+    (void)cbm_pipeline_join_router_routes(gb);
+
     route_ctx_t ctx = {.gb = gb, .created = 0};
     cbm_gbuf_foreach_edge(gb, route_edge_visitor, &ctx);
 

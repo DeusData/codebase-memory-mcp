@@ -432,6 +432,34 @@ const char *cbm_vb_call_receiver_type(const CBMFileResult *result, int call_inde
     return NULL;
 }
 
+void cbm_router_fact_push(CBMRouterFactArray *arr, CBMArena *a, CBMRouterFact fact) {
+    if (!fact.at) {
+        return;
+    }
+    GROW_ARRAY(arr, a);
+    arr->items[arr->count++] = fact;
+}
+
+const CBMRouterFact *cbm_router_facts_of(const CBMFileResult *result, int call_index) {
+    if (!result || call_index < 0) {
+        return NULL;
+    }
+    int lo = 0;
+    int hi = result->router_facts.count;
+    while (lo < hi) {
+        int mid = lo + (hi - lo) / 2;
+        if (result->router_facts.items[mid].call_index < (uint32_t)call_index) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    return lo < result->router_facts.count &&
+                   result->router_facts.items[lo].call_index == (uint32_t)call_index
+               ? &result->router_facts.items[lo]
+               : NULL;
+}
+
 void cbm_vb_usage_member_push(CBMVbUsageMemberArray *arr, CBMArena *a, uint32_t usage_index,
                               const char *receiver, const char *receiver_type) {
     if (!receiver && !receiver_type) {

@@ -49811,6 +49811,21 @@ TEST(incremental_routes_go_mux_field_handler) {
                         "\tset := types.Late()\n"
                         "\tr.HandleFunc(\"/later\", set.Later).Methods(\"GET\")\n}\n"},
         {"app/routes.go", RTI_MUX_ROUTES("")}};
+    /* the same field in a chi route */
+    const rti_edit_t chi_files[] = {
+        {"go.mod", "module example.com/m\n\ngo 1.22\n\nrequire github.com/go-chi/chi/v5 v5.1.0\n"},
+        files[1],
+        files[2],
+        files[3],
+        files[4],
+        {"app/late.go", "package app\n\nimport (\n\t_ \"example.com/m/admin\"\n"
+                        "\t\"example.com/m/types\"\n"
+                        "\t\"github.com/go-chi/chi/v5\"\n)\n\nfunc Late(r chi.Router) {\n"
+                        "\tset := types.Late()\n\tr.Get(\"/later\", set.Later)\n}\n"},
+        {"app/routes.go", "package app\n\nimport (\n\t\"example.com/m/types\"\n"
+                          "\t\"github.com/go-chi/chi/v5\"\n)\n\n"
+                          "func Routes(r chi.Router, set *types.HandlerSet) {\n"
+                          "\tr.Get(\"/info\", set.Info)\n}\n"}};
     const rti_edit_t one_more = {
         "app/routes.go", RTI_MUX_ROUTES("\tr.HandleFunc(\"/about\", set.Info).Methods(\"GET\")\n")};
     const rti_edit_t one_left = {
@@ -49821,19 +49836,21 @@ TEST(incremental_routes_go_mux_field_handler) {
         const rti_edit_t *edit;
         int route;
         const char *after;
-    } cases[] = {{&one_more, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
-                  "HANDLES fdinc.types.HandlerSet.Info -> __route__GET__/about "},
-                 {&one_left, RTI_ANY_ROUTE,
-                  "HANDLES fdinc.types.HandlerSet.Alert -> __route__POST__/alert "},
-                 {&came, RTI_ANY_ROUTE,
-                  "HANDLES fdinc.types.LateSet.Later -> __route__GET__/later "},
-                 {&went, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
-                  "HANDLES fdinc.types.HandlerSet.Info -> __route__GET__/info "}};
+        bool chi;
+    } cases[] = {
+        {&one_more, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+         "HANDLES fdinc.types.HandlerSet.Info -> __route__GET__/about ", false},
+        {&one_left, RTI_ANY_ROUTE, "HANDLES fdinc.types.HandlerSet.Alert -> __route__POST__/alert ",
+         false},
+        {&came, RTI_ANY_ROUTE, "HANDLES fdinc.types.LateSet.Later -> __route__GET__/later ", false},
+        {&came, RTI_ANY_ROUTE, "HANDLES fdinc.types.LateSet.Later -> __route__GET__/later ", true},
+        {&went, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+         "HANDLES fdinc.types.HandlerSet.Info -> __route__GET__/info ", false}};
     int wrong = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         const rti_case_t c = {.name = cases[i].after,
                               .fillers = 60,
-                              .extra = files,
+                              .extra = cases[i].chi ? chi_files : files,
                               .n_extra = sizeof(files) / sizeof(files[0]),
                               .edits = cases[i].edit,
                               .n_edits = 1,
@@ -49852,6 +49869,128 @@ TEST(incremental_routes_go_mux_field_handler) {
 #undef RTI_MUX_ADMIN
 #undef RTI_MUX_LATE
 #undef RTI_MUX_ROUTES
+
+/* The prefix of a chi route is in the file that mounts it, the route in another.
+ * An update of either file joins them again: a new prefix, a new path, a mount
+ * that goes or that cannot be read any more, and one that can be read again. A field
+ * that becomes a handler, and a Route that gets a request with its new path, may
+ * rebuild. */
+#define RTI_CHI_MAIN(imports, body)                                    \
+    "package app\n\nimport (\n" imports "\t\"example.com/m/orders\"\n" \
+    "\t\"github.com/go-chi/chi/v5\"\n)\n\n"                            \
+    "func Server(api *orders.API) chi.Router {\n\tr := chi.NewRouter()\n" body "\treturn r\n}\n"
+#define RTI_CHI_MOUNT(prefix) "\tr.Route(" prefix ", func(r chi.Router) { api.Register(r) })\n"
+#define RTI_CHI_ORDERS(path)                                                                   \
+    "package orders\n\nimport (\n\t\"net/http\"\n\n\t\"github.com/go-chi/chi/v5\"\n)\n\n"      \
+    "type API struct{ set *Set }\n\nfunc Up(w http.ResponseWriter, r *http.Request) {}\n\n"    \
+    "func (a *API) list(w http.ResponseWriter, r *http.Request) {}\n\n"                        \
+    "func (a *API) Register(r chi.Router) {\n\tr.Get(\"/fixed\", a.list)\n\tr.Get(\"/held\", " \
+    "a.set.Held)\n"                                                                            \
+    "\tr.Get(\"" path "\", a.list)\n}\n"
+#define RTI_CHI_SET(held)                                                      \
+    "package orders\n\nimport \"net/http\"\n\ntype Set struct {\n\tHeld " held \
+    "\n}\n\nvar _ http.Handler\n"
+TEST(incremental_routes_go_chi_prefix) {
+#define RTI_CHI_LIST "HANDLES fdinc.orders.API.list -> "
+    static const char known[] = RTI_CHI_MAIN("", RTI_CHI_MOUNT("\"/v1\""));
+    static const char unread[] = RTI_CHI_MAIN(
+        "\t\"os\"\n\n", "\tr.Get(\"/up\", orders.Up)\n" RTI_CHI_MOUNT("os.Getenv(\"P\")"));
+    const struct {
+        const char *name;
+        const char *main;
+        rti_edit_t edit;
+        const char *base;
+        const char *after;
+        bool present;
+        const char *after_call;
+    } cases[] = {
+        {"new prefix",
+         known,
+         {"app/main.go", RTI_CHI_MAIN("", RTI_CHI_MOUNT("\"/v2\""))},
+         "__route__GET__/v1/list",
+         "__route__GET__/v1/list",
+         false,
+         RTI_CHI_LIST "__route__GET__/v2/list "},
+        {"new path",
+         known,
+         {"orders/orders.go", RTI_CHI_ORDERS("/all")},
+         "__route__GET__/v1/list",
+         "__route__GET__/v1/list",
+         false,
+         RTI_CHI_LIST "__route__GET__/v1/all "},
+        {"no mount",
+         known,
+         {"app/main.go", RTI_CHI_MAIN("", "\t_ = api\n")},
+         "__route__GET__/v1/list",
+         "__route__GET__/v1/list",
+         false,
+         RTI_CHI_LIST "__route__GET__/list "},
+        {"second mount",
+         known,
+         {"app/main.go", RTI_CHI_MAIN("", RTI_CHI_MOUNT("\"/v1\"") RTI_CHI_MOUNT("\"/v2\""))},
+         "__route__GET__/v1/list",
+         "__route__GET__/v1/list",
+         true,
+         RTI_CHI_LIST "__route__GET__/v2/list "},
+        {"unread prefix",
+         known,
+         {"app/main.go", unread},
+         "__route__GET__/v1/list",
+         "__route__GET__/v1/list",
+         false,
+         NULL},
+        {"read again",
+         unread,
+         {"app/main.go", known},
+         "__route__GET__/up",
+         "__route__GET__/v1/fixed",
+         true,
+         RTI_CHI_LIST "__route__GET__/v1/list "},
+        {"field handler",
+         known,
+         {"orders/set.go", RTI_CHI_SET("http.HandlerFunc")},
+         "__route__GET__/v1/list",
+         "__route__GET__/v1/held",
+         true,
+         "HANDLES fdinc.orders.Set.Held -> __route__GET__/v1/held "},
+        {"requested path",
+         known,
+         {"app/main.go", RTI_CHI_MAIN("", RTI_CHI_MOUNT("\"/v3\""))},
+         "__route__GET__/v1/list",
+         "__route__GET__/v3/list",
+         true,
+         RTI_CHI_LIST "__route__GET__/v3/list "}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const rti_edit_t files[] = {
+            {"go.mod",
+             "module example.com/m\n\ngo 1.22\n\nrequire github.com/go-chi/chi/v5 v5.1.0\n"},
+            {"orders/orders.go", RTI_CHI_ORDERS("/list")},
+            {"orders/set.go", RTI_CHI_SET("chan int")},
+            {"web/load.ts", "export async function load() {\n  return axios.get('/v3/list');\n}\n"},
+            {"app/main.go", cases[i].main}};
+        const rti_case_t c = {.name = cases[i].name,
+                              .fillers = 60,
+                              .extra = files,
+                              .n_extra = sizeof(files) / sizeof(files[0]),
+                              .edits = &cases[i].edit,
+                              .n_edits = 1,
+                              .want_route =
+                                  i < 6 ? CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR : RTI_ANY_ROUTE,
+                              .base_qn = cases[i].base,
+                              .after_qn = cases[i].after,
+                              .after_present = cases[i].present,
+                              .after_call = cases[i].after_call};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+#undef RTI_CHI_LIST
+}
+#undef RTI_CHI_SET
+#undef RTI_CHI_ORDERS
+#undef RTI_CHI_MOUNT
+#undef RTI_CHI_MAIN
 
 /* The package lies below src/ and its generated files are not in the project: the
  * module keeps the name the import gives it, without the source root, as no
@@ -58415,6 +58554,224 @@ TEST(pipeline_go_mux_route_chain_parallel) {
     return go_mux_chain_case(true);
 }
 
+#define GO_CHI_LONG_10 "long/long/long/long/long/long/long/long/long/long/"
+#define GO_CHI_HALF GO_CHI_LONG_10 GO_CHI_LONG_10 GO_CHI_LONG_10
+#define GO_CHI_LONG GO_CHI_HALF GO_CHI_HALF
+/* chi nests routes in closures and in functions that are given a router. A Route has
+ * the prefixes of every scope around it, within a function and across calls, and
+ * its own handler: `/v1` and `/v2` of two packages' `Register(r)` were one Route
+ * with either handler. A function mounted twice serves two paths, one that nobody
+ * mounts the path it writes; a test mounts nothing. What is only served under a
+ * prefix the source does not say, or a path too long to keep, has no Route. `Route`
+ * and `Mount` are neither a Route nor a request. */
+static int go_chi_scopes_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_chi_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod",
+                    "module example.com/shop\n\ngo 1.22\n\n"
+                    "require github.com/go-chi/chi/v5 v5.1.0\n");
+    write_temp_file(tmp, "main.go",
+                    "package app\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"fmt\"\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"example.com/shop/admin\"\n"
+                    "\t\"example.com/shop/orders\"\n"
+                    "\t\"github.com/go-chi/chi/v5\"\n"
+                    ")\n"
+                    "\n"
+                    "const base = \"/api\"\n"
+                    "\n"
+                    "func auth(next http.Handler) http.Handler { return next }\n"
+                    "\n"
+                    "func health(w http.ResponseWriter, r *http.Request) {}\n"
+                    "func cart(w http.ResponseWriter, r *http.Request)   {}\n"
+                    "func put(w http.ResponseWriter, r *http.Request)    {}\n"
+                    "func item(w http.ResponseWriter, r *http.Request)   {}\n"
+                    "func file(w http.ResponseWriter, r *http.Request)   {}\n"
+                    "func share(w http.ResponseWriter, r *http.Request)  {}\n"
+                    "func hidden(w http.ResponseWriter, r *http.Request) {}\n"
+                    "func alone(w http.ResponseWriter, r *http.Request)  {}\n"
+                    "\n"
+                    "func Server(v1 *orders.API, v2 *orders.APIV2, lost *orders.Lost, path string) "
+                    "http.Handler {\n"
+                    "\tr := chi.NewRouter()\n"
+                    "\tr.Get(\"/health\", health)\n"
+                    "\tr.Route(\"/v1\", func(r chi.Router) {\n"
+                    "\t\tr.Use(auth)\n"
+                    "\t\tr.Group(func(r chi.Router) {\n"
+                    "\t\t\tv1.Register(r)\n"
+                    "\t\t})\n"
+                    "\t\tr.With(auth).Post(\"/cart/{id}\", cart)\n"
+                    "\t})\n"
+                    "\tr.Route(\"/v2\", func(r chi.Router) { v2.Register(r) })\n"
+                    "\tr.Mount(\"/admin\", admin.Routes())\n"
+                    "\tr.Route(\"/files\", files)\n"
+                    "\tr.Route(base+\"/items\", items(1))\n"
+                    "\tsub := chi.NewRouter()\n"
+                    "\tsub.Method(http.MethodPut, \"/one\", http.HandlerFunc(put))\n"
+                    "\tr.Mount(\"/sub\", sub)\n"
+                    "\tr.Route(\"/left\", shared)\n"
+                    "\tr.Route(\"/right\", shared)\n"
+                    "\tr.Route(path, func(r chi.Router) {\n"
+                    "\t\tr.Get(\"/dropped/here\", hidden)\n"
+                    "\t\tlost.Register(r)\n"
+                    "\t})\n"
+                    "\tr.Get(path, hidden)\n"
+                    "\tr.Get(fmt.Sprintf(\"/dropped/%s\", path), hidden)\n"
+                    "\tr.Get(fmt.Sprintf(\"/by/{%s}/item\", path), item)\n"
+                    "\tr.Handle(\"GET /split\", http.HandlerFunc(put))\n"
+                    "\tr.Route(\"/dropped/" GO_CHI_LONG "\", shared)\n"
+                    "\tr.Route(\"/dropped/" GO_CHI_HALF "\", half)\n"
+                    "\treturn r\n"
+                    "}\n"
+                    "\n"
+                    "func files(r chi.Router) { r.Handle(\"/*\", http.HandlerFunc(file)) }\n"
+                    "\n"
+                    "func shared(r chi.Router) { r.Get(\"/share\", share) }\n"
+                    "\n"
+                    "func half(r chi.Router) { r.Get(\"/" GO_CHI_HALF "\", hidden) }\n"
+                    "\n"
+                    "func items(n int) func(r chi.Router) {\n"
+                    "\treturn func(r chi.Router) {\n"
+                    "\t\tr.Get(\"/\", item)\n"
+                    "\t\tr.Delete(\"/{id}\", item)\n"
+                    "\t}\n"
+                    "}\n"
+                    "\n"
+                    "func NotMounted(r chi.Router) { r.Get(\"/alone\", alone) }\n"
+                    "\n"
+                    "func Serve() {\n"
+                    "\tr := chi.NewRouter()\n"
+                    "\tr.Route(\"/run\", func(r chi.Router) { r.Route(\"/late\", late(1)) })\n"
+                    "\t_ = http.ListenAndServe(\":80\", r)\n"
+                    "}\n"
+                    "\n"
+                    "func late(n int) func(r chi.Router) {\n"
+                    "\treturn func(r chi.Router) { r.Get(\"/{id}\", item) }\n"
+                    "}\n");
+    write_temp_file(tmp, "main_test.go",
+                    "package app\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"testing\"\n"
+                    "\n"
+                    "\t\"example.com/shop/orders\"\n"
+                    "\t\"github.com/go-chi/chi/v5\"\n"
+                    ")\n"
+                    "\n"
+                    "func TestOrders(t *testing.T) {\n"
+                    "\tr := chi.NewRouter()\n"
+                    "\tapi := &orders.API{}\n"
+                    "\tr.Route(\"/dropped\", func(r chi.Router) { api.Register(r) })\n"
+                    "}\n");
+    write_temp_file(
+        tmp, "orders/orders.go",
+        "package orders\n"
+        "\n"
+        "import (\n"
+        "\t\"net/http\"\n"
+        "\n"
+        "\t\"github.com/go-chi/chi/v5\"\n"
+        ")\n"
+        "\n"
+        "type API struct{}\n"
+        "type APIV2 struct{}\n"
+        "type Lost struct{}\n"
+        "\n"
+        "func (a *API) status(w http.ResponseWriter, r *http.Request)     {}\n"
+        "func (a *APIV2) statusV2(w http.ResponseWriter, r *http.Request) {}\n"
+        "func (l *Lost) lost(w http.ResponseWriter, r *http.Request)      {}\n"
+        "\n"
+        "func (a *API) Register(r chi.Router)   { r.Get(\"/orders/{id}\", a.status) }\n"
+        "func (a *APIV2) Register(r chi.Router) { r.Get(\"/orders/{id}\", a.statusV2) }\n"
+        "func (l *Lost) Register(r chi.Router)  { r.Get(\"/dropped/lost\", l.lost) }\n");
+    write_temp_file(tmp, "admin/admin.go",
+                    "package admin\n"
+                    "\n"
+                    "import (\n"
+                    "\t\"net/http\"\n"
+                    "\n"
+                    "\t\"github.com/go-chi/chi/v5\"\n"
+                    ")\n"
+                    "\n"
+                    "func users(w http.ResponseWriter, r *http.Request) {}\n"
+                    "\n"
+                    "func Routes() chi.Router {\n"
+                    "\tr := chi.NewRouter()\n"
+                    "\tr.Get(\"/users\", users)\n"
+                    "\treturn r\n"
+                    "}\n");
+    for (int i = 0; parallel && i < 52; i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/chi.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    static const struct {
+        const char *handler;
+        const char *route;
+    } want[] = {
+        {"health", "__route__GET__/health"},         {"status", "__route__GET__/v1/orders/{}"},
+        {"statusV2", "__route__GET__/v2/orders/{}"}, {"cart", "__route__POST__/v1/cart/{}"},
+        {"users", "__route__GET__/admin/users"},     {"file", "__route__ANY__/files/*"},
+        {"item", "__route__GET__/api/items"},        {"item", "__route__DELETE__/api/items/{}"},
+        {"put", "__route__PUT__/sub/one"},           {"put", "__route__GET__/split"},
+        {"item", "__route__GET__/by/{}/item"},       {"share", "__route__GET__/left/share"},
+        {"share", "__route__GET__/right/share"},     {"alone", "__route__GET__/alone"},
+        {"item", "__route__GET__/run/late/{}"},
+    };
+    int wanted = (int)(sizeof(want) / sizeof(want[0]));
+    int wrong = 0;
+    for (int i = 0; i < wanted; i++) {
+        int handled = handles_to_route(s, project, want[i].handler, want[i].route);
+        if (handled != 1) {
+            fprintf(stderr, "  %s: handles=%d\n", want[i].route, handled);
+            wrong++;
+        }
+    }
+    cbm_node_t *routes = NULL;
+    int route_count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_label(s, project, "Route", &routes, &route_count),
+              CBM_STORE_OK);
+    for (int i = 0; wrong + (route_count != wanted) > 0 && i < route_count; i++) {
+        fprintf(stderr, "  has %s\n", routes[i].qualified_name);
+    }
+    cbm_store_free_nodes(routes, route_count);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_EQ(route_count, wanted);
+    ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HANDLES"), wanted);
+    ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HTTP_CALLS"), 0);
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
+TEST(pipeline_go_chi_router_scopes) {
+    return go_chi_scopes_case(false);
+}
+
+TEST(pipeline_go_chi_router_scopes_parallel) {
+    return go_chi_scopes_case(true);
+}
+
 #if defined(CBM_INCREMENTAL_TEST_API) && CBM_INCREMENTAL_TEST_API
 /* #1172: legacy partial incremental purge must scan the loaded graph buffer
  * ONCE for the whole batch of changed + deleted files, not once per file. */
@@ -59807,6 +60164,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_factory_handler_handles_edge_parallel_issue2883);
     RUN_TEST(pipeline_go_mux_route_chain);
     RUN_TEST(pipeline_go_mux_route_chain_parallel);
+    RUN_TEST(pipeline_go_chi_router_scopes);
+    RUN_TEST(pipeline_go_chi_router_scopes_parallel);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel);
 }
@@ -60182,6 +60541,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_python_grpc_module_key);
     RUN_TEST(incremental_routes_python_grpc_module_key_below_src);
     RUN_TEST(incremental_routes_go_mux_field_handler);
+    RUN_TEST(incremental_routes_go_chi_prefix);
     RUN_TEST(incremental_routes_python_grpc_client);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);

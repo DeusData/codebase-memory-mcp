@@ -4960,6 +4960,13 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         goto out;
     }
 
+    /* Before the flows: they pair the callers and handlers of the final Routes. */
+    if (cbm_delta_router_routes(staging, project, cbm_pipeline_repo_path(p), changed_files, ci) <
+        0) {
+        cbm_log_info("delta.fallback", "reason", "router_routes");
+        goto out;
+    }
+
     /* DATA_FLOWS of the Routes this update touched: only the patched graph
      * holds the unchanged callers and handlers they pair with. The purge
      * dropped every flow with an end in a re-parsed file and the snapshot
@@ -5862,7 +5869,8 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
      * so nothing restored above competes with these. A failure aborts the
      * update through the manifest check below. */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
-    bool flows_ok = cbm_pipeline_route_data_flows_scoped(existing, changed_files, ci) >= 0;
+    bool flows_ok = cbm_pipeline_join_router_routes(existing) >= 0 &&
+                    cbm_pipeline_route_data_flows_scoped(existing, changed_files, ci) >= 0;
     (void)cbm_pipeline_tests_over_routes(existing);
     if (flows_ok) {
         cbm_log_info("pass.timing", "pass", "incr_data_flows", "elapsed_ms",
