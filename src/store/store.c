@@ -13435,8 +13435,11 @@ static int vs_probe_node_vectors_table(cbm_store_t *s) {
  * reciprocal rank (Cormack, Clarke & Buettcher 2009), k = 60 and equal weights.
  * The window sizes are the ones #2783 proposed. Every candidate is scored before
  * anything is cut, so each top-K is a prefix of every larger one, as
- * semantic_offset paging needs. When the word channel contributes nothing (no
- * nodes_fts, or no hit) the answer is the vector ranking with its cosines. */
+ * semantic_offset paging needs. Equal scores are ordered by qualified name and
+ * file path, in each ranking and in the fused order, so that two index runs
+ * of the same tree, which number their nodes differently, give one answer. When the word channel
+ * contributes nothing (no nodes_fts, or no hit) the answer is the vector ranking with its cosines.
+ */
 enum {
     VS_LEX_INNER = 2000, /* FTS5 rows ranked before the project/label filter */
     VS_LEX_WINDOW = 50,  /* word-channel ranks that enter the fusion */
@@ -13498,6 +13501,106 @@ static int vs_cand_push(vs_cand_t **arr, int *count, int *cap, vs_cand_t cand) {
     }
     (*arr)[(*count)++] = cand;
     return CBM_STORE_OK;
+}
+
+/* Keys a tie is broken by. Node ids follow the order in which an index run
+ * wrote its nodes, which differs between two runs of the same tree; the
+ * qualified name and file path do not. */
+typedef struct {
+    vs_cand_t cand;
+    char *qn;
+    char *file;
+} vs_tie_key_t;
+
+static int vs_tie_key_cmp(const void *lhs, const void *rhs) {
+    const vs_tie_key_t *a = lhs;
+    const vs_tie_key_t *b = rhs;
+    int c = strcmp(a->qn, b->qn);
+    if (c == 0) {
+        c = strcmp(a->file, b->file);
+    }
+    if (c == 0) {
+        c = (a->cand.node_id > b->cand.node_id) - (a->cand.node_id < b->cand.node_id);
+    }
+    return c;
+}
+
+static int vs_id_cmp(const void *lhs, const void *rhs) {
+    int64_t a = *(const int64_t *)lhs;
+    int64_t b = *(const int64_t *)rhs;
+    return (a > b) - (a < b);
+}
+
+/* Reorder one run of equal scores by qualified name, then file path. */
+static int vs_order_run(cbm_store_t *s, sqlite3_stmt **stmt, vs_cand_t *run, int len) {
+    if (!*stmt) {
+        const char *sql = "SELECT qualified_name, file_path FROM nodes WHERE id = ?1";
+        if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, stmt, NULL) != SQLITE_OK) {
+            (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+            return CBM_STORE_ERR;
+        }
+    }
+    vs_tie_key_t *keys = cbm_calloc(CBM_MEM_CLASS_STORE, (size_t)len * sizeof(*keys));
+    if (!keys) {
+        return CBM_STORE_ERR;
+    }
+    int rc = CBM_STORE_OK;
+    int filled = 0;
+    for (; filled < len && rc == CBM_STORE_OK; filled++) {
+        vs_tie_key_t *k = &keys[filled];
+        k->cand = run[filled];
+        sqlite3_reset(*stmt);
+        sqlite3_bind_int64(*stmt, SKIP_ONE, run[filled].node_id);
+        if (sqlite3_step(*stmt) != SQLITE_ROW) {
+            rc = CBM_STORE_ERR;
+            break;
+        }
+        const char *qn = (const char *)sqlite3_column_text(*stmt, 0);
+        const char *file = (const char *)sqlite3_column_text(*stmt, SKIP_ONE);
+        k->qn = cbm_mem_strdup(CBM_MEM_CLASS_STORE, qn ? qn : "");
+        k->file = cbm_mem_strdup(CBM_MEM_CLASS_STORE, file ? file : "");
+        if (!k->qn || !k->file) {
+            rc = CBM_STORE_ERR;
+        }
+    }
+    if (rc == CBM_STORE_OK) {
+        qsort(keys, (size_t)len, sizeof(*keys), vs_tie_key_cmp);
+        for (int i = 0; i < len; i++) {
+            run[i] = keys[i].cand;
+        }
+    }
+    for (int i = 0; i < len; i++) {
+        cbm_free(CBM_MEM_CLASS_STORE, keys[i].qn);
+        cbm_free(CBM_MEM_CLASS_STORE, keys[i].file);
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, keys);
+    return rc;
+}
+
+/* In the sorted cands[0..n), order every run of equal scores that starts
+ * before position `upto`, or holds one of the sorted `ids`, by qualified name
+ * and file path instead of id. Only the rows of such runs are looked up: a
+ * run further down cannot reach the answer. */
+static int vs_break_ties(cbm_store_t *s, vs_cand_t *cands, int n, int upto, const int64_t *ids,
+                         int nids) {
+    sqlite3_stmt *stmt = NULL;
+    int rc = CBM_STORE_OK;
+    for (int i = 0; i < n && rc == CBM_STORE_OK;) {
+        int j = i + SKIP_ONE;
+        while (j < n && cands[j].score == cands[i].score) {
+            j++;
+        }
+        bool needed = j - i > SKIP_ONE && i < upto;
+        for (int m = i; j - i > SKIP_ONE && !needed && ids && m < j; m++) {
+            needed = bsearch(&cands[m].node_id, ids, (size_t)nids, sizeof(*ids), vs_id_cmp) != NULL;
+        }
+        if (needed) {
+            rc = vs_order_run(s, &stmt, cands + i, j - i);
+        }
+        i = j;
+    }
+    sqlite3_finalize(stmt);
+    return rc;
 }
 
 static bool vs_is_ident_char(char c) {
@@ -13583,7 +13686,7 @@ static int vs_lex_match(const vs_lex_words_t *w, char *out, size_t out_size) {
  * four-column table an older build wrote). A table that cannot be read is
  * CBM_STORE_ERR, never zero hits. */
 static int vs_lex_scan(cbm_store_t *s, const char *project, const char *match, int max_hits,
-                       vs_cand_t **out, int *out_count) {
+                       bool order_ties, vs_cand_t **out, int *out_count) {
     *out = NULL;
     *out_count = 0;
     const char *sql = "SELECT n.id, fts.base_rank"
@@ -13623,6 +13726,10 @@ static int vs_lex_scan(cbm_store_t *s, const char *project, const char *match, i
     if (count > 1) {
         qsort(hits, (size_t)count, sizeof(*hits), vs_cand_rank_cmp);
     }
+    if (order_ties && vs_break_ties(s, hits, count, max_hits, NULL, 0) != CBM_STORE_OK) {
+        cbm_free(CBM_MEM_CLASS_STORE, hits);
+        return CBM_STORE_ERR;
+    }
     *out = hits;
     *out_count = count < max_hits ? count : max_hits;
     return CBM_STORE_OK;
@@ -13645,7 +13752,7 @@ static int vs_lexical_search(cbm_store_t *s, const char *project, const char **k
     if (vs_lex_match(&all, match, sizeof(match)) == 0) {
         return CBM_STORE_OK;
     }
-    if (vs_lex_scan(s, project, match, VS_LEX_WINDOW, out, out_count) != CBM_STORE_OK) {
+    if (vs_lex_scan(s, project, match, VS_LEX_WINDOW, true, out, out_count) != CBM_STORE_OK) {
         return CBM_STORE_ERR;
     }
     for (int k = 0; k < keyword_count && k < VS_MAX_KW; k++) {
@@ -13658,7 +13765,7 @@ static int vs_lexical_search(cbm_store_t *s, const char *project, const char **k
         int found = 0;
         int rc = vs_lex_match(&own, match, sizeof(match)) == 0
                      ? CBM_STORE_OK
-                     : vs_lex_scan(s, project, match, SKIP_ONE, &probe, &found);
+                     : vs_lex_scan(s, project, match, SKIP_ONE, false, &probe, &found);
         cbm_free(CBM_MEM_CLASS_STORE, probe);
         if (rc != CBM_STORE_OK) {
             cbm_free(CBM_MEM_CLASS_STORE, *out);
@@ -13719,16 +13826,35 @@ static int vs_vector_scan(cbm_store_t *s, const char *project, const int8_t (*kw
     return CBM_STORE_OK;
 }
 
-/* Rank the candidates into their final order. Without word hits the vector
- * ranking stands with its cosines; otherwise each channel adds 1 / (k + rank)
- * and a word hit without a vector joins the candidates. On success *cands_io
- * holds *out_total candidates, best first, ties by id. */
+/* The vector ranking's ties that can reach the answer: those among its
+ * first `upto` places, and those that hold a word hit, whose vector rank
+ * enters its fused score wherever it falls. */
+static int vs_vector_ties(cbm_store_t *s, vs_cand_t *cands, int nvec, int upto,
+                          const vs_cand_t *lex, int nlex) {
+    int64_t *ids = NULL;
+    if (nlex > 0) {
+        ids = cbm_alloc(CBM_MEM_CLASS_STORE, (size_t)nlex * sizeof(*ids));
+        if (!ids) {
+            return CBM_STORE_ERR;
+        }
+        for (int j = 0; j < nlex; j++) {
+            ids[j] = lex[j].node_id;
+        }
+        qsort(ids, (size_t)nlex, sizeof(*ids), vs_id_cmp);
+    }
+    int rc = vs_break_ties(s, cands, nvec, upto, ids, nlex);
+    cbm_free(CBM_MEM_CLASS_STORE, ids);
+    return rc;
+}
+
+/* Fuse the ranked vector candidates (best first) with the ranked word hits.
+ * Without word hits the vector ranking stands with its cosines; otherwise
+ * each ranking adds 1 / (k + rank) and a word hit without a vector joins the
+ * candidates. On success *cands_io holds *out_total candidates sorted by
+ * score, ties by id (the caller orders ties by name). */
 static int vs_rank(vs_cand_t **cands_io, int nvec, const vs_cand_t *lex, int nlex, int *out_total) {
     vs_cand_t *cands = *cands_io;
     if (nlex == 0) {
-        if (nvec > 1) {
-            qsort(cands, (size_t)nvec, sizeof(*cands), vs_cand_score_cmp);
-        }
         *out_total = nvec;
         return CBM_STORE_OK;
     }
@@ -13739,9 +13865,6 @@ static int vs_rank(vs_cand_t **cands_io, int nvec, const vs_cand_t *lex, int nle
     }
     cands = grown;
     *cands_io = cands;
-    if (nvec > 1) {
-        qsort(cands, (size_t)nvec, sizeof(*cands), vs_cand_score_cmp);
-    }
     for (int i = 0; i < nvec; i++) {
         cands[i].score = 1.0 / (VS_RRF_K + (double)(i + SKIP_ONE));
     }
@@ -13867,14 +13990,21 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
     int rc = actual_kw > 0 ? vs_vector_scan(s, project, (const int8_t (*)[VS_VEC_DIM])kw_vecs,
                                             actual_kw, &cands, &nvec)
                            : CBM_STORE_OK;
+    int requested = limit > 0 ? limit : CBM_SZ_16;
+    if (rc == CBM_STORE_OK && nvec > 1) {
+        qsort(cands, (size_t)nvec, sizeof(*cands), vs_cand_score_cmp);
+        rc = vs_vector_ties(s, cands, nvec, requested, lex, nlex);
+    }
     int total = 0;
     if (rc == CBM_STORE_OK) {
         rc = vs_rank(&cands, nvec, lex, nlex, &total);
     }
+    if (rc == CBM_STORE_OK && nlex > 0) {
+        rc = vs_break_ties(s, cands, total, requested, NULL, 0);
+    }
     cbm_free(CBM_MEM_CLASS_STORE, lex);
     int keep = 0;
     if (rc == CBM_STORE_OK) {
-        int requested = limit > 0 ? limit : CBM_SZ_16;
         keep = total < requested ? total : requested;
         rc = vs_materialize(s, cands, keep, out);
     }

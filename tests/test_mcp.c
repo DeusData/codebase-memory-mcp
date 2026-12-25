@@ -7321,6 +7321,89 @@ TEST(tool_search_graph_semantic_query_word_channel_issue2783) {
     PASS();
 }
 
+/* Two index runs of one tree number their nodes differently, so an equal
+ * score must not be ordered by id. In each pair below the node written first
+ * (lower id) has the later qualified name, and the answer follows the name:
+ * a tie of two equal vectors, a tie of two equal word scores, and a vector
+ * hit that ties with a word hit in the fused order. */
+TEST(tool_search_graph_semantic_ties_follow_names_issue2783) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "semantic-ties";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/semantic-ties"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
+              CBM_STORE_OK);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "optic", 0, -1, -1),
+              CBM_STORE_OK);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "glass", 1, -1, -1),
+              CBM_STORE_OK);
+    /* axis -2: no node vector at all */
+    static const struct {
+        const char *name;
+        const char *file;
+        int axis;
+    } nodes[] = {{"zeta_scope", "src/z.c", 0}, {"alpha_scope", "src/a.c", 0},
+                 {"lens_b", "src/b.c", -2},    {"lens_a", "src/a.c", -2},
+                 {"prism", "src/p.c", 1},      {"glass_case", "src/g.c", -2}};
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "ties.%s", nodes[i].name);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = nodes[i].name,
+                           .qualified_name = qn,
+                           .file_path = nodes[i].file,
+                           .start_line = 1,
+                           .end_line = 2};
+        int64_t id = cbm_store_upsert_node(store, &node);
+        ASSERT_GT(id, 0);
+        if (nodes[i].axis != -2) {
+            ASSERT_EQ(mcp_test_insert_axis_vector(store, "node_vectors", project, id, NULL,
+                                                  nodes[i].axis, -1, -1),
+                      CBM_STORE_OK);
+        }
+    }
+    ASSERT_EQ(cbm_store_fts_rebuild(store, NULL, 0), CBM_STORE_OK);
+    char qns[8][64];
+    char hint[CBM_SZ_1K];
+
+    /* Equal vectors, no word hit: the earlier name first. */
+    ASSERT_GT(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"semantic-ties\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"optic\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              1);
+    ASSERT_STR_EQ(qns[0], "ties.alpha_scope");
+    ASSERT_STR_EQ(qns[1], "ties.zeta_scope");
+    /* Equal word scores, no vector: the earlier name first. */
+    ASSERT_GT(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"semantic-ties\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"lens\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              1);
+    ASSERT_STR_EQ(qns[0], "ties.lens_a");
+    ASSERT_STR_EQ(qns[1], "ties.lens_b");
+    /* prism is first by vector, glass_case first by word: 1 / 61 each. */
+    ASSERT_GT(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"semantic-ties\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"glass\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              1);
+    ASSERT_STR_EQ(qns[0], "ties.glass_case");
+    ASSERT_STR_EQ(qns[1], "ties.prism");
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 TEST(tool_search_graph_budget_preserves_long_values_and_continuation) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     ASSERT_NOT_NULL(srv);
@@ -34711,6 +34794,7 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_semantic_query_uses_index_words_issue1417);
     RUN_TEST(tool_search_graph_semantic_left_out_hint_is_safe);
     RUN_TEST(tool_search_graph_semantic_query_word_channel_issue2783);
+    RUN_TEST(tool_search_graph_semantic_ties_follow_names_issue2783);
     RUN_TEST(tool_search_graph_budget_preserves_long_values_and_continuation);
     RUN_TEST(mcp_resource_discovery_methods_return_empty_lists);
     RUN_TEST(tool_query_graph_basic);
