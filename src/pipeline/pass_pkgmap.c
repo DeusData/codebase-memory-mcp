@@ -4531,20 +4531,31 @@ static size_t import_props_size(const char *local, const char *member) {
     return IMPORT_PROPS_KEYS + (JSON_ESCAPE_GROWTH * (strlen(local) + strlen(member)));
 }
 
+/* Append `text` to the n bytes in buf; returns the bytes there are then. */
+static int import_props_put(char *buf, int cap, int n, const char *text) {
+    int len = (int)strlen(text);
+    if (len >= cap - n) {
+        return n;
+    }
+    memcpy(buf + n, text, (size_t)len + SKIP_ONE);
+    return n + len;
+}
+
 static void import_props_write(char *buf, size_t size, const CBMImport *imp, const char *local,
                                const char *member) {
     int cap = (int)size;
-    int n = snprintf(buf, size, "{\"local_name\":\"");
+    int n = import_props_put(buf, cap, 0, "{\"local_name\":\"");
     n += cbm_json_escape(buf + n, cap - n, local);
     if (member[0]) {
-        n += snprintf(buf + n, size - (size_t)n, "\",\"reexport\":\"named\",\"imported\":\"");
+        n = import_props_put(buf, cap, n, "\",\"reexport\":\"named\",\"imported\":\"");
         n += cbm_json_escape(buf + n, cap - n, member);
-    } else if (imp->reexport == CBM_REEXPORT_STAR || imp->reexport == CBM_REEXPORT_NAMESPACE) {
-        n += snprintf(buf + n, size - (size_t)n, "\",\"reexport\":\"%s",
-                      imp->reexport == CBM_REEXPORT_STAR ? "star" : "namespace");
+    } else if (imp->reexport == CBM_REEXPORT_STAR) {
+        n = import_props_put(buf, cap, n, "\",\"reexport\":\"star");
+    } else if (imp->reexport == CBM_REEXPORT_NAMESPACE) {
+        n = import_props_put(buf, cap, n, "\",\"reexport\":\"namespace");
     }
     bool stand_in = imp->local_name_synthesized && imp->reexport == CBM_REEXPORT_NONE;
-    snprintf(buf + n, size - (size_t)n, stand_in ? "\"," CBM_IMPORT_PROP_STAND_IN "}" : "\"}");
+    (void)import_props_put(buf, cap, n, stand_in ? "\"," CBM_IMPORT_PROP_STAND_IN "}" : "\"}");
 }
 
 void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
