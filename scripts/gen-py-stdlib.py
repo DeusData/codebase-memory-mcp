@@ -109,13 +109,50 @@ def is_method(node: ast.AST) -> bool:
     return isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
 
 
+_KEPT_DUNDERS = {
+    "__init__",
+    "__call__",
+    "__enter__",
+    "__exit__",
+    "__add__",
+    "__radd__",
+    "__sub__",
+    "__rsub__",
+    "__mul__",
+    "__rmul__",
+    "__truediv__",
+    "__rtruediv__",
+    "__floordiv__",
+    "__rfloordiv__",
+    "__mod__",
+    "__rmod__",
+    "__pow__",
+    "__rpow__",
+    "__lshift__",
+    "__rlshift__",
+    "__rshift__",
+    "__rrshift__",
+    "__and__",
+    "__rand__",
+    "__or__",
+    "__ror__",
+    "__xor__",
+    "__rxor__",
+    "__matmul__",
+    "__rmatmul__",
+    "__getitem__",
+    "__setitem__",
+    "__delitem__",
+}
+
+
 def class_methods(class_node: ast.ClassDef) -> list[str]:
     seen: set[str] = set()
     out: list[str] = []
     for child in class_node.body:
         if is_method(child):
             name = child.name  # type: ignore[attr-defined]
-            if not name.startswith("_") or name in {"__init__", "__call__", "__enter__", "__exit__"}:
+            if not name.startswith("_") or name in _KEPT_DUNDERS:
                 if name not in seen:
                     seen.add(name)
                     out.append(name)

@@ -2798,6 +2798,63 @@ TEST(pylsp_stdlib_pathlib_path_method) {
     PASS();
 }
 
+TEST(pylsp_stdlib_pathlib_truediv_operator) {
+    CBMFileResult *r = extract_py(
+        "from pathlib import Path\n"
+        "def child():\n"
+        "    return Path('root') / 'leaf'\n");
+    ASSERT_NOT_NULL(r);
+    int idx = find_resolved(r, "child", "pathlib.PurePath.__truediv__");
+    ASSERT_GTE(idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[idx].strategy, "lsp_operator_dunder");
+    /* Must inject a synthetic typed-only target def under <python-builtins>. */
+    bool found_def = false;
+    for (int i = 0; i < r->defs.count; i++) {
+        if (r->defs.items[i].qualified_name &&
+            strcmp(r->defs.items[i].qualified_name, "pathlib.PurePath.__truediv__") == 0) {
+            found_def = true;
+            ASSERT_STR_EQ(r->defs.items[i].file_path, "<python-builtins>");
+            ASSERT_NOT_NULL(r->defs.items[i].extra_props);
+            break;
+        }
+    }
+    ASSERT_TRUE(found_def);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(pylsp_stdlib_pathlib_truediv_preserves_custom_and_unknown) {
+    CBMFileResult *r = extract_py(
+        "from pathlib import Path\n"
+        "class Box:\n"
+        "    def __truediv__(self, other):\n"
+        "        return self\n"
+        "def use_custom():\n"
+        "    return Box() / 'x'\n"
+        "def use_unknown(x):\n"
+        "    return x / 'y'\n"
+        "def use_chained():\n"
+        "    return (Path('a') / 'b' / 'c').exists()\n");
+    ASSERT_NOT_NULL(r);
+    int custom_idx = find_resolved(r, "use_custom", "Box.__truediv__");
+    ASSERT_GTE(custom_idx, 0);
+    ASSERT_STR_EQ(r->resolved_calls.items[custom_idx].strategy, "lsp_operator_dunder");
+    ASSERT_EQ(find_resolved(r, "use_custom", "pathlib.PurePath.__truediv__"), -1);
+    ASSERT_EQ(find_resolved(r, "use_unknown", "pathlib.PurePath.__truediv__"), -1);
+    int chain_hits = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (rc->caller_qn && strstr(rc->caller_qn, "use_chained") && rc->callee_qn &&
+            strcmp(rc->callee_qn, "pathlib.PurePath.__truediv__") == 0) {
+            chain_hits++;
+        }
+    }
+    ASSERT_EQ(chain_hits, 2);
+    ASSERT_GTE(find_resolved(r, "use_chained", "pathlib.Path.exists"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(pylsp_stdlib_logging_getlogger) {
     CBMFileResult *r = extract_py(
         "import logging\n"
@@ -6401,6 +6458,8 @@ SUITE(py_lsp) {
     RUN_TEST(pylsp_stdlib_os_getcwd);
     RUN_TEST(pylsp_stdlib_collections_defaultdict);
     RUN_TEST(pylsp_stdlib_pathlib_path_method);
+    RUN_TEST(pylsp_stdlib_pathlib_truediv_operator);
+    RUN_TEST(pylsp_stdlib_pathlib_truediv_preserves_custom_and_unknown);
     RUN_TEST(pylsp_stdlib_logging_getlogger);
     /* Round 1 — parity push */
     RUN_TEST(pylsp_round1_dotted_import_walk);

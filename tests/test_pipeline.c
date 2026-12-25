@@ -17869,6 +17869,79 @@ TEST(pipeline_python_receiver_suppresses_weak_method_edge) {
     PASS();
 }
 
+/* #3511: Path("root") / "leaf" resolves to pathlib.PurePath.__truediv__ as a
+ * CALLS edge without attaching synthetic DEFINES edges from the importing file,
+ * while custom __truediv__ and unknown receivers keep their own semantics. */
+TEST(pipeline_python_pathlib_truediv_resolves_without_defines) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_python_pathlib_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+
+    write_temp_file(tmp, "example.py",
+                    "from pathlib import Path\n"
+                    "\n"
+                    "class Box:\n"
+                    "    def __truediv__(self, other):\n"
+                    "        return self\n"
+                    "\n"
+                    "def child():\n"
+                    "    return Path('root') / 'leaf'\n"
+                    "\n"
+                    "def use_custom():\n"
+                    "    return Box() / 'leaf'\n"
+                    "\n"
+                    "def use_unknown(x):\n"
+                    "    return x / 'leaf'\n");
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/python_pathlib.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    const char *project = cbm_pipeline_project_name(p);
+
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    cbm_node_t pathlib_node = {0};
+    ASSERT_EQ(cbm_store_find_node_by_qn(s, project, "pathlib.PurePath.__truediv__", &pathlib_node),
+              CBM_STORE_OK);
+    ASSERT_STR_EQ(pathlib_node.file_path, "<python-builtins>");
+
+    /* Only `child` should call pathlib.PurePath.__truediv__ (not use_custom or use_unknown). */
+    cbm_edge_t *in_edges = NULL;
+    int in_count = 0;
+    ASSERT_EQ(
+        cbm_store_find_edges_by_target_type(s, pathlib_node.id, "CALLS", &in_edges, &in_count),
+        CBM_STORE_OK);
+    ASSERT_EQ(in_count, 1);
+    cbm_node_t caller_node = {0};
+    ASSERT_EQ(cbm_store_find_node_by_id(s, in_edges[0].source_id, &caller_node), CBM_STORE_OK);
+    ASSERT_STR_EQ(caller_node.name, "child");
+    cbm_node_free_fields(&caller_node);
+    cbm_store_free_edges(in_edges, in_count);
+
+    /* Importing file must NOT have a synthetic DEFINES edge to pathlib.PurePath.__truediv__. */
+    cbm_edge_t *def_edges = NULL;
+    int def_count = 0;
+    ASSERT_EQ(
+        cbm_store_find_edges_by_target_type(s, pathlib_node.id, "DEFINES", &def_edges, &def_count),
+        CBM_STORE_OK);
+    ASSERT_EQ(def_count, 0);
+    cbm_store_free_edges(def_edges, def_count);
+    cbm_node_free_fields(&pathlib_node);
+
+    /* Custom class Box.__truediv__ still resolves to itself. */
+    ASSERT_TRUE(cross_file_call_exists(s, project, "use_custom", "__truediv__"));
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    PASS();
+}
+
 /* #606: a receiver typed as an unindexed (vendor/) class must not weakly bind a
  * same-named project method. */
 static void write_php_receiver_fixture(const char *tmp) {
@@ -60483,6 +60556,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_ts_renamed_import_call_issue2297);
     RUN_TEST(pipeline_ts_param_property_injection_issue514);
     RUN_TEST(pipeline_python_receiver_suppresses_weak_method_edge);
+    RUN_TEST(pipeline_python_pathlib_truediv_resolves_without_defines);
     RUN_TEST(pipeline_php_receiver_suppresses_weak_method_edge);
     RUN_TEST(pipeline_php_receiver_parallel_suppresses_weak_method_edge);
     RUN_TEST(pipeline_python_receiver_keeps_specific_unique_name_member_call);
