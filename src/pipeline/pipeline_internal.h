@@ -2615,8 +2615,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      subfolder met in a folder without earlier files had none (pipeline.c,
  *      create_folder_chain). Updates keep these edges as stored, so an index
  *      built before rebuilds once on upgrade.
+ *  69: the discovered files are sorted by the bytes of their relative path
+ *      (discover.c, file_list_order). Before, they came as the file system
+ *      lists a directory, and the first of several equal candidates (a method
+ *      of that name, a file of an imported package) depended on it. An index
+ *      built before may hold another choice than a build of the same tree
+ *      now, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 68 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 69 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
