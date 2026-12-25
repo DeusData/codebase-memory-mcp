@@ -49921,34 +49921,50 @@ TEST(incremental_route_tests_handler_arrives) {
     PASS();
 }
 
-/* The registration leaves a function's body, which is repaired in place. */
-#define RTT_ROUTES_GO(line)                                                                \
-    "package shop\n\nimport \"github.com/gin-gonic/gin\"\n\n"                              \
-    "func ListItems(c *gin.Context) {}\n\n"                                                \
+/* The registration leaves or enters a function's body, which is repaired in
+ * place: the update itself drops or makes the TESTS of the unchanged test. */
+#define RTT_ROUTES_GO(line)                                   \
+    "package shop\n\nimport \"github.com/gin-gonic/gin\"\n\n" \
+    "func ListItems(c *gin.Context) {}\n\n"                   \
     "func Setup(r *gin.Engine) {\n\tprintln(\"setup\")\n" line "}\n"
+#define RTT_REGISTRATION "\tr.GET(\"/v1/items\", ListItems)\n"
 
-TEST(incremental_route_tests_registration_removed) {
+static int rtt_registration_case(const char *name, const char *before, const char *after,
+                                 int base_tests, int tests) {
     static const char route[] = "__route__GET__/v1/items";
     const rti_edit_t files[] = {
         {"go.mod", "module example.com/shop\n\ngo 1.22\n"},
-        {"routes.go", RTT_ROUTES_GO("\tr.GET(\"/v1/items\", ListItems)\n")},
+        {"routes.go", before},
         {"items_test.go", "package shop\n\nimport (\n\t\"net/http\"\n\t\"testing\"\n)\n\n"
                           "func TestItems(t *testing.T) {\n\thttp.Get(\"/v1/items\")\n}\n"},
     };
-    const rti_edit_t edits[] = {{"routes.go", RTT_ROUTES_GO("")}};
-    const rti_case_t c = {.name = "registration removed",
+    const rti_edit_t edits[] = {{"routes.go", after}};
+    const rti_case_t c = {.name = name,
                           .extra = files,
                           .n_extra = 3,
                           .edits = edits,
                           .n_edits = 1,
                           .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
-                          .base_qn = route,
+                          .base_qn = RTI_SVELTE_GET, /* always there */
                           .after_qn = route,
-                          .after_present = false,
+                          .after_present = tests > 0,
                           .check_tests = true,
-                          .base_tests = 1,
-                          .tests = 0};
-    ASSERT_EQ(rti_run_case(&c, NULL), 0);
+                          .base_tests = base_tests,
+                          .tests = tests};
+    return rti_run_case(&c, NULL);
+}
+
+TEST(incremental_route_tests_registration_removed) {
+    ASSERT_EQ(rtt_registration_case("registration removed", RTT_ROUTES_GO(RTT_REGISTRATION),
+                                    RTT_ROUTES_GO(""), 1, 0),
+              0);
+    PASS();
+}
+
+TEST(incremental_route_tests_registration_added) {
+    ASSERT_EQ(rtt_registration_case("registration added", RTT_ROUTES_GO(""),
+                                    RTT_ROUTES_GO(RTT_REGISTRATION), 0, 1),
+              0);
     PASS();
 }
 
@@ -59062,6 +59078,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_route_tests_handler_gone);
     RUN_TEST(incremental_route_tests_handler_arrives);
     RUN_TEST(incremental_route_tests_registration_removed);
+    RUN_TEST(incremental_route_tests_registration_added);
     RUN_TEST(pipeline_route_tests_over_http_sequential);
     RUN_TEST(pipeline_route_tests_over_http_parallel);
     RUN_TEST(incremental_data_flows_scoped_contract);

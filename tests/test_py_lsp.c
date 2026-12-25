@@ -6067,7 +6067,8 @@ TEST(pylsp_range_direct_subtree_pruning_has_absolute_bound) {
 /* Test scratch storage must be gone before these retained bindings are read. */
 /* A verb on the client class of an HTTP library has a row of its own: the
  * pipeline reads the external name from it. Any other method, class or package
- * has none, and neither has a class the file declares itself. */
+ * has none, and neither has a class the file declares itself, or a receiver that
+ * may be of another type. */
 TEST(pylsp_external_http_client_verb_row) {
     CBMFileResult *r = extract_py("import httpx\n"
                                   "import httpx as h\n"
@@ -6076,6 +6077,7 @@ TEST(pylsp_external_http_client_verb_row) {
                                   "def verb():\n    c = httpx.Client()\n    c.get('/a')\n\n"
                                   "def alias():\n    c = h.AsyncClient()\n    c.post('/a')\n\n"
                                   "def imported(s: Session):\n    s.put('/a')\n\n"
+                                  "def either(s: Session | redis.Client):\n    s.get('/a')\n\n"
                                   "def not_verb():\n    c = httpx.Client()\n    c.close()\n\n"
                                   "def not_client():\n    c = httpx.Headers()\n    c.get('/a')\n\n"
                                   "def not_http():\n    c = redis.Client()\n    c.get('/a')\n\n"
