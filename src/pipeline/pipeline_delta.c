@@ -1384,8 +1384,8 @@ int64_t cbm_delta_preseed(cbm_store_t *store, const char *project, cbm_gbuf_t *g
      *
      * And the proto service of a generated Go client (CBM_PROP_GRPC_SERVICE):
      * a re-resolved call keys its Route by it (emit_grpc_edge). And the ones a
-     * Go struct serves (CBM_PROP_GRPC_SERVES): a re-parsed file's methods get
-     * their HANDLES by it (create_go_grpc_handles). */
+     * Go struct or a Python class serves (CBM_PROP_GRPC_SERVES): a re-parsed
+     * file's methods get their HANDLES by it (create_grpc_handles). */
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(
             db,
