@@ -50142,6 +50142,41 @@ TEST(incremental_routes_keep_the_other_handlers) {
     PASS();
 }
 
+/* A handler that its decorator and another file put on one path, and both take
+ * it away in one update: the edge goes with them. */
+TEST(incremental_routes_decorator_and_registration_move_together) {
+    const rti_edit_t files[] = {
+        {"web/list.js", RTI_JS_LIST("'x'")},
+        {"src/own.controller.ts", RTI_TS_DECORATED("things", "1")},
+        {"web/routes.js", RTI_JS_ROUTES("const { own } = require('../src/own.controller');\n"
+                                        "app.get('/things', own);")},
+        {"web/more.js", RTI_JS_ROUTES("app.get('/things', show);")}};
+    const rti_edit_t edits[] = {{"src/own.controller.ts", RTI_TS_DECORATED("goods", "1")},
+                                {"web/routes.js", RTI_JS_ROUTES("app.get('/goods', list);")}};
+    int wrong = 0;
+    for (int fillers = 0; fillers <= 60; fillers += 60) {
+        const rti_case_t c = {
+            .name = "a decorator and a registration move together",
+            .fillers = fillers,
+            .extra = files,
+            .n_extra = sizeof(files) / sizeof(files[0]),
+            .edits = edits,
+            .n_edits = 2,
+            .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+            .base_qn = "__route__GET__/things",
+            .after_qn = "__route__GET__/things",
+            .after_present = true,
+            .all_props = true,
+            .base_call = "HANDLES fdinc.src.own.controller.OwnController.own -> "
+                         "__route__GET__/things ",
+            .after_call = "HANDLES fdinc.src.own.controller.OwnController.own -> "
+                          "__route__GET__/goods "};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* Whether the store holds the CROSS_HTTP_CALLS edge source -> target; with
  * `add`, puts it there first, as a cross-repo run does. */
 static bool rti_cross_edge(const char *db, const char *source, const char *target, bool add) {
@@ -60601,6 +60636,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_follow_the_registering_file);
     RUN_TEST(incremental_routes_follow_the_registering_file_parallel);
     RUN_TEST(incremental_routes_keep_the_other_handlers);
+    RUN_TEST(incremental_routes_decorator_and_registration_move_together);
     RUN_TEST(incremental_routes_keep_the_links_of_other_projects);
     RUN_TEST(incremental_routes_python_grpc_client);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
