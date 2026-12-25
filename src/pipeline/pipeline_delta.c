@@ -1171,6 +1171,19 @@ static void delta_gf_value(sqlite3_stmt *st, void *ud) {
         delta_col(&b->arena, st, PAIR_LEN), rel && cbm_ht_get(g->paths, rel) != NULL};
 }
 
+static void delta_gf_unowned(sqlite3_stmt *st, void *ud) {
+    delta_gf_t *g = ud;
+    cbm_go_field_base_t *b = g->b;
+    if (!delta_room(&b->arena, (void **)&b->unowned, b->unowned_count, &g->cap,
+                    sizeof(*b->unowned))) {
+        g->failed = true;
+        return;
+    }
+    const char *rel = (const char *)sqlite3_column_text(st, SKIP_ONE);
+    b->unowned[b->unowned_count++] = (cbm_go_field_unowned_row_t){
+        delta_col(&b->arena, st, 0), rel && cbm_ht_get(g->paths, rel) != NULL};
+}
+
 static void delta_gf_handler(sqlite3_stmt *st, void *ud) {
     delta_gf_t *g = ud;
     cbm_go_field_base_t *b = g->b;
@@ -1201,6 +1214,7 @@ int cbm_delta_go_field_base(cbm_store_t *store, const char *project, const char 
     }
     delta_gf_t values = {.b = out, .paths = purged};
     delta_gf_t handlers = {.b = out, .paths = purged};
+    delta_gf_t unowned = {.b = out, .paths = purged};
     bool ok =
         delta_each_row(store, project,
                        "SELECT t.qualified_name, json_extract(e.properties, '$.value'),"
@@ -1218,7 +1232,14 @@ int cbm_delta_go_field_base(cbm_store_t *store, const char *project, const char 
                        " AND instr(e.properties, '\"strategy\":\"go_field_func\"') > 0"
                        " ORDER BY e.id",
                        delta_gf_handler, &handlers) >= 0 &&
-        !values.failed && !handlers.failed;
+        delta_each_row(store, project,
+                       "SELECT j.value, n.file_path FROM nodes n,"
+                       " json_each(n.properties, '$." CBM_PROP_GO_UNOWNED_SETS "') j"
+                       " WHERE n.project = ?1 AND n.label = 'File'"
+                       " AND instr(n.properties, '\"" CBM_PROP_GO_UNOWNED_SETS "\"') > 0"
+                       " ORDER BY n.id, j.key",
+                       delta_gf_unowned, &unowned) >= 0 &&
+        !values.failed && !handlers.failed && !unowned.failed;
     cbm_ht_free(purged);
     return ok ? 0 : CBM_NOT_FOUND;
 }

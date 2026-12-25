@@ -2752,7 +2752,8 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      once on upgrade.
  *  80: Go: a call through a struct field that holds one project function, and
  *      a route handed such a field, lead to that function; the values stay as
- *      WRITES edges with "value" (go_lsp.c, go_field_funcs.c). An index built
+ *      WRITES edges with "value", the names of the fields set on an unknown
+ *      struct on the File (go_lsp.c, go_field_funcs.c). An index built
  *      before lacks them for its unchanged files, so it rebuilds once on
  *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
@@ -2897,12 +2898,22 @@ int cbm_delta_envjoin_base(cbm_store_t *store, const char *project, cbm_envjoin_
 
 typedef struct cbm_go_field_funcs cbm_go_field_funcs_t;
 
+/* File: the names of the Go fields that hold a function and that the file gives
+ * a value on a struct the resolver does not know. */
+#define CBM_PROP_GO_UNOWNED_SETS "go_unowned_sets"
+
 typedef struct {
     const char *field;
     const char *func; /* "" when the value names no function */
     const char *caller;
     bool reread; /* set in a file the repair re-reads or drops */
 } cbm_go_field_value_row_t;
+
+/* A name in a File's CBM_PROP_GO_UNOWNED_SETS. */
+typedef struct {
+    const char *name;
+    bool reread;
+} cbm_go_field_unowned_row_t;
 
 typedef struct {
     const char *func;
@@ -2914,6 +2925,8 @@ typedef struct cbm_go_field_base {
     CBMArena arena;
     cbm_go_field_value_row_t *values;
     int value_count;
+    cbm_go_field_unowned_row_t *unowned;
+    int unowned_count;
     /* HANDLES the purge drops with their function while the file that registers
      * the route stays */
     cbm_go_field_handler_row_t *handlers;

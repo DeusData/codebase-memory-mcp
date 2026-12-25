@@ -9,9 +9,16 @@
  * that function. Two functions, or a value that names none, lead nowhere.
  *
  * The values stay in the graph as WRITES edges onto the Field, with the
- * function in "value" ("" for a value that names none). A repair of some files
- * compares theirs with the stored ones: unchanged, the stored ones answer for
- * the uses it re-reads; changed, it gives way to a full build.
+ * function in "value" ("" for a value that names none).
+ *
+ * `x.Create = f` where nothing tells what x is may set any field of that name:
+ * none of them leads anywhere then. The File keeps these names in
+ * "go_unowned_sets", as far as they are names of fields that hold a function.
+ *
+ * A repair of some files puts the values it reads in the place of the stored
+ * ones. While every field leads where it led, that answers for the uses it
+ * re-reads; else uses in other files change too, and it gives way to a full
+ * build.
  */
 #include "pipeline/pipeline_internal.h"
 
@@ -30,103 +37,184 @@
 
 static const char GO_FIELD_STRATEGY[] = "go_field_func";
 
+typedef enum { GO_FIELD_SET, GO_FIELD_UNOWNED, GO_FIELD_USE } go_field_row_kind_t;
+
 typedef struct {
-    const char *field;
+    const char *field;  /* unowned: its name alone */
     const char *func;   /* a set: the function, NULL when it names none */
     const char *caller; /* a set or a call: the function it stands in */
     const char *route;  /* a route's handler: the Route */
     const char *rel;
     uint32_t site;
-    bool is_set;
+    go_field_row_kind_t kind;
 } go_field_row_t;
 
-struct cbm_go_field_funcs {
-    cbm_mutex_t mu;
-    CBMArena arena;
-    go_field_row_t *rows;
+/* The rows of one file with their texts, in one block. */
+typedef struct go_field_batch {
+    struct go_field_batch *next;
     int count;
-    int cap;
+    go_field_row_t rows[];
+} go_field_batch_t;
+
+struct cbm_go_field_funcs {
+    cbm_mutex_t mu; /* guards the three below */
+    go_field_batch_t *batches;
+    int count;
     bool failed;
+    go_field_row_t *rows; /* the join's: all of them, sorted */
 };
 
 cbm_go_field_funcs_t *cbm_go_field_funcs_new(void) {
     cbm_go_field_funcs_t *f = cbm_calloc(CBM_MEM_CLASS_RESOLVE, sizeof(*f));
     if (f) {
         cbm_mutex_init(&f->mu);
-        cbm_arena_init_lazy(&f->arena, CBM_SZ_4K);
     }
     return f;
 }
 
 void cbm_go_field_funcs_free(cbm_go_field_funcs_t *f) {
-    if (f) {
-        cbm_mutex_destroy(&f->mu);
-        cbm_arena_destroy(&f->arena);
-        cbm_free(CBM_MEM_CLASS_RESOLVE, f->rows);
-        cbm_free(CBM_MEM_CLASS_RESOLVE, f);
+    if (!f) {
+        return;
     }
+    cbm_mutex_destroy(&f->mu);
+    for (go_field_batch_t *b = f->batches; b;) {
+        go_field_batch_t *next = b->next;
+        cbm_free(CBM_MEM_CLASS_RESOLVE, b);
+        b = next;
+    }
+    cbm_free(CBM_MEM_CLASS_RESOLVE, f->rows);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, f);
 }
 
-/* Append a copy of `row`; the caller holds the lock. */
-static void go_field_push(cbm_go_field_funcs_t *f, go_field_row_t row) {
-    if (f->count == f->cap) {
-        int cap = f->cap ? f->cap * PAIR_LEN : CBM_SZ_64;
+/* One file's rows while they are gathered; texts borrowed or in the arena. */
+typedef struct {
+    CBMArena arena;
+    go_field_row_t *rows;
+    int count;
+    int cap;
+    const CBMResolvedCall **handed; /* the fields handed on, by place */
+    int handed_count;
+    const CBMResolvedCall **sets; /* the sets of known fields, by place */
+    int set_count;
+    bool failed;
+} go_field_file_t;
+
+static void go_field_push(go_field_file_t *file, go_field_row_t row) {
+    if (file->count == file->cap) {
+        int cap = file->cap ? file->cap * PAIR_LEN : CBM_SZ_64;
         go_field_row_t *grown =
-            cbm_realloc(CBM_MEM_CLASS_RESOLVE, f->rows, (size_t)cap * sizeof(*grown));
+            cbm_realloc(CBM_MEM_CLASS_RESOLVE, file->rows, (size_t)cap * sizeof(*grown));
         if (!grown) {
-            f->failed = true;
+            file->failed = true;
             return;
         }
-        f->rows = grown;
-        f->cap = cap;
+        file->rows = grown;
+        file->cap = cap;
     }
-    const char **texts[] = {&row.field, &row.func, &row.caller, &row.route, &row.rel};
-    for (size_t i = 0; i < sizeof(texts) / sizeof(texts[0]); i++) {
-        if (*texts[i]) {
-            *texts[i] = cbm_arena_strdup(&f->arena, *texts[i]);
-            f->failed = f->failed || !*texts[i];
-        }
-    }
-    f->rows[f->count++] = row;
+    file->rows[file->count++] = row;
 }
 
-/* The field that gives the route's handler, or NULL. */
-static const char *go_route_field(const CBMFileResult *result, const CBMCall *call) {
+/* By place; for one place in the order the resolver wrote them. */
+static int go_field_site_cmp(const void *left, const void *right) {
+    const CBMResolvedCall *a = *(const CBMResolvedCall *const *)left;
+    const CBMResolvedCall *b = *(const CBMResolvedCall *const *)right;
+    if (a->site_start_byte != b->site_start_byte) {
+        return a->site_start_byte < b->site_start_byte ? -1 : 1;
+    }
+    return (a > b) - (a < b);
+}
+
+/* The first of the sorted `rows` at the place, or NULL. */
+static const CBMResolvedCall *go_field_at(const CBMResolvedCall **rows, int count, uint32_t site) {
+    int low = 0;
+    int high = count;
+    while (low < high) {
+        int mid = low + (high - low) / PAIR_LEN;
+        if (rows[mid]->site_start_byte < site) {
+            low = mid + SKIP_ONE;
+        } else {
+            high = mid;
+        }
+    }
+    return low < count && rows[low]->site_start_byte == site ? rows[low] : NULL;
+}
+
+/* A set whose struct is not known names the field alone. */
+static bool go_field_unowned(const CBMResolvedCall *row) {
+    return row->kind == CBM_RESOLVED_FIELD_FUNC_SET && !strchr(row->callee_qn, '.');
+}
+
+/* Fill file->handed and file->sets; the number of rows the join takes. */
+static int go_field_index(go_field_file_t *file, const CBMFileResult *result) {
+    int rows = 0;
+    for (int i = 0; i < result->resolved_calls.count; i++) {
+        CBMResolvedKind kind = result->resolved_calls.items[i].kind;
+        rows += kind == CBM_RESOLVED_FIELD_FUNC_SET || kind == CBM_RESOLVED_FIELD_FUNC_USE;
+    }
+    if (rows == 0) {
+        return 0;
+    }
+    file->handed = cbm_arena_alloc(&file->arena, (size_t)rows * sizeof(*file->handed));
+    file->sets = cbm_arena_alloc(&file->arena, (size_t)rows * sizeof(*file->sets));
+    if (!file->handed || !file->sets) {
+        file->failed = true;
+        return 0;
+    }
     for (int i = 0; i < result->resolved_calls.count; i++) {
         const CBMResolvedCall *row = &result->resolved_calls.items[i];
         if (row->kind == CBM_RESOLVED_FIELD_FUNC_USE &&
-            row->site_start_byte == call->go_handler_field_byte &&
             strcmp(row->strategy, "lsp_field_argument") == 0) {
-            return row->callee_qn;
+            file->handed[file->handed_count++] = row;
+        } else if (row->kind == CBM_RESOLVED_FIELD_FUNC_SET && !go_field_unowned(row)) {
+            file->sets[file->set_count++] = row;
         }
     }
-    return NULL;
+    if (file->handed_count > SKIP_ONE) {
+        qsort(file->handed, (size_t)file->handed_count, sizeof(*file->handed), go_field_site_cmp);
+    }
+    if (file->set_count > SKIP_ONE) {
+        qsort(file->sets, (size_t)file->set_count, sizeof(*file->sets), go_field_site_cmp);
+    }
+    return rows;
 }
 
-void cbm_go_field_funcs_collect(cbm_go_field_funcs_t *f, const char *rel,
-                                const CBMFileResult *result) {
-    /* what a test puts into a field says nothing about the program */
-    if (!f || cbm_is_test_file(rel, CBM_LANG_GO)) {
+static void go_field_gather(go_field_file_t *file, const char *rel, const CBMFileResult *result) {
+    if (go_field_index(file, result) == 0) {
         return;
     }
-    cbm_mutex_lock(&f->mu);
+    CBMHashTable *unowned = NULL;
     for (int i = 0; i < result->resolved_calls.count; i++) {
         const CBMResolvedCall *row = &result->resolved_calls.items[i];
-        bool is_set = row->kind == CBM_RESOLVED_FIELD_FUNC_SET;
-        if (is_set || (row->kind == CBM_RESOLVED_FIELD_FUNC_USE &&
-                       strcmp(row->strategy, "lsp_field_call") == 0)) {
-            go_field_push(f, (go_field_row_t){.field = row->callee_qn,
-                                              .func = row->reason,
-                                              .caller = row->caller_qn,
-                                              .rel = rel,
-                                              .site = row->site_start_byte,
-                                              .is_set = is_set});
+        go_field_row_t out = {.field = row->callee_qn, .rel = rel, .site = row->site_start_byte};
+        if (go_field_unowned(row)) {
+            /* the per-file run may miss a struct the cross-file run knows */
+            if (go_field_at(file->sets, file->set_count, row->site_start_byte) ||
+                cbm_ht_get(unowned, row->callee_qn)) {
+                continue;
+            }
+            unowned = unowned ? unowned : cbm_ht_create(CBM_SZ_64);
+            file->failed = file->failed || !unowned;
+            cbm_ht_set(unowned, row->callee_qn, (void *)row->callee_qn);
+            out.kind = GO_FIELD_UNOWNED;
+            out.site = 0;
+        } else if (row->kind == CBM_RESOLVED_FIELD_FUNC_SET ||
+                   (row->kind == CBM_RESOLVED_FIELD_FUNC_USE &&
+                    strcmp(row->strategy, "lsp_field_call") == 0)) {
+            out.kind = row->kind == CBM_RESOLVED_FIELD_FUNC_SET ? GO_FIELD_SET : GO_FIELD_USE;
+            out.func = row->reason;
+            out.caller = row->caller_qn;
+        } else {
+            continue;
         }
+        go_field_push(file, out);
     }
-    for (int i = 0; i < result->calls.count; i++) {
+    cbm_ht_free(unowned);
+    for (int i = 0; i < result->calls.count && file->handed_count > 0; i++) {
         const CBMCall *call = &result->calls.items[i];
-        const char *field =
-            call->mux_route && call->go_handler_field_byte ? go_route_field(result, call) : NULL;
+        const CBMResolvedCall *field =
+            call->mux_route && call->go_handler_field_byte
+                ? go_field_at(file->handed, file->handed_count, call->go_handler_field_byte)
+                : NULL;
         if (!field) {
             continue;
         }
@@ -139,28 +227,89 @@ void cbm_go_field_funcs_collect(cbm_go_field_funcs_t *f, const char *rel,
             char qn[CBM_ROUTE_QN_SIZE];
             snprintf(qn, sizeof(qn), "__route__%s__%s", one.http_method ? one.http_method : "ANY",
                      cbm_route_canon_path(call->first_string_arg, path, sizeof(path)));
-            go_field_push(
-                f, (go_field_row_t){
-                       .field = field, .route = qn, .rel = rel, .site = call->site_start_byte});
+            const char *route = cbm_arena_strdup(&file->arena, qn);
+            file->failed = file->failed || !route;
+            go_field_push(file, (go_field_row_t){.field = field->callee_qn,
+                                                 .route = route,
+                                                 .rel = rel,
+                                                 .site = call->site_start_byte,
+                                                 .kind = GO_FIELD_USE});
         } while (rest);
     }
-    cbm_mutex_unlock(&f->mu);
+}
+
+/* The gathered rows with copies of their texts, or NULL. */
+static go_field_batch_t *go_field_pack(const go_field_file_t *file) {
+    enum { GO_ROW_TEXTS = 5 };
+    size_t size = sizeof(go_field_batch_t) + ((size_t)file->count * sizeof(go_field_row_t));
+    size_t at = size;
+    for (int i = 0; i < file->count; i++) {
+        const go_field_row_t *r = &file->rows[i];
+        const char *const texts[GO_ROW_TEXTS] = {r->field, r->func, r->caller, r->route, r->rel};
+        for (int t = 0; t < GO_ROW_TEXTS; t++) {
+            size += texts[t] ? strlen(texts[t]) + SKIP_ONE : 0;
+        }
+    }
+    go_field_batch_t *batch = cbm_calloc(CBM_MEM_CLASS_RESOLVE, size);
+    if (!batch) {
+        return NULL;
+    }
+    batch->count = file->count;
+    for (int i = 0; i < file->count; i++) {
+        go_field_row_t *r = &batch->rows[i];
+        *r = file->rows[i];
+        const char **const texts[GO_ROW_TEXTS] = {&r->field, &r->func, &r->caller, &r->route,
+                                                  &r->rel};
+        for (int t = 0; t < GO_ROW_TEXTS; t++) {
+            if (*texts[t]) {
+                size_t len = strlen(*texts[t]) + SKIP_ONE;
+                *texts[t] = memcpy((char *)batch + at, *texts[t], len);
+                at += len;
+            }
+        }
+    }
+    return batch;
+}
+
+void cbm_go_field_funcs_collect(cbm_go_field_funcs_t *f, const char *rel,
+                                const CBMFileResult *result) {
+    /* what a test puts into a field says nothing about the program */
+    if (!f || cbm_is_test_file(rel, CBM_LANG_GO)) {
+        return;
+    }
+    go_field_file_t file = {0};
+    cbm_arena_init_lazy(&file.arena, CBM_SZ_4K);
+    go_field_gather(&file, rel, result);
+    go_field_batch_t *batch = file.count > 0 ? go_field_pack(&file) : NULL;
+    if (batch || file.failed || file.count > 0) {
+        cbm_mutex_lock(&f->mu);
+        f->failed = f->failed || file.failed || !batch;
+        if (batch) {
+            batch->next = f->batches;
+            f->batches = batch;
+            f->count += batch->count;
+        }
+        cbm_mutex_unlock(&f->mu);
+    }
+    cbm_free(CBM_MEM_CLASS_RESOLVE, file.rows);
+    cbm_arena_destroy(&file.arena);
 }
 
 static int go_text_cmp(const char *a, const char *b) {
     return strcmp(a ? a : "", b ? b : "");
 }
 
-/* Sets first, by field, file and place; of the rows for one place the one that
- * names a function first: the cross-file run reads what the per-file run
- * could not. */
+/* Sets first, then the unowned ones; by field, file and place; of the rows for
+ * one place the one that names a function first: the cross-file run reads what
+ * the per-file run could not. */
 static int go_field_row_cmp(const void *left, const void *right) {
     const go_field_row_t *a = left;
     const go_field_row_t *b = right;
-    if (a->is_set != b->is_set) {
-        return a->is_set ? -1 : 1;
+    if (a->kind != b->kind) {
+        return a->kind < b->kind ? -1 : 1;
     }
-    int c = strcmp(a->field, b->field);
+    int c = a->kind == GO_FIELD_UNOWNED ? strcmp(a->rel, b->rel) : 0;
+    c = c ? c : strcmp(a->field, b->field);
     c = c ? c : strcmp(a->rel, b->rel);
     if (!c && a->site != b->site) {
         c = a->site < b->site ? -1 : 1;
@@ -168,6 +317,23 @@ static int go_field_row_cmp(const void *left, const void *right) {
     c = c ? c : go_text_cmp(b->func, a->func);
     c = c ? c : go_text_cmp(a->caller, b->caller);
     return c ? c : go_text_cmp(a->route, b->route);
+}
+
+/* Bring the batches together in f->rows, sorted. */
+static void go_field_sort_rows(cbm_go_field_funcs_t *f) {
+    f->rows = f->count > 0 ? cbm_calloc(CBM_MEM_CLASS_RESOLVE, (size_t)f->count * sizeof(*f->rows))
+                           : NULL;
+    if (!f->rows) {
+        f->failed = f->failed || f->count > 0;
+        f->count = 0;
+        return;
+    }
+    int n = 0;
+    for (const go_field_batch_t *b = f->batches; b; b = b->next) {
+        memcpy(&f->rows[n], b->rows, (size_t)b->count * sizeof(*f->rows));
+        n += b->count;
+    }
+    qsort(f->rows, (size_t)n, sizeof(*f->rows), go_field_row_cmp);
 }
 
 static const cbm_gbuf_node_t *go_project_func(const cbm_pipeline_ctx_t *ctx, const char *qn) {
@@ -194,20 +360,37 @@ static int go_field_value_cmp(const void *left, const void *right) {
     return c ? c : strcmp(a->func, b->func);
 }
 
+/* Sort the values and leave one per field and caller. */
+static int go_field_merge_values(go_field_value_t *values, int count) {
+    if (count > SKIP_ONE) {
+        qsort(values, (size_t)count, sizeof(*values), go_field_value_cmp);
+    }
+    int n = 0;
+    for (int i = 0; i < count; i++) {
+        go_field_value_t *last = n > 0 ? &values[n - SKIP_ONE] : NULL;
+        if (!last || strcmp(last->field, values[i].field) != 0 ||
+            strcmp(last->caller, values[i].caller) != 0) {
+            values[n++] = values[i];
+        } else if (strcmp(last->func, values[i].func) != 0) {
+            last->func = "";
+        }
+    }
+    return n;
+}
+
 /* The values among the sorted rows, one per field and caller, of the fields
  * that hold a project function somewhere (`stored`: or did). */
 static int go_field_values(const cbm_pipeline_ctx_t *ctx, cbm_go_field_funcs_t *f,
                            const CBMHashTable *stored, go_field_value_t *out) {
     int n = 0;
-    for (int i = 0; i < f->count && f->rows[i].is_set;) {
+    for (int i = 0; i < f->count && f->rows[i].kind == GO_FIELD_SET;) {
         int end = i;
         bool holds = stored && cbm_ht_get(stored, f->rows[i].field);
-        while (end < f->count && f->rows[end].is_set &&
+        while (end < f->count && f->rows[end].kind == GO_FIELD_SET &&
                strcmp(f->rows[end].field, f->rows[i].field) == 0) {
             holds = holds || go_project_func(ctx, f->rows[end].func);
             end++;
         }
-        int first = n;
         for (int r = i; r < end && holds; r++) {
             const go_field_row_t *row = &f->rows[r];
             if (r > i && row->site == f->rows[r - 1].site &&
@@ -223,32 +406,67 @@ static int go_field_values(const cbm_pipeline_ctx_t *ctx, cbm_go_field_funcs_t *
                 f->failed = true;
                 continue;
             }
-            const char *caller_qn = caller->qualified_name;
-            const char *func_qn = func ? func->qualified_name : "";
-            int at = first;
-            while (at < n && strcmp(out[at].caller, caller_qn) != 0) {
-                at++;
-            }
-            if (at == n) {
-                out[n++] = (go_field_value_t){row->field, func_qn, caller_qn};
-            } else if (strcmp(out[at].func, func_qn) != 0) {
-                out[at].func = "";
-            }
+            out[n++] = (go_field_value_t){row->field, func ? func->qualified_name : "",
+                                          caller->qualified_name};
         }
         i = end;
     }
-    qsort(out, (size_t)n, sizeof(*out), go_field_value_cmp);
-    return n;
+    return go_field_merge_values(out, n);
 }
 
-/* field -> its one function; a field with two, or with a value that names
- * none, maps to "". */
-static void go_field_answers(CBMHashTable *answers, const go_field_value_t *values, int count) {
-    for (int i = 0; i < count; i++) {
-        const char *known = cbm_ht_get(answers, values[i].field);
-        const char *func = !known || strcmp(known, values[i].func) == 0 ? values[i].func : "";
-        cbm_ht_set(answers, values[i].field, (void *)func);
+static const char *go_field_name(const char *field_qn) {
+    const char *dot = strrchr(field_qn, '.');
+    return dot ? dot + SKIP_ONE : field_qn;
+}
+
+/* The values of one field, from *at on in the sorted `values`: the function all
+ * of them name, "" when they do not agree on one or its name is `unowned`;
+ * NULL when none names one. *at moves behind them. */
+static const char *go_field_answer(const go_field_value_t *values, int count,
+                                   const CBMHashTable *unowned, int *at) {
+    const char *field = values[*at].field;
+    const char *func = values[*at].func;
+    bool holds = false;
+    for (; *at < count && strcmp(values[*at].field, field) == 0; (*at)++) {
+        holds = holds || values[*at].func[0];
+        func = strcmp(func, values[*at].func) == 0 ? func : "";
     }
+    if (!holds) {
+        return NULL;
+    }
+    return cbm_ht_get(unowned, go_field_name(field)) ? "" : func;
+}
+
+/* field -> its one function, for the fields that have one. */
+static void go_field_answers(CBMHashTable *answers, const go_field_value_t *values, int count,
+                             const CBMHashTable *unowned) {
+    for (int at = 0; at < count;) {
+        const char *field = values[at].field;
+        const char *func = go_field_answer(values, count, unowned, &at);
+        if (func && func[0]) {
+            cbm_ht_set(answers, field, (void *)func);
+        }
+    }
+}
+
+/* Whether both have the same fields, each of which holds a function and leads
+ * where it led. */
+static bool go_field_same_answers(const go_field_value_t *before, int before_count,
+                                  const CBMHashTable *unowned_before, const go_field_value_t *after,
+                                  int after_count, const CBMHashTable *unowned_after) {
+    int b = 0;
+    int a = 0;
+    while (b < before_count && a < after_count) {
+        if (strcmp(before[b].field, after[a].field) != 0) {
+            return false;
+        }
+        const char *was = go_field_answer(before, before_count, unowned_before, &b);
+        const char *is = go_field_answer(after, after_count, unowned_after, &a);
+        if (!was || !is || strcmp(was, is) != 0) {
+            return false;
+        }
+    }
+    return b == before_count && a == after_count;
 }
 
 static void go_field_write_values(cbm_pipeline_ctx_t *ctx, const go_field_value_t *values,
@@ -266,6 +484,97 @@ static void go_field_write_values(cbm_pipeline_ctx_t *ctx, const go_field_value_
                  esc);
         cbm_gbuf_insert_edge(ctx->gbuf, caller->id, field->id, "WRITES", props);
     }
+}
+
+/* Add `names` (`"Create","List"`) to the File's properties. */
+static bool go_field_mark_file(cbm_pipeline_ctx_t *ctx, CBMArena *arena, const char *rel,
+                               const char *names) {
+    cbm_gbuf_node_t *file =
+        (cbm_gbuf_node_t *)cbm_pipeline_file_node(ctx->gbuf, ctx->project_name, rel);
+    size_t len = file && file->properties_json ? strlen(file->properties_json) : 0;
+    if (len < PAIR_LEN || file->properties_json[len - SKIP_ONE] != '}') {
+        return false;
+    }
+    const char *json = cbm_arena_sprintf(arena, "%.*s%s\"" CBM_PROP_GO_UNOWNED_SETS "\":[%s]}",
+                                         (int)(len - SKIP_ONE), file->properties_json,
+                                         len > PAIR_LEN ? "," : "", names);
+    return json && cbm_gbuf_node_set_properties_json_mark_unchanged(file, json) == 0;
+}
+
+/* Keep the unowned names of each file that are names of fields in `values`. */
+static bool go_field_write_unowned(cbm_pipeline_ctx_t *ctx, const cbm_go_field_funcs_t *f,
+                                   const go_field_value_t *values, int count) {
+    int i = 0;
+    while (i < f->count && f->rows[i].kind == GO_FIELD_SET) {
+        i++;
+    }
+    if (i == f->count || f->rows[i].kind != GO_FIELD_UNOWNED) {
+        return true;
+    }
+    CBMHashTable *held = cbm_ht_create(CBM_SZ_64);
+    CBMArena arena;
+    cbm_arena_init_lazy(&arena, CBM_SZ_4K);
+    for (int v = 0; held && v < count; v++) {
+        const char *name = go_field_name(values[v].field);
+        cbm_ht_set(held, name, (void *)name);
+    }
+    bool ok = held != NULL;
+    while (ok && i < f->count && f->rows[i].kind == GO_FIELD_UNOWNED) {
+        const char *rel = f->rows[i].rel;
+        const char *names = "";
+        for (; i < f->count && f->rows[i].kind == GO_FIELD_UNOWNED &&
+               strcmp(f->rows[i].rel, rel) == 0;
+             i++) {
+            if (names && cbm_ht_get(held, f->rows[i].field)) {
+                names = cbm_arena_sprintf(&arena, "%s%s\"%s\"", names, names[0] ? "," : "",
+                                          f->rows[i].field);
+            }
+        }
+        ok = names && (!names[0] || go_field_mark_file(ctx, &arena, rel, names));
+    }
+    cbm_arena_destroy(&arena);
+    cbm_ht_free(held);
+    return ok;
+}
+
+/* The edges by which a route has the very field of a use as its handler
+ * (go_handler_field): the function in the field takes its place. */
+static void go_field_drop_handlers(cbm_pipeline_ctx_t *ctx, const cbm_go_field_funcs_t *f,
+                                   const CBMHashTable *answers) {
+    const cbm_gbuf_edge_t **drop = NULL;
+    int count = 0;
+    int cap = 0;
+    for (int i = 0; i < f->count; i++) {
+        const go_field_row_t *use = &f->rows[i];
+        const cbm_gbuf_node_t *route = use->route && cbm_ht_get(answers, use->field)
+                                           ? cbm_gbuf_find_by_qn(ctx->gbuf, use->route)
+                                           : NULL;
+        const cbm_gbuf_node_t *field = route ? cbm_gbuf_find_by_qn(ctx->gbuf, use->field) : NULL;
+        const cbm_gbuf_edge_t **known = NULL;
+        int known_count = 0;
+        if (!field || cbm_gbuf_find_edges_by_target_type(ctx->gbuf, route->id, "HANDLES", &known,
+                                                         &known_count) != 0) {
+            continue;
+        }
+        for (int k = 0; k < known_count; k++) {
+            if (known[k]->source_id != field->id) {
+                continue;
+            }
+            if (count == cap) {
+                cap = cap ? cap * PAIR_LEN : CBM_SZ_64;
+                const cbm_gbuf_edge_t **grown =
+                    cbm_realloc(CBM_MEM_CLASS_RESOLVE, (void *)drop, (size_t)cap * sizeof(*grown));
+                if (!grown) {
+                    cap = count;
+                    break;
+                }
+                drop = grown;
+            }
+            drop[count++] = known[k];
+        }
+    }
+    (void)cbm_gbuf_delete_edges(ctx->gbuf, drop, count);
+    cbm_free(CBM_MEM_CLASS_RESOLVE, (void *)drop);
 }
 
 static int go_field_link_use(cbm_pipeline_ctx_t *ctx, const go_field_row_t *use,
@@ -297,44 +606,11 @@ static int go_field_link_use(cbm_pipeline_ctx_t *ctx, const go_field_row_t *use,
     if (!caller || caller->id == func->id) {
         return 0;
     }
-    cbm_json_escape(esc, sizeof(esc), strrchr(use->field, '.') + SKIP_ONE);
+    cbm_json_escape(esc, sizeof(esc), go_field_name(use->field));
     snprintf(props, sizeof(props),
              "{\"callee\":\"%s\",\"confidence\":0.90,\"strategy\":\"%s\",\"candidates\":1}", esc,
              GO_FIELD_STRATEGY);
     return cbm_gbuf_insert_edge(ctx->gbuf, caller->id, func->id, "CALLS", props) > 0;
-}
-
-/* A repair: the stored values of the files it leaves alone join `fresh`, those
- * of the files it re-read must equal it. The joined values, or NULL when they
- * changed (or memory ran out). */
-static go_field_value_t *go_field_repair_values(const cbm_go_field_base_t *base,
-                                                const go_field_value_t *fresh, int fresh_count,
-                                                int *count) {
-    size_t cap = (size_t)base->value_count + SKIP_ONE;
-    go_field_value_t *all = cbm_calloc(CBM_MEM_CLASS_RESOLVE, cap * sizeof(*all));
-    go_field_value_t *old = cbm_calloc(CBM_MEM_CLASS_RESOLVE, cap * sizeof(*old));
-    int old_count = 0;
-    for (int i = 0; all && old && i < base->value_count; i++) {
-        const cbm_go_field_value_row_t *row = &base->values[i];
-        all[i] = (go_field_value_t){row->field, row->func, row->caller};
-        if (row->reread) {
-            old[old_count++] = all[i];
-        }
-    }
-    bool same = all && old && old_count == fresh_count;
-    if (same) {
-        qsort(old, (size_t)old_count, sizeof(*old), go_field_value_cmp);
-        for (int i = 0; same && i < old_count; i++) {
-            same = go_field_value_cmp(&old[i], &fresh[i]) == 0;
-        }
-    }
-    cbm_free(CBM_MEM_CLASS_RESOLVE, old);
-    if (!same) {
-        cbm_free(CBM_MEM_CLASS_RESOLVE, all);
-        return NULL;
-    }
-    *count = base->value_count;
-    return all;
 }
 
 /* The HANDLES of routes registered in files the repair leaves alone: it dropped
@@ -350,51 +626,112 @@ static void go_field_restore_handles(cbm_pipeline_ctx_t *ctx, const cbm_go_field
     }
 }
 
+/* The values a repair leaves the project with, and the unowned names. */
+typedef struct {
+    go_field_value_t *values;
+    int count;
+    CBMHashTable *unowned;
+} go_field_state_t;
+
+static bool go_field_state_new(go_field_state_t *st, size_t values) {
+    st->values = cbm_calloc(CBM_MEM_CLASS_RESOLVE, (values + SKIP_ONE) * sizeof(*st->values));
+    st->unowned = cbm_ht_create(CBM_SZ_64);
+    return st->values && st->unowned;
+}
+
+static void go_field_state_free(go_field_state_t *st) {
+    cbm_free(CBM_MEM_CLASS_RESOLVE, st->values);
+    cbm_ht_free(st->unowned);
+}
+
+/* What the store holds: all of it, or what stays when the re-read files go. */
+static void go_field_add_stored(go_field_state_t *st, const cbm_go_field_base_t *base, bool all) {
+    for (int i = 0; i < base->value_count; i++) {
+        const cbm_go_field_value_row_t *row = &base->values[i];
+        if (all || !row->reread) {
+            st->values[st->count++] = (go_field_value_t){row->field, row->func, row->caller};
+        }
+    }
+    for (int i = 0; i < base->unowned_count; i++) {
+        if (all || !base->unowned[i].reread) {
+            cbm_ht_set(st->unowned, base->unowned[i].name, (void *)base->unowned[i].name);
+        }
+    }
+    st->count = go_field_merge_values(st->values, st->count);
+}
+
+/* Read the rows into `now`, on top of what a repair keeps. False when memory
+ * ran out or, in a repair, when a field no longer leads where it led. */
+static bool go_field_join(cbm_pipeline_ctx_t *ctx, cbm_go_field_funcs_t *f, go_field_state_t *fresh,
+                          go_field_state_t *now) {
+    const cbm_go_field_base_t *base = ctx->go_field_base;
+    size_t stored_count = base ? (size_t)base->value_count : 0;
+    go_field_state_t before = {0};
+    CBMHashTable *stored = base ? cbm_ht_create(CBM_SZ_64) : NULL;
+    bool ok = go_field_state_new(fresh, (size_t)f->count) &&
+              go_field_state_new(now, (size_t)f->count + stored_count) &&
+              (!base || (stored && go_field_state_new(&before, stored_count)));
+    if (ok) {
+        for (size_t i = 0; i < stored_count; i++) {
+            cbm_ht_set(stored, base->values[i].field, (void *)base->values[i].field);
+        }
+        if (base) {
+            go_field_add_stored(&before, base, true);
+            go_field_add_stored(now, base, false);
+        }
+        fresh->count = go_field_values(ctx, f, stored, fresh->values);
+        memcpy(&now->values[now->count], fresh->values,
+               (size_t)fresh->count * sizeof(*fresh->values));
+        now->count = go_field_merge_values(now->values, now->count + fresh->count);
+        for (int i = 0; i < f->count; i++) {
+            if (f->rows[i].kind == GO_FIELD_UNOWNED) {
+                cbm_ht_set(now->unowned, f->rows[i].field, (void *)f->rows[i].field);
+            }
+        }
+        ok = !f->failed &&
+             (!base || go_field_same_answers(before.values, before.count, before.unowned,
+                                             now->values, now->count, now->unowned));
+    }
+    cbm_ht_free(stored);
+    go_field_state_free(&before);
+    return ok;
+}
+
 void cbm_pipeline_go_field_funcs_link(cbm_pipeline_ctx_t *ctx) {
     cbm_go_field_funcs_t *f = ctx->go_field_funcs;
     ctx->go_field_funcs = NULL;
     const cbm_go_field_base_t *base = ctx->go_field_base;
-    if (!f || (f->count == 0 && (!base || base->value_count == 0))) {
+    if (!f || (f->count == 0 && !f->failed && (!base || base->value_count == 0))) {
         cbm_go_field_funcs_free(f);
         return;
     }
-    if (f->count > 0) {
-        qsort(f->rows, (size_t)f->count, sizeof(*f->rows), go_field_row_cmp);
-    }
-    CBMHashTable *stored = base ? cbm_ht_create(CBM_SZ_64) : NULL;
-    for (int i = 0; stored && i < base->value_count; i++) {
-        cbm_ht_set(stored, base->values[i].field, (void *)base->values[i].field);
-    }
-    go_field_value_t *fresh =
-        cbm_calloc(CBM_MEM_CLASS_RESOLVE, ((size_t)f->count + SKIP_ONE) * sizeof(*fresh));
-    int fresh_count = fresh ? go_field_values(ctx, f, stored, fresh) : 0;
-    go_field_value_t *joined = NULL;
-    int count = fresh_count;
-    bool ok = fresh && !f->failed;
-    if (ok && base) {
-        joined = go_field_repair_values(base, fresh, fresh_count, &count);
-        ok = joined != NULL;
-    }
-    CBMHashTable *answers = ok ? cbm_ht_create(CBM_SZ_64) : NULL;
+    go_field_sort_rows(f);
+    go_field_state_t fresh = {0};
+    go_field_state_t now = {0};
+    CBMHashTable *answers = go_field_join(ctx, f, &fresh, &now) ? cbm_ht_create(CBM_SZ_64) : NULL;
     int linked = 0;
-    if (answers) {
-        go_field_answers(answers, joined ? joined : fresh, count);
-        go_field_write_values(ctx, fresh, fresh_count);
+    if (answers && go_field_write_unowned(ctx, f, now.values, now.count)) {
+        go_field_answers(answers, now.values, now.count, now.unowned);
+        go_field_write_values(ctx, fresh.values, fresh.count);
+        go_field_drop_handlers(ctx, f, answers);
         for (int i = 0; i < f->count; i++) {
-            const char *func = f->rows[i].is_set ? NULL : cbm_ht_get(answers, f->rows[i].field);
-            linked += func && func[0] ? go_field_link_use(ctx, &f->rows[i], func) : 0;
+            const char *func =
+                f->rows[i].kind == GO_FIELD_USE ? cbm_ht_get(answers, f->rows[i].field) : NULL;
+            linked += func ? go_field_link_use(ctx, &f->rows[i], func) : 0;
         }
         if (base) {
             go_field_restore_handles(ctx, base);
         }
+    } else {
+        cbm_ht_free(answers);
+        answers = NULL;
     }
     ctx->go_field_values_changed = base && !answers;
     char num[CBM_SZ_32];
     snprintf(num, sizeof(num), "%d", linked);
     cbm_log_info("pass.done", "pass", "go_field_funcs", "linked", num);
     cbm_ht_free(answers);
-    cbm_ht_free(stored);
-    cbm_free(CBM_MEM_CLASS_RESOLVE, joined);
-    cbm_free(CBM_MEM_CLASS_RESOLVE, fresh);
+    go_field_state_free(&now);
+    go_field_state_free(&fresh);
     cbm_go_field_funcs_free(f);
 }

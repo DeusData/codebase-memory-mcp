@@ -1067,7 +1067,8 @@ typedef enum {
     CBM_RESOLVED_FIELD_REFERENCE,
     /* Go: a struct field is given a value at this site. callee_qn is the field
      * (`<struct>.<field>`), reason the function the value is or is made by, NULL
-     * when the value names none. */
+     * when the value names none. The name of the field alone when its struct is
+     * not known (strategy "lsp_unowned_field"): it may be any field so named. */
     CBM_RESOLVED_FIELD_FUNC_SET,
     /* Go: the function held in the field callee_qn is called at this site
      * (strategy "lsp_field_call") or passed on as an argument

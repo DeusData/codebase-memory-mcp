@@ -1923,6 +1923,48 @@ TEST(golsp_field_func_rows) {
     PASS();
 }
 
+/* A field set on a struct the resolver does not know: the row names the field
+ * alone, for every way to write it, and none for a value that is no function. */
+TEST(golsp_field_func_unknown_struct) {
+    CBMFileResult *r =
+        extract_go("package main\n\n"
+                   "import \"example.com/di\"\n\n"
+                   "type Handler func(int) int\n"
+                   "type Set struct{ Known Handler }\n\n"
+                   "func one(x int) int { return x }\n\n"
+                   "var hook func(*Set) = func(s *Set) { s.Hook = one }\n\n"
+                   "func setup(all []Handler, ch chan Handler) {\n"
+                   "\ts := di.Load()\n"
+                   "\ts.Known = one\n"
+                   "\t(s.Paren), s.Pair = one, one\n"
+                   "\tp := &s.Addr\n"
+                   "\tfor _, s.Range = range all {\n\t}\n"
+                   "\tselect {\n\tcase s.Recv = <-ch:\n\t}\n"
+                   "\ts.Nil = nil\n"
+                   "\ts.Text = \"a\"\n"
+                   "\ts.Sum = 1 + 2\n"
+                   "\ts.Count += one(1)\n"
+                   "\ts.Items = append(s.Items, 1)\n"
+                   "\tk := &Set{}\n"
+                   "\tk.Known = one\n"
+                   "\t_ = p\n"
+                   "}\n");
+    ASSERT_NOT_NULL(r);
+    const CBMResolvedKind set = CBM_RESOLVED_FIELD_FUNC_SET;
+    ASSERT_STR_EQ(field_func_rows(r, set, "test.Set.Known"), "test.one");
+    static const char *const unknown[] = {"Known", "Paren", "Pair", "Addr", "Range", "Recv",
+                                          "Hook"};
+    for (size_t i = 0; i < sizeof(unknown) / sizeof(unknown[0]); i++) {
+        ASSERT_STR_EQ(field_func_rows(r, set, unknown[i]), "-");
+    }
+    static const char *const none[] = {"Nil", "Text", "Sum", "Count", "Items"};
+    for (size_t i = 0; i < sizeof(none) / sizeof(none[0]); i++) {
+        ASSERT_STR_EQ(field_func_rows(r, set, none[i]), "");
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
 TEST(golsp_local_shadows_import) {
     const char *source = "package main\n\n"
                          "import (\n"
@@ -2160,4 +2202,5 @@ SUITE(go_lsp) {
     /* Local variable shadowing imported package name (#2032) */
     RUN_TEST(golsp_local_shadows_import);
     RUN_TEST(golsp_field_func_rows);
+    RUN_TEST(golsp_field_func_unknown_struct);
 }

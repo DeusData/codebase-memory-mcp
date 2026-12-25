@@ -49853,6 +49853,80 @@ TEST(incremental_routes_go_mux_field_handler) {
 #undef RTI_MUX_LATE
 #undef RTI_MUX_ROUTES
 
+/* The function in a field takes the field's place at its route, and gives it back
+ * when some file sets a field of that name on a struct nothing tells of; without
+ * that write it is there again. An edit that keeps such a write, or that leaves
+ * every field where it led, stays a repair. */
+#define RTI_FIELD_SETUP(more)                                                \
+    "package cart\n\nimport \"example.com/di\"\n\nfunc Setup() {\n"          \
+    "\ts := di.Load[*Set]()\n\ts.Boot()\n" more "}\n"
+#define RTI_FIELD_MORE(more)                                                 \
+    "package cart\n\nfunc More(s *Set) {\n\ts.Boot()\n" more "}\n"
+TEST(incremental_routes_go_field_func) {
+    static const char field[] = "HANDLES fdinc.cart.Set.List -> __route__GET__/list ";
+    static const char func[] = "HANDLES fdinc.cart.list -> __route__GET__/list ";
+    static const rti_edit_t lost = {"cart/setup.go", RTI_FIELD_SETUP("\ts.List = other\n")};
+    static const rti_edit_t lost_too = {"cart/setup.go",
+                                        RTI_FIELD_SETUP("\ts.Boot()\n\ts.List = other\n")};
+    static const rti_edit_t plain = {"cart/setup.go", RTI_FIELD_SETUP("")};
+    static const rti_edit_t again = {"cart/more.go", RTI_FIELD_MORE("\ts.List = list\n")};
+    static const rti_edit_t once = {"cart/more.go", RTI_FIELD_MORE("")};
+    static const rti_edit_t two = {"cart/more.go", RTI_FIELD_MORE("\ts.List = other\n")};
+    static const struct {
+        const char *name;
+        const rti_edit_t *setup;
+        const rti_edit_t *more;
+        const rti_edit_t *edit;
+        int route;
+        const char *before;
+        const char *after;
+    } cases[] = {
+        {"unowned set comes", &plain, &once, &lost, RTI_ANY_ROUTE, func, field},
+        {"unowned set goes", &lost, &once, &plain, RTI_ANY_ROUTE, field, func},
+        {"unowned set stays", &lost, &once, &lost_too, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, field,
+         field},
+        {"the same value goes", &plain, &again, &once, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR, func,
+         func},
+        {"a second value comes", &plain, &again, &two, RTI_ANY_ROUTE, func, field},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const rti_edit_t files[] = {
+            {"go.mod",
+             "module example.com/m\n\ngo 1.22\n\nrequire github.com/gorilla/mux v1.8.1\n"},
+            {"cart/set.go", "package cart\n\nimport \"net/http\"\n\n"
+                            "type Set struct{ List http.HandlerFunc }\n\n"
+                            "func (s *Set) Boot() {}\n\n"
+                            "func New() *Set { return &Set{List: list} }\n"},
+            {"cart/list.go", "package cart\n\nimport \"net/http\"\n\n"
+                             "func list(w http.ResponseWriter, r *http.Request) {}\n\n"
+                             "func other(w http.ResponseWriter, r *http.Request) {}\n"},
+            {"web/routes.go", "package web\n\nimport (\n\t\"example.com/m/cart\"\n"
+                              "\t\"github.com/gorilla/mux\"\n)\n\n"
+                              "func Routes(r *mux.Router, set *cart.Set) {\n"
+                              "\tr.HandleFunc(\"/list\", set.List).Methods(\"GET\")\n}\n"},
+            *cases[i].setup,
+            *cases[i].more};
+        const rti_case_t c = {.name = cases[i].name,
+                              .fillers = 60,
+                              .extra = files,
+                              .n_extra = sizeof(files) / sizeof(files[0]),
+                              .edits = cases[i].edit,
+                              .n_edits = 1,
+                              .want_route = cases[i].route,
+                              .base_qn = "__route__GET__/list",
+                              .after_qn = "__route__GET__/list",
+                              .after_present = true,
+                              .base_call = cases[i].before,
+                              .after_call = cases[i].after};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+#undef RTI_FIELD_MORE
+#undef RTI_FIELD_SETUP
+
 /* The package lies below src/ and its generated files are not in the project: the
  * module keeps the name the import gives it, without the source root, as no
  * .proto lies at src/shop/gen/. The same holds without any __init__.py. Once
@@ -58432,6 +58506,7 @@ static int go_field_func_check(const char *db_path, const char *project, bool sw
     ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/mixed"), 0);
     ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/again"), 0);
     ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/either"), 0);
+    ASSERT_EQ(handles_to_route(s, project, NULL, "__route__GET__/ranged"), 0);
     ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HANDLES"), 3);
     ASSERT_EQ(go_calls_between(s, project, ".Client.Create", ".makeCreate", NULL), 1);
     ASSERT_EQ(go_calls_between(s, project, ".Client.Two", ".makeCreate", NULL), 0);
@@ -58552,6 +58627,9 @@ static int go_field_func_case(bool parallel) {
                     "\tagain = kithttp.NewServer(e.Create, decode, encode)\n"
                     "\tr.Path(\"/again\").Methods(\"GET\").Handler(again)\n"
                     "\tr.Path(\"/either\").Methods(\"GET\").Handler(auth.Either(again, list))\n"
+                    "\tranged := kithttp.NewServer(e.List, decode, encode)\n"
+                    "\tfor _, ranged = range auth.All() {\n\t}\n"
+                    "\tr.Path(\"/ranged\").Methods(\"GET\").Handler(ranged)\n"
                     "}\n");
     write_temp_file(tmp, "web/call.go",
                     "package web\n"
@@ -58644,6 +58722,92 @@ static int go_field_func_case(bool parallel) {
     ASSERT_EQ(go_field_func_check(db_path, project, true), 0);
     th_rmtree(tmp);
     PASS();
+}
+
+/* `s.List = other` with an `s` that a library's function gives may set the List
+ * of any struct: no field of that name leads to its function. A write that
+ * cannot hold a function, one in a test, and one to the field of that name of a
+ * known struct leave the others alone. */
+static int go_field_unowned_case(bool parallel) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_go_unowned_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "go.mod", "module example.com/shop\n\ngo 1.22\n");
+    write_temp_file(tmp, "cart/set.go",
+                    "package cart\n\n"
+                    "type Set struct {\n"
+                    "\tList  func()\n\tAddr  func()\n\tHook  func()\n"
+                    "\tKept  func()\n\tText  func()\n\tTried func()\n}\n\n"
+                    "type Other struct{ Kept func() }\n\n"
+                    "func New() *Set {\n"
+                    "\treturn &Set{List: list, Addr: list, Hook: list, Kept: list, Text: list,"
+                    " Tried: list}\n}\n\n"
+                    "func list() {}\n\n"
+                    "func other() {}\n");
+    write_temp_file(tmp, "cart/setup.go",
+                    "package cart\n\n"
+                    "import \"example.com/di\"\n\n"
+                    "var hook = func(s *Set) { s.Hook = other }\n\n"
+                    "func Setup(o *Other) {\n"
+                    "\ts := di.Load[*Set]()\n"
+                    "\ts.List = other\n"
+                    "\tdi.Fill(&s.Addr)\n"
+                    "\ts.Text = \"none\"\n"
+                    "\to.Kept = other\n"
+                    "}\n");
+    write_temp_file(tmp, "cart/setup_test.go",
+                    "package cart\n\n"
+                    "import \"example.com/di\"\n\n"
+                    "func try() { di.Load[*Set]().Tried = other }\n");
+    write_temp_file(tmp, "web/use.go",
+                    "package web\n\n"
+                    "import \"example.com/shop/cart\"\n\n"
+                    "func UseList(s *cart.Set) { s.List() }\n"
+                    "func UseAddr(s *cart.Set) { s.Addr() }\n"
+                    "func UseHook(s *cart.Set) { s.Hook() }\n"
+                    "func UseKept(s *cart.Set) { s.Kept() }\n"
+                    "func UseText(s *cart.Set) { s.Text() }\n"
+                    "func UseTried(s *cart.Set) { s.Tried() }\n");
+    for (int i = 0; i < (parallel ? 52 : 12); i++) {
+        char rel[64];
+        char body[128];
+        snprintf(rel, sizeof(rel), "pad/pad_%02d.go", i);
+        snprintf(body, sizeof(body), "package pad\nfunc Pad%02d() int { return %d }\n", i, i);
+        write_temp_file(tmp, rel, body);
+    }
+    char db_path[512];
+    char project[256];
+    snprintf(db_path, sizeof(db_path), "%s/unowned.db", tmp);
+    ASSERT_EQ(go_field_func_run(tmp, db_path, project, sizeof(project)), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+    static const struct {
+        const char *caller;
+        int links;
+    } wanted[] = {{".UseList", 0}, {".UseAddr", 0}, {".UseHook", 0},
+                  {".UseKept", 1}, {".UseText", 1}, {".UseTried", 1}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(wanted) / sizeof(wanted[0]); i++) {
+        int links = go_calls_between(s, project, wanted[i].caller, ".list", "go_field_func");
+        if (links != wanted[i].links) {
+            printf("  %s: %d links\n", wanted[i].caller, links);
+            wrong++;
+        }
+    }
+    cbm_store_close(s);
+    th_rmtree(tmp);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+TEST(pipeline_go_field_func_unowned_set) {
+    return go_field_unowned_case(false);
+}
+
+TEST(pipeline_go_field_func_unowned_set_parallel) {
+    return go_field_unowned_case(true);
 }
 
 TEST(pipeline_go_field_func) {
@@ -60048,6 +60212,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_go_mux_route_chain_parallel);
     RUN_TEST(pipeline_go_field_func);
     RUN_TEST(pipeline_go_field_func_parallel);
+    RUN_TEST(pipeline_go_field_func_unowned_set);
+    RUN_TEST(pipeline_go_field_func_unowned_set_parallel);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound);
     RUN_TEST(pipeline_go_wrapped_handler_typed_only_sibling_not_bound_parallel);
 }
@@ -60423,6 +60589,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_python_grpc_module_key);
     RUN_TEST(incremental_routes_python_grpc_module_key_below_src);
     RUN_TEST(incremental_routes_go_mux_field_handler);
+    RUN_TEST(incremental_routes_go_field_func);
     RUN_TEST(incremental_routes_python_grpc_client);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
