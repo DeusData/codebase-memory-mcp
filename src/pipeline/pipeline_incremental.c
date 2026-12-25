@@ -4262,6 +4262,9 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         } else if (!doc_scope_repairable(stored_row->defs_json, fresh_row->defs_json,
                                          removed_names)) {
             why = "doc_scope_changed";
+        } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
+                                               "pkg") != 0) {
+            why = "package_changed";
         } else if (closure_vb_types_decline(changed_paths[i], stored_row->defs_json,
                                             fresh_row->defs_json)) {
             why = "vb_declared_type_changed";

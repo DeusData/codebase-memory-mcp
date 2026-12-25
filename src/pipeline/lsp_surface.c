@@ -1195,6 +1195,12 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         cbm_free(CBM_MEM_CLASS_OTHER, portable);
     }
 
+    /* The package of a file that has no doc-link scope to hold it: an import in
+     * another file finds the file by it, or no longer does, without an edge. */
+    if (result && result->namespace_name && cbm_package_for_jvm_only(language)) {
+        yyjson_mut_obj_add_str(doc, root, "pkg", result->namespace_name);
+    }
+
     if (!surface_add_python_namespace(doc, root, result, language, rel_path)) {
         yyjson_mut_doc_free(doc);
         return NULL;

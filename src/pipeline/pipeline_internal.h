@@ -1260,6 +1260,9 @@ void cbm_pipeline_import_maps_free(CBMHashTable *namespace_map, cbm_scala_index_
  * alone (Java, Kotlin): the file declaring it is the target, and a package no
  * file of the project declares has none. */
 bool cbm_import_names_declaration(CBMLanguage lang);
+/* Whether only Java and Kotlin imports read the package a file of this language
+ * declares (pass_pkgmap.c). */
+bool cbm_package_for_jvm_only(CBMLanguage lang);
 
 /* PHP binding arrays borrow current result and graph strings. Free before
  * releasing/reloading the result; never cache this state across files. */

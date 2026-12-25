@@ -5351,11 +5351,10 @@ typedef struct {
     bool declares_only;   /* a .proto or Groovy file: only `declaring` knows its names */
 } scala_file_entry_t;
 
-/* Languages whose package only a Java or Kotlin import asks for: a .proto, for
- * the classes generated from it, and Groovy. The namespace map and the Scala
- * index leave them out: there an import of another language would take the
- * first file of the package for the class it names. */
-static bool declares_only(CBMLanguage lang) {
+/* A .proto, for the classes generated from it, and Groovy. The namespace map
+ * and the Scala index leave them out: there an import of another language would
+ * take the first file of the package for the class it names. */
+bool cbm_package_for_jvm_only(CBMLanguage lang) {
     return lang == CBM_LANG_PROTOBUF || lang == CBM_LANG_GROOVY;
 }
 
@@ -5608,7 +5607,7 @@ static cbm_scala_index_t *scala_index_build(const cbm_pipeline_ctx_t *ctx,
         }
         fe->namespace_name = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, namespaces[i]);
         CBMLanguage lang = pkgmap_file_language(rels[i]);
-        fe->declares_only = declares_only(lang);
+        fe->declares_only = cbm_package_for_jvm_only(lang);
         fe->module_qn = cbm_fqn_module_source_lang(&qn_arena, ctx->project_name, rels[i], lang);
         if (!fe->namespace_name || !fe->module_qn) {
             scala_index_free_file_entry(rels[i], fe, NULL);
@@ -5695,10 +5694,11 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
         *scala_index = scala_index_build(ctx, all_ns, all_rels, (int)total, scala_importer,
                                          declaration_importer);
     }
-    /* Not for the namespace map (declares_only), but their File nodes keep the
-     * package for the next update. */
+    /* Not for the namespace map, but their File nodes keep the package for the
+     * next update. */
     for (size_t i = 0; i < total; i++) {
-        if (all_ns[i] && all_rels[i] && declares_only(pkgmap_file_language(all_rels[i]))) {
+        if (all_ns[i] && all_rels[i] &&
+            cbm_package_for_jvm_only(pkgmap_file_language(all_rels[i]))) {
             char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, all_rels[i], "__file__");
             if (file_qn) {
                 file_node_set_package(ctx, file_qn, all_ns[i]);
