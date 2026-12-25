@@ -8,6 +8,7 @@ This page documents the configuration files that `codebase-memory-mcp` reads or 
 |---|---|---|---|
 | Global custom extension mapping | `$XDG_CONFIG_HOME/codebase-memory-mcp/config.json` | JSON | Falls back to `~/.config/codebase-memory-mcp/config.json` when `XDG_CONFIG_HOME` is unset. |
 | Per-project custom extension mapping | `{repo_root}/.codebase-memory.json` | JSON | Overrides conflicting global `extra_extensions` entries. |
+| Per-project public URL paths | `{repo_root}/.codebase-memory.json` | JSON | `public_paths`: path prefixes that a proxy replaces. Used by cross-repo runs. |
 | CLI-managed runtime settings | `${CBM_CACHE_DIR:-~/.cache/codebase-memory-mcp}/_config.db` | SQLite | Written by `codebase-memory-mcp config set/reset`. |
 | UI settings | `${CBM_CACHE_DIR:-~/.cache/codebase-memory-mcp}/config.json` | JSON | Stores `ui_enabled` and `ui_port`. |
 | Latest indexing attempt | `${CBM_CACHE_DIR:-~/.cache/codebase-memory-mcp}/status/<project>.json` | JSON | Owner-private, atomically replaced status used by `index_status`. |
@@ -62,6 +63,38 @@ Notes:
 - Unknown language names are skipped.
 - Missing files are ignored.
 - If the same extension appears in both files, the per-project file wins.
+
+### Public paths behind a proxy
+
+A service often sits behind a proxy that removes a part of the path: callers use `/api/cart/v1/items`, and the service has the route `/v1/items`. The service can say so in its own `.codebase-memory.json`:
+
+```json
+{
+  "public_paths": {
+    "/api/cart/": "/"
+  }
+}
+```
+
+A cross-repo run (`index_repository` with `mode="cross-repo-intelligence"`) then also links calls of `/api/cart/v1/items` to that route. The `CROSS_HTTP_CALLS` edge has the prefix that was used in its `public_path` property.
+
+Notes:
+
+- Both sides start with `/` and have no control characters; other entries are skipped. When a key is there twice, the first one counts. A prefix ends where a path segment does: `/api/cart/` does not cover `/api/cartoon/1`.
+- The setting is used only when no project of the run has a route with the called path as it is. When one has, such as a gateway with its own route for `POST /api/cart/v1/items`, the call links to that project only.
+- When several prefixes fit a call, the longest one decides. If two projects of the run have the same prefix, neither gets a link by it.
+- The file is read when the cross-repo run starts, so a change needs a new run, not a new index.
+- The global config has no such key.
+
+The response of the run lists what is wrong with the settings in `warnings`, the first 20 of them (`warnings_total` has the number when there are more). The log has the same ones. Each has a `code`, the `project`, the `path`, and, when two are involved, `other_project` and `other_path`:
+
+| Code | Meaning |
+|------|---------|
+| `public_paths_not_an_object` | The setting is not a JSON object. |
+| `public_path_invalid` | An entry is skipped: not two paths that start with `/`, or a control character in them. |
+| `public_path_repeated` | A project has the same prefix twice; the first one counts. |
+| `public_path_claimed_twice` | Two projects have the same prefix; neither gets a link by it. |
+| `public_path_goes_first` | A call fits prefixes of two projects; `path` is the longer one and decides, `other_path` is left out. |
 
 ## 2. CLI-Managed Runtime Settings
 

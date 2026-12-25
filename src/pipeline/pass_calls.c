@@ -646,29 +646,11 @@ static bool handle_route_registration(cbm_pipeline_ctx_t *ctx, const CBMCall *ca
     snprintf(route_props, sizeof(route_props), "{\"method\":\"%s\"}", method ? method : "ANY");
     int64_t route_id =
         cbm_gbuf_upsert_node(ctx->gbuf, "Route", path, route_qn, "", 0, 0, route_props);
-    char esc_cn[CBM_SZ_256]; /* sliced source text: escape quotes/newlines */
-    char esc_fa[CBM_SZ_256];
-    cbm_json_escape(esc_cn, sizeof(esc_cn), call->callee_name);
-    cbm_json_escape(esc_fa, sizeof(esc_fa), path);
-    char props[CBM_SZ_512];
-    snprintf(props, sizeof(props),
-             "{\"callee\":\"%s\",\"url_path\":\"%s\",\"via\":\"route_registration\"}", esc_cn,
-             esc_fa);
-    bool emitted = cbm_gbuf_insert_edge(ctx->gbuf, source_node->id, route_id, "CALLS", props) > 0;
-    if (call->second_arg_name != NULL && call->second_arg_name[0] != '\0') {
-        const cbm_gbuf_node_t *handler = cbm_pipeline_resolve_route_handler(
-            ctx->registry, ctx->gbuf, ctx->project_name, source_node, call, call->second_arg_name,
-            module_qn, result, imp_keys, imp_vals, imp_count, lang);
-        if (handler != NULL && handler->qualified_name != NULL) {
-            char hprops[CBM_SZ_1K]; /* must exceed escaped value + wrapper or snprintf cuts the
-                                       closing brace */
-            char esc_h[CBM_SZ_512];
-            cbm_json_escape(esc_h, sizeof(esc_h), handler->qualified_name);
-            snprintf(hprops, sizeof(hprops), "{\"handler\":\"%s\"}", esc_h);
-            cbm_gbuf_insert_edge(ctx->gbuf, handler->id, route_id, "HANDLES", hprops);
-        }
-    }
-    return emitted;
+    const cbm_gbuf_node_t *handler = cbm_pipeline_resolve_route_handler(
+        ctx->registry, ctx->gbuf, ctx->project_name, source_node, call, call->second_arg_name,
+        module_qn, result, imp_keys, imp_vals, imp_count, lang);
+    return cbm_pipeline_emit_route_registration(ctx->gbuf, source_node->id, route_id,
+                                                call->callee_name, path, handler);
 }
 
 /* Emit an HTTP/async route edge for a service call. */

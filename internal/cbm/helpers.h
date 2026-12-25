@@ -311,10 +311,10 @@ TSNode cbm_dart_mixin_name(CBMLanguage lang, TSNode node);
 bool cbm_objectscript_is_instance_call(TSNode node);
 
 // Find every child node matching `kind` (unlike cbm_find_child_by_kind,
-// which stops at the first match). Writes up to `max` nodes into `out`;
-// returns how many were found. Repeated sibling nodes of the same kind are
-// common in some grammars (e.g. C#/PHP stack each `[Attr]` as its own
-// attribute_list child) — see #1692.
+// which stops at the first match). Writes up to `max` nodes into `out` (NULL
+// only counts); returns how many were found. Repeated sibling nodes of the
+// same kind are common in some grammars (e.g. C#/PHP stack each `[Attr]` as
+// its own attribute_list child), see #1692.
 int cbm_find_children_by_kind(TSNode parent, const char *kind, TSNode *out, int max);
 
 /* --- Lisp-family shared gates ---------------------------------------------
