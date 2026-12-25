@@ -4073,8 +4073,8 @@ static const char *closure_add_cpp_includers(cbm_store_t *store, const char *pro
         }
     }
     if (!why && relabelled > 0 &&
-        cbm_store_get_dependent_files(store, project, queue, relabelled, &callers, &caller_count) !=
-            CBM_STORE_OK) {
+        cbm_store_get_dependent_files(store, project, queue, relabelled, true, &callers,
+                                      &caller_count) != CBM_STORE_OK) {
         why = "dependent_query_failed";
     }
     for (int i = 0; i < caller_count && !why; i++) {
@@ -4455,14 +4455,15 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     /* A body edit keeps a file's names but moves its lines: a document that
      * bound a reference by lines (`file#L3-L9`, :lines:) would keep a stale
      * target, so the documents with edges into a body-edited file re-resolve
-     * too (added to the closure below). */
+     * too (added to the closure below). No document registers a route. */
     bool dep_failed =
-        !why && ((dep_target_count > 0 &&
-                  cbm_store_get_dependent_files(store, project, dep_targets, dep_target_count,
-                                                &dependents, &dependent_count) != CBM_STORE_OK) ||
-                 (body_target_count > 0 &&
-                  cbm_store_get_dependent_files(store, project, body_targets, body_target_count,
-                                                &line_docs, &line_doc_count) != CBM_STORE_OK));
+        !why &&
+        ((dep_target_count > 0 &&
+          cbm_store_get_dependent_files(store, project, dep_targets, dep_target_count, true,
+                                        &dependents, &dependent_count) != CBM_STORE_OK) ||
+         (body_target_count > 0 &&
+          cbm_store_get_dependent_files(store, project, body_targets, body_target_count, false,
+                                        &line_docs, &line_doc_count) != CBM_STORE_OK));
     free(dep_targets); /* body_targets and the identity rows with it */
     body_targets = NULL;
     if (why) {
