@@ -8058,21 +8058,34 @@ static void py_ns_barrier(PyNsModule *mod) {
     }
 }
 
-/* `from src import *` into dst. */
-static void py_ns_star_merge(PyNsBuild *b, PyNsModule *dst, const PyNsModule *src) {
+/* `from src import *` into dst; `except` (names -> themselves, or NULL): names
+ * dst binds in another way. */
+static void py_ns_star_merge(PyNsBuild *b, PyNsModule *dst, const PyNsModule *src,
+                             const CBMHashTable *except) {
     if (src->has_all) {
         for (int i = 0; src->all_names && src->all_names[i]; i++) {
             const PyNsSlot *s = py_ns_find(&src->ns, src->all_names[i]);
-            if (s && s->name && s->target)
+            if (s && s->name && s->target && !(except && cbm_ht_get(except, s->name)))
                 py_ns_put(b->scratch, &dst->ns, s->name, s->target, false);
         }
         return;
     }
     for (int i = 0; i < src->ns.cap; i++) {
         const PyNsSlot *s = &src->ns.slots[i];
-        if (s->name && s->target && s->name[0] != '_')
+        if (s->name && s->target && s->name[0] != '_' &&
+            !(except && cbm_ht_get(except, s->name)))
             py_ns_put(b->scratch, &dst->ns, s->name, s->target, false);
     }
+}
+
+/* The names of a PyStarImport record ("a|b") as a set, in place of `before`. */
+static CBMHashTable *py_ns_star_except(PyNsBuild *b, CBMHashTable *before, const char *names) {
+    cbm_ht_free(before);
+    const char **list = py_split_pipe(b->scratch, names);
+    CBMHashTable *set = list ? cbm_ht_create(PY_NS_MAP_MIN_CAP) : NULL;
+    for (int i = 0; set && list[i]; i++)
+        cbm_ht_set(set, list[i], (void *)list[i]);
+    return set;
 }
 
 static void py_ns_compute(PyNsBuild *b, int m, int depth) {
@@ -8080,10 +8093,14 @@ static void py_ns_compute(PyNsBuild *b, int m, int depth) {
     if (mod->state != 0 || depth > PY_NS_MAX_DEPTH)
         return;
     mod->state = 1;
+    CBMHashTable *except = NULL; /* what the module's stars do not bring */
     for (int r = 0; r < mod->record_count; r++) {
         const CBMLSPDef *d = &b->defs[mod->records[r]];
         if (!d->receiver_type)
             continue;
+        bool star = strcmp(d->label, "PyStarImport") == 0;
+        if (star && d->method_names_str && strcmp(d->method_names_str, CBM_PY_STAR_SAME_NAMES) != 0)
+            except = py_ns_star_except(b, except, d->method_names_str);
         int src = py_ns_resolve_spec(b, d->receiver_type, d->def_module_qn);
         if (strcmp(d->label, "PyReexport") == 0) {
             const char *qn =
@@ -8102,8 +8119,9 @@ static void py_ns_compute(PyNsBuild *b, int m, int depth) {
         if (src == m)
             continue;
         py_ns_compute(b, src, depth + 1);
-        py_ns_star_merge(b, mod, &b->mods[src]);
+        py_ns_star_merge(b, mod, &b->mods[src], d->method_names_str ? except : NULL);
     }
+    cbm_ht_free(except);
     mod->state = 2;
 }
 

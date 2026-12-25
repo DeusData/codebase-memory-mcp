@@ -22556,6 +22556,169 @@ TEST(python_namespace_facts_distinguish_all_operations_and_unknowns) {
     PASS();
 }
 
+/* An import keeps its name past a statement that runs code when nothing in the
+ * module can take the name away (extract_imports.c, "Imports that keep their
+ * name"). Each source follows `from .m import F`; the answer is for F. */
+static int py_facts_settled(const CBMFileResult *r, CBMPyNamespaceFactKind kind, const char *name) {
+    for (int i = 0; r && i < r->py_namespace.count; i++) {
+        const CBMPyNamespaceFact *f = &r->py_namespace.items[i];
+        if (f->kind == kind && (!name || (f->local_name && strcmp(f->local_name, name) == 0)))
+            return (f->flags & CBM_PY_NS_SETTLED) != 0;
+    }
+    return -1;
+}
+
+TEST(python_namespace_facts_settled_imports) {
+    static const char *const kept[] = {
+        "logger = logging.getLogger(__name__)\n",
+        "class E(Exception):\n    F = 1\n",
+        "def g(x: Optional[int], F=None):\n    F = 1\n    return F\n",
+        "names = a + b\n__all__ = names + ['c']\n",
+        "for i in range(3):\n    print(i)\n",
+        "try:\n    import json\nexcept ImportError as e:\n    json = None\n",
+        "with open('x') as fh:\n    data = fh.read()\n",
+        "print(F=1)\nC.F = 1\n",
+        "x = [F for F in range(3)]\n",
+        "x = globals()['F'], globals().get('F'), 'F' in globals()\n",
+        "names = locals()\nfor n in __all__:\n    setattr(names[n], '__module__', 'p')\n",
+        "x = '%(F)s' % globals()\ny = dict(**globals())\nprint(sorted(globals()))\n",
+        "exec('F = 1', {})\n",
+        "x = sys.modules[__name__].F\ny = getattr(sys.modules[__name__], 'F')\n",
+        "x = sys.modules[__name__].__dict__['F']\n",
+        "x = sys._getframe(0).f_globals['F']\n",
+        "sys.modules['other'] = None\nsys.modules.setdefault('a.b', None)\n",
+        "class M(B):\n    locals()['F'] = 1\n    def g(self, k):\n        self.modules[k] = 1\n",
+        "x = importlib.import_module('other')\nx.F = 1\n",
+        ("print(1)\ndef g(globals=None):\n    ns = globals or f(1).f_globals\n"
+         "    n = ns and ns.get('n') or 'x'\n    print(f'{n}')\n"),
+        "print(1)\ndef g(o):\n    vars(o)['F'] = 1\n    locals()['F'] = 2\n",
+        "print(1)\ndef g():\n    global H\n    H = 1\n",
+        "print(1)\ndef __getattr__(name):\n    raise AttributeError(name)\n",
+        "print(1)\nF: object\n",
+        "def go(names):\n    pass\ngo(locals())\nlogger = f()\n", /* a call proved harmless */
+    };
+    static const char *const open[] = {
+        "globals()['x'] = 1\n",
+        "globals().update({})\n",
+        "g(globals())\n",
+        "d = globals()\nd['x'] = 1\n",
+        "d = globals()\ne = d\ndel e['x']\n",
+        "a = b = globals()\n",
+        "x = [globals()]\n",
+        "locals()['x'] = 1\n",
+        "vars()['x'] = 1\n",
+        "vars(sys.modules[__name__])['x'] = 1\n",
+        "class C:\n    globals()['x'] = 1\n",
+        "print(1)\ndef g():\n    return globals()\n",
+        "print(1)\ndef g(ns=None):\n    ns = ns or globals()\n    ns['F'] = 1\n",
+        "print(1)\ndef g(ns=None):\n    (globals() if ns is None else ns)['F'] = 1\n",
+        "print(1)\ndef g(globals):\n    pass\nh = globals\n",
+        "exec('x = 1')\n",
+        "exec('x = 1', globals())\n",
+        "print(1)\ndef g(c):\n    eval(c)\n",
+        "setattr(sys.modules[__name__], 'x', 1)\n",
+        "sys.modules[__name__].x = 1\n",
+        "sys.modules[__name__] = object()\n",
+        "me = sys.modules[__name__]\nme.x = 1\n",
+        "g(sys.modules[__name__])\n",
+        "sys.modules[__name__].__dict__.update(x=1)\n",
+        "importlib.import_module(__name__).x = 1\n",
+        "sys._getframe(0).f_globals['x'] = 1\n",
+        "g.__globals__['x'] = 1\n",
+        "g = globals\ng()['x'] = 1\n",
+        "builtins.exec('x = 1')\n",
+        "six.exec_('x = 1')\n",
+        "inspect.getmodule(g).x = 1\n",
+        "sys.modules.get(__name__).x = 1\n",
+        "sys.modules.update(x)\n",
+        "importlib.import_module('a.pkg').x = 1\n",
+        "import pkg\npkg.x = 1\n",
+        "print(1)\ndef g():\n    global F\n    F = 1\n",
+        "print(1)\nF = None\n",
+        "print(1)\nF += 1\n",
+        "print(1)\ndel F\n",
+        "print(1)\nimport F\n",
+        "print(1)\nimport os as F\n",
+        "print(1)\nfrom .m import F\n",
+        "try:\n    from .m2 import F\nexcept ImportError:\n    pass\n",
+        "if x:\n    pass\nelse:\n    F = None\n",
+        "if x:\n    def F():\n        pass\n",
+        "if x:\n    from .m2 import *\n",
+        "for i, F in y:\n    pass\n",
+        "with y as F:\n    pass\n",
+        "try:\n    pass\nexcept ValueError as F:\n    pass\n",
+        "print(F := 1)\n",
+        "x = [(F := i) for i in y]\n",
+        "match y:\n    case int() as F:\n        pass\n",
+        "match y:\n    case F:\n        pass\n",
+        "a, *F = y()\n",
+    };
+    enum { KEPT = sizeof(kept) / sizeof(kept[0]), OPEN = sizeof(open) / sizeof(open[0]) };
+    int wrong = 0;
+    for (int i = 0; i < KEPT + OPEN; i++) {
+        const char *tail = i < KEPT ? kept[i] : open[i - KEPT];
+        char source[512];
+        snprintf(source, sizeof(source), "from .m import F\n%s", tail);
+        CBMFileResult *r = extract(source, CBM_LANG_PYTHON, "t", "pkg/__init__.py");
+        int got = py_facts_valid_complete(r)
+                      ? py_facts_settled(r, CBM_PY_NS_IMPORT_NAME, "F")
+                      : CBM_NOT_FOUND;
+        if (got != (i < KEPT)) {
+            printf("  settled %d, want %d after:\n%s", got, i < KEPT, tail);
+            wrong++;
+        }
+        if (r)
+            cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* A star import lists what the module also binds in another way; a literal
+ * __all__ is settled while top-level assignments alone write it. */
+TEST(python_namespace_facts_settled_star_and_all) {
+    static const struct {
+        const char *source;
+        CBMPyNamespaceFactKind kind;
+        int settled;
+        const char *names; /* what the star leaves to the module, in order */
+    } cases[] = {
+        {"from .m import *\nprint(1)\n", CBM_PY_NS_IMPORT_STAR, 1, ""},
+        {"from .m import *\ntry:\n    from .m2 import F\nexcept ImportError:\n    F = None\n"
+         "def own():\n    pass\nx = 1\n",
+         CBM_PY_NS_IMPORT_STAR, 1, "F x"},
+        {"from .m import *\nglobals()['x'] = 1\n", CBM_PY_NS_IMPORT_STAR, 0, ""},
+        {"from .m import *\nx = 1\n", CBM_PY_NS_IMPORT_STAR, 0, ""}, /* nothing to outlive */
+        {"__all__ = ['a']\nprint(1)\n", CBM_PY_NS_ALL_SET, 1, NULL},
+        {"__all__ = ['a']\nprint(1)\n__all__ += ['b']\n", CBM_PY_NS_ALL_APPEND, 1, NULL},
+        {"__all__ = ['a']\nfor n in __all__:\n    print(n)\n", CBM_PY_NS_ALL_SET, 1, NULL},
+        {"__all__ = ['a']\n__all__.append('b')\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nextend(__all__)\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nif x:\n    __all__ += ['b']\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nprint(1)\ndef g(f):\n    __all__.append(f)\n", CBM_PY_NS_ALL_SET, 0, NULL},
+        {"__all__ = ['a']\nglobals()['x'] = 1\n", CBM_PY_NS_ALL_SET, 0, NULL},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_PYTHON, "t", "pkg/__init__.py");
+        int got = py_facts_valid_complete(r) ? py_facts_settled(r, cases[i].kind, NULL)
+                                             : CBM_NOT_FOUND;
+        char names[64] = "";
+        for (int k = 0; got >= 0 && cases[i].names && k < r->py_namespace.items[0].name_count; k++)
+            snprintf(names + strlen(names), sizeof(names) - strlen(names), "%s%s", k ? " " : "",
+                     r->py_namespace.items[0].names[k]);
+        if (got != cases[i].settled || (cases[i].names && strcmp(names, cases[i].names) != 0)) {
+            printf("  settled %d (%s), want %d (%s) in:\n%s", got, names, cases[i].settled,
+                   cases[i].names ? cases[i].names : "", cases[i].source);
+            wrong++;
+        }
+        if (r)
+            cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 TEST(python_namespace_facts_unknown_effects_and_body_stability) {
     static const char one[] = "from pkg import Item\ndef f():\n    return 1\n";
     static const char two[] =
@@ -24535,6 +24698,8 @@ SUITE(extraction) {
     RUN_TEST(python_namespace_facts_preserve_order_and_import_provenance);
     RUN_TEST(python_namespace_facts_distinguish_all_operations_and_unknowns);
     RUN_TEST(python_namespace_facts_unknown_effects_and_body_stability);
+    RUN_TEST(python_namespace_facts_settled_imports);
+    RUN_TEST(python_namespace_facts_settled_star_and_all);
     RUN_TEST(python_namespace_facts_parse_errors_are_complete_unknown);
     RUN_TEST(python_namespace_facts_type_checking_alternatives);
     RUN_TEST(python_namespace_facts_string_statements_and_future_imports);

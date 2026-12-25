@@ -2638,8 +2638,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      call on a module is no longer bound to a method by its name
  *      (pass_calls.c, pass_parallel.c). An index built before holds the old
  *      targets for its unchanged files, so it rebuilds once on upgrade.
+ *  69: Python: a package keeps the names its __init__.py imports although a
+ *      statement after them runs code (`logger = getLogger()`, a class with a
+ *      base, `__all__ = a + b`), if nothing in the module can take the name
+ *      away (extract_imports.c, "Imports that keep their name"). So
+ *      `httpx.Client()` and `models.CharField()` reach their definitions, and
+ *      an object made that way has its type. An index built before holds the
+ *      old targets for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 68 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 69 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
