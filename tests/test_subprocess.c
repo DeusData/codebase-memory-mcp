@@ -111,6 +111,11 @@ TEST(subprocess_tree_rss_sum_saturates_on_overflow) {
 
 extern const char *cbm_test_program_path;
 
+/* The probes of the environment tests end by themselves; the guard only keeps a
+ * broken one from hanging the suite. It must not decide a verdict: with 5 s a
+ * probe was killed on a Mac under load, which read as exit code -1. */
+enum { ENV_PROBE_GUARD_MS = 120000 };
+
 TEST(subprocess_environment_is_child_local) {
     const char *names[] = {"CBM_ENV_TEST_VALUE", "CBM_ENV_TEST_KEEP", "CBM_ENV_TEST_EMPTY",
                            "CBM_ENV_TEST_NEW"};
@@ -145,7 +150,7 @@ TEST(subprocess_environment_is_child_local) {
     cbm_proc_opts_t opts = {.bin = cbm_test_program_path,
                             .argv = args,
                             .env_overrides = overrides,
-                            .quiet_timeout_ms = 5000};
+                            .quiet_timeout_ms = ENV_PROBE_GUARD_MS};
     cbm_proc_result_t result;
     int rc = cbm_subprocess_run(&opts, &result);
     bool parent_unchanged = strcmp(getenv(names[0]), "parent") == 0 &&
@@ -173,7 +178,7 @@ TEST(subprocess_environment_rejects_invalid_override) {
         cbm_proc_opts_t opts = {.bin = cbm_test_program_path,
                                 .argv = args,
                                 .env_overrides = overrides,
-                                .quiet_timeout_ms = 5000};
+                                .quiet_timeout_ms = ENV_PROBE_GUARD_MS};
         cbm_proc_result_t result;
         ASSERT_EQ(cbm_subprocess_run(&opts, &result), -1);
         ASSERT_EQ(result.outcome, CBM_PROC_SPAWN_FAILED);
@@ -218,7 +223,7 @@ TEST(subprocess_environment_overrides_preserve_git_isolation) {
                             .argv = args,
                             .env_overrides = overrides,
                             .strip_git_repo_env = true,
-                            .quiet_timeout_ms = 5000};
+                            .quiet_timeout_ms = ENV_PROBE_GUARD_MS};
     cbm_proc_result_t result = {0};
     int rc = setup ? cbm_subprocess_run(&opts, &result) : -1;
     bool parent_unchanged = true;
@@ -250,7 +255,7 @@ TEST(subprocess_environment_core_ownership) {
     cbm_proc_opts_t opts = {.bin = cbm_test_program_path,
                             .argv = args,
                             .env_overrides = overrides,
-                            .quiet_timeout_ms = 5000};
+                            .quiet_timeout_ms = ENV_PROBE_GUARD_MS};
     size_t before = cbm_mem_class_live_blocks(CBM_MEM_CLASS_OTHER);
     cbm_subprocess_t *process = NULL;
     int rc = cbm_subprocess_spawn(&opts, &process);
@@ -397,7 +402,7 @@ TEST(subprocess_environment_path_preserves_caller_lookup) {
     const char *args[] = {"cbm-env-probe", child_dir, NULL};
     const char *overrides[] = {path_override, NULL};
     cbm_proc_opts_t opts = {
-        .bin = args[0], .argv = args, .env_overrides = overrides, .quiet_timeout_ms = 5000};
+        .bin = args[0], .argv = args, .env_overrides = overrides, .quiet_timeout_ms = ENV_PROBE_GUARD_MS};
     for (int i = 0; setup && i < 2; i++) {
         FILE *parent_file = fopen(parent_tool, "w");
         FILE *child_file = fopen(child_tool, "w");
