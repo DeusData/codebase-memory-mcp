@@ -2617,9 +2617,11 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      upgrade.
  *  67: JavaScript and TypeScript: a named import through a file that only
  *      re-exports the name (`export * from './button'`,
- *      `export { X as Y } from './x'`) reaches the definition behind it, over
- *      any number of files, and a re-export statement has one IMPORTS edge per
- *      exported name instead of one for the statement (extract_imports.c,
+ *      `export { X as Y } from './x'`, `import { X } from './x'; export { X }`)
+ *      reaches the definition behind it, over any number of files, and a
+ *      re-export statement has one IMPORTS edge per exported name instead of one
+ *      for the statement; the stored scope of a file also lists the names an
+ *      exported pattern binds (extract_imports.c, doclink_ts.c,
  *      pass_lsp_cross.c, pass_calls.c). An index built before holds the old
  *      targets and edges for its unchanged files, so it rebuilds once on
  *      upgrade.
@@ -2762,7 +2764,7 @@ void cbm_envjoin_base_free(cbm_envjoin_base_t *b);
 /* The JS/TS barrel walk's stored edges for a closure repair
  * (ctx->ts_barrel_store): the edges of the unchanged files, read from
  * `store` as the walk reaches each node, and the inbound snapshot's
- * re-export IMPORTS rows, whose targets the purge removed and the re-parse
+ * IMPORTS rows, whose targets the purge removed and the re-parse
  * made again in `gbuf` under the same QN. NULL `store`: `gbuf` holds the
  * unchanged files' edges itself (the whole-graph partial update), and only the
  * snapshot's rows are missing there. `store`, `gbuf` and `snapshot` must

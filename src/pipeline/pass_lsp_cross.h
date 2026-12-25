@@ -201,7 +201,7 @@ void cbm_pxc_free_import_map(const char **keys, const char **vals, int count);
  * definition answers are computed once per pass, after every IMPORTS edge
  * exists, and the import-map builders of both drivers only read them:
  *
- *   new -> request (per IMPORTS edge, while the edges are created)
+ *   new -> scope (per file) and request (per IMPORTS edge, while the edges are created)
  *       -> resolve (once, all edges exist) -> publish (before resolve starts)
  *
  * The published registry is read concurrently by the resolve workers and
@@ -236,10 +236,13 @@ typedef struct CBMTsBarrelStore {
     void *ud;
 } CBMTsBarrelStore;
 
-/* Answer every recorded request from the re-export IMPORTS edges: the
- * graph's, and those of `stored` (NULL: the graph holds them all). */
-void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *barrels, const cbm_gbuf_t *gbuf,
-                                const char *project_name, const CBMTsBarrelStore *stored);
+/* Keep a file's scope (CBMFileResult.doc_scope) when the file may pass names on:
+ * it tells which names the file exports by name. */
+void cbm_pxc_ts_barrels_scope(CBMTsBarrels *barrels, const char *rel_path, const char *scope);
+/* Answer every recorded request from the re-export IMPORTS edges, the graph's
+ * and those of ctx->ts_barrel_store, and from the scopes, this run's and those of
+ * ctx->doc_link_base. */
+void cbm_pxc_ts_barrels_resolve(CBMTsBarrels *barrels, const cbm_pipeline_ctx_t *ctx);
 /* Make `barrels` the registry the import-map builders read (takes ownership
  * and frees the previous one). */
 void cbm_pxc_ts_barrels_publish(CBMTsBarrels *barrels);

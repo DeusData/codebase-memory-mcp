@@ -1581,6 +1581,104 @@ TEST(lrp_ts_barrel_named_reexport_wins_over_star) {
     PASS();
 }
 
+/* A name a file exports explicitly never comes from its `export *` (the ES rule),
+ * in whatever way the export is written. Every barrel here also has
+ * `export * from './good'`, and good.ts defines the name. The call must reach
+ * what the export means; where that is no definition of the graph (`right`
+ * NULL) the search gives no answer, and the name guess that is left takes
+ * evil.ts's own `safe`. One project holds all shapes, a folder each. */
+TEST(lrp_ts_barrel_explicit_export_wins_over_star) {
+    static const struct {
+        const char *lines;
+        const char *right;
+    } shapes[] = {
+        /* imported, then exported */
+        {"import { evil as safe } from './evil';\nexport { safe };\n", "evil.evil"},
+        {"import { safe } from './evil';\nexport { safe };\n", "evil.safe"},
+        {"import { evil } from './evil';\nexport { evil as safe };\n", "evil.evil"},
+        {"import dflt from './evil';\nexport { dflt as safe };\n", NULL},
+        /* both statements share one IMPORTS edge */
+        {"import { safe } from './evil';\nexport { safe } from './evil';\n", "evil.safe"},
+        {"import { evil as safe } from './evil';\nexport { evil as safe } from './evil';\n",
+         "evil.evil"},
+        /* a string name and an escaped one */
+        {"export { \"evil\" as safe } from './evil';\n", "evil.evil"},
+        {"export { evil as \"safe\" } from './evil';\n", "evil.evil"},
+        {"export { \\u0065vil as safe } from './evil';\n", NULL},
+        {"export { evil as s\\u0061fe } from './evil';\n", NULL},
+        /* a module object */
+        {"export * as safe from './evil';\n", NULL},
+        {"import * as safe from './evil';\nexport { safe };\n", NULL},
+        /* a package that is not indexed: no IMPORTS edge at all */
+        {"export { safe } from 'lodash';\n", NULL},
+        {"import { safe } from 'lodash';\nexport { safe };\n", NULL},
+        /* the barrel's own */
+        {"export function safe(): number { return 5; }\n", "lib.safe"},
+        {"export const safe = (): number => 5;\n", "lib.safe"},
+        {"function safe(): number { return 5; }\nexport { safe };\n", "lib.safe"},
+        {"function mine(): number { return 5; }\nexport { mine as safe };\n", "lib.mine"},
+        {"declare const o: any;\nexport const { safe } = o;\n", "lib.safe"},
+        {"declare const o: any;\nexport const { x: { safe } } = o;\n", NULL},
+        {"declare const o: any;\nexport const { x: [, safe = 1] } = o;\n", NULL},
+        {"export declare const safe: any;\n", NULL},
+        {"export namespace safe { export const x = 1; }\n", NULL},
+        {"import * as ns from './evil';\nexport import safe = ns.evil;\n", NULL},
+        /* nothing explicit: the star answers */
+        {"export { evil as other } from './evil';\n", "good.safe"},
+    };
+    enum { SHAPES = sizeof(shapes) / sizeof(shapes[0]), PER_SHAPE = 4 };
+    static LRP_File files[SHAPES * PER_SHAPE];
+    static char names[SHAPES * PER_SHAPE][32];
+    static char barrels[SHAPES][256];
+    for (int i = 0; i < SHAPES; i++) {
+        static const char *const parts[PER_SHAPE] = {"good", "evil", "lib", "app"};
+        snprintf(barrels[i], sizeof(barrels[i]), "%sexport * from './good';\n", shapes[i].lines);
+        const char *text[PER_SHAPE] = {
+            "export function safe(): number { return 1; }\n",
+            "export function evil(): number { return 3; }\n"
+            "export function safe(): number { return 4; }\n"
+            "export default function dflt(): number { return 5; }\n",
+            barrels[i],
+            "import { safe } from './lib';\nexport function run(): number { return safe(); }\n"};
+        for (int j = 0; j < PER_SHAPE; j++) {
+            int at = (i * PER_SHAPE) + j;
+            snprintf(names[at], sizeof(names[at]), "s%02d/%s.ts", i, parts[j]);
+            files[at] = (LRP_File){names[at], text[j]};
+        }
+    }
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    int wrong = 0;
+    for (int w = 0; w < 2; w++) {
+        cbm_setenv("CBM_WORKERS", w ? "4" : "1", 1);
+        LRP_Proj lp;
+        cbm_store_t *store = lrp_index(&lp, files, SHAPES * PER_SHAPE);
+        for (int i = 0; i < SHAPES; i++) {
+            char run[64];
+            char good[64];
+            char right[64];
+            snprintf(run, sizeof(run), "s%02d.app.run", i);
+            snprintf(good, sizeof(good), "s%02d.good.safe", i);
+            snprintf(right, sizeof(right), "s%02d.%s", i, shapes[i].right ? shapes[i].right : "");
+            bool star = shapes[i].right && strcmp(shapes[i].right, "good.safe") == 0;
+            int to_good = lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", run, good);
+            int to_right = shapes[i].right
+                               ? lrp_exact_edge_by_qn_suffix(store, lp.project, "CALLS", run, right)
+                               : 1;
+            if (to_good != (star ? 1 : 0) || to_right != 1) {
+                printf("  %s workers, shape %d: right %d, star target %d: %s", w ? "4" : "1", i,
+                       to_right, to_good, shapes[i].lines);
+                wrong++;
+            }
+        }
+        lrp_cleanup(&lp, store);
+    }
+    saved ? cbm_setenv("CBM_WORKERS", saved, 1) : cbm_unsetenv("CBM_WORKERS");
+    free(saved);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* A component that ui/Button/index.tsx defines itself is imported from the
  * folder, but the folder is no barrel for it: `<Button />` keeps its edge, as a
  * call of a function defined there does. A JSX element is found under its
@@ -3151,6 +3249,7 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_ts_barrel_renamed_value_is_not_the_modules_member);
     RUN_TEST(lrp_ts_barrel_own_name_wins_and_two_stars_bind_nothing);
     RUN_TEST(lrp_ts_barrel_named_reexport_wins_over_star);
+    RUN_TEST(lrp_ts_barrel_explicit_export_wins_over_star);
     RUN_TEST(lrp_ts_folder_index_own_component_keeps_jsx_edge);
     RUN_TEST(lrp_ts_barrel_module_sharing_a_function_qn);
     RUN_TEST(lrp_ts_barrel_star_cycle_shares_answer);

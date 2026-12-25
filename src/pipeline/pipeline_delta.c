@@ -278,7 +278,7 @@ void cbm_delta_free_snapshot(cbm_delta_saved_edge_t *items, int count) {
  * carry their database ids but no edges, so the barrel walk (pass_lsp_cross.c)
  * asks here for the edges of one node as it reaches it: the stored ones of
  * the asked type through the (source, type) index, and for IMPORTS also the
- * inbound snapshot's re-export rows out of that node. Those lost their target
+ * inbound snapshot's rows out of that node. Those lost their target
  * in the purge (a node of a re-parsed file), and the re-parse made it again
  * in the graph under the same QN. The work follows the barrels the re-parsed
  * importers reach, not the project. */
@@ -289,7 +289,7 @@ typedef struct {
     const char *project;
     const cbm_gbuf_t *gbuf;
     const cbm_delta_saved_edge_t *snapshot;
-    CBMHashTable *snap_first; /* source QN -> its first re-export row + 1 */
+    CBMHashTable *snap_first; /* source QN -> its first IMPORTS row + 1 */
     int *snap_next;           /* row -> the next row of the same source + 1, 0: none */
 } delta_barrel_store_t;
 
@@ -404,8 +404,7 @@ struct CBMTsBarrelStore *cbm_delta_barrel_store_new(cbm_store_t *store, const ch
     }
     for (int i = 0; i < snapshot_count; i++) {
         const cbm_delta_saved_edge_t *e = &snapshot[i];
-        if (!e->type || strcmp(e->type, "IMPORTS") != 0 || !e->props ||
-            !strstr(e->props, "\"reexport\":\"") || !e->source_qn || !e->target_qn) {
+        if (!e->type || strcmp(e->type, "IMPORTS") != 0 || !e->source_qn || !e->target_qn) {
             continue;
         }
         if (!bs->snap_first) {

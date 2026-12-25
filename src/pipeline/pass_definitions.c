@@ -1522,6 +1522,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
             total_imports +=
                 create_import_edges_for_file(ctx, result, files[i].rel_path, files[i].language,
                                              namespace_map, scala_index, barrels);
+            cbm_pxc_ts_barrels_scope(barrels, files[i].rel_path, result->doc_scope);
             create_channel_edges_for_file(ctx, result, files[i].rel_path);
             cbm_pipeline_diagram_arrows(ctx, result);
             cbm_pipeline_create_env_configures_for_file(ctx, result, files[i].rel_path);
@@ -1552,7 +1553,7 @@ int cbm_pipeline_pass_definitions(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t
         cbm_pipeline_set_nsmap(namespace_map);
         /* Every IMPORTS edge exists: answer each barrel request once; the
          * later passes only read the answers. */
-        cbm_pxc_ts_barrels_resolve(barrels, ctx->gbuf, ctx->project_name, ctx->ts_barrel_store);
+        cbm_pxc_ts_barrels_resolve(barrels, ctx);
         cbm_pxc_ts_barrels_publish(barrels);
         if (owns_local_cache) {
             for (int i = 0; i < file_count; i++) {

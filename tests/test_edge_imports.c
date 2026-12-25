@@ -2336,6 +2336,81 @@ TEST(ei_ts_barrel_incremental_reindex_keeps_targets) {
     PASS();
 }
 
+/* What a barrel exports explicitly stays what it was across an update that does
+ * not re-parse the barrel: the search reads its export lines from the stored
+ * scope and its imports from the stored edges. `lateSafe`'s import ends in a
+ * file the same update re-parses, so that edge is in the inbound snapshot only;
+ * `ext` comes from a package that is not indexed. good.ts, which the barrel
+ * star-exports, defines all three. */
+TEST(ei_ts_explicit_export_update_keeps_targets) {
+    static const EILangFile f[] = {
+        {"src/evil.ts", "export function evil(): number { return 3; }\n"},
+        {"src/late.ts", "export function lateFn(): number { return 4; }\n"},
+        {"src/good.ts", "export function safe(): number { return 1; }\n"
+                        "export function lateSafe(): number { return 1; }\n"
+                        "export function ext(): number { return 1; }\n"},
+        {"src/api/index.ts", "import { evil as safe } from '../evil';\n"
+                             "import { lateFn as lateSafe } from '../late';\n"
+                             "export { safe, lateSafe };\n"
+                             "export { ext } from 'lodash';\n"
+                             "export * from '../good';\n"},
+        {"src/app/decoy.ts", "export function safe(): number { return 9; }\n"
+                             "export function lateSafe(): number { return 9; }\n"
+                             "export function ext(): number { return 9; }\n"},
+        {"src/app/main.ts", "import { safe, lateSafe, ext } from '../api';\n"
+                            "export function useSafe(): number { return safe(); }\n"
+                            "export function useLate(): number { return lateSafe(); }\n"
+                            "export function useExt(): number { return ext(); }\n"},
+    };
+    static const EILangFile edit1[] = {
+        {"src/app/main.ts", "import { safe, lateSafe, ext } from '../api';\n"
+                            "export function useSafe(): number { return safe() * 1; }\n"
+                            "export function useLate(): number { return lateSafe() * 1; }\n"
+                            "export function useExt(): number { return ext() * 1; }\n"},
+        {"src/late.ts", "export function lateFn(): number { return 4 + 1; }\n"},
+    };
+    static const EILangFile edit2[] = {
+        {"src/app/main.ts", "import { safe, lateSafe, ext } from '../api';\n"
+                            "export function useSafe(): number { return safe() * 2; }\n"
+                            "export function useLate(): number { return lateSafe() * 2; }\n"
+                            "export function useExt(): number { return ext() * 2; }\n"},
+        {"src/late.ts", "export function lateFn(): number { return 4 + 2; }\n"},
+    };
+    static const ei_barrel_call_t calls[] = {
+        {"useSafe", "src.evil.evil", "src.good.safe"},
+        {"useLate", "src.late.lateFn", "src.good.lateSafe"},
+        {"useExt", "src.app.decoy.ext", "src.good.ext"}, /* the name guess */
+    };
+    static const cbm_incremental_route_t routes[] = {CBM_INCREMENTAL_ROUTE_NONE,
+                                                     CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                                                     CBM_INCREMENTAL_ROUTE_LEGACY_PARTIAL};
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    for (int round = 0; round < 3; round++) {
+        if (round == 2) {
+            cbm_pipeline_incremental_test_force_legacy_partial_once();
+        }
+        if (round > 0) {
+            store = ei_rewrite_files_and_reindex(&lp, store, round == 1 ? edit1 : edit2, 2);
+            ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(), (int)routes[round]);
+        }
+        ASSERT_NOT_NULL(store);
+        for (int i = 0; i < (int)(sizeof(calls) / sizeof(calls[0])); i++) {
+            int right = 0;
+            int star = 0;
+            char strategy[64];
+            ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &calls[i], &right, &star, strategy,
+                                            sizeof(strategy)));
+            printf("  [ts/explicit-update] round %d %s: right=%d star=%d strategy=%s\n", round,
+                   calls[i].caller, right, star, strategy);
+            ASSERT_EQ(right, 1);
+            ASSERT_EQ(star, 0);
+        }
+    }
+    ei_cleanup(&lp, store);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * RED REPRODUCTION — Rust
  *
@@ -4115,6 +4190,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_scala_import_ignores_java_nested_type_of_same_name);
     RUN_TEST(ei_scala_incremental_reindex_keeps_imports_into_unchanged_packages);
     RUN_TEST(ei_ts_barrel_incremental_reindex_keeps_targets);
+    RUN_TEST(ei_ts_explicit_export_update_keeps_targets);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
 
     /* ── RED REPRODUCTIONS — Rust (expected to FAIL until pipeline fixed) ── */

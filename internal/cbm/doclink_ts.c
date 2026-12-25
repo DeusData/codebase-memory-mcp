@@ -28,6 +28,11 @@
  *                        name "default")
  *   D name flags         a top-level declaration: e exported, d the default
  *                        export (flags "-" for none)
+ *   E name               a name exported without a D record: one that an
+ *                        exported pattern (`export const { a: name } = o`) or
+ *                        an exported alias (`export import name = ns.x`)
+ *                        binds; no reference resolves to it, the import
+ *                        resolution reads it (pass_lsp_cross.c)
  *   N path first last    a namespace body, path dotted from the file's top
  *                        level, with its lines; the persisted blob keeps
  *                        "N path" (cbm_doclink_ts_portable_scope)
@@ -39,6 +44,7 @@
 #include "doclink.h"
 
 #include "arena.h"
+#include "extract_node_stack.h"
 #include "helpers.h"
 #include "foundation/constants.h"
 #include "foundation/mem_core.h"
@@ -570,6 +576,32 @@ static void ts_decl_rec(ts_walk_t *w, TSNode name, bool exported, bool dflt) {
     ts_sb_field(w->sb, flags, f);
 }
 
+static void ts_export_rec(ts_walk_t *w, TSNode name) {
+    ts_sb_puts(w->sb, "\nE");
+    ts_node_field(w, name);
+}
+
+/* E records: the names the exported pattern binds. Keys and default values bind
+ * none. */
+static void ts_walk_exported_pattern(ts_walk_t *w, TSNode pattern) {
+    TSNodeStack stack;
+    ts_nstack_init(&stack, w->ctx, CBM_SZ_64);
+    ts_nstack_push(&stack, pattern);
+    while (stack.count > 0) {
+        TSNode n = ts_nstack_pop(&stack);
+        if (ts_kind(n, "identifier") || ts_kind(n, "shorthand_property_identifier_pattern")) {
+            ts_export_rec(w, n);
+        } else if (ts_kind(n, "pair_pattern")) {
+            ts_nstack_push(&stack, ts_node_child_by_field_name(n, TS_FIELD("value")));
+        } else if (ts_kind(n, "assignment_pattern") || ts_kind(n, "object_assignment_pattern")) {
+            ts_nstack_push(&stack, ts_node_child_by_field_name(n, TS_FIELD("left")));
+        } else if (ts_kind(n, "object_pattern") || ts_kind(n, "array_pattern") ||
+                   ts_kind(n, "rest_pattern")) {
+            ts_nstack_push_children(&stack, n);
+        }
+    }
+}
+
 static void ts_walk_namespaces(ts_walk_t *w, TSNode body, const char *prefix, int depth);
 
 /* One top-level (or namespace-level, when prefix) declaration. */
@@ -593,6 +625,8 @@ static void ts_walk_decl(ts_walk_t *w, TSNode d, bool exported, bool dflt, const
             TSNode name = ts_kind(v, "variable_declarator") ? ts_decl_name(v) : v;
             if (ts_kind(name, "identifier")) {
                 ts_decl_rec(w, name, exported, false);
+            } else if (exported && ts_kind(v, "variable_declarator")) {
+                ts_walk_exported_pattern(w, name);
             }
         }
         ts_tree_cursor_delete(&cur);
@@ -710,7 +744,11 @@ static void ts_walk_export(ts_walk_t *w, TSNode stmt) {
     TSNode decl = ts_node_child_by_field_name(stmt, TS_FIELD("declaration"));
     bool dflt = ts_has_default(stmt);
     if (!ts_node_is_null(decl)) {
-        ts_walk_decl(w, decl, true, dflt, NULL, 0);
+        if (ts_kind(decl, "import_alias")) {
+            ts_export_rec(w, ts_node_named_child(decl, 0));
+        } else {
+            ts_walk_decl(w, decl, true, dflt, NULL, 0);
+        }
         return;
     }
     uint32_t nc = ts_node_child_count(stmt);
