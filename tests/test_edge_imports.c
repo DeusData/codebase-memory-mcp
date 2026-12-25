@@ -2958,6 +2958,10 @@ TEST(ei_py_installed_http_client_is_no_project_class) {
         EI_DOTTED_FN("path_second", "shop.other.User") EI_DOTTED_FN("path_base", "Below") \
             EI_DOTTED_FN("a_module", "shop.models")
 
+#define EI_DOTTED_ONE_LINE                                                             \
+    "import shop.models, shop.other\n" EI_DOTTED_FN("paths_first", "shop.models.User") \
+        EI_DOTTED_FN("paths_second", "shop.other.User")
+
 TEST(ei_py_type_named_through_its_module) {
     static const EILangFile files[] = {
         {"plain.py", EI_DOTTED_USER},
@@ -2997,9 +3001,7 @@ TEST(ei_py_type_named_through_its_module) {
              EI_DOTTED_FN("nested", "models.User.Meta") EI_DOTTED_FN("of_class", "User.Meta")
                  EI_DOTTED_FN("exported", "api.User") EI_DOTTED_FN("no_class", "models.Usr")},
         {"shop/by_path.py", EI_DOTTED_PATHS},
-        {"shop/by_paths.py",
-         "import shop.models, shop.other\n" EI_DOTTED_FN("paths_first", "shop.models.User")
-             EI_DOTTED_FN("paths_second", "shop.other.User")},
+        {"shop/by_paths.py", EI_DOTTED_ONE_LINE},
         {"shop/by_deep_path.py",
          "import shop.api.deep.kinds\n" EI_DOTTED_FN("deep_path", "shop.api.deep.kinds.User")},
         {"shop/by_alias.py",
@@ -3043,7 +3045,7 @@ TEST(ei_py_type_named_through_its_module) {
                                      {"unimported", NULL},
                                      {"installed", NULL},
                                      {"library", NULL}};
-    static const EILangFile edit = {"shop/by_path.py", EI_DOTTED_PATHS "    x = None\n"};
+    static const EILangFile edit = {"shop/by_paths.py", EI_DOTTED_ONE_LINE "    x = None\n"};
     enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
     bool seq = ei_pkgcall_case("dotted", files, FILES, want, WANTS, 0);
     bool par = ei_pkgcall_case("dotted", files, FILES, want, WANTS, EI_PKGCALL_PAD);
