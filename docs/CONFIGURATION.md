@@ -81,7 +81,7 @@ A cross-repo run (`index_repository` with `mode="cross-repo-intelligence"`) then
 Notes:
 
 - Both sides start with `/`. A prefix ends where a path segment does: `/api/cart/` does not cover `/api/cartoon/1`.
-- A route that has the called path as it is goes first; the setting is used only when there is none.
+- The setting is used only when no project of the run has a route with the called path as it is. When one has, such as a gateway with its own route for `POST /api/cart/v1/items`, the call links to that project only.
 - When several prefixes fit a call, the longest one decides. If two projects of the run have the same prefix, neither gets a link by it, and the log has a warning.
 - The file is read when the cross-repo run starts, so a change needs a new run, not a new index.
 - The global config has no such key.

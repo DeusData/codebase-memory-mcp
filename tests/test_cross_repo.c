@@ -2903,6 +2903,67 @@ TEST(cross_repo_public_path_changes_no_other_link_issue3569) {
     PASS();
 }
 
+/* A project that has a route with the public path as it is, such as a gateway,
+ * gets the request. The service behind it does not, whichever side the pass runs
+ * from; a call with another method is still the service's. */
+TEST(cross_repo_public_path_leaves_a_call_to_its_full_path_issue3569) {
+    static const char setting[] = "{\"public_paths\":{\"/api/cart/\":\"/\"}}";
+    static const struct {
+        const char *from;
+        int cart_links;
+        int gateway_links;
+    } runs[] = {{"web", 1, 1}, {"cart", 1, 0}, {"gateway", 0, 1}};
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(runs) / sizeof(runs[0]); i++) {
+        cross_repo_fixture_t fixture;
+        bool ok = cross_repo_fixture_begin(&fixture) &&
+                  cross_repo_seed_public_paths(&fixture, setting, NULL) &&
+                  cross_repo_seed_server_route(&fixture, "gateway", "POST", "/api/cart/v1/items",
+                                               "forward") &&
+                  cross_repo_link_all(runs[i].from) >= 0;
+        const char *type = "CROSS_HTTP_CALLS";
+        int cart = cross_repo_count_edges_like(&fixture, "web", type, "%\"cart\"%");
+        int gateway = cross_repo_count_edges_like(&fixture, "web", type, "%\"gateway\"%");
+        ok = ok && cart == runs[i].cart_links && gateway == runs[i].gateway_links &&
+             cross_repo_count_edges(&fixture, "cart", type) == cart &&
+             cross_repo_count_edges(&fixture, "gateway", type) == gateway;
+        cross_repo_fixture_end(&fixture);
+        if (!ok) {
+            printf("  from %s: cart %d, gateway %d\n", runs[i].from, cart, gateway);
+            wrong++;
+        }
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* The number of public paths does not matter: the last of many links too. */
+TEST(cross_repo_public_path_is_found_among_many_issue3569) {
+    enum { MANY = 1500, ROOM = 64 * 1024 };
+    char *cart = malloc(ROOM);
+    char *other = malloc(ROOM);
+    ASSERT_TRUE(cart && other);
+    int cart_len = snprintf(cart, ROOM, "{\"public_paths\":{");
+    int other_len = snprintf(other, ROOM, "{\"public_paths\":{");
+    for (int i = 0; i < MANY; i++) {
+        cart_len +=
+            snprintf(cart + cart_len, ROOM - (size_t)cart_len, "\"/api/cart%d/\":\"/\",", i);
+        other_len += snprintf(other + other_len, ROOM - (size_t)other_len,
+                              "%s\"/api/other%d/\":\"/\"", i ? "," : "", i);
+    }
+    snprintf(cart + cart_len, ROOM - (size_t)cart_len, "\"/api/cart/\":\"/\"}}");
+    snprintf(other + other_len, ROOM - (size_t)other_len, "}}");
+    cross_repo_fixture_t fixture;
+    bool ok =
+        cross_repo_fixture_begin(&fixture) && cross_repo_seed_public_paths(&fixture, cart, other);
+    int links = ok ? cross_repo_link_all("web") : -1;
+    cross_repo_fixture_end(&fixture);
+    free(cart);
+    free(other);
+    ASSERT_EQ(links, 2);
+    PASS();
+}
+
 /* A call that is gone loses its link on both sides, whichever side runs, and
  * the other caller keeps its own. */
 TEST(cross_repo_rerun_removes_links_of_a_removed_call) {
@@ -3202,6 +3263,8 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_caller_without_local_handler_keeps_cross_http_issue1459);
     RUN_TEST(cross_repo_public_path_links_calls_through_a_proxy_issue3569);
     RUN_TEST(cross_repo_public_path_changes_no_other_link_issue3569);
+    RUN_TEST(cross_repo_public_path_leaves_a_call_to_its_full_path_issue3569);
+    RUN_TEST(cross_repo_public_path_is_found_among_many_issue3569);
     RUN_TEST(cross_repo_angular_http_client_exact_verb_matching_issue2768);
     RUN_TEST(cross_repo_accepts_project_with_missed_shadow_row_issue1609);
     RUN_TEST(cross_repo_null_target_fails_without_dereference);

@@ -77,20 +77,31 @@ typedef struct {
     CBMHashTable *by_key; /* key -> index in `edges`, plus one */
 } cr_pending_t;
 
-/* The public paths of one project of the run. */
+/* A public path that a project of the run has. */
 typedef struct {
     const char *project; /* borrowed: outlives the run */
-    cbm_public_path_t *paths;
-    int count;
-} cr_public_paths_t;
+    cbm_public_path_t path;
+    bool shared; /* another project has it too: it links nothing */
+} cr_public_path_t;
+
+/* A call whose path is below a public path. */
+typedef struct {
+    const char *method;
+    const char *path;
+    int rule;    /* index of the longest public path */
+    bool served; /* some project of the run has a route with the path as it is */
+} cr_public_call_t;
 
 typedef struct {
     const atomic_int *cancelled;
     bool cancellation_observed;
     bool mutated;
     cr_pending_t pending;
-    CBMArena arena; /* of public_paths; empty when no project was read */
-    CBM_DYN_ARRAY(cr_public_paths_t) public_paths;
+    CBMArena arena; /* of the public paths and calls */
+    CBM_DYN_ARRAY(cr_public_path_t) public_paths;
+    CBMHashTable *path_index; /* public path, last slash cut -> its index, plus one */
+    CBM_DYN_ARRAY(cr_public_call_t) public_calls;
+    CBMHashTable *call_index; /* "METHOD path" -> index in public_calls, plus one */
 } cr_run_context_t;
 
 static CBM_TLS cbm_cross_repo_after_insert_test_hook_t cr_after_insert_test_hook = NULL;
@@ -996,78 +1007,231 @@ static int64_t resolve_route_handler(cbm_store_t *store, const char *method, con
     return *failed ? 0 : handler_id;
 }
 
-/* Length of `prefix` without its last slash when `path` is below it, or -1. The
- * prefix ends where a segment does: /api/cartoon is not below /api/cart/. */
-static int cr_path_below(const char *path, const char *prefix) {
-    size_t len = strlen(prefix);
-    len -= len > 0 && prefix[len - SKIP_ONE] == '/';
-    bool below = strncmp(path, prefix, len) == 0 && (path[len] == '/' || path[len] == '\0');
-    return below ? (int)len : CBM_NOT_FOUND;
-}
+/* An HTTP call as its edge describes it. */
+typedef struct {
+    char url_path[CBM_SZ_256];
+    char method[CBM_SZ_32]; /* "" when unknown */
+    char canon[CBM_SZ_256];
+    /* Canonical client path: authority-stripped and param-canonicalized so it
+     * matches a server handler regardless of base URL and framework placeholder
+     * syntax. Points into this struct. */
+    const char *path;
+} cr_http_call_t;
 
-/* Warn when a project of the run already has the public path `path`. */
-static void cr_public_path_check(const cr_run_context_t *ctx, const char *project,
-                                 const char *path) {
-    for (int i = 0; i < ctx->public_paths.count; i++) {
-        const cr_public_paths_t *of = &ctx->public_paths.items[i];
-        for (int k = 0; k < of->count; k++) {
-            const char *other = of->paths[k].public_path;
-            if (cr_path_below(path, other) >= 0 && cr_path_below(other, path) >= 0) {
-                cbm_log_warn("cross_repo.public_path_claimed_twice", "path", path, "project",
-                             of->project, "other", project);
-            }
+/* Read the properties of an HTTP_CALLS edge. False when they have no URL. */
+static bool cr_http_call_read(const char *props, cr_http_call_t *call) {
+    memset(call, 0, sizeof(*call));
+    yyjson_doc *doc = cr_props_parse(props);
+    cr_props_str(doc, "url_path", call->url_path, sizeof(call->url_path));
+    cr_props_str(doc, "method", call->method, sizeof(call->method));
+    if (!call->method[0]) {
+        char callee[CBM_SZ_256] = {0};
+        cr_props_str(doc, "callee", callee, sizeof(callee));
+        const char *m = callee[0] ? cbm_service_pattern_http_method(callee) : NULL;
+        if (m) {
+            snprintf(call->method, sizeof(call->method), "%s", m);
         }
     }
+    yyjson_doc_free(doc);
+    call->path =
+        cbm_route_canon_path(cr_url_path(call->url_path), call->canon, sizeof(call->canon));
+    return call->url_path[0] != '\0';
+}
+
+/* Length of a public or local path without its last slash. */
+static size_t cr_prefix_len(const char *prefix) {
+    size_t len = strlen(prefix);
+    return len - (len > 0 && prefix[len - SKIP_ONE] == '/');
+}
+
+/* Add one public path of `project`. The first of two equal ones stays. */
+static bool cr_public_path_add(cr_run_context_t *ctx, const char *project,
+                               const cbm_public_path_t *path) {
+    const char *key =
+        cbm_arena_strndup(&ctx->arena, path->public_path, cr_prefix_len(path->public_path));
+    if (!key) {
+        return false;
+    }
+    uintptr_t known = (uintptr_t)cbm_ht_get(ctx->path_index, key);
+    if (known) {
+        cr_public_path_t *first = &ctx->public_paths.items[known - SKIP_ONE];
+        bool same = strcmp(first->project, project) == 0;
+        first->shared = first->shared || !same;
+        if (!same) {
+            cbm_log_warn("cross_repo.public_path_claimed_twice", "path", path->public_path,
+                         "project", first->project, "other", project);
+        }
+        return true;
+    }
+    int before = ctx->public_paths.count;
+    cr_public_path_t one = {.project = project, .path = *path};
+    cbm_da_push(&ctx->public_paths, one);
+    if (ctx->public_paths.count == before) {
+        return false;
+    }
+    cbm_ht_set(ctx->path_index, key, (void *)(uintptr_t)ctx->public_paths.count);
+    return cbm_ht_has(ctx->path_index, key);
 }
 
 /* Read the public paths of `project` for the run. */
-static bool cr_public_paths_add(cr_run_context_t *ctx, cbm_store_t *store, const char *project) {
+static bool cr_public_paths_read(cr_run_context_t *ctx, cbm_store_t *store, const char *project) {
     cbm_project_t info = {0};
     if (cbm_store_get_project(store, project, &info) != CBM_STORE_OK) {
         return false;
     }
-    cr_public_paths_t one = {.project = project};
-    one.count = cbm_userconfig_public_paths(info.root_path, &ctx->arena, &one.paths);
+    cbm_public_path_t *paths = NULL;
+    int count = cbm_userconfig_public_paths(info.root_path, &ctx->arena, &paths);
     cbm_project_free_fields(&info);
-    for (int i = 0; i < one.count; i++) {
-        cr_public_path_check(ctx, project, one.paths[i].public_path);
+    bool ok = count >= 0;
+    for (int i = 0; ok && i < count; i++) {
+        ok = cr_public_path_add(ctx, project, &paths[i]);
     }
-    int before = ctx->public_paths.count;
-    if (one.count > 0) {
-        cbm_da_push(&ctx->public_paths, one);
+    return ok;
+}
+
+/* The longest public path that `path` is below, among those of at most *len
+ * bytes: its index, or -1. *len becomes its length. A public path ends where a
+ * segment does: /api/cartoon is not below /api/cart/. */
+static int cr_public_path_find(const cr_run_context_t *ctx, const char *path, size_t *len) {
+    char key[CBM_SZ_256];
+    if (path[0] != '/' || *len >= sizeof(key)) {
+        return CBM_NOT_FOUND;
     }
-    return one.count == 0 || ctx->public_paths.count > before;
+    memcpy(key, path, *len);
+    for (;;) {
+        key[*len] = '\0';
+        uintptr_t found = (uintptr_t)cbm_ht_get(ctx->path_index, key);
+        if (found) {
+            return (int)found - SKIP_ONE;
+        }
+        if (*len == 0) {
+            return CBM_NOT_FOUND;
+        }
+        do {
+            --*len;
+        } while (key[*len] != '/');
+    }
+}
+
+static bool cr_public_call_key(char *buf, size_t bufsz, const char *method, const char *path) {
+    int written = snprintf(buf, bufsz, "%s %s", method, path);
+    return written > 0 && (size_t)written < bufsz;
+}
+
+/* Collect the calls of `project` that are below a public path, each once. */
+static bool cr_public_calls_collect(cr_run_context_t *ctx, cbm_store_t *store,
+                                    const char *project) {
+    sqlite3_stmt *s = NULL;
+    bool ok = sqlite3_prepare_v2(cbm_store_get_db(store),
+                                 "SELECT properties FROM edges "
+                                 "WHERE project = ?1 AND type = 'HTTP_CALLS' ORDER BY id",
+                                 CBM_NOT_FOUND, &s, NULL) == SQLITE_OK &&
+              sqlite3_bind_text(s, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK;
+    int step_rc = SQLITE_DONE;
+    while (ok && !cr_cancel_requested(ctx) && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+        cr_http_call_t call;
+        char key[CBM_SZ_512];
+        if (!cr_http_call_read((const char *)sqlite3_column_text(s, 0), &call) ||
+            !cr_public_call_key(key, sizeof(key), call.method, call.path) ||
+            cbm_ht_has(ctx->call_index, key)) {
+            continue;
+        }
+        size_t len = strlen(call.path);
+        int rule = cr_public_path_find(ctx, call.path, &len);
+        if (rule < 0) {
+            continue;
+        }
+        cr_public_call_t one = {.method = cbm_arena_strdup(&ctx->arena, call.method),
+                                .path = cbm_arena_strdup(&ctx->arena, call.path),
+                                .rule = rule};
+        const char *kept = cbm_arena_strdup(&ctx->arena, key);
+        int before = ctx->public_calls.count;
+        if (one.method && one.path && kept) {
+            cbm_da_push(&ctx->public_calls, one);
+        }
+        ok = ctx->public_calls.count > before;
+        if (ok) {
+            cbm_ht_set(ctx->call_index, kept, (void *)(uintptr_t)ctx->public_calls.count);
+        }
+    }
+    ok = ok && (step_rc == SQLITE_DONE || cr_cancel_requested(ctx));
+    return sqlite3_finalize(s) == SQLITE_OK && ok;
+}
+
+/* Mark the calls whose path a route of `project` has as it is: the request ends
+ * there, so no public path applies to it. */
+static bool cr_public_calls_serve(cr_run_context_t *ctx, cbm_store_t *store, const char *project) {
+    (void)project;
+    bool failed = false;
+    for (int i = 0; !failed && i < ctx->public_calls.count && !cr_cancel_requested(ctx); i++) {
+        cr_public_call_t *call = &ctx->public_calls.items[i];
+        cr_route_hit_t hit;
+        call->served = call->served || resolve_route_handler(store, call->method, call->path, &hit,
+                                                             &failed, ctx) != 0;
+    }
+    return !failed;
+}
+
+/* Run `step` for the source and every other project of the run. */
+static bool cr_each_project(cr_run_context_t *ctx, cbm_store_t *src_store, const char *source,
+                            char *const *targets, int target_count,
+                            bool (*step)(cr_run_context_t *, cbm_store_t *, const char *)) {
+    bool ok = step(ctx, src_store, source);
+    for (int i = 0; ok && i < target_count && !cr_cancel_requested(ctx); i++) {
+        char path[CR_PATH_BUF];
+        if (strcmp(targets[i], source) == 0) {
+            continue;
+        }
+        cbm_store_t *store =
+            cr_db_path(targets[i], path, sizeof(path)) ? cbm_store_open_path_query(path) : NULL;
+        ok = store && step(ctx, store, targets[i]);
+        cbm_store_close(store);
+    }
+    return ok;
+}
+
+/* Prepare the public paths of the run, before the first pair is matched: which
+ * of them applies to a call depends on all projects, not on the pair. */
+static bool cr_public_paths_load(cr_run_context_t *ctx, cbm_store_t *src_store, const char *source,
+                                 char *const *targets, int target_count) {
+    ctx->path_index = cbm_ht_create(0);
+    ctx->call_index = cbm_ht_create(0);
+    bool ok = ctx->path_index && ctx->call_index &&
+              cr_each_project(ctx, src_store, source, targets, target_count, cr_public_paths_read);
+    if (ok && ctx->public_paths.count > 0) {
+        ok = cr_each_project(ctx, src_store, source, targets, target_count,
+                             cr_public_calls_collect) &&
+             (ctx->public_calls.count == 0 || cr_each_project(ctx, src_store, source, targets,
+                                                              target_count, cr_public_calls_serve));
+    }
+    return ok;
 }
 
 static void cr_public_paths_free(cr_run_context_t *ctx) {
     cbm_da_free(&ctx->public_paths);
+    cbm_da_free(&ctx->public_calls);
+    cbm_ht_free(ctx->path_index);
+    cbm_ht_free(ctx->call_index);
     cbm_arena_destroy(&ctx->arena);
 }
 
-/* The setting by which `project` serves the public path `path`, or NULL. As in a
- * proxy, the longest prefix of all projects of the run decides. When two
- * projects have it, nothing tells which of them gets the request: neither. */
+/* The setting by which `project` serves a call, or NULL. As in a proxy, the
+ * longest public path of all projects decides. When two projects have it,
+ * nothing tells which of them gets the request: neither. */
 static const cbm_public_path_t *cr_public_path_of(const cr_run_context_t *ctx, const char *project,
-                                                  const char *path) {
-    const cbm_public_path_t *best = NULL;
-    const char *owner = NULL;
-    bool shared = false;
-    int best_len = CBM_NOT_FOUND;
-    for (int i = 0; i < ctx->public_paths.count; i++) {
-        const cr_public_paths_t *of = &ctx->public_paths.items[i];
-        for (int k = 0; k < of->count; k++) {
-            int len = cr_path_below(path, of->paths[k].public_path);
-            if (len > best_len) {
-                best = &of->paths[k];
-                best_len = len;
-                owner = of->project;
-                shared = false;
-            } else if (len >= 0 && len == best_len && of->project != owner) {
-                shared = true;
-            }
-        }
+                                                  const char *method, const char *path) {
+    char key[CBM_SZ_512];
+    if (ctx->public_calls.count == 0 || !cr_public_call_key(key, sizeof(key), method, path)) {
+        return NULL;
     }
-    return owner && !shared && strcmp(owner, project) == 0 ? best : NULL;
+    uintptr_t found = (uintptr_t)cbm_ht_get(ctx->call_index, key);
+    if (!found) {
+        return NULL;
+    }
+    const cr_public_call_t *call = &ctx->public_calls.items[found - SKIP_ONE];
+    const cr_public_path_t *rule = &ctx->public_paths.items[call->rule];
+    bool applies = !call->served && !rule->shared && strcmp(rule->project, project) == 0;
+    return applies ? &rule->path : NULL;
 }
 
 /* resolve_route_handler for a call whose path a proxy changes on the way to
@@ -1076,9 +1240,8 @@ static int64_t resolve_public_path(cbm_store_t *store, const cbm_public_path_t *
                                    const char *method, const char *curl, cr_route_hit_t *hit,
                                    bool *failed, cr_run_context_t *ctx) {
     char path[CR_QN_BUF];
-    size_t keep = strlen(rule->local_path);
-    keep -= rule->local_path[keep - SKIP_ONE] == '/';
-    const char *rest = curl + cr_path_below(curl, rule->public_path);
+    size_t keep = cr_prefix_len(rule->local_path);
+    const char *rest = curl + cr_prefix_len(rule->public_path);
     int written = snprintf(path, sizeof(path), "%.*s%s", (int)keep, rule->local_path, rest);
     if (written < 0 || (size_t)written >= sizeof(path)) {
         return 0;
@@ -1158,31 +1321,13 @@ static cr_match_result_t match_http_routes(cbm_store_t *src_store, const char *s
     while (!cr_cancel_requested(ctx) && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
         int64_t caller_id = sqlite3_column_int64(s, 0);
         int64_t route_id = sqlite3_column_int64(s, SKIP_ONE);
-        const char *props = (const char *)sqlite3_column_text(s, PAIR_LEN);
-
-        char url_path[CBM_SZ_256] = {0};
-        char method[CBM_SZ_32] = {0};
-        yyjson_doc *props_doc = cr_props_parse(props);
-        cr_props_str(props_doc, "url_path", url_path, sizeof(url_path));
-        cr_props_str(props_doc, "method", method, sizeof(method));
-        if (!method[0]) {
-            char callee[CBM_SZ_256] = {0};
-            cr_props_str(props_doc, "callee", callee, sizeof(callee));
-            const char *m = callee[0] ? cbm_service_pattern_http_method(callee) : NULL;
-            if (m) {
-                snprintf(method, sizeof(method), "%s", m);
-            }
-        }
-        yyjson_doc_free(props_doc);
-        if (!url_path[0]) {
+        cr_http_call_t call;
+        if (!cr_http_call_read((const char *)sqlite3_column_text(s, PAIR_LEN), &call)) {
             continue;
         }
-
-        /* Canonical client path: authority-stripped and param-canonicalized so
-         * it matches a server handler regardless of base URL and framework
-         * placeholder syntax. */
-        char cpath[CBM_SZ_256];
-        const char *curl = cbm_route_canon_path(cr_url_path(url_path), cpath, sizeof(cpath));
+        const char *url_path = call.url_path;
+        const char *method = call.method;
+        const char *curl = call.path;
 
         bool query_failed = false;
         bool served_locally = call_served_locally(src_store, src_db, src_project, route_id, method,
@@ -1200,7 +1345,7 @@ static cr_match_result_t match_http_routes(cbm_store_t *src_store, const char *s
             resolve_route_handler(tgt_store, method, curl, &hit, &query_failed, ctx);
         const cbm_public_path_t *rule = NULL;
         if (!query_failed && handler_id == 0 &&
-            (rule = cr_public_path_of(ctx, tgt_project, curl)) != NULL) {
+            (rule = cr_public_path_of(ctx, tgt_project, method, curl)) != NULL) {
             handler_id =
                 resolve_public_path(tgt_store, rule, method, curl, &hit, &query_failed, ctx);
         }
@@ -2260,21 +2405,10 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
         result.failed = true;
     }
 
-    /* The public paths of every project, before the first pair: two projects
-     * with the same one get no link by it, whichever is matched first. */
     cbm_arena_init(&run.arena);
-    if (!cr_public_paths_add(&run, src_store, project)) {
+    if (!result.failed &&
+        !cr_public_paths_load(&run, src_store, project, resolved, resolved_count)) {
         result.failed = true;
-    }
-    for (int i = 0; !result.failed && i < resolved_count && !cr_cancel_requested(&run); i++) {
-        char path[CR_PATH_BUF];
-        if (strcmp(resolved[i], project) == 0) {
-            continue;
-        }
-        cbm_store_t *store =
-            cr_db_path(resolved[i], path, sizeof(path)) ? cbm_store_open_path_query(path) : NULL;
-        result.failed = !store || !cr_public_paths_add(&run, store, resolved[i]);
-        cbm_store_close(store);
     }
 
     /* Match against each target */
