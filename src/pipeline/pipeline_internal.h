@@ -2572,8 +2572,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (store.c). An update before could miss typed calls in C#, PHP and Go
  *      (a member typed through a sibling file's import), so an index that
  *      went through updates rebuilds once on upgrade.
+ *  64: Scala: a named infix call (`xs contains n`) is recorded as the method
+ *      call it stands for (`xs.contains`), so its receiver is judged as the
+ *      dotted form's is: a value nothing ties to a class of the project no
+ *      longer binds one of several members of that name, an object's member
+ *      is proven, and a call on another object is no self-recursion
+ *      (extract_calls.c). An index built before holds the old edges for its
+ *      unchanged Scala files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 63 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 64 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

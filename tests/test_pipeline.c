@@ -31699,6 +31699,109 @@ static int count_calls_between(cbm_store_t *s, const char *project, const char *
     return count_calls_between_prop(s, project, caller_sub, callee_sub, NULL);
 }
 
+/* #2366: `xs contains n` is the call `xs.contains(n)`, and the receiver gate
+ * judges both alike: with two classes of the project declaring the name, a
+ * value nothing ties to either binds neither. What the gate admits keeps its
+ * edge: a receiver that names the owner, a name declared once, the caller's
+ * own file; and an object's member is proven, as with the dot. */
+static int scala_infix_case(const char *tmpl, int workers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s", tmpl);
+    if (!cbm_mkdtemp(tmp)) {
+        return 0;
+    }
+    write_temp_file(tmp, "infix_targets.scala",
+                    "package infix_targets\n"
+                    "class Inventory { def contains(n: Int): Boolean = true }\n"
+                    "class Ledger { def contains(n: Int): Boolean = false }\n"
+                    "class Shelf { def stockUp(n: Int): Int = n }\n"
+                    "object Limits { def within(n: Int): Boolean = n < 9 }\n");
+    write_temp_file(tmp, "infix_calls.scala",
+                    "package infix_calls\n"
+                    "import infix_targets.Limits\n"
+                    "object Calls {\n"
+                    "  def dotted(xs: Seq[Int], n: Int): Boolean = xs.contains(n)\n"
+                    "  def infixed(xs: Seq[Int], n: Int): Boolean = xs contains n\n"
+                    "  def chained(xs: Seq[Int], n: Int): Boolean = xs map (_ - 1) contains n\n"
+                    "  def ownerByDot(ledger: AnyRef, n: Int): Boolean = ledger.contains(n)\n"
+                    "  def ownerByInfix(ledger: AnyRef, n: Int): Boolean = ledger contains n\n"
+                    "  def once(s: AnyRef, n: Int): Int = s stockUp n\n"
+                    "  def ofObject(n: Int): Boolean = Limits within n\n"
+                    "}\n");
+    write_temp_file(tmp, "infix_own.scala",
+                    "package infix_own\n"
+                    "class Tray { def fill(n: Int): Int = n }\n"
+                    "class Crate { def fill(n: Int): Int = n }\n"
+                    "object Own { def run(t: Tray): Int = t fill 3 }\n");
+    write_temp_file(tmp, "infix_third.scala",
+                    "package infix_third\n"
+                    "class Barrel { def fill(n: Int): Int = n }\n");
+    for (int i = 0; workers > 1 && i < 52; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "infix_filler%d.scala", i);
+        snprintf(body, sizeof(body), "object InfixFiller%d { def value: Int = %d }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", workers > 1 ? "4" : "1", 1);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/scala_infix.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int ok = p && cbm_pipeline_run(p) == 0;
+    cbm_store_t *s = ok ? cbm_store_open_path(db_path) : NULL;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        int dotted = count_calls_between(s, project, "Calls.dotted", ".contains");
+        int infixed = count_calls_between(s, project, "Calls.infixed", ".contains");
+        int chained = count_calls_between(s, project, "Calls.chained", ".contains");
+        /* The hint that picks Ledger for a receiver named `ledger` runs on the
+         * parallel route only: on both routes the two forms agree. */
+        int owner = count_calls_between(s, project, "Calls.ownerByInfix", "Ledger.contains");
+        int other = count_calls_between(s, project, "Calls.ownerByInfix", "Inventory.contains");
+        const char *dot = "Calls.ownerByDot";
+        bool same = owner == count_calls_between(s, project, dot, "Ledger.contains") &&
+                    other == count_calls_between(s, project, dot, "Inventory.contains");
+        int once = count_calls_between(s, project, "Calls.once", "Shelf.stockUp");
+        int object = count_calls_between_prop(s, project, "Calls.ofObject", "Limits.within",
+                                              "\"import_scope\"");
+        int own = count_calls_between(s, project, "Own.run", "infix_own");
+        ok = dotted == 0 && infixed == 0 && chained == 0 && same &&
+             (workers == 1 || (owner == 1 && other == 0)) && once == 1 && object == 1 && own == 1;
+        if (!ok) {
+            fprintf(stderr,
+                    "  scala infix workers=%d: dotted=%d infixed=%d chained=%d (want 0) owner=%d "
+                    "other=%d same=%d once=%d object=%d own=%d (want 1)\n",
+                    workers, dotted, infixed, chained, owner, other, same, once, object, own);
+        }
+        cbm_store_close(s);
+    } else {
+        ok = 0;
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    return ok;
+}
+
+TEST(pipeline_scala_infix_call_follows_the_dotted_rule_sequential) {
+    ASSERT_TRUE(scala_infix_case("/tmp/cbm_scala_infix_XXXXXX", 1));
+    PASS();
+}
+
+TEST(pipeline_scala_infix_call_follows_the_dotted_rule_parallel) {
+    ASSERT_TRUE(scala_infix_case("/tmp/cbm_scala_infix_par_XXXXXX", 4));
+    PASS();
+}
+
 static int rust_struct_field_uses_seed_only_case(int pad_files, const char *db_name) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_field_uses_XXXXXX");
@@ -57616,6 +57719,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_scala_scope_semantic_upgrade);
     RUN_TEST(pipeline_scala_import_alias_parallel_resolves_exact_method);
     RUN_TEST(pipeline_scala_wildcard_import_binds_no_operator_call);
+    RUN_TEST(pipeline_scala_infix_call_follows_the_dotted_rule_sequential);
+    RUN_TEST(pipeline_scala_infix_call_follows_the_dotted_rule_parallel);
     RUN_TEST(pipeline_external_import_shadow_not_bound_to_local_homonym_issue1355);
     RUN_TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_workspace_sibling_issue1355);

@@ -3797,11 +3797,10 @@ static int sb_answered_expect(const char *db, const char *row, const char *tgt, 
 
 /* Calls that are no plain call by name, each beside a member of the name it
  * records: none gets a proven answer. A named infix call (`xs contains n`)
- * reaches the layer under its operator's name, bare; the scope facts shadow
- * that name over the whole infix expression, so the row has no answer, even
- * where the call does bind the member (`this contains n`). A symbolic
- * operator (`xs ++= ys`) fails the row's name check: that row binds the
- * check. The two rows in backticks cannot fail by it: a callee keeps its
+ * reaches the layer as `xs.contains`, on a parameter or on `this`: no answer.
+ * On an object (`Plain helper 1`) it is `Plain.helper(1)` and proven. A
+ * symbolic operator (`xs ++= ys`) fails the row's name check: that row binds
+ * the check. The two rows in backticks cannot fail by it: a callee keeps its
  * backticks and a definition's event name does not, so the lookup never
  * matches; they stay as documentation. The postfix (`xs size`) and prefix
  * (`-x`) rows assert what the extraction does, not the row: no call is
@@ -3822,7 +3821,8 @@ static const char SB_SCALA_OPERATOR_FORMS[] =
     "object Pre { def unary_- : Int = 0\n  def run(x: Int): Int = -x }\n"
     "object Quoted { def `type`(x: Int): Int = x\n  def run(): Int = `type`(1) }\n"
     "object Value { val f: Int => Int = x => x\n  def run(): Int = f(1) }\n"
-    "object Plain { def helper(x: Int): Int = x\n  def run(): Int = helper(1) }\n";
+    "object Plain { def helper(x: Int): Int = x\n  def run(): Int = helper(1) }\n"
+    "object OnObject { def run(): Int = Plain helper 1 }\n";
 
 TEST(site_bind_scala_operator_forms_get_no_proven_answer) {
     char *tmp = th_mktempdir("sb_scala_operator_forms");
@@ -3847,7 +3847,7 @@ TEST(site_bind_scala_operator_forms_get_no_proven_answer) {
         /* documentation, as the infix row in backticks */
         ok &= sb_proven_expect(db, "bare call in backticks", "of.Forms.Quoted.`type`", 0);
         ok &= sb_answered_expect(db, "apply on a value", "of.Forms.f", 0);
-        ok &= sb_proven_expect(db, "plain call", "of.Forms.Plain.helper", 1);
+        ok &= sb_proven_expect(db, "plain call and infix on the object", "of.Forms.Plain.helper", 2);
     }
     th_cleanup(tmp);
     ASSERT_EQ(rc, 0);
