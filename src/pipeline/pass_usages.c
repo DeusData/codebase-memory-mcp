@@ -120,8 +120,8 @@ static bool is_checked_exception(const char *name) {
 static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path,
                             const CBMFileResult *result, const char ***out_keys,
                             const char ***out_vals, int *out_count, CBMLanguage lang) {
-    return cbm_pxc_build_import_map(ctx->gbuf, ctx->project_name, rel_path, lang, result, out_keys,
-                                    out_vals, out_count);
+    return cbm_pxc_build_import_map(ctx->gbuf, ctx->python_packages, ctx->project_name, rel_path,
+                                    lang, result, out_keys, out_vals, out_count);
 }
 
 static void free_import_map(const char **keys, const char **vals, int count) {

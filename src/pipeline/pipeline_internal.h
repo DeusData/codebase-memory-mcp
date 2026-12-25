@@ -574,6 +574,7 @@ typedef struct {
 
 /* Scala top-level index (pass_pkgmap.c); see cbm_pipeline_import_maps_build. */
 typedef struct cbm_scala_index cbm_scala_index_t;
+typedef struct cbm_python_packages cbm_python_packages_t;
 
 /* The env join's inputs held by the unchanged files of an incremental
  * repair (pass_envjoin.c), read from the store before the K8s pass; ids are
@@ -769,6 +770,11 @@ typedef struct {
      * files with the context, read-only afterwards, freed with it. NULL: no
      * import is read by the path rule (main's strategies decide). */
     struct cbm_include_universe *include_universe;
+
+    /* The run's top-level Python packages (cbm_python_packages_new): made from
+     * the indexed files with the context, read-only afterwards, freed with it.
+     * NULL: none. */
+    const struct cbm_python_packages *python_packages;
 
     /* The shared cross-file layer's scope (site_bind.h): built after IMPORTS
      * on one thread, read only by the resolvers, freed by the route that
@@ -1298,12 +1304,18 @@ static inline int cbm_pipeline_check_cancel(const cbm_pipeline_ctx_t *ctx) {
  * ei_go_import_never_binds_symbol. */
 bool cbm_import_symbol_fallback_allowed(CBMLanguage lang);
 
+/* The top-level Python packages among the run's files: directories with an
+ * __init__.py whose parent has none. Made once per run, read only from then on.
+ * NULL: the run has none. */
+cbm_python_packages_t *cbm_python_packages_new(const cbm_file_info_t *files, int count);
+void cbm_python_packages_free(cbm_python_packages_t *t);
+
 /* The QN an absolute Python import spells, its top-level package looked up in
- * the graph, also below a source root: `click.testing` with
+ * the run's files, also below a source root: `click.testing` with
  * src/click/__init__.py is `proj.src.click.testing`. Of several packages of the
- * name the one nearest to the importing file counts. NULL when the graph holds
- * none, or two that are equally near. The caller frees it. */
-char *cbm_pipeline_python_import_qn(const cbm_gbuf_t *gbuf, const char *project,
+ * name the one nearest to the importing file counts. NULL when there is none,
+ * or two that are equally near. The caller frees it. */
+char *cbm_pipeline_python_import_qn(const cbm_python_packages_t *packages, const char *project,
                                     const char *source_rel, const char *module_path);
 
 /* #2127: true when the module segments preceding `name` in a Python import
