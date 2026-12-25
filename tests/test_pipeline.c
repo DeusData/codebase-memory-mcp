@@ -33085,6 +33085,9 @@ static int imports_binding_count(cbm_store_t *s, const char *project, const char
  *     `from paho.mqtt import publish as send`; `relay` rebound as a parameter
  *     shadows `... as relay` (a name no project function has, so only the
  *     parameter binding stands between the call and the import);
+ *   - a re-export (`export { noop as grab } from './noop'`) binds no name in
+ *     its file: it neither hides axios's `get` imported as `grab`, nor makes a
+ *     parameter `push` axios's `post`;
  *   - `httpx` is a PROJECT package here: its import is materialized (the
  *     precondition is asserted), so a call it cannot resolve stays unresolved
  *     instead of becoming the external httpx.post.
@@ -33103,6 +33106,15 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
         "  return lodashGet(o, '/api/lodash');\n"
         "}\n"
         "export function viaMqtt(): void { emitIt('tenant/ts', 'payload'); }\n");
+    write_temp_file(tmp, "src/noop.ts", "export function noop(): void {}\n");
+    write_temp_file(tmp, "src/ext_reexport.ts",
+                    "import { get as grab } from 'axios';\n"
+                    "export { noop as grab } from './noop';\n"
+                    "export { post as push } from 'axios';\n"
+                    "export function viaGrab(): unknown { return grab('/api/grab'); }\n"
+                    "export function viaPushParam(push: (url: string) => void): void {\n"
+                    "  push('/api/push');\n"
+                    "}\n");
     write_temp_file(tmp, "src/ext_py.py",
                     "from requests import post as http_post\n"
                     "from urllib.parse import urljoin\n"
@@ -33128,8 +33140,9 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
         snprintf(body, sizeof(body), "export function padding%d() { return %d; }\n", i, i);
         write_temp_file(tmp, name, body);
     }
-    static const char *const silent[] = {"viaLodashAlias", "join_url",     "join_abs", "to_json",
-                                         "shadowed",       "param_shadow", "proj_post"};
+    static const char *const silent[] = {"viaLodashAlias", "join_url",    "join_abs",
+                                         "to_json",        "shadowed",    "param_shadow",
+                                         "proj_post",      "viaPushParam"};
     enum { SILENT = sizeof(silent) / sizeof(silent[0]) };
     const char *old_single = getenv("CBM_INDEX_SINGLE_THREAD");
     char *saved_single = old_single ? strdup(old_single) : NULL;
@@ -33138,6 +33151,7 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
     int run_rc[2] = {-1, -1};
     bool opened[2] = {false, false};
     int typed_get[2] = {-1, -1};
+    int beside_reexport[2] = {-1, -1};
     int typed_post[2] = {-1, -1};
     int published[2] = {-1, -1};
     int shadow_calls[2] = {-1, -1};
@@ -33162,6 +33176,7 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
         opened[mode] = s != NULL;
         if (s && project) {
             typed_get[mode] = http_calls_to_route(s, project, "viaAxiosAlias", "__route__GET__");
+            beside_reexport[mode] = http_calls_to_route(s, project, "viaGrab", "__route__GET__");
             typed_post[mode] = http_calls_to_route(s, project, "py_post", "__route__POST__");
             published[mode] = named_edge_count(s, project, "ASYNC_CALLS", "viaMqtt", "tenant/ts");
             shadow_calls[mode] = named_edge_count(s, project, "CALLS", "shadowed", "send");
@@ -33193,6 +33208,7 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
         ASSERT_EQ(run_rc[mode], 0);
         ASSERT_TRUE(opened[mode]);
         ASSERT_EQ(typed_get[mode], 1);
+        ASSERT_EQ(beside_reexport[mode], 1);
         ASSERT_EQ(typed_post[mode], 1);
         ASSERT_EQ(published[mode], 1);
         ASSERT_GTE(shadow_calls[mode], 1);

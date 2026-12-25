@@ -539,7 +539,8 @@ static void pc_external_import_index_build(cbm_external_import_index_t *index,
     void *blocked = (void *)pc_import_blocked;
     for (int i = 0; i < imports->count; i++) {
         const CBMImport *imp = &imports->items[i];
-        if (!imp->local_name || !imp->local_name[0]) {
+        /* a re-export names what the file exports, not what it calls */
+        if (!cbm_import_binds_local(imp) || !imp->local_name || !imp->local_name[0]) {
             continue;
         }
         const CBMImport *prev = cbm_ht_get(index->by_local, imp->local_name);
@@ -559,8 +560,9 @@ static void pc_external_import_index_build(cbm_external_import_index_t *index,
     }
     static const char key_open[] = "\"local_name\":\"";
     for (int i = 0; i < edge_count; i++) {
+        const char *props = edges[i]->properties_json;
         const char *start =
-            edges[i]->properties_json ? strstr(edges[i]->properties_json, key_open) : NULL;
+            props && !strstr(props, "\"reexport\":\"") ? strstr(props, key_open) : NULL;
         const char *end = start ? strchr(start + sizeof(key_open) - SKIP_ONE, '"') : NULL;
         if (!end) {
             continue;
