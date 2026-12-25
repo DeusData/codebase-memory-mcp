@@ -3001,6 +3001,84 @@ TEST(ei_ts_every_value_of_a_row_counts) {
     PASS();
 }
 
+/* A full index finds the class behind a field's type in more ways than the imports
+ * of the file show. Each time the type goes from User to Order, or comes to be
+ * Order: a call through the field in another file has to follow, imported directly
+ * or through an index, as in a full index of the same text. */
+TEST(ei_ts_field_types_follow_an_update_however_they_are_found) {
+#define EI_TWO \
+    "export class User { hit() { return 1; } }\nexport class Order { hit() { return 2; } }\n"
+    static const struct {
+        const char *what;
+        const char *more; /* src/more.ts */
+        const char *head; /* of src/d.ts */
+        const char *before;
+        const char *after;
+    } shapes[] = {
+        {"import = require", "", "import user = require('./user');\n", "user.User", "user.Order"},
+        {"import type = require", "", "import type user = require('./user');\n", "user.User",
+         "user.Order"},
+        {"export as namespace", EI_TWO "export as namespace more;\n", "", "more.User",
+         "more.Order"},
+        {"declare global",
+         "import * as m from './user';\n"
+         "declare global { namespace App {\n"
+         "  class User extends m.User {}\n  class Order extends m.Order {}\n} }\n",
+         "", "App.User", "App.Order"},
+        {"namespace of a script file", "namespace Api {\n" EI_TWO "}\n", "", "Api.User",
+         "Api.Order"},
+        {"no type before", "namespace Api {\n" EI_TWO "}\n", "", "string", "Api.Order"},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(shapes) / sizeof(shapes[0]); i++) {
+        for (int index = 0; index < 2; index++) {
+            char text[2][256];
+            for (int k = 0; k < 2; k++) {
+                snprintf(text[k], sizeof(text[k]), "%sexport class H { svc: %s = null as any; }\n",
+                         shapes[i].head, k ? shapes[i].after : shapes[i].before);
+            }
+            EILangFile f[] = {
+                {"src/user.ts", EI_TWO},
+                {"src/other.ts", EI_TWO},
+                {"src/more.ts", shapes[i].more},
+                {"src/d.ts", text[0]},
+                {"src/lib.ts", "export * from './d';\n"},
+                {"src/app.ts", index ? "import { H } from './lib';\n"
+                                       "export function run(h: H) { return h.svc.hit(); }\n"
+                                     : "import { H } from './d';\n"
+                                       "export function run(h: H) { return h.svc.hit(); }\n"},
+            };
+            const int count = (int)(sizeof(f) / sizeof(f[0]));
+            static const ei_barrel_call_t call = {"run", "Order.hit", "User.hit"};
+            int right[2] = {0};
+            int stale[2] = {0};
+            char strategy[64];
+            for (int full = 0; full < 2; full++) {
+                f[3].content = text[full];
+                EILangProj lp;
+                cbm_store_t *store = ei_index_files(&lp, f, count);
+                if (!full) {
+                    const EILangFile edit = {"src/d.ts", text[1]};
+                    store = ei_rewrite_and_reindex(&lp, store, &edit);
+                }
+                bool read = store && ei_barrel_call_read(store, lp.project, &call, &right[full],
+                                                         &stale[full], strategy, sizeof(strategy));
+                ei_cleanup(&lp, store);
+                ASSERT_TRUE(read);
+            }
+            if (right[0] != 1 || stale[0] != 0 || right[1] != 1 || stale[1] != 0) {
+                printf("  [ts/field-type] %s, %s: update %d right %d stale, full %d and %d\n",
+                       shapes[i].what, index ? "index" : "direct", right[0], stale[0], right[1],
+                       stale[1]);
+                wrong++;
+            }
+        }
+    }
+#undef EI_TWO
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* The update compares the row of the edited file with the stored one, to tell an
  * edit that importers see from one of a body or a comment. An edit of each kind:
  * every one that can change what a call in another file reaches has to count.
@@ -3080,6 +3158,14 @@ TEST(ei_ts_every_change_that_importers_see_counts) {
         {"field type of the file's own",
          EI_PLAIN("class P {}\nclass Q {}\nexport interface E { part: P; base: Base }"),
          EI_PLAIN("class P {}\nclass Q {}\nexport interface E { part: Q; base: Base }"), true},
+        {"field's name", EI_PLAIN("export interface E { part: Base }"),
+         EI_PLAIN("export interface E { whole: Base }"), true},
+        {"field in another class",
+         EI_PLAIN("export class E { part: Base = null!; }\nexport class F {}"),
+         EI_PLAIN("export class E {}\nexport class F { part: Base = null!; }"), true},
+        {"field type that nothing here declares",
+         EI_PLAIN("export interface E { part: models.Base }"),
+         EI_PLAIN("export interface E { part: models.Other }"), true},
         {"field type of a namespace",
          EI_PLAIN("import * as ns from './base';\nexport interface E { part: ns.Base }"),
          EI_PLAIN("import * as ns from './base';\nexport interface E { part: ns.Other }"), true},
@@ -3111,7 +3197,7 @@ TEST(ei_ts_every_change_that_importers_see_counts) {
         {"default value", EI_PLAIN("export function E(a: number) { return 1; }"),
          EI_PLAIN("export function E(a: number = 1) { return 1; }"), false},
         {"fields of built-in types", EI_PLAIN("export interface E { part: Base; a: string }"),
-         EI_PLAIN("export interface E { part: Base; a?: any; b: number; c: Date }"), false},
+         EI_PLAIN("export interface E { part: Base; a?: any; b: number; c: null }"), false},
     };
 #undef EI_CLASS
 #undef EI_PLAIN
@@ -4942,6 +5028,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_export_under_another_name_full_equals_update);
     RUN_TEST(ei_ts_importers_through_an_index_follow_an_update);
     RUN_TEST(ei_ts_every_value_of_a_row_counts);
+    RUN_TEST(ei_ts_field_types_follow_an_update_however_they_are_found);
     RUN_TEST(ei_ts_every_change_that_importers_see_counts);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
 

@@ -154,7 +154,8 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
 /* TypeScript: the one type a field annotation names, for the base-class
  * resolver: `RendererOptions<HostNode, HostElement>` -> RendererOptions,
  * `Foo | null` / `Foo | undefined` -> Foo. Anything else (a union of types,
- * a function or object type, an array) names no single type: NULL. */
+ * a function or object type, an array, `string`) names no single type of a
+ * project: NULL. */
 const char *cbm_pxc_ts_annotation_type_name(CBMArena *arena, const char *text);
 
 /* Detect TS dialect flags from a relative path. */

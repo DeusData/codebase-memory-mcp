@@ -2043,7 +2043,7 @@ const char *cbm_pxc_ts_annotation_type_name(CBMArena *arena, const char *text) {
             return NULL;
         }
     }
-    return cbm_arena_strndup(arena, text, n);
+    return cbm_ts_type_keyword(text, n) ? NULL : cbm_arena_strndup(arena, text, n);
 }
 
 /* Go: a generic type's field_defs ("name:type|...") with its type parameters
