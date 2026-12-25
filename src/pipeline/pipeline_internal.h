@@ -2891,8 +2891,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      comment behind a Kotlin import is no part of the name (pass_pkgmap.c,
  *      extract_imports.c). An index built before lacks these imports and the
  *      packages of the .proto and Groovy files, so it rebuilds once on upgrade.
+ *  91: Python: a variable of a module has its type in the files that import it
+ *      (py_lsp.c, py_register_value), so the methods called on it have their
+ *      CALLS edges. An index built before lacks these edges for its unchanged
+ *      files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 90 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 91 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

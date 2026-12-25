@@ -269,13 +269,17 @@ static void py_process_class_in(PyLSPContext *ctx, TSNode class_node, const char
 typedef enum { PY_LOCAL_DEFS_BIND, PY_LOCAL_DEFS_PROCESS } PyLocalDefsMode;
 static void py_visit_local_defs(PyLSPContext *ctx, TSNode block, PyLocalDefsMode mode, int depth);
 
-/* A name looked up in a module namespace: the module's own function or
- * class, or the definition the module re-exports under that name. At most
- * one of func/type is set. */
+/* A name looked up in a module namespace: the module's own function, class or
+ * variable, or what the module re-exports under that name. At most one of
+ * func/type/value is set; value is the type of the variable. */
 typedef struct {
     const CBMRegisteredFunc *func;
     const CBMRegisteredType *type;
+    const CBMType *value;
 } PyModuleMember;
+static const CBMType *py_module_value(PyLSPContext *ctx, const char *module_qn, const char *name);
+static const CBMType *py_value_type(PyLSPContext *ctx, const CBMRegisteredFunc *value);
+static const CBMType *py_func_return_type(PyLSPContext *ctx, const char *func_qn);
 static PyModuleMember py_module_member(PyLSPContext *ctx, const char *module_qn, const char *name);
 
 /* ── Scope mutation wrappers ─────────────────────────────────────────────
@@ -975,7 +979,15 @@ static const CBMType *py_canonical_named_import(PyLSPContext *ctx, int index, co
         char *module = cbm_arena_strndup(ctx->arena, qn, (size_t)(dot - qn));
         if (module)
             module[cbm_fqn_symbol_scope_len(module)] = '\0';
+        const CBMType *value = module ? py_module_value(ctx, module, dot + 1) : NULL;
+        if (value)
+            return value;
         const char *target = module ? cbm_registry_lookup_export(reg, module, dot + 1) : NULL;
+        const CBMRegisteredFunc *f = target ? cbm_registry_lookup_func(reg, target) : NULL;
+        if (f && (f->flags & CBM_FUNC_FLAG_VALUE)) {
+            value = py_value_type(ctx, f);
+            return value ? value : named;
+        }
         if (target) {
             *qn_io = target;
             ctx->import_module_qns[index] = target;
@@ -1624,6 +1636,34 @@ static const CBMRegisteredFunc *py_lookup_attribute_depth(PyLSPContext *ctx, con
     return NULL;
 }
 
+/* The key of a module's variable in the registry. No name in a source file is
+ * spelled like it, so a lookup of a function never answers a variable. */
+static const char *py_value_qn(CBMArena *arena, const char *module_qn, const char *name) {
+    return cbm_arena_sprintf(arena, "%.*s.<value>.%s", (int)cbm_fqn_symbol_scope_len(module_qn),
+                             module_qn, name);
+}
+
+/* The type of a registered variable, or NULL: a class of the registry, what a
+ * function of it returns, or an annotation that is more than one name. */
+static const CBMType *py_value_type(PyLSPContext *ctx, const CBMRegisteredFunc *value) {
+    const CBMType *type = value->signature->data.func.return_types[0];
+    if (type->kind != CBM_TYPE_NAMED)
+        return type;
+    const char *qn = type->data.named.qualified_name;
+    if (cbm_registry_lookup_type(ctx->registry, qn))
+        return type;
+    if (!cbm_registry_lookup_func(ctx->registry, qn))
+        return NULL;
+    type = py_func_return_type(ctx, qn);
+    return cbm_type_is_unknown(type) ? NULL : type;
+}
+
+static const CBMType *py_module_value(PyLSPContext *ctx, const char *module_qn, const char *name) {
+    const char *qn = py_value_qn(ctx->arena, module_qn, name);
+    const CBMRegisteredFunc *f = qn ? cbm_registry_lookup_func(ctx->registry, qn) : NULL;
+    return f ? py_value_type(ctx, f) : NULL;
+}
+
 static PyModuleMember py_module_member_exact(PyLSPContext *ctx, const char *module_qn,
                                              const char *name) {
     PyModuleMember m = {0};
@@ -1634,6 +1674,9 @@ static PyModuleMember py_module_member_exact(PyLSPContext *ctx, const char *modu
     m.type = qn ? cbm_registry_lookup_type(ctx->registry, qn) : NULL;
     if (m.type)
         return m;
+    m.value = py_module_value(ctx, module_qn, name);
+    if (m.value)
+        return m;
     /* Re-export: `module.name` is bound by the module's imports (the export
      * table the cross registry materialized once, before its seal), keyed by
      * the module symbol scope (a package without its `.__init__`). */
@@ -1643,7 +1686,10 @@ static PyModuleMember py_module_member_exact(PyLSPContext *ctx, const char *modu
     const char *target = scope ? cbm_registry_lookup_export(ctx->registry, scope, name) : NULL;
     if (target) {
         m.func = cbm_registry_lookup_func(ctx->registry, target);
-        if (!m.func)
+        if (m.func && (m.func->flags & CBM_FUNC_FLAG_VALUE)) {
+            m.value = py_value_type(ctx, m.func);
+            m.func = NULL;
+        } else if (!m.func)
             m.type = cbm_registry_lookup_type(ctx->registry, target);
     }
     return m;
@@ -1667,7 +1713,7 @@ static PyModuleMember py_module_member(PyLSPContext *ctx, const char *module_qn,
     if (!ctx || !ctx->registry || !module_qn || !name)
         return none;
     PyModuleMember m = py_module_member_exact(ctx, module_qn, name);
-    if (m.func || m.type || !ctx->file_module_qn)
+    if (m.func || m.type || m.value || !ctx->file_module_qn)
         return m;
     const char *file_mod = ctx->file_module_qn;
     const char *last_dot = strrchr(file_mod, '.');
@@ -1676,7 +1722,7 @@ static PyModuleMember py_module_member(PyLSPContext *ctx, const char *module_qn,
         const char *qual =
             py_qualify_module(ctx, file_mod, (size_t)(last_dot - file_mod), module_qn);
         m = qual ? py_module_member_exact(ctx, qual, name) : none;
-        if (m.func || m.type)
+        if (m.func || m.type || m.value)
             return m;
     }
     if (first_dot && first_dot != last_dot) {
@@ -2623,6 +2669,8 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                 return py_func_return_type(ctx, mm.func->qualified_name);
             if (mm.type)
                 return cbm_type_named(ctx->arena, mm.type->qualified_name);
+            if (mm.value)
+                return mm.value;
             const char *qn = cbm_arena_sprintf(ctx->arena, "%s.%s", mod, attr_name);
             if (qn && cbm_registry_is_module(ctx->registry, qn))
                 return cbm_type_module(ctx->arena, qn);
@@ -7922,6 +7970,42 @@ static void py_note_known_types(PyKnownTypes *known, const CBMTypeRegistry *reg)
     }
 }
 
+/* A module's variable (a Variable def with a declared type, or with the call
+ * that made its value: CBMDefTypeFacts.value_type) under its own key
+ * (py_value_qn), so that a file that imports it knows its type. */
+static void py_register_value(CBMArena *arena, CBMTypeRegistry *reg, const CBMLSPDef *d) {
+    size_t len = strlen(d->return_types);
+    if (!d->def_module_qn || d->receiver_type)
+        return;
+    const char *module =
+        cbm_arena_strndup(arena, d->def_module_qn, cbm_fqn_symbol_scope_len(d->def_module_qn));
+    const cbm_type_scope_index_t *scope = cbm_type_scope_index(arena, d->type_scope);
+    const CBMType *type = NULL;
+    if (len > 2 && strcmp(d->return_types + len - 2, "()") == 0) {
+        const char *callee = cbm_arena_strndup(arena, d->return_types, len - 2);
+        const char *qn = callee ? cbm_type_scope_find(scope, callee, len - 2) : NULL;
+        if (!qn && callee && module && !strchr(callee, '.'))
+            qn = cbm_arena_sprintf(arena, "%s.%s", module, callee);
+        type = qn ? cbm_type_named(arena, qn) : NULL;
+    } else {
+        g_py_type_scope = scope;
+        type = py_parse_type_text_qn(arena, d->return_types, module);
+        g_py_type_scope = NULL;
+    }
+    const CBMType **ret = (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(*ret));
+    CBMRegisteredFunc rf;
+    memset(&rf, 0, sizeof(rf));
+    rf.qualified_name = py_value_qn(arena, d->def_module_qn, d->short_name);
+    if (!type || cbm_type_is_unknown(type) || !ret || !rf.qualified_name)
+        return;
+    ret[0] = type;
+    ret[1] = NULL;
+    rf.short_name = d->short_name;
+    rf.signature = cbm_type_func(arena, NULL, NULL, ret);
+    rf.flags = CBM_FUNC_FLAG_VALUE;
+    cbm_registry_add_func(reg, rf);
+}
+
 /* Build a registry from CBMLSPDef[] supplied by the caller — covers both
  * the source file's own defs and cross-file referenced defs. known is NULL
  * except for the shared Tier-2 build. */
@@ -7967,6 +8051,8 @@ static bool py_register_lsp_defs(CBMArena *arena, CBMArena *idx_arena, CBMTypeRe
         if (!d->qualified_name || !d->short_name || !d->label)
             continue;
 
+        if (d->lang == CBM_LANG_PYTHON && strcmp(d->label, "Variable") == 0 && d->return_types)
+            py_register_value(arena, reg, d);
         if (strcmp(d->label, "Function") == 0 || strcmp(d->label, "Method") == 0) {
             CBMRegisteredFunc rf;
             memset(&rf, 0, sizeof(rf));
@@ -8186,6 +8272,10 @@ static const char *py_ns_resolve(PyNsBuild *b, const char *qn, int depth) {
     if (!dot || dot == qn || depth > PY_NS_MAX_DEPTH)
         return NULL;
     char *scope = cbm_arena_strndup(b->scratch, qn, (size_t)(dot - qn));
+    const char *value = scope ? py_value_qn(b->scratch, scope, dot + 1) : NULL;
+    f = value ? cbm_registry_lookup_func(b->reg, value) : NULL;
+    if (f)
+        return f->qualified_name;
     int m = scope ? py_ns_module_index(b, scope) : -1;
     if (m < 0)
         return NULL;

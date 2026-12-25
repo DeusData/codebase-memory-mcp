@@ -1743,9 +1743,11 @@ static int pxc_build_lsp_def(CBMArena *arena, const CBMDefinition *src, const ch
         dst->return_types = src->return_type ? cbm_arena_strdup(arena, src->return_type) : NULL;
     }
     const CBMDefTypeFacts *facts = src->type_facts;
-    if (lang == CBM_LANG_GO && !dst->return_types && facts && facts->value_type) {
-        /* A Go package-level value's type: the Go registrars register the
-         * Variable as a value of it (go_lsp.c); the graph never sees it. */
+    if ((lang == CBM_LANG_GO || lang == CBM_LANG_PYTHON) && !dst->return_types && facts &&
+        facts->value_type) {
+        /* The type of a Go package-level value or of a Python module's variable:
+         * the registrars register the Variable as a value of it (go_lsp.c,
+         * py_lsp.c); the graph never sees it. */
         dst->return_types = cbm_arena_strdup(arena, facts->value_type);
     }
     /* Languages whose cross registrars read embedded_types as QNs get their
