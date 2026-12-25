@@ -273,12 +273,6 @@ bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs,
 /* Every row's, in row order. */
 void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_count,
                                     CBMCrossLspRegistries *out);
-/* What the shared registries decide from every def before any file resolves,
- * applied to `defs` itself, for a run that resolves its files through per-file
- * registries of a subset instead (an update that builds no shared registry):
- * C++ bases (cbm_c_resolve_def_bases). Call after the surface rows are built
- * from these defs, over all of them. */
-void cbm_pxc_prepare_subset_defs(CBMArena *arena, CBMLSPDef *defs, int def_count);
 /* Reconcile C++/CUDA CBMLSPDefs after cbm_pipeline_label_cpp_namespace_functions:
  * a Method relabelled to Function in `gbuf` loses its Method label and synthetic
  * receiver_type here before cross-LSP registries read it. Call after surface rows

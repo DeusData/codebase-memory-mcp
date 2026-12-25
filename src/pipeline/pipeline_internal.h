@@ -2560,8 +2560,46 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_semantic.c, stand-in edges), so a type it re-creates keeps its
  *      IMPLEMENTS and OVERRIDE edges to them. An index that went through
  *      updates before can lack those edges, so it rebuilds once on upgrade.
+ *  62: C++: a default argument may be an empty braced list
+ *      (void f(Options o = {})), and a function with an rvalue reference
+ *      parameter like that is a Function (cpp/parser.c). An index built
+ *      before holds these files as partial parses, so it rebuilds once on
+ *      upgrade.
+ *  63: an update resolves every closure against the shared cross-LSP
+ *      registries of its languages, as a full build does, instead of a
+ *      per-file view of each file's own imports (pipeline_incremental.c),
+ *      and re-parses the other method files of a re-created Go type
+ *      (store.c). An update before could miss typed calls in C#, PHP and Go
+ *      (a member typed through a sibling file's import), so an index that
+ *      went through updates rebuilds once on upgrade.
+ *  64: Scala: a named infix call (`xs contains n`) is recorded as the method
+ *      call it stands for (`xs.contains`), so its receiver is judged as the
+ *      dotted form's is: a value nothing ties to a class of the project no
+ *      longer binds one of several members of that name, an object's member
+ *      is proven, and a call on another object is no self-recursion
+ *      (extract_calls.c). An index built before holds the old edges for its
+ *      unchanged Scala files, so it rebuilds once on upgrade.
+ *  65: Python: an import never takes a member of a class (a method, a nested
+ *      class) by its bare name. Where the package lies below src/ or lib/,
+ *      `from pkg import f` and the calls of f reach the module-level f
+ *      instead of a method f (pass_pkgmap.c). An index built before holds
+ *      the old targets for its unchanged files, so it rebuilds once on
+ *      upgrade.
+ *  66: Rust: more receivers have a type. A `match` used as a value has the
+ *      type of its first arm that does not diverge, read with the arm's
+ *      pattern bound; `x.name` without a call is the field even when a method
+ *      has that name, also through a lock guard; the types of a signature are
+ *      read through its file's imports, to the project types they name, as
+ *      those of a field are; a bare call that no
+ *      import explains has the type of the one function of that name in its
+ *      crate; and a call in an `impl` block away from its type is joined to
+ *      its caller (rust_lsp.c, pass_lsp_cross.c). A field named like a method
+ *      of its type in the same file is fenced as `<Owner>.<name>#field`, so
+ *      both nodes exist (extract_defs.c, registry.c). An index built before
+ *      holds the old targets for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 61 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 66 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
