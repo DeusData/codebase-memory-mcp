@@ -2556,8 +2556,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (pass_semantic.c, stand-in edges). An index that went through updates
  *      before can lack such USAGE, DEFINES_METHOD and OVERRIDE edges, so it
  *      rebuilds once on upgrade.
+ *  61: Go: an update reads the method sets of unchanged interfaces
+ *      (pass_semantic.c, stand-in edges), so a type it re-creates keeps its
+ *      IMPLEMENTS and OVERRIDE edges to them. An index that went through
+ *      updates before can lack those edges, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 60 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 61 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
