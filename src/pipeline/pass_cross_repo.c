@@ -1059,18 +1059,20 @@ static char *cr_warning_text(const char *text) {
 }
 
 /* Tell the user something about the public paths: in the log, and in the result
- * of the run, which is what a caller of the tool sees. */
+ * of the run, which is what a caller of the tool sees. Only the first ones: two
+ * copies of a project can have thousands of equal paths, and writing a line for
+ * each took longer than the run. */
 static void cr_public_path_warn(cr_run_context_t *ctx, const char *code, const char *project,
                                 const char *path, const char *other_project,
                                 const char *other_path) {
+    cbm_cross_repo_result_t *result = ctx->result;
+    result->warnings_total++;
+    if (result->warnings_total > CBM_CROSS_REPO_MAX_WARNINGS) {
+        return;
+    }
     cbm_log_warn("cross_repo.public_paths", "code", code, "project", project, "path",
                  path ? path : "", "other_project", other_project ? other_project : "",
                  "other_path", other_path ? other_path : "");
-    cbm_cross_repo_result_t *result = ctx->result;
-    result->warnings_total++;
-    if (result->warning_count == CBM_CROSS_REPO_MAX_WARNINGS) {
-        return;
-    }
     if (!result->warnings) {
         result->warnings =
             cbm_alloc(CBM_MEM_CLASS_OTHER, CBM_CROSS_REPO_MAX_WARNINGS * sizeof(*result->warnings));
@@ -1290,6 +1292,10 @@ static bool cr_public_paths_load(cr_run_context_t *ctx, cbm_store_t *src_store, 
     }
     if (ok && !cr_cancel_requested(ctx)) {
         cr_public_calls_check(ctx);
+    }
+    if (ctx->result->warnings_total > CBM_CROSS_REPO_MAX_WARNINGS) {
+        cbm_log_warn("cross_repo.public_paths", "warnings_total",
+                     cr_itoa(ctx->result->warnings_total));
     }
     return ok;
 }

@@ -86,7 +86,7 @@ Notes:
 - The file is read when the cross-repo run starts, so a change needs a new run, not a new index.
 - The global config has no such key.
 
-The response of the run lists what is wrong with the settings in `warnings`, the first 20 of them (`warnings_total` has the number when there are more). The log has them all. Each has a `code`, the `project`, the `path`, and, when two are involved, `other_project` and `other_path`:
+The response of the run lists what is wrong with the settings in `warnings`, the first 20 of them (`warnings_total` has the number when there are more). The log has the same ones. Each has a `code`, the `project`, the `path`, and, when two are involved, `other_project` and `other_path`:
 
 | Code | Meaning |
 |------|---------|

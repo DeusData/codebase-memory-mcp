@@ -25,7 +25,7 @@ typedef struct {
     char *other_path;    /* and its public path */
 } cbm_cross_repo_warning_t;
 
-/* A run keeps this many warnings; the log has them all. */
+/* A run keeps, and logs, this many warnings. */
 enum { CBM_CROSS_REPO_MAX_WARNINGS = 20 };
 
 /* Result of a cross-repo matching run. */

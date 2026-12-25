@@ -6,6 +6,7 @@
 #include "test_helpers.h"
 
 #include "foundation/compat.h"
+#include "foundation/log.h"
 #include "pipeline/pass_cross_repo.h"
 #include "pipeline/pipeline_internal.h"
 
@@ -2937,6 +2938,35 @@ TEST(cross_repo_public_path_leaves_a_call_to_its_full_path_issue3569) {
     PASS();
 }
 
+static int cross_repo_public_path_lines;
+
+static void cross_repo_count_public_path_lines(const char *line) {
+    cross_repo_public_path_lines += strstr(line, "public_path") != NULL;
+}
+
+/* Two copies of a project have all their public paths twice. The log gets the
+ * first of the warnings and their number, not a line for each. */
+TEST(cross_repo_public_path_warnings_do_not_fill_the_log_issue3569) {
+    enum { MANY = 100 };
+    char setting[CBM_SZ_4K] = "{\"public_paths\":{\"/api/cart/\":\"/\"";
+    size_t len = strlen(setting);
+    for (int i = 0; i < MANY; i++) {
+        len += (size_t)snprintf(setting + len, sizeof(setting) - len, ",\"/api/%d/\":\"/\"", i);
+    }
+    snprintf(setting + len, sizeof(setting) - len, "}}");
+    cross_repo_fixture_t fixture;
+    bool ok = cross_repo_fixture_begin(&fixture) &&
+              cross_repo_seed_public_paths(&fixture, setting, setting);
+    cross_repo_public_path_lines = 0;
+    cbm_log_set_sink(cross_repo_count_public_path_lines);
+    int links = ok ? cross_repo_link_all("web") : -1;
+    cbm_log_set_sink(NULL);
+    cross_repo_fixture_end(&fixture);
+    ASSERT_EQ(links, 0);
+    ASSERT_EQ(cross_repo_public_path_lines, 21);
+    PASS();
+}
+
 /* The number of public paths does not matter: the last of many links too. */
 TEST(cross_repo_public_path_is_found_among_many_issue3569) {
     enum { MANY = 1500, ROOM = 64 * 1024 };
@@ -3265,6 +3295,7 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_public_path_changes_no_other_link_issue3569);
     RUN_TEST(cross_repo_public_path_leaves_a_call_to_its_full_path_issue3569);
     RUN_TEST(cross_repo_public_path_is_found_among_many_issue3569);
+    RUN_TEST(cross_repo_public_path_warnings_do_not_fill_the_log_issue3569);
     RUN_TEST(cross_repo_angular_http_client_exact_verb_matching_issue2768);
     RUN_TEST(cross_repo_accepts_project_with_missed_shadow_row_issue1609);
     RUN_TEST(cross_repo_null_target_fails_without_dereference);
