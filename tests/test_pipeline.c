@@ -48171,15 +48171,20 @@ TEST(registry_is_import_reachable) {
     const char *import_vals[] = {"proj.handler", "proj.shared.utils"};
 
     /* Exact match: proj.handler.Process → true */
-    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.handler.Process", import_vals, 2));
+    ASSERT_TRUE(
+        cbm_registry_is_import_reachable("proj.handler.Process", import_vals, 2, CBM_LANG_COUNT));
     /* Sub-package: proj.handler.sub.Process → true (handler contains handler) */
-    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.handler.sub.Process", import_vals, 2));
+    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.handler.sub.Process", import_vals, 2,
+                                                 CBM_LANG_COUNT));
     /* Nested match: proj.shared.utils.Helper → true */
-    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.shared.utils.Helper", import_vals, 2));
+    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.shared.utils.Helper", import_vals, 2,
+                                                 CBM_LANG_COUNT));
     /* Unrelated: proj.billing.Process → false */
-    ASSERT_FALSE(cbm_registry_is_import_reachable("proj.billing.Process", import_vals, 2));
+    ASSERT_FALSE(
+        cbm_registry_is_import_reachable("proj.billing.Process", import_vals, 2, CBM_LANG_COUNT));
     /* Completely unrelated: unrelated.pkg.Func → false */
-    ASSERT_FALSE(cbm_registry_is_import_reachable("unrelated.pkg.Func", import_vals, 2));
+    ASSERT_FALSE(
+        cbm_registry_is_import_reachable("unrelated.pkg.Func", import_vals, 2, CBM_LANG_COUNT));
     PASS();
 }
 

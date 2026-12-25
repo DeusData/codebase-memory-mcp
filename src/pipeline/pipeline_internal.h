@@ -2699,8 +2699,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      a class nested beside it before one of that name elsewhere. An index
  *      built before links uses and writes of a class's own fields, and such
  *      bases, to other classes, so it rebuilds once on upgrade.
+ *  74: a Java or Kotlin import makes a candidate reachable by whole segments of
+ *      its name (registry.c, is_import_reachable): importing `p.Order` no longer
+ *      prefers the members of `p.OrderItem`. An index built before holds such
+ *      picks for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 73 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 74 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
