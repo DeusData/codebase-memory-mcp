@@ -4693,12 +4693,12 @@ int cbm_test_enclosing_sweep_mismatches(const CBMFileResult *result) {
  * file spells in a "/<package>.<Service>/<Method>" string (a *_FullMethodName
  * constant, or the argument of Invoke in older output). NULL when the file names
  * none, or two that differ. */
-static const char *go_grpc_full_name(CBMArena *a, const char *source, size_t source_len,
-                                     const char *name, size_t name_len) {
+static const char *grpc_full_name(CBMArena *a, const char *source, size_t source_len,
+                                  const char *name, size_t name_len, char quote) {
     const char *end = source + source_len;
     const char *found = NULL;
     size_t found_len = 0;
-    for (const char *p = source; (p = memchr(p, '"', (size_t)(end - p))) != NULL;) {
+    for (const char *p = source; (p = memchr(p, quote, (size_t)(end - p))) != NULL;) {
         p++;
         if (p == end || *p != '/') {
             continue;
@@ -4809,7 +4809,7 @@ static void cbm_go_grpc_types(CBMFileResult *result, const char *source, int sou
             go_grpc_type_service(def->name, strlen(def->name), interface ? "" : "Unimplemented",
                                  interface ? "Client" : "Server", &name_len);
         const char *service =
-            name ? go_grpc_full_name(&result->arena, source, (size_t)source_len, name, name_len)
+            name ? grpc_full_name(&result->arena, source, (size_t)source_len, name, name_len, '"')
                  : NULL;
         if (service) {
             def->extra_props = cbm_props_with_pair(&result->arena, def->extra_props,
@@ -4820,6 +4820,30 @@ static void cbm_go_grpc_types(CBMFileResult *result, const char *source, int sou
         if (serves) {
             def->extra_props =
                 cbm_props_with_pair(&result->arena, def->extra_props, CBM_PROP_GRPC_SERVES, serves);
+        }
+    }
+}
+
+/* Mark the client classes <X>Stub of a generated Python file with their service. */
+static void cbm_py_grpc_types(CBMFileResult *result, const char *source, int source_len,
+                              CBMLanguage language, const char *rel_path) {
+    if (language != CBM_LANG_PYTHON || !rel_path || !strstr(rel_path, "_pb2_grpc.py")) {
+        return;
+    }
+    for (int i = 0; i < result->defs.count; i++) {
+        CBMDefinition *def = &result->defs.items[i];
+        if (!def->label || !def->name || strcmp(def->label, "Class") != 0) {
+            continue;
+        }
+        size_t name_len = 0;
+        const char *name =
+            go_grpc_type_service(def->name, strlen(def->name), "", "Stub", &name_len);
+        const char *service =
+            name ? grpc_full_name(&result->arena, source, (size_t)source_len, name, name_len, '\'')
+                 : NULL;
+        if (service) {
+            def->extra_props = cbm_props_with_pair(&result->arena, def->extra_props,
+                                                   CBM_PROP_GRPC_SERVICE, service);
         }
     }
 }
@@ -5340,6 +5364,7 @@ static CBMFileResult *extract_file_ex_body(
     cbm_scope_end(scope);
     cbm_swift_type_imports(result, language);
     cbm_go_grpc_types(result, source, source_len, language);
+    cbm_py_grpc_types(result, source, source_len, language, rel_path);
     if (cbm_lang_needs_cpp_branch_views(language)) {
         extract_cpp_branch_views(&ctx, ts_lang, timeout_micros);
     }

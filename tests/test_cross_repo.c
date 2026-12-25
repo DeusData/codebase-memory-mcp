@@ -2020,6 +2020,68 @@ TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953) {
     PASS();
 }
 
+/* A Python client of an installed package reaches the service whose .proto its
+ * module names, whichever project the pass runs from, though the project itself
+ * and another one declare an AuthService of another package. Without that .proto
+ * it reaches none of them. */
+TEST(cross_repo_python_grpc_module_picks_the_proto) {
+    static const char PROTO[] =
+        "syntax = \"proto3\";\n\npackage %s;\n\nmessage Req {}\n\n"
+        "service AuthService {\n  rpc GetPublicKey (Req) returns (Req);\n}\n";
+    enum { CLIENT, OTHER, RIGHT, PROJECTS };
+    static const struct {
+        const char *package, *path;
+    } protos[PROJECTS] = {{"auth.private.v1", "proto/auth/private/v1/auth.proto"},
+                          {"auth.client.v1", "proto/auth/client/v1/auth.proto"},
+                          {"authpb", "authpb/auth.proto"}};
+    static const struct {
+        int from, to[2], count;
+        int links[PROJECTS]; /* CROSS_GRPC_CALLS in each project after the run */
+    } runs[] = {{OTHER, {CLIENT}, 1, {0, 0, 0}},
+                {RIGHT, {CLIENT}, 1, {1, 0, 1}},
+                {CLIENT, {OTHER, RIGHT}, 2, {1, 0, 1}},
+                {OTHER, {CLIENT, RIGHT}, 2, {1, 0, 1}}};
+    cross_repo_fixture_t fixture;
+    if (!cross_repo_fixture_begin(&fixture)) {
+        cross_repo_fixture_end(&fixture);
+        FAIL("failed to initialize cross-repo fixture");
+    }
+    char names[PROJECTS][256] = {{0}};
+    bool ok = true;
+    for (int i = 0; ok && i < PROJECTS; i++) {
+        char dir[256] = "/tmp/cbm_cr953m_XXXXXX";
+        char body[512];
+        snprintf(body, sizeof(body), PROTO, protos[i].package);
+        ok = cbm_mkdtemp(dir) != NULL && th_write_file(TH_PATH(dir, protos[i].path), body) == 0 &&
+             (i != CLIENT ||
+              th_write_file(TH_PATH(dir, "shop/keys.py"),
+                            "from contracts.authpb.auth_pb2_grpc import AuthServiceStub\n\n\n"
+                            "def key(channel):\n"
+                            "    return AuthServiceStub(channel).GetPublicKey('a')\n") == 0) &&
+             cross_repo_index(dir, names[i], sizeof(names[i]));
+        th_rmtree(dir);
+    }
+    int wrong = 0;
+    for (size_t r = 0; ok && r < sizeof(runs) / sizeof(runs[0]); r++) {
+        const char *to[] = {names[runs[r].to[0]], names[runs[r].to[1]]};
+        cbm_cross_repo_result_t result =
+            cbm_cross_repo_match(names[runs[r].from], to, runs[r].count);
+        ok = !result.failed;
+        cbm_cross_repo_result_free(&result);
+        for (int i = 0; ok && i < PROJECTS; i++) {
+            int links = cross_repo_count_edges(&fixture, names[i], "CROSS_GRPC_CALLS");
+            if (links != runs[r].links[i]) {
+                printf("  run %zu, project %d: %d links\n", r, i, links);
+                wrong++;
+            }
+        }
+    }
+    cross_repo_fixture_end(&fixture);
+    ASSERT_TRUE(ok);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* A generated client of the project itself, held in a field or a parameter: the
  * type names the service, whatever the variable is called. */
 TEST(cross_repo_grpc_service_is_named_by_the_client_type_issue953) {
@@ -2911,6 +2973,7 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_grpc_client_of_another_module_issue953);
     RUN_TEST(cross_repo_grpc_package_picks_the_service_issue953);
     RUN_TEST(cross_repo_grpc_unknown_package_needs_one_service_issue953);
+    RUN_TEST(cross_repo_python_grpc_module_picks_the_proto);
     RUN_TEST(cross_repo_grpc_service_is_named_by_the_client_type_issue953);
     RUN_TEST(cross_repo_grpc_service_without_package_issue953);
     RUN_TEST(cross_repo_grpc_call_reaches_the_go_server_issue953);

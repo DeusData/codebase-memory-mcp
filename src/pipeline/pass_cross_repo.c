@@ -34,7 +34,7 @@
 
 enum {
     CR_PATH_BUF = 4096,
-    CR_QN_BUF = 512,
+    CR_QN_BUF = 768,
     CR_PROPS_BUF = 2048,
     CR_DB_EXT_LEN = 3, /* strlen(".db") */
     CR_INIT_CAP = 32,
@@ -1401,15 +1401,17 @@ static bool lookup_node_qn(struct sqlite3 *db, int64_t node_id, char *out, size_
  * (__grpc__<Service>/<Method>): the one full key behind it, or "" when several
  * services share the name, as its .proto files declare them (full_by_short) and
  * as its Go servers tell them (by_code); and in how many Routes code serves
- * one. */
+ * one. `protos` tells which service a module key belongs to. */
 typedef struct {
     CBMArena arena;
     CBMHashTable *full_by_short;
     CBMHashTable *by_code;
     CBMHashTable *servers;
+    cbm_grpc_protos_t protos;
 } cr_grpc_names_t;
 
 static void cr_grpc_names_free(cr_grpc_names_t *names) {
+    cbm_grpc_protos_free(&names->protos);
     if (names->full_by_short) {
         cbm_ht_free(names->full_by_short);
         cbm_ht_free(names->by_code);
@@ -1539,16 +1541,31 @@ static bool cr_grpc_scope_load(cr_grpc_scope_t *scope, cbm_store_t *src_store, c
         return false;
     }
     scope->count = target_count + 1;
-    bool ok = cr_grpc_names_add(&scope->names[target_count], src_store);
+    bool ok = cr_grpc_names_add(&scope->names[target_count], src_store) &&
+              cbm_grpc_protos_load(&scope->names[target_count].protos, src_store, project);
     for (int i = 0; ok && i < target_count && !cr_cancel_requested(ctx); i++) {
         if (strcmp(targets[i], project) == 0) {
             continue;
         }
         cbm_store_t *store = cr_open_existing_project(targets[i]);
-        ok = store && cr_grpc_names_add(&scope->names[i], store);
+        ok = store && cr_grpc_names_add(&scope->names[i], store) &&
+             cbm_grpc_protos_load(&scope->names[i].protos, store, targets[i]);
         cbm_store_close(store);
     }
     return ok;
+}
+
+/* The full key of the service that the module key `route_qn` of project `caller`
+ * belongs to: the caller's own .proto files answer first, then those of every
+ * other project together. NULL when none or several fit. */
+static const char *cr_grpc_module_service(const cr_grpc_scope_t *scope, int caller,
+                                          const char *route_qn) {
+    const char *service = cbm_grpc_protos_find(&scope->names[caller].protos, route_qn);
+    for (int i = 0, own = service != NULL; !own && i < scope->count; i++) {
+        const char *one = cbm_grpc_protos_find(&scope->names[i].protos, route_qn);
+        service = !one ? service : (!service || strcmp(service, one) == 0 ? one : "");
+    }
+    return service && service[0] ? service : NULL;
 }
 
 /* The handler in `store` of the gRPC call of project `caller` of the scope whose
@@ -1557,10 +1574,20 @@ static bool cr_grpc_scope_load(cr_grpc_scope_t *scope, cbm_store_t *src_store, c
  * caller's own project tell it, and every other project of the run with its
  * .proto files and the packages its servers know. A server that does not know
  * its package (its generated code is in another module) has the name's short
- * key: it answers when no other server and no second service has the name. */
+ * key: it answers when no other server and no second service has the name. A
+ * module key means the service its .proto files tell, or none. */
 static int64_t cr_grpc_handler(const cr_grpc_scope_t *scope, int caller, cbm_store_t *store,
                                char *route_qn, size_t size, char *name, size_t name_sz, char *file,
                                size_t file_sz, bool *declared, bool *failed) {
+    *failed = false;
+    *declared = false;
+    if (cbm_grpc_module_key(route_qn)) {
+        const char *service = cr_grpc_module_service(scope, caller, route_qn);
+        if (!service) {
+            return 0;
+        }
+        snprintf(route_qn, size, "%s", service);
+    }
     const char *slash = strchr(route_qn, '/');
     const char *dot = NULL;
     for (const char *p = route_qn; slash && p < slash; p++) {
@@ -1592,8 +1619,6 @@ static int64_t cr_grpc_handler(const cr_grpc_scope_t *scope, int caller, cbm_sto
             sole = false;
         }
     }
-    *failed = false;
-    *declared = false;
     int64_t handler = 0;
     if (full[0]) {
         handler = find_route_handler(store, full, name, name_sz, file, file_sz, declared, failed);

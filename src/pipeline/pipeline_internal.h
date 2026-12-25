@@ -1689,6 +1689,33 @@ void cbm_pipeline_grpc_route_qn(char *out, size_t out_size, const char *full_nam
 void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb);
 void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
 
+/* A call through a Python client whose generated file is not in the project knows
+ * the file's module, and its Route has the module key
+ * __grpc__<module>_pb2_grpc.<Service>/<Method>. protoc names the module after the
+ * path of the .proto, so the key belongs to the service whose .proto lies there:
+ * the whole module path ends the file's path, or the .proto is in the directory
+ * its package names and the module path ends with that package and file. The name
+ * of the service alone is no evidence. Such a Route gets the HANDLES edges of
+ * that service (via CBM_GRPC_VIA_PATH), linked and unlinked with the short ones. */
+#define CBM_GRPC_VIA_PATH "proto_path"
+
+/* The rpcs of the .proto files of one or more projects, for the module keys. */
+typedef struct {
+    CBMArena arena;
+    CBMHashTable *by_short; /* short Route key -> its rpcs; NULL before the first add */
+} cbm_grpc_protos_t;
+
+bool cbm_grpc_module_key(const char *route_qn);
+/* `route_qn` is the full key of the rpc, `short_qn` its short one. False: no memory. */
+bool cbm_grpc_protos_add(cbm_grpc_protos_t *protos, const char *short_qn, const char *route_qn,
+                         const char *proto_path);
+/* The full key of the one service that the module key `route_qn` belongs to; ""
+ * when it may be one of several, NULL when it is none of them. */
+const char *cbm_grpc_protos_find(const cbm_grpc_protos_t *protos, const char *route_qn);
+void cbm_grpc_protos_free(cbm_grpc_protos_t *protos);
+/* Add the rpcs that the .proto files of an indexed project declare. */
+bool cbm_grpc_protos_load(cbm_grpc_protos_t *protos, cbm_store_t *store, const char *project);
+
 /* The full proto name of the service `node` (a .proto service, a generated
  * client, server base or a Go constant) stands for (CBM_PROP_GRPC_SERVICE), or false. */
 bool cbm_pipeline_grpc_service(const cbm_gbuf_node_t *node, char *out, size_t out_size);
@@ -2660,8 +2687,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      edge and no GRPC_CALLS to a service named after the class
  *      (pass_parallel.c). An index built before keeps such edges for its
  *      unchanged files, so it rebuilds once on upgrade.
+ *  72: Python: a call of a method of a gRPC client, <Service>Stub of a
+ *      *_pb2_grpc module, gets its GRPC_CALLS edge (py_lsp.c,
+ *      cbm_pipeline_emit_grpc_stub), to a Route with a module key when the
+ *      generated file is not in the project (cbm_grpc_protos_t). An index built
+ *      before lacks these edges for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 71 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 72 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2940,6 +2973,15 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
 bool cbm_pipeline_emit_rpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
                                 const CBMCall *call, const cbm_resolution_t *res,
                                 const cbm_gbuf_t *main_gbuf, cbm_svc_kind_t svc);
+
+/* Emit the GRPC_CALLS edge of an engine row that names a method of a Python gRPC
+ * client (CBM_LSP_GRPC_STUB): of a call, or of the method handed to another call
+ * (`self._call(self._stub.GetCart, request)`), whose edge says "via":"argument".
+ * A test hands it over to look at a replaced client, so such a row there makes no
+ * edge. False: no such row. Both call passes and both usage passes ask here. */
+bool cbm_pipeline_emit_grpc_stub(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                 const CBMResolvedCall *row, const char *callee, bool in_test,
+                                 const cbm_gbuf_t *main_gbuf, const char *project_name);
 
 /* Extraction back-pressure observability (pass_parallel.c): nap-cycle counter
  * for the over-budget collect+nap gate. Test hook — asserts the gate stops
