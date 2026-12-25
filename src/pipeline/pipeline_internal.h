@@ -2752,8 +2752,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      SIMILAR_TO and SEMANTICALLY_RELATED edges can change. An index built
  *      before holds the old fingerprint for its unchanged files, so it rebuilds
  *      once on upgrade.
+ *  82: Python: a type written through its module (`def f(x: models.User)`, also
+ *      after `import shop.models [as m]`) names the class there, and a call on
+ *      such a value reaches its method (py_lsp.c, pass_lsp_cross.c). An index
+ *      built before lacks those calls for its unchanged files, so it rebuilds
+ *      once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 81 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 82 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

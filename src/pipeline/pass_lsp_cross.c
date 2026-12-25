@@ -2772,6 +2772,39 @@ static char *pxc_kotlin_import_from_metadata(const CBMFileResult *result, const 
     return strdup(path);
 }
 
+/* `import a.b` binds a, the package itself. */
+static bool pxc_python_binds_root(const char *path, const char *local) {
+    size_t len = strlen(local);
+    return strncmp(path, local, len) == 0 && (path[len] == '.' || path[len] == '\0');
+}
+
+/* Whether every import that binds `local` is a plain `import local.x`: they all
+ * bind one package. */
+static bool pxc_python_one_root(const CBMFileResult *result, const char *local) {
+    for (int i = 0; i < result->imports.count; i++) {
+        const CBMImport *imp = &result->imports.items[i];
+        if (imp->local_name && imp->module_path && strcmp(imp->local_name, local) == 0 &&
+            !pxc_python_binds_root(imp->module_path, local))
+            return false;
+    }
+    return true;
+}
+
+/* The IMPORTS edge of `import a.b.c as m` may end at a package on the way, P.a:
+ * what the written path has beyond it, ".b.c". NULL when the target is the whole
+ * path or no part of it. */
+static const char *pxc_python_path_rest(const char *path, const char *qn, size_t qn_len) {
+    size_t len = strlen(path);
+    for (size_t held = len; held > 0; held--) {
+        if (held < len && path[held] != '.')
+            continue;
+        if (held < qn_len && memcmp(qn + qn_len - held, path, held) == 0 &&
+            qn[qn_len - held - 1] == '.')
+            return held < len ? path + held : NULL;
+    }
+    return NULL;
+}
+
 /* IMPORTS edges correctly target dependency modules, but Python from-imports
  * also carry a source-level member: `from target import handler` is extracted
  * as module_path=`target.handler` while its edge targets Module `P.target`.
@@ -2779,10 +2812,13 @@ static char *pxc_kotlin_import_from_metadata(const CBMFileResult *result, const 
  * non-aliased path. The shared Python registry must still materialize the
  * resulting exact QN before it earns CALL_REFERENCE. calls_reach (the
  * Python CALLS reach map, cbm_pxc_build_calls_import_map): the target's own
- * QN, no member reattached, as the sequential route's CALLS map holds it. */
+ * QN, no member reattached, as the sequential route's CALLS map holds it.
+ * lsp_map (the Python engine's map, cbm_pxc_build_import_map_ex): all of the
+ * path of `import a.b.c as m`. The search by name does without: its reach is the
+ * edge's target. */
 static char *pxc_import_value_qn(CBMLanguage lang, const CBMFileResult *result,
                                  const char *local_name, const cbm_gbuf_node_t *target,
-                                 bool calls_reach) {
+                                 bool calls_reach, bool lsp_map) {
     if (!target || !target->qualified_name)
         return NULL;
     if (lang == CBM_LANG_KOTLIN)
@@ -2801,21 +2837,26 @@ static char *pxc_import_value_qn(CBMLanguage lang, const CBMFileResult *result,
     const size_t init_len = strlen(".__init__");
     if (target_len > init_len && strcmp(target_qn + target_len - init_len, ".__init__") == 0)
         target_len -= init_len;
+    bool package = target->label && strcmp(target->label, "Folder") == 0;
+    const char *rest = lsp_map && package && path && !pxc_python_binds_root(path, local_name)
+                           ? pxc_python_path_rest(path, target_qn, target_len)
+                           : NULL;
     const char *source_leaf = pxc_import_leaf(path);
     size_t leaf_len = source_leaf ? strlen(source_leaf) : 0;
     bool names_target = target_len > leaf_len && target_qn[target_len - leaf_len - 1] == '.' &&
                         strncmp(target_qn + target_len - leaf_len, source_leaf, leaf_len) == 0;
-    if (!path || !source_leaf || strcmp(source_leaf, local_name) != 0 || names_target ||
-        !target->label ||
-        (strcmp(target->label, "Module") != 0 && strcmp(target->label, "Folder") != 0)) {
+    if (!rest && (!path || !source_leaf || strcmp(source_leaf, local_name) != 0 || names_target ||
+                  !target->label ||
+                  (strcmp(target->label, "Module") != 0 && strcmp(target->label, "Folder") != 0))) {
         return cbm_strndup(target_qn, target_len);
     }
 
-    size_t need = target_len + 1 + leaf_len + 1;
+    const char *beyond = rest ? rest + 1 : source_leaf;
+    size_t need = target_len + 1 + strlen(beyond) + 1;
     char *qualified = (char *)malloc(need);
     if (!qualified)
         return NULL;
-    snprintf(qualified, need, "%.*s.%s", (int)target_len, target_qn, source_leaf);
+    snprintf(qualified, need, "%.*s.%s", (int)target_len, target_qn, beyond);
     return qualified;
 }
 
@@ -2916,6 +2957,17 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf,
         return NULL;
     snprintf(qualified, need, "%s.%s", project_name, module_path);
     return qualified;
+}
+
+/* The top-level package or folder `name` as a file of the project sees it. */
+static char *pxc_python_root_qn(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                const char *project_name, const char *rel_path, const char *name) {
+    char *package = pxc_python_package_import_qn(gbuf, packages, project_name, rel_path, name);
+    if (package)
+        return package;
+    const cbm_gbuf_node_t *node = cbm_pipeline_lsp_target_node(gbuf, project_name, name, false);
+    bool folder = node && node->label && strcmp(node->label, "Folder") == 0;
+    return folder ? cbm_strndup(node->qualified_name, strlen(node->qualified_name)) : NULL;
 }
 
 /* The node a Python local without an IMPORTS edge names, for the CALLS
@@ -3023,9 +3075,13 @@ int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const cbm_python_packages_t
                                        out_keys, out_vals, out_count);
 }
 
-bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result) {
+bool cbm_pxc_needs_lsp_map(CBMLanguage lang, const CBMFileResult *result) {
     for (int i = 0; result && i < result->imports.count; i++) {
-        if (!cbm_import_binds_runtime_name(&result->imports.items[i]))
+        const CBMImport *imp = &result->imports.items[i];
+        if (!cbm_import_binds_runtime_name(imp))
+            return true;
+        const char *leaf = lang == CBM_LANG_PYTHON ? pxc_import_leaf(imp->module_path) : NULL;
+        if (leaf && imp->local_name && strcmp(leaf, imp->local_name) != 0)
             return true;
     }
     return false;
@@ -3122,7 +3178,9 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
         bool binds = include_type_only ||
                      (calls_reach ? pxc_python_row_binds_runtime(result, local, target)
                                   : cbm_imports_local_binds_runtime_name(imports, local));
-        char *value = binds ? pxc_import_value_qn(lang, result, local, target, calls_reach) : NULL;
+        char *value =
+            binds ? pxc_import_value_qn(lang, result, local, target, calls_reach, include_type_only)
+                  : NULL;
         if (!value) {
             free(local);
             continue;
@@ -3145,15 +3203,20 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_pa
         }
         bool ambiguous = false;
         const char *path = pxc_unique_import_path(result, imp->local_name, &ambiguous);
-        if (ambiguous || !path)
+        /* the engine's map: several `import a.x` bind the package a */
+        bool one_root = ambiguous && include_type_only && lang == CBM_LANG_PYTHON &&
+                        pxc_python_one_root(result, imp->local_name);
+        if (!path && !one_root)
             continue;
         char *value = NULL;
-        if (lang == CBM_LANG_KOTLIN) {
+        if (one_root) {
+            value = pxc_python_root_qn(gbuf, packages, project_name, rel_path, imp->local_name);
+        } else if (lang == CBM_LANG_KOTLIN) {
             value = pxc_kotlin_import_from_metadata(result, imp->local_name);
         } else if (calls_reach) {
             const cbm_gbuf_node_t *node =
                 pxc_python_import_reach_node(gbuf, project_name, imp->local_name, path);
-            value = pxc_import_value_qn(lang, result, imp->local_name, node, true);
+            value = pxc_import_value_qn(lang, result, imp->local_name, node, true, false);
         } else {
             value = pxc_python_import_from_metadata(gbuf, packages, project_name, rel_path,
                                                     imp->local_name, path);

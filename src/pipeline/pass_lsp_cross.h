@@ -170,7 +170,9 @@ int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const cbm_python_packages_t
 /* As cbm_pxc_build_import_map (which is include_type_only = false, the CALLS
  * map), but with include_type_only also binding annotation-only imports
  * (Python `if TYPE_CHECKING:`), for the consumers that resolve annotations:
- * the Python LSP and the cross-file base/field-type resolution (#1277). */
+ * the Python LSP and the cross-file base/field-type resolution (#1277). There a
+ * Python name also stands for the whole module it is given to: a.b.c for
+ * `import a.b.c as m`, whose edge may end at the package a. */
 int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
                                 const char *project_name, const char *rel_path, CBMLanguage lang,
                                 const CBMFileResult *result, bool include_type_only,
@@ -188,9 +190,10 @@ int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const cbm_python_pack
                                    const char *project_name, const char *rel_path, CBMLanguage lang,
                                    const CBMFileResult *result, const char ***out_keys,
                                    const char ***out_vals, int *out_count);
-/* True when the file records an annotation-only import (the LSP map then
- * differs from the CALLS map and must be built separately). */
-bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result);
+/* True when the LSP map may differ from the CALLS map and must be built
+ * separately: the file records an annotation-only import or, in Python, one that
+ * binds another name than the last of its path. */
+bool cbm_pxc_needs_lsp_map(CBMLanguage lang, const CBMFileResult *result);
 
 void cbm_pxc_free_import_map(const char **keys, const char **vals, int count);
 
