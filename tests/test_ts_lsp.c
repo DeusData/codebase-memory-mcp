@@ -745,6 +745,58 @@ TEST(tslsp_diag_unknown_call_emits_unresolved) {
     PASS();
 }
 
+/* Issue #3515: an untyped parameter takes its type from the array literals the
+ * file passes for it, so `columns.map(...)` and the callback's `column.*` call
+ * resolve. Unknown receivers stay unresolved. */
+static int count_unresolved_named(const CBMFileResult *r, const char *name) {
+    int n = 0;
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &r->resolved_calls.items[i];
+        if (rc->confidence <= 0 && rc->callee_qn && strstr(rc->callee_qn, name))
+            n++;
+    }
+    return n;
+}
+
+TEST(tslsp_js_array_arg_informs_param_issue3515) {
+    CBMFileResult *r = extract_js("function headings(columns) {\n"
+                                  "  return columns.map(column => column.toUpperCase());\n"
+                                  "}\n"
+                                  "function render() {\n"
+                                  "  return headings([\"title\", \"date\"]);\n"
+                                  "}\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(require_resolved(r, "headings", "map") >= 0);
+    ASSERT_TRUE(require_resolved(r, "headings", "toUpperCase") >= 0);
+    ASSERT_EQ(count_unresolved_named(r, "map"), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tslsp_js_array_arg_conflicting_callers_stay_unknown_issue3515) {
+    CBMFileResult *r = extract_js("function headings(columns) {\n"
+                                  "  return columns.map(c => c);\n"
+                                  "}\n"
+                                  "function a() { return headings([\"x\"]); }\n"
+                                  "function b() { return headings([1, 2]); }\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(find_resolved(r, "headings", "map") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(tslsp_js_array_arg_escaping_function_stays_unknown_issue3515) {
+    CBMFileResult *r = extract_js("function headings(columns) {\n"
+                                  "  return columns.map(c => c);\n"
+                                  "}\n"
+                                  "function a() { return headings([\"x\"]); }\n"
+                                  "const keep = headings;\n");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(find_resolved(r, "headings", "map") < 0);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── Category 26: crash safety ─────────────────────────────────────────────── */
 
 TEST(tslsp_nocrash_unclosed_string) {
@@ -6592,6 +6644,9 @@ SUITE(ts_lsp) {
     RUN_TEST(tslsp_diag_unknown_call_emits_unresolved);
 
     /* Category 26: crash safety */
+    RUN_TEST(tslsp_js_array_arg_informs_param_issue3515);
+    RUN_TEST(tslsp_js_array_arg_conflicting_callers_stay_unknown_issue3515);
+    RUN_TEST(tslsp_js_array_arg_escaping_function_stays_unknown_issue3515);
     RUN_TEST(tslsp_nocrash_unclosed_string);
     RUN_TEST(tslsp_nocrash_self_referential_alias);
     RUN_TEST(tslsp_nocrash_deep_generic);

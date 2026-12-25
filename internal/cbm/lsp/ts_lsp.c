@@ -4069,6 +4069,83 @@ static void process_node(TSLSPContext *ctx, TSNode node) {
     }
 }
 
+/* Issue #3515: an untyped parameter of a plain top-level function declaration
+ * takes its type from the array literals the same file passes for it. Every
+ * mention of the function name must be a direct call whose argument at this
+ * position is an array literal of one element type. A second declaration, a
+ * reference that is not a call (the function escapes), an export, or callers
+ * that disagree leave the parameter unknown. */
+enum { TS_ARG_INFER_MAX_SOURCE = 262144 };
+
+static const CBMType *ts_infer_param_from_array_calls(TSLSPContext *ctx, TSNode func_node,
+                                                      uint32_t param_index) {
+    if (!ctx->source || ctx->source_len <= 0 || ctx->source_len > TS_ARG_INFER_MAX_SOURCE)
+        return NULL;
+    if (strcmp(ts_node_type(func_node), "function_declaration") != 0)
+        return NULL;
+    TSNode name_node = ts_node_child_by_field_name(func_node, "name", TS_LSP_FIELD_LEN("name"));
+    TSNode parent = ts_node_parent(func_node);
+    if (ts_node_is_null(name_node) || ts_node_is_null(parent) ||
+        strcmp(ts_node_type(parent), "program") != 0)
+        return NULL;
+    char *fname = node_text(ctx, name_node);
+    if (!fname || !*fname)
+        return NULL;
+
+    const CBMType *found = NULL;
+    bool ok = true;
+    TSTreeCursor cursor = ts_tree_cursor_new(parent);
+    bool descend = true;
+    for (;;) {
+        TSNode cur = ts_tree_cursor_current_node(&cursor);
+        if (descend && strcmp(ts_node_type(cur), "identifier") == 0 &&
+            ts_node_start_byte(cur) != ts_node_start_byte(name_node)) {
+            char *t = node_text(ctx, cur);
+            if (t && strcmp(t, fname) == 0) {
+                TSNode call = ts_node_parent(cur);
+                TSNode callee = ts_node_is_null(call)
+                                    ? call
+                                    : ts_node_child_by_field_name(call, "function",
+                                                                  TS_LSP_FIELD_LEN("function"));
+                TSNode args = ts_node_is_null(call)
+                                  ? call
+                                  : ts_node_child_by_field_name(call, "arguments",
+                                                                TS_LSP_FIELD_LEN("arguments"));
+                if (ts_node_is_null(call) || strcmp(ts_node_type(call), "call_expression") != 0 ||
+                    ts_node_is_null(callee) || ts_node_start_byte(callee) != ts_node_start_byte(cur) ||
+                    ts_node_is_null(args) || param_index >= ts_node_named_child_count(args)) {
+                    ok = false;
+                    break;
+                }
+                TSNode arg = ts_node_named_child(args, param_index);
+                if (strcmp(ts_node_type(arg), "array") != 0) {
+                    ok = false;
+                    break;
+                }
+                const CBMType *at = ts_eval_expr_type(ctx, arg);
+                if (!at || at->kind != CBM_TYPE_TEMPLATE ||
+                    !at->data.template_type.template_args ||
+                    cbm_type_is_unknown(at->data.template_type.template_args[0]) ||
+                    (found && !cbm_type_equal(found, at))) {
+                    ok = false;
+                    break;
+                }
+                found = at;
+            }
+        }
+        if (descend && ts_tree_cursor_goto_first_child(&cursor))
+            continue;
+        descend = true;
+        if (ts_tree_cursor_goto_next_sibling(&cursor))
+            continue;
+        descend = false;
+        if (!ts_tree_cursor_goto_parent(&cursor))
+            break;
+    }
+    ts_tree_cursor_delete(&cursor);
+    return ok ? found : NULL;
+}
+
 static void process_function_body(TSLSPContext *ctx, TSNode func_node, const char *func_qn,
                                   const char *class_qn) {
     if (ts_node_is_null(func_node))
@@ -4113,6 +4190,20 @@ static void process_function_body(TSLSPContext *ctx, TSNode func_node, const cha
                     cbm_scope_bind(ctx->current_scope, pname, ptype);
                 }
             }
+        }
+
+        // Still-unknown plain identifier params: infer from array-literal callers.
+        for (uint32_t i = 0; i < nc; i++) {
+            TSNode p = ts_node_named_child(params, i);
+            if (strcmp(ts_node_type(p), "identifier") != 0)
+                continue;
+            char *pn = node_text(ctx, p);
+            const CBMType *cur = pn ? cbm_scope_lookup(ctx->current_scope, pn) : NULL;
+            if (!pn || (cur && !cbm_type_is_unknown(cur)))
+                continue;
+            const CBMType *inf = ts_infer_param_from_array_calls(ctx, func_node, i);
+            if (inf)
+                cbm_scope_bind(ctx->current_scope, pn, inf);
         }
     }
 
