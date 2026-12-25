@@ -1429,6 +1429,10 @@ static const ts_file_t py_remod_files[] = {
                    "def by_shadow():\n    return shown.go()\n\n\n"
                    "class Mine(table.Table):\n    def by_base(self):\n"
                    "        return self.render()\n"},
+    {"pkg/shop/__init__.py", ""},
+    {"web/api.py", "def parts():\n    return 0\n"},
+    {"pkg/shop/app.py", "from ..parts import table\n\n\n"
+                        "def by_dots():\n    return table.Table().render()\n"},
     {NULL, NULL}};
 
 static int py_remod_check(cbm_store_t *s, const char *project, const char *label) {
@@ -1437,11 +1441,13 @@ static int py_remod_check(cbm_store_t *s, const char *project, const char *label
     int chain = ts_calls_to(s, project, "by_chain", "pkg.parts._table.Table.render", TS_LSP);
     int plain = ts_calls_to(s, project, "by_plain", "pkg.parts.plain.draw", TS_LSP);
     int shadow = ts_calls_to(s, project, "by_shadow", "pkg.parts.real.shadow.go", TS_LSP);
+    int dots = ts_calls_to(s, project, "by_dots", "pkg.parts._table.Table.render", TS_LSP);
     int base = ts_calls_to(s, project, "by_base", "pkg.parts._table.Table.render", TS_LSP);
     printf("  python module handed on (%s): name=%d package=%d chain=%d plain=%d shadow=%d "
-           "base=%d\n",
-           label, name, package, chain, plain, shadow, base);
-    return !(name == 1 && package == 1 && chain == 1 && plain == 1 && shadow == 1 && base == 1);
+           "base=%d dots=%d\n",
+           label, name, package, chain, plain, shadow, base, dots);
+    return !(name == 1 && package == 1 && chain == 1 && plain == 1 && shadow == 1 && base == 1 &&
+             dots == 1);
 }
 
 TEST(type_scope_python_reexported_module) {

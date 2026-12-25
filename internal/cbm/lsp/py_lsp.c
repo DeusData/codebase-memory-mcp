@@ -987,6 +987,12 @@ static const CBMType *py_canonical_named_import(PyLSPContext *ctx, int index, co
     }
     if (cbm_registry_is_module(reg, qn))
         return cbm_type_module(ctx->arena, qn);
+    /* A relative import (`from ..parts import table`) may come with another
+     * `parts` of the project; the names of this module have the right one. */
+    const char *own =
+        cbm_registry_lookup_export(reg, ctx->module_qn, ctx->import_local_names[index]);
+    if (own && cbm_registry_is_module(reg, own))
+        return cbm_type_module(ctx->arena, own);
     return named;
 }
 
