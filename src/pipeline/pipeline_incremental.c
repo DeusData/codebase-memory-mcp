@@ -32,6 +32,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "graph_buffer/graph_buffer.h"
 #include "discover/discover.h"
 #include "foundation/log.h"
+#include "foundation/dyn_array.h"
 #include "foundation/hash_table.h"
 #include "foundation/mem_core.h"
 #include "foundation/compat.h"
@@ -1812,10 +1813,9 @@ static int surface_removed_names(const char *stored_json, const char *fresh_json
 /* The doc-link view of one changed (fresh_json set) or deleted (fresh_json
  * NULL) file: the names it no longer declares go to `removed`. false when the
  * change cannot be repaired file by file (the rules above) or the stored data
- * cannot be read -- either way the caller declines. *lost (when given): the
- * file's scope no longer has all its declarations. */
+ * cannot be read -- either way the caller declines. */
 static bool doc_scope_repairable(const char *stored_json, const char *fresh_json,
-                                 CBMHashTable *removed, bool *lost) {
+                                 CBMHashTable *removed) {
     char *stored_dl = NULL;
     char *fresh_dl = NULL;
     bool ok = surface_dl_scope(stored_json, &stored_dl) &&
@@ -1823,9 +1823,6 @@ static bool doc_scope_repairable(const char *stored_json, const char *fresh_json
               cbm_doclinks_scope_delta(stored_dl, fresh_dl, removed_name_put, removed) ==
                   CBM_DOCLINK_DELTA_LOCAL &&
               surface_removed_names(stored_json, fresh_json, removed) == 0;
-    if (lost) { /* a local change only takes lines away */
-        *lost = stored_dl && fresh_dl && strcmp(stored_dl, fresh_dl) != 0;
-    }
     cbm_free(CBM_MEM_CLASS_OTHER, stored_dl);
     cbm_free(CBM_MEM_CLASS_OTHER, fresh_dl);
     return ok;
@@ -3205,54 +3202,143 @@ static const char *closure_ansible_dependent_decline(cbm_store_t *store, const c
     return NULL;
 }
 
-/* Does a JS/TS file have `export * from` the file `path`, or from the folder
- * `path`? -1 on a lookup error. */
-static int closure_star_exported_as(cbm_store_t *store, const char *project, const char *path) {
-    cbm_node_t *nodes = NULL;
-    int count = 0;
-    if (cbm_store_find_nodes_by_file(store, project, path, &nodes, &count) != CBM_STORE_OK) {
-        return CBM_NOT_FOUND;
+/* ── Importers through an index file ──
+ *
+ * A file that imports a definition directly has its IMPORTS edge into the
+ * defining file, so it is read again whenever that file's declarations change. A
+ * file that imports it through an index (`export * from './a'`) has the edge into
+ * the index. A call may still lead from it into the changed file, but need not:
+ * a call on a parameter whose class is declared there ends at the class's base,
+ * a value that was no function got no call, and a name that two files behind the
+ * index export got none either. So these files are found by the names they
+ * import, and read again as if they had imported the file directly. */
+typedef struct {
+    CBMHashTable *rows;    /* rel_path -> cbm_lsp_surface_row_t, the stored generation */
+    CBMHashTable *names;   /* the names under which the file's definitions are passed on */
+    CBMHashTable *reached; /* the files that pass one on, and the file itself */
+    CBM_DYN_ARRAY(const char *) files; /* the same, in the order they were reached */
+    CBMHashTable *importers;
+    const cbm_lsp_surface_row_t *row; /* the importing file of the last edge, */
+    char *scope;                      /* and its scope */
+    int edges;
+    bool failed;
+} index_walk_t;
+
+/* The edges read for one changed file. A walk that needs more ends in the full
+ * rebuild, which is quicker by then. */
+enum { INDEX_WALK_EDGES = 1000000 };
+
+static bool index_walk_has(const index_walk_t *w, const char *name, size_t n) {
+    char key[CBM_SZ_1K]; /* as name_set_add_n: the set has no longer one */
+    if (n >= sizeof(key)) {
+        return false;
     }
-    int star = 0;
-    for (int i = 0; i < count && star == 0; i++) {
-        const char *label = nodes[i].label;
-        if (!label || (strcmp(label, "File") != 0 && strcmp(label, "Module") != 0 &&
-                       strcmp(label, "Folder") != 0)) {
-            continue;
-        }
-        cbm_edge_t *edges = NULL;
-        int edge_count = 0;
-        if (cbm_store_find_edges_by_target_type(store, nodes[i].id, "IMPORTS", &edges,
-                                                &edge_count) != CBM_STORE_OK) {
-            star = CBM_NOT_FOUND;
-        }
-        for (int j = 0; j < edge_count && star == 0; j++) {
-            star = edges[j].properties_json &&
-                   strstr(edges[j].properties_json, "\"reexport\":\"star\"") != NULL;
-        }
-        cbm_store_free_edges(edges, edge_count);
-    }
-    cbm_store_free_nodes(nodes, count);
-    return star;
+    memcpy(key, name, n);
+    key[n] = '\0';
+    return cbm_ht_get(w->names, key) != NULL;
 }
 
-/* A name that two star targets of one barrel export comes from neither
- * (pass_lsp_cross.c). When one of them loses it, the files that import it from
- * the barrel get the other one, and nothing in the graph leads from the
- * changed file to them: a file that lost a declaration while another one has
- * `export *` from it declines to the full rebuild. Returns the reason, or
- * NULL. */
-static const char *closure_star_target_decline(cbm_store_t *store, const char *project,
-                                               const char *rel) {
-    int star = closure_star_exported_as(store, project, rel);
-    const char *slash = strrchr(rel, '/');
-    if (star == 0 && slash && strncmp(slash + SKIP_ONE, "index.", strlen("index.")) == 0) {
-        char dir[CBM_SZ_1K];
-        int n = snprintf(dir, sizeof(dir), "%.*s", (int)(slash - rel), rel);
-        star = n > 0 && (size_t)n < sizeof(dir) ? closure_star_exported_as(store, project, dir)
-                                                : CBM_NOT_FOUND;
+/* The present row's file passes one of the names on. */
+static void index_walk_reach(index_walk_t *w) {
+    if (!cbm_ht_get(w->reached, w->row->rel_path)) {
+        cbm_ht_set(w->reached, w->row->rel_path, (void *)w->row->rel_path);
+        int had = w->files.count;
+        cbm_da_push(&w->files, w->row->rel_path);
+        w->failed = w->failed || w->files.count != had + 1;
     }
-    return star < 0 ? "star_target_lookup_failed" : star > 0 ? "star_target_lost_name" : NULL;
+}
+
+/* cbm_doclink_name_fn: the present row's file exports one of them as `name`. */
+static bool index_walk_pass_on(void *ud, const char *name, size_t n) {
+    index_walk_t *w = (index_walk_t *)ud;
+    index_walk_reach(w);
+    w->failed = w->failed || !name_set_add_n(w->names, name, n);
+    return !w->failed;
+}
+
+/* The string property `key` ("\"x\":\"") of an edge. *whole is false when it has
+ * an escape, which is not decoded here. */
+static const char *index_walk_prop(const char *props, const char *key, size_t *n, bool *whole) {
+    const char *text = strstr(props, key);
+    if (!text) {
+        return NULL;
+    }
+    text += strlen(key);
+    *n = strcspn(text, "\"\\");
+    *whole = *whole && text[*n] == '"';
+    return text;
+}
+
+static void index_walk_edge(void *ud, const char *path, const char *props) {
+    index_walk_t *w = (index_walk_t *)ud;
+    const cbm_lsp_surface_row_t *row = cbm_ht_get(w->rows, path);
+    if (w->failed || !row || strstr(props, CBM_IMPORT_PROP_STAND_IN)) {
+        return;
+    }
+    w->failed = ++w->edges > INDEX_WALK_EDGES;
+    if (row != w->row) {
+        cbm_free(CBM_MEM_CLASS_OTHER, w->scope);
+        w->scope = NULL;
+        w->row = row;
+    }
+    size_t kind_len = 0;
+    size_t local_len = 0;
+    size_t len = 0;
+    bool whole = true;
+    const char *kind = index_walk_prop(props, "\"reexport\":\"", &kind_len, &whole);
+    const char *local = index_walk_prop(props, "\"local_name\":\"", &local_len, &whole);
+    const char *imported = index_walk_prop(props, "\"imported\":\"", &len, &whole);
+    if (!local || (kind && kind[0] == 'n' && !imported)) {
+        return; /* `export * as x`: a module, whose names nobody looks up */
+    }
+    if (kind && !imported) {
+        index_walk_reach(w); /* export *: all names, as they are */
+        return;
+    }
+    if (kind) {
+        if (!whole || index_walk_has(w, imported, len)) {
+            (void)index_walk_pass_on(w, local, local_len);
+        }
+        return;
+    }
+    if (!w->scope && !surface_dl_scope(row->defs_json, &w->scope)) {
+        w->failed = true;
+        return;
+    }
+    if (!whole || (cbm_doclink_ts_imported_name(w->scope, local, local_len, &imported, &len) &&
+                   index_walk_has(w, imported, len))) {
+        cbm_ht_set(w->importers, row->rel_path, (void *)row->rel_path);
+        (void)cbm_doclink_ts_public_names(w->scope, local, local_len, index_walk_pass_on, w);
+    }
+}
+
+/* Add the files that import something of the changed file through others to
+ * `importers`. Returns the reason to decline, or NULL. */
+static const char *closure_index_importers(cbm_store_t *store, const char *project,
+                                           const cbm_lsp_surface_row_t *changed,
+                                           CBMHashTable *rows_by_path, CBMHashTable *importers) {
+    index_walk_t w = {.rows = rows_by_path,
+                      .names = cbm_ht_create(CBM_SZ_64),
+                      .reached = cbm_ht_create(CBM_SZ_64),
+                      .importers = importers,
+                      .row = changed};
+    w.failed = !w.names || !w.reached || !importers ||
+               !surface_dl_scope(changed->defs_json, &w.scope) ||
+               !cbm_doclink_ts_exported_names(w.scope, index_walk_pass_on, &w);
+    /* A name found on the way counts for the files read before it as well. */
+    for (uint32_t known = 0; !w.failed && known != cbm_ht_count(w.names);) {
+        known = cbm_ht_count(w.names);
+        for (int i = 0; i < w.files.count && !w.failed; i++) {
+            w.failed =
+                cbm_delta_importers(store, project, w.files.items[i], index_walk_edge, &w) != 0 ||
+                w.failed;
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, w.scope);
+    cbm_da_free(&w.files);
+    cbm_ht_free(w.reached);
+    surface_name_set_free(w.names);
+    return w.failed ? "index_importers_failed" : NULL;
 }
 
 /* The env join (pass_envjoin.c) reads each image's files from its
@@ -3959,6 +4045,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     int n_row_dependents = 0;
     /* names a changed or deleted file no longer declares (doc-link rows) */
     CBMHashTable *removed_names = cbm_ht_create(CBM_SZ_64);
+    CBMHashTable *index_importers = cbm_ht_create(CBM_SZ_64); /* keys: stored rows' paths */
     CBMHashTable *row_deps = cbm_ht_create(CBM_SZ_64);
     if (!fresh_by_path || !files_by_path || !stored_by_path || !closure_set || !removed_names ||
         !row_deps) {
@@ -4223,15 +4310,14 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
             continue;
         }
         bool added = false;
-        bool lost = false;
         if (surface_added_names(stored_row->defs_json, fresh_row->defs_json, &added) != 0 ||
             added) {
             why = "added_definition_names";
-        } else if (!doc_scope_repairable(stored_row->defs_json, fresh_row->defs_json, removed_names,
-                                         &lost)) {
+        } else if (!doc_scope_repairable(stored_row->defs_json, fresh_row->defs_json,
+                                         removed_names)) {
             why = "doc_scope_changed";
-        } else if (lost &&
-                   (why = closure_star_target_decline(store, project, changed_paths[i])) != NULL) {
+        } else if ((why = closure_index_importers(store, project, stored_row, rows_by_path,
+                                                  index_importers)) != NULL) {
             break;
         } else if (closure_vb_types_decline(changed_paths[i], stored_row->defs_json,
                                             fresh_row->defs_json)) {
@@ -4257,7 +4343,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
             break;
         }
         dep_targets[dep_target_count++] = changed_paths[n_changed + i];
-        if (gone && !doc_scope_repairable(gone->defs_json, NULL, removed_names, NULL)) {
+        if (gone && !doc_scope_repairable(gone->defs_json, NULL, removed_names)) {
             gone_scope_changed = true;
         }
         if (gone) {
@@ -4325,6 +4411,13 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
                                      n_changed + n_deleted, n_changed, dependents, dependent_count);
     if (decline) {
         goto done;
+    }
+    {
+        row_dep_walk_t walk = {.closure = closure_set, .files = files_by_path, .added = 0};
+        cbm_ht_foreach(index_importers, row_dep_visitor, &walk);
+        if (walk.added > 0) {
+            cbm_log_info("incremental.index_importers", "files", itoa_buf(walk.added));
+        }
     }
     /* the documents bound to a body-edited file's lines; code files stay out:
      * their references bind names, which a body edit keeps */
@@ -4396,6 +4489,7 @@ done:
     cbm_ht_free(stored_by_path);
     cbm_ht_free(closure_set);
     cbm_ht_free(row_deps); /* keys borrowed from plan->doc_rows */
+    cbm_ht_free(index_importers);
     surface_name_set_free(removed_names);
     if (decline) {
         cbm_log_info("incremental.closure_decline", "reason", decline, "elapsed_ms",

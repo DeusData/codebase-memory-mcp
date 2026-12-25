@@ -2718,69 +2718,114 @@ TEST(ei_ts_export_under_another_name_full_equals_update) {
     PASS();
 }
 
-/* A name that two star targets of one index export comes from neither. When one
- * of them loses it, the other one is the answer for files that have no edge to
- * the changed one, so the update rebuilds. A file that nobody star-exports loses
- * a function without that. */
-TEST(ei_ts_star_target_that_loses_a_name_rebuilds) {
+/* A file that imports through an index has its edge into the index, not into the
+ * file that defines the name. When that file's declarations change, an update
+ * reads it again all the same, as if it had imported the file directly: a class
+ * that it uses as a type gets another base (`run1`, and through a second index
+ * `run2`), a value turns into a function (`run3`, under two other names), one of two
+ * functions of the same name goes, so that the other one is meant (`run4`, and
+ * `run5` with a file without an import or export line, and `run7` through a name
+ * that the first index gets back from the second). Another body alone reads
+ * the edited file only, and app6.ts, which imports another name from the same
+ * index, is left alone. */
+TEST(ei_ts_importers_through_an_index_follow_an_update) {
+#define EI_BASE "import { Base, Other } from './base';\n"
     static const EILangFile f[] = {
+        {"src/base.ts", "export class Base { go(): number { return 1; } }\n"
+                        "export class Other { go(): number { return 2; } }\n"},
+        {"src/a.ts", EI_BASE "export class E extends Base { own(): number { return 3; } }\n"},
+        {"src/v.ts", "export const mine = 1;\n"},
         {"src/one.ts", "export function dup(): number { return 1; }\n"
-                       "export function twin(): number { return 1; }\n"},
+                       "export function bare(): number { return 1; }\n"},
         {"src/two.ts", "export function dup(): number { return 2; }\n"
                        "export function rest(): number { return 2; }\n"},
-        {"src/three/index.ts", "export function twin(): number { return 3; }\n"
-                               "export function more(): number { return 3; }\n"},
-        {"src/alone.ts", "export function kept(): number { return 4; }\n"
-                         "export function gone(): number { return 4; }\n"},
-        {"src/api/index.ts", "export * from '../one';\n"
+        {"src/plain.js", "function bare() { return 6; }\nfunction last() { return 6; }\n"},
+        {"src/lib/index.ts", "export * from '../a';\n"
+                             "export * from '../one';\n"
                              "export * from '../two';\n"
-                             "export * from '../three';\n"},
-        {"src/main.ts", "import { dup, twin } from './api';\n"
-                        "import { kept } from './alone';\n"
-                        "export function useDup(): number { return dup(); }\n"
-                        "export function useTwin(): number { return twin(); }\n"
-                        "export function useKept(): number { return kept(); }\n"},
+                             "export * from '../plain.js';\n"
+                             "export { mine as safe } from '../v';\n"
+                             "export { ring } from '../top';\n"},
+        {"src/top/index.ts", "import { E, safe } from '../lib';\n"
+                             "export { E, safe as sure };\n"
+                             "export { dup, dup as ring } from '../lib';\n"},
+        {"src/app1.ts", "import { E } from './lib';\n"
+                        "export function run1(e: E): number { return e.go(); }\n"},
+        {"src/app2.ts", "import { E } from './top';\n"
+                        "export function run2(e: E): number { return e.go(); }\n"},
+        {"src/app3.ts", "import { sure as s } from './top';\n"
+                        "export function run3(): number { return s(); }\n"},
+        {"src/app4.ts", "import { dup } from './top';\n"
+                        "export function run4(): number { return dup(); }\n"},
+        {"src/app5.ts", "import { bare } from './lib';\n"
+                        "export function run5(): number { return bare(); }\n"},
+        {"src/app6.ts", "import { rest } from './lib';\n"
+                        "export function run6(): number { return rest(); }\n"},
+        {"src/app7.ts", "import { ring } from './lib';\n"
+                        "export function run7(): number { return ring(); }\n"},
     };
+    enum { EI_RUNS = 7 };
     static const struct {
         EILangFile file;
-        cbm_incremental_route_t route;
-        int dup;
-        int twin;
+        int read; /* files read again */
+        const char *def[EI_RUNS];
     } edits[] = {
-        {{"src/alone.ts", "export function kept(): number { return 4; }\n"},
-         CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
-         0,
-         0},
+        {{"src/one.ts", "export function dup(): number { return 7; }\n"
+                        "export function bare(): number { return 1; }\n"},
+         1,
+         {"src.base.Base.go", "src.base.Base.go", NULL, NULL, NULL, "src.two.rest", NULL}},
+        /* also in a class with a base from another file */
+        {{"src/a.ts", EI_BASE "export class E extends Base { own(): number { return 4; } }\n"},
+         1,
+         {"src.base.Base.go", "src.base.Base.go", NULL, NULL, NULL, "src.two.rest", NULL}},
+        /* a.ts, both indexes, app1.ts, app2.ts */
+        {{"src/a.ts", EI_BASE "export class E extends Other { own(): number { return 4; } }\n"},
+         5,
+         {"src.base.Other.go", "src.base.Other.go", NULL, NULL, NULL, "src.two.rest", NULL}},
+        /* v.ts, both indexes, app3.ts */
+        {{"src/v.ts", "export function mine(): number { return 1; }\n"},
+         4,
+         {"src.base.Other.go", "src.base.Other.go", "src.v.mine", NULL, NULL, "src.two.rest",
+          NULL}},
+        /* two.ts, the index, app4.ts, app7.ts, and app6.ts for `rest` */
         {{"src/two.ts", "export function rest(): number { return 2; }\n"},
-         CBM_INCREMENTAL_ROUTE_FORCED_FULL,
-         1,
-         0},
-        {{"src/three/index.ts", "export function more(): number { return 3; }\n"},
-         CBM_INCREMENTAL_ROUTE_FORCED_FULL,
-         1,
-         1},
+         5,
+         {"src.base.Other.go", "src.base.Other.go", "src.v.mine", "src.one.dup", NULL,
+          "src.two.rest", "src.one.dup"}},
+        /* plain.js, the index, app5.ts */
+        {{"src/plain.js", "function last() { return 6; }\n"},
+         3,
+         {"src.base.Other.go", "src.base.Other.go", "src.v.mine", "src.one.dup", "src.one.bare",
+          "src.two.rest", "src.one.dup"}},
     };
+#undef EI_BASE
     EILangProj lp;
     cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
     for (int i = 0; i < (int)(sizeof(edits) / sizeof(edits[0])); i++) {
         store = ei_rewrite_and_reindex(&lp, store, &edits[i].file);
         ASSERT_NOT_NULL(store);
-        const ei_barrel_call_t calls[] = {{"useDup", "src.one.dup", "none"},
-                                          {"useTwin", "src.one.twin", "none"},
-                                          {"useKept", "src.alone.kept", "none"}};
-        const int want[] = {edits[i].dup, edits[i].twin, 1};
-        printf("  [ts/star-target-loses] %s: route %d\n", edits[i].file.name,
-               (int)cbm_pipeline_incremental_test_last_route());
-        ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(), (int)edits[i].route);
-        for (int c = 0; c < 3; c++) {
+        cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+        printf("  [ts/index-importers] edit %d of %s: route %d, %d files read\n", i,
+               edits[i].file.name, (int)cbm_pipeline_incremental_test_last_route(), plan.files);
+        for (int c = 0; c < EI_RUNS; c++) {
+            char caller[8];
+            char strategy[64];
             int right = 0;
             int decoy = 0;
-            char strategy[64];
-            ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &calls[c], &right, &decoy, strategy,
+            snprintf(caller, sizeof(caller), "run%d", c + 1);
+            const char *def = edits[i].def[c];
+            ei_barrel_call_t call = {caller, def ? def : "none", "none"};
+            ASSERT_TRUE(ei_barrel_call_read(store, lp.project, &call, &right, &decoy, strategy,
                                             sizeof(strategy)));
-            /* a guess by name may point anywhere: only an import's answer counts */
-            ASSERT_EQ(right && strcmp(strategy, "suffix_match") != 0, want[c]);
+            if (def && (right != 1 || strcmp(strategy, "suffix_match") == 0)) {
+                printf("  %s: %d calls to %s, strategy %s\n", caller, right, def, strategy);
+                right = 0;
+            }
+            ASSERT_EQ(right, def ? 1 : 0);
         }
+        ASSERT_EQ((int)cbm_pipeline_incremental_test_last_route(),
+                  (int)CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+        ASSERT_EQ(plan.files, edits[i].read);
     }
     ei_cleanup(&lp, store);
     PASS();
@@ -4701,7 +4746,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_barrel_incremental_reindex_keeps_targets);
     RUN_TEST(ei_ts_explicit_export_update_keeps_targets);
     RUN_TEST(ei_ts_export_under_another_name_full_equals_update);
-    RUN_TEST(ei_ts_star_target_that_loses_a_name_rebuilds);
+    RUN_TEST(ei_ts_importers_through_an_index_follow_an_update);
     RUN_TEST(ei_ts_every_change_that_importers_see_counts);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
 

@@ -1133,6 +1133,38 @@ static int delta_each_row(cbm_store_t *store, const char *project, const char *s
     return rc == SQLITE_DONE ? n : CBM_NOT_FOUND;
 }
 
+int cbm_delta_importers(cbm_store_t *store, const char *project, const char *rel,
+                        void (*fn)(void *ud, const char *path, const char *props), void *ud) {
+    /* CROSS JOIN: from the target's few nodes (see cbm_store_get_dependent_files) */
+    static const char sql[] =
+        "SELECT s.file_path, e.properties FROM nodes t CROSS JOIN edges e ON e.target_id = t.id"
+        " CROSS JOIN nodes s ON s.id = e.source_id WHERE t.project = ?1 AND e.type = 'IMPORTS'"
+        " AND t.file_path IN (?2, ?3) AND (t.label = 'Folder') = (t.file_path = ?3)"
+        " AND t.label IN ('File', 'Module', 'Folder') ORDER BY s.file_path";
+    const char *slash = strrchr(rel, '/');
+    bool index = slash && strncmp(slash + SKIP_ONE, "index.", strlen("index.")) == 0;
+    sqlite3 *db = cbm_store_get_db(store);
+    sqlite3_stmt *stmt = NULL;
+    if (!db || sqlite3_prepare_v2(db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return CBM_NOT_FOUND;
+    }
+    sqlite3_bind_text(stmt, 1, project, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, rel, CBM_NOT_FOUND, SQLITE_TRANSIENT);
+    /* no node has a path that ends in a slash: a file that is no index */
+    sqlite3_bind_text(stmt, CBM_SZ_3, index ? rel : "/", index ? (int)(slash - rel) : 1,
+                      SQLITE_TRANSIENT);
+    int rc;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        const char *path = (const char *)sqlite3_column_text(stmt, 0);
+        const char *props = (const char *)sqlite3_column_text(stmt, 1);
+        if (path && props) {
+            fn(ud, path, props);
+        }
+    }
+    sqlite3_finalize(stmt);
+    return rc == SQLITE_DONE ? 0 : CBM_NOT_FOUND;
+}
+
 /* Room for one more of `size` bytes in arena array *items (count n). */
 static bool delta_room(CBMArena *a, void **items, int n, int *cap, size_t size) {
     if (n < *cap) {

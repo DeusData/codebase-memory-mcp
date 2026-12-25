@@ -2900,6 +2900,11 @@ void cbm_delta_barrel_store_free(struct CBMTsBarrelStore *stored);
  * into arena `a`; 0, or -1 on failure. */
 int cbm_delta_cpp_includes(cbm_store_t *store, const char *project, CBMArena *a,
                            const cbm_cpp_include_t **out, int *out_count);
+/* The stored IMPORTS edges that end in the file `rel`, or, when it is the index
+ * file of its folder, in the folder: `fn` gets the importing file and the
+ * properties, the edges of one file in a row. 0, or -1 on failure. */
+int cbm_delta_importers(cbm_store_t *store, const char *project, const char *rel,
+                        void (*fn)(void *ud, const char *path, const char *props), void *ud);
 /* 1 when a stored image copies one of `paths` (a deletion then changes
  * which context the Dockerfile's sources resolve in), 0 when none, -1 on
  * failure. */
