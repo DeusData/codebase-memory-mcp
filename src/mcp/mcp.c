@@ -12464,6 +12464,7 @@ typedef struct {
     CBM_DYN_ARRAY(trace_remote_t) items;
     const trace_remote_side_t *side; /* NULL: the answer has no such list */
     int shown;                       /* rows to print */
+    bool compact;                    /* the budget took the list: only its total and the flags */
     bool failed;                     /* a query failed; the list may be incomplete */
 } trace_remotes_t;
 
@@ -12544,7 +12545,12 @@ static void trace_remotes_tree(cbm_sb_t *sb, const trace_remotes_t *r, bool list
     if (!side) {
         return;
     }
-    if (list) {
+    if (list && r->compact) {
+        cbm_tree_scalar_int(sb, side->total, r->items.count);
+        if (r->items.count > 0) {
+            cbm_tree_scalar_bool(sb, side->truncated, true);
+        }
+    } else if (list) {
         const char *cols[6] = {"project", "function", "file", "type"};
         int col_count = 4;
         if (side->route) {
@@ -12569,7 +12575,7 @@ static void trace_remotes_tree(cbm_sb_t *sb, const trace_remotes_t *r, bool list
         if (r->shown < r->items.count) {
             cbm_tree_scalar_bool(sb, side->truncated, true);
         }
-    } else if (r->items.count > 0) {
+    } else if (r->items.count > 0 && side->hint) {
         cbm_tree_scalar_int(sb, side->total, r->items.count);
         cbm_tree_scalar_str(sb, side->hint_key, side->hint);
     }
@@ -12584,7 +12590,12 @@ static void trace_remotes_json(yyjson_mut_doc *doc, yyjson_mut_val *root, const 
     if (!side) {
         return;
     }
-    if (list) {
+    if (list && r->compact) {
+        yyjson_mut_obj_add_int(doc, root, side->total, r->items.count);
+        if (r->items.count > 0) {
+            yyjson_mut_obj_add_bool(doc, root, side->truncated, true);
+        }
+    } else if (list) {
         yyjson_mut_obj_add_int(doc, root, side->total, r->items.count);
         yyjson_mut_val *arr = yyjson_mut_arr(doc);
         for (int i = 0; i < r->shown; i++) {
@@ -12604,7 +12615,7 @@ static void trace_remotes_json(yyjson_mut_doc *doc, yyjson_mut_val *root, const 
         if (r->shown < r->items.count) {
             yyjson_mut_obj_add_bool(doc, root, side->truncated, true);
         }
-    } else if (r->items.count > 0) {
+    } else if (r->items.count > 0 && side->hint) {
         yyjson_mut_obj_add_int(doc, root, side->total, r->items.count);
         yyjson_mut_obj_add_str(doc, root, side->hint_key, side->hint);
     }
@@ -14022,6 +14033,13 @@ render_trace_output:;
         trace_remotes_t *longer = remote_in.shown > remote_out.shown ? &remote_in : &remote_out;
         if (list_remotes && longer->shown > 0) {
             longer->shown /= 2;
+            goto render_trace_output;
+        }
+        /* No row of the far callees is left and the answer still does not
+         * fit: their block shrinks to its total before a row of this project
+         * goes. The far callers keep their header, as they did before. */
+        if (list_remotes && remote_out.side && !remote_out.compact) {
+            remote_out.compact = true;
             goto render_trace_output;
         }
         if (row_target <= 1 || requested_page_rows == 0) {

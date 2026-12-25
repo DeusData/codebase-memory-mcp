@@ -11711,6 +11711,42 @@ TEST(tool_trace_same_named_roots_list_a_remote_caller_once) {
     PASS();
 }
 
+/* The far callees yield to this project's answer: under a shrinking budget
+ * their rows go first, then their block shrinks to its total and the flag,
+ * and only then a local row goes (here the route `gateway` calls). So at no
+ * budget does their list header stand beside a cut local answer, and at
+ * some budget the short block stands beside the whole local one, in either
+ * format, down to the smallest budget. */
+TEST(tool_trace_remote_callees_yield_to_local_rows) {
+    static const char *const formats[] = {"", ",\"format\":\"json\""};
+    static const char *const headers[] = {"remote_callees: ", "\"remote_callees\":"};
+    static const char *const totals[] = {"remote_callees_total: ", "\"remote_callees_total\":"};
+    cbm_mcp_server_t *srv = remote_callers_fixture();
+    ASSERT_NOT_NULL(srv);
+    for (int i = 0; i < 2; i++) {
+        bool short_block_seen = false;
+        /* 2 tokens (8 bytes) a step: the json list header is about 20 bytes */
+        for (int tokens = 600; tokens >= 128; tokens -= 2) {
+            char extra[160];
+            snprintf(extra, sizeof(extra),
+                     ",\"direction\":\"outbound\",\"mode\":\"cross_service\","
+                     "\"max_output_tokens\":%d%s",
+                     tokens, formats[i]);
+            char *text = remote_callers_trace(srv, "gateway", extra);
+            ASSERT_NOT_NULL(text);
+            bool header = strstr(text, headers[i]) != NULL;
+            bool local = strstr(text, "__route__GET__/stock") != NULL;
+            ASSERT_NOT_NULL(strstr(text, totals[i]));
+            ASSERT(!header || local);
+            short_block_seen = short_block_seen || (!header && local);
+            free(text);
+        }
+        ASSERT(short_block_seen);
+    }
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* include_overrides fixture (#1271): run_local calls two contracts.
  * LocalProcessor.process is overridden by Alpha and Beta, and Alpha's by
  * Gamma -- two levels, since an OVERRIDE edge points at the nearest declaring
@@ -34835,6 +34871,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_other_modes_have_no_remote_callees);
     RUN_TEST(tool_trace_remote_callees_keep_the_output_budget);
     RUN_TEST(tool_trace_same_named_roots_list_a_remote_caller_once);
+    RUN_TEST(tool_trace_remote_callees_yield_to_local_rows);
     RUN_TEST(tool_trace_path_possible_callees_stay_apart_from_calls);
     RUN_TEST(tool_trace_path_possible_callees_follow_the_hierarchy);
     RUN_TEST(tool_trace_path_possible_callees_filter_tests_and_non_callables);
