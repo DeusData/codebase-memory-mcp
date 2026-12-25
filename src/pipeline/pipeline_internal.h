@@ -2438,17 +2438,23 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      rebuilds once on upgrade.
  *  49: an update re-parses the files that write edges onto a node it
  *      re-creates (the header that shares a source's Module node, the files
- *      holding a re-created type's methods, Go not yet; store.c partner
- *      files), and reads the methods of unchanged bases for OVERRIDE
- *      (pass_semantic.c, stand-in edges). An index that went through updates
- *      before can lack such USAGE, DEFINES_METHOD and OVERRIDE edges, so it
- *      rebuilds once on upgrade.
+ *      holding a re-created type's methods; store.c partner files), and reads
+ *      the methods of unchanged bases for OVERRIDE (pass_semantic.c, stand-in
+ *      edges). An index that went through updates before can lack such USAGE,
+ *      DEFINES_METHOD and OVERRIDE edges, so it rebuilds once on upgrade.
  *  50: Go: an update reads the method sets of unchanged interfaces
  *      (pass_semantic.c, stand-in edges), so a type it re-creates keeps its
  *      IMPLEMENTS and OVERRIDE edges to them. An index that went through
  *      updates before can lack those edges, so it rebuilds once on upgrade.
+ *  51: an update resolves every closure against the shared cross-LSP
+ *      registries of its languages, as a full build does, instead of a
+ *      per-file view of each file's own imports (pipeline_incremental.c),
+ *      and re-parses the other method files of a re-created Go type
+ *      (store.c). An update before could miss typed calls in C#, PHP and Go
+ *      (a member typed through a sibling file's import), so an index that
+ *      went through updates rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 50 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 51 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
