@@ -733,6 +733,15 @@ typedef enum {
     CBM_IMPORT_KIND_HTML_URL, // HTML src/href attribute, not an inline JS import
 } CBMImportKind;
 
+typedef enum {
+    CBM_REEXPORT_NONE = 0,
+    CBM_REEXPORT_NAMED,
+    CBM_REEXPORT_STAR,
+    /* `export * as ns from './m'`: exports the one name `ns` (the module
+     * object), so a barrel walk never follows it for other names. */
+    CBM_REEXPORT_NAMESPACE,
+} CBMReexportKind;
+
 /* #3446: the name of the Function an anonymous `module.exports = function…` or
  * `= (…) => …` at the top of a JS/TS file defines. A call through a whole-module
  * `require` of that file binds it under any local name. It holds no `.`: a QN
@@ -742,8 +751,9 @@ typedef enum {
 
 typedef struct {
     /* JS/TS: the statement binds no local name (side-effect `import './x'`,
-     * re-export, bare `require('x').y`), so local_name is the path's last segment,
-     * not a binding the file can call through (#1128). Default false. */
+     * re-export, bare `require('x').y`), so local_name is not a binding the
+     * file can call through (#1128): the path's last segment, or for a
+     * re-export (`reexport` below) the name it exports. Default false. */
     bool local_name_synthesized;
     /* Byte offset of the import statement in the source, recorded by the
      * spec-driven import parser (parse_spec_imports); 0 where no parser sets
@@ -772,6 +782,9 @@ typedef struct {
      * before). Scala: an OPEN row's module_path is the prefix whose members
      * it brings, NAMED binds local_name to module_path. */
     uint8_t vis;
+    /* CBMReexportKind: ES `export {a as b} from` or `export * from`; NONE
+     * otherwise. Fills padding: the struct does not grow. */
+    uint8_t reexport;
 } CBMImport;
 
 /* CBMImport.vis */
@@ -781,15 +794,23 @@ enum {
     CBM_VIS_NAMED = 2, /* local_name is module_path */
 };
 
+/* True when an import binds its local name in the importing file. An ES
+ * re-export (`export { x } from './m'`, `export * from './m'`) binds nothing
+ * there: `x` is exported, not in scope. */
+static inline bool cbm_import_binds_local(const CBMImport *imp) {
+    return imp && imp->reexport == CBM_REEXPORT_NONE;
+}
+
 /* True when an import binds its local name in the module scope at runtime. A
  * Python import under `if TYPE_CHECKING:` exists for annotations only: a call
  * through that name cannot happen. A Python import inside a def binds a local
  * of that function only: a call elsewhere in the file never goes through it.
  * Either way no file-wide CALLS import map may bind it (an import_map edge
- * through it would be fabricated by construction). THE one rule every CALLS
- * import-map builder applies; the Python LSP binds both where they stand. */
+ * through it would be fabricated by construction). A re-export binds no local
+ * name at all. THE one rule every CALLS import-map builder applies; the
+ * Python LSP binds both where they stand. */
 static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
-    return imp && !imp->type_checking_only && !imp->function_scope;
+    return cbm_import_binds_local(imp) && !imp->type_checking_only && !imp->function_scope;
 }
 
 /* Content-only ordered Python namespace facts; no resolved target identities.
@@ -797,12 +818,14 @@ static inline bool cbm_import_binds_runtime_name(const CBMImport *imp) {
  * another version does not decode: an incremental run then re-extracts in full,
  * so stored facts of an older extraction never mix with fresh ones.
  * 2: string-literal statements are no effect; `from __future__` imports bind.
+ * 3: CBM_PY_NS_SETTLED. Without the flag a version-2 fact says nothing about
+ * the name, a version-3 fact says that something may change it.
  * The reason CBM_PY_NS_REASON_IMPORT came without a new number: the facts are
  * read only inside the lsp_surface envelope, whose version is checked first,
  * and the same change moved that envelope to version 7, so no surface written
  * without that reason is ever read. A change to the facts that does not move
  * the envelope must move this number. */
-#define CBM_PY_NAMESPACE_FACTS_VERSION 2u
+#define CBM_PY_NAMESPACE_FACTS_VERSION 3u
 
 typedef enum {
     CBM_PY_NS_NOT_CAPTURED = 0,
@@ -853,7 +876,15 @@ typedef enum {
      * unsupported statement, whose import list entries have no import fact. */
     CBM_PY_NS_REASON_IMPORT = 8
 } CBMPyNamespaceUnknownReason;
-enum { CBM_PY_NS_IMPORT_BINDS_ROOT = 1u << 0 };
+/* The flags of a fact. BINDS_ROOT: an IMPORT_MODULE without an alias.
+ * SETTLED, on an IMPORT_NAME, an IMPORT_STAR, an ALL_SET or an ALL_APPEND: an
+ * UNKNOWN after it does not touch it. No other place of the module binds the
+ * name, and none can write the module's namespace without naming the target
+ * (extract_imports.c, "Imports that keep their name", lists what counts). The
+ * module's first IMPORT_STAR then lists in `names` what the module also binds in
+ * another way, for all of them.
+ * Set only in a module where an UNKNOWN follows an import or __all__. */
+enum { CBM_PY_NS_IMPORT_BINDS_ROOT = 1u << 0, CBM_PY_NS_SETTLED = 1u << 1 };
 
 typedef struct {
     CBMPyNamespaceFactKind kind;
@@ -948,6 +979,8 @@ typedef struct {
                                    // (Go x.f — field_identifier). The extractor strips
                                    // the receiver, so this is the only surviving record
                                    // of selector shape (#1962). Default false.
+    unsigned of_other_type : 1;    // Java and Kotlin, `X.f`: f is a member of the type X, which
+                                   // is none of the classes around the reference
 } CBMUsage;
 
 typedef struct {
@@ -965,6 +998,7 @@ typedef struct {
     bool local_shadow;             // VB6 only: a local or parameter of the enclosing
                                    // procedure binds var_name here (`Dim FontName`), so
                                    // the write names no module member. Default false.
+    bool of_other_type;            // Java and Kotlin: as CBMUsage.of_other_type
     uint32_t site_start_byte;      // the written name's start byte; 0 when not recorded
 } CBMReadWrite;
 

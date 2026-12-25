@@ -2526,7 +2526,9 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
                 sqlite3_bind_text(eq, 2, linked[li], -1, SQLITE_STATIC);
 
                 sqlite3_stmt *lookup = NULL;
-                sqlite3_prepare_v2(lp_db, "SELECT id FROM nodes WHERE qualified_name = ?1 LIMIT 1",
+                sqlite3_prepare_v2(lp_db,
+                                   "SELECT id FROM nodes WHERE project = ?2 "
+                                   "AND qualified_name = ?1 LIMIT 1",
                                    -1, &lookup, NULL);
 
                 while (sqlite3_step(eq) == SQLITE_ROW) {
@@ -2539,6 +2541,7 @@ static void handle_layout(cbm_http_conn_t *c, const cbm_http_req_t *req) {
                     sqlite3_reset(lookup);
                     sqlite3_clear_bindings(lookup);
                     sqlite3_bind_text(lookup, 1, qn, -1, SQLITE_STATIC);
+                    sqlite3_bind_text(lookup, 2, linked[li], -1, SQLITE_STATIC);
                     if (sqlite3_step(lookup) != SQLITE_ROW) {
                         continue;
                     }

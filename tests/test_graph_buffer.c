@@ -1197,6 +1197,55 @@ TEST(gbuf_handlers_travel_through_worker_merge) {
     PASS();
 }
 
+/* The files that depend on the handlers of h.php are those whose registration
+ * names one. SQL takes no edge whose properties are no JSON, for the generated
+ * columns read them; the page writer of a full index does. Such an edge names
+ * nothing, and the query answers beside it. */
+TEST(gbuf_dump_registered_handlers_make_dependent_files) {
+    char path[256] = "/tmp/cbm_handlers_XXXXXX"; /* Windows writes a longer path */
+    int fd = cbm_mkstemp(path);
+    ASSERT_TRUE(fd >= 0);
+    (void)close(fd);
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    int64_t route = cbm_gbuf_upsert_node(gb, "Route", "/x", "__route__GET__/x", "", 0, 0, "{}");
+    int64_t show = cbm_gbuf_upsert_node(gb, "Function", "show", "test.show", "h.php", 1, 2, "{}");
+    cbm_gbuf_insert_edge(gb, show, route, "HANDLES", "{\"handler\":\"test.show\"}");
+    static const struct {
+        const char *name;
+        const char *file;
+        const char *props;
+        const char *handler;
+    } registrars[] = {
+        {"cut", "cut.php", "{\"via\":\"route_registration\",\"handlers\":[\"test.sh", NULL},
+        {"cut_too", "cut_too.php", "{\"callee\":\"x", NULL},
+        {"routes", "routes.php", "{\"via\":\"route_registration\"}", "test.show"},
+        {"other", "other.php", "{\"via\":\"route_registration\"}", "test.other"}};
+    for (int i = 0; i < 4; i++) {
+        char qn[32];
+        snprintf(qn, sizeof(qn), "test.%s", registrars[i].name);
+        int64_t id = cbm_gbuf_upsert_node(gb, "Function", registrars[i].name, qn,
+                                          registrars[i].file, 1, 2, "{}");
+        cbm_gbuf_insert_edge(gb, id, route, "CALLS", registrars[i].props);
+        cbm_gbuf_note_handler(gb, id, route, registrars[i].handler);
+    }
+    ASSERT_EQ(cbm_gbuf_dump_to_sqlite(gb, path), 0);
+    cbm_gbuf_free(gb);
+
+    cbm_store_t *s = cbm_store_open_path(path);
+    ASSERT_NOT_NULL(s);
+    const char *targets[] = {"h.php"};
+    char **files = NULL;
+    int count = 0;
+    int rc = cbm_store_get_dependent_files(s, "test", targets, 1, &files, &count);
+    bool right = rc == CBM_STORE_OK && count == 1 && strcmp(files[0], "routes.php") == 0;
+    cbm_store_free_dependent_files(files, count);
+    cbm_store_close(s);
+    (void)cbm_unlink(path);
+    ASSERT_EQ(rc, CBM_STORE_OK);
+    ASSERT_TRUE(right);
+    PASS();
+}
+
 /* The list is written once, on export: the properties come out the same
  * whether the collision happened in the main buffer or in a worker's, after
  * a later pass appended a key with its own number text. */
@@ -2439,6 +2488,7 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_variants_keep_every_span);
     RUN_TEST(gbuf_variants_travel_through_worker_merge);
     RUN_TEST(gbuf_handlers_travel_through_worker_merge);
+    RUN_TEST(gbuf_dump_registered_handlers_make_dependent_files);
     RUN_TEST(gbuf_variants_written_once_at_export);
     RUN_TEST(gbuf_upsert_long_qn);
     RUN_TEST(gbuf_find_by_qn_missing);

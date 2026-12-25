@@ -247,7 +247,8 @@ else
                 w["stack_overflow_a"] = 55
                 w["mcp"] = 49
                 w["type_scope"] = 48
-                w["pipeline_c"] = 45
+                w["pipeline_c"] = 25
+                w["pipeline_e"] = 25
                 w["edge_types_probe"] = 37
                 w["httpd"] = 30
                 w["extraction"] = 28

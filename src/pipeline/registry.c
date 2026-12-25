@@ -683,13 +683,33 @@ void cbm_registry_resolve_cache_end(void) {
     _resolve_cache = NULL;
 }
 
+/* Whether the dotted name `part` stands in `qn`. A Java or Kotlin import names
+ * the declaration itself, so there it counts by whole segments: `p.Order` stands
+ * in `x.p.Order.id`, not in `x.p.OrderItem.id`. In other languages the value is
+ * mostly a file or a folder, and a name that only starts alike often shares the
+ * module with the imported one: comparing whole segments there loses more right
+ * calls than it keeps wrong ones out, in Rust above all. */
+static bool import_part_of(const char *qn, const char *part, CBMLanguage lang) {
+    const char *at = strstr(qn, part);
+    if (lang != CBM_LANG_JAVA && lang != CBM_LANG_KOTLIN) {
+        return at != NULL;
+    }
+    size_t len = strlen(part);
+    for (; at && len > 0; at = strstr(at + SKIP_ONE, part)) {
+        if ((at == qn || at[-SKIP_ONE] == '.') && (at[len] == '.' || at[len] == '\0')) {
+            return true;
+        }
+    }
+    return false;
+}
+
 /* Check if candidate's module prefix appears in import map values.
  * Uses stack buffer to avoid malloc/free per call in hot resolution loop.
  * Per-file memoization via TLS cache: repeated lookups of the same
  * candidate_qn (same name appears in many call sites) become O(1)
- * after the first computation. */
+ * after the first computation. `lang`: the language of the importing file. */
 static bool is_import_reachable(const char *candidate_qn, const char **import_vals,
-                                int import_count) {
+                                int import_count, CBMLanguage lang) {
     if (_reach_cache) {
         void *cached = cbm_ht_get(_reach_cache, candidate_qn);
         if (cached == REACH_CACHE_TRUE)
@@ -712,7 +732,8 @@ static bool is_import_reachable(const char *candidate_qn, const char **import_va
     }
     bool reachable = false;
     for (int i = 0; i < import_count; i++) {
-        if (strstr(cand_mod, import_vals[i]) || strstr(import_vals[i], cand_mod)) {
+        if (import_part_of(cand_mod, import_vals[i], lang) ||
+            import_part_of(import_vals[i], cand_mod, lang)) {
             reachable = true;
             break;
         }
@@ -3572,7 +3593,8 @@ static cbm_resolution_t resolve_same_module(const cbm_registry_t *r, const char 
  * best_by_import_distance. */
 static cbm_resolution_t resolve_multi_with_imports(const cbm_registry_t *r, const qn_array_t *arr,
                                                    const char *module_qn, const char **import_vals,
-                                                   int import_count, bool caller_test) {
+                                                   int import_count, CBMLanguage lang,
+                                                   bool caller_test) {
     const char *filtered[CBM_SZ_256];
     uint8_t filtered_test[CBM_SZ_256];
     uint8_t filtered_lang[CBM_SZ_256];
@@ -3580,7 +3602,7 @@ static cbm_resolution_t resolve_multi_with_imports(const cbm_registry_t *r, cons
     const uint8_t *langs = qn_lang_flags(arr);
     int fcount = 0;
     for (int i = 0; i < arr->count && fcount < CBM_SZ_256; i++) {
-        if (is_import_reachable(arr->items[i], import_vals, import_count)) {
+        if (is_import_reachable(arr->items[i], import_vals, import_count, lang)) {
             filtered_test[fcount] = flags[i];
             filtered_lang[fcount] = langs[i];
             filtered[fcount] = arr->items[i];
@@ -4412,7 +4434,7 @@ static bool value_receiver_blind(const cbm_registry_t *r, const qn_array_t *arr,
     if (!ctor && self_receiver_root(root.text, root.len)) {
         return false;
     }
-    if (import_count > 0 && is_import_reachable(chosen, import_vals, import_count)) {
+    if (import_count > 0 && is_import_reachable(chosen, import_vals, import_count, lang)) {
         return false;
     }
     size_t mlen = module_qn ? strlen(module_qn) : 0;
@@ -4672,11 +4694,13 @@ static bool c_family_own_file_function(const cbm_registry_t *r, const char *qn,
 /* Strategies 3.5, 3 and 4 over one same-name candidate set. `lang` reaches
  * receiver_chain_admits and value_receiver_blind only (see there): it is the
  * calling file's language on the CALLS path and CBM_LANG_COUNT on every other
- * resolve. `caller_test` reaches best_by_import_distance only. */
+ * resolve. `file_lang`, its language on every path, reaches
+ * is_import_reachable, `caller_test` best_by_import_distance only. */
 static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const qn_array_t *arr,
                                                 const char *callee_name, const char *module_qn,
                                                 const char **import_vals, int import_count,
-                                                CBMLanguage lang, bool caller_test) {
+                                                CBMLanguage lang, CBMLanguage file_lang,
+                                                bool caller_test) {
     gate_scope_t gate = gate_scope(lang);
     /* Strategy 3.5: a qualified callee disambiguates among multiple same-name
      * candidates by full qualified tail, before bare-name scoring collapses
@@ -4700,7 +4724,7 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
         }
         double conf = CONF_UNIQUE_NAME;
         if (import_vals && import_count > 0 &&
-            !is_import_reachable(arr->items[0], import_vals, import_count)) {
+            !is_import_reachable(arr->items[0], import_vals, import_count, file_lang)) {
             conf *= DEFAULT_CONFIDENCE;
         }
         return (cbm_resolution_t){arr->items[0], "unique_name", conf, REG_RESOLVED};
@@ -4714,13 +4738,13 @@ static cbm_resolution_t resolve_name_candidates(const cbm_registry_t *r, const q
         }
     }
     if (import_vals && import_count > 0) {
-        cbm_resolution_t res =
-            resolve_multi_with_imports(r, arr, module_qn, import_vals, import_count, caller_test);
+        cbm_resolution_t res = resolve_multi_with_imports(r, arr, module_qn, import_vals,
+                                                          import_count, file_lang, caller_test);
         /* An answer the file's imports do not reach came from the fallback
          * that ranks every candidate: a name-only guess like the exits here,
          * so on the CALLS path it passes the same receiver gates. */
         if (gate != GATE_OFF && res.qualified_name && res.qualified_name[0] &&
-            !is_import_reachable(res.qualified_name, import_vals, import_count) &&
+            !is_import_reachable(res.qualified_name, import_vals, import_count, file_lang) &&
             (type_receiver_blind(r, arr, callee_name, res.qualified_name, lang) ||
              value_receiver_blind(r, arr, callee_name, res.qualified_name, module_qn, import_vals,
                                   import_count, lang))) {
@@ -4807,7 +4831,8 @@ static bool qualified_root_names_project(const char *callee_name, const char *ca
 static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char *callee_name,
                                             const char *module_qn, const char **import_keys,
                                             const char **import_vals, int import_count,
-                                            bool skip_members, CBMLanguage lang, bool caller_test) {
+                                            bool skip_members, CBMLanguage lang,
+                                            CBMLanguage file_lang, bool caller_test) {
     const char *lookup = simple_name(callee_name);
     const qn_array_t *arr = cbm_ht_get(r->by_name, lookup);
     if (!arr || arr->count == 0) {
@@ -4857,7 +4882,7 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
         }
         if (view.count < arr->count) {
             return resolve_name_candidates(r, &view, callee_name, module_qn, import_vals,
-                                           import_count, lang, caller_test);
+                                           import_count, lang, file_lang, caller_test);
         }
     }
     if (skip_members || member_call) {
@@ -4870,10 +4895,10 @@ static cbm_resolution_t resolve_name_lookup(const cbm_registry_t *r, const char 
             return empty_result();
         }
         return resolve_name_candidates(r, &view, callee_name, module_qn, import_vals, import_count,
-                                       lang, caller_test);
+                                       lang, file_lang, caller_test);
     }
     return resolve_name_candidates(r, arr, callee_name, module_qn, import_vals, import_count, lang,
-                                   caller_test);
+                                   file_lang, caller_test);
 }
 
 /* The strategy chain shared by both public resolve variants (no caching here —
@@ -4953,7 +4978,7 @@ static cbm_resolution_t registry_resolve_chain(const cbm_registry_t *r, const ch
     if (!(res.qualified_name && res.qualified_name[0])) {
         /* Strategy 3+4: name lookup */
         res = resolve_name_lookup(r, callee_name, module_qn, import_map_keys, import_map_vals,
-                                  import_map_count, skip_members, lang, caller_test);
+                                  import_map_count, skip_members, lang, file_lang, caller_test);
     }
     return res;
 }
@@ -5416,7 +5441,8 @@ static const char *swift_choose_receiver(const cbm_registry_t *r, const char **m
     int reachable_count = 0;
     if (import_vals) {
         for (int i = 0; i < receiver_count; i++) {
-            if (is_import_reachable(receiver_matches[i], import_vals, import_count)) {
+            if (is_import_reachable(receiver_matches[i], import_vals, import_count,
+                                    CBM_LANG_SWIFT)) {
                 reachable_test[reachable_count] = receiver_test[i];
                 reachable[reachable_count++] = receiver_matches[i];
             }
@@ -5445,7 +5471,7 @@ static const char *swift_choose_candidate(const cbm_registry_t *r, const char **
     int reachable_count = 0;
     if (import_vals) {
         for (int i = 0; i < matched; i++) {
-            if (is_import_reachable(matches[i], import_vals, import_count)) {
+            if (is_import_reachable(matches[i], import_vals, import_count, CBM_LANG_SWIFT)) {
                 reachable_test[reachable_count] = match_test[i];
                 reachable[reachable_count++] = matches[i];
             }
@@ -6907,6 +6933,135 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
                                 caller_test);
     }
     return res;
+}
+
+/* ── Java and Kotlin: a name inside a class ──────────────────────────
+ *
+ * A class body reads a simple name, and `this.name`, as a member: of the class
+ * around it, else of a base of that class, else of the classes outside it
+ * (JLS 6.4.1), before anything an import brings in and never as a member of an
+ * unrelated class. The strategies above know the imports of the file only, so
+ * a class's own `count` lost to the `count` of a class its file imports. The
+ * type of x in `x.count` is not known here; that x is of the class itself
+ * (`other.count` in equals) is more frequent by far than that it is of an
+ * imported one with a field of that name. */
+
+/* The next name of a class node's base_classes list; *at walks the list. */
+static bool next_base_class(const char **at, char *out, size_t cap) {
+    const char *open = *at ? strpbrk(*at, "\"]") : NULL;
+    const char *close = open && *open == '"' ? strchr(open + SKIP_ONE, '"') : NULL;
+    if (!close) {
+        return false;
+    }
+    size_t len = (size_t)(close - open) - SKIP_ONE;
+    *at = close + SKIP_ONE;
+    snprintf(out, cap, "%.*s", len < cap ? (int)len : 0, open + SKIP_ONE);
+    return true;
+}
+
+const char *cbm_registry_nested_type(const cbm_registry_t *r, const char *name,
+                                     const char *class_qn, const char *module_qn) {
+    char qn[CBM_SZ_512];
+    const char *end = class_qn ? strrchr(class_qn, '.') : NULL;
+    size_t floor = module_qn ? strlen(module_qn) : 0;
+    while (r && name && floor > 0 && end && (size_t)(end - class_qn) > floor) {
+        int len = (int)(end - class_qn);
+        int n = snprintf(qn, sizeof(qn), "%.*s.%s", len, class_qn, name);
+        const char *key = n > 0 && n < (int)sizeof(qn) ? cbm_ht_get_key(r->exact, qn) : NULL;
+        if (key && cbm_label_is_type_like(cbm_ht_get(r->exact, key))) {
+            return key;
+        }
+        do {
+            end--;
+        } while (end > class_qn && *end != '.');
+    }
+    return NULL;
+}
+
+/* The member `name` of the class `owner`: with `call` a method or constructor,
+ * else a field or a type (a value's name is never a method's; a field beside a
+ * method of its name is found through cbm_registry_value_target). */
+static const char *member_named(const cbm_registry_t *r, const char *owner, const char *name,
+                                bool call) {
+    char qn[CBM_SZ_512];
+    int n = snprintf(qn, sizeof(qn), "%s.%s", owner, name);
+    const char *key = n > 0 && n < (int)sizeof(qn) ? cbm_ht_get_key(r->exact, qn) : NULL;
+    const char *label = key ? cbm_ht_get(r->exact, key) : NULL;
+    if (!label || registry_is_typed_only(r, key)) {
+        return NULL;
+    }
+    bool value = !registry_label_is_callable(label) ||
+                 (!call && strcmp(cbm_registry_value_target(r, key), key) != 0);
+    return value != call ? key : NULL;
+}
+
+cbm_resolution_t cbm_registry_resolve_own_member(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const char *name, bool call, const char *scope_qn,
+                                                 const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang) {
+    char scope[CBM_SZ_512];
+    size_t len = scope_qn ? strlen(scope_qn) : 0;
+    size_t floor = module_qn ? strlen(module_qn) : 0;
+    bool inside = r && name && floor > 0 && len > floor && len < sizeof(scope) &&
+                  strncmp(scope_qn, module_qn, floor) == 0 && scope_qn[floor] == '.';
+    const qn_array_t *arr = inside ? cbm_ht_get(r->by_name, name) : NULL;
+    if (!arr || arr->count <= SKIP_ONE) {
+        return empty_result();
+    }
+    memcpy(scope, scope_qn, len + SKIP_ONE);
+    for (; strlen(scope) > floor; *strrchr(scope, '.') = '\0') {
+        const char *label = cbm_ht_get(r->exact, scope);
+        if (!label || !cbm_label_is_type_like(label)) {
+            continue;
+        }
+        const char *hit = member_named(r, scope, name, call);
+        const cbm_gbuf_node_t *node = hit || !gb ? NULL : cbm_gbuf_find_by_qn(gb, scope);
+        const char *bases = node && node->properties_json
+                                ? strstr(node->properties_json, "\"base_classes\":[")
+                                : NULL;
+        bases = bases ? strchr(bases, '[') : NULL;
+        char base[CBM_SZ_256];
+        while (!hit && next_base_class(&bases, base, sizeof(base))) {
+            const char *owner = cbm_registry_nested_type(r, base, scope, module_qn);
+            if (!owner) { /* imported or of the same package, not a guess by name */
+                cbm_resolution_t found = cbm_registry_resolve_base(
+                    r, base, module_qn, import_map_keys, import_map_vals, import_map_count, lang);
+                owner = weak_short_name_strategy(found.strategy) ? NULL : found.qualified_name;
+            }
+            hit = owner ? member_named(r, owner, name, call) : NULL;
+        }
+        if (hit) {
+            /* The definition's own name says nothing, but in `int size() { return
+             * size; }` it is the field's (`Box.size#field`, found as the value
+             * of the method's QN). */
+            bool own_name = strcmp(hit, scope_qn) == 0 &&
+                            (call || strcmp(cbm_registry_value_target(r, hit), hit) == 0);
+            return own_name
+                       ? empty_result()
+                       : (cbm_resolution_t){hit, "same_module", CONF_SAME_MODULE, REG_RESOLVED};
+        }
+    }
+    return empty_result();
+}
+
+cbm_resolution_t cbm_registry_resolve_ref_scoped(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const char *ref_name, bool own_first,
+                                                 const char *scope_qn, const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang, bool caller_test) {
+    if ((lang == CBM_LANG_JAVA || lang == CBM_LANG_KOTLIN) && own_first) {
+        cbm_resolution_t own = cbm_registry_resolve_own_member(
+            r, gb, ref_name, false, scope_qn, module_qn, import_map_keys, import_map_vals,
+            import_map_count, lang);
+        if (own.qualified_name) {
+            return own;
+        }
+    }
+    return cbm_registry_resolve_ref(r, ref_name, module_qn, import_map_keys, import_map_vals,
+                                    import_map_count, lang, caller_test);
 }
 
 static cbm_resolution_t resolve_call_lang(const cbm_registry_t *r, const char *callee_name,
@@ -9528,7 +9683,7 @@ bool cbm_registry_named_class_admits(const cbm_registry_t *r, const char *callee
     if (!r || !callee_name || !chosen_qn || !chosen_qn[0]) {
         return true;
     }
-    return is_import_reachable(chosen_qn, import_map_vals, import_map_count) ||
+    return is_import_reachable(chosen_qn, import_map_vals, import_map_count, lang) ||
            receiver_chain_admits(r, callee_name, chosen_qn, lang, false, false);
 }
 
@@ -9573,7 +9728,7 @@ static int filter_import_reachable(const char **candidates, const uint8_t *flags
                                    uint8_t *out_langs, int max_out) {
     int n = 0;
     for (int i = 0; i < count && n < max_out; i++) {
-        if (is_import_reachable(candidates[i], import_vals, import_count)) {
+        if (is_import_reachable(candidates[i], import_vals, import_count, CBM_LANG_COUNT)) {
             out_flags[n] = flags[i];
             out_langs[n] = langs[i];
             out[n++] = candidates[i];
@@ -9606,8 +9761,8 @@ cbm_fuzzy_result_t cbm_registry_fuzzy_resolve(const cbm_registry_t *r, const cha
     /* Single candidate */
     if (arr->count == SKIP_ONE) {
         double conf = CONF_FUZZY_SINGLE;
-        if (have_imports &&
-            !is_import_reachable(arr->items[0], import_map_vals, import_map_count)) {
+        if (have_imports && !is_import_reachable(arr->items[0], import_map_vals, import_map_count,
+                                                 CBM_LANG_COUNT)) {
             conf *= DEFAULT_CONFIDENCE;
         }
         return (cbm_fuzzy_result_t){{arr->items[0], "fuzzy", conf, REG_RESOLVED}, true};
@@ -9705,6 +9860,6 @@ int cbm_registry_find_ending_with(const cbm_registry_t *r, const char *suffix, c
 
 /* Public wrapper for is_import_reachable (testing). */
 bool cbm_registry_is_import_reachable(const char *candidate_qn, const char **import_vals,
-                                      int import_count) {
-    return is_import_reachable(candidate_qn, import_vals, import_count);
+                                      int import_count, CBMLanguage lang) {
+    return is_import_reachable(candidate_qn, import_vals, import_count, lang);
 }

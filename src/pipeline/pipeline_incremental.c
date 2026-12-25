@@ -32,6 +32,7 @@ enum { INCR_RING_BUF = 4, INCR_RING_MASK = 3, INCR_TS_BUF = 24 };
 #include "graph_buffer/graph_buffer.h"
 #include "discover/discover.h"
 #include "foundation/log.h"
+#include "foundation/dyn_array.h"
 #include "foundation/hash_table.h"
 #include "foundation/mem_core.h"
 #include "foundation/compat.h"
@@ -1224,12 +1225,7 @@ static void free_mode_skipped(cbm_file_hash_t *ms, int count) {
  *   - A target whose qualified_name no longer exists (symbol deleted or
  *     renamed by the edit) is dropped — matching full-reindex semantics. */
 
-typedef struct {
-    char *source_qn;
-    char *target_qn;
-    char *type;
-    char *props;
-} cbm_saved_edge_t;
+typedef cbm_delta_saved_edge_t cbm_saved_edge_t; /* read by the barrel walk too */
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2707,6 +2703,7 @@ static int closure_probe_surfaces(cbm_pipeline_t *p, const char *project,
     cbm_pipeline_set_pkgmap(NULL);
     cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
     cbm_pipeline_set_nsmap(NULL);
+    cbm_pxc_ts_barrels_publish(NULL);
     cbm_path_alias_collection_free(aliases);
     cbm_gbuf_free(probe_gbuf);
     return rc;
@@ -3287,6 +3284,145 @@ static const char *closure_ansible_dependent_decline(cbm_store_t *store, const c
         }
     }
     return NULL;
+}
+
+/* ── Importers through an index file ──
+ *
+ * A file that imports a definition directly has its IMPORTS edge into the
+ * defining file, so it is read again whenever that file's declarations change. A
+ * file that imports it through an index (`export * from './a'`) has the edge into
+ * the index. A call may still lead from it into the changed file, but need not:
+ * a call on a parameter whose class is declared there ends at the class's base,
+ * a value that was no function got no call, and a name that two files behind the
+ * index export got none either. So these files are found by the names they
+ * import, and read again as if they had imported the file directly. */
+typedef struct {
+    CBMHashTable *rows;    /* rel_path -> cbm_lsp_surface_row_t, the stored generation */
+    CBMHashTable *names;   /* the names under which the file's definitions are passed on */
+    CBMHashTable *reached; /* the files that pass one on, and the file itself */
+    CBM_DYN_ARRAY(const char *) files; /* the same, in the order they were reached */
+    CBMHashTable *importers;
+    const cbm_lsp_surface_row_t *row; /* the importing file of the last edge, */
+    char *scope;                      /* and its scope */
+    int edges;
+    bool failed;
+} index_walk_t;
+
+/* The edges read for one changed file. A walk that needs more ends in the full
+ * rebuild, which is quicker by then. */
+enum { INDEX_WALK_EDGES = 1000000 };
+
+static bool index_walk_has(const index_walk_t *w, const char *name, size_t n) {
+    char key[CBM_SZ_1K]; /* as name_set_add_n: the set has no longer one */
+    if (n >= sizeof(key)) {
+        return false;
+    }
+    memcpy(key, name, n);
+    key[n] = '\0';
+    return cbm_ht_get(w->names, key) != NULL;
+}
+
+/* The present row's file passes one of the names on. */
+static void index_walk_reach(index_walk_t *w) {
+    if (!cbm_ht_get(w->reached, w->row->rel_path)) {
+        cbm_ht_set(w->reached, w->row->rel_path, (void *)w->row->rel_path);
+        int had = w->files.count;
+        cbm_da_push(&w->files, w->row->rel_path);
+        w->failed = w->failed || w->files.count != had + 1;
+    }
+}
+
+/* cbm_doclink_name_fn: the present row's file exports one of them as `name`. */
+static bool index_walk_pass_on(void *ud, const char *name, size_t n) {
+    index_walk_t *w = (index_walk_t *)ud;
+    index_walk_reach(w);
+    w->failed = w->failed || !name_set_add_n(w->names, name, n);
+    return !w->failed;
+}
+
+/* The string property `key` ("\"x\":\"") of an edge. *whole is false when it has
+ * an escape, which is not decoded here. */
+static const char *index_walk_prop(const char *props, const char *key, size_t *n, bool *whole) {
+    const char *text = strstr(props, key);
+    if (!text) {
+        return NULL;
+    }
+    text += strlen(key);
+    *n = strcspn(text, "\"\\");
+    *whole = *whole && text[*n] == '"';
+    return text;
+}
+
+static void index_walk_edge(void *ud, const char *path, const char *props) {
+    index_walk_t *w = (index_walk_t *)ud;
+    const cbm_lsp_surface_row_t *row = cbm_ht_get(w->rows, path);
+    if (w->failed || !row || strstr(props, CBM_IMPORT_PROP_STAND_IN)) {
+        return;
+    }
+    w->failed = ++w->edges > INDEX_WALK_EDGES;
+    if (row != w->row) {
+        cbm_free(CBM_MEM_CLASS_OTHER, w->scope);
+        w->scope = NULL;
+        w->row = row;
+    }
+    size_t kind_len = 0;
+    size_t local_len = 0;
+    size_t len = 0;
+    bool whole = true;
+    const char *kind = index_walk_prop(props, "\"reexport\":\"", &kind_len, &whole);
+    const char *local = index_walk_prop(props, "\"local_name\":\"", &local_len, &whole);
+    const char *imported = index_walk_prop(props, "\"imported\":\"", &len, &whole);
+    if (!local || (kind && kind[0] == 'n' && !imported)) {
+        return; /* `export * as x`: a module, whose names nobody looks up */
+    }
+    if (kind && !imported) {
+        index_walk_reach(w); /* export *: all names, as they are */
+        return;
+    }
+    if (kind) {
+        if (!whole || index_walk_has(w, imported, len)) {
+            (void)index_walk_pass_on(w, local, local_len);
+        }
+        return;
+    }
+    if (!w->scope && !surface_dl_scope(row->defs_json, &w->scope)) {
+        w->failed = true;
+        return;
+    }
+    if (!whole || (cbm_doclink_ts_imported_name(w->scope, local, local_len, &imported, &len) &&
+                   index_walk_has(w, imported, len))) {
+        cbm_ht_set(w->importers, row->rel_path, (void *)row->rel_path);
+        (void)cbm_doclink_ts_public_names(w->scope, local, local_len, index_walk_pass_on, w);
+    }
+}
+
+/* Add the files that import something of the changed file through others to
+ * `importers`. Returns the reason to decline, or NULL. */
+static const char *closure_index_importers(cbm_store_t *store, const char *project,
+                                           const cbm_lsp_surface_row_t *changed,
+                                           CBMHashTable *rows_by_path, CBMHashTable *importers) {
+    index_walk_t w = {.rows = rows_by_path,
+                      .names = cbm_ht_create(CBM_SZ_64),
+                      .reached = cbm_ht_create(CBM_SZ_64),
+                      .importers = importers,
+                      .row = changed};
+    w.failed = !w.names || !w.reached || !importers ||
+               !surface_dl_scope(changed->defs_json, &w.scope) ||
+               !cbm_doclink_ts_exported_names(w.scope, index_walk_pass_on, &w);
+    /* A name found on the way counts for the files read before it as well. */
+    for (uint32_t known = 0; !w.failed && known != cbm_ht_count(w.names);) {
+        known = cbm_ht_count(w.names);
+        for (int i = 0; i < w.files.count && !w.failed; i++) {
+            w.failed =
+                cbm_delta_importers(store, project, w.files.items[i], index_walk_edge, &w) != 0 ||
+                w.failed;
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, w.scope);
+    cbm_da_free(&w.files);
+    cbm_ht_free(w.reached);
+    surface_name_set_free(w.names);
+    return w.failed ? "index_importers_failed" : NULL;
 }
 
 /* The env join (pass_envjoin.c) reads each image's files from its
@@ -3993,6 +4129,7 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     int n_row_dependents = 0;
     /* names a changed or deleted file no longer declares (doc-link rows) */
     CBMHashTable *removed_names = cbm_ht_create(CBM_SZ_64);
+    CBMHashTable *index_importers = cbm_ht_create(CBM_SZ_64); /* keys: stored rows' paths */
     CBMHashTable *row_deps = cbm_ht_create(CBM_SZ_64);
     if (!fresh_by_path || !files_by_path || !stored_by_path || !closure_set || !removed_names ||
         !row_deps) {
@@ -4249,7 +4386,8 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         if (why) {
             break;
         }
-        if (strcmp(stored_row->surface_sha, fresh_row->surface_sha) == 0) {
+        if (strcmp(stored_row->surface_sha, fresh_row->surface_sha) == 0 ||
+            cbm_lsp_surface_same_declarations(stored_row->defs_json, fresh_row->defs_json)) {
             /* body edit: the file re-resolves, and of the others only the
              * documents bound to its lines (below) */
             body_targets[body_target_count++] = changed_paths[i];
@@ -4262,6 +4400,12 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         } else if (!doc_scope_repairable(stored_row->defs_json, fresh_row->defs_json,
                                          removed_names)) {
             why = "doc_scope_changed";
+        } else if (cbm_lsp_surface_key_changed(stored_row->defs_json, fresh_row->defs_json,
+                                               "pkg") != 0) {
+            why = "package_changed";
+        } else if ((why = closure_index_importers(store, project, stored_row, rows_by_path,
+                                                  index_importers)) != NULL) {
+            break;
         } else if (closure_vb_types_decline(changed_paths[i], stored_row->defs_json,
                                             fresh_row->defs_json)) {
             why = "vb_declared_type_changed";
@@ -4360,6 +4504,13 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
     if (decline) {
         goto done;
     }
+    {
+        row_dep_walk_t walk = {.closure = closure_set, .files = files_by_path, .added = 0};
+        cbm_ht_foreach(index_importers, row_dep_visitor, &walk);
+        if (walk.added > 0) {
+            cbm_log_info("incremental.index_importers", "files", itoa_buf(walk.added));
+        }
+    }
     /* the documents bound to a body-edited file's lines; code files stay out:
      * their references bind names, which a body edit keeps */
     for (int i = 0; i < line_doc_count; i++) {
@@ -4430,6 +4581,7 @@ done:
     cbm_ht_free(stored_by_path);
     cbm_ht_free(closure_set);
     cbm_ht_free(row_deps); /* keys borrowed from plan->doc_rows */
+    cbm_ht_free(index_importers);
     surface_name_set_free(removed_names);
     if (decline) {
         cbm_log_info("incremental.closure_decline", "reason", decline, "elapsed_ms",
@@ -4614,6 +4766,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_arena_init_lazy(&decl_arena, CBM_SZ_4K);
     const char **decl_files = NULL;
     int decl_count = 0;
+    struct CBMTsBarrelStore *barrel_store = NULL; /* the barrel walk's stored edges */
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     if (cbm_delta_stage_clone(db_path, &stage) != 0) {
@@ -4822,6 +4975,12 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     }
     include_universe = cbm_include_universe_new(files, file_count);
     python_packages = cbm_python_packages_new(files, file_count);
+    /* The proxies carry no edges: a barrel walk from a re-parsed importer
+     * reads those of the unchanged files from the store. */
+    barrel_store = cbm_delta_barrel_store_new(staging, project, gbuf, snapshot, snapshot_count);
+    if (!barrel_store) {
+        goto out;
+    }
     incr_standin_src_t standin_src = {.store = staging,
                                       .project = project,
                                       .snapshot = snapshot,
@@ -4856,6 +5015,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
         .build_decl_count = decl_count,
         .stem_marks = &stem_marks,
         .envjoin_base = &envjoin_base,
+        .ts_barrel_store = barrel_store,
         .load_standin_edges = incr_load_standin_edges,
         .standin_ud = &standin_src,
         .standin_max_id = max_db_id,
@@ -4876,6 +5036,10 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
 
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     int phase_rc = run_extract_resolve(&ctx, changed_files, ci, &cr);
+    /* Its only reader, the barrel walk, ran inside the resolve. */
+    cbm_delta_barrel_store_free(barrel_store);
+    barrel_store = NULL;
+    ctx.ts_barrel_store = NULL;
     if (phase_rc == 0) {
         phase_rc = cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
     }
@@ -4899,6 +5063,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_pipeline_set_pkgmap(NULL);
     cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
     cbm_pipeline_set_nsmap(NULL);
+    cbm_pxc_ts_barrels_publish(NULL);
     if (phase_rc != 0) {
         cbm_log_error("delta.err", "phase", "extract_resolve", "rc", itoa_buf(phase_rc));
         if (phase_rc == CBM_PIPELINE_ABORT_PRESERVE_DB) {
@@ -5169,6 +5334,7 @@ static int run_closure_delta(cbm_pipeline_t *p, const char *db_path, const char 
     cbm_log_info("incremental.done_delta", "elapsed_ms", itoa_buf((int)elapsed_ms(t0)));
 
 out:
+    cbm_delta_barrel_store_free(barrel_store); /* before the store it reads closes */
     if (staging) {
         cbm_store_close(staging);
     }
@@ -5698,7 +5864,16 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
 
     ctx.build_decl_files = decl_files;
     ctx.build_decl_count = decl_count;
-    int phase_rc = run_extract_resolve(&ctx, changed_files, ci, NULL);
+    /* The purge took the re-exports of unchanged barrels into re-parsed files
+     * out of this graph, and they are re-linked only after the resolve: the
+     * barrel walk reads them from the snapshot. */
+    struct CBMTsBarrelStore *barrel_store =
+        cbm_delta_barrel_store_new(NULL, project, existing, edge_cap.items, edge_cap.count);
+    ctx.ts_barrel_store = barrel_store;
+    int phase_rc =
+        barrel_store ? run_extract_resolve(&ctx, changed_files, ci, NULL) : CBM_NOT_FOUND;
+    cbm_delta_barrel_store_free(barrel_store);
+    ctx.ts_barrel_store = NULL;
     if (phase_rc == 0) {
         phase_rc = cbm_pipeline_pass_k8s(&ctx, changed_files, ci);
     }
@@ -5743,6 +5918,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
     cbm_pipeline_set_pkgmap(NULL);
     cbm_pipeline_namespace_map_free(cbm_pipeline_get_nsmap());
     cbm_pipeline_set_nsmap(NULL);
+    cbm_pxc_ts_barrels_publish(NULL);
 
     if (phase_rc != 0) {
         cbm_log_error("incremental.err", "phase", "extract_resolve", "rc", itoa_buf(phase_rc));

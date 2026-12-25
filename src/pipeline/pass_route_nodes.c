@@ -498,7 +498,7 @@ static bool extract_json_prop(yyjson_val *root, const char *key, char *buf, size
 
 /* The Route a definition's own decorator, annotation or file makes. */
 typedef struct {
-    char path[CBM_SZ_256];
+    char path[CBM_SZ_256]; /* empty when it does not fit; the QN takes any length */
     char method[CBM_SZ_16];
     char qn[CBM_ROUTE_QN_SIZE];
 } decorator_route_t;
@@ -514,15 +514,18 @@ static bool decorator_route(const char *properties_json, decorator_route_t *out)
         yyjson_read(properties_json, strlen(properties_json), YYJSON_READ_ALLOW_INVALID_UNICODE);
     yyjson_val *root = yyjson_doc_get_root(doc);
     (void)snprintf(out->method, sizeof(out->method), "ANY");
-    bool routed =
-        extract_json_prop(root, "route_path", out->path, sizeof(out->path)) && out->path[0] == '/';
+    const char *path = yyjson_get_str(yyjson_obj_get(root, "route_path"));
+    bool routed = path && path[0] == '/';
+    if (!extract_json_prop(root, "route_path", out->path, sizeof(out->path))) {
+        out->path[0] = '\0';
+    }
     if (routed) {
         extract_json_prop(root, "route_method", out->method, sizeof(out->method));
     }
-    yyjson_doc_free(doc);
-    char cpath[CBM_SZ_256];
+    char cpath[CBM_SZ_256]; /* cut as cbm_pipeline_emit_def_route cuts it */
     (void)snprintf(out->qn, sizeof(out->qn), "__route__%s__%s", out->method,
-                   routed ? cbm_route_canon_path(out->path, cpath, sizeof(cpath)) : "");
+                   routed ? cbm_route_canon_path(path, cpath, sizeof(cpath)) : "");
+    yyjson_doc_free(doc);
     return routed;
 }
 
@@ -537,7 +540,8 @@ static int ensure_one_decorator_route(cbm_gbuf_t *gb, const cbm_gbuf_node_t *fun
     /* A Route shares its QN with the Routes of unmarked handlers: a node only
      * typed rules reach adds none (cbm.h CBM_PROP_TYPED_ONLY). */
     decorator_route_t route;
-    if (!cbm_gbuf_node_name_lookup(func) || !decorator_route(func->properties_json, &route)) {
+    if (!cbm_gbuf_node_name_lookup(func) || !decorator_route(func->properties_json, &route) ||
+        !route.path[0]) {
         return 0;
     }
     const char *path = route.path;
