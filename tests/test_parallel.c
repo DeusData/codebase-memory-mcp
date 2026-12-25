@@ -11,6 +11,7 @@
 #include "test_helpers.h"
 #include "pipeline/pipeline.h"
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/worker_pool.h"
@@ -195,6 +196,7 @@ static void seed_test_file_nodes(cbm_gbuf_t *gbuf, const char *project,
  * runs it, which leaked once the fixture gained typed (Java) methods. The
  * fixture has no ObjectScript, so no macro table can exist here. */
 static void harness_ctx_free_tables(cbm_pipeline_ctx_t *ctx) {
+    cbm_rust_scope_end(ctx); /* built by pass_definitions, as in production */
     if (ctx->return_type_table) {
         for (int i = 0; i < ctx->return_type_table->count; i++) {
             free((void *)ctx->return_type_table->entries[i].return_type);
@@ -368,6 +370,7 @@ static cbm_gbuf_t *run_parallel_with_extract_opts_and_mutator(
         mutator(result_cache, file_count, mutator_ud);
     }
 
+    cbm_rust_scope_begin(&ctx, files, file_count, result_cache);
     cbm_build_registry_from_cache(&ctx, files, file_count, result_cache);
     int64_t registry_next = cbm_gbuf_next_id(gbuf);
     if (registry_next > atomic_load(&shared_ids)) {
@@ -6015,6 +6018,13 @@ TEST(grpc_service_name_drops_qualified_path_issue953) {
     memset(deep, 'd', sizeof(deep));
     snprintf(deep + 400, sizeof(deep) - 400, ".CartServiceClient.GetCart");
     ASSERT_TRUE(extract_grpc_service_method(deep, svc, sizeof(svc), meth, sizeof(meth)));
+    ASSERT_STR_EQ(svc, "CartService");
+
+    /* Python's Servicer is the serving side; its Stub is the client. */
+    ASSERT_FALSE(extract_grpc_service_method("shop-web.srv.cart.CartServicer._load", svc,
+                                             sizeof(svc), meth, sizeof(meth)));
+    ASSERT_TRUE(extract_grpc_service_method("shop-web.gen.cart_pb2_grpc.CartServiceStub.GetCart",
+                                            svc, sizeof(svc), meth, sizeof(meth)));
     ASSERT_STR_EQ(svc, "CartService");
 
     /* A stub suffix elsewhere in the path is not a stub receiver. */

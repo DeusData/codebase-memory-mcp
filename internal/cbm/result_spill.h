@@ -61,6 +61,11 @@ void cbm_result_spill_peek_counts(const cbm_result_spill_t *sp, int slot, int *d
  * 59,379 while spilling, the same binary, 2026-09-18. */
 const char *cbm_result_spill_namespace(const cbm_result_spill_t *sp, int slot);
 
+/* The C++ namespaces a parked file opens (CBMFileResult.cpp_namespaces), or
+ * NULL. In MEMORY for the same reason: which `ns::f` is a free function is
+ * decided from every file at once. */
+const char *cbm_result_spill_cpp_namespaces(const cbm_result_spill_t *sp, int slot);
+
 /* Counters for the log: results parked, bytes on disk, loads served. */
 void cbm_result_spill_stats(const cbm_result_spill_t *sp, int64_t *parked, int64_t *bytes,
                             int64_t *loads);

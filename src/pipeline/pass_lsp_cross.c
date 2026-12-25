@@ -22,6 +22,7 @@
 #include "resolve_stats.h"
 #include "pipeline/pipeline_internal.h"
 #include "pipeline/lsp_resolve.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/type_scope.h"
 #include "callable_sig.h"
 #include "lsp/go_lsp.h"
@@ -1922,6 +1923,10 @@ static cbm_type_scope_file_t *pxc_file_scope_begin(
                               .imp_count = imp_count,
                               .open_package = open_ud ? pxc_open_package : NULL,
                               .open_package_ud = open_ud};
+    if (row->lang == CBM_LANG_GO) {
+        scope.file_imports = &fr->imports;
+        scope.indexed_packages = cbm_pipeline_get_pkgmap();
+    }
     if (row->lexical_scopes) {
         /* The file's own scopes: its definitions and the module's ordered
          * namespace facts. */
@@ -2428,18 +2433,6 @@ static bool pxc_rust_type_param(const char *params, const char *name, size_t len
     return false;
 }
 
-static bool pxc_rust_has_type_param(const char *params) {
-    for (const char *p = params; p && *p;) {
-        const char *bar = strchr(p, '|');
-        size_t n = bar ? (size_t)(bar - p) : strlen(p);
-        if (n > 0 && !(n == 1 && p[0] == '?')) {
-            return true;
-        }
-        p = bar ? bar + 1 : p + n;
-    }
-    return false;
-}
-
 /* The path the file's imports give the name `head` (len bytes): NULL when
  * none binds it, "_" when two bind it differently. */
 static const char *pxc_rust_import_head(const CBMImportArray *imports, const char *head,
@@ -2463,62 +2456,8 @@ static bool pxc_rust_ident_char(char c) {
     return isalnum((unsigned char)c) || c == '_';
 }
 
-/* One type text with the head of every path in it resolved through the
- * file's imports: `&Table<K, V>` under `use std::collections::HashMap as
- * Table` reads `&std::collections::HashMap<K, V>`. A segment after `::`, a
- * lifetime and a type parameter are never import names. Returns `text`
- * itself when nothing changes. */
-static const char *pxc_rust_signature_text(CBMArena *arena, const char *text, const char *params,
-                                           const CBMImportArray *imports) {
-    if (!text || !text[0]) {
-        return text;
-    }
-    const char *out = NULL;
-    size_t copied = 0;
-    for (size_t i = 0; text[i];) {
-        char prev = i ? text[i - 1] : ' ';
-        bool head = (isalpha((unsigned char)text[i]) || text[i] == '_') &&
-                    !pxc_rust_ident_char(prev) && prev != ':' && prev != '\'';
-        if (!head) {
-            i++;
-            continue;
-        }
-        size_t len = 0;
-        while (pxc_rust_ident_char(text[i + len])) {
-            len++;
-        }
-        const char *path = pxc_rust_type_param(params, text + i, len)
-                               ? NULL
-                               : pxc_rust_import_head(imports, text + i, len);
-        if (path) {
-            out = cbm_arena_sprintf(arena, "%s%.*s%s", out ? out : "", (int)(i - copied),
-                                    text + copied, path);
-            if (!out) {
-                return text;
-            }
-            copied = i + len;
-        }
-        i += len;
-    }
-    return out ? cbm_arena_sprintf(arena, "%s%s", out, text + copied) : text;
-}
-
-/* Rust: a generic free function's signature is read where the shared
- * registry is built, away from its file, so the names in it are resolved
- * here through the declaring file's own imports. The resolved texts are the
- * ones the surface stores ("ret", "spt"), so an incremental run reads what a
- * full one reads, and an import edit changes the file's surface. */
-static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d,
-                                       const CBMImportArray *imports) {
-    if (!imports || imports->count == 0 || !pxc_rust_has_type_param(d->type_params)) {
-        return;
-    }
-    d->return_types = pxc_rust_signature_text(arena, d->return_types, d->type_params, imports);
-    for (int i = 0; d->signature_param_types && i < d->signature_param_count; i++) {
-        d->signature_param_types[i] =
-            pxc_rust_signature_text(arena, d->signature_param_types[i], d->type_params, imports);
-    }
-}
+static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d, const pxc_base_scope_t *scope,
+                                       const char *module_qn, CBMHashTable *memo);
 
 /* Collect a project-wide CBMLSPDef[] from all cached results. Returns a
  * malloc'd array (caller frees) of length *out_count. String fields are
@@ -2666,9 +2605,9 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         if (resolve_bases || (scope_lang && !scope_rows)) {
             /* Bases and field annotations resolve through annotation-only
              * imports too: `if TYPE_CHECKING:` exists for them (#1277). */
-            cbm_pxc_build_import_map_ex(ctx->gbuf, project_name, files[fi].rel_path,
-                                        files[fi].language, fr, true, &bs.imp_keys, &bs.imp_vals,
-                                        &bs.imp_count);
+            cbm_pxc_build_import_map_ex(ctx->gbuf, ctx->python_packages, project_name,
+                                        files[fi].rel_path, files[fi].language, fr, true,
+                                        &bs.imp_keys, &bs.imp_vals, &bs.imp_count);
         }
         if (resolve_bases) {
             bs.reg = ctx->registry;
@@ -2686,12 +2625,15 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
         if (ctx) {
             cbm_registry_caller_file_begin(ctx->gbuf, files[fi].rel_path);
         }
+        /* Rust: one answer per distinct path of the file's signatures. */
+        CBMHashTable *rust_paths =
+            files[fi].language == CBM_LANG_RUST ? cbm_ht_create(CBM_SZ_16) : NULL;
         for (int di = 0; di < fr->defs.count; di++) {
             const CBMDefinition *src = &fr->defs.items[di];
             if (pxc_build_lsp_def(arena, src, def_modules[fi], namespace_name, files[fi].language,
                                   &defs[idx], bs.reg ? &bs : NULL) == 0) {
                 if (files[fi].language == CBM_LANG_RUST) {
-                    pxc_rust_resolve_signature(arena, &defs[idx], &fr->imports);
+                    pxc_rust_resolve_signature(arena, &defs[idx], &bs, def_modules[fi], rust_paths);
                 }
                 /* A Kotlin type whose declaration the parser broke (a class
                  * recovered from an ERROR region, or one around it) lists
@@ -2702,6 +2644,7 @@ CBMLSPDef *cbm_pxc_collect_all_defs_ex(const cbm_pipeline_ctx_t *ctx, CBMArena *
                 idx++;
             }
         }
+        cbm_ht_free(rust_paths);
         /* The file's fields onto their owner types, as the engine row says. */
         pxc_fold_fields(arena, fr, defs, file_start, idx, files[fi].language, &bs, def_modules[fi]);
         cbm_py_base_index_free(py_ix.ix);
@@ -2851,19 +2794,28 @@ static char *pxc_import_value_qn(CBMLanguage lang, const CBMFileResult *result,
     const char *path = pxc_unique_import_path(result, local_name, &ambiguous);
     if (ambiguous)
         return NULL;
+    /* A package a manifest declares is imported through its own file: the node
+     * P.src.click.__init__ is the module P.src.click. */
+    const char *target_qn = target->qualified_name;
+    size_t target_len = strlen(target_qn);
+    const size_t init_len = strlen(".__init__");
+    if (target_len > init_len && strcmp(target_qn + target_len - init_len, ".__init__") == 0)
+        target_len -= init_len;
     const char *source_leaf = pxc_import_leaf(path);
-    const char *target_leaf = pxc_import_leaf(target->qualified_name);
-    if (!path || !source_leaf || !target_leaf || strcmp(source_leaf, local_name) != 0 ||
-        strcmp(source_leaf, target_leaf) == 0 || !target->label ||
+    size_t leaf_len = source_leaf ? strlen(source_leaf) : 0;
+    bool names_target = target_len > leaf_len && target_qn[target_len - leaf_len - 1] == '.' &&
+                        strncmp(target_qn + target_len - leaf_len, source_leaf, leaf_len) == 0;
+    if (!path || !source_leaf || strcmp(source_leaf, local_name) != 0 || names_target ||
+        !target->label ||
         (strcmp(target->label, "Module") != 0 && strcmp(target->label, "Folder") != 0)) {
-        return strdup(target->qualified_name);
+        return cbm_strndup(target_qn, target_len);
     }
 
-    size_t need = strlen(target->qualified_name) + 1 + strlen(source_leaf) + 1;
+    size_t need = target_len + 1 + leaf_len + 1;
     char *qualified = (char *)malloc(need);
     if (!qualified)
         return NULL;
-    snprintf(qualified, need, "%s.%s", target->qualified_name, source_leaf);
+    snprintf(qualified, need, "%.*s.%s", (int)target_len, target_qn, source_leaf);
     return qualified;
 }
 
@@ -2877,19 +2829,52 @@ static bool pxc_import_map_has_local(const char *const *keys, int count, const c
     return false;
 }
 
+/* cbm_pipeline_python_import_qn, but not for a gRPC module (`*_pb2_grpc`, or a
+ * class of one) whose generated file is not in the project: that QN holds the
+ * source root (`P.src.shop.gen.cart_pb2_grpc`), and the key of the client's
+ * Route is compared with the path of a .proto, so the module keeps the name the
+ * import gives it (cbm_pipeline_emit_grpc_stub). */
+static char *pxc_python_package_import_qn(const cbm_gbuf_t *gbuf,
+                                          const cbm_python_packages_t *packages,
+                                          const char *project_name, const char *rel_path,
+                                          const char *module_path) {
+    char *qn = cbm_pipeline_python_import_qn(packages, project_name, rel_path, module_path);
+    static const char suffix[] = "_pb2_grpc";
+    char *end = qn ? strstr(qn, suffix) : NULL;
+    if (!end)
+        return qn;
+    end += sizeof(suffix) - 1;
+    if (*end != '\0' && *end != '.')
+        return qn;
+    char rest = *end;
+    *end = '\0';
+    bool held = cbm_pipeline_lsp_target_node(gbuf, project_name, qn, false) != NULL;
+    *end = rest;
+    if (held)
+        return qn;
+    free(qn);
+    return NULL;
+}
+
 /* Recover a Python import directly from extraction metadata when graph import
  * materialization produced no edge. Prefer an already materialized exact node
- * (including the shared project-prefix rule); otherwise accept only the
+ * (including the shared project-prefix rule), then the top-level package as
+ * the graph holds it (cbm_pipeline_python_import_qn; the only answer for an
+ * aliased import and for `import a.b`, which binds `a`); otherwise accept the
  * ordinary non-aliased dotted spelling and let the sealed Python registry
  * decide whether that QN denotes a class/function. A wrong candidate cannot
  * earn a semantic edge because the resolver requires registry materialization. */
-static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf, const char *project_name,
+static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf,
+                                             const cbm_python_packages_t *packages,
+                                             const char *project_name, const char *rel_path,
                                              const char *local_name, const char *module_path) {
     if (!gbuf || !local_name || !module_path)
         return NULL;
     const char *source_leaf = pxc_import_leaf(module_path);
-    if (!source_leaf || strcmp(source_leaf, local_name) != 0 || module_path[0] == '.')
+    if (!source_leaf || module_path[0] == '.')
         return NULL;
+    if (strcmp(source_leaf, local_name) != 0)
+        return pxc_python_package_import_qn(gbuf, packages, project_name, rel_path, module_path);
 
     const cbm_gbuf_node_t *exact =
         cbm_pipeline_lsp_target_node(gbuf, project_name, module_path, false);
@@ -2899,14 +2884,14 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf, const char 
     const char *last_dot = strrchr(module_path, '.');
     if (last_dot && last_dot > module_path) {
         size_t module_len = (size_t)(last_dot - module_path);
-        char *module = (char *)malloc(module_len + 1);
+        char *module = cbm_alloc(CBM_MEM_CLASS_RESOLVE, module_len + 1);
         if (!module)
             return NULL;
         memcpy(module, module_path, module_len);
         module[module_len] = '\0';
         const cbm_gbuf_node_t *module_node =
             cbm_pipeline_lsp_target_node(gbuf, project_name, module, false);
-        free(module);
+        cbm_free(CBM_MEM_CLASS_RESOLVE, module);
         if (module_node && module_node->qualified_name && module_node->label &&
             (strcmp(module_node->label, "Module") == 0 ||
              strcmp(module_node->label, "Folder") == 0)) {
@@ -2919,6 +2904,10 @@ static char *pxc_python_import_from_metadata(const cbm_gbuf_t *gbuf, const char 
         }
     }
 
+    char *package_qn =
+        pxc_python_package_import_qn(gbuf, packages, project_name, rel_path, module_path);
+    if (package_qn)
+        return package_qn;
     if (!project_name || !project_name[0])
         return strdup(module_path);
     size_t need = strlen(project_name) + 1 + strlen(module_path) + 1;
@@ -3016,20 +3005,22 @@ static bool pxc_python_row_binds_runtime(const CBMFileResult *result, const char
     return cbm_imports_local_binds_runtime_name(imports, local);
 }
 
-static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project_name,
-                                     const char *rel_path, CBMLanguage lang,
-                                     const CBMFileResult *result, bool include_type_only,
-                                     bool calls_reach, const char ***out_keys,
-                                     const char ***out_vals, int *out_count);
+static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                     const char *project_name, const char *rel_path,
+                                     CBMLanguage lang, const CBMFileResult *result,
+                                     bool include_type_only, bool calls_reach,
+                                     const char ***out_keys, const char ***out_vals,
+                                     int *out_count);
 
 /* Build per-file import map (local_name -> semantic import QN) from gbuf
  * IMPORTS edges. Both pipeline drivers call this implementation. Returns 0
  * with *out_count = 0 when the file has no IMPORTS edges. The CALLS map. */
-int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const char *project_name, const char *rel_path,
-                             CBMLanguage lang, const CBMFileResult *result, const char ***out_keys,
+int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                             const char *project_name, const char *rel_path, CBMLanguage lang,
+                             const CBMFileResult *result, const char ***out_keys,
                              const char ***out_vals, int *out_count) {
-    return cbm_pxc_build_import_map_ex(gbuf, project_name, rel_path, lang, result, false, out_keys,
-                                       out_vals, out_count);
+    return cbm_pxc_build_import_map_ex(gbuf, packages, project_name, rel_path, lang, result, false,
+                                       out_keys, out_vals, out_count);
 }
 
 bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result) {
@@ -3040,28 +3031,29 @@ bool cbm_pxc_result_has_type_only_import(const CBMFileResult *result) {
     return false;
 }
 
-int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name,
-                                const char *rel_path, CBMLanguage lang, const CBMFileResult *result,
-                                bool include_type_only, const char ***out_keys,
-                                const char ***out_vals, int *out_count) {
-    return pxc_build_import_map_impl(gbuf, project_name, rel_path, lang, result, include_type_only,
-                                     false, out_keys, out_vals, out_count);
+int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                const char *project_name, const char *rel_path, CBMLanguage lang,
+                                const CBMFileResult *result, bool include_type_only,
+                                const char ***out_keys, const char ***out_vals, int *out_count) {
+    return pxc_build_import_map_impl(gbuf, packages, project_name, rel_path, lang, result,
+                                     include_type_only, false, out_keys, out_vals, out_count);
 }
 
-int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const char *project_name,
-                                   const char *rel_path, CBMLanguage lang,
+int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                   const char *project_name, const char *rel_path, CBMLanguage lang,
                                    const CBMFileResult *result, const char ***out_keys,
                                    const char ***out_vals, int *out_count) {
-    return pxc_build_import_map_impl(gbuf, project_name, rel_path, lang, result, false,
+    return pxc_build_import_map_impl(gbuf, packages, project_name, rel_path, lang, result, false,
                                      lang == CBM_LANG_PYTHON, out_keys, out_vals, out_count);
 }
 
 /* calls_reach (Python only): the values of cbm_pxc_build_calls_import_map. */
-static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project_name,
-                                     const char *rel_path, CBMLanguage lang,
-                                     const CBMFileResult *result, bool include_type_only,
-                                     bool calls_reach, const char ***out_keys,
-                                     const char ***out_vals, int *out_count) {
+static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                     const char *project_name, const char *rel_path,
+                                     CBMLanguage lang, const CBMFileResult *result,
+                                     bool include_type_only, bool calls_reach,
+                                     const char ***out_keys, const char ***out_vals,
+                                     int *out_count) {
     *out_keys = NULL;
     *out_vals = NULL;
     *out_count = 0;
@@ -3163,7 +3155,8 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project
                 pxc_python_import_reach_node(gbuf, project_name, imp->local_name, path);
             value = pxc_import_value_qn(lang, result, imp->local_name, node, true);
         } else {
-            value = pxc_python_import_from_metadata(gbuf, project_name, imp->local_name, path);
+            value = pxc_python_import_from_metadata(gbuf, packages, project_name, rel_path,
+                                                    imp->local_name, path);
         }
         if (!value)
             continue;
@@ -3344,6 +3337,20 @@ static bool pxc_is_kt_any_placeholder(const CBMResolvedCall *rc) {
     return rc->strategy && strcmp(rc->strategy, "lsp_kt_any") == 0;
 }
 
+static bool pxc_is_not_kt_any(const CBMResolvedCall *rc) {
+    return !pxc_is_kt_any_placeholder(rc);
+}
+
+/* A row the project's Rust `use` items decided (rust_scope.h). */
+static bool pxc_is_reexport(const CBMResolvedCall *rc) {
+    return rc->strategy && (strcmp(rc->strategy, "lsp_reexport") == 0 ||
+                            strcmp(rc->strategy, "lsp_use_refused") == 0);
+}
+
+static bool pxc_is_any_row(const CBMResolvedCall *rc) {
+    return rc != NULL;
+}
+
 static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
     return cbm_arena_sprintf(keys, "%u\x1f%s\x1f%u:%u\x1f%u", (unsigned)rc->kind, rc->caller_qn,
                              rc->site_start_byte, rc->site_end_byte, (unsigned)rc->source_origin);
@@ -3358,20 +3365,35 @@ static char *pxc_occurrence_key(CBMArena *keys, const CBMResolvedCall *rc) {
  * (pass_parallel.c LSP_IDX_AMBIGUOUS), so the occurrence fell to the name-based
  * registry guess (wire: `type.hashCode` -> AllTypes.hashCode). A placeholder is
  * therefore dropped when a cross row resolves the same occurrence; the cross row
- * is then the only evidence. One hash pass per side keeps this linear. */
-static void pxc_drop_superseded_kt_any(CBMArena *keys, CBMResolvedCallArray *dst_calls,
-                                       const CBMResolvedCallArray *src_out) {
-    bool has_placeholder = false;
-    for (int i = 0; i < dst_calls->count && !has_placeholder; i++) {
-        has_placeholder = pxc_is_kt_any_placeholder(&dst_calls->items[i]);
+ * is then the only evidence.
+ *
+ * #3497: the per-file pass does not see the other files' `use` items either, and
+ * takes the file's own function of that name for a call through a re-export. A
+ * cross row those items decided replaces whatever the per-file pass answered at
+ * its occurrence.
+ *
+ * Drops the rows of `dst_calls` that `stale` accepts at an occurrence where
+ * `src_out` has a row that `evidence` accepts. One hash pass per side keeps this
+ * linear. */
+static void pxc_drop_superseded(CBMArena *keys, CBMResolvedCallArray *dst_calls,
+                                const CBMResolvedCallArray *src_out,
+                                bool (*stale)(const CBMResolvedCall *),
+                                bool (*evidence)(const CBMResolvedCall *)) {
+    bool has_stale = false;
+    for (int i = 0; i < dst_calls->count && !has_stale; i++) {
+        has_stale = stale(&dst_calls->items[i]);
     }
-    if (!has_placeholder) {
+    bool has_evidence = false;
+    for (int j = 0; j < src_out->count && !has_evidence; j++) {
+        has_evidence = evidence(&src_out->items[j]);
+    }
+    if (!has_stale || !has_evidence) {
         return;
     }
     CBMHashTable *resolved = cbm_ht_create((uint32_t)src_out->count + 1);
     for (int j = 0; j < src_out->count; j++) {
         const CBMResolvedCall *src = &src_out->items[j];
-        if (!src->caller_qn || !src->callee_qn || pxc_is_kt_any_placeholder(src) ||
+        if (!src->caller_qn || !src->callee_qn || !evidence(src) ||
             src->site_end_byte <= src->site_start_byte) {
             continue;
         }
@@ -3383,7 +3405,7 @@ static void pxc_drop_superseded_kt_any(CBMArena *keys, CBMResolvedCallArray *dst
     int kept = 0;
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *cur = &dst_calls->items[i];
-        if (pxc_is_kt_any_placeholder(cur) && cur->caller_qn) {
+        if (stale(cur) && cur->caller_qn) {
             char *k = pxc_occurrence_key(keys, cur);
             if (k && cbm_ht_get(resolved, k)) {
                 continue;
@@ -3414,18 +3436,22 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
      * table. This preserves distinct same-named calls at other spans while
      * preventing the stale local result from out-ranking manifest evidence.
      * PHP external-receiver evidence likewise supersedes a speculative local
-     * row at that exact occurrence after complete typed import classification. */
+     * row at that exact occurrence after complete typed import classification.
+     * A gRPC client's module is spelled as the import in the per-file row and
+     * by its place in the project here: two rows for one client. */
     for (int j = 0; j < src_out->count; j++) {
         const CBMResolvedCall *src = &src_out->items[j];
         if (!src->strategy ||
             (strcmp(src->strategy, "lsp_cross_crate") != 0 &&
-             strcmp(src->strategy, "php_external_receiver") != 0) ||
+             strcmp(src->strategy, "php_external_receiver") != 0 &&
+             strcmp(src->strategy, CBM_LSP_GRPC_STUB) != 0) ||
             !src->caller_qn || !src->callee_qn || src->site_end_byte <= src->site_start_byte) {
             continue;
         }
         pxc_supersede_occurrence(dst_arena, dst_calls, src);
     }
-    pxc_drop_superseded_kt_any(&keys, dst_calls, src_out);
+    pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_kt_any_placeholder, pxc_is_not_kt_any);
+    pxc_drop_superseded(&keys, dst_calls, src_out, pxc_is_any_row, pxc_is_reexport);
 
     for (int i = 0; i < dst_calls->count; i++) {
         const CBMResolvedCall *rc = &dst_calls->items[i];
@@ -3464,6 +3490,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
                 dst->site_start_byte = src->site_start_byte;
                 dst->site_end_byte = src->site_end_byte;
                 dst->source_origin = src->source_origin;
+                dst->pointer_receiver = src->pointer_receiver;
             }
             continue;
         }
@@ -3477,6 +3504,7 @@ static void pxc_append_results(CBMArena *dst_arena, CBMResolvedCallArray *dst_ca
         dst.site_start_byte = src->site_start_byte;
         dst.site_end_byte = src->site_end_byte;
         dst.source_origin = src->source_origin;
+        dst.pointer_receiver = src->pointer_receiver;
         cbm_resolvedcall_push(dst_calls, dst_arena, dst);
         if (k) {
             cbm_ht_set(seen, k, (void *)(uintptr_t)dst_calls->count);
@@ -3820,7 +3848,8 @@ static bool pxc_c_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
     }
     CBMLSPStatus status = cbm_run_c_lsp_cross_with_registry_status(
         w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->reg, f->imp_keys,
-        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, f->result->cpp_test_macro_names);
+        f->imp_vals, f->imp_count, f->result->cached_tree, w->out, f->result->cpp_test_macro_names,
+        &f->result->scope_moves);
     if (status != CBM_LSP_COMPLETE)
         cbm_c_lsp_record_failure(f->result, status);
     return true;
@@ -3844,7 +3873,8 @@ static bool pxc_c_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
     }
     CBMLSPStatus status = cbm_run_c_lsp_cross_status(
         w->scratch, f->source, f->source_len, f->module_qn, cpp_mode, w->defs, w->def_count, NULL,
-        NULL, 0, f->result->cached_tree, w->out, f->result->cpp_test_macro_names);
+        NULL, 0, f->result->cached_tree, w->out, f->result->cpp_test_macro_names,
+        &f->result->scope_moves);
     if (status != CBM_LSP_COMPLETE)
         cbm_c_lsp_record_failure(f->result, status);
     return true;
@@ -4268,10 +4298,27 @@ static bool pxc_kotlin_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
 
 /* ── Rust ── */
 
+static CBMRustUseAnswer pxc_rust_use(const void *ud, uint32_t line, const char *path, bool imported,
+                                     const char **function_qn) {
+    const pxc_file_t *f = (const pxc_file_t *)ud;
+    const cbm_gbuf_node_t *target = NULL;
+    CBMRustUseAnswer answer = cbm_rust_scope_path(f->ctx->rust_scope, f->ctx->gbuf, f->rel_path,
+                                                  line, path, imported, &target);
+    *function_qn = target ? target->qualified_name : NULL;
+    return answer;
+}
+
+static CBMRustUses pxc_rust_uses(const pxc_file_t *f) {
+    bool has = f->ctx && f->ctx->rust_scope && f->rel_path;
+    return (CBMRustUses){.resolve = has ? pxc_rust_use : NULL, .ud = f};
+}
+
 static bool pxc_rust_run_registry(const pxc_file_t *f, pxc_walk_t *w) {
-    cbm_run_rust_lsp_cross_with_registry(
-        w->scratch, f->source, f->source_len, f->module_qn, w->reg, f->imp_keys, f->imp_vals,
-        f->imp_count, f->result->cached_tree, cbm_pxc_get_rust_manifest(), w->out, w->synthetic);
+    CBMRustUses uses = pxc_rust_uses(f);
+    cbm_run_rust_lsp_cross_with_registry_uses(w->scratch, f->source, f->source_len, f->module_qn,
+                                              w->reg, f->imp_keys, f->imp_vals, f->imp_count,
+                                              f->result->cached_tree, cbm_pxc_get_rust_manifest(),
+                                              &uses, w->out, w->synthetic);
     return true;
 }
 
@@ -4283,10 +4330,11 @@ static bool pxc_rust_run_defs(const pxc_file_t *f, pxc_walk_t *w) {
      * `crate_a::foo` route across the crate boundary (#56). */
     int rust_def_count = 0;
     CBMRustLSPDef *rdefs = pxc_lspdefs_to_rust(w->scratch, w->defs, w->def_count, &rust_def_count);
-    cbm_run_rust_lsp_cross_with_manifest(w->scratch, f->source, f->source_len, f->module_qn, rdefs,
-                                         rust_def_count, f->imp_keys, f->imp_vals, f->imp_count,
-                                         f->result->cached_tree, g_pxc_rust_manifest, w->out,
-                                         w->synthetic);
+    CBMRustUses uses = pxc_rust_uses(f);
+    cbm_run_rust_lsp_cross_with_manifest_uses(w->scratch, f->source, f->source_len, f->module_qn,
+                                              rdefs, rust_def_count, f->imp_keys, f->imp_vals,
+                                              f->imp_count, f->result->cached_tree,
+                                              g_pxc_rust_manifest, &uses, w->out, w->synthetic);
     return true;
 }
 
@@ -4491,9 +4539,22 @@ void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_co
     }
 }
 
-void cbm_pxc_prepare_subset_defs(CBMArena *arena, CBMLSPDef *defs, int def_count) {
-    cbm_c_resolve_def_bases(arena, defs, def_count);
-    cbm_c_resolve_out_of_line_methods(defs, def_count);
+void cbm_pxc_reconcile_cpp_namespace_defs(const cbm_gbuf_t *gbuf, CBMLSPDef *defs, int def_count) {
+    if (!gbuf || !defs || def_count <= 0) {
+        return;
+    }
+    for (int i = 0; i < def_count; i++) {
+        CBMLSPDef *d = &defs[i];
+        if ((d->lang != CBM_LANG_CPP && d->lang != CBM_LANG_CUDA) || !d->label ||
+            strcmp(d->label, "Method") != 0 || !d->qualified_name) {
+            continue;
+        }
+        const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gbuf, d->qualified_name);
+        if (n && n->label && strcmp(n->label, "Function") == 0) {
+            d->label = "Function";
+            d->receiver_type = NULL;
+        }
+    }
 }
 
 CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang) {
@@ -4724,23 +4785,20 @@ static const char *pxc_rust_wrapped_path(CBMArena *arena, const pxc_base_scope_t
     return NULL;
 }
 
-/* A Rust field type. A plain name resolves through the declaring file's
- * imports (pxc_rust_field_type_name). A type written through a wrapper
- * (`Arc<Session>`, `&'a Config`, `Option<Box<Node>>`) has every path in it
- * replaced by the QN it stands for (pxc_rust_wrapped_path), so the LSP's
- * smart-pointer and reference peel reaches the inner type and a std wrapper
- * is known as std. The owner's own generic parameters (`params`, the
- * '|'-joined list of CBMLSPDef.type_params), keywords, primitives and
- * lifetimes are never paths. `memo` keeps one answer per path of the file. */
-static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *scope,
-                                       const char *module_qn, const char *type, const char *params,
-                                       CBMHashTable *memo) {
-    if (!scope->pipeline || strcspn(type, "<&*[() \t\r\n") == strlen(type)) {
-        if (params && pxc_rust_type_param(params, type, strlen(type))) {
-            return type;
-        }
-        return pxc_rust_field_type_name(arena, scope, module_qn, type);
-    }
+/* What one path of a type text stands for: the text to write in its place, or
+ * NULL to leave it as written. */
+typedef const char *(*pxc_rust_path_fn)(CBMArena *arena, const pxc_base_scope_t *scope,
+                                        const char *module_qn, const char *path);
+
+/* `type` with every path in it replaced by what `stands_for` says. Generic
+ * parameters (`params`, the '|'-joined list of CBMLSPDef.type_params), also as
+ * the head of a path (`T::Item`), keywords, primitives and lifetimes are never
+ * paths. `memo` keeps one answer per path of the file; it may be NULL. Returns
+ * `type` itself when nothing changes. */
+static const char *pxc_rust_replace_paths(CBMArena *arena, const pxc_base_scope_t *scope,
+                                          const char *module_qn, const char *type,
+                                          const char *params, CBMHashTable *memo,
+                                          pxc_rust_path_fn stands_for) {
     const char *out = NULL;
     size_t copied = 0;
     char path[CBM_SZ_512];
@@ -4753,18 +4811,21 @@ static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *
             continue;
         }
         size_t len = 0;
+        size_t first = 0;
         while (pxc_rust_ident_char(type[i + len]) ||
                (type[i + len] == ':' && type[i + len + 1] == ':' &&
                 (isalpha((unsigned char)type[i + len + 2]) || type[i + len + 2] == '_'))) {
+            first = first == 0 && type[i + len] == ':' ? len : first;
             len += type[i + len] == ':' ? 2 : 1;
         }
+        first = first ? first : len;
         if (len < sizeof(path) && !pxc_rust_type_word_skipped(type + i, len) &&
-            !(params && pxc_rust_type_param(params, type + i, len))) {
+            !(params && pxc_rust_type_param(params, type + i, first))) {
             memcpy(path, type + i, len);
             path[len] = '\0';
             const char *qn = memo ? (const char *)cbm_ht_get(memo, path) : NULL;
             if (!qn) {
-                qn = pxc_rust_wrapped_path(arena, scope, module_qn, path);
+                qn = stands_for(arena, scope, module_qn, path);
                 char *key = memo ? cbm_arena_strdup(arena, path) : NULL;
                 if (key) {
                     cbm_ht_set(memo, key, (void *)(qn ? qn : key));
@@ -4784,6 +4845,79 @@ static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *
         i += len;
     }
     return out ? cbm_arena_sprintf(arena, "%s%s", out, type + copied) : type;
+}
+
+/* A Rust field type. A plain name resolves through the declaring file's
+ * imports (pxc_rust_field_type_name). A type written through a wrapper
+ * (`Arc<Session>`, `&'a Config`, `Option<Box<Node>>`) has every path in it
+ * replaced by the QN it stands for (pxc_rust_wrapped_path), so the LSP's
+ * smart-pointer and reference peel reaches the inner type and a std wrapper
+ * is known as std. */
+static const char *pxc_rust_field_type(CBMArena *arena, const pxc_base_scope_t *scope,
+                                       const char *module_qn, const char *type, const char *params,
+                                       CBMHashTable *memo) {
+    if (!scope->pipeline || strcspn(type, "<&*[() \t\r\n") == strlen(type)) {
+        if (params && pxc_rust_type_param(params, type, strlen(type))) {
+            return type;
+        }
+        return pxc_rust_field_type_name(arena, scope, module_qn, type);
+    }
+    return pxc_rust_replace_paths(arena, scope, module_qn, type, params, memo,
+                                  pxc_rust_wrapped_path);
+}
+
+/* Whether the file's import `path` leads into the project's own crates. */
+static bool pxc_rust_import_in_project(const pxc_base_scope_t *scope, const char *path) {
+    CBMImport import = {.local_name = path, .module_path = path};
+    CBMImportArray one = {.items = &import, .count = 1, .cap = 1};
+    const char *name = NULL;
+    return scope->pipeline &&
+           cbm_pipeline_rust_project_import_names(scope->pipeline, scope->rel, &one, &name, 1) == 1;
+}
+
+/* What one path of a signature stands for:
+ *   - the QN of the project type it names (pxc_rust_field_type_name);
+ *   - else, with a head an import binds, the import's path (`Table<K, V>`
+ *     under `use std::collections::HashMap as Table`), `_` when two imports
+ *     bind it differently: the type of another crate is known as that;
+ *   - but an import of the project's own crates that leads to no type, as
+ *     through a re-export, stays as written: `tokio::runtime::Runtime` inside
+ *     tokio is not a type of another crate. */
+static const char *pxc_rust_signature_path(CBMArena *arena, const pxc_base_scope_t *scope,
+                                           const char *module_qn, const char *path) {
+    const char *resolved = pxc_rust_field_type_name(arena, scope, module_qn, path);
+    if (resolved != path && strcmp(resolved, path) != 0) {
+        return resolved;
+    }
+    size_t head = strcspn(path, ":");
+    const char *import = scope->imports ? pxc_rust_import_head(scope->imports, path, head) : NULL;
+    if (!import || pxc_rust_import_in_project(scope, import)) {
+        return NULL;
+    }
+    return path[head] ? cbm_arena_sprintf(arena, "%s%s", import, path + head) : import;
+}
+
+/* Rust: a function's signature is read where the shared registry is built,
+ * away from its file, so the types in it are resolved here, like the types of
+ * fields (pxc_rust_signature_path). The resolved texts are the ones the
+ * surface stores ("ret", "spt"), so an incremental run reads what a full one
+ * reads, and an import edit changes the file's surface. */
+static void pxc_rust_resolve_signature(CBMArena *arena, CBMLSPDef *d, const pxc_base_scope_t *scope,
+                                       const char *module_qn, CBMHashTable *memo) {
+    if (!scope->imports || scope->imports->count == 0) {
+        return;
+    }
+    if (d->return_types) {
+        d->return_types = pxc_rust_replace_paths(arena, scope, module_qn, d->return_types,
+                                                 d->type_params, memo, pxc_rust_signature_path);
+    }
+    for (int i = 0; d->signature_param_types && i < d->signature_param_count; i++) {
+        if (d->signature_param_types[i]) {
+            d->signature_param_types[i] =
+                pxc_rust_replace_paths(arena, scope, module_qn, d->signature_param_types[i],
+                                       d->type_params, memo, pxc_rust_signature_path);
+        }
+    }
 }
 
 /* The fields of one file, whose owner is one of the file's owner definitions,
@@ -5357,6 +5491,7 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         }
     }
     cbm_free(CBM_MEM_CLASS_EXTRACT, def_starts);
+    cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, def_count);
 
     /* Shared prepare (mirrors run_parallel_pipeline): inverted module-def
      * index + per-language shared registries, built ONCE for the whole pass.
@@ -5435,8 +5570,9 @@ int cbm_pipeline_pass_lsp_cross(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *
         int imp_count = 0;
         /* The LSP map: annotation-only imports bind for annotations (#1277).
          * MUST match the LSP map of pass_parallel.c. */
-        cbm_pxc_build_import_map_ex(ctx->gbuf, ctx->project_name, files[i].rel_path, lang, cache[i],
-                                    true, &imp_keys, &imp_vals, &imp_count);
+        cbm_pxc_build_import_map_ex(ctx->gbuf, ctx->python_packages, ctx->project_name,
+                                    files[i].rel_path, lang, cache[i], true, &imp_keys, &imp_vals,
+                                    &imp_count);
 
         /* Journal around the resolve: a hang here must be attributed to THIS
          * file, not to a stale extraction marker (the innocent-quarantine

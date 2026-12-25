@@ -11,10 +11,12 @@
  * get a CROSS_* edge so the link is visible from either side.
  */
 #include "pipeline/pass_cross_repo.h"
-#include "pipeline/doc_links.h" // cbm_doclinks_scope_from_surface_json
-#include "pipeline/go_modules.h"
 #include "pipeline/pipeline_internal.h" // cbm_route_canon_path
+#include "pipeline/doc_links.h"
+#include "pipeline/go_modules.h"
 #include "foundation/constants.h"
+#include "foundation/dyn_array.h"
+#include "foundation/hash_table.h"
 #include "foundation/log.h"
 #include "foundation/mem_core.h"
 #include "foundation/platform.h"
@@ -35,7 +37,7 @@
 
 enum {
     CR_PATH_BUF = 4096,
-    CR_QN_BUF = 512,
+    CR_QN_BUF = 768,
     CR_PROPS_BUF = 2048,
     CR_DB_EXT_LEN = 3, /* strlen(".db") */
     CR_INIT_CAP = 32,
@@ -43,6 +45,7 @@ enum {
     CR_MAX_CACHE_ENTRIES = 16384,
     CR_COL_3 = 3,
     CR_COL_4 = 4,
+    CR_COL_5 = 5,
     CR_SCHEME_SKIP = 3,      /* strlen("://") */
     CR_ROUTE_PREFIX_LEN = 9, /* strlen("__route__") */
     CR_ANY_LEN = 3,          /* strlen("ANY") */
@@ -57,10 +60,31 @@ typedef enum {
     CR_RUN_CANCELLED,
 } cr_run_status_t;
 
+/* A CROSS_* edge to write, with the far ends found for it so far, each as the
+ * properties build_cross_props writes. */
+typedef struct {
+    cbm_store_t *store;
+    const char *project; /* borrowed: outlives the matcher, as `type` does */
+    const char *type;
+    int64_t from_id;
+    int64_t to_id;
+    char *key; /* of cr_pending_t.by_key */
+    CBM_DYN_ARRAY(char *) far_ends;
+} cr_pending_edge_t;
+
+/* The edges of one matcher, in the order they were found. They are written when
+ * it ends (cr_match_finish), each once: a handler has one edge for all its
+ * callers, and adding them one by one read and wrote the whole list each time. */
+typedef struct {
+    CBM_DYN_ARRAY(cr_pending_edge_t) edges;
+    CBMHashTable *by_key; /* key -> index in `edges`, plus one */
+} cr_pending_t;
+
 typedef struct {
     const atomic_int *cancelled;
     bool cancellation_observed;
     bool mutated;
+    cr_pending_t pending;
 } cr_run_context_t;
 
 static CBM_TLS cbm_cross_repo_after_insert_test_hook_t cr_after_insert_test_hook = NULL;
@@ -88,9 +112,17 @@ static bool cr_cancel_requested(cr_run_context_t *ctx) {
     return ctx->cancellation_observed;
 }
 
+static bool cr_pending_write(cr_run_context_t *ctx);
+static void cr_pending_clear(cr_pending_t *pending);
+
+/* End a matcher that found `count` links: write its edges, or none of them when
+ * it failed or was cancelled. */
 static cr_match_result_t cr_match_finish(cr_run_context_t *ctx, int count, bool failed) {
+    bool written = !failed && !cr_cancel_requested(ctx) && cr_pending_write(ctx);
+    cr_pending_clear(&ctx->pending);
+    failed = failed || (!written && !cr_cancel_requested(ctx));
     cr_match_result_t result = {
-        .count = count,
+        .count = written ? count : 0,
         .status =
             failed ? CR_RUN_FAILED : (cr_cancel_requested(ctx) ? CR_RUN_CANCELLED : CR_RUN_OK),
     };
@@ -262,6 +294,11 @@ static char *build_cross_props(const char *target_project, const char *target_fu
     return json;
 }
 
+static const char *const cr_edge_types[] = {
+    "CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS", "CROSS_CHANNEL", "CROSS_GRPC_CALLS",
+    "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS",
+};
+
 /* Properties of the nodes this pass adds to a graph, always with an edge: what
  * stands there for something of another project. */
 #define CR_STAND_IN_PROPS "{\"source\":\"cross_repo\",\"external\":true}"
@@ -287,20 +324,16 @@ static bool delete_unused_stand_ins(cbm_store_t *store, const char *project) {
  * the previous generation. */
 static cr_run_status_t delete_cross_edges(cbm_store_t *store, const char *project,
                                           cr_run_context_t *ctx) {
-    static const char *const edge_types[] = {
-        "CROSS_HTTP_CALLS",    "CROSS_ASYNC_CALLS", "CROSS_CHANNEL", "CROSS_GRPC_CALLS",
-        "CROSS_GRAPHQL_CALLS", "CROSS_TRPC_CALLS",  "CROSS_IMPORTS",
-    };
     struct sqlite3 *db = cbm_store_get_db(store);
     if (!db) {
         return CR_RUN_FAILED;
     }
-    for (size_t i = 0; i < sizeof(edge_types) / sizeof(edge_types[0]); i++) {
+    for (size_t i = 0; i < sizeof(cr_edge_types) / sizeof(cr_edge_types[0]); i++) {
         if (cr_cancel_requested(ctx)) {
             return CR_RUN_CANCELLED;
         }
         int changes_before = sqlite3_total_changes(db);
-        if (cbm_store_delete_edges_by_type(store, project, edge_types[i]) != CBM_STORE_OK) {
+        if (cbm_store_delete_edges_by_type(store, project, cr_edge_types[i]) != CBM_STORE_OK) {
             return CR_RUN_FAILED;
         }
         if (sqlite3_total_changes(db) > changes_before) {
@@ -316,31 +349,329 @@ static cr_run_status_t delete_cross_edges(cbm_store_t *store, const char *projec
     return cr_cancel_requested(ctx) ? CR_RUN_CANCELLED : CR_RUN_OK;
 }
 
-/* Insert a CROSS_* edge into a store. Idempotent by construction: the edges
- * table is UNIQUE(source_id, target_id, type) and cbm_store_insert_edge
- * upserts on conflict, so a pair reached from both match directions or on a
- * repeat run never duplicates a row. (#523) */
-static bool insert_cross_edge(cbm_store_t *store, const char *project, int64_t from_id,
-                              int64_t to_id, const char *edge_type, const char *props,
-                              cr_run_context_t *ctx) {
+/* One far end of a CROSS_* edge: the properties build_cross_props writes for it. */
+typedef struct {
+    char *text;
+    int rank; /* cr_target_rank */
+} cr_target_t;
+
+typedef struct {
+    cr_target_t *items;
+    int count;
+    bool failed; /* out of memory, or unreadable properties */
+} cr_targets_t;
+
+static void cr_targets_free(cr_targets_t *t) {
+    for (int i = 0; i < t->count; i++) {
+        cbm_free(CBM_MEM_CLASS_OTHER, t->items[i].text);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, t->items);
+}
+
+/* 1 for a far end in a .proto file: the declaration of an rpc, which goes
+ * after the code that serves it. */
+static int cr_target_rank(yyjson_val *one) {
+    const char *file = yyjson_get_str(yyjson_obj_get(one, "target_file"));
+    size_t len = file ? strlen(file) : 0;
+    return len > strlen(".proto") && strcmp(file + len - strlen(".proto"), ".proto") == 0;
+}
+
+/* The code before a .proto (cr_target_rank), else in text order. */
+static int cr_target_cmp(const void *left, const void *right) {
+    const cr_target_t *a = left;
+    const cr_target_t *b = right;
+    return a->rank != b->rank ? a->rank - b->rank : strcmp(a->text, b->text);
+}
+
+/* Put the far ends in their fixed order, each once. */
+static void cr_targets_sort(cr_targets_t *t) {
+    if (t->count > SKIP_ONE) {
+        qsort(t->items, (size_t)t->count, sizeof(*t->items), cr_target_cmp);
+    }
+    int kept = 0;
+    for (int i = 0; i < t->count; i++) {
+        if (kept > 0 && strcmp(t->items[kept - SKIP_ONE].text, t->items[i].text) == 0) {
+            cbm_free(CBM_MEM_CLASS_OTHER, t->items[i].text);
+        } else {
+            t->items[kept++] = t->items[i];
+        }
+    }
+    t->count = kept;
+}
+
+/* Add the far ends in the edge properties `props`, except those in project
+ * `without` (NULL: all). cr_targets_sort gives the list its order. */
+static void cr_targets_read(cr_targets_t *t, const char *props, const char *without) {
+    yyjson_doc *doc = cr_props_parse(props);
+    yyjson_val *root = yyjson_doc_get_root(doc);
+    yyjson_val *list = yyjson_obj_get(root, "targets");
+    size_t count = list ? yyjson_arr_size(list) : (root ? 1U : 0U);
+    cr_target_t *grown = count > 0 && !t->failed
+                             ? cbm_realloc(CBM_MEM_CLASS_OTHER, t->items,
+                                           ((size_t)t->count + count) * sizeof(*t->items))
+                             : NULL;
+    t->items = grown ? grown : t->items;
+    t->failed = t->failed || !grown;
+    yyjson_val *one = list ? yyjson_arr_get_first(list) : root;
+    for (size_t i = 0; i < count && !t->failed; i++, one = unsafe_yyjson_get_next(one)) {
+        const char *project = yyjson_get_str(yyjson_obj_get(one, "target_project"));
+        if (without && project && strcmp(project, without) == 0) {
+            continue;
+        }
+        char *text = yyjson_val_write_opts(one, YYJSON_WRITE_ALLOW_INVALID_UNICODE,
+                                           cbm_json_writer_allocator(), NULL, NULL);
+        if (text) {
+            t->items[t->count++] = (cr_target_t){.text = text, .rank = cr_target_rank(one)};
+        } else {
+            t->failed = true;
+        }
+    }
+    yyjson_doc_free(doc);
+}
+
+/* Copy `text` without its terminator to `at`; returns the end of the copy. */
+static char *cr_text_append(char *at, const char *text) {
+    size_t len = strlen(text);
+    memcpy(at, text, len);
+    return at + len;
+}
+
+/* The properties of an edge with these far ends: those of the first one, and
+ * `targets` with all of them when there are several. */
+static char *cr_targets_props(const cr_targets_t *t) {
+    static const char open[] = ",\"targets\":[";
+    if (t->failed || t->count == 0) {
+        return NULL;
+    }
+    size_t size = strlen(t->items[0].text) + sizeof(open) + PAIR_LEN;
+    for (int i = 0; i < t->count; i++) {
+        size += strlen(t->items[i].text) + SKIP_ONE;
+    }
+    char *out = cbm_alloc(CBM_MEM_CLASS_OTHER, size);
+    if (!out) {
+        return NULL;
+    }
+    char *end = cr_text_append(out, t->items[0].text);
+    if (t->count > SKIP_ONE) {
+        end--; /* reopen the object */
+        for (int i = 0; i < t->count; i++) {
+            end = cr_text_append(end, i ? "," : open);
+            end = cr_text_append(end, t->items[i].text);
+        }
+        end = cr_text_append(end, "]}");
+    }
+    *end = '\0';
+    return out;
+}
+
+/* Replace the properties of edge `id`, or delete it when `props` is NULL. */
+static bool cr_edge_rewrite(struct sqlite3 *db, int64_t id, const char *props) {
+    sqlite3_stmt *s = NULL;
+    bool ok = sqlite3_prepare_v2(db,
+                                 props ? "UPDATE edges SET properties = ?2 WHERE id = ?1"
+                                       : "DELETE FROM edges WHERE id = ?1",
+                                 CBM_NOT_FOUND, &s, NULL) == SQLITE_OK &&
+              sqlite3_bind_int64(s, SKIP_ONE, id) == SQLITE_OK &&
+              (!props ||
+               sqlite3_bind_text(s, PAIR_LEN, props, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK) &&
+              sqlite3_step(s) == SQLITE_DONE;
+    return sqlite3_finalize(s) == SQLITE_OK && ok;
+}
+
+/* Remove what the CROSS_* edges of `project` say about the project `other`, so
+ * that matching the pair again leaves nothing of an earlier run. */
+static cr_run_status_t cr_forget_project(cbm_store_t *store, const char *project, const char *other,
+                                         cr_run_context_t *ctx) {
+    struct sqlite3 *db = cbm_store_get_db(store);
+    bool ok = db != NULL;
+    for (size_t i = 0; ok && i < sizeof(cr_edge_types) / sizeof(cr_edge_types[0]); i++) {
+        sqlite3_stmt *s = NULL;
+        ok = sqlite3_prepare_v2(db,
+                                "SELECT id, properties FROM edges WHERE project = ?1 AND type = ?2 "
+                                "AND instr(properties, ?3) > 0 ORDER BY id",
+                                CBM_NOT_FOUND, &s, NULL) == SQLITE_OK &&
+             sqlite3_bind_text(s, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK &&
+             sqlite3_bind_text(s, PAIR_LEN, cr_edge_types[i], CBM_NOT_FOUND, SQLITE_STATIC) ==
+                 SQLITE_OK &&
+             sqlite3_bind_text(s, CR_COL_3, other, CBM_NOT_FOUND, SQLITE_STATIC) == SQLITE_OK;
+        int step_rc = SQLITE_DONE;
+        while (ok && !cr_cancel_requested(ctx) && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+            const char *props = (const char *)sqlite3_column_text(s, SKIP_ONE);
+            cr_targets_t kept = {0};
+            cr_targets_read(&kept, props, other);
+            cr_targets_sort(&kept);
+            char *left = cr_targets_props(&kept);
+            if (kept.failed || (kept.count > 0 && !left)) {
+                ok = false;
+            } else if (!left || strcmp(left, props) != 0) {
+                ok = cr_edge_rewrite(db, sqlite3_column_int64(s, 0), left);
+                ctx->mutated = ctx->mutated || ok;
+            }
+            cbm_free(CBM_MEM_CLASS_OTHER, left);
+            cr_targets_free(&kept);
+        }
+        ok = sqlite3_finalize(s) == SQLITE_OK && ok &&
+             (step_rc == SQLITE_DONE || cr_cancel_requested(ctx));
+    }
+    return !ok ? CR_RUN_FAILED : (cr_cancel_requested(ctx) ? CR_RUN_CANCELLED : CR_RUN_OK);
+}
+
+/* The key of an edge in cr_pending_t.by_key. A matcher writes edges of one type,
+ * into the caller's store and the server's. */
+static void cr_pending_key(char *key, size_t size, const cbm_store_t *store, int64_t from_id,
+                           int64_t to_id) {
+    snprintf(key, size, "%p %lld %lld", (const void *)store, (long long)from_id, (long long)to_id);
+}
+
+/* Whether the matcher has noted this edge already. */
+static bool cr_pending_has(const cr_pending_t *pending, const cbm_store_t *store, int64_t from_id,
+                           int64_t to_id) {
+    char key[CBM_SZ_128];
+    cr_pending_key(key, sizeof(key), store, from_id, to_id);
+    return pending->by_key && cbm_ht_get(pending->by_key, key) != NULL;
+}
+
+/* Note a far end of a CROSS_* edge for cr_match_finish to write. False when the
+ * run is cancelled or out of memory. */
+static bool cr_pending_add(cbm_store_t *store, const char *project, int64_t from_id, int64_t to_id,
+                           const char *type, const char *props, cr_run_context_t *ctx) {
+    cr_pending_t *pending = &ctx->pending;
     if (cr_cancel_requested(ctx)) {
         return false;
     }
-    cbm_edge_t edge = {
-        .project = project,
-        .source_id = from_id,
-        .target_id = to_id,
-        .type = edge_type,
-        .properties_json = props,
-    };
-    bool inserted = cbm_store_insert_edge(store, &edge) > 0;
-    if (inserted) {
-        ctx->mutated = true;
-        if (cr_after_insert_test_hook) {
-            cr_after_insert_test_hook(project, edge_type, cr_after_insert_test_context);
+    if (!pending->by_key) {
+        pending->by_key = cbm_ht_create(0);
+    }
+    char key[CBM_SZ_128];
+    cr_pending_key(key, sizeof(key), store, from_id, to_id);
+    uintptr_t at = pending->by_key ? (uintptr_t)cbm_ht_get(pending->by_key, key) : 0;
+    if (at == 0) {
+        cr_pending_edge_t edge = {
+            .store = store,
+            .project = project,
+            .type = type,
+            .from_id = from_id,
+            .to_id = to_id,
+            .key = pending->by_key ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, key) : NULL,
+        };
+        int before = pending->edges.count;
+        if (edge.key) {
+            cbm_da_push(&pending->edges, edge);
+        }
+        if (pending->edges.count == before) {
+            cbm_free(CBM_MEM_CLASS_OTHER, edge.key);
+            return false;
+        }
+        at = (uintptr_t)pending->edges.count;
+        (void)cbm_ht_set(pending->by_key, edge.key, (void *)at);
+    }
+    cr_pending_edge_t *edge = &pending->edges.items[at - SKIP_ONE];
+    int before = edge->far_ends.count;
+    char *copy = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, props);
+    if (copy) {
+        cbm_da_push_min(&edge->far_ends, copy, SKIP_ONE);
+    }
+    if (edge->far_ends.count == before) {
+        cbm_free(CBM_MEM_CLASS_OTHER, copy);
+        return false;
+    }
+    return true;
+}
+
+static void cr_pending_clear(cr_pending_t *pending) {
+    for (int i = 0; i < pending->edges.count; i++) {
+        cr_pending_edge_t *edge = &pending->edges.items[i];
+        for (int k = 0; k < edge->far_ends.count; k++) {
+            cbm_free(CBM_MEM_CLASS_OTHER, edge->far_ends.items[k]);
+        }
+        cbm_da_free(&edge->far_ends);
+        cbm_free(CBM_MEM_CLASS_OTHER, edge->key);
+    }
+    cbm_da_free(&pending->edges);
+    cbm_ht_free(pending->by_key);
+    pending->by_key = NULL;
+}
+
+/* Write one CROSS_* edge. The edges table is UNIQUE(source_id, target_id,
+ * type), and a handler has one edge to its Route whoever calls it, so the far
+ * ends join those of the edge that is there. A pair reached again, from the
+ * other direction or on a repeat run, changes nothing. (#523) */
+static bool cr_write_edge(const cr_pending_edge_t *edge) {
+    struct sqlite3 *db = cbm_store_get_db(edge->store);
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT id, properties FROM edges WHERE source_id = ?1 "
+                           "AND target_id = ?2 AND type = ?3",
+                           CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+        return false;
+    }
+    sqlite3_bind_int64(s, SKIP_ONE, edge->from_id);
+    sqlite3_bind_int64(s, PAIR_LEN, edge->to_id);
+    sqlite3_bind_text(s, CR_COL_3, edge->type, CBM_NOT_FOUND, SQLITE_STATIC);
+    int64_t id = 0;
+    cr_targets_t targets = {0};
+    if (sqlite3_step(s) == SQLITE_ROW) {
+        id = sqlite3_column_int64(s, 0);
+        cr_targets_read(&targets, (const char *)sqlite3_column_text(s, SKIP_ONE), NULL);
+    }
+    bool ok = sqlite3_finalize(s) == SQLITE_OK;
+    char *merged = NULL;
+    if (ok && (id > 0 || edge->far_ends.count > SKIP_ONE)) {
+        for (int i = 0; i < edge->far_ends.count; i++) {
+            cr_targets_read(&targets, edge->far_ends.items[i], NULL);
+        }
+        cr_targets_sort(&targets);
+        merged = cr_targets_props(&targets);
+        ok = merged != NULL;
+    }
+    cr_targets_free(&targets);
+    if (ok && id > 0) {
+        ok = cr_edge_rewrite(db, id, merged);
+    } else if (ok) {
+        cbm_edge_t added = {
+            .project = edge->project,
+            .source_id = edge->from_id,
+            .target_id = edge->to_id,
+            .type = edge->type,
+            .properties_json = merged ? merged : edge->far_ends.items[0],
+        };
+        ok = cbm_store_insert_edge(edge->store, &added) > 0;
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, merged);
+    return ok;
+}
+
+/* Write the edges of a matcher into the caller's store and the server's, in one
+ * transaction each. Both commit once every edge is written, so an edge that
+ * fails in one store leaves no link on the other side alone. */
+static bool cr_pending_write(cr_run_context_t *ctx) {
+    const cr_pending_t *pending = &ctx->pending;
+    cbm_store_t *begun[PAIR_LEN] = {NULL, NULL};
+    int begun_count = 0;
+    bool ok = true;
+    for (int i = 0; ok && i < pending->edges.count; i++) {
+        const cr_pending_edge_t *edge = &pending->edges.items[i];
+        if (edge->store != begun[0] && edge->store != begun[SKIP_ONE]) {
+            ok = begun_count < PAIR_LEN && cbm_store_begin(edge->store) == CBM_STORE_OK;
+            if (ok) {
+                begun[begun_count++] = edge->store;
+            }
+        }
+        ok = ok && cr_write_edge(edge);
+    }
+    for (int i = 0; i < begun_count; i++) {
+        ok = ok && cbm_store_commit(begun[i]) == CBM_STORE_OK;
+        if (ok) {
+            ctx->mutated = true;
+        } else {
+            (void)cbm_store_rollback(begun[i]);
         }
     }
-    return inserted;
+    for (int i = 0; ok && cr_after_insert_test_hook && i < pending->edges.count; i++) {
+        const cr_pending_edge_t *edge = &pending->edges.items[i];
+        cr_after_insert_test_hook(edge->project, edge->type, cr_after_insert_test_context);
+    }
+    return ok;
 }
 
 /* Strip "scheme://host[:port]" from a stored HTTP_CALLS url, returning the
@@ -396,10 +727,12 @@ static bool lookup_node_info(struct sqlite3 *db, int64_t node_id, char *name_out
 /* ── Phase A: HTTP Route matching ────────────────────────────────── */
 
 /* Find a Route node in target_store by QN and return the handler function's
- * node id, name, and file_path via HANDLES edges. Returns 0 if not found. */
+ * node id, name, and file_path via HANDLES edges. Returns 0 if not found. The
+ * code that serves a gRPC rpc goes before its .proto declaration; `declared`,
+ * when given, is set when there is only the declaration. */
 static int64_t find_route_handler(cbm_store_t *target_store, const char *route_qn,
                                   char *handler_name, size_t name_sz, char *handler_file,
-                                  size_t file_sz, bool *failed) {
+                                  size_t file_sz, bool *declared, bool *failed) {
     *failed = false;
     handler_name[0] = '\0';
     handler_file[0] = '\0';
@@ -438,9 +771,11 @@ static int64_t find_route_handler(cbm_store_t *target_store, const char *route_q
 
     /* Follow HANDLES edge to find the handler function */
     if (sqlite3_prepare_v2(db,
-                           "SELECT n.id, n.name, n.file_path FROM edges e "
+                           "SELECT n.id, n.name, n.file_path,"
+                           " instr(e.properties, '\"via\":\"proto_') > 0 AS declared FROM edges e "
                            "JOIN nodes n ON n.id = e.source_id "
-                           "WHERE e.target_id = ?1 AND e.type = 'HANDLES' LIMIT 1",
+                           "WHERE e.target_id = ?1 AND e.type = 'HANDLES' "
+                           "ORDER BY declared, e.id LIMIT 1",
                            CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
         *failed = true;
         return 0;
@@ -461,6 +796,9 @@ static int64_t find_route_handler(cbm_store_t *target_store, const char *route_q
         }
         if (f) {
             snprintf(handler_file, file_sz, "%s", f);
+        }
+        if (declared) {
+            *declared = sqlite3_column_int(s, PAIR_LEN + SKIP_ONE) != 0;
         }
     } else if (step_rc != SQLITE_DONE) {
         *failed = true;
@@ -574,7 +912,7 @@ static int64_t find_route_handler_fuzzy(cbm_store_t *target_store, const char *c
          * actually has a HANDLES edge — the handler is attached to the
          * canonical node. Keep scanning otherwise. */
         int64_t hid = find_route_handler(target_store, qn, handler_name, name_sz, handler_file,
-                                         file_sz, failed);
+                                         file_sz, NULL, failed);
         if (*failed) {
             step_rc = SQLITE_DONE;
             break;
@@ -602,11 +940,12 @@ static bool emit_cross_route_bidirectional(
     int64_t local_route_id, cbm_store_t *tgt_store, const char *tgt_project, int64_t handler_id,
     const char *route_qn, const char *handler_name, const char *handler_file, const char *url_path,
     const char *method, const char *edge_type, cr_run_context_t *ctx) {
-    /* Forward: caller → local Route in source DB */
+    /* Forward: caller → local Route in source DB. The edge keeps every far end
+     * (cr_write_edge). */
     char *fwd =
         build_cross_props(tgt_project, handler_name, handler_file, url_path, "url_path", method);
-    bool fwd_inserted = fwd && insert_cross_edge(src_store, src_project, caller_id, local_route_id,
-                                                 edge_type, fwd, ctx);
+    bool fwd_inserted = fwd && cr_pending_add(src_store, src_project, caller_id, local_route_id,
+                                              edge_type, fwd, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, fwd);
     if (!fwd_inserted) {
         return false;
@@ -650,8 +989,8 @@ static bool emit_cross_route_bidirectional(
 
     char *rev =
         build_cross_props(src_project, caller_name, caller_file, url_path, "url_path", method);
-    bool rev_inserted = rev && insert_cross_edge(tgt_store, tgt_project, handler_id, tgt_route_id,
-                                                 edge_type, rev, ctx);
+    bool rev_inserted = rev && cr_pending_add(tgt_store, tgt_project, handler_id, tgt_route_id,
+                                              edge_type, rev, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, rev);
     return rev_inserted;
 }
@@ -671,11 +1010,11 @@ static int64_t resolve_route_handler(cbm_store_t *store, const char *method, con
                                      cr_route_hit_t *hit, bool *failed, cr_run_context_t *ctx) {
     snprintf(hit->qn, sizeof(hit->qn), "__route__%s__%s", method[0] ? method : "ANY", curl);
     int64_t handler_id = find_route_handler(store, hit->qn, hit->name, sizeof(hit->name), hit->file,
-                                            sizeof(hit->file), failed);
+                                            sizeof(hit->file), NULL, failed);
     if (!*failed && handler_id == 0) {
         snprintf(hit->qn, sizeof(hit->qn), "__route__ANY__%s", curl);
         handler_id = find_route_handler(store, hit->qn, hit->name, sizeof(hit->name), hit->file,
-                                        sizeof(hit->file), failed);
+                                        sizeof(hit->file), NULL, failed);
     }
     if (!*failed && handler_id == 0) {
         handler_id = find_route_handler_fuzzy(store, curl, method[0] ? method : NULL, hit->qn,
@@ -876,7 +1215,7 @@ static cr_match_result_t match_async_routes(cbm_store_t *src_store, const char *
         bool query_failed = false;
         int64_t handler_id =
             find_route_handler(tgt_store, route_qn, handler_name, sizeof(handler_name),
-                               handler_file, sizeof(handler_file), &query_failed);
+                               handler_file, sizeof(handler_file), NULL, &query_failed);
         if (query_failed) {
             failed = true;
             break;
@@ -891,8 +1230,8 @@ static cr_match_result_t match_async_routes(cbm_store_t *src_store, const char *
 
         char *edge_props = build_cross_props(tgt_project, handler_name, handler_file, url_path,
                                              "url_path", broker);
-        bool inserted = edge_props && insert_cross_edge(src_store, src_project, caller_id, route_id,
-                                                        "CROSS_ASYNC_CALLS", edge_props, ctx);
+        bool inserted = edge_props && cr_pending_add(src_store, src_project, caller_id, route_id,
+                                                     "CROSS_ASYNC_CALLS", edge_props, ctx);
         cbm_free(CBM_MEM_CLASS_OTHER, edge_props);
         if (!inserted) {
             failed = !cr_cancel_requested(ctx);
@@ -972,8 +1311,8 @@ static int try_match_channel_listener(cbm_store_t *src_store, const char *src_pr
     /* Forward edge: emitter → local Channel */
     char *fwd = build_cross_props(tgt_project, listener_name, listener_file, channel_name,
                                   "channel_name", transport);
-    bool fwd_inserted = fwd && insert_cross_edge(src_store, src_project, emitter_id, channel_id,
-                                                 "CROSS_CHANNEL", fwd, ctx);
+    bool fwd_inserted = fwd && cr_pending_add(src_store, src_project, emitter_id, channel_id,
+                                              "CROSS_CHANNEL", fwd, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, fwd);
     if (!fwd_inserted) {
         return cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR;
@@ -985,8 +1324,8 @@ static int try_match_channel_listener(cbm_store_t *src_store, const char *src_pr
     /* Reverse edge: listener → target Channel */
     char *rev = build_cross_props(src_project, caller_name, caller_file, channel_name,
                                   "channel_name", transport);
-    bool rev_inserted = rev && insert_cross_edge(tgt_store, tgt_project, listener_id,
-                                                 tgt_channel_id, "CROSS_CHANNEL", rev, ctx);
+    bool rev_inserted = rev && cr_pending_add(tgt_store, tgt_project, listener_id, tgt_channel_id,
+                                              "CROSS_CHANNEL", rev, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, rev);
     return rev_inserted ? 1 : (cr_cancel_requested(ctx) ? CBM_STORE_NOT_FOUND : CBM_STORE_ERR);
 }
@@ -1101,40 +1440,232 @@ static bool lookup_node_qn(struct sqlite3 *db, int64_t node_id, char *out, size_
     return found;
 }
 
-/* The gRPC services a set of projects declares, by short Route key
+/* The gRPC services of one project, by short Route key
  * (__grpc__<Service>/<Method>): the one full key behind it, or "" when several
- * services share the name. */
+ * services share the name, as its .proto files declare them (full_by_short) and
+ * as its Go servers tell them (by_code); and how many servers code has for a key,
+ * short or, when the server's package is known, full.
+ * `foreign` are the servers whose generated code is in another module, by its
+ * import path, and `by_path` those of them whose service the run knows, by full
+ * key; `generated` is the generated code the project holds:
+ * "<import path> <Service>" -> full proto name. `protos` tells which service a
+ * module key belongs to. */
+typedef struct cr_grpc_foreign {
+    const char *key;
+    const char *path;
+    int64_t method; /* the node that serves the rpc */
+    struct cr_grpc_foreign *next;
+} cr_grpc_foreign_t;
+
 typedef struct {
     CBMArena arena;
     CBMHashTable *full_by_short;
+    CBMHashTable *by_code;
+    CBMHashTable *servers;
+    cbm_grpc_protos_t protos;
+    CBMHashTable *generated;
+    CBMHashTable *by_path;
+    cr_grpc_foreign_t *foreign;
+    const char *project;
 } cr_grpc_names_t;
 
 static void cr_grpc_names_free(cr_grpc_names_t *names) {
+    cbm_grpc_protos_free(&names->protos);
     if (names->full_by_short) {
         cbm_ht_free(names->full_by_short);
+        cbm_ht_free(names->by_code);
+        cbm_ht_free(names->servers);
+        cbm_ht_free(names->generated);
+        cbm_ht_free(names->by_path);
         cbm_arena_destroy(&names->arena);
     }
-    names->full_by_short = NULL;
+    memset(names, 0, sizeof(*names));
 }
 
-/* Add the services `store` declares; false on a query or memory failure. */
+/* Note in `table` that `key` means `full`: "" once two services share it. */
+static bool cr_grpc_names_put(cr_grpc_names_t *names, CBMHashTable *table, const char *key,
+                              const char *full) {
+    const char *known = cbm_ht_get(table, key);
+    if (known) {
+        if (strcmp(known, full) != 0) {
+            cbm_ht_set(table, cbm_ht_get_key(table, key), (void *)"");
+        }
+        return true;
+    }
+    char *own_key = cbm_arena_strdup(&names->arena, key);
+    char *own_full = cbm_arena_strdup(&names->arena, full);
+    if (own_key && own_full) {
+        cbm_ht_set(table, own_key, own_full);
+    }
+    return own_key && own_full;
+}
+
+/* Count one more server for `key`. */
+static bool cr_grpc_names_count(cr_grpc_names_t *names, const char *key) {
+    const char *own_key = cbm_ht_get_key(names->servers, key);
+    uintptr_t count = (uintptr_t)cbm_ht_get(names->servers, key);
+    own_key = own_key ? own_key : cbm_arena_strdup(&names->arena, key);
+    if (own_key) {
+        cbm_ht_set(names->servers, own_key, (void *)(count + SKIP_ONE));
+    }
+    return own_key != NULL;
+}
+
+/* The full key a short `key` means in `names`: by its .proto files, and with
+ * `by_code` by its servers too; "" when they differ, NULL when neither knows. */
+static const char *cr_grpc_names_full(const cr_grpc_names_t *names, const char *key, bool by_code) {
+    const char *declared = names->full_by_short ? cbm_ht_get(names->full_by_short, key) : NULL;
+    const char *served = by_code && names->by_code ? cbm_ht_get(names->by_code, key) : NULL;
+    return declared && served && strcmp(declared, served) != 0 ? ""
+                                                               : (declared ? declared : served);
+}
+
+static uintptr_t cr_grpc_names_servers(const cr_grpc_names_t *names, const char *key) {
+    return names->servers ? (uintptr_t)cbm_ht_get(names->servers, key) : 0;
+}
+
+/* The module path of a go.mod in its stored scope (doclink_go.c: tab-separated
+ * records, one per line), "G\t<path>". */
+static bool cr_go_module_path(const char *defs_json, char *out, size_t size) {
+    char *scope = NULL;
+    out[0] = '\0';
+    if (cbm_doclinks_scope_from_surface_json(defs_json, &scope) == 0 && scope) {
+        const char *line = scope;
+        while (line && strncmp(line, "G\t", PAIR_LEN) != 0) {
+            line = strchr(line, '\n');
+            line = line ? line + SKIP_ONE : NULL;
+        }
+        size_t len = line ? strcspn(line + PAIR_LEN, "\t\n") : 0;
+        if (len > 0 && len < size) {
+            memcpy(out, line + PAIR_LEN, len);
+            out[len] = '\0';
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, scope);
+    return out[0] != '\0';
+}
+
+/* The import path of the package in directory `dir` ("" is the root) of a
+ * project: the module of the nearest go.mod at or above it, and the rest. */
+static bool cr_go_import_path(struct sqlite3 *db, const char *project, const char *dir, char *out,
+                              size_t size, bool *failed) {
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(db,
+                           "SELECT defs_json FROM lsp_surface WHERE project = ?1 AND rel_path = ?2",
+                           CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+        *failed = true;
+        return false;
+    }
+    bool found = false;
+    size_t len = strlen(dir);
+    while (!found && !*failed) {
+        char rel[CBM_SZ_1K];
+        snprintf(rel, sizeof(rel), "%.*s%sgo.mod", (int)len, dir, len ? "/" : "");
+        sqlite3_reset(s);
+        *failed =
+            sqlite3_bind_text(s, SKIP_ONE, project, CBM_NOT_FOUND, SQLITE_TRANSIENT) != SQLITE_OK ||
+            sqlite3_bind_text(s, PAIR_LEN, rel, CBM_NOT_FOUND, SQLITE_TRANSIENT) != SQLITE_OK;
+        int rc = *failed ? SQLITE_ERROR : sqlite3_step(s);
+        *failed = rc != SQLITE_ROW && rc != SQLITE_DONE;
+        if (rc == SQLITE_ROW) {
+            char module[CBM_SZ_1K];
+            /* A go.mod that does not tell its module still ends the one above. */
+            found =
+                cr_go_module_path((const char *)sqlite3_column_text(s, 0), module, sizeof(module));
+            const char *rest = dir + len + (len && dir[len] ? SKIP_ONE : 0);
+            snprintf(out, size, "%s%s%s", module, rest[0] ? "/" : "", rest);
+            break;
+        }
+        if (len == 0) {
+            break;
+        }
+        while (len > 0 && dir[len - SKIP_ONE] != '/') {
+            len--;
+        }
+        len -= len > 0;
+    }
+    sqlite3_finalize(s);
+    return found && !*failed;
+}
+
+/* Add the generated gRPC servers of `db` to `names->generated`: which proto
+ * service an import path means is a fact of the code behind it. */
+static bool cr_grpc_generated_add(cr_grpc_names_t *names, struct sqlite3 *db) {
+    sqlite3_stmt *s = NULL;
+    if (sqlite3_prepare_v2(
+            db,
+            "SELECT file_path, name, json_extract(properties, '$." CBM_PROP_GRPC_SERVICE
+            "'), project FROM nodes WHERE label = 'Struct' AND name GLOB "
+            "'Unimplemented?*Server' AND instr(properties, '\"" CBM_PROP_GRPC_SERVICE
+            "\"') > 0 ORDER BY id",
+            CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
+        return false;
+    }
+    enum { BASE_HEAD = sizeof("Unimplemented") - 1, BASE_TAIL = sizeof("Server") - 1 };
+    int step_rc;
+    bool ok = true;
+    while (ok && (step_rc = sqlite3_step(s)) == SQLITE_ROW) {
+        const char *file = (const char *)sqlite3_column_text(s, 0);
+        const char *type = (const char *)sqlite3_column_text(s, SKIP_ONE);
+        const char *full = (const char *)sqlite3_column_text(s, PAIR_LEN);
+        const char *slash = file ? strrchr(file, '/') : NULL;
+        char dir[CBM_SZ_1K];
+        char path[CBM_SZ_2K];
+        const char *project = (const char *)sqlite3_column_text(s, CR_COL_3);
+        if (!file || !type || !full || !project || strlen(file) >= sizeof(dir)) {
+            continue;
+        }
+        snprintf(dir, sizeof(dir), "%.*s", slash ? (int)(slash - file) : 0, file);
+        bool failed = false;
+        if (cr_go_import_path(db, project, dir, path, sizeof(path), &failed)) {
+            char key[CBM_SZ_4K];
+            snprintf(key, sizeof(key), "%s %.*s", path, (int)(strlen(type) - BASE_HEAD - BASE_TAIL),
+                     type + BASE_HEAD);
+            ok = cr_grpc_names_put(names, names->generated, key, full);
+        }
+        ok = ok && !failed;
+    }
+    ok = ok && step_rc == SQLITE_DONE;
+    return sqlite3_finalize(s) == SQLITE_OK && ok;
+}
+
+/* Add the services of `store`: those its .proto files declare, and apart from
+ * them those whose package only its Go server tells. False on a query or memory
+ * failure. */
 static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store) {
     if (!names->full_by_short) {
         cbm_arena_init(&names->arena);
         names->full_by_short = cbm_ht_create(CBM_SZ_64);
-        if (!names->full_by_short) {
+        names->by_code = cbm_ht_create(CBM_SZ_64);
+        names->servers = cbm_ht_create(CBM_SZ_64);
+        names->generated = cbm_ht_create(CBM_SZ_64);
+        names->by_path = cbm_ht_create(CBM_SZ_64);
+        if (!names->full_by_short || !names->by_code || !names->servers || !names->generated ||
+            !names->by_path) {
+            cbm_ht_free(names->full_by_short);
+            cbm_ht_free(names->by_code);
+            cbm_ht_free(names->servers);
+            cbm_ht_free(names->generated);
+            cbm_ht_free(names->by_path);
             cbm_arena_destroy(&names->arena);
+            memset(names, 0, sizeof(*names));
             return false;
         }
     }
     struct sqlite3 *db = cbm_store_get_db(store);
     sqlite3_stmt *s = NULL;
-    /* A service without a package has no short key of its own: it is one. */
+    /* An index from before version 51 has no 'short' on a service without a
+     * package: the key itself was the short one. */
     if (!db || sqlite3_prepare_v2(db,
-                                  "SELECT DISTINCT r.qualified_name, COALESCE(json_extract("
-                                  "e.properties, '$.short'), r.qualified_name) FROM edges e "
+                                  "SELECT r.qualified_name, COALESCE(json_extract("
+                                  "e.properties, '$.short'), r.qualified_name), "
+                                  "json_extract(e.properties, '$.via') = '" CBM_GRPC_VIA_SERVER
+                                  "', json_extract(e.properties, '$." CBM_GRPC_GO_PACKAGE
+                                  "'), MIN(e.id), e.source_id FROM edges e "
                                   "JOIN nodes r ON r.id = e.target_id WHERE e.type = 'HANDLES' "
-                                  "AND instr(e.properties, '\"via\":\"proto_rpc\"') > 0",
+                                  "AND (instr(e.properties, '\"via\":\"proto_rpc\"') > 0 OR "
+                                  "instr(e.properties, '\"via\":\"" CBM_GRPC_VIA_SERVER "\"') > 0) "
+                                  "GROUP BY 1, 2, 3, 4",
                                   CBM_NOT_FOUND, &s, NULL) != SQLITE_OK) {
         return false;
     }
@@ -1146,78 +1677,267 @@ static bool cr_grpc_names_add(cr_grpc_names_t *names, cbm_store_t *store) {
         if (!full || !key) {
             continue;
         }
-        const char *known = cbm_ht_get(names->full_by_short, key);
-        if (known) {
-            if (strcmp(known, full) != 0) {
-                cbm_ht_set(names->full_by_short, cbm_ht_get_key(names->full_by_short, key),
-                           (void *)"");
+        if (sqlite3_column_int(s, PAIR_LEN) != 0) {
+            ok = cr_grpc_names_count(names, key);
+            /* a short key: the server's package is not known here */
+            const char *path = (const char *)sqlite3_column_text(s, CR_COL_3);
+            if (ok && strcmp(full, key) != 0) {
+                ok = cr_grpc_names_put(names, names->by_code, key, full) &&
+                     cr_grpc_names_count(names, full);
+            } else if (ok && path) {
+                cr_grpc_foreign_t *server = cbm_arena_alloc(&names->arena, sizeof(*server));
+                char *own_path = cbm_arena_strdup(&names->arena, path);
+                const char *own_key = cbm_ht_get_key(names->servers, key);
+                ok = server && own_path && own_key;
+                if (ok) {
+                    *server = (cr_grpc_foreign_t){
+                        own_key, own_path, sqlite3_column_int64(s, CR_COL_5), names->foreign};
+                    names->foreign = server;
+                }
             }
             continue;
         }
-        char *own_key = cbm_arena_strdup(&names->arena, key);
-        char *own_full = cbm_arena_strdup(&names->arena, full);
-        ok = own_key && own_full;
-        if (ok) {
-            cbm_ht_set(names->full_by_short, own_key, own_full);
-        }
+        ok = cr_grpc_names_put(names, names->full_by_short, key, full);
     }
     ok = ok && step_rc == SQLITE_DONE;
-    return sqlite3_finalize(s) == SQLITE_OK && ok;
+    return sqlite3_finalize(s) == SQLITE_OK && ok && cr_grpc_generated_add(names, db);
 }
 
-/* The services a call without a proto package may mean: the source project's
- * own .proto files answer first, then every target of the run together, so the
- * answer does not depend on which target is matched. */
+/* The services a call without a proto package may mean: the .proto files of the
+ * caller's own project answer first, then every other project of the run
+ * together, so the answer does not depend on which pair is matched. */
 typedef struct {
-    cr_grpc_names_t own;
-    cr_grpc_names_t targets;
+    cr_grpc_names_t *names; /* one per project of the run */
+    int count;
 } cr_grpc_scope_t;
 
+static void cr_grpc_scope_free(cr_grpc_scope_t *scope) {
+    for (int i = 0; i < scope->count; i++) {
+        cr_grpc_names_free(&scope->names[i]);
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, scope->names);
+}
+
+/* The full key of the rpc a short `key` means for a server that takes its
+ * generated code from Go package `path`. The projects of the run that hold the
+ * package tell; false when none does, or two disagree. */
+static bool cr_grpc_full_by_path(const cr_grpc_scope_t *scope, const char *key, const char *path,
+                                 char *out, size_t size) {
+    const char *service = key + strlen(CBM_GRPC_ROUTE_PREFIX);
+    const char *slash = strchr(service, '/');
+    char generated[CBM_SZ_4K];
+    if (!slash) {
+        return false;
+    }
+    snprintf(generated, sizeof(generated), "%s %.*s", path, (int)(slash - service), service);
+    const char *full = NULL;
+    for (int i = 0; i < scope->count; i++) {
+        const CBMHashTable *table = scope->names[i].generated;
+        const char *one = table ? cbm_ht_get(table, generated) : NULL;
+        if (one && (!one[0] || (full && strcmp(full, one) != 0))) {
+            return false;
+        }
+        full = one ? one : full;
+    }
+    if (full) {
+        cbm_pipeline_grpc_route_qn(out, size, full, slash + SKIP_ONE);
+    }
+    return full != NULL;
+}
+
+/* Once every project is loaded: a server whose generated code one of them holds
+ * knows its package, like one that has the code itself. */
+static bool cr_grpc_scope_resolve(cr_grpc_scope_t *scope) {
+    bool ok = true;
+    for (int i = 0; i < scope->count; i++) {
+        cr_grpc_names_t *names = &scope->names[i];
+        for (const cr_grpc_foreign_t *f = names->foreign; ok && f; f = f->next) {
+            char full[CR_QN_BUF];
+            if (!cr_grpc_full_by_path(scope, f->key, f->path, full, sizeof(full))) {
+                continue;
+            }
+            ok = cr_grpc_names_put(names, names->by_code, f->key, full) &&
+                 cr_grpc_names_count(names, full);
+            if (ok) {
+                cbm_ht_set(names->by_path, cbm_ht_get_key(names->servers, full), (void *)f);
+            }
+        }
+    }
+    return ok;
+}
+
+/* Load the names of `project`, last in the scope, and of its targets, in their
+ * order. */
 static bool cr_grpc_scope_load(cr_grpc_scope_t *scope, cbm_store_t *src_store, const char *project,
                                char *const *targets, int target_count, cr_run_context_t *ctx) {
-    if (cbm_store_count_edges_by_type(src_store, project, "GRPC_CALLS") <= 0) {
-        return true; /* no call to resolve */
+    scope->names =
+        cbm_calloc(CBM_MEM_CLASS_OTHER, ((size_t)target_count + 1U) * sizeof(*scope->names));
+    if (!scope->names) {
+        return false;
     }
-    bool ok = cr_grpc_names_add(&scope->own, src_store);
+    scope->count = target_count + 1;
+    scope->names[target_count].project = project;
+    bool ok = cr_grpc_names_add(&scope->names[target_count], src_store) &&
+              cbm_grpc_protos_load(&scope->names[target_count].protos, src_store, project);
     for (int i = 0; ok && i < target_count && !cr_cancel_requested(ctx); i++) {
         if (strcmp(targets[i], project) == 0) {
             continue;
         }
         cbm_store_t *store = cr_open_existing_project(targets[i]);
-        ok = store && cr_grpc_names_add(&scope->targets, store);
+        scope->names[i].project = targets[i];
+        ok = store && cr_grpc_names_add(&scope->names[i], store) &&
+             cbm_grpc_protos_load(&scope->names[i].protos, store, targets[i]);
         cbm_store_close(store);
     }
-    return ok;
+    return ok && cr_grpc_scope_resolve(scope);
 }
 
-/* Replace a gRPC Route key without a package by the full key of the one
- * service it can mean; false when there is none or more than one. */
-static bool cr_grpc_full_key(const cr_grpc_scope_t *scope, char *route_qn, size_t size) {
+/* The full key of the service that the module key `route_qn` of project `caller`
+ * belongs to: the caller's own .proto files answer first, then those of every
+ * other project together. NULL when none or several fit. */
+static const char *cr_grpc_module_service(const cr_grpc_scope_t *scope, int caller,
+                                          const char *route_qn) {
+    const char *service = cbm_grpc_protos_find(&scope->names[caller].protos, route_qn);
+    for (int i = 0, own = service != NULL; !own && i < scope->count; i++) {
+        const char *one = cbm_grpc_protos_find(&scope->names[i].protos, route_qn);
+        service = !one ? service : (!service || strcmp(service, one) == 0 ? one : "");
+    }
+    return service && service[0] ? service : NULL;
+}
+
+/* The server in `store`, the project `target`, that by the import path of its
+ * generated code serves the rpc of the full key `full`; none when the run has
+ * another server of the same rpc: nothing tells which of them a call reaches. */
+static int64_t cr_grpc_server_by_path(const cr_grpc_scope_t *scope, cbm_store_t *store,
+                                      const char *target, const char *full, char *name,
+                                      size_t name_sz, char *file, size_t file_sz, bool *failed) {
+    *failed = false;
+    uintptr_t same = 0;
+    const cr_grpc_foreign_t *server = NULL;
+    for (int i = 0; i < scope->count; i++) {
+        const cr_grpc_names_t *names = &scope->names[i];
+        same += cr_grpc_names_servers(names, full);
+        if (names->by_path && strcmp(names->project, target) == 0) {
+            server = cbm_ht_get(names->by_path, full);
+        }
+    }
+    if (same != SKIP_ONE || !server) {
+        return 0;
+    }
+    cbm_node_t node = {0};
+    int rc = cbm_store_find_node_by_id(store, server->method, &node);
+    *failed = rc != CBM_STORE_OK;
+    if (rc == CBM_STORE_OK) {
+        snprintf(name, name_sz, "%s", node.name ? node.name : "");
+        snprintf(file, file_sz, "%s", node.file_path ? node.file_path : "");
+    }
+    cbm_node_free_fields(&node);
+    return *failed ? 0 : server->method;
+}
+
+/* The handler in `store`, the project `target`, of the gRPC call of project
+ * `caller` of the scope whose Route is `route_qn`, and the Route it is found at.
+ * A key without a package means the one service of the run that has the name: the
+ * .proto files of the caller's own project tell it, and every other project of
+ * the run with its .proto files and the packages its servers know. A server whose
+ * generated code is in another module has the name's short key. It answers when
+ * that code is in a project of the run and is of the called service; else its
+ * package is not known, and it answers when no other server and no second
+ * service has the name. A module key means the service its .proto files
+ * tell, or none. */
+static int64_t cr_grpc_handler(const cr_grpc_scope_t *scope, int caller, cbm_store_t *store,
+                               const char *target, char *route_qn, size_t size, char *name,
+                               size_t name_sz, char *file, size_t file_sz, bool *declared,
+                               bool *failed) {
+    *failed = false;
+    *declared = false;
+    if (cbm_grpc_module_key(route_qn)) {
+        const char *service = cr_grpc_module_service(scope, caller, route_qn);
+        if (!service) {
+            return 0;
+        }
+        snprintf(route_qn, size, "%s", service);
+    }
     const char *slash = strchr(route_qn, '/');
-    const char *dot = strchr(route_qn, '.');
-    if (dot && slash && dot < slash) {
-        return true; /* the package is in the key */
+    const char *dot = NULL;
+    for (const char *p = route_qn; slash && p < slash; p++) {
+        dot = *p == '.' ? p : dot;
     }
-    const char *full =
-        scope->own.full_by_short ? cbm_ht_get(scope->own.full_by_short, route_qn) : NULL;
-    if (!full && scope->targets.full_by_short) {
-        full = cbm_ht_get(scope->targets.full_by_short, route_qn);
+    char full[CR_QN_BUF] = "";
+    char key[CR_QN_BUF];
+    snprintf(key, sizeof(key), "%s", route_qn);
+    if (dot) {
+        snprintf(full, sizeof(full), "%s", route_qn);
+        snprintf(key, sizeof(key), CBM_GRPC_ROUTE_PREFIX "%s", dot + SKIP_ONE);
     }
-    if (!full || !full[0]) {
-        return false;
+    /* The caller's own project, then every other one together. */
+    uintptr_t servers = cr_grpc_names_servers(&scope->names[caller], key);
+    const char *others = NULL;
+    for (int i = 0; i < scope->count; i++) {
+        const char *one = i == caller ? NULL : cr_grpc_names_full(&scope->names[i], key, true);
+        servers += i == caller ? 0 : cr_grpc_names_servers(&scope->names[i], key);
+        others = !one ? others : (!others || strcmp(others, one) == 0 ? one : "");
     }
-    snprintf(route_qn, size, "%s", full);
-    return true;
+    const char *sets[] = {cr_grpc_names_full(&scope->names[caller], key, false), others};
+    bool sole = true;
+    for (int i = 0; i < PAIR_LEN; i++) {
+        const char *one = sets[i];
+        if (one && !full[0] && sole) {
+            snprintf(full, sizeof(full), "%s", one);
+            sole = one[0] != '\0';
+        } else if (one && strcmp(one, full) != 0) {
+            sole = false;
+        }
+    }
+    int64_t handler = 0;
+    if (full[0]) {
+        handler = find_route_handler(store, full, name, name_sz, file, file_sz, declared, failed);
+        snprintf(route_qn, size, "%s", full);
+    }
+    /* A call whose own project does not tell the package may as well mean a server
+     * nothing is known of. */
+    bool told = dot || (sets[0] && sets[0][0]);
+    if (full[0] && (told || servers == SKIP_ONE) && !*failed && (!handler || *declared)) {
+        char by_path_name[CBM_SZ_256];
+        char by_path_file[CBM_SZ_512];
+        int64_t server =
+            cr_grpc_server_by_path(scope, store, target, full, by_path_name, sizeof(by_path_name),
+                                   by_path_file, sizeof(by_path_file), failed);
+        if (server) {
+            snprintf(name, name_sz, "%s", by_path_name);
+            snprintf(file, file_sz, "%s", by_path_file);
+            snprintf(route_qn, size, "%s", key);
+            *declared = false;
+            return server;
+        }
+    }
+    if (*failed || (handler && !*declared) || !sole || servers != SKIP_ONE) {
+        return handler;
+    }
+    char code_name[CBM_SZ_256];
+    char code_file[CBM_SZ_512];
+    bool code_declared = false;
+    int64_t code = find_route_handler(store, key, code_name, sizeof(code_name), code_file,
+                                      sizeof(code_file), &code_declared, failed);
+    if (*failed || !code || code_declared) {
+        return *failed ? 0 : handler;
+    }
+    snprintf(name, name_sz, "%s", code_name);
+    snprintf(file, file_sz, "%s", code_file);
+    snprintf(route_qn, size, "%s", key);
+    *declared = false;
+    return code;
 }
 
 /* Match edges of a given type against Route nodes with a given QN prefix.
  * Reuses the same infrastructure as HTTP/async matching. `grpc` is the scope
- * of a gRPC run, NULL for the other types. */
+ * of a gRPC run, NULL for the other types; `caller` is src's index in it. */
 static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *src_project,
                                             cbm_store_t *tgt_store, const char *tgt_project,
                                             const char *edge_type, const char *svc_key,
                                             const char *method_key, const char *cross_edge_type,
-                                            const cr_grpc_scope_t *grpc, cr_run_context_t *ctx) {
+                                            const cr_grpc_scope_t *grpc, int caller,
+                                            cr_run_context_t *ctx) {
     struct sqlite3 *src_db = cbm_store_get_db(src_store);
     if (!src_db) {
         return cr_match_finish(ctx, 0, true);
@@ -1266,15 +1986,16 @@ static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *
             }
             continue;
         }
-        if (grpc && !cr_grpc_full_key(grpc, route_qn, sizeof(route_qn))) {
-            continue;
-        }
 
         char handler_name[CBM_SZ_256] = {0};
         char handler_file[CBM_SZ_512] = {0};
+        bool declared = false;
         int64_t handler_id =
-            find_route_handler(tgt_store, route_qn, handler_name, sizeof(handler_name),
-                               handler_file, sizeof(handler_file), &query_failed);
+            grpc ? cr_grpc_handler(grpc, caller, tgt_store, tgt_project, route_qn, sizeof(route_qn),
+                                   handler_name, sizeof(handler_name), handler_file,
+                                   sizeof(handler_file), &declared, &query_failed)
+                 : find_route_handler(tgt_store, route_qn, handler_name, sizeof(handler_name),
+                                      handler_file, sizeof(handler_file), NULL, &query_failed);
         if (query_failed) {
             failed = true;
             break;
@@ -1668,8 +2389,7 @@ typedef struct {
 /* A module of the exporting project. */
 typedef struct {
     const cbm_go_module_t *module;
-    yyjson_mut_val *imports;            /* the current file's imports of it, or NULL */
-    const cbm_go_module_t *linked_from; /* the module last linked to its go.mod */
+    yyjson_mut_val *imports; /* the current file's imports of it, or NULL */
 } cr_go_export_t;
 
 /* One importing project against one exporting project. */
@@ -1773,19 +2493,21 @@ static int cr_go_link(const cr_go_pair_t *pair, const cbm_go_module_t *from, con
     char *props = cr_go_props(tgt->project, gomod, module->path, by_workspace, doc, to->imports);
     int64_t node =
         props ? cr_go_module_node(src->store, src->project, NULL, module->path, pair->run) : 0;
-    bool ok = node > 0 && insert_cross_edge(src->store, src->project, file_id, node,
-                                            "CROSS_IMPORTS", props, pair->run);
+    bool ok = node > 0 && cr_pending_add(src->store, src->project, file_id, node, "CROSS_IMPORTS",
+                                         props, pair->run);
     cbm_free(CBM_MEM_CLASS_OTHER, props);
-    if (ok && to->linked_from != from) { /* one edge for all files of a module */
-        props = cr_go_props(src->project, rel_path, module->path, by_workspace, doc, NULL);
-        node =
-            props ? cr_go_module_node(tgt->store, tgt->project, src->project, from->path, pair->run)
-                  : 0;
-        ok = node > 0 && insert_cross_edge(tgt->store, tgt->project, node, gomod_id,
-                                           "CROSS_IMPORTS", props, pair->run);
-        cbm_free(CBM_MEM_CLASS_OTHER, props);
-        to->linked_from = from;
+    if (!ok) {
+        return CBM_STORE_ERR;
     }
+    node = cr_go_module_node(tgt->store, tgt->project, src->project, from->path, pair->run);
+    if (node > 0 && cr_pending_has(&pair->run->pending, tgt->store, node, gomod_id)) {
+        return 1; /* another file of the module: its edge names one of them */
+    }
+    props = node > 0 ? cr_go_props(src->project, rel_path, module->path, by_workspace, doc, NULL)
+                     : NULL;
+    ok = props && cr_pending_add(tgt->store, tgt->project, node, gomod_id, "CROSS_IMPORTS", props,
+                                 pair->run);
+    cbm_free(CBM_MEM_CLASS_OTHER, props);
     return ok ? 1 : CBM_STORE_ERR;
 }
 
@@ -2031,6 +2753,43 @@ static cr_run_status_t add_match_count(int *total, cr_match_result_t matched) {
     return matched.status;
 }
 
+/* Link the calls of `src` to the project `tgt`. `caller` is src's index in the
+ * gRPC scope. */
+static cr_run_status_t cr_match_calls(cbm_store_t *src_store, const char *src,
+                                      cbm_store_t *tgt_store, const char *tgt,
+                                      const cr_grpc_scope_t *grpc, int caller,
+                                      cbm_cross_repo_result_t *result, cr_run_context_t *ctx) {
+    cr_run_status_t status = add_match_count(
+        &result->http_edges, match_http_routes(src_store, src, tgt_store, tgt, ctx));
+    if (status == CR_RUN_OK) {
+        status = add_match_count(&result->async_edges,
+                                 match_async_routes(src_store, src, tgt_store, tgt, ctx));
+    }
+    if (status == CR_RUN_OK) {
+        status = add_match_count(&result->channel_edges,
+                                 match_channels(src_store, src, tgt_store, tgt, ctx));
+    }
+    if (status == CR_RUN_OK) {
+        status = add_match_count(&result->grpc_edges,
+                                 match_typed_routes(src_store, src, tgt_store, tgt, "GRPC_CALLS",
+                                                    "service", "method", "CROSS_GRPC_CALLS", grpc,
+                                                    caller, ctx));
+    }
+    if (status == CR_RUN_OK) {
+        status = add_match_count(&result->graphql_edges,
+                                 match_typed_routes(src_store, src, tgt_store, tgt, "GRAPHQL_CALLS",
+                                                    "operation", "operation", "CROSS_GRAPHQL_CALLS",
+                                                    NULL, 0, ctx));
+    }
+    if (status == CR_RUN_OK) {
+        status = add_match_count(&result->trpc_edges,
+                                 match_typed_routes(src_store, src, tgt_store, tgt, "TRPC_CALLS",
+                                                    "procedure", "procedure", "CROSS_TRPC_CALLS",
+                                                    NULL, 0, ctx));
+    }
+    return status;
+}
+
 /* ── Entry point ─────────────────────────────────────────────────── */
 
 cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
@@ -2160,45 +2919,19 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
             break;
         }
 
-        cr_run_status_t match_status = add_match_count(
-            &result.http_edges, match_http_routes(src_store, project, tgt_store, tgt, &run));
-        /* Reverse direction: when this pass runs from the provider side, the
-         * consumer's HTTP_CALLS live in tgt, not src — the forward pass above
-         * finds nothing because the provider has no outbound calls. This also
-         * re-creates the provider-side reverse edges that delete_cross_edges
-         * just wiped, which a provider-side run previously destroyed for good.
-         * A caller edge lives in exactly one DB, so the two directions scan
-         * disjoint edge sets and never double-count a pair; the store's
-         * (source, target, type) upsert keeps re-recorded rows unique. (#523) */
+        /* Both directions: when this pass runs from the provider side, the
+         * consumer's calls live in tgt, not src, and the provider's edges about
+         * them were just wiped with src's. A caller edge lives in exactly one
+         * DB, so the two directions scan disjoint edge sets and never
+         * double-count a pair. (#523) */
+        cr_run_status_t match_status = cr_forget_project(tgt_store, tgt, project, &run);
         if (match_status == CR_RUN_OK) {
-            match_status = add_match_count(
-                &result.http_edges, match_http_routes(tgt_store, tgt, src_store, project, &run));
+            match_status = cr_match_calls(src_store, project, tgt_store, tgt, &grpc, resolved_count,
+                                          &result, &run);
         }
         if (match_status == CR_RUN_OK) {
-            match_status = add_match_count(
-                &result.async_edges, match_async_routes(src_store, project, tgt_store, tgt, &run));
-        }
-        if (match_status == CR_RUN_OK) {
-            match_status = add_match_count(
-                &result.channel_edges, match_channels(src_store, project, tgt_store, tgt, &run));
-        }
-        if (match_status == CR_RUN_OK) {
-            match_status = add_match_count(&result.grpc_edges,
-                                           match_typed_routes(src_store, project, tgt_store, tgt,
-                                                              "GRPC_CALLS", "service", "method",
-                                                              "CROSS_GRPC_CALLS", &grpc, &run));
-        }
-        if (match_status == CR_RUN_OK) {
-            match_status = add_match_count(
-                &result.graphql_edges,
-                match_typed_routes(src_store, project, tgt_store, tgt, "GRAPHQL_CALLS", "operation",
-                                   "operation", "CROSS_GRAPHQL_CALLS", NULL, &run));
-        }
-        if (match_status == CR_RUN_OK) {
-            match_status = add_match_count(
-                &result.trpc_edges,
-                match_typed_routes(src_store, project, tgt_store, tgt, "TRPC_CALLS", "procedure",
-                                   "procedure", "CROSS_TRPC_CALLS", NULL, &run));
+            match_status =
+                cr_match_calls(tgt_store, tgt, src_store, project, &grpc, i, &result, &run);
         }
         /* Both directions, as for HTTP: the importing side may be either. */
         cr_go_side_t go_target = {.store = tgt_store, .project = tgt};
@@ -2227,8 +2960,7 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
         result.projects_scanned++;
     }
 
-    cr_grpc_names_free(&grpc.own);
-    cr_grpc_names_free(&grpc.targets);
+    cr_grpc_scope_free(&grpc);
     cr_record_last_run(src_store, project, target_projects, target_count, &result);
     cbm_store_close(src_store);
 

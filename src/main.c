@@ -709,6 +709,8 @@ static bool client_start_parent_watchdog(DWORD initial_ppid) {
 
 /* Extract text content from MCP tool result envelope and print it.
  * MCP results: {"content":[{"type":"text","text":"..."}],"isError":...}
+ * Every text item is printed in order: after the payload, a result can carry
+ * notes such as the project a read tool took from the working folder.
  * Returns 1 if the result was an error, 0 otherwise. */
 static int cli_print_mcp_result(const char *result) {
     yyjson_doc *doc = yyjson_read(result, strlen(result), 0);
@@ -721,16 +723,19 @@ static int cli_print_mcp_result(const char *result) {
     yyjson_val *err_val = yyjson_obj_get(root, "isError");
     bool is_error = err_val && yyjson_get_bool(err_val);
 
-    const char *text = NULL;
+    bool printed = false;
     yyjson_val *content = yyjson_obj_get(root, "content");
-    if (yyjson_is_arr(content) && yyjson_arr_size(content) > 0) {
-        yyjson_val *tv = yyjson_obj_get(yyjson_arr_get_first(content), "text");
-        text = tv ? yyjson_get_str(tv) : NULL;
+    size_t idx;
+    size_t max;
+    yyjson_val *item;
+    yyjson_arr_foreach(content, idx, max, item) {
+        const char *text = yyjson_get_str(yyjson_obj_get(item, "text"));
+        if (text) {
+            (void)fprintf(is_error ? stderr : stdout, "%s\n", text);
+            printed = true;
+        }
     }
-
-    if (text) {
-        (void)fprintf(is_error ? stderr : stdout, "%s\n", text);
-    } else {
+    if (!printed) {
         printf("%s\n", result);
     }
 

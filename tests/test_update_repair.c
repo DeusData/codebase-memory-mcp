@@ -1,0 +1,831 @@
+/*
+ * test_update_repair.c — an update keeps every edge of the files it re-resolves.
+ *
+ * The closure repair re-parses a set of files on a graph in which the
+ * unchanged ("kept") files are stand-in nodes without their edges. Two kinds
+ * of edge got lost there, and a full index of the same tree has them:
+ *   - edges a KEPT file makes onto a node the repair re-creates: the
+ *     file-scope references of a header that shares its source's Module node
+ *     (foo.h and foo.cc), DEFINES_METHOD from a type to a method in another
+ *     file (C++ out-of-line definitions, Go methods), and IMPLEMENTS of a
+ *     Rust `impl` away from its type's file;
+ *   - edges a pass reads from kept files: OVERRIDE needs the DEFINES_METHOD
+ *     edges of a kept base.
+ * Each case removes or re-types a definition that a file calls, which pulls
+ * that file into the repair, compares the repaired graph with a fresh full
+ * index edge by edge, and names the edge that used to vanish. Every case runs
+ * on the sequential and on the parallel route.
+ */
+#include "../src/foundation/compat.h"
+#include "test_framework.h"
+#include "test_helpers.h"
+#include <foundation/compat_fs.h>
+#include <pipeline/pipeline.h>
+#include <pipeline/pipeline_internal.h>
+#include <store/store.h>
+#include <sqlite3.h>
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    const char *name;
+    const char *content;
+} ur_file_t;
+
+typedef struct {
+    const ur_file_t *files;
+    int count;
+    const char *edit_name;
+    const char *edit_content;
+    const char *pad_name;    /* "%d" for the pad's number */
+    const char *pad_content; /* "%d" twice: a name and a value */
+    bool any_route;          /* the language may fall back to a full rebuild */
+    const char *const *wanted;
+    int seq_pads; /* pad files on the sequential route too: the closure budget */
+} ur_case_t;
+
+enum { UR_PADS = 52, UR_SIG_CAP = 1 << 16 };
+
+static bool ur_write(const char *root, const char *name, const char *content) {
+    char path[700];
+    snprintf(path, sizeof(path), "%s/%s", root, name);
+    char *slash = strrchr(path, '/');
+    if (slash && slash > path + strlen(root)) {
+        *slash = '\0';
+        cbm_mkdir_p(path, 0755);
+        *slash = '/';
+    }
+    FILE *f = cbm_fopen(path, "wb");
+    if (!f) {
+        return false;
+    }
+    bool ok = fputs(content, f) >= 0;
+    return fclose(f) == 0 && ok;
+}
+
+static bool ur_run(const char *repo, const char *db, cbm_incremental_route_t *route) {
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db, CBM_MODE_FULL);
+    if (!p) {
+        return false;
+    }
+    bool ok = cbm_pipeline_set_project_name(p, "urinc");
+    cbm_pipeline_set_persistence(p, false);
+    ok = ok && cbm_pipeline_run(p) == 0;
+    if (route) {
+        *route = cbm_pipeline_incremental_test_last_route();
+    }
+    cbm_pipeline_free(p);
+    return ok;
+}
+
+/* Every edge as "TYPE source>target", sorted, then their number. The
+ * similarity passes are left out: they rank nearest neighbours, not
+ * references. */
+static bool ur_signature(const char *db_path, char *out, size_t n) {
+    sqlite3 *db = NULL;
+    if (sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
+        sqlite3_close(db);
+        return false;
+    }
+    const char *sql = "SELECT e.type || ' ' || s.qualified_name || '>' || t.qualified_name "
+                      "FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+                      "t.id=e.target_id WHERE e.type NOT IN ('SIMILAR_TO','SEMANTICALLY_RELATED') "
+                      "ORDER BY 1";
+    sqlite3_stmt *stmt = NULL;
+    bool ok = sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK;
+    out[0] = '\0';
+    size_t used = 0;
+    int rows = 0;
+    while (ok && sqlite3_step(stmt) == SQLITE_ROW) {
+        const char *line = (const char *)sqlite3_column_text(stmt, 0);
+        int w = snprintf(out + used, n - used, "%s\n", line ? line : "?");
+        ok = w > 0 && used + (size_t)w < n;
+        used += ok ? (size_t)w : 0;
+        rows++;
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    if (ok) {
+        int w = snprintf(out + used, n - used, "edges %d\n", rows);
+        ok = w > 0 && used + (size_t)w < n;
+    }
+    return ok;
+}
+
+/* `fail_standin`: the repair's stand-in load fails, so it must decline to a
+ * full rebuild, which then matches the full index too. `then`: a second edit
+ * and its own update after the first. */
+static bool ur_case_run_ex(const ur_case_t *c, const ur_file_t *then, bool parallel,
+                           bool fail_standin) {
+    char repo[300];
+    char dbdir[300];
+    snprintf(repo, sizeof(repo), "%s", th_mktempdir("cbm-urinc"));
+    snprintf(dbdir, sizeof(dbdir), "%s", th_mktempdir("cbm-urdb"));
+    bool ok = repo[0] && dbdir[0];
+    for (int i = 0; ok && i < c->count; i++) {
+        ok = ur_write(repo, c->files[i].name, c->files[i].content);
+    }
+    int pads = parallel ? UR_PADS : c->seq_pads;
+    for (int i = 0; ok && i < pads; i++) {
+        char name[128];
+        char body[256];
+        snprintf(name, sizeof(name), c->pad_name, i);
+        snprintf(body, sizeof(body), c->pad_content, i, i);
+        ok = ur_write(repo, name, body);
+    }
+    char *saved = NULL;
+    if (parallel) {
+        const char *old = getenv("CBM_WORKERS");
+        saved = old ? strdup(old) : NULL;
+        cbm_setenv("CBM_WORKERS", "4", 1);
+    }
+    char inc_db[600];
+    char full_db[600];
+    snprintf(inc_db, sizeof(inc_db), "%s/inc.db", dbdir);
+    snprintf(full_db, sizeof(full_db), "%s/full.db", dbdir);
+    cbm_incremental_route_t route = CBM_INCREMENTAL_ROUTE_NONE;
+    ok = ok && ur_run(repo, inc_db, NULL) && ur_write(repo, c->edit_name, c->edit_content);
+    if (ok && fail_standin) {
+        cbm_delta_test_fail_standin_load_once();
+    }
+    ok = ok && ur_run(repo, inc_db, &route);
+    if (ok && then) {
+        ok = ur_write(repo, then->name, then->content) && ur_run(repo, inc_db, &route);
+    }
+    ok = ok && ur_run(repo, full_db, NULL);
+    if (parallel) {
+        if (saved) {
+            cbm_setenv("CBM_WORKERS", saved, 1);
+            free(saved);
+        } else {
+            cbm_unsetenv("CBM_WORKERS");
+        }
+    }
+    cbm_incremental_route_t want =
+        fail_standin ? CBM_INCREMENTAL_ROUTE_FORCED_FULL : CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR;
+    if (ok && !c->any_route && route != want) {
+        fprintf(stderr, "  [update-repair %s] route %d, want %d\n", c->edit_name, (int)route,
+                (int)want);
+        ok = false;
+    }
+    static char inc_sig[UR_SIG_CAP];
+    static char full_sig[UR_SIG_CAP];
+    ok = ok && ur_signature(inc_db, inc_sig, sizeof(inc_sig)) &&
+         ur_signature(full_db, full_sig, sizeof(full_sig));
+    if (ok && strcmp(inc_sig, full_sig) != 0) {
+        fprintf(stderr, "  [update-repair %s%s] repaired:\n%s  full:\n%s", c->edit_name,
+                parallel ? " parallel" : "", inc_sig, full_sig);
+        ok = false;
+    }
+    for (int i = 0; ok && c->wanted[i]; i++) {
+        if (!strstr(full_sig, c->wanted[i])) {
+            fprintf(stderr, "  [update-repair %s] full index lacks %s", c->edit_name, c->wanted[i]);
+            ok = false;
+        }
+    }
+    th_rmtree(repo);
+    th_rmtree(dbdir);
+    return ok;
+}
+
+static bool ur_case_run(const ur_case_t *c, bool parallel) {
+    return ur_case_run_ex(c, NULL, parallel, false);
+}
+
+#define UR_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* A character JSON escapes, where a file name may hold it. */
+#ifdef _WIN32
+#define UR_QUOTE "'"
+#else
+#define UR_QUOTE "\""
+#endif
+
+/* ── C++: all three shapes ──────────────────────────────────────── */
+
+static const ur_file_t cpp_files[] = {
+    {"util/util.h", "#pragma once\nstruct StringUtil {\n  static int cropRight(int x);\n"
+                    "  static int keep(int x);\n};\n"},
+    {"util/util.cc", "#include \"util/util.h\"\nint StringUtil::cropRight(int x) {\n  return x - "
+                     "1;\n}\nint StringUtil::keep(int x) {\n  return x + 1;\n}\n"},
+    {"hm/header_map.h", "#pragma once\nnamespace Envoy {\nnamespace Http {\nclass HeaderMap {\n "
+                        "public:\n  int size() const;\n};\nclass LowerCaseString {\n public:\n  "
+                        "explicit LowerCaseString(const char* s);\n};\n}\n}\n"},
+    {"base/base.h", "#pragma once\nclass Base {\n public:\n  virtual int run(int x);\n};\n"},
+    {"base/base.cc", "#include \"base/base.h\"\nint Base::run(int x) { return x; }\n"},
+    /* A class in a dependent header, its method defined in a kept source. */
+    {"ser/ser.h", "#pragma once\n#include \"util/util.h\"\nclass Ser {\n public:\n"
+                  "  int inlineCrop(int x) { return StringUtil::cropRight(x); }\n"
+                  "  int outOfLine(int x);\n};\n"},
+    {"ser/ser.cc", "#include \"ser/ser.h\"\nint Ser::outOfLine(int x) { return x + 2; }\n"},
+    /* A kept header whose declarations reference types at file scope, and
+     * its dependent source: the two share one Module node. */
+    {"parser/parser.h",
+     "#pragma once\n#include \"hm/header_map.h\"\nnamespace Envoy {\nnamespace Dyn {\n"
+     "class RequestParser {\n public:\n  static const Http::LowerCaseString X_TARGET;\n"
+     "  static int parseOperation(const Http::HeaderMap& header_map);\n};\n}\n}\n"},
+    {"parser/parser.cc", "#include \"parser/parser.h\"\n#include \"util/util.h\"\n"
+                         "namespace Envoy {\nnamespace Dyn {\n"
+                         "int RequestParser::parseOperation(const Http::HeaderMap& header_map) {\n"
+                         "  return StringUtil::keep(1) + StringUtil::cropRight(2);\n}\n}\n}\n"},
+    /* A dependent subclass of a kept base. */
+    {"dep/dep.cc", "#include \"util/util.h\"\n#include \"base/base.h\"\n"
+                   "class Derived : public Base {\n public:\n"
+                   "  int run(int x) override { return StringUtil::cropRight(x); }\n};\n"},
+    /* A chain through a kept class into a re-created base: Leaf's nearest
+     * ancestor declaring go() is Base2, behind the kept Mid. */
+    {"base2/base2.h", "#pragma once\nclass Base2 {\n public:\n  virtual int go(int x);\n};\n"},
+    {"base2/base2.cc", "#include \"base2/base2.h\"\n#include \"util/util.h\"\n"
+                       "int Base2::go(int x) { return StringUtil::cropRight(x); }\n"},
+    {"mid/mid.h", "#pragma once\n#include \"base2/base2.h\"\nclass Mid : public Base2 {};\n"},
+    {"dep/dep2.cc", "#include \"util/util.h\"\n#include \"mid/mid.h\"\n"
+                    "class Leaf : public Mid {\n public:\n"
+                    "  int go(int x) override { return StringUtil::cropRight(x); }\n};\n"},
+};
+static const char *const cpp_wanted[] = {
+    "DEFINES_METHOD urinc.ser.ser.Ser>urinc.ser.ser.Ser.outOfLine\n",
+    "OVERRIDE urinc.dep.dep.Derived.run>urinc.base.base.Base.run\n",
+    "USAGE urinc.parser.parser>urinc.hm.header_map.Envoy.Http.HeaderMap\n",
+    "USAGE urinc.parser.parser>urinc.hm.header_map.Envoy.Http.LowerCaseString\n",
+    "OVERRIDE urinc.dep.dep2.Leaf.go>urinc.base2.base2.Base2.go\n",
+    NULL};
+static const ur_case_t cpp_case = {cpp_files,
+                                   UR_COUNT(cpp_files),
+                                   "util/util.cc",
+                                   "#include \"util/util.h\"\nint StringUtil::keep(int x) {\n"
+                                   "  return x + 1;\n}\n",
+                                   "pad/pad_%d.cc",
+                                   "int pad%d(int x) { return x + %d; }\n",
+                                   false,
+                                   cpp_wanted,
+                                   24};
+
+TEST(update_repair_cpp) {
+    ASSERT_TRUE(ur_case_run(&cpp_case, false));
+    PASS();
+}
+
+TEST(update_repair_cpp_parallel) {
+    ASSERT_TRUE(ur_case_run(&cpp_case, true));
+    PASS();
+}
+
+/* ── Java: an override of a kept base, and a kept override of the
+ *    re-created class ─────────────────────────────────────────── */
+
+static const ur_file_t java_files[] = {
+    {"src/demo/Util.java", "package demo;\npublic class Util {\n"
+                           "    public static int crop(int x) { return x - 1; }\n"
+                           "    public static int keep(int x) { return x + 1; }\n}\n"},
+    {"src/demo/Base.java", "package demo;\npublic class Base {\n"
+                           "    public int run(int x) { return x; }\n}\n"},
+    {"src/demo/Dep.java", "package demo;\npublic class Dep extends Base {\n    @Override\n"
+                          "    public int run(int x) { return Util.crop(x); }\n}\n"},
+    {"src/demo/Kid.java", "package demo;\npublic class Kid extends Dep {\n    @Override\n"
+                          "    public int run(int x) { return x * 2; }\n}\n"},
+};
+static const char *const java_wanted[] = {
+    "OVERRIDE urinc.src.demo.Dep.run>urinc.src.demo.Base.run\n",
+    "OVERRIDE urinc.src.demo.Kid.run>urinc.src.demo.Dep.run\n", NULL};
+static const ur_case_t java_case = {java_files,
+                                    UR_COUNT(java_files),
+                                    "src/demo/Util.java",
+                                    "package demo;\npublic class Util {\n"
+                                    "    public static int keep(int x) { return x + 1; }\n}\n",
+                                    "src/demo/Pad%d.java",
+                                    "package demo;\nclass Pad%d { int p() { return %d; } }\n",
+                                    false,
+                                    java_wanted,
+                                    0};
+
+TEST(update_repair_java) {
+    ASSERT_TRUE(ur_case_run(&java_case, false));
+    PASS();
+}
+
+TEST(update_repair_java_parallel) {
+    ASSERT_TRUE(ur_case_run(&java_case, true));
+    PASS();
+}
+
+/* ── C# ─────────────────────────────────────────────────────────── */
+
+static const ur_file_t cs_files[] = {
+    {"Util.cs", "namespace Demo {\n    public static class Util {\n"
+                "        public static int Crop(int x) { return x - 1; }\n"
+                "        public static int Keep(int x) { return x + 1; }\n    }\n}\n"},
+    {"Base.cs", "namespace Demo {\n    public class Base {\n"
+                "        public virtual int Run(int x) { return x; }\n    }\n}\n"},
+    {"Dep.cs", "namespace Demo {\n    public class Dep : Base {\n"
+               "        public override int Run(int x) { return Util.Crop(x); }\n    }\n}\n"},
+};
+static const char *const cs_wanted[] = {"OVERRIDE urinc.Dep.Dep.Run>urinc.Base.Base.Run\n", NULL};
+static const ur_case_t cs_case = {cs_files,
+                                  UR_COUNT(cs_files),
+                                  "Util.cs",
+                                  "namespace Demo {\n    public static class Util {\n"
+                                  "        public static int Keep(int x) { return x + 1; }\n"
+                                  "    }\n}\n",
+                                  "Pad%d.cs",
+                                  "namespace Demo {\n class Pad%d { int P() { return %d; } }\n}\n",
+                                  false,
+                                  cs_wanted,
+                                  0};
+
+TEST(update_repair_csharp) {
+    ASSERT_TRUE(ur_case_run(&cs_case, false));
+    PASS();
+}
+
+TEST(update_repair_csharp_parallel) {
+    ASSERT_TRUE(ur_case_run(&cs_case, true));
+    PASS();
+}
+
+/* ── TypeScript ─────────────────────────────────────────────────── */
+
+static const ur_file_t ts_files[] = {
+    {"src/util.ts", "export function crop(x: number): number {\n  return x - 1;\n}\n"
+                    "export function keep(x: number): number {\n  return x + 1;\n}\n"},
+    {"src/base.ts", "export class Base {\n  run(x: number): number {\n    return x;\n  }\n}\n"},
+    {"src/dep.ts", "import { crop } from './util';\nimport { Base } from './base';\n"
+                   "export class Dep extends Base {\n  run(x: number): number {\n"
+                   "    return crop(x);\n  }\n}\n"},
+};
+static const char *const ts_wanted[] = {"OVERRIDE urinc.src.dep.Dep.run>urinc.src.base.Base.run\n",
+                                        NULL};
+static const ur_case_t ts_case = {ts_files,
+                                  UR_COUNT(ts_files),
+                                  "src/util.ts",
+                                  "export function keep(x: number): number {\n  return x + 1;\n}\n",
+                                  "src/pad%d.ts",
+                                  "export function pad%d(): number {\n  return %d;\n}\n",
+                                  false,
+                                  ts_wanted,
+                                  0};
+
+TEST(update_repair_typescript) {
+    ASSERT_TRUE(ur_case_run(&ts_case, false));
+    PASS();
+}
+
+TEST(update_repair_typescript_parallel) {
+    ASSERT_TRUE(ur_case_run(&ts_case, true));
+    PASS();
+}
+
+/* ── PHP ────────────────────────────────────────────────────────── */
+
+static const ur_file_t php_files[] = {
+    {"src/Util.php", "<?php\nnamespace Demo;\nclass Util {\n"
+                     "    public static function crop($x) { return $x - 1; }\n"
+                     "    public static function keep($x) { return $x + 1; }\n}\n"},
+    {"src/Base.php", "<?php\nnamespace Demo;\nclass Base {\n"
+                     "    public function run($x) { return $x; }\n}\n"},
+    {"src/Dep.php", "<?php\nnamespace Demo;\nclass Dep extends Base {\n"
+                    "    public function run($x) { return Util::crop($x); }\n}\n"},
+};
+static const char *const php_wanted[] = {"OVERRIDE urinc.src.Dep.Dep.run>urinc.src.Base.Base.run\n",
+                                         NULL};
+static const ur_case_t php_case = {php_files,
+                                   UR_COUNT(php_files),
+                                   "src/Util.php",
+                                   "<?php\nnamespace Demo;\nclass Util {\n"
+                                   "    public static function keep($x) { return $x + 1; }\n}\n",
+                                   "src/Pad%d.php",
+                                   "<?php\nnamespace Demo;\nclass Pad%d { function p() { return "
+                                   "%d; } }\n",
+                                   false,
+                                   php_wanted,
+                                   0};
+
+TEST(update_repair_php) {
+    ASSERT_TRUE(ur_case_run(&php_case, false));
+    PASS();
+}
+
+TEST(update_repair_php_parallel) {
+    ASSERT_TRUE(ur_case_run(&php_case, true));
+    PASS();
+}
+
+/* ── Go: the implicit interfaces. A body edit of the file that defines
+ * Server re-creates Server: it satisfies a kept interface (IMPLEMENTS,
+ * OVERRIDE through the kept interface's method set), calls through a field
+ * typed in a kept package and through an embedded kept type, and the edited
+ * file declares an interface that a kept type satisfies. The next case
+ * re-parses another method file of the re-created type. ── */
+
+#define GO_SERVER(area)                                                \
+    "package app\n\nimport (\n\t\"demo/base\"\n\t\"demo/read\"\n)\n\n" \
+    "type Closer interface {\n\tClose() int\n}\n\n"                    \
+    "type Server struct {\n\t*base.Base\n\tread *read.Read\n}\n\n"     \
+    "func (s *Server) Area() int { return " area " }\n\n"              \
+    "func (s *Server) Sync() int { return s.read.Notify() + s.Ping() }\n"
+
+static const ur_file_t go_files[] = {
+    {"go.mod", "module demo\n\ngo 1.21\n"},
+    {"shape/shape.go", "package shape\n\ntype Shape interface {\n\tArea() int\n}\n"},
+    {"read/read.go",
+     "package read\n\ntype Read struct{}\n\nfunc (r *Read) Notify() int { return 1 }\n"},
+    {"base/base.go",
+     "package base\n\ntype Base struct{}\n\nfunc (b *Base) Ping() int { return 2 }\n"},
+    {"impl/impl.go",
+     "package impl\n\ntype File struct{}\n\nfunc (f *File) Close() int { return 0 }\n"},
+    {"app/server.go", GO_SERVER("1")},
+};
+static const char *const go_wanted[] = {"IMPLEMENTS urinc.app.Server>urinc.shape.Shape\n",
+                                        "OVERRIDE urinc.app.Server.Area>urinc.shape.Shape.Area\n",
+                                        "CALLS urinc.app.Server.Sync>urinc.read.Read.Notify\n",
+                                        "CALLS urinc.app.Server.Sync>urinc.base.Base.Ping\n",
+                                        "IMPLEMENTS urinc.impl.File>urinc.app.Closer\n",
+                                        "OVERRIDE urinc.impl.File.Close>urinc.app.Closer.Close\n",
+                                        NULL};
+static const ur_case_t go_case = {
+    go_files,       UR_COUNT(go_files), "app/server.go",
+    GO_SERVER("2"), "pad/pad%d.go",     "package pad\n\nfunc Pad%d() int { return %d }\n",
+    false,          go_wanted,          0};
+
+TEST(update_repair_go) {
+    ASSERT_TRUE(ur_case_run(&go_case, false));
+    PASS();
+}
+
+TEST(update_repair_go_parallel) {
+    ASSERT_TRUE(ur_case_run(&go_case, true));
+    PASS();
+}
+
+/* A method file that reaches a type only its sibling imports (etcd:
+ * `s.read.LinearizableReadNotify` in v3_server.go, the field and its import
+ * in server.go). A body edit of server.go re-parses both files; a closure of
+ * up to 8 files resolved each against its own imports, and sync.go imports
+ * util, not read. The field's package lies under the type's own package
+ * (server/etcdserver/read), so the type's scope records no identity for it
+ * (the module-local spelling already names it) and nothing pulls it in. */
+#define GO_SIB_SERVER(area)                          \
+    "package app\n\nimport \"demo/app/read\"\n\n"    \
+    "type Server struct {\n\tread *read.Read\n}\n\n" \
+    "func (s *Server) Area() int { return " area " }\n"
+
+static const ur_file_t go_sib_files[] = {
+    {"go.mod", "module demo\n\ngo 1.21\n"},
+    {"app/read/read.go",
+     "package read\n\ntype Read struct{}\n\nfunc (r *Read) Notify() int { return 1 }\n"},
+    {"util/util.go", "package util\n\nfunc Crop(x int) int { return x - 1 }\n"},
+    {"app/server.go", GO_SIB_SERVER("1")},
+    {"app/sync.go", "package app\n\nimport \"demo/util\"\n\n"
+                    "func (s *Server) Sync() int { return s.read.Notify() + util.Crop(1) }\n"},
+};
+static const char *const go_sib_wanted[] = {
+    "DEFINES_METHOD urinc.app.Server>urinc.app.Server.Sync\n",
+    "CALLS urinc.app.Server.Sync>urinc.app.read.Read.Notify\n",
+    "CALLS urinc.app.Server.Sync>urinc.util.Crop\n", NULL};
+static const ur_case_t go_sib_case = {go_sib_files,
+                                      UR_COUNT(go_sib_files),
+                                      "app/server.go",
+                                      GO_SIB_SERVER("2"),
+                                      "pad/pad%d.go",
+                                      "package pad\n\nfunc Pad%d() int { return %d }\n",
+                                      false,
+                                      go_sib_wanted,
+                                      0};
+
+TEST(update_repair_go_sibling_import) {
+    ASSERT_TRUE(ur_case_run(&go_sib_case, false));
+    PASS();
+}
+
+TEST(update_repair_go_sibling_import_parallel) {
+    ASSERT_TRUE(ur_case_run(&go_sib_case, true));
+    PASS();
+}
+
+/* ── Rust: a trait implementation over a kept default (a removal falls
+ *    back to a full rebuild in Rust, a re-typed definition repairs) ── */
+
+static const ur_file_t rust_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod base;\npub mod dep;\npub mod util;\n"},
+    {"src/util.rs", "pub fn crop(x: i32) -> i32 {\n    x - 1\n}\n"},
+    {"src/base.rs", "pub trait Base {\n    fn run(&self, x: i32) -> i32 {\n        x\n    }\n}\n"},
+    {"src/dep.rs",
+     "pub struct S;\nimpl crate::base::Base for S {\n"
+     "    fn run(&self, x: i32) -> i32 {\n        crate::util::crop(x) as i32\n    }\n"
+     "}\n"},
+};
+static const char *const rust_wanted[] = {"OVERRIDE urinc.src.dep.S.run>urinc.src.base.Base.run\n",
+                                          NULL};
+static const ur_case_t rust_case = {rust_files,
+                                    UR_COUNT(rust_files),
+                                    "src/util.rs",
+                                    "pub fn crop(x: i32) -> i64 {\n    (x - 1) as i64\n}\n",
+                                    "src/pad%d.rs",
+                                    "pub fn pad%d() -> i32 {\n    %d\n}\n",
+                                    false,
+                                    rust_wanted,
+                                    0};
+
+TEST(update_repair_rust) {
+    ASSERT_TRUE(ur_case_run(&rust_case, false));
+    PASS();
+}
+
+TEST(update_repair_rust_parallel) {
+    ASSERT_TRUE(ur_case_run(&rust_case, true));
+    PASS();
+}
+
+/* ── Rust: the file that defines a type is edited; its trait implementations
+ *    stand next to the trait and in a third file, whose name is not ASCII
+ *    and needs an escape in JSON ───────────────────────────────────── */
+
+static const ur_file_t rust_impl_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod ext;\npub mod mark;\npub mod sender;\n"},
+    {"src/sender.rs", "pub struct Sender;\nimpl Sender {\n    pub fn close(&self) {}\n}\n"},
+    {"src/ext.rs", "pub trait Ext {\n    fn extra(&self) {}\n}\n"},
+    {"src/mark.rs", "use crate::sender::Sender;\n\npub trait Mark {\n    fn mark(&self) {}\n}\n"
+                    "impl Mark for Sender {\n    fn mark(&self) {}\n}\n"},
+    {"src/gl\xc3\xbc" UR_QUOTE "e.rs", "use crate::ext::Ext;\nuse crate::sender::Sender;\n\n"
+                                       "impl Ext for Sender {\n    fn extra(&self) {}\n}\n"},
+};
+static const char *const rust_impl_wanted[] = {
+    "IMPLEMENTS urinc.src.sender.Sender>urinc.src.ext.Ext\n",
+    "IMPLEMENTS urinc.src.sender.Sender>urinc.src.mark.Mark\n", NULL};
+static const ur_case_t rust_impl_case = {
+    rust_impl_files,
+    UR_COUNT(rust_impl_files),
+    "src/sender.rs",
+    "pub struct Sender;\nimpl Sender {\n    pub fn close(&self) {}\n}\n// edited\n",
+    "src/pad%d.rs",
+    "pub fn pad%d() -> i32 {\n    %d\n}\n",
+    false,
+    rust_impl_wanted,
+    0};
+
+TEST(update_repair_rust_impl_in_other_file) {
+    ASSERT_TRUE(ur_case_run(&rust_impl_case, false));
+    PASS();
+}
+
+TEST(update_repair_rust_impl_in_other_file_parallel) {
+    ASSERT_TRUE(ur_case_run(&rust_impl_case, true));
+    PASS();
+}
+
+/* ── The order of equal candidates: a full index takes the first by path, and
+ *    so must an update, though it reads the edited file apart from the rest ── */
+
+/* Rust: five types have the method, the receiver's type is unknown. The edited
+ * file holds the first of them. */
+#define UR_TARGET "pub struct Target;\nimpl Target {\n    pub fn kind(&self) {}\n}\n"
+static const ur_file_t name_order_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod run;\n"},
+    {"src/a.rs", UR_TARGET},
+    {"src/b.rs", UR_TARGET},
+    {"src/c.rs", UR_TARGET},
+    {"src/d.rs", UR_TARGET},
+    {"src/run.rs", "pub fn run(target: &Unknown) {\n    target.kind();\n}\n"},
+};
+static const char *const name_order_wanted[] = {
+    "CALLS urinc.src.run.run>urinc.src.a.Target.kind\n", NULL};
+static const ur_case_t name_order_case = {
+    name_order_files,
+    UR_COUNT(name_order_files),
+    "src/a.rs",
+    "pub struct Target;\nimpl Target {\n    pub fn kind(&self) -> u8 {\n        1\n    }\n}\n",
+    "src/pad%d.rs",
+    "pub fn pad%d() -> i32 {\n    %d\n}\n",
+    false,
+    name_order_wanted,
+    0};
+/* Then the caller alone is edited: what the first update wrote has the highest
+ * ids of the stored graph, and is still first by path. */
+static const ur_file_t caller_edit = {
+    "src/run.rs", "pub fn run(target: &Unknown) {\n    target.kind();\n}\n// edited\n"};
+
+TEST(update_repair_keeps_candidate_order) {
+    ASSERT_TRUE(ur_case_run(&name_order_case, false));
+    PASS();
+}
+
+TEST(update_repair_keeps_candidate_order_parallel) {
+    ASSERT_TRUE(ur_case_run(&name_order_case, true));
+    PASS();
+}
+
+TEST(update_repair_keeps_candidate_order_after_update) {
+    ASSERT_TRUE(ur_case_run_ex(&name_order_case, &caller_edit, false, false));
+    PASS();
+}
+
+TEST(update_repair_keeps_candidate_order_after_update_parallel) {
+    ASSERT_TRUE(ur_case_run_ex(&name_order_case, &caller_edit, true, false));
+    PASS();
+}
+
+/* Kotlin: an import of a whole package stands for its first file; the edited
+ * file is a later one of the package. */
+static const ur_file_t package_order_files[] = {
+    {"kt/main.kt", "package com.demo.app\n\nimport com.demo.util.*\n\nfun main() {\n"
+                   "    helper2()\n}\n"},
+    {"kt/util0.kt", "package com.demo.util\n\nfun helper0(): Int = 0\n"},
+    {"kt/util1.kt", "package com.demo.util\n\nfun helper1(): Int = 1\n"},
+    {"kt/util2.kt", "package com.demo.util\n\nfun helper2(): Int = 2\n"},
+};
+static const char *const package_order_wanted[] = {
+    "IMPORTS urinc.kt.main.kt.__file__>urinc.kt.util0.kt.__file__\n", NULL};
+static const ur_case_t package_order_case = {
+    package_order_files,
+    UR_COUNT(package_order_files),
+    "kt/util2.kt",
+    "package com.demo.util\n\nfun helper2(): Long = 2L\n",
+    "pad/pad%d.kt",
+    "package com.demo.pad\n\nfun pad%d(): Int = %d\n",
+    false,
+    package_order_wanted,
+    0};
+
+TEST(update_repair_keeps_package_file_order) {
+    ASSERT_TRUE(ur_case_run(&package_order_case, false));
+    PASS();
+}
+
+TEST(update_repair_keeps_package_file_order_parallel) {
+    ASSERT_TRUE(ur_case_run(&package_order_case, true));
+    PASS();
+}
+
+/* ── Python: no edit found that takes the repair route (removals,
+ *    re-typed definitions and body edits rebuild in full), so the graph is
+ *    compared whatever the route ─────────────────────────────────── */
+
+static const ur_file_t py_files[] = {
+    {"pkg/__init__.py", ""},
+    {"pkg/util.py", "def crop(x):\n    return x - 1\n\n\ndef keep(x):\n    return x + 1\n"},
+    {"pkg/base.py", "class Base:\n    def run(self, x):\n        return x\n"},
+    {"pkg/dep.py", "from pkg.util import crop\nfrom pkg.base import Base\n\n\nclass Dep(Base):\n"
+                   "    def run(self, x):\n        return crop(x)\n"},
+};
+static const char *const py_wanted[] = {"OVERRIDE urinc.pkg.dep.Dep.run>urinc.pkg.base.Base.run\n",
+                                        NULL};
+static const ur_case_t py_case = {py_files,
+                                  UR_COUNT(py_files),
+                                  "pkg/util.py",
+                                  "def crop(x, y=1):\n    return x - y\n\n\n"
+                                  "def keep(x):\n    return x + 1\n",
+                                  "pkg/pad%d.py",
+                                  "def pad%d():\n    return %d\n",
+                                  true,
+                                  py_wanted,
+                                  0};
+
+TEST(update_repair_python) {
+    ASSERT_TRUE(ur_case_run(&py_case, false));
+    PASS();
+}
+
+TEST(update_repair_python_parallel) {
+    ASSERT_TRUE(ur_case_run(&py_case, true));
+    PASS();
+}
+
+/* ── Stand-in edges are read, never written ─────────────────────── */
+
+static int ur_edge_count(cbm_store_t *store, const char *type) {
+    sqlite3_stmt *st = NULL;
+    int n = -1;
+    if (sqlite3_prepare_v2(cbm_store_get_db(store), "SELECT count(*) FROM edges WHERE type = ?1",
+                           -1, &st, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(st, 1, type, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(st) == SQLITE_ROW) {
+            n = sqlite3_column_int(st, 0);
+        }
+    }
+    sqlite3_finalize(st);
+    return n;
+}
+
+/* A stand-in edge between two stand-ins, and one from a stand-in to a node
+ * the repair made, are both left out of the patch; an ordinary edge between
+ * the same ends is written. Revert the patch's stand-in check and the second
+ * one reaches the database. */
+TEST(update_repair_standin_edges_are_not_written) {
+    char *td = th_mktempdir("cbm_ur_standin");
+    ASSERT_NOT_NULL(td);
+    char dbpath[512];
+    snprintf(dbpath, sizeof(dbpath), "%s/delta.db", td);
+    cbm_store_t *store = cbm_store_open_path(dbpath);
+    ASSERT_NOT_NULL(store);
+    const char *proj = "urstandin";
+    ASSERT_EQ(cbm_store_upsert_project(store, proj, td), CBM_STORE_OK);
+    cbm_node_t base = {.project = proj,
+                       .label = "Class",
+                       .name = "Base",
+                       .qualified_name = "urstandin.base.Base",
+                       .file_path = "base.cc"};
+    cbm_node_t other = {.project = proj,
+                        .label = "Class",
+                        .name = "Other",
+                        .qualified_name = "urstandin.other.Other",
+                        .file_path = "other.cc"};
+    int64_t base_id = cbm_store_upsert_node(store, &base);
+    int64_t other_id = cbm_store_upsert_node(store, &other);
+    ASSERT_TRUE(base_id > 0 && other_id > 0);
+
+    cbm_gbuf_t *gb = cbm_gbuf_new(proj, td);
+    ASSERT_NOT_NULL(gb);
+    int64_t max_db_id = cbm_delta_preseed(store, proj, gb);
+    ASSERT_TRUE(max_db_id >= other_id);
+    int64_t fresh =
+        cbm_gbuf_upsert_node(gb, "Class", "Derived", "urstandin.dep.Derived", "dep.cc", 1, 3, "{}");
+    ASSERT_TRUE(fresh > max_db_id);
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, base_id, other_id, "INHERITS") > 0);
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, fresh, base_id, "DEFINES_METHOD") > 0);
+    ASSERT_EQ(cbm_gbuf_standin_edge_count(gb), 2);
+    ASSERT_TRUE(cbm_gbuf_insert_edge(gb, fresh, base_id, "INHERITS", "{}") > 0);
+    ASSERT_EQ(cbm_delta_patch(store, proj, gb, max_db_id, NULL, 0), 0);
+    cbm_gbuf_free(gb);
+
+    ASSERT_EQ(ur_edge_count(store, "DEFINES_METHOD"), 0);
+    ASSERT_EQ(ur_edge_count(store, "INHERITS"), 1);
+    cbm_store_close(store);
+    th_rmtree(td);
+    PASS();
+}
+
+/* A stand-in load that fails would lose the overrides of kept bases: the
+ * repair declines to a full rebuild instead. */
+TEST(update_repair_failed_standin_load_rebuilds) {
+    ASSERT_TRUE(ur_case_run_ex(&java_case, NULL, false, true));
+    PASS();
+}
+
+TEST(update_repair_failed_standin_load_rebuilds_parallel) {
+    ASSERT_TRUE(ur_case_run_ex(&java_case, NULL, true, true));
+    PASS();
+}
+
+/* The same edge as a stand-in and as a real one, in either order: the real
+ * insert wins, and the edge gets written. */
+TEST(update_repair_real_edge_unmarks_standin) {
+    cbm_gbuf_t *gb = cbm_gbuf_new("urmark", "/tmp");
+    ASSERT_NOT_NULL(gb);
+    int64_t a = cbm_gbuf_upsert_node(gb, "Class", "A", "urmark.a.A", "a.cc", 1, 2, "{}");
+    int64_t b = cbm_gbuf_upsert_node(gb, "Class", "B", "urmark.b.B", "b.cc", 1, 2, "{}");
+    int64_t c = cbm_gbuf_upsert_node(gb, "Class", "C", "urmark.c.C", "c.cc", 1, 2, "{}");
+    const cbm_gbuf_edge_t **edges = NULL;
+    int n = 0;
+    /* stand-in first, then the real edge */
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, a, b, "INHERITS") > 0);
+    ASSERT_TRUE(cbm_gbuf_insert_edge(gb, a, b, "INHERITS", "{}") > 0);
+    cbm_gbuf_find_edges_by_source_type(gb, a, "INHERITS", &edges, &n);
+    ASSERT_EQ(n, 1);
+    ASSERT_FALSE(cbm_gbuf_edge_is_standin(gb, edges[0]));
+    /* the real edge first, then a stand-in */
+    ASSERT_TRUE(cbm_gbuf_insert_edge(gb, c, b, "INHERITS", "{}") > 0);
+    ASSERT_TRUE(cbm_gbuf_insert_standin_edge(gb, c, b, "INHERITS") > 0);
+    cbm_gbuf_find_edges_by_source_type(gb, c, "INHERITS", &edges, &n);
+    ASSERT_EQ(n, 1);
+    ASSERT_FALSE(cbm_gbuf_edge_is_standin(gb, edges[0]));
+    ASSERT_EQ(cbm_gbuf_standin_edge_count(gb), 0);
+    cbm_gbuf_free(gb);
+    PASS();
+}
+
+SUITE(update_repair) {
+    RUN_TEST(update_repair_standin_edges_are_not_written);
+    RUN_TEST(update_repair_real_edge_unmarks_standin);
+    RUN_TEST(update_repair_failed_standin_load_rebuilds);
+    RUN_TEST(update_repair_failed_standin_load_rebuilds_parallel);
+    RUN_TEST(update_repair_cpp);
+    RUN_TEST(update_repair_cpp_parallel);
+    RUN_TEST(update_repair_java);
+    RUN_TEST(update_repair_java_parallel);
+    RUN_TEST(update_repair_csharp);
+    RUN_TEST(update_repair_csharp_parallel);
+    RUN_TEST(update_repair_typescript);
+    RUN_TEST(update_repair_typescript_parallel);
+    RUN_TEST(update_repair_php);
+    RUN_TEST(update_repair_php_parallel);
+    RUN_TEST(update_repair_go);
+    RUN_TEST(update_repair_go_parallel);
+    RUN_TEST(update_repair_go_sibling_import);
+    RUN_TEST(update_repair_go_sibling_import_parallel);
+    RUN_TEST(update_repair_rust);
+    RUN_TEST(update_repair_rust_parallel);
+    RUN_TEST(update_repair_rust_impl_in_other_file);
+    RUN_TEST(update_repair_rust_impl_in_other_file_parallel);
+    RUN_TEST(update_repair_keeps_candidate_order);
+    RUN_TEST(update_repair_keeps_candidate_order_parallel);
+    RUN_TEST(update_repair_keeps_candidate_order_after_update);
+    RUN_TEST(update_repair_keeps_candidate_order_after_update_parallel);
+    RUN_TEST(update_repair_keeps_package_file_order);
+    RUN_TEST(update_repair_keeps_package_file_order_parallel);
+    RUN_TEST(update_repair_python);
+    RUN_TEST(update_repair_python_parallel);
+}

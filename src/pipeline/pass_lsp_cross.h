@@ -163,17 +163,18 @@ void cbm_pxc_ts_modes(CBMLanguage lang, const char *rel_path, bool *out_js, bool
  * allocated empty map. This compatibility projection alone never proves
  * vendor absence: consumers require cbm_pipeline_php_vendor_names_build's
  * separate typed evidence, including completion and full import identities. */
-int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const char *project_name, const char *rel_path,
-                             CBMLanguage lang, const CBMFileResult *result, const char ***out_keys,
+int cbm_pxc_build_import_map(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                             const char *project_name, const char *rel_path, CBMLanguage lang,
+                             const CBMFileResult *result, const char ***out_keys,
                              const char ***out_vals, int *out_count);
 /* As cbm_pxc_build_import_map (which is include_type_only = false, the CALLS
  * map), but with include_type_only also binding annotation-only imports
  * (Python `if TYPE_CHECKING:`), for the consumers that resolve annotations:
  * the Python LSP and the cross-file base/field-type resolution (#1277). */
-int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name,
-                                const char *rel_path, CBMLanguage lang, const CBMFileResult *result,
-                                bool include_type_only, const char ***out_keys,
-                                const char ***out_vals, int *out_count);
+int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                const char *project_name, const char *rel_path, CBMLanguage lang,
+                                const CBMFileResult *result, bool include_type_only,
+                                const char ***out_keys, const char ***out_vals, int *out_count);
 /* The map the parallel route resolves a Python file's CALLS through,
  * with the reach of the sequential route's CALLS map (pass_calls.c
  * build_import_map). A value is the node the import resolver named, the
@@ -183,8 +184,8 @@ int cbm_pxc_build_import_map_ex(const cbm_gbuf_t *gbuf, const char *project_name
  * without an edge reads its definition, else its module, from the extraction
  * metadata; one the project does not hold gets no entry. Other languages: as
  * cbm_pxc_build_import_map. Release with cbm_pxc_free_import_map(). */
-int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const char *project_name,
-                                   const char *rel_path, CBMLanguage lang,
+int cbm_pxc_build_calls_import_map(const cbm_gbuf_t *gbuf, const cbm_python_packages_t *packages,
+                                   const char *project_name, const char *rel_path, CBMLanguage lang,
                                    const CBMFileResult *result, const char ***out_keys,
                                    const char ***out_vals, int *out_count);
 /* True when the file records an annotation-only import (the LSP map then
@@ -273,12 +274,11 @@ bool cbm_pxc_build_engine_registry(int engine, CBMArena *arena, CBMLSPDef *defs,
 /* Every row's, in row order. */
 void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_count,
                                     CBMCrossLspRegistries *out);
-/* What the shared registries decide from every def before any file resolves,
- * applied to `defs` itself, for a run that resolves its files through per-file
- * registries of a subset instead (an update that builds no shared registry):
- * C++ bases (cbm_c_resolve_def_bases). Call after the surface rows are built
- * from these defs, over all of them. */
-void cbm_pxc_prepare_subset_defs(CBMArena *arena, CBMLSPDef *defs, int def_count);
+/* Reconcile C++/CUDA CBMLSPDefs after cbm_pipeline_label_cpp_namespace_functions:
+ * a Method relabelled to Function in `gbuf` loses its Method label and synthetic
+ * receiver_type here before cross-LSP registries read it. Call after surface rows
+ * are built so surface hashes remain pure per-file content (#3474). */
+void cbm_pxc_reconcile_cpp_namespace_defs(const cbm_gbuf_t *gbuf, CBMLSPDef *defs, int def_count);
 /* The pre-built registry of the engine serving `lang`, or NULL if none was
  * built (or the language has no engine; r may be NULL). */
 CBMTypeRegistry *cbm_pxc_registry_for_lang(const CBMCrossLspRegistries *r, CBMLanguage lang);

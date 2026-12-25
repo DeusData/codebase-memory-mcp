@@ -86,6 +86,7 @@ typedef struct {
     /* The preprocessed per-file run only: the raw view's GoogleTest spans and
      * the line map (cbm_test_span_owner_qn). Borrowed; NULL otherwise. */
     const CBMTestSpanMap *pp_test_spans;
+    const CBMScopeMoveArray *scope_moves; /* cross-file walk only: c_restored_namespace; borrowed */
     int test_owner_seen_count;
     bool test_owner_error;
 
@@ -201,13 +202,15 @@ uint32_t cbm_c_lsp_test_walks_take(void);
 // Status variants distinguish memo/depth failure. Bool wrappers report success.
 // Completed output before a failed walk is kept. test_macro_names: the file's
 // CBMFileResult.cpp_test_macro_names (the bool wrappers pass cpp_mode, the
-// extraction default without configuration).
+// extraction default without configuration). scope_moves: its
+// CBMFileResult.scope_moves (NULL = none).
 CBMLSPStatus cbm_run_c_lsp_cross_status(CBMArena *arena, const char *source, int source_len,
                                         const char *module_qn, bool cpp_mode, CBMLSPDef *defs,
                                         int def_count, const char **include_paths,
                                         const char **include_ns_qns, int include_count,
                                         TSTree *cached_tree, // NULL = parse internally
-                                        CBMResolvedCallArray *out, bool test_macro_names);
+                                        CBMResolvedCallArray *out, bool test_macro_names,
+                                        const CBMScopeMoveArray *scope_moves);
 
 bool cbm_run_c_lsp_cross(CBMArena *arena, const char *source, int source_len, const char *module_qn,
                          bool cpp_mode, CBMLSPDef *defs, int def_count, const char **include_paths,
@@ -222,14 +225,13 @@ CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, in
 
 // The project-wide answer for each C++ base: rewrites the embedded_types of
 // every C++/CUDA type def in `defs` to the QNs its bases name (c_lsp.c). Run
-// over ALL defs, after their surface rows are built: the shared registry does
-// (cbm_c_build_cross_registry), and so must an update that resolves its files
-// through per-file registries of a subset. Idempotent.
+// over ALL defs, after their surface rows are built, as the shared registry
+// does (cbm_c_build_cross_registry). Idempotent.
 void cbm_c_resolve_def_bases(CBMArena *arena, CBMLSPDef *defs, int def_count);
 
 /* Decide project-wide declaring-class aliases for C++/CUDA out-of-line methods
- * (#3476), populating CBMLSPDef.cpp_decl_owner_qn so both the shared registry
- * and the per-file subset route agree identically. */
+ * (#3476), populating CBMLSPDef.cpp_decl_owner_qn, which the shared registry
+ * and the per-file filter both read. */
 void cbm_c_resolve_out_of_line_methods(CBMLSPDef *defs, int def_count);
 
 // Cross-file LSP using a pre-built shared registry (Tier 2). Skips the
@@ -239,7 +241,7 @@ CBMLSPStatus cbm_run_c_lsp_cross_with_registry_status(
     CBMTypeRegistry *reg, // pre-built, finalized, READ-ONLY
     const char **include_paths, const char **include_ns_qns, int include_count,
     TSTree *cached_tree, // NULL = parse internally
-    CBMResolvedCallArray *out, bool test_macro_names);
+    CBMResolvedCallArray *out, bool test_macro_names, const CBMScopeMoveArray *scope_moves);
 
 bool cbm_run_c_lsp_cross_with_registry(CBMArena *arena, const char *source, int source_len,
                                        const char *module_qn, bool cpp_mode,

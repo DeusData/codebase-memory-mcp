@@ -18,7 +18,9 @@
  * stored surface_sha. A def's declared-type identities ("ty", type_scope.h)
  * are stored in the row but are not part of the hashed bytes nor of the
  * Python comparison: they are not file content (see
- * cbm_lsp_surface_identity_decline). Rows written by a different codec
+ * cbm_lsp_surface_identity_decline). A C++ file's opened namespaces ("cns") and
+ * include digest ("inc") are stored unhashed too: they matter only to the files
+ * that include it. Rows written by a different codec
  * version fail the "v" check on load and route the run to a full rebuild.
  */
 #ifndef CBM_PIPELINE_LSP_SURFACE_H
@@ -78,6 +80,11 @@ typedef struct {
  * for a malformed row or another "is" version. */
 int cbm_lsp_surface_scope_from_json(CBMArena *arena, const char *json, cbm_lsp_scope_facts_t *out);
 
+/* The C++ namespaces a stored row's file opens (its "cns" key,
+ * CBMFileResult.cpp_namespaces), pointing into the row and ended by a '"', or
+ * NULL. Reads the row's head only, never the whole JSON. */
+const char *cbm_lsp_surface_cpp_namespaces(const char *defs_json);
+
 /* Conservative namespace admission for incremental planning. Both rows must
  * have a current, valid fact envelope before any equality shortcut is used.
  * Returns -1 for invalid/incomplete metadata, 0 when both rows are non-Python
@@ -91,10 +98,32 @@ int cbm_lsp_surface_python_change(const char *old_json, const char *new_json);
 
 /* Whether two surface rows' values under `key` differ: "vb", the VB.NET
  * declared-type payload (Field and Property return types, <Extension()>
- * receiver types — review #3402), or "grpc", the proto services of generated
- * Go clients. Returns 1 when they differ or exactly one row carries the key,
+ * receiver types — review #3402), or "grpc", the gRPC services Go code is
+ * generated for or serves. Returns 1 when they differ or exactly one row carries the key,
  * 0 when both are absent or equal, -1 when either row is unreadable. */
 int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, const char *key);
+
+/* Why a repair cannot follow a change of a Go interface, or NULL when it can. A
+ * call of a method an interface has from one it embeds ends at the declaration
+ * there; its file need not have an edge to the file that changed. So a repair
+ * would miss such a call when the interface embeds other types now, and when a
+ * method goes that an interface has from a second embedded one too: until then the
+ * call had two declarations, and now it has one. An interface that nothing embeds
+ * keeps the repair, as every call of its own methods is an edge to its file.
+ * `stored` are the previous generation's rows. */
+const char *cbm_lsp_surface_go_interface_decline(const char *old_json, const char *new_json,
+                                                 const cbm_lsp_surface_row_t *stored,
+                                                 int stored_count);
+
+/* Why a repair cannot follow a change of a Go struct's fields that hold an HTTP
+ * handler, or NULL when it can. A gorilla/mux route in any file is given the one
+ * handler field of its name (go_handler_field), and its file need not have an
+ * edge to the struct's. So the answer changes elsewhere when a field becomes a
+ * handler's by its type, and when one of several of a name goes. A project that
+ * does not import gorilla/mux keeps the repair. */
+const char *cbm_lsp_surface_go_handler_field_decline(const char *old_json, const char *new_json,
+                                                     const cbm_lsp_surface_row_t *stored,
+                                                     int stored_count);
 
 /* Whether a closure repair keeps every stored declared-type identity valid.
  * An identity depends on the writing file's own content, which the surface

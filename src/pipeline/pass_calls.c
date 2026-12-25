@@ -870,9 +870,10 @@ static bool emit_http_async_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
 
 /* Classify a resolved call and emit the appropriate edge. */
 /* When suppress_plain_calls is true (a TS/JS/TSX weak short-name member-call
- * match, #592/#606), the route/HTTP/ASYNC/CONFIG service classifications below
- * still run — only the plain CALLS fall-through is skipped, so a fabricated
- * project edge is dropped while every service edge stays main-identical. */
+ * match, #592/#606), the route/HTTP/ASYNC/CONFIG/gRPC/GraphQL/tRPC service
+ * classifications below still run — only the plain CALLS fall-through is
+ * skipped, so a fabricated project edge is dropped while every service edge
+ * stays main-identical. */
 static bool emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                                  const cbm_gbuf_node_t *source, const cbm_gbuf_node_t *target,
                                  const cbm_resolution_t *res, const char *module_qn,
@@ -907,6 +908,9 @@ static bool emit_classified_edge(cbm_pipeline_ctx_t *ctx, const CBMCall *call,
                  esc_c, esc_k, res->confidence);
         calls_emit_edge(ctx->gbuf, source->id, target->id, "CONFIGURES", props, sizeof(props),
                         call);
+        return false;
+    }
+    if (cbm_pipeline_emit_rpc_edge(ctx->gbuf, source, call, res, ctx->gbuf, svc)) {
         return false;
     }
     if (suppress_plain_calls) {
@@ -1242,8 +1246,11 @@ void cbm_pipeline_field_type_hint(const cbm_registry_t *r, const cbm_gbuf_t *gb,
     int cand_count = 0;
     cbm_registry_find_by_name(r, method, &cands, &cand_count);
     for (int ci = 0; ci < cand_count; ci++) {
-        if (fth_owner_segment_is(cands[ci], type_name) ||
-            fth_owner_segment_is(cands[ci], iface_name)) {
+        /* A field beside the method of its name is never what a call names
+         * (cbm_registry_resolve's name strategies skip it too). */
+        if ((fth_owner_segment_is(cands[ci], type_name) ||
+             fth_owner_segment_is(cands[ci], iface_name)) &&
+            !cbm_registry_field_beside_method(r, cands[ci], method)) {
             const cbm_gbuf_node_t *better = cbm_gbuf_find_by_qn(gb, cands[ci]);
             if (better && better->id != source_id) {
                 res->qualified_name = cands[ci];
@@ -1372,12 +1379,34 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     if (!source_node) {
         return 0;
     }
+    cbm_pipeline_emit_go_kit_grpc(ctx->gbuf, ctx->gbuf, source_node, call, module_qn, imp_keys,
+                                  imp_vals, imp_count);
+    /* The extractor read this route from its gorilla/mux chain; what its callee
+     * resolves to adds nothing. MUST match pass_parallel.c. */
+    if (call->mux_route) {
+        CBMCall one = *call;
+        const char *rest = call->http_method;
+        char method[CBM_SZ_16];
+        do {
+            cbm_pipeline_mux_route_next(&one, &rest, method, sizeof(method));
+            evidence->calls_emitted |=
+                handle_route_registration(ctx, &one, source_node, module_qn, result, imp_keys,
+                                          imp_vals, imp_count, route_mount, lang);
+        } while (rest);
+        return SKIP_ONE;
+    }
 
     /* LSP-resolved calls take precedence over registry-textual matching.
      * Unique-tail fallbacks are JVM-only (see cbm_pipeline_lsp_allow_tail_match). */
     bool allow_tail = cbm_pipeline_lsp_allow_tail_match(lang);
     const CBMResolvedCall *lsp = cbm_pipeline_lsp_index_find(lsp_index, lsp_calls, call, allow_tail,
                                                              ctx->gbuf, ctx->project_name);
+    /* Before the service patterns, which read a method named Get as a route
+     * verb. MUST match pass_parallel.c. */
+    if (cbm_pipeline_emit_grpc_stub(ctx->gbuf, source_node, lsp, call->callee_name, false,
+                                    ctx->gbuf, ctx->project_name)) {
+        return SKIP_ONE;
+    }
     /* #1186: a PHP call on a vendor type (`new Request`, or a receiver the LSP
      * typed as an imported vendor class) takes the LSP result or no target: a
      * same-named project symbol found by name alone is never the vendor's.
@@ -1411,6 +1440,15 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
     cbm_site_answer_t scoped = {.verdict = CBM_SITE_NO_ANSWER};
     if (!lsp) {
         scoped = cbm_pipeline_site_bind_call(site, call, source_node);
+    }
+
+    /* Before the service patterns: a method named Get or Delete reads as a
+     * route verb below. MUST match pass_parallel.c. */
+    if (lang == CBM_LANG_GO &&
+        cbm_pipeline_emit_go_grpc_client(ctx->gbuf, source_node, call, lsp_index, lsp_calls,
+                                         imports, imp_keys, imp_count, ctx->registry, ctx->gbuf,
+                                         ctx->project_name)) {
+        return SKIP_ONE;
     }
 
     /* Service-pattern HTTP/ASYNC client call (`requests.get(url)`): the service
@@ -1674,6 +1712,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         (lang == CBM_LANG_PYTHON && cbm_suppress_weak_import_bound_call(true, true, res.strategy) &&
          cbm_python_import_binding_contradicts(imports, call->callee_name, res.qualified_name,
                                                ctx->gbuf, ctx->project_name, rel)) ||
+        /* `click.command()` is no method of a class (Group.command): a module
+         * has none. MUST match pass_parallel.c exactly. */
+        (lang == CBM_LANG_PYTHON && cbm_pipeline_python_module_has_no_method(
+                                        lsp_index, lsp_calls, call, &res, ctx->registry)) ||
         cbm_suppress_external_import_shadow(call->callee_name, res.strategy, imports, imp_keys,
                                             imp_count, cbm_pipeline_get_pkgmap(),
                                             cbm_pipeline_get_nsmap()) ||

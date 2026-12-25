@@ -1837,6 +1837,504 @@ TEST(lrp_tsx_usage_import_type_with_decoy) {
     PASS();
 }
 
+/* ── TypeScript and TSX grammar rules: the graph side ──
+ * Each fixture is the reporter's shape, indexed once as .ts and once as .tsx.
+ * The parse_partial rows are what index_repository reports as
+ * parse_partial_count; the CALLS edge is the one the parse gap lost. */
+
+/* The project's parse_partial coverage rows; -1 when they cannot be read. */
+static int lrp_parse_partial_count(cbm_store_t *store, const char *project) {
+    cbm_coverage_row_t *rows = NULL;
+    int count = 0;
+    if (!store || cbm_store_coverage_get(store, project, &rows, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    int partial = 0;
+    for (int i = 0; i < count; i++) {
+        if (rows[i].kind && strcmp(rows[i].kind, "parse_partial") == 0) {
+            partial++;
+        }
+    }
+    cbm_store_free_coverage(rows, count);
+    return partial;
+}
+
+/* CALLS edges from any node named `source_name` to any node named
+ * `target_name`; -1 when the store cannot be read. Names, not QNs: an object
+ * member's arrow function is reached by its key's name. */
+static int lrp_calls_named(cbm_store_t *store, const char *project, const char *source_name,
+                           const char *target_name) {
+    cbm_node_t *sources = NULL;
+    cbm_node_t *targets = NULL;
+    int source_count = 0;
+    int target_count = 0;
+    if (!store ||
+        cbm_store_find_nodes_by_name(store, project, source_name, &sources, &source_count) !=
+            CBM_STORE_OK ||
+        cbm_store_find_nodes_by_name(store, project, target_name, &targets, &target_count) !=
+            CBM_STORE_OK) {
+        cbm_store_free_nodes(sources, source_count);
+        cbm_store_free_nodes(targets, target_count);
+        return -1;
+    }
+    int matches = 0;
+    for (int s = 0; s < source_count && matches >= 0; s++) {
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source_type(store, sources[s].id, "CALLS", &edges,
+                                                &edge_count) != CBM_STORE_OK) {
+            matches = -1;
+            break;
+        }
+        for (int e = 0; e < edge_count; e++) {
+            for (int t = 0; t < target_count; t++) {
+                matches += edges[e].target_id == targets[t].id;
+            }
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    cbm_store_free_nodes(sources, source_count);
+    cbm_store_free_nodes(targets, target_count);
+    return matches;
+}
+
+static const char *const LRP_TS_REFRESH_EXTS[] = {"ts", "tsx"};
+
+/* #1975: `await db<Row[]>`...`` reached the tag as an ERROR node, so it got no
+ * CALLS edge while the plain `db`...`` beside it did. The tag is a real
+ * function here, as in the issue's lost-edge query. */
+TEST(lrp_ts_generic_tagged_template_calls_tag_issue1975) {
+    for (size_t x = 0; x < sizeof(LRP_TS_REFRESH_EXTS) / sizeof(LRP_TS_REFRESH_EXTS[0]); x++) {
+        char lib[32];
+        char uses[32];
+        snprintf(lib, sizeof(lib), "src/lib.%s", LRP_TS_REFRESH_EXTS[x]);
+        snprintf(uses, sizeof(uses), "src/uses.%s", LRP_TS_REFRESH_EXTS[x]);
+        const LRP_File f[] = {
+            {lib,
+             "export function db<T>(strings: TemplateStringsArray, ...values: unknown[]): T {\n"
+             "  return undefined as unknown as T;\n"
+             "}\n"},
+            {uses, "import { db } from './lib';\n"
+                   "type Row = { id: string };\n"
+                   "export async function withGeneric(): Promise<Row[]> {\n"
+                   "  const rows = await db<Row[]>`SELECT id FROM widgets`;\n"
+                   "  return rows;\n"
+                   "}\n"
+                   "export async function withoutGeneric() {\n"
+                   "  const rows = await db`SELECT id FROM widgets`;\n"
+                   "  return rows;\n"
+                   "}\n"},
+        };
+        LRP_Proj lp;
+        cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+        ASSERT_NOT_NULL(store);
+        int partial = lrp_parse_partial_count(store, lp.project);
+        int generic = lrp_calls_named(store, lp.project, "withGeneric", "db");
+        int plain = lrp_calls_named(store, lp.project, "withoutGeneric", "db");
+        printf("  [ts/1975 .%s] parse_partial=%d generic->db=%d plain->db=%d\n",
+               LRP_TS_REFRESH_EXTS[x], partial, generic, plain);
+        lrp_cleanup(&lp, store);
+        ASSERT_EQ(partial, 0);
+        ASSERT_EQ(generic, 1);
+        ASSERT_EQ(plain, 1);
+    }
+    PASS();
+}
+
+/* #3248: `await importOriginal<typeof import('./math')>()`, the Vitest mock
+ * shape, fell apart into a comparison and an ERROR node. The parser nests the
+ * await inside the call's function, as for every `await f<T>()`; the
+ * extractor unwraps it, so the CALLS edge reaches importOriginal. */
+TEST(lrp_ts_typeof_import_type_argument_keeps_call_issue3248) {
+    for (size_t x = 0; x < sizeof(LRP_TS_REFRESH_EXTS) / sizeof(LRP_TS_REFRESH_EXTS[0]); x++) {
+        char helpers[32];
+        char math[32];
+        char setup[32];
+        snprintf(helpers, sizeof(helpers), "src/helpers.%s", LRP_TS_REFRESH_EXTS[x]);
+        snprintf(math, sizeof(math), "src/math.%s", LRP_TS_REFRESH_EXTS[x]);
+        snprintf(setup, sizeof(setup), "src/setup.%s", LRP_TS_REFRESH_EXTS[x]);
+        const LRP_File f[] = {
+            {helpers, "export async function importOriginal<T>(): Promise<T> {\n"
+                      "  return undefined as unknown as T;\n"
+                      "}\n"},
+            {math, "export function add(a: number, b: number): number {\n"
+                   "  return a + b;\n"
+                   "}\n"},
+            {setup, "import { importOriginal } from './helpers';\n"
+                    "export async function load() {\n"
+                    "  const actual = await importOriginal<typeof import('./math')>();\n"
+                    "  return actual;\n"
+                    "}\n"},
+        };
+        LRP_Proj lp;
+        cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+        ASSERT_NOT_NULL(store);
+        int partial = lrp_parse_partial_count(store, lp.project);
+        int calls = lrp_calls_named(store, lp.project, "load", "importOriginal");
+        printf("  [ts/3248 .%s] parse_partial=%d load->importOriginal=%d\n", LRP_TS_REFRESH_EXTS[x],
+               partial, calls);
+        lrp_cleanup(&lp, store);
+        ASSERT_EQ(partial, 0);
+        ASSERT_EQ(calls, 1);
+    }
+    PASS();
+}
+
+/* #2576: the reporter's file. `import('./types').Order[]` in the type argument
+ * of the last generic call flagged the file, and orders lost its CALLS edge
+ * to request. */
+TEST(lrp_ts_import_type_array_keeps_call_issue2576) {
+    for (size_t x = 0; x < sizeof(LRP_TS_REFRESH_EXTS) / sizeof(LRP_TS_REFRESH_EXTS[0]); x++) {
+        char repro[32];
+        char types[32];
+        snprintf(repro, sizeof(repro), "repro.%s", LRP_TS_REFRESH_EXTS[x]);
+        snprintf(types, sizeof(types), "types.%s", LRP_TS_REFRESH_EXTS[x]);
+        const LRP_File f[] = {
+            {repro, "async function request<T>(\n"
+                    "): Promise<T> {\n"
+                    "}\n"
+                    "export const api = {\n"
+                    "  login: (user: string, pass: string) =>\n"
+                    "    request<{ token: string; user: import('./types').User }>(\n"
+                    "    ),\n"
+                    "  changePass: (oldPass: string, newPass: string) =>\n"
+                    "    request<{ message: string }>('/auth/change', {\n"
+                    "    }),\n"
+                    "  orders: () =>\n"
+                    "    request<{ data: import('./types').Order[] }>('/orders'),\n"
+                    "};\n"},
+            {types, "export interface User {\n  id: string;\n}\n"
+                    "export interface Order {\n  id: string;\n}\n"},
+        };
+        LRP_Proj lp;
+        cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+        ASSERT_NOT_NULL(store);
+        int partial = lrp_parse_partial_count(store, lp.project);
+        int calls = lrp_calls_named(store, lp.project, "orders", "request");
+        printf("  [ts/2576 .%s] parse_partial=%d orders->request=%d\n", LRP_TS_REFRESH_EXTS[x],
+               partial, calls);
+        lrp_cleanup(&lp, store);
+        ASSERT_EQ(partial, 0);
+        ASSERT_EQ(calls, 1);
+    }
+    PASS();
+}
+
+/* ── JSON, Rust and C++ grammar fixes: the graph side ──
+ * Each fixture is the issue's shape. parse_partial is what index_repository
+ * reports as parse_partial_count; the edges and nodes are the ones the parse
+ * gap lost or could have doubled. */
+
+/* Edges of `type` from a node named `source_name` to a node named
+ * `target_name`; -1 when the store fails. */
+static int lrp_edges_named(cbm_store_t *store, const char *project, const char *type,
+                           const char *source_name, const char *target_name) {
+    cbm_node_t *sources = NULL;
+    cbm_node_t *targets = NULL;
+    int source_count = 0;
+    int target_count = 0;
+    if (!store ||
+        cbm_store_find_nodes_by_name(store, project, source_name, &sources, &source_count) !=
+            CBM_STORE_OK ||
+        cbm_store_find_nodes_by_name(store, project, target_name, &targets, &target_count) !=
+            CBM_STORE_OK) {
+        cbm_store_free_nodes(sources, source_count);
+        cbm_store_free_nodes(targets, target_count);
+        return -1;
+    }
+    int matches = 0;
+    for (int s = 0; s < source_count && matches >= 0; s++) {
+        cbm_edge_t *edges = NULL;
+        int edge_count = 0;
+        if (cbm_store_find_edges_by_source(store, sources[s].id, &edges, &edge_count) !=
+            CBM_STORE_OK) {
+            matches = -1;
+            break;
+        }
+        for (int e = 0; e < edge_count; e++) {
+            if (!edges[e].type || strcmp(edges[e].type, type) != 0) {
+                continue;
+            }
+            for (int t = 0; t < target_count; t++) {
+                matches += edges[e].target_id == targets[t].id;
+            }
+        }
+        cbm_store_free_edges(edges, edge_count);
+    }
+    cbm_store_free_nodes(sources, source_count);
+    cbm_store_free_nodes(targets, target_count);
+    return matches;
+}
+
+/* #3235: a JSON config with a plus-signed exponent is no longer parse_partial. */
+TEST(lrp_json_plus_signed_exponent_not_partial_issue3235) {
+    const LRP_File f[] = {
+        {"config/limits.json", "{\n  \"max\": 3.4028234663852886e+38,\n  \"min\": 1E+5\n}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    printf("  [json/3235] parse_partial=%d\n", partial);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    PASS();
+}
+
+/* #3237: Bevy's add_systems tuple with a `#[cfg]` element. Error recovery kept
+ * the names, so build's USAGE edges survived; the file was parse_partial. */
+TEST(lrp_rust_tuple_element_attribute_keeps_references_issue3237) {
+    const LRP_File f[] = {
+        {"src/main.rs", "pub struct App;\n"
+                        "pub struct Update;\n"
+                        "impl App {\n"
+                        "    pub fn add_systems<T>(&mut self, _s: Update, _t: T) -> &mut Self {\n"
+                        "        self\n"
+                        "    }\n"
+                        "}\n"
+                        "fn draw() {}\n"
+                        "fn debug_overlay() {}\n"
+                        "fn draw_status() {}\n"
+                        "fn build(app: &mut App) {\n"
+                        "    app.add_systems(Update, (\n"
+                        "        draw,\n"
+                        "        #[cfg(feature = \"dev\")]\n"
+                        "        debug_overlay,\n"
+                        "        draw_status,\n"
+                        "    ));\n"
+                        "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    int draw = lrp_edges_named(store, lp.project, "USAGE", "build", "draw");
+    int overlay = lrp_edges_named(store, lp.project, "USAGE", "build", "debug_overlay");
+    int status = lrp_edges_named(store, lp.project, "USAGE", "build", "draw_status");
+    printf("  [rust/3237] parse_partial=%d build->draw=%d build->debug_overlay=%d "
+           "build->draw_status=%d\n",
+           partial, draw, overlay, status);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    ASSERT_GTE(draw, 1);
+    ASSERT_GTE(overlay, 1);
+    ASSERT_GTE(status, 1);
+    PASS();
+}
+
+/* Nodes with this name and label, and in *exact how many of them span exactly
+ * [start, end]; -1 when the store fails. */
+static int lrp_nodes_named(cbm_store_t *store, const char *project, const char *name,
+                           const char *label, int start, int end, int *exact) {
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    *exact = 0;
+    if (cbm_store_find_nodes_by_name(store, project, name, &nodes, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    int matches = 0;
+    for (int i = 0; i < count; i++) {
+        if (nodes[i].label && strcmp(nodes[i].label, label) == 0) {
+            matches++;
+            *exact += nodes[i].start_line == start && nodes[i].end_line == end;
+        }
+    }
+    cbm_store_free_nodes(nodes, count);
+    return matches;
+}
+
+/* #3233: `template class Foo<int>;`, `extern template class Foo<long>;` and
+ * `template struct ns::Bar<&f>;` hold a class or struct specifier without a body.
+ * That is a reference to the class, never a definition: the real class stays
+ * the only node of its name, with its own range, and the instantiation lines
+ * make no node at all. */
+TEST(lrp_cpp_class_explicit_instantiation_one_class_node_issue3233) {
+    const LRP_File f[] = {
+        {"src/inst.cpp", "template <typename T> class Foo {\n"
+                         " public:\n"
+                         "  void run() {}\n"
+                         "};\n"
+                         "template class Foo<int>;\n"
+                         "extern template class Foo<long>;\n"
+                         "namespace ns { template <auto F> struct Bar { void go() {} }; }\n"
+                         "void f() {}\n"
+                         "template struct ns::Bar<&f>;\n"
+                         "void use() {\n"
+                         "  f();\n"
+                         "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    int foo_exact = 0;
+    int bar_exact = 0;
+    int foo = lrp_nodes_named(store, lp.project, "Foo", "Class", 1, 4, &foo_exact);
+    int bar = lrp_nodes_named(store, lp.project, "Bar", "Class", 7, 7, &bar_exact);
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    int on_inst_lines = 0;
+    if (cbm_store_find_nodes_by_file(store, lp.project, "src/inst.cpp", &nodes, &count) ==
+        CBM_STORE_OK) {
+        for (int i = 0; i < count; i++) {
+            int line = nodes[i].start_line;
+            on_inst_lines += line == 5 || line == 6 || line == 9;
+        }
+        cbm_store_free_nodes(nodes, count);
+    }
+    int calls = lrp_calls_named(store, lp.project, "use", "f");
+    printf("  [cpp/3233] parse_partial=%d Foo=%d (range 1-4: %d) Bar=%d (line 7: %d) "
+           "nodes on instantiation lines=%d use->f=%d\n",
+           partial, foo, foo_exact, bar, bar_exact, on_inst_lines, calls);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    ASSERT_EQ(foo, 1);
+    ASSERT_EQ(foo_exact, 1);
+    ASSERT_EQ(bar, 1);
+    ASSERT_EQ(bar_exact, 1);
+    ASSERT_EQ(on_inst_lines, 0);
+    ASSERT_EQ(calls, 1);
+    PASS();
+}
+
+/* #2482: an empty braced default argument in a header's declaration, where
+ * C++ code usually puts it. No definition covers that line, so the header
+ * was parse_partial; the function and its two callers stay linked. */
+TEST(lrp_cpp_empty_brace_default_keeps_calls_issue2482) {
+    const LRP_File f[] = {
+        {"src/options.h", "struct Options {\n"
+                          "  int level;\n"
+                          "};\n"
+                          "void configure(Options options = {});\n"},
+        {"src/options.cpp", "#include \"options.h\"\n"
+                            "void configure(Options options) {\n"
+                            "  (void)options;\n"
+                            "}\n"
+                            "void run() {\n"
+                            "  configure();\n"
+                            "}\n"
+                            "void later() {\n"
+                            "  configure(Options{2});\n"
+                            "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    int from_run = lrp_calls_named(store, lp.project, "run", "configure");
+    int from_later = lrp_calls_named(store, lp.project, "later", "configure");
+    printf("  [cpp/2482] parse_partial=%d run->configure=%d later->configure=%d\n", partial,
+           from_run, from_later);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    ASSERT_EQ(from_run, 1);
+    ASSERT_EQ(from_later, 1);
+    PASS();
+}
+
+/* ── CSS and PowerShell grammar fixes: the graph side ── */
+
+/* #3234: a stylesheet with a named container query is no longer parse_partial. */
+TEST(lrp_css_named_container_not_partial_issue3234) {
+    const LRP_File f[] = {
+        {"src/layout.css", "@container sidebar (max-width: 760px) {\n"
+                           "  .card { color: var(--brand); }\n"
+                           "}\n"
+                           ".after { width: calc(100% - 2rem); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    printf("  [css/3234 container] parse_partial=%d\n", partial);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    PASS();
+}
+
+/* #3234: a stylesheet with Tailwind v4 custom variants is no longer partial. */
+TEST(lrp_css_custom_variant_not_partial_issue3234) {
+    const LRP_File f[] = {
+        {"src/theme.css", "@custom-variant dark (&:is(.dark *));\n"
+                          ".after { width: calc(100% - 2rem); }\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    printf("  [css/3234 custom-variant] parse_partial=%d\n", partial);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    PASS();
+}
+
+/* #3236: functions whose bodies hold a bare `--` / `-` argument or a
+ * Select-Object list before `; return` keep their calls. */
+TEST(lrp_powershell_native_arguments_keep_calls_issue3236) {
+    const LRP_File f[] = {
+        {"scripts/build.ps1",
+         "function Invoke-Helper {\n"
+         "    param($Rest)\n"
+         "    return $Rest\n"
+         "}\n"
+         "function Get-Log {\n"
+         "    git log -- src/app.ps1\n"
+         "    tar -xf -\n"
+         "    Invoke-Helper -- --verbose\n"
+         "}\n"
+         "function Get-Names {\n"
+         "    $items = Get-ChildItem . | Select-Object Name, Length; return $items\n"
+         "}\n"
+         "function Use-Names {\n"
+         "    Invoke-Helper (Get-Names)\n"
+         "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    int log_helper = lrp_calls_named(store, lp.project, "Get-Log", "Invoke-Helper");
+    int use_names = lrp_calls_named(store, lp.project, "Use-Names", "Get-Names");
+    int use_helper = lrp_calls_named(store, lp.project, "Use-Names", "Invoke-Helper");
+    printf("  [ps/3236 native] parse_partial=%d Get-Log->Invoke-Helper=%d "
+           "Use-Names->Get-Names=%d Use-Names->Invoke-Helper=%d\n",
+           partial, log_helper, use_names, use_helper);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    ASSERT_EQ(log_helper, 1);
+    ASSERT_EQ(use_names, 1);
+    ASSERT_EQ(use_helper, 1);
+    PASS();
+}
+
+/* #3236: a function that tests with -cin, -cnotin, -iin and -inotin keeps its
+ * call to the helper. */
+TEST(lrp_powershell_case_set_operators_keep_calls_issue3236) {
+    const LRP_File f[] = {
+        {"scripts/check.ps1", "function Invoke-Helper {\n"
+                              "    param($x)\n"
+                              "    return $x\n"
+                              "}\n"
+                              "function Test-Case {\n"
+                              "    param($names)\n"
+                              "    if (\"Bob\" -cin $names) { Invoke-Helper 1 }\n"
+                              "    if (\"x\" -cnotin $names) { Invoke-Helper 2 }\n"
+                              "    if (\"ALICE\" -iin $names) { Invoke-Helper 3 }\n"
+                              "    if (\"eve\" -inotin $names) { Invoke-Helper 4 }\n"
+                              "}\n"},
+    };
+    LRP_Proj lp;
+    cbm_store_t *store = lrp_index(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    ASSERT_NOT_NULL(store);
+    int partial = lrp_parse_partial_count(store, lp.project);
+    int calls = lrp_calls_named(store, lp.project, "Test-Case", "Invoke-Helper");
+    printf("  [ps/3236 operators] parse_partial=%d Test-Case->Invoke-Helper=%d\n", partial, calls);
+    lrp_cleanup(&lp, store);
+    ASSERT_EQ(partial, 0);
+    ASSERT_EQ(calls, 1);
+    PASS();
+}
+
 /* Python: ClassName() with a user __init__ is an exact CALLS edge to that
  * method. The Class node no longer receives the instantiation edge. */
 TEST(lrp_python_usage_instantiation) {
@@ -2102,6 +2600,17 @@ SUITE(lsp_resolution_probe) {
     RUN_TEST(lrp_go_usage_struct_literal);
     RUN_TEST(lrp_ts_usage_type_param);
     RUN_TEST(lrp_ts_usage_import_type_with_decoy);
+    RUN_TEST(lrp_ts_generic_tagged_template_calls_tag_issue1975);
+    RUN_TEST(lrp_ts_typeof_import_type_argument_keeps_call_issue3248);
+    RUN_TEST(lrp_ts_import_type_array_keeps_call_issue2576);
+    RUN_TEST(lrp_json_plus_signed_exponent_not_partial_issue3235);
+    RUN_TEST(lrp_rust_tuple_element_attribute_keeps_references_issue3237);
+    RUN_TEST(lrp_cpp_class_explicit_instantiation_one_class_node_issue3233);
+    RUN_TEST(lrp_cpp_empty_brace_default_keeps_calls_issue2482);
+    RUN_TEST(lrp_css_named_container_not_partial_issue3234);
+    RUN_TEST(lrp_css_custom_variant_not_partial_issue3234);
+    RUN_TEST(lrp_powershell_native_arguments_keep_calls_issue3236);
+    RUN_TEST(lrp_powershell_case_set_operators_keep_calls_issue3236);
     RUN_TEST(lrp_tsx_usage_import_type_with_decoy);
     RUN_TEST(lrp_python_usage_instantiation);
     RUN_TEST(lrp_python_subclass_constructor_own_init_only);

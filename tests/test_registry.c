@@ -323,6 +323,33 @@ TEST(registry_label_of) {
 
 /* A read, write or value reference that resolved to a Method goes to the
  * method's fenced `#field` twin when the class has one; nothing else moves. */
+/* A call skips the field beside the method of its own name, and only that
+ * one. `specs_` and `format` of a C++ template specialization share the
+ * cut-off name `p.std.formatter<`: the field has a fence, but no method of its
+ * name, so a name lookup of `specs_` still finds it. */
+TEST(registry_field_beside_method) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "count", "p.m.C.count", "Method", false);
+    cbm_registry_add(r, "count", "p.m.C.count#field", "Field", false);
+    cbm_registry_add(r, "format", "p.std.formatter<", "Method", false);
+    cbm_registry_add(r, "specs_", "p.std.formatter<#field", "Field", false);
+    cbm_registry_add(r, "specs_", "p.other.Box.specs_", "Field", false);
+    cbm_registry_add(r, "lone", "p.m.C.lone#field", "Field", false);
+    ASSERT(cbm_registry_field_beside_method(r, "p.m.C.count#field", "count"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.m.C.count", "count"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.std.formatter<#field", "specs_"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.m.C.lone#field", "lone"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.m.C.count#field", "ount"));
+
+    cbm_resolution_t res = cbm_registry_resolve(r, "count", "p.run", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "p.m.C.count");
+    ASSERT_STR_EQ(res.strategy, "unique_name");
+    res = cbm_registry_resolve(r, "specs_", "p.std", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "p.std.formatter<#field");
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(registry_value_target_field_twin) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add(r, "count", "p.C.count", "Method", false);
@@ -5584,6 +5611,31 @@ TEST(cpp_bare_method_call_clean_facts_only_issue3475) {
     PASS();
 }
 
+/* A relabel is seen by every lookup, and only a symbol with the old label
+ * changes; a second registration of the QN changes nothing (#3474). */
+TEST(registry_relabel_changes_one_symbol) {
+    cbm_registry_t *r = cbm_registry_new();
+    ASSERT_NOT_NULL(r);
+    cbm_registry_add_lang(r, "g", "p.ns.ns.g", "Method", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "h", "p.ns.ns.h", "Variable", CBM_LANG_CPP, false);
+    cbm_registry_add_lang(r, "g", "p.ns.ns.g", "Function", CBM_LANG_CPP, false);
+    ASSERT_STR_EQ(cbm_registry_label_of(r, "p.ns.ns.g"), "Method");
+    cbm_registry_relabel(r, "p.ns.ns.g", "Method", "Function");
+    cbm_registry_relabel(r, "p.ns.ns.h", "Method", "Function");
+    cbm_registry_relabel(r, "p.absent", "Method", "Function");
+    ASSERT_STR_EQ(cbm_registry_label_of(r, "p.ns.ns.g"), "Function");
+    ASSERT_STR_EQ(cbm_registry_label_of(r, "p.ns.ns.h"), "Variable");
+    ASSERT_NULL(cbm_registry_label_of(r, "p.absent"));
+    ASSERT_EQ(cbm_registry_size(r), 2);
+    const char **qns = NULL;
+    int count = 0;
+    cbm_registry_find_by_name(r, "g", &qns, &count);
+    ASSERT_EQ(count, 1);
+    ASSERT_STR_EQ(qns[0], "p.ns.ns.g");
+    cbm_registry_free(r);
+    PASS();
+}
+
 SUITE(registry) {
     RUN_TEST(python_symbol_scope_len_preserves_file_identity);
     RUN_TEST(registry_python_package_scope_is_explicit);
@@ -5619,6 +5671,7 @@ SUITE(registry) {
     RUN_TEST(registry_test_double_path_table);
     RUN_TEST(registry_swift_overload_choice_uses_stored_verdicts);
     RUN_TEST(registry_label_of);
+    RUN_TEST(registry_field_beside_method);
     RUN_TEST(registry_value_target_field_twin);
     RUN_TEST(registry_find_by_name);
     RUN_TEST(registry_no_duplicates);
@@ -5772,4 +5825,5 @@ SUITE(registry) {
     RUN_TEST(fqn_symbol_prefix_len_matches_fqn_compute);
     RUN_TEST(cpp_bare_method_call_policy_issue3475);
     RUN_TEST(cpp_bare_method_call_clean_facts_only_issue3475);
+    RUN_TEST(registry_relabel_changes_one_symbol);
 }

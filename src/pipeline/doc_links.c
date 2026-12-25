@@ -4,6 +4,7 @@
  * See doc_links.h; the C# resolver is doc_links_cs.c.
  */
 #include "pipeline/doc_links.h"
+#include "pipeline/rust_scope.h"
 
 #include "doclink.h"
 #include "foundation/arena.h"
@@ -254,18 +255,17 @@ static bool parked_scope_unread(const cbm_pipeline_ctx_t *ctx, CBMFileResult **c
     return !cbm_result_spill_peek_header(ctx->spill, i, &header) || want_doc_scope(&header);
 }
 
-/* The scope of run file `i`, copied into the run's arena; NULL when the file
- * has none. *why is set when it has one that cannot be had (the copy fails,
- * or its parked result does not load): a scope dropped silently would take
- * the file's declarations out of the index, and references to them would
- * read as missing. */
-static const char *run_file_scope(cbm_doclinks_t *dl, const cbm_pipeline_ctx_t *ctx,
+/* The scope of run file `i`, copied into `arena`; NULL when the file has none.
+ * *why is set when it has one that cannot be had (the copy fails, or its parked
+ * result does not load): a scope dropped silently would take the file's
+ * declarations out of the index, and references to them would read as missing. */
+static const char *run_file_scope(CBMArena *arena, const cbm_pipeline_ctx_t *ctx,
                                   CBMFileResult **cache, int i, const char **why) {
     bool loaded = false;
     CBMFileResult *r = cbm_pipeline_result_acquire(ctx, cache, i, want_doc_scope, &loaded);
     const char *scope = NULL;
     if (r && r->doc_scope) {
-        scope = cbm_arena_strdup(&dl->arena, r->doc_scope);
+        scope = cbm_arena_strdup(arena, r->doc_scope);
         if (!scope) {
             *why = "alloc";
         }
@@ -276,14 +276,16 @@ static const char *run_file_scope(cbm_doclinks_t *dl, const cbm_pipeline_ctx_t *
     return scope;
 }
 
-/* Build one language's index over this run's files of that language plus the
- * base scopes tagged for it. Returns false, with *why, when a scope cannot be
- * read or copied or the index cannot be built: the caller fails the layer. */
-static bool build_language(cbm_doclinks_t *dl, int slot, const cbm_pipeline_ctx_t *ctx,
-                           const cbm_file_info_t *files, int file_count, CBMFileResult **cache,
-                           const cbm_doclink_scope_t *base, int base_count, const cbm_gbuf_t *graph,
-                           const char **why) {
-    const cbm_doclink_resolver_t *R = DOCLINK_RESOLVERS[slot];
+/* This run's files of one resolver plus the base scopes tagged for it, sorted
+ * by path, their strings in `arena`. *out is a memory-core block, NULL when
+ * there are none. Returns false, with *why, when a scope cannot be read or
+ * copied. */
+static bool collect_scopes(CBMArena *arena, const cbm_doclink_resolver_t *R,
+                           const cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files,
+                           int file_count, CBMFileResult **cache, const cbm_doclink_scope_t *base,
+                           int base_count, cbm_doclink_file_t **out, int *count, const char **why) {
+    *out = NULL;
+    *count = 0;
     int cap = 0;
     for (int i = 0; i < file_count; i++) {
         cap += resolver_has_lang(R, files[i].language);
@@ -306,7 +308,7 @@ static bool build_language(cbm_doclinks_t *dl, int slot, const cbm_pipeline_ctx_
         if (!resolver_has_lang(R, files[i].language)) {
             continue;
         }
-        const char *scope = run_file_scope(dl, ctx, cache, i, &failed);
+        const char *scope = run_file_scope(arena, ctx, cache, i, &failed);
         lf[n++] =
             (cbm_doclink_file_t){.rel_path = files[i].rel_path, .scope = scope, .run_file = i};
     }
@@ -314,8 +316,8 @@ static bool build_language(cbm_doclinks_t *dl, int slot, const cbm_pipeline_ctx_
         if (!scope_has_tag(base[i].scope, R->scope_tag)) {
             continue;
         }
-        const char *rel_path = cbm_arena_strdup(&dl->arena, base[i].rel_path);
-        const char *scope = cbm_arena_strdup(&dl->arena, base[i].scope);
+        const char *rel_path = cbm_arena_strdup(arena, base[i].rel_path);
+        const char *scope = cbm_arena_strdup(arena, base[i].scope);
         if (!rel_path || !scope) {
             failed = "alloc";
         }
@@ -328,6 +330,27 @@ static bool build_language(cbm_doclinks_t *dl, int slot, const cbm_pipeline_ctx_
         return false;
     }
     qsort(lf, (size_t)n, sizeof(*lf), file_cmp);
+    *out = lf;
+    *count = n;
+    return true;
+}
+
+/* Build one language's index. Returns false, with *why, when a scope cannot be
+ * had or the index cannot be built: the caller fails the layer. */
+static bool build_language(cbm_doclinks_t *dl, int slot, const cbm_pipeline_ctx_t *ctx,
+                           const cbm_file_info_t *files, int file_count, CBMFileResult **cache,
+                           const cbm_doclink_scope_t *base, int base_count, const cbm_gbuf_t *graph,
+                           const char **why) {
+    const cbm_doclink_resolver_t *R = DOCLINK_RESOLVERS[slot];
+    cbm_doclink_file_t *lf = NULL;
+    int n = 0;
+    if (!collect_scopes(&dl->arena, R, ctx, files, file_count, cache, base, base_count, &lf, &n,
+                        why)) {
+        return false;
+    }
+    if (!lf) {
+        return true;
+    }
     cbm_doclink_build_in_t in = {
         .ctx = ctx, .graph = graph, .files = lf, .file_count = n, .run_file_count = file_count};
     dl->index[slot] = R->build(&in);
@@ -385,6 +408,59 @@ cbm_doclinks_t *cbm_doclinks_build(const cbm_pipeline_ctx_t *ctx, const cbm_file
     }
     dl->build_ns = doclinks_now_ns() - started;
     return dl;
+}
+
+/* ── The Rust scope for code (rust_scope.h) ──────────────────────── */
+
+void cbm_rust_scope_begin(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count,
+                          CBMFileResult **cache) {
+    bool any = false;
+    for (int i = 0; ctx && i < file_count && !any; i++) {
+        any = files[i].language == CBM_LANG_RUST;
+    }
+    if (!any || ctx->rust_scope) {
+        return;
+    }
+    int64_t started = doclinks_now_ns();
+    const char *why = "alloc";
+    cbm_doclink_file_t *lf = NULL;
+    int n = 0;
+    cbm_rust_scope_t *sc = (cbm_rust_scope_t *)cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*sc));
+    if (sc) {
+        cbm_arena_init(&sc->arena);
+        if (collect_scopes(&sc->arena, &cbm_doclink_rs_resolver, ctx, files, file_count, cache,
+                           ctx->doc_link_base, ctx->doc_link_base_count, &lf, &n, &why)) {
+            cbm_doclink_build_in_t in = {.ctx = ctx,
+                                         .graph = ctx->gbuf,
+                                         .files = lf,
+                                         .file_count = n,
+                                         .run_file_count = file_count};
+            sc->index = cbm_rust_scope_index_build(&in);
+            why = "index";
+        }
+        cbm_free(CBM_MEM_CLASS_OTHER, lf);
+    }
+    ctx->rust_scope = sc;
+    if (!sc || !sc->index) {
+        /* the resolvers go on without it, as before re-exports were read */
+        cbm_log_error("rust_scope.error", "phase", "build", "reason", why);
+        cbm_rust_scope_end(ctx);
+        return;
+    }
+    char ms[CBM_SZ_32];
+    cbm_log_info("pass.timing", "pass", "rust_scope", "elapsed_ms",
+                 itoa64((doclinks_now_ns() - started) / 1000000, ms, sizeof(ms)));
+}
+
+void cbm_rust_scope_end(cbm_pipeline_ctx_t *ctx) {
+    cbm_rust_scope_t *sc = ctx ? ctx->rust_scope : NULL;
+    if (!sc) {
+        return;
+    }
+    cbm_doclink_rs_resolver.destroy(sc->index);
+    cbm_arena_destroy(&sc->arena);
+    cbm_free(CBM_MEM_CLASS_OTHER, sc);
+    ctx->rust_scope = NULL;
 }
 
 /* ── Per-file resolution ─────────────────────────────────────────── */

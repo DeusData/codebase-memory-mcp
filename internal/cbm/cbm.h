@@ -382,7 +382,7 @@ typedef struct CBMDefTypeFacts {
      * const block's bare spec repeats the previous one's): the Variable's
      * type in the cross-file LSP (go_lsp.c, package-level values). */
     const char *value_type;
-    /* Go: the types a struct embeds, '|'-joined as written
+    /* Go: the types a struct or an interface embeds, '|'-joined as written
      * ("logging.LogHolder|*Base"): the cross-file LSP promotes their members
      * and names them as fields (go_lsp.c, embedded-member hook). */
     const char *go_embedded;
@@ -452,10 +452,26 @@ typedef struct CBMDefTypeFacts {
 #define CBM_TYPED_ONLY_TRUE "true"
 
 /* extra_props key of the full proto name of a gRPC service ("shop.v1.Cart"),
- * on a .proto service that has a package and on the client interface generated
- * Go code declares for one. It keys the service's Routes, so two services that
- * share a name in different packages stay apart. */
+ * on a .proto service that has a package and on what generated code declares for
+ * one: in Go the client interface and Unimplemented<X>Server, in Python the
+ * classes <X>Stub and <X>Servicer. It keys the service's Routes, so two services
+ * that share a name in different packages stay apart. Also on a Go constant that
+ * is spelled like one ("shop.v1.Cart"), for the clients that take the name as a
+ * string (CBMCall.go_kit_grpc_client). */
 #define CBM_PROP_GRPC_SERVICE "grpc_service"
+
+/* extra_props key, on a Go struct, of the gRPC services it serves: those whose
+ * generated Unimplemented<X>Server or Unsafe<X>Server it embeds. '|'-joined, each
+ * "<X> <alias> <import path>", or "<X>" when the type is of its own package.
+ * Also on a Python class with a base <X>Servicer of a *_pb2_grpc module. */
+#define CBM_PROP_GRPC_SERVES "grpc_serves"
+
+/* Whether a Go type name is the server base protoc-gen-go-grpc generates,
+ * Unimplemented<X>Server: its exported methods are the rpcs of the service. */
+bool cbm_go_grpc_server_base(const char *type);
+
+/* The same for the QN of a Python class: <module>_pb2_grpc.<X>Servicer. */
+bool cbm_py_grpc_server_base(const char *qn);
 
 /* extra_props key of a C++/CUDA GoogleTest body (TEST_F, TEST_P, TYPED_TEST,
  * TYPED_TEST_P): its fixture class, the macro's first argument. The body is
@@ -551,7 +567,8 @@ typedef struct {
     const char *callee_name;       // raw callee text ("pkg.Func", "foo")
     const char *enclosing_func_qn; // QN of enclosing function (or module QN)
     const char *first_string_arg;  // first string literal argument (URL, topic, key) or NULL
-    const char *http_method;       // literal HTTP verb from JS/TS options object, or NULL
+    const char *http_method;       // literal HTTP verb from JS/TS options object, or NULL; of a
+                                   // mux_route call its methods, comma-separated, NULL for any
     const char *second_arg_name;   // second argument identifier (handler ref) or NULL
     /* First arg_count captured arguments, arena-allocated on first capture;
      * NULL when arg_count == 0. Was an inline args[CBM_MAX_CALL_ARGS] (256 of
@@ -602,6 +619,11 @@ typedef struct {
                                          // guard's unique-name exemption. Default false.
     bool has_trailing_closure : 1;
     bool args_truncated : 1;
+    /* Go only: the call registers a gorilla/mux route whose facts were read
+     * from the whole builder chain (`r.Path("/x").Methods("POST").Handler(h)`):
+     * first_string_arg is its path, http_method its methods and the last
+     * argument its handler. */
+    bool mux_route : 1;
     /* Swift multi-trailing-closure capture (#2061). `has_trailing_closure`
      * stays the "there is at least one trailing closure" flag manual callers
      * and existing tests set; `trailing_closure_count` is the actual number
@@ -642,6 +664,12 @@ typedef struct {
      * callee's shape alone does not mark it: `module.func()`, `super().m()`
      * and `self.m()` are dotted with is_method false too. Default false. */
     bool python_iris_class_call : 1;
+    /* Go only: NewClient(conn, service, method, ...) of go-kit's gRPC transport.
+     * args[1] and args[2] are the names: `value` is the string a literal or a
+     * constant of this file gives; without one, `expr` is `Name` or `pkg.Name`
+     * and can only be a declaration of another file. Not set when a name is
+     * anything else (a variable, a parameter, an expression). Default false. */
+    bool go_kit_grpc_client : 1;
     /* Dart only (CBM_CALL_CLASS_UNKNOWN for every other language): the
      * class-like declaration around a call inside one of its members' bodies,
      * whatever node the call is later sourced to (a method, a local function
@@ -1033,6 +1061,11 @@ typedef enum {
     CBM_RESOLVED_FIELD_REFERENCE,
 } CBMResolvedKind;
 
+/* Strategy of a row whose callee_qn is a method of a Python gRPC client,
+ * "...cart_pb2_grpc.CartServiceStub.GetCart". No node has that QN: the row
+ * becomes a GRPC_CALLS edge (cbm_pipeline_emit_grpc_stub). */
+#define CBM_LSP_GRPC_STUB "lsp_grpc_stub"
+
 // LSP-resolved invocation/reference: high-confidence type-aware resolution.
 typedef struct {
     const char *caller_qn;         // enclosing function QN
@@ -1048,6 +1081,9 @@ typedef struct {
      * appended to callee_qn when the edge is written; NULL = none (always,
      * until a language enables its callable_identity mode). */
     const char *callee_sig;
+    /* Go, an unresolved method call: the receiver is a pointer, so its type is
+     * no interface (Go has no method call through a pointer to one). */
+    bool pointer_receiver;
 } CBMResolvedCall;
 
 typedef struct {
@@ -1379,6 +1415,22 @@ typedef struct {
     bool failed;
 } CBMDocLinkArray;
 
+/* C++: a definition that got back a namespace the raw parse lost (#3335).
+ * `cached_tree` still lacks it, so the cross-file C-LSP, which walks that tree,
+ * reads the scope of lines [start_line, end_line] here. */
+typedef struct {
+    const char *from; /* the QN the raw tree gives it */
+    const char *to;   /* its QN in `defs` */
+    uint32_t start_line;
+    uint32_t end_line;
+} CBMScopeMove;
+
+/* Ordered by line; no two entries overlap. */
+typedef struct {
+    CBMScopeMove *items;
+    int count;
+} CBMScopeMoveArray;
+
 // Full extraction result for one file.
 typedef struct CBMFileResult {
     CBMArena arena; // owns local memory; composites may also retain child arenas below
@@ -1418,6 +1470,12 @@ typedef struct CBMFileResult {
      * The file's graph depends on their bytes as well as its own, so an
      * incremental refresh re-extracts the file when one of them changes. */
     const char **included_files;
+    /* C++, CUDA: the dotted paths of the namespaces the file opens, separated
+     * by spaces (`namespace a::b {}` opens `a` and `a.b`); NULL if none. A file
+     * that defines `ns::f` need not open `ns` itself: the pipeline reads the
+     * paths of the files it includes to tell such a function from a method
+     * (#3474). */
+    const char *cpp_namespaces;
 
     bool has_error;
     const char *error_msg;
@@ -1527,6 +1585,8 @@ typedef struct CBMFileResult {
     /* Scope facts: definitions and includes in source order (extract_scope.c);
      * empty outside the languages with a scope row. */
     CBMScopeEventArray scope;
+
+    CBMScopeMoveArray scope_moves;
 } CBMFileResult;
 
 // --- Enclosing function cache ---
@@ -1681,6 +1741,13 @@ typedef struct {
     /* Go: what each block's statements bind (extract_calls.c), NULL until a route call asks;
      * allocated in `scratch`. */
     void *go_block_bindings;
+    /* Go: the file's package-level constants (extract_calls.c), NULL until a gorilla/mux path
+     * names one; allocated in `scratch`. */
+    void *go_file_consts;
+    /* Go: the last `r.Path(...)` asked for whether its chain goes on to a route (extract_calls.c),
+     * and the answer, which is that of every step inside it. */
+    const void *go_mux_step_asked;
+    bool go_mux_step;
     /* VB.NET: the per-method/per-class declared-type tables every member
      * call's receiver lookup shares (extract_calls.c), NULL until the first
      * VB member call asks; allocated in `arena` (the receiver_type strings

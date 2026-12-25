@@ -15,6 +15,7 @@
 #include "../../../src/foundation/mem_core.h"
 #include "../cbm.h"
 #include "../helpers.h"
+#include "../service_patterns.h"                /* external HTTP client classes */
 #include "../../../src/foundation/hash_table.h" /* module-scope suffix index (re-exports) */
 #include "lsp_node_iter.h"
 #include "tree_sitter/api.h"
@@ -250,6 +251,8 @@ static const CBMRegisteredFunc *py_lookup_attribute(PyLSPContext *ctx, const cha
 static void py_emit_resolved_call(PyLSPContext *ctx, const char *callee_qn, const char *strategy,
                                   float confidence, TSNode site);
 static const CBMType *py_resolve_annotation(PyLSPContext *ctx, const char *ann);
+static const char *py_grpc_stub_class(PyLSPContext *ctx, const char *qn);
+static const CBMType *py_grpc_stub_made_by(PyLSPContext *ctx, const char *module, const char *name);
 static const CBMType *py_iterable_element_type(PyLSPContext *ctx, const CBMType *iter_type);
 static const CBMType *py_lookup_field(PyLSPContext *ctx, const char *type_qn,
                                       const char *field_name);
@@ -984,6 +987,27 @@ static const CBMType *py_canonical_named_import(PyLSPContext *ctx, int index, co
     return named;
 }
 
+static bool py_names_submodule(PyLSPContext *ctx, const char *qn);
+
+/* The module an unaliased `import a.b` binds its root `a` to. The import's own
+ * QN tells where the project holds it (`P.src.a.b` -> `P.src.a`). A root the
+ * registry knows by its spelling (the standard library) and one the project
+ * does not hold keep the spelling. */
+static const char *py_unaliased_root(PyLSPContext *ctx, const char *local, const char *qn) {
+    if (!ctx->registry || py_names_submodule(ctx, local))
+        return local;
+    size_t len = strlen(local);
+    const char *end = NULL;
+    for (const char *at = strstr(qn, local); at; at = strstr(at + 1, local)) {
+        if ((at == qn || at[-1] == '.') && (at[len] == '.' || at[len] == '\0'))
+            end = at + len;
+    }
+    const char *root = end ? cbm_arena_strndup(ctx->arena, qn, (size_t)(end - qn)) : NULL;
+    bool held =
+        root && (cbm_registry_is_module(ctx->registry, root) || py_names_submodule(ctx, root));
+    return held ? root : local;
+}
+
 static void py_bind_import_index(PyLSPContext *ctx, int index, bool synthetic_fallback) {
     if (!ctx || !ctx->current_scope || index < 0 || index >= ctx->import_count)
         return;
@@ -999,7 +1023,7 @@ static void py_bind_import_index(PyLSPContext *ctx, int index, bool synthetic_fa
     const CBMType *t;
     if (direct_kind == PY_DIRECT_IMPORT_UNALIASED) {
         // Python binds only the root of an unaliased dotted import.
-        t = cbm_type_module(ctx->arena, local);
+        t = cbm_type_module(ctx->arena, py_unaliased_root(ctx, local, qn));
     } else if (direct_kind == PY_DIRECT_IMPORT_ALIASED) {
         t = cbm_type_module(ctx->arena, qn);
     } else if (from_style) {
@@ -1399,6 +1423,123 @@ static const char *py_exact_callable_target_ex(PyLSPContext *ctx, TSNode node,
     return NULL;
 }
 
+static bool py_ends_with(const char *text, size_t len, const char *suffix) {
+    size_t suffix_len = strlen(suffix);
+    return len >= suffix_len && memcmp(text + len - suffix_len, suffix, suffix_len) == 0;
+}
+
+/* The QN of a gRPC client class, <module>_pb2_grpc.<Service>Stub, or NULL for
+ * any other type. protoc's Python plugin writes both names, so they identify
+ * the class even when the generated file is not in the project. An annotation
+ * keeps the import's local name (`api.CartStub`); the import tells the module. */
+static const char *py_grpc_stub_class(PyLSPContext *ctx, const char *qn) {
+    const char *dot = qn ? strrchr(qn, '.') : NULL;
+    if (!dot || strlen(dot) <= sizeof(".Stub") - 1 || !py_ends_with(dot, strlen(dot), "Stub"))
+        return NULL;
+    size_t module_len = (size_t)(dot - qn);
+    if (py_ends_with(qn, module_len, "_pb2_grpc"))
+        return qn;
+    if (memchr(qn, '.', module_len))
+        return NULL;
+    const char *local = cbm_arena_strndup(ctx->arena, qn, module_len);
+    const CBMType *bound = local ? cbm_scope_lookup(ctx->current_scope, local) : NULL;
+    if (local && cbm_type_is_unknown(bound) && ctx->annotation_scope)
+        bound = cbm_scope_lookup(ctx->annotation_scope, local);
+    const char *module = !bound                           ? NULL
+                         : bound->kind == CBM_TYPE_NAMED  ? bound->data.named.qualified_name
+                         : bound->kind == CBM_TYPE_MODULE ? bound->data.module.module_qn
+                                                          : NULL;
+    return module && py_ends_with(module, strlen(module), "_pb2_grpc")
+               ? cbm_arena_sprintf(ctx->arena, "%s%s", module, dot)
+               : NULL;
+}
+
+/* The class of a call `<module>.<name>(...)` when that is a gRPC client. */
+static const CBMType *py_grpc_stub_made_by(PyLSPContext *ctx, const char *module,
+                                           const char *name) {
+    if (!module || !py_ends_with(name, strlen(name), "Stub"))
+        return NULL;
+    const char *qn = py_grpc_stub_class(ctx, cbm_arena_sprintf(ctx->arena, "%s.%s", module, name));
+    return qn ? cbm_type_named(ctx->arena, qn) : NULL;
+}
+
+/* The QN `<stub class>.<member>` when `receiver` is certainly a gRPC client: in
+ * a union every member but None is that one class. */
+static const char *py_grpc_stub_method(PyLSPContext *ctx, const CBMType *receiver,
+                                       const char *member) {
+    receiver = receiver ? cbm_type_resolve_alias(receiver) : NULL;
+    if (!receiver || !member || member[0] == '_')
+        return NULL;
+    const CBMType *const *types = &receiver;
+    int count = 1;
+    if (receiver->kind == CBM_TYPE_UNION) {
+        types = receiver->data.union_type.members;
+        count = receiver->data.union_type.count;
+    }
+    const char *stub = NULL;
+    for (int i = 0; i < count; i++) {
+        const CBMType *type = types[i];
+        if (type && type->kind == CBM_TYPE_BUILTIN && type->data.builtin.name &&
+            strcmp(type->data.builtin.name, "None") == 0)
+            continue;
+        const char *qn = type && type->kind == CBM_TYPE_NAMED
+                             ? py_grpc_stub_class(ctx, type->data.named.qualified_name)
+                             : NULL;
+        if (!qn || (stub && strcmp(stub, qn) != 0))
+            return NULL;
+        stub = qn;
+    }
+    return stub ? cbm_arena_sprintf(ctx->arena, "%s.%s", stub, member) : NULL;
+}
+
+/* The rpc the attribute node `callable` names, as py_grpc_stub_method has it:
+ * `stub.GetCart`, or `stub.GetCart.with_call` and `.future`, the two other ways
+ * grpc has to make one. `written` gets the last name when it is not the rpc's. */
+static const char *py_grpc_rpc(PyLSPContext *ctx, TSNode callable, const char **written) {
+    TSNode object = ts_node_child_by_field_name(callable, "object", 6);
+    const char *member = py_node_text(ctx, ts_node_child_by_field_name(callable, "attribute", 9));
+    *written = NULL;
+    if (!member || ts_node_is_null(object))
+        return NULL;
+    if ((strcmp(member, "with_call") == 0 || strcmp(member, "future") == 0) &&
+        strcmp(ts_node_type(object), "attribute") == 0) {
+        *written = member;
+        member = py_node_text(ctx, ts_node_child_by_field_name(object, "attribute", 9));
+        object = ts_node_child_by_field_name(object, "object", 6);
+    }
+    return py_grpc_stub_method(ctx, py_eval_expr_type(ctx, object), member);
+}
+
+/* Whether a call only looks at the callable it is given, or replaces it:
+ * isinstance(stub.GetCart, ...), print(stub.GetCart), patch.object(...). */
+static bool py_call_inspects_argument(PyLSPContext *ctx, TSNode call) {
+    static const char *const inspectors[] = {"isinstance",
+                                             "callable",
+                                             "type",
+                                             "id",
+                                             "hash",
+                                             "repr",
+                                             "str",
+                                             "print",
+                                             "getattr",
+                                             "hasattr",
+                                             "setattr",
+                                             "delattr",
+                                             "iscoroutinefunction",
+                                             NULL};
+    char *name = py_node_text(ctx, ts_node_child_by_field_name(call, "function", 8));
+    if (!name)
+        return true;
+    const char *leaf = strrchr(name, '.');
+    leaf = leaf ? leaf + 1 : name;
+    for (int i = 0; inspectors[i]; i++) {
+        if (strcmp(leaf, inspectors[i]) == 0)
+            return true;
+    }
+    return strncmp(leaf, "assert", 6) == 0 || strstr(name, "patch") || strstr(name, "mock") ||
+           strstr(name, "Mock") || strstr(name, "autospec");
+}
+
 static void py_resolve_value_references_at(PyLSPContext *ctx, TSNode call) {
     if (!ctx || ctx->callable_value_proof_disabled)
         return;
@@ -1427,6 +1568,15 @@ static void py_resolve_value_references_at(PyLSPContext *ctx, TSNode call) {
                                        lexical_alias ? "lsp_callable_alias"
                                                      : "lsp_callable_value_reference");
             continue;
+        }
+        /* `self._call(self._stub.GetCart, request)`: the callee makes the rpc. */
+        if (strcmp(kind, "attribute") == 0 && !py_call_inspects_argument(ctx, call)) {
+            const char *written = NULL;
+            const char *rpc = py_grpc_rpc(ctx, arg, &written);
+            if (rpc) {
+                py_emit_resolved_reference(ctx, rpc, written, arg, CBM_LSP_GRPC_STUB);
+                continue;
+            }
         }
         const char *candidate = strcmp(kind, "identifier") == 0
                                     ? py_exact_imported_reference_candidate(ctx, source_name)
@@ -2308,6 +2458,53 @@ static bool py_names_submodule(PyLSPContext *ctx, const char *qn) {
 #endif
 }
 
+/* Whether `qn` ("httpx.AsyncClient") is the client class of an HTTP library the
+ * project imports: a class the registry does not know, in a package the service
+ * patterns do. A project module of the library's name keeps its own classes. */
+static bool py_is_external_http_client(PyLSPContext *ctx, const char *qn) {
+    const char *dot = qn ? strchr(qn, '.') : NULL;
+    if (!dot || dot == qn) {
+        return false;
+    }
+    const char *cls = strrchr(qn, '.') + 1;
+    size_t len = strlen(cls);
+    if (!(cls[0] >= 'A' && cls[0] <= 'Z') ||
+        !((len >= 6 && strcmp(cls + len - 6, "Client") == 0) ||
+          (len >= 7 && strcmp(cls + len - 7, "Session") == 0))) {
+        return false;
+    }
+    char *root = cbm_arena_strndup(ctx->arena, qn, (size_t)(dot - qn));
+    if (!root || cbm_service_pattern_match(root) != CBM_SVC_HTTP ||
+        cbm_registry_lookup_type(ctx->registry, qn)) {
+        return false;
+    }
+    char *module = cbm_arena_strndup(ctx->arena, qn, (size_t)(cls - 1 - qn));
+    return module && !py_module_member(ctx, module, cls).type;
+}
+
+/* The external HTTP client class `type` is, `None` aside; NULL when it is not
+ * certain. */
+static const char *py_external_http_client(PyLSPContext *ctx, const CBMType *type) {
+    if (type && type->kind == CBM_TYPE_NAMED) {
+        const char *qn = type->data.named.qualified_name;
+        return py_is_external_http_client(ctx, qn) ? qn : NULL;
+    }
+    const char *client = NULL;
+    for (int i = 0; type && type->kind == CBM_TYPE_UNION && i < type->data.union_type.count; i++) {
+        const CBMType *m = type->data.union_type.members[i];
+        if (m && m->kind == CBM_TYPE_BUILTIN && m->data.builtin.name &&
+            strcmp(m->data.builtin.name, "None") == 0) {
+            continue;
+        }
+        if (!m || m->kind != CBM_TYPE_NAMED ||
+            !py_is_external_http_client(ctx, m->data.named.qualified_name)) {
+            return NULL;
+        }
+        client = m->data.named.qualified_name;
+    }
+    return client;
+}
+
 static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node) {
     if (!ctx || ts_node_is_null(node))
         return cbm_type_unknown();
@@ -2641,7 +2838,8 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                 if (in_scope->kind == CBM_TYPE_NAMED) {
                     const CBMRegisteredType *rt = cbm_registry_lookup_type(
                         ctx->registry, in_scope->data.named.qualified_name);
-                    if (rt)
+                    const char *cls = in_scope->data.named.qualified_name;
+                    if (rt || py_is_external_http_client(ctx, cls) || py_grpc_stub_class(ctx, cls))
                         return in_scope; // NAMED(ClassName) = instance type
                 }
                 // CALLABLE in scope -> calling it returns its return type.
@@ -2714,6 +2912,12 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                     return py_func_return_type(ctx, mm.func->qualified_name);
                 if (mm.type) // `mod.Class()` constructs an instance
                     return cbm_type_named(ctx->arena, mm.type->qualified_name);
+                const char *cls = cbm_arena_sprintf(ctx->arena, "%s.%s", mod, attr_name);
+                if (py_is_external_http_client(ctx, cls)) // `httpx.AsyncClient()`
+                    return cbm_type_named(ctx->arena, cls);
+                const CBMType *stub = py_grpc_stub_made_by(ctx, mod, attr_name);
+                if (stub)
+                    return stub;
             }
             if (obj_type->kind == CBM_TYPE_NAMED) {
                 const CBMRegisteredFunc *f =
@@ -2721,6 +2925,11 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                 if (f)
                     return py_func_return_type_recv(ctx, f->qualified_name,
                                                     obj_type->data.named.qualified_name);
+                // `from gen import cart_pb2_grpc`, a module outside the project
+                const CBMType *stub =
+                    py_grpc_stub_made_by(ctx, obj_type->data.named.qualified_name, attr_name);
+                if (stub)
+                    return stub;
             }
         }
         return cbm_type_unknown();
@@ -3857,6 +4066,19 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                 return;
             }
         }
+        /* `self._client.post("/x")` on an httpx.AsyncClient sends a request. The
+         * class has no node, so the row carries the external name, and the
+         * pipeline classifies the call by it instead of by the bare verb. */
+        const char *client = py_external_http_client(ctx, obj_type);
+        const char *request =
+            client ? cbm_arena_sprintf(ctx->arena, "%s.%s", client, attr_name) : NULL;
+        if (request && cbm_service_pattern_http_method(request)) {
+            py_emit_resolved_call(ctx, request, "py_external_receiver", 0.95f, call_node);
+        }
+        const char *written = NULL;
+        const char *rpc = py_grpc_rpc(ctx, fn, &written);
+        if (rpc)
+            py_emit_resolved_call_reason(ctx, rpc, CBM_LSP_GRPC_STUB, 0.9f, written, call_node);
         return;
     }
 }

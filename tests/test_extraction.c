@@ -1977,6 +1977,139 @@ TEST(scala_class) {
     PASS();
 }
 
+/* #2366: a named infix call is the method call it stands for, so its callee
+ * carries the receiver as the dotted form's does. */
+TEST(extract_scala_named_infix_call_names_its_receiver) {
+    CBMFileResult *r = extract("class Box(xs: List[Int]) {\n"
+                               "  def one(n: Int): Boolean = xs contains n\n"
+                               "  def path(n: Int): Boolean = xs.tail exists (_ > n)\n"
+                               "  def own(n: Int): Boolean = this holds n\n"
+                               "  def lit(n: Int): String = \"abc\" padTo n\n"
+                               "  def made(n: Int): Int = List(1, n) indexOf n\n"
+                               "  def group(n: Int): Int = (xs ++ xs) lastIndexOf n\n"
+                               "  def chain(n: Int): Int = xs filter (_ > n) count (_ > 1)\n"
+                               "  def minus(n: Int): Int = -n max 3\n"
+                               "  def tick(n: Int): Boolean = xs `sameElements` List(n)\n"
+                               "  def block(): Unit = xs foreach { x => println(x) }\n"
+                               "  def rightAssoc(a: Box, b: Box): Box = a join_: b\n"
+                               "}\n",
+                               CBM_LANG_SCALA, "t", "Box.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const callees[] = {"xs.contains",
+                                          "xs.tail.exists",
+                                          "this.holds",
+                                          "\"abc\".padTo",
+                                          "List(1, n).indexOf",
+                                          "(xs ++ xs).lastIndexOf",
+                                          "xs.filter",
+                                          "_.count", /* on another infix call's result */
+                                          "_.max",   /* on a prefix operator's result */
+                                          "xs.`sameElements`",
+                                          "xs.foreach",
+                                          "b.join_:"}; /* a name ending in ':' */
+    for (size_t i = 0; i < sizeof(callees) / sizeof(callees[0]); i++) {
+        if (!find_call_by_callee(r, callees[i])) {
+            printf("\n  no call %s\n", callees[i]);
+        }
+        ASSERT_NOT_NULL(find_call_by_callee(r, callees[i]));
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* What looks alike and is not a named infix call: a symbolic operator keeps
+ * its bare name, an infix pattern and an infix type are no calls. */
+TEST(extract_scala_operators_patterns_and_infix_types_keep_their_form) {
+    CBMFileResult *r = extract("object Forms {\n"
+                               "  def add(a: Int, b: Int): Int = a + b\n"
+                               "  def cons(x: Int, xs: List[Int]): List[Int] = x :: xs\n"
+                               "  def head(xs: List[Int]): Int = xs match {\n"
+                               "    case a :: _ => a\n"
+                               "    case _ => 0\n"
+                               "  }\n"
+                               "  def pair(p: Any): Any = p match { case a And b => a }\n"
+                               "  def either(e: Int Or String): Int = 1\n"
+                               "}\n",
+                               CBM_LANG_SCALA, "t", "Forms.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_NOT_NULL(find_call_by_callee(r, "+"));
+    ASSERT_NOT_NULL(find_call_by_callee(r, "::"));
+    ASSERT_EQ(r->calls.count, 2);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A line that starts with an operator parses as an infix call on that
+ * operator: `check(n)` there is a plain call, and in its own body a self-call. */
+TEST(extract_scala_plain_call_after_a_leading_operator_stays_bare) {
+    CBMFileResult *r = extract("object Lead {\n"
+                               "  def check(n: Int): Boolean = n > 1\n"
+                               "  def both(n: Int): Boolean =\n"
+                               "    n > 0\n"
+                               "      && check(n)\n"
+                               "  def down(n: Int): List[Int] =\n"
+                               "    n\n"
+                               "      :: down(n - 1)\n"
+                               "}\n",
+                               CBM_LANG_SCALA, "t", "Lead.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(find_call_by_callee(r, "check"));
+    ASSERT_NOT_NULL(find_call_by_callee(r, "down"));
+    const CBMDefinition *down = find_def_in_module(r, "Lead.down");
+    ASSERT_NOT_NULL(down);
+    ASSERT_TRUE(down->is_recursive);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A chain of named infix calls nests to the left: each callee names one step,
+ * never the whole left side, or the text would grow with the square of the
+ * chain. */
+TEST(extract_scala_infix_chain_callees_stay_short) {
+    enum { LINKS = 400 };
+    char source[LINKS * 8 + 128];
+    size_t at = (size_t)snprintf(source, sizeof(source), "object C {\n  def go(a: P): P = a");
+    for (int i = 0; i < LINKS; i++) {
+        at += (size_t)snprintf(source + at, sizeof(source) - at, " and a");
+    }
+    snprintf(source + at, sizeof(source) - at, "\n}\n");
+    CBMFileResult *r = extract(source, CBM_LANG_SCALA, "t", "C.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int named = 0;
+    int placed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        named += strcmp(r->calls.items[i].callee_name, "a.and") == 0;
+        placed += strcmp(r->calls.items[i].callee_name, "_.and") == 0;
+    }
+    ASSERT_EQ(named, 1);
+    ASSERT_EQ(placed, LINKS - 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `xs contains x` inside `contains` calls the list's method, as `xs.contains(x)`
+ * does; `this step n` inside `step` is a self-call. */
+TEST(extract_scala_infix_call_on_another_object_is_no_self_recursion) {
+    CBMFileResult *r = extract("class Bag(xs: List[Int]) {\n"
+                               "  def contains(x: Int): Boolean = xs contains x\n"
+                               "  def step(n: Int): Int = if (n == 0) 0 else this step (n - 1)\n"
+                               "}\n",
+                               CBM_LANG_SCALA, "t", "Bag.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *contains = find_def_in_module(r, "Bag.contains");
+    const CBMDefinition *step = find_def_in_module(r, "Bag.step");
+    ASSERT_NOT_NULL(contains);
+    ASSERT_NOT_NULL(step);
+    ASSERT_FALSE(contains->is_recursive);
+    ASSERT_TRUE(step->is_recursive);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Dart --- */
 TEST(dart_class) {
     CBMFileResult *r = extract("class Animal {\n  String name;\n  Animal(this.name);\n  String "
@@ -9201,8 +9334,13 @@ TEST(cpp_parse_uncertain_marks_a_type_nested_in_a_marked_class) {
 
 TEST(cpp_macro_before_a_scoped_return_type_keeps_a_function) {
     static const char *const lines[] = {
-        "int width(const char *id) { return id != 0; }", "namespace lib {", "namespace text {",
-        "LIB_API_ std::string words(const char *id) { width(id); return id; }", "}", "}", NULL};
+        "int width(const char *id) { return id != 0; }",
+        "namespace lib {",
+        "namespace text {",
+        "LIB_FUNC std::string words(const char *id) { width(id); return id; }",
+        "}",
+        "}",
+        NULL};
     CBMFileResult *r = extract_lines(lines, CBM_LANG_CPP, "m.cc");
     ASSERT_NOT_NULL(r);
     ASSERT(has_def(r, "Function", "words"));
@@ -16487,6 +16625,501 @@ TEST(extract_c_export_macro_recovery_issue1989) {
     PASS();
 }
 
+/* ── Namespaces lost after an export-macro class (#3335) ─────────────────── */
+
+typedef struct {
+    const char *label;
+    const char *name;
+    uint32_t line;
+    const char *qn;
+} want_def_t;
+
+/* Every wanted definition is there once, under its QN, and nothing else starts
+ * on its line with its name: no phantom of another label, no second scope. */
+static bool defs_are_exactly(const CBMFileResult *r, const want_def_t *want, size_t n) {
+    bool ok = true;
+    for (size_t i = 0; i < n; i++) {
+        const char *qn = NULL;
+        int count = count_defs_at(r, want[i].label, want[i].name, want[i].line, &qn);
+        int at_site = 0;
+        for (int k = 0; k < r->defs.count; k++) {
+            const CBMDefinition *d = &r->defs.items[k];
+            at_site += d->start_line == want[i].line && strcmp(d->name, want[i].name) == 0;
+        }
+        if (count != 1 || at_site != 1 || strcmp(qn, want[i].qn) != 0) {
+            fprintf(stderr, "  [ns-3335] %s %s L%u: %d def(s) of %d there, last QN %s (want %s)\n",
+                    want[i].label, want[i].name, want[i].line, count, at_site, qn ? qn : "(none)",
+                    want[i].qn);
+            ok = false;
+        }
+    }
+    return ok;
+}
+
+/* Every call to `callee`, from either pass, sits in `scope`, and there is one. */
+static bool calls_only_from(const CBMFileResult *r, const char *callee, const char *scope) {
+    int seen = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        const CBMCall *c = &r->calls.items[i];
+        if (strcmp(c->callee_name, callee) != 0) {
+            continue;
+        }
+        if (!c->enclosing_func_qn || strcmp(c->enclosing_func_qn, scope) != 0) {
+            fprintf(stderr, "  [ns-3335] call %s from %s (want %s)\n", callee,
+                    c->enclosing_func_qn ? c->enclosing_func_qn : "(none)", scope);
+            return false;
+        }
+        seen++;
+    }
+    return seen > 0;
+}
+
+/* Same for the writes to `var`. */
+static bool writes_only_from(const CBMFileResult *r, const char *var, const char *scope) {
+    int seen = 0;
+    for (int i = 0; i < r->rw.count; i++) {
+        const CBMReadWrite *w = &r->rw.items[i];
+        if (strcmp(w->var_name, var) != 0) {
+            continue;
+        }
+        if (!w->enclosing_func_qn || strcmp(w->enclosing_func_qn, scope) != 0) {
+            fprintf(stderr, "  [ns-3335] write %s from %s (want %s)\n", var,
+                    w->enclosing_func_qn ? w->enclosing_func_qn : "(none)", scope);
+            return false;
+        }
+        seen++;
+    }
+    return seen > 0;
+}
+
+/* Both passes resolved the call of `caller` to a def named `name`, to `target`. */
+static bool resolves_only_to(const CBMFileResult *r, const char *caller, const char *name,
+                             const char *target) {
+    int seen[2] = {0, 0};
+    for (int i = 0; i < r->resolved_calls.count; i++) {
+        const CBMResolvedCall *c = &r->resolved_calls.items[i];
+        const char *leaf = strrchr(c->callee_qn, '.');
+        if (strcmp(c->caller_qn, caller) != 0 || !leaf || strcmp(leaf + 1, name) != 0) {
+            continue;
+        }
+        if (strcmp(c->callee_qn, target) != 0) {
+            fprintf(stderr, "  [ns-3335] %s resolved to %s (want %s)\n", caller, c->callee_qn,
+                    target);
+            return false;
+        }
+        seen[c->source_origin == CBM_SOURCE_ORIGIN_PREPROCESSED]++;
+    }
+    return seen[0] > 0 && seen[1] > 0;
+}
+
+/* The raw parse reads both classes as functions, ends `internal` at the first
+ * one and `testing` with it. */
+#define NS3335_CLASSES                               \
+    "namespace testing {\n"                          \
+    "namespace internal {\n"                         \
+    "int Before(int x) { return before_call(x); }\n" \
+    "class GTEST_API_ MatcherBase {\n"               \
+    " public:\n"                                     \
+    "  int Size() const { return size_call(); }\n"   \
+    " private:\n"                                    \
+    "  int size_ = 0;\n"                             \
+    "};\n"                                           \
+    "class GTEST_API_ Second {\n"                    \
+    " public:\n"                                     \
+    "  int Value() { return value_call(); }\n"       \
+    "};\n"                                           \
+    "template <typename T>\n"                        \
+    "int MatcherBindSecond(T x) {\n"                 \
+    "  counter = x;\n"                               \
+    "  return consume(x);\n"                         \
+    "}\n"                                            \
+    "struct Later {\n"                               \
+    "  int field;\n"                                 \
+    "  int Read() { return field_call(field); }\n"   \
+    "};\n"                                           \
+    "int UseLater(Later l) { return MatcherBindSecond(l.field); }\n"
+
+TEST(extract_cpp_export_macro_restores_namespace_issue3335) {
+    CBMFileResult *r = extract(NS3335_CLASSES "}\n"
+                                              "int Outside() { return outside_call(); }\n"
+                                              "}\n",
+                               CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t want[] = {
+        {"Function", "Before", 3, "p.g.testing.internal.Before"},
+        {"Class", "MatcherBase", 4, "p.g.testing.internal.MatcherBase"},
+        {"Method", "Size", 6, "p.g.testing.internal.MatcherBase.Size"},
+        {"Class", "Second", 10, "p.g.testing.internal.Second"},
+        {"Method", "Value", 12, "p.g.testing.internal.Second.Value"},
+        {"Function", "MatcherBindSecond", 14, "p.g.testing.internal.MatcherBindSecond"},
+        {"Class", "Later", 19, "p.g.testing.internal.Later"},
+        {"Field", "field", 20, "p.g.testing.internal.Later.field"},
+        {"Method", "Read", 21, "p.g.testing.internal.Later.Read"},
+        {"Function", "UseLater", 23, "p.g.testing.internal.UseLater"},
+        {"Function", "Outside", 25, "p.g.testing.Outside"},
+    };
+    ASSERT_TRUE(defs_are_exactly(r, want, sizeof(want) / sizeof(want[0])));
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (strcmp(d->name, "Read") == 0 || strcmp(d->name, "field") == 0) {
+            ASSERT_STR_EQ(d->parent_class, "p.g.testing.internal.Later");
+        }
+    }
+    /* What the raw pass recorded follows, callers and targets alike. */
+    ASSERT_TRUE(calls_only_from(r, "consume", "p.g.testing.internal.MatcherBindSecond"));
+    ASSERT_TRUE(calls_only_from(r, "field_call", "p.g.testing.internal.Later.Read"));
+    ASSERT_TRUE(calls_only_from(r, "MatcherBindSecond", "p.g.testing.internal.UseLater"));
+    ASSERT_TRUE(calls_only_from(r, "outside_call", "p.g.testing.Outside"));
+    ASSERT_TRUE(resolves_only_to(r, "p.g.testing.internal.UseLater", "MatcherBindSecond",
+                                 "p.g.testing.internal.MatcherBindSecond"));
+    ASSERT_TRUE(writes_only_from(r, "counter", "p.g.testing.internal.MatcherBindSecond"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `testing` holds its own MatcherBindSecond and Later, under the very QNs the
+ * raw parse gave the ones of `internal`: each keeps its members, its calls and
+ * its writes. */
+TEST(extract_cpp_export_macro_keeps_outer_namesakes_issue3335) {
+    CBMFileResult *r =
+        extract(NS3335_CLASSES "}\n"
+                               "int MatcherBindSecond(int x, int y) {\n"
+                               "  outer_counter = y;\n"
+                               "  return outer_consume(x);\n"
+                               "}\n"
+                               "struct Later {\n"
+                               "  int other;\n"
+                               "  int Read() { return outer_field_call(other); }\n"
+                               "};\n"
+                               "int OuterBare(int x) { return MatcherBindSecond(x, 1); }\n"
+                               "int OuterQual(int x) { return internal::MatcherBindSecond(x); }\n"
+                               "namespace internal {\n"
+                               "int Qual(int x) { return testing::MatcherBindSecond(x, 1); }\n"
+                               "}\n"
+                               "}\n",
+                CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t want[] = {
+        {"Function", "MatcherBindSecond", 14, "p.g.testing.internal.MatcherBindSecond"},
+        {"Class", "Later", 19, "p.g.testing.internal.Later"},
+        {"Field", "field", 20, "p.g.testing.internal.Later.field"},
+        {"Method", "Read", 21, "p.g.testing.internal.Later.Read"},
+        {"Function", "MatcherBindSecond", 25, "p.g.testing.MatcherBindSecond"},
+        {"Class", "Later", 29, "p.g.testing.Later"},
+        {"Field", "other", 30, "p.g.testing.Later.other"},
+        {"Method", "Read", 31, "p.g.testing.Later.Read"},
+    };
+    ASSERT_TRUE(defs_are_exactly(r, want, sizeof(want) / sizeof(want[0])));
+    ASSERT_TRUE(calls_only_from(r, "consume", "p.g.testing.internal.MatcherBindSecond"));
+    ASSERT_TRUE(calls_only_from(r, "outer_consume", "p.g.testing.MatcherBindSecond"));
+    ASSERT_TRUE(calls_only_from(r, "field_call", "p.g.testing.internal.Later.Read"));
+    ASSERT_TRUE(calls_only_from(r, "outer_field_call", "p.g.testing.Later.Read"));
+    ASSERT_TRUE(resolves_only_to(r, "p.g.testing.internal.UseLater", "MatcherBindSecond",
+                                 "p.g.testing.internal.MatcherBindSecond"));
+    ASSERT_TRUE(resolves_only_to(r, "p.g.testing.OuterQual", "MatcherBindSecond",
+                                 "p.g.testing.internal.MatcherBindSecond"));
+    ASSERT_TRUE(resolves_only_to(r, "p.g.testing.OuterBare", "MatcherBindSecond",
+                                 "p.g.testing.MatcherBindSecond"));
+    ASSERT_TRUE(resolves_only_to(r, "p.g.testing.internal.Qual", "MatcherBindSecond",
+                                 "p.g.testing.MatcherBindSecond"));
+    ASSERT_TRUE(writes_only_from(r, "counter", "p.g.testing.internal.MatcherBindSecond"));
+    ASSERT_TRUE(writes_only_from(r, "outer_counter", "p.g.testing.MatcherBindSecond"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* Here the raw parse has the outer function right, so the inner one's lost QN
+ * is another definition's own. The outer write's offset in the expanded text
+ * lies inside the inner function's bytes of the raw one: it must not follow. */
+TEST(extract_cpp_export_macro_keeps_reopened_outer_issue3335) {
+    CBMFileResult *r = extract("namespace testing {\n"
+                               "namespace internal {\n"
+                               "class GTEST_API_ MatcherBase {  // The expanded text drops "
+                               "this comment, so a byte offset there lands elsewhere here.\n"
+                               " public:\n"
+                               "  int Size() const { return size_call(); }\n"
+                               " private:\n"
+                               "  int size_ = 0;\n"
+                               "};\n"
+                               "int MatcherBindSecond(int x) {\n"
+                               "  counter = x;\n"
+                               "  return consume(x);\n"
+                               "}\n"
+                               "}\n"
+                               "}\n"
+                               "namespace testing {\n"
+                               "int MatcherBindSecond(int x, int y) {\n"
+                               "  outer_counter = y;\n"
+                               "  return outer_consume(x);\n"
+                               "}\n"
+                               "}\n",
+                               CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t want[] = {
+        {"Class", "MatcherBase", 3, "p.g.testing.internal.MatcherBase"},
+        {"Function", "MatcherBindSecond", 9, "p.g.testing.internal.MatcherBindSecond"},
+        {"Function", "MatcherBindSecond", 16, "p.g.testing.MatcherBindSecond"},
+    };
+    ASSERT_TRUE(defs_are_exactly(r, want, sizeof(want) / sizeof(want[0])));
+    ASSERT_TRUE(calls_only_from(r, "consume", "p.g.testing.internal.MatcherBindSecond"));
+    ASSERT_TRUE(calls_only_from(r, "outer_consume", "p.g.testing.MatcherBindSecond"));
+    ASSERT_TRUE(writes_only_from(r, "counter", "p.g.testing.internal.MatcherBindSecond"));
+    ASSERT_TRUE(writes_only_from(r, "outer_counter", "p.g.testing.MatcherBindSecond"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The first-branch projection keeps the export macro, so it misreads the class
+ * and loses the namespaces as the raw parse does. It must not bring either
+ * back, and still recovers the functions only it can read, whose braces are
+ * split across #if branches. */
+TEST(extract_cpp_export_macro_projection_keeps_correction_issue3335) {
+    CBMFileResult *r = extract("#ifndef GUARD_H\n"
+                               "#define GUARD_H\n"
+                               "namespace testing {\n"
+                               "namespace internal {\n"
+                               "class GTEST_API_ MatcherBase {\n"
+                               " public:\n"
+                               "  int Value() { return value_call(); }\n"
+                               " private:\n"
+                               "  int a_ = 0;\n"
+                               "};\n"
+                               "class GTEST_API_ Second {\n"
+                               " public:\n"
+                               "  Second() { init(); }\n"
+                               "};\n"
+                               "int Split(int x) {\n"
+                               "#ifdef HAVE_Y\n"
+                               "  if (x) {\n"
+                               "#else\n"
+                               "  if (!x) {\n"
+                               "#endif\n"
+                               "    split_call();\n"
+                               "  }\n"
+                               "  return x;\n"
+                               "}\n"
+                               "struct Later {\n"
+                               "  int field;\n"
+                               "  int Read() {\n"
+                               "    return field;\n"
+                               "  }\n"
+                               "};\n"
+                               "#ifdef HAVE_X\n"
+                               "int Lost(int x)\n"
+                               "#ifdef HAVE_Y\n"
+                               "{\n"
+                               "  if (x) {\n"
+                               "#else\n"
+                               "{\n"
+                               "  if (!x) {\n"
+                               "#endif\n"
+                               "    lost_call();\n"
+                               "  }\n"
+                               "  return x;\n"
+                               "}\n"
+                               "#endif\n"
+                               "}\n"
+                               "}\n"
+                               "#endif\n",
+                               CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t want[] = {
+        {"Class", "MatcherBase", 5, "p.g.testing.internal.MatcherBase"},
+        {"Class", "Second", 11, "p.g.testing.internal.Second"},
+        {"Method", "Second", 13, "p.g.testing.internal.Second.Second"},
+        {"Class", "Later", 25, "p.g.testing.internal.Later"},
+        {"Method", "Read", 27, "p.g.testing.internal.Later.Read"},
+    };
+    ASSERT_TRUE(defs_are_exactly(r, want, sizeof(want) / sizeof(want[0])));
+    ASSERT_TRUE(has_def(r, "Function", "Split"));
+    ASSERT_TRUE(has_def(r, "Function", "Lost"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* The class head sits below its `template <...>` line, where the misread
+ * Function starts, and a base class lends that Function its own name. */
+TEST(extract_cpp_export_macro_template_class_issue3335) {
+    CBMFileResult *r = extract("template <typename T>\n"
+                               "class GTEST_API_ Plain {\n"
+                               " public:\n"
+                               "  int Value() { return plain_call(); }\n"
+                               "};\n"
+                               "template <typename T>\n"
+                               "class GTEST_API_ Derived : public Base<T> {\n"
+                               " public:\n"
+                               "  int Value() { return derived_call(); }\n"
+                               "};\n",
+                               CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t want[] = {
+        {"Class", "Plain", 2, "p.g.Plain"},
+        {"Method", "Value", 4, "p.g.Plain.Value"},
+        {"Class", "Derived", 7, "p.g.Derived"},
+        {"Method", "Value", 9, "p.g.Derived.Value"},
+    };
+    ASSERT_TRUE(defs_are_exactly(r, want, sizeof(want) / sizeof(want[0])));
+    ASSERT_FALSE(has_def(r, "Function", "Plain"));
+    ASSERT_NULL(find_def(r, "Base"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* An export macro in the file does not hand scope to the expanded parse. The
+ * raw QN stays where a macro opens the namespace, and where the namespace is
+ * one #if branch's choice. */
+TEST(extract_cpp_export_macro_keeps_raw_scope_unproven_issue3335) {
+    CBMFileResult *r = extract("#define OPEN_NS namespace inner {\n"
+                               "#define CLOSE_NS }\n"
+                               "OPEN_NS\n"
+                               "class LIB_EXPORT_ Exported {\n"
+                               " public:\n"
+                               "  int Value() { return value_call(); }\n"
+                               "};\n"
+                               "int After(int x) { return consume(x); }\n"
+                               "CLOSE_NS\n",
+                               CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t macro_ns[] = {{"Function", "After", 8, "p.g.After"}};
+    ASSERT_TRUE(defs_are_exactly(r, macro_ns, 1));
+    ASSERT_TRUE(calls_only_from(r, "consume", "p.g.After"));
+    cbm_free_result(r);
+
+    r = extract("#ifndef SINGLE_GC\n"
+                "namespace gc {\n"
+                "#endif\n"
+                "class LIB_EXPORT_ Exported {\n"
+                " public:\n"
+                "  int Value() { return value_call(); }\n"
+                " private:\n"
+                "  int value_ = 0;\n"
+                "};\n"
+                "int After(int x) { return consume(x); }\n"
+                "#ifndef SINGLE_GC\n"
+                "}\n"
+                "#endif\n",
+                CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t branch_ns[] = {{"Function", "After", 10, "p.g.After"}};
+    ASSERT_TRUE(defs_are_exactly(r, branch_ns, 1));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A comment beside the macro that opens the namespace does not spell it. */
+TEST(extract_cpp_export_macro_comment_is_no_namespace_issue3335) {
+    CBMFileResult *r = extract("#ifndef NO_WRAP\n"
+                               "#define BEGIN namespace wrap {\n"
+                               "#define END }\n"
+                               "#else\n"
+                               "#define BEGIN\n"
+                               "#define END\n"
+                               "#endif\n"
+                               "BEGIN  // namespace wrap\n"
+                               "class GTEST_API_ Widget {\n"
+                               " public:\n"
+                               "  int Value() { return value_call(); }\n"
+                               "};\n"
+                               "int After(int x) { return consume(x); }\n"
+                               "END  // namespace wrap\n",
+                               CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t macro_ns[] = {{"Function", "After", 13, "p.g.After"}};
+    ASSERT_TRUE(defs_are_exactly(r, macro_ns, 1));
+    ASSERT_TRUE(calls_only_from(r, "consume", "p.g.After"));
+    cbm_free_result(r);
+
+    /* {the line that opens the namespace, the one that closes it, After's QN} */
+    static const char *const heads[][3] = {
+        {"OPEN /* namespace wrap { */", "CLOSE", "p.g.After"},
+        {"OPEN using namespace wrap;", "CLOSE", "p.g.After"},
+        {"OPEN const char *s = \"namespace wrap {\";", "CLOSE", "p.g.After"},
+        {"  /* { */ namespace /* wrap */ wrap {", "}", "p.g.wrap.After"},
+        {"inline namespace [[deprecated(\"{\")]] wrap // {\n{", "}", "p.g.wrap.After"},
+    };
+    for (size_t i = 0; i < sizeof(heads) / sizeof(heads[0]); i++) {
+        char src[512];
+        snprintf(src, sizeof(src),
+                 "#define OPEN namespace wrap {\n"
+                 "#define CLOSE }\n"
+                 "%s\n"
+                 "class GTEST_API_ Widget {\n"
+                 " public:\n"
+                 "  int Value() { return value_call(); }\n"
+                 "};\n"
+                 "int After(int x) { return consume(x); }\n"
+                 "%s\n",
+                 heads[i][0], heads[i][1]);
+        r = extract(src, CBM_LANG_CPP, "p", "g.h");
+        ASSERT_NOT_NULL(r);
+        const CBMDefinition *after = find_def(r, "After");
+        ASSERT_NOT_NULL(after);
+        ASSERT_STR_EQ(after->qualified_name, heads[i][2]);
+        cbm_free_result(r);
+    }
+    PASS();
+}
+
+/* gtest.h rescues more than 64 definitions: the classes after them still get
+ * their methods. */
+TEST(extract_cpp_export_macro_rescues_past_64_defs_issue3335) {
+    enum { CLASSES = 70, CAP = CLASSES * 80 };
+    static char src[CAP];
+    size_t len = 0;
+    for (int i = 0; i < CLASSES; i++) {
+        len += (size_t)snprintf(
+            src + len, CAP - len,
+            "class GTEST_API_ C%d {\n public:\n  C%d();\n  int M%d() { return %d; }\n};\n", i, i, i,
+            i);
+    }
+    ASSERT_LT(len, (size_t)CAP);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    ASSERT_TRUE(has_def(r, "Class", "C69"));
+    ASSERT_TRUE(has_def(r, "Method", "M0"));
+    ASSERT_TRUE(has_def(r, "Method", "M69"));
+    cbm_free_result(r);
+    PASS();
+}
+
+/* fmt's core.h: `unsigned(id) < unsigned(...)` reads as a template, the parse
+ * loses a brace and runs the class on to the end of the namespace. The free
+ * functions in that span are none of its methods. */
+TEST(extract_cpp_runaway_class_takes_no_methods_issue3335) {
+    CBMFileResult *r =
+        extract("#ifndef FMT_MODULE\n"
+                "#define FMT_BEGIN_NAMESPACE namespace fmt {\n"
+                "#define FMT_END_NAMESPACE }\n"
+                "#if defined(FMT_LIB_EXPORT)\n"
+                "FMT_BEGIN_NAMESPACE\n"
+                "template <typename Context> class basic_format_args {\n"
+                "  FMT_CONSTEXPR auto get(int id) const -> format_arg {\n"
+                "    if (!is_packed()) {\n"
+                "      if (unsigned(id) < unsigned(max_size())) arg = args_[id];\n"
+                "    }\n"
+                "    if (arg.type_ != detail::type::none_type) arg.value_ = values_[id];\n"
+                "  }\n"
+                "};\n"
+                "FMT_INLINE auto format_to(char (&out)[N], format_string<T...> fmt, T&&... args)\n"
+                "    -> format_to_result {\n"
+                "  return consume(out);\n"
+                "}\n"
+                "inline int arg(int x) { return arg_call(x); }\n"
+                "FMT_END_NAMESPACE\n"
+                "#endif\n"
+                "#endif\n",
+                CBM_LANG_CPP, "p", "g.h");
+    ASSERT_NOT_NULL(r);
+    static const want_def_t want[] = {
+        {"Function", "format_to", 14, "p.g.format_to"},
+        {"Function", "arg", 18, "p.g.arg"},
+    };
+    ASSERT_TRUE(has_def(r, "Class", "basic_format_args"));
+    ASSERT_TRUE(defs_are_exactly(r, want, sizeof(want) / sizeof(want[0])));
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── PR C1: C graph defects behind the C/Doxygen doc-link audit ──────── */
 
 static const CBMDefinition *c1_def(CBMFileResult *r, const char *label, const char *name) {
@@ -17483,6 +18116,25 @@ TEST(extract_cpp_export_macro_collector_raw_string_unterminated_issue1989) {
     char out[CBM_EXPORT_MACRO_MAX][CBM_EXPORT_MACRO_NAME_MAX];
     int n = cbm_export_macro_candidates(src, (int)strlen(src), out, CBM_EXPORT_MACRO_MAX);
     ASSERT_EQ(n, 0);
+    PASS();
+}
+
+/* #3335: one trailing underscore is part of the shape (googletest's
+ * GTEST_API_); the collected name keeps it, as the define must match the token. */
+TEST(extract_cpp_export_macro_collector_trailing_underscore_issue3335) {
+    const char *src = "class GTEST_API_ A; class LIB_EXPORT_ B; class LIB_IMPORT_ C;\n"
+                      "class LIB_DLLEXPORT_ D; class LIB_DEPRECATED_ E; class UI_API F;\n"
+                      "class GTEST_API_ Again; /* NOTE_API_ */ const char *s = \"TEXT_API_\";\n"
+                      "int GTEST_API__, X_API_, _API_, Mixed_API_, TIMEOUT_MS_, GTEST_API_EXTRA;\n"
+                      "int API_, MAX_SIZE, _;\n";
+    static const char *const want[] = {"GTEST_API_",     "LIB_EXPORT_",     "LIB_IMPORT_",
+                                       "LIB_DLLEXPORT_", "LIB_DEPRECATED_", "UI_API"};
+    char out[CBM_EXPORT_MACRO_MAX][CBM_EXPORT_MACRO_NAME_MAX];
+    int n = cbm_export_macro_candidates(src, (int)strlen(src), out, CBM_EXPORT_MACRO_MAX);
+    ASSERT_EQ(n, 6);
+    for (int i = 0; i < n; i++) {
+        ASSERT_STR_EQ(out[i], want[i]);
+    }
     PASS();
 }
 
@@ -23726,6 +24378,107 @@ TEST(grpc_proto_service_carries_its_package_issue953) {
     PASS();
 }
 
+/* "<service> <method>" of the one go-kit gRPC client `body` makes, "?" for a name
+ * left to another file, "" when the call is not marked. */
+static const char *go_kit_names(const char *import, const char *body) {
+    static char out[256];
+    char source[2048];
+    snprintf(source, sizeof(source),
+             "package web\n\nimport %s\n\n"
+             "const cartService = \"cart.v1.Cart\"\n\n"
+             "var changing = \"cart.v1.Cart\"\n\n%s\n\n"
+             "const getMethod = `Get`\n",
+             import, body);
+    CBMFileResult *r = extract(source, CBM_LANG_GO, "t", "web/page.go");
+    out[0] = '\0';
+    for (int i = 0; r && i < r->calls.count; i++) {
+        const CBMCall *call = &r->calls.items[i];
+        if (call->go_kit_grpc_client) {
+            const char *service = call->args[1].value;
+            const char *method = call->args[2].value;
+            snprintf(out, sizeof(out), "%s %s", service ? service : "?", method ? method : "?");
+        }
+    }
+    cbm_free_result(r);
+    return out;
+}
+
+/* issue #3537: go-kit's grpc.NewClient takes the service and the method as
+ * strings. Only a literal or a constant tells them. */
+TEST(go_kit_grpc_client_names_issue3537) {
+    const char *kit = "grpctransport \"github.com/go-kit/kit/transport/grpc\"";
+    const char *plain = "\"github.com/go-kit/kit/transport/grpc\"";
+    const char *http = "grpctransport \"github.com/go-kit/kit/transport/http\"";
+#define KIT_NEW(args) "grpctransport.NewClient(" args ", enc, dec, Reply{})"
+#define KIT_FN(params, body) "func New(" params ") {\n" body "\n}"
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, \"cart.v1.Cart\", \"Get\""))),
+                  "cart.v1.Cart Get");
+    ASSERT_STR_EQ(go_kit_names(plain, KIT_FN("conn C", "grpc.NewClient(conn, \"cart.v1.Cart\", "
+                                                       "\"Get\", enc, dec, Reply{}).Endpoint()")),
+                  "cart.v1.Cart Get");
+    /* Constants of the file, one declared below; a comment is no argument. */
+    ASSERT_STR_EQ(
+        go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, // c\n cartService, getMethod"))),
+        "cart.v1.Cart Get");
+    ASSERT_STR_EQ(go_kit_names(kit, "var client = " KIT_NEW("conn, cartService, \"Get\"")),
+                  "cart.v1.Cart Get");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", "const cartService = \"cart.v2.Cart\"\n" KIT_NEW(
+                                                         "conn, cartService, \"Get\""))),
+                  "cart.v2.Cart Get");
+    /* Names this file does not declare. */
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, otherService, \"Get\""))),
+                  "? Get");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, names.Cart, \"Get\""))),
+                  "? Get");
+    /* A variable, a parameter, a local that hides the constant, an expression. */
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, changing, \"Get\""))), "");
+    ASSERT_STR_EQ(
+        go_kit_names(kit, KIT_FN("conn C, method string", KIT_NEW("conn, cartService, method"))),
+        "");
+    ASSERT_STR_EQ(
+        go_kit_names(kit, KIT_FN("cartService string", KIT_NEW("conn, cartService, \"Get\""))), "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", "cartService := pick()\n" KIT_NEW(
+                                                         "conn, cartService, \"Get\""))),
+                  "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", "for _, m := range methods {\n" KIT_NEW(
+                                                         "conn, cartService, m") "\n}")),
+                  "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("cfg C", KIT_NEW("conn, cfg.Service, \"Get\""))), "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", KIT_NEW("conn, \"cart.\" + v, \"Get\""))), "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", "{\nconst cartService = \"cart.v2.Cart\"\n"
+                                                     "use(cartService)\n}\n" KIT_NEW(
+                                                         "conn, cartService, \"Get\""))),
+                  "");
+    /* NewClient of another package, or of a value that hides the import. */
+    ASSERT_STR_EQ(go_kit_names(http, KIT_FN("conn C", KIT_NEW("conn, \"cart.v1.Cart\", \"Get\""))),
+                  "");
+    ASSERT_STR_EQ(
+        go_kit_names(kit, KIT_FN("grpctransport F", KIT_NEW("conn, \"cart.v1.Cart\", \"Get\""))),
+        "");
+    ASSERT_STR_EQ(go_kit_names(kit, KIT_FN("conn C", "other.NewClient(conn, \"cart.v1.Cart\", "
+                                                     "\"Get\", enc, dec, Reply{})")),
+                  "");
+#undef KIT_FN
+#undef KIT_NEW
+    PASS();
+}
+
+/* A Go constant that is spelled like a proto service carries the name. */
+TEST(go_constant_carries_its_grpc_service_issue3537) {
+    CBMFileResult *r = extract("package names\n\nconst (\n\tCart = \"cart.v1.Cart\"\n"
+                               "\tHost = \"cart.example.com\"\n\tPath = \"/cart.v1.Cart/Get\"\n"
+                               "\tDots = \"cart..Cart\"\n)\n\nvar Changing = \"cart.v1.Cart\"\n",
+                               CBM_LANG_GO, "t", "names/names.go");
+    ASSERT_NOT_NULL(r);
+    ASSERT_STR_EQ(grpc_service_of(r, "Cart"), "cart.v1.Cart");
+    ASSERT_STR_EQ(grpc_service_of(r, "Host"), "");
+    ASSERT_STR_EQ(grpc_service_of(r, "Path"), "");
+    ASSERT_STR_EQ(grpc_service_of(r, "Dots"), "");
+    ASSERT_STR_EQ(grpc_service_of(r, "Changing"), "");
+    cbm_free_result(r);
+    PASS();
+}
+
 /* The service a generated Go client calls is spelled in its file: in the
  * *_FullMethodName constants, or in Invoke's argument in older output. */
 TEST(grpc_go_client_carries_its_service_issue953) {
@@ -23764,6 +24517,8 @@ TEST(grpc_go_client_carries_its_service_issue953) {
 SUITE(extraction) {
     RUN_TEST(grpc_proto_service_carries_its_package_issue953);
     RUN_TEST(grpc_go_client_carries_its_service_issue953);
+    RUN_TEST(go_kit_grpc_client_names_issue3537);
+    RUN_TEST(go_constant_carries_its_grpc_service_issue3537);
 #ifdef _WIN32
     RUN_TEST(extraction_marker_round_trips_non_ascii_environment_path);
 #endif
@@ -23998,6 +24753,11 @@ SUITE(extraction) {
     RUN_TEST(kotlin_class);
     RUN_TEST(scala_function);
     RUN_TEST(scala_class);
+    RUN_TEST(extract_scala_named_infix_call_names_its_receiver);
+    RUN_TEST(extract_scala_operators_patterns_and_infix_types_keep_their_form);
+    RUN_TEST(extract_scala_plain_call_after_a_leading_operator_stays_bare);
+    RUN_TEST(extract_scala_infix_chain_callees_stay_short);
+    RUN_TEST(extract_scala_infix_call_on_another_object_is_no_self_recursion);
     RUN_TEST(dart_class);
     RUN_TEST(dart_extension_members);
     RUN_TEST(dart_mixin_members);
@@ -24455,6 +25215,16 @@ SUITE(extraction) {
     RUN_TEST(extract_cpp_export_macro_inline_method_recovery_issue1989);
     RUN_TEST(extract_cpp_export_macro_negative_control_ordinary_caps_issue1989);
     RUN_TEST(extract_c_export_macro_recovery_issue1989);
+    RUN_TEST(extract_cpp_export_macro_restores_namespace_issue3335);
+    RUN_TEST(extract_cpp_export_macro_keeps_outer_namesakes_issue3335);
+    RUN_TEST(extract_cpp_export_macro_keeps_reopened_outer_issue3335);
+    RUN_TEST(extract_cpp_export_macro_projection_keeps_correction_issue3335);
+    RUN_TEST(extract_cpp_export_macro_template_class_issue3335);
+    RUN_TEST(extract_cpp_export_macro_keeps_raw_scope_unproven_issue3335);
+    RUN_TEST(extract_cpp_export_macro_comment_is_no_namespace_issue3335);
+    RUN_TEST(extract_cpp_export_macro_rescues_past_64_defs_issue3335);
+    RUN_TEST(extract_cpp_runaway_class_takes_no_methods_issue3335);
+    RUN_TEST(extract_cpp_export_macro_collector_trailing_underscore_issue3335);
     RUN_TEST(extract_cpp_macro_prefixed_function_names_c1);
     RUN_TEST(extract_cpp_macro_prefixed_lsp_caller_c1);
     RUN_TEST(extract_c_macro_prefixed_function_name_c1);

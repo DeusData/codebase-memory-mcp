@@ -444,6 +444,40 @@ static void go_index_free_list(const char *key, void *val, void *userdata) {
     cbm_free(CBM_MEM_CLASS_SEMANTIC, list);
 }
 
+/* An update holds the unchanged files' nodes as stand-ins without their edges
+ * (pipeline_incremental.c): a kept interface has no methods there, so no
+ * re-created type could satisfy it. Load the DEFINES_METHOD edges of every
+ * kept Go interface as read-only stand-in edges first. Kept types need
+ * nothing: their methods are found by QN (go_index_visit_node). A no-op in a
+ * full build. Returns false on failure. */
+static bool go_load_kept_interfaces(cbm_pipeline_ctx_t *ctx, const cbm_gbuf_node_t **ifaces,
+                                    int iface_count) {
+    if (!ctx->load_standin_edges || iface_count == 0) {
+        return true;
+    }
+    int64_t *kept = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, (size_t)iface_count * sizeof(*kept));
+    if (!kept) {
+        return false;
+    }
+    int n = 0;
+    for (int i = 0; i < iface_count; i++) {
+        const cbm_gbuf_node_t *iface = ifaces[i];
+        if (iface->id > ctx->standin_max_id || !iface->file_path ||
+            !fp_ends_with(iface->file_path, ".go")) {
+            continue;
+        }
+        const cbm_gbuf_edge_t **dm = NULL;
+        int dm_count = 0;
+        cbm_gbuf_find_edges_by_source_type(ctx->gbuf, iface->id, "DEFINES_METHOD", &dm, &dm_count);
+        if (dm_count == 0) {
+            kept[n++] = iface->id;
+        }
+    }
+    bool ok = n == 0 || ctx->load_standin_edges(ctx->standin_ud, ctx->gbuf, kept, n) >= 0;
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, kept);
+    return ok;
+}
+
 int cbm_pipeline_implements_go(cbm_pipeline_ctx_t *ctx) {
     int edge_count = 0;
 
@@ -452,6 +486,11 @@ int cbm_pipeline_implements_go(cbm_pipeline_ctx_t *ctx) {
     int iface_count = 0;
     if (cbm_gbuf_find_by_label(ctx->gbuf, "Interface", &ifaces, &iface_count) != 0) {
         return 0;
+    }
+    if (!go_load_kept_interfaces(ctx, ifaces, iface_count)) {
+        /* Implementations of kept interfaces would go missing: the repair declines. */
+        ctx->standin_failed = true;
+        cbm_log_warn("pass.implements_go.standin_failed", "interfaces", itoa_log(iface_count));
     }
 
     /* Find candidate concrete types. In Go the type that satisfies an interface
@@ -744,10 +783,34 @@ static CBMFileResult *sem_get_or_extract(cbm_pipeline_ctx_t *ctx, int file_idx,
     return r;
 }
 
-/* Resolve Rust impl traits for one file's extraction results. */
+void cbm_semantic_impl_trait_edge(cbm_gbuf_t *edges, const cbm_gbuf_node_t *type,
+                                  const cbm_gbuf_node_t *trait, const char *rel) {
+    if (!rel || !type->file_path || strcmp(type->file_path, rel) == 0) {
+        cbm_gbuf_insert_edge(edges, type->id, trait->id, "IMPLEMENTS", "{}");
+        return;
+    }
+    /* An escape writes up to six bytes for one; a path cut short would name
+     * another file, so the buffer holds the whole of it. */
+    static const char head[] = "{\"impl_file\":\"";
+    static const char tail[] = "\"}";
+    size_t cap = sizeof(head) + (strlen(rel) * strlen("\\u0000")) + sizeof(tail);
+    char *props = cbm_alloc(CBM_MEM_CLASS_SEMANTIC, cap);
+    if (!props) {
+        cbm_gbuf_insert_edge(edges, type->id, trait->id, "IMPLEMENTS", "{}");
+        return;
+    }
+    memcpy(props, head, sizeof(head));
+    size_t at = sizeof(head) - SKIP_ONE;
+    at += (size_t)cbm_json_escape(props + at, (int)(cap - at), rel);
+    memcpy(props + at, tail, sizeof(tail));
+    cbm_gbuf_insert_edge(edges, type->id, trait->id, "IMPLEMENTS", props);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, props);
+}
+
+/* Resolve Rust impl traits for the extraction results of one file, `rel`. */
 static int resolve_impl_traits(cbm_pipeline_ctx_t *ctx, const CBMFileResult *result,
-                               const char *module_qn, const char **imp_keys, const char **imp_vals,
-                               int imp_count) {
+                               const char *rel, const char *module_qn, const char **imp_keys,
+                               const char **imp_vals, int imp_count) {
     int count = 0;
     for (int t = 0; t < result->impl_traits.count; t++) {
         CBMImplTrait *it = &result->impl_traits.items[t];
@@ -767,7 +830,7 @@ static int resolve_impl_traits(cbm_pipeline_ctx_t *ctx, const CBMFileResult *res
         const cbm_gbuf_node_t *tn = cbm_gbuf_find_by_qn(ctx->gbuf, trait_qn);
         const cbm_gbuf_node_t *sn = cbm_gbuf_find_by_qn(ctx->gbuf, struct_qn);
         if (tn && sn && tn->id != sn->id) {
-            cbm_gbuf_insert_edge(ctx->gbuf, sn->id, tn->id, "IMPLEMENTS", "{}");
+            cbm_semantic_impl_trait_edge(ctx->gbuf, sn, tn, rel);
             count++;
         }
     }
@@ -831,7 +894,7 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
 
         /* ── IMPLEMENTS from impl_traits (Rust) ─────────────────── */
         implements_count +=
-            resolve_impl_traits(ctx, result, module_qn, imp_keys, imp_vals, imp_count);
+            resolve_impl_traits(ctx, result, rel, module_qn, imp_keys, imp_vals, imp_count);
         cbm_registry_caller_file_end();
 
         free(module_qn);
@@ -1074,17 +1137,69 @@ static int ovr_class_overrides(cbm_gbuf_t *gb, int64_t cls_id, ovr_walk_t *w) {
     return created;
 }
 
+/* An update holds the unchanged files' nodes as stand-ins without their edges
+ * (pipeline_incremental.c), so a re-created class would find no methods on a
+ * kept ancestor. Load the kept part of every chain before the walk, breadth
+ * first and each stand-in once: its own bases and its methods, as read-only
+ * stand-in edges. A no-op in a full build. Returns false on failure. */
+static bool ovr_load_kept_ancestors(cbm_pipeline_ctx_t *ctx, const ovr_id_list_t *classes) {
+    if (!ctx->load_standin_edges || classes->count == 0) {
+        return true;
+    }
+    cbm_gbuf_t *gb = ctx->gbuf;
+    ovr_id_list_t seen = {0};
+    ovr_id_list_t level = {0};
+    ovr_id_list_t fresh = {0};
+    ovr_id_list_t kept = {0};
+    bool ok = true;
+    for (int i = 0; i < classes->count && ok; i++) {
+        ok = ovr_push_bases(gb, classes->ids[i], &level);
+    }
+    while (ok && level.count > 0) {
+        ovr_ids_normalize(&level);
+        fresh.count = 0;
+        kept.count = 0;
+        for (int i = 0; i < level.count && ok; i++) {
+            int64_t id = level.ids[i];
+            if (ovr_ids_has(&seen, id)) {
+                continue;
+            }
+            ok = ovr_ids_push(&fresh, id) && (id > ctx->standin_max_id || ovr_ids_push(&kept, id));
+        }
+        for (int i = 0; i < fresh.count && ok; i++) {
+            ok = ovr_ids_push(&seen, fresh.ids[i]);
+        }
+        ovr_ids_normalize(&seen);
+        if (ok && kept.count > 0) {
+            ok = ctx->load_standin_edges(ctx->standin_ud, gb, kept.ids, kept.count) >= 0;
+        }
+        level.count = 0;
+        for (int i = 0; i < fresh.count && ok; i++) {
+            ok = ovr_push_bases(gb, fresh.ids[i], &level);
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, seen.ids);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, level.ids);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, fresh.ids);
+    cbm_free(CBM_MEM_CLASS_SEMANTIC, kept.ids);
+    return ok;
+}
+
 int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx) {
     if (!ctx || !ctx->gbuf) {
         return 0;
     }
-    /* Every class with at least one explicit base, once, in id order. */
+    /* Every class with at least one explicit base, once, in id order. A
+     * stand-in edge is a kept class's own, whose overrides stand already. */
     ovr_id_list_t classes = {0};
     for (int t = 0; t < OVR_BASE_EDGE_TYPE_COUNT; t++) {
         const cbm_gbuf_edge_t **edges = NULL;
         int edge_count = 0;
         cbm_gbuf_find_edges_by_type(ctx->gbuf, ovr_base_edge_types[t], &edges, &edge_count);
         for (int e = 0; e < edge_count; e++) {
+            if (cbm_gbuf_edge_is_standin(ctx->gbuf, edges[e])) {
+                continue;
+            }
             if (!ovr_ids_push(&classes, edges[e]->source_id)) {
                 cbm_free(CBM_MEM_CLASS_SEMANTIC, classes.ids);
                 return 0;
@@ -1092,6 +1207,11 @@ int cbm_pipeline_override_explicit(cbm_pipeline_ctx_t *ctx) {
         }
     }
     ovr_ids_normalize(&classes);
+    if (!ovr_load_kept_ancestors(ctx, &classes)) {
+        /* Overrides of kept bases would go missing: the repair declines. */
+        ctx->standin_failed = true;
+        cbm_log_warn("pass.overrides.standin_failed", "classes", itoa_log(classes.count));
+    }
 
     int created = 0;
     ovr_walk_t walk = {0};

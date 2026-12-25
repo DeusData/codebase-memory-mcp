@@ -308,6 +308,13 @@ void cbm_registry_free(cbm_registry_t *r);
 void cbm_registry_add(cbm_registry_t *r, const char *name, const char *qualified_name,
                       const char *label, bool is_test);
 
+/* From here on a new entry goes among its name's candidates where the path of
+ * its file, read from `gbuf`, belongs, not last. A full index registers the
+ * files by path, and the first of several equal candidates is taken; an update
+ * registers the re-parsed files after all others and would take another one.
+ * The entries registered so far must be in that order. */
+void cbm_registry_keep_path_order(cbm_registry_t *r, const cbm_gbuf_t *gbuf);
+
 /* The test-double path rule, for the registry's ranking only: true when the
  * repo-relative path of a symbol's defining file has a directory segment named
  * exactly `fake`, `mock`, `mocks`, `testing` or `testutil`, or its file name
@@ -770,6 +777,12 @@ bool cbm_call_never_names_data(CBMLanguage lang);
 
 /* Get the label of a qualified name, or NULL if not found. */
 const char *cbm_registry_label_of(const cbm_registry_t *r, const char *qn);
+
+/* Change the label of a registered symbol from `from` to `to`; no-op when it is
+ * absent or carries another label. Adding it again would not do: the first
+ * registration of a QN wins. Call before any resolver reads the registry. */
+void cbm_registry_relabel(cbm_registry_t *r, const char *qualified_name, const char *from,
+                          const char *to);
 bool cbm_registry_scope_judgeable(const cbm_registry_t *r, const char *scope, size_t len,
                                   const char *candidate_qn);
 
@@ -778,6 +791,14 @@ bool cbm_registry_scope_judgeable(const cbm_registry_t *r, const char *scope, si
  * fences that field as `<qn>#field`), the field is the target. Returns the
  * field's QN, else `qn`. Pure; unit-tested in test_registry.c. */
 const char *cbm_registry_value_target(const cbm_registry_t *r, const char *qn);
+
+/* Whether `qn`, a definition named `name`, is a field beside the method of its
+ * own name (`<Owner>.<name>#field`, with the Method `<Owner>.<name>`): a call
+ * by the name means the method. The fence alone does not say so: members of a
+ * C++ template specialization can share a cut-off qualified name, and the
+ * field's twin then is a method of another name. Pure; unit-tested in
+ * test_registry.c. */
+bool cbm_registry_field_beside_method(const cbm_registry_t *r, const char *qn, const char *name);
 
 /* Find all QNs with a given simple name. Sets *out and *count.
  * Caller does NOT free the array (owned by registry). */

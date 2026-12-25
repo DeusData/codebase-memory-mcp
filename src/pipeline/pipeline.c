@@ -26,6 +26,7 @@ enum { CBM_DIR_PERMS = 0755, PL_RING = 4, PL_RING_MASK = 3, PL_SEQ_PASSES = 7 };
 #include "pipeline/pass_lsp_cross.h"
 #include "pipeline/pass_ensemble_routing.h"
 #include "pipeline/site_bind.h"
+#include "pipeline/rust_scope.h"
 #include "pipeline/worker_pool.h"
 #include "graph_buffer/graph_buffer.h"
 #include "git/git_context.h"
@@ -2048,51 +2049,47 @@ const char *cbm_stem_marks_folder_qn(const cbm_stem_marks_t *m, const char *proj
     return n >= 0 && (size_t)n < buf_size ? buf : NULL;
 }
 
-/* Create Project, Folder/Package, and File nodes in the graph buffer. */
-/* Walk directory chain upward, creating Folder nodes and CONTAINS_FOLDER edges. */
+/* Create the Folder nodes of `dir` and of the directories above it, each with
+ * the CONTAINS_FOLDER edge from its parent: from the top down, because the
+ * edge needs the parent's node. A directory in `seen_dirs` is done, and so is
+ * everything above it. */
 static void create_folder_chain(cbm_pipeline_t *p, const cbm_stem_marks_t *marks, const char *dir,
                                 CBMHashTable *seen_dirs) {
+    if (dir[0] == '\0' || cbm_ht_get(seen_dirs, dir)) {
+        return;
+    }
+    const cbm_gbuf_node_t *parent =
+        cbm_gbuf_find_by_qn(p->gbuf, p->branch_qn ? p->branch_qn : p->project_name);
     char *walk = strdup(dir);
-    while (walk[0] != '\0' && !cbm_ht_get(seen_dirs, walk)) {
-        cbm_ht_set(seen_dirs, strdup(walk), intptr_to_ptr(SKIP_ONE));
-        char folder_buf[CBM_SZ_8K];
-        const char *folder_qn =
-            cbm_stem_marks_folder_qn(marks, p->project_name, walk, folder_buf, sizeof(folder_buf));
-        const char *dir_base = strrchr(walk, '/');
-        dir_base = dir_base ? dir_base + SKIP_ONE : walk;
-        cbm_gbuf_upsert_node(p->gbuf, "Folder", dir_base, folder_qn, walk, 0, 0, "{}");
-
-        char *pdir = strdup(walk);
-        char *ps = strrchr(pdir, '/');
-        if (ps) {
-            *ps = '\0';
-        } else {
-            free(pdir);
-            pdir = strdup("");
+    char *base = walk;
+    while (base) {
+        char *slash = strchr(base, '/');
+        if (slash) {
+            *slash = '\0'; /* `walk` is now the directory at this depth */
         }
-        const char *pqn;
-        char pqn_buf[CBM_SZ_8K];
-        if (pdir[0] == '\0') {
-            pqn = p->branch_qn ? p->branch_qn : p->project_name;
-        } else {
-            pqn = cbm_stem_marks_folder_qn(marks, p->project_name, pdir, pqn_buf, sizeof(pqn_buf));
+        char qn_buf[CBM_SZ_8K];
+        const char *qn =
+            cbm_stem_marks_folder_qn(marks, p->project_name, walk, qn_buf, sizeof(qn_buf));
+        bool is_new = !cbm_ht_get(seen_dirs, walk);
+        if (is_new) {
+            cbm_ht_set(seen_dirs, strdup(walk), intptr_to_ptr(SKIP_ONE));
+            cbm_gbuf_upsert_node(p->gbuf, "Folder", base, qn, walk, 0, 0, "{}");
         }
-        const cbm_gbuf_node_t *fn = folder_qn ? cbm_gbuf_find_by_qn(p->gbuf, folder_qn) : NULL;
-        const cbm_gbuf_node_t *pn = pqn ? cbm_gbuf_find_by_qn(p->gbuf, pqn) : NULL;
-        if (fn && pn) {
-            cbm_gbuf_insert_edge(p->gbuf, pn->id, fn->id, "CONTAINS_FOLDER", "{}");
+        const cbm_gbuf_node_t *folder = qn ? cbm_gbuf_find_by_qn(p->gbuf, qn) : NULL;
+        if (is_new && folder && parent) {
+            cbm_gbuf_insert_edge(p->gbuf, parent->id, folder->id, "CONTAINS_FOLDER", "{}");
         }
-        char *up = strrchr(walk, '/');
-        if (up) {
-            *up = '\0';
-        } else {
-            walk[0] = '\0';
+        parent = folder;
+        base = NULL;
+        if (slash) {
+            *slash = '/';
+            base = slash + SKIP_ONE;
         }
-        free(pdir);
     }
     free(walk);
 }
 
+/* Create Project, Folder/Package, and File nodes in the graph buffer. */
 static int pass_structure(cbm_pipeline_t *p, const cbm_stem_marks_t *marks,
                           const cbm_file_info_t *files, int file_count) {
     cbm_log_info("pass.start", "pass", "structure", "files", itoa_buf(file_count));
@@ -2540,6 +2537,9 @@ static void predump_complexity(cbm_pipeline_ctx_t *ctx) {
 static void predump_ensemble(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_pass_ensemble_routing(ctx);
 }
+static void predump_route_tests(cbm_pipeline_ctx_t *ctx) {
+    (void)cbm_pipeline_tests_over_routes(ctx->gbuf);
+}
 static void predump_importance(cbm_pipeline_ctx_t *ctx) {
     cbm_pipeline_pass_importance(ctx);
 }
@@ -2819,6 +2819,7 @@ static void run_predump_passes(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx) {
         {predump_doclinks, "doclinks", PREDUMP_EVERY_MODE},
         {predump_route, "route_match", PREDUMP_EVERY_MODE},
         {predump_ensemble, "ensemble_routing", PREDUMP_EVERY_MODE},
+        {predump_route_tests, "route_tests", PREDUMP_EVERY_MODE},
         {predump_sim, "similarity", PREDUMP_SKIP_FAST},
         {predump_sem, "semantic_edges", PREDUMP_FAST_DOC_CANDIDATES},
         {predump_complexity, "complexity", PREDUMP_EVERY_MODE},
@@ -2988,6 +2989,7 @@ static int run_sequential_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
      * are done with it. */
     cbm_pipeline_site_scope_free(ctx->site_scope);
     ctx->site_scope = NULL;
+    cbm_rust_scope_end(ctx);
     /* Consume infra bindings (YAML/HCL topic/queue/scheduler → endpoint) so
      * INFRA_MAPS edges also form on the sequential path, not just the parallel
      * one. process_one_infra_binding self-creates the topic Route node when no
@@ -3083,12 +3085,14 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
     cbm_mem_collect();
     cbm_log_info("mem.collect", "phase", "post_extract", "rss_mb",
                  itoa_buf((int)(cbm_mem_rss() / (1024 * 1024))));
+    cbm_rust_scope_begin(ctx, files, file_count, cache);
     cbm_clock_gettime(CLOCK_MONOTONIC, t);
     rc = cbm_build_registry_from_cache(ctx, files, file_count, cache);
     cbm_log_info("pass.timing", "pass", "registry_build", "elapsed_ms",
                  itoa_buf((int)elapsed_ms(*t)));
     pipeline_phase_mark("registry_build");
     if (rc != 0 || check_cancel(p)) {
+        cbm_rust_scope_end(ctx);
         for (int i = 0; i < file_count; i++) {
             if (cache[i]) {
                 cbm_free_result(cache[i]);
@@ -3184,6 +3188,7 @@ static int run_parallel_pipeline(cbm_pipeline_t *p, cbm_pipeline_ctx_t *ctx,
         }
     }
     CBM_PROF_END_N("lsp_cross_prepare", "2_surface_rows", t_surfaces, file_count);
+    cbm_pxc_reconcile_cpp_namespace_defs(ctx->gbuf, all_defs, def_count);
     /* Build inverted index: module_qn → defs. The fused resolve_worker
      * uses this to filter the global all_defs[] down to just the defs
      * each file actually needs (own_module + imported modules) — the
@@ -3242,6 +3247,7 @@ cross_lsp_cleanup:
      * resolve, and the scope is built before that jump. */
     cbm_pipeline_site_scope_free(ctx->site_scope);
     ctx->site_scope = NULL;
+    cbm_rust_scope_end(ctx);
     if (rc == CBM_PIPELINE_ABORT_OVER_BUDGET) {
         cbm_log_error("mem.budget.exceeded", "phase", "lsp_cross_prepare", "action", "fail_whole");
     }
@@ -4480,6 +4486,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
     cbm_clock_gettime(CLOCK_MONOTONIC, &t0);
     cbm_path_alias_collection_t *path_aliases = NULL;
     cbm_include_universe_t *include_universe = NULL;
+    cbm_python_packages_t *python_packages = NULL;
     CBMHashTable *indexed_files = NULL;
     cbm_file_hash_t *baseline_manifest = NULL;
     int baseline_count = 0;
@@ -4648,6 +4655,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         cbm_load_path_aliases_excluded(p->repo_path, p->excluded_dirs, p->excluded_count);
     /* The path rule's universe (include_path.h): the run's indexed files. */
     include_universe = cbm_include_universe_new(files, file_count);
+    python_packages = cbm_python_packages_new(files, file_count);
     indexed_files = cbm_pipeline_indexed_files_new(files, file_count);
     if (!indexed_files) {
         rc = CBM_NOT_FOUND;
@@ -4672,6 +4680,7 @@ static int cbm_pipeline_run_staged(cbm_pipeline_t *p) {
         .excluded_dirs = p->excluded_dirs,
         .excluded_count = p->excluded_count,
         .include_universe = include_universe,
+        .python_packages = python_packages,
     };
 
     rc = run_extraction_phase(p, &ctx, files, file_count);
@@ -4706,6 +4715,7 @@ cleanup:
     p->registry = NULL;
     cbm_path_alias_collection_free(path_aliases);
     cbm_include_universe_free(include_universe);
+    cbm_python_packages_free(python_packages);
     cbm_ht_free(indexed_files); /* keys borrowed from files */
     if (restore_requested_discovery) {
         cbm_discover_free_excluded(p->excluded_dirs, p->excluded_count);

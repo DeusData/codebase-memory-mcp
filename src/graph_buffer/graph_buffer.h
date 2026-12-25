@@ -167,6 +167,13 @@ int cbm_gbuf_load_from_db(cbm_gbuf_t *gb, const char *db_path, const char *proje
 typedef void (*cbm_gbuf_node_visitor_fn)(const cbm_gbuf_node_t *node, void *userdata);
 void cbm_gbuf_foreach_node(const cbm_gbuf_t *gb, cbm_gbuf_node_visitor_fn fn, void *userdata);
 
+/* Give label `to` to every node labelled `from` that `match` accepts, and keep
+ * the label index in step; linear in the nodes labelled `from`. `match` may
+ * rewrite the node's properties, but must add and remove no node. */
+typedef bool (*cbm_gbuf_node_match_fn)(const cbm_gbuf_node_t *node, void *userdata);
+void cbm_gbuf_relabel_nodes(cbm_gbuf_t *gb, const char *from, const char *to,
+                            cbm_gbuf_node_match_fn match, void *userdata);
+
 /* Iterate all edges. */
 typedef void (*cbm_gbuf_edge_visitor_fn)(const cbm_gbuf_edge_t *edge, void *userdata);
 void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, void *userdata);
@@ -178,6 +185,22 @@ void cbm_gbuf_foreach_edge(const cbm_gbuf_t *gb, cbm_gbuf_edge_visitor_fn fn, vo
  * Returns 0 on error. */
 int64_t cbm_gbuf_insert_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id, const char *type,
                              const char *properties_json);
+
+/* Insert a read-only stand-in edge: an edge an unchanged file made, which an
+ * update loads so that a pass reads what a full build sees (pipeline_delta.c
+ * cbm_delta_load_standin_edges). Readers see it like any edge; no writer may
+ * persist it (cbm_gbuf_edge_is_standin). An identical edge already in the
+ * buffer stays as it is, unmarked; an identical edge a pass inserts later
+ * (cbm_gbuf_insert_edge) unmarks the stand-in, which is then written. Returns
+ * the edge's temp ID, 0 on error. */
+int64_t cbm_gbuf_insert_standin_edge(cbm_gbuf_t *gb, int64_t source_id, int64_t target_id,
+                                     const char *type);
+
+/* True when `edge` was inserted as a stand-in. */
+bool cbm_gbuf_edge_is_standin(const cbm_gbuf_t *gb, const cbm_gbuf_edge_t *edge);
+
+/* Number of stand-in edges inserted (tests). */
+int cbm_gbuf_standin_edge_count(const cbm_gbuf_t *gb);
 
 /* Find edges from source_id with given type.
  * Sets *out and *count. Caller does NOT free. */
