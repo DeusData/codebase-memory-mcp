@@ -137,8 +137,12 @@
  * re-extracted.
  * 19: the "py" facts mark the imports that keep their name (facts version 3,
  * CBM_PY_NS_SETTLED). A version-18 row has no mark: a package of an unchanged
- * file would forget names a full index keeps; it must be re-extracted. */
-enum { SURFACE_CODEC_VERSION = 19 };
+ * file would forget names a full index keeps; it must be re-extracted.
+ * 20: C# type definitions carry their fields and properties in "fd" (#3457). A
+ * version-19 C# row has no "fd", so cross-file member chains like
+ * `Registry.Instance.Get<Widget>(true)` would stay untyped after an update;
+ * it must be re-extracted. */
+enum { SURFACE_CODEC_VERSION = 20 };
 
 /* Labels the incremental name registry serves that pxc_map_label does NOT
  * carry into the CBMLSPDef set. Their (name, qn, label) triple must still

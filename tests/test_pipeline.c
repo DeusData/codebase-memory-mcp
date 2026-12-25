@@ -37926,6 +37926,87 @@ TEST(pipeline_csharp_generic_method_return_parallel_issue3457) {
     return cs_generic_return_case(false);
 }
 
+/* #3457: exact issue repro (`var w = Registry.Instance.Get<Widget>(true); w.Refresh();`)
+ * plus static property, cross-file same-namespace field, inherited field, and
+ * generic class field across both sequential and parallel resolvers. */
+static int cs_cross_file_fields_case(bool sequential) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_cs_fields_3457_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    write_temp_file(tmp, "Types.cs",
+                    "namespace Demo {\n"
+                    "    public class Widget { public void Refresh() { } }\n"
+                    "    public class Gadget { public void Refresh() { } }\n"
+                    "}\n");
+    write_temp_file(tmp, "Lib.cs",
+                    "namespace Demo {\n"
+                    "    public class Registry {\n"
+                    "        public static Registry Instance;\n"
+                    "        public static Registry Default { get; }\n"
+                    "        public Widget Primary;\n"
+                    "        public Widget? MaybeWidget { get; }\n"
+                    "        public T Get<T>(bool create) where T : new() { return new T(); }\n"
+                    "    }\n"
+                    "    public class BaseHolder { public Widget Inherited; }\n"
+                    "    public class SubHolder : BaseHolder { }\n"
+                    "}\n");
+    write_temp_file(
+        tmp, "Use.cs",
+        "using Demo;\n"
+        "public class Use {\n"
+        "    void Generic() { var w = Registry.Instance.Get<Widget>(true); w.Refresh(); }\n"
+        "    void StaticProp() { var w = Registry.Default.Get<Widget>(true); w.Refresh(); }\n"
+        "    void ChainedField() { Registry.Instance.Primary.Refresh(); }\n"
+        "    void NullableProp(Registry r) { r.MaybeWidget.Refresh(); }\n"
+        "    void InheritedField(SubHolder h) { h.Inherited.Refresh(); }\n"
+        "}\n");
+    for (int i = 0; i < 60; i++) {
+        char name[32];
+        char body[64];
+        snprintf(name, sizeof(name), "Pad%d.cs", i);
+        snprintf(body, sizeof(body), "public class Pad%d { }\n", i);
+        write_temp_file(tmp, name, body);
+    }
+    if (sequential) {
+        cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
+    }
+
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/cs_fields.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int run_rc = p ? cbm_pipeline_run(p) : -1;
+    cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
+    ASSERT_EQ(run_rc, 0);
+    const char *project = cbm_pipeline_project_name(p);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    bool gen_w = pyn_edge(s, project, "Use.Use.Generic", "Types.Widget.Refresh", "CALLS");
+    bool gen_g = pyn_edge(s, project, "Use.Use.Generic", "Types.Gadget.Refresh", "CALLS");
+    bool prop_w = pyn_edge(s, project, "Use.Use.StaticProp", "Types.Widget.Refresh", "CALLS");
+    bool chain_w = pyn_edge(s, project, "Use.Use.ChainedField", "Types.Widget.Refresh", "CALLS");
+    bool null_w = pyn_edge(s, project, "Use.Use.NullableProp", "Types.Widget.Refresh", "CALLS");
+    bool inh_w = pyn_edge(s, project, "Use.Use.InheritedField", "Types.Widget.Refresh", "CALLS");
+
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_TRUE(gen_w);
+    ASSERT_FALSE(gen_g);
+    ASSERT_TRUE(prop_w);
+    ASSERT_TRUE(chain_w);
+    ASSERT_TRUE(null_w);
+    ASSERT_TRUE(inh_w);
+    PASS();
+}
+
+TEST(pipeline_csharp_cross_file_fields_sequential_issue3457) {
+    return cs_cross_file_fields_case(true);
+}
+TEST(pipeline_csharp_cross_file_fields_parallel_issue3457) {
+    return cs_cross_file_fields_case(false);
+}
+
 /* #3457 review: across files, `Other.TItem Find<TItem>()` keeps its class, and a
  * method's own T shadows its class's T, on both resolvers. */
 static int cs_generic_own_params_case(bool sequential) {
@@ -60905,6 +60986,8 @@ SUITE(pipeline_c) {
     RUN_TEST(pipeline_csharp_generic_method_return_parallel_issue3457);
     RUN_TEST(pipeline_csharp_generic_method_own_params_sequential_issue3457);
     RUN_TEST(pipeline_csharp_generic_method_own_params_parallel_issue3457);
+    RUN_TEST(pipeline_csharp_cross_file_fields_sequential_issue3457);
+    RUN_TEST(pipeline_csharp_cross_file_fields_parallel_issue3457);
     RUN_TEST(pipeline_csharp_local_function_calls_keep_enclosing_method_issue2964);
     RUN_TEST(pipeline_csharp_top_level_local_function_calls_keep_function_issue2964);
     RUN_TEST(pipeline_csharp_extension_member_calls_keep_method_issue2964);
