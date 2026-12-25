@@ -2656,8 +2656,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      index built before keeps the registration for its unchanged files, so
  *      it rebuilds once on upgrade. A test's request to a route the project
  *      serves is a TESTS edge too, in every language (pass_tests.c).
+ *  71: Python: a call on a gRPC Servicer, the serving side, is a plain CALLS
+ *      edge and no GRPC_CALLS to a service named after the class
+ *      (pass_parallel.c). An index built before keeps such edges for its
+ *      unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 70 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 71 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2929,7 +2933,7 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
 
 /* Emit the GRPC_CALLS, GRAPHQL_CALLS or TRPC_CALLS edge of a call the service
  * patterns put in `svc`; CBM_SVC_NONE is gRPC too when the resolved name holds
- * a generated client or server type. False: no edge, the call is still the
+ * a generated client type. False: no edge, the call is still the
  * caller's to emit (none of the three, or gRPC code that is no client method,
  * like the constructor NewCartServiceClient). Both call passes ask here, so one
  * worker and several give the same edges (pass_parallel.c). */
