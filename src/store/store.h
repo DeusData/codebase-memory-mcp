@@ -190,12 +190,21 @@ int cbm_store_get_lsp_surfaces(cbm_store_t *s, const char *project, cbm_lsp_surf
 int cbm_store_delete_lsp_surfaces(cbm_store_t *s, const char *project);
 void cbm_store_free_lsp_surfaces(cbm_lsp_surface_row_t *rows, int count);
 
+/* For a FROM clause: one row for each name in the `handlers` of the edges row
+ * `e`, the CALLS edge of a route registration (cbm_gbuf_note_handler).
+ * json_each stops the whole statement on a text that is no JSON, and SQLite
+ * does not promise in which order it tests the terms of a WHERE; a CASE does. */
+#define CBM_SQL_REGISTERED_HANDLERS                                                              \
+    "json_each(CASE WHEN instr(e.properties, '\"handlers\":[') > 0 AND json_valid(e.properties)" \
+    " THEN e.properties ELSE '{}' END, '$.handlers')"
+
 /* Reverse-dependency lookup for closure-repair routing: the DISTINCT
  * file_paths of nodes with at least one edge INTO a node of any file in
- * target_files, excluding the target files themselves. This is "who consumed
- * these files' definitions" as recorded by the previous generation — served
- * by idx_edges_target + idx_nodes_file, so cost tracks the result size, not
- * the graph size. out gets a malloc'd array of malloc'd strings; free with
+ * target_files, or with a route registration that names a handler there,
+ * excluding the target files themselves. This is "who consumed these files'
+ * definitions" as recorded by the previous generation — served by
+ * idx_edges_target + idx_nodes_file, so cost tracks the result size, not the
+ * graph size. out gets a malloc'd array of malloc'd strings; free with
  * cbm_store_free_dependent_files. */
 int cbm_store_get_dependent_files(cbm_store_t *s, const char *project,
                                   const char *const *target_files, int target_count, char ***out,

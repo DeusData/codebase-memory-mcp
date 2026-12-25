@@ -1982,12 +1982,12 @@ int cbm_delta_unlink_handlers(cbm_store_t *store, const char *project, const cha
                         "SELECT t.id" DELTA_OUT_OF_PATH
                         "(e.type = 'HANDLES' OR " DELTA_IS_REGISTRATION ")",
                         paths, path_count, NULL) &&
-        delta_flows_prepare(&h.q,
-                            "SELECT n.file_path, h.value FROM edges e"
-                            " JOIN nodes n ON n.id = e.source_id"
-                            " JOIN json_each(e.properties, '$.handlers') h"
-                            " WHERE e.project = ?1 AND e.target_id = ?2 AND " DELTA_IS_REGISTRATION,
-                            &h.registrars) &&
+        delta_flows_prepare(
+            &h.q,
+            "SELECT n.file_path, h.value FROM edges e JOIN nodes n ON n.id = e.source_id"
+            " JOIN " CBM_SQL_REGISTERED_HANDLERS " h"
+            " WHERE e.project = ?1 AND e.target_id = ?2 AND " DELTA_IS_REGISTRATION,
+            &h.registrars) &&
         delta_flows_prepare(&h.q,
                             "SELECT n.qualified_name, r.qualified_name, e.type, e.properties,"
                             " n.file_path, e.id, n.properties"
