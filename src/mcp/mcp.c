@@ -14533,6 +14533,7 @@ static char *handle_cross_repo_mode(cbm_mcp_server_t *srv, const char *repo_path
         for (int i = 0; i < result.ambiguous_count; i++) {
             const cbm_cross_repo_ambiguous_t *row = &result.ambiguous_packages[i];
             yyjson_mut_val *item = yyjson_mut_obj(doc);
+            yyjson_mut_obj_add_str(doc, item, "ecosystem", row->ecosystem);
             yyjson_mut_obj_add_strcpy(doc, item, "package", row->package);
             yyjson_mut_val *projects = yyjson_mut_arr(doc);
             yyjson_mut_arr_add_strcpy(doc, projects, row->projects[0]);

@@ -2206,6 +2206,10 @@ static int collect_named_projects(const char **targets, int target_count, char *
 
 /* ── Phase E: Go module imports (#969) ───────────────────────────── */
 
+/* Which packages the names in a result or on an edge are, as the `source` of a
+ * Package node says it (pass_k8s.c). */
+static const char CR_GO_ECOSYSTEM[] = "gomod";
+
 /* The Go scope stored for one file (lsp_surface key "dl", doclink_go.c):
  * tab-separated records, one per line. */
 typedef struct {
@@ -2317,7 +2321,7 @@ static cr_run_status_t cr_go_load_all(const char *source, cbm_go_modules_t *mods
         bool unread;
         ok = cr_go_load_declared(project, mods, &unread) &&
              (!unread || cr_record_skip(&result->unchecked_projects, &result->unchecked_count,
-                                        project, "go_modules_unreadable"));
+                                        project, "packages_unreadable"));
         source_has_go =
             source_has_go || (strcmp(project, source) == 0 && (unread || mods->count > before));
     }
@@ -2423,6 +2427,7 @@ static bool cr_go_note_ambiguous(cbm_cross_repo_result_t *result, const cbm_go_m
     }
     result->ambiguous_packages = grown;
     cbm_cross_repo_ambiguous_t *row = &grown[result->ambiguous_count++];
+    row->ecosystem = CR_GO_ECOSYSTEM;
     row->package = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, hit->path);
     row->projects[0] = cbm_mem_strdup(CBM_MEM_CLASS_OTHER, hit->project);
     row->projects[1] = other ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, other->project) : NULL;
@@ -2438,7 +2443,7 @@ static char *cr_go_props(const char *target_project, const char *target_file, co
     bool ok = root && yyjson_mut_obj_add_str(doc, root, "target_project", target_project) &&
               yyjson_mut_obj_add_str(doc, root, "target_function", "") &&
               yyjson_mut_obj_add_str(doc, root, "target_file", target_file) &&
-              yyjson_mut_obj_add_str(doc, root, "language", "go") &&
+              yyjson_mut_obj_add_str(doc, root, "ecosystem", CR_GO_ECOSYSTEM) &&
               yyjson_mut_obj_add_str(doc, root, "package", module) &&
               yyjson_mut_obj_add_str(doc, root, "resolved_by",
                                      by_workspace ? "workspace" : "unique_package") &&

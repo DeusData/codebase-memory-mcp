@@ -2066,12 +2066,16 @@ TEST(cross_repo_go_import_links_declaring_project_issue969) {
                                                                             "lib/pkg\"]'");
     int lib_side = go_link_query(
         &c, 1,
-        GO_EDGES "AND s.label = 'Package' AND s.name = 'example.com/org/app' "
-                 "AND t.label = 'File' AND t.file_path = 'go.mod' "
-                 "AND " GO_PROP("target_file") " = 'a.go' "
-                                               "AND " GO_PROP("package") " = 'example.com/org/lib' "
-                                                                         "AND " GO_PROP(
-                                                                             "imports") " IS NULL");
+        GO_EDGES
+        "AND s.label = 'Package' AND s.name = 'example.com/org/app' "
+        "AND t.label = 'File' AND t.file_path = 'go.mod' "
+        "AND " GO_PROP("ecosystem") " = 'gomod' "
+                                    "AND " GO_PROP(
+                                        "target_file") " = 'a.go' "
+                                                       "AND " GO_PROP(
+                                                           "package") " = 'example.com/org/lib' "
+                                                                      "AND " GO_PROP(
+                                                                          "imports") " IS NULL");
     int lib_packages = go_packages(&c, 0, "example.com/org/lib");
     /* Run again from the library: same edges, none lost or doubled. */
     const char *app = c.project[0];
@@ -2181,8 +2185,9 @@ TEST(cross_repo_go_import_of_module_declared_twice_is_ambiguous_issue969) {
     int edges = c.result.import_edges;
     int ambiguous = c.result.ambiguous_count;
     const cbm_cross_repo_ambiguous_t *row = c.result.ambiguous_packages;
-    bool named = ambiguous == 1 && strcmp(row->package, "example.com/org/lib") == 0 &&
-                 row->projects[1] && strcmp(row->projects[0], row->projects[1]) != 0;
+    bool named = ambiguous == 1 && strcmp(row->ecosystem, "gomod") == 0 &&
+                 strcmp(row->package, "example.com/org/lib") == 0 && row->projects[1] &&
+                 strcmp(row->projects[0], row->projects[1]) != 0;
     int to_copy = go_links(&c, 0, 1);
     int to_lib = go_links(&c, 0, 2);
     bool ready = c.ready;
@@ -2700,9 +2705,11 @@ TEST(cross_repo_go_names_projects_with_unreadable_modules_issue969) {
     int unchecked = again.unchecked_count;
     bool copy_named = false;
     bool old_named = false;
+    int reasons = 0;
     for (int i = 0; i < unchecked; i++) {
         copy_named |= strcmp(again.unchecked_projects[i].project, c.project[2]) == 0;
         old_named |= strcmp(again.unchecked_projects[i].project, old_store) == 0;
+        reasons += strcmp(again.unchecked_projects[i].reason, "packages_unreadable") == 0;
     }
     cbm_cross_repo_result_free(&again);
     cbm_cross_repo_result_t from_py = cbm_cross_repo_match(c.project[3], &lib, 1);
@@ -2717,6 +2724,7 @@ TEST(cross_repo_go_names_projects_with_unreadable_modules_issue969) {
     ASSERT_EQ(unchecked, 2);
     ASSERT_TRUE(copy_named);
     ASSERT_TRUE(old_named);
+    ASSERT_EQ(reasons, 2);
     ASSERT_FALSE(py_failed);
     ASSERT_EQ(py_unchecked, 0);
     PASS();

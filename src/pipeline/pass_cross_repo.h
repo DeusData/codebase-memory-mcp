@@ -18,8 +18,9 @@ typedef struct {
 /* A package (a Go module) some import needs but more than one indexed project
  * declares, so it is linked to none of them. */
 typedef struct {
-    char *package;     /* heap-owned */
-    char *projects[2]; /* two of them, heap-owned; [1] is NULL when go.work lists it twice */
+    const char *ecosystem; /* static: "gomod" */
+    char *package;         /* heap-owned */
+    char *projects[2];     /* two of them, heap-owned; [1] is NULL when go.work lists it twice */
 } cbm_cross_repo_ambiguous_t;
 
 /* Result of a cross-repo matching run. */
