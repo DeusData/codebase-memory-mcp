@@ -1687,7 +1687,7 @@ static bool py_ns_statement(PyNamespaceBuilder *b, TSNode node) {
  *    name assigned one of these.
  *    Harmless with the namespace: reading an item, .get .keys .values .items
  *    .copy, a comparison, iterating, `**`, `%`, f"{N}". Harmless with M: reading an
- *    attribute, a comparison. Harmless with both: a call of
+ *    attribute, getattr with a text, a comparison. Harmless with both: a call of
  *    py_settle_readers. Whatever else is done with either is a write, handing it
  *    to a call included, except to a call py_ns_allowed_call proved. So are exec
  *    and eval without a namespace of their own, `globals`, `exec` or `eval`
@@ -1704,10 +1704,10 @@ static bool py_ns_statement(PyNamespaceBuilder *b, TSNode node) {
 
 /* Sorted (strcmp). */
 static const char *const py_settle_readers[] = {
-    "__import__",    "all",        "any",     "bool",       "dict",    "dir",
-    "enumerate",     "frozenset",  "getattr", "getmembers", "hasattr", "id",
-    "import_module", "isinstance", "iter",    "len",        "list",    "print",
-    "repr",          "set",        "sorted",  "str",        "tuple",   "type",
+    "__import__", "all",       "any",        "bool",    "dict",  "dir",
+    "enumerate",  "frozenset", "getmembers", "hasattr", "id",    "import_module",
+    "isinstance", "iter",      "len",        "list",    "print", "repr",
+    "set",        "sorted",    "str",        "tuple",   "type",
 };
 static const char *const py_settle_read_methods[] = {"copy", "get", "items", "keys", "values"};
 /* A source without any of these words cannot reach its namespace. */
@@ -2228,10 +2228,27 @@ static bool py_settle_is_read(const PySettle *s) {
     };
     const PySettleNode *n = py_settle_at(s, 0);
     const PySettleNode *p = py_settle_at(s, 1);
-    if (!p || py_settle_field(n, "name") || py_settle_field(n, "attribute") ||
-        py_settle_field(n, "left"))
+    if (!p || py_settle_field(n, "name") || py_settle_field(n, "attribute"))
+        return false;
+    /* `x = y` gives x a value; `x |= y` and `x or y` read it */
+    if (py_settle_field(n, "left") &&
+        (py_settle_kind(p, "assignment") || py_settle_kind(p, "for_statement") ||
+         py_settle_kind(p, "for_in_clause")))
         return false;
     return !py_settle_in(names, PY_SETTLE_COUNT(names), (PyNsSlice){p->kind, strlen(p->kind)});
+}
+
+/* `getattr(M, "x")` reads; `getattr(N, "update")` and `getattr(M, "__dict__")`
+ * give a way to write. */
+static bool py_settle_getattr_reads(const PySettle *s, TSNode call, bool space) {
+    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
+    if (space || ts_node_is_null(args) || ts_node_named_child_count(args) < PAIR_LEN)
+        return false;
+    PyNsSlice name;
+    if (!py_ns_plain_string(s->b, ts_node_named_child(args, SKIP_ONE), &name.text, &name.len))
+        return false;
+    return !py_settle_is(name, "__dict__") && !py_settle_is(name, "__setattr__") &&
+           !py_settle_is(name, "__delattr__");
 }
 
 /* An argument of a call that only reads it; `up`: the argument's level. */
@@ -2240,6 +2257,8 @@ static bool py_settle_read_by_call(const PySettle *s, int up, bool space) {
     if (!call || !py_settle_kind(call, "call"))
         return false;
     PyNsSlice f = py_settle_callee(s, call->node);
+    if (py_settle_is(f, "getattr"))
+        return py_settle_getattr_reads(s, call->node, space);
     if (py_settle_in(py_settle_readers, PY_SETTLE_COUNT(py_settle_readers), f))
         return true;
     if (!space)
@@ -2293,8 +2312,9 @@ static bool py_settle_harmless(const PySettle *s, bool space) {
         const PySettleNode *call = py_settle_at(s, up + 2);
         PyNsSlice a =
             py_settle_identifier(s, ts_node_child_by_field_name(p->node, TS_FIELD("attribute")));
-        return !space ||
-               (call && py_settle_kind(call, "call") && py_settle_field(p, "function") &&
+        if (!space)
+            return !py_settle_is(a, "__setattr__") && !py_settle_is(a, "__delattr__");
+        return (call && py_settle_kind(call, "call") && py_settle_field(p, "function") &&
                 py_settle_in(py_settle_read_methods, PY_SETTLE_COUNT(py_settle_read_methods), a));
     }
     if (py_settle_kind(p, "call"))

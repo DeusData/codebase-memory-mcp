@@ -1539,7 +1539,9 @@ TEST(ei_py_package_call_which_package) {
  * it can take the name away. `helper` has a fallback, `private` is not in the
  * __all__ of the module the star names, `pick` is chosen by a branch: all three
  * stay unknown, and the method of that name is no answer. So does `Tone`: the
- * second star brings it, the block may replace it. */
+ * second star brings it, the block may replace it. `High` is appended to the
+ * __all__ of its module: which names that exports is not known, so a star takes
+ * every public one. */
 #define EI_SETTLED_CORE                                                       \
     "class Group:\n    def command(self):\n        return 1\n\n"               \
     "    def helper(self):\n        return 2\n\n"                             \
@@ -1547,7 +1549,8 @@ TEST(ei_py_package_call_which_package) {
     "    def pick(self):\n        return 4\n"
 #define EI_SETTLED_INIT                                                       \
     "import logging\nimport sys\n\nfrom .api import command\n"                 \
-    "from .shapes import *\nfrom .more import *\nfrom .slow import helper\n\n" \
+    "from .shapes import *\nfrom .more import *\nfrom .extra import *\n"        \
+    "from .slow import helper\n\n"                                           \
     "try:\n    from .fast import helper, Tone\nexcept ImportError:\n    pass\n\n" \
     "if sys.version_info >= (3, 11):\n    from .fast import pick\n"           \
     "else:\n    from .slow import pick\n\n"                                   \
@@ -1557,6 +1560,7 @@ TEST(ei_py_package_call_which_package) {
     "def whole():\n    pkg.command()\n\n\ndef by_name():\n    imported()\n\n\n" \
     "def made():\n    shape = pkg.Shape()\n    shape.area()\n\n\n"             \
     "def overruled():\n    tone = pkg.Tone()\n    tone.ring()\n\n\n"           \
+    "def appended():\n    high = pkg.High()\n    high.climb()\n\n\n"           \
     "def fallback():\n    pkg.helper()\n\n\n"                                 \
     "def not_exported():\n    pkg.private()\n\n\n"                            \
     "def by_version():\n    pkg.pick()\n"
@@ -1572,6 +1576,9 @@ TEST(ei_py_package_call_which_package) {
                           "\n\nclass Shape(Exception):\n    def area(self):\n        return 1\n"}, \
     {"src/pkg/more.py", "__all__ = [\"Tone\"]\n\n\nclass Tone(Exception):\n"                \
                         "    def ring(self):\n        return 1\n"},                         \
+    {"src/pkg/extra.py", "__all__ = [\"Low\"]\n\n\nclass Low(Exception):\n    pass\n\n\n"    \
+                         "class High(Low):\n    def climb(self):\n        return 1\n\n\n"      \
+                         "__all__.append(\"High\")\n"},                                       \
     {"tests/app.py", EI_SETTLED_APP}
 /* clang-format on */
 static const EIPkgCall EI_SETTLED_WANT[] = {
@@ -1601,12 +1608,15 @@ TEST(ei_py_package_call_after_an_effect) {
     bool typed = store && ei_settled_shape(store, lp.project);
     bool overruled =
         store && ei_settled_typed(store, lp.project, "overruled", ".pkg.more.Tone.ring");
+    bool appended =
+        store && ei_settled_typed(store, lp.project, "appended", ".pkg.extra.High.climb");
     ei_cleanup(&lp, store);
     bool seq = ei_pkgcall_case("effect", files, FILES, EI_SETTLED_WANT, EI_SETTLED_WANTS, 0);
     bool par = ei_pkgcall_case("effect", files, FILES, EI_SETTLED_WANT, EI_SETTLED_WANTS,
                                EI_PKGCALL_PAD);
     ASSERT_TRUE(typed);
     ASSERT_FALSE(overruled);
+    ASSERT_TRUE(appended);
     ASSERT_TRUE(seq);
     ASSERT_TRUE(par);
     PASS();

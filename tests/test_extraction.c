@@ -22602,6 +22602,8 @@ TEST(python_namespace_facts_settled_imports) {
         "globals().update({})\n",
         "g(globals())\n",
         "d = globals()\nd['x'] = 1\n",
+        "d = globals()\n(d or {})['x'] = 1\n",
+        "d = globals()\nd |= {'x': 1}\n",
         "d = globals()\ne = d\ndel e['x']\n",
         "a = b = globals()\n",
         "x = [globals()]\n",
@@ -22617,6 +22619,11 @@ TEST(python_namespace_facts_settled_imports) {
         "exec('x = 1', globals())\n",
         "print(1)\ndef g(c):\n    eval(c)\n",
         "setattr(sys.modules[__name__], 'x', 1)\n",
+        "sys.modules[__name__].__setattr__('x', 1)\n",
+        "getattr(sys.modules[__name__], '__dict__')['x'] = 1\n",
+        "getattr(sys.modules[__name__], name)('x', 1)\n",
+        "getattr(globals(), 'update')(x=1)\n",
+        "getattr(sys.modules[__name__])\n",
         "sys.modules[__name__].x = 1\n",
         "sys.modules[__name__] = object()\n",
         "me = sys.modules[__name__]\nme.x = 1\n",
@@ -22665,6 +22672,42 @@ TEST(python_namespace_facts_settled_imports) {
                       : CBM_NOT_FOUND;
         if (got != (i < KEPT)) {
             printf("  settled %d, want %d after:\n%s", got, i < KEPT, tail);
+            wrong++;
+        }
+        if (r)
+            cbm_free_result(r);
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* What an import of the module itself is depends on the file's name. */
+TEST(python_namespace_facts_settled_by_file_name) {
+    static const struct {
+        const char *path;
+        const char *source;
+        const char *name;
+        int settled;
+    } cases[] = {
+        /* what is called is no module: this setup is not setup.py */
+        {"setup.py", "from setuptools import setup\nsetup(name='x')\n", "setup", 1},
+        /* a module redis.py that imports redis means another one */
+        {"lib/redis.py", "from .m import F\nimport redis\nredis.F = 1\n", "F", 1},
+        {"lib/redis/__init__.py", "from .m import F\nimport redis\nredis.F = 1\n", "F", 0},
+        {"lib/mod.py", "from .m import F\nfrom lib import mod\nmod.F = 1\n", "F", 0},
+        {"lib/mod.py", "from .m import F\nimport lib.mod as me\nme.F = 1\n", "F", 0},
+        /* no import can name this file, nor its names */
+        {"lib/0001_initial.py", "from .m import F\nprint(1)\n", "F", 0},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        CBMFileResult *r = extract(cases[i].source, CBM_LANG_PYTHON, "t", cases[i].path);
+        int got = py_facts_valid_complete(r)
+                      ? py_facts_settled(r, CBM_PY_NS_IMPORT_NAME, cases[i].name)
+                      : CBM_NOT_FOUND;
+        if (got != cases[i].settled) {
+            printf("  settled %d, want %d in %s:\n%s", got, cases[i].settled, cases[i].path,
+                   cases[i].source);
             wrong++;
         }
         if (r)
@@ -24699,6 +24742,7 @@ SUITE(extraction) {
     RUN_TEST(python_namespace_facts_distinguish_all_operations_and_unknowns);
     RUN_TEST(python_namespace_facts_unknown_effects_and_body_stability);
     RUN_TEST(python_namespace_facts_settled_imports);
+    RUN_TEST(python_namespace_facts_settled_by_file_name);
     RUN_TEST(python_namespace_facts_settled_star_and_all);
     RUN_TEST(python_namespace_facts_parse_errors_are_complete_unknown);
     RUN_TEST(python_namespace_facts_type_checking_alternatives);
