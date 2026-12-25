@@ -8,6 +8,7 @@ This page documents the configuration files that `codebase-memory-mcp` reads or 
 |---|---|---|---|
 | Global custom extension mapping | `$XDG_CONFIG_HOME/codebase-memory-mcp/config.json` | JSON | Falls back to `~/.config/codebase-memory-mcp/config.json` when `XDG_CONFIG_HOME` is unset. |
 | Per-project custom extension mapping | `{repo_root}/.codebase-memory.json` | JSON | Overrides conflicting global `extra_extensions` entries. |
+| Per-project public URL paths | `{repo_root}/.codebase-memory.json` | JSON | `public_paths`: path prefixes that a proxy replaces. Used by cross-repo runs. |
 | CLI-managed runtime settings | `${CBM_CACHE_DIR:-~/.cache/codebase-memory-mcp}/_config.db` | SQLite | Written by `codebase-memory-mcp config set/reset`. |
 | UI settings | `${CBM_CACHE_DIR:-~/.cache/codebase-memory-mcp}/config.json` | JSON | Stores `ui_enabled` and `ui_port`. |
 | Latest indexing attempt | `${CBM_CACHE_DIR:-~/.cache/codebase-memory-mcp}/status/<project>.json` | JSON | Owner-private, atomically replaced status used by `index_status`. |
@@ -62,6 +63,28 @@ Notes:
 - Unknown language names are skipped.
 - Missing files are ignored.
 - If the same extension appears in both files, the per-project file wins.
+
+### Public paths behind a proxy
+
+A service often sits behind a proxy that removes a part of the path: callers use `/api/cart/v1/items`, and the service has the route `/v1/items`. The service can say so in its own `.codebase-memory.json`:
+
+```json
+{
+  "public_paths": {
+    "/api/cart/": "/"
+  }
+}
+```
+
+A cross-repo run (`index_repository` with `mode="cross-repo-intelligence"`) then also links calls of `/api/cart/v1/items` to that route. The `CROSS_HTTP_CALLS` edge has the prefix that was used in its `public_path` property.
+
+Notes:
+
+- Both sides start with `/`. A prefix ends where a path segment does: `/api/cart/` does not cover `/api/cartoon/1`.
+- A route that has the called path as it is goes first; the setting is used only when there is none.
+- When several prefixes fit a call, the longest one decides. If two projects of the run have the same prefix, neither gets a link by it, and the log has a warning.
+- The file is read when the cross-repo run starts, so a change needs a new run, not a new index.
+- The global config has no such key.
 
 ## 2. CLI-Managed Runtime Settings
 

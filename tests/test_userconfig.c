@@ -455,6 +455,41 @@ TEST(userconfig_source_unavailable_clears_views) {
     PASS();
 }
 
+/* Only pairs of "/..." strings are public paths; a bad entry or a bad file does
+ * not take the others with it. */
+TEST(userconfig_public_paths) {
+    static const struct {
+        const char *json;
+        int count;
+    } cases[] = {
+        {"{\"public_paths\":{\"/api/cart/\":\"/\",\"/shop\":\"/v1/shop\"}}", 2},
+        {"{\"public_paths\":{\"api\":\"/\",\"/a\":\"b\",\"/b\":7,\"/api/cart/\":\"/\"}}", 1},
+        {"{\"public_paths\":[\"/api/cart/\"]}", 0},
+        {"{\"extra_extensions\":{\".mjs\":\"javascript\"}}", 0},
+        {"{\"public_paths\":", 0},
+        {"[]", 0},
+    };
+    source_fixture_t f;
+    ASSERT(source_fixture(&f));
+    CBMArena arena;
+    cbm_arena_init(&arena);
+    cbm_public_path_t *paths = NULL;
+    int absent = cbm_userconfig_public_paths(f.dir, &arena, &paths);
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        bool ok = write_json(f.path, cases[i].json) == 0 &&
+                  cbm_userconfig_public_paths(f.dir, &arena, &paths) == cases[i].count;
+        ok = ok && (cases[i].count == 0 || (strcmp(paths[0].public_path, "/api/cart/") == 0 &&
+                                            strcmp(paths[0].local_path, "/") == 0));
+        wrong += !ok;
+    }
+    cbm_arena_destroy(&arena);
+    source_fixture_close(&f);
+    ASSERT_EQ(absent, 0);
+    ASSERT_EQ(wrong, 0);
+    ASSERT_EQ(cbm_userconfig_public_paths(NULL, NULL, &paths), 0);
+    PASS();
+}
 
 /* ── Suite ──────────────────────────────────────────────────────── */
 
@@ -474,4 +509,5 @@ SUITE(userconfig) {
     RUN_TEST(userconfig_missing_files_ok);
     RUN_TEST(userconfig_integration_override);
     RUN_TEST(userconfig_free_null);
+    RUN_TEST(userconfig_public_paths);
 }

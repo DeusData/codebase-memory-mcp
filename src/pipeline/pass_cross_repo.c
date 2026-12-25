@@ -21,6 +21,7 @@
 #include "foundation/compat_fs.h"
 #include "foundation/json_writer.h"
 #include "foundation/str_util.h"
+#include "discover/userconfig.h"
 
 #include <sqlite3/sqlite3.h>
 #include <yyjson/yyjson.h>
@@ -76,11 +77,20 @@ typedef struct {
     CBMHashTable *by_key; /* key -> index in `edges`, plus one */
 } cr_pending_t;
 
+/* The public paths of one project of the run. */
+typedef struct {
+    const char *project; /* borrowed: outlives the run */
+    cbm_public_path_t *paths;
+    int count;
+} cr_public_paths_t;
+
 typedef struct {
     const atomic_int *cancelled;
     bool cancellation_observed;
     bool mutated;
     cr_pending_t pending;
+    CBMArena arena; /* of public_paths; empty when no project was read */
+    CBM_DYN_ARRAY(cr_public_paths_t) public_paths;
 } cr_run_context_t;
 
 static CBM_TLS cbm_cross_repo_after_insert_test_hook_t cr_after_insert_test_hook = NULL;
@@ -263,10 +273,12 @@ static bool cr_props_str(yyjson_doc *doc, const char *key, char *buf, size_t buf
  * backslashes, and a malformed blob fails the insert (the edges table derives
  * generated columns via json_extract). The result is heap-allocated with no
  * size limit; release it with cbm_free(CBM_MEM_CLASS_OTHER, ...). NULL on
- * allocation failure. (#3266) */
+ * allocation failure. (#3266) `public_path` is the setting that led to the
+ * link, NULL when the paths matched as they are. */
 static char *build_cross_props(const char *target_project, const char *target_function,
                                const char *target_file, const char *url_or_channel,
-                               const char *extra_key, const char *extra_val) {
+                               const char *extra_key, const char *extra_val,
+                               const char *public_path) {
     yyjson_mut_doc *doc = yyjson_mut_doc_new(NULL);
     yyjson_mut_val *root = doc ? yyjson_mut_obj(doc) : NULL;
     char *json = NULL;
@@ -283,6 +295,9 @@ static char *build_cross_props(const char *target_project, const char *target_fu
         }
         if (ok && extra_val && extra_val[0]) {
             ok = yyjson_mut_obj_add_str(doc, root, extra_key ? "transport" : "method", extra_val);
+        }
+        if (ok && public_path) {
+            ok = yyjson_mut_obj_add_str(doc, root, "public_path", public_path);
         }
         json = ok ? cbm_json_write_text(doc, cbm_json_writer_allocator(), NULL) : NULL;
     }
@@ -896,11 +911,11 @@ static bool emit_cross_route_bidirectional(
     cbm_store_t *src_store, const char *src_project, struct sqlite3 *src_db, int64_t caller_id,
     int64_t local_route_id, cbm_store_t *tgt_store, const char *tgt_project, int64_t handler_id,
     const char *route_qn, const char *handler_name, const char *handler_file, const char *url_path,
-    const char *method, const char *edge_type, cr_run_context_t *ctx) {
+    const char *method, const char *edge_type, const char *public_path, cr_run_context_t *ctx) {
     /* Forward: caller → local Route in source DB. The edge keeps every far end
      * (cr_write_edge). */
-    char *fwd =
-        build_cross_props(tgt_project, handler_name, handler_file, url_path, "url_path", method);
+    char *fwd = build_cross_props(tgt_project, handler_name, handler_file, url_path, "url_path",
+                                  method, public_path);
     bool fwd_inserted = fwd && cr_pending_add(src_store, src_project, caller_id, local_route_id,
                                               edge_type, fwd, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, fwd);
@@ -944,8 +959,8 @@ static bool emit_cross_route_bidirectional(
         return false;
     }
 
-    char *rev =
-        build_cross_props(src_project, caller_name, caller_file, url_path, "url_path", method);
+    char *rev = build_cross_props(src_project, caller_name, caller_file, url_path, "url_path",
+                                  method, public_path);
     bool rev_inserted = rev && cr_pending_add(tgt_store, tgt_project, handler_id, tgt_route_id,
                                               edge_type, rev, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, rev);
@@ -979,6 +994,96 @@ static int64_t resolve_route_handler(cbm_store_t *store, const char *method, con
                                               hit->file, sizeof(hit->file), failed, ctx);
     }
     return *failed ? 0 : handler_id;
+}
+
+/* Length of `prefix` without its last slash when `path` is below it, or -1. The
+ * prefix ends where a segment does: /api/cartoon is not below /api/cart/. */
+static int cr_path_below(const char *path, const char *prefix) {
+    size_t len = strlen(prefix);
+    len -= len > 0 && prefix[len - SKIP_ONE] == '/';
+    bool below = strncmp(path, prefix, len) == 0 && (path[len] == '/' || path[len] == '\0');
+    return below ? (int)len : CBM_NOT_FOUND;
+}
+
+/* Warn when a project of the run already has the public path `path`. */
+static void cr_public_path_check(const cr_run_context_t *ctx, const char *project,
+                                 const char *path) {
+    for (int i = 0; i < ctx->public_paths.count; i++) {
+        const cr_public_paths_t *of = &ctx->public_paths.items[i];
+        for (int k = 0; k < of->count; k++) {
+            const char *other = of->paths[k].public_path;
+            if (cr_path_below(path, other) >= 0 && cr_path_below(other, path) >= 0) {
+                cbm_log_warn("cross_repo.public_path_claimed_twice", "path", path, "project",
+                             of->project, "other", project);
+            }
+        }
+    }
+}
+
+/* Read the public paths of `project` for the run. */
+static bool cr_public_paths_add(cr_run_context_t *ctx, cbm_store_t *store, const char *project) {
+    cbm_project_t info = {0};
+    if (cbm_store_get_project(store, project, &info) != CBM_STORE_OK) {
+        return false;
+    }
+    cr_public_paths_t one = {.project = project};
+    one.count = cbm_userconfig_public_paths(info.root_path, &ctx->arena, &one.paths);
+    cbm_project_free_fields(&info);
+    for (int i = 0; i < one.count; i++) {
+        cr_public_path_check(ctx, project, one.paths[i].public_path);
+    }
+    int before = ctx->public_paths.count;
+    if (one.count > 0) {
+        cbm_da_push(&ctx->public_paths, one);
+    }
+    return one.count == 0 || ctx->public_paths.count > before;
+}
+
+static void cr_public_paths_free(cr_run_context_t *ctx) {
+    cbm_da_free(&ctx->public_paths);
+    cbm_arena_destroy(&ctx->arena);
+}
+
+/* The setting by which `project` serves the public path `path`, or NULL. As in a
+ * proxy, the longest prefix of all projects of the run decides. When two
+ * projects have it, nothing tells which of them gets the request: neither. */
+static const cbm_public_path_t *cr_public_path_of(const cr_run_context_t *ctx, const char *project,
+                                                  const char *path) {
+    const cbm_public_path_t *best = NULL;
+    const char *owner = NULL;
+    bool shared = false;
+    int best_len = CBM_NOT_FOUND;
+    for (int i = 0; i < ctx->public_paths.count; i++) {
+        const cr_public_paths_t *of = &ctx->public_paths.items[i];
+        for (int k = 0; k < of->count; k++) {
+            int len = cr_path_below(path, of->paths[k].public_path);
+            if (len > best_len) {
+                best = &of->paths[k];
+                best_len = len;
+                owner = of->project;
+                shared = false;
+            } else if (len >= 0 && len == best_len && of->project != owner) {
+                shared = true;
+            }
+        }
+    }
+    return owner && !shared && strcmp(owner, project) == 0 ? best : NULL;
+}
+
+/* resolve_route_handler for a call whose path a proxy changes on the way to
+ * `project`: the project's setting `rule` tells the path its routes have. */
+static int64_t resolve_public_path(cbm_store_t *store, const cbm_public_path_t *rule,
+                                   const char *method, const char *curl, cr_route_hit_t *hit,
+                                   bool *failed, cr_run_context_t *ctx) {
+    char path[CR_QN_BUF];
+    size_t keep = strlen(rule->local_path);
+    keep -= rule->local_path[keep - SKIP_ONE] == '/';
+    const char *rest = curl + cr_path_below(curl, rule->public_path);
+    int written = snprintf(path, sizeof(path), "%.*s%s", (int)keep, rule->local_path, rest);
+    if (written < 0 || (size_t)written >= sizeof(path)) {
+        return 0;
+    }
+    return resolve_route_handler(store, method, path[0] ? path : "/", hit, failed, ctx);
 }
 
 /* True when the caller's own project has a HANDLES edge into the local Route
@@ -1093,6 +1198,12 @@ static cr_match_result_t match_http_routes(cbm_store_t *src_store, const char *s
         cr_route_hit_t hit;
         int64_t handler_id =
             resolve_route_handler(tgt_store, method, curl, &hit, &query_failed, ctx);
+        const cbm_public_path_t *rule = NULL;
+        if (!query_failed && handler_id == 0 &&
+            (rule = cr_public_path_of(ctx, tgt_project, curl)) != NULL) {
+            handler_id =
+                resolve_public_path(tgt_store, rule, method, curl, &hit, &query_failed, ctx);
+        }
         if (query_failed) {
             failed = true;
             break;
@@ -1107,7 +1218,8 @@ static cr_match_result_t match_http_routes(cbm_store_t *src_store, const char *s
 
         if (!emit_cross_route_bidirectional(src_store, src_project, src_db, caller_id, route_id,
                                             tgt_store, tgt_project, handler_id, hit.qn, hit.name,
-                                            hit.file, url_path, method, "CROSS_HTTP_CALLS", ctx)) {
+                                            hit.file, url_path, method, "CROSS_HTTP_CALLS",
+                                            rule ? rule->public_path : NULL, ctx)) {
             failed = !cr_cancel_requested(ctx);
             break;
         }
@@ -1186,7 +1298,7 @@ static cr_match_result_t match_async_routes(cbm_store_t *src_store, const char *
         }
 
         char *edge_props = build_cross_props(tgt_project, handler_name, handler_file, url_path,
-                                             "url_path", broker);
+                                             "url_path", broker, NULL);
         bool inserted = edge_props && cr_pending_add(src_store, src_project, caller_id, route_id,
                                                      "CROSS_ASYNC_CALLS", edge_props, ctx);
         cbm_free(CBM_MEM_CLASS_OTHER, edge_props);
@@ -1267,7 +1379,7 @@ static int try_match_channel_listener(cbm_store_t *src_store, const char *src_pr
 
     /* Forward edge: emitter → local Channel */
     char *fwd = build_cross_props(tgt_project, listener_name, listener_file, channel_name,
-                                  "channel_name", transport);
+                                  "channel_name", transport, NULL);
     bool fwd_inserted = fwd && cr_pending_add(src_store, src_project, emitter_id, channel_id,
                                               "CROSS_CHANNEL", fwd, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, fwd);
@@ -1280,7 +1392,7 @@ static int try_match_channel_listener(cbm_store_t *src_store, const char *src_pr
 
     /* Reverse edge: listener → target Channel */
     char *rev = build_cross_props(src_project, caller_name, caller_file, channel_name,
-                                  "channel_name", transport);
+                                  "channel_name", transport, NULL);
     bool rev_inserted = rev && cr_pending_add(tgt_store, tgt_project, listener_id, tgt_channel_id,
                                               "CROSS_CHANNEL", rev, ctx);
     cbm_free(CBM_MEM_CLASS_OTHER, rev);
@@ -1724,7 +1836,7 @@ static cr_match_result_t match_typed_routes(cbm_store_t *src_store, const char *
         if (!emit_cross_route_bidirectional(src_store, src_project, src_db, caller_id, route_id,
                                             tgt_store, tgt_project, handler_id, route_qn,
                                             handler_name, handler_file, svc_val, svc_key,
-                                            cross_edge_type, ctx)) {
+                                            cross_edge_type, NULL, ctx)) {
             failed = !cr_cancel_requested(ctx);
             break;
         }
@@ -2148,6 +2260,23 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
         result.failed = true;
     }
 
+    /* The public paths of every project, before the first pair: two projects
+     * with the same one get no link by it, whichever is matched first. */
+    cbm_arena_init(&run.arena);
+    if (!cr_public_paths_add(&run, src_store, project)) {
+        result.failed = true;
+    }
+    for (int i = 0; !result.failed && i < resolved_count && !cr_cancel_requested(&run); i++) {
+        char path[CR_PATH_BUF];
+        if (strcmp(resolved[i], project) == 0) {
+            continue;
+        }
+        cbm_store_t *store =
+            cr_db_path(resolved[i], path, sizeof(path)) ? cbm_store_open_path_query(path) : NULL;
+        result.failed = !store || !cr_public_paths_add(&run, store, resolved[i]);
+        cbm_store_close(store);
+    }
+
     /* Match against each target */
     for (int i = 0; !result.failed && i < resolved_count; i++) {
         if (cr_cancel_requested(&run)) {
@@ -2196,6 +2325,7 @@ cbm_cross_repo_result_t cbm_cross_repo_match_cancellable(const char *project,
     }
 
     cr_grpc_scope_free(&grpc);
+    cr_public_paths_free(&run);
     cr_record_last_run(src_store, project, target_projects, target_count, &result);
     cbm_store_close(src_store);
 
