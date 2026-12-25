@@ -2685,9 +2685,10 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      now, so it rebuilds once on upgrade.
  *  71: Go: a declared type from outside the project keeps the import path the
  *      declaring file gives it (type_scope.c), so a call on it is no longer
- *      bound by name where the project has a type of the same name. An index
- *      built before keeps such CALLS edges for its unchanged files, so it
- *      rebuilds once on upgrade.
+ *      bound by name where the project has a type of the same name. An
+ *      interface from outside the project is not answered by its one
+ *      implementer in the project. An index built before keeps such CALLS
+ *      edges for its unchanged files, so it rebuilds once on upgrade.
  *  72: Python: a request on an object of an HTTP library's client class is an
  *      HTTP_CALLS edge, no longer the registration of a route (py_lsp.c). An
  *      index built before keeps the registration for its unchanged files, so
