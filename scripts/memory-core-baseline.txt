@@ -79,7 +79,7 @@ src/pipeline/pipeline_delta.c	19
 src/pipeline/pipeline_incremental.c	130
 src/pipeline/registry.c	15
 src/pipeline/worker_pool.c	2
-src/store/store.c	352
+src/store/store.c	345
 src/ui/config.c	12
 src/ui/http_server.c	26
 src/ui/httpd.c	21

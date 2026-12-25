@@ -13446,6 +13446,9 @@ enum {
 };
 static const double VS_RRF_K = 60.0;
 
+/* One ranked candidate. Candidate lists are allocated, grown and freed
+ * through the memory core, class STORE; only the result rows that leave
+ * through cbm_store_free_vector_results use the C allocator. */
 typedef struct {
     int64_t node_id;
     double score;
@@ -13486,7 +13489,7 @@ static int vs_cand_id_cmp(const void *lhs, const void *rhs) {
 static int vs_cand_push(vs_cand_t **arr, int *count, int *cap, vs_cand_t cand) {
     if (*count >= *cap) {
         int nc = *cap < CBM_SZ_16 ? CBM_SZ_16 : *cap * ST_COL_2;
-        vs_cand_t *grown = realloc(*arr, (size_t)nc * sizeof(vs_cand_t));
+        vs_cand_t *grown = cbm_realloc(CBM_MEM_CLASS_STORE, *arr, (size_t)nc * sizeof(vs_cand_t));
         if (!grown) {
             return CBM_STORE_ERR;
         }
@@ -13613,7 +13616,7 @@ static int vs_lex_scan(cbm_store_t *s, const char *project, const char *match, i
     if (step_rc != SQLITE_DONE) {
         cbm_log_warn("vector_search.lexical_error", "msg", sqlite3_errmsg(s->db));
         sqlite3_finalize(stmt);
-        free(hits);
+        cbm_free(CBM_MEM_CLASS_STORE, hits);
         return CBM_STORE_ERR;
     }
     sqlite3_finalize(stmt);
@@ -13656,9 +13659,9 @@ static int vs_lexical_search(cbm_store_t *s, const char *project, const char **k
         int rc = vs_lex_match(&own, match, sizeof(match)) == 0
                      ? CBM_STORE_OK
                      : vs_lex_scan(s, project, match, SKIP_ONE, &probe, &found);
-        free(probe);
+        cbm_free(CBM_MEM_CLASS_STORE, probe);
         if (rc != CBM_STORE_OK) {
-            free(*out);
+            cbm_free(CBM_MEM_CLASS_STORE, *out);
             *out = NULL;
             *out_count = 0;
             return CBM_STORE_ERR;
@@ -13707,7 +13710,7 @@ static int vs_vector_scan(cbm_store_t *s, const char *project, const int8_t (*kw
         snprintf(rc_buf, sizeof(rc_buf), "%d", step_rc);
         cbm_log_warn("vector_search.step_error", "rc", rc_buf, "msg", sqlite3_errmsg(s->db));
         sqlite3_finalize(stmt);
-        free(cands);
+        cbm_free(CBM_MEM_CLASS_STORE, cands);
         return CBM_STORE_ERR;
     }
     sqlite3_finalize(stmt);
@@ -13729,7 +13732,8 @@ static int vs_rank(vs_cand_t **cands_io, int nvec, const vs_cand_t *lex, int nle
         *out_total = nvec;
         return CBM_STORE_OK;
     }
-    vs_cand_t *grown = realloc(cands, (size_t)(nvec + nlex) * sizeof(*cands));
+    vs_cand_t *grown =
+        cbm_realloc(CBM_MEM_CLASS_STORE, cands, (size_t)(nvec + nlex) * sizeof(*cands));
     if (!grown) {
         return CBM_STORE_ERR;
     }
@@ -13867,14 +13871,14 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
     if (rc == CBM_STORE_OK) {
         rc = vs_rank(&cands, nvec, lex, nlex, &total);
     }
-    free(lex);
+    cbm_free(CBM_MEM_CLASS_STORE, lex);
     int keep = 0;
     if (rc == CBM_STORE_OK) {
         int requested = limit > 0 ? limit : CBM_SZ_16;
         keep = total < requested ? total : requested;
         rc = vs_materialize(s, cands, keep, out);
     }
-    free(cands);
+    cbm_free(CBM_MEM_CLASS_STORE, cands);
     if (rc != CBM_STORE_OK) {
         return CBM_STORE_ERR;
     }
