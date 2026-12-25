@@ -2752,8 +2752,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      SIMILAR_TO and SEMANTICALLY_RELATED edges can change. An index built
  *      before holds the old fingerprint for its unchanged files, so it rebuilds
  *      once on upgrade.
+ *  82: C# and VB.NET: a declaration with more than 16 attribute lists keeps
+ *      the attributes behind the sixteenth too (extract_defs.c): decorators,
+ *      ASP.NET routes and the <Extension()> marker. An index built before
+ *      lacks them for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 81 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 82 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
