@@ -783,12 +783,13 @@ TEST(repro_call_node_behavior_scala_user_infix) {
         "Behavior.scala",
         SCALA_INFIX_SOURCE,
         "infix_expression",
-        "user-defined infix merge is the callee while lhs and rhs remain value usages"};
+        "user-defined infix merge is called on its receiver lhs, while lhs and rhs remain value "
+        "usages"};
     int failures = 0;
     CBMFileResult *result = NULL;
     if (begin_routine_case(&test_case, &result, &failures)) {
-        check_exact(&test_case, "merge_call_in_run", call_count_in_routine(result, "run", "merge"),
-                    1, &failures);
+        check_exact(&test_case, "merge_call_in_run",
+                    call_count_in_routine(result, "run", "lhs.merge"), 1, &failures);
         check_exact(&test_case, "lhs_usage_in_run", usage_count_in_routine(result, "run", "lhs"), 1,
                     &failures);
         check_exact(&test_case, "rhs_usage_in_run", usage_count_in_routine(result, "run", "rhs"), 1,

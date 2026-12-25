@@ -428,6 +428,34 @@ static char *extract_fp_callee(CBMArena *a, TSNode node, const char *source, con
     return NULL;
 }
 
+/* Scala's named infix call `xs contains n` is the method call `xs.contains(n)`
+ * (#2366): its callee is written that way, so whatever reads a member call's
+ * receiver reads it here too. A name that ends in ':' belongs to the right
+ * operand. A receiver that is an operator expression itself (`xs map f contains
+ * n`) is a value of a type nothing here shows, written `_`: a chain that copied
+ * its left side at every step would grow with the square of its length. A
+ * symbolic operator (`a + b`, `x :: xs`) stays the bare operator. A line that
+ * starts with an operator (`&& check(x)`) parses as `check` between `&&` and
+ * `(x)`: an operator is no receiver, and `check` stays the plain call it is. */
+static char *extract_scala_infix_callee(CBMArena *a, TSNode node, const char *source) {
+    TSNode op = ts_node_child_by_field_name(node, TS_FIELD("operator"));
+    char *name = ts_node_is_null(op) ? NULL : cbm_node_text(a, op, source);
+    if (!name || strcmp(ts_node_type(op), "identifier") != 0) {
+        return name;
+    }
+    bool right = name[0] && name[strlen(name) - SKIP_ONE] == ':';
+    TSNode receiver = right ? ts_node_child_by_field_name(node, TS_FIELD("right"))
+                            : ts_node_child_by_field_name(node, TS_FIELD("left"));
+    const char *rk = ts_node_is_null(receiver) ? "operator_identifier" : ts_node_type(receiver);
+    if (strcmp(rk, "operator_identifier") == 0) {
+        return name;
+    }
+    if (strcmp(rk, "infix_expression") == 0 || strcmp(rk, "prefix_expression") == 0) {
+        return cbm_arena_sprintf(a, "_.%s", name);
+    }
+    return cbm_arena_sprintf(a, "%s.%s", cbm_node_text(a, receiver, source), name);
+}
+
 // Wolfram: extract callee from apply, skipping LHS of set definitions.
 static char *extract_wolfram_callee(CBMArena *a, TSNode node, const char *source) {
     TSNode parent = ts_node_parent(node);
@@ -2633,8 +2661,11 @@ static char *extract_callee_lang_specific(CBMArena *a, TSNode node, const char *
     if (lang == CBM_LANG_ERLANG) {
         return extract_erlang_callee(a, node, source, nk);
     }
-    if (lang == CBM_LANG_HASKELL || lang == CBM_LANG_OCAML || lang == CBM_LANG_PURESCRIPT ||
-        lang == CBM_LANG_SCALA) {
+    if (lang == CBM_LANG_SCALA) {
+        return strcmp(nk, "infix_expression") == 0 ? extract_scala_infix_callee(a, node, source)
+                                                   : NULL;
+    }
+    if (lang == CBM_LANG_HASKELL || lang == CBM_LANG_OCAML || lang == CBM_LANG_PURESCRIPT) {
         return extract_fp_callee(a, node, source, nk);
     }
     if (lang == CBM_LANG_WOLFRAM && strcmp(nk, "apply") == 0) {

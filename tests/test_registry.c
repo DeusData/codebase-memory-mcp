@@ -323,6 +323,33 @@ TEST(registry_label_of) {
 
 /* A read, write or value reference that resolved to a Method goes to the
  * method's fenced `#field` twin when the class has one; nothing else moves. */
+/* A call skips the field beside the method of its own name, and only that
+ * one. `specs_` and `format` of a C++ template specialization share the
+ * cut-off name `p.std.formatter<`: the field has a fence, but no method of its
+ * name, so a name lookup of `specs_` still finds it. */
+TEST(registry_field_beside_method) {
+    cbm_registry_t *r = cbm_registry_new();
+    cbm_registry_add(r, "count", "p.m.C.count", "Method", false);
+    cbm_registry_add(r, "count", "p.m.C.count#field", "Field", false);
+    cbm_registry_add(r, "format", "p.std.formatter<", "Method", false);
+    cbm_registry_add(r, "specs_", "p.std.formatter<#field", "Field", false);
+    cbm_registry_add(r, "specs_", "p.other.Box.specs_", "Field", false);
+    cbm_registry_add(r, "lone", "p.m.C.lone#field", "Field", false);
+    ASSERT(cbm_registry_field_beside_method(r, "p.m.C.count#field", "count"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.m.C.count", "count"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.std.formatter<#field", "specs_"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.m.C.lone#field", "lone"));
+    ASSERT(!cbm_registry_field_beside_method(r, "p.m.C.count#field", "ount"));
+
+    cbm_resolution_t res = cbm_registry_resolve(r, "count", "p.run", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "p.m.C.count");
+    ASSERT_STR_EQ(res.strategy, "unique_name");
+    res = cbm_registry_resolve(r, "specs_", "p.std", NULL, NULL, 0);
+    ASSERT_STR_EQ(res.qualified_name, "p.std.formatter<#field");
+    cbm_registry_free(r);
+    PASS();
+}
+
 TEST(registry_value_target_field_twin) {
     cbm_registry_t *r = cbm_registry_new();
     cbm_registry_add(r, "count", "p.C.count", "Method", false);
@@ -5644,6 +5671,7 @@ SUITE(registry) {
     RUN_TEST(registry_test_double_path_table);
     RUN_TEST(registry_swift_overload_choice_uses_stored_verdicts);
     RUN_TEST(registry_label_of);
+    RUN_TEST(registry_field_beside_method);
     RUN_TEST(registry_value_target_field_twin);
     RUN_TEST(registry_find_by_name);
     RUN_TEST(registry_no_duplicates);

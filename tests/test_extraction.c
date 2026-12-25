@@ -1977,6 +1977,139 @@ TEST(scala_class) {
     PASS();
 }
 
+/* #2366: a named infix call is the method call it stands for, so its callee
+ * carries the receiver as the dotted form's does. */
+TEST(extract_scala_named_infix_call_names_its_receiver) {
+    CBMFileResult *r = extract("class Box(xs: List[Int]) {\n"
+                               "  def one(n: Int): Boolean = xs contains n\n"
+                               "  def path(n: Int): Boolean = xs.tail exists (_ > n)\n"
+                               "  def own(n: Int): Boolean = this holds n\n"
+                               "  def lit(n: Int): String = \"abc\" padTo n\n"
+                               "  def made(n: Int): Int = List(1, n) indexOf n\n"
+                               "  def group(n: Int): Int = (xs ++ xs) lastIndexOf n\n"
+                               "  def chain(n: Int): Int = xs filter (_ > n) count (_ > 1)\n"
+                               "  def minus(n: Int): Int = -n max 3\n"
+                               "  def tick(n: Int): Boolean = xs `sameElements` List(n)\n"
+                               "  def block(): Unit = xs foreach { x => println(x) }\n"
+                               "  def rightAssoc(a: Box, b: Box): Box = a join_: b\n"
+                               "}\n",
+                               CBM_LANG_SCALA, "t", "Box.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    static const char *const callees[] = {"xs.contains",
+                                          "xs.tail.exists",
+                                          "this.holds",
+                                          "\"abc\".padTo",
+                                          "List(1, n).indexOf",
+                                          "(xs ++ xs).lastIndexOf",
+                                          "xs.filter",
+                                          "_.count", /* on another infix call's result */
+                                          "_.max",   /* on a prefix operator's result */
+                                          "xs.`sameElements`",
+                                          "xs.foreach",
+                                          "b.join_:"}; /* a name ending in ':' */
+    for (size_t i = 0; i < sizeof(callees) / sizeof(callees[0]); i++) {
+        if (!find_call_by_callee(r, callees[i])) {
+            printf("\n  no call %s\n", callees[i]);
+        }
+        ASSERT_NOT_NULL(find_call_by_callee(r, callees[i]));
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+/* What looks alike and is not a named infix call: a symbolic operator keeps
+ * its bare name, an infix pattern and an infix type are no calls. */
+TEST(extract_scala_operators_patterns_and_infix_types_keep_their_form) {
+    CBMFileResult *r = extract("object Forms {\n"
+                               "  def add(a: Int, b: Int): Int = a + b\n"
+                               "  def cons(x: Int, xs: List[Int]): List[Int] = x :: xs\n"
+                               "  def head(xs: List[Int]): Int = xs match {\n"
+                               "    case a :: _ => a\n"
+                               "    case _ => 0\n"
+                               "  }\n"
+                               "  def pair(p: Any): Any = p match { case a And b => a }\n"
+                               "  def either(e: Int Or String): Int = 1\n"
+                               "}\n",
+                               CBM_LANG_SCALA, "t", "Forms.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_NOT_NULL(find_call_by_callee(r, "+"));
+    ASSERT_NOT_NULL(find_call_by_callee(r, "::"));
+    ASSERT_EQ(r->calls.count, 2);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A line that starts with an operator parses as an infix call on that
+ * operator: `check(n)` there is a plain call, and in its own body a self-call. */
+TEST(extract_scala_plain_call_after_a_leading_operator_stays_bare) {
+    CBMFileResult *r = extract("object Lead {\n"
+                               "  def check(n: Int): Boolean = n > 1\n"
+                               "  def both(n: Int): Boolean =\n"
+                               "    n > 0\n"
+                               "      && check(n)\n"
+                               "  def down(n: Int): List[Int] =\n"
+                               "    n\n"
+                               "      :: down(n - 1)\n"
+                               "}\n",
+                               CBM_LANG_SCALA, "t", "Lead.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_NOT_NULL(find_call_by_callee(r, "check"));
+    ASSERT_NOT_NULL(find_call_by_callee(r, "down"));
+    const CBMDefinition *down = find_def_in_module(r, "Lead.down");
+    ASSERT_NOT_NULL(down);
+    ASSERT_TRUE(down->is_recursive);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* A chain of named infix calls nests to the left: each callee names one step,
+ * never the whole left side, or the text would grow with the square of the
+ * chain. */
+TEST(extract_scala_infix_chain_callees_stay_short) {
+    enum { LINKS = 400 };
+    char source[LINKS * 8 + 128];
+    size_t at = (size_t)snprintf(source, sizeof(source), "object C {\n  def go(a: P): P = a");
+    for (int i = 0; i < LINKS; i++) {
+        at += (size_t)snprintf(source + at, sizeof(source) - at, " and a");
+    }
+    snprintf(source + at, sizeof(source) - at, "\n}\n");
+    CBMFileResult *r = extract(source, CBM_LANG_SCALA, "t", "C.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    int named = 0;
+    int placed = 0;
+    for (int i = 0; i < r->calls.count; i++) {
+        named += strcmp(r->calls.items[i].callee_name, "a.and") == 0;
+        placed += strcmp(r->calls.items[i].callee_name, "_.and") == 0;
+    }
+    ASSERT_EQ(named, 1);
+    ASSERT_EQ(placed, LINKS - 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `xs contains x` inside `contains` calls the list's method, as `xs.contains(x)`
+ * does; `this step n` inside `step` is a self-call. */
+TEST(extract_scala_infix_call_on_another_object_is_no_self_recursion) {
+    CBMFileResult *r = extract("class Bag(xs: List[Int]) {\n"
+                               "  def contains(x: Int): Boolean = xs contains x\n"
+                               "  def step(n: Int): Int = if (n == 0) 0 else this step (n - 1)\n"
+                               "}\n",
+                               CBM_LANG_SCALA, "t", "Bag.scala");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    const CBMDefinition *contains = find_def_in_module(r, "Bag.contains");
+    const CBMDefinition *step = find_def_in_module(r, "Bag.step");
+    ASSERT_NOT_NULL(contains);
+    ASSERT_NOT_NULL(step);
+    ASSERT_FALSE(contains->is_recursive);
+    ASSERT_TRUE(step->is_recursive);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* --- Dart --- */
 TEST(dart_class) {
     CBMFileResult *r = extract("class Animal {\n  String name;\n  Animal(this.name);\n  String "
@@ -24620,6 +24753,11 @@ SUITE(extraction) {
     RUN_TEST(kotlin_class);
     RUN_TEST(scala_function);
     RUN_TEST(scala_class);
+    RUN_TEST(extract_scala_named_infix_call_names_its_receiver);
+    RUN_TEST(extract_scala_operators_patterns_and_infix_types_keep_their_form);
+    RUN_TEST(extract_scala_plain_call_after_a_leading_operator_stays_bare);
+    RUN_TEST(extract_scala_infix_chain_callees_stay_short);
+    RUN_TEST(extract_scala_infix_call_on_another_object_is_no_self_recursion);
     RUN_TEST(dart_class);
     RUN_TEST(dart_extension_members);
     RUN_TEST(dart_mixin_members);

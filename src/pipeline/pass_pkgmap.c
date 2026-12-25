@@ -2256,7 +2256,11 @@ bool cbm_import_symbol_fallback_allowed(CBMLanguage lang) {
  * __init__.py function can share a submodule's QN (poetry: layouts/__init__.py
  * `def layout` vs layouts/layout.py `class Layout`). Mirrors
  * cbm_registry_add_lang_in_module, which keeps the same symbols out of the call
- * resolver's short-name index. */
+ * resolver's short-name index.
+ * A member of a class body (a method, a nested class) is no module attribute
+ * either, so no import names it: under a src/ layout the module resolver
+ * misses `from pkg import add_resource`, and the fallback bound it to a
+ * same-named method of a class in another module of pkg (#3549). */
 static bool import_candidate_is_python_local(const cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *cand) {
     const char *qn = cand->qualified_name;
     const char *slash = cand->file_path ? strrchr(cand->file_path, '/') : NULL;
@@ -2272,7 +2276,8 @@ static bool import_candidate_is_python_local(const cbm_gbuf_t *gbuf, const cbm_g
         const cbm_gbuf_node_t *outer = cbm_gbuf_find_by_qn(gbuf, scope);
         if (outer && outer->label && outer->file_path &&
             strcmp(outer->file_path, cand->file_path) == 0 &&
-            (strcmp(outer->label, "Function") == 0 || strcmp(outer->label, "Method") == 0)) {
+            (strcmp(outer->label, "Function") == 0 || strcmp(outer->label, "Method") == 0 ||
+             strcmp(outer->label, "Class") == 0)) {
             return true;
         }
     }

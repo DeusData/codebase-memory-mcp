@@ -7771,9 +7771,9 @@ static const char *c_scoped_after_module(const char *qn, const char *mod, CBMLan
 }
 
 /* Decide project-wide declaring-class aliases for C++/CUDA out-of-line methods
- * (#3476), storing the result on CBMLSPDef.cpp_decl_owner_qn so both the shared
- * registry (cbm_c_build_cross_registry) and the per-file incremental subset
- * route (cbm_pxc_prepare_subset_defs) make the exact same decision.
+ * (#3476), storing the result on CBMLSPDef.cpp_decl_owner_qn, which the shared
+ * registry (cbm_c_build_cross_registry) and the per-file filter
+ * (cbm_pxc_filter_defs_for_file) both read.
  *
  * A Method `d` receives `d->cpp_decl_owner_qn = class_qn` only when:
  *   1. Its own receiver_type is not already a C++ type in `d`'s module.

@@ -225,14 +225,13 @@ CBMTypeRegistry *cbm_c_build_cross_registry(CBMArena *arena, CBMLSPDef *defs, in
 
 // The project-wide answer for each C++ base: rewrites the embedded_types of
 // every C++/CUDA type def in `defs` to the QNs its bases name (c_lsp.c). Run
-// over ALL defs, after their surface rows are built: the shared registry does
-// (cbm_c_build_cross_registry), and so must an update that resolves its files
-// through per-file registries of a subset. Idempotent.
+// over ALL defs, after their surface rows are built, as the shared registry
+// does (cbm_c_build_cross_registry). Idempotent.
 void cbm_c_resolve_def_bases(CBMArena *arena, CBMLSPDef *defs, int def_count);
 
 /* Decide project-wide declaring-class aliases for C++/CUDA out-of-line methods
- * (#3476), populating CBMLSPDef.cpp_decl_owner_qn so both the shared registry
- * and the per-file subset route agree identically. */
+ * (#3476), populating CBMLSPDef.cpp_decl_owner_qn, which the shared registry
+ * and the per-file filter both read. */
 void cbm_c_resolve_out_of_line_methods(CBMLSPDef *defs, int def_count);
 
 // Cross-file LSP using a pre-built shared registry (Tier 2). Skips the

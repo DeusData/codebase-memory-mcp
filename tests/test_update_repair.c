@@ -7,7 +7,7 @@
  *   - edges a KEPT file makes onto a node the repair re-creates: the
  *     file-scope references of a header that shares its source's Module node
  *     (foo.h and foo.cc), and DEFINES_METHOD from a type to a method in
- *     another file (C++ out-of-line definitions; Go is left out, see below);
+ *     another file (C++ out-of-line definitions, Go methods);
  *   - edges a pass reads from kept files: OVERRIDE needs the DEFINES_METHOD
  *     edges of a kept base.
  * Each case removes or re-types a definition that a file calls, which pulls
@@ -401,11 +401,8 @@ TEST(update_repair_php_parallel) {
  * Server re-creates Server: it satisfies a kept interface (IMPLEMENTS,
  * OVERRIDE through the kept interface's method set), calls through a field
  * typed in a kept package and through an embedded kept type, and the edited
- * file declares an interface that a kept type satisfies.
- * Not covered yet: the other method files of a re-created Go type. An update
- * does not re-parse them (store.c, variant partner files), because a closure
- * of up to 8 files resolves each file against its own imports only, and a
- * method file would lose the calls whose types only a sibling file imports. ── */
+ * file declares an interface that a kept type satisfies. The next case
+ * re-parses another method file of the re-created type. ── */
 
 #define GO_SERVER(area)                                                \
     "package app\n\nimport (\n\t\"demo/base\"\n\t\"demo/read\"\n)\n\n" \
@@ -444,6 +441,51 @@ TEST(update_repair_go) {
 
 TEST(update_repair_go_parallel) {
     ASSERT_TRUE(ur_case_run(&go_case, true));
+    PASS();
+}
+
+/* A method file that reaches a type only its sibling imports (etcd:
+ * `s.read.LinearizableReadNotify` in v3_server.go, the field and its import
+ * in server.go). A body edit of server.go re-parses both files; a closure of
+ * up to 8 files resolved each against its own imports, and sync.go imports
+ * util, not read. The field's package lies under the type's own package
+ * (server/etcdserver/read), so the type's scope records no identity for it
+ * (the module-local spelling already names it) and nothing pulls it in. */
+#define GO_SIB_SERVER(area)                          \
+    "package app\n\nimport \"demo/app/read\"\n\n"    \
+    "type Server struct {\n\tread *read.Read\n}\n\n" \
+    "func (s *Server) Area() int { return " area " }\n"
+
+static const ur_file_t go_sib_files[] = {
+    {"go.mod", "module demo\n\ngo 1.21\n"},
+    {"app/read/read.go",
+     "package read\n\ntype Read struct{}\n\nfunc (r *Read) Notify() int { return 1 }\n"},
+    {"util/util.go", "package util\n\nfunc Crop(x int) int { return x - 1 }\n"},
+    {"app/server.go", GO_SIB_SERVER("1")},
+    {"app/sync.go", "package app\n\nimport \"demo/util\"\n\n"
+                    "func (s *Server) Sync() int { return s.read.Notify() + util.Crop(1) }\n"},
+};
+static const char *const go_sib_wanted[] = {
+    "DEFINES_METHOD urinc.app.Server>urinc.app.Server.Sync\n",
+    "CALLS urinc.app.Server.Sync>urinc.app.read.Read.Notify\n",
+    "CALLS urinc.app.Server.Sync>urinc.util.Crop\n", NULL};
+static const ur_case_t go_sib_case = {go_sib_files,
+                                      UR_COUNT(go_sib_files),
+                                      "app/server.go",
+                                      GO_SIB_SERVER("2"),
+                                      "pad/pad%d.go",
+                                      "package pad\n\nfunc Pad%d() int { return %d }\n",
+                                      false,
+                                      go_sib_wanted,
+                                      0};
+
+TEST(update_repair_go_sibling_import) {
+    ASSERT_TRUE(ur_case_run(&go_sib_case, false));
+    PASS();
+}
+
+TEST(update_repair_go_sibling_import_parallel) {
+    ASSERT_TRUE(ur_case_run(&go_sib_case, true));
     PASS();
 }
 
@@ -636,6 +678,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_php_parallel);
     RUN_TEST(update_repair_go);
     RUN_TEST(update_repair_go_parallel);
+    RUN_TEST(update_repair_go_sibling_import);
+    RUN_TEST(update_repair_go_sibling_import_parallel);
     RUN_TEST(update_repair_rust);
     RUN_TEST(update_repair_rust_parallel);
     RUN_TEST(update_repair_python);

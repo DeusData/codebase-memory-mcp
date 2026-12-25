@@ -44,8 +44,8 @@ FORKS = {  # self-maintained forks: vendored LICENSE must match the original ups
     "arkts": ("tree-sitter/tree-sitter-typescript", "75b3874edb2dc714fb1fd77a32013d0f8699989f"),
     "cfml": ("cfmleditor/tree-sitter-cfml", "8b2ad1825eab18b4c6edecdb66175f867069af6d"),
     "cfscript": ("cfmleditor/tree-sitter-cfml", "8b2ad1825eab18b4c6edecdb66175f867069af6d"),
-    # cpp: our class-instantiation fork (#3233) of the pin we vendored before; same
-    # routing rule as arkts -- upstream's MIT verbatim, byte-verified.
+    # cpp: our class-instantiation and empty-default fork (#3233, #2482) of the pin we
+    # vendored before; same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
     "cpp": ("tree-sitter/tree-sitter-cpp", "8b5b49eb196bec7040441bee33b2c9a4838d6967"),
     # css: our named-query and custom-variant fork (#3234) of the pin we vendored before;
     # same routing rule as arkts -- upstream's MIT verbatim, byte-verified.
