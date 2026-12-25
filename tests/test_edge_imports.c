@@ -2098,6 +2098,410 @@ TEST(ei_java_import_ignores_scala_package_prefix) {
     PASS();
 }
 
+/* A Java or Kotlin import names a declaration by its package: the edge goes to
+ * the file declaring the name, whatever the file is called, and not to the
+ * first file of the package. A package or a name nobody in the project
+ * declares gives no edge, though a class of the same name exists; a .proto
+ * declares the package its classes are generated into. One importer per line;
+ * `pad` above MIN_FILES_FOR_PARALLEL(50) takes the parallel route. */
+static int ei_declared_import_case(int pad) {
+    static const struct {
+        const char *dir; /* the importer's */
+        const char *ext;
+        const char *line;
+        const char *file; /* NULL: no edge */
+    } rows[] = {
+        {"app", "java", "import com.x.dto.Beta;", "dto/Beta.java"},
+        {"app", "java", "import com.x.dto.Gamma;", "dto/Beta.java"},
+        {"app", "java", "import com.x.dto.Alpha.Inner;", "dto/Alpha.java"},
+        {"app", "java", "import static com.x.dto.Beta.size;", "dto/Beta.java"},
+        {"app", "java", "import static com.x.dto.Beta.*;", "dto/Beta.java"},
+        {"app", "java", "import com.x.dto.*;", "dto/Alpha.java"},
+        {"app", "java", "import com.x.dto.Generated;", NULL},
+        {"app", "java", "import org.lib.Beta;", NULL},
+        {"two/app", "java", "import com.x.near.Twin;", "two/near/Twin.java"},
+        {"app", "java", "import com.x.near.Twin;", "one/near/Twin.java"},
+        {"app", "kt", "import com.x.kt.helper", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.over", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.LIMIT", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.Shape as S", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.*", "kt/Aaa.kt"},
+        {"app", "kt", "import org.lib.helper", NULL},
+        /* a comment behind the import, blanks around `as` */
+        {"app", "kt", "import com.x.kt.helper // why", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.Shape /* why */", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.*   // all", "kt/Aaa.kt"},
+        {"app", "kt", "import com.x.kt.helper   as\th", "kt/Names.kt"},
+        {"app", "kt", "import com.x.kt.*\n\n/** Doc. */\nabstract", "kt/Aaa.kt"},
+        /* the class that holds a Kotlin file's functions for Java */
+        {"app", "java", "import com.x.kt.NamesKt;", "kt/Names.kt"},
+        {"app", "java", "import static com.x.kt.NamesKt.helper;", "kt/Names.kt"},
+        {"app", "java", "import com.x.g.Gr;", "groovy/Gr.groovy"},
+        {"app", "kt", "import com.x.g.Gr", "groovy/Gr.groovy"},
+        {"app", "groovy", "import com.x.g.Gr", "groovy/Gr.groovy"},
+        /* classes generated from a .proto; its own package without the option */
+        {"app", "java", "import com.x.proto.Order;", "proto/order.proto"},
+        {"app", "java", "import com.x.proto.OrderSvcGrpc;", "proto/order.proto"},
+        {"app", "java", "import com.x.proto.*;", "proto/order.proto"},
+        {"app", "java", "import com.x.inv.InvProto.Invoice;", "proto/inv.proto"},
+        {"app", "java", "import com.x.inv.Payment;", "proto/pay.proto"},
+        {"app", "java", "import com.x.inv.Unclear;", NULL},
+        {"app", "java", "import x.y.Order;", NULL},
+        {"app", "java", "import own.pkg.Plain;", "proto/plain.proto"},
+        /* a package Kotlin files declare too: the names of the .proto, no more */
+        {"app", "java", "import com.x.kt.Mixed;", "proto/mixed.proto"},
+        {"app", "java", "import com.x.kt.Gone;", NULL},
+    };
+    enum { ROWS = sizeof(rows) / sizeof(rows[0]), FIXED = 13, MOST = FIXED + ROWS + 64 };
+    static char names[MOST][48];
+    static char bodies[MOST][256];
+    EILangFile f[MOST];
+    int n = 0;
+    f[n++] = (EILangFile){"dto/Alpha.java",
+                          "package com.x.dto;\n\npublic class Alpha {\n    public static class Inner "
+                          "{}\n}\n"};
+    f[n++] = (EILangFile){"dto/Beta.java",
+                          "package com.x.dto;\n\npublic class Beta {\n    public static int size() "
+                          "{\n        return 2;\n    }\n}\n\nclass Gamma {}\n"};
+    f[n++] = (EILangFile){"one/near/Twin.java", "package com.x.near;\n\npublic class Twin {}\n"};
+    f[n++] = (EILangFile){"two/near/Twin.java", "package com.x.near;\n\npublic class Twin {}\n"};
+    f[n++] = (EILangFile){"kt/Aaa.kt", "package com.x.kt\n\nfun first(): Int = 1\n"};
+    f[n++] = (EILangFile){"kt/Names.kt",
+                          "package com.x.kt\n\nval LIMIT = 3\n\nclass Shape\n\nfun helper(): Int = 1\n"
+                          "\nfun over(a: Int): Int = a\n\nfun over(a: String): Int = 2\n"};
+    f[n++] = (EILangFile){"groovy/Aaa.groovy", "package com.x.g\n\nclass Aaa {\n}\n"};
+    f[n++] = (EILangFile){"groovy/Gr.groovy", "package com.x.g\n\nclass Gr {\n}\n"};
+    f[n++] =
+        (EILangFile){"proto/inv.proto",
+                     "syntax = \"proto3\";\npackage x.z;\noption java_package = \"com.x.inv\";\n"
+                     "option java_outer_classname = \"InvProto\";\nmessage Invoice {\n"
+                     "  int32 id = 1;\n}\n"};
+    f[n++] = (EILangFile){"proto/mixed.proto",
+                          "syntax = \"proto3\";\noption java_package = \"com.x.kt\";\n"
+                          "message Mixed {\n  int32 id = 1;\n}\n"};
+    f[n++] = (EILangFile){"proto/order.proto",
+                          "syntax = \"proto3\";\npackage x.y;\noption java_package = "
+                          "\"com.x.proto\";\nmessage Order {\n  int32 id = 1;\n}\n"
+                          "service OrderSvc {\n  rpc Get(Order) returns (Order);\n}\n"};
+    f[n++] =
+        (EILangFile){"proto/pay.proto", "syntax = \"proto3\";\noption java_package = 'com.x.inv';\n"
+                                        "message Payment {\n  int32 id = 1;\n}\n"};
+    f[n++] = (EILangFile){"proto/plain.proto", "syntax = \"proto3\";\npackage own.pkg;\n"
+                                               "message Plain {\n  int32 id = 1;\n}\n"};
+    for (int i = 0; i < ROWS; i++, n++) {
+        snprintf(names[n], sizeof(names[n]), "%s/Use%02d.%s", rows[i].dir, i, rows[i].ext);
+        snprintf(bodies[n], sizeof(bodies[n]),
+                 strcmp(rows[i].ext, "kt") != 0
+                     ? "package com.x.app;\n\n%s\n\npublic class Use%02d {}\n"
+                     : "package com.x.app\n\n%s\n\nclass Use%02d\n",
+                 rows[i].line, i);
+        f[n] = (EILangFile){names[n], bodies[n]};
+    }
+    for (int i = 0; i < pad; i++, n++) {
+        snprintf(names[n], sizeof(names[n]), "pad/fill_%02d.c", i);
+        f[n] = (EILangFile){names[n], "int filler;\n"};
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int ok = store != NULL;
+    for (int i = 0; store && i < ROWS; i++) {
+        int64_t source = ei_node_id_for_file_label(store, lp.project, names[FIXED + i], "File");
+        cbm_edge_t *edges = NULL;
+        int count = -1;
+        cbm_node_t target = {0};
+        if (source > 0) {
+            (void)cbm_store_find_edges_by_source_type(store, source, "IMPORTS", &edges, &count);
+        }
+        if (count == 1) {
+            (void)cbm_store_find_node_by_id(store, edges[0].target_id, &target);
+        }
+        const char *got = count == 1 && target.file_path ? target.file_path : "none";
+        if (count != (rows[i].file ? 1 : 0) || strcmp(got, rows[i].file ? rows[i].file : "none")) {
+            fprintf(stderr, "  [declared-import pad=%d] %s/ %s: %d edges, %s (want %s)\n", pad,
+                    rows[i].dir, rows[i].line, count, got, rows[i].file ? rows[i].file : "none");
+            ok = 0;
+        }
+        cbm_node_free_fields(&target);
+        cbm_store_free_edges(edges, count > 0 ? count : 0);
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(ei_declared_import_targets_the_declaring_file) {
+    ASSERT_TRUE(ei_declared_import_case(0));
+    PASS();
+}
+
+TEST(ei_declared_import_targets_the_declaring_file_parallel) {
+    ASSERT_TRUE(ei_declared_import_case(60));
+    PASS();
+}
+
+/* Two classes named Zed, each with a nested class that has pick(). The call's
+ * receiver has no known type, so the import decides which pick() is meant: the
+ * imported Zed's, not that of the other Zed, which comes first by path. */
+static int ei_java_import_decides_call_case(int pad) {
+    enum { FIXED = 3, MOST = FIXED + 64 };
+    static char names[MOST][32];
+    EILangFile f[MOST];
+    int n = 0;
+    f[n++] = (EILangFile){"alt/Zed.java",
+                          "package com.x.alt;\n\npublic class Zed {\n    public static class Part {\n"
+                          "        public int pick() {\n            return 1;\n        }\n    }\n}\n"};
+    f[n++] = (EILangFile){"dto/Zed.java",
+                          "package com.x.dto;\n\npublic class Zed {\n    public static class Part {\n"
+                          "        public int pick() {\n            return 2;\n        }\n    }\n}\n"};
+    f[n++] = (EILangFile){"use/Main.java", "package com.x.use;\n\nimport com.x.dto.Zed;\n\n"
+                                           "public class Main {\n    int go(Missing thing) {\n"
+                                           "        return thing.pick();\n    }\n}\n"};
+    for (int i = 0; i < pad; i++, n++) {
+        snprintf(names[n], sizeof(names[n]), "pad/fill_%02d.c", i);
+        f[n] = (EILangFile){names[n], "int filler;\n"};
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int wanted =
+        store ? ei_file_to_file_edges(store, lp.project, "use/Main.java", "dto/Zed.java", "CALLS")
+              : -1;
+    int other =
+        store ? ei_file_to_file_edges(store, lp.project, "use/Main.java", "alt/Zed.java", "CALLS")
+              : -1;
+    ei_cleanup(&lp, store);
+    if (wanted != 1 || other != 0) {
+        fprintf(stderr, "  [java-import-call pad=%d] CALLS into dto/Zed.java %d, alt/Zed.java %d\n",
+                pad, wanted, other);
+    }
+    return wanted == 1 && other == 0;
+}
+
+TEST(ei_java_import_decides_among_same_named_calls) {
+    ASSERT_TRUE(ei_java_import_decides_call_case(0));
+    PASS();
+}
+
+TEST(ei_java_import_decides_among_same_named_calls_parallel) {
+    ASSERT_TRUE(ei_java_import_decides_call_case(60));
+    PASS();
+}
+
+/* One edge an indexed table project must have, or must not have (`absent`).
+ * QNs without the project name. */
+typedef struct {
+    const char *type;
+    const char *source;
+    const char *target;
+    bool absent;
+} EIEdgeRow;
+
+static bool ei_has_edge(cbm_store_t *store, const char *project, const EIEdgeRow *row) {
+    char qn[2][256];
+    snprintf(qn[0], sizeof(qn[0]), "%s.%s", project, row->source);
+    snprintf(qn[1], sizeof(qn[1]), "%s.%s", project, row->target);
+    cbm_node_t source = {0};
+    cbm_edge_t *edges = NULL;
+    int count = 0;
+    bool found = false;
+    if (cbm_store_find_node_by_qn(store, project, qn[0], &source) == CBM_STORE_OK &&
+        cbm_store_find_edges_by_source_type(store, source.id, row->type, &edges, &count) ==
+            CBM_STORE_OK) {
+        for (int i = 0; i < count && !found; i++) {
+            cbm_node_t target = {0};
+            found = cbm_store_find_node_by_id(store, edges[i].target_id, &target) == CBM_STORE_OK &&
+                    target.qualified_name && strcmp(target.qualified_name, qn[1]) == 0;
+            cbm_node_free_fields(&target);
+        }
+        cbm_store_free_edges(edges, count);
+    }
+    cbm_node_free_fields(&source);
+    return found;
+}
+
+/* Index `files` (with `pad` files more: above MIN_FILES_FOR_PARALLEL(50) the
+ * parallel route) and check every row. */
+static int ei_edge_table(const char *name, const EILangFile *files, int file_count,
+                         const EIEdgeRow *rows, int row_count, int pad) {
+    enum { MOST = 96 };
+    static char names[MOST][32];
+    EILangFile f[MOST];
+    int n = 0;
+    for (; n < file_count; n++) {
+        f[n] = files[n];
+    }
+    for (int i = 0; i < pad && n < MOST; i++, n++) {
+        snprintf(names[n], sizeof(names[n]), "pad/fill_%02d.c", i);
+        f[n] = (EILangFile){names[n], "int filler;\n"};
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int ok = store != NULL;
+    for (int i = 0; store && i < row_count; i++) {
+        if (ei_has_edge(store, lp.project, &rows[i]) == rows[i].absent) {
+            fprintf(stderr, "  [%s pad=%d] %s %s -> %s is %s\n", name, pad, rows[i].type,
+                    rows[i].source, rows[i].target, rows[i].absent ? "there" : "missing");
+            ok = 0;
+        }
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+#define EI_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
+
+/* A Java or Kotlin class body reads a name as a member of the class first, then
+ * of its bases and of the classes around it, before the members of a class its
+ * file imports. `B.MAX` is B's all the same. The base is a class nested beside
+ * it before one of that name in another file. */
+static const EILangFile ei_own_files[] = {
+    {"a/A.java",
+     "package com.x.a;\n\nimport com.x.b.B;\nimport com.x.b.Extra;\n\n"
+     "public class A extends Base {\n  private int count;\n  static final int MAX = 1;\n"
+     "  A(int c, B b) { this.count = c; }\n  int bare() { return count; }\n"
+     "  int inherited() { return total; }\n  boolean equal(A o) { return o.count == 1; }\n"
+     "  int limit() { return B.MAX; }\n  int ownLimit() { return A.MAX; }\n"
+     "  int call() { return helper(); }\n  int helper() { return 1; }\n"
+     "  class In { int outer() { return count; } }\n  static int lim;\n"
+     "  void set() { B.lim = 3; }\n  void own() { A.lim = 3; }\n}\n"},
+    {"a/Base.java", "package com.x.a;\n\nclass Base {\n  protected int total;\n}\n"},
+    {"b/B.java", "package com.x.b;\n\npublic class B {\n  private int count;\n"
+                 "  static final int MAX = 2;\n  int b() { return count; }\n"
+                 "  public int helper() { return 2; }\n  public static int lim;\n}\n"},
+    {"b/Extra.java", "package com.x.b;\n\npublic class Extra {\n  public int total;\n"
+                     "  public boolean open;\n}\n"},
+    /* the accessor of a field of the same name */
+    {"a/Gate.java", "package com.x.a;\n\nimport com.x.b.Extra;\n\nclass Gate {\n"
+                    "  private boolean open;\n  boolean open() { return open; }\n}\n"},
+    /* a method is no value, a class of the name of a library's is no base */
+    {"a/Meth.java", "package com.x.a;\n\nimport com.x.b.Extra;\n\nclass Meth {\n"
+                    "  int total() { return 0; }\n  int use(Extra e) { return e.total; }\n}\n"},
+    {"a/Lib.java", "package com.x.a;\n\nimport com.x.b.Extra;\nimport org.lib.Ext;\n\n"
+                   "class Lib extends Ext {\n  int use(Extra e) { return e.total; }\n}\n"},
+    {"z/Ext.java", "package com.x.z;\n\npublic class Ext {\n  int total;\n}\n"},
+    {"k/K.kt",
+     "package com.x.k\n\nimport com.x.b.B\n\nclass K(b: B) {\n  fun run(): Int = helper()\n"
+     "  fun helper(): Int = 1\n}\n"},
+    {"k/Conf.kt", "package com.x.k\n\nclass Conf(val a: Int) {\n  constructor() : this(1)\n"
+                  "  fun copy() = Conf(2)\n  fun grow(n: Int) = grow(n, 1)\n}\n\n"
+                  "fun grow(n: Int, m: Int) = n + m\n"},
+    {"k/Eng.kt", "package com.x.e\n\nclass Eng {\n  fun lint(code: Int) = code\n}\n"},
+    {"k/Nest.kt", "package com.x.k\n\nimport com.x.e.Eng\n\nclass Nest(val e: Eng) {\n"
+                  "  inner class In {\n    fun first() = lint(1)\n  }\n"
+                  "  private fun lint(code: Int) = 1\n}\n"},
+    /* two files with classes of the same names inside */
+    {"n/First.java", "package com.x.n;\n\npublic class First {\n  static class Base { int size; }\n"
+                     "  static class Item extends Base { int of() { return size; } }\n}\n"},
+    {"n/Second.java",
+     "package com.x.n;\n\npublic class Second {\n  static class Base { int size; }\n"
+     "  static class Item extends Base { int of() { return size; } }\n}\n"},
+};
+static const EIEdgeRow ei_own_rows[] = {
+    {"WRITES", "a.A.A", "a.A.count", false},
+    {"WRITES", "a.A.A", "b.B.count", true},
+    {"USAGE", "a.A.bare", "a.A.count", false},
+    {"USAGE", "a.A.bare", "b.B.count", true},
+    {"USAGE", "a.A.inherited", "a.Base.total", false},
+    {"USAGE", "a.A.inherited", "b.Extra.total", true},
+    {"USAGE", "a.A.equal", "a.A.count", false},
+    {"USAGE", "a.A.limit", "b.B.MAX", false},
+    {"USAGE", "a.A.limit", "a.A.MAX", true},
+    {"USAGE", "a.A.ownLimit", "a.A.MAX", false},
+    {"USAGE", "a.A.In.outer", "a.A.count", false},
+    {"USAGE", "b.B.b", "b.B.count", false},
+    {"CALLS", "a.A.call", "a.A.helper", false},
+    {"CALLS", "a.A.call", "b.B.helper", true},
+    {"WRITES", "a.A.set", "b.B.lim", false},
+    {"WRITES", "a.A.set", "a.A.lim", true},
+    {"WRITES", "a.A.own", "a.A.lim", false},
+    {"USAGE", "a.Gate.open", "a.Gate.open#field", false},
+    {"USAGE", "a.Gate.open", "b.Extra.open", true},
+    {"USAGE", "a.Meth.use", "b.Extra.total", false},
+    {"USAGE", "a.Lib.use", "b.Extra.total", false},
+    {"USAGE", "a.Lib.use", "z.Ext.total", true},
+    {"CALLS", "k.K.K.run", "k.K.K.helper", false},
+    {"CALLS", "k.Conf.Conf.copy", "k.Conf.Conf", false},
+    {"CALLS", "k.Conf.Conf.copy", "k.Conf.Conf.Conf", true},
+    {"CALLS", "k.Conf.Conf.grow", "k.Conf.grow", false},
+    {"CALLS", "k.Nest.kt.__file__", "k.Nest.Nest.lint", false},
+    {"CALLS", "k.Nest.kt.__file__", "k.Eng.Eng.lint", true},
+    {"INHERITS", "n.First.Item", "n.First.Base", false},
+    {"INHERITS", "n.Second.Item", "n.Second.Base", false},
+    {"INHERITS", "n.Second.Item", "n.First.Base", true},
+    {"USAGE", "n.Second.Item.of", "n.Second.Base.size", false},
+};
+
+TEST(ei_own_members_go_before_imported_ones) {
+    ASSERT_TRUE(ei_edge_table("own-member", ei_own_files, EI_COUNT(ei_own_files), ei_own_rows,
+                              EI_COUNT(ei_own_rows), 0));
+    PASS();
+}
+
+TEST(ei_own_members_go_before_imported_ones_parallel) {
+    ASSERT_TRUE(ei_edge_table("own-member", ei_own_files, EI_COUNT(ei_own_files), ei_own_rows,
+                              EI_COUNT(ei_own_rows), 60));
+    PASS();
+}
+
+/* An imported class says nothing about one whose name only starts like it:
+ * with Order imported, OrderItem is no nearer than Cart of the caller's own
+ * package. */
+static const EILangFile ei_prefix_files[] = {
+    {"p/Order.java",
+     "package com.p;\n\npublic class Order {\n  public int id() { return 1; }\n}\n"},
+    {"p/OrderItem.java", "package com.p;\n\npublic class OrderItem {\n  int cnt;\n"
+                         "  public int total() { return 1; }\n}\n"},
+    {"r/Cart.java", "package com.r;\n\npublic class Cart {\n  int cnt;\n"
+                    "  public int total() { return 1; }\n}\n"},
+    {"r/Use.java", "package com.r;\n\nimport com.p.Order;\n\npublic class Use {\n"
+                   "  int go(Unknown u) { return u.total() + u.cnt; }\n}\n"},
+};
+static const EIEdgeRow ei_prefix_rows[] = {
+    {"CALLS", "r.Use.go", "r.Cart.total", false},
+    {"CALLS", "r.Use.go", "p.OrderItem.total", true},
+    {"USAGE", "r.Use.go", "r.Cart.cnt", false},
+    {"USAGE", "r.Use.go", "p.OrderItem.cnt", true},
+};
+
+TEST(ei_import_reaches_whole_names) {
+    ASSERT_TRUE(ei_edge_table("prefix", ei_prefix_files, EI_COUNT(ei_prefix_files), ei_prefix_rows,
+                              EI_COUNT(ei_prefix_rows), 0));
+    PASS();
+}
+
+TEST(ei_import_reaches_whole_names_parallel) {
+    ASSERT_TRUE(ei_edge_table("prefix", ei_prefix_files, EI_COUNT(ei_prefix_files), ei_prefix_rows,
+                              EI_COUNT(ei_prefix_rows), 60));
+    PASS();
+}
+
+/* Kotlin, one worker or a small project: of two functions or objects of one
+ * name the imported one is called, also through `pkg.*`. Inside `x.apply { }`
+ * a bare name is a member of x before it is one of the class around. */
+static const EILangFile ei_kotlin_files[] = {
+    {"k/One.kt", "package com.x.k1\n\nfun shared() = 1\n\nobject Reg {\n  fun reg() = 1\n}\n"},
+    {"k/Two.kt", "package com.x.k2\n\nfun shared() = 2\n\nobject Reg {\n  fun reg() = 2\n}\n"},
+    {"u/Name.kt", "package com.x.u\n\nimport com.x.k2.shared\n\nfun byName() = shared()\n"},
+    {"u/Object.kt", "package com.x.u\n\nimport com.x.k2.Reg\n\nfun byObject() = Reg.reg()\n"},
+    {"u/Package.kt", "package com.x.u\n\nimport com.x.k2.*\n\nfun byPackage() = shared()\n"},
+    {"u/Other.kt", "package com.x.u\n\nimport com.x.k1.*\n\nfun other() = shared()\n"},
+    {"k/Eng.kt", "package com.x.e\n\nclass Eng {\n  fun lint(code: Int) = code\n}\n"},
+    {"u/Scope.kt", "package com.x.u\n\nimport com.x.e.Eng\n\nclass Scope {\n"
+                   "  fun inside(e: Eng) { e.apply { lint(1) } }\n"
+                   "  private fun lint(code: Int) = 1\n}\n"},
+};
+static const EIEdgeRow ei_kotlin_rows[] = {
+    {"CALLS", "u.Name.byName", "k.Two.shared", false},
+    {"CALLS", "u.Object.byObject", "k.Two.Reg.reg", false},
+    {"CALLS", "u.Package.byPackage", "k.Two.shared", false},
+    {"CALLS", "u.Other.other", "k.One.shared", false},
+    {"CALLS", "u.Scope.Scope.inside", "k.Eng.Eng.lint", false},
+    {"CALLS", "u.Scope.Scope.inside", "u.Scope.Scope.lint", true},
+};
+
+TEST(ei_kotlin_calls_follow_the_import) {
+    ASSERT_TRUE(ei_edge_table("kotlin-import", ei_kotlin_files, EI_COUNT(ei_kotlin_files),
+                              ei_kotlin_rows, EI_COUNT(ei_kotlin_rows), 0));
+    PASS();
+}
+
 /* Index `files`, return the IMPORTS edges leaving `source_file` and, when
  * exactly one is expected, the name and file of its target. */
 static int ei_scala_single_import_target(const EILangFile *files, int nfiles,
@@ -5128,6 +5532,15 @@ SUITE(edge_imports) {
     RUN_TEST(ei_java_import_ignores_scala_package_prefix);
     RUN_TEST(ei_scala_imports_java_class_from_mixed_package);
     RUN_TEST(ei_java_import_of_mixed_package_binds_java_file);
+    RUN_TEST(ei_declared_import_targets_the_declaring_file);
+    RUN_TEST(ei_declared_import_targets_the_declaring_file_parallel);
+    RUN_TEST(ei_java_import_decides_among_same_named_calls);
+    RUN_TEST(ei_java_import_decides_among_same_named_calls_parallel);
+    RUN_TEST(ei_own_members_go_before_imported_ones);
+    RUN_TEST(ei_own_members_go_before_imported_ones_parallel);
+    RUN_TEST(ei_import_reaches_whole_names);
+    RUN_TEST(ei_import_reaches_whole_names_parallel);
+    RUN_TEST(ei_kotlin_calls_follow_the_import);
     RUN_TEST(ei_scala_split_package_same_name_top_level_is_ambiguous);
     RUN_TEST(ei_scala_import_ignores_nested_same_name);
     RUN_TEST(ei_scala_unresolvable_member_import_yields_no_owner_edge);

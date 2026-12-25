@@ -3961,9 +3961,33 @@ static void parse_scala_imports(CBMExtractCtx *ctx) {
 // the keyword token (anon_sym_import), not a statement node — so a generic
 // match on "import" finds nothing.  Descend into import_list (and accept a bare
 // import_header for grammar variants) and reuse the generic path extractors.
+//
+// The header's text runs to the end of the line, comments included
+// (`import a.B // why`): they go, and a run of blanks (`a.B   as  C`) is one.
 static void extract_one_import_header(CBMExtractCtx *ctx, TSNode header) {
-    if (!try_generic_path_fields(ctx, header)) {
-        generic_import_from_text(ctx, header);
+    if (try_generic_path_fields(ctx, header)) {
+        return;
+    }
+    char *text = cbm_node_text(ctx->arena, header, ctx->source);
+    size_t n = 0;
+    for (const char *p = text; p && *p && strncmp(p, "//", 2) != 0; p++) {
+        const char *close = strncmp(p, "/*", 2) == 0 ? strstr(p + 2, "*/") : NULL;
+        bool blank = close || isspace((unsigned char)*p);
+        if (!blank) {
+            text[n++] = *p;
+        } else if (n > 0 && text[n - 1] != ' ') {
+            text[n++] = ' ';
+        }
+        p = close ? close + 1 : p;
+    }
+    while (n > 0 && (text[n - 1] == ' ' || text[n - 1] == ';')) {
+        n--;
+    }
+    if (n > strlen("import ") && strncmp(text, "import ", strlen("import ")) == 0) {
+        text[n] = '\0';
+        text += strlen("import ");
+        CBMImport imp = {.local_name = path_last(ctx->arena, text), .module_path = text};
+        cbm_imports_push(&ctx->result->imports, ctx->arena, imp);
     }
 }
 
@@ -5293,6 +5317,7 @@ static void capture_namespace_decl(CBMExtractCtx *ctx) {
                                      "package_header",                    // Kotlin
                                      "package_clause",                    // Scala
                                      "namespace_definition",              // PHP
+                                     "groovy_package",                    // Groovy
                                      NULL};
     TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
     if (!ts_tree_cursor_goto_first_child(&cursor)) {
@@ -5311,6 +5336,7 @@ static void capture_namespace_decl(CBMExtractCtx *ctx) {
                                            "package_identifier",
                                            "scoped_identifier",
                                            "namespace_name",
+                                           "dotted_identifier",
                                            "identifier",
                                            "dotted_name",
                                            "name",
@@ -5332,6 +5358,37 @@ static void capture_namespace_decl(CBMExtractCtx *ctx) {
             break;
         }
     } while (ts_tree_cursor_goto_next_sibling(&cursor));
+    ts_tree_cursor_delete(&cursor);
+}
+
+// The Java package of a .proto: `option java_package = "a.b";`, else its own
+// `package a.b;`. The classes generated from its messages stand in it, so
+// `import a.b.Order` is resolved to the file that has the message Order.
+static void capture_java_package(CBMExtractCtx *ctx) {
+    TSTreeCursor cursor = ts_tree_cursor_new(ctx->root);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    for (bool option = false; more && !option; more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode node = ts_tree_cursor_current_node(&cursor);
+        const char *kind = ts_node_type(node);
+        bool package = strcmp(kind, "package") == 0;
+        if (!package && strcmp(kind, "option") != 0) {
+            continue;
+        }
+        const char *text = cbm_node_text(ctx->arena, node, ctx->source);
+        const char *name = text ? strstr(text, package ? "package" : "java_package") : NULL;
+        name = name && !package ? strpbrk(name, "\"'") : name;
+        if (!name) {
+            continue;
+        }
+        option = !package;
+        name += package ? strlen("package") : 1;
+        name += strspn(name, " \t\r\n");
+        size_t len =
+            strspn(name, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.");
+        if (len > 0) {
+            ctx->result->namespace_name = cbm_arena_strndup(ctx->arena, name, len);
+        }
+    }
     ts_tree_cursor_delete(&cursor);
 }
 
@@ -6649,7 +6706,11 @@ void cbm_extract_imports(CBMExtractCtx *ctx) {
     case CBM_LANG_CSHARP:
     case CBM_LANG_VISUALBASIC:
     case CBM_LANG_PHP:
+    case CBM_LANG_GROOVY:
         capture_namespace_decl(ctx);
+        break;
+    case CBM_LANG_PROTOBUF:
+        capture_java_package(ctx);
         break;
     default:
         break;

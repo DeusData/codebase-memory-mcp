@@ -1022,6 +1022,31 @@ static bool is_dart_member_half(CBMExtractCtx *ctx, WalkState *state, TSNode nod
            strcmp(kind, "cascade_selector") == 0;
 }
 
+/* Java and Kotlin: the f of `X.f`, where X is a type other than the classes
+ * around it (cbm_jvm_other_type). */
+static bool is_member_of_other_type(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    bool java = ctx->language == CBM_LANG_JAVA;
+    if (!java && ctx->language != CBM_LANG_KOTLIN) {
+        return false;
+    }
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
+    TSNode access;
+    const char *field = NULL;
+    if (!occurrence_parent(cursor, node, &access, &field)) {
+        return false;
+    }
+    if (java) {
+        return strcmp(ts_node_type(access), "field_access") == 0 && field &&
+               strcmp(field, "field") == 0 &&
+               cbm_jvm_other_type(ctx, ts_node_child_by_field_name(access, TS_FIELD("object")),
+                                  state->enclosing_func_qn);
+    }
+    TSNode suffix = access;
+    return strcmp(ts_node_type(suffix), "navigation_suffix") == 0 &&
+           occurrence_parent(cursor, suffix, &access, &field) &&
+           cbm_jvm_other_type(ctx, ts_node_named_child(access, 0), state->enclosing_func_qn);
+}
+
 static bool is_exact_language_binding(CBMExtractCtx *ctx, TSNode node, WalkState *state) {
     const char *kind = ts_node_type(node);
     switch (ctx->language) {
@@ -4067,6 +4092,7 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
          * the identifier of a `.x`, `?.x` or `..x` selector. */
         usage.is_member_access = strcmp(ts_node_type(node), "field_identifier") == 0 ||
                                  is_dart_member_half(ctx, state, node);
+        usage.of_other_type = is_member_of_other_type(ctx, state, node);
         /* VB.NET: the member half of a member_access_expression
          * (`x.Count`, `list.Add`) — with the receiver's source text, so the
          * resolve passes can keep qualified references (`RMHomeConst.ADD`)

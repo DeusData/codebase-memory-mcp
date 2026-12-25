@@ -288,6 +288,37 @@ cbm_resolution_t cbm_registry_resolve_ref(const cbm_registry_t *r, const char *r
                                           const char *module_qn, const char **import_map_keys,
                                           const char **import_map_vals, int import_map_count,
                                           CBMLanguage lang, bool caller_test);
+/* A value named by its bare name or through an object (own_first below). */
+static inline bool cbm_usage_own_first(const CBMUsage *usage) {
+    return usage->kind == CBM_USAGE_VALUE && !usage->may_be_call_reference && !usage->of_other_type;
+}
+/* The registry step of BOTH reference resolvers (pass_usages.c,
+ * pass_parallel.c). Java and Kotlin, with `own_first`: a member of the class
+ * around the reference (cbm_registry_resolve_own_member; `scope_qn` is the
+ * definition that makes the reference). Otherwise, and when the class has none,
+ * cbm_registry_resolve_ref. `own_first` is wrong for a member of another type
+ * (CBMUsage.of_other_type) and for a reference to a callable. */
+cbm_resolution_t cbm_registry_resolve_ref_scoped(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const char *ref_name, bool own_first,
+                                                 const char *scope_qn, const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang, bool caller_test);
+/* Java and Kotlin: the member `name` (a callable one with `call`) of the class
+ * around `scope_qn`, else of the bases that class names, else of the classes
+ * outside it. Empty when they have none, when it is `scope_qn` itself, and for
+ * a name only one definition has. */
+cbm_resolution_t cbm_registry_resolve_own_member(const cbm_registry_t *r, const cbm_gbuf_t *gb,
+                                                 const char *name, bool call, const char *scope_qn,
+                                                 const char *module_qn,
+                                                 const char **import_map_keys,
+                                                 const char **import_map_vals, int import_map_count,
+                                                 CBMLanguage lang);
+/* Java and Kotlin: the type `name` nested in one of the classes around the class
+ * `class_qn`, the innermost first, or NULL. It hides an imported type and any
+ * other of that name (JLS 6.4.1). */
+const char *cbm_registry_nested_type(const cbm_registry_t *r, const char *name,
+                                     const char *class_qn, const char *module_qn);
 /* The CALLS variant: as cbm_registry_resolve_lang, except that a bare C call
  * (no `.` / `->`) does not consider Field or Method nodes, which it can never
  * call, and that in a C# file a built-in type keyword root (`int.TryParse`)
@@ -397,13 +428,16 @@ bool cbm_registry_resolve_require_exports(const cbm_registry_t *r, const CBMCall
 /* The one binding-precedence choice of BOTH call resolvers, before generic name
  * resolution: the require-member answer when it claims the call, then the
  * require-exports one, then for OCaml the enclosing modules' binding written
- * before the call (`gb` holds the candidates' lines), otherwise
- * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope. */
+ * before the call (`gb` holds the candidates' lines), for Java and Kotlin a
+ * member of the caller's class (cbm_registry_resolve_own_member) unless a row of
+ * `result` ties the call to another class, otherwise
+ * cbm_registry_resolve_call_scoped on the call's callee and enclosing scope.
+ * `result` is the calling file's; NULL when it is not at hand. */
 cbm_resolution_t cbm_pipeline_resolve_bound_call(const cbm_registry_t *r, const cbm_gbuf_t *gb,
                                                  const CBMCall *call, const char *module_qn,
                                                  const char **import_map_keys,
                                                  const char **import_map_vals, int import_map_count,
-                                                 CBMLanguage lang, const CBMImportArray *imports,
+                                                 CBMLanguage lang, const CBMFileResult *result,
                                                  bool caller_test);
 /* The field-type hint of both call resolvers: a member call `obj.m()` left with
  * several candidates re-picks the one whose owner segment is `obj` capitalized
@@ -572,7 +606,8 @@ typedef struct {
     const char *to;
 } cbm_cpp_include_t;
 
-/* Scala top-level index (pass_pkgmap.c); see cbm_pipeline_import_maps_build. */
+/* Index of top-level names, for Scala and for Java and Kotlin imports
+ * (pass_pkgmap.c); see cbm_pipeline_import_maps_build. */
 typedef struct cbm_scala_index cbm_scala_index_t;
 typedef struct cbm_python_packages cbm_python_packages_t;
 
@@ -1215,10 +1250,13 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
  *      in-graph definition node of the same simple name in a different file
  *      (Rust `use crate::util::helper`, Java `import com.example.Util`, ...).
  *
- * `namespace_map` may be NULL (skips step 2).  `scala_index` is the Scala
- * top-level index from cbm_pipeline_import_maps_build (NULL when no Scala
- * file is among the importers).  `source_file_qn` is the importing file's
- * __file__ QN, used to avoid self-imports in step 3. */
+ * A Java or Kotlin import (cbm_import_names_declaration) stops after step 1:
+ * its target is the file that declares the imported name, or none.
+ *
+ * `namespace_map` may be NULL (skips step 2 and that rule).  `scala_index` is
+ * the index of top-level names from cbm_pipeline_import_maps_build (NULL when
+ * no Scala, Java or Kotlin file is among the importers).  `source_file_qn` is
+ * the importing file's __file__ QN, used to avoid self-imports in step 3. */
 const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
                                                         const char *source_rel,
                                                         const char *source_file_qn,
@@ -1254,8 +1292,9 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_
  *     in a file whose package clause is `<package>`, plus the package's
  *     wildcard target, so the Scala resolver does every step in O(1). A name
  *     declared at top level by two files of a split package is recorded as
- *     ambiguous and never binds. NULL unless a Scala file is among `files`
- *     (only the Scala resolver reads it).
+ *     ambiguous and never binds. For Java and Kotlin it maps the same names to
+ *     all files declaring them. Each part is there only when a file of its
+ *     language is among `files`; NULL when none is.
  *
  * `namespaces[i]` is the clause of files[i] or NULL — a caller that spilled
  * results must still supply it (cbm_result_spill_namespace): a file missing
@@ -1269,6 +1308,14 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
                                     int file_count, const char *const *namespaces,
                                     CBMHashTable **namespace_map, cbm_scala_index_t **scala_index);
 void cbm_pipeline_import_maps_free(CBMHashTable *namespace_map, cbm_scala_index_t *scala_index);
+
+/* Whether an import of this language names a declaration through its package
+ * alone (Java, Kotlin): the file declaring it is the target, and a package no
+ * file of the project declares has none. */
+bool cbm_import_names_declaration(CBMLanguage lang);
+/* Whether only Java and Kotlin imports read the package a file of this language
+ * declares (pass_pkgmap.c). */
+bool cbm_package_for_jvm_only(CBMLanguage lang);
 
 /* PHP binding arrays borrow current result and graph strings. Free before
  * releasing/reloading the result; never cache this state across files. */
@@ -2818,8 +2865,34 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      (lsp_surface.c). An index built before holds the old
  *      targets and edges for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  86: Java and Kotlin: an import goes to the file that declares the imported
+ *      name, not to the first file of its package, and a package the project
+ *      does not declare gives no edge instead of a guess by name
+ *      (pass_pkgmap.c). The calls that rest on the imports change with them.
+ *      An index built before holds the old edges for its unchanged files, so
+ *      it rebuilds once on upgrade.
+ *  87: Java and Kotlin: a name in a class is a member of that class, of its
+ *      bases or of the classes around it before it is one of a class the file
+ *      imports (registry.c, cbm_registry_resolve_own_member), and its base is
+ *      a class nested beside it before one of that name elsewhere. An index
+ *      built before links uses and writes of a class's own fields, and such
+ *      bases, to other classes, so it rebuilds once on upgrade.
+ *  88: a Java or Kotlin import makes a candidate reachable by whole segments of
+ *      its name (registry.c, is_import_reachable): importing `p.Order` no longer
+ *      prefers the members of `p.OrderItem`. An index built before holds such
+ *      picks for its unchanged files, so it rebuilds once on upgrade.
+ *  89: Kotlin, sequential route: a call follows the import to the declaration
+ *      it names (pass_lsp_cross.c, cbm_pxc_build_calls_import_map), and a Java
+ *      import of a class not named like its file reaches the members of that
+ *      class. An index built before may hold calls to a namesake, so it
+ *      rebuilds once on upgrade.
+ *  90: Java and Kotlin imports reach the .proto a class is generated from, a
+ *      Groovy class and the class of a Kotlin file's functions (NamesKt); a
+ *      comment behind a Kotlin import is no part of the name (pass_pkgmap.c,
+ *      extract_imports.c). An index built before lacks these imports and the
+ *      packages of the .proto and Groovy files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 85 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 90 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

@@ -26423,12 +26423,13 @@ TEST(pipeline_scala_member_import_in_split_package_binds_owner_member) {
     PASS();
 }
 
-/* Only the Scala resolver reads the top-level index, so a pass whose files
- * hold no Scala importer must not pay the node walk and per-symbol keys for
- * it: Java/Kotlin/C#/PHP corpora get exactly the namespace map, as before.
- * One Scala file among the importers builds it, whether or not that file
- * declares a package (a default-package Scala file still imports). */
-TEST(pipeline_scala_index_built_only_for_scala_importers) {
+/* Only the Scala resolver and the declared imports of Java and Kotlin read the
+ * top-level index, so a pass whose files hold no such importer must not pay the
+ * node walk and per-symbol keys for it: C#/PHP corpora get exactly the
+ * namespace map. One file of the three languages among the importers builds it,
+ * whether or not that file declares a package (a default-package Scala file
+ * still imports). */
+TEST(pipeline_top_level_index_built_only_for_its_importers) {
     cbm_gbuf_t *gb = cbm_gbuf_new("proj", "/tmp/proj");
     ASSERT_NOT_NULL(gb);
     ASSERT_GT(cbm_gbuf_upsert_node(gb, "File", "Codec.java", "proj.core.Codec.__file__",
@@ -26448,13 +26449,20 @@ TEST(pipeline_scala_index_built_only_for_scala_importers) {
         .cancelled = &cancelled,
     };
 
-    cbm_file_info_t java_only[] = {{.rel_path = "core/Codec.java", .language = CBM_LANG_JAVA}};
-    const char *java_ns[] = {"com.acme.core"};
+    cbm_file_info_t csharp_only[] = {{.rel_path = "core/Codec.cs", .language = CBM_LANG_CSHARP}};
+    const char *csharp_ns[] = {"Acme.Core"};
     CBMHashTable *namespace_map = NULL;
     cbm_scala_index_t *scala_index = NULL;
-    cbm_pipeline_import_maps_build(&ctx, java_only, 1, java_ns, &namespace_map, &scala_index);
+    cbm_pipeline_import_maps_build(&ctx, csharp_only, 1, csharp_ns, &namespace_map, &scala_index);
     ASSERT_NOT_NULL(namespace_map);
     ASSERT_NULL(scala_index);
+    cbm_pipeline_import_maps_free(namespace_map, scala_index);
+
+    cbm_file_info_t java_only[] = {{.rel_path = "core/Codec.java", .language = CBM_LANG_JAVA}};
+    const char *java_ns[] = {"com.acme.core"};
+    cbm_pipeline_import_maps_build(&ctx, java_only, 1, java_ns, &namespace_map, &scala_index);
+    ASSERT_NOT_NULL(namespace_map);
+    ASSERT_NOT_NULL(scala_index);
     cbm_pipeline_import_maps_free(namespace_map, scala_index);
 
     cbm_file_info_t mixed[] = {{.rel_path = "core/Codec.java", .language = CBM_LANG_JAVA},
@@ -36904,6 +36912,70 @@ TEST(pipeline_python_package_reexports_resolve_by_lsp) {
     PASS();
 }
 
+/* The value the import map holds for a Java name is the declaration, found in
+ * the file the IMPORTS edge names: `Beta.size()` then resolves by the map. A
+ * nested type is not mistaken for a top-level one of its name in another file,
+ * and a name without a node keeps the file. */
+TEST(pipeline_java_import_map_names_the_declaration) {
+    static const char source[] = "package com.x.app;\n\n"
+                                 "import com.x.dto.Beta;\n"
+                                 "import com.x.dto.Beta.Inner;\n"
+                                 "import static com.x.dto.Beta.size;\n"
+                                 "import com.x.dto.Gone;\n\n"
+                                 "public class Main {}\n";
+    static const struct {
+        const char *local;
+        const char *value;
+    } want[] = {{"Beta", "proj.dto.Beta"},
+                {"Inner", "proj.dto.Beta.Inner"},
+                {"size", "proj.dto.Beta.size"},
+                {"Gone", "proj.dto.Beta.java.__file__"}};
+    enum { WANT = sizeof(want) / sizeof(want[0]) };
+    CBMFileResult *result = cbm_extract_file(source, (int)strlen(source), CBM_LANG_JAVA, "proj",
+                                             "app/Main.java", 0, NULL, NULL);
+    ASSERT_NOT_NULL(result);
+    cbm_gbuf_t *gbuf = cbm_gbuf_new("proj", "/unused");
+    ASSERT_NOT_NULL(gbuf);
+    int64_t main_id = cbm_gbuf_upsert_node(gbuf, "File", "Main.java", "proj.app.Main.java.__file__",
+                                           "app/Main.java", 0, 0, "{}");
+    int64_t beta_id = cbm_gbuf_upsert_node(gbuf, "File", "Beta.java", "proj.dto.Beta.java.__file__",
+                                           "dto/Beta.java", 0, 0, "{}");
+    (void)cbm_gbuf_upsert_node(gbuf, "Class", "Beta", "proj.dto.Beta", "dto/Beta.java", 1, 9, "{}");
+    (void)cbm_gbuf_upsert_node(gbuf, "Class", "Inner", "proj.dto.Beta.Inner", "dto/Beta.java", 2, 3,
+                               "{}");
+    (void)cbm_gbuf_upsert_node(gbuf, "Method", "size", "proj.dto.Beta.size", "dto/Beta.java", 4, 5,
+                               "{}");
+    (void)cbm_gbuf_upsert_node(gbuf, "Class", "Inner", "proj.dto.Inner", "dto/Inner.java", 1, 2,
+                               "{}");
+    for (int i = 0; i < WANT; i++) {
+        char props[64];
+        snprintf(props, sizeof(props), "{\"local_name\":\"%s\"}", want[i].local);
+        cbm_gbuf_insert_edge(gbuf, main_id, beta_id, "IMPORTS", props);
+    }
+    const char **keys = NULL;
+    const char **vals = NULL;
+    int count = 0;
+    cbm_pxc_build_import_map(gbuf, NULL, "proj", "app/Main.java", CBM_LANG_JAVA, result, &keys,
+                             &vals, &count);
+    int right = 0;
+    for (int i = 0; i < WANT; i++) {
+        for (int k = 0; k < count; k++) {
+            if (strcmp(keys[k], want[i].local) == 0) {
+                right += strcmp(vals[k], want[i].value) == 0;
+                if (strcmp(vals[k], want[i].value) != 0) {
+                    printf("  %s: %s, want %s\n", keys[k], vals[k], want[i].value);
+                }
+            }
+        }
+    }
+    cbm_pxc_free_import_map(keys, vals, count);
+    cbm_gbuf_free(gbuf);
+    cbm_free_result(result);
+    ASSERT_EQ(count, WANT);
+    ASSERT_EQ(right, WANT);
+    PASS();
+}
+
 /* Bind the external-import veto specifically to #1277's typed-field fold.
  * No base classes or CALLS edges participate: a name-only call fallback
  * cannot turn this metadata assertion into a false positive. The unguarded
@@ -42220,8 +42292,8 @@ enum { JAVA_ON_DEMAND_SEMANTIC_VERSION = 22 };
  * IMPORTS edge per on-demand import of a file, its local_name the last segment
  * of the package or type; now a file's on-demand imports with one target are
  * one edge, local_name "*". U.java's `import p.*;`, `import static p.A.*;` and
- * `import static p.B.*;` all resolve to one file of package p: three edges
- * before ("p", "A", "B"), one now. The published index is put back to what
+ * `import static p.A.B.*;` all resolve to p/A.java: three edges before ("p",
+ * "A", "B"), one now. The published index is put back to what
  * the version before wrote (its stamp and those three edges); with nothing in
  * the tree changed the next index rebuilds in full, its IMPORTS edges are a
  * fresh index's, and the one after it is a no-op. */
@@ -42232,11 +42304,11 @@ TEST(pipeline_java_on_demand_imports_semantic_upgrade) {
         FAIL("tmpdir");
     }
     write_temp_file(tmp, "src/main/java/p/A.java",
-                    "package p;\n\npublic class A {\n    public static int one() { return 1; }\n}\n");
-    write_temp_file(tmp, "src/main/java/p/B.java",
-                    "package p;\n\npublic class B {\n    public static int two() { return 2; }\n}\n");
+                    "package p;\n\npublic class A {\n    public static int one() { return 1; }\n\n"
+                    "    public static class B {\n        public static int two() { return 2; }\n"
+                    "    }\n}\n");
     write_temp_file(tmp, "src/main/java/u/U.java",
-                    "package u;\n\nimport p.*;\nimport static p.A.*;\nimport static p.B.*;\n\n"
+                    "package u;\n\nimport p.*;\nimport static p.A.*;\nimport static p.A.B.*;\n\n"
                     "public class U {\n    int f() { return one() + two(); }\n}\n");
     char db_path[512];
     snprintf(db_path, sizeof(db_path), "%s/jodup.db", tmp);
@@ -48379,15 +48451,20 @@ TEST(registry_is_import_reachable) {
     const char *import_vals[] = {"proj.handler", "proj.shared.utils"};
 
     /* Exact match: proj.handler.Process → true */
-    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.handler.Process", import_vals, 2));
+    ASSERT_TRUE(
+        cbm_registry_is_import_reachable("proj.handler.Process", import_vals, 2, CBM_LANG_COUNT));
     /* Sub-package: proj.handler.sub.Process → true (handler contains handler) */
-    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.handler.sub.Process", import_vals, 2));
+    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.handler.sub.Process", import_vals, 2,
+                                                 CBM_LANG_COUNT));
     /* Nested match: proj.shared.utils.Helper → true */
-    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.shared.utils.Helper", import_vals, 2));
+    ASSERT_TRUE(cbm_registry_is_import_reachable("proj.shared.utils.Helper", import_vals, 2,
+                                                 CBM_LANG_COUNT));
     /* Unrelated: proj.billing.Process → false */
-    ASSERT_FALSE(cbm_registry_is_import_reachable("proj.billing.Process", import_vals, 2));
+    ASSERT_FALSE(
+        cbm_registry_is_import_reachable("proj.billing.Process", import_vals, 2, CBM_LANG_COUNT));
     /* Completely unrelated: unrelated.pkg.Func → false */
-    ASSERT_FALSE(cbm_registry_is_import_reachable("unrelated.pkg.Func", import_vals, 2));
+    ASSERT_FALSE(
+        cbm_registry_is_import_reachable("unrelated.pkg.Func", import_vals, 2, CBM_LANG_COUNT));
     PASS();
 }
 
@@ -60583,7 +60660,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_python_bare_local_binding_parallel_suppresses_weak_edge);
     RUN_TEST(pipeline_scala_import_alias_resolves_exact_method);
     RUN_TEST(pipeline_scala_member_import_in_split_package_binds_owner_member);
-    RUN_TEST(pipeline_scala_index_built_only_for_scala_importers);
+    RUN_TEST(pipeline_top_level_index_built_only_for_its_importers);
     RUN_TEST(pipeline_scala_companion_import_and_factory_call);
     RUN_TEST(pipeline_scala_companion_parallel_import_and_factory_call);
     RUN_TEST(pipeline_scala_scope_semantic_upgrade);
@@ -60713,6 +60790,7 @@ SUITE(pipeline_b) {
     RUN_TEST(python_dotted_base_inheritance);
     RUN_TEST(python_dotted_base_inheritance_parallel);
     RUN_TEST(pipeline_python_package_reexports_resolve_by_lsp);
+    RUN_TEST(pipeline_java_import_map_names_the_declaration);
     RUN_TEST(python_typed_field_external_import_stays_unresolved);
     RUN_TEST(python_typed_field_project_class_resolves);
     RUN_TEST(usages_creates_edges);

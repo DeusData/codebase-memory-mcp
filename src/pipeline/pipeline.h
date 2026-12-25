@@ -816,9 +816,10 @@ int cbm_registry_size(const cbm_registry_t *r);
  * Returns count of matches. */
 int cbm_registry_find_ending_with(const cbm_registry_t *r, const char *suffix, const char ***out);
 
-/* Check if candidate QN's module prefix is reachable via any import value. */
+/* Check if candidate QN's module prefix is reachable via any import value of a
+ * file in `lang`. */
 bool cbm_registry_is_import_reachable(const char *candidate_qn, const char **import_vals,
-                                      int import_count);
+                                      int import_count, CBMLanguage lang);
 
 /* Fuzzy resolve: match callee by bare function name (last segment after dots).
  * Returns result with ok=true if found, ok=false if not.
