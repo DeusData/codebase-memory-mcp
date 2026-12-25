@@ -6020,6 +6020,13 @@ TEST(grpc_service_name_drops_qualified_path_issue953) {
     ASSERT_TRUE(extract_grpc_service_method(deep, svc, sizeof(svc), meth, sizeof(meth)));
     ASSERT_STR_EQ(svc, "CartService");
 
+    /* Python's Servicer is the serving side; its Stub is the client. */
+    ASSERT_FALSE(extract_grpc_service_method("shop-web.srv.cart.CartServicer._load", svc,
+                                             sizeof(svc), meth, sizeof(meth)));
+    ASSERT_TRUE(extract_grpc_service_method("shop-web.gen.cart_pb2_grpc.CartServiceStub.GetCart",
+                                            svc, sizeof(svc), meth, sizeof(meth)));
+    ASSERT_STR_EQ(svc, "CartService");
+
     /* A stub suffix elsewhere in the path is not a stub receiver. */
     ASSERT_FALSE(extract_grpc_service_method("shop-web.CartServiceClient.helper.GetCart", svc,
                                              sizeof(svc), meth, sizeof(meth)));
