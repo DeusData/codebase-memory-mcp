@@ -6,6 +6,7 @@
 #include "store/store.h"
 #include "pipeline/artifact.h"
 #include "pipeline/pipeline.h"
+#include "pipeline/pipeline_internal.h"
 #include "foundation/compat.h"
 #include "foundation/compat_fs.h"
 #include "foundation/log.h"
@@ -953,21 +954,16 @@ static void git_init(const char *repo) {
     runf("git -C \"%s\" config commit.gpgsign false", repo);
 }
 
-/* Portable local mtime_ns for assertions (mirrors artifact.c's art_stat_mtime_ns
- * and pipeline_incremental.c's stat_mtime_ns — all three must agree or a
- * restamped row would never match the incremental classifier). */
+/* Portable local mtime_ns for assertions (reads via cbm_path_info_utf8,
+ * matching semantic_manifest_hash_file, classify_files,
+ * coverage_path_freshness_capture, db_hashes_match_disk, and
+ * reconcile_restamp_rows). */
 static int64_t t_mtime_ns(const char *path) {
-    struct stat st;
-    if (stat(path, &st) != 0) {
+    cbm_path_info_t info;
+    if (cbm_path_info_utf8(path, &info) != 0) {
         return -1;
     }
-#ifdef __APPLE__
-    return (int64_t)st.st_mtimespec.tv_sec * 1000000000LL + (int64_t)st.st_mtimespec.tv_nsec;
-#elif defined(_WIN32)
-    return (int64_t)st.st_mtime * 1000000000LL;
-#else
-    return (int64_t)st.st_mtim.tv_sec * 1000000000LL + (int64_t)st.st_mtim.tv_nsec;
-#endif
+    return info.mtime_ns;
 }
 
 /* True iff <repo>/.codebase-memory/artifact.json contains substr. */
@@ -989,6 +985,15 @@ static int64_t row_mtime(cbm_file_hash_t *rows, int n, const char *rel) {
     for (int i = 0; i < n; i++) {
         if (strcmp(rows[i].rel_path, rel) == 0) {
             return rows[i].mtime_ns;
+        }
+    }
+    return -1;
+}
+
+static int64_t row_size(cbm_file_hash_t *rows, int n, const char *rel) {
+    for (int i = 0; i < n; i++) {
+        if (strcmp(rows[i].rel_path, rel) == 0) {
+            return rows[i].size;
         }
     }
     return -1;
@@ -1401,6 +1406,235 @@ TEST(artifact_reconcile_skips_without_git) {
     PASS();
 }
 
+TEST(artifact_reconcile_roundtrip_matches_incremental_and_export) {
+    setup_artifact_test();
+    char *proj = NULL;
+    BUILD_TRUSTED_REPO_OR_FAIL(proj);
+
+    char repoB[1024];
+    ASSERT(clone_to_b(repoB, sizeof(repoB)));
+
+    char dbB[1152];
+    int ndb = snprintf(dbB, sizeof(dbB), "%s/b.db", g_tmpdir);
+    ASSERT_TRUE(ndb > 0 && (size_t)ndb < sizeof(dbB));
+    ASSERT_EQ(cbm_artifact_import(repoB, dbB), 0);
+
+    const char *names[] = {"a.rs", "b.rs", "c.rs", "d.rs", "e.rs"};
+    const int64_t foreign_mtime = 12345;
+    for (int i = 0; i < 5; i++) {
+        ASSERT(stamp_row_mtime(dbB, proj, names[i], foreign_mtime, ""));
+    }
+
+    /* All 5 clean tracked files must restamp via cbm_path_info_utf8. */
+    ASSERT_EQ(cbm_artifact_reconcile_hashes(repoB, dbB, proj), 5);
+
+    cbm_store_t *s = cbm_store_open_path(dbB);
+    ASSERT_NOT_NULL(s);
+    cbm_file_hash_t *rows = NULL;
+    int n = 0;
+    ASSERT_EQ(cbm_store_get_file_hashes(s, proj, &rows, &n), CBM_STORE_OK);
+    for (int i = 0; i < 5; i++) {
+        char fpath[1152];
+        int nw = snprintf(fpath, sizeof(fpath), "%s/%s", repoB, names[i]);
+        ASSERT_TRUE(nw > 0 && (size_t)nw < sizeof(fpath));
+        cbm_path_info_t info;
+        ASSERT_EQ(cbm_path_info_utf8(fpath, &info), 0);
+        ASSERT_EQ(row_mtime(rows, n, names[i]), info.mtime_ns);
+        ASSERT_EQ(row_size(rows, n, names[i]), info.size);
+    }
+    cbm_store_free_file_hashes(rows, n);
+    cbm_store_close(s);
+
+    /* db_hashes_match_disk (checked during export) must agree with the
+     * restamped rows and emit the clean-basis marker on every platform. */
+    ASSERT_EQ(cbm_artifact_export(dbB, repoB, proj, CBM_ARTIFACT_FAST), 0);
+    ASSERT_TRUE(meta_contains(repoB, "\"reconcile_basis\""));
+    ASSERT_NULL(cbm_artifact_reconcile_basis_last_blocker());
+
+    /* classify_files (incremental classifier) must see all 5 reconciled files
+     * as unchanged and take the no-op path without re-parsing them. */
+    cbm_pipeline_t *p = cbm_pipeline_new(repoB, dbB, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(p);
+    ASSERT_TRUE(cbm_pipeline_set_project_name(p, proj));
+    ASSERT_STR_EQ(cbm_pipeline_project_name(p), proj);
+    cbm_pipeline_incremental_test_force_legacy_partial_once();
+    capture_logs_start();
+    int rc = cbm_pipeline_run(p);
+    const char *logs = capture_logs_end();
+    cbm_pipeline_free(p);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NOT_NULL(strstr(logs, "msg=incremental.classify"));
+    ASSERT_NOT_NULL(strstr(logs, "changed=0"));
+    ASSERT_NOT_NULL(strstr(logs, "unchanged=5"));
+    ASSERT_NOT_NULL(strstr(logs, "msg=incremental.noop"));
+
+    /* Mixed control: modify a.rs locally and re-import; only the 4 unchanged
+     * files restamp, a.rs keeps its foreign sentinel, and classify_files sees
+     * changed=1 unchanged=4. */
+    char a_path[1152];
+    int na = snprintf(a_path, sizeof(a_path), "%s/a.rs", repoB);
+    ASSERT_TRUE(na > 0 && (size_t)na < sizeof(a_path));
+    write_text_file(a_path, "pub fn f0() { let _x = 42; }\n");
+
+    char dbB2[1152];
+    int ndb2 = snprintf(dbB2, sizeof(dbB2), "%s/b2.db", g_tmpdir);
+    ASSERT_TRUE(ndb2 > 0 && (size_t)ndb2 < sizeof(dbB2));
+    ASSERT_EQ(cbm_artifact_import(repoB, dbB2), 0);
+    for (int i = 0; i < 5; i++) {
+        ASSERT(stamp_row_mtime(dbB2, proj, names[i], foreign_mtime, ""));
+    }
+    ASSERT_EQ(cbm_artifact_reconcile_hashes(repoB, dbB2, proj), 4);
+
+    s = cbm_store_open_path(dbB2);
+    ASSERT_NOT_NULL(s);
+    rows = NULL;
+    n = 0;
+    ASSERT_EQ(cbm_store_get_file_hashes(s, proj, &rows, &n), CBM_STORE_OK);
+    ASSERT_EQ(row_mtime(rows, n, "a.rs"), foreign_mtime);
+    for (int i = 1; i < 5; i++) {
+        char fpath[1152];
+        int nw = snprintf(fpath, sizeof(fpath), "%s/%s", repoB, names[i]);
+        ASSERT_TRUE(nw > 0 && (size_t)nw < sizeof(fpath));
+        cbm_path_info_t info;
+        ASSERT_EQ(cbm_path_info_utf8(fpath, &info), 0);
+        ASSERT_EQ(row_mtime(rows, n, names[i]), info.mtime_ns);
+        ASSERT_EQ(row_size(rows, n, names[i]), info.size);
+    }
+    cbm_store_free_file_hashes(rows, n);
+    cbm_store_close(s);
+
+    p = cbm_pipeline_new(repoB, dbB2, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(p);
+    ASSERT_TRUE(cbm_pipeline_set_project_name(p, proj));
+    cbm_pipeline_incremental_test_force_legacy_partial_once();
+    capture_logs_start();
+    rc = cbm_pipeline_run(p);
+    logs = capture_logs_end();
+    cbm_pipeline_free(p);
+    ASSERT_EQ(rc, 0);
+    ASSERT_NOT_NULL(strstr(logs, "msg=incremental.classify"));
+    ASSERT_NOT_NULL(strstr(logs, "changed=1"));
+    ASSERT_NOT_NULL(strstr(logs, "unchanged=4"));
+
+    free(proj);
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
+TEST(artifact_reconcile_skips_non_regular_and_symlink_rows) {
+    setup_artifact_test();
+    git_init(g_repo);
+
+    const char *names[] = {"a.rs", "b.rs", "c.rs", "d.rs", "e.rs"};
+    for (int i = 0; i < 5; i++) {
+        char p[1024];
+        int nw = snprintf(p, sizeof(p), "%s/%s", g_repo, names[i]);
+        ASSERT_TRUE(nw > 0 && (size_t)nw < sizeof(p));
+        char body[128];
+        int nb = snprintf(body, sizeof(body), "pub fn f%d() {}\n", i);
+        ASSERT_TRUE(nb > 0 && (size_t)nb < sizeof(body));
+        write_text_file(p, body);
+    }
+
+    /* Track a gitlink directory `sub` (mode 160000) so `sub` is in git ls-tree
+     * and clean in git diff, while on disk it is a directory (non-regular). */
+    char sub_dir[1152];
+    int ns = snprintf(sub_dir, sizeof(sub_dir), "%s/sub", g_repo);
+    ASSERT_TRUE(ns > 0 && (size_t)ns < sizeof(sub_dir));
+    ASSERT_TRUE(cbm_mkdir_p(sub_dir, 0755));
+    ASSERT_EQ(runf("git -C \"%s\" update-index --add --cacheinfo "
+                   "160000,1111111111111111111111111111111111111111,sub",
+                   g_repo),
+              0);
+
+#ifndef _WIN32
+    /* Track a symlink `link.rs -> a.rs` so it is tracked and clean in git diff,
+     * while on disk cbm_path_info_utf8 reports is_symlink=true. */
+    char link_a[1152];
+    int nl = snprintf(link_a, sizeof(link_a), "%s/link.rs", g_repo);
+    ASSERT_TRUE(nl > 0 && (size_t)nl < sizeof(link_a));
+    ASSERT_EQ(symlink("a.rs", link_a), 0);
+    ASSERT_EQ(runf("git -C \"%s\" add a.rs b.rs c.rs d.rs e.rs link.rs", g_repo), 0);
+#else
+    ASSERT_EQ(runf("git -C \"%s\" add a.rs b.rs c.rs d.rs e.rs", g_repo), 0);
+#endif
+    ASSERT_EQ(runf("git -C \"%s\" commit -qm init", g_repo), 0);
+
+    cbm_pipeline_t *p = cbm_pipeline_new(g_repo, g_db, CBM_MODE_FAST);
+    ASSERT_NOT_NULL(p);
+    cbm_pipeline_set_persistence(p, true);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_pipeline_free(p);
+
+    char *proj = cbm_project_name_from_path(g_repo);
+    ASSERT_NOT_NULL(proj);
+    if (!meta_contains(g_repo, "\"reconcile_basis\"")) {
+        describe_missing_marker(g_repo);
+        free(proj);
+        FAIL(g_build_repo_err);
+    }
+    ASSERT_EQ(runf("git -C \"%s\" add .codebase-memory && "
+                   "git -C \"%s\" commit -qm artifact",
+                   g_repo, g_repo),
+              0);
+
+    char repoB[1024];
+    ASSERT(clone_to_b(repoB, sizeof(repoB)));
+
+    /* Modify a.rs in repoB as a changed-file control; b.rs..e.rs stay clean. */
+    char a_path[1152];
+    int na = snprintf(a_path, sizeof(a_path), "%s/a.rs", repoB);
+    ASSERT_TRUE(na > 0 && (size_t)na < sizeof(a_path));
+    write_text_file(a_path, "pub fn f0() { /* modified */ }\n");
+
+    char dbB[1152];
+    int ndb = snprintf(dbB, sizeof(dbB), "%s/b.db", g_tmpdir);
+    ASSERT_TRUE(ndb > 0 && (size_t)ndb < sizeof(dbB));
+    ASSERT_EQ(cbm_artifact_import(repoB, dbB), 0);
+
+    /* Inject foreign sentinels for: modified a.rs, unchanged b.rs, tracked
+     * non-regular directory sub, untracked.rs, and (POSIX) tracked symlink. */
+    const int64_t foreign_mtime = 12345;
+    ASSERT(stamp_row_mtime(dbB, proj, "a.rs", foreign_mtime, ""));
+    ASSERT(stamp_row_mtime(dbB, proj, "b.rs", foreign_mtime, ""));
+    ASSERT(stamp_row_mtime(dbB, proj, "sub", foreign_mtime, ""));
+    ASSERT(stamp_row_mtime(dbB, proj, "untracked.rs", foreign_mtime, ""));
+#ifndef _WIN32
+    ASSERT(stamp_row_mtime(dbB, proj, "link.rs", foreign_mtime, ""));
+#endif
+
+    /* Only the 4 unchanged regular files (b.rs..e.rs) may be restamped. */
+    ASSERT_EQ(cbm_artifact_reconcile_hashes(repoB, dbB, proj), 4);
+
+    cbm_store_t *s = cbm_store_open_path(dbB);
+    ASSERT_NOT_NULL(s);
+    cbm_file_hash_t *rows = NULL;
+    int n = 0;
+    ASSERT_EQ(cbm_store_get_file_hashes(s, proj, &rows, &n), CBM_STORE_OK);
+
+    char b_path[1152];
+    int nb = snprintf(b_path, sizeof(b_path), "%s/b.rs", repoB);
+    ASSERT_TRUE(nb > 0 && (size_t)nb < sizeof(b_path));
+    cbm_path_info_t b_info;
+    ASSERT_EQ(cbm_path_info_utf8(b_path, &b_info), 0);
+    ASSERT_EQ(row_mtime(rows, n, "b.rs"), b_info.mtime_ns);
+    ASSERT_EQ(row_size(rows, n, "b.rs"), b_info.size);
+
+    ASSERT_EQ(row_mtime(rows, n, "sub"), foreign_mtime);
+    ASSERT_EQ(row_mtime(rows, n, "a.rs"), foreign_mtime);
+    ASSERT_EQ(row_mtime(rows, n, "untracked.rs"), foreign_mtime);
+#ifndef _WIN32
+    ASSERT_EQ(row_mtime(rows, n, "link.rs"), foreign_mtime);
+#endif
+
+    cbm_store_free_file_hashes(rows, n);
+    cbm_store_close(s);
+
+    free(proj);
+    cleanup_dir(g_tmpdir);
+    PASS();
+}
+
 SUITE(artifact) {
     RUN_TEST(artifact_fast_export_snapshots_live_wal_store);
     RUN_TEST(store_deep_integrity_detects_page_corruption);
@@ -1432,4 +1666,6 @@ SUITE(artifact) {
     RUN_TEST(artifact_reconcile_skips_unknown_commit);
     RUN_TEST(artifact_reconcile_skips_non_hex_commit);
     RUN_TEST(artifact_reconcile_skips_without_git);
+    RUN_TEST(artifact_reconcile_roundtrip_matches_incremental_and_export);
+    RUN_TEST(artifact_reconcile_skips_non_regular_and_symlink_rows);
 }

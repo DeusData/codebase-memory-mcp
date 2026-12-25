@@ -120,7 +120,12 @@ while IFS= read -r path; do
         "SURFACES so it stays in step with the registry, or to EXEMPT with a" \
         "note saying what its number actually counts." >&2
     failures=$((failures + 1))
-done < <(git grep -IlE '[0-9]{2,3} languages|languages-[0-9]{2,3}' || true)
+# Generated tree-sitter parser.c tables (~1.5 GB across 164 grammars) never
+# carry product-count prose; skipping them cuts this scan ~20x on Windows while
+# still checking MANIFEST.md, docs, manifests, scripts, and all source files.
+done < <(git grep -IlE '[0-9]{2,3} languages|languages-[0-9]{2,3}' -- \
+    ':(glob,exclude)internal/cbm/vendored/grammars/**/parser.c' \
+    ':(glob,exclude)tools/**/parser.c' || true)
 
 if ((failures > 0)); then
     echo "FAIL: $failures language-count contract violation(s)" >&2

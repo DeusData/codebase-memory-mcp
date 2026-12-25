@@ -283,6 +283,12 @@ static int run_typed_language_contract(const OrderedSignatureLanguage *language)
     init_function_def(&defs[2], &arena, language, "trailing_unknown", trailing_carrier, 3);
     init_function_def(&defs[3], &arena, language, "nullable", nullable_carrier, 1);
     init_function_def(&defs[4], &arena, language, "count_zero", count_zero_carrier, 0);
+    /* Kotlin names a project type through the declared-type step's identity
+     * (type_scope.h), which the pipeline hands every definition; a bare name
+     * without one has no type. The nullable slot carries its identity. */
+    if (language->lang == CBM_LANG_KOTLIN) {
+        defs[3].type_scope = cbm_arena_sprintf(&arena, "Thing=cbm.ordered.%s.Thing", language->tag);
+    }
 
     CBMTypeRegistry *registry = language->build(&arena, defs, 5);
     if (!registry) {
@@ -941,10 +947,20 @@ TEST(repro_lsp_ordered_signatures_php_trait_self_refinement) {
     php_lsp_init(&ctx, &arena, source, (int)strlen(source), &registry, module_qn, &out);
     cbm_php_refine_lsp_registry(&ctx, &registry, root);
 
+    /* The trait's method as the class that uses it reports it (the member
+     * lookup, php_find_method): the copy PHP makes, its `self` the class. */
+    php_members_begin(&ctx, &registry);
+    const CBMRegisteredFunc *tap = php_find_method(&ctx, consumer_qn, "tap");
+    CBMTypeRegistry seen;
+    cbm_registry_init(&seen, &arena);
+    if (tap) {
+        cbm_registry_add_func(&seen, *tap);
+    }
+    php_members_end(&ctx);
     const char *expected[] = {"int", "Thing", "int"};
-    int failures = check_signature(&registry, "cbm.ordered.php.trait.Consumer.tap",
+    int failures = check_signature(&seen, "cbm.ordered.php.trait.Consumer.tap",
                                    "php-trait-self-refinement", expected, 3);
-    failures += check_single_return(&registry, "cbm.ordered.php.trait.Consumer.tap",
+    failures += check_single_return(&seen, "cbm.ordered.php.trait.Consumer.tap",
                                     "php-trait-self-refinement", "Consumer");
 
     ts_tree_delete(tree);

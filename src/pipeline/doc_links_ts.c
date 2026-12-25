@@ -415,9 +415,11 @@ static tr_res_t tr_mk(tr_kind_t k) {
     return (tr_res_t){k, NULL, CBM_NOT_FOUND, false};
 }
 
-/* The node at `qn`, when it belongs to file f (any file when f is NULL). */
+/* The node at `qn`, when it belongs to file f (any file when f is NULL). A
+ * spelled name never lands on a node only typed rules reach: it is as if
+ * absent (cbm_gbuf_find_named_by_qn). */
 static const cbm_gbuf_node_t *tr_node(const tr_ctx_t *c, const char *qn, const tr_file_t *f) {
-    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(c->g, qn);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(c->g, qn);
     if (!n || !n->label) {
         return NULL;
     }
@@ -874,7 +876,7 @@ static tr_res_t tr_member(const tr_ctx_t *c, const cbm_gbuf_node_t *of, const ch
     if (!tr_join(qn, sizeof(qn), of->qualified_name, name, NULL)) {
         return tr_mk(TR_MISSING);
     }
-    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(c->g, qn);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(c->g, qn);
     if (n) {
         tr_res_t r = tr_mk(TR_NODE);
         r.node = n;

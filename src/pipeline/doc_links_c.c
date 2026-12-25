@@ -294,7 +294,7 @@ static void cr_level(const cr_index_t *ix, const char *name, int src, int level,
 
 static void cr_out_node(const cr_index_t *ix, int src, const cr_def_t *d, bool exact,
                         const cbm_gbuf_t *graph, cbm_doclink_outcome_t *out) {
-    const cbm_gbuf_node_t *node = cbm_gbuf_find_by_qn(graph, d->qn);
+    const cbm_gbuf_node_t *node = cbm_gbuf_find_named_by_qn(graph, d->qn);
     if (!node || !node->label) {
         out->reason = CBM_DOCLINK_REASON_GRAPH_GAP;
         return;
@@ -383,7 +383,7 @@ static void cr_member(const cr_index_t *ix, int src, const char *scope, const ch
     char qn[CR_QN_MAX];
     int n = snprintf(qn, sizeof(qn), "%s.%s", type->qn, name);
     cr_def_t field = {.file = type->file, .kind = 'r', .name = name, .qn = qn};
-    if (n > 0 && (size_t)n < sizeof(qn) && cbm_gbuf_find_by_qn(graph, qn)) {
+    if (n > 0 && (size_t)n < sizeof(qn) && cbm_gbuf_find_named_by_qn(graph, qn)) {
         cr_out_node(ix, src, &field, true, graph, out);
         return;
     }

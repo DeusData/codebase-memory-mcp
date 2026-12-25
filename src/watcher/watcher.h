@@ -75,7 +75,10 @@ void cbm_watcher_set_poll_non_git(cbm_watcher_t *w, bool enabled);
 
 /* Add a project to the watch list. root_path is copied. Returns true only when
  * the physical registration exists (including an identical existing watch).
- * A stopped watcher rejects new registrations. */
+ * Replacing an existing project with a different root_path retires the old
+ * registration generation; if the retired registration still has an index_fn
+ * callback in flight, its completion is rejected and the replacement root is
+ * synchronized on its next poll. A stopped watcher rejects new registrations. */
 bool cbm_watcher_watch(cbm_watcher_t *w, const char *project_name, const char *root_path);
 
 /* Remove a project from the watch list. Any not-yet-admitted callback in the
@@ -119,6 +122,20 @@ cbm_watcher_project_status_t cbm_watcher_project_status(cbm_watcher_t *w, const 
 
 /* Return the number of projects in the watch list. */
 int cbm_watcher_watch_count(cbm_watcher_t *w);
+
+/* Return the current monotonic registration generation for project_name
+ * (nonzero when physically watched, 0 otherwise). Re-watching the identical
+ * root_path preserves the generation; unwatching or replacing with a different
+ * root_path retires the old generation. Thread-safe. */
+uint64_t cbm_watcher_project_generation(cbm_watcher_t *w, const char *project_name);
+
+/* Return true only when project_name is still physically watched at root_path.
+ * When called from inside an active index_fn callback on the current thread
+ * for the same watcher and project, this also verifies that the callback's own
+ * registration generation has not been retired (ABA-safe even if the project
+ * was unwatched or switched to another root and back). Thread-safe. */
+bool cbm_watcher_registration_is_current(cbm_watcher_t *w, const char *project_name,
+                                         const char *root_path);
 
 /* Return a watched project's consecutive hard-index-failure count, or -1 when
  * it is not watched. Exposed so the failure state machine (increment on a

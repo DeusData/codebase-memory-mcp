@@ -100,6 +100,7 @@ enum {
 #include "callable_sig.h"        /* cbm_qn_callable_base_len: base-match tier */
 #include "foundation/mem_core.h" /* cbm_alloc: pattern buffers */
 #include "foundation/str_util.h"
+#include "cbm.h" /* CBM_PROP_TYPED_ONLY: cbm_store_nodes_prefer_unmarked */
 
 #define XXH_INLINE_ALL
 #include "xxhash/xxhash.h"
@@ -428,6 +429,7 @@ static int init_schema(cbm_store_t *s) {
         "  defs_json TEXT NOT NULL,"
         "  ref_bloom BLOB,"
         "  config_ctx TEXT NOT NULL DEFAULT '',"
+        "  included_files TEXT NOT NULL DEFAULT '',"
         "  PRIMARY KEY (project, rel_path)"
         ");"
         /* Best-effort indexing-coverage signal (#963). One row per file the
@@ -1207,6 +1209,63 @@ static bool build_immutable_uri(const char *path, char *out, size_t out_sz) {
  * No SQLITE_OPEN_CREATE on either path — a missing DB must return NULL
  * (no ghost .db for unknown/unindexed projects). Returns false with s->db
  * closed when the DB cannot be opened. */
+enum {
+    /* SQLite WAL header size; any -wal larger than this carries frames. */
+    ST_WAL_HEADER_BYTES = 32,
+    /* Bounded busy_timeout for the initial query-open probe (held under the
+     * process-wide first_access mutex; configure_pragmas sets the full 10 s
+     * per-query timeout immediately afterward). */
+    ST_QUERY_PROBE_BUSY_TIMEOUT_MS = 2000,
+};
+
+/* Whether a failed first read may be retried with immutable=1. Never when
+ * another connection holds the file (BUSY, LOCKED, or PROTOCOL: the WAL lock
+ * race that did not settle). Always when the place is read-only. Any other
+ * error (a damaged file, an I/O error such as a mount without POSIX locks)
+ * only with `allow_damaged`: the index then still opens, and the integrity
+ * check says what is wrong with it instead of "not indexed". */
+static bool store_probe_allows_immutable_fallback(int rc, bool allow_damaged) {
+    switch (rc & 0xFF) {
+    case SQLITE_BUSY:
+    case SQLITE_LOCKED:
+    case SQLITE_PROTOCOL:
+        return false;
+    case SQLITE_CANTOPEN:
+    case SQLITE_READONLY:
+    case SQLITE_PERM:
+        return true;
+    default:
+        return allow_damaged;
+    }
+}
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+bool cbm_store_probe_allows_immutable_for_testing(int rc, bool allow_damaged) {
+    return store_probe_allows_immutable_fallback(rc, allow_damaged);
+}
+#endif
+
+/* #3464: when immutable=1 fallback opens a DB whose -wal sidecar is larger
+ * than the 32-byte WAL header, surface a warning so callers know uncheckpointed
+ * commits still only in -wal may be missing from query results. */
+static void query_warn_if_immutable_skips_wal(const char *db_path) {
+    char wal_path[4096];
+    int n = snprintf(wal_path, sizeof(wal_path), "%s-wal", db_path);
+    if (n <= 0 || (size_t)n >= sizeof(wal_path)) {
+        return;
+    }
+    cbm_path_info_t info;
+    if (cbm_path_info_utf8(wal_path, &info) != CBM_PATH_INFO_OK || !info.is_regular ||
+        info.size <= ST_WAL_HEADER_BYTES) {
+        return;
+    }
+    char wal_bytes[32];
+    (void)snprintf(wal_bytes, sizeof(wal_bytes), "%lld", (long long)info.size);
+    cbm_log_warn("store.query.immutable_wal_skipped", "db", db_path, "wal_bytes", wal_bytes,
+                 "detail",
+                 "immutable=1 fallback ignores -wal; uncheckpointed commits may be missing");
+}
+
 static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
     char open_path[4096];
     if (!cbm_path_for_file_api(db_path, open_path, sizeof(open_path))) {
@@ -1214,17 +1273,25 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
     }
     int rc = sqlite3_open_v2(open_path, &s->db, SQLITE_OPEN_READONLY, NULL);
     if (rc == SQLITE_OK) {
+        /* Set busy_timeout before the first read probe so transient writer
+         * locks wait instead of failing the probe (#3464). */
+        (void)sqlite3_busy_timeout(s->db, ST_QUERY_PROBE_BUSY_TIMEOUT_MS);
         /* Force first DB access so a read-only-FS WAL failure surfaces now. */
-        if (sqlite3_exec(s->db, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL) !=
-            SQLITE_OK) {
+        rc = sqlite3_exec(s->db, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+        if (rc != SQLITE_OK) {
             sqlite3_close(s->db);
             s->db = NULL;
-            rc = SQLITE_CANTOPEN; /* trigger immutable fallback */
         }
     }
     if (rc != SQLITE_OK) {
         sqlite3_close(s->db); /* no-op if already NULL */
         s->db = NULL;
+        /* Fail closed on lock contention so a live writer is never bypassed
+         * via immutable=1. Everything else still opens that way, so read tools
+         * can report a damaged index instead of "not found" (#3464). */
+        if (!store_probe_allows_immutable_fallback(rc, true)) {
+            return false;
+        }
         /* A genuinely missing DB must return NULL without creating anything —
          * only retry with the immutable URI when the file exists but could not
          * be opened (the read-only-filesystem case). This also keeps the
@@ -1243,6 +1310,7 @@ static bool query_open_first_access(cbm_store_t *s, const char *db_path) {
             s->db = NULL;
             return false;
         }
+        query_warn_if_immutable_skips_wal(db_path);
     }
     return true;
 }
@@ -1508,7 +1576,7 @@ cbm_store_t *cbm_store_open(const char *project) {
     }
     const char *cdir = cbm_resolve_cache_dir();
     if (!cdir) {
-        cdir = cbm_tmpdir();
+        cdir = cbm_shared_tmpdir();
     }
     char path[CBM_SZ_1K];
     snprintf(path, sizeof(path), "%s/%s.db", cdir, project);
@@ -6099,10 +6167,13 @@ int cbm_store_find_nodes_by_qn_suffix(cbm_store_t *s, const char *project, const
     const char *sql_with_project =
         "SELECT id, project, label, name, qualified_name, file_path, "
         "start_line, end_line, properties FROM nodes "
-        "WHERE project = ?1 AND (qualified_name LIKE ?2 ESCAPE '\\' OR qualified_name = ?3)";
-    const char *sql_any = "SELECT id, project, label, name, qualified_name, file_path, "
-                          "start_line, end_line, properties FROM nodes "
-                          "WHERE (qualified_name LIKE ?1 ESCAPE '\\' OR qualified_name = ?2)";
+        "WHERE project = ?1 AND (REPLACE(qualified_name, '::', '.') LIKE REPLACE(?2, '::', '.') "
+        "ESCAPE '\\' OR REPLACE(qualified_name, '::', '.') = REPLACE(?3, '::', '.'))";
+    const char *sql_any =
+        "SELECT id, project, label, name, qualified_name, file_path, "
+        "start_line, end_line, properties FROM nodes "
+        "WHERE (REPLACE(qualified_name, '::', '.') LIKE REPLACE(?1, '::', '.') "
+        "ESCAPE '\\' OR REPLACE(qualified_name, '::', '.') = REPLACE(?2, '::', '.'))";
 
     sqlite3_stmt *stmt = NULL;
     int rc =
@@ -6551,11 +6622,11 @@ int cbm_store_upsert_file_hash_batch(cbm_store_t *s, const cbm_file_hash_t *hash
 
 static int upsert_lsp_surface_row(cbm_store_t *s, const cbm_lsp_surface_row_t *row) {
     const char *sql =
-        "INSERT INTO lsp_surface (project, rel_path, surface_sha, defs_json, ref_bloom, config_ctx)"
-        " VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+        "INSERT INTO lsp_surface (project, rel_path, surface_sha, defs_json, ref_bloom, config_ctx,"
+        " included_files) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)"
         " ON CONFLICT(project, rel_path) DO UPDATE SET surface_sha = excluded.surface_sha,"
         " defs_json = excluded.defs_json, ref_bloom = excluded.ref_bloom,"
-        " config_ctx = excluded.config_ctx";
+        " config_ctx = excluded.config_ctx, included_files = excluded.included_files";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "lsp_surface upsert prepare");
@@ -6571,6 +6642,7 @@ static int upsert_lsp_surface_row(cbm_store_t *s, const cbm_lsp_surface_row_t *r
         sqlite3_bind_null(stmt, ST_COL_5);
     }
     bind_text(stmt, ST_COL_6, row->config_ctx ? row->config_ctx : "");
+    bind_text(stmt, ST_COL_7, row->included_files ? row->included_files : "");
     int rc = sqlite3_step(stmt);
     sqlite3_finalize(stmt);
     if (rc != SQLITE_DONE) {
@@ -6606,8 +6678,8 @@ int cbm_store_get_lsp_surfaces(cbm_store_t *s, const char *project, cbm_lsp_surf
                                int *count) {
     *out = NULL;
     *count = 0;
-    const char *sql = "SELECT project, rel_path, surface_sha, defs_json, ref_bloom, config_ctx"
-                      " FROM lsp_surface WHERE project = ?1 ORDER BY rel_path";
+    const char *sql = "SELECT project, rel_path, surface_sha, defs_json, ref_bloom, config_ctx,"
+                      " included_files FROM lsp_surface WHERE project = ?1 ORDER BY rel_path";
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
         store_set_error_sqlite(s, "lsp_surface get prepare");
@@ -6644,11 +6716,13 @@ int cbm_store_get_lsp_surfaces(cbm_store_t *s, const char *project, cbm_lsp_surf
         const void *bloom = sqlite3_column_blob(stmt, ST_COL_4);
         int bloom_len = sqlite3_column_bytes(stmt, ST_COL_4);
         const char *cfg = (const char *)sqlite3_column_text(stmt, ST_COL_5);
+        const char *inc = (const char *)sqlite3_column_text(stmt, ST_COL_6);
         r->project = strdup(proj ? proj : "");
         r->rel_path = strdup(rel ? rel : "");
         r->surface_sha = strdup(sha ? sha : "");
         r->defs_json = strdup(defs ? defs : "[]");
         r->config_ctx = strdup(cfg ? cfg : "");
+        r->included_files = strdup(inc ? inc : "");
         if (bloom && bloom_len > 0) {
             void *copy = malloc((size_t)bloom_len);
             if (copy) {
@@ -6658,7 +6732,7 @@ int cbm_store_get_lsp_surfaces(cbm_store_t *s, const char *project, cbm_lsp_surf
             }
         }
         if (!r->project || !r->rel_path || !r->surface_sha || !r->defs_json || !r->config_ctx ||
-            (bloom && bloom_len > 0 && !r->ref_bloom)) {
+            !r->included_files || (bloom && bloom_len > 0 && !r->ref_bloom)) {
             n++; /* count the partial row so the free below releases it */
             oom = true;
             break;
@@ -6707,6 +6781,7 @@ void cbm_store_free_lsp_surfaces(cbm_lsp_surface_row_t *rows, int count) {
         free((void *)rows[i].defs_json);
         free((void *)rows[i].ref_bloom);
         free((void *)rows[i].config_ctx);
+        free((void *)rows[i].included_files);
     }
     free(rows);
 }
@@ -6863,8 +6938,34 @@ int cbm_store_get_variant_partner_files(cbm_store_t *s, const char *project,
         " AND src.file_path <> tgt.file_path AND src.file_path <> ''"
         " AND json_array_length(tgt.properties, '$.variants') > 1"
         " AND tgt.file_path IN (",
+        /* The other files of a Module node the file defines too: foo.h and
+         * foo.cc share one module QN, so one node, and the header's
+         * file-scope references hang on it. Directory modules (Go, Java) are
+         * Folder nodes and stay out. */
+        ") UNION SELECT other.file_path FROM nodes f"
+        " CROSS JOIN edges e1 ON e1.source_id = f.id"
+        " CROSS JOIN nodes m ON m.id = e1.target_id"
+        " CROSS JOIN edges e2 ON e2.target_id = m.id"
+        " CROSS JOIN nodes other ON other.id = e2.source_id"
+        " WHERE f.project = ?1 AND f.label = 'File' AND e1.type = 'DEFINES'"
+        " AND m.label = 'Module' AND e2.type = 'DEFINES' AND other.label = 'File'"
+        " AND other.file_path <> f.file_path AND other.file_path <> ''"
+        " AND f.file_path IN (",
+        /* The files that hold methods of a type the file defines: the method's
+         * file makes the DEFINES_METHOD edge (C++ out-of-line definitions),
+         * so re-creating the type alone would lose it. Not Go yet: its
+         * interface pass is implicit, and an update does not have the method
+         * sets of kept interfaces, so every method file it re-parses would
+         * lose its IMPLEMENTS and OVERRIDE edges instead. */
+        ") UNION SELECT t.file_path FROM nodes s"
+        " CROSS JOIN edges e ON e.source_id = s.id"
+        " CROSS JOIN nodes t ON t.id = e.target_id"
+        " WHERE s.project = ?1 AND e.type = 'DEFINES_METHOD'"
+        " AND t.file_path <> s.file_path AND t.file_path <> ''"
+        " AND s.file_path NOT LIKE '%.go'"
+        " AND s.file_path IN (",
         ")"};
-    return file_query(s, parts, 3, "variant_partner_files prepare", project, files, count, out,
+    return file_query(s, parts, 5, "variant_partner_files prepare", project, files, count, out,
                       out_count);
 }
 
@@ -7555,12 +7656,6 @@ static int search_name_ranges(const cbm_search_params_t *p, search_name_ranges_t
     return variants;
 }
 
-/* Main and count SQL over the name ranges: one UNION ALL arm per range, each
- * the plain WHERE plus its range, so every arm seeks idx_nodes_name. The arms
- * are disjoint and each yields (name, id) order, so ORDER BY 4, 1 (n.name,
- * n.id) merges them without a sort and the per-row degree subqueries run only
- * for rows the page emits; the count sums the per-range counts. On false
- * (allocation, bind slots) nothing is bound and the plain query runs. */
 /* Append to buf[0..cap) at *len; false (nothing written past cap) when it
  * does not fit. */
 static bool search_sql_append(char *buf, size_t cap, size_t *len, const char *fmt, ...) {
@@ -7578,13 +7673,17 @@ static bool search_sql_append(char *buf, size_t cap, size_t *len, const char *fm
     return true;
 }
 
+/* The disjoint ranges retain the full regex WHERE and sum counts per range.
+ * The plain page merges by (name, id); the ranked page orders only ids by
+ * (tier, name, id). On failure no extra bindings are retained. */
 static bool search_build_ranged_sql(const char *select_cols, const char *where,
                                     const search_name_ranges_t *r, int limit, int offset,
                                     search_bind_t *binds, int *bind_idx, char **out_sql,
-                                    char **out_count_sql) {
+                                    char **out_count_sql, bool rank_ids) {
     if (*bind_idx + (r->count * ST_COL_2) > ST_SEARCH_MAX_BINDS) {
         return false;
     }
+    const char *from_nodes = rank_ids ? "nodes n INDEXED BY idx_nodes_name" : "nodes n";
     size_t cap = (strlen(select_cols) + strlen(where) + ST_NAME_RANGE_ARM_SQL) * (size_t)r->count +
                  ST_NAME_RANGE_ARM_SQL;
     char *sql = cbm_alloc(CBM_MEM_CLASS_STORE, cap);
@@ -7597,15 +7696,16 @@ static bool search_build_ranged_sql(const char *select_cols, const char *where,
         int lo = *bind_idx + SKIP_ONE;
         where_bind_text(binds, bind_idx, r->lo[i]);
         where_bind_text(binds, bind_idx, r->hi[i]);
-        ok = search_sql_append(sql, cap, &sl,
-                               "%s%s FROM nodes n WHERE (%s) AND n.name >= ?%d AND n.name < ?%d",
-                               i > 0 ? " UNION ALL " : "", select_cols, where, lo, lo + SKIP_ONE) &&
+        ok = search_sql_append(
+                 sql, cap, &sl, "%s%s FROM %s WHERE (%s) AND n.name >= ?%d AND n.name < ?%d",
+                 i > 0 ? " UNION ALL " : "", select_cols, from_nodes, where, lo, lo + SKIP_ONE) &&
              search_sql_append(cnt, cap, &cl,
-                               "%s(SELECT COUNT(*) FROM nodes n WHERE (%s) AND n.name >= ?%d AND "
+                               "%s(SELECT COUNT(*) FROM %s WHERE (%s) AND n.name >= ?%d AND "
                                "n.name < ?%d)",
-                               i > 0 ? " + " : "", where, lo, lo + SKIP_ONE);
+                               i > 0 ? " + " : "", from_nodes, where, lo, lo + SKIP_ONE);
     }
-    ok = ok && search_sql_append(sql, cap, &sl, " ORDER BY 4, 1 LIMIT %d OFFSET %d", limit, offset);
+    ok = ok && search_sql_append(sql, cap, &sl, " ORDER BY %s LIMIT %d OFFSET %d",
+                                 rank_ids ? "3, 2, 1" : "4, 1", limit, offset);
     if (!ok) {
         /* Nothing is bound: the caller runs the plain query. */
         *bind_idx = first_bind;
@@ -7615,6 +7715,95 @@ static bool search_build_ranged_sql(const char *select_cols, const char *where,
     }
     *out_sql = sql;
     *out_count_sql = cnt;
+    return true;
+}
+
+enum { ST_TIER_PAGE_MIN_MULTIPLE = 3, ST_RANK_PREFIX_MAX_LIMIT = 16 };
+
+/* Keep this order identical in the prefix, inline, and name-range paths.
+ * A slash-prefixed route must not crowd callable and type-like definitions
+ * out of the editor hook's five-row page. */
+#define ST_SEARCH_TIER_SQL(label)                                                     \
+    "CASE WHEN " label " IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS ") THEN 0 WHEN " label \
+    " = 'Route' THEN 1 ELSE 2 END"
+
+typedef struct {
+    int64_t ids[ST_RANK_PREFIX_MAX_LIMIT];
+    int count;
+    int total;
+    bool complete;
+} search_rank_prefix_t;
+
+/* The hook's unanchored, project/name-only search has no table predicates.
+ * Keep its count index-only, and leave other filters/patterns on their existing
+ * paths (which may use a different index). */
+static bool search_rank_prefix_eligible(const cbm_search_params_t *p, int limit, int offset) {
+    return limit <= ST_RANK_PREFIX_MAX_LIMIT && offset <= 0 && p->project && p->project[0] &&
+           p->name_pattern && strncmp(p->name_pattern, ".*", 2) == 0 &&
+           (!p->label || !p->label[0]) && !p->qn_pattern && !p->file_pattern && !p->relationship &&
+           !p->exclude_entry_points && !p->exclude_labels && (!p->kind || !p->kind[0]) &&
+           (!p->namespace_name || !p->namespace_name[0]);
+}
+
+/* Count the exact match set and rank a small prefix in a single read snapshot.
+ * The prefix seeks in (name,id) order. If it fills, count only the suffix:
+ * names greater than its last name, plus greater ids with that same name.
+ * Separate predicates let both counts seek the covering project/name index.
+ * The prefix is sufficient if it contains all matches or fills the page with
+ * definitions; otherwise the caller still uses the full ranked page query.
+ * No definitions beyond the prefix can precede its definitions. */
+static bool search_rank_prefix(cbm_store_t *s, const char *where, const search_bind_t *binds,
+                               int bind_idx, int limit, search_rank_prefix_t *out) {
+    int sample = ST_TIER_PAGE_MIN_MULTIPLE * limit;
+    char sql[CBM_SZ_4K];
+    int written = snprintf(
+        sql, sizeof(sql),
+        "WITH prefix AS MATERIALIZED ("
+        "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+        " ORDER BY n.name,n.id LIMIT %d),"
+        " prefix_stats AS MATERIALIZED (SELECT COUNT(*) AS n FROM prefix),"
+        " last AS MATERIALIZED (SELECT name,id FROM prefix ORDER BY name DESC,id DESC LIMIT 1),"
+        " tail AS MATERIALIZED (SELECT CASE WHEN (SELECT n FROM prefix_stats) = %d THEN"
+        " (SELECT COUNT(*) FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+        " AND n.name > (SELECT name FROM last)) +"
+        " (SELECT COUNT(*) FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+        " AND n.name = (SELECT name FROM last) AND n.id > (SELECT id FROM last))"
+        " ELSE 0 END AS n),"
+        " top_ids AS MATERIALIZED (SELECT p.id,p.name," ST_SEARCH_TIER_SQL(
+            "n.label") " AS tier FROM prefix p JOIN nodes n ON p.id=n.id"
+                       " ORDER BY tier,p.name,p.id LIMIT %d)"
+                       " SELECT prefix_stats.n+tail.n,top_ids.id,top_ids.tier FROM prefix_stats"
+                       " CROSS JOIN tail LEFT JOIN top_ids ON 1 ORDER BY "
+                       "top_ids.tier,top_ids.name,top_ids.id",
+        where, sample, sample, where, where, limit);
+    if (written <= 0 || (size_t)written >= sizeof(sql)) {
+        return false;
+    }
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL) != SQLITE_OK) {
+        return false; /* including a missing idx_nodes_name: use the ordinary queries */
+    }
+    for (int i = 0; i < bind_idx; i++) {
+        bind_text(stmt, i + SKIP_ONE, binds[i].text);
+    }
+    int rc;
+    int total = CBM_NOT_FOUND;
+    int count = 0;
+    int last_tier = 1;
+    while ((rc = sqlite3_step(stmt)) == SQLITE_ROW) {
+        total = sqlite3_column_int(stmt, 0);
+        if (sqlite3_column_type(stmt, SKIP_ONE) != SQLITE_NULL && count < limit) {
+            out->ids[count++] = sqlite3_column_int64(stmt, SKIP_ONE);
+            last_tier = sqlite3_column_int(stmt, ST_COL_2);
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (rc != SQLITE_DONE || total < 0) {
+        return false;
+    }
+    out->total = total;
+    out->count = count;
+    out->complete = total <= sample || (count == limit && last_tier == 0);
     return true;
 }
 
@@ -7680,44 +7869,245 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     int offset = params->offset;
     const char *name_col = has_degree_filter ? "name" : "n.name";
     const char *id_col = has_degree_filter ? "id" : "n.id";
-    char order_limit[CBM_SZ_128];
-    /* (name, id) is a unique total order — names are non-unique, and without
-     * the tie-break offset pages are not contractually stable across calls. */
-    snprintf(order_limit, sizeof(order_limit), " ORDER BY %s, %s LIMIT %d OFFSET %d", name_col,
-             id_col, limit, offset);
-    strncat(sql, order_limit, sizeof(sql) - strlen(sql) - 1);
+    const char *tier_sql =
+        has_degree_filter ? ST_SEARCH_TIER_SQL("label") : ST_SEARCH_TIER_SQL("n.label");
+    char page_sql[CBM_SZ_4K];
+    bool prefer_rows = false;
+    if (params->prefer_definitions && !has_degree_filter && nparams > 0) {
+        /* #3062: a caller that shows only a handful of rows (the editor hook
+         * shows five) must not fill them with the alphabetically first
+         * Variable/Module/Section rows a broad pattern matches. The tier is a
+         * primary sort key ahead of (name, id): callables and types first,
+         * routes second, and the remaining labels last. Stable name order
+         * inside each tier keeps pages reproducible.
+         *
+         * One scan ranks only ids/labels/names; the page rows (and their degree
+         * subqueries) are then fetched by primary key, so ranking costs one scan
+         * of the match set while the page pays only for its own rows. The buffer
+         * covers the 2 KB WHERE plus the ORDER BY, so the ranked SQL always
+         * fits; the degree-filtered shape below stays on the inline order. */
+        int written = snprintf(page_sql, sizeof(page_sql),
+                               "SELECT n.id FROM nodes n WHERE %s"
+                               " ORDER BY %s, n.name, n.id LIMIT %d OFFSET %d",
+                               where, tier_sql, limit, offset);
+        prefer_rows = written > 0 && (size_t)written < sizeof(page_sql);
+    }
+    if (!prefer_rows) {
+        char order_limit[CBM_SZ_512];
+        if (params->prefer_definitions) {
+            /* Degree-filtered calls (the query is already wrapped) rank
+             * inline: the outer query built above is reused, only ORDER BY is
+             * appended. */
+            snprintf(order_limit, sizeof(order_limit), " ORDER BY %s, %s, %s LIMIT %d OFFSET %d",
+                     tier_sql, name_col, id_col, limit, offset);
+        } else {
+            /* (name, id) is a unique total order — names are non-unique, and
+             * without the tie-break offset pages are not contractually stable
+             * across calls. */
+            snprintf(order_limit, sizeof(order_limit), " ORDER BY %s, %s LIMIT %d OFFSET %d",
+                     name_col, id_col, limit, offset);
+        }
+        strncat(sql, order_limit, sizeof(sql) - strlen(sql) - 1);
+    }
 
-    /* Anchored name pattern: the same rows through idx_nodes_name seeks. */
+    /* Anchored name patterns restrict both the count and the page to disjoint
+     * name ranges. The ranked variant sorts only the matching range rows and
+     * still defers edge-degree work until the final page is known. */
     search_name_ranges_t name_ranges;
     char *ranged_sql = NULL;
     char *ranged_count_sql = NULL;
-    if (nparams > 0 && search_name_ranges(params, &name_ranges) > 0) {
-        (void)search_build_ranged_sql(select_cols, where, &name_ranges, limit, offset, binds,
-                                      &bind_idx, &ranged_sql, &ranged_count_sql);
+    const int plain_bind_idx = bind_idx;
+    const char *ranked_id_cols = "SELECT n.id, n.name, " ST_SEARCH_TIER_SQL("n.label") " AS tier";
+    if ((!params->prefer_definitions || prefer_rows) && nparams > 0 &&
+        search_name_ranges(params, &name_ranges) > 0) {
+        (void)search_build_ranged_sql(prefer_rows ? ranked_id_cols : select_cols, where,
+                                      &name_ranges, limit, offset, binds, &bind_idx, &ranged_sql,
+                                      &ranged_count_sql, prefer_rows);
     }
-    const char *main_sql = ranged_sql ? ranged_sql : sql;
-    const char *total_sql = ranged_count_sql ? ranged_count_sql : count_sql;
 
-    /* Execute count query */
-    sqlite3_stmt *cnt_stmt = NULL;
-    int rc = sqlite3_prepare_v2(s->db, total_sql, CBM_NOT_FOUND, &cnt_stmt, NULL);
-    cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql); /* prepare_v2 copies the text */
-    if (rc == SQLITE_OK) {
+    search_rank_prefix_t prefix = {0};
+    bool have_prefix = prefer_rows && !ranged_sql &&
+                       search_rank_prefix_eligible(params, limit, offset) &&
+                       search_rank_prefix(s, where, binds, bind_idx, limit, &prefix);
+    int rc = SQLITE_OK;
+    bool range_fallback = false;
+    if (have_prefix) {
+        out->total = prefix.total;
+    } else {
+        const char *total_sql = ranged_count_sql ? ranged_count_sql : count_sql;
+        /* Execute count query */
+        sqlite3_stmt *cnt_stmt = NULL;
+        rc = sqlite3_prepare_v2(s->db, total_sql, CBM_NOT_FOUND, &cnt_stmt, NULL);
+        /* INDEXED BY is optional for correctness (e.g. bulk writes drop indexes).
+         * If the ranked range cannot be prepared, use the unhinted count and page
+         * and discard the extra range bindings. */
+        range_fallback = prefer_rows && ranged_sql && rc != SQLITE_OK;
+        if (range_fallback) {
+            cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
+            ranged_sql = NULL;
+            bind_idx = plain_bind_idx;
+            rc = sqlite3_prepare_v2(s->db, count_sql, CBM_NOT_FOUND, &cnt_stmt, NULL);
+        }
+        if (rc == SQLITE_OK) {
+            for (int i = 0; i < bind_idx; i++) {
+                bind_text(cnt_stmt, i + SKIP_ONE, binds[i].text);
+            }
+            if (sqlite3_step(cnt_stmt) == SQLITE_ROW) {
+                out->total = sqlite3_column_int(cnt_stmt, 0);
+            }
+            sqlite3_finalize(cnt_stmt);
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, ranged_count_sql);
+
+    /* One results buffer serves both page shapes: the generic query grows it
+     * row by row, the ranked page sizes it once for the page. */
+    int cap = ST_INIT_CAP_16;
+    int n = 0;
+    cbm_search_result_t *results = malloc(cap * sizeof(cbm_search_result_t));
+
+    /* Fetch only the ranked page rows by primary key so off-page rows do not
+     * pay for the degree subqueries in select_cols. */
+    if (prefer_rows) {
+        /* The hook requests the first page. Fill it by tier in (name, id)
+         * order; LIMIT 0 skips lower tiers when the page is already full.
+         * Use the label index to seek the middle tier without a full scan for
+         * projects with few or no routes. The exact, unranked total is known.
+         * For sparse matches and nonzero offsets use the generic pagination. */
+        bool prefix_complete = have_prefix && prefix.complete;
+        sqlite3_stmt *ids_stmt = NULL;
+        if (!prefix_complete) {
+            char first_page_sql[CBM_SZ_8K];
+            const char *ids_sql = ranged_sql ? ranged_sql : page_sql;
+            if (!ranged_sql && !range_fallback && params->project && params->project[0] &&
+                offset <= 0 && out->total / limit >= ST_TIER_PAGE_MIN_MULTIPLE) {
+                int written = snprintf(
+                    first_page_sql, sizeof(first_page_sql),
+                    "WITH preferred AS MATERIALIZED ("
+                    "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+                    " AND n.label IN (" CBM_SQL_CALLABLE_OR_TYPE_LABELS
+                    ") ORDER BY n.name,n.id LIMIT %d),"
+                    " routes AS MATERIALIZED ("
+                    "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_label WHERE (%s)"
+                    " AND n.label = 'Route' ORDER BY n.name,n.id"
+                    " LIMIT (%d - (SELECT COUNT(*) FROM preferred))),"
+                    " remaining AS ("
+                    "SELECT n.id,n.name FROM nodes n INDEXED BY idx_nodes_name WHERE (%s)"
+                    " AND n.label NOT IN (" CBM_SQL_DEFINITION_LABELS ") ORDER BY n.name,n.id"
+                    " LIMIT (%d - (SELECT COUNT(*) FROM preferred) - (SELECT COUNT(*) FROM "
+                    "routes)))"
+                    " SELECT id FROM (SELECT id,name,0 AS tier FROM preferred"
+                    " UNION ALL SELECT id,name,1 FROM routes"
+                    " UNION ALL SELECT id,name,2 FROM remaining) ORDER BY tier,name,id",
+                    where, limit, where, limit, where, limit);
+                if (written > 0 && (size_t)written < sizeof(first_page_sql)) {
+                    ids_sql = first_page_sql;
+                }
+            }
+            rc = sqlite3_prepare_v2(s->db, ids_sql, CBM_NOT_FOUND, &ids_stmt, NULL);
+            if (rc != SQLITE_OK && ids_sql != page_sql) {
+                /* Either optimized page may require an index that is absent.
+                 * The generic ranked page uses the same order and plain binds. */
+                bind_idx = plain_bind_idx;
+                rc = sqlite3_prepare_v2(s->db, page_sql, CBM_NOT_FOUND, &ids_stmt, NULL);
+            }
+        }
+        cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
+        if (rc != SQLITE_OK) {
+            store_set_error_sqlite(s, "search page prepare");
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
         for (int i = 0; i < bind_idx; i++) {
-            bind_text(cnt_stmt, i + SKIP_ONE, binds[i].text);
+            bind_text(ids_stmt, i + SKIP_ONE, binds[i].text);
         }
-        if (sqlite3_step(cnt_stmt) == SQLITE_ROW) {
-            out->total = sqlite3_column_int(cnt_stmt, 0);
+        int64_t *page_ids = cbm_alloc(CBM_MEM_CLASS_STORE, (size_t)limit * sizeof(int64_t));
+        int page_count = 0;
+        int step_rc = SQLITE_DONE;
+        if (page_ids) {
+            if (prefix_complete) {
+                page_count = prefix.count;
+                memcpy(page_ids, prefix.ids, (size_t)page_count * sizeof(int64_t));
+            } else {
+                while (page_count < limit && (step_rc = sqlite3_step(ids_stmt)) == SQLITE_ROW) {
+                    page_ids[page_count++] = sqlite3_column_int64(ids_stmt, 0);
+                }
+            }
         }
-        sqlite3_finalize(cnt_stmt);
+        sqlite3_finalize(ids_stmt);
+        if (!page_ids) {
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+        if (step_rc != SQLITE_ROW && step_rc != SQLITE_DONE) {
+            store_set_error_sqlite(s, "search page scan aborted");
+            cbm_free(CBM_MEM_CLASS_STORE, page_ids);
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+
+        char row_sql[CBM_SZ_4K];
+        snprintf(row_sql, sizeof(row_sql), "%s FROM nodes n WHERE n.id = ?1", select_cols);
+        sqlite3_stmt *row_stmt = NULL;
+        rc = sqlite3_prepare_v2(s->db, row_sql, CBM_NOT_FOUND, &row_stmt, NULL);
+        if (rc != SQLITE_OK) {
+            store_set_error_sqlite(s, "search page row prepare");
+            cbm_free(CBM_MEM_CLASS_STORE, page_ids);
+            out->results = results;
+            out->count = 0;
+            cbm_store_search_free(out);
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+        if (page_count > cap) {
+            cap = page_count;
+            results = safe_realloc(results, (size_t)cap * sizeof(cbm_search_result_t));
+        }
+        if (results) {
+            for (int i = 0; i < page_count; i++) {
+                sqlite3_reset(row_stmt);
+                sqlite3_bind_int64(row_stmt, SKIP_ONE, page_ids[i]);
+                if (sqlite3_step(row_stmt) != SQLITE_ROW) {
+                    continue; /* row vanished between the two statements */
+                }
+                memset(&results[n], 0, sizeof(cbm_search_result_t));
+                scan_node(row_stmt, &results[n].node);
+                results[n].in_degree = sqlite3_column_int(row_stmt, ST_COL_9);
+                results[n].out_degree = sqlite3_column_int(row_stmt, CBM_DECIMAL_BASE);
+                n++;
+            }
+        }
+        sqlite3_finalize(row_stmt);
+        cbm_free(CBM_MEM_CLASS_STORE, page_ids);
+        if (!results) {
+            like_pool_free(&like_pool);
+            return CBM_STORE_ERR;
+        }
+        like_pool_free(&like_pool);
+        out->results = results;
+        out->count = n;
+        return CBM_STORE_OK;
     }
 
     /* Execute main query */
+    const char *main_sql = ranged_sql ? ranged_sql : sql;
     sqlite3_stmt *main_stmt = NULL;
     rc = sqlite3_prepare_v2(s->db, main_sql, CBM_NOT_FOUND, &main_stmt, NULL);
     cbm_free(CBM_MEM_CLASS_STORE, ranged_sql);
     if (rc != SQLITE_OK) {
         store_set_error_sqlite(s, "search prepare");
+        out->results = results;
+        out->count = 0;
+        cbm_store_search_free(out);
         like_pool_free(&like_pool);
         return CBM_STORE_ERR;
     }
@@ -7725,10 +8115,6 @@ int cbm_store_search(cbm_store_t *s, const cbm_search_params_t *params, cbm_sear
     for (int i = 0; i < bind_idx; i++) {
         bind_text(main_stmt, i + SKIP_ONE, binds[i].text);
     }
-
-    int cap = ST_INIT_CAP_16;
-    int n = 0;
-    cbm_search_result_t *results = malloc(cap * sizeof(cbm_search_result_t));
 
     int scan_rc13;
     while ((scan_rc13 = sqlite3_step(main_stmt)) == SQLITE_ROW) {
@@ -11687,7 +12073,7 @@ static void adr_find_cb(void *ctx, const cbm_adr_heading_t *h) {
 /* The line ending this code should WRITE into `doc`: whichever of "\r\n" and
  * "\n" the document already uses more often, LF on a tie or an empty document.
  * Lines that already exist are never rewritten — this decides only the
- * separator and the "## NAME" line an append adds, so a CRLF document does not
+ * separator and any "## NAME" line added, so a CRLF document does not
  * acquire a stray bare newline nobody asked for. */
 static const char *adr_dominant_eol(const char *doc, size_t doc_len) {
     size_t crlf = 0;
@@ -11755,7 +12141,24 @@ char *cbm_adr_splice_section(const char *content, const char *name, const char *
             ws--;
         }
         size_t ws_len = find.body_end - ws;
-        size_t total = find.body_start + body_len + ws_len + (doc_len - find.body_end);
+        const char *separator = doc + ws;
+        /* An empty section has no trailing breaks to preserve. Keep the next
+         * heading at the start of a line when populating it. */
+        if (body_len > 0 && ws_len == 0 && find.body_end < doc_len) {
+            separator = adr_dominant_eol(doc, doc_len);
+            ws_len = strlen(separator);
+        }
+        const char *heading_eol = "";
+        size_t heading_eol_len = 0;
+        /* An EOF heading with no trailing newline ends at body_start. Break
+         * before the new body so it does not fuse onto the heading line. */
+        if (body_len > 0 && find.body_start > 0 && doc[find.body_start - SKIP_ONE] != '\n') {
+            heading_eol =
+                (doc[find.body_start - SKIP_ONE] == '\r') ? "\n" : adr_dominant_eol(doc, doc_len);
+            heading_eol_len = strlen(heading_eol);
+        }
+        size_t total =
+            find.body_start + heading_eol_len + body_len + ws_len + (doc_len - find.body_end);
         out = malloc(total + SKIP_ONE);
         if (!out) {
             return NULL;
@@ -11763,9 +12166,11 @@ char *cbm_adr_splice_section(const char *content, const char *name, const char *
         size_t at = 0;
         memcpy(out, doc, find.body_start);
         at += find.body_start;
+        memcpy(out + at, heading_eol, heading_eol_len);
+        at += heading_eol_len;
         memcpy(out + at, body, body_len);
         at += body_len;
-        memcpy(out + at, doc + ws, ws_len);
+        memcpy(out + at, separator, ws_len);
         at += ws_len;
         memcpy(out + at, doc + find.body_end, doc_len - find.body_end);
         at += doc_len - find.body_end;
@@ -12380,6 +12785,53 @@ static int adr_read_row(cbm_store_t *s, sqlite3 *adb, const char *project, cbm_a
     return CBM_STORE_OK;
 }
 
+/* Open an existing ADR sidecar read-only. Because the sidecar uses WAL mode
+ * and SQLite opens lazily, a read-only cache directory/filesystem surfaces
+ * SQLITE_CANTOPEN / SQLITE_READONLY / SQLITE_PERM on the first statement when
+ * SQLite cannot create or open the -shm file. Probe with a trivial read and
+ * reuse store_probe_allows_immutable_fallback(..., false) so only read-only /
+ * permission errors fall back to immutable=1 (lock contention and corrupt
+ * sidecars fail closed), and warn via query_warn_if_immutable_skips_wal() if
+ * an uncheckpointed -wal sidecar would be skipped. */
+static int adr_open_readonly(cbm_store_t *s, const char *raw, const char *api, sqlite3 **out_db) {
+    *out_db = NULL;
+    sqlite3 *ro = NULL;
+    int rc = sqlite3_open_v2(api, &ro, SQLITE_OPEN_READONLY, NULL);
+    if (rc == SQLITE_OK) {
+        (void)sqlite3_busy_timeout(ro, 10000);
+        rc = sqlite3_exec(ro, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+    }
+    if (rc == SQLITE_OK) {
+        *out_db = ro;
+        return CBM_STORE_OK;
+    }
+    if (!store_probe_allows_immutable_fallback(rc, false)) {
+        store_set_error_sqlite_on(s, ro, "adr sidecar open (ro)");
+        sqlite3_close_v2(ro);
+        return CBM_STORE_ERR;
+    }
+    sqlite3_close_v2(ro);
+    ro = NULL;
+
+    char uri[ST_QUERY_URI_MAX];
+    if (!build_immutable_uri(raw, uri, sizeof(uri))) {
+        store_set_error(s, "adr sidecar open (ro): immutable URI overflow");
+        return CBM_STORE_ERR;
+    }
+    rc = sqlite3_open_v2(uri, &ro, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI, NULL);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_exec(ro, "SELECT 1 FROM sqlite_master LIMIT 1;", NULL, NULL, NULL);
+    }
+    if (rc != SQLITE_OK) {
+        store_set_error_sqlite_on(s, ro, "adr sidecar open (immutable)");
+        sqlite3_close_v2(ro);
+        return CBM_STORE_ERR;
+    }
+    query_warn_if_immutable_skips_wal(raw);
+    *out_db = ro;
+    return CBM_STORE_OK;
+}
+
 int cbm_store_adr_get(cbm_store_t *s, const char *project, cbm_adr_t *out) {
     if (!s || !s->db || !project || !out) {
         return CBM_STORE_ERR;
@@ -12401,12 +12853,9 @@ int cbm_store_adr_get(cbm_store_t *s, const char *project, cbm_adr_t *out) {
     char api[4096];
     if (adr_sidecar_path(s, raw, sizeof(raw), api, sizeof(api)) && cbm_file_exists(raw)) {
         sqlite3 *ro = NULL;
-        if (sqlite3_open_v2(api, &ro, SQLITE_OPEN_READONLY, NULL) != SQLITE_OK) {
-            store_set_error_sqlite_on(s, ro, "adr sidecar open (ro)");
-            sqlite3_close_v2(ro);
+        if (adr_open_readonly(s, raw, api, &ro) != CBM_STORE_OK) {
             return CBM_STORE_ERR;
         }
-        (void)sqlite3_exec(ro, "PRAGMA busy_timeout = 10000;", NULL, NULL, NULL);
         /* A sidecar that exists but was never marked migrated is half-created:
          * the legacy copy did not commit, so the ADR (if any) still lives only
          * in the graph DB. Fall back to the graph row so a partial sidecar never
@@ -12615,6 +13064,30 @@ void cbm_store_free_nodes(cbm_node_t *nodes, int count) {
         cbm_node_free_fields(&nodes[i]);
     }
     free(nodes);
+}
+
+static bool store_node_typed_only(const cbm_node_t *n) {
+    return n->properties_json &&
+           strstr(n->properties_json, "\"" CBM_PROP_TYPED_ONLY "\":\"" CBM_TYPED_ONLY_TRUE "\"");
+}
+
+int cbm_store_nodes_prefer_unmarked(cbm_node_t *nodes, int count) {
+    bool unmarked = false;
+    for (int i = 0; i < count && !unmarked; i++) {
+        unmarked = !store_node_typed_only(&nodes[i]);
+    }
+    if (!unmarked) {
+        return count;
+    }
+    int kept = 0;
+    for (int i = 0; i < count; i++) {
+        if (store_node_typed_only(&nodes[i])) {
+            cbm_node_free_fields(&nodes[i]);
+            continue;
+        }
+        nodes[kept++] = nodes[i];
+    }
+    return kept;
 }
 
 void cbm_store_free_edges(cbm_edge_t *edges, int count) {

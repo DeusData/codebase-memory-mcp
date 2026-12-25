@@ -147,6 +147,44 @@ static const char *PERL_MALFORMED = "package Broken;\n"
                                     "} ] } ]\n"
                                     "sub after_error { return 2; }\n";
 
+/* #1261: a `Language = python` method body is lexed by the ObjectScript
+ * grammar's external scanner. Up to intersystems/tree-sitter-objectscript
+ * a7ffcdf it only balanced braces, so a brace inside a Python string, comment
+ * or docstring ran the body past its closing `}` and the following methods were
+ * lost in an ERROR region. Since upstream v1.9.15 the scanner lexes these
+ * bodies with Python's string, triple-quote and `#`-comment rules. */
+static const char *OBJECTSCRIPT_PYTHON_BODY_BRACES =
+    "Class Demo.Py Extends %RegisteredObject\n"
+    "{\n"
+    "ClassMethod Fmt() As %String [ Language = python ]\n"
+    "{\n"
+    "    s = \"open { only\"\n"
+    "    return s\n"
+    "}\n"
+    "ClassMethod Note() As %String [ Language = python ]\n"
+    "{\n"
+    "    # a } in a comment\n"
+    "    return 'x'\n"
+    "}\n"
+    "ClassMethod Doc() As %String [ Language = python ]\n"
+    "{\n"
+    "    \"\"\"docstring with { and no close\"\"\"\n"
+    "    return 'y'\n"
+    "}\n"
+    "ClassMethod After() As %String\n"
+    "{\n"
+    "    Quit \"after\"\n"
+    "}\n"
+    "}\n";
+
+/* The refreshed scanner must still report a Python body that never closes. */
+static const char *OBJECTSCRIPT_PYTHON_BODY_UNCLOSED =
+    "Class Demo.Broken Extends %RegisteredObject\n"
+    "{\n"
+    "ClassMethod Fmt() As %String [ Language = python ]\n"
+    "{\n"
+    "    return \"x\"\n";
+
 /* ── Tests ────────────────────────────────────────────────────────────────── */
 
 TEST(c_ifdef_split_brace_sets_parse_incomplete) {
@@ -576,6 +614,40 @@ TEST(perl_malformed_source_remains_partial_issue1838) {
     PASS();
 }
 
+TEST(objectscript_python_body_braces_parse_completely_issue1261) {
+    CBMFileResult *r =
+        do_extract(OBJECTSCRIPT_PYTHON_BODY_BRACES, CBM_LANG_OBJECTSCRIPT_UDL, "Py.cls");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    bool partial = r->parse_incomplete;
+    int error_regions = r->error_region_count;
+    bool all_methods =
+        has_def(r, "Fmt") && has_def(r, "Note") && has_def(r, "Doc") && has_def(r, "After");
+    if (partial || error_regions != 0 || !all_methods) {
+        fprintf(stderr,
+                "  ObjectScript Python-body result: partial=%d regions=%d ranges=%s "
+                "Fmt=%d Note=%d Doc=%d After=%d\n",
+                partial, error_regions, r->error_ranges ? r->error_ranges : "(none)",
+                has_def(r, "Fmt"), has_def(r, "Note"), has_def(r, "Doc"), has_def(r, "After"));
+        cbm_free_result(r);
+        FAIL("braces inside Python strings, comments and docstrings must not run a "
+             "Language = python body past its closing brace");
+    }
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(objectscript_unclosed_python_body_remains_partial_issue1261) {
+    CBMFileResult *r =
+        do_extract(OBJECTSCRIPT_PYTHON_BODY_UNCLOSED, CBM_LANG_OBJECTSCRIPT_UDL, "Broken.cls");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_TRUE(r->parse_incomplete);
+    ASSERT_GTE(r->error_region_count, 1);
+    cbm_free_result(r);
+    PASS();
+}
+
 /* ── #1746: trailing blanks before EOF are still just an absent newline ───────
  *
  * #1610 suppressed the zero-width MISSING terminator but tested for it with
@@ -872,12 +944,14 @@ TEST(c_thread_local_grammar_limit_is_pinned_issue963) {
 }
 
 /* Two error nodes can sit on ONE line. Line 113 of scripts/setup-windows.ps1
- * does exactly that, and the report used to read "113-113,113-113" — the same
+ * did exactly that, and the report used to read "113-113,113-113" — the same
  * line named twice. A line range says nothing new the second time, so repeated
- * or overlapping regions must collapse into one. */
-static const char *PS_TWO_ERRORS_ONE_LINE = "Write-Host \"start\"\n"             /* 1 */
-                                            "wsl.exe -- bash -c $Command 2>&1\n" /* 2 */
-                                            "Write-Host \"end\"\n";              /* 3 */
+ * or overlapping regions must collapse into one. That line (a bare `--` native
+ * argument) parses since tree-sitter-powershell v0.26.6; two comparisons with a
+ * missing right operand (#3259's case) keep two errors on one line. */
+static const char *PS_TWO_ERRORS_ONE_LINE = "Write-Host \"start\"\n"              /* 1 */
+                                            "if (1 -eq) { } elseif (2 -ne) { }\n" /* 2 */
+                                            "Write-Host \"end\"\n";               /* 3 */
 
 /* An error region that runs to the end of the file stops just after the last
  * newline. Tree-sitter calls that position row N, column 0 — a row that holds
@@ -1538,6 +1612,378 @@ TEST(jsx_broken_markup_still_parse_partial_issue1736) {
     PASS();
 }
 
+/* ── TypeScript and TSX: valid shapes the vendored parsers misread ───────────
+ * Both dialects are built from one source, tools/tree-sitter-tsx/define-grammar.js,
+ * with one rule per issue below. Each case must parse completely in .ts and
+ * .tsx, keep its call, and keep the function after it. */
+typedef struct {
+    const char *name;
+    const char *src;
+    const char *callee;
+} ts_refresh_case_t;
+
+static const struct {
+    CBMLanguage lang;
+    const char *path;
+} TS_REFRESH_LANGS[] = {
+    {CBM_LANG_TYPESCRIPT, "src/api.ts"},
+    {CBM_LANG_TSX, "src/api.tsx"},
+};
+
+enum { TS_REFRESH_SRC_CAP = 1024 };
+
+/* The cases that fail in some dialect (each reported); 0 when all pass. */
+static int ts_refresh_failures(const ts_refresh_case_t *cases, size_t nc) {
+    size_t nl = sizeof(TS_REFRESH_LANGS) / sizeof(TS_REFRESH_LANGS[0]);
+    int failures = 0;
+    for (size_t l = 0; l < nl; l++) {
+        for (size_t c = 0; c < nc; c++) {
+            char src[TS_REFRESH_SRC_CAP];
+            snprintf(src, sizeof(src), "%sexport function after() {\n  return 1;\n}\n",
+                     cases[c].src);
+            CBMFileResult *r = do_extract(src, TS_REFRESH_LANGS[l].lang, TS_REFRESH_LANGS[l].path);
+            if (!r) {
+                failures++;
+                continue;
+            }
+            int call = has_call_named(r, cases[c].callee);
+            int after = has_def(r, "after");
+            if (r->parse_incomplete || !call || !after) {
+                fprintf(stderr, "  %s %s: flagged=%d ranges=%s call=%d after=%d\n",
+                        TS_REFRESH_LANGS[l].path, cases[c].name, (int)r->parse_incomplete,
+                        r->error_ranges ? r->error_ranges : "(none)", call, after);
+                failures++;
+            }
+            cbm_free_result(r);
+        }
+    }
+    return failures;
+}
+
+/* #1975: a tagged template with type arguments, db<Row[]>`...` (the
+ * reporter's file), parsed as an ERROR node, so the tag got no CALLS edge. */
+TEST(ts_generic_tagged_template_parses_issue1975) {
+    static const ts_refresh_case_t cases[] = {
+        {"#1975 generic tagged template",
+         "type Row = { id: string }\n"
+         "declare const db: any\n"
+         "export async function withGeneric(): Promise<Row[]> {\n"
+         "  const rows = await db<Row[]>`SELECT id FROM widgets`\n"
+         "  return rows\n"
+         "}\n",
+         "db"},
+    };
+    ASSERT_EQ(ts_refresh_failures(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
+/* #3248: a call whose type argument is typeof import(...), the reporter's
+ * Vitest shape, fell apart into a comparison and an ERROR node. */
+TEST(ts_typeof_import_type_argument_parses_issue3248) {
+    static const ts_refresh_case_t cases[] = {
+        {"#3248 typeof import type argument",
+         "async function load() {\n"
+         "  const actual = await importOriginal<typeof import('./math')>();\n"
+         "  return actual;\n"
+         "}\n",
+         "importOriginal"},
+    };
+    ASSERT_EQ(ts_refresh_failures(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
+/* #2576: an import type array, import('./types').Order[], in a generic call's
+ * type argument. In the reporter's file it flagged the file and cost orders
+ * its call to request; alone in a call it flagged the file and lost the
+ * call. #2594 listed the shapes its recovery carve-out left uncovered: a
+ * Unicode identifier, spaces between the tokens, a comment inside import(),
+ * and more properties. */
+TEST(ts_import_type_array_in_type_argument_parses_issue2576) {
+    static const ts_refresh_case_t cases[] = {
+        {"#2576 the reporter's file",
+         "async function request<T>(\n"
+         "): Promise<T> {\n"
+         "}\n"
+         "export const api = {\n"
+         "  login: (user: string, pass: string) =>\n"
+         "    request<{ token: string; user: import('./types').User }>(\n"
+         "    ),\n"
+         "  changePass: (oldPass: string, newPass: string) =>\n"
+         "    request<{ message: string }>('/auth/change', {\n"
+         "    }),\n"
+         "  orders: () =>\n"
+         "    request<{ data: import('./types').Order[] }>('/orders'),\n"
+         "};\n",
+         "request"},
+        {"#2576 alone in a generic call",
+         "export function load() {\n"
+         "  return request<import('./types').Order[]>('/o');\n"
+         "}\n",
+         "request"},
+        {"#2594 Unicode identifier",
+         "export function load() {\n"
+         "  return request<import('./tipos').Pedido_\xc3\xb1[]>('/pedidos');\n"
+         "}\n",
+         "request"},
+        {"#2594 spaces between tokens",
+         "export function load() {\n"
+         "  return request< import ( './types' ) . Order [ ] >('/o');\n"
+         "}\n",
+         "request"},
+        {"#2594 comment inside import()",
+         "export function load() {\n"
+         "  return request<import(/* types */ './types').Order[]>('/o');\n"
+         "}\n",
+         "request"},
+        {"#2594 more properties",
+         "export function load() {\n"
+         "  return request<import('./types').ns.Order[]>('/o');\n"
+         "}\n",
+         "request"},
+    };
+    ASSERT_EQ(ts_refresh_failures(cases, sizeof(cases) / sizeof(cases[0])), 0);
+    PASS();
+}
+
+/* GUARD against an inert test: a broken import type array in the same
+ * position is still flagged in both dialects, so the greens above are the
+ * grammar reading the valid shapes, not the signal being switched off. */
+TEST(ts_import_type_array_broken_still_parse_partial_issue2576) {
+    size_t nl = sizeof(TS_REFRESH_LANGS) / sizeof(TS_REFRESH_LANGS[0]);
+    for (size_t l = 0; l < nl; l++) {
+        const char *src = "export function load() {\n"
+                          "  return request<import('./types').Order[>('/o');\n"
+                          "}\n"
+                          "export function after() {\n  return 1;\n}\n";
+        CBMFileResult *r = do_extract(src, TS_REFRESH_LANGS[l].lang, TS_REFRESH_LANGS[l].path);
+        ASSERT_NOT_NULL(r);
+        bool flagged = r->parse_incomplete;
+        cbm_free_result(r);
+        ASSERT_TRUE(flagged);
+    }
+    PASS();
+}
+
+/* ── JSON, Rust and C++: valid shapes the vendored parsers misread ───────────
+ * json is upstream's newer parser; rust and cpp are built from tools/, one rule
+ * per issue below. Each case must parse completely and keep its definitions. */
+static int g1_parse_failures(CBMLanguage lang, const char *path, const char *src,
+                             const char *const *defs) {
+    CBMFileResult *r = do_extract(src, lang, path);
+    if (!r) {
+        return 1;
+    }
+    int failures = 0;
+    if (r->parse_incomplete || r->error_region_count != 0) {
+        fprintf(stderr, "  %s: flagged=%d ranges=%s\n", path, (int)r->parse_incomplete,
+                r->error_ranges ? r->error_ranges : "(none)");
+        failures++;
+    }
+    for (size_t i = 0; defs && defs[i]; i++) {
+        if (!has_def(r, defs[i])) {
+            fprintf(stderr, "  %s: no definition %s\n", path, defs[i]);
+            failures++;
+        }
+    }
+    cbm_free_result(r);
+    return failures;
+}
+
+/* #3235: a JSON number whose exponent has a plus sign, 3.4028234663852886e+38,
+ * was an ERROR node, so the file was parse_partial. */
+TEST(json_plus_signed_exponent_parses_issue3235) {
+    const char *src = "{\n"
+                      "  \"max\": 3.4028234663852886e+38,\n"
+                      "  \"big\": 1E+5,\n"
+                      "  \"small\": -2.5e-3,\n"
+                      "  \"plain\": 7e2\n"
+                      "}\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_JSON, "config/limits.json", src, NULL), 0);
+    PASS();
+}
+
+/* #3237: an attribute before a tuple element other than the first, Bevy's
+ * add_systems shape, was an ERROR node. */
+TEST(rust_attribute_on_tuple_element_parses_issue3237) {
+    static const char *const defs[] = {"build", "pair", NULL};
+    const char *src = "fn build(app: &mut App) {\n"
+                      "    app.add_systems(Update, (\n"
+                      "        draw,\n"
+                      "        #[cfg(feature = \"dev\")]\n"
+                      "        debug_overlay,\n"
+                      "        draw_status,\n"
+                      "    ));\n"
+                      "}\n"
+                      "fn pair() -> (u8, u8) {\n"
+                      "    (1, #[allow(unused)] 2)\n"
+                      "}\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_RUST, "src/app.rs", src, defs), 0);
+    PASS();
+}
+
+/* #3233: an explicit instantiation of a class template has no declarator,
+ * `template struct ui::Builder<&ui::on_click>;`; it got a MISSING identifier. */
+TEST(cpp_class_explicit_instantiation_parses_issue3233) {
+    static const char *const defs[] = {"on_click", "Builder", "Foo", "run", NULL};
+    const char *src = "namespace ui {\n"
+                      "void on_click() {}\n"
+                      "template <auto F> struct Builder {\n"
+                      "  void build() { F(); }\n"
+                      "};\n"
+                      "}\n"
+                      "template struct ui::Builder<&ui::on_click>;\n"
+                      "template <typename T> class Foo {\n"
+                      " public:\n"
+                      "  void run() {}\n"
+                      "};\n"
+                      "template class Foo<int>;\n"
+                      "extern template class Foo<long>;\n";
+    ASSERT_EQ(g1_parse_failures(CBM_LANG_CPP, "src/builder.cpp", src, defs), 0);
+    PASS();
+}
+
+/* GUARD (#3233, #949): Godot's GDCLASS(Name, Base) line in a class body stays
+ * flagged -- a macro whose expansion can define members the graph does not see
+ * -- while the class and its written members are still read. */
+TEST(cpp_godot_gdclass_line_stays_flagged_issue3233) {
+    const char *src = "class MyNode : public ::godot::Node {\n"
+                      "    GDCLASS(MyNode, ::godot::Node)\n"
+                      "public:\n"
+                      "    void set_speed(int value) { (void)value; }\n"
+                      "};\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_CPP, "src/my_node.hpp");
+    ASSERT_NOT_NULL(r);
+    bool flagged = r->parse_incomplete;
+    int regions = r->error_region_count;
+    bool ranges_ok = r->error_ranges && strcmp(r->error_ranges, "2-2") == 0;
+    bool cls = has_def(r, "MyNode");
+    bool member = has_def(r, "set_speed");
+    cbm_free_result(r);
+    ASSERT_TRUE(flagged);
+    ASSERT_EQ(regions, 1);
+    ASSERT_TRUE(ranges_ok);
+    ASSERT_TRUE(cls);
+    ASSERT_TRUE(member);
+    PASS();
+}
+
+/* ── CSS and PowerShell: valid shapes the vendored parsers misread ───────────
+ * css is built from tools/ with two rules and a four-line scanner change;
+ * powershell is upstream's v0.26.6 plus one rule. Each case must parse
+ * completely and keep its definitions and the calls after the shape. */
+static int g2_parse_failures(CBMLanguage lang, const char *path, const char *src,
+                             const char *const *defs, const char *const *calls) {
+    CBMFileResult *r = do_extract(src, lang, path);
+    if (!r) {
+        return 1;
+    }
+    int failures = 0;
+    if (r->parse_incomplete || r->error_region_count != 0) {
+        fprintf(stderr, "  %s: flagged=%d ranges=%s\n", path, (int)r->parse_incomplete,
+                r->error_ranges ? r->error_ranges : "(none)");
+        failures++;
+    }
+    for (size_t i = 0; defs && defs[i]; i++) {
+        if (!has_def(r, defs[i])) {
+            fprintf(stderr, "  %s: no definition %s\n", path, defs[i]);
+            failures++;
+        }
+    }
+    for (size_t i = 0; calls && calls[i]; i++) {
+        if (!has_call_named(r, calls[i])) {
+            fprintf(stderr, "  %s: no call %s\n", path, calls[i]);
+            failures++;
+        }
+    }
+    cbm_free_result(r);
+    return failures;
+}
+
+/* #3234: a named container query, `@container sidebar (max-width: 760px)`, was
+ * an ERROR node; the calls inside it and after it must be read. */
+TEST(css_named_container_query_parses_issue3234) {
+    static const char *const calls[] = {"var", "calc", "min", NULL};
+    const char *src = "@container sidebar (max-width: 760px) {\n"
+                      "  .card { color: var(--brand); }\n"
+                      "}\n"
+                      "@container card (min-width: 400px) and (max-width: 800px) {\n"
+                      "  .title { font-size: min(2rem, 5vw); }\n"
+                      "}\n"
+                      ".after { width: calc(100% - 2rem); }\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_CSS, "src/layout.css", src, NULL, calls), 0);
+    PASS();
+}
+
+/* #3234: Tailwind v4's `@custom-variant dark (&:is(.dark *));` was an ERROR
+ * node: the pseudo-class colon is only taken before a `{`. */
+TEST(css_custom_variant_selector_parses_issue3234) {
+    static const char *const calls[] = {"calc", NULL};
+    const char *src = "@custom-variant dark (&:is(.dark *));\n"
+                      "@custom-variant theme-midnight (&:where([data-theme=midnight] *));\n"
+                      ".after { width: calc(100% - 2rem); }\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_CSS, "src/theme.css", src, NULL, calls), 0);
+    PASS();
+}
+
+/* GUARD (#3234): the scanner's new early return sits in the pseudo-class path.
+ * In a block, where a declaration can follow, `a:b;` stays a declaration and
+ * `&:hover { }` / `li:first-child { }` stay nested rules, as before. */
+TEST(css_block_declarations_and_pseudo_classes_unchanged_issue3234) {
+    static const char *const calls[] = {"var", "calc", NULL};
+    const char *src = ".card {\n"
+                      "  color: red;\n"
+                      "  &:hover { color: var(--hover); }\n"
+                      "  a:b;\n"
+                      "  li:first-child { margin: calc(1rem + 2px); }\n"
+                      "}\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_CSS, "src/card.css", src, NULL, calls), 0);
+    PASS();
+}
+
+/* #3236: native-command arguments (a bare `--` or `-`) and an unquoted
+ * Select-Object list before `; return` were ERROR nodes. */
+TEST(powershell_native_arguments_and_comma_list_parse_issue3236) {
+    static const char *const defs[] = {"Invoke-Helper", "Get-Log", "Get-Names", "Use-Names", NULL};
+    static const char *const calls[] = {"git", "tar", "Invoke-Helper", "Get-Names", NULL};
+    const char *src = "function Invoke-Helper {\n"
+                      "    param($Rest)\n"
+                      "    return $Rest\n"
+                      "}\n"
+                      "function Get-Log {\n"
+                      "    git log -- src/app.ps1\n"
+                      "    tar -xf -\n"
+                      "    Invoke-Helper -- --verbose\n"
+                      "}\n"
+                      "function Get-Names {\n"
+                      "    $items = Get-ChildItem . | Select-Object Name, Length; return $items\n"
+                      "}\n"
+                      "function Use-Names {\n"
+                      "    Invoke-Helper (Get-Names)\n"
+                      "}\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_POWERSHELL, "scripts/build.ps1", src, defs, calls), 0);
+    PASS();
+}
+
+/* #3236: -cin, -cnotin, -iin and -inotin, the case-sensitive and -insensitive
+ * forms of -in and -notin, were ERROR nodes. */
+TEST(powershell_case_set_operators_parse_issue3236) {
+    static const char *const defs[] = {"Invoke-Helper", "Test-Case", NULL};
+    static const char *const calls[] = {"Invoke-Helper", NULL};
+    const char *src = "function Invoke-Helper {\n"
+                      "    param($x)\n"
+                      "    return $x\n"
+                      "}\n"
+                      "function Test-Case {\n"
+                      "    param($names)\n"
+                      "    if (\"Bob\" -cin $names) { Invoke-Helper 1 }\n"
+                      "    if (\"x\" -cnotin $names) { Invoke-Helper 2 }\n"
+                      "    if (\"ALICE\" -iin $names) { Invoke-Helper 3 }\n"
+                      "    if (\"eve\" -inotin $names) { Invoke-Helper 4 }\n"
+                      "}\n";
+    ASSERT_EQ(g2_parse_failures(CBM_LANG_POWERSHELL, "scripts/check.ps1", src, defs, calls), 0);
+    PASS();
+}
+
 /* ── #1748: C# 12 collection expressions in conditional branches ─────────────
  * The vendored tree-sitter-c-sharp (pin 88366631d598) predated upstream's
  * collection-expression support (#402, first released in v0.23.4): `[...]` was
@@ -2037,6 +2483,847 @@ TEST(pascal_broken_source_still_flagged_issue2211) {
     PASS();
 }
 
+TEST(java_final_record_pattern_instanceof_issue1409) {
+    const char *src = "import java.util.Arrays;\n"
+                      "record Bazz(byte[] content) {\n"
+                      "  @Override public boolean equals(final Object o) {\n"
+                      "    if (!(o instanceof Bazz(final byte[] otherContent))) return false;\n"
+                      "    return Arrays.equals(content, otherContent);\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Bazz.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool method = has_def(r, "equals");
+    bool call = has_call_named(r, "equals");
+    cbm_free_result(r);
+    ASSERT_FALSE(partial);
+    ASSERT_TRUE(method);
+    ASSERT_TRUE(call);
+    PASS();
+}
+
+TEST(java_final_record_pattern_switch_issue1409) {
+    const char *src = "record Point(int x, int y) {}\n"
+                      "record Box(Point p) {\n"
+                      "  int sum(Object o) {\n"
+                      "    return switch (o) {\n"
+                      "      case Box(Point(\n"
+                      "          int x, final var y)) -> x + y;\n"
+                      "      default -> 0;\n"
+                      "    };\n"
+                      "  }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Box.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool method = has_def(r, "sum");
+    cbm_free_result(r);
+    ASSERT_FALSE(partial);
+    ASSERT_TRUE(method);
+    PASS();
+}
+
+TEST(java_final_record_pattern_missing_binding_issue1409) {
+    const char *src = "record Bazz(byte[] content) {\n"
+                      "  boolean test(Object o) { return o instanceof Bazz(final byte[]); }\n"
+                      "}\n";
+    CBMFileResult *r = do_extract(src, CBM_LANG_JAVA, "Bazz.java");
+    ASSERT_NOT_NULL(r);
+    bool partial = r->parse_incomplete;
+    bool has_ranges = r->error_ranges != NULL;
+    cbm_free_result(r);
+    ASSERT_TRUE(partial);
+    ASSERT_TRUE(has_ranges);
+    PASS();
+}
+
+/* ── VB.NET: the vendored grammar parses real VB.NET (#1178, #1179) ────────
+ * tools/tree-sitter-vbnet (tree-sitter-vbnet + CodeGraph's real-world patch)
+ * is vendored ahead of VB.NET extraction: no CBMLanguage routes to it yet, so
+ * these cases parse through tree_sitter_vbnet() directly. The sample is the
+ * shape extraction must index -- Imports, a WinForms Designer partial class,
+ * Handles, Namespace, Inherits/Implements, MustOverride, #Region, Sub New,
+ * Property, Function -- plus names that begin with a keyword. It is RED on the
+ * alternatives: unpatched upstream leaves ERROR nodes at the Designer's Single
+ * literals (8.25!, 6.0!) and at MustOverride, and the patch revision before
+ * 2026-10-06 turns `Sub NewItem()` into an ERROR and `Public SharedCache` into
+ * a Shared field named Cache. */
+extern const TSLanguage *tree_sitter_vbnet(void);
+
+static const char VB_REAL_SOURCE[] =
+    "Imports System\n"
+    "Imports System.Collections.Generic\n"
+    "Imports System.Windows.Forms\n"
+    "\n"
+    "<Global.Microsoft.VisualBasic.CompilerServices.DesignerGenerated()> _\n"
+    "Partial Class MainForm\n"
+    "    Inherits System.Windows.Forms.Form\n"
+    "\n"
+    "    <System.Diagnostics.DebuggerStepThrough()> _\n"
+    "    Private Sub InitializeComponent()\n"
+    "        Me.btnSave = New System.Windows.Forms.Button()\n"
+    "        Me.SuspendLayout()\n"
+    "        Me.btnSave.Font = New System.Drawing.Font(\"Segoe UI\", 8.25!)\n"
+    "        Me.btnSave.Text = \"Save\"\n"
+    "        Me.AutoScaleDimensions = New System.Drawing.SizeF(6.0!, 13.0!)\n"
+    "        Me.Controls.Add(Me.btnSave)\n"
+    "        Me.ResumeLayout(False)\n"
+    "    End Sub\n"
+    "\n"
+    "    Friend WithEvents btnSave As System.Windows.Forms.Button\n"
+    "End Class\n"
+    "\n"
+    "Partial Class MainForm\n"
+    "    Private Sub btnSave_Click(sender As Object, e As EventArgs) Handles btnSave.Click\n"
+    "        MessageBox.Show(\"Saved\")\n"
+    "    End Sub\n"
+    "End Class\n"
+    "\n"
+    "Namespace Contoso.Billing\n"
+    "    Public MustInherit Class EntityBase\n"
+    "        Public MustOverride Function Describe() As String\n"
+    "    End Class\n"
+    "\n"
+    "    Public Class Customer\n"
+    "        Inherits EntityBase\n"
+    "        Implements IComparable(Of Customer), IDisposable\n"
+    "\n"
+    "#Region \"Fields\"\n"
+    "        Private _name As String\n"
+    "        Public SharedCache As Integer\n"
+    "        Public Dimension As Integer\n"
+    "#End Region\n"
+    "\n"
+    "        Public Sub New(name As String)\n"
+    "            _name = name\n"
+    "        End Sub\n"
+    "\n"
+    "        Public Sub NewItem()\n"
+    "            Dimension = 0\n"
+    "        End Sub\n"
+    "\n"
+    "        Public Property Name As String\n"
+    "            Get\n"
+    "                Return _name\n"
+    "            End Get\n"
+    "            Set(value As String)\n"
+    "                _name = value\n"
+    "            End Set\n"
+    "        End Property\n"
+    "\n"
+    "        Public Overrides Function Describe() As String\n"
+    "            Return _name\n"
+    "        End Function\n"
+    "\n"
+    "        Public Sub Dispose() Implements IDisposable.Dispose\n"
+    "            _name = Nothing\n"
+    "        End Sub\n"
+    "\n"
+    "        Public Function CompareTo(o As Customer) As Integer _\n"
+    "            Implements IComparable(Of Customer).CompareTo\n"
+    "            Return String.Compare(_name, o.Name)\n"
+    "        End Function\n"
+    "    End Class\n"
+    "End Namespace\n";
+
+/* Counts the `identifier` nodes under `node` whose text is exactly `text`. */
+static int vb_identifier_count(TSNode node, const char *src, const char *text) {
+    int hits = 0;
+    if (strcmp(ts_node_type(node), "identifier") == 0) {
+        uint32_t start = ts_node_start_byte(node);
+        uint32_t len = ts_node_end_byte(node) - start;
+        if (strlen(text) == len && memcmp(src + start, text, len) == 0) {
+            hits++;
+        }
+    }
+    uint32_t count = ts_node_child_count(node);
+    for (uint32_t i = 0; i < count; i++) {
+        hits += vb_identifier_count(ts_node_child(node, i), src, text);
+    }
+    return hits;
+}
+
+TEST(vbnet_vendored_grammar_parses_real_vb_clean) {
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    /* The vendored runtime accepts the generated ABI (15). */
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree =
+        ts_parser_parse_string(parser, NULL, VB_REAL_SOURCE, (uint32_t)strlen(VB_REAL_SOURCE));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_STR_EQ(ts_node_type(root), "source_file");
+    ASSERT_FALSE(ts_node_has_error(root));
+    /* Names that begin with a keyword stay whole identifiers. */
+    ASSERT_GTE(vb_identifier_count(root, VB_REAL_SOURCE, "SharedCache"), 1);
+    ASSERT_GTE(vb_identifier_count(root, VB_REAL_SOURCE, "Dimension"), 1);
+    ASSERT_GTE(vb_identifier_count(root, VB_REAL_SOURCE, "NewItem"), 1);
+    ASSERT_EQ(vb_identifier_count(root, VB_REAL_SOURCE, "Cache"), 0);
+    ASSERT_EQ(vb_identifier_count(root, VB_REAL_SOURCE, "ension"), 0);
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+TEST(vbnet_vendored_grammar_parses_repeated_target_assembly_block) {
+    static const char src[] =
+        "<Assembly: System.Reflection.AssemblyVersionAttribute(\"2.9.0.0\"),  _\n"
+        " Assembly: System.Reflection.AssemblyFileVersionAttribute(\"2.8.0.16\"),  _\n"
+        " Assembly: System.Reflection.AssemblyInformationalVersionAttribute(\"2.9.0.0\")>\n"
+        "\n"
+        "Namespace Repro\n"
+        "    Public Class Thing\n"
+        "        Public Function Describe() As String\n"
+        "            Return \"ok\"\n"
+        "        End Function\n"
+        "    End Class\n"
+        "End Namespace\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+TEST(vbnet_vendored_grammar_parses_generated_code_quirks) {
+    static const char src[] =
+        "Module Quirks\n"
+        "    Sub Work()\n"
+        "        PostTask(\"Bill\", 10, invoiceIndex: = invoiceIndex)\n"
+        "        taxRateTotal + = tax.Data.Rate.Value\n"
+        "    End Sub\n"
+        "    Public ReadOnly Default Property Instance(name As String) As Object\n"
+        "        Get\n"
+        "            Return Nothing\n"
+        "        End Get\n"
+        "    End Property\n"
+        "    Public Property Cache() As Object\n"
+        "        Set(ByVal value As Object)\n"
+        "            _cache = value\n"
+        "        End Set\n"
+        "        Get\n"
+        "            Return _cache\n"
+        "        End Get\n"
+        "    End Property\n"
+        "    Sub WithNbspIndent()\n"
+        "        Dim a = 1\n"
+        "\xC2\xA0\xC2\xA0\xC2\xA0 Dim b = 2\n"
+        "    End Sub\n"
+        "End Module\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+TEST(vbnet_vendored_grammar_still_flags_broken_source) {
+    static const char broken[] = "Public Class Broken\n    Public Sub (\nEnd Class\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, broken, (uint32_t)strlen(broken));
+    ASSERT_NOT_NULL(tree);
+    ASSERT_TRUE(ts_node_has_error(ts_tree_root_node(tree)));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+/* Generated-code statement forms from the 3E corpus (2026-12-14 audit): a
+ * column-0 `Return` (the REM comment extra used to merge the newline into an
+ * R-initial word), a REM line itself, `ReDim Preserve` of a member, a
+ * null-conditional `?` split from its `.` by a line continuation, `Group By`
+ * without an element list, `Group ... Into` followed by `Select`, the
+ * contextual keyword Aggregate used as a plain called method, a contextual
+ * keyword as an ordinary variable (`Dim x = From.UOMClass`, `From = addr`),
+ * and a relational operator split by whitespace (`< =`). */
+TEST(vbnet_vendored_grammar_parses_statement_and_query_forms) {
+    static const char src[] =
+        "Public Class C\n"
+        "    Public Sub M()\n"
+        "        ReDim Preserve calcSrc.seg(9)\n"
+        "        Dim y = xs.Where(Function(o) o.X = 1) _\n"
+        "            .FirstOrDefault()? _\n"
+        "            .Foo\n"
+        "        REM legacy comment\n"
+        "Return\n"
+        "    End Sub\n"
+        "    Public Sub New(Aggregates As Integer)\n"
+        "        Aggregate(Aggregates)\n"
+        "    End Sub\n"
+        "    Public Sub Q(items As List(Of Integer))\n"
+        "        Dim a = From m In items\n"
+        "                Group By m\n"
+        "                Into Items = Group\n"
+        "        Dim b = From m In items\n"
+        "                Group m By K = m\n"
+        "                Into Items = Group\n"
+        "                Select Items.Count()\n"
+        "    End Sub\n"
+        "    Public Sub R()\n"
+        "        Dim x = From.UOMClass\n"
+        "        From = addr\n"
+        "        f(From, other)\n"
+        "        If 1 < = 2 Then\n"
+        "        End If\n"
+        "    End Sub\n"
+        "End Class\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+/* REM is a comment, valid everywhere a `'` comment is: at the top of a file,
+ * between two methods of a class, and between Case clauses of a Select — not
+ * only where a statement is allowed. */
+TEST(vbnet_vendored_grammar_parses_rem_comment_positions) {
+    static const char src[] =
+        "REM top of file\n"
+        "Public Class C\n"
+        "    Public Sub A()\n"
+        "    End Sub\n"
+        "REM between methods\n"
+        "    Public Sub M(x As Integer)\n"
+        "        Select Case x\n"
+        "            Case 1\n"
+        "                Foo()\n"
+        "REM between cases\n"
+        "            Case 2\n"
+        "                Bar()\n"
+        "        End Select\n"
+        "    End Sub\n"
+        "End Class\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vbnet()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+/* ── VB6 / VBA: the vendored grammar parses real VB6 and VBA (#2564, #721) ──
+ * tools/tree-sitter-vba (harumiWeb/tree-sitter-vba v0.14.5, vba dialect) is
+ * vendored ahead of VB6/VBA extraction: no CBMLanguage routes to it yet, so
+ * these cases parse through tree_sitter_vba() directly. The class module is
+ * dual-target VB6 the way real control libraries write it: the VB6 IDE class
+ * header and Attribute lines, a Declare kept in both #If VBA7 branches
+ * (PtrSafe, LongPtr) plus the LongPtr shim enum VB6 needs, Implements, an
+ * Event, Property Get/Let/Set, a label, and bare calls with plain and member
+ * callees. It is RED on the alternatives: upstream's vb6 dialect rejects
+ * PtrSafe, and the vba dialect at v0.13.0 (the pin PR #2564 carried) leaves
+ * an ERROR at `Case Target Is Nothing` and turns `Err.Raise a, b, c` after
+ * the label into an expression_statement, losing the callee. The form is CRLF,
+ * as the VB6 IDE writes it. */
+extern const TSLanguage *tree_sitter_vba(void);
+
+static const char VBA_CLASS_SOURCE[] =
+    "VERSION 1.0 CLASS\n"
+    "BEGIN\n"
+    "  MultiUse = -1  'True\n"
+    "  Persistable = 0  'NotPersistable\n"
+    "  DataBindingBehavior = 0  'vbNone\n"
+    "  DataSourceBehavior  = 0  'vbNone\n"
+    "  MTSTransactionMode  = 0  'NotAnMTSObject\n"
+    "END\n"
+    "Attribute VB_Name = \"Account\"\n"
+    "Attribute VB_GlobalNameSpace = False\n"
+    "Attribute VB_Creatable = True\n"
+    "Attribute VB_PredeclaredId = False\n"
+    "Attribute VB_Exposed = True\n"
+    "Option Explicit\n"
+    "Implements IComparable\n"
+    "\n"
+    "#If VBA7 Then\n"
+    "Private Declare PtrSafe Sub CopyMemory Lib \"kernel32\" Alias \"RtlMoveMemory\" "
+        "(ByRef Destination As Any, ByRef Source As Any, ByVal Length As LongPtr)\n"
+    "#Else\n"
+    "Private Declare Sub CopyMemory Lib \"kernel32\" Alias \"RtlMoveMemory\" (ByRef "
+        "Destination As Any, ByRef Source As Any, ByVal Length As Long)\n"
+    "#End If\n"
+    "\n"
+    "#If (VBA7 = 0) Then\n"
+    "Private Enum LongPtr\n"
+    "    [_]\n"
+    "End Enum\n"
+    "#End If\n"
+    "\n"
+    "Public Event Changed(ByVal OldValue As Currency)\n"
+    "\n"
+    "Private Type BalanceInfo\n"
+    "    Amount As Currency\n"
+    "    Stamp As Date\n"
+    "End Type\n"
+    "\n"
+    "Private mOwner As String\n"
+    "Private mInfo As BalanceInfo\n"
+    "Private mHistory As Collection\n"
+    "\n"
+    "Private Sub Class_Initialize()\n"
+    "    Set mHistory = New Collection\n"
+    "End Sub\n"
+    "\n"
+    "Public Property Get Owner() As String\n"
+    "    Owner = mOwner\n"
+    "End Property\n"
+    "\n"
+    "Public Property Let Owner(ByVal Value As String)\n"
+    "    mOwner = Value\n"
+    "End Property\n"
+    "\n"
+    "Public Property Set History(ByVal Value As Collection)\n"
+    "    Set mHistory = Value\n"
+    "End Property\n"
+    "\n"
+    "Public Function Deposit(ByVal Amount As Currency) As Boolean\n"
+    "    On Error GoTo Fail\n"
+    "    Dim Old As Currency\n"
+    "    Old = mInfo.Amount\n"
+    "    mInfo.Amount = mInfo.Amount + Amount\n"
+    "    mHistory.Add Amount\n"
+    "    ' audit trail\n"
+    "    LogLine Format$(Amount, \"0.00\"), True\n"
+    "    RaiseEvent Changed(Old)\n"
+    "    Deposit = True\n"
+    "    Exit Function\n"
+    "Fail:\n"
+    "    Err.Raise vbObjectError + 513, \"Account.Deposit\", \"deposit failed\"\n"
+    "End Function\n"
+    "\n"
+    "Public Sub Apply(ByVal Target As Object)\n"
+    "    Dim Entry As Variant\n"
+    "    For Each Entry In mHistory\n"
+    "        CallByName Target, \"Owner\", VbLet, mOwner\n"
+    "    Next\n"
+    "    Select Case True\n"
+    "    Case Target Is Nothing\n"
+    "        Exit Sub\n"
+    "    Case Else\n"
+    "        With Target\n"
+    "            .Refresh\n"
+    "        End With\n"
+    "    End Select\n"
+    "End Sub\n"
+    "\n"
+    "Private Function IComparable_CompareTo(ByVal Other As Object) As Long\n"
+    "    IComparable_CompareTo = StrComp(mOwner, Other.Owner, vbTextCompare)\n"
+    "End Function\n";
+
+static const char VBA_FORM_SOURCE[] =
+    "VERSION 5.00\r\n"
+    "Begin VB.Form frmMain\r\n"
+    "   Caption         =   \"Accounts\"\r\n"
+    "   ClientHeight    =   3090\r\n"
+    "   ClientLeft      =   60\r\n"
+    "   ClientTop       =   450\r\n"
+    "   ClientWidth     =   4680\r\n"
+    "   LinkTopic       =   \"Form1\"\r\n"
+    "   ScaleHeight     =   3090\r\n"
+    "   ScaleWidth      =   4680\r\n"
+    "   StartUpPosition =   3  'Windows Default\r\n"
+    "   Begin VB.CommandButton cmdDeposit\r\n"
+    "      Caption         =   \"Deposit\"\r\n"
+    "      Height          =   495\r\n"
+    "      Left            =   1680\r\n"
+    "      TabIndex        =   0\r\n"
+    "      Top             =   1200\r\n"
+    "      Width           =   1215\r\n"
+    "   End\r\n"
+    "End\r\n"
+    "Attribute VB_Name = \"frmMain\"\r\n"
+    "Attribute VB_GlobalNameSpace = False\r\n"
+    "Attribute VB_Creatable = False\r\n"
+    "Attribute VB_PredeclaredId = True\r\n"
+    "Attribute VB_Exposed = False\r\n"
+    "Option Explicit\r\n"
+    "\r\n"
+    "Private WithEvents mAccount As Account\r\n"
+    "\r\n"
+    "Private Sub cmdDeposit_Click()\r\n"
+    "    If mAccount.Deposit(100) Then MsgBox \"Done\", vbInformation, Me.Caption\r\n"
+    "End Sub\r\n"
+    "\r\n"
+    "Private Sub mAccount_Changed(ByVal OldValue As Currency)\r\n"
+    "    Debug.Print \"was \"; OldValue\r\n"
+    "End Sub\r\n";
+
+/* Counts the nodes of `type` under `node`. */
+static int vba_type_count(TSNode node, const char *type) {
+    int hits = strcmp(ts_node_type(node), type) == 0 ? 1 : 0;
+    uint32_t count = ts_node_child_count(node);
+    for (uint32_t i = 0; i < count; i++) {
+        hits += vba_type_count(ts_node_child(node, i), type);
+    }
+    return hits;
+}
+
+/* Counts the call_statement nodes under `node` whose callee text is exactly
+ * `callee`. */
+static int vba_callee_count(TSNode node, const char *src, const char *callee) {
+    int hits = 0;
+    if (strcmp(ts_node_type(node), "call_statement") == 0) {
+        TSNode target = ts_node_child_by_field_name(node, "callee", 6);
+        if (!ts_node_is_null(target)) {
+            uint32_t start = ts_node_start_byte(target);
+            uint32_t len = ts_node_end_byte(target) - start;
+            if (strlen(callee) == len && memcmp(src + start, callee, len) == 0) {
+                hits++;
+            }
+        }
+    }
+    uint32_t count = ts_node_child_count(node);
+    for (uint32_t i = 0; i < count; i++) {
+        hits += vba_callee_count(ts_node_child(node, i), src, callee);
+    }
+    return hits;
+}
+
+TEST(vba_vendored_grammar_parses_dual_target_vb6_class_clean) {
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    /* The vendored runtime accepts the generated ABI (15). */
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vba()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, VBA_CLASS_SOURCE,
+                                          (uint32_t)strlen(VBA_CLASS_SOURCE));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_STR_EQ(ts_node_type(root), "source_file");
+    ASSERT_FALSE(ts_node_has_error(root));
+    /* Every procedure is a declaration node an extractor can index. */
+    ASSERT_EQ(vba_type_count(root, "sub_declaration"), 2);
+    ASSERT_EQ(vba_type_count(root, "function_declaration"), 2);
+    ASSERT_EQ(vba_type_count(root, "property_get_declaration"), 1);
+    ASSERT_EQ(vba_type_count(root, "property_let_declaration"), 1);
+    ASSERT_EQ(vba_type_count(root, "property_set_declaration"), 1);
+    ASSERT_EQ(vba_type_count(root, "declare_sub_statement"), 2);
+    /* Bare calls keep their callee; none is split into an expression. */
+    ASSERT_EQ(vba_type_count(root, "expression_statement"), 0);
+    ASSERT_EQ(vba_callee_count(root, VBA_CLASS_SOURCE, "Err.Raise"), 1);
+    ASSERT_EQ(vba_callee_count(root, VBA_CLASS_SOURCE, "CallByName"), 1);
+    ASSERT_EQ(vba_callee_count(root, VBA_CLASS_SOURCE, "LogLine"), 1);
+    ASSERT_EQ(vba_callee_count(root, VBA_CLASS_SOURCE, "mHistory.Add"), 1);
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+TEST(vba_vendored_grammar_parses_vb6_form_clean) {
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vba()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, VBA_FORM_SOURCE,
+                                          (uint32_t)strlen(VBA_FORM_SOURCE));
+    ASSERT_NOT_NULL(tree);
+    TSNode root = ts_tree_root_node(tree);
+    ASSERT_FALSE(ts_node_has_error(root));
+    /* The designer header is structure, not code: the form and its button
+     * are two nested begin blocks ahead of the two event handlers. */
+    ASSERT_STR_EQ(ts_node_type(ts_node_named_child(root, 0)), "frm_version_statement");
+    ASSERT_EQ(vba_type_count(root, "frm_begin_block"), 2);
+    ASSERT_EQ(vba_type_count(root, "sub_declaration"), 2);
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+TEST(vba_vendored_grammar_still_flags_broken_source) {
+    static const char broken[] = "Public Sub Broken(\n    x = \nEnd Sub\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_vba()));
+    TSTree *tree = ts_parser_parse_string(parser, NULL, broken, (uint32_t)strlen(broken));
+    ASSERT_NOT_NULL(tree);
+    ASSERT_TRUE(ts_node_has_error(ts_tree_root_node(tree)));
+    ts_tree_delete(tree);
+    ts_parser_delete(parser);
+    PASS();
+}
+
+/* ── SQLite migrations (#2246) ───────────────────────────────────────────────
+ * The vendored SQL grammar is a self-maintained fork of DerekStride/tree-sitter-sql
+ * (tools/tree-sitter-sql + patches/sqlite-dialect.patch). Upstream rejected
+ * forms that valid SQLite migrations use, so those files were reported
+ * parse_partial. The first two tests and their inputs are Kerf's, from #2246,
+ * carried over as written; the others pin the remaining forms seen in real
+ * SQLite migration sets (vaultwarden, atuin), plus controls that keep "fixed"
+ * from meaning "stopped reporting errors". */
+static const char *SQLITE_VALID_MIGRATION =
+    "PRAGMA foreign_keys = ON;\n"
+    "CREATE TABLE IF NOT EXISTS registrations (\n"
+    "  id INTEGER PRIMARY KEY AUTOINCREMENT,\n"
+    "  name TEXT NOT NULL\n"
+    ");\n"
+    "CREATE TRIGGER IF NOT EXISTS registrations_guard\n"
+    "BEFORE UPDATE ON registrations\n"
+    "BEGIN\n"
+    "  SELECT RAISE(ABORT, 'registrations are immutable');\n"
+    "END;\n"
+    "CREATE UNIQUE INDEX IF NOT EXISTS registrations_name ON registrations(name)\n"
+    "  WHERE name IS NOT NULL;\n";
+
+static const char *SQLITE_MALFORMED =
+    "CREATE TABLE broken ???;\n";
+
+TEST(sqlite_valid_migration_not_flagged) {
+    CBMFileResult *r = do_extract(SQLITE_VALID_MIGRATION, CBM_LANG_SQL, "migration.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(r->error_region_count, 0);
+    ASSERT_NULL(r->error_ranges);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(sqlite_malformed_still_flagged) {
+    CBMFileResult *r = do_extract(SQLITE_MALFORMED, CBM_LANG_SQL, "broken.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_TRUE(r->parse_incomplete);
+    ASSERT_TRUE(r->error_region_count > 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* `key` is not reserved in SQLite, so it is a common column name. After the
+ * first column the grammar also accepts MySQL's `KEY name (cols)` index there,
+ * which took `key TEXT NOT NULL` for a malformed index (vaultwarden, atuin-kv). */
+static const char *SQLITE_KEY_COLUMN = "CREATE TABLE kv (\n"
+                                       "  namespace TEXT NOT NULL,\n"
+                                       "  key TEXT NOT NULL,\n"
+                                       "  value TEXT NOT NULL\n"
+                                       ");\n"
+                                       "CREATE UNIQUE INDEX idx_kv ON kv (namespace, key);\n";
+
+/* Control: MySQL's KEY index inside CREATE TABLE still parses as an index. */
+static const char *MYSQL_KEY_INDEX = "CREATE TABLE t (\n"
+                                     "  id INT NOT NULL,\n"
+                                     "  KEY idx_id (id)\n"
+                                     ");\n";
+
+static const char *SQLITE_WITHOUT_ROWID = "CREATE TABLE history_uploads (\n"
+                                          "  user_id TEXT NOT NULL,\n"
+                                          "  history_id TEXT NOT NULL,\n"
+                                          "  PRIMARY KEY (user_id, history_id)\n"
+                                          ") WITHOUT ROWID;\n";
+
+/* atuin's ai_session schema: a trigger with an unparenthesized WHEN condition
+ * and an INSERT OR IGNORE body, then an fts5 virtual table. */
+static const char *SQLITE_TRIGGER_WHEN_AND_FTS5 =
+    "CREATE TABLE sessions (id INTEGER PRIMARY KEY, root_harness INTEGER);\n"
+    "CREATE TABLE regrouped (session INTEGER PRIMARY KEY);\n"
+    "CREATE TRIGGER sessions_regrouped AFTER UPDATE OF root_harness ON sessions\n"
+    "WHEN OLD.root_harness IS NOT NEW.root_harness\n"
+    "BEGIN\n"
+    "    INSERT OR IGNORE INTO regrouped (session) VALUES (NEW.id);\n"
+    "END;\n"
+    "CREATE VIRTUAL TABLE messages_fts USING fts5(\n"
+    "    title,\n"
+    "    body,\n"
+    "    tokenize = 'unicode61',\n"
+    "    content = '',\n"
+    "    contentless_delete = 1\n"
+    ");\n";
+
+static const char *SQLITE_PRAGMA_FORMS = "PRAGMA journal_mode = WAL;\n"
+                                         "PRAGMA main.cache_size = -2000;\n"
+                                         "PRAGMA table_info(registrations);\n"
+                                         "PRAGMA optimize;\n";
+
+/* Invalid SQLite (its ALTER TABLE has no DROP INDEX), shipped in a real down
+ * migration (atuin-scripts): it must stay flagged. */
+static const char *SQLITE_ALTER_DROP_INDEX = "alter table scripts drop index name_uniq_idx;\n";
+
+static int sqlite_has_labeled_def(CBMFileResult *r, const char *label, const char *name) {
+    for (int i = 0; i < r->defs.count; i++) {
+        const CBMDefinition *d = &r->defs.items[i];
+        if (d->label && d->name && strcmp(d->label, label) == 0 && strcmp(d->name, name) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* 0 when the file parsed without any error region; the ASSERTs return 1. */
+static int sqlite_check_clean(CBMFileResult *r) {
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_FALSE(r->parse_incomplete);
+    ASSERT_EQ(r->error_region_count, 0);
+    ASSERT_NULL(r->error_ranges);
+    return 0;
+}
+
+TEST(sqlite_key_column_not_flagged_issue2246) {
+    CBMFileResult *r = do_extract(SQLITE_KEY_COLUMN, CBM_LANG_SQL, "create_kv_db.up.sql");
+    ASSERT_EQ(sqlite_check_clean(r), 0);
+    ASSERT_TRUE(sqlite_has_labeled_def(r, "Table", "kv"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(mysql_key_index_in_create_table_still_clean_issue2246) {
+    CBMFileResult *r = do_extract(MYSQL_KEY_INDEX, CBM_LANG_SQL, "mysql_schema.sql");
+    ASSERT_EQ(sqlite_check_clean(r), 0);
+    ASSERT_TRUE(sqlite_has_labeled_def(r, "Table", "t"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(sqlite_without_rowid_not_flagged_issue2246) {
+    CBMFileResult *r = do_extract(SQLITE_WITHOUT_ROWID, CBM_LANG_SQL, "0003_queue_owners.sql");
+    ASSERT_EQ(sqlite_check_clean(r), 0);
+    ASSERT_TRUE(sqlite_has_labeled_def(r, "Table", "history_uploads"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(sqlite_trigger_when_body_and_fts5_not_flagged_issue2246) {
+    CBMFileResult *r = do_extract(SQLITE_TRIGGER_WHEN_AND_FTS5, CBM_LANG_SQL, "0001_init.sql");
+    ASSERT_EQ(sqlite_check_clean(r), 0);
+    ASSERT_TRUE(sqlite_has_labeled_def(r, "Table", "regrouped"));
+    /* The virtual table is a table: it is extracted like one. */
+    ASSERT_TRUE(sqlite_has_labeled_def(r, "Table", "messages_fts"));
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(sqlite_pragma_forms_not_flagged_issue2246) {
+    CBMFileResult *r = do_extract(SQLITE_PRAGMA_FORMS, CBM_LANG_SQL, "pragmas.sql");
+    ASSERT_EQ(sqlite_check_clean(r), 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(sqlite_alter_table_drop_index_still_flagged_issue2246) {
+    CBMFileResult *r = do_extract(SQLITE_ALTER_DROP_INDEX, CBM_LANG_SQL, "unique_names.down.sql");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_TRUE(r->parse_incomplete);
+    ASSERT_TRUE(r->error_region_count > 0);
+    cbm_free_result(r);
+    PASS();
+}
+
+/* ── jsonnet: the external scanner's state belongs to one parser ─────────────
+ * Upstream's jsonnet scanner kept its state (inside a string? which quote?) in
+ * process globals, so every worker's parser shared it: on go/grafana__loki a
+ * different set of jsonnet files came back parse_partial on every index, with
+ * their definitions and edges, and none does when parsed one at a time. The
+ * local patch moves the state into the per-parser payload and resets it on
+ * every deserialize (grammars/MANIFEST.md, "Local source patches").
+ *
+ * No threads here: the input callback hands parser A one byte per call, and
+ * when A first reads the byte after its opening quote -- A's scanner is then
+ * inside scan_string_start -- the callback runs a complete parse of `)'` on
+ * parser B. That parse ends on a string end, which clears B's state; with
+ * shared globals it cleared A's too, mid-scan, and A's string broke. The
+ * second test pins the other half: a parse that ends inside a string must not
+ * leave that state to the next parse. */
+extern const TSLanguage *tree_sitter_jsonnet(void);
+
+typedef struct {
+    const char *src;
+    uint32_t len;
+    uint32_t trigger; /* byte at which parser B runs */
+    bool fired;
+    TSParser *other;
+} jsonnet_interleave_t;
+
+static const char *jsonnet_read_one_byte(void *payload, uint32_t byte_index, TSPoint position,
+                                         uint32_t *bytes_read) {
+    (void)position;
+    jsonnet_interleave_t *x = (jsonnet_interleave_t *)payload;
+    if (byte_index >= x->len) {
+        *bytes_read = 0;
+        return "";
+    }
+    if (!x->fired && byte_index == x->trigger) {
+        static const char resets_on_string_end[] = ")'\n";
+        x->fired = true;
+        TSTree *other = ts_parser_parse_string(x->other, NULL, resets_on_string_end,
+                                               (uint32_t)strlen(resets_on_string_end));
+        ts_tree_delete(other);
+    }
+    *bytes_read = 1;
+    return x->src + byte_index;
+}
+
+TEST(jsonnet_scanner_state_is_per_parser) {
+    static const char src[] = "{\n  name: 'query-scheduler-discovery',\n  port: 9095,\n}\n";
+    TSParser *a = ts_parser_new();
+    TSParser *b = ts_parser_new();
+    ASSERT_NOT_NULL(a);
+    ASSERT_NOT_NULL(b);
+    ASSERT_TRUE(ts_parser_set_language(a, tree_sitter_jsonnet()));
+    ASSERT_TRUE(ts_parser_set_language(b, tree_sitter_jsonnet()));
+
+    /* Control: on its own the source parses clean. */
+    TSTree *alone = ts_parser_parse_string(a, NULL, src, (uint32_t)strlen(src));
+    ASSERT_NOT_NULL(alone);
+    ASSERT_FALSE(ts_node_has_error(ts_tree_root_node(alone)));
+    ts_tree_delete(alone);
+
+    jsonnet_interleave_t x = {src, (uint32_t)strlen(src), 0, false, b};
+    x.trigger = (uint32_t)(strchr(src, '\'') - src) + 1;
+    TSInput input = {&x, jsonnet_read_one_byte, TSInputEncodingUTF8, NULL};
+    TSTree *tree = ts_parser_parse(a, NULL, input);
+    ASSERT_NOT_NULL(tree);
+    ASSERT_TRUE(x.fired); /* B really ran inside A's string */
+    /* has_error covers ERROR and MISSING nodes alike. */
+    ASSERT_FALSE(ts_node_has_error(ts_tree_root_node(tree)));
+    ts_tree_delete(tree);
+    ts_parser_delete(b);
+    ts_parser_delete(a);
+    PASS();
+}
+
+TEST(jsonnet_scanner_state_not_carried_between_parses) {
+    static const char unterminated[] = "local s = 'unterminated\n";
+    static const char text_block[] = "local doc = |||\n  a text block\n|||;\ndoc\n";
+    TSParser *parser = ts_parser_new();
+    ASSERT_NOT_NULL(parser);
+    ASSERT_TRUE(ts_parser_set_language(parser, tree_sitter_jsonnet()));
+
+    /* A parse that ends inside a string... */
+    TSTree *first =
+        ts_parser_parse_string(parser, NULL, unterminated, (uint32_t)strlen(unterminated));
+    ASSERT_NOT_NULL(first);
+    ASSERT_TRUE(ts_node_has_error(ts_tree_root_node(first)));
+    ts_tree_delete(first);
+
+    /* ...must not decide how the next file lexes: ||| blocks are lexed only by
+     * the external scanner, which a carried-over "inside a string" disabled. */
+    TSTree *next = ts_parser_parse_string(parser, NULL, text_block, (uint32_t)strlen(text_block));
+    ASSERT_NOT_NULL(next);
+    ASSERT_FALSE(ts_node_has_error(ts_tree_root_node(next)));
+    ts_tree_delete(next);
+    ts_parser_delete(parser);
+    PASS();
+}
+
 SUITE(parse_coverage) {
     RUN_TEST(source_line_count_one_convention);
     RUN_TEST(c_ifdef_split_brace_sets_parse_incomplete);
@@ -2071,6 +3358,8 @@ SUITE(parse_coverage) {
     RUN_TEST(c_clean_file_stays_unflagged_after_refinement);
     RUN_TEST(perl_format_followed_by_named_sub_is_complete_issue1838);
     RUN_TEST(perl_malformed_source_remains_partial_issue1838);
+    RUN_TEST(objectscript_python_body_braces_parse_completely_issue1261);
+    RUN_TEST(objectscript_unclosed_python_body_remains_partial_issue1261);
     RUN_TEST(dockerfile_trailing_blank_at_eof_not_flagged_issue1746);
     RUN_TEST(real_error_before_eof_still_flagged_with_trailing_blank_issue1746);
     RUN_TEST(width_bearing_error_at_eof_still_flagged_with_trailing_blank_issue1746);
@@ -2087,6 +3376,19 @@ SUITE(parse_coverage) {
     RUN_TEST(sql_dump_of_many_megabytes_is_indexed_not_timed_out_issue1735);
     RUN_TEST(jsx_lone_ampersand_is_not_parse_partial_issue1736);
     RUN_TEST(jsx_broken_markup_still_parse_partial_issue1736);
+    RUN_TEST(ts_generic_tagged_template_parses_issue1975);
+    RUN_TEST(ts_typeof_import_type_argument_parses_issue3248);
+    RUN_TEST(ts_import_type_array_in_type_argument_parses_issue2576);
+    RUN_TEST(ts_import_type_array_broken_still_parse_partial_issue2576);
+    RUN_TEST(json_plus_signed_exponent_parses_issue3235);
+    RUN_TEST(rust_attribute_on_tuple_element_parses_issue3237);
+    RUN_TEST(cpp_class_explicit_instantiation_parses_issue3233);
+    RUN_TEST(cpp_godot_gdclass_line_stays_flagged_issue3233);
+    RUN_TEST(css_named_container_query_parses_issue3234);
+    RUN_TEST(css_custom_variant_selector_parses_issue3234);
+    RUN_TEST(css_block_declarations_and_pseudo_classes_unchanged_issue3234);
+    RUN_TEST(powershell_native_arguments_and_comma_list_parse_issue3236);
+    RUN_TEST(powershell_case_set_operators_parse_issue3236);
     RUN_TEST(cs_collection_expression_in_conditional_is_complete_issue1748);
     RUN_TEST(cs_calls_inside_collection_expression_extracted_issue1748);
     RUN_TEST(cs_malformed_conditional_remains_partial_issue1748);
@@ -2100,4 +3402,31 @@ SUITE(parse_coverage) {
     RUN_TEST(pascal_cyrillic_procedure_name_extracted_issue2211);
     RUN_TEST(pascal_ascii_control_still_clean_issue2211);
     RUN_TEST(pascal_broken_source_still_flagged_issue2211);
+
+    RUN_TEST(java_final_record_pattern_instanceof_issue1409);
+    RUN_TEST(java_final_record_pattern_switch_issue1409);
+    RUN_TEST(java_final_record_pattern_missing_binding_issue1409);
+
+    RUN_TEST(vbnet_vendored_grammar_parses_real_vb_clean);
+    RUN_TEST(vbnet_vendored_grammar_parses_repeated_target_assembly_block);
+    RUN_TEST(vbnet_vendored_grammar_parses_generated_code_quirks);
+    RUN_TEST(vbnet_vendored_grammar_parses_statement_and_query_forms);
+    RUN_TEST(vbnet_vendored_grammar_parses_rem_comment_positions);
+    RUN_TEST(vbnet_vendored_grammar_still_flags_broken_source);
+    RUN_TEST(vba_vendored_grammar_parses_dual_target_vb6_class_clean);
+    RUN_TEST(vba_vendored_grammar_parses_vb6_form_clean);
+    RUN_TEST(vba_vendored_grammar_still_flags_broken_source);
+
+    RUN_TEST(sqlite_valid_migration_not_flagged);
+    RUN_TEST(sqlite_malformed_still_flagged);
+    RUN_TEST(sqlite_key_column_not_flagged_issue2246);
+    RUN_TEST(mysql_key_index_in_create_table_still_clean_issue2246);
+    RUN_TEST(sqlite_without_rowid_not_flagged_issue2246);
+    RUN_TEST(sqlite_trigger_when_body_and_fts5_not_flagged_issue2246);
+    RUN_TEST(sqlite_pragma_forms_not_flagged_issue2246);
+    RUN_TEST(sqlite_alter_table_drop_index_still_flagged_issue2246);
+    /* Per-parser first: on the unpatched scanner, the carried-over state the
+     * second test leaves behind would hide the first one's defect. */
+    RUN_TEST(jsonnet_scanner_state_is_per_parser);
+    RUN_TEST(jsonnet_scanner_state_not_carried_between_parses);
 }

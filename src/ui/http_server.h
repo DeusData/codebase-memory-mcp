@@ -132,4 +132,9 @@ char *cbm_ui_git_web_base(const char *url);
  * `url` is NULL. Caller frees. */
 char *cbm_ui_git_strip_credentials(const char *url);
 
+/* Negotiate UI language ("en" or "zh") from an HTTP Accept-Language header
+ * per RFC 9110 sections 12.4.2 and 12.5.4 (q-values, tag boundaries, tie
+ * order). Returns a static string literal ("en" or "zh"); defaults to "en". */
+const char *cbm_ui_detect_lang(const char *accept_language);
+
 #endif /* CBM_UI_HTTP_SERVER_H */

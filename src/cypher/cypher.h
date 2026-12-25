@@ -286,6 +286,11 @@ typedef struct {
     int limit;                                   /* 0 = default */
 } cbm_return_clause_t;
 
+typedef struct {
+    cbm_return_clause_t *clause;
+    cbm_where_clause_t *where;
+} cbm_with_stage_t;
+
 /* Full query AST */
 typedef struct cbm_query cbm_query_t;
 struct cbm_query {
@@ -301,6 +306,8 @@ struct cbm_query {
     /* UNWIND expr AS var */
     const char *unwind_expr;  /* expression (literal list or var ref) */
     const char *unwind_alias; /* variable name */
+    cbm_with_stage_t *earlier_with;
+    int earlier_with_count;
 };
 
 /* Convenience: access first pattern (backwards compat) */
@@ -354,6 +361,16 @@ int cbm_cypher_parse(const char *query, cbm_query_t **out, char **error);
 
 /* Free a query AST. */
 void cbm_query_free(cbm_query_t *q);
+
+bool cbm_with_binds_name(const cbm_return_clause_t *wc, const char *name, bool node_only);
+
+bool cbm_with_sorts_unprojected(const cbm_return_clause_t *wc, const char *key);
+
+bool cbm_query_binds_name(const cbm_query_t *q, const char *name, bool node_only);
+
+bool cbm_cypher_aggregates_only(const cbm_return_clause_t *clause);
+
+const char *cbm_cypher_empty_aggregate(const char *func);
 
 /* Test-only (#601): force the wall-clock execution budget in milliseconds for
  * subsequent queries on the calling thread. 0 = trip on the first hot-loop

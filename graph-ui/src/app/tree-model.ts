@@ -61,7 +61,7 @@
  * aus dem `kind` einer Coverage-Zeile. Ein sechster Wert waere ein Status, den
  * niemand gemeldet hat.
  */
-export type CoverageState = 'indexed' | 'partial' | 'skipped' | 'not-indexed' | 'ignored';
+export type CoverageState = 'indexed' | 'unresolved' | 'partial' | 'skipped' | 'not-indexed' | 'ignored';
 
 /**
  * Die Stufen von "ganz da" nach "am unerklaertesten weg".
@@ -76,6 +76,8 @@ export type CoverageState = 'indexed' | 'partial' | 'skipped' | 'not-indexed' | 
  */
 export const COVERAGE_ORDER: readonly CoverageState[] = [
     'indexed',
+    // Voll im Graphen; nur Aufrufziele fanden keine Definition im Projekt.
+    'unresolved',
     'partial',
     'ignored',
     'not-indexed',
@@ -105,6 +107,9 @@ export function worstCoverage(left: CoverageState, right: CoverageState): Covera
 export function coverageStateForKind(kind: string): CoverageState {
     if (kind === 'parse_partial') {
         return 'partial';
+    }
+    if (kind === 'unresolved_calls') {
+        return 'unresolved';
     }
     if (kind.startsWith('not_indexed')) {
         return 'not-indexed';
@@ -593,9 +598,10 @@ function readCoverageRows(value: unknown): CoverageRow[] {
             kind: coverageString(entry['kind']),
             detail: coverageString(entry['detail']),
         };
-        // The current MCP encoder replaces parse_partial's stored detail with
-        // structured ranges. Preserve that source evidence in the shared join.
-        if (row.kind === 'parse_partial' && !row.detail) {
+        // The current MCP encoder replaces the stored detail of parse_partial
+        // and unresolved_calls rows with structured ranges. Preserve that
+        // source evidence in the shared join.
+        if ((row.kind === 'parse_partial' || row.kind === 'unresolved_calls') && !row.detail) {
             const ranges = coverageArray(entry['ranges']).flatMap((range) => {
                 if (!isRecord(range)) return [];
                 const start = range['start'];
@@ -605,6 +611,10 @@ function readCoverageRows(value: unknown): CoverageRow[] {
                     && start > 0 && end >= start ? [`${start}-${end}`] : [];
             });
             if (ranges.length > 0) row.detail = `Source lines: ${ranges.join(', ')}`;
+            const count = entry['unresolved_count'];
+            if (row.kind === 'unresolved_calls' && typeof count === 'number' && Number.isSafeInteger(count)) {
+                row.detail = [`Unresolved calls: ${count}`, row.detail].filter((part) => part.length > 0).join('. ');
+            }
         }
         const match = coverageString(entry['match']);
         if (match.length > 0) {

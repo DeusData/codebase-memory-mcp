@@ -48,10 +48,10 @@ if [ -d "$MANIFEST_DIR" ]; then
     files=$(find "$MANIFEST_DIR" -name shard-manifest.txt | sort)
 fi
 if [ -z "$files" ]; then
-    # The test legs are the sharded ones: unix-* and windows (matched with its
-    # quotes, so the windows-guards lane never reads as the windows leg).
+    # Every test leg that emits a shard manifest: unix-*, windows (quoted so
+    # windows-guards never matches), diag, lsan-macos, and msan.
     case "$LANES" in
-    all | *\"unix-* | *\"windows\"*)
+    all | *\"unix-* | *\"windows\"* | *\"diag\"* | *\"lsan-macos\"* | *\"msan\"*)
         echo "FAIL: no shard manifests were uploaded" >&2
         exit 1
         ;;

@@ -31,6 +31,7 @@ export const COVERAGE_SOURCE_NOTE =
 /** Das kurze Wort einer Stufe, so wie es in der Legende steht. */
 export const COVERAGE_LABELS: Record<CoverageState, string> = {
     indexed: 'indexed',
+    unresolved: 'unresolved calls',
     partial: 'partially parsed',
     skipped: 'skipped',
     'not-indexed': 'not indexed',
@@ -45,6 +46,7 @@ export const COVERAGE_LABELS: Record<CoverageState, string> = {
  */
 export const COVERAGE_MARKS: Record<CoverageState, string> = {
     indexed: '',
+    unresolved: '?',
     partial: '!',
     skipped: 'x',
     'not-indexed': '-',
@@ -57,6 +59,7 @@ export const COVERAGE_FOLDER_MARK = '●';
 /** Was die Legende zu einer Stufe sagt. */
 export const COVERAGE_DESCRIPTIONS: Record<CoverageState, string> = {
     indexed: 'in the graph, no recorded issue',
+    unresolved: 'in the graph, but some calls name no definition in the project',
     partial: 'indexed, but constructs in the listed line ranges may be missing',
     skipped: 'the indexer gave up on it, with its own reason',
     'not-indexed': 'excluded by design (gitignore/.cbmignore), with the rule as the reason',
@@ -75,6 +78,9 @@ export function coverageTooltip(state: CoverageState, reason = ''): string {
     const trimmed = reason.trim();
     if (state === 'indexed') {
         return 'indexed: the graph carries this file and no source recorded an issue';
+    }
+    if (state === 'unresolved') {
+        return 'unresolved calls: the graph carries this file, but some of its calls name no definition in the project';
     }
     if (state === 'partial') {
         return trimmed.length > 0

@@ -1,0 +1,103 @@
+================================================================================
+Named container queries (#3234)
+================================================================================
+
+@container sidebar (max-width: 760px) {
+  .card { display: grid; }
+}
+@container card (min-width: 400px) and (max-width: 800px) {
+  .title { font-size: 2rem; }
+}
+
+--------------------------------------------------------------------------------
+
+(stylesheet
+  (at_rule
+    (at_keyword)
+    (keyword_query)
+    (feature_query
+      (feature_name)
+      (integer_value
+        (unit)))
+    (block
+      (rule_set
+        (selectors
+          (class_selector
+            (class_name
+              (identifier))))
+        (block
+          (declaration
+            (property_name)
+            (plain_value))))))
+  (at_rule
+    (at_keyword)
+    (keyword_query)
+    (binary_query
+      (feature_query
+        (feature_name)
+        (integer_value
+          (unit)))
+      (feature_query
+        (feature_name)
+        (integer_value
+          (unit))))
+    (block
+      (rule_set
+        (selectors
+          (class_selector
+            (class_name
+              (identifier))))
+        (block
+          (declaration
+            (property_name)
+            (integer_value
+              (unit))))))))
+
+================================================================================
+Control: an unnamed container query and a media query
+================================================================================
+
+@container (max-width: 760px) {
+  .card { display: grid; }
+}
+@media screen and (min-width: 600px) {
+  a:hover { color: red; }
+}
+
+--------------------------------------------------------------------------------
+
+(stylesheet
+  (at_rule
+    (at_keyword)
+    (feature_query
+      (feature_name)
+      (integer_value
+        (unit)))
+    (block
+      (rule_set
+        (selectors
+          (class_selector
+            (class_name
+              (identifier))))
+        (block
+          (declaration
+            (property_name)
+            (plain_value))))))
+  (media_statement
+    (binary_query
+      (keyword_query)
+      (feature_query
+        (feature_name)
+        (integer_value
+          (unit))))
+    (block
+      (rule_set
+        (selectors
+          (pseudo_class_selector
+            (tag_name)
+            (class_name
+              (identifier))))
+        (block
+          (declaration
+            (property_name)
+            (plain_value)))))))

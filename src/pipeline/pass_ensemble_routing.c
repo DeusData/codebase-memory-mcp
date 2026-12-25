@@ -584,7 +584,10 @@ void cbm_pipeline_pass_ensemble_routing(cbm_pipeline_ctx_t *ctx) {
             const cbm_gbuf_node_t *m = method_nodes[mi];
             if (!m->properties_json || !m->file_path)
                 continue;
-            if (!method_belongs_to_production(m, def))
+            /* The production class is matched by name: a method only typed
+             * rules reach (cbm.h CBM_PROP_TYPED_ONLY) is as if absent. Asked
+             * after the cheaper filter. */
+            if (!method_belongs_to_production(m, def) || !cbm_gbuf_node_name_lookup(m))
                 continue;
 
             char meth_full_path[CBM_SZ_1K];

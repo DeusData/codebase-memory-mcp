@@ -55,8 +55,8 @@ typedef struct {
  * pick up the map of the nearest ancestor scope. */
 typedef struct {
     char *dir_prefix;
-    char *source_rel_path; /* selected config file (tsconfig beats jsconfig) */
-    cbm_path_alias_map_t *map;
+    char *source_rel_path;     /* selected config file (tsconfig beats jsconfig) */
+    cbm_path_alias_map_t *map; /* NULL: a solution config kept only as an input */
 } cbm_path_alias_scope_t;
 
 /* Aggregated alias scopes for a whole repository. Scopes are sorted by
@@ -65,6 +65,11 @@ typedef struct {
 typedef struct {
     cbm_path_alias_scope_t *scopes;
     int count;
+    /* Repo-relative configs that a solution tsconfig names in "references" as
+     * direct siblings, whether or not they exist or yield a scope. Config
+     * change classification only; they are not hashed as inputs. */
+    char **solution_refs;
+    int solution_ref_count;
 } cbm_path_alias_collection_t;
 
 /* Walk repo_path for known build-config files and build a collection of

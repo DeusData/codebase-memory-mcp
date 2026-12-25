@@ -162,7 +162,7 @@ TEST(agent_clients_registry_is_stable_and_callback_driven) {
         "qoder",     "kimi",        "gitlab-duo",    "rovo-dev", "amp",      "devin",
         "tabnine",   "continue",    "visual-studio", "trae",     "roo-code", "amazon-q",
         "codebuddy", "ibm-bob-ide", "ibm-bob-shell", "pochi",    "pi",       "sourcegraph-cody",
-        "omp",
+        "omp",       "agentty",     "minimax-code",  "rovo",
     };
     static const uint32_t expected_capabilities[] = {
         CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_SKILL | CBM_AGENT_CAP_AGENT | CBM_AGENT_CAP_HOOK,
@@ -184,6 +184,9 @@ TEST(agent_clients_registry_is_stable_and_callback_driven) {
         CBM_AGENT_CAP_INSTRUCTIONS | CBM_AGENT_CAP_SKILL,
         CBM_AGENT_CAP_MCP,
         CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_SKILL | CBM_AGENT_CAP_AGENT,
+        CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_SKILL,
+        CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_INSTRUCTIONS | CBM_AGENT_CAP_SKILL,
+        CBM_AGENT_CAP_MCP | CBM_AGENT_CAP_INSTRUCTIONS | CBM_AGENT_CAP_SKILL | CBM_AGENT_CAP_AGENT,
     };
     ASSERT_EQ(cbm_agent_client_count(), CBM_AGENT_CLIENT_COUNT);
     ASSERT_EQ(CBM_AGENT_CLIENT_COUNT, sizeof(expected) / sizeof(expected[0]));
@@ -469,6 +472,77 @@ TEST(agent_clients_rovo_compatibility_prefers_existing_documented_filename) {
     ASSERT_EQ(
         cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_ROVO_DEV, &options, path, sizeof(path)), 0);
     ASSERT_STR_EQ(path, "/home/tester/.rovodev/mcp.json");
+    PASS();
+}
+
+/* Rovo CLI replaces Rovo Dev CLI. It reads ~/.rovo/mcp.json and never the
+ * ~/.rovodev files, so each client is detected and resolved on its own root. */
+TEST(agent_clients_rovo_cli_uses_rovo_home) {
+    const cbm_agent_client_profile_t *rovo = cbm_agent_client_by_stable_id("rovo");
+    ASSERT_NOT_NULL(rovo);
+    ASSERT_STR_EQ(rovo->display_name, "Rovo CLI");
+    ASSERT_STR_EQ(rovo->detection_command, "rovo");
+    agent_probe_t probe = {.paths = {"/home/tester/.rovodev", "/home/tester/.rovodev/mcp.json"},
+                           .path_count = 2U};
+    cbm_agent_client_resolve_options_t options = agent_options(&probe);
+    char path[512];
+    ASSERT_EQ(cbm_agent_client_resolve_path(rovo->id, &options, path, sizeof(path)), 0);
+    ASSERT_STR_EQ(path, "/home/tester/.rovo/mcp.json");
+    ASSERT(!cbm_agent_client_detect(rovo->id, &options));
+    ASSERT(cbm_agent_client_detect(CBM_AGENT_CLIENT_ROVO_DEV, &options));
+
+    probe.paths[0] = "/home/tester/.rovo";
+    probe.path_count = 1U;
+    ASSERT(cbm_agent_client_detect(rovo->id, &options));
+    ASSERT(!cbm_agent_client_detect(CBM_AGENT_CLIENT_ROVO_DEV, &options));
+
+    probe.path_count = 0U;
+    probe.commands[probe.command_count++] = "rovo";
+    ASSERT(cbm_agent_client_detect(rovo->id, &options));
+    ASSERT(!cbm_agent_client_detect(CBM_AGENT_CLIENT_ROVO_DEV, &options));
+    PASS();
+}
+
+TEST(agent_clients_rovo_cli_override_stays_inside_rovo_home) {
+    const cbm_agent_client_profile_t *rovo = cbm_agent_client_by_stable_id("rovo");
+    ASSERT_NOT_NULL(rovo);
+    char *dir = th_mktempdir("cbm_agent_clients_rovo_cli");
+    ASSERT_NOT_NULL(dir);
+    char config[1024];
+    char custom[1024];
+    char tilde_expected[1024];
+    char rovodev_mcp[1024];
+    ASSERT(snprintf(config, sizeof(config), "%s/.rovo/config.yml", dir) > 0);
+    ASSERT(snprintf(custom, sizeof(custom), "%s/.rovo/custom/mcp.json", dir) > 0);
+    ASSERT(snprintf(tilde_expected, sizeof(tilde_expected), "%s/.rovo/tilde.json", dir) > 0);
+    ASSERT(snprintf(rovodev_mcp, sizeof(rovodev_mcp), "%s/.rovodev/mcp.json", dir) > 0);
+    agent_probe_t probe = {.paths = {config}, .path_count = 1U};
+    cbm_agent_client_resolve_options_t options = agent_options(&probe);
+    options.home_dir = dir;
+#ifdef _WIN32
+    options.is_windows = true;
+#endif
+    char path[1024];
+
+    ASSERT_EQ(agent_write_rovo_override(config, custom), 0);
+    ASSERT_EQ(cbm_agent_client_resolve_path(rovo->id, &options, path, sizeof(path)), 0);
+    ASSERT_STR_EQ(path, custom);
+    /* ~/.rovo/config.yml does not redirect Rovo Dev CLI. */
+    ASSERT_EQ(
+        cbm_agent_client_resolve_path(CBM_AGENT_CLIENT_ROVO_DEV, &options, path, sizeof(path)), 0);
+    ASSERT_STR_EQ(path, rovodev_mcp);
+
+    ASSERT_EQ(agent_write_rovo_override(config, "~/.rovo/tilde.json"), 0);
+    ASSERT_EQ(cbm_agent_client_resolve_path(rovo->id, &options, path, sizeof(path)), 0);
+    ASSERT_STR_EQ(path, tilde_expected);
+
+    /* An override outside ~/.rovo, including the old ~/.rovodev root, fails
+     * closed exactly like the Rovo Dev CLI override. */
+    ASSERT_EQ(agent_write_rovo_override(config, rovodev_mcp), 0);
+    char resolved[1024] = "untouched-on-rejection";
+    ASSERT_EQ(cbm_agent_client_resolve_path(rovo->id, &options, resolved, sizeof(resolved)), -1);
+    ASSERT_STR_EQ(resolved, "untouched-on-rejection");
+    th_cleanup(dir);
     PASS();
 }
 
@@ -1053,6 +1127,23 @@ TEST(agent_clients_deep_same_name_json_fails_closed_byte_identically) {
     PASS();
 }
 
+/* Uninstall reports CBM_AGENT_EDIT_NOT_APPLICABLE as "no managed entry to
+ * remove" (#2099), so only a MISSING Continue config may return it. One that
+ * exists but cannot be read is an error and must keep failing the uninstall. */
+TEST(agent_clients_continue_unreadable_config_is_an_error) {
+    char *dir = th_mktempdir("cbm_agent_clients_continue_unreadable");
+    ASSERT_NOT_NULL(dir);
+    char missing[1024];
+    ASSERT(snprintf(missing, sizeof(missing), "%s/absent.yaml", dir) > 0);
+    ASSERT_EQ(cbm_agent_client_remove_mcp(CBM_AGENT_CLIENT_CONTINUE, missing, "/opt/cbm"),
+              CBM_AGENT_EDIT_NOT_APPLICABLE);
+    /* The temp directory stands in for a config path that is not a regular file. */
+    ASSERT_EQ(cbm_agent_client_remove_mcp(CBM_AGENT_CLIENT_CONTINUE, dir, "/opt/cbm"),
+              CBM_AGENT_EDIT_ERROR);
+    th_cleanup(dir);
+    PASS();
+}
+
 TEST(agent_clients_continue_uses_owned_yaml_sequence_item) {
     const char *initial = "name: Local\nmcpServers:\n  - name: other\n    command: other\n";
     char *dir = NULL;
@@ -1461,6 +1552,21 @@ TEST(client_adapter_opencode_bounds_a_hung_hook_augment_child) {
     PASS();
 }
 
+/* #3327: GUI hosts on Windows have no attached console, so child_process.spawn
+ * allocates a visible console window on every call unless windowsHide is set. */
+TEST(client_adapter_hides_windows_console_on_spawn_issue3327) {
+    char *oc = cbm_client_adapter_opencode("C:\\bin\\codebase-memory-mcp.exe");
+    ASSERT_NOT_NULL(oc);
+    ASSERT_NOT_NULL(strstr(oc, "windowsHide: true"));
+    free(oc);
+
+    char *pi = cbm_client_adapter_pi("C:\\bin\\codebase-memory-mcp.exe");
+    ASSERT_NOT_NULL(pi);
+    ASSERT_NOT_NULL(strstr(pi, "windowsHide: true"));
+    free(pi);
+    PASS();
+}
+
 /* Empty/NULL inputs must not produce a module at all. */
 TEST(client_adapter_rejects_missing_binary_path) {
     ASSERT_NULL(cbm_client_adapter_pi(NULL));
@@ -1478,6 +1584,8 @@ SUITE(agent_clients) {
     RUN_TEST(agent_clients_rovo_override_rejects_relative_and_traversal_paths);
     RUN_TEST(agent_clients_rovo_override_rejects_absolute_paths_outside_user_root);
     RUN_TEST(agent_clients_rovo_compatibility_prefers_existing_documented_filename);
+    RUN_TEST(agent_clients_rovo_cli_uses_rovo_home);
+    RUN_TEST(agent_clients_rovo_cli_override_stays_inside_rovo_home);
     RUN_TEST(agent_clients_detection_avoids_generic_binary_false_positives);
     RUN_TEST(agent_clients_visual_studio_cleanup_survives_missing_command);
     RUN_TEST(agent_clients_detect_installed_client_directories_before_mcp_exists);
@@ -1497,6 +1605,7 @@ SUITE(agent_clients) {
     RUN_TEST(agent_clients_registry_callbacks_apply_the_selected_schema);
     RUN_TEST(agent_clients_malformed_json_fails_byte_identically);
     RUN_TEST(agent_clients_deep_same_name_json_fails_closed_byte_identically);
+    RUN_TEST(agent_clients_continue_unreadable_config_is_an_error);
     RUN_TEST(agent_clients_continue_uses_owned_yaml_sequence_item);
     RUN_TEST(agent_clients_continue_refuses_foreign_same_name_and_nonsequence_section);
     RUN_TEST(client_adapter_pi_registers_every_registry_tool);
@@ -1512,5 +1621,6 @@ SUITE(agent_clients) {
     RUN_TEST(client_adapter_opencode_v2_adds_no_note_to_the_compaction);
     RUN_TEST(client_adapter_opencode_v2_append_result_never_creates_note_only_content);
     RUN_TEST(client_adapter_opencode_bounds_a_hung_hook_augment_child);
+    RUN_TEST(client_adapter_hides_windows_console_on_spawn_issue3327);
     RUN_TEST(client_adapter_rejects_missing_binary_path);
 }

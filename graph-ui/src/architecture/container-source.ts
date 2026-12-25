@@ -21,6 +21,9 @@ const checkAbort = (signal: AbortSignal) => { if (signal.aborted) throw new DOME
 /** File names that can be Compose manifests; isComposePath decides. The filter keeps the answer small in any repository. */
 const COMPOSE_CANDIDATES = 'MATCH (f:File) WHERE f.file_path =~ "[Cc][Oo][Mm][Pp][Oo][Ss][Ee][^/]*[.][Yy][Aa]?[Mm][Ll]$" RETURN f.file_path AS path, f.qualified_name AS qn ORDER BY f.file_path LIMIT 201';
 
+/** The default 3,200-token page holds about 100 rows, so 4,001 rows would need more pages than queryRows follows. */
+const INVENTORY_PAGE_BUDGET = { maxRows: 5000, maxOutputTokens: 600_000 };
+
 /**
  * Queries only indexed files. The caller explicitly selects each additional project.
  * Manifests are found first with a filtered query: a repository without one (Django)
@@ -30,10 +33,10 @@ export async function loadContainerInventory(project: ProjectEntry, client: RpcI
     const candidates = (await client.queryRows(project.name, COMPOSE_CANDIDATES)).filter(row => row.path && row.qn && isComposePath(row.path));
     if (!candidates.length) return { project: project.name, rootPath: project.root_path ?? '', files: new Map(), manifests: [], warnings: [] };
     const [rows, modules, classes, interfaces] = await Promise.all([
-        client.queryRows(project.name, 'MATCH (f:File) RETURN f.file_path AS path, f.qualified_name AS qn ORDER BY f.file_path LIMIT 4001'),
-        client.queryRows(project.name, 'MATCH (f:Module) RETURN f.file_path AS path, f.qualified_name AS qn, f.start_line AS first_line, f.end_line AS last_line ORDER BY f.file_path LIMIT 4001'),
-        client.queryRows(project.name, 'MATCH (f:Class) RETURN f.file_path AS path, f.qualified_name AS qn, f.start_line AS first_line, f.end_line AS last_line ORDER BY f.file_path LIMIT 4001'),
-        client.queryRows(project.name, 'MATCH (f:Interface) RETURN f.file_path AS path, f.qualified_name AS qn, f.start_line AS first_line, f.end_line AS last_line ORDER BY f.file_path LIMIT 4001'),
+        client.queryRows(project.name, 'MATCH (f:File) RETURN f.file_path AS path, f.qualified_name AS qn ORDER BY f.file_path LIMIT 4001', INVENTORY_PAGE_BUDGET),
+        client.queryRows(project.name, 'MATCH (f:Module) RETURN f.file_path AS path, f.qualified_name AS qn, f.start_line AS first_line, f.end_line AS last_line ORDER BY f.file_path LIMIT 4001', INVENTORY_PAGE_BUDGET),
+        client.queryRows(project.name, 'MATCH (f:Class) RETURN f.file_path AS path, f.qualified_name AS qn, f.start_line AS first_line, f.end_line AS last_line ORDER BY f.file_path LIMIT 4001', INVENTORY_PAGE_BUDGET),
+        client.queryRows(project.name, 'MATCH (f:Interface) RETURN f.file_path AS path, f.qualified_name AS qn, f.start_line AS first_line, f.end_line AS last_line ORDER BY f.file_path LIMIT 4001', INVENTORY_PAGE_BUDGET),
     ]);
     const files = new Map<string, string>();
     for (const row of rows.slice(0, 4000)) if (row.path && row.path !== '{}' && row.qn) files.set(row.path, row.qn);

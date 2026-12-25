@@ -30,6 +30,8 @@ enum {
 #include "graph_buffer/graph_buffer.h"
 #include "discover/discover.h"
 #include "foundation/log.h"
+#include "foundation/mem_core.h"
+#include "helpers.h" /* cbm_is_test_file */
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -45,11 +47,16 @@ static const char *itoa_log(int val) {
 }
 
 /* Check if a node has is_test:true in its properties JSON. */
-static bool node_is_test(const cbm_gbuf_node_t *n) {
+bool cbm_node_is_test(const cbm_gbuf_node_t *n) {
     if (!n || !n->properties_json) {
         return false;
     }
     return strstr(n->properties_json, "\"is_test\":true") != NULL;
+}
+
+bool cbm_pipeline_caller_is_test(const cbm_gbuf_node_t *source, const char *rel, CBMLanguage lang) {
+    return cbm_node_is_test(source) || cbm_is_test_file(rel, lang) ||
+           cbm_registry_test_double_path(rel);
 }
 
 /* Helper to check suffix. */
@@ -66,6 +73,8 @@ bool cbm_is_test_path(const char *path) {
     const char *base = strrchr(path, '/');
     base = base ? base + SKIP_ONE : path;
     size_t len = strlen(path);
+    size_t dir_end = (size_t)(base - path);
+    size_t base_len = len - dir_end;
 
     /* Prefix-based: Python test_*.py */
     if (strncmp(base, "test_", SLEN("test_")) == 0) {
@@ -85,22 +94,16 @@ bool cbm_is_test_path(const char *path) {
         return true;
     }
 
-    /* Name ends with "Test" or "Spec" before extension (Java, Kotlin, C#, PHP, Scala) */
-    if (str_ends_with(path, len, "Test.java") || str_ends_with(path, len, "Test.kt") ||
+    /* Name ends with "Test", "Tests", or "[a-z]IT" before extension (JVM *Spec
+     * is intentionally gated on test directories below so production classes
+     * like PodSpec.java / RetrySpec.kt stay non-test files). */
+    if (cbm_jvm_match_test_filename(base, base_len, false, NULL, NULL, NULL) ||
         str_ends_with(path, len, "Test.cs") || str_ends_with(path, len, "Test.php") ||
         str_ends_with(path, len, "Spec.scala")) {
         return true;
     }
 
-    /* Directory-based: __tests__/, tests/, test/, spec/ */
-    if (strstr(path, "__tests__/") || strstr(path, "/tests/") || strstr(path, "/test/") ||
-        strstr(path, "/spec/")) {
-        return true;
-    }
-    /* Also match if path STARTS with these directories */
-    if (strncmp(path, "tests/", SLEN("tests/")) == 0 ||
-        strncmp(path, "test/", SLEN("test/")) == 0 || strncmp(path, "spec/", SLEN("spec/")) == 0 ||
-        strncmp(path, "__tests__/", SLEN("__tests__/")) == 0) {
+    if (cbm_path_in_test_dir(path, dir_end)) {
         return true;
     }
 
@@ -170,6 +173,61 @@ static char *build_path(const char *test_path, size_t dir_len, const char *name,
     return result;
 }
 
+/* Derive production path for Kotlin/Java test files, mirroring standard
+ * Maven/Gradle source sets (src/test/ or src/integrationTest/ -> src/main/)
+ * and falling back to the same directory when no test source set is present. */
+static char *jvm_test_to_prod_path(const char *test_path, size_t dir_len, const char *base) {
+    size_t dir_end = (size_t)(base - test_path);
+    const char *match = cbm_find_jvm_source_set(test_path, dir_end, "src/test/", SLEN("src/test/"));
+    size_t match_len = SLEN("src/test/");
+    const char *it_match = cbm_find_jvm_source_set(test_path, dir_end, "src/integrationTest/",
+                                                   SLEN("src/integrationTest/"));
+    if (it_match && (!match || it_match > match)) {
+        match = it_match;
+        match_len = SLEN("src/integrationTest/");
+    }
+    const char *main_ss =
+        cbm_find_jvm_source_set(test_path, dir_end, "src/main/", SLEN("src/main/"));
+    bool in_main_ss = main_ss && (!match || main_ss > match);
+
+    bool allow_spec = !in_main_ss && (match != NULL || cbm_path_in_test_dir(test_path, dir_end));
+    size_t stem_len = 0;
+    const char *ext = NULL;
+    size_t ext_len = 0;
+    if (!cbm_jvm_match_test_filename(base, strlen(base), allow_spec, &stem_len, &ext, &ext_len)) {
+        return NULL;
+    }
+
+    if (!match || in_main_ss) {
+        return build_path(test_path, dir_len, base, stem_len, ext, ext_len);
+    }
+
+    size_t prefix_len = (size_t)(match - test_path);
+    size_t main_len = SLEN("src/main/");
+    size_t rest_offset = prefix_len + match_len;
+    size_t rest_len = dir_end - rest_offset;
+    /* prefix + "src/main/" + rest always ends with '/'; drop that final '/' for build_path(). */
+    size_t mirrored_total = prefix_len + main_len + rest_len;
+    size_t mirrored_dir_len = mirrored_total - SKIP_ONE;
+
+    char *mirrored_dir = cbm_alloc(CBM_MEM_CLASS_OTHER, mirrored_total);
+    if (!mirrored_dir) {
+        return NULL;
+    }
+    if (prefix_len > 0) {
+        memcpy(mirrored_dir, test_path, prefix_len);
+    }
+    memcpy(mirrored_dir + prefix_len, "src/main/", main_len);
+    if (rest_len > 0) {
+        memcpy(mirrored_dir + prefix_len + main_len, test_path + rest_offset, rest_len);
+    }
+    mirrored_dir[mirrored_dir_len] = '\0';
+
+    char *result = build_path(mirrored_dir, mirrored_dir_len, base, stem_len, ext, ext_len);
+    cbm_free(CBM_MEM_CLASS_OTHER, mirrored_dir);
+    return result;
+}
+
 /* Try to derive the production file path from a test file path.
  * Returns heap-allocated string or NULL. Caller must free(). */
 static char *test_to_prod_path(const char *test_path) {
@@ -206,7 +264,8 @@ static char *test_to_prod_path(const char *test_path) {
         }
     }
 
-    return NULL;
+    /* JVM (Kotlin/Java): FooTest.kt, FooTests.java, FooSpec.kt, FooIT.kt */
+    return jvm_test_to_prod_path(test_path, dir_len, base);
 }
 
 /* #1548: a def declared inside a Python test function (a closure, a local
@@ -270,13 +329,13 @@ static int create_tests_edges(cbm_pipeline_ctx_t *ctx) {
         }
 
         bool src_is_test =
-            node_is_test(src) || (src->file_path && cbm_is_test_path(src->file_path));
+            cbm_node_is_test(src) || (src->file_path && cbm_is_test_path(src->file_path));
         if (!src_is_test) {
             continue;
         }
 
         bool tgt_is_test =
-            node_is_test(tgt) || (tgt->file_path && cbm_is_test_path(tgt->file_path));
+            cbm_node_is_test(tgt) || (tgt->file_path && cbm_is_test_path(tgt->file_path));
         if (tgt_is_test) {
             continue;
         }

@@ -1,0 +1,10 @@
+--- a/grammar.js
++++ b/grammar.js
+@@ -526,6 +526,7 @@
+     record_pattern_component: $ => choice(
+       $.underscore_pattern,
+       seq(
++        optional('final'),
+         $._unannotated_type,
+         choice($.identifier, $._reserved_identifier),
+       ),

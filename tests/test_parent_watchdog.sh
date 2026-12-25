@@ -94,7 +94,7 @@ SH
   CBM_BINARY="${BINARY}" REQ_FILE="${tmpdir}/request.json" TMPDIR_PATH="${tmpdir}" \
     "${tmpdir}/wrapper.sh" &
   wrapper_pid=$!
-  for _ in {1..50}; do
+  for _ in {1..150}; do
     [[ -s "${tmpdir}/writer.pid" ]] && break
     sleep 0.1
   done
@@ -118,8 +118,8 @@ SH
   wrapper_pid=$!
 fi
 
-# Wait for the child PID file to appear.
-for _ in {1..50}; do
+# Wait for the child PID file to appear (15 s ceiling for parallel Step 5 load).
+for _ in {1..150}; do
   [[ -s "${tmpdir}/child.pid" ]] && break
   sleep 0.1
 done

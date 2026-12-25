@@ -31,7 +31,9 @@
  *   D  mod flags name path            `mod name;` declared in module `mod`;
  *                                     path is the `#[path]` literal or '-'
  *   U  mod vis kind local path        b named import, s `self` import (type
- *                                     namespace only), g glob, x extern crate
+ *                                     namespace only), g glob, x extern crate;
+ *                                     vis `i` is followed by `:path` (blanks
+ *                                     removed) when the path is written
  *   T  mod start end flags kind name node extra
  *                                     item. kind: S struct E enum U union
  *                                     R trait A alias F fn C const G static
@@ -2928,11 +2930,42 @@ static const char *rs_use_join(rs_scan_t *s, const char *prefix, TSNode node) {
     return out;
 }
 
+/* After a `U` record's visibility `i`: the path of `pub(in path)`, as
+ * ":crate::a::b" without blanks, so the code index can tell who sees the
+ * import. Readers of the flag take its first character only. */
+static void rs_rec_in_path(rs_scan_t *s, TSNode decl) {
+    for (uint32_t i = 0; i < ts_node_child_count(decl); i++) {
+        TSNode vis = ts_node_child(decl, i);
+        if (!rs_kind(vis, "visibility_modifier")) {
+            continue;
+        }
+        TSNode path = ts_node_named_child_count(vis) > 0 ? ts_node_named_child(vis, 0) : vis;
+        const char *k = ts_node_type(path);
+        if (ts_node_eq(path, vis) || strcmp(k, "crate") == 0 || strcmp(k, "super") == 0 ||
+            strcmp(k, "self") == 0) {
+            return;
+        }
+        uint32_t a = ts_node_start_byte(path);
+        uint32_t b = ts_node_end_byte(path);
+        if (b <= a || b > s->src_len) {
+            return;
+        }
+        rs_sb_putc(&s->sb, ':');
+        for (uint32_t j = a; j < b; j++) {
+            if (s->src[j] != ' ' && s->src[j] != '\t' && s->src[j] != '\n' && s->src[j] != '\r') {
+                rs_sb_putc(&s->sb, s->src[j]);
+            }
+        }
+        return;
+    }
+}
+
 static void rs_rec_use(rs_scan_t *s, int mod, TSNode decl, char kind, const char *local,
                        const char *path) {
     rs_rec(s, 'U');
     rs_rec_u(s, (uint32_t)mod);
     rs_rec_flags(s, decl, NULL);
+    rs_rec_in_path(s, decl);
     rs_sb_putc(&s->sb, '\t');
     rs_sb_putc(&s->sb, kind);
     rs_rec_s(s, local);

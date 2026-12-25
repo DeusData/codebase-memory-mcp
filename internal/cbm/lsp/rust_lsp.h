@@ -24,6 +24,7 @@
 #ifndef CBM_LSP_RUST_LSP_H
 #define CBM_LSP_RUST_LSP_H
 
+#include "lsp_name_rows.h"
 #include "type_rep.h"
 #include "scope.h"
 #include "type_registry.h"
@@ -48,6 +49,43 @@ struct CBMCargoManifest;
 #define CBM_RUST_CONF_PROMOTED 0.90f    /* through Deref / blanket impl */
 #define CBM_RUST_CONF_MACRO_KNOWN 0.85f /* known std macro mapped to fn */
 #define CBM_RUST_CONF_OPERATOR 0.88f    /* a+b → T::add (operator trait) */
+
+/* What the project's `use` items make of a function's path. */
+typedef enum {
+    CBM_RUST_USE_NONE = 0, /* no other module's `use` item is involved, or it is not known */
+    CBM_RUST_USE_FUNCTION, /* they lead to one function of the project */
+    CBM_RUST_USE_REFUSED,  /* they close the path: the import is private to its module, or leads
+                            * in a circle, out of the project or to several functions */
+} CBMRustUseAnswer;
+
+/* Asks the project's `use` items about `path` as written in the function that
+ * starts at `line` (1-based); *function_qn is set with CBM_RUST_USE_FUNCTION.
+ * `imported`: a `use` inside that function names the path (see
+ * cbm_rust_scope_path).
+ * Per-file extraction has none: the other files are not known there. */
+typedef struct {
+    CBMRustUseAnswer (*resolve)(const void *ud, uint32_t line, const char *path, bool imported,
+                                const char **function_qn); /* NULL: nothing is known */
+    const void *ud;
+} CBMRustUses;
+
+/* A name a block declares; `path`: what its `use` item names, NULL for an
+ * item. */
+typedef struct {
+    const char *name;
+    const char *path;
+} CBMRustBlockName;
+
+/* A block around the node being walked, innermost first. */
+typedef struct CBMRustBlock {
+    struct CBMRustBlock *outer;
+    const CBMScope *scope; /* the frame of its local bindings */
+    TSNode node;
+    const char *source;      /* the text `node` was parsed from: the file or a macro's expansion */
+    CBMRustBlockName *names; /* its own `use` and item names, collected when first asked for */
+    int name_count;
+    bool names_ready;
+} CBMRustBlock;
 
 /* Rust-flavoured LSP context: one per file, lifetime tied to a single
  * `cbm_extract_file()` invocation (or the cross-file caller's arena). */
@@ -75,6 +113,7 @@ typedef struct {
     const char **use_local_names;
     const char **use_module_paths;
     int use_count;
+    CBMNameRows use_rows; /* use_local_names by name, rows in table order */
 
     const char **glob_module_qns;
     int glob_count;
@@ -90,6 +129,15 @@ typedef struct {
     /* Enclosing function context. `enclosing_func_qn` is the QN we attach
      * to every emitted CBMResolvedCall as `caller_qn`. */
     const char *enclosing_func_qn;
+
+    /* Borrowed from the caller; NULL: none (see CBMRustUses). */
+    const CBMRustUses *uses;
+    /* The active function's first line, and the innermost block being walked. */
+    uint32_t enclosing_line;
+    CBMRustBlock *block;
+    /* The type of the value the innermost match being walked matches, set once
+     * at its match_expression for all of its arms; NULL outside a match. */
+    const CBMType *match_value_type;
 
     /* `Self` resolution: when inside `impl T { ... }` or
      * `impl Trait for T { ... }`, `self_type_qn` is `T`'s QN. NULL outside
@@ -182,6 +230,9 @@ typedef struct {
      * callers provide a separate output array and merge it into the owning
      * file result with explicit arena-aware copying. */
     CBMCallArray *syn_calls;
+    /* Arena owning `syn_calls` when `ctx->arena` is a shorter-lived scratch
+     * arena (NULL falls back to `ctx->arena`). */
+    CBMArena *syn_calls_arena;
 
     /* While >0, rust_emit_resolved_call also injects a matching synthetic
      * CBMCall into `syn_calls` so the recovered call becomes an edge. Set
@@ -322,6 +373,7 @@ typedef struct {
     bool is_interface;            /* true for traits                          */
     bool is_rust_impl_relation;   /* independent type-level impl record       */
     bool is_abstract;             /* required trait declaration (no default)  */
+    const char *type_params;      /* CBMLSPDef.type_params: '|'-joined, "?" = const */
 } CBMRustLSPDef;
 
 /* Run cross-file resolution on a single file. */
@@ -361,6 +413,20 @@ void cbm_run_rust_lsp_cross_with_registry(CBMArena *arena, const char *source, i
                                           const struct CBMCargoManifest *manifest,
                                           CBMResolvedCallArray *out, CBMCallArray *synthetic_calls);
 
+/* The two entry points above with the project's `use` items (NULL: without). */
+void cbm_run_rust_lsp_cross_with_manifest_uses(
+    CBMArena *arena, const char *source, int source_len, const char *module_qn, CBMRustLSPDef *defs,
+    int def_count, const char **import_names, const char **import_qns, int import_count,
+    TSTree *cached_tree, const struct CBMCargoManifest *manifest, const CBMRustUses *uses,
+    CBMResolvedCallArray *out, CBMCallArray *synthetic_calls);
+void cbm_run_rust_lsp_cross_with_registry_uses(CBMArena *arena, const char *source, int source_len,
+                                               const char *module_qn, const CBMTypeRegistry *reg,
+                                               const char **import_names, const char **import_qns,
+                                               int import_count, TSTree *cached_tree,
+                                               const struct CBMCargoManifest *manifest,
+                                               const CBMRustUses *uses, CBMResolvedCallArray *out,
+                                               CBMCallArray *synthetic_calls);
+
 /* Per-file input for batch cross-file Rust LSP processing. */
 typedef struct {
     const char *source;
@@ -377,5 +443,11 @@ typedef struct {
 /* Process several files in one CGo call (per-file arenas, result copy). */
 void cbm_batch_rust_lsp_cross(CBMArena *arena, CBMBatchRustLSPFile *files, int file_count,
                               CBMResolvedCallArray *out);
+
+#ifdef CBM_ENABLE_TEST_SEAMS
+/* Monotonic count of Rust stdlib seed builds in this process (shared-cache
+ * builds plus any OOM fallback). Tests assert zero delta after first publish. */
+uint64_t cbm_rust_stdlib_test_build_count(void);
+#endif
 
 #endif /* CBM_LSP_RUST_LSP_H */

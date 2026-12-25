@@ -1,0 +1,9 @@
+{
+  "name": "tree-sitter-typescript-cbm",
+  "version": "0.23.2-cbm.1",
+  "description": "cbm build of tree-sitter-typescript's typescript dialect @ 75b3874 from the shared tools/tree-sitter-tsx source",
+  "license": "MIT",
+  "devDependencies": {
+    "tree-sitter-cli": "0.24.4"
+  }
+}

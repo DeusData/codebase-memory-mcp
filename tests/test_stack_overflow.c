@@ -901,8 +901,6 @@ SUITE(stack_overflow_b) {
     RUN_TEST(lsp_ts_inherited_method_lookup);
     RUN_TEST(lsp_python_deep_nesting_no_crash);
     RUN_TEST(lsp_go_deep_nesting_no_crash);
-    RUN_TEST(lsp_php_deep_nesting_no_crash);
-    RUN_TEST(lsp_kotlin_deep_nesting_no_crash);
 
     cbm_shutdown();
 }
@@ -910,6 +908,8 @@ SUITE(stack_overflow_b) {
 SUITE(stack_overflow_c) {
     cbm_init();
 
+    RUN_TEST(lsp_php_deep_nesting_no_crash);
+    RUN_TEST(lsp_kotlin_deep_nesting_no_crash);
     RUN_TEST(js_calls_exceed_512);
     RUN_TEST(python_calls_exceed_512);
     RUN_TEST(go_calls_exceed_1024);

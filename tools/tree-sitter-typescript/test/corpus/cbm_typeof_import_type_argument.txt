@@ -1,0 +1,109 @@
+================================================================================
+A call whose type argument is typeof import keeps its call (#3248)
+================================================================================
+
+importOriginal<typeof import('./x')>();
+
+--------------------------------------------------------------------------------
+
+(program
+  (expression_statement
+    (call_expression
+      function: (identifier)
+      type_arguments: (type_arguments
+        (type_query
+          (call_expression
+            function: (import)
+            arguments: (arguments
+              (string
+                (string_fragment))))))
+      arguments: (arguments))))
+
+================================================================================
+A member call whose type argument is typeof import keeps its call (#3248)
+================================================================================
+
+vi.importActual<typeof import('../lib/db')>('../lib/db');
+
+--------------------------------------------------------------------------------
+
+(program
+  (expression_statement
+    (call_expression
+      function: (member_expression
+        object: (identifier)
+        property: (property_identifier))
+      type_arguments: (type_arguments
+        (type_query
+          (call_expression
+            function: (import)
+            arguments: (arguments
+              (string
+                (string_fragment))))))
+      arguments: (arguments
+        (string
+          (string_fragment))))))
+
+================================================================================
+An awaited typeof import call keeps its call, nested as await f<T>() is (#3248)
+================================================================================
+
+const mod = await importOriginal<typeof import('./x')>();
+
+--------------------------------------------------------------------------------
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier)
+      value: (call_expression
+        function: (await_expression
+          (identifier))
+        type_arguments: (type_arguments
+          (type_query
+            (call_expression
+              function: (import)
+              arguments: (arguments
+                (string
+                  (string_fragment))))))
+        arguments: (arguments)))))
+
+================================================================================
+Control: typeof import in a type annotation stays a type query
+================================================================================
+
+let t: typeof import('./x');
+
+--------------------------------------------------------------------------------
+
+(program
+  (lexical_declaration
+    (variable_declarator
+      name: (identifier)
+      type: (type_annotation
+        (type_query
+          (call_expression
+            function: (import)
+            arguments: (arguments
+              (string
+                (string_fragment)))))))))
+
+================================================================================
+Control: a member of typeof import in a type alias stays a type query
+================================================================================
+
+type M = typeof import('./m').Member;
+
+--------------------------------------------------------------------------------
+
+(program
+  (type_alias_declaration
+    name: (type_identifier)
+    value: (type_query
+      (member_expression
+        object: (call_expression
+          function: (import)
+          arguments: (arguments
+            (string
+              (string_fragment))))
+        property: (property_identifier)))))

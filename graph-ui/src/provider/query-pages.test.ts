@@ -30,6 +30,16 @@ it('sends a page budget as max_rows and max_output_tokens only when one is asked
     ]);
 });
 
+it('sends the page budget on every page of queryRows', async () => {
+    const { client: c, rpc } = client();
+    const budget = { maxRows: 5000, maxOutputTokens: 600000 };
+    await c.queryRows('p', 'q', budget);
+    expect(rpc.calls.map(call => call.args)).toEqual([
+        { project: 'p', query: 'q', max_rows: 5000, max_output_tokens: 600000 },
+        { project: 'p', query: 'q', cursor: 'q1.next', max_rows: 5000, max_output_tokens: 600000 },
+    ]);
+});
+
 it('keeps truncation metadata on the single-page API', async () => {
     expect(await client().client.queryGraph('p', 'q')).toMatchObject({ total: 2, returned: 1, truncated: true, nextCursor: 'q1.next' });
 });

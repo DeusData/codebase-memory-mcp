@@ -34,6 +34,13 @@ describe('die Tabellen decken jede Stufe ab', () => {
         expect(COVERAGE_MARKS.indexed).toBe('');
         expect(COVERAGE_MARKS.partial).toBe('!');
     });
+
+    it('sagt bei unaufgeloesten Aufrufen nicht, die Datei fehle im Graphen', () => {
+        const text = coverageTooltip('unresolved');
+        expect(text).toContain('the graph carries this file');
+        expect(text).not.toContain('Nothing of it is in the graph');
+        expect(folderTooltip('unresolved')).toContain(COVERAGE_LABELS.unresolved);
+    });
 });
 
 describe('COVERAGE_SOURCE_NOTE', () => {

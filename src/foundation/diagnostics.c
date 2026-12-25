@@ -244,29 +244,10 @@ static void diag_directory_close(bool remove_directory) {
     }
 }
 
-/* Diagnostics placement honors the documented contract ($TMPDIR, /tmp
- * fallback) without touching cbm_tmpdir(), whose many other callers keep
- * their established behavior. Windows already resolves the real user temp. */
-static const char *diag_tmp_base(char *buffer, size_t size) {
-#ifdef _WIN32
-    (void)buffer;
-    (void)size;
-    return cbm_tmpdir();
-#else
-    cbm_safe_getenv("TMPDIR", buffer, size, NULL);
-    if (buffer[0] != '\0') {
-        return buffer;
-    }
-    return "/tmp";
-#endif
-}
-
 static bool diag_directory_prepare(void) {
-    char tmp_base[CBM_PATH_MAX];
     char directory_template[CBM_PATH_MAX];
-    int written =
-        snprintf(directory_template, sizeof(directory_template), "%s/cbm-diagnostics-%d-XXXXXX",
-                 diag_tmp_base(tmp_base, sizeof(tmp_base)), (int)getpid());
+    int written = snprintf(directory_template, sizeof(directory_template),
+                           "%s/cbm-diagnostics-%d-XXXXXX", cbm_tmpdir(), (int)getpid());
     if (written <= 0 || (size_t)written >= sizeof(directory_template) ||
         !cbm_mkdtemp(directory_template)) {
         return false;

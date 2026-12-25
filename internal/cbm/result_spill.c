@@ -81,6 +81,7 @@ typedef struct {
      * string per parked file is a rounding error against the result it
      * replaces. */
     char *namespace_name;
+    char *cpp_namespaces; /* the same for cbm_result_spill_cpp_namespaces */
 } spill_slot_t;
 
 struct cbm_result_spill {
@@ -310,6 +311,10 @@ bool cbm_result_spill_park(cbm_result_spill_t *sp, int writer, int slot, CBMFile
         sp->slots[slot].namespace_name =
             cbm_mem_strdup(CBM_MEM_CLASS_OTHER, result->namespace_name);
     }
+    if (result->cpp_namespaces) {
+        sp->slots[slot].cpp_namespaces =
+            cbm_mem_strdup(CBM_MEM_CLASS_OTHER, result->cpp_namespaces);
+    }
     atomic_fetch_add_explicit(&sp->parked, 1, memory_order_relaxed);
     atomic_fetch_add_explicit(&sp->bytes, (int64_t)(sizeof(hdr) + hdr.block_len),
                               memory_order_relaxed);
@@ -413,6 +418,13 @@ const char *cbm_result_spill_namespace(const cbm_result_spill_t *sp, int slot) {
     return sp->slots[slot].namespace_name;
 }
 
+const char *cbm_result_spill_cpp_namespaces(const cbm_result_spill_t *sp, int slot) {
+    if (!sp || !sp->slots || slot < 0 || slot >= sp->slot_count) {
+        return NULL;
+    }
+    return sp->slots[slot].cpp_namespaces;
+}
+
 void cbm_result_spill_close(cbm_result_spill_t *sp) {
     if (!sp) {
         return;
@@ -433,6 +445,7 @@ void cbm_result_spill_close(cbm_result_spill_t *sp) {
     if (sp->slots) {
         for (int i = 0; i < sp->slot_count; i++) {
             cbm_free(CBM_MEM_CLASS_OTHER, sp->slots[i].namespace_name);
+            cbm_free(CBM_MEM_CLASS_OTHER, sp->slots[i].cpp_namespaces);
         }
     }
     cbm_free(CBM_MEM_CLASS_OTHER, sp->slots);

@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Contract: release candidates are two immutable derivations of one linker
-# output. This uses the host's real compiler/strip/signing tools.
+# Contract: release candidates are immutable derivations of one linker output,
+# exactly the host platform's form set. This uses the host's real
+# compiler/strip/signing tools.
 set -euo pipefail
 # The input below is a stub compiled with the compiler's defaults, not a
 # release link: it exercises derivation (strip/codesign/hash binding), not the
@@ -88,12 +89,39 @@ env CBM_CANDIDATE_EXEC_SENTINEL="$FIX/executed-before-selection" \
     exit 1
 }
 
-UNSTRIPPED="$OUT/$TARGET/unstripped/$BINARY_NAME"
-STRIPPED="$OUT/$TARGET/stripped/$BINARY_NAME"
+# Candidate forms per platform (policy cbm-vt-candidate-selection-v2), in the
+# canonical order: macOS adds `strip -x`, Windows publishes no unstripped form.
+case "$GOOS" in
+darwin) FORMS="unstripped debug-stripped locals-stripped stripped" ;;
+windows) FORMS="debug-stripped stripped" ;;
+*) FORMS="unstripped debug-stripped stripped" ;;
+esac
 PROVENANCE="$OUT/$TARGET/candidate-provenance.tsv"
-for path in "$UNSTRIPPED" "$STRIPPED" "$PROVENANCE"; do
+for path in "$PROVENANCE" $(for form in $FORMS; do printf '%s\n' "$OUT/$TARGET/$form/$BINARY_NAME"; done); do
     [[ -f "$path" && ! -L "$path" ]] || { echo "FAIL: missing regular output $path" >&2; exit 1; }
 done
+for form in unstripped debug-stripped locals-stripped stripped; do
+    case " $FORMS " in *" $form "*) continue ;; esac
+    [[ ! -e "$OUT/$TARGET/$form" ]] || { echo "FAIL: $GOOS published a $form form it must not have" >&2; exit 1; }
+done
+
+# `strip -x` removes local symbols and keeps global ones: the fixture's static
+# function (a local symbol at -O0) is gone, `main` is still there.
+if [[ "$GOOS" == darwin ]] && command -v nm >/dev/null 2>&1; then
+    nm "$OUT/$TARGET/unstripped/$BINARY_NAME" | grep -q 'visible_symbol_for_real_strip' || {
+        echo "FAIL: fixture lost its local symbol before derivation; the strip -x check would be vacuous" >&2
+        exit 1
+    }
+    LOCALS_SYMBOLS="$(nm "$OUT/$TARGET/locals-stripped/$BINARY_NAME")"
+    grep -q 'visible_symbol_for_real_strip' <<<"$LOCALS_SYMBOLS" && {
+        echo "FAIL: locals-stripped kept a local symbol" >&2
+        exit 1
+    }
+    grep -Eq ' T _main$' <<<"$LOCALS_SYMBOLS" || {
+        echo "FAIL: locals-stripped dropped the global symbols strip -x keeps" >&2
+        exit 1
+    }
+fi
 
 # The source is never the place stripping/signing occurs.
 [[ "$(python3 - "$INPUT" <<'PY'
@@ -102,7 +130,7 @@ print(hashlib.sha256(pathlib.Path(sys.argv[1]).read_bytes()).hexdigest())
 PY
 )" == "$INPUT_SHA" ]] || { echo "FAIL: linker output was mutated in place" >&2; exit 1; }
 
-python3 - "$PROVENANCE" "$OUT/$TARGET" "$INPUT_SHA" "$TARGET" "$BINARY_NAME" <<'PY'
+python3 - "$PROVENANCE" "$OUT/$TARGET" "$INPUT_SHA" "$TARGET" "$BINARY_NAME" $FORMS <<'PY'
 from __future__ import annotations
 
 import csv
@@ -116,6 +144,9 @@ target_root = pathlib.Path(sys.argv[2])
 source_hash = sys.argv[3]
 target = sys.argv[4]
 binary_name = sys.argv[5]
+forms = sys.argv[6:]
+transforms = {"unstripped": "copy", "debug-stripped": "strip-debug",
+              "locals-stripped": "strip-locals", "stripped": "strip"}
 lines = manifest.read_text(encoding="utf-8").splitlines()
 if not lines or lines[0] != "# cbm-release-candidate-provenance-v1":
     raise SystemExit("FAIL: candidate provenance marker is missing")
@@ -128,23 +159,26 @@ expected_fields = (
 actual_fields = tuple(rows[0].keys()) if rows else ()
 if actual_fields != expected_fields:
     raise SystemExit("FAIL: candidate provenance header changed")
-if [row["variant"] for row in rows] != ["unstripped", "debug-stripped", "stripped"]:
-    raise SystemExit("FAIL: provenance rows are not in canonical variant order")
+if [row["variant"] for row in rows] != forms:
+    raise SystemExit("FAIL: provenance rows are not this platform's forms in canonical order")
 if any(row["target"] != target for row in rows):
     raise SystemExit("FAIL: provenance target is not exact")
 if any(row["source_sha256"] != source_hash for row in rows):
     raise SystemExit("FAIL: every candidate must bind the unchanged linker-output hash")
 digests = [row["sha256"] for row in rows]
 if len(set(digests)) != len(digests):
-    # Identical candidates would be one VirusTotal draw wearing three hats, and
-    # the selector would believe it has alternatives that do not exist.
-    raise SystemExit("FAIL: strip did not produce three byte-distinct candidates")
-if [row["transform"] for row in rows] != ["copy", "strip-debug", "strip"]:
-    raise SystemExit("FAIL: transforms are not explicit copy/strip-debug/strip")
+    # Identical candidates would be one VirusTotal draw wearing several hats,
+    # and the selector would believe it has alternatives that do not exist.
+    raise SystemExit("FAIL: strip did not produce byte-distinct candidates")
+if [row["transform"] for row in rows] != [transforms[form] for form in forms]:
+    raise SystemExit("FAIL: transforms are not explicit copy/strip-debug/strip-locals/strip")
+unstripped = [row for row in rows if row["variant"] == "unstripped"]
+if unstripped and unstripped[0]["pre_sign_sha256"] != source_hash:
+    raise SystemExit("FAIL: the unstripped form is not the unchanged linker output before signing")
 if any(row["pair_verification"] != "same-linker-output-v1" for row in rows):
     raise SystemExit("FAIL: common linker-output provenance is not recorded")
 if target.startswith("darwin-") and any(row["signature"] != "adhoc-verified" for row in rows):
-    raise SystemExit("FAIL: both final Darwin candidates must be ad-hoc-signature verified")
+    raise SystemExit("FAIL: every final Darwin candidate must be ad-hoc-signature verified")
 for row in rows:
     expected_rel = f'{row["variant"]}/{binary_name}'
     if row["relative_path"] != expected_rel:
@@ -172,4 +206,4 @@ fi
     exit 1
 }
 
-echo "PASS: native stripped/unstripped candidates derive from one linker output and publish atomically"
+echo "PASS: native $GOOS candidates ($FORMS) derive from one linker output and publish atomically"

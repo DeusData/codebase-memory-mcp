@@ -4077,12 +4077,14 @@ TEST(doc_mentions_resolver_rules) {
     ASSERT_EQ(n, 0);
 
     /* R3: type arguments select the generic type; R2: `Box` names the
-     * arity-0 type, whose node the generic twin took -- a graph gap, never a
-     * fallback to Box<T> */
+     * arity-0 type. Each has its own node (Box`1 and Box), and neither
+     * stands in for the other */
+    dm_edge(db, "Widgets.Widget.Size", "Widgets.Box`1", props, sizeof(props), &n);
+    ASSERT_EQ(n, 1);
     dm_edge(db, "Widgets.Widget.Size", "Widgets.Box", props, sizeof(props), &n);
     ASSERT_EQ(n, 1);
     dm_row(db, widgets, "Box", reason, sizeof(reason), NULL, 0);
-    ASSERT_STR_EQ(reason, "graph_gap");
+    ASSERT_STR_EQ(reason, "");
 
     /* An explicit interface implementation is not addressable by name, and a
      * class does not find the members of an interface it implements (the
@@ -4134,20 +4136,23 @@ TEST(doc_mentions_resolver_arity_and_members) {
      * compiler binds `OnlyGeneric` to nothing. Only `OnlyGeneric{T}` names it. */
     dm_row(db, arity, "OnlyGeneric", reason, sizeof(reason), NULL, 0);
     ASSERT_STR_EQ(reason, "missing");
-    dm_edge(db, "Arity.Uses", "GenericLists.OnlyGeneric", props, sizeof(props), &n);
+    dm_edge(db, "Arity.Uses", "GenericLists.OnlyGeneric`1", props, sizeof(props), &n);
     ASSERT_EQ(n, 1);
     ASSERT_NOT_NULL(strstr(props, "\"count\":1")); /* OnlyGeneric{T} only */
     /* R3: type arguments also select a generic METHOD of that arity */
     dm_edge(db, "Arity.Uses", "Arity.Conv.To", props, sizeof(props), &n);
     ASSERT_EQ(n, 1);
-    /* `Pair.Left` and `Pair<T>.Left` share one node, and it is the later
-     * declaration's: the arity-0 member is a graph gap, like its type */
+    /* `Pair.Left` and `Pair<T>.Left` are two nodes (Pair.Left, Pair`1.Left):
+     * each reference binds its own */
     dm_row(db, arity, "Pair.Left", reason, sizeof(reason), NULL, 0);
-    ASSERT_STR_EQ(reason, "graph_gap");
+    ASSERT_STR_EQ(reason, "");
     dm_edge(db, "Arity.Uses", "Arity.Pair.Left", props, sizeof(props), &n);
     ASSERT_EQ(n, 1);
+    ASSERT_NOT_NULL(strstr(props, "\"count\":1")); /* Pair.Left only */
+    dm_edge(db, "Arity.Uses", "Arity.Pair`1.Left", props, sizeof(props), &n);
+    ASSERT_EQ(n, 1);
     ASSERT_NOT_NULL(strstr(props, "\"count\":1")); /* Pair{T}.Left only */
-    dm_edge(db, "Arity.Uses", "Arity.Pair.Right", props, sizeof(props), &n);
+    dm_edge(db, "Arity.Uses", "Arity.Pair`1.Right", props, sizeof(props), &n);
     ASSERT_EQ(n, 1);
     /* a bare `Conv` is the type: the constructors of a base class are neither
      * inherited nor what a name without a parameter list means */
@@ -5409,7 +5414,7 @@ static const char DM_OV_ONE[] = "namespace Q\n"
                                 "        public void Run(int n) { }\n"
                                 "    }\n"
                                 "}\n";
-/* `Tw` and `Tw<T>` share one node; it belongs to the later declaration */
+/* `Tw` and `Tw<T>` are two types with two nodes (Tw and Tw`1) */
 static const char DM_TW[] = "namespace Q\n"
                             "{\n"
                             "    public class Tw { }\n"
@@ -5469,16 +5474,18 @@ TEST(doc_mentions_incremental_equals_full) {
     ASSERT_EQ(n, 1); /* through the project file's <Using> */
     dm_edge(inc_db, "Main.Main", "Sig.Sig.Go", props, sizeof(props), &n);
     ASSERT_EQ(n, 1);
-    dm_edge(inc_db, "Main.Main", "Tw.Tw", props, sizeof(props), &n);
-    ASSERT_EQ(n, 1); /* Tw<T>, the later declaration, owns the node */
+    dm_edge(inc_db, "Main.Main", "Tw.Tw`1", props, sizeof(props), &n);
+    ASSERT_EQ(n, 1); /* Tw{T} binds the generic type's own node */
     dm_row(inc_db, main_cs, "Dup", reason, sizeof(reason), NULL, 0);
     ASSERT_STR_EQ(reason, "ambiguous"); /* P.Dup and Q.Dup through the usings */
     dm_row(inc_db, main_cs, "Extra", reason, sizeof(reason), NULL, 0);
     ASSERT_STR_EQ(reason, "missing"); /* namespace S is not imported */
     dm_row(inc_db, main_cs, "Ov.Run", reason, sizeof(reason), NULL, 0);
     ASSERT_STR_EQ(reason, "ambiguous"); /* an overload group */
+    dm_edge(inc_db, "Side.Side", "Tw.Tw", props, sizeof(props), &n);
+    ASSERT_EQ(n, 1); /* the arity-0 twin has its own node */
     dm_row(inc_db, side_cs, "Tw", reason, sizeof(reason), NULL, 0);
-    ASSERT_STR_EQ(reason, "graph_gap"); /* the arity-0 twin has no node */
+    ASSERT_STR_EQ(reason, "");
 
     /* a doc-comment edit re-extracts the file alone */
     th_write_file(TH_PATH(repo, "src/Main.cs"), DM_MAIN_EDITED);
@@ -5553,15 +5560,17 @@ TEST(doc_mentions_incremental_equals_full) {
     dm_row(inc_db, main_cs, "Sig.Go(int)", reason, sizeof(reason), NULL, 0);
     ASSERT_STR_EQ(reason, "missing");
 
-    /* declaration order decides which same-path declaration owns the node:
-     * swapping the twins moves it, for a file with no edge into this one too */
+    /* declaration order decides nothing: each twin keeps its own node when
+     * they are swapped, for a file with no edge into this one too */
     th_write_file(TH_PATH(repo, "src/Tw.cs"), DM_TW_SWAPPED);
     ASSERT_EQ(dm_step(repo, inc_db, full_db, "twins swapped", CBM_INCREMENTAL_ROUTE_FORCED_FULL),
               0);
     dm_edge(inc_db, "Side.Side", "Tw.Tw", props, sizeof(props), &n);
     ASSERT_EQ(n, 1);
+    dm_edge(inc_db, "Main.Main", "Tw.Tw`1", props, sizeof(props), &n);
+    ASSERT_EQ(n, 1);
     dm_row(inc_db, main_cs, "Tw{T}", reason, sizeof(reason), NULL, 0);
-    ASSERT_STR_EQ(reason, "graph_gap");
+    ASSERT_STR_EQ(reason, "");
 
     /* the project file sets the global usings of every file of the project */
     th_write_file(TH_PATH(repo, "src/App.csproj"), DM_CSPROJ_NO_USING);
@@ -5570,13 +5579,14 @@ TEST(doc_mentions_incremental_equals_full) {
     ASSERT_EQ(n, 0);
     dm_row(inc_db, main_cs, "ViaProject", reason, sizeof(reason), NULL, 0);
     ASSERT_STR_EQ(reason, "missing");
-    /* Q.Target, Q.Dup, Q.Other, S.Extra, Ov.Run */
-    ASSERT_EQ(dm_mentions_from(inc_db, "Main.Main"), 5);
+    /* Q.Target, Q.Dup, Q.Other, S.Extra, Ov.Run, Tw.Tw`1 */
+    ASSERT_EQ(dm_mentions_from(inc_db, "Main.Main"), 6);
 
     /* a deleted file takes its namespace and types along */
     ASSERT_EQ(unlink(TH_PATH(repo, "src/Q.cs")), 0);
     ASSERT_EQ(dm_step(repo, inc_db, full_db, "delete file", CBM_INCREMENTAL_ROUTE_FORCED_FULL), 0);
-    ASSERT_EQ(dm_mentions_from(inc_db, "Main.Main"), 2); /* S.Extra, Ov.Run */
+    /* S.Extra, Ov.Run, and Tw.Tw`1: Tw.cs declares namespace Q too */
+    ASSERT_EQ(dm_mentions_from(inc_db, "Main.Main"), 3);
 
     dm_unlink_db(inc_db);
     dm_unlink_db(full_db);
@@ -6843,13 +6853,13 @@ TEST(doc_mentions_cs_type_parameters) {
     };
     static const dm_want_t wants[] = {
         /* on the type: its own parameter is local, the class TKey is a class */
-        {"src/Generic.cs", "TItem", "Generic.Bag", NULL, NULL, "Generic.TItem", NULL},
-        {"src/Generic.cs", "TKey", "Generic.Bag", "Generic.TKey", NULL, NULL, NULL},
+        {"src/Generic.cs", "TItem", "Generic.Bag`1", NULL, NULL, "Generic.TItem", NULL},
+        {"src/Generic.cs", "TKey", "Generic.Bag`1", "Generic.TKey", NULL, NULL, NULL},
         /* on the generic method: both names are parameters in scope */
-        {"src/Generic.cs", "TItem", "Generic.Bag.Put", NULL, NULL, "Generic.TItem", NULL},
-        {"src/Generic.cs", "TKey", "Generic.Bag.Put", NULL, NULL, "Generic.TKey", NULL},
+        {"src/Generic.cs", "TItem", "Generic.Bag`1.Put", NULL, NULL, "Generic.TItem", NULL},
+        {"src/Generic.cs", "TKey", "Generic.Bag`1.Put", NULL, NULL, "Generic.TKey", NULL},
         /* on a method without the parameter: the class again */
-        {"src/Generic.cs", "TKey", "Generic.Bag.Other", "Generic.TKey", NULL, NULL, NULL},
+        {"src/Generic.cs", "TKey", "Generic.Bag`1.Other", "Generic.TKey", NULL, NULL, NULL},
     };
     ASSERT_EQ(dm_check_repo("tparam", files, DM_COUNT(files), wants, DM_COUNT(wants)), 0);
     PASS();
@@ -7022,19 +7032,20 @@ TEST(doc_mentions_cs_entities) {
                            "}\n"},
     };
     static const dm_want_t wants[] = {
-        /* `Outer.Inner` is the type nested in the arity-0 Outer. The node of
-         * that path belongs to the later declaration, the one in Outer<T>: a
-         * graph gap, never the twin's node. Its members are its own. */
-        {"src/Twins.cs", "Outer.Inner", "Twins.UsesPlain", NULL, "graph_gap", "Twins.Outer.Inner",
-         NULL},
+        /* `Outer.Inner` is the type nested in the arity-0 Outer, and
+         * `Outer{T}.Inner` the one in Outer<T>. Each has its own node
+         * (Outer.Inner, Outer`1.Inner), never the twin's, and its members are
+         * its own. */
+        {"src/Twins.cs", "Outer.Inner", "Twins.UsesPlain", "Twins.Outer.Inner", NULL,
+         "Twins.Outer`1.Inner", NULL},
         {"src/Twins.cs", "Outer.Inner.A", "Twins.UsesPlain", "Twins.Outer.Inner.A", NULL, NULL,
          NULL},
-        {"src/Twins.cs", "Outer.Inner.B", "Twins.UsesPlain", NULL, "missing", "Twins.Outer.Inner.B",
-         NULL},
-        {"src/Twins.cs", "Outer{T}.Inner", "Twins.UsesGeneric", "Twins.Outer.Inner", NULL, NULL,
-         NULL},
-        {"src/Twins.cs", "Outer{T}.Inner.B", "Twins.UsesGeneric", "Twins.Outer.Inner.B", NULL, NULL,
-         NULL},
+        {"src/Twins.cs", "Outer.Inner.B", "Twins.UsesPlain", NULL, "missing",
+         "Twins.Outer`1.Inner.B", NULL},
+        {"src/Twins.cs", "Outer{T}.Inner", "Twins.UsesGeneric", "Twins.Outer`1.Inner", NULL,
+         "Twins.Outer.Inner", NULL},
+        {"src/Twins.cs", "Outer{T}.Inner.B", "Twins.UsesGeneric", "Twins.Outer`1.Inner.B", NULL,
+         NULL, NULL},
         {"src/Twins.cs", "Outer{T}.Inner.A", "Twins.UsesGeneric", NULL, "missing",
          "Twins.Outer.Inner.A", NULL},
         /* a partial type over two files: one type, the members of both, and
@@ -7156,9 +7167,10 @@ TEST(doc_mentions_cs_assemblies_by_name) {
 /* Inside one assembly a declaration in a project directory named `ref` -- a
  * reference assembly's source -- stands behind the implementation: the
  * implementation's node binds, the stub's only where the implementation has
- * none (here: `Hidden` and `Hidden<T>` share one node in the implementation's
- * file, and it is `Hidden<T>`'s). Decoy: a directory named `ref` inside a
- * project is no reference assembly, and what stands in it is no stub. */
+ * none (here: a member only the stub declares). `Hidden` and `Hidden<T>` in
+ * the implementation's file are two nodes (Hidden, Hidden`1): the arity-0
+ * implementation binds. Decoy: a directory named `ref` inside a project is no
+ * reference assembly, and what stands in it is no stub. */
 TEST(doc_mentions_cs_reference_source) {
     static const dm_source_t files[] = {
         {"lib/ref/Acme.Lib.csproj", DM_EMPTY_PROJECT},
@@ -7208,8 +7220,8 @@ TEST(doc_mentions_cs_reference_source) {
         /* the stub's, where the implementation has none */
         {"app/UsesApp.cs", "Acme.Lib.Widget.OnlyStub", "UsesApp.UsesApp",
          "ref.Stubs.Widget.OnlyStub", NULL, NULL, NULL},
-        {"app/UsesApp.cs", "Acme.Lib.Hidden", "UsesApp.UsesApp", "ref.Stubs.Hidden", NULL,
-         "src.Hidden.Hidden", NULL},
+        {"app/UsesApp.cs", "Acme.Lib.Hidden", "UsesApp.UsesApp", "src.Hidden.Hidden", NULL,
+         "ref.Stubs.Hidden", NULL},
         {"app/UsesApp.cs", "Acme.Lib.Hidden.Peek", "UsesApp.UsesApp", "src.Hidden.Hidden.Peek",
          NULL, "ref.Stubs.Hidden.Peek", NULL},
         /* decoy: both parts are implementation, the nearest is the one beside
@@ -7513,6 +7525,14 @@ TEST(doc_mentions_cs_contract_join) {
                                  "    public class Ghost { public void Boo() { } }\n"
                                  "    public class Ghost<T> { }\n"
                                  "}\n"},
+        {"shared/impl/Wraith.cs", "namespace Acme.Coll\n"
+                                  "{\n"
+                                  "    public class Wraith { public void Boo() { } }\n"
+                                  "}\n"
+                                  "namespace Acme.Other\n"
+                                  "{\n"
+                                  "    public class Wraith { }\n"
+                                  "}\n"},
         {"second/Twice.cs", "namespace Acme.Coll\n"
                             "{\n"
                             "    public class Twice { }\n"
@@ -7526,6 +7546,7 @@ TEST(doc_mentions_cs_contract_join) {
          "    public partial class Twice { }\n"
          "    public partial class Pair<T> { }\n"
          "    public partial class Ghost { public void Boo() { } }\n"
+         "    public partial class Wraith { public void Boo() { } }\n"
          "    public partial class Spread { }\n"
          "    public partial class Rivaled { }\n"
          "\n"
@@ -7560,7 +7581,7 @@ TEST(doc_mentions_cs_contract_join) {
          "    /// <summary><see cref=\"Acme.Coll.Bag\"/> <see cref=\"Acme.Coll.Bag.Add\"/>\n"
          "    /// <see cref=\"Acme.Coll.Twice\"/> <see cref=\"Acme.Coll.Mix\"/>\n"
          "    /// <see cref=\"Acme.Coll.Pair\"/> <see cref=\"Acme.Coll.Pair{T}\"/>\n"
-         "    /// <see cref=\"Acme.Coll.Ghost\"/></summary>\n"
+         "    /// <see cref=\"Acme.Coll.Ghost\"/> <see cref=\"Acme.Coll.Wraith\"/></summary>\n"
          "    public class UsesApp { }\n"
          "}\n"},
         {"app/UsesAlias.cs", "using B = Acme.Coll.Bag;\n"
@@ -7589,9 +7610,15 @@ TEST(doc_mentions_cs_contract_join) {
          "ref.Stubs.Bag", DM_UNIQUE},
         {"facade/ref/Stubs.cs", "Acme.Coll.Bag.Add", "Stubs.UsesFacadeFull", "impl.Bag.Bag.Add",
          NULL, "ref.Stubs.Bag.Add", DM_UNIQUE},
-        /* the implementation without a node: the stub's node stands in */
-        {"app/UsesApp.cs", "Acme.Coll.Ghost", "UsesApp.UsesApp", "ref.Stubs.Ghost", NULL,
-         "impl.Ghost.Ghost", DM_UNIQUE},
+        /* `Ghost` and `Ghost<T>` of the implementation are two nodes (Ghost,
+         * Ghost`1): the arity-0 implementation has its own, and it binds */
+        {"app/UsesApp.cs", "Acme.Coll.Ghost", "UsesApp.UsesApp", "impl.Ghost.Ghost", NULL,
+         "ref.Stubs.Ghost", DM_UNIQUE},
+        /* the implementation without a node: `Acme.Other.Wraith`, declared
+         * later in its file, has the same qualified name and took the node.
+         * The stub's node stands in, never the other namespace's type */
+        {"app/UsesApp.cs", "Acme.Coll.Wraith", "UsesApp.UsesApp", "ref.Stubs.Wraith", NULL,
+         "impl.Wraith.Wraith", DM_UNIQUE},
         /* decoy: two shared trees declare the name -- complete in each, or a
          * part in each: no join, and the contract's assembly sees its stub */
         {"app/UsesApp.cs", "Acme.Coll.Twice", "UsesApp.UsesApp", NULL, "ambiguous",
@@ -7614,7 +7641,7 @@ TEST(doc_mentions_cs_contract_join) {
          * arity, and bound without the join */
         {"app/UsesApp.cs", "Acme.Coll.Pair", "UsesApp.UsesApp", "impl.Bag.Pair", NULL, NULL,
          DM_EXACT},
-        {"app/UsesApp.cs", "Acme.Coll.Pair{T}", "UsesApp.UsesApp", "ref.Stubs.Pair", NULL, NULL,
+        {"app/UsesApp.cs", "Acme.Coll.Pair{T}", "UsesApp.UsesApp", "ref.Stubs.Pair`1", NULL, NULL,
          DM_EXACT},
     };
     ASSERT_EQ(dm_check_repo("join", files, DM_COUNT(files), wants, DM_COUNT(wants)), 0);
@@ -7784,56 +7811,60 @@ TEST(doc_mentions_cs_members) {
          "}\n"},
     };
     static const dm_want_t wants[] = {
-        {"src/Members.cs", "Put(T)", "Members.Box.Doc", "Members.Box.Put", NULL, NULL, NULL},
+        {"src/Members.cs", "Put(T)", "Members.Box`1.Doc", "Members.Box`1.Put", NULL, NULL, NULL},
         /* the type has `Put`, and no overload of it takes an int */
-        {"src/Members.cs", "Put(int)", "Members.Box.Doc", NULL, "missing", NULL, NULL},
-        {"src/Members.cs", "Two(int)", "Members.Box.Doc", "Members.Box.Two", NULL, NULL, NULL},
+        {"src/Members.cs", "Put(int)", "Members.Box`1.Doc", NULL, "missing", NULL, NULL},
+        {"src/Members.cs", "Two(int)", "Members.Box`1.Doc", "Members.Box`1.Two", NULL, NULL, NULL},
         /* ... and nothing further out is asked: not the class Two, whose
          * constructor takes a long, and not the class Value for a property */
-        {"src/Members.cs", "Two(long)", "Members.Box.Doc", NULL, "missing", "Members.Two.Two",
+        {"src/Members.cs", "Two(long)", "Members.Box`1.Doc", NULL, "missing", "Members.Two.Two",
          NULL},
-        {"src/Members.cs", "Value(int)", "Members.Box.Doc", NULL, "missing", "Members.Value.Value",
-         NULL},
+        {"src/Members.cs", "Value(int)", "Members.Box`1.Doc", NULL, "missing",
+         "Members.Value.Value", NULL},
         /* without type arguments a non-generic method stands before a generic one */
-        {"src/Members.cs", "Gen", "Members.Box.Doc", "Members.Box.Gen", NULL, NULL, NULL},
-        {"src/Members.cs", "Gen{U}", "Members.Box.Doc", "Members.Box.Gen", NULL, NULL, NULL},
-        {"src/Members.cs", "OnlyGen", "Members.Box.Doc", "Members.Box.OnlyGen", NULL, NULL, NULL},
+        {"src/Members.cs", "Gen", "Members.Box`1.Doc", "Members.Box`1.Gen", NULL, NULL, NULL},
+        {"src/Members.cs", "Gen{U}", "Members.Box`1.Doc", "Members.Box`1.Gen", NULL, NULL, NULL},
+        {"src/Members.cs", "OnlyGen", "Members.Box`1.Doc", "Members.Box`1.OnlyGen", NULL, NULL,
+         NULL},
         /* ... with a parameter list too: both take an int, and that is no ambiguity */
-        {"src/Members.cs", "Dup(int)", "Members.Box.Doc", "Members.Box.Dup", NULL, NULL, NULL},
-        {"src/Members.cs", "Dup{U}(int)", "Members.Box.Doc", "Members.Box.Dup", NULL, NULL, NULL},
-        {"src/Members.cs", "Dup", "Members.Box.Doc", "Members.Box.Dup", NULL, NULL, NULL},
+        {"src/Members.cs", "Dup(int)", "Members.Box`1.Doc", "Members.Box`1.Dup", NULL, NULL, NULL},
+        {"src/Members.cs", "Dup{U}(int)", "Members.Box`1.Doc", "Members.Box`1.Dup", NULL, NULL,
+         NULL},
+        {"src/Members.cs", "Dup", "Members.Box`1.Doc", "Members.Box`1.Dup", NULL, NULL, NULL},
         /* a type variable is its position, whatever it is called */
-        {"src/Members.cs", "Map{A, B}(A, B)", "Members.Box.Doc", "Members.Box.Map", NULL, NULL,
+        {"src/Members.cs", "Map{A, B}(A, B)", "Members.Box`1.Doc", "Members.Box`1.Map", NULL, NULL,
          NULL},
-        {"src/Members.cs", "Map{A, B}(B, A)", "Members.Box.Doc", NULL, "missing", NULL, NULL},
+        {"src/Members.cs", "Map{A, B}(B, A)", "Members.Box`1.Doc", NULL, "missing", NULL, NULL},
         /* the declared parameter type is the same written text */
-        {"src/Members.cs", "Loose(Thing{int})", "Members.Box.Doc", "Members.Box.Loose", NULL, NULL,
-         NULL},
-        {"src/Members.cs", "Loose(Other)", "Members.Box.Doc", NULL, "missing", NULL, NULL},
+        {"src/Members.cs", "Loose(Thing{int})", "Members.Box`1.Doc", "Members.Box`1.Loose", NULL,
+         NULL, NULL},
+        {"src/Members.cs", "Loose(Other)", "Members.Box`1.Doc", NULL, "missing", NULL, NULL},
         /* an accessor names its property or its event, nothing else */
-        {"src/Members.cs", "get_Value", "Members.Box.Doc", "Members.Box.Value", NULL, NULL, NULL},
-        {"src/Members.cs", "get_field", "Members.Box.Doc", NULL, "missing", "Members.Box.field",
+        {"src/Members.cs", "get_Value", "Members.Box`1.Doc", "Members.Box`1.Value", NULL, NULL,
          NULL},
-        {"src/Members.cs", "add_Changed", "Members.Box.Doc", NULL, "graph_gap", NULL, NULL},
+        {"src/Members.cs", "get_field", "Members.Box`1.Doc", NULL, "missing", "Members.Box`1.field",
+         NULL},
+        {"src/Members.cs", "add_Changed", "Members.Box`1.Doc", NULL, "graph_gap", NULL, NULL},
         /* a method named Item is a method; without one, `Item(int)` is how
          * a doc ID spells the indexer */
-        {"src/Members.cs", "Item(string)", "Members.Box.Doc", "Members.Box.Item", NULL, NULL, NULL},
-        {"src/Members.cs", "Item(int)", "Members.Box.Doc", NULL, "missing", NULL, NULL},
+        {"src/Members.cs", "Item(string)", "Members.Box`1.Doc", "Members.Box`1.Item", NULL, NULL,
+         NULL},
+        {"src/Members.cs", "Item(int)", "Members.Box`1.Doc", NULL, "missing", NULL, NULL},
         /* declared operators and indexers have no node: a gap */
-        {"src/Members.cs", "this[int]", "Members.Box.Doc", NULL, "graph_gap", NULL, NULL},
-        {"src/Members.cs", "operator +", "Members.Box.Doc", NULL, "graph_gap", NULL, NULL},
+        {"src/Members.cs", "this[int]", "Members.Box`1.Doc", NULL, "graph_gap", NULL, NULL},
+        {"src/Members.cs", "operator +", "Members.Box`1.Doc", NULL, "graph_gap", NULL, NULL},
         /* ... and one the type does not declare is not there */
-        {"src/Members.cs", "operator -", "Members.Box.Doc", NULL, "missing", NULL, NULL},
+        {"src/Members.cs", "operator -", "Members.Box`1.Doc", NULL, "missing", NULL, NULL},
         {"src/Plain.cs", "this[int]", "Plain.Plain.Doc", NULL, "missing", NULL, NULL},
         {"src/Plain.cs", "operator +", "Plain.Plain.Doc", NULL, "missing", NULL, NULL},
         {"src/Plain.cs", "Plain.this[int]", "Plain.Plain.Doc", NULL, "missing", NULL, NULL},
         {"src/Plain.cs", "Box{T}.this[int]", "Plain.Plain.Doc", NULL, "graph_gap", NULL, NULL},
         {"src/Plain.cs", "Box{T}.operator +", "Plain.Plain.Doc", NULL, "graph_gap", NULL, NULL},
         /* through the type's name too: a property has accessors, a field has none */
-        {"src/Plain.cs", "Box{T}.get_Value", "Plain.Plain.Doc", "Members.Box.Value", NULL, NULL,
+        {"src/Plain.cs", "Box{T}.get_Value", "Plain.Plain.Doc", "Members.Box`1.Value", NULL, NULL,
          NULL},
         {"src/Plain.cs", "Box{T}.get_field", "Plain.Plain.Doc", NULL, "missing",
-         "Members.Box.field", NULL},
+         "Members.Box`1.field", NULL},
     };
     ASSERT_EQ(dm_check_repo("members", files, DM_COUNT(files), wants, DM_COUNT(wants)), 0);
     /* `Item(int)` is written twice in Plain.cs with two outcomes, so it is
@@ -7949,12 +7980,12 @@ TEST(doc_mentions_cs_constructors) {
         {"src/Ctors.cs", "Point(int)", "Ctors.OfStruct", "Ctors.Point.Point", NULL, NULL, NULL},
         /* inside Gen<T>: `Gen(T)` is its constructor although no type `Gen`
          * without type arguments is in scope; a bare `Gen` names nothing */
-        {"src/Ctors.cs", "Gen(T)", "Ctors.Gen.Doc", "Ctors.Gen.Gen", NULL, NULL, NULL},
-        {"src/Ctors.cs", "Gen", "Ctors.Gen.Doc", NULL, "missing", "Ctors.Gen", NULL},
+        {"src/Ctors.cs", "Gen(T)", "Ctors.Gen`1.Doc", "Ctors.Gen`1.Gen", NULL, NULL, NULL},
+        {"src/Ctors.cs", "Gen", "Ctors.Gen`1.Doc", NULL, "missing", "Ctors.Gen`1", NULL},
         /* `Gen{T}.Gen` is the constructor from outside the type; written on the
          * generic type itself, without parentheses, the compiler binds nothing */
-        {"src/Outside.cs", "Gen{T}.Gen", "Outside.Outside", "Ctors.Gen.Gen", NULL, NULL, NULL},
-        {"src/Ctors.cs", "Gen{T}.Gen", "Ctors.Gen.Doc", NULL, "missing", NULL, NULL},
+        {"src/Outside.cs", "Gen{T}.Gen", "Outside.Outside", "Ctors.Gen`1.Gen", NULL, NULL, NULL},
+        {"src/Ctors.cs", "Gen{T}.Gen", "Ctors.Gen`1.Doc", NULL, "missing", NULL, NULL},
     };
     ASSERT_EQ(dm_check_repo("ctors", files, DM_COUNT(files), wants, DM_COUNT(wants)), 0);
     PASS();
@@ -8120,10 +8151,10 @@ TEST(doc_mentions_cs_doc_ids) {
         {"src/Ids.cs", "T:Acme.D.Outer", "Ids.OfType", "Ids.Outer", NULL, NULL, DM_EXACT},
         {"src/Ids.cs", "T:Acme.D.Outer.Inner", "Ids.OfNested", "Ids.Outer.Inner", NULL, NULL,
          DM_EXACT},
-        {"src/Ids.cs", "T:Acme.D.Box`1", "Ids.OfGeneric", "Ids.Box", NULL, NULL, DM_EXACT},
+        {"src/Ids.cs", "T:Acme.D.Box`1", "Ids.OfGeneric", "Ids.Box`1", NULL, NULL, DM_EXACT},
         /* the namespace is the repository's: the type is not there */
         {"src/Ids.cs", "T:Acme.D.Nope", "Ids.Rows", NULL, "missing", NULL, NULL},
-        {"src/Ids.cs", "T:Acme.D.Box", "Ids.Rows", NULL, "missing", "Ids.Box", NULL},
+        {"src/Ids.cs", "T:Acme.D.Box", "Ids.Rows", NULL, "missing", "Ids.Box`1", NULL},
         {"src/Ids.cs", "T:Acme.D", "Ids.Rows", NULL, "missing", NULL, NULL},
         /* ... a namespace the repository does not declare is outside */
         {"src/Ids.cs", "T:Other.Thing", "Ids.Rows", NULL, "external", NULL, NULL},
@@ -8149,9 +8180,9 @@ TEST(doc_mentions_cs_doc_ids) {
         {"src/Ids.cs", "P:Acme.D.Outer.Item(System.Int32)", "Ids.Rows", NULL, "graph_gap", NULL,
          NULL},
         /* a type's parameter by its position, counted on from its outer types */
-        {"src/Ids.cs", "M:Acme.D.Box`1.Put(`0)", "Ids.OfSlot", "Ids.Box.Put", NULL, NULL, NULL},
-        {"src/Ids.cs", "M:Acme.D.Box`1.In`1.Both(`0,`1)", "Ids.OfNestedSlots", "Ids.Box.In.Both",
-         NULL, NULL, NULL},
+        {"src/Ids.cs", "M:Acme.D.Box`1.Put(`0)", "Ids.OfSlot", "Ids.Box`1.Put", NULL, NULL, NULL},
+        {"src/Ids.cs", "M:Acme.D.Box`1.In`1.Both(`0,`1)", "Ids.OfNestedSlots",
+         "Ids.Box`1.In`1.Both", NULL, NULL, NULL},
         {"src/Ids.cs", "M:Acme.D.Box`1.In`1.Both(`1,`0)", "Ids.Rows", NULL, "missing", NULL, NULL},
         {"src/Ids.cs", "M:Acme.D.Outer.op_Addition(Acme.D.Outer,Acme.D.Outer)", "Ids.Rows", NULL,
          "graph_gap", NULL, NULL},
@@ -9288,9 +9319,9 @@ enum { DM_WIDE = 66 }; /* more assemblies than one lookup compares */
 
 /* The number of assemblies that hold a part or a stub of a type decides
  * nothing. A contract is joined to its one implementation however many
- * assemblies hold that contract; where the implementation has no node, the
- * one stub-only assembly's stub stands in however many assemblies have parts
- * of the type; and a name is told from what an unseen part declares by
+ * assemblies hold that contract; the implementation's node binds, never the
+ * one stub-only assembly's stub, however many assemblies have parts of the
+ * type; and a name is told from what an unseen part declares by
  * looking the name up, not by counting the assemblies: one that no part
  * declares is `missing`, and an unrelated name written inside such a type is
  * bound as anywhere else. */
@@ -9351,9 +9382,10 @@ TEST(doc_mentions_cs_many_assemblies) {
         {"s65/ref/Stub.cs", "Thing", "s65.ref.Stub.UsesStub", "impl.Things.Thing", NULL,
          "s65.ref.Stub.Thing", DM_UNIQUE},
         /* DM_WIDE assemblies have parts of the type, one has only its stub:
-         * that stub stands in for the implementation without a node */
-        {"shared/impl/Things.cs", "Phantom", "Things.UsesShared", "facade.ref.Stubs.Phantom", NULL,
-         NULL, DM_UNIQUE},
+         * the implementation's own node binds (`Phantom` and `Phantom<T>` are
+         * two nodes, Phantom and Phantom`1), never the stub's */
+        {"shared/impl/Things.cs", "Phantom", "Things.UsesShared", "impl.Things.Phantom", NULL,
+         "facade.ref.Stubs.Phantom", NULL},
         /* what the unseen parts declare, and what they do not */
         {"shared/impl/Things.cs", "Wide.Extra", "Things.UsesShared", NULL, "ambiguous", NULL, NULL},
         {"shared/impl/Things.cs", "Wide.Nothing", "Things.UsesShared", NULL, "missing", NULL, NULL},
@@ -9714,8 +9746,8 @@ TEST(doc_mentions_cs_unbalanced_brackets) {
         {"src/Outer.cs", "Outer.M(int)x", "Outer.Broken", NULL, "unparseable", "Outer.Outer.M",
          NULL},
         {"src/Outer.cs", "Outer.Inner{T}x", "Outer.Broken", NULL, "unparseable",
-         "Outer.Outer.Inner", NULL},
-        {"src/Outer.cs", "Outer.Inner{T}", "Outer.Whole", "Outer.Outer.Inner", NULL, NULL, NULL},
+         "Outer.Outer.Inner`1", NULL},
+        {"src/Outer.cs", "Outer.Inner{T}", "Outer.Whole", "Outer.Outer.Inner`1", NULL, NULL, NULL},
         {"src/Outer.cs", "Outer.M(int)", "Outer.Whole", "Outer.Outer.M", NULL, NULL, NULL},
     };
     ASSERT_EQ(dm_check_repo("brackets", files, DM_COUNT(files), wants, DM_COUNT(wants)), 0);
@@ -10495,6 +10527,12 @@ SUITE(doc_mentions) {
     RUN_TEST(doc_mentions_cs_control_scopes);
     RUN_TEST(doc_mentions_cs_control_publication);
     RUN_TEST(doc_mentions_cs_utf8_surfaces);
+}
+
+/* Second half of doc_mentions, split after doc_mentions_cs_utf8_surfaces so
+ * doc_mentions_cs_control_publication and doc_mentions_cs_namespace_publication
+ * run concurrently across Windows and Unix CI shards. */
+SUITE(doc_mentions_e) {
     RUN_TEST(doc_mentions_cs_namespace_publication);
     RUN_TEST(doc_mentions_cs_scope_parse_errors);
     RUN_TEST(doc_mentions_cs_norm_type);
@@ -10512,6 +10550,11 @@ SUITE(doc_mentions) {
     RUN_TEST(doc_mentions_incremental_equals_full);
     RUN_TEST(doc_mentions_parallel_equals_sequential);
     RUN_TEST(doc_mentions_cs_scan_dollar_run);
+}
+
+/* Second half of doc_mentions, split at the ~50%-runtime boundary for parallel
+ * scheduling parity across CI shards (matches pipeline_b). */
+SUITE(doc_mentions_b) {
     RUN_TEST(doc_mentions_cs_shared_doc_sources);
     RUN_TEST(doc_mentions_cs_shared_doc_once);
     RUN_TEST(doc_mentions_cs_shared_doc_replay);
@@ -10519,6 +10562,12 @@ SUITE(doc_mentions) {
     RUN_TEST(doc_mentions_cs_scan_header_reads);
     RUN_TEST(doc_mentions_cs_scan_nested_holes);
     RUN_TEST(doc_mentions_cs_scan_holes_stack);
+}
+
+/* Continuation of doc_mentions_b, split right after doc_mentions_cs_scan_holes_stack
+ * so that heavy scanner stress test runs concurrently with the remaining 40
+ * resolver/incremental tests under MSan and across CI shards. */
+SUITE(doc_mentions_d) {
     RUN_TEST(doc_mentions_incremental_project_files);
     RUN_TEST(doc_mentions_cs_lookup_order);
     RUN_TEST(doc_mentions_cs_type_parameters);

@@ -37,7 +37,7 @@
  */
 #include "pipeline/doc_links.h"
 
-#include "discover/discover.h" /* cbm_language_for_filename */
+#include "discover/discover.h" /* cbm_language_for_filename, _for_indexed_filename */
 #include "doclink.h"
 #include "foundation/arena.h"
 #include "foundation/compat_fs.h" /* cbm_fopen */
@@ -119,7 +119,7 @@ static const char *mdr_base(const char *path) {
 }
 
 static bool mdr_code_file(const char *path) {
-    CBMLanguage lang = cbm_language_for_filename(mdr_base(path));
+    CBMLanguage lang = cbm_language_for_indexed_filename(mdr_base(path));
     return lang != CBM_LANG_COUNT && lang != CBM_LANG_MARKDOWN && lang != CBM_LANG_RST &&
            lang != CBM_LANG_ASCIIDOC && lang != CBM_LANG_PDF && lang != CBM_LANG_DIAGRAM &&
            lang != CBM_LANG_OPENAPI && lang != CBM_LANG_HTML && lang != CBM_LANG_CSS &&
@@ -235,7 +235,10 @@ static bool mdr_build_defs(mdr_index_t *x, const cbm_gbuf_t *graph) {
             continue;
         }
         for (int i = 0; i < count && x->ndefs < total; i++) {
-            if (nodes[i]->file_path && nodes[i]->file_path[0]) {
+            /* Names and line ranges are looked up in this list: a node only
+             * typed rules reach is not a candidate (cbm_gbuf_node_name_lookup). */
+            if (nodes[i]->file_path && nodes[i]->file_path[0] &&
+                cbm_gbuf_node_name_lookup(nodes[i])) {
                 x->defs[x->ndefs++] = (mdr_def_t){.file = nodes[i]->file_path, .node = nodes[i]};
             }
         }
@@ -666,7 +669,10 @@ static bool mdr_file_writes(const mdr_index_t *x, const char *path, const char *
     return writes;
 }
 
-/* Is `path` of a file type the indexer reads? */
+/* Is `path` of a file type the indexer reads? Judged by the name alone: the
+ * path need not be in the graph, so a .ctl that is no VB6 (a SQL*Loader
+ * control file) must not count as read (cbm_language_for_indexed_filename is
+ * for nodes the graph holds). */
 static bool mdr_indexable(const char *path) {
     return cbm_language_for_filename(mdr_base(path)) != CBM_LANG_COUNT;
 }

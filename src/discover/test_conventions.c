@@ -173,7 +173,7 @@ static bool td_presets(cbm_test_declarations_t *declarations, yyjson_val *value)
         [CBM_TEST_PRESET_C_CBM] = "c-cbm", [CBM_TEST_PRESET_PYTEST] = "pytest",
         [CBM_TEST_PRESET_GO] = "go",       [CBM_TEST_PRESET_JUNIT] = "junit",
         [CBM_TEST_PRESET_GTEST] = "gtest", [CBM_TEST_PRESET_RUST] = "rust",
-        [CBM_TEST_PRESET_JEST] = "jest"};
+        [CBM_TEST_PRESET_JEST] = "jest",   [CBM_TEST_PRESET_CATCH2] = "catch2"};
     if (!yyjson_is_obj(value))
         return false;
     bool seen[CBM_TEST_PRESET_COUNT] = {false};

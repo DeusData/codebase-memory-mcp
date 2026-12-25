@@ -1,0 +1,47 @@
+# MSYS2 CLANG64 (Windows x86_64) package set of the crash-free 2026-12-02 runs.
+# Source: the package list pacman printed in test-windows job 143872293979 (run 46993003313,
+# 2026-12-02 23:16 UTC), plus llvm at the matching 22.1.8-3. Format: <package> <version>.
+# Read by scripts/ci/msys2-pin-clang64-toolchain.sh; every installed CLANG64 package must be listed.
+mingw-w64-clang-x86_64-bzip2 1.0.8-4
+mingw-w64-clang-x86_64-ccache 4.14-1
+mingw-w64-clang-x86_64-clang 22.1.8-3
+mingw-w64-clang-x86_64-clang-libs 22.1.8-3
+mingw-w64-clang-x86_64-compiler-rt 22.1.8-3
+mingw-w64-clang-x86_64-crt 14.0.0.r426.g4564ee4b5-1
+mingw-w64-clang-x86_64-expat 2.8.5-1
+mingw-w64-clang-x86_64-fmt 12.2.0-1
+mingw-w64-clang-x86_64-gettext-runtime 1.0-1
+mingw-w64-clang-x86_64-headers 14.0.0.r426.g4564ee4b5-1
+mingw-w64-clang-x86_64-hiredis 1.3.0-2
+mingw-w64-clang-x86_64-hwloc 2.15.0-1
+mingw-w64-clang-x86_64-libb2 0.98.1-3
+mingw-w64-clang-x86_64-libblake3 1.8.7-1
+mingw-w64-clang-x86_64-libc++ 22.1.8-1
+mingw-w64-clang-x86_64-libffi 3.8.0-1
+mingw-w64-clang-x86_64-libiconv 1.19-1
+mingw-w64-clang-x86_64-libltdl 2.6.2-1
+mingw-w64-clang-x86_64-libsystre 1.0.2-3
+mingw-w64-clang-x86_64-libtre 0.9.0-2
+mingw-w64-clang-x86_64-libunwind 22.1.8-1
+mingw-w64-clang-x86_64-libwinpthread 14.0.0.r426.g4564ee4b5-1
+mingw-w64-clang-x86_64-libxml2 2.15.4-1
+mingw-w64-clang-x86_64-lld 22.1.8-3
+mingw-w64-clang-x86_64-llvm 22.1.8-3
+mingw-w64-clang-x86_64-llvm-libs 22.1.8-3
+mingw-w64-clang-x86_64-llvm-tools 22.1.8-3
+mingw-w64-clang-x86_64-mpdecimal 4.0.1-3
+mingw-w64-clang-x86_64-ncurses 6.6-4
+mingw-w64-clang-x86_64-openssl 3.6.4-1
+mingw-w64-clang-x86_64-pcre2 10.48-3
+mingw-w64-clang-x86_64-python 3.14.7-1
+mingw-w64-clang-x86_64-sqlite3 3.53.4-1
+mingw-w64-clang-x86_64-tbb 2023.1.0-1
+mingw-w64-clang-x86_64-tcl 8.6.18-1
+mingw-w64-clang-x86_64-tk 8.6.18-1
+mingw-w64-clang-x86_64-tzdata 2026d-1
+mingw-w64-clang-x86_64-wineditline 2.208-1
+mingw-w64-clang-x86_64-winpthreads 14.0.0.r426.g4564ee4b5-1
+mingw-w64-clang-x86_64-xxhash 0.8.4-1
+mingw-w64-clang-x86_64-xz 5.8.4-1
+mingw-w64-clang-x86_64-zlib 1.3.2-2
+mingw-w64-clang-x86_64-zstd 1.5.7-2

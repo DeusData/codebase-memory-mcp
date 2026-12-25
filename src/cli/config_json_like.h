@@ -86,6 +86,15 @@ int cbm_json_like_match_object_entry(const char *document, size_t document_lengt
                                      const cbm_json_like_object_field_t *fields, size_t field_count,
                                      char **captured_string_out);
 
+/* Classify the value at object_path in a caller-owned document snapshot,
+ * without allocating: CBM_JSON_LIKE_OBJECT_MATCH when every segment is present
+ * exactly once and names an object, CBM_JSON_LIKE_OBJECT_MISSING when a segment
+ * is absent (or the document is empty), and CBM_JSON_LIKE_OBJECT_MISMATCH when
+ * a segment is duplicated or is not an object. Returns -1 for invalid
+ * arguments or malformed input. */
+int cbm_json_like_object_at_path(const char *document, size_t document_length,
+                                 const char *const *object_path, size_t path_len);
+
 /* Conditional variants used when a caller must semantically inspect an exact
  * snapshot before writing. expected_content == NULL means the file was
  * missing. A changed document is rejected without mutation. */

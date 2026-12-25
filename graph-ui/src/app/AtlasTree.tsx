@@ -120,7 +120,7 @@ export function markFor(row: TreeRow): string {
  * eigene Farbe je Grund waere eine Palette, die niemand mehr auswendig kann.
  */
 export function dotToneOf(state: CoverageState): 'indexed' | 'partial' | 'absent' {
-    if (state === 'indexed') {
+    if (state === 'indexed' || state === 'unresolved') {
         return 'indexed';
     }
     return state === 'partial' ? 'partial' : 'absent';

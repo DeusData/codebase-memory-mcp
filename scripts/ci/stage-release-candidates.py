@@ -30,7 +30,25 @@ TARGETS = (
     "windows-amd64",
     "windows-arm64",
 )
-VARIANTS = ("unstripped", "debug-stripped", "stripped")
+VARIANTS = ("unstripped", "debug-stripped", "locals-stripped", "stripped")
+# Candidate forms per platform (policy cbm-vt-candidate-selection-v2), each a
+# conventional copy/strip of one linker output, in VARIANTS order:
+# - macOS adds `strip -x` (local symbols removed, global symbols kept);
+# - Windows has no unstripped form: a COFF symbol table in a PE image is
+#   deprecated by the PE specification, and that form drew the same
+#   single-engine verdict in two release runs on bytes that never shipped.
+FORMS = {
+    "linux": ("unstripped", "debug-stripped", "stripped"),
+    "darwin": ("unstripped", "debug-stripped", "locals-stripped", "stripped"),
+    "windows": ("debug-stripped", "stripped"),
+}
+
+
+def target_variants(target: str) -> tuple[str, ...]:
+    return FORMS[target.split("-", 1)[0]]
+
+
+CANDIDATE_COUNT = sum(len(target_variants(target)) for target in TARGETS)
 PROVENANCE_FIELDS = (
     "target",
     "variant",
@@ -77,7 +95,7 @@ MAX_NOTICE_BYTES = 16 * 1024 * 1024
 
 def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Stage the exact eight-target, sixteen-candidate VT scan set."
+        description="Stage the exact eight-target VT candidate scan set (three forms per product, four on macOS)."
     )
     parser.add_argument("source_dir", type=pathlib.Path)
     parser.add_argument("output_dir", type=pathlib.Path)
@@ -86,10 +104,8 @@ def parse_arguments(argv: Sequence[str]) -> argparse.Namespace:
     args = parser.parse_args(argv[1:])
     if args.expect_targets != len(TARGETS):
         parser.error(f"--expect-targets must be exactly {len(TARGETS)}")
-    if args.expect_candidates != len(TARGETS) * len(VARIANTS):
-        parser.error(
-            f"--expect-candidates must be exactly {len(TARGETS) * len(VARIANTS)}"
-        )
+    if args.expect_candidates != CANDIDATE_COUNT:
+        parser.error(f"--expect-candidates must be exactly {CANDIDATE_COUNT}")
     return args
 
 
@@ -146,8 +162,8 @@ def read_provenance(path: pathlib.Path) -> list[dict[str, str]]:
     if tuple(reader.fieldnames or ()) != PROVENANCE_FIELDS:
         raise ContractError(f"candidate provenance header changed: {path}")
     rows = list(reader)
-    if len(rows) != len(VARIANTS):
-        raise ContractError(f"candidate provenance must contain exactly two rows: {path}")
+    if len(rows) not in {len(target_variants(target)) for target in TARGETS}:
+        raise ContractError(f"candidate provenance has the wrong number of rows: {path}")
     if any(
         None in row
         or any(row.get(field) is None for field in PROVENANCE_FIELDS)
@@ -197,6 +213,7 @@ def validate_row_shape(row: dict[str, str], *, target: str, variant: str) -> pat
         "transform": {
             "unstripped": "copy",
             "debug-stripped": "strip-debug",
+            "locals-stripped": "strip-locals",
             "stripped": "strip",
         }[variant],
         "signature": "adhoc-verified" if target.startswith("darwin-") else "not-applicable",
@@ -224,7 +241,7 @@ def validate_artifact_inventory(root: pathlib.Path, *, target: str) -> None:
     expected_root = {
         "candidate-provenance.tsv",
         "THIRD_PARTY_NOTICES.md",
-        *VARIANTS,
+        *target_variants(target),
     }
     actual_root = {path.name for path in root.iterdir()}
     if actual_root != expected_root:
@@ -233,7 +250,7 @@ def validate_artifact_inventory(root: pathlib.Path, *, target: str) -> None:
             f"missing={sorted(expected_root - actual_root)}, "
             f"surplus={sorted(actual_root - expected_root)}"
         )
-    for variant in VARIANTS:
+    for variant in target_variants(target):
         variant_dir = root / variant
         try:
             mode = variant_dir.lstat().st_mode
@@ -345,7 +362,7 @@ def main(argv: Sequence[str]) -> None:
         target = next(iter(targets))
         if target not in TARGETS or target in by_target:
             raise ContractError(f"unexpected or duplicate candidate target: {target}")
-        if tuple(row["variant"] for row in rows) != VARIANTS:
+        if tuple(row["variant"] for row in rows) != target_variants(target):
             raise ContractError(f"candidate variants are not in canonical order: {manifest}")
         validate_artifact_inventory(manifest.parent, target=target)
         by_target[target] = (manifest.parent, rows)
@@ -369,7 +386,10 @@ def main(argv: Sequence[str]) -> None:
             source_hashes = {row["source_sha256"] for row in rows}
             if len(source_hashes) != 1:
                 raise ContractError(f"candidate siblings do not share source provenance: {target}")
-            if rows[0]["pre_sign_sha256"] != rows[0]["source_sha256"]:
+            # The unstripped form IS the linker output before signing; a
+            # platform without that form (Windows) has nothing to compare.
+            unstripped = row_by_variant.get("unstripped")
+            if unstripped is not None and unstripped["pre_sign_sha256"] != unstripped["source_sha256"]:
                 raise ContractError(
                     f"unstripped pre-sign bytes do not match linker-output provenance: {target}"
                 )
@@ -379,7 +399,7 @@ def main(argv: Sequence[str]) -> None:
                 raise ContractError(
                     f"non-Darwin candidate changed between pre-sign and final bytes: {target}"
                 )
-            for variant in VARIANTS:
+            for variant in target_variants(target):
                 row = row_by_variant[variant]
                 relative = validate_row_shape(row, target=target, variant=variant)
                 candidate = artifact_root.joinpath(*relative.parts)

@@ -15,6 +15,21 @@ typedef struct {
     char *xdg_config_home;
 } git_env_snapshot_t;
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+typedef struct {
+    uint64_t first;
+    uint64_t second;
+    uint64_t later;
+    int calls;
+} discover_clock_fake_t;
+
+static uint64_t discover_clock_fake(void *context) {
+    discover_clock_fake_t *fake = context;
+    int call = fake->calls++;
+    return call == 0 ? fake->first : call == 1 ? fake->second : fake->later;
+}
+#endif
+
 static git_env_snapshot_t save_git_env(void) {
     git_env_snapshot_t snapshot = {0};
     const char *home = getenv("HOME");
@@ -591,6 +606,169 @@ TEST(discover_resource_source_bytes_allows_equality_and_rejects_one_more_byte) {
 
     th_cleanup(base);
     PASS();
+}
+
+TEST(discover_profile_directory_limit_counts_root_and_admitted_directories) {
+    char *base = th_mktempdir("cbm_disc_policy_dirs");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, "first/source.c"), "int first;\n");
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.max_directories = (cbm_index_limit_u64_t){.enabled = true, .value = 2};
+    cbm_index_resource_violation_t violation = {0};
+    cbm_discover_opts_t opts = {
+        .mode = CBM_MODE_FULL,
+        .resource_policy = &policy,
+        .resource_violation = &violation,
+    };
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    cbm_discover_free(files, count);
+
+    th_write_file(TH_PATH(base, "second/source.py"), "second = 2\n");
+    files = NULL;
+    count = 99;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_LIMIT_EXCEEDED);
+    ASSERT(files == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_DIRECTORIES);
+    ASSERT_EQ(violation.observed, 3);
+    ASSERT_EQ(violation.limit, 2);
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_profile_entry_limit_counts_before_ignore_and_language_filters) {
+    char *base = th_mktempdir("cbm_disc_policy_entries");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, ".gitignore"), "ignored.c\n");
+    th_write_file(TH_PATH(base, "ignored.c"), "int ignored;\n");
+    th_write_file(TH_PATH(base, "asset.png"), "not source\n");
+    th_write_file(TH_PATH(base, "accepted.c"), "int accepted;\n");
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.max_entries = (cbm_index_limit_u64_t){.enabled = true, .value = 4};
+    cbm_index_resource_violation_t violation = {0};
+    cbm_discover_opts_t opts = {
+        .mode = CBM_MODE_FULL,
+        .resource_policy = &policy,
+        .resource_violation = &violation,
+    };
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    cbm_discover_free(files, count);
+
+    policy.max_entries.value = 3;
+    files = NULL;
+    count = 99;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_LIMIT_EXCEEDED);
+    ASSERT(files == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_ENTRIES);
+    ASSERT_EQ(violation.observed, 4);
+    ASSERT_EQ(violation.limit, 3);
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_profile_depth_limit_allows_equality_and_rejects_child) {
+    char *base = th_mktempdir("cbm_disc_policy_depth");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, "one/two/source.c"), "int source;\n");
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.max_depth = (cbm_index_limit_u64_t){.enabled = true, .value = 2};
+    cbm_index_resource_violation_t violation = {0};
+    cbm_discover_opts_t opts = {
+        .mode = CBM_MODE_FULL,
+        .resource_policy = &policy,
+        .resource_violation = &violation,
+    };
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 1);
+    cbm_discover_free(files, count);
+
+    policy.max_depth.value = 1;
+    files = NULL;
+    count = 99;
+    ASSERT_EQ(cbm_discover(base, &opts, &files, &count), CBM_DISCOVER_LIMIT_EXCEEDED);
+    ASSERT(files == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_DEPTH);
+    ASSERT_EQ(violation.observed, 2);
+    ASSERT_EQ(violation.limit, 1);
+
+    th_cleanup(base);
+    PASS();
+}
+
+TEST(discover_profile_deadline_uses_monotonic_test_clock) {
+#ifndef CBM_ENABLE_TEST_SEAMS
+    SKIP_PLATFORM("discovery clock seam unavailable");
+#else
+    char *base = th_mktempdir("cbm_disc_policy_deadline");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, "source.c"), "int source;\n");
+
+    cbm_index_resource_policy_t policy;
+    cbm_index_policy_init(&policy);
+    policy.discovery_deadline_ms = (cbm_index_limit_u64_t){.enabled = true, .value = 1};
+    cbm_index_resource_violation_t violation = {0};
+    cbm_discover_opts_t opts = {
+        .mode = CBM_MODE_FULL,
+        .resource_policy = &policy,
+        .resource_violation = &violation,
+    };
+    discover_clock_fake_t clock = {.first = 1000, .second = 1001, .later = 1002};
+    cbm_discover_set_now_ms_for_testing(discover_clock_fake, &clock);
+    cbm_file_info_t *files = NULL;
+    int count = 99;
+    cbm_discover_status_t status = cbm_discover(base, &opts, &files, &count);
+    cbm_discover_set_now_ms_for_testing(NULL, NULL);
+
+    ASSERT_EQ(status, CBM_DISCOVER_LIMIT_EXCEEDED);
+    ASSERT(files == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_DISCOVERY_DURATION_MS);
+    ASSERT_EQ(violation.observed, 2);
+    ASSERT_EQ(violation.limit, 1);
+
+    char empty[4096];
+    (void)snprintf(empty, sizeof(empty), "%s/empty", base);
+    ASSERT_EQ(th_mkdir_p(empty), 0);
+    violation = (cbm_index_resource_violation_t){0};
+    clock = (discover_clock_fake_t){.first = 2000, .second = 2001, .later = 2002};
+    cbm_discover_set_now_ms_for_testing(discover_clock_fake, &clock);
+    status = cbm_discover(empty, &opts, &files, &count);
+    cbm_discover_set_now_ms_for_testing(NULL, NULL);
+    ASSERT_EQ(status, CBM_DISCOVER_LIMIT_EXCEEDED);
+    ASSERT(files == NULL);
+    ASSERT_EQ(count, 0);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_DISCOVERY_DURATION_MS);
+    ASSERT_EQ(violation.observed, 2);
+    ASSERT_EQ(violation.limit, 1);
+
+    violation = (cbm_index_resource_violation_t){0};
+    clock = (discover_clock_fake_t){.first = 3000, .second = 3001, .later = 3001};
+    cbm_discover_set_now_ms_for_testing(discover_clock_fake, &clock);
+    status = cbm_discover(empty, &opts, &files, &count);
+    cbm_discover_set_now_ms_for_testing(NULL, NULL);
+    ASSERT_EQ(status, CBM_DISCOVER_OK);
+    ASSERT_EQ(count, 0);
+    ASSERT(files == NULL);
+    ASSERT_EQ(violation.resource, CBM_INDEX_RESOURCE_NONE);
+    th_cleanup(base);
+    PASS();
+#endif
 }
 
 TEST(discover_resource_file_budget_excludes_existing_oversized_skip) {
@@ -1271,6 +1449,292 @@ TEST(discover_deploy_excluded_full_mode) {
     cbm_discover_free(files, count);
     th_cleanup(base);
     PASS();
+}
+
+typedef struct {
+    const char *path;
+    const char *content;
+    CBMLanguage language; /* the language discovery gives it; CBM_LANG_COUNT: not discovered */
+} discover_case_t;
+
+/* The language discovery gave rel_path, or CBM_LANG_COUNT when it is absent. */
+static CBMLanguage discover_language_of(const cbm_file_info_t *files, int count,
+                                        const char *rel_path) {
+    for (int i = 0; i < count; i++) {
+        if (strcmp(files[i].rel_path, rel_path) == 0) {
+            return files[i].language;
+        }
+    }
+    return CBM_LANG_COUNT;
+}
+
+/* Writes the cases under base, discovers in full mode and checks each case's
+ * language (CBM_LANG_COUNT: not discovered). Returns the number of mismatches,
+ * each printed, or -1 when discovery fails. */
+static int discover_check_cases(const char *base, const discover_case_t *cases, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        th_write_file(TH_PATH(base, cases[i].path), cases[i].content);
+    }
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    if (cbm_discover(base, &opts, &files, &count) != 0) {
+        return -1;
+    }
+    int mismatches = 0;
+    for (size_t i = 0; i < n; i++) {
+        CBMLanguage got = discover_language_of(files, count, cases[i].path);
+        if (got != cases[i].language) {
+            fprintf(stderr, "  %s: language %d, expected %d\n", cases[i].path, (int)got,
+                    (int)cases[i].language);
+            mismatches++;
+        }
+    }
+    cbm_discover_free(files, count);
+    return mismatches;
+}
+
+/* Inside deploy/ and deployed/ discovery indexes deployment and configuration
+ * files, one of each family here, and keeps skipping program source: build
+ * copies of source there (discover_deploy_excluded_full_mode) still make no
+ * duplicate classes. A file is admitted by its language, never by its
+ * folder: a .py beside a chart stays out. Below a JVM source root `deploy` is
+ * a package like any other and is indexed in full, as before. */
+TEST(discover_deploy_indexes_config_files_only) {
+    static const discover_case_t cases[] = {
+        {"deploy/k8s/deployment.yaml", "apiVersion: apps/v1\nkind: Deployment\n", CBM_LANG_YAML},
+        {"deploy/k8s/service.json", "{\"apiVersion\": \"v1\", \"kind\": \"Service\"}\n",
+         CBM_LANG_JSON},
+        {"deploy/overlays/prod/kustomization.yaml", "resources:\n  - ../../k8s\n",
+         CBM_LANG_KUSTOMIZE},
+        {"deploy/chart/Chart.yaml", "apiVersion: v2\nname: web\nversion: 0.1.0\n", CBM_LANG_YAML},
+        {"deploy/chart/templates/deployment.yaml", "kind: Deployment\n", CBM_LANG_YAML},
+        {"deploy/chart/templates/_helpers.tpl", "{{- define \"web.name\" -}}web{{- end }}\n",
+         CBM_LANG_GOTEMPLATE},
+        {"deploy/terraform/main.tf", "resource \"null_resource\" \"x\" {}\n", CBM_LANG_HCL},
+        {"deploy/packer/image.pkr.hcl", "source \"null\" \"x\" {}\n", CBM_LANG_HCL},
+        {"deploy/Dockerfile", "FROM alpine:3.20\n", CBM_LANG_DOCKERFILE},
+        {"deploy/docker-compose.yml", "services:\n  web:\n    image: alpine\n", CBM_LANG_YAML},
+        {"deploy/install.sh", "kubectl apply -f k8s\n", CBM_LANG_BASH},
+        {"deploy/bootstrap", "#!/bin/bash\necho up\n", CBM_LANG_BASH},
+        {"deploy/prod.env", "MODE=prod\n", CBM_LANG_DOTENV},
+        {"deployed/stack/main.tf", "variable \"x\" {}\n", CBM_LANG_HCL},
+        {"deployed/.env.production", "MODE=prod\n", CBM_LANG_DOTENV},
+        /* the registry's build and configuration languages */
+        {"deploy/Makefile", "deploy:\n\tkubectl apply -f k8s\n", CBM_LANG_MAKEFILE},
+        {"deploy/cmake/CMakeLists.txt", "project(web)\n", CBM_LANG_CMAKE},
+        {"deploy/config.toml", "[server]\nport = 8080\n", CBM_LANG_TOML},
+        {"deploy/app.ini", "[app]\nmode = prod\n", CBM_LANG_INI},
+        {"deploy/nginx/nginx.conf", "worker_processes = 2\n", CBM_LANG_INI},
+        /* the other configuration and infrastructure languages */
+        {"deploy/app.properties", "server.port=8080\n", CBM_LANG_PROPERTIES},
+        {"deploy/web.xml", "<web-app></web-app>\n", CBM_LANG_XML},
+        {"deploy/settings.json5", "{port: 8080}\n", CBM_LANG_JSON5},
+        {"deploy/stack.jsonnet", "{ port: 8080 }\n", CBM_LANG_JSONNET},
+        {"deploy/templates/app.conf.j2", "port = {{ port }}\n", CBM_LANG_JINJA2},
+        {"deploy/main.bicep", "param location string\n", CBM_LANG_BICEP},
+        {"deploy/shell.nix", "{ pkgs }: pkgs.mkShell {}\n", CBM_LANG_NIX},
+        {"deploy/site.pp", "node default {}\n", CBM_LANG_PUPPET},
+        {"deploy/config.pkl", "port = 8080\n", CBM_LANG_PKL},
+        /* the rest of the shell family */
+        {"deploy/run.ps1", "Write-Host up\n", CBM_LANG_POWERSHELL},
+        {"deploy/setup.fish", "echo up\n", CBM_LANG_FISH},
+        /* dropped: SQL, Groovy, and the dependency manifests the package-map
+         * walk skips there (by name, whatever their language) */
+        {"deploy/schema.sql", "CREATE TABLE users (id int);\n", CBM_LANG_COUNT},
+        {"deploy/pipeline.groovy", "def run() {}\n", CBM_LANG_COUNT},
+        {"deploy/requirements.txt", "ansible==9.0\n", CBM_LANG_COUNT},
+        {"deploy/tool/go.mod", "module example.com/tool\n", CBM_LANG_COUNT},
+        {"deploy/tool/Cargo.toml", "[package]\nname = \"tool\"\n", CBM_LANG_COUNT},
+        {"deploy/tool/pyproject.toml", "[project]\nname = \"tool\"\n", CBM_LANG_COUNT},
+        {"deploy/tool/pom.xml", "<project></project>\n", CBM_LANG_COUNT},
+        {"deploy/tool/pubspec.yaml", "name: tool\n", CBM_LANG_COUNT},
+        /* the same names outside: indexed, so the rule is what drops them */
+        {"ops/schema.sql", "CREATE TABLE users (id int);\n", CBM_LANG_SQL},
+        {"ops/Cargo.toml", "[package]\nname = \"ops\"\n", CBM_LANG_TOML},
+        {"ops/pom.xml", "<project></project>\n", CBM_LANG_XML},
+        /* program source stays out, wherever it sits below the directory; each
+         * has a configuration file beside it, so its directory is walked */
+        {"deploy/main.go", "package deploy\n", CBM_LANG_COUNT},
+        {"deploy/chart/plugin.py", "def hook():\n    pass\n", CBM_LANG_COUNT},
+        {"deploy/lib/App.java", "class App {}\n", CBM_LANG_COUNT},
+        {"deploy/lib/replicas.json", "{\"replicas\": 2}\n", CBM_LANG_JSON},
+        {"deploy/run", "#!/usr/bin/env python3\nprint(1)\n", CBM_LANG_COUNT},
+        {"deployed/web/index.ts", "export class Web {}\n", CBM_LANG_COUNT},
+        {"deployed/web/Dockerfile", "FROM nginx:1.27\n", CBM_LANG_DOCKERFILE},
+        /* the same program files outside: indexed, so the rule is what drops them */
+        {"src/main.go", "package main\n", CBM_LANG_GO},
+        {"src/plugin.py", "def hook():\n    pass\n", CBM_LANG_PYTHON},
+        {"src/App.java", "class App {}\n", CBM_LANG_JAVA},
+        {"src/run", "#!/usr/bin/env python3\nprint(1)\n", CBM_LANG_PYTHON},
+        {"web/index.ts", "export class Web {}\n", CBM_LANG_TYPESCRIPT},
+        {"src/main/java/com/acme/deploy/Tool.java", "package com.acme.deploy;\nclass Tool {}\n",
+         CBM_LANG_JAVA},
+    };
+    char *base = th_mktempdir("cbm_disc_deploy_cfg");
+    ASSERT(base != NULL);
+    int mismatches = discover_check_cases(base, cases, sizeof(cases) / sizeof(cases[0]));
+    /* The walk reached each dropped file and recorded why (#963), as it
+     * records every built-in skip-list drop. */
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    char **excluded = NULL;
+    int excluded_count = 0;
+    cbm_ignored_file_t *ignored = NULL;
+    int ignored_count = 0;
+    int ignored_total = 0;
+    int rc = cbm_discover_ex2(base, &opts, &files, &count, &excluded, &excluded_count, &ignored,
+                              &ignored_count, &ignored_total);
+    static const char *const dropped[] = {"deploy/main.go",
+                                          "deploy/chart/plugin.py",
+                                          "deploy/lib/App.java",
+                                          "deploy/run",
+                                          "deployed/web/index.ts",
+                                          "deploy/schema.sql",
+                                          "deploy/pipeline.groovy",
+                                          "deploy/requirements.txt",
+                                          "deploy/tool/go.mod",
+                                          "deploy/tool/Cargo.toml",
+                                          "deploy/tool/pyproject.toml",
+                                          "deploy/tool/pom.xml",
+                                          "deploy/tool/pubspec.yaml"};
+    int recorded = 0;
+    for (size_t d = 0; d < sizeof(dropped) / sizeof(dropped[0]); d++) {
+        for (int i = 0; i < ignored_count; i++) {
+            recorded += strcmp(ignored[i].rel_path, dropped[d]) == 0 &&
+                        strcmp(ignored[i].reason, "skip-list") == 0;
+        }
+    }
+    int deploy_excluded = 0;
+    for (int i = 0; i < excluded_count; i++) {
+        deploy_excluded += strncmp(excluded[i], "deploy", strlen("deploy")) == 0;
+    }
+    cbm_discover_free(files, count);
+    cbm_discover_free_excluded(excluded, excluded_count);
+    cbm_discover_free_ignored(ignored, ignored_count);
+    th_cleanup(base);
+    ASSERT_EQ(mismatches, 0);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(recorded, (int)(sizeof(dropped) / sizeof(dropped[0])));
+    ASSERT_EQ(deploy_excluded, 0); /* no deploy or deployed subtree is excluded any more */
+    PASS();
+}
+
+/* A directory named env is skipped only when it is a Python virtual
+ * environment: python -m venv writes pyvenv.cfg, virtualenv an activate
+ * script in bin/ (POSIX) or Scripts/ (Windows). Any other env directory, a Go
+ * package or a folder of settings, is walked like any other. */
+TEST(discover_env_skipped_only_as_virtualenv) {
+    static const discover_case_t cases[] = {
+        {"a/env/pyvenv.cfg", "home = /usr/bin\n", CBM_LANG_COUNT},
+        {"a/env/lib/tool.py", "def tool():\n    pass\n", CBM_LANG_COUNT},
+        {"b/env/bin/activate", "# This file must be used with source\n", CBM_LANG_COUNT},
+        {"b/env/bin/tool.py", "def tool():\n    pass\n", CBM_LANG_COUNT},
+        {"c/env/Scripts/activate", "# This file must be used with source\n", CBM_LANG_COUNT},
+        {"c/env/Scripts/tool.py", "def tool():\n    pass\n", CBM_LANG_COUNT},
+        /* conda writes conda-meta/history into every environment, and no
+         * pyvenv.cfg or activate script into a named one */
+        {"d/env/conda-meta/history", "==> 2026-11-18 <==\n", CBM_LANG_COUNT},
+        {"d/env/lib/python3.12/os.py", "def getenv(key):\n    pass\n", CBM_LANG_COUNT},
+        /* beside each virtual environment: walked */
+        {"a/tool.py", "def tool():\n    pass\n", CBM_LANG_PYTHON},
+        {"b/tool.py", "def tool():\n    pass\n", CBM_LANG_PYTHON},
+        {"c/tool.py", "def tool():\n    pass\n", CBM_LANG_PYTHON},
+        {"d/tool.py", "def tool():\n    pass\n", CBM_LANG_PYTHON},
+        /* a marker is its exact stored name: one that differs in letter case
+         * makes no virtual environment, on any platform */
+        {"e/env/PYVENV.CFG", "home = /usr/bin\n", CBM_LANG_COUNT},
+        {"e/env/e.py", "x = 1\n", CBM_LANG_PYTHON},
+        {"f/env/scripts/activate", "# activate\n", CBM_LANG_COUNT},
+        {"f/env/f.py", "x = 1\n", CBM_LANG_PYTHON},
+        {"g/env/bin/Activate", "# activate\n", CBM_LANG_COUNT},
+        {"g/env/g.py", "x = 1\n", CBM_LANG_PYTHON},
+        {"h/env/Bin/activate", "# activate\n", CBM_LANG_COUNT},
+        {"h/env/h.py", "x = 1\n", CBM_LANG_PYTHON},
+        {"pkg/util/env/env.go", "package env\n", CBM_LANG_GO},
+        {"config/env/app.yaml", "mode: prod\n", CBM_LANG_YAML},
+        {"env/settings.py", "DEBUG = False\n", CBM_LANG_PYTHON},
+        /* a marker name in a directory that is not env proves nothing */
+        {"tools/bin/activate.py", "def activate():\n    pass\n", CBM_LANG_PYTHON},
+    };
+    char *base = th_mktempdir("cbm_disc_env_venv");
+    ASSERT(base != NULL);
+    int mismatches = discover_check_cases(base, cases, sizeof(cases) / sizeof(cases[0]));
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    char **excluded = NULL;
+    int excluded_count = 0;
+    int rc = cbm_discover_ex(base, &opts, &files, &count, &excluded, &excluded_count);
+    int venvs_reported = 0;
+    int env_excluded = 0;
+    for (int i = 0; i < excluded_count; i++) {
+        venvs_reported += strcmp(excluded[i], "a/env") == 0 || strcmp(excluded[i], "b/env") == 0 ||
+                          strcmp(excluded[i], "c/env") == 0 || strcmp(excluded[i], "d/env") == 0;
+        size_t len = strlen(excluded[i]);
+        env_excluded +=
+            len >= strlen("/env") && strcmp(excluded[i] + len - strlen("/env"), "/env") == 0;
+    }
+    cbm_discover_free(files, count);
+    cbm_discover_free_excluded(excluded, excluded_count);
+    th_cleanup(base);
+    ASSERT_EQ(mismatches, 0);
+    ASSERT_EQ(rc, 0);
+    ASSERT_EQ(venvs_reported, 4); /* each virtual environment is an excluded subtree */
+    ASSERT_EQ(env_excluded, 4);   /* and no other env directory is */
+    PASS();
+}
+
+/* The virtual-environment test only looks at entries inside the repository:
+ * a marker reached through a symlink, or a marker that is itself a symlink,
+ * proves nothing, as discovery never follows either. */
+TEST(discover_env_venv_marker_through_symlink_not_followed) {
+#ifdef _WIN32
+    SKIP_PLATFORM("Windows: symlinks need admin / symlink() unavailable");
+#else
+    /* th_mktempdir returns one static buffer: keep the first path. */
+    char outside[256];
+    const char *made = th_mktempdir("cbm_disc_env_outside");
+    ASSERT(made != NULL);
+    snprintf(outside, sizeof(outside), "%s", made);
+    th_write_file(TH_PATH(outside, "bin/activate"), "# activate\n");
+    th_write_file(TH_PATH(outside, "pyvenv.cfg"), "home = /usr/bin\n");
+    char *base = th_mktempdir("cbm_disc_env_link");
+    ASSERT(base != NULL);
+    th_write_file(TH_PATH(base, "d/env/env.go"), "package env\n");
+    th_write_file(TH_PATH(base, "e/env/env.go"), "package env\n");
+    /* the same layout with the marker inside the repository is a venv */
+    th_write_file(TH_PATH(base, "f/env/bin/activate"), "# activate\n");
+    th_write_file(TH_PATH(base, "f/env/env.go"), "package env\n");
+    char target[512];
+    char link[512];
+    snprintf(target, sizeof(target), "%s/bin", outside);
+    snprintf(link, sizeof(link), "%s/d/env/bin", base);
+    int linked_dir = symlink(target, link);
+    snprintf(target, sizeof(target), "%s/pyvenv.cfg", outside);
+    snprintf(link, sizeof(link), "%s/e/env/pyvenv.cfg", base);
+    int linked_file = symlink(target, link);
+
+    cbm_discover_opts_t opts = {.mode = CBM_MODE_FULL};
+    cbm_file_info_t *files = NULL;
+    int count = 0;
+    int rc = cbm_discover(base, &opts, &files, &count);
+    bool has_d = rc == 0 && discover_has_rel_path(files, count, "d/env/env.go");
+    bool has_e = rc == 0 && discover_has_rel_path(files, count, "e/env/env.go");
+    bool has_f = rc == 0 && discover_has_rel_path(files, count, "f/env/env.go");
+    cbm_discover_free(files, count);
+    th_cleanup(base);
+    th_cleanup(outside);
+
+    ASSERT_EQ(linked_dir, 0);
+    ASSERT_EQ(linked_file, 0);
+    ASSERT_EQ(rc, 0);
+    ASSERT_TRUE(has_d);
+    ASSERT_TRUE(has_e);
+    ASSERT_FALSE(has_f);
+    PASS();
+#endif
 }
 
 TEST(discover_cbmignore_no_git) {
@@ -2488,6 +2952,32 @@ TEST(discover_d_user_override_skips_dep_info_probe) {
     PASS();
 }
 
+/* .st is shared by IEC 61131-3 Structured Text, Pharo/Tonel and GNU Smalltalk
+ * and StringTemplate: only a file whose head opens with an IEC declaration
+ * keyword is indexed as Structured Text. */
+TEST(st_smalltalk_tonel_unindexed) {
+    CBMLanguage lang;
+    ASSERT(shebang_probe("cbm_st_tonel", "Foo.class.st",
+                         "\"A Foo is a sample class\"\n"
+                         "Class {\n\t#name : #Foo,\n\t#superclass : #Object,\n"
+                         "\t#category : #Sample\n}\n\n"
+                         "{ #category : #accessing }\nFoo >> bar [\n\t^ 42\n]\n",
+                         &lang));
+    ASSERT_EQ(lang, CBM_LANG_COUNT);
+    PASS();
+}
+
+TEST(st_structured_text_indexed) {
+    CBMLanguage lang;
+    ASSERT(shebang_probe("cbm_st_iec", "FB_Motor.st",
+                         "// Motor control\n// Licensed under MIT\n"
+                         "FUNCTION_BLOCK FB_Motor\nVAR\n\tbOn : BOOL;\nEND_VAR\n"
+                         "END_FUNCTION_BLOCK\n",
+                         &lang));
+    ASSERT_EQ(lang, CBM_LANG_ST);
+    PASS();
+}
+
 /* ── Suite ─────────────────────────────────────────────────────── */
 
 SUITE(discover) {
@@ -2582,6 +3072,8 @@ SUITE(discover) {
     RUN_TEST(shebang_env_unsupported_option_unindexed);
     RUN_TEST(shebang_embedded_nul_unindexed);
     RUN_TEST(shebang_oversized_first_line_unindexed);
+    RUN_TEST(st_smalltalk_tonel_unindexed);
+    RUN_TEST(st_structured_text_indexed);
 
     /* .d: D source vs make/cargo dep-info */
     RUN_TEST(discover_d_dep_info_not_indexed_as_dlang);
@@ -2596,6 +3088,10 @@ SUITE(discover) {
     RUN_TEST(discover_resource_policy_off_matches_legacy_discovery);
     RUN_TEST(discover_resource_file_limit_is_exact_and_counts_only_accepted_sources);
     RUN_TEST(discover_resource_source_bytes_allows_equality_and_rejects_one_more_byte);
+    RUN_TEST(discover_profile_directory_limit_counts_root_and_admitted_directories);
+    RUN_TEST(discover_profile_entry_limit_counts_before_ignore_and_language_filters);
+    RUN_TEST(discover_profile_depth_limit_allows_equality_and_rejects_child);
+    RUN_TEST(discover_profile_deadline_uses_monotonic_test_clock);
     RUN_TEST(discover_resource_file_budget_excludes_existing_oversized_skip);
     RUN_TEST(discover_skips_git_dir);
     RUN_TEST(discover_with_gitignore);
@@ -2621,6 +3117,9 @@ SUITE(discover) {
     RUN_TEST(discover_generic_dirs_full_mode);
     RUN_TEST(discover_generic_dirs_fast_mode);
     RUN_TEST(discover_deploy_excluded_full_mode);
+    RUN_TEST(discover_deploy_indexes_config_files_only);
+    RUN_TEST(discover_env_skipped_only_as_virtualenv);
+    RUN_TEST(discover_env_venv_marker_through_symlink_not_followed);
     RUN_TEST(discover_cbmignore_no_git);
 
     /* .cbmignore negation vs built-in skip dirs (issue #500) */

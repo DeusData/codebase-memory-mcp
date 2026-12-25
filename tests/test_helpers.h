@@ -178,13 +178,14 @@ static inline char *th_mktempdir(const char *prefix) {
 /* Runtime IPC validates the complete Windows directory ancestry, so an MSYS2
  * TEMP rooted under C:/msys64/tmp is intentionally unsuitable even when the
  * leaf made by cbm_mkdtemp() has a private DACL. Keep these security-sensitive
- * fixtures under LocalAppData on Windows; preserve the ordinary temporary-root
- * behavior on POSIX. */
+ * fixtures under LocalAppData on Windows. On POSIX they live in the fixed /tmp,
+ * as the production runtime folder does: a socket path holds about 100 bytes,
+ * and $TMPDIR alone takes half of that on macOS. */
 static inline const char *th_secure_runtime_base(void) {
 #ifdef _WIN32
     return cbm_app_local_dir();
 #else
-    return cbm_tmpdir();
+    return cbm_shared_tmpdir();
 #endif
 }
 

@@ -582,7 +582,7 @@ static int pr_type_at(const pr_index_t *ix, const pr_file_t *f, uint32_t line) {
 
 /* The node at `qn` in file `path`, or NULL. */
 static const cbm_gbuf_node_t *pr_node(const pr_ctx_t *c, const char *qn, const char *path) {
-    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(c->g, qn);
+    const cbm_gbuf_node_t *n = cbm_gbuf_find_named_by_qn(c->g, qn);
     if (!n || !n->label || !n->file_path || strcmp(n->file_path, path) != 0) {
         return NULL;
     }

@@ -979,6 +979,45 @@ TEST(doc_links_md_member_written_issue2587) {
 
 /* ── incremental == full ─────────────────────────────────────────── */
 
+/* #2564: a link to a file the indexer does not read stays a local
+ * reference (no row), judged by its name alone. A SQL*Loader control file
+ * `load/emp.ctl` has no VB6 header, so it is not indexed, and the link is no
+ * missing target although its folder is in the graph (the SQL script beside
+ * it is indexed). A link to a VB6 module that IS indexed binds its File. */
+TEST(doc_links_md_unindexed_ctl_stays_local) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_dlmd_XXXXXX");
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    th_write_file(TH_PATH(tmp, "docs/loading.md"),
+                  "# Loading\n"
+                  "\n"
+                  "The loader reads [the control file](../load/emp.ctl); the module is\n"
+                  "[Module1](../vb/Module1.bas).\n");
+    th_write_file(TH_PATH(tmp, "load/emp.ctl"), "LOAD DATA\n"
+                                                "INFILE 'emp.dat'\n"
+                                                "INTO TABLE emp\n"
+                                                "FIELDS TERMINATED BY ','\n"
+                                                "(empno, ename)\n");
+    th_write_file(TH_PATH(tmp, "load/emp.sql"),
+                  "CREATE TABLE emp (empno INTEGER, ename VARCHAR(20));\n");
+    th_write_file(TH_PATH(tmp, "vb/Module1.bas"), "Attribute VB_Name = \"Module1\"\n"
+                                                  "Option Explicit\n"
+                                                  "\n"
+                                                  "Public Sub Run()\n"
+                                                  "End Sub\n");
+    char db[512];
+    snprintf(db, sizeof(db), "%s/md.db", tmp);
+    ASSERT_EQ(dm_index(tmp, db, NULL), 0);
+    char reason[64];
+    dm_row(db, "docs/loading.md", "../load/emp.ctl", reason, sizeof(reason), NULL, 0);
+    ASSERT_STR_EQ(reason, "");
+    ASSERT_EQ(md_file_edges(db, "Loading", "vb/Module1.bas"), 1);
+    dm_row(db, "docs/loading.md", "../vb/Module1.bas", reason, sizeof(reason), NULL, 0);
+    ASSERT_STR_EQ(reason, "");
+    th_rmtree(tmp);
+    PASS();
+}
+
 TEST(doc_links_md_incremental) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_dlmd_inc_XXXXXX");
@@ -1567,6 +1606,115 @@ TEST(doc_links_md_name_scope_rules) {
     PASS();
 }
 
+/* What the Markdown resolver answers for one reference. */
+typedef struct {
+    cbm_doclink_kind_t kind;
+    char target[128]; /* the target's qualified name, "" for none */
+    int reason;
+    uint32_t first, last;
+} md_typed_only_answer_t;
+
+static const char MD_TYPED_ONLY_DOC[] = "# Notes\n"
+                                        "\n"
+                                        "Member `src/port.ts::close`, line `src/port.ts#L8`, "
+                                        "local `src/port.ts::inner`.\n";
+
+/* Resolve `raw` (a token of MD_TYPED_ONLY_DOC) with the Markdown resolver over
+ * port.ts's definitions. `twins` adds two more (a function inside `outer`, and
+ * a `close` inside it): 0 none, 1 marked as only typed rules reach them (cbm.h
+ * CBM_PROP_TYPED_ONLY), 2 marked as generated members (CBM_PROP_GENERATED
+ * alone, a record accessor's mark). */
+static bool md_typed_only_answer(int twins, const char *raw, md_typed_only_answer_t *a) {
+    const char *marked = twins == 1 ? "{\"generated\":\"local\",\"typed_only\":\"true\"}"
+                                    : "{\"generated\":\"record\"}";
+    memset(a, 0, sizeof(*a));
+    cbm_gbuf_t *gb = cbm_gbuf_new("p", "/nonexistent-cbm-typed-only");
+    char *file_qn = cbm_pipeline_fqn_compute("p", "src/port.ts", "__file__");
+    bool ok = gb && file_qn &&
+              cbm_gbuf_upsert_node(gb, "File", "port.ts", file_qn, "src/port.ts", 1, 14, "{}") > 0 &&
+              cbm_gbuf_upsert_node(gb, "Class", "Port", "p.src.port.Port", "src/port.ts", 1, 4,
+                                   "{}") > 0 &&
+              cbm_gbuf_upsert_node(gb, "Method", "close", "p.src.port.Port.close", "src/port.ts", 2,
+                                   3, "{}") > 0 &&
+              cbm_gbuf_upsert_node(gb, "Function", "outer", "p.src.port.outer", "src/port.ts", 6,
+                                   12, "{}") > 0;
+    if (ok && twins != 0) {
+        ok = cbm_gbuf_upsert_node(gb, "Function", "inner", "p.src.port.outer.inner", "src/port.ts",
+                                  7, 9, marked) > 0 &&
+             cbm_gbuf_upsert_node(gb, "Method", "close", "p.src.port.outer.Local.close",
+                                  "src/port.ts", 8, 8, marked) > 0;
+    }
+    free(file_qn);
+    CBMFileResult *r = ok ? dm_extract(MD_TYPED_ONLY_DOC, CBM_LANG_MARKDOWN, "README.md") : NULL;
+    const CBMDocLink *link = r ? md_token(r, raw) : NULL;
+    cbm_pipeline_ctx_t ctx;
+    memset(&ctx, 0, sizeof(ctx));
+    ctx.project_name = "p";
+    ctx.repo_path = "/nonexistent-cbm-typed-only";
+    cbm_doclink_file_t files[] = {{"README.md", NULL, 0}};
+    cbm_doclink_build_in_t in = {&ctx, gb, files, 1, 1};
+    const cbm_doclink_resolver_t *md = &cbm_doclink_md_resolver;
+    void *index = link ? md->build(&in) : NULL;
+    if (index) {
+        void *state = md->file_begin ? md->file_begin(index, 0) : NULL;
+        cbm_doclink_outcome_t out;
+        memset(&out, 0, sizeof(out));
+        md->resolve(index, state, 0, link, gb, &out);
+        if (state && md->file_end) {
+            md->file_end(state);
+        }
+        md->destroy(index);
+        a->kind = out.kind;
+        snprintf(a->target, sizeof(a->target), "%s",
+                 out.target && out.target->qualified_name ? out.target->qualified_name : "");
+        a->reason = out.kind == CBM_DOCLINK_UNRESOLVED ? out.reason : 0;
+        a->first = out.target_first;
+        a->last = out.target_last;
+    }
+    cbm_free_result(r);
+    cbm_gbuf_free(gb);
+    return index != NULL;
+}
+
+TEST(doc_links_md_typed_only_definitions_not_named) {
+    /* Name-strategy exclusion: a definition only typed rules reach (cbm.h
+     * CBM_PROP_TYPED_ONLY) is no candidate of a Markdown reference that names
+     * a member or a line of a file: each reference resolves as it does without
+     * the definition. Were they candidates, the member would be ambiguous with
+     * the local class's `close`, the line would go to the innermost local
+     * definition, and the local's own name would resolve instead of naming the
+     * file. The same definitions marked as generated members (a record's
+     * accessors, qn-only in the registry) stay candidates: they change all
+     * three answers. */
+    static const char *const raws[] = {"src/port.ts::close", "src/port.ts#L8",
+                                       "src/port.ts::inner"};
+    for (size_t i = 0; i < sizeof(raws) / sizeof(raws[0]); i++) {
+        md_typed_only_answer_t before;
+        md_typed_only_answer_t after;
+        md_typed_only_answer_t generated;
+        ASSERT_TRUE(md_typed_only_answer(0, raws[i], &before));
+        ASSERT_TRUE(md_typed_only_answer(1, raws[i], &after));
+        ASSERT_TRUE(md_typed_only_answer(2, raws[i], &generated));
+        ASSERT_TRUE(generated.kind != before.kind || strcmp(generated.target, before.target) != 0);
+        ASSERT_EQ(after.kind, before.kind);
+        ASSERT_STR_EQ(after.target, before.target);
+        ASSERT_EQ(after.reason, before.reason);
+        ASSERT_EQ(after.first, before.first);
+        ASSERT_EQ(after.last, before.last);
+        if (i == 0) {
+            ASSERT_EQ(before.kind, CBM_DOCLINK_EDGE);
+            ASSERT_STR_EQ(before.target, "p.src.port.Port.close");
+        } else if (i == 1) {
+            ASSERT_EQ(before.kind, CBM_DOCLINK_EDGE);
+            ASSERT_STR_EQ(before.target, "p.src.port.outer");
+        } else { /* a member the file does not define: the reference names the file */
+            ASSERT_EQ(before.kind, CBM_DOCLINK_EDGE);
+            ASSERT_TRUE(md_ends_with(before.target, ".__file__"));
+        }
+    }
+    PASS();
+}
+
 SUITE(doc_links_md) {
     dm_ship_held_families();
     RUN_TEST(doc_links_md_extract_tokens);
@@ -1588,6 +1736,7 @@ SUITE(doc_links_md) {
     RUN_TEST(doc_links_md_resolve);
     RUN_TEST(doc_links_md_member_not_defined_issue2587);
     RUN_TEST(doc_links_md_member_written_issue2587);
+    RUN_TEST(doc_links_md_unindexed_ctl_stays_local);
     RUN_TEST(doc_links_md_incremental);
     RUN_TEST(doc_links_md_member_missing_incremental);
     RUN_TEST(doc_links_md_moved_directory_issue2588);
@@ -1595,6 +1744,7 @@ SUITE(doc_links_md) {
     RUN_TEST(doc_links_md_adr_label_choice);
     RUN_TEST(doc_links_md_adr_reported);
     RUN_TEST(doc_links_md_name_scope_rules);
+    RUN_TEST(doc_links_md_typed_only_definitions_not_named);
     cbm_doclink_test_reset_ships();
     RUN_TEST(doc_links_md_ship_gate);
 }

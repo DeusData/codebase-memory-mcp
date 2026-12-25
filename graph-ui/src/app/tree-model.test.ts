@@ -310,6 +310,13 @@ describe('coverageStateForKind', () => {
         expect(coverageStateForKind('not_indexed_file')).toBe('not-indexed');
         expect(coverageStateForKind('not_indexed_dir')).toBe('not-indexed');
         expect(coverageStateForKind('ignored_file')).toBe('ignored');
+        expect(coverageStateForKind('unresolved_calls')).toBe('unresolved');
+    });
+
+    it('stellt unaufgeloeste Aufrufe unter partiell und nie auf uebersprungen', () => {
+        expect(worstCoverage('indexed', 'unresolved')).toBe('unresolved');
+        expect(worstCoverage('unresolved', 'partial')).toBe('partial');
+        expect(worstCoverage('unresolved', 'skipped')).toBe('skipped');
     });
 
     it('nimmt jede andere Phase als uebersprungen, so wie der Server es tut', () => {
@@ -358,9 +365,11 @@ describe('readCoverageAnswer', () => {
             { path: 'partial.c', kind: 'parse_partial', ranges: [{ start: 2, end: 2 }, { start: 5, end: 8 }, { start: 0, end: 4 }, { start: 7, end: 3 }, { start: '1', end: 2 }] },
             { path: 'explicit.c', kind: 'parse_partial', detail: 'original detail', ranges: [{ start: 1, end: 2 }] },
             { path: 'unknown.c', kind: 'parse_partial', ranges: [{ start: -1, end: 2 }] },
+            { path: 'calls.c', kind: 'unresolved_calls', unresolved_count: 6, ranges: [{ start: 3, end: 5 }, { start: 12, end: 12 }] },
         ] }] });
         const index = buildCoverageIndex({ scopes: parsed.scopes });
         expect(index.records.get('partial.c')?.reason).toBe('Source lines: 2-2, 5-8');
+        expect(index.records.get('calls.c')?.reason).toBe('Unresolved calls: 6. Source lines: 3-5, 12-12');
         expect(index.records.get('explicit.c')?.reason).toBe('original detail');
         expect(index.records.get('unknown.c')?.reason).toBe('');
     });
