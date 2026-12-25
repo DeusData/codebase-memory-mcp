@@ -2579,8 +2579,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      is proven, and a call on another object is no self-recursion
  *      (extract_calls.c). An index built before holds the old edges for its
  *      unchanged Scala files, so it rebuilds once on upgrade.
+ *  65: Python: an import never takes a member of a class (a method, a nested
+ *      class) by its bare name. Where the package lies below src/ or lib/,
+ *      `from pkg import f` and the calls of f reach the module-level f
+ *      instead of a method f (pass_pkgmap.c). An index built before holds
+ *      the old targets for its unchanged files, so it rebuilds once on
+ *      upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 64 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 65 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
