@@ -553,7 +553,7 @@ static bool is_url_path(yyjson_val *val) {
 }
 
 int cbm_userconfig_public_paths(const char *repo_path, CBMArena *arena, cbm_public_path_t **out,
-                                cbm_userconfig_warn_fn warn, void *warn_ctx) {
+                                cbm_userconfig_warn_fn warn, const void *warn_ctx) {
     *out = NULL;
     if (!repo_path || !repo_path[0]) {
         return 0;

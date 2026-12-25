@@ -87,9 +87,9 @@ typedef struct {
  * file has none; an entry that is not a pair of "/..." strings without control
  * characters is skipped. `warn` (may be NULL) hears of what was skipped: a static
  * code, and the entry's key, or NULL when the whole setting is wrong. */
-typedef void (*cbm_userconfig_warn_fn)(void *ctx, const char *code, const char *public_path);
+typedef void (*cbm_userconfig_warn_fn)(const void *ctx, const char *code, const char *public_path);
 int cbm_userconfig_public_paths(const char *repo_path, CBMArena *arena, cbm_public_path_t **out,
-                                cbm_userconfig_warn_fn warn, void *warn_ctx);
+                                cbm_userconfig_warn_fn warn, const void *warn_ctx);
 
 /* Free a cbm_userconfig_t returned by cbm_userconfig_load. NULL-safe. */
 void cbm_userconfig_free(cbm_userconfig_t *cfg);

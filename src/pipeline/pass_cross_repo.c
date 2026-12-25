@@ -1099,7 +1099,7 @@ typedef struct {
     const char *project;
 } cr_setting_t;
 
-static void cr_setting_warn(void *setting, const char *code, const char *public_path) {
+static void cr_setting_warn(const void *setting, const char *code, const char *public_path) {
     const cr_setting_t *of = setting;
     cr_public_path_warn(of->ctx, code, of->project, public_path, NULL, NULL);
 }

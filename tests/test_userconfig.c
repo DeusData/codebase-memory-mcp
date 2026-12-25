@@ -455,10 +455,10 @@ TEST(userconfig_source_unavailable_clears_views) {
     PASS();
 }
 
-static void count_warning(void *count, const char *code, const char *public_path) {
+static void count_warning(const void *count, const char *code, const char *public_path) {
     (void)code;
     (void)public_path;
-    ++*(int *)count;
+    ++**(int *const *)count;
 }
 
 /* Only pairs of "/..." strings are public paths; a bad entry or a bad file does
@@ -489,8 +489,9 @@ TEST(userconfig_public_paths) {
     int wrong = 0;
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         int warned = 0;
+        int *const count = &warned;
         bool ok = write_json(f.path, cases[i].json) == 0 &&
-                  cbm_userconfig_public_paths(f.dir, &arena, &paths, count_warning, &warned) ==
+                  cbm_userconfig_public_paths(f.dir, &arena, &paths, count_warning, &count) ==
                       cases[i].count &&
                   warned == cases[i].warned;
         ok = ok && (cases[i].count == 0 || (strcmp(paths[0].public_path, "/api/cart/") == 0 &&
