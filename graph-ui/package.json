@@ -68,7 +68,7 @@
   "overrides": {
     "sharp": "$sharp",
     "monaco-editor": {
-      "dompurify": "3.4.16"
+      "dompurify": "3.5.0"
     },
     "onnxruntime-node@1.24.3": {
       "adm-zip": "0.6.1",
