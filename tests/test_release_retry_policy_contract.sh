@@ -91,6 +91,12 @@ expect("Security audits never retries", decision(result) == "stop" and "gate" in
 for gate in ("Windows Defender scan", "ClamAV scan (Linux)", "Old-glibc compatibility"):
     code, result, _ = decide(GREEN + [job("smoke / smoke-windows (windows-latest, amd64)", "failure", failing=[gate])])
     expect(f"gate '{gate}' never retries", decision(result) == "stop", result)
+# The glibc-floor runtime start is a gate too (smoke-unix, both Linux legs).
+FLOOR_GATE = "Runtime start on the glibc floor (plain ubuntu:22.04)"
+code, result, _ = decide(GREEN + [job("smoke / smoke-unix (ubuntu-24.04-arm, linux, arm64)", "failure",
+                                      failing=[FLOOR_GATE])])
+expect("the glibc-floor runtime start never retries",
+       decision(result) == "stop" and "gate" in result["reason"], result)
 
 # Real shape 3: the same suite step on two legs is deterministic, even across job families...
 SMOKE_STEP = "Smoke test (shared wrapper)"
@@ -119,6 +125,15 @@ code, result, _ = decide(GREEN + [
     {"name": "soak / soak-quick-linux-portable", "conclusion": "failure"},
 ])
 expect("infra failures and lost runners rerun", decision(result) == "rerun" and result["measurement"] == [] and len(result["infra"]) == 5, result)
+# build-linux runs in the pinned ubuntu:22.04 container: a failed image pull or
+# apt step there is infrastructure as well.
+code, result, _ = decide(GREEN + [
+    job("build / build-linux (amd64, ubuntu-latest)", "failure", failing=["Initialize containers"]),
+    job("build / build-linux (arm64, ubuntu-24.04-arm)", "failure",
+        failing=["Install deps (Ubuntu 22.04 container)"]),
+])
+expect("container pull and in-container apt failures rerun",
+       decision(result) == "rerun" and result["measurement"] == [] and len(result["infra"]) == 2, result)
 
 # A test leg killed by infra also fails the shard-completeness summary: derived, not a gate.
 code, result, _ = decide(GREEN + [
