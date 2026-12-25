@@ -6852,12 +6852,14 @@ TEST(tool_search_graph_semantic_store_error_fails_closed) {
     ASSERT_NOT_NULL(strstr(response, "moderate/full index"));
     free(response);
 
-    /* The table exists and holds a vector, but scoring fails mid-scan. The
-     * scan only runs for a query word the index knows, so the token table
-     * holds it. */
+    /* The table exists and holds a vector, but reading it fails mid-scan:
+     * the vector is a generated column whose function fails once replaced
+     * below. The scan only runs for a query word the index knows, so the
+     * token table holds it. */
     ASSERT_EQ(cbm_store_exec(store,
                              "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
-                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "project TEXT NOT NULL,raw BLOB NOT NULL,vector BLOB GENERATED "
+                             "ALWAYS AS (cbm_cosine_i8(raw, raw)) VIRTUAL);"
                              "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
                              "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
                              "idf INTEGER NOT NULL);"),
@@ -6865,8 +6867,11 @@ TEST(tool_search_graph_semantic_store_error_fails_closed) {
     ASSERT_EQ(mcp_test_insert_semantic_vector(store, "token_vectors", project, 0, "semanticerror",
                                               127, 0),
               CBM_STORE_OK);
-    ASSERT_EQ(mcp_test_insert_semantic_vector(store, "node_vectors", project, id, NULL, 127, 0),
-              CBM_STORE_OK);
+    char insert_sql[CBM_SZ_256];
+    snprintf(insert_sql, sizeof(insert_sql),
+             "INSERT INTO node_vectors(node_id,project,raw) VALUES(%lld,'%s',zeroblob(768));",
+             (long long)id, project);
+    ASSERT_EQ(cbm_store_exec(store, insert_sql), CBM_STORE_OK);
     sqlite3 *db = cbm_store_get_db(store);
     ASSERT_NOT_NULL(db);
     ASSERT_EQ(sqlite3_create_function(db, "cbm_cosine_i8", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
@@ -7043,7 +7048,9 @@ TEST(tool_search_graph_semantic_query_uses_index_words_issue1417) {
     mcp_test_semantic_first(srv, project, "[\"xyzzy\",\"camera\"]", first, sizeof(first), hint,
                             sizeof(hint));
     ASSERT_STR_EQ(first, "words.camera");
-    ASSERT_NOT_NULL(strstr(hint, "left out keywords with no word in this index: \"xyzzy\""));
+    ASSERT_NOT_NULL(strstr(hint,
+                           "left out keywords found in no name, path or docstring of this index: "
+                           "\"xyzzy\""));
     /* #1402: text with no Latin letter has no index word; it is named, not
      * ranked by a vector that scored every node negative. */
     mcp_test_semantic_first(srv, project, "[\"\xe3\x82\xab\xe3\x83\xa1\xe3\x83\xa9\"]", first,
@@ -7097,7 +7104,7 @@ TEST(tool_search_graph_semantic_left_out_hint_is_safe) {
     ASSERT_NOT_NULL(response);
     char *tree = extract_text_content(response);
     ASSERT_NOT_NULL(tree);
-    const char *hint = strstr(tree, "left out keywords with no word in this index:");
+    const char *hint = strstr(tree, "left out keywords found in no name, path or docstring");
     ASSERT_NOT_NULL(hint);
     const char *eol = strchr(hint, '\n');
     size_t line = eol ? (size_t)(eol - hint) : strlen(hint);
@@ -7143,6 +7150,168 @@ TEST(tool_search_graph_semantic_left_out_hint_is_safe) {
     response = cbm_mcp_handle_tool(srv, "search_graph",
                                    "{\"project\":\"semantic-hint\",\"semantic_query\":[\"camera\"],"
                                    "\"format\":\"json\"}");
+    ASSERT_NOT_NULL(response);
+    ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(response, "semantic search failed"));
+    free(response);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* The first `max` semantic rows' QNs of a JSON answer, and their count. */
+static int mcp_test_semantic_qns(cbm_mcp_server_t *srv, const char *args, char (*qns)[64], int max,
+                                 char *hint, size_t hint_size) {
+    char *response = NULL;
+    char *inner = NULL;
+    yyjson_doc *doc = mcp_test_semantic_page(srv, args, &response, &inner);
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *semantic = root ? yyjson_obj_get(root, "semantic") : NULL;
+    yyjson_val *rows = semantic ? yyjson_obj_get(semantic, "rows") : NULL;
+    int n = 0;
+    for (; rows && n < max && n < (int)yyjson_arr_size(rows); n++) {
+        const char *qn = yyjson_get_str(yyjson_arr_get(yyjson_arr_get(rows, (size_t)n), 0));
+        snprintf(qns[n], 64, "%s", qn ? qn : "");
+    }
+    const char *h = root ? yyjson_get_str(yyjson_obj_get(root, "hint")) : NULL;
+    snprintf(hint, hint_size, "%s", h ? h : "");
+    yyjson_doc_free(doc);
+    free(inner);
+    free(response);
+    return n;
+}
+
+/* #2783: semantic_query also ranks by the keywords' own words (BM25 over
+ * nodes_fts) and fuses that ranking with the vectors by reciprocal rank. A
+ * symbol named by the query rises above one the vectors alone prefer; a
+ * keyword the vectors cannot use but a name holds is used, not left out; the
+ * order is the same for every limit. Without nodes_fts, or with the
+ * four-column table an older build wrote, the search still answers: the
+ * vectors alone as before, or the words of the four identifier columns. A
+ * table that cannot be read is an error, never zero matches. */
+TEST(tool_search_graph_semantic_query_word_channel_issue2783) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "semantic-lexical";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/semantic-lexical"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
+              CBM_STORE_OK);
+    /* The vectors know "lens" and "shutter"; "header" and "map" they do not. */
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "lens", 0, -1, -1),
+              CBM_STORE_OK);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "shutter", 1, -1, -1),
+              CBM_STORE_OK);
+    static const struct {
+        const char *name;
+        int axis;
+    } nodes[] = {{"aperture", 0}, {"lens_cap", 2}, {"HeaderMap", 3}, {"shutter", 1}, {"tripod", 4}};
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+        char qn[64];
+        char path[64];
+        snprintf(qn, sizeof(qn), "optics.%s", nodes[i].name);
+        snprintf(path, sizeof(path), "src/optics_%zu.c", i);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = nodes[i].name,
+                           .qualified_name = qn,
+                           .file_path = path,
+                           .start_line = 1,
+                           .end_line = 2};
+        int64_t id = cbm_store_upsert_node(store, &node);
+        ASSERT_GT(id, 0);
+        ASSERT_EQ(mcp_test_insert_axis_vector(store, "node_vectors", project, id, NULL,
+                                              nodes[i].axis, -1, -1),
+                  CBM_STORE_OK);
+    }
+    char qns[8][64];
+    char hint[CBM_SZ_1K];
+    const char *lens = "{\"project\":\"semantic-lexical\",\"format\":\"json\","
+                       "\"semantic_query\":[\"lens\"]}";
+    /* Before the word index is filled the vectors alone rank: aperture. */
+    ASSERT_GT(mcp_test_semantic_qns(srv, lens, qns, 8, hint, sizeof(hint)), 0);
+    ASSERT_STR_EQ(qns[0], "optics.aperture");
+    ASSERT_EQ(cbm_store_fts_rebuild(store, NULL, 0), CBM_STORE_OK);
+
+    /* The symbol the query names comes first, the vectors' choice next. */
+    ASSERT_GT(mcp_test_semantic_qns(srv, lens, qns, 8, hint, sizeof(hint)), 1);
+    ASSERT_STR_EQ(qns[0], "optics.lens_cap");
+    ASSERT_STR_EQ(qns[1], "optics.aperture");
+    ASSERT_EQ(hint[0], '\0');
+    /* A name the vectors cannot split into known words is found by its own. */
+    const char *header = "{\"project\":\"semantic-lexical\",\"format\":\"json\","
+                         "\"semantic_query\":[\"HeaderMap\",\"xyzzy\"]}";
+    ASSERT_GT(mcp_test_semantic_qns(srv, header, qns, 8, hint, sizeof(hint)), 0);
+    ASSERT_STR_EQ(qns[0], "optics.HeaderMap");
+    ASSERT_NOT_NULL(strstr(hint, "left out keywords found in no name, path or docstring of this "
+                                 "index: \"xyzzy\""));
+    ASSERT_NULL(strstr(hint, "HeaderMap"));
+    /* FTS5 syntax in a keyword is only text: no operator, no error. */
+    const char *syntax = "{\"project\":\"semantic-lexical\",\"format\":\"json\","
+                         "\"semantic_query\":[\"NOT lens\",\"OR\",\"lens* \\\"(\"]}";
+    ASSERT_GT(mcp_test_semantic_qns(srv, syntax, qns, 8, hint, sizeof(hint)), 0);
+    ASSERT_STR_EQ(qns[0], "optics.lens_cap");
+
+    /* Every top-K is a prefix of every larger one. */
+    const char *kw[] = {"lens", "shutter"};
+    cbm_vector_result_t *all = NULL;
+    int nall = 0;
+    ASSERT_EQ(cbm_store_vector_search(store, project, kw, 2, 50, &all, &nall, NULL), CBM_STORE_OK);
+    ASSERT_EQ(nall, 5);
+    for (int k = 1; k <= nall; k++) {
+        cbm_vector_result_t *top = NULL;
+        int ntop = 0;
+        ASSERT_EQ(cbm_store_vector_search(store, project, kw, 2, k, &top, &ntop, NULL),
+                  CBM_STORE_OK);
+        ASSERT_EQ(ntop, k);
+        for (int i = 0; i < k; i++) {
+            ASSERT_EQ(top[i].node_id, all[i].node_id);
+        }
+        cbm_store_free_vector_results(top, ntop);
+    }
+    cbm_store_free_vector_results(all, nall);
+
+    /* An older build's nodes_fts has four columns and no body: still words. */
+    ASSERT_EQ(cbm_store_exec(store,
+                             "DROP TABLE nodes_fts;"
+                             "CREATE VIRTUAL TABLE nodes_fts USING fts5(name, qualified_name,"
+                             " label, file_path, content='',"
+                             " tokenize='unicode61 remove_diacritics 2');"),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_fts_rebuild(store, NULL, 0), CBM_STORE_OK);
+    ASSERT_GT(mcp_test_semantic_qns(srv, lens, qns, 8, hint, sizeof(hint)), 1);
+    ASSERT_STR_EQ(qns[0], "optics.lens_cap");
+
+    /* No nodes_fts: the vectors alone, with their cosine, as before. */
+    ASSERT_EQ(cbm_store_exec(store, "DROP TABLE nodes_fts;"), CBM_STORE_OK);
+    cbm_vector_result_t *vec = NULL;
+    int nvec = 0;
+    cbm_vector_search_info_t info = {.left_out = 0, .lexical = true};
+    const char *one[] = {"lens", "xyzzy"};
+    ASSERT_EQ(cbm_store_vector_search(store, project, one, 2, 5, &vec, &nvec, &info), CBM_STORE_OK);
+    ASSERT_GT(nvec, 0);
+    ASSERT_STR_EQ(vec[0].name, "aperture");
+    ASSERT_TRUE(vec[0].score > 0.99);
+    ASSERT_FALSE(info.lexical);
+    ASSERT_EQ(info.left_out, 2u);
+    cbm_store_free_vector_results(vec, nvec);
+    const char *half = "{\"project\":\"semantic-lexical\",\"format\":\"json\","
+                       "\"semantic_query\":[\"xyzzy\",\"lens\"]}";
+    ASSERT_GT(mcp_test_semantic_qns(srv, half, qns, 8, hint, sizeof(hint)), 0);
+    ASSERT_STR_EQ(qns[0], "optics.aperture");
+    ASSERT_NOT_NULL(strstr(hint, "left out keywords this index cannot rank by (no such word, or "
+                                 "one in nearly every symbol): \"xyzzy\""));
+
+    /* A nodes_fts that cannot be searched fails the call. */
+    ASSERT_EQ(cbm_store_exec(store, "CREATE TABLE nodes_fts(name TEXT);"), CBM_STORE_OK);
+    char *response = cbm_mcp_handle_tool(srv, "search_graph", lens);
     ASSERT_NOT_NULL(response);
     ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
     ASSERT_NOT_NULL(strstr(response, "semantic search failed"));
@@ -34541,6 +34710,7 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_semantic_store_error_fails_closed);
     RUN_TEST(tool_search_graph_semantic_query_uses_index_words_issue1417);
     RUN_TEST(tool_search_graph_semantic_left_out_hint_is_safe);
+    RUN_TEST(tool_search_graph_semantic_query_word_channel_issue2783);
     RUN_TEST(tool_search_graph_budget_preserves_long_values_and_continuation);
     RUN_TEST(mcp_resource_discovery_methods_return_empty_lists);
     RUN_TEST(tool_query_graph_basic);
