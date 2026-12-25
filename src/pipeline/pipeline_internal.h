@@ -1689,6 +1689,33 @@ void cbm_pipeline_grpc_route_qn(char *out, size_t out_size, const char *full_nam
 void cbm_pipeline_unlink_grpc_short_routes(cbm_gbuf_t *gb);
 void cbm_pipeline_link_grpc_short_routes(cbm_gbuf_t *gb);
 
+/* A call through a Python client whose generated file is not in the project knows
+ * the file's module, and its Route has the module key
+ * __grpc__<module>_pb2_grpc.<Service>/<Method>. protoc names the module after the
+ * path of the .proto, so the key belongs to the service whose .proto lies there:
+ * the whole module path ends the file's path, or the .proto is in the directory
+ * its package names and the module path ends with that package and file. The name
+ * of the service alone is no evidence. Such a Route gets the HANDLES edges of
+ * that service (via CBM_GRPC_VIA_PATH), linked and unlinked with the short ones. */
+#define CBM_GRPC_VIA_PATH "proto_path"
+
+/* The rpcs of the .proto files of one or more projects, for the module keys. */
+typedef struct {
+    CBMArena arena;
+    CBMHashTable *by_short; /* short Route key -> its rpcs; NULL before the first add */
+} cbm_grpc_protos_t;
+
+bool cbm_grpc_module_key(const char *route_qn);
+/* `route_qn` is the full key of the rpc, `short_qn` its short one. False: no memory. */
+bool cbm_grpc_protos_add(cbm_grpc_protos_t *protos, const char *short_qn, const char *route_qn,
+                         const char *proto_path);
+/* The full key of the one service that the module key `route_qn` belongs to; ""
+ * when it may be one of several, NULL when it is none of them. */
+const char *cbm_grpc_protos_find(const cbm_grpc_protos_t *protos, const char *route_qn);
+void cbm_grpc_protos_free(cbm_grpc_protos_t *protos);
+/* Add the rpcs that the .proto files of an indexed project declare. */
+bool cbm_grpc_protos_load(cbm_grpc_protos_t *protos, cbm_store_t *store, const char *project);
+
 /* The full proto name of the service `node` (a .proto service, a generated
  * client, server base or a Go constant) stands for (CBM_PROP_GRPC_SERVICE), or false. */
 bool cbm_pipeline_grpc_service(const cbm_gbuf_node_t *node, char *out, size_t out_size);
@@ -1761,6 +1788,14 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
                                int file_count);
 
 int cbm_pipeline_pass_tests(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count);
+
+/* TESTS from a test function to each Route it requests (HTTP_CALLS) that
+ * production code of the project HANDLES. Runs once the Routes have their
+ * handlers. An update runs it over the Routes it touched (cbm_delta_data_flows)
+ * and finds the edges whose handler is gone by these properties. Returns how
+ * many it made. */
+#define CBM_TESTS_OVER_HTTP_PROPS "{\"via\":\"http_call\"}"
+int cbm_pipeline_tests_over_routes(cbm_gbuf_t *gb);
 
 int cbm_pipeline_pass_githistory(cbm_pipeline_ctx_t *ctx);
 
@@ -2530,7 +2565,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      call's package is not known (pass_parallel.c, pass_route_nodes.c). An
  *      index built before mixes the two, so it rebuilds once on upgrade.
  *  52: Go: a method that serves a gRPC rpc HANDLES its Route
- *      (create_go_grpc_handles). An index built before lacks the edges and the
+ *      (create_grpc_handles). An index built before lacks the edges and the
  *      services on the structs they need, so it rebuilds once on upgrade.
  *  53: Go: go-kit's grpc.NewClient makes a GRPC_CALLS edge to the rpc it names
  *      (extract_calls.c, extract_defs.c, cbm_pipeline_emit_go_kit_grpc). An
@@ -2638,7 +2673,42 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      call on a module is no longer bound to a method by its name
  *      (pass_calls.c, pass_parallel.c). An index built before holds the old
  *      targets for its unchanged files, so it rebuilds once on upgrade.
- *  69: Python: a package keeps the names its __init__.py imports although a
+ *  69: every Folder has the CONTAINS_FOLDER edge from its parent. The first
+ *      subfolder met in a folder without earlier files had none (pipeline.c,
+ *      create_folder_chain). Updates keep these edges as stored, so an index
+ *      built before rebuilds once on upgrade.
+ *  70: the discovered files are sorted by the bytes of their relative path
+ *      (discover.c, file_list_order). Before, they came as the file system
+ *      lists a directory, and the first of several equal candidates (a method
+ *      of that name, a file of an imported package) depended on it. An index
+ *      built before may hold another choice than a build of the same tree
+ *      now, so it rebuilds once on upgrade.
+ *  71: Go: a declared type from outside the project keeps the import path the
+ *      declaring file gives it (type_scope.c), so a call on it is no longer
+ *      bound by name where the project has a type of the same name. An
+ *      interface from outside the project is not answered by its one
+ *      implementer in the project. An index built before keeps such CALLS
+ *      edges for its unchanged files, so it rebuilds once on upgrade.
+ *  72: Python: a request on an object of an HTTP library's client class is an
+ *      HTTP_CALLS edge, no longer the registration of a route (py_lsp.c). An
+ *      index built before keeps the registration for its unchanged files, so
+ *      it rebuilds once on upgrade. A test's request to a route the project
+ *      serves is a TESTS edge too, in every language (pass_tests.c).
+ *  73: Python: a call on a gRPC Servicer, the serving side, is a plain CALLS
+ *      edge and no GRPC_CALLS to a service named after the class
+ *      (pass_parallel.c). An index built before keeps such edges for its
+ *      unchanged files, so it rebuilds once on upgrade.
+ *  74: Python: a call of a method of a gRPC client, <Service>Stub of a
+ *      *_pb2_grpc module, gets its GRPC_CALLS edge (py_lsp.c,
+ *      cbm_pipeline_emit_grpc_stub), to a Route with a module key when the
+ *      generated file is not in the project (cbm_grpc_protos_t). An index built
+ *      before lacks these edges for its unchanged files, so it rebuilds once on
+ *      upgrade.
+ *  75: Python: a method of a class whose base is a generated <Service>Servicer
+ *      HANDLES the Route of its rpc (create_grpc_handles). An index built before
+ *      lacks the edges and the services on the classes they need, so it rebuilds
+ *      once on upgrade.
+ *  76: Python: a package keeps the names its __init__.py imports although a
  *      statement after them runs code (`logger = getLogger()`, a class with a
  *      base, `__all__ = a + b`), if nothing in the module can take the name
  *      away (extract_imports.c, "Imports that keep their name"). So
@@ -2646,7 +2716,7 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      an object made that way has its type. An index built before holds the
  *      old targets for its unchanged files, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 69 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 76 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2760,7 +2830,9 @@ int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
  * mapping onto them through INFRA_MAPS, are loaded with their callers,
  * handlers, hops and the CALLS between them into a scratch buffer under their
  * database ids, cbm_pipeline_route_data_flows_scoped pairs them, and the new
- * flows are written. Returns how many, or -1 on failure. */
+ * flows are written. So are the TESTS of those Routes
+ * (cbm_pipeline_tests_over_routes); the ones whose Route lost its handler are
+ * deleted. Returns how many were written, or -1 on failure. */
 int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *repo_path,
                          const cbm_file_info_t *files, int file_count);
 /* An Image's build edges (Image -DEPENDS_ON {via:build}-> Dockerfile,
@@ -2916,13 +2988,22 @@ bool extract_grpc_service_method(const char *callee, char *service, size_t srv_s
 
 /* Emit the GRPC_CALLS, GRAPHQL_CALLS or TRPC_CALLS edge of a call the service
  * patterns put in `svc`; CBM_SVC_NONE is gRPC too when the resolved name holds
- * a generated client or server type. False: no edge, the call is still the
+ * a generated client type. False: no edge, the call is still the
  * caller's to emit (none of the three, or gRPC code that is no client method,
  * like the constructor NewCartServiceClient). Both call passes ask here, so one
  * worker and several give the same edges (pass_parallel.c). */
 bool cbm_pipeline_emit_rpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
                                 const CBMCall *call, const cbm_resolution_t *res,
                                 const cbm_gbuf_t *main_gbuf, cbm_svc_kind_t svc);
+
+/* Emit the GRPC_CALLS edge of an engine row that names a method of a Python gRPC
+ * client (CBM_LSP_GRPC_STUB): of a call, or of the method handed to another call
+ * (`self._call(self._stub.GetCart, request)`), whose edge says "via":"argument".
+ * A test hands it over to look at a replaced client, so such a row there makes no
+ * edge. False: no such row. Both call passes and both usage passes ask here. */
+bool cbm_pipeline_emit_grpc_stub(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                 const CBMResolvedCall *row, const char *callee, bool in_test,
+                                 const cbm_gbuf_t *main_gbuf, const char *project_name);
 
 /* Extraction back-pressure observability (pass_parallel.c): nap-cycle counter
  * for the over-budget collect+nap gate. Test hook — asserts the gate stops
