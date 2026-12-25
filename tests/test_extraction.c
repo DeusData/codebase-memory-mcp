@@ -2367,11 +2367,7 @@ TEST(dart_call_bound_with_and_without_an_error) {
         uint64_t fallbacks = cbm_usage_slow_parent_fallback_test_count();
         ASSERT_NOT_NULL(r);
         ASSERT_EQ(r->tree_has_error, k == 1);
-        if (k == 0) {
-            ASSERT_EQ(fallbacks, 0);
-        } else {
-            ASSERT_TRUE(fallbacks > 0);
-        }
+        ASSERT_EQ(fallbacks, 0);
         for (size_t i = 0; i < sizeof(want) / sizeof(want[0]); i++) {
             const CBMCall *c = dart_call_at(r, want[i].callee, want[i].line);
             ASSERT_NOT_NULL(c);
@@ -19689,6 +19685,69 @@ TEST(extract_python_deep_default_parent_climbs_are_linear) {
     ASSERT_LTE(slow_parents[1], slow_parents[0] * 3U + 64U);
     PASS();
 }
+
+/* Recording a binding climbs from its name three times, to the function around it
+ * or to the root: is it a parameter, a function's name, a class's name? With
+ * ts_node_parent each step descends from the ROOT, so in a chain
+ * `n0 = n1 = ... = 1`, whose names stand each a level deeper than the one before,
+ * a line of 8.5 KB took 34 s and one of 31 KB did not end. The climb takes the
+ * walk's own path, with an error in the file too; the counter records every climb
+ * that does not. */
+TEST(extract_binding_climbs_use_the_walk_cursor) {
+    enum { NAMES = 200 };
+    static const struct {
+        CBMLanguage language;
+        const char *file;
+        const char *before;
+        const char *after;
+    } cases[] = {
+        {CBM_LANG_PYTHON, "chain.py", "def f():\n    ", " = 1\n    show(n0, n199)\n"},
+        {CBM_LANG_RUBY, "chain.rb", "def f\n  ", " = 1\n  show(n0, n199)\nend\n"},
+        {CBM_LANG_ELIXIR, "chain.ex", "defmodule A do\n  def f do\n    ",
+         " = 1\n    show(n0, n199)\n  end\nend\n"},
+    };
+    int wrong = 0;
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        for (int error = 0; error <= 1; error++) {
+            char source[4096];
+            size_t length = strlen(cases[i].before);
+            memcpy(source, cases[i].before, length);
+            for (int n = 0; n < NAMES; n++) {
+                char name[16];
+                size_t part = (size_t)snprintf(name, sizeof(name), "%sn%d", n ? " = " : "", n);
+                memcpy(source + length, name, part);
+                length += part;
+            }
+            const char *const tail[] = {cases[i].after, error ? "x = (\n" : ""};
+            for (int k = 0; k < 2; k++) {
+                memcpy(source + length, tail[k], strlen(tail[k]) + 1U);
+                length += strlen(tail[k]);
+            }
+            cbm_usage_field_lookup_test_reset();
+            CBMFileResult *r = cbm_extract_file(source, (int)length, cases[i].language, "proj",
+                                                cases[i].file, 0, NULL, NULL);
+            ASSERT_NOT_NULL(r);
+            uint64_t slow = cbm_usage_slow_parent_fallback_test_count();
+            /* Anti-vacuous: the chain's first and last name are bound here. */
+            int bound = 0;
+            for (int u = 0; u < r->usages.count; u++) {
+                const CBMUsage *usage = &r->usages.items[u];
+                bound +=
+                    usage->ref_name && usage->semantic_reference_local_shadow &&
+                    (strcmp(usage->ref_name, "n0") == 0 || strcmp(usage->ref_name, "n199") == 0);
+            }
+            bool ok = r->tree_has_error == (error != 0) && bound == 2 && slow == 0;
+            if (!ok) {
+                printf("  %s: error %d, bound %d, slow climbs %llu\n", cases[i].file,
+                       r->tree_has_error, bound, (unsigned long long)slow);
+                wrong++;
+            }
+            cbm_free_result(r);
+        }
+    }
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
 #endif
 
 /* ===================================================================
@@ -24997,6 +25056,7 @@ SUITE(extraction) {
     RUN_TEST(extract_csharp_argument_values_use_the_walk_cursor);
     RUN_TEST(extract_rescript_let_bindings_use_the_walk_cursor);
     RUN_TEST(extract_python_deep_default_parent_climbs_are_linear);
+    RUN_TEST(extract_binding_climbs_use_the_walk_cursor);
 #endif
 
     /* Perl call-graph noise (#459 follow-up) */

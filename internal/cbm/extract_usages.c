@@ -345,24 +345,18 @@ static bool occurrence_parent(TSTreeCursor *cursor, TSNode current, TSNode *pare
     return true;
 }
 
-/* Dart, in a tree without an error: the occurrence cursor reset to the walk's
- * path to `node`, for a climb from it. ts_node_parent descends from the ROOT at
- * every step, and a Dart binding's parameter and function-name climbs run that
- * far (a body is no child of its signature), once per climb and binding. The
- * reset copies the walk's path, one entry per level above the node; each step
- * up from there is a pop. NULL keeps the node-based climb: another language, a
- * tree with an error (as python_default_value_reference keeps ts_node_parent
- * there), or a node the walk is not on (no caller passes one today). A Dart
- * binding left to that climb is counted as a slow parent fallback, as the other
- * node-based climbs of this file are; another language's node climb is its
- * ordinary path and is not counted. A climb consumes the cursor, so each climb
- * takes its own. */
-static TSTreeCursor *dart_climb_cursor(const CBMExtractCtx *ctx, WalkState *state, TSNode node) {
-    if (ctx->language != CBM_LANG_DART) {
-        return NULL;
-    }
-    TSTreeCursor *cursor =
-        ts_node_has_error(ctx->root) ? NULL : reset_occurrence_cursor(state, node);
+/* The occurrence cursor reset to the walk's path to `node`, for a climb from it.
+ * ts_node_parent descends from the ROOT at every step, and a binding's parameter,
+ * function-name and class-name climbs run up to the function around it or to the
+ * root, once per climb and binding: in a chain `n0 = n1 = ... = 1` each name is a
+ * level deeper than the one before, and names times levels times descent stopped
+ * an index on one line of 31 KB. The reset copies the walk's path, one entry per
+ * level above the node; each step up from there is a pop, in a tree with an error
+ * too. NULL, for a node the walk is not on, keeps the node-based climb; it is
+ * counted as a slow parent fallback, as the other node-based climbs of this file
+ * are. A climb consumes the cursor, so each climb takes its own. */
+static TSTreeCursor *binding_climb_cursor(const CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
     if (!cursor) {
         usage_slow_parent_fallback_test_note();
     }
@@ -371,8 +365,7 @@ static TSTreeCursor *dart_climb_cursor(const CBMExtractCtx *ctx, WalkState *stat
 
 /* One step up from `current`: on `cursor` when there is one (the caller keeps
  * it on `current`), else ts_node_parent. Not usage_parent_step: that one counts
- * every node-based step, and these climbs take that path for every other
- * language, whose counts would move; dart_climb_cursor counts the Dart ones. */
+ * every node-based step, binding_climb_cursor counts a climb that takes them. */
 static TSNode climb_parent(TSTreeCursor *cursor, TSNode current) {
     if (!cursor) {
         return ts_node_parent(current);
@@ -629,9 +622,10 @@ static bool chialisp_head_binds_params_at_2(const char *head) {
                     strcmp(head, "defmacro") == 0 || strcmp(head, "defmac") == 0);
 }
 
-static bool is_lisp_def_binding(CBMExtractCtx *ctx, TSNode node) {
+static bool is_lisp_def_binding(CBMExtractCtx *ctx, TSNode node, TSTreeCursor *cursor) {
     bool chialisp = (ctx->language == CBM_LANG_CHIALISP);
-    for (TSNode form = ts_node_parent(node); !ts_node_is_null(form); form = ts_node_parent(form)) {
+    for (TSNode form = climb_parent(cursor, node); !ts_node_is_null(form);
+         form = climb_parent(cursor, form)) {
         const char *kind = ts_node_type(form);
         if ((strcmp(kind, "list") != 0 && strcmp(kind, "list_lit") != 0) ||
             ts_node_named_child_count(form) < 2) {
@@ -659,8 +653,9 @@ static bool is_lisp_def_binding(CBMExtractCtx *ctx, TSNode node) {
     return false;
 }
 
-static bool is_fennel_fn_binding(CBMExtractCtx *ctx, TSNode node) {
-    for (TSNode form = ts_node_parent(node); !ts_node_is_null(form); form = ts_node_parent(form)) {
+static bool is_fennel_fn_binding(CBMExtractCtx *ctx, TSNode node, TSTreeCursor *cursor) {
+    for (TSNode form = climb_parent(cursor, node); !ts_node_is_null(form);
+         form = climb_parent(cursor, form)) {
         if (strcmp(ts_node_type(form), "list") != 0 || ts_node_named_child_count(form) < 2 ||
             !text_equals(ctx, ts_node_named_child(form, 0), "fn")) {
             continue;
@@ -678,8 +673,9 @@ static bool is_fennel_fn_binding(CBMExtractCtx *ctx, TSNode node) {
     return false;
 }
 
-static bool is_elixir_def_binding(CBMExtractCtx *ctx, TSNode node) {
-    for (TSNode form = ts_node_parent(node); !ts_node_is_null(form); form = ts_node_parent(form)) {
+static bool is_elixir_def_binding(CBMExtractCtx *ctx, TSNode node, TSTreeCursor *cursor) {
+    for (TSNode form = climb_parent(cursor, node); !ts_node_is_null(form);
+         form = climb_parent(cursor, form)) {
         if (strcmp(ts_node_type(form), "call") != 0 || ts_node_named_child_count(form) < 2) {
             continue;
         }
@@ -739,14 +735,14 @@ static bool is_first_named_part_of(TSNode node, const char *container_kind, Walk
     }
 }
 
-static bool is_wolfram_lhs(TSNode node) {
+static bool is_wolfram_lhs(TSNode node, TSTreeCursor *cursor) {
     static const char *const set_nodes[] = {
         "set",     "set_top",     "set_delayed",     "set_delayed_top",
         "tag_set", "tag_set_top", "tag_set_delayed", "tag_set_delayed_top",
         "up_set",  "up_set_top",  "up_set_delayed",  "up_set_delayed_top",
         NULL};
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (kind_in_exact_set(ts_node_type(parent), set_nodes)) {
             return named_child_contains(parent, 0, node);
         }
@@ -756,9 +752,9 @@ static bool is_wolfram_lhs(TSNode node) {
 
 static bool any_field_contains_node(TSNode parent, const char *field, TSNode node);
 
-static bool is_tlaplus_binding(TSNode node) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+static bool is_tlaplus_binding(TSNode node, TSTreeCursor *cursor) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         const char *kind = ts_node_type(parent);
         if (strcmp(kind, "operator_definition") == 0) {
             /* `name:` is the callable declaration, while every repeated
@@ -794,9 +790,9 @@ static bool is_tlaplus_binding(TSNode node) {
     return false;
 }
 
-static bool is_cobol_move_destination(TSNode node) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+static bool is_cobol_move_destination(TSNode node, TSTreeCursor *cursor) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (strcmp(ts_node_type(parent), "move_statement") != 0) {
             continue;
         }
@@ -825,9 +821,9 @@ static bool any_field_contains_node(TSNode parent, const char *field, TSNode nod
     return false;
 }
 
-static bool is_perl_lexical_declaration_binding(TSNode node) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+static bool is_perl_lexical_declaration_binding(TSNode node, TSTreeCursor *cursor) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (strcmp(ts_node_type(parent), "variable_declaration") == 0) {
             /* Perl permits repeated `variables:` fields for `my ($a, $b)`;
              * inspect all direct field instances, not only the first. */
@@ -1062,7 +1058,7 @@ static bool is_exact_language_binding(CBMExtractCtx *ctx, TSNode node, WalkState
                field_contains_node(declaration, "name", node);
     }
     case CBM_LANG_PERL:
-        return is_perl_lexical_declaration_binding(node);
+        return is_perl_lexical_declaration_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_LANG_DART:
         return is_dart_local_binding(ctx, node, state);
     case CBM_LANG_CMAKE:
@@ -1078,10 +1074,10 @@ static bool is_exact_language_binding(CBMExtractCtx *ctx, TSNode node, WalkState
     }
 }
 
-static bool ancestor_field_binds(TSNode node, const char *container_kind,
-                                 const char *const *fields) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+static bool ancestor_field_binds(TSNode node, const char *container_kind, const char *const *fields,
+                                 TSTreeCursor *cursor) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (strcmp(ts_node_type(parent), container_kind) != 0) {
             continue;
         }
@@ -1095,23 +1091,23 @@ static bool ancestor_field_binds(TSNode node, const char *container_kind,
     return false;
 }
 
-static bool is_erlang_clause_binding(TSNode node) {
+static bool is_erlang_clause_binding(TSNode node, TSTreeCursor *cursor) {
     static const char *const fields[] = {"args", NULL};
-    return ancestor_field_binds(node, "function_clause", fields);
+    return ancestor_field_binds(node, "function_clause", fields, cursor);
 }
 
-static bool is_nix_function_binding(TSNode node) {
+static bool is_nix_function_binding(TSNode node, TSTreeCursor *cursor) {
     /* tree-sitter-nix names a simple `x: body` binder `universal`; set
      * destructuring uses the distinct `formals` field. */
     static const char *const fields[] = {"universal", "formals", NULL};
-    return ancestor_field_binds(node, "function_expression", fields);
+    return ancestor_field_binds(node, "function_expression", fields, cursor);
 }
 
-static bool is_lean_binder_name(TSNode node) {
+static bool is_lean_binder_name(TSNode node, TSTreeCursor *cursor) {
     static const char *const binder_kinds[] = {"explicit_binder", "implicit_binder",
                                                "instance_binder", NULL};
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (kind_in_exact_set(ts_node_type(parent), binder_kinds)) {
             return any_field_contains_node(parent, "name", node);
         }
@@ -1119,16 +1115,15 @@ static bool is_lean_binder_name(TSNode node) {
     return false;
 }
 
-static bool is_pascal_proc_binding(TSNode node) {
+static bool is_pascal_proc_binding(TSNode node, const char *kind, TSTreeCursor *cursor) {
     static const char *const fields[] = {"args", NULL};
-    return ancestor_field_binds(node, "declProc", fields) ||
-           ancestor_field_binds(node, "defProc", fields);
+    return ancestor_field_binds(node, kind, fields, cursor);
 }
 
-static bool is_teal_function_binding(TSNode node) {
+static bool is_teal_function_binding(TSNode node, TSTreeCursor *cursor) {
     TSNode arguments = {0};
-    for (TSNode current = ts_node_parent(node); !ts_node_is_null(current);
-         current = ts_node_parent(current)) {
+    for (TSNode current = climb_parent(cursor, node); !ts_node_is_null(current);
+         current = climb_parent(cursor, current)) {
         const char *kind = ts_node_type(current);
         if (ts_node_is_null(arguments) && strcmp(kind, "arguments") == 0) {
             arguments = current;
@@ -1149,9 +1144,9 @@ static bool is_teal_function_binding(TSNode node) {
     return false;
 }
 
-static bool is_commonlisp_defun_binding(TSNode node) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+static bool is_commonlisp_defun_binding(TSNode node, TSTreeCursor *cursor) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (strcmp(ts_node_type(parent), "defun_header") != 0) {
             continue;
         }
@@ -1161,9 +1156,9 @@ static bool is_commonlisp_defun_binding(TSNode node) {
     return false;
 }
 
-static bool is_hcl_attribute_binding(TSNode node) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+static bool is_hcl_attribute_binding(TSNode node, TSTreeCursor *cursor) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (strcmp(ts_node_type(parent), "attribute") == 0) {
             /* HCL's attribute production exposes no fields. The first named
              * child is its key; the expression is the second named child. */
@@ -1173,9 +1168,9 @@ static bool is_hcl_attribute_binding(TSNode node) {
     return false;
 }
 
-static bool is_matlab_argument_binding(TSNode node) {
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+static bool is_matlab_argument_binding(TSNode node, TSTreeCursor *cursor) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         const char *kind = ts_node_type(parent);
         if (strcmp(kind, "function_arguments") == 0 || strcmp(kind, "lambda_arguments") == 0) {
             return true;
@@ -1184,12 +1179,12 @@ static bool is_matlab_argument_binding(TSNode node) {
     return false;
 }
 
-static bool is_vhdl_interface_binding(TSNode node) {
+static bool is_vhdl_interface_binding(TSNode node, TSTreeCursor *cursor) {
     static const char *const interface_kinds[] = {
         "interface_constant_declaration", "interface_signal_declaration",
         "interface_variable_declaration", "interface_declaration", NULL};
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (kind_in_exact_set(ts_node_type(parent), interface_kinds)) {
             /* FIELD_COUNT does not name this role; every interface production
              * starts with its identifier_list before mode/type/default. */
@@ -1199,9 +1194,9 @@ static bool is_vhdl_interface_binding(TSNode node) {
     return false;
 }
 
-static bool is_pine_function_binding(TSNode node) {
+static bool is_pine_function_binding(TSNode node, TSTreeCursor *cursor) {
     static const char *const fields[] = {"argument", NULL};
-    return ancestor_field_binds(node, "function_declaration_statement", fields);
+    return ancestor_field_binds(node, "function_declaration_statement", fields, cursor);
 }
 
 /* Pkl declares names positionally: no production labels the declared identifier
@@ -1211,7 +1206,7 @@ static bool is_pine_function_binding(TSNode node) {
  * as named child 0; annotations, defaults, and bodies follow it and stay reads.
  * Resolve against the NEAREST container so a nested declaration's own name is
  * the only occurrence its parent can bind. */
-static bool is_pkl_declaration_binding(TSNode node) {
+static bool is_pkl_declaration_binding(TSNode node, TSTreeCursor *cursor) {
     static const char *const declaration_kinds[] = {"methodHeader",
                                                     "typedIdentifier",
                                                     "classProperty",
@@ -1219,8 +1214,8 @@ static bool is_pkl_declaration_binding(TSNode node) {
                                                     "clazz",
                                                     "typeAlias",
                                                     NULL};
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (kind_in_exact_set(ts_node_type(parent), declaration_kinds)) {
             return named_child_contains(parent, 0, node);
         }
@@ -1230,35 +1225,37 @@ static bool is_pkl_declaration_binding(TSNode node) {
 
 static bool is_policy_binding(CBMExtractCtx *ctx, TSNode node, const CBMOccurrenceSpec *occurrence,
                               WalkState *state) {
+    TSTreeCursor *cursor = NULL;
     switch (occurrence->policy) {
     case CBM_OCCURRENCE_LISP_DEF:
-        return is_lisp_def_binding(ctx, node);
+        return is_lisp_def_binding(ctx, node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_COMMONLISP_DEFUN:
-        return is_commonlisp_defun_binding(node);
+        return is_commonlisp_defun_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_FENNEL_FN:
-        return is_fennel_fn_binding(ctx, node);
+        return is_fennel_fn_binding(ctx, node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_ELIXIR_DEF:
-        return is_elixir_def_binding(ctx, node);
+        return is_elixir_def_binding(ctx, node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_JULIA_FUNCTION:
         return is_first_named_part_of(node, "function_definition", state);
     case CBM_OCCURRENCE_WOLFRAM_SET:
-        return is_wolfram_lhs(node);
+        return is_wolfram_lhs(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_TYPST_LET:
         return is_first_named_part_of(node, "let", state);
     case CBM_OCCURRENCE_AGDA_FUNCTION:
-        for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-             parent = ts_node_parent(parent)) {
+        cursor = binding_climb_cursor(ctx, state, node);
+        for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+             parent = climb_parent(cursor, parent)) {
             if (strcmp(ts_node_type(parent), "lhs") == 0) {
                 return true;
             }
         }
         return false;
     case CBM_OCCURRENCE_TLAPLUS_OPERATOR:
-        return is_tlaplus_binding(node);
+        return is_tlaplus_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_COBOL_MOVE:
-        return is_cobol_move_destination(node);
+        return is_cobol_move_destination(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_HCL_ATTRIBUTE:
-        return is_hcl_attribute_binding(node);
+        return is_hcl_attribute_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_ELM_VALUE:
         return is_first_named_part_of(node, "value_declaration", state);
     case CBM_OCCURRENCE_RESCRIPT_LET:
@@ -1269,26 +1266,28 @@ static bool is_policy_binding(CBMExtractCtx *ctx, TSNode node, const CBMOccurren
         return is_first_named_part_of(node, "let_binding", state) ||
                is_first_named_part_of(node, "pattern_fun", state);
     case CBM_OCCURRENCE_ERLANG_CLAUSE:
-        return is_erlang_clause_binding(node);
+        return is_erlang_clause_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_NIX_FUNCTION:
-        return is_nix_function_binding(node);
+        return is_nix_function_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_MATLAB_ARGUMENTS:
-        return is_matlab_argument_binding(node);
+        return is_matlab_argument_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_LEAN_BINDER:
-        return is_lean_binder_name(node);
+        return is_lean_binder_name(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_PASCAL_PROC:
-        return is_pascal_proc_binding(node);
+        return is_pascal_proc_binding(node, "declProc", binding_climb_cursor(ctx, state, node)) ||
+               is_pascal_proc_binding(node, "defProc", binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_TEAL_FUNCTION:
-        return is_teal_function_binding(node);
+        return is_teal_function_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_VHDL_INTERFACE:
-        return is_vhdl_interface_binding(node);
+        return is_vhdl_interface_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_PINE_FUNCTION:
-        return is_pine_function_binding(node);
+        return is_pine_function_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_PKL_DECLARATION:
-        return is_pkl_declaration_binding(node);
+        return is_pkl_declaration_binding(node, binding_climb_cursor(ctx, state, node));
     case CBM_OCCURRENCE_LLVM_FUNCTION:
-        for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-             parent = ts_node_parent(parent)) {
+        cursor = binding_climb_cursor(ctx, state, node);
+        for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+             parent = climb_parent(cursor, parent)) {
             if (strcmp(ts_node_type(parent), "function_header") == 0) {
                 return field_contains_node(parent, "arguments", node);
             }
@@ -2029,11 +2028,9 @@ static TSNode usage_parent_step(TSTreeCursor *cursor, TSNode current) {
 }
 
 /* Asked for every Python usage, and a deep expression puts O(depth) parents
- * above each one. A tree without errors climbs them on the walk cursor, like
- * python_scope_directive_kind; a tree with errors keeps ts_node_parent. */
-static bool python_default_value_reference(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
-    TSTreeCursor *cursor =
-        ts_node_has_error(ctx->root) ? NULL : reset_occurrence_cursor(state, node);
+ * above each one: climbed on the walk cursor. */
+static bool python_default_value_reference(WalkState *state, TSNode node) {
+    TSTreeCursor *cursor = reset_occurrence_cursor(state, node);
     for (TSNode parent = usage_parent_step(cursor, node); !ts_node_is_null(parent);
          parent = usage_parent_step(cursor, parent)) {
         const char *kind = ts_node_type(parent);
@@ -2058,8 +2055,7 @@ static bool python_default_value_reference(CBMExtractCtx *ctx, WalkState *state,
 
 static uint32_t usage_lexical_scope_id_for_node(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
     uint32_t scope_id = active_lexical_scope_id(state);
-    if (!ctx || ctx->language != CBM_LANG_PYTHON ||
-        !python_default_value_reference(ctx, state, node)) {
+    if (!ctx || ctx->language != CBM_LANG_PYTHON || !python_default_value_reference(state, node)) {
         return scope_id;
     }
     uint32_t function_id = lexical_ancestor_of_kind(state, scope_id, true, false);
@@ -2134,9 +2130,9 @@ static bool ensure_lexical_binding_capacity(WalkState *state) {
     return true;
 }
 
-static bool lexical_ancestor_kind(TSNode node, const char *kind) {
-    for (TSNode parent = usage_parent_step(NULL, node); !ts_node_is_null(parent);
-         parent = usage_parent_step(NULL, parent)) {
+static bool lexical_ancestor_kind(TSNode node, const char *kind, TSTreeCursor *cursor) {
+    for (TSNode parent = usage_parent_step(cursor, node); !ts_node_is_null(parent);
+         parent = usage_parent_step(cursor, parent)) {
         if (strcmp(ts_node_type(parent), kind) == 0) {
             return true;
         }
@@ -2146,19 +2142,21 @@ static bool lexical_ancestor_kind(TSNode node, const char *kind) {
 
 /* Is `node` a name listed by a Python global/nonlocal statement? The grammar
  * makes those names direct children of the statement, so in a tree without
- * errors one parent step on the walk cursor answers it. The full climb above
- * steps with ts_node_parent, which descends from the ROOT each time: O(depth^2)
- * per identifier, asked for every Python identifier, so one deep arithmetic
- * expression went cubic. Error recovery can put a name under an ERROR child of
- * the statement, so a tree with errors keeps the full climb. */
+ * errors one parent step on the walk cursor answers it. Error recovery can put a
+ * name under an ERROR child of the statement, so a tree with errors climbs all
+ * the way, on the cursor as well: asked for every Python identifier, a climb by
+ * ts_node_parent, which descends from the ROOT each time, is cubic in one deep
+ * expression. */
 static CBMPythonDirectiveKind python_scope_directive_kind(CBMExtractCtx *ctx, WalkState *state,
                                                           TSNode node) {
     if (ts_node_has_error(ctx->root)) {
-        if (lexical_ancestor_kind(node, "global_statement")) {
+        if (lexical_ancestor_kind(node, "global_statement", reset_occurrence_cursor(state, node))) {
             return CBM_PYTHON_DIRECTIVE_GLOBAL;
         }
-        return lexical_ancestor_kind(node, "nonlocal_statement") ? CBM_PYTHON_DIRECTIVE_NONLOCAL
-                                                                 : 0;
+        return lexical_ancestor_kind(node, "nonlocal_statement",
+                                     reset_occurrence_cursor(state, node))
+                   ? CBM_PYTHON_DIRECTIVE_NONLOCAL
+                   : 0;
     }
     TSNode parent;
     const char *field;
@@ -2697,7 +2695,7 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     if (!ctx || !state || !raw_name || !raw_name[0] || state->lexical_binding_tracking_failed) {
         return;
     }
-    bool parameter = binding_is_parameter(ctx, node, spec, dart_climb_cursor(ctx, state, node));
+    bool parameter = binding_is_parameter(ctx, node, spec, binding_climb_cursor(ctx, state, node));
     if (ctx->language == CBM_LANG_VIMSCRIPT && parameter && !strchr(raw_name, ':')) {
         raw_name = cbm_arena_sprintf(ctx->arena, "a:%s", raw_name);
         if (!raw_name) {
@@ -2711,7 +2709,7 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     }
     /* Dart: an initializing formal declares no local of the body. */
     bool dart = ctx->language == CBM_LANG_DART;
-    if (dart && dart_initializing_formal(node, dart_climb_cursor(ctx, state, node))) {
+    if (dart && dart_initializing_formal(node, binding_climb_cursor(ctx, state, node))) {
         return;
     }
     /* Dart: what the binding hides. A type name inside a parameter
@@ -2729,9 +2727,9 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
     uint32_t active_end = 0;
     bool whole_scope = false;
     TSNode function_declaration =
-        declared_function_name_owner(node, spec, dart_climb_cursor(ctx, state, node));
+        declared_function_name_owner(node, spec, binding_climb_cursor(ctx, state, node));
     TSNode class_declaration =
-        declared_class_name_owner(node, spec, dart_climb_cursor(ctx, state, node));
+        declared_class_name_owner(node, spec, binding_climb_cursor(ctx, state, node));
 
     CBMPythonDirectiveKind scope_directive =
         ctx->language == CBM_LANG_PYTHON ? python_scope_directive_kind(ctx, state, node) : 0;
@@ -2832,7 +2830,7 @@ static void record_lexical_binding(CBMExtractCtx *ctx, WalkState *state, TSNode 
         whole_scope = true;
     } else if (ctx->language == CBM_LANG_DART) {
         scope_id = dart_local_binding_scope(state, node, current_id, &active_end,
-                                            dart_climb_cursor(ctx, state, node));
+                                            binding_climb_cursor(ctx, state, node));
         if (scope_id == 0) {
             scope_id = state->root_lexical_scope_id;
         }
@@ -3801,12 +3799,13 @@ static char *perl_direct_coderef_name(CBMExtractCtx *ctx, TSNode node) {
     return end > start ? cbm_arena_strndup(ctx->arena, start, (size_t)(end - start)) : NULL;
 }
 
-static bool inside_direct_perl_coderef(CBMExtractCtx *ctx, TSNode node) {
+static bool inside_direct_perl_coderef(CBMExtractCtx *ctx, TSNode node, WalkState *state) {
     if (!ctx || ctx->language != CBM_LANG_PERL) {
         return false;
     }
-    for (TSNode parent = ts_node_parent(node); !ts_node_is_null(parent);
-         parent = ts_node_parent(parent)) {
+    TSTreeCursor *cursor = binding_climb_cursor(ctx, state, node);
+    for (TSNode parent = climb_parent(cursor, node); !ts_node_is_null(parent);
+         parent = climb_parent(cursor, parent)) {
         if (strcmp(ts_node_type(parent), "refgen_expression") == 0) {
             return is_direct_argument_value(parent);
         }
@@ -3842,7 +3841,7 @@ static void try_emit_usage(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     if (emit_direct_perl_coderef_usage(ctx, node, cbm_enclosing_func_qn_cached(ctx, node), 0)) {
         return;
     }
-    if (inside_direct_perl_coderef(ctx, node)) {
+    if (inside_direct_perl_coderef(ctx, node, NULL)) {
         return;
     }
     if (!is_reference_node(node, ctx->language)) {
@@ -3963,7 +3962,7 @@ void handle_usages(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec, Wal
                                        active_lexical_scope_id(state))) {
         return;
     }
-    if (inside_direct_perl_coderef(ctx, node)) {
+    if (inside_direct_perl_coderef(ctx, node, state)) {
         return;
     }
     if (js_family_language(ctx->language) && strcmp(ts_node_type(node), "call_expression") == 0)
