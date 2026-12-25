@@ -1680,24 +1680,31 @@ static bool py_ns_statement(PyNamespaceBuilder *b, TSNode node) {
  *    The namespace is globals(); locals() and vars() outside functions and
  *    classes; vars(M); M.__dict__; x.f_globals, x.f_locals, x.__globals__; and a
  *    name assigned one of these, also by `x or N`. The module object M is
- *    sys.modules[k],
- *    sys.modules.get(k), import_module(k) and __import__(k), unless k is a text
- *    that names another module (for the last two: k is __name__ or names this
- *    one); inspect.getmodule(); a name an import of this very module binds; and a
- *    name assigned one of these.
+ *    sys.modules[k], sys.modules.get(k), import_module(k) and __import__(k),
+ *    unless k is a text that names another module (for the last two: k is
+ *    __name__, in a package __package__, or names this one);
+ *    inspect.getmodule(); a name an import of this very module binds, own of
+ *    `import own.sub` too; and a name assigned one of these. A name assigned
+ *    sys.modules, or imported for it, is followed as sys.modules.
  *    Harmless with the namespace: reading an item, .get .keys .values .items
  *    .copy, a comparison, iterating, `**`, `%`, f"{N}". Harmless with M: reading an
  *    attribute, getattr with a text, a comparison. Harmless with both: a call of
  *    py_settle_readers. Whatever else is done with either is a write, handing it
  *    to a call included, except to a call py_ns_allowed_call proved. So are exec
  *    and eval without a namespace of their own, `globals`, `exec` or `eval`
- *    themselves as a value, changing sys.modules as a whole, and a star import in
- *    a block.
+ *    themselves as a value, `vars` or `locals` given to another name, N, M or
+ *    sys.modules as an attribute, an import that gives one of py_settle_givers
+ *    another name, changing sys.modules as a whole, and a star import in a block.
+ *    One write is harmless: `globals()[name] = v` in the module's own
+ *    `def __getattr__(name)`. Python calls it for a name the module lacks, so
+ *    the name is none of the settled.
  *
  * Not counted: `__name__` handed to a call (getLogger(__name__)), a decorator or
- * a callee of another module that finds this one through sys.modules, another
- * module's `pkg.x = y`, and a module __getattr__, which Python asks only for a
- * name that is not bound.
+ * a callee of another module that finds this one through sys.modules or is given
+ * it, a loop over its values, getattr(builtins, "globals"), another module's
+ * `pkg.x = y`, the submodule x that `from .x import y` makes an attribute of the
+ * package, and a module __getattr__, which Python asks only for a name that is
+ * not bound.
  *
  * A literal __all__ is settled in the same way: written by top-level assignments
  * only, and never handed on or changed through a method. */
@@ -1710,6 +1717,10 @@ static const char *const py_settle_readers[] = {
     "set",        "sorted",    "str",        "tuple",   "type",
 };
 static const char *const py_settle_read_methods[] = {"copy", "get", "items", "keys", "values"};
+/* What gives the namespace, a module or a way to run code. */
+static const char *const py_settle_givers[] = {
+    "__import__", "eval", "exec", "globals", "import_module", "locals", "vars",
+};
 /* A source without any of these words cannot reach its namespace. */
 static const char *const py_settle_words[] = {
     "__globals__", "__import__",    "eval",     "exec",      "exec_",
@@ -1729,12 +1740,15 @@ typedef struct {
     bool top;            /* a statement the facts list one by one */
     bool lists;          /* its children are such statements */
     bool capture;        /* every identifier below it is a match capture */
+    unsigned hidden;     /* the py_settle_builtins that are parameters here */
+    PyNsSlice asked;     /* the parameter of the module's __getattr__, in its body */
 } PySettleNode;
 
 typedef struct {
     const char *name;
     int bindings;
-    bool other; /* bound by more than a listed import, def or class */
+    uint32_t last; /* where the last one is */
+    bool other;    /* bound by more than a listed import, def or class */
 } PySettleName;
 
 /* Names that hold the namespace or the module; more of them is a doubt. */
@@ -1754,12 +1768,17 @@ typedef struct {
     int name_cap;
     PySettleAliases spaces;  /* names that hold the namespace */
     PySettleAliases modules; /* names that hold the module object */
+    PySettleAliases tables;  /* names that hold sys.modules */
     PySettleNode *path;
     int depth;
     int path_cap;
+    uint32_t star;  /* where the first star import is */
+    bool starred;   /* there is one */
     bool deep;      /* read expressions and function bodies too */
     bool doubt;     /* the namespace may be written: nothing is settled */
     bool all_doubt; /* __all__ may change */
+    bool cached;    /* the module's __getattr__ keeps what it was asked for */
+    bool rekeyed;   /* .. and may be asked for, or keep, another name */
 } PySettle;
 
 static int py_settle_cmp(const void *key, const void *item) {
@@ -1852,6 +1871,7 @@ static void py_settle_bind(PySettle *s, PyNsSlice t, bool other) {
         cbm_ht_set(s->index, own, n);
     }
     n->bindings++;
+    n->last = ts_node_start_byte(s->path[s->depth - 1].node);
     n->other = n->other || other;
 }
 
@@ -1873,9 +1893,59 @@ static void py_settle_targets(PySettle *s, TSNode node, int depth) {
         s->doubt = true;
         return;
     }
-    uint32_t count = ts_node_named_child_count(node);
-    for (uint32_t i = 0; i < count; i++)
-        py_settle_targets(s, ts_node_named_child(node, i), depth + 1);
+    TSTreeCursor cursor = ts_tree_cursor_new(node);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more && !s->doubt;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode child = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(child))
+            py_settle_targets(s, child, depth + 1);
+    }
+    ts_tree_cursor_delete(&cursor);
+}
+
+static bool py_settle_same(PyNsSlice a, PyNsSlice b) {
+    return a.text && b.text && a.len == b.len && memcmp(a.text, b.text, a.len) == 0;
+}
+
+static bool py_settle_has(const PySettleAliases *a, PyNsSlice t) {
+    for (int i = 0; t.text && i < a->count; i++) {
+        if (py_ns_slice_cmp(a->names[i], t.text, t.len) == 0)
+            return true;
+    }
+    return false;
+}
+
+static void py_settle_alias(PySettle *s, PySettleAliases *a, PyNsSlice t) {
+    if (!t.text || py_settle_has(a, t))
+        return;
+    const char *copy = py_settle_text(s, t);
+    if (a->count == PY_SETTLE_ALIASES)
+        s->doubt = true;
+    else if (copy)
+        a->names[a->count++] = copy;
+}
+
+/* An import binds `local` to `path`, a module or (`member`) what a module holds:
+ * is that this very module? A module own.py that says `import own` means another
+ * one, a package own/__init__.py itself. */
+static void py_settle_note_import(PySettle *s, PyNsSlice path, PyNsSlice local, bool member) {
+    size_t at = path.len;
+    while (at > 0 && path.text[at - 1] != '.')
+        at--;
+    PyNsSlice leaf = {path.text + at, path.len - at};
+    PyNsSlice first = {path.text, local.len};
+    /* `import a.own` binds a; in own/__init__.py `import own.sub` binds own */
+    bool root = at > 0 && local.len < path.len && path.text[local.len] == '.' &&
+                py_settle_same(first, local);
+    if (py_settle_same(root ? local : leaf, s->own) &&
+        (s->package || (!root && (member || at > 0))))
+        py_settle_alias(s, &s->modules, local);
+    if (root || py_settle_same(leaf, local))
+        return;
+    if (py_settle_is(leaf, "modules"))
+        py_settle_alias(s, &s->tables, local);
+    if (py_settle_in(py_settle_givers, PY_SETTLE_COUNT(py_settle_givers), leaf))
+        s->doubt = true;
 }
 
 /* One name of an import statement: `x`, `x as y` (y), `a.b` of a plain import
@@ -1883,15 +1953,19 @@ static void py_settle_targets(PySettle *s, TSNode node, int depth) {
 static void py_settle_import_name(PySettle *s, const PySettleNode *n, TSNode child) {
     bool plain = py_settle_kind(n, "import_statement");
     bool alias = strcmp(ts_node_type(child), "aliased_import") == 0;
-    TSNode name = alias ? ts_node_child_by_field_name(child, TS_FIELD("alias")) : child;
+    TSNode name = alias ? ts_node_child_by_field_name(child, TS_FIELD("name")) : child;
+    PyNsSlice path;
     PyNsSlice t;
-    if (!py_ns_slice(s->b, name, &t.text, &t.len)) {
+    if (!py_ns_slice(s->b, name, &path.text, &path.len) ||
+        !py_ns_slice(s->b, alias ? ts_node_child_by_field_name(child, TS_FIELD("alias")) : child,
+                     &t.text, &t.len)) {
         s->doubt = true;
         return;
     }
     const char *dot = alias ? NULL : memchr(t.text, '.', t.len);
     if (dot)
         t.len = (size_t)(dot - t.text);
+    py_settle_note_import(s, path, t, !plain);
     py_settle_bind(s, t, plain || !n->top);
 }
 
@@ -1901,13 +1975,78 @@ static void py_settle_import(PySettle *s, const PySettleNode *n) {
     while (more && !s->doubt) {
         const char *field = ts_tree_cursor_current_field_name(&cursor);
         TSNode child = ts_tree_cursor_current_node(&cursor);
-        if (strcmp(ts_node_type(child), "wildcard_import") == 0)
+        if (strcmp(ts_node_type(child), "wildcard_import") == 0) {
             s->doubt = !n->top;
-        else if (field && strcmp(field, "name") == 0)
+            if (!s->starred)
+                s->star = ts_node_start_byte(n->node);
+            s->starred = true;
+        } else if (field && strcmp(field, "name") == 0) {
             py_settle_import_name(s, n, child);
+        }
         more = ts_tree_cursor_goto_next_sibling(&cursor);
     }
     ts_tree_cursor_delete(&cursor);
+}
+
+/* The name a parameter binds. */
+static PyNsSlice py_settle_parameter(const PySettle *s, TSNode parameter) {
+    const char *kind = ts_node_type(parameter);
+    if (strcmp(kind, "default_parameter") == 0 || strcmp(kind, "typed_default_parameter") == 0)
+        return py_settle_identifier(s, ts_node_child_by_field_name(parameter, TS_FIELD("name")));
+    return py_settle_identifier(
+        s, strcmp(kind, "typed_parameter") == 0 ? ts_node_named_child(parameter, 0) : parameter);
+}
+
+/* The builtins that give the namespace or run code in it; the last ones are
+ * common names of variables. */
+static const char *const py_settle_builtins[] = {"globals", "exec", "eval", "vars", "locals"};
+enum { PY_SETTLE_VARIABLE_WORDS = 3 };
+
+static int py_settle_builtin_index(PyNsSlice t) {
+    for (int i = 0; t.text && i < PY_SETTLE_COUNT(py_settle_builtins); i++) {
+        if (py_settle_is(t, py_settle_builtins[i]))
+            return i;
+    }
+    return CBM_NOT_FOUND;
+}
+
+/* The first two arguments of a call, or parameters of a function; how many. */
+static int py_settle_first_two(TSNode list, TSNode two[PAIR_LEN]) {
+    int n = 0;
+    two[0] = two[SKIP_ONE] = (TSNode){0};
+    if (ts_node_is_null(list))
+        return 0;
+    TSTreeCursor cursor = ts_tree_cursor_new(list);
+    bool more = ts_tree_cursor_goto_first_child(&cursor);
+    for (; more && n < PAIR_LEN; more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode a = ts_tree_cursor_current_node(&cursor);
+        if (ts_node_is_named(a) && strcmp(ts_node_type(a), "comment") != 0)
+            two[n++] = a;
+    }
+    ts_tree_cursor_delete(&cursor);
+    return n;
+}
+
+/* The body `n` of the function `f`: read once what its parameters say. */
+static void py_settle_enter_function(const PySettle *s, const PySettleNode *f, PySettleNode *n) {
+    TSNode all = ts_node_child_by_field_name(f->node, TS_FIELD("parameters"));
+    if (ts_node_is_null(all))
+        return;
+    TSTreeCursor cursor = ts_tree_cursor_new(all);
+    for (bool more = ts_tree_cursor_goto_first_child(&cursor); more;
+         more = ts_tree_cursor_goto_next_sibling(&cursor)) {
+        TSNode parameter = ts_tree_cursor_current_node(&cursor);
+        int i = ts_node_is_named(parameter)
+                    ? py_settle_builtin_index(py_settle_parameter(s, parameter))
+                    : CBM_NOT_FOUND;
+        n->hidden |= i >= 0 ? 1U << i : 0;
+    }
+    ts_tree_cursor_delete(&cursor);
+    TSNode name = ts_node_child_by_field_name(f->node, TS_FIELD("name"));
+    TSNode two[PAIR_LEN];
+    if (s->depth == PAIR_LEN && py_settle_is(py_settle_identifier(s, name), "__getattr__") &&
+        py_settle_first_two(all, two) == SKIP_ONE)
+        n->asked = py_settle_parameter(s, two[0]);
 }
 
 static bool py_settle_push(PySettle *s, const TSTreeCursor *cursor) {
@@ -1922,8 +2061,13 @@ static bool py_settle_push(PySettle *s, const TSTreeCursor *cursor) {
     if (s->depth > 0) {
         const PySettleNode *p = &s->path[s->depth - 1];
         n.scope = p->scope;
+        n.hidden = p->hidden;
+        n.asked = p->asked;
         if (py_settle_field(&n, "body")) {
-            if (py_settle_kind(p, "function_definition") || py_settle_kind(p, "lambda"))
+            bool function = py_settle_kind(p, "function_definition") || py_settle_kind(p, "lambda");
+            if (function && s->deep)
+                py_settle_enter_function(s, p, &n);
+            if (function)
                 n.scope = PY_SCOPE_FUNCTION;
             else if (py_settle_kind(p, "class_definition") && p->scope == PY_SCOPE_MODULE)
                 n.scope = PY_SCOPE_CLASS;
@@ -2007,30 +2151,16 @@ static bool py_settle_visit_names(PySettle *s) {
     } else if (n->capture) {
         py_settle_bind(s, py_settle_identifier(s, n->node), true);
     }
-    return s->deep || py_settle_holds_statements(n);
-}
-
-static bool py_settle_has(const PySettleAliases *a, PyNsSlice t) {
-    for (int i = 0; t.text && i < a->count; i++) {
-        if (py_ns_slice_cmp(a->names[i], t.text, t.len) == 0)
-            return true;
-    }
-    return false;
+    /* `with (open(p) as f):` has its `as` in parentheses or in a tuple */
+    const PySettleNode *p = py_settle_at(s, 1);
+    return s->deep || py_settle_holds_statements(n) || (p && py_settle_kind(p, "with_item"));
 }
 
 /* The arguments of a call: 0, 1 or 2 for more, and the first. */
 static int py_settle_arguments(TSNode call, TSNode *first) {
-    TSNode args = ts_node_child_by_field_name(call, TS_FIELD("arguments"));
-    uint32_t count = ts_node_is_null(args) ? 0 : ts_node_named_child_count(args);
-    int n = 0;
-    *first = (TSNode){0};
-    for (uint32_t i = 0; i < count && n < PAIR_LEN; i++) {
-        TSNode a = ts_node_named_child(args, i);
-        if (strcmp(ts_node_type(a), "comment") == 0)
-            continue;
-        if (n++ == 0)
-            *first = a;
-    }
+    TSNode two[PAIR_LEN];
+    int n = py_settle_first_two(ts_node_child_by_field_name(call, TS_FIELD("arguments")), two);
+    *first = two[0];
     return n;
 }
 
@@ -2058,8 +2188,10 @@ static PyNsSlice py_settle_builtin(const PySettle *s, TSNode call) {
 static bool py_settle_is_sys_modules(const PySettle *s, TSNode node) {
     if (ts_node_is_null(node))
         return false;
-    if (strcmp(ts_node_type(node), "attribute") != 0)
-        return py_settle_is(py_settle_identifier(s, node), "modules");
+    if (strcmp(ts_node_type(node), "attribute") != 0) {
+        PyNsSlice t = py_settle_identifier(s, node);
+        return py_settle_is(t, "modules") || py_settle_has(&s->tables, t);
+    }
     PyNsSlice of = py_settle_identifier(s, ts_node_child_by_field_name(node, TS_FIELD("object")));
     return of.text && !py_settle_is(of, "self") && !py_settle_is(of, "cls") &&
            py_settle_is(
@@ -2067,23 +2199,46 @@ static bool py_settle_is_sys_modules(const PySettle *s, TSNode node) {
                "modules");
 }
 
+/* The same without a doubt: `modules` alone is also some program's own. */
+static bool py_settle_is_surely_sys_modules(const PySettle *s, TSNode node) {
+    if (!py_settle_is_sys_modules(s, node))
+        return false;
+    if (strcmp(ts_node_type(node), "attribute") != 0)
+        return py_settle_has(&s->tables, py_settle_identifier(s, node));
+    PyNsSlice of = py_settle_identifier(s, ts_node_child_by_field_name(node, TS_FIELD("object")));
+    return py_settle_is(of, "sys") || py_settle_is(of, "_sys");
+}
+
 typedef enum { PY_KEY_OTHER = 0, PY_KEY_OWN, PY_KEY_UNKNOWN } PySettleKey;
 
-/* What module the key `node` names: __name__ and a text that ends in this
- * module's name are its own. */
+/* What module the key `node` names: __name__, in a package __package__, and a
+ * text that ends in this module's name or in a dot are its own. */
 static PySettleKey py_settle_key(const PySettle *s, TSNode node) {
     PyNsSlice key;
     if (ts_node_is_null(node))
         return PY_KEY_UNKNOWN;
-    if (py_settle_is(py_settle_identifier(s, node), "__name__"))
+    PyNsSlice variable = py_settle_identifier(s, node);
+    if (py_settle_is(variable, "__name__") || (s->package && py_settle_is(variable, "__package__")))
         return PY_KEY_OWN;
     if (!py_ns_plain_string(s->b, node, &key.text, &key.len))
         return PY_KEY_UNKNOWN;
     size_t at = key.len;
     while (at > 0 && key.text[at - 1] != '.')
         at--;
-    bool own = key.len - at == s->own.len && memcmp(key.text + at, s->own.text, s->own.len) == 0;
-    return own ? PY_KEY_OWN : PY_KEY_OTHER;
+    PyNsSlice leaf = {key.text + at, key.len - at};
+    return (at > 0 && !leaf.len) || py_settle_same(leaf, s->own) ? PY_KEY_OWN : PY_KEY_OTHER;
+}
+
+/* Whether __import__(node) gives this module: `__import__("own.sub")` gives own. */
+static bool py_settle_imports_own(const PySettle *s, TSNode node) {
+    PyNsSlice key;
+    if (py_settle_key(s, node) == PY_KEY_OWN)
+        return true;
+    if (!s->package || ts_node_is_null(node) ||
+        !py_ns_plain_string(s->b, node, &key.text, &key.len))
+        return false;
+    const char *dot = memchr(key.text, '.', key.len);
+    return dot && py_settle_same((PyNsSlice){key.text, (size_t)(dot - key.text)}, s->own);
 }
 
 /* `sys.modules.<method>(key, ..)`: the method's name, and the key. */
@@ -2108,10 +2263,13 @@ static bool py_settle_is_module(const PySettle *s, TSNode node) {
         PyNsSlice f = py_settle_callee(s, node);
         if (py_settle_is(f, "getmodule"))
             return true;
-        if (py_settle_is(py_settle_modules_method(s, node, &first), "get"))
+        PyNsSlice method = py_settle_modules_method(s, node, &first);
+        if (py_settle_is(method, "get") || py_settle_is(method, "__getitem__"))
             return py_settle_key(s, first) != PY_KEY_OTHER;
-        return (py_settle_is(f, "__import__") || py_settle_is(f, "import_module")) &&
-               py_settle_arguments(node, &first) > 0 && py_settle_key(s, first) == PY_KEY_OWN;
+        bool builtin = py_settle_is(f, "__import__");
+        if ((!builtin && !py_settle_is(f, "import_module")) || !py_settle_arguments(node, &first))
+            return false;
+        return builtin ? py_settle_imports_own(s, first) : py_settle_key(s, first) == PY_KEY_OWN;
     }
     return strcmp(kind, "subscript") == 0 &&
            py_settle_is_sys_modules(s, ts_node_child_by_field_name(node, TS_FIELD("value"))) &&
@@ -2145,16 +2303,6 @@ static bool py_settle_is_space(const PySettle *s, TSNode node, PySettleScope sco
     TSNode first = {0};
     int args = py_settle_arguments(node, &first);
     return args == 0 ? scope == PY_SCOPE_MODULE : vars && py_settle_is_module(s, first);
-}
-
-static void py_settle_alias(PySettle *s, PySettleAliases *a, PyNsSlice t) {
-    if (!t.text || py_settle_has(a, t))
-        return;
-    const char *copy = py_settle_text(s, t);
-    if (a->count == PY_SETTLE_ALIASES)
-        s->doubt = true;
-    else if (copy)
-        a->names[a->count++] = copy;
 }
 
 /* An expression that gives one of its parts: `x or y`, `a if c else b`, `(x)`. */
@@ -2194,10 +2342,17 @@ static bool py_settle_visit_aliases(PySettle *s) {
         bool space = false;
         bool module = false;
         py_settle_gives(s, right, n->scope, 0, &space, &module);
+        bool table = py_settle_is_sys_modules(s, right);
+        /* `K.ns`, `self.mods`: an attribute is not followed */
+        bool attribute = !left.text || n->scope == PY_SCOPE_CLASS;
+        s->doubt = s->doubt || (attribute && py_settle_is_surely_sys_modules(s, right)) ||
+                   ((space || module) && n->scope == PY_SCOPE_CLASS);
         if (space)
             py_settle_alias(s, &s->spaces, left);
         if (module)
             py_settle_alias(s, &s->modules, left);
+        if (table)
+            py_settle_alias(s, &s->tables, left);
     }
     return true;
 }
@@ -2251,15 +2406,25 @@ static bool py_settle_getattr_reads(const PySettle *s, TSNode call, bool space) 
            !py_settle_is(name, "__delattr__");
 }
 
+/* Whether a call is one of py_settle_readers: a builtin, or inspect's and
+ * importlib's by the last name; any other method is some object's own. */
+static bool py_settle_is_reader(const PySettle *s, TSNode call) {
+    PyNsSlice f = py_settle_builtin(s, call);
+    if (!f.text) {
+        f = py_settle_callee(s, call);
+        return py_settle_is(f, "getmembers") || py_settle_is(f, "import_module");
+    }
+    return py_settle_in(py_settle_readers, PY_SETTLE_COUNT(py_settle_readers), f);
+}
+
 /* An argument of a call that only reads it; `up`: the argument's level. */
 static bool py_settle_read_by_call(const PySettle *s, int up, bool space) {
     const PySettleNode *call = py_settle_at(s, up + 2);
     if (!call || !py_settle_kind(call, "call"))
         return false;
-    PyNsSlice f = py_settle_callee(s, call->node);
-    if (py_settle_is(f, "getattr"))
+    if (py_settle_is(py_settle_builtin(s, call->node), "getattr"))
         return py_settle_getattr_reads(s, call->node, space);
-    if (py_settle_in(py_settle_readers, PY_SETTLE_COUNT(py_settle_readers), f))
+    if (py_settle_is_reader(s, call->node))
         return true;
     if (!space)
         return false;
@@ -2351,6 +2516,25 @@ static bool py_settle_all_kept(const PySettle *s) {
     return py_settle_place_reads(s, 0);
 }
 
+/* Whether exec or eval gets a namespace of its own: a second argument other
+ * than None. */
+static bool py_settle_runs_apart(const PySettle *s, TSNode call) {
+    TSNode two[PAIR_LEN];
+    if (py_settle_first_two(ts_node_child_by_field_name(call, TS_FIELD("arguments")), two) <
+        PAIR_LEN)
+        return false;
+    TSNode given = two[SKIP_ONE];
+    if (strcmp(ts_node_type(given), "keyword_argument") == 0) {
+        if (!py_settle_is(
+                py_settle_identifier(s, ts_node_child_by_field_name(given, TS_FIELD("name"))),
+                "globals"))
+            return false;
+        given = ts_node_child_by_field_name(given, TS_FIELD("value"));
+    }
+    return !ts_node_is_null(given) && strcmp(ts_node_type(given), "none") != 0 &&
+           strcmp(ts_node_type(given), "list_splat") != 0;
+}
+
 /* A call that writes the namespace by itself. */
 static bool py_settle_call_writes(const PySettle *s, TSNode call) {
     TSNode first = {0};
@@ -2358,49 +2542,49 @@ static bool py_settle_call_writes(const PySettle *s, TSNode call) {
     PyNsSlice builtin = py_settle_builtin(s, call);
     if (py_settle_is(builtin, "exec") || py_settle_is(builtin, "eval") ||
         py_settle_is(f, "exec_") || py_settle_is(f, "execfile"))
-        return py_settle_arguments(call, &first) < PAIR_LEN;
+        return !py_settle_runs_apart(s, call);
     PyNsSlice method = py_settle_modules_method(s, call, &first);
     return py_settle_is(method, "update") ||
            ((py_settle_is(method, "setdefault") || py_settle_is(method, "__setitem__")) &&
             py_settle_key(s, first) != PY_KEY_OTHER);
 }
 
-/* The name a parameter binds. */
-static PyNsSlice py_settle_parameter(const PySettle *s, TSNode parameter) {
-    const char *kind = ts_node_type(parameter);
-    if (strcmp(kind, "default_parameter") == 0 || strcmp(kind, "typed_default_parameter") == 0)
-        return py_settle_identifier(s, ts_node_child_by_field_name(parameter, TS_FIELD("name")));
-    return py_settle_identifier(
-        s, strcmp(kind, "typed_parameter") == 0 ? ts_node_named_child(parameter, 0) : parameter);
-}
-
-/* Whether a function around the current node has a parameter called `word`. */
-static bool py_settle_has_parameter(const PySettle *s, const char *word) {
-    for (int up = 1; py_settle_at(s, up); up++) {
-        const PySettleNode *f = py_settle_at(s, up);
-        if (!py_settle_field(py_settle_at(s, up - 1), "body") ||
-            (!py_settle_kind(f, "function_definition") && !py_settle_kind(f, "lambda")))
-            continue;
-        TSNode all = ts_node_child_by_field_name(f->node, TS_FIELD("parameters"));
-        uint32_t count = ts_node_is_null(all) ? 0 : ts_node_named_child_count(all);
-        for (uint32_t i = 0; i < count; i++) {
-            if (py_settle_is(py_settle_parameter(s, ts_node_named_child(all, i)), word))
-                return true;
-        }
-    }
-    return false;
-}
-
-/* `globals`, `exec` or `eval` as a value: `g = globals`. */
+/* `globals`, `exec` or `eval` as a value, `vars` or `locals` given to another
+ * name (both are names of variables, too): `g = globals`. */
 static bool py_settle_builtin_escapes(const PySettle *s) {
-    static const char *const words[] = {"globals", "exec", "eval"};
     const PySettleNode *n = py_settle_at(s, 0);
+    int i = py_settle_builtin_index(py_settle_identifier(s, n->node));
+    if (i < 0 || py_settle_field(n, "function") || (n->hidden & (1U << i)))
+        return false;
+    return i < PY_SETTLE_VARIABLE_WORDS ||
+           (py_settle_field(n, "right") && py_settle_kind(py_settle_at(s, 1), "assignment"));
+}
+
+/* Whether the namespace at the current node is the one of `globals()[name] = v`
+ * in the module's own __getattr__(name). */
+static bool py_settle_caches(const PySettle *s) {
+    const PySettleNode *n = py_settle_at(s, 0);
+    const PySettleNode *p = py_settle_at(s, 1);
+    if (!n->asked.text || !p || !py_settle_kind(p, "subscript") || !py_settle_field(p, "left"))
+        return false;
+    return py_settle_same(
+        py_settle_identifier(s, ts_node_child_by_field_name(p->node, TS_FIELD("subscript"))),
+        n->asked);
+}
+
+/* Whether the current identifier gives the parameter of the module's
+ * __getattr__ another value, or uses that function as any other. */
+static bool py_settle_rekeys(const PySettle *s, bool read) {
+    const PySettleNode *n = py_settle_at(s, 0);
+    const PySettleNode *p = py_settle_at(s, 1);
     PyNsSlice t = py_settle_identifier(s, n->node);
-    for (int i = 0; i < PY_SETTLE_COUNT(words); i++) {
-        if (py_settle_is(t, words[i]))
-            return !py_settle_field(n, "function") && !py_settle_has_parameter(s, words[i]);
-    }
-    return false;
+    if (read && py_settle_is(t, "__getattr__"))
+        return true;
+    if (!py_settle_same(t, n->asked))
+        return false;
+    if (read)
+        return py_settle_kind(p, "augmented_assignment") && py_settle_field(n, "left");
+    return !py_settle_field(n, "attribute") && !py_settle_kind(p, "keyword_argument");
 }
 
 /* Third walk: the first write of the namespace ends it. */
@@ -2419,17 +2603,22 @@ static bool py_settle_visit_writes(PySettle *s) {
     } else if (identifier) {
         if (py_settle_is(py_settle_identifier(s, n->node), "__all__"))
             s->all_doubt = s->all_doubt || !py_settle_all_kept(s);
-        if (!py_settle_is_read(s))
+        bool read = py_settle_is_read(s);
+        s->rekeyed = s->rekeyed || py_settle_rekeys(s, read);
+        if (!read)
             return true;
         if (py_settle_builtin_escapes(s)) {
             s->doubt = true;
             return false;
         }
     } else if (!py_settle_kind(n, "attribute") && !py_settle_kind(n, "subscript")) {
+        s->rekeyed = s->rekeyed || py_settle_kind(n, "nonlocal_statement");
         return true;
     }
     bool space = py_settle_is_space(s, n->node, n->scope);
-    if (space || py_settle_is_module(s, n->node))
+    if (space && py_settle_caches(s))
+        s->cached = true;
+    else if (space || py_settle_is_module(s, n->node))
         s->doubt = !py_settle_harmless(s, space);
     return true;
 }
@@ -2458,21 +2647,14 @@ static bool py_settle_scan_words(const CBMExtractCtx *ctx, int *all_words) {
     return deep;
 }
 
-/* Names an import of this very module binds. A module own.py that says `import
- * own` means another one. */
-static void py_settle_self_imports(PySettle *s) {
+/* The imports in functions, which the first walk need not see. */
+static void py_settle_function_imports(PySettle *s) {
     const CBMImportArray *imports = &s->b->ctx->result->imports;
     for (int i = 0; i < imports->count; i++) {
         const CBMImport *imp = &imports->items[i];
-        const char *dot = imp->module_path ? strrchr(imp->module_path, '.') : NULL;
-        const char *leaf = dot ? dot + 1 : imp->module_path;
-        size_t len = imp->local_name ? strlen(imp->local_name) : 0;
-        /* `import a.own` binds a, not own */
-        bool root = dot && len && strncmp(imp->module_path, imp->local_name, len) == 0 &&
-                    imp->module_path[len] == '.';
-        if (leaf && len && !root && (dot || s->package) &&
-            py_ns_slice_cmp(leaf, s->own.text, s->own.len) == 0)
-            py_settle_alias(s, &s->modules, (PyNsSlice){imp->local_name, len});
+        if (imp->module_path && imp->local_name)
+            py_settle_note_import(s, (PyNsSlice){imp->module_path, strlen(imp->module_path)},
+                                  (PyNsSlice){imp->local_name, strlen(imp->local_name)}, false);
     }
 }
 
@@ -2491,16 +2673,24 @@ static bool py_settle_needed(const CBMPyNamespaceFacts *facts, int *all_facts) {
     return needed;
 }
 
-/* The names no star import decides: the module binds them otherwise. */
+/* Whether the module, not its first star import, decides a name: it binds it in
+ * a way the facts do not list, or more than once and again after the star. (Of a
+ * name bound twice before the star the star has the last word.) A later star
+ * uses the same answer, which can only leave out too much. */
+static bool py_settle_beats_star(const PySettle *s, const PySettleName *n) {
+    return n->other || (n->bindings > 1 && n->last > s->star);
+}
+
+/* The names no star import decides. */
 static const char **py_settle_other_names(PySettle *s, int *count) {
     int n = 0;
     for (int i = 0; i < s->name_count; i++)
-        n += s->names[i]->other;
+        n += py_settle_beats_star(s, s->names[i]);
     *count = 0;
     const char **out = n ? py_ns_alloc(s->b, (size_t)n * sizeof(*out)) : NULL;
     for (int i = 0; out && i < s->name_count; i++) {
         const PySettleName *name = s->names[i];
-        if (!name->other)
+        if (!py_settle_beats_star(s, name))
             continue;
         out[*count] = py_ns_copy(s->b, name->name, strlen(name->name));
         if (!out[*count])
@@ -2545,17 +2735,20 @@ static void py_settle_facts(PyNamespaceBuilder *b) {
     s.index = cbm_ht_create(CBM_SZ_64);
     if (!s.index)
         return;
-    py_settle_self_imports(&s);
-    s.deep = s.deep || s.modules.count > 0;
+    py_settle_function_imports(&s);
     py_settle_walk(&s, py_settle_visit_names);
+    s.deep = s.deep || s.modules.count > 0;
     int before = CBM_NOT_FOUND;
-    for (int round = 0; s.deep && !s.doubt && before != s.spaces.count + s.modules.count; round++) {
-        before = s.spaces.count + s.modules.count;
+    for (int round = 0;
+         s.deep && !s.doubt && before != s.spaces.count + s.modules.count + s.tables.count;
+         round++) {
+        before = s.spaces.count + s.modules.count + s.tables.count;
         py_settle_walk(&s, py_settle_visit_aliases);
         s.doubt = s.doubt || round == PY_SETTLE_ALIAS_ROUNDS;
     }
     if (s.deep && !s.doubt)
         py_settle_walk(&s, py_settle_visit_writes);
+    s.doubt = s.doubt || (s.cached && s.rekeyed);
     if (!s.doubt && !b->failure)
         py_settle_mark(&s);
     cbm_ht_free(s.index);

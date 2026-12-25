@@ -22596,6 +22596,24 @@ TEST(python_namespace_facts_settled_imports) {
         "print(1)\ndef __getattr__(name):\n    raise AttributeError(name)\n",
         "print(1)\nF: object\n",
         "def go(names):\n    pass\ngo(locals())\nlogger = f()\n", /* a call proved harmless */
+        "exec('F = 1', globals={})\n",
+        "x = inspect.getmembers(sys.modules[__name__])\ny = builtins.len(globals())\n",
+        "if x:\n    import pkg.sub as m\n    m.F = 1\n",
+        "from .m import modules, load as import_module\nmodules.a = import_module('x')\n",
+        "vars = f()\nprint(vars)\n",
+        "m = sys.modules\nx = m['other']\nx.F = 1\ndel m['a.b']\nprint(m[__name__].F)\n",
+        "from sys import modules as m\nm['other'].F = 1\nfor k in list(m):\n    print(k)\n",
+        "print(1)\nclass C:\n    def __init__(self, modules):\n        self.modules = modules\n",
+        "print(sys)\nclass C:\n    modules = app.modules\n",
+        "print(1)\ndef g(vars, c):\n    x = vars\n    return eval(c, {'x': x})\n",
+        /* a lazy import that keeps what it was asked for: never a name that is there */
+        ("print(1)\ndef __getattr__(name):\n    if name not in LAZY:\n"
+         "        raise AttributeError(name)\n    globals()[name] = v = load(name)\n    return "
+         "v\n"),
+        ("print(1)\ndef __getattr__(name):\n    def keep(v):\n        globals()[name] = v\n"
+         "    keep(load(name))\n"),
+        ("print(1)\ndef __getattr__(key: str):\n    v = load(key=LAZY[key]).key\n"
+         "    globals()[key] = v\n    return v\n"),
     };
     static const char *const open[] = {
         "globals()['x'] = 1\n",
@@ -22653,12 +22671,57 @@ TEST(python_namespace_facts_settled_imports) {
         "if x:\n    from .m2 import *\n",
         "for i, F in y:\n    pass\n",
         "with y as F:\n    pass\n",
+        "with (y as F):\n    pass\n",
+        "with (y as F,):\n    pass\n",
         "try:\n    pass\nexcept ValueError as F:\n    pass\n",
         "print(F := 1)\n",
         "x = [(F := i) for i in y]\n",
         "match y:\n    case int() as F:\n        pass\n",
         "match y:\n    case F:\n        pass\n",
         "a, *F = y()\n",
+        "exec('x = 1', None)\n",
+        "exec('x = 1', locals={})\n",
+        "exec('x = 1', globals=None)\n",
+        "eval(c, *d)\n",
+        "v = vars\nv()['x'] = 1\n",
+        "v = locals\nv()['x'] = 1\n",
+        "m = sys.modules\nm[__name__].x = 1\n",
+        "from sys import modules as m\nm[__name__].x = 1\n",
+        "m = sys.modules\nn = m\nme = n[__name__]\nme.x = 1\n",
+        "m = sys.modules\nm.update(x)\n",
+        "m = sys.modules\nC.mods = m\nC.mods[__name__].x = 1\n",
+        "print(1)\nclass C:\n    mods = sys.modules\nC.mods[__name__].x = 1\n",
+        "print(1)\ndef g(o):\n    o.mods = sys.modules\n    o.mods[__name__].x = 1\n",
+        "from importlib import import_module as load\nload(__name__).x = 1\n",
+        "from builtins import globals as g\ng()['x'] = 1\n",
+        "sys.modules.__getitem__(__name__).x = 1\n",
+        "importlib.import_module(__package__).x = 1\n",
+        "importlib.import_module('.', __name__).x = 1\n",
+        "reader.dict(globals())\n",
+        "g.getattr(sys.modules[__name__], 'x')\n",
+        "if x:\n    import pkg\n    pkg.x = 1\n",
+        "try:\n    import pkg as me\nexcept ImportError:\n    me = None\nme.x = 1\n",
+        "print(1)\ndef g():\n    import pkg\n    pkg.x = 1\n",
+        "class C:\n    ns = globals()\nC.ns['x'] = 1\n",
+        "class C:\n    me = sys.modules[__name__]\nC.me.x = 1\n",
+        "import pkg.sub\npkg.x = 1\n",
+        "__import__('pkg.sub').x = 1\n",
+        /* no lazy import of what is asked for: another key, function or use */
+        "print(1)\ndef __getattr__(name):\n    globals()['x'] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    del globals()[name]\n",
+        "print(1)\ndef __getattr__(name):\n    globals()[name].x = globals()\n",
+        "print(1)\ndef load(name):\n    globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(a, name):\n    globals()[name] = 1\n",
+        "@once\ndef __getattr__(name):\n    globals()[name] = 1\n",
+        "class C:\n    def __getattr__(name):\n        globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    name = 'x'\n    globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    name += 'x'\n    globals()[name] = 1\n",
+        "print(1)\ndef __getattr__(name):\n    for name in LAZY:\n        globals()[name] = 1\n",
+        ("print(1)\ndef __getattr__(name):\n    def g():\n        nonlocal name\n"
+         "        name = 'x'\n    g()\n    globals()[name] = 1\n"),
+        ("print(1)\ndef __getattr__(name):\n    def put(name):\n        globals()[name] = 1\n"
+         "    put('x')\n"),
+        "print(1)\ndef __getattr__(name):\n    globals()[name] = 1\nload = __getattr__\n",
     };
     enum { KEPT = sizeof(kept) / sizeof(kept[0]), OPEN = sizeof(open) / sizeof(open[0]) };
     int wrong = 0;
@@ -22694,6 +22757,13 @@ TEST(python_namespace_facts_settled_by_file_name) {
         /* a module redis.py that imports redis means another one */
         {"lib/redis.py", "from .m import F\nimport redis\nredis.F = 1\n", "F", 1},
         {"lib/redis/__init__.py", "from .m import F\nimport redis\nredis.F = 1\n", "F", 0},
+        /* own/__init__.py: `import own.sub` binds own; in own.py that is another */
+        {"lib/redis/__init__.py", "from .m import F\nimport redis.a\nredis.F = 1\n", "F", 0},
+        {"lib/redis.py", "from .m import F\nimport redis.a\nredis.F = 1\n", "F", 1},
+        {"lib/redis.py", "from .m import F\n__import__('redis.a').F = 1\n", "F", 1},
+        {"lib/redis/__init__.py", "from .m import F\n__import__('a.b').F = 1\n", "F", 1},
+        /* the package of a module is not the module */
+        {"lib/redis.py", "from .m import F\nimport_module(__package__).F = 1\n", "F", 1},
         {"lib/mod.py", "from .m import F\nfrom lib import mod\nmod.F = 1\n", "F", 0},
         {"lib/mod.py", "from .m import F\nimport lib.mod as me\nme.F = 1\n", "F", 0},
         /* no import can name this file, nor its names */
@@ -22731,6 +22801,17 @@ TEST(python_namespace_facts_settled_star_and_all) {
          "def own():\n    pass\nx = 1\n",
          CBM_PY_NS_IMPORT_STAR, 1, "F x"},
         {"from .m import *\nglobals()['x'] = 1\n", CBM_PY_NS_IMPORT_STAR, 0, ""},
+        /* a name two imports bind: the later one after the star decides, after
+         * both the star does; a second star asks nothing new */
+        {"from .a import F\nfrom .m import *\nfrom .b import F\nprint(1)\n", CBM_PY_NS_IMPORT_STAR,
+         1, "F"},
+        {"from .a import F\nfrom .b import F\nfrom .m import *\nprint(1)\n", CBM_PY_NS_IMPORT_STAR,
+         1, ""},
+        {"from .m import *\nif TYPE_CHECKING:\n    from .a import F\nfrom .b import F\nprint(1)\n",
+         CBM_PY_NS_IMPORT_STAR, 1, "F"},
+        {"from .m import *\nfrom .a import F\nfrom .a import F\nfrom .n import *\nprint(1)\n",
+         CBM_PY_NS_IMPORT_STAR, 1, "F"},
+        {"from .m import *\nfrom .a import F\nprint(1)\n", CBM_PY_NS_IMPORT_STAR, 1, ""},
         {"from .m import *\nx = 1\n", CBM_PY_NS_IMPORT_STAR, 0, ""}, /* nothing to outlive */
         {"__all__ = ['a']\nprint(1)\n", CBM_PY_NS_ALL_SET, 1, NULL},
         {"__all__ = ['a']\nprint(1)\n__all__ += ['b']\n", CBM_PY_NS_ALL_APPEND, 1, NULL},
@@ -22747,9 +22828,12 @@ TEST(python_namespace_facts_settled_star_and_all) {
         int got = py_facts_valid_complete(r) ? py_facts_settled(r, cases[i].kind, NULL)
                                              : CBM_NOT_FOUND;
         char names[64] = "";
-        for (int k = 0; got >= 0 && cases[i].names && k < r->py_namespace.items[0].name_count; k++)
+        const CBMPyNamespaceFact *f = got >= 0 ? r->py_namespace.items : NULL;
+        while (f && f->kind != cases[i].kind)
+            f++;
+        for (int k = 0; f && cases[i].names && k < f->name_count; k++)
             snprintf(names + strlen(names), sizeof(names) - strlen(names), "%s%s", k ? " " : "",
-                     r->py_namespace.items[0].names[k]);
+                     f->names[k]);
         if (got != cases[i].settled || (cases[i].names && strcmp(names, cases[i].names) != 0)) {
             printf("  settled %d (%s), want %d (%s) in:\n%s", got, names, cases[i].settled,
                    cases[i].names ? cases[i].names : "", cases[i].source);
