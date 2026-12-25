@@ -138,9 +138,9 @@ static const cbm_gbuf_node_t *pc_find_by_computed_qn(const cbm_gbuf_t *gbuf, con
 }
 
 /* The import map of rel_path. *out_vals_owned says who owns the value strings:
- * the JS/TS map is cbm_pxc_build_import_map's (values owned), every other
- * path borrows its values from the graph buffer. free_import_map takes the
- * same flag. */
+ * the maps of JS/TS, Java and Kotlin come from pass_lsp_cross.c with values of
+ * their own, every other path borrows its values from the graph buffer.
+ * free_import_map takes the same flag. */
 static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLanguage language,
                             const CBMFileResult *result, const char ***out_keys,
                             const char ***out_vals, int *out_count, bool *out_vals_owned) {
