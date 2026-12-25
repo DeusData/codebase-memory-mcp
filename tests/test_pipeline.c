@@ -49589,6 +49589,66 @@ TEST(incremental_routes_python_grpc_module_key) {
     PASS();
 }
 
+/* The package lies below src/ and its generated files are not in the project: the
+ * module keeps the name the import gives it, without the source root, as no
+ * .proto lies at src/shop/gen/. The same holds without any __init__.py. Once
+ * the generated file is there, the key has the proto package. */
+TEST(incremental_routes_python_grpc_module_key_below_src) {
+#define PY_SRC_CALL(import, stub, argument) \
+import "\n\n\ndef get(channel):\n    return " stub "(channel).GetCart(" argument ")\n"
+#define PY_SRC_KEY "__grpc__shop.gen.cart_pb2_grpc.CartService/GetCart"
+#define PY_SRC_LINKED "HANDLES fdinc.protos.shop.gen.cart.GetCart -> " PY_SRC_KEY " "
+#define PY_SRC_FORM(import, stub) \
+    { PY_SRC_CALL(import, stub, "'a'"), PY_SRC_CALL(import, stub, "'b'") }
+    static const char *const forms[][2] = {
+        PY_SRC_FORM("from shop.gen.cart_pb2_grpc import CartServiceStub", "CartServiceStub"),
+        PY_SRC_FORM("from shop.gen import cart_pb2_grpc", "cart_pb2_grpc.CartServiceStub"),
+        PY_SRC_FORM("from shop.gen import cart_pb2_grpc as carts", "carts.CartServiceStub"),
+        PY_SRC_FORM("import shop.gen.cart_pb2_grpc as carts", "carts.CartServiceStub")};
+    const rti_edit_t generated = {"src/shop/gen/cart_pb2_grpc.py",
+                                  "class CartServiceStub(object):\n"
+                                  "    def __init__(self, channel):\n"
+                                  "        self.GetCart = channel.unary_unary(\n"
+                                  "                '/shop.v1.CartService/GetCart',\n"
+                                  "                )\n"};
+    enum { FORMS = sizeof(forms) / sizeof(forms[0]) };
+    int wrong = 0;
+    for (int i = 0; i < 2 * FORMS + 2; i++) {
+        const char *const *form = forms[i < 2 * FORMS ? i / 2 : 0];
+        const bool no_init = i == 2 * FORMS;
+        const bool added = i > 2 * FORMS;
+        const rti_edit_t extra[] = {{"protos/shop/gen/cart.proto",
+                                     "syntax = \"proto3\";\n\npackage shop.v1;\n\n"
+                                     "message Req {}\n\nservice CartService {\n"
+                                     "  rpc GetCart (Req) returns (Req);\n}\n"},
+                                    {"src/shop/cart.py", form[0]},
+                                    {"src/shop/__init__.py", ""}};
+        const rti_edit_t caller = {"src/shop/cart.py", form[1]};
+        const rti_case_t c = {.name = form[0],
+                              .fillers = i % 2 ? 60 : 0,
+                              .extra = extra,
+                              .n_extra = no_init ? 2 : 3,
+                              .edits = added ? &generated : &caller,
+                              .n_edits = 1,
+                              .want_route =
+                                  added ? RTI_ANY_ROUTE : CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                              .base_qn = PY_SRC_KEY,
+                              .after_qn = PY_SRC_KEY,
+                              .after_present = !added,
+                              .base_call = PY_SRC_LINKED,
+                              .after_call = added ? "GRPC_CALLS fdinc.src.shop.cart.get -> "
+                                                    "__grpc__shop.v1.CartService/GetCart "
+                                                  : PY_SRC_LINKED};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+#undef PY_SRC_FORM
+#undef PY_SRC_LINKED
+#undef PY_SRC_KEY
+#undef PY_SRC_CALL
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* An edit of the caller, and one of the generated file that changes the package
  * it calls: both end where a full index does, in a small project and a large one. */
 TEST(incremental_routes_python_grpc_client) {
@@ -59300,6 +59360,7 @@ SUITE(pipeline_c) {
     RUN_TEST(python_grpc_client_calls);
     RUN_TEST(python_grpc_module_key_needs_the_path_of_the_proto);
     RUN_TEST(incremental_routes_python_grpc_module_key);
+    RUN_TEST(incremental_routes_python_grpc_module_key_below_src);
     RUN_TEST(incremental_routes_python_grpc_client);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);
     RUN_TEST(incremental_routes_grpc_client_package_changed_issue953);
