@@ -572,7 +572,8 @@ typedef struct {
     const char *to;
 } cbm_cpp_include_t;
 
-/* Scala top-level index (pass_pkgmap.c); see cbm_pipeline_import_maps_build. */
+/* Index of top-level names, for Scala and for Java and Kotlin imports
+ * (pass_pkgmap.c); see cbm_pipeline_import_maps_build. */
 typedef struct cbm_scala_index cbm_scala_index_t;
 
 /* The env join's inputs held by the unchanged files of an incremental
@@ -1177,10 +1178,13 @@ void cbm_pipeline_emit_field_call_usage(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t 
  *      in-graph definition node of the same simple name in a different file
  *      (Rust `use crate::util::helper`, Java `import com.example.Util`, ...).
  *
- * `namespace_map` may be NULL (skips step 2).  `scala_index` is the Scala
- * top-level index from cbm_pipeline_import_maps_build (NULL when no Scala
- * file is among the importers).  `source_file_qn` is the importing file's
- * __file__ QN, used to avoid self-imports in step 3. */
+ * A Java or Kotlin import (cbm_import_names_declaration) stops after step 1:
+ * its target is the file that declares the imported name, or none.
+ *
+ * `namespace_map` may be NULL (skips step 2 and that rule).  `scala_index` is
+ * the index of top-level names from cbm_pipeline_import_maps_build (NULL when
+ * no Scala, Java or Kotlin file is among the importers).  `source_file_qn` is
+ * the importing file's __file__ QN, used to avoid self-imports in step 3. */
 const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t *ctx,
                                                         const char *source_rel,
                                                         const char *source_file_qn,
@@ -1201,8 +1205,9 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_rust_type_import(const cbm_pipeline_
  *     in a file whose package clause is `<package>`, plus the package's
  *     wildcard target, so the Scala resolver does every step in O(1). A name
  *     declared at top level by two files of a split package is recorded as
- *     ambiguous and never binds. NULL unless a Scala file is among `files`
- *     (only the Scala resolver reads it).
+ *     ambiguous and never binds. For Java and Kotlin it maps the same names to
+ *     all files declaring them. Each part is there only when a file of its
+ *     language is among `files`; NULL when none is.
  *
  * `namespaces[i]` is the clause of files[i] or NULL — a caller that spilled
  * results must still supply it (cbm_result_spill_namespace): a file missing
@@ -1216,6 +1221,11 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
                                     int file_count, const char *const *namespaces,
                                     CBMHashTable **namespace_map, cbm_scala_index_t **scala_index);
 void cbm_pipeline_import_maps_free(CBMHashTable *namespace_map, cbm_scala_index_t *scala_index);
+
+/* Whether an import of this language names a declaration through its package
+ * alone (Java, Kotlin): the file declaring it is the target, and a package no
+ * file of the project declares has none. */
+bool cbm_import_names_declaration(CBMLanguage lang);
 
 /* PHP binding arrays borrow current result and graph strings. Free before
  * releasing/reloading the result; never cache this state across files. */
@@ -2643,8 +2653,14 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      stored order, which differs from run to run, and the re-parsed files
  *      last or first. An index that went through updates may hold those
  *      choices, so it rebuilds once on upgrade.
+ *  72: Java and Kotlin: an import goes to the file that declares the imported
+ *      name, not to the first file of its package, and a package the project
+ *      does not declare gives no edge instead of a guess by name
+ *      (pass_pkgmap.c). The calls that rest on the imports change with them.
+ *      An index built before holds the old edges for its unchanged files, so
+ *      it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 71 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 72 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

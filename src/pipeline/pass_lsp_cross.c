@@ -2768,6 +2768,39 @@ static char *pxc_kotlin_import_from_metadata(const CBMFileResult *result, const 
     return strdup(path);
 }
 
+/* A Java import names a type or a static member, and its edge the file that
+ * declares it. The map's value is the declaration itself, which the QNs of its
+ * members extend (`Type.member`); a File node's QN is extended by none. The
+ * file gives the directory its QNs start with, the import's last names the
+ * rest: one for a type, more for a nested type or a member. NULL when the file
+ * holds no such node. */
+static char *pxc_java_import_declaration(const cbm_gbuf_t *gbuf, const CBMFileResult *result,
+                                         const char *local_name, const cbm_gbuf_node_t *target) {
+    static const char file_suffix[] = ".__file__";
+    const char *path = pxc_unique_import_path(result, local_name, NULL);
+    size_t qn_len = strlen(target->qualified_name);
+    size_t name_len = target->name ? strlen(target->name) : 0;
+    size_t cut = strlen(file_suffix) + name_len + SKIP_ONE; /* ".Foo.java.__file__" */
+    if (!path || !target->file_path || strcmp(target->label, "File") != 0 || qn_len <= cut) {
+        return NULL;
+    }
+    const char *tail = path + strlen(path);
+    while (tail > path) {
+        do {
+            tail--;
+        } while (tail > path && tail[-1] != '.');
+        char qn[CBM_SZ_1K];
+        int n =
+            snprintf(qn, sizeof(qn), "%.*s.%s", (int)(qn_len - cut), target->qualified_name, tail);
+        const cbm_gbuf_node_t *node =
+            n > 0 && (size_t)n < sizeof(qn) ? cbm_gbuf_find_named_by_qn(gbuf, qn) : NULL;
+        if (node && node->file_path && strcmp(node->file_path, target->file_path) == 0) {
+            return strdup(node->qualified_name);
+        }
+    }
+    return NULL;
+}
+
 /* IMPORTS edges correctly target dependency modules, but Python from-imports
  * also carry a source-level member: `from target import handler` is extracted
  * as module_path=`target.handler` while its edge targets Module `P.target`.
@@ -2776,13 +2809,18 @@ static char *pxc_kotlin_import_from_metadata(const CBMFileResult *result, const 
  * resulting exact QN before it earns CALL_REFERENCE. calls_reach (the
  * Python CALLS reach map, cbm_pxc_build_calls_import_map): the target's own
  * QN, no member reattached, as the sequential route's CALLS map holds it. */
-static char *pxc_import_value_qn(CBMLanguage lang, const CBMFileResult *result,
-                                 const char *local_name, const cbm_gbuf_node_t *target,
-                                 bool calls_reach) {
+static char *pxc_import_value_qn(const cbm_gbuf_t *gbuf, CBMLanguage lang,
+                                 const CBMFileResult *result, const char *local_name,
+                                 const cbm_gbuf_node_t *target, bool calls_reach) {
     if (!target || !target->qualified_name)
         return NULL;
     if (lang == CBM_LANG_KOTLIN)
         return pxc_kotlin_import_from_metadata(result, local_name);
+    if (lang == CBM_LANG_JAVA) {
+        char *declaration = pxc_java_import_declaration(gbuf, result, local_name, target);
+        if (declaration)
+            return declaration;
+    }
     if (lang != CBM_LANG_PYTHON || calls_reach)
         return strdup(target->qualified_name);
 
@@ -3086,7 +3124,8 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project
         bool binds = include_type_only ||
                      (calls_reach ? pxc_python_row_binds_runtime(result, local, target)
                                   : cbm_imports_local_binds_runtime_name(imports, local));
-        char *value = binds ? pxc_import_value_qn(lang, result, local, target, calls_reach) : NULL;
+        char *value =
+            binds ? pxc_import_value_qn(gbuf, lang, result, local, target, calls_reach) : NULL;
         if (!value) {
             free(local);
             continue;
@@ -3117,7 +3156,7 @@ static int pxc_build_import_map_impl(const cbm_gbuf_t *gbuf, const char *project
         } else if (calls_reach) {
             const cbm_gbuf_node_t *node =
                 pxc_python_import_reach_node(gbuf, project_name, imp->local_name, path);
-            value = pxc_import_value_qn(lang, result, imp->local_name, node, true);
+            value = pxc_import_value_qn(gbuf, lang, result, imp->local_name, node, true);
         } else {
             value = pxc_python_import_from_metadata(gbuf, project_name, rel_path, imp->local_name,
                                                     path);

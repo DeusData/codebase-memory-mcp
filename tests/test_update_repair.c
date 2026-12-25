@@ -660,6 +660,48 @@ TEST(update_repair_keeps_package_file_order_parallel) {
     PASS();
 }
 
+/* ── An import names a declaration: an edit that adds, takes away or moves the
+ *    declared name changes the importer's edge, though the importer is not
+ *    edited. The route is the update's choice ─────────────────────── */
+
+#define UR_TWO_CLASSES "package com.x.dto;\n\npublic class Beta {}\n\nclass Late {}\n"
+#define UR_ONE_CLASS "package com.x.dto;\n\npublic class Beta {}\n"
+#define UR_LATE_EDGE "IMPORTS urinc.app.Main.java.__file__>urinc.dto.Beta.java.__file__\n"
+#define UR_IMPORT_FILES(beta)                                                                    \
+    {{"dto/Alpha.java", "package com.x.dto;\n\npublic class Alpha {}\n"},                       \
+     {"dto/Beta.java", beta},                                                                    \
+     {"app/Main.java", "package com.x.app;\n\nimport com.x.dto.Late;\n\npublic class Main {\n"   \
+                       "    Late late;\n}\n"}}
+static const ur_file_t import_add_files[] = UR_IMPORT_FILES(UR_ONE_CLASS);
+static const ur_file_t import_remove_files[] = UR_IMPORT_FILES(UR_TWO_CLASSES);
+static const char *const import_edge_wanted[] = {UR_LATE_EDGE, NULL};
+static const char *const import_none_wanted[] = {NULL};
+#define UR_IMPORT_CASE(files, edited, wanted)                                                    \
+    {files, UR_COUNT(files), "dto/Beta.java", edited, "pad/Pad%d.java",                          \
+     "package com.x.pad;\n\nclass Pad%d {\n    int v = %d;\n}\n", true, wanted, 0}
+static const ur_case_t import_add_case =
+    UR_IMPORT_CASE(import_add_files, UR_TWO_CLASSES, import_edge_wanted);
+static const ur_case_t import_remove_case =
+    UR_IMPORT_CASE(import_remove_files, UR_ONE_CLASS, import_none_wanted);
+static const ur_case_t import_move_case =
+    UR_IMPORT_CASE(import_remove_files,
+                   "package com.x.moved;\n\npublic class Beta {}\n\nclass Late {}\n",
+                   import_none_wanted);
+
+TEST(update_repair_import_follows_the_declaration) {
+    ASSERT_TRUE(ur_case_run(&import_add_case, false));
+    ASSERT_TRUE(ur_case_run(&import_remove_case, false));
+    ASSERT_TRUE(ur_case_run(&import_move_case, false));
+    PASS();
+}
+
+TEST(update_repair_import_follows_the_declaration_parallel) {
+    ASSERT_TRUE(ur_case_run(&import_add_case, true));
+    ASSERT_TRUE(ur_case_run(&import_remove_case, true));
+    ASSERT_TRUE(ur_case_run(&import_move_case, true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -826,6 +868,8 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_keeps_candidate_order_after_update_parallel);
     RUN_TEST(update_repair_keeps_package_file_order);
     RUN_TEST(update_repair_keeps_package_file_order_parallel);
+    RUN_TEST(update_repair_import_follows_the_declaration);
+    RUN_TEST(update_repair_import_follows_the_declaration_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
 }

@@ -28,6 +28,7 @@ enum { PC_CSHARP_M_PREFIX_LEN = 2 };
 #include "pipeline/pipeline.h"
 #include <stdint.h>
 #include "pipeline/pipeline_internal.h"
+#include "pipeline/pass_lsp_cross.h"
 #include "pipeline/lsp_resolve.h"
 #include "pipeline/laravel_routing.h"
 #include "pipeline/site_bind.h"
@@ -143,6 +144,14 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
     *out_vals = NULL;
     *out_count = 0;
 
+    /* The declaration a Java or Kotlin import names was found when the IMPORTS
+     * edges were made; resolving it again without the package map would guess
+     * by name. The map is the parallel route's. */
+    if (cbm_import_names_declaration(language)) {
+        return cbm_pxc_build_import_map(ctx->gbuf, ctx->project_name, rel_path, language, result,
+                                        out_keys, out_vals, out_count);
+    }
+
     /* Fast path: build from cached extraction via the same resolver used for
      * IMPORTS edges. Do NOT use cbm_pipeline_fqn_module(module_path) — Python
      * from-imports store "pkg.symbol" (and aliases) in module_path, which is
@@ -242,7 +251,11 @@ static int build_import_map(cbm_pipeline_ctx_t *ctx, const char *rel_path, CBMLa
     return 0;
 }
 
-static void free_import_map(const char **keys, const char **vals, int count) {
+static void free_import_map(CBMLanguage language, const char **keys, const char **vals, int count) {
+    if (cbm_import_names_declaration(language)) {
+        cbm_pxc_free_import_map(keys, vals, count);
+        return;
+    }
     if (keys) {
         for (int i = 0; i < count; i++) {
             free((void *)keys[i]);
@@ -2024,7 +2037,7 @@ int cbm_pipeline_pass_calls(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *file
         cbm_free(CBM_MEM_CLASS_RESOLVE, evidence);
         free(module_qn);
         cbm_pipeline_php_vendor_names_free(&php_vendor);
-        free_import_map(imp_keys, imp_vals, imp_count);
+        free_import_map(files[i].language, imp_keys, imp_vals, imp_count);
         if (result_owned) {
             cbm_free_result(result);
         }
@@ -2201,7 +2214,7 @@ void cbm_pipeline_pass_fastapi_depends(cbm_pipeline_ctx_t *ctx, const cbm_file_i
         cbm_registry_caller_file_end();
 
         free(module_qn);
-        free_import_map(imp_keys, imp_vals, imp_count);
+        free_import_map(files[i].language, imp_keys, imp_vals, imp_count);
         free(source);
         if (loaded_spill) {
             cbm_free_result(result);

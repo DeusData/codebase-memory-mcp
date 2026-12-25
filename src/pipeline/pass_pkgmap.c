@@ -2970,9 +2970,20 @@ typedef struct {
     const cbm_gbuf_node_t *second; /* NULL for a single-file package */
 } scala_package_files_t;
 
+/* One file that declares a top-level name; a name can have several (a Kotlin
+ * `expect` and its `actual`s, two modules of a build). */
+typedef struct declaring_file {
+    const cbm_gbuf_node_t *file;
+    struct declaring_file *next;
+} declaring_file_t;
+
 struct cbm_scala_index {
     CBMHashTable *symbols;  /* "pkg.Name" → node, or &scala_toplevel_ambiguous */
     CBMHashTable *packages; /* "pkg" → scala_package_files_t */
+    /* "pkg.Name" → declaring_file_t, for Java and Kotlin importers; its keys
+     * and entries live in `arena` */
+    CBMHashTable *declaring;
+    CBMArena arena;
 };
 
 /* Marker value in the Scala top-level index: two files of a split package
@@ -3901,10 +3912,104 @@ static const cbm_gbuf_node_t *resolve_import_strategies(
     return cbm_include_path_accepts(ctx, source_rel, src_lang, imp, t) ? t : NULL;
 }
 
+/* The first file of a namespace, by path, that is not the importing one: what
+ * an import of the whole package stands for. `list` is the namespace map's
+ * value, a '\n'-delimited list of __file__ QNs. */
+static const cbm_gbuf_node_t *first_namespace_file(const cbm_gbuf_t *gbuf, const char *list,
+                                                   const char *source_file_qn, bool php_only) {
+    for (const char *seg = list; seg && *seg;) {
+        const char *eol = strchr(seg, '\n');
+        size_t len = eol ? (size_t)(eol - seg) : strlen(seg);
+        char qbuf[1024];
+        if (len > 0 && len < sizeof(qbuf)) {
+            memcpy(qbuf, seg, len);
+            qbuf[len] = '\0';
+            const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(gbuf, qbuf);
+            if (n && (!php_only || node_in_php_file(n)) &&
+                (!source_file_qn || strcmp(n->qualified_name, source_file_qn) != 0) &&
+                !declaring_file_is_scala(n)) {
+                return n;
+            }
+        }
+        seg = eol ? eol + 1 : NULL;
+    }
+    return NULL;
+}
+
+bool cbm_import_names_declaration(CBMLanguage lang) {
+    return lang == CBM_LANG_JAVA || lang == CBM_LANG_KOTLIN;
+}
+
+/* The file that declares the top-level name `key` ("pkg.Name"): of several the
+ * one nearest the importer (most leading directories shared), then the first
+ * by path. */
+static const cbm_gbuf_node_t *declaring_file(const cbm_scala_index_t *index, const char *source_rel,
+                                             const char *key) {
+    const cbm_gbuf_node_t *best = NULL;
+    int best_shared = 0;
+    const declaring_file_t *d =
+        index && index->declaring ? cbm_ht_get(index->declaring, key) : NULL;
+    for (; d; d = d->next) {
+        int shared = import_shared_dirs(source_rel, d->file->file_path);
+        if (!best || shared > best_shared ||
+            (shared == best_shared && strcmp(d->file->file_path, best->file_path) < 0)) {
+            best = d->file;
+            best_shared = shared;
+        }
+    }
+    return best;
+}
+
+/* A Java or Kotlin import names a declaration by its package, not by a path:
+ * the target is the file that declares it, whatever the file is called. A
+ * nested type or a member (`pkg.Type.member`) stands in the file of its type,
+ * and `pkg.*` for the package. A name its package does not declare (generated
+ * by a build) and a package no file of the project declares (a library's) have
+ * no target: the project's same-named definitions are others. */
+static const cbm_gbuf_node_t *resolve_declared_import(
+    const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
+    const CBMImport *imp, const CBMHashTable *namespace_map, const cbm_scala_index_t *index) {
+    char path[PKGMAP_PATH_BUF];
+    const char *alias = strstr(imp->module_path, " as "); /* Kotlin's `pkg.Name as Other` */
+    size_t len = alias ? (size_t)(alias - imp->module_path) : strlen(imp->module_path);
+    if (len >= sizeof(path)) {
+        return NULL;
+    }
+    memcpy(path, imp->module_path, len);
+    path[len] = '\0';
+    bool whole = imp->local_name && strcmp(imp->local_name, "*") == 0;
+    if (len > PAIR_LEN && strcmp(path + len - PAIR_LEN, ".*") == 0) {
+        path[len - PAIR_LEN] = '\0';
+        whole = true;
+    }
+    const char *files = cbm_ht_get(namespace_map, path);
+    if (whole && files) {
+        return first_namespace_file(ctx->gbuf, files, source_file_qn, false);
+    }
+    while (!cbm_ht_has(namespace_map, path)) {
+        const cbm_gbuf_node_t *file = declaring_file(index, source_rel, path);
+        if (file) {
+            bool self = source_file_qn && strcmp(file->qualified_name, source_file_qn) == 0;
+            return self ? NULL : file;
+        }
+        char *dot = strrchr(path, '.');
+        if (!dot) {
+            break;
+        }
+        *dot = '\0';
+    }
+    return NULL;
+}
+
 static const cbm_gbuf_node_t *resolve_import_after_path(
     const cbm_pipeline_ctx_t *ctx, const char *source_rel, const char *source_file_qn,
     const CBMImport *imp, CBMHashTable *namespace_map, CBMLanguage src_lang, bool php_only,
     CBMLanguage language, const cbm_scala_index_t *scala_index) {
+    if (namespace_map && cbm_import_names_declaration(src_lang)) {
+        return resolve_declared_import(ctx, source_rel, source_file_qn, imp, namespace_map,
+                                       scala_index);
+    }
+
     /* Rust: a `use` path names an item of one crate, never a same-named
      * definition of another crate (see rust_use_scope). */
     if (src_lang == CBM_LANG_RUST && !php_only) {
@@ -4006,28 +4111,10 @@ static const cbm_gbuf_node_t *resolve_import_after_path(
             memmove(dd, dd + 1, strlen(dd + 1) + 1);
         }
         for (;;) {
-            /* The map value is a '\n'-delimited list of __file__ QNs declaring
-             * this namespace. Return the FIRST that is not the importing file,
-             * so a same-package wildcard import (`import com.example.*` from a
-             * file that is itself in com.example) resolves to a sibling — and
-             * deterministically, independent of file-iteration order across
-             * platforms (amd64 vs arm64). */
-            const char *list = (const char *)cbm_ht_get(namespace_map, norm);
-            for (const char *seg = list; seg && *seg;) {
-                const char *eol = strchr(seg, '\n');
-                size_t len = eol ? (size_t)(eol - seg) : strlen(seg);
-                char qbuf[1024];
-                if (len > 0 && len < sizeof(qbuf)) {
-                    memcpy(qbuf, seg, len);
-                    qbuf[len] = '\0';
-                    const cbm_gbuf_node_t *n = cbm_gbuf_find_by_qn(ctx->gbuf, qbuf);
-                    if (n && (!php_only || node_in_php_file(n)) &&
-                        (!source_file_qn || strcmp(n->qualified_name, source_file_qn) != 0) &&
-                        !declaring_file_is_scala(n)) {
-                        return n;
-                    }
-                }
-                seg = eol ? eol + 1 : NULL;
+            const cbm_gbuf_node_t *n = first_namespace_file(
+                ctx->gbuf, cbm_ht_get(namespace_map, norm), source_file_qn, php_only);
+            if (n) {
+                return n;
             }
             char *dot = strrchr(norm, '.');
             if (!dot) {
@@ -5233,6 +5320,8 @@ typedef struct {
 typedef struct {
     CBMHashTable *files; /* rel path -> scala_file_entry_t (build-time only) */
     cbm_scala_index_t *index;
+    const cbm_pipeline_ctx_t *ctx;
+    bool symbols; /* a Scala importer reads `symbols` and `packages` */
 } scala_index_build_t;
 
 /* The language whose module QN a file's top-level symbols hang off.
@@ -5283,6 +5372,44 @@ static void scala_index_note_package_file(cbm_scala_index_t *index, const char *
     }
 }
 
+/* Note `node`'s file as declaring it when the node is top-level in it: its QN is
+ * <module QN>.<Name>. A Kotlin `val` counts too. */
+static void scala_index_note_declaration(scala_index_build_t *b, const cbm_gbuf_node_t *node,
+                                         const scala_file_entry_t *fe) {
+    if (!import_targetable_label(node->label) && strcmp(node->label, "Variable") != 0) {
+        return;
+    }
+    size_t mod_len = strlen(fe->module_qn);
+    const char *qn = node->qualified_name;
+    if (strncmp(qn, fe->module_qn, mod_len) != 0 || qn[mod_len] != '.') {
+        return;
+    }
+    const char *tail = qn + mod_len + SKIP_ONE;
+    char key[PKGMAP_PATH_BUF];
+    int n = snprintf(key, sizeof(key), "%s.%s", fe->namespace_name, node->name);
+    if (strchr(tail, '.') || n < 0 || (size_t)n >= sizeof(key)) {
+        return;
+    }
+    char *file_qn = cbm_pipeline_fqn_compute(b->ctx->project_name, node->file_path, "__file__");
+    const cbm_gbuf_node_t *file = file_qn ? cbm_gbuf_find_by_qn(b->ctx->gbuf, file_qn) : NULL;
+    free(file_qn);
+    cbm_scala_index_t *index = b->index;
+    if (!file || !index->declaring) {
+        return;
+    }
+    declaring_file_t *first = cbm_ht_get(index->declaring, key);
+    if (first && first->file == file) {
+        return; /* overloads of one file; a second entry of a file is harmless */
+    }
+    const char *stored =
+        first ? cbm_ht_get_key(index->declaring, key) : cbm_arena_strdup(&index->arena, key);
+    declaring_file_t *entry = cbm_arena_alloc(&index->arena, sizeof(*entry));
+    if (stored && entry) {
+        *entry = (declaring_file_t){.file = file, .next = first};
+        cbm_ht_set(index->declaring, stored, entry);
+    }
+}
+
 /* A node is top-level when its QN is exactly <module QN>.<Name>, one segment
  * below the declaring file's module. Nested classes and methods carry deeper
  * QNs. Module and File nodes share those QN shapes but declare nothing
@@ -5290,14 +5417,20 @@ static void scala_index_note_package_file(cbm_scala_index_t *index, const char *
  * package's `import pkg._` target. */
 static void scala_index_visit_node(const cbm_gbuf_node_t *node, void *ud) {
     scala_index_build_t *b = ud;
-    if (!node || !node->qualified_name || !node->file_path || !node->name ||
-        !import_targetable_label(node->label) || strcmp(node->label, "Module") == 0 ||
+    if (!node || !node->label || !node->qualified_name || !node->file_path || !node->name ||
+        strcmp(node->label, "Module") == 0 ||
         !cbm_gbuf_node_name_lookup(node)) { /* imports name it: never a typed-only node */
         return;
     }
     const scala_file_entry_t *fe =
         (const scala_file_entry_t *)cbm_ht_get(b->files, node->file_path);
     if (!fe) {
+        return;
+    }
+    if (b->index->declaring && strcmp(node->label, "File") != 0) {
+        scala_index_note_declaration(b, node, fe);
+    }
+    if (!b->symbols || !import_targetable_label(node->label)) {
         return;
     }
     if (strcmp(node->label, "File") == 0) {
@@ -5358,6 +5491,10 @@ static void scala_index_free(cbm_scala_index_t *index) {
     if (!index) {
         return;
     }
+    if (index->declaring) {
+        cbm_ht_free(index->declaring);
+        cbm_arena_destroy(&index->arena);
+    }
     if (index->symbols) {
         cbm_ht_foreach(index->symbols, scala_index_free_symbol, NULL);
         cbm_ht_free(index->symbols);
@@ -5373,11 +5510,17 @@ static void scala_index_free(cbm_scala_index_t *index) {
  * import routinely names a Java class of the same (mixed) package. */
 static cbm_scala_index_t *scala_index_build(const cbm_pipeline_ctx_t *ctx,
                                             const char *const *namespaces, const char *const *rels,
-                                            int count) {
-    scala_index_build_t b = {0};
+                                            int count, bool for_scala, bool for_declarations) {
+    scala_index_build_t b = {.ctx = ctx, .symbols = for_scala};
     b.index = cbm_calloc(CBM_MEM_CLASS_OTHER, sizeof(*b.index));
     if (!b.index) {
         return NULL;
+    }
+    if (for_declarations) {
+        b.index->declaring = cbm_ht_create(CBM_SZ_1K);
+        if (b.index->declaring) {
+            cbm_arena_init(&b.index->arena);
+        }
     }
     CBMArena qn_arena; /* the declaring files' module QNs, build-time only */
     cbm_arena_init(&qn_arena);
@@ -5457,10 +5600,13 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
         return;
     }
     bool scala_importer = false;
+    bool declaration_importer = false;
     for (int i = 0; i < file_count; i++) {
         all[i].namespace_name = (char *)namespaces[i];
         all[i].rel_path = files[i].rel_path;
         scala_importer = scala_importer || files[i].language == CBM_LANG_SCALA;
+        declaration_importer =
+            declaration_importer || cbm_import_names_declaration(files[i].language);
     }
     if (stored > 0) {
         memcpy(all + file_count, ctx->stored_namespaces, (size_t)stored * sizeof(*all));
@@ -5472,10 +5618,11 @@ void cbm_pipeline_import_maps_build(const cbm_pipeline_ctx_t *ctx, const cbm_fil
     }
     cbm_free(CBM_MEM_CLASS_OTHER, all);
     *namespace_map = namespace_map_build(ctx, ctx->project_name, all_ns, all_rels, (int)total);
-    /* Only the Scala resolver reads the index; a corpus without a Scala
-     * importer pays nothing for it. */
-    if (scala_importer) {
-        *scala_index = scala_index_build(ctx, all_ns, all_rels, (int)total);
+    /* Only Scala, Java and Kotlin imports read the index; a corpus without
+     * such an importer pays nothing for it. */
+    if (scala_importer || declaration_importer) {
+        *scala_index = scala_index_build(ctx, all_ns, all_rels, (int)total, scala_importer,
+                                         declaration_importer);
     }
     cbm_free(CBM_MEM_CLASS_OTHER, all_ns);
     cbm_free(CBM_MEM_CLASS_OTHER, all_rels);
