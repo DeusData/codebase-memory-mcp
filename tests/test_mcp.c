@@ -11652,6 +11652,65 @@ TEST(tool_trace_remote_callees_keep_the_output_budget) {
     PASS();
 }
 
+/* Two functions of one name are both roots of a trace (a definition and a
+ * body-less stub, bfs_union_same_name), and the definition calls the stub. The
+ * inbound trace from the stub reaches the definition again: its caller in
+ * another project is still one caller. */
+TEST(tool_trace_same_named_roots_list_a_remote_caller_once) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "carts";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/carts");
+    cbm_node_t def = {.project = proj,
+                      .label = "Function",
+                      .name = "serve",
+                      .qualified_name = "carts.a.serve",
+                      .file_path = "a.go",
+                      .start_line = 1,
+                      .end_line = 20};
+    cbm_node_t stub = {.project = proj,
+                       .label = "Function",
+                       .name = "serve",
+                       .qualified_name = "carts.b.serve",
+                       .file_path = "b.d.ts",
+                       .start_line = 1,
+                       .end_line = 1};
+    cbm_node_t route = {.project = proj,
+                        .label = "Route",
+                        .name = "/cart",
+                        .qualified_name = "__route__GET__/cart",
+                        .file_path = "a.go"};
+    int64_t id_def = cbm_store_upsert_node(st, &def);
+    int64_t id_stub = cbm_store_upsert_node(st, &stub);
+    int64_t id_route = cbm_store_upsert_node(st, &route);
+    ASSERT(id_def > 0 && id_stub > 0 && id_route > 0);
+    cbm_edge_t edges[] = {
+        {.project = proj, .source_id = id_def, .target_id = id_stub, .type = "CALLS"},
+        {.project = proj, .source_id = id_def, .target_id = id_route, .type = "HANDLES"},
+        {.project = proj,
+         .source_id = id_def,
+         .target_id = id_route,
+         .type = "CROSS_HTTP_CALLS",
+         .properties_json = "{\"target_project\":\"shop\",\"target_function\":\"load\","
+                            "\"target_file\":\"src/api.ts\"}"},
+    };
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        ASSERT_GT(cbm_store_insert_edge(st, &edges[i]), 0);
+    }
+    char *text =
+        remote_callers_trace(srv, "serve", ",\"direction\":\"inbound\",\"mode\":\"cross_service\"");
+    ASSERT_NOT_NULL(text);
+    const char *row = strstr(text, "shop load src/api.ts CROSS_HTTP_CALLS");
+    ASSERT_NOT_NULL(row);
+    ASSERT_NULL(strstr(row + 1, "shop load src/api.ts CROSS_HTTP_CALLS"));
+    ASSERT_NOT_NULL(strstr(text, "remote_callers_total: 1"));
+    free(text);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
 /* include_overrides fixture (#1271): run_local calls two contracts.
  * LocalProcessor.process is overridden by Alpha and Beta, and Alpha's by
  * Gamma -- two levels, since an OVERRIDE edge points at the nearest declaring
@@ -34775,6 +34834,7 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_cross_service_without_a_link_has_no_remote_callee);
     RUN_TEST(tool_trace_other_modes_have_no_remote_callees);
     RUN_TEST(tool_trace_remote_callees_keep_the_output_budget);
+    RUN_TEST(tool_trace_same_named_roots_list_a_remote_caller_once);
     RUN_TEST(tool_trace_path_possible_callees_stay_apart_from_calls);
     RUN_TEST(tool_trace_path_possible_callees_follow_the_hierarchy);
     RUN_TEST(tool_trace_path_possible_callees_filter_tests_and_non_callables);
