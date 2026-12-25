@@ -4815,7 +4815,7 @@ static void cbm_go_grpc_types(CBMFileResult *result, const char *source, int sou
             def->extra_props = cbm_props_with_pair(&result->arena, def->extra_props,
                                                    CBM_PROP_GRPC_SERVICE, service);
         }
-        const char *embedded = def->type_facts ? def->type_facts->go_embedded : NULL;
+        const char *embedded = !interface && def->type_facts ? def->type_facts->go_embedded : NULL;
         const char *serves = embedded ? go_grpc_serves(result, embedded) : NULL;
         if (serves) {
             def->extra_props =

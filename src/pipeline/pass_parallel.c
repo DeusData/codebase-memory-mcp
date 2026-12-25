@@ -2340,6 +2340,9 @@ const char *cbm_pipeline_mux_route_path(const CBMCall *call, CBMLanguage lang) {
 
 const char *cbm_pipeline_route_reg_method(const CBMCall *call, CBMLanguage lang, char *buf,
                                           size_t buf_sz) {
+    if (call->mux_route) {
+        return call->http_method;
+    }
     const char *method = cbm_service_pattern_route_method(call->callee_name);
     if (method && strcmp(method, "ANY") != 0) {
         return method;
@@ -2349,6 +2352,17 @@ const char *cbm_pipeline_route_reg_method(const CBMCall *call, CBMLanguage lang,
         return buf;
     }
     return method;
+}
+
+void cbm_pipeline_mux_route_next(CBMCall *one, const char **rest, char *buf, size_t buf_sz) {
+    const char *from = *rest;
+    const char *comma = from ? strchr(from, ',') : NULL;
+    if (from) {
+        size_t len = comma ? (size_t)(comma - from) : strlen(from);
+        snprintf(buf, buf_sz, "%.*s", (int)len, from);
+    }
+    one->http_method = from ? buf : NULL;
+    *rest = comma ? comma + SKIP_ONE : NULL;
 }
 
 static const char *find_route_path_in_args(const CBMCall *call, const char **out_handler,
@@ -4133,6 +4147,22 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         }
         cbm_pipeline_emit_go_kit_grpc(ws->local_edge_buf, rc->main_gbuf, source_node, call,
                                       module_qn, imp_keys, imp_vals, imp_count);
+        /* The extractor read this route from its gorilla/mux chain; what its
+         * callee resolves to adds nothing. MUST match pass_calls.c. */
+        if (call->mux_route) {
+            CBMCall one = *call;
+            const char *rest = call->http_method;
+            char method[CBM_SZ_16];
+            do {
+                cbm_pipeline_mux_route_next(&one, &rest, method, sizeof(method));
+                site_evidence->calls_emitted |= emit_route_registration(
+                    ws->local_edge_buf, source_node, &one, call->first_string_arg,
+                    call->second_arg_name, module_qn, rc->project_name, result, rc->registry,
+                    rc->main_gbuf, imp_keys, imp_vals, imp_count, route_mount, lang);
+            } while (rest);
+            ws->calls_resolved++;
+            continue;
+        }
 
         /* LSP-resolved calls take precedence over registry textual matching.
          * Same lookup as the sequential pipeline (pass_calls.c) — both paths
