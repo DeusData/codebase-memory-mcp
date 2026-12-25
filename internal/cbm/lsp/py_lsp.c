@@ -5080,6 +5080,23 @@ static const CBMType *py_parse_type_text(CBMArena *arena, const char *ann) {
     return py_parse_type_text_qn(arena, ann, NULL);
 }
 
+/* `FromDishka[X]` of the dishka library: the injected parameter is an X. For a
+ * type checker the name is an alias of `Union[T, T]`, but the library is outside
+ * the index, and its text alone does not tell a wrapper from a class of its own
+ * (`Repository[X]`). So the name counts only when it comes from dishka: `qn` is
+ * what the import binds, or the dotted text of the annotation. */
+static bool py_is_dishka_wrapper(const char *qn) {
+    static const char package[] = "dishka.";
+    const char *last = qn ? strrchr(qn, '.') : NULL;
+    if (!last || strcmp(last, ".FromDishka") != 0)
+        return false;
+    for (const char *at = strstr(qn, package); at; at = strstr(at + 1, package)) {
+        if (at == qn || at[-1] == '.')
+            return true;
+    }
+    return false;
+}
+
 /* Resolve a type-annotation text into a CBMType. Tries: scope lookup
  * (for imports / type aliases), module-qualified lookup in the registry,
  * then falls back to a bare NAMED. Strips quoted forward-reference
@@ -5190,6 +5207,14 @@ static const CBMType *py_resolve_annotation(PyLSPContext *ctx, const char *ann) 
                         if (arg_types && arg_n >= 1 && arg_types[0]) {
                             return arg_types[0];
                         }
+                    }
+                }
+                if (arg_types && arg_n == 1) {
+                    const CBMType *wrapper = cbm_scope_lookup(ctx->current_scope, btrim);
+                    if (py_is_dishka_wrapper(btrim) ||
+                        (wrapper && wrapper->kind == CBM_TYPE_NAMED &&
+                         py_is_dishka_wrapper(wrapper->data.named.qualified_name))) {
+                        return arg_types[0];
                     }
                 }
                 // Generic containers -> TEMPLATE

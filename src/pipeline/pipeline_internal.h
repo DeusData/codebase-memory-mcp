@@ -2774,8 +2774,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      update knows which file a HANDLES edge comes from (pipeline_delta.c,
  *      cbm_delta_unlink_handlers). An index built before lacks the names and
  *      may hold Routes of changed paths, so it rebuilds once on upgrade.
+ *  86: Python: a parameter annotated with dishka's `FromDishka[X]` is an X
+ *      (py_lsp.c), so the methods called on it have their CALLS edges. An index
+ *      built before lacks these edges for its unchanged files, so it rebuilds
+ *      once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 83 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 86 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
