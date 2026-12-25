@@ -1437,6 +1437,17 @@ typedef struct {
     const char *project;        /* bounds Python function-local detection per file */
 } registry_seed_t;
 
+/* The graph's registry symbols, file by file in discovery order. */
+typedef struct {
+    CBMHashTable *file_by_path; /* rel_path -> (index in the file list + 1) */
+    int file_count;
+    const cbm_gbuf_node_t **nodes;
+    int *files; /* per node its file's index; file_count for a path of no file */
+    int count;
+    int cap;
+    bool failed;
+} seed_order_t;
+
 static void registry_visitor(const cbm_gbuf_node_t *node, void *userdata) {
     registry_seed_t *seed = (registry_seed_t *)userdata;
     if (!incr_label_is_registry_symbol(node->label)) {
@@ -1515,8 +1526,77 @@ static int incr_load_standin_edges(const void *ud, cbm_gbuf_t *gb, const int64_t
     return inbound < 0 ? -1 : stored + inbound;
 }
 
+static void seed_order_visitor(const cbm_gbuf_node_t *node, void *userdata) {
+    seed_order_t *order = userdata;
+    if (order->failed || !incr_label_is_registry_symbol(node->label)) {
+        return;
+    }
+    if (order->count == order->cap) {
+        int cap = order->cap ? order->cap * PAIR_LEN : CBM_SZ_1K;
+        const cbm_gbuf_node_t **nodes =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, order->nodes, (size_t)cap * sizeof(*order->nodes));
+        order->nodes = nodes ? nodes : order->nodes;
+        int *files =
+            cbm_realloc(CBM_MEM_CLASS_OTHER, order->files, (size_t)cap * sizeof(*order->files));
+        order->files = files ? files : order->files;
+        if (!nodes || !files) {
+            order->failed = true;
+            return;
+        }
+        order->cap = cap;
+    }
+    uintptr_t at =
+        node->file_path ? (uintptr_t)cbm_ht_get(order->file_by_path, node->file_path) : 0;
+    order->nodes[order->count] = node;
+    order->files[order->count++] = at ? (int)(at - SKIP_ONE) : order->file_count;
+}
+
+/* Register the graph's symbols as a full index does: file by file in the order
+ * of the discovered list, and within a file as they were defined, which is the
+ * order of their ids. The stored order will not do: a full index numbers its
+ * nodes from several workers at once, so it differs from run to run. false when
+ * memory ran out; nothing is registered then. */
+static bool registry_seed_by_file(registry_seed_t *seed, const cbm_gbuf_t *gbuf,
+                                  const cbm_file_info_t *files, int file_count) {
+    seed_order_t order = {.file_by_path = cbm_ht_create((size_t)file_count * PAIR_LEN),
+                          .file_count = file_count};
+    for (int i = 0; order.file_by_path && i < file_count; i++) {
+        if (files[i].rel_path) {
+            cbm_ht_set(order.file_by_path, files[i].rel_path, (void *)((uintptr_t)i + SKIP_ONE));
+        }
+    }
+    order.failed = !order.file_by_path;
+    cbm_gbuf_foreach_node(gbuf, seed_order_visitor, &order);
+    /* start[f] is where the symbols of file f begin once sorted. */
+    int *start = cbm_calloc(CBM_MEM_CLASS_OTHER, ((size_t)file_count + PAIR_LEN) * sizeof(*start));
+    const cbm_gbuf_node_t **sorted =
+        cbm_alloc(CBM_MEM_CLASS_OTHER, ((size_t)order.count + SKIP_ONE) * sizeof(*sorted));
+    bool ok = !order.failed && start && sorted;
+    if (ok) {
+        for (int i = 0; i < order.count; i++) {
+            start[order.files[i] + SKIP_ONE]++;
+        }
+        for (int f = 0; f < file_count; f++) {
+            start[f + SKIP_ONE] += start[f];
+        }
+        for (int i = 0; i < order.count; i++) {
+            sorted[start[order.files[i]]++] = order.nodes[i];
+        }
+        for (int i = 0; i < order.count; i++) {
+            registry_visitor(sorted[i], seed);
+        }
+    }
+    cbm_free(CBM_MEM_CLASS_OTHER, sorted);
+    cbm_free(CBM_MEM_CLASS_OTHER, start);
+    cbm_free(CBM_MEM_CLASS_OTHER, order.files);
+    cbm_free(CBM_MEM_CLASS_OTHER, order.nodes);
+    cbm_ht_free(order.file_by_path);
+    return ok;
+}
+
 /* Seed the registry from every registry symbol in the graph buffer, with
- * languages taken from the discovered files (see registry_visitor). */
+ * languages taken from the discovered files (see registry_visitor). The
+ * definitions of the re-parsed files join in the same order later. */
 static void registry_seed_from_gbuf(cbm_registry_t *registry, const cbm_gbuf_t *gbuf,
                                     const char *project, const cbm_file_info_t *files,
                                     int file_count) {
@@ -1532,7 +1612,11 @@ static void registry_seed_from_gbuf(cbm_registry_t *registry, const cbm_gbuf_t *
             }
         }
     }
-    cbm_gbuf_foreach_node(gbuf, registry_visitor, &seed);
+    if (registry_seed_by_file(&seed, gbuf, files, file_count)) {
+        cbm_registry_keep_path_order(registry, gbuf);
+    } else {
+        cbm_gbuf_foreach_node(gbuf, registry_visitor, &seed);
+    }
     if (seed.lang_by_path) {
         cbm_ht_free(seed.lang_by_path);
     }

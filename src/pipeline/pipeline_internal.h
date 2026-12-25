@@ -2708,8 +2708,15 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      HANDLES the Route of its rpc (create_grpc_handles). An index built before
  *      lacks the edges and the services on the classes they need, so it rebuilds
  *      once on upgrade.
+ *  76: an update takes the first of several equal candidates by path too, as a
+ *      full index does: it registers the kept and the re-parsed definitions,
+ *      and the files of a package, in the order of the paths
+ *      (pipeline_incremental.c, registry.c, pass_pkgmap.c). Before, it took the
+ *      stored order, which differs from run to run, and the re-parsed files
+ *      last or first. An index that went through updates may hold those
+ *      choices, so it rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 75 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 76 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
