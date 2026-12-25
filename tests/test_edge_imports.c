@@ -1292,6 +1292,243 @@ TEST(ei_py_external_import_never_binds_project_symbol) {
     PASS();
 }
 
+/* #3549: under a src/ layout, `from pkg import add_resource` (pkg/__init__.py
+ * re-exports it from pkg/_context.py) misses the module resolver, which has no
+ * src/ root, and Strategy 3's symbol-name fallback picked the lexicographically
+ * smallest same-named hit: ComponentContext.add_resource, a method of a class
+ * in pkg/_component.py. A class-body member is no module attribute, so no
+ * import can name it; the call must reach the re-exported function. `pad` >
+ * MIN_FILES_FOR_PARALLEL(50) covers the parallel pipeline too. */
+static int ei_py_src_layout_reexport_case(int pad) {
+    enum { EI_3549_BASE = 4, EI_3549_MAX = EI_3549_BASE + 64 };
+    static char names[EI_3549_MAX][32];
+    EILangFile f[EI_3549_MAX];
+    int n = 0;
+    f[n++] = (EILangFile){"src/pkg/__init__.py", "from ._context import add_resource\n"};
+    f[n++] = (EILangFile){"src/pkg/_context.py", "def add_resource(value):\n    return value\n"};
+    f[n++] = (EILangFile){"src/pkg/_component.py", "class ComponentContext:\n"
+                                                   "    def add_resource(self, value):\n"
+                                                   "        return value\n"};
+    f[n++] = (EILangFile){"app.py", "from pkg import add_resource\n\n\n"
+                                    "def main():\n"
+                                    "    add_resource(\"hello\")\n"};
+    for (int i = 0; i < pad && n < EI_3549_MAX; i++) {
+        snprintf(names[n], sizeof(names[n]), "pad/mod_%02d.py", i);
+        f[n] = (EILangFile){names[n], "def filler():\n    return 0\n"};
+        n++;
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    int bad_imports =
+        store ? ei_inbound_edges_on(store, lp.project, "add_resource", "Method", "IMPORTS") : -1;
+    int bad_calls =
+        store ? ei_inbound_edges_on(store, lp.project, "add_resource", "Method", "CALLS") : -1;
+    int good_calls =
+        store ? ei_inbound_edges_on(store, lp.project, "add_resource", "Function", "CALLS") : -1;
+    int ok = bad_imports == 0 && bad_calls == 0 && good_calls >= 1;
+    if (!ok) {
+        fprintf(stderr,
+                "  [#3549 pad=%d] ComponentContext.add_resource IMPORTS=%d CALLS=%d (want 0/0); "
+                "_context.add_resource CALLS=%d (want >=1)\n",
+                pad, bad_imports, bad_calls, good_calls);
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
+TEST(ei_py_src_layout_reexport_never_binds_method_issue3549) {
+    int sequential_ok = ei_py_src_layout_reexport_case(0);
+    int parallel_ok = ei_py_src_layout_reexport_case(60);
+    ASSERT_TRUE(sequential_ok);
+    ASSERT_TRUE(parallel_ok);
+    PASS();
+}
+
+/* ── Python: a call through a module or package ─────────────────────────────
+ * `click.command()` names what the package exports as `command`, never the
+ * method Group.command of a class inside it. The package may lie below a source
+ * root (src/, lib/), at the repository root or be declared by a manifest, and
+ * the name may come through several re-exports. `pad` above
+ * MIN_FILES_FOR_PARALLEL(50) runs the same files through the parallel route. */
+enum { EI_PKGCALL_PAD = 60, EI_PKGCALL_FILES = EI_PKGCALL_PAD + 24 };
+
+/* A calling function of the fixture and the end of the QN its one CALLS edge
+ * has; NULL: it has none. */
+typedef struct {
+    const char *caller;
+    const char *target;
+} EIPkgCall;
+
+/* CALLS edges out of the Function `caller`; how many of them end on a node whose
+ * QN ends with `suffix` in *to_suffix. -1 when the function is missing. */
+static int ei_pkgcall_edges(cbm_store_t *store, const char *project, const char *caller,
+                            const char *suffix, int *to_suffix) {
+    *to_suffix = 0;
+    cbm_node_t *nodes = NULL;
+    int count = 0;
+    if (cbm_store_find_nodes_by_name(store, project, caller, &nodes, &count) != CBM_STORE_OK) {
+        return -1;
+    }
+    int64_t id = 0;
+    for (int i = 0; i < count; i++) {
+        if (nodes[i].label && strcmp(nodes[i].label, "Function") == 0) {
+            id = nodes[i].id;
+        }
+    }
+    cbm_store_free_nodes(nodes, count);
+    cbm_edge_t *edges = NULL;
+    int n = 0;
+    if (id == 0 ||
+        cbm_store_find_edges_by_source_type(store, id, "CALLS", &edges, &n) != CBM_STORE_OK) {
+        return -1;
+    }
+    for (int i = 0; i < n; i++) {
+        cbm_node_t target = {0};
+        if (suffix &&
+            cbm_store_find_node_by_id(store, edges[i].target_id, &target) == CBM_STORE_OK &&
+            target.qualified_name) {
+            size_t ql = strlen(target.qualified_name);
+            size_t sl = strlen(suffix);
+            *to_suffix += ql >= sl && strcmp(target.qualified_name + ql - sl, suffix) == 0;
+        }
+        cbm_node_free_fields(&target);
+    }
+    cbm_store_free_edges(edges, n);
+    return n;
+}
+
+static bool ei_pkgcall_case(const char *title, const EILangFile *files, int nfiles,
+                            const EIPkgCall *want, int want_count, int pad) {
+    static char names[EI_PKGCALL_PAD][32];
+    EILangFile f[EI_PKGCALL_FILES];
+    int n = 0;
+    for (int i = 0; i < nfiles; i++) {
+        f[n++] = files[i];
+    }
+    for (int i = 0; i < pad && i < EI_PKGCALL_PAD; i++) {
+        snprintf(names[i], sizeof(names[i]), "pad/mod_%02d.py", i);
+        f[n++] = (EILangFile){names[i], "def filler():\n    return 0\n"};
+    }
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, n);
+    bool ok = store != NULL;
+    for (int i = 0; store && i < want_count; i++) {
+        int hits = 0;
+        int calls = ei_pkgcall_edges(store, lp.project, want[i].caller, want[i].target, &hits);
+        bool right = want[i].target ? calls >= 1 && hits == calls : calls == 0;
+        if (!right) {
+            fprintf(stderr, "  [%s pad=%d] %s(): %d CALLS, %d onto %s\n", title, pad,
+                    want[i].caller, calls, hits, want[i].target ? want[i].target : "(want none)");
+            ok = false;
+        }
+    }
+    ei_cleanup(&lp, store);
+    return ok;
+}
+
+/* Every name `core.Group` has as a method is also asked of the package. */
+#define EI_PKGCALL_CORE                                                                        \
+    "class Group:\n    def command(self, name):\n        return name\n\n"                      \
+    "    def helper(self):\n        return 1\n\n    def exported(self):\n        return 2\n\n" \
+    "    def only(self):\n        return 3\n"
+#define EI_PKGCALL_DECO "def command(name):\n    return name\n"
+#define EI_PKGCALL_APP                                                     \
+    "import pkg\nfrom pkg import sub\nfrom pkg.core import Group\n\n\n"    \
+    "def whole():\n    pkg.command('x')\n\n\n"                             \
+    "def through_sub():\n    sub.command('x')\n\n\n"                       \
+    "def local_import():\n    import pkg as p\n\n    p.command('x')\n\n\n" \
+    "def no_such_name():\n    pkg.helper()\n\n\n"                          \
+    "def bound_method():\n    pkg.exported()\n\n\n"                        \
+    "def by_class():\n    Group.only(None)\n\n\n"                          \
+    "def shadowed(sub):\n    pkg = Group()\n    pkg.only()\n"
+
+static const EIPkgCall EI_PKGCALL_WANT[] = {
+    {"whole", ".pkg.deco.command"},        {"through_sub", ".pkg.deco.command"},
+    {"local_import", ".pkg.deco.command"}, {"no_such_name", NULL},
+    {"bound_method", ".exported"},         {"by_class", ".pkg.core.Group.only"},
+};
+enum { EI_PKGCALL_WANTS = sizeof(EI_PKGCALL_WANT) / sizeof(EI_PKGCALL_WANT[0]) };
+
+/* The package re-exports `command` in two steps, its subpackage in one;
+ * `exported` is a method the package exports through a variable. */
+#define EI_PKGCALL_PACKAGE(dir)                                                                  \
+    {dir "pkg/__init__.py", "from .api import command\nfrom .state import exported\n"},          \
+        {dir "pkg/api.py", "from .deco import command\n"}, {dir "pkg/core.py", EI_PKGCALL_CORE}, \
+        {dir "pkg/deco.py", EI_PKGCALL_DECO},                                                    \
+        {dir "pkg/state.py", "from .core import Group\n\n_default = Group()\n"                   \
+                             "exported = _default.exported\n"},                                  \
+        {dir "pkg/sub/__init__.py", "from ..deco import command\n"}, {                           \
+        "tests/app.py", EI_PKGCALL_APP                                                           \
+    }
+
+TEST(ei_py_package_call_below_source_root) {
+    static const EILangFile files[] = {EI_PKGCALL_PACKAGE("src/")};
+    bool seq = ei_pkgcall_case("src", files, 7, EI_PKGCALL_WANT, EI_PKGCALL_WANTS, 0);
+    bool par = ei_pkgcall_case("src", files, 7, EI_PKGCALL_WANT, EI_PKGCALL_WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+TEST(ei_py_package_call_at_repository_root) {
+    static const EILangFile files[] = {EI_PKGCALL_PACKAGE("")};
+    bool seq = ei_pkgcall_case("root", files, 7, EI_PKGCALL_WANT, EI_PKGCALL_WANTS, 0);
+    bool par = ei_pkgcall_case("root", files, 7, EI_PKGCALL_WANT, EI_PKGCALL_WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+/* A manifest that declares the package makes its imports name the file
+ * src/pkg/__init__.py, as click's pyproject.toml does. */
+TEST(ei_py_package_call_declared_package) {
+    static const EILangFile files[] = {
+        {"pyproject.toml", "[project]\nname = \"pkg\"\nversion = \"1\"\n"},
+        EI_PKGCALL_PACKAGE("src/")};
+    bool seq = ei_pkgcall_case("declared", files, 8, EI_PKGCALL_WANT, EI_PKGCALL_WANTS, 0);
+    bool par =
+        ei_pkgcall_case("declared", files, 8, EI_PKGCALL_WANT, EI_PKGCALL_WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
+/* Which package a bare name means. Two services with a package of one name: each
+ * file means the nearest, one equally near to both means none. A package inside
+ * another is not importable by its last name (`helpers` is some installed
+ * package), nor is a folder without an __init__.py (`plug`), and a module of the
+ * standard library stays the library's (`logging`). */
+TEST(ei_py_package_call_which_package) {
+    static const EILangFile files[] = {
+        {"a/pkg/__init__.py", "from .m import start as run\n"},
+        {"a/pkg/m.py", "def start():\n    return 1\n"},
+        {"a/tests/use.py", "import pkg\n\n\ndef in_a():\n    pkg.run()\n"},
+        {"b/pkg/__init__.py", "from .m import start as run\n"},
+        {"b/pkg/m.py", "def start():\n    return 2\n"},
+        {"b/tests/use.py", "import pkg\n\n\ndef in_b():\n    pkg.run()\n"},
+        {"c/use.py", "import pkg\n\n\ndef in_neither():\n    pkg.run()\n"},
+        {"src/shop/__init__.py", ""},
+        {"src/shop/helpers/__init__.py", "from .m import parse as load\n"},
+        {"src/shop/helpers/m.py", "def parse(x):\n    return x\n"},
+        {"data/plug/loader.py", "from .m import fetch as load\n"},
+        {"data/plug/m.py", "def fetch():\n    return 1\n"},
+        {"tools/logging/__init__.py", "from .m import decode as read\n"},
+        {"tools/logging/m.py", "def decode(x):\n    return x\n"},
+        {"use.py", "import helpers\nimport logging\nfrom plug import loader\n\n\n"
+                   "def installed():\n    helpers.load(1)\n\n\n"
+                   "def folder():\n    loader.load()\n\n\n"
+                   "def standard():\n    logging.read('1')\n"}};
+    static const EIPkgCall want[] = {{"in_a", ".a.pkg.m.start"}, {"in_b", ".b.pkg.m.start"},
+                                     {"in_neither", NULL},       {"installed", NULL},
+                                     {"folder", NULL},           {"standard", NULL}};
+    enum { FILES = sizeof(files) / sizeof(files[0]), WANTS = sizeof(want) / sizeof(want[0]) };
+    bool seq = ei_pkgcall_case("which", files, FILES, want, WANTS, 0);
+    bool par = ei_pkgcall_case("which", files, FILES, want, WANTS, EI_PKGCALL_PAD);
+    ASSERT_TRUE(seq);
+    ASSERT_TRUE(par);
+    PASS();
+}
+
 /* Base-class helper: INHERITS edges out of the (single) Class named `src`
  * (return value), and how many land on a node whose QN ends with
  * `want_qn_suffix` (*to_want); -1 when the class is missing. */
@@ -3709,6 +3946,11 @@ SUITE(edge_imports) {
     RUN_TEST(ei_go_two_consumers_same_package);
     RUN_TEST(ei_go_import_never_binds_symbol);
     RUN_TEST(ei_py_external_import_never_binds_project_symbol);
+    RUN_TEST(ei_py_src_layout_reexport_never_binds_method_issue3549);
+    RUN_TEST(ei_py_package_call_below_source_root);
+    RUN_TEST(ei_py_package_call_at_repository_root);
+    RUN_TEST(ei_py_package_call_declared_package);
+    RUN_TEST(ei_py_package_call_which_package);
     RUN_TEST(ei_py_external_base_never_inherits_project_class);
     RUN_TEST(ei_cpp_header_include_targets_header_file);
 

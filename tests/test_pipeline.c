@@ -7566,7 +7566,8 @@ TEST(pipeline_cpp_out_of_line_method_outside_header_folder_filter_issue3476) {
 
     CBMArena prep_arena;
     cbm_arena_init(&prep_arena);
-    cbm_pxc_prepare_subset_defs(&prep_arena, defs, 4);
+    cbm_c_resolve_def_bases(&prep_arena, defs, 4);
+    cbm_c_resolve_out_of_line_methods(defs, 4);
     ASSERT_STR_EQ(defs[2].cpp_decl_owner_qn, "proj.include.db.parser.db.Parser");
     ASSERT_STR_EQ(defs[3].cpp_decl_owner_qn, "proj.include.db.parser.db.Lexer");
 
@@ -24454,6 +24455,434 @@ TEST(pipeline_rust_wrapper_field_shapes_parallel) {
     return rust_nested_shapes_case(52);
 }
 
+/* Residual field-receiver shapes from #2605: a workspace with two same-named
+ * `Session` structs and a caller module that does not import `Session` itself.
+ * `Entry.session` is a direct `Session`, typed through model.rs's import.
+ * `via_param` is the typed control. `via_match` binds `entry` in a match arm
+ * over `HashMap::get_mut`, the shape from tvDownloadOHLC's store_ffi.rs: the
+ * call must still reach alpha's Session.push_daily with typed dispatch, never
+ * beta's same-named Session, by suffix_match, or not at all. */
+static void write_rust_session_workspace(const char *tmp) {
+    static const char session_src[] = "pub struct Session;\nimpl Session {\n"
+                                      "    pub fn push_daily(&mut self) {}\n}\n";
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\", "
+                    "\"crates/consumer\"]\n");
+    write_temp_file(tmp, "crates/alpha/Cargo.toml",
+                    "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/alpha/src/lib.rs", "pub mod session;\n");
+    write_temp_file(tmp, "crates/alpha/src/session.rs", session_src);
+    write_temp_file(tmp, "crates/beta/Cargo.toml",
+                    "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/beta/src/lib.rs", "pub mod market;\n");
+    write_temp_file(tmp, "crates/beta/src/market.rs", session_src);
+    write_temp_file(tmp, "crates/consumer/Cargo.toml",
+                    "[package]\nname = \"consumer\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nalpha = { path = \"../alpha\" }\n"
+                    "beta = { path = \"../beta\" }\n");
+    write_temp_file(tmp, "crates/consumer/src/lib.rs",
+                    "pub mod host;\npub mod model;\npub mod restart;\npub mod store;\n");
+    write_temp_file(tmp, "crates/consumer/src/model.rs",
+                    "use std::collections::HashMap;\n"
+                    "use std::sync::{Mutex, MutexGuard, OnceLock};\n"
+                    "use alpha::session::Session;\n\n"
+                    "pub struct Entry {\n    pub(super) session: Session,\n}\n\n"
+                    "pub struct Table {\n    pub(super) map: HashMap<i64, Entry>,\n}\n\n"
+                    "pub fn table() -> MutexGuard<'static, Table> {\n"
+                    "    static T: OnceLock<Mutex<Table>> = OnceLock::new();\n"
+                    "    T.get_or_init(|| Mutex::new(Table { map: Default::default() }))\n"
+                    "        .lock().unwrap_or_else(|p| p.into_inner())\n}\n");
+    write_temp_file(tmp, "crates/consumer/src/store.rs",
+                    "use crate::model::{table, Entry, Table};\n\n"
+                    "pub fn via_param(entry: &mut Entry) {\n"
+                    "    entry.session.push_daily();\n}\n\n"
+                    "pub fn via_match(t: &mut Table) {\n"
+                    "    let entry = match t.map.get_mut(&1) {\n"
+                    "        Some(e) => e,\n"
+                    "        None => return,\n"
+                    "    };\n"
+                    "    entry.session.push_daily();\n}\n\n"
+                    "pub fn via_table() {\n"
+                    "    let mut t = table();\n"
+                    "    let entry = match t.map.get_mut(&1) {\n"
+                    "        Some(e) => e,\n"
+                    "        None => return,\n"
+                    "    };\n"
+                    "    entry.session.push_daily();\n}\n");
+    write_temp_file(tmp, "crates/consumer/src/host.rs",
+                    "use alpha::session::Session;\n\n"
+                    "pub struct Host {\n    pub(super) session: Session,\n}\n\n"
+                    "impl Host {\n"
+                    "    pub fn session(&self) -> &Session { &self.session }\n"
+                    "    pub fn via_self(&mut self) { self.session.push_daily(); }\n"
+                    "}\n");
+    write_temp_file(tmp, "crates/consumer/src/restart.rs",
+                    "use crate::host::Host;\n\n"
+                    "impl Host {\n"
+                    "    pub fn via_other_file(&mut self) { self.session.push_daily(); }\n"
+                    "}\n");
+}
+
+static int rust_hashmap_match_field_receiver_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_match_field_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_rust_session_workspace(tmp);
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_match_field.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char alpha_push[] = ".crates.alpha.src.session.Session.push_daily";
+    static const char beta_push[] = ".crates.beta.src.market.Session.push_daily";
+    int control = rust_nested_edge_count(s, project, "via_param", "push_daily", alpha_push, true);
+    int matched = rust_nested_edge_count(s, project, "via_match", "push_daily", alpha_push, true);
+    int guarded = rust_nested_edge_count(s, project, "via_table", "push_daily", alpha_push, true);
+    int decoy = rust_nested_edge_count(s, project, "via_match", "push_daily", beta_push, true);
+    int guard_decoy = rust_nested_edge_count(s, project, "via_table", "push_daily", beta_push, true);
+    if (control != 1 || matched != 1 || guarded != 1 || decoy != 0 || guard_decoy != 0) {
+        printf("  rust hashmap match field (pad %d): control=%d matched=%d guarded=%d decoy=%d "
+               "guard_decoy=%d\n",
+               pad_files, control, matched, guarded, decoy, guard_decoy);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(control, 1);
+    ASSERT_EQ(matched, 1);
+    ASSERT_EQ(guarded, 1);
+    ASSERT_EQ(decoy, 0);
+    ASSERT_EQ(guard_decoy, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_hashmap_match_field_receiver) {
+    return rust_hashmap_match_field_receiver_case(0);
+}
+
+TEST(pipeline_rust_hashmap_match_field_receiver_parallel) {
+    return rust_hashmap_match_field_receiver_case(52);
+}
+
+/* A field and a getter of the same name in one Rust struct (#2605):
+ * Host.session is a Field typed alpha::session::Session, and Host::session()
+ * is a Method. The field node must survive beside the method (tvDownloadOHLC's
+ * SessionHost), and self.session.push_daily() must reach alpha's Session with
+ * typed dispatch instead of the suffix_match name guess. */
+static int rust_field_namesake_getter_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_namesake_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_rust_session_workspace(tmp);
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_namesake.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char host_file[] = "crates/consumer/src/host.rs";
+    static const char alpha_push[] = ".crates.alpha.src.session.Session.push_daily";
+    static const char beta_push[] = ".crates.beta.src.market.Session.push_daily";
+    int fields = fixture_node_count(s, project, host_file, "session", "Field");
+    int methods = fixture_node_count(s, project, host_file, "session", "Method");
+    int typed = rust_nested_edge_count(s, project, "via_self", "push_daily", alpha_push, true);
+    int cross = rust_nested_edge_count(s, project, "via_other_file", "push_daily", alpha_push, true);
+    int decoy = rust_nested_edge_count(s, project, "via_self", "push_daily", beta_push, true);
+    int cross_decoy =
+        rust_nested_edge_count(s, project, "via_other_file", "push_daily", beta_push, true);
+    if (fields != 1 || methods != 1 || typed != 1 || cross != 1 || decoy != 0 || cross_decoy != 0) {
+        printf("  rust field namesake getter (pad %d): fields=%d methods=%d typed=%d cross=%d "
+               "decoy=%d cross_decoy=%d\n",
+               pad_files, fields, methods, typed, cross, decoy, cross_decoy);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(fields, 1);
+    ASSERT_EQ(methods, 1);
+    ASSERT_EQ(typed, 1);
+    ASSERT_EQ(cross, 1);
+    ASSERT_EQ(decoy, 0);
+    ASSERT_EQ(cross_decoy, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_field_namesake_getter_keeps_receiver) {
+    return rust_field_namesake_getter_case(0);
+}
+
+TEST(pipeline_rust_field_namesake_getter_keeps_receiver_parallel) {
+    return rust_field_namesake_getter_case(52);
+}
+
+/* A match whose first arm diverges (`None => return`, a block that returns, a
+ * panic) has the type of the next arm: `entry` is the map's Entry, and its
+ * field's call is typed, never the other module's same-named Session. */
+static int rust_match_diverging_first_arm_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_match_never_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    static const char session_src[] = "pub struct Session;\nimpl Session {\n"
+                                      "    pub fn push_daily(&mut self) {}\n}\n";
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"shapes\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod other;\npub mod session;\npub mod store;\n");
+    write_temp_file(tmp, "src/session.rs", session_src);
+    write_temp_file(tmp, "src/other.rs", session_src);
+    write_temp_file(tmp, "src/store.rs",
+                    "use std::collections::HashMap;\n"
+                    "use crate::session::Session;\n\n"
+                    "pub struct Entry {\n    pub session: Session,\n}\n\n"
+                    "pub fn via_none_first(map: &mut HashMap<i64, Entry>) {\n"
+                    "    let entry = match map.get_mut(&1) {\n"
+                    "        None => return,\n"
+                    "        Some(e) => e,\n"
+                    "    };\n"
+                    "    entry.session.push_daily();\n}\n\n"
+                    "pub fn via_none_block(map: &mut HashMap<i64, Entry>) {\n"
+                    "    let entry = match map.get_mut(&1) {\n"
+                    "        None => {\n"
+                    "            println!(\"none\");\n"
+                    "            return;\n"
+                    "        }\n"
+                    "        Some(e) => e,\n"
+                    "    };\n"
+                    "    entry.session.push_daily();\n}\n\n"
+                    "pub fn via_none_panic(map: &mut HashMap<i64, Entry>) {\n"
+                    "    let entry = match map.get_mut(&1) {\n"
+                    "        None => panic!(\"none\"),\n"
+                    "        Some(e) => e,\n"
+                    "    };\n"
+                    "    entry.session.push_daily();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_match_never.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char *const callers[] = {"via_none_first", "via_none_block", "via_none_panic"};
+    int typed[3];
+    int decoy[3];
+    for (int i = 0; i < 3; i++) {
+        typed[i] = rust_nested_edge_count(s, project, callers[i], "push_daily",
+                                          ".src.session.Session.push_daily", true);
+        decoy[i] = rust_nested_edge_count(s, project, callers[i], "push_daily",
+                                          ".src.other.Session.push_daily", false);
+        if (typed[i] != 1 || decoy[i] != 0) {
+            printf("  rust match diverging first arm (pad %d) %s: typed=%d decoy=%d\n", pad_files,
+                   callers[i], typed[i], decoy[i]);
+        }
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    for (int i = 0; i < 3; i++) {
+        ASSERT_EQ(typed[i], 1);
+        ASSERT_EQ(decoy[i], 0);
+    }
+    PASS();
+}
+
+TEST(pipeline_rust_match_diverging_first_arm) {
+    return rust_match_diverging_first_arm_case(0);
+}
+
+TEST(pipeline_rust_match_diverging_first_arm_parallel) {
+    return rust_match_diverging_first_arm_case(52);
+}
+
+/* The guard of a match arm is an expression, not a part of the pattern: in
+ * `_ if quiet`, where it is the arm's only named node, `quiet` keeps its own
+ * type instead of the matched value's, in the match's value and in a call
+ * inside the arm. */
+static int rust_match_guard_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_match_guard_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"guards\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod lamp;\npub mod run;\n");
+    write_temp_file(tmp, "src/lamp.rs",
+                    "pub struct Lamp;\nimpl Lamp {\n    pub fn flip(&self) {}\n}\n\n"
+                    "pub trait Flip {\n    fn flip(&self);\n}\n"
+                    "impl Flip for bool {\n    fn flip(&self) {}\n}\n");
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::lamp::{Flip, Lamp};\n\n"
+                    "pub fn via_pattern(lamp: Lamp, quiet: bool) {\n"
+                    "    match lamp {\n        l if quiet => l.flip(),\n        _ => {}\n    }\n}\n\n"
+                    "pub fn via_guard_call(lamp: Lamp, quiet: bool) {\n"
+                    "    match lamp {\n        _ if quiet => quiet.flip(),\n        _ => {}\n    }\n}\n\n"
+                    "pub fn via_guard_value(lamp: Lamp, quiet: bool) {\n"
+                    "    let on = match lamp {\n        _ if quiet => quiet,\n        _ => false,\n    };\n"
+                    "    on.flip();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_match_guard.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char lamp_flip[] = ".src.lamp.Lamp.flip";
+    int pattern = rust_nested_edge_count(s, project, "via_pattern", "flip", lamp_flip, true);
+    int call = rust_nested_edge_count(s, project, "via_guard_call", "flip", lamp_flip, true);
+    int value = rust_nested_edge_count(s, project, "via_guard_value", "flip", lamp_flip, true);
+    if (pattern != 1 || call != 0 || value != 0) {
+        printf("  rust match guard (pad %d): pattern=%d call=%d value=%d\n", pad_files, pattern,
+               call, value);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(pattern, 1);
+    ASSERT_EQ(call, 0);
+    ASSERT_EQ(value, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_match_guard) {
+    return rust_match_guard_case(0);
+}
+
+TEST(pipeline_rust_match_guard_parallel) {
+    return rust_match_guard_case(52);
+}
+
+/* `table()` through a glob import has the type the crate's one `table`
+ * returns. A bare call of something else with that name has not: a parameter,
+ * a local closure, a function imported from another crate, and one a
+ * re-export takes from there. `Session` stands in two modules, so only a
+ * typed receiver tells them apart. */
+static int rust_bare_call_type_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_bare_type_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    static const char session_src[] = "pub struct Session;\nimpl Session {\n"
+                                      "    pub fn push_daily(&mut self) {}\n}\n";
+    char support[512];
+    snprintf(support, sizeof(support), "%s\npub fn table() -> Session {\n    Session\n}\n",
+             session_src);
+    write_temp_file(tmp, "Cargo.toml",
+                    "[package]\nname = \"bare\"\nversion = \"0.1.0\"\n\n"
+                    "[dependencies]\nfurniture = \"1\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod dep;\npub mod other;\npub mod run;\npub mod shim;\n"
+                    "pub mod shimmed;\npub mod support;\n");
+    write_temp_file(tmp, "src/shim.rs", "pub use furniture::table;\n");
+    write_temp_file(tmp, "src/dep.rs",
+                    "use furniture::table;\n\n"
+                    "pub fn via_dep() {\n    let mut t = table();\n    t.push_daily();\n}\n");
+    write_temp_file(tmp, "src/shimmed.rs",
+                    "use crate::shim::table;\n\n"
+                    "pub fn via_shim() {\n    let mut t = table();\n    t.push_daily();\n}\n");
+    write_temp_file(tmp, "src/other.rs", session_src);
+    write_temp_file(tmp, "src/support.rs", support);
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::support::*;\n\n"
+                    "pub fn via_glob() {\n    let mut t = table();\n    t.push_daily();\n}\n\n"
+                    "pub fn via_param(table: impl Fn() -> crate::other::Session) {\n"
+                    "    let mut t = table();\n    t.push_daily();\n}\n\n"
+                    "pub fn via_closure() {\n    let table = || crate::other::Session;\n"
+                    "    let mut t = table();\n    t.push_daily();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_bare_type.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char support_push[] = ".src.support.Session.push_daily";
+    int glob = rust_nested_edge_count(s, project, "via_glob", "push_daily", support_push, true);
+    int param = rust_nested_edge_count(s, project, "via_param", "push_daily", support_push, true);
+    int closure =
+        rust_nested_edge_count(s, project, "via_closure", "push_daily", support_push, true);
+    int dep = rust_nested_edge_count(s, project, "via_dep", "push_daily", support_push, true);
+    int shim = rust_nested_edge_count(s, project, "via_shim", "push_daily", support_push, true);
+    if (glob != 1 || param != 0 || closure != 0 || dep != 0 || shim != 0) {
+        printf("  rust bare call type (pad %d): glob=%d param=%d closure=%d dep=%d shim=%d\n",
+               pad_files, glob, param, closure, dep, shim);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(glob, 1);
+    ASSERT_EQ(param, 0);
+    ASSERT_EQ(closure, 0);
+    ASSERT_EQ(dep, 0);
+    ASSERT_EQ(shim, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_bare_call_type) {
+    return rust_bare_call_type_case(0);
+}
+
+TEST(pipeline_rust_bare_call_type_parallel) {
+    return rust_bare_call_type_case(52);
+}
+
+/* The field beside a same-named getter is its own node (`shell#field`), and
+ * a call by the getter's name still finds the getter alone: `c.shell()` on a
+ * receiver no type reaches binds by name to Ctx::shell, as it did when the
+ * two were one node, and no call lands on the field. Where two types have the
+ * method, the receiver's name picks the owner (`plan.query()`: Plan), and there
+ * too the method, not the field. */
+static int rust_getter_name_call_skips_field_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_getter_name_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"getter\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs", "pub mod ctx;\npub mod plan;\npub mod run;\n");
+    write_temp_file(tmp, "src/plan.rs",
+                    "pub struct Budget;\n\nimpl Budget {\n    pub fn query(&self) {}\n}\n\n"
+                    "pub struct Plan {\n    query: u32,\n}\n\n"
+                    "impl Plan {\n    pub fn query(&self) -> u32 {\n        self.query\n    }\n}\n");
+    write_temp_file(tmp, "src/ctx.rs",
+                    "pub struct Shell;\n\n"
+                    "pub struct Ctx {\n    shell: Shell,\n}\n\n"
+                    "impl Ctx {\n"
+                    "    pub fn shell(&self) -> &Shell {\n        &self.shell\n    }\n"
+                    "}\n");
+    write_temp_file(tmp, "src/run.rs",
+                    "pub fn run(c: &Unknown) {\n    c.shell();\n}\n\n"
+                    "pub fn hint(plan: &Unknown) {\n    plan.query();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_getter_name.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int fields = fixture_node_count(s, project, "src/ctx.rs", "shell", "Field");
+    int methods = fixture_node_count(s, project, "src/ctx.rs", "shell", "Method");
+    int to_getter = rust_nested_edge_count(s, project, "run", "shell", ".src.ctx.Ctx.shell", false);
+    int to_field =
+        rust_nested_edge_count(s, project, "run", "shell", ".src.ctx.Ctx.shell#field", false);
+    int hinted =
+        rust_nested_edge_count(s, project, "hint", "query", ".src.plan.Plan.query", false);
+    int hinted_field =
+        rust_nested_edge_count(s, project, "hint", "query", ".src.plan.Plan.query#field", false);
+    if (fields != 1 || methods != 1 || to_getter != 1 || to_field != 0 || hinted != 1 ||
+        hinted_field != 0) {
+        printf("  rust getter name call (pad %d): fields=%d methods=%d getter=%d field=%d "
+               "hinted=%d hinted_field=%d\n",
+               pad_files, fields, methods, to_getter, to_field, hinted, hinted_field);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(fields, 1);
+    ASSERT_EQ(methods, 1);
+    ASSERT_EQ(to_getter, 1);
+    ASSERT_EQ(to_field, 0);
+    ASSERT_EQ(hinted, 1);
+    ASSERT_EQ(hinted_field, 0);
+    PASS();
+}
+
+TEST(pipeline_rust_getter_name_call_skips_field) {
+    return rust_getter_name_call_skips_field_case(0);
+}
+
+TEST(pipeline_rust_getter_name_call_skips_field_parallel) {
+    return rust_getter_name_call_skips_field_case(52);
+}
+
 /* A field typed `Arc<Cursor>`: an edit of the declaring file's import (from
  * a::Cursor to b::Cursor) re-extracts only that file. The caller in run.rs is
  * unchanged and must bind as a fresh full index of the edited tree binds it:
@@ -24522,6 +24951,235 @@ TEST(pipeline_rust_wrapped_field_incremental_matches_full) {
     ASSERT_EQ(inc[1], full[1]);
     ASSERT_EQ(inc[2], full[2]);
     PASS();
+}
+
+/* A bare call finds the one function of its name in its own crate first, and,
+ * when the crate has none, the one of the project: `flag()` of another crate
+ * through a glob import, never the same-named method. */
+static int rust_bare_call_other_crate_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_other_crate_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml",
+                    "[workspace]\nmembers = [\"crates/alpha\", \"crates/beta\"]\n");
+    write_temp_file(tmp, "crates/alpha/Cargo.toml",
+                    "[package]\nname = \"alpha\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "crates/alpha/src/lib.rs", "pub mod args;\npub mod prelude;\n");
+    write_temp_file(tmp, "crates/alpha/src/args.rs",
+                    "pub struct Args;\nimpl Args {\n    pub fn flag(&self) {}\n}\n");
+    write_temp_file(tmp, "crates/alpha/src/prelude.rs",
+                    "pub fn flag() {}\n\npub fn both() {}\n");
+    write_temp_file(tmp, "crates/beta/Cargo.toml",
+                    "[package]\nname = \"beta\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\nalpha = { path = \"../alpha\" }\n");
+    write_temp_file(tmp, "crates/beta/src/lib.rs", "pub mod own;\npub mod support;\npub mod task;\n");
+    write_temp_file(tmp, "crates/beta/src/support.rs", "pub fn both() {}\n");
+    write_temp_file(tmp, "crates/beta/src/task.rs",
+                    "use alpha::prelude::*;\n\npub fn other_crate() {\n    flag();\n}\n");
+    write_temp_file(tmp, "crates/beta/src/own.rs",
+                    "use crate::support::*;\n\npub fn own_crate() {\n    both();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_other_crate.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    int other = rust_nested_edge_count(s, project, "other_crate", "flag",
+                                       ".crates.alpha.src.prelude.flag", true);
+    int method = rust_nested_edge_count(s, project, "other_crate", "flag",
+                                        ".crates.alpha.src.args.Args.flag", false);
+    int own = rust_nested_edge_count(s, project, "own_crate", "both",
+                                     ".crates.beta.src.support.both", true);
+    if (other != 1 || method != 0 || own != 1) {
+        printf("  rust bare call other crate (pad %d): other=%d method=%d own=%d\n", pad_files,
+               other, method, own);
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    ASSERT_EQ(other, 1);
+    ASSERT_EQ(method, 0);
+    ASSERT_EQ(own, 1);
+    PASS();
+}
+
+TEST(pipeline_rust_bare_call_other_crate) {
+    return rust_bare_call_other_crate_case(0);
+}
+
+TEST(pipeline_rust_bare_call_other_crate_parallel) {
+    return rust_bare_call_other_crate_case(52);
+}
+
+/* A signature's types are read through its file's imports, to the project type
+ * they name: under an alias, in a method, in an Option and in a Box, and with
+ * a same-named type in two modules. The crate is named like a crate the
+ * resolver knows from outside (tokio): a type a re-export hands over stays the
+ * project's own, and the call finds it by name. */
+static int rust_signature_project_type_case(int pad_files) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_sig_type_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    static const char session_src[] = "pub struct Session;\nimpl Session {\n"
+                                      "    pub fn push_daily(&mut self) {}\n}\n";
+    write_temp_file(tmp, "Cargo.toml", "[workspace]\nmembers = [\"benches\", \"tokio\"]\n");
+    write_temp_file(tmp, "tokio/Cargo.toml", "[package]\nname = \"tokio\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "tokio/src/lib.rs",
+                    "pub mod a;\npub mod b;\npub mod make;\npub mod run;\npub mod runtime;\n");
+    write_temp_file(tmp, "tokio/src/a.rs", session_src);
+    write_temp_file(tmp, "tokio/src/b.rs", session_src);
+    write_temp_file(tmp, "tokio/src/make.rs",
+                    "use crate::a::Session as Live;\nuse crate::b::Session;\n\n"
+                    "pub struct Maker;\nimpl Maker {\n"
+                    "    pub fn live(&self) -> Live {\n        todo!()\n    }\n}\n\n"
+                    "pub fn found() -> Option<Live> {\n    None\n}\n\n"
+                    "pub fn boxed() -> Box<Session> {\n    todo!()\n}\n");
+    write_temp_file(tmp, "tokio/src/run.rs",
+                    "use crate::make::{boxed, found, Maker};\n\n"
+                    "pub fn by_method(m: &Maker) {\n    m.live().push_daily();\n}\n\n"
+                    "pub fn by_option() {\n    found().unwrap().push_daily();\n}\n\n"
+                    "pub fn by_box() {\n    boxed().push_daily();\n}\n");
+    write_temp_file(tmp, "tokio/src/runtime/mod.rs", "mod inner;\npub use self::inner::Runtime;\n");
+    write_temp_file(tmp, "tokio/src/runtime/inner.rs",
+                    "pub struct Runtime;\nimpl Runtime {\n    pub fn block_on(&self) {}\n}\n");
+    write_temp_file(tmp, "benches/Cargo.toml",
+                    "[package]\nname = \"benches\"\nversion = \"0.1.0\"\n"
+                    "[dependencies]\ntokio = { path = \"../tokio\" }\n");
+    write_temp_file(tmp, "benches/spawn.rs",
+                    "use tokio::runtime::Runtime;\n\nfn rt() -> Runtime {\n    todo!()\n}\n\n"
+                    "pub fn by_reexport() {\n    let r = rt();\n    r.block_on();\n}\n");
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_sig_type.db", &p);
+    ASSERT_NOT_NULL(s);
+    const char *project = cbm_pipeline_project_name(p);
+    static const char *const want[][3] = {
+        {"by_method", "push_daily", ".tokio.src.a.Session.push_daily"},
+        {"by_option", "push_daily", ".tokio.src.a.Session.push_daily"},
+        {"by_box", "push_daily", ".tokio.src.b.Session.push_daily"},
+        {"by_reexport", "block_on", ".tokio.src.runtime.inner.Runtime.block_on"},
+    };
+    int hits[4];
+    for (int i = 0; i < 4; i++) {
+        hits[i] = rust_nested_edge_count(s, project, want[i][0], want[i][1], want[i][2], i < 3);
+        if (hits[i] != 1) {
+            printf("  rust signature project type (pad %d) %s: %d\n", pad_files, want[i][0],
+                   hits[i]);
+        }
+    }
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    for (int i = 0; i < 4; i++) {
+        ASSERT_EQ(hits[i], 1);
+    }
+    PASS();
+}
+
+TEST(pipeline_rust_signature_project_type) {
+    return rust_signature_project_type_case(0);
+}
+
+TEST(pipeline_rust_signature_project_type_parallel) {
+    return rust_signature_project_type_case(52);
+}
+
+/* A plain signature (`fn locked() -> MutexGuard<'static, State>`, no type
+ * parameters) is read through its file's imports. An edit of the caller alone
+ * is repaired on the partial route, which reads the unchanged file's
+ * signature from its stored surface (codec 18), and the new call is typed as a
+ * full index types it. */
+static const char RUST_INC_LOCK_SESSION[] = "pub struct Session;\nimpl Session {\n"
+                                            "    pub fn push_daily(&mut self) {}\n}\n";
+static const char RUST_INC_LOCK_STATE[] = "use std::sync::MutexGuard;\n\n"
+                                          "pub struct Session;\nimpl Session {\n"
+                                          "    pub fn push_daily(&mut self) {}\n}\n\n"
+                                          "pub struct State {\n    pub session: Session,\n}\n\n"
+                                          "pub fn locked() -> MutexGuard<'static, State> {\n"
+                                          "    todo!()\n}\n";
+
+static void rust_inc_lock_counts(cbm_store_t *s, cbm_pipeline_t *p, const char *push_qn,
+                                 int out[3]) {
+    const char *project = cbm_pipeline_project_name(p);
+    out[0] = rust_nested_edge_count(s, project, "first", "push_daily", push_qn, true);
+    out[1] = rust_nested_edge_count(s, project, "second", "push_daily", push_qn, true);
+    out[2] = rust_nested_edge_count(s, project, "second", "push_daily",
+                                    ".src.other.Session.push_daily", false);
+}
+
+/* The return type comes from another module: its QN is what is stored. */
+static const char RUST_INC_LOCK_MODEL[] = "pub struct Session;\nimpl Session {\n"
+                                          "    pub fn push_daily(&mut self) {}\n}\n\n"
+                                          "pub struct State {\n    pub session: Session,\n}\n";
+static const char RUST_INC_LOCK_IMPORTED[] = "use crate::model::State;\n\n"
+                                             "pub fn locked() -> State {\n    todo!()\n}\n";
+
+static int rust_signature_incremental_case(const char *state_src, const char *push_qn) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_sig_inc_XXXXXX");
+    if (!cbm_mkdtemp(tmp)) {
+        FAIL("tmpdir");
+    }
+    write_temp_file(tmp, "Cargo.toml", "[package]\nname = \"siginc\"\nversion = \"0.1.0\"\n");
+    write_temp_file(tmp, "src/lib.rs",
+                    "pub mod model;\npub mod other;\npub mod run;\npub mod state;\n");
+    write_temp_file(tmp, "src/model.rs", RUST_INC_LOCK_MODEL);
+    write_temp_file(tmp, "src/other.rs", RUST_INC_LOCK_SESSION);
+    write_temp_file(tmp, "src/state.rs", state_src);
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::state::locked;\n\npub fn first() {\n    let mut s = locked();\n"
+                    "    s.session.push_daily();\n}\n\npub fn second() {}\n");
+    int base[3], inc[3], full[3];
+    cbm_pipeline_t *p = NULL;
+    cbm_store_t *s = rust_fixture_run(tmp, 0, "rust_sig_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_inc_lock_counts(s, p, push_qn, base);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    write_temp_file(tmp, "src/run.rs",
+                    "use crate::state::locked;\n\npub fn first() {\n    let mut s = locked();\n"
+                    "    s.session.push_daily();\n}\n\npub fn second() {\n"
+                    "    let mut s = locked();\n    s.session.push_daily();\n}\n");
+    cbm_pipeline_incremental_test_reset_faults();
+    s = rust_fixture_run(tmp, 0, "rust_sig_inc.db", &p);
+    ASSERT_NOT_NULL(s);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    rust_inc_lock_counts(s, p, push_qn, inc);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+
+    s = rust_fixture_run(tmp, 0, "rust_sig_full.db", &p);
+    ASSERT_NOT_NULL(s);
+    rust_inc_lock_counts(s, p, push_qn, full);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(tmp);
+    if (base[0] != 1 || full[1] != 1 || memcmp(inc, full, sizeof(inc)) != 0) {
+        printf("  rust signature import: base %d/%d/%d | route %d inc %d/%d/%d | full %d/%d/%d\n",
+               base[0], base[1], base[2], (int)route, inc[0], inc[1], inc[2], full[0], full[1],
+               full[2]);
+    }
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(base[0], 1);
+    ASSERT_EQ(base[1], 0);
+    ASSERT_EQ(full[0], 1);
+    ASSERT_EQ(full[1], 1);
+    ASSERT_EQ(full[2], 0);
+    ASSERT_EQ(inc[0], full[0]);
+    ASSERT_EQ(inc[1], full[1]);
+    ASSERT_EQ(inc[2], full[2]);
+    PASS();
+}
+
+TEST(pipeline_rust_signature_import_incremental_matches_full) {
+    return rust_signature_incremental_case(RUST_INC_LOCK_STATE, ".src.state.Session.push_daily");
+}
+
+TEST(pipeline_rust_signature_type_incremental_matches_full) {
+    return rust_signature_incremental_case(RUST_INC_LOCK_IMPORTED,
+                                           ".src.model.Session.push_daily");
 }
 
 TEST(pipeline_rust_field_receiver_shapes) {
@@ -31697,6 +32355,109 @@ static int count_calls_between_prop(cbm_store_t *s, const char *project, const c
 static int count_calls_between(cbm_store_t *s, const char *project, const char *caller_sub,
                                const char *callee_sub) {
     return count_calls_between_prop(s, project, caller_sub, callee_sub, NULL);
+}
+
+/* #2366: `xs contains n` is the call `xs.contains(n)`, and the receiver gate
+ * judges both alike: with two classes of the project declaring the name, a
+ * value nothing ties to either binds neither. What the gate admits keeps its
+ * edge: a receiver that names the owner, a name declared once, the caller's
+ * own file; and an object's member is proven, as with the dot. */
+static int scala_infix_case(const char *tmpl, int workers) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s", tmpl);
+    if (!cbm_mkdtemp(tmp)) {
+        return 0;
+    }
+    write_temp_file(tmp, "infix_targets.scala",
+                    "package infix_targets\n"
+                    "class Inventory { def contains(n: Int): Boolean = true }\n"
+                    "class Ledger { def contains(n: Int): Boolean = false }\n"
+                    "class Shelf { def stockUp(n: Int): Int = n }\n"
+                    "object Limits { def within(n: Int): Boolean = n < 9 }\n");
+    write_temp_file(tmp, "infix_calls.scala",
+                    "package infix_calls\n"
+                    "import infix_targets.Limits\n"
+                    "object Calls {\n"
+                    "  def dotted(xs: Seq[Int], n: Int): Boolean = xs.contains(n)\n"
+                    "  def infixed(xs: Seq[Int], n: Int): Boolean = xs contains n\n"
+                    "  def chained(xs: Seq[Int], n: Int): Boolean = xs map (_ - 1) contains n\n"
+                    "  def ownerByDot(ledger: AnyRef, n: Int): Boolean = ledger.contains(n)\n"
+                    "  def ownerByInfix(ledger: AnyRef, n: Int): Boolean = ledger contains n\n"
+                    "  def once(s: AnyRef, n: Int): Int = s stockUp n\n"
+                    "  def ofObject(n: Int): Boolean = Limits within n\n"
+                    "}\n");
+    write_temp_file(tmp, "infix_own.scala",
+                    "package infix_own\n"
+                    "class Tray { def fill(n: Int): Int = n }\n"
+                    "class Crate { def fill(n: Int): Int = n }\n"
+                    "object Own { def run(t: Tray): Int = t fill 3 }\n");
+    write_temp_file(tmp, "infix_third.scala",
+                    "package infix_third\n"
+                    "class Barrel { def fill(n: Int): Int = n }\n");
+    for (int i = 0; workers > 1 && i < 52; i++) {
+        char name[64];
+        char body[128];
+        snprintf(name, sizeof(name), "infix_filler%d.scala", i);
+        snprintf(body, sizeof(body), "object InfixFiller%d { def value: Int = %d }\n", i, i);
+        write_temp_file(tmp, name, body);
+    }
+    char *old_workers = getenv("CBM_WORKERS");
+    char *saved = old_workers ? strdup(old_workers) : NULL;
+    cbm_setenv("CBM_WORKERS", workers > 1 ? "4" : "1", 1);
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/scala_infix.db", tmp);
+    cbm_pipeline_t *p = cbm_pipeline_new(tmp, db_path, CBM_MODE_FULL);
+    int ok = p && cbm_pipeline_run(p) == 0;
+    cbm_store_t *s = ok ? cbm_store_open_path(db_path) : NULL;
+    if (s) {
+        const char *project = cbm_pipeline_project_name(p);
+        int dotted = count_calls_between(s, project, "Calls.dotted", ".contains");
+        int infixed = count_calls_between(s, project, "Calls.infixed", ".contains");
+        int chained = count_calls_between(s, project, "Calls.chained", ".contains");
+        /* The hint that picks Ledger for a receiver named `ledger` runs on the
+         * parallel route only: on both routes the two forms agree. */
+        int owner = count_calls_between(s, project, "Calls.ownerByInfix", "Ledger.contains");
+        int other = count_calls_between(s, project, "Calls.ownerByInfix", "Inventory.contains");
+        const char *dot = "Calls.ownerByDot";
+        bool same = owner == count_calls_between(s, project, dot, "Ledger.contains") &&
+                    other == count_calls_between(s, project, dot, "Inventory.contains");
+        int once = count_calls_between(s, project, "Calls.once", "Shelf.stockUp");
+        int object = count_calls_between_prop(s, project, "Calls.ofObject", "Limits.within",
+                                              "\"import_scope\"");
+        int own = count_calls_between(s, project, "Own.run", "infix_own");
+        ok = dotted == 0 && infixed == 0 && chained == 0 && same &&
+             (workers == 1 || (owner == 1 && other == 0)) && once == 1 && object == 1 && own == 1;
+        if (!ok) {
+            fprintf(stderr,
+                    "  scala infix workers=%d: dotted=%d infixed=%d chained=%d (want 0) owner=%d "
+                    "other=%d same=%d once=%d object=%d own=%d (want 1)\n",
+                    workers, dotted, infixed, chained, owner, other, same, once, object, own);
+        }
+        cbm_store_close(s);
+    } else {
+        ok = 0;
+    }
+    if (p) {
+        cbm_pipeline_free(p);
+    }
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+        free(saved);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    th_rmtree(tmp);
+    return ok;
+}
+
+TEST(pipeline_scala_infix_call_follows_the_dotted_rule_sequential) {
+    ASSERT_TRUE(scala_infix_case("/tmp/cbm_scala_infix_XXXXXX", 1));
+    PASS();
+}
+
+TEST(pipeline_scala_infix_call_follows_the_dotted_rule_parallel) {
+    ASSERT_TRUE(scala_infix_case("/tmp/cbm_scala_infix_par_XXXXXX", 4));
+    PASS();
 }
 
 static int rust_struct_field_uses_seed_only_case(int pad_files, const char *db_name) {
@@ -48742,6 +49503,37 @@ TEST(incremental_routes_go_grpc_server_issue953) {
     PASS();
 }
 
+/* The server's generated base tells its package; the client is generated in
+ * another module, so its call has the short key. No .proto declares the service:
+ * the short Route gets its HANDLES from the server, by the name both share. An
+ * update makes that edge again, like a full build. */
+TEST(incremental_routes_go_grpc_server_of_a_short_route_issue953) {
+    const rti_edit_t extra[] = {
+        {"go.mod", "module example.com/m\n\ngo 1.22\n"},
+        {"web/server.go", RTI_GO_SERVER("\tcartpb.UnimplementedCartServiceServer\n")},
+        {"web/cart.go", RTI_GO_RPC("nil")},
+        {RTI_GO_CLIENT_REL, RTI_GO_BASE("cart.v1", RTI_GO_BASE_GET)},
+        {"web/handler.go", RTI_GO_HANDLER("Cart")},
+        {"web/page.go", RTI_GO_FIELD_CALL("a")}};
+    const rti_edit_t edits[] = {{"web/page.go", RTI_GO_FIELD_CALL("b")},
+                                {"web/cart.go", RTI_GO_RPC("&cartpb.Resp{}")}};
+    for (int i = 0; i < 2; i++) {
+        const rti_case_t c = {.name = i ? "short route, server edit" : "short route, client edit",
+                              .extra = extra,
+                              .n_extra = 6,
+                              .edits = &edits[i],
+                              .n_edits = 1,
+                              .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                              .base_qn = RTI_GRPC_SHORT,
+                              .after_qn = RTI_GRPC_SHORT,
+                              .after_present = true,
+                              .base_call = RTI_GO_FIELD_EDGE("Cart"),
+                              .after_call = RTI_GO_FIELD_EDGE("Cart")};
+        ASSERT_EQ(rti_run_case(&c, NULL), 0);
+    }
+    PASS();
+}
+
 /* The edit adds a handler / an rpc: its new Route appears, the old one stays.
  * Both take a full rebuild today (the planner declines an added definition
  * name), so they guard that route only. */
@@ -51240,7 +52032,7 @@ TEST(pipeline_python_namespace_change_admission) {
     }
     int body = -9, signature = -9, alias = -9, order = -9;
     int empty = -9, literal = -9, unknown = -9, deletion = -9, transition = -9;
-    const char *non_python = "{\"v\":17,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
+    const char *non_python = "{\"v\":18,\"lang\":0,\"lsp\":[],\"reg\":[],\"py\":null}";
     if (complete) {
         body = cbm_lsp_surface_python_change(json[0], json[1]);
         signature = cbm_lsp_surface_python_change(json[0], json[2]);
@@ -51371,24 +52163,24 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
      * it re-extracts in full. */
     const char *bad[] = {
         "{\"v\":1,\"lsp\":[]}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[]}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":null}",
-        "{\"v\":17,\"lang\":1.0,\"lsp\":[],\"py\":null}",
-        "{\"v\":17,\"v\":17,\"lang\":0,\"lsp\":[],\"py\":null}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[]}",
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":null}",
+        "{\"v\":18,\"lang\":1.0,\"lsp\":[],\"py\":null}",
+        "{\"v\":18,\"v\":18,\"lang\":0,\"lsp\":[],\"py\":null}",
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":3,\"failure\":2,\"events\":[]}}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":1,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":99,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":[]}}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\\u0000suffix\",\"status\":2,"
         "\"failure\":0,\"events\":[]}}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":999,\"d\":0,\"s\":0,\"r\":0,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":8,\"d\":0,\"s\":1,\"r\":0,\"f\":0,\"l\":4294967296,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}",
@@ -51408,7 +52200,7 @@ TEST(pipeline_python_namespace_codec_rejects_non_authoritative_rows) {
         cbm_arena_destroy(&arena);
     }
     const char *unknown =
-        "{\"v\":17,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
+        "{\"v\":18,\"lang\":1,\"lsp\":[],\"reg\":[],\"py\":{\"v\":2,\"lang\":1,"
         "\"module\":\"p.m\",\"path\":\"m.py\",\"status\":2,\"failure\":0,\"events\":["
         "{\"k\":7,\"d\":0,\"s\":0,\"r\":7,\"f\":0,\"l\":0,"
         "\"n\":null,\"m\":null,\"i\":null,\"a\":[]}]}}";
@@ -51436,7 +52228,7 @@ TEST(pipeline_lsp_surface_large_object_array_decode) {
     const size_t capacity = (size_t)count * 192 + 64;
     char *json = malloc(capacity);
     ASSERT_NOT_NULL(json);
-    size_t used = (size_t)snprintf(json, capacity, "{\"v\":17,\"lang\":0,\"py\":null,\"lsp\":[");
+    size_t used = (size_t)snprintf(json, capacity, "{\"v\":18,\"lang\":0,\"py\":null,\"lsp\":[");
     for (int i = 0; i < count; i++) {
         int n = snprintf(json + used, capacity - used,
                          "%s{\"qn\":\"pkg.f%d\",\"sn\":\"f%d\",\"lb\":\"Function\","
@@ -51529,7 +52321,7 @@ TEST(pipeline_lsp_surface_persisted_and_body_edit_invariant) {
             /* The row is the versioned codec envelope (codec version 10) with
              * the def present. */
             snprintf(json_probe, sizeof(json_probe), "%.20s", row_a->defs_json);
-            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":17") != NULL);
+            ASSERT_TRUE(strstr(row_a->defs_json, "\"v\":18") != NULL);
             ASSERT_TRUE(strstr(row_a->defs_json, "surface_probe") != NULL);
         } else if (round == 1) {
             ASSERT_STR_EQ(row_a->surface_sha, sha_baseline);
@@ -55283,6 +56075,88 @@ TEST(pipeline_c_include_lookup_stays_in_repo_root) {
  * the fixture past MIN_FILES_FOR_PARALLEL, so the fresh full index resolves
  * calls on the same parallel path as the repair: the sequential path writes
  * the same CALLS properties in another key order. */
+/* inc_root_graph_digest compares properties as text, and one worker writes some
+ * keys in another order than the repair: the update tests below fix the count. */
+static char *inc_four_workers(void) {
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    cbm_setenv("CBM_WORKERS", "4", 1);
+    return saved;
+}
+
+static void inc_restore_workers(char *saved) {
+    if (saved) {
+        cbm_setenv("CBM_WORKERS", saved, 1);
+    } else {
+        cbm_unsetenv("CBM_WORKERS");
+    }
+    free(saved);
+}
+
+static int inc_method_calls(const char *db, const char *from, const char *to) {
+    char sql[512];
+    snprintf(sql, sizeof(sql),
+             "SELECT COUNT(*) FROM edges e JOIN nodes s ON s.id=e.source_id JOIN nodes t ON "
+             "t.id=e.target_id WHERE e.type='CALLS' AND s.name='%s' AND t.name='%s' AND "
+             "t.label='Method'",
+             from, to);
+    return k8s_inc_count(db, sql);
+}
+
+/* Only the calling file changes. The class it calls into was read with a parse
+ * error, so a full index keeps the call (#3475): the class's stand-in must carry
+ * that mark too. The class read clean is the control. */
+TEST(pipeline_cpp_update_keeps_calls_onto_unclear_class) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_unclear_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char root[512];
+    snprintf(root, sizeof(root), "%s/repo", tmp);
+    write_temp_file(root, "lib/odd.h",
+                    "class Odd {\n public:\n  void helper(int n) { int x = ; }\n};\n"
+                    "class Even {\n public:\n  void calm(int n) {}\n};\n");
+    write_temp_file(root, "lib/use.cpp",
+                    "#include \"odd.h\"\nvoid run() {\n  helper(1);\n  calm(1);\n}\n");
+    for (int i = 0; i < 60; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "fill/fill_%02d.cpp", i);
+        snprintf(body, sizeof(body), "int fill_%02d(void) { return %d; }\n", i, i);
+        write_temp_file(root, name, body);
+    }
+    char db[512];
+    char fresh_db[512];
+    snprintf(db, sizeof(db), "%s/graph.db", tmp);
+    snprintf(fresh_db, sizeof(fresh_db), "%s/fresh.db", tmp);
+    char *workers = inc_four_workers();
+    int rc_full = inc_root_index_from(root, db, root);
+    int before = inc_method_calls(db, "run", "helper");
+    write_temp_file(root, "lib/use.cpp",
+                    "#include \"odd.h\"\nvoid run() {\n  helper(2);\n  calm(1);\n}\n");
+    cbm_pipeline_incremental_test_reset_faults();
+    int rc_incr = inc_root_index_from(root, db, root);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    int rc_fresh = inc_root_index_from(root, fresh_db, root);
+    inc_restore_workers(workers);
+    int helper = inc_method_calls(db, "run", "helper");
+    int calm = inc_method_calls(db, "run", "calm");
+    int incr_rows = 0;
+    int fresh_rows = 0;
+    uint64_t incr_digest = inc_root_graph_digest(db, &incr_rows);
+    uint64_t fresh_digest = inc_root_graph_digest(fresh_db, &fresh_rows);
+    th_rmtree(tmp);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_EQ(before, 1);
+    ASSERT_EQ(rc_incr, 0);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(rc_fresh, 0);
+    ASSERT_EQ(helper, 1);
+    ASSERT_EQ(calm, 0);
+    ASSERT_EQ(incr_rows, fresh_rows);
+    ASSERT(incr_digest == fresh_digest);
+    PASS();
+}
+
 TEST(pipeline_c_header_edit_refreshes_includers_incrementally) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "%s/cbm_incedit_XXXXXX", cbm_tmpdir());
@@ -57225,6 +58099,7 @@ TEST(pipeline_cpp_namespace_includers_over_budget_decline_to_full) {
 }
 
 SUITE(pipeline) {
+    RUN_TEST(pipeline_cpp_update_keeps_calls_onto_unclear_class);
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
     RUN_TEST(pipeline_c_include_error_keeps_expansion_without_includes);
@@ -57586,8 +58461,26 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_rust_wrapper_field_shapes);
     RUN_TEST(pipeline_rust_wrapper_field_shapes_parallel);
     RUN_TEST(pipeline_rust_wrapped_field_incremental_matches_full);
+    RUN_TEST(pipeline_rust_bare_call_other_crate);
+    RUN_TEST(pipeline_rust_bare_call_other_crate_parallel);
+    RUN_TEST(pipeline_rust_signature_project_type);
+    RUN_TEST(pipeline_rust_signature_project_type_parallel);
+    RUN_TEST(pipeline_rust_signature_import_incremental_matches_full);
+    RUN_TEST(pipeline_rust_signature_type_incremental_matches_full);
     RUN_TEST(pipeline_rust_field_receiver_shapes);
     RUN_TEST(pipeline_rust_field_receiver_shapes_parallel);
+    RUN_TEST(pipeline_rust_hashmap_match_field_receiver);
+    RUN_TEST(pipeline_rust_hashmap_match_field_receiver_parallel);
+    RUN_TEST(pipeline_rust_field_namesake_getter_keeps_receiver);
+    RUN_TEST(pipeline_rust_field_namesake_getter_keeps_receiver_parallel);
+    RUN_TEST(pipeline_rust_match_diverging_first_arm);
+    RUN_TEST(pipeline_rust_match_diverging_first_arm_parallel);
+    RUN_TEST(pipeline_rust_match_guard);
+    RUN_TEST(pipeline_rust_match_guard_parallel);
+    RUN_TEST(pipeline_rust_bare_call_type);
+    RUN_TEST(pipeline_rust_bare_call_type_parallel);
+    RUN_TEST(pipeline_rust_getter_name_call_skips_field);
+    RUN_TEST(pipeline_rust_getter_name_call_skips_field_parallel);
     RUN_TEST(pipeline_rust_generic_call_infers_option_payload);
     RUN_TEST(pipeline_rust_generic_call_infers_option_payload_parallel);
     RUN_TEST(pipeline_rust_generic_call_incremental_matches_full);
@@ -57616,6 +58509,8 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_scala_scope_semantic_upgrade);
     RUN_TEST(pipeline_scala_import_alias_parallel_resolves_exact_method);
     RUN_TEST(pipeline_scala_wildcard_import_binds_no_operator_call);
+    RUN_TEST(pipeline_scala_infix_call_follows_the_dotted_rule_sequential);
+    RUN_TEST(pipeline_scala_infix_call_follows_the_dotted_rule_parallel);
     RUN_TEST(pipeline_external_import_shadow_not_bound_to_local_homonym_issue1355);
     RUN_TEST(pipeline_tsx_local_binding_not_bound_to_homonym_issue1355);
     RUN_TEST(pipeline_external_import_shadow_keeps_workspace_sibling_issue1355);
@@ -58010,6 +58905,7 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_grpc_client_of_another_module_issue953);
     RUN_TEST(incremental_routes_grpc_service_without_package_issue953);
     RUN_TEST(incremental_routes_go_grpc_server_issue953);
+    RUN_TEST(incremental_routes_go_grpc_server_of_a_short_route_issue953);
     RUN_TEST(incremental_routes_go_kit_client_issue3537);
     RUN_TEST(incremental_routes_go_kit_constant_changed_issue3537);
     RUN_TEST(incremental_routes_sveltekit_handler_added);
