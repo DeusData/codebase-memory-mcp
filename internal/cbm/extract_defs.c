@@ -11606,9 +11606,36 @@ uint64_t cbm_extract_test_go_embedded_work(void) {
 #define GO_EMBEDDED_TEXT_WORK(n) ((void)0)
 #endif
 
+/* The type an interface member embeds, or a null node. A lone type name only:
+ * `A | B` and `~int` are constraints, which have no methods to call, and the
+ * predeclared interfaces are no declarations of any package. */
+static TSNode go_embedded_interface(TSNode elem, const char *source) {
+    static const char *const predeclared[] = {"error", "any", "comparable"};
+    TSNode type = ts_node_named_child(elem, 0);
+    if (ts_node_is_null(type) || ts_node_named_child_count(elem) != 1) {
+        return (TSNode){0};
+    }
+    const char *kind = ts_node_type(type);
+    if (strcmp(kind, "type_identifier") != 0) {
+        bool named = strcmp(kind, "qualified_type") == 0 || strcmp(kind, "generic_type") == 0;
+        return named ? type : (TSNode){0};
+    }
+    uint32_t start = ts_node_start_byte(type);
+    size_t len = ts_node_end_byte(type) - start;
+    for (size_t i = 0; i < sizeof(predeclared) / sizeof(predeclared[0]); i++) {
+        if (strlen(predeclared[i]) == len && memcmp(source + start, predeclared[i], len) == 0) {
+            return (TSNode){0};
+        }
+    }
+    return type;
+}
+
 /* The type of an embedded field (an unnamed field declaration) of a struct's
- * field list, or a null node. */
-static TSNode go_embedded_field_type(TSNode field) {
+ * field list, or of an interface's embedded interface, or a null node. */
+static TSNode go_embedded_field_type(TSNode field, const char *source) {
+    if (strcmp(ts_node_type(field), "type_elem") == 0) {
+        return go_embedded_interface(field, source);
+    }
     if (strcmp(ts_node_type(field), "field_declaration") != 0 ||
         !ts_node_is_null(ts_node_child_by_field_name(field, TS_FIELD("name")))) {
         return (TSNode){0};
@@ -11627,15 +11654,19 @@ static bool go_embedded_span(TSNode type, const char *source, uint32_t *start, u
     return *len > 0 && !memchr(source + *start, '|', *len);
 }
 
-/* Go: the types a struct type_spec embeds (its unnamed field declarations),
- * '|'-joined as written, or NULL. Two passes over the field list with a
- * cursor (measure, then copy once): linear in the struct's size. */
-static const char *go_struct_embedded_text(CBMArena *a, TSNode spec, const char *source) {
+/* Go: the types a struct or interface type_spec embeds (a struct's unnamed
+ * field declarations), '|'-joined as written, or NULL. Two passes over the
+ * members with a cursor (measure, then copy once): linear in the type's size. */
+static const char *go_embedded_text(CBMArena *a, TSNode spec, const char *source) {
     TSNode st = ts_node_child_by_field_name(spec, TS_FIELD("type"));
-    if (ts_node_is_null(st) || strcmp(ts_node_type(st), "struct_type") != 0) {
+    if (ts_node_is_null(st)) {
         return NULL;
     }
-    TSNode list = cbm_find_child_by_kind(st, "field_declaration_list");
+    /* An interface's members are its own children. */
+    TSNode list = strcmp(ts_node_type(st), "interface_type") == 0 ? st : (TSNode){0};
+    if (strcmp(ts_node_type(st), "struct_type") == 0) {
+        list = cbm_find_child_by_kind(st, "field_declaration_list");
+    }
     if (ts_node_is_null(list)) {
         return NULL;
     }
@@ -11651,7 +11682,7 @@ static const char *go_struct_embedded_text(CBMArena *a, TSNode spec, const char 
             uint32_t len = 0;
             TSNode field = ts_tree_cursor_current_node(&cur);
             if (!ts_node_is_named(field) ||
-                !go_embedded_span(go_embedded_field_type(field), source, &start, &len)) {
+                !go_embedded_span(go_embedded_field_type(field, source), source, &start, &len)) {
                 continue;
             }
             if (pass == 0) {
@@ -12275,7 +12306,7 @@ static void emit_class_def(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *s
     }
     if (ctx->language == CBM_LANG_GO) {
         def_set_type_params(a, &def, go_type_param_names(a, node, ctx->source));
-        const char *embedded = go_struct_embedded_text(a, node, ctx->source);
+        const char *embedded = go_embedded_text(a, node, ctx->source);
         CBMDefTypeFacts *facts = embedded && embedded[0] ? def_type_facts(a, &def) : NULL;
         if (facts) {
             facts->go_embedded = embedded;

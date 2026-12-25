@@ -115,8 +115,10 @@ static bool ur_signature(const char *db_path, char *out, size_t n) {
 }
 
 /* `fail_standin`: the repair's stand-in load fails, so it must decline to a
- * full rebuild, which then matches the full index too. */
-static bool ur_case_run_ex(const ur_case_t *c, bool parallel, bool fail_standin) {
+ * full rebuild, which then matches the full index too. `then`: a second edit
+ * and its own update after the first. */
+static bool ur_case_run_ex(const ur_case_t *c, const ur_file_t *then, bool parallel,
+                           bool fail_standin) {
     char repo[300];
     char dbdir[300];
     snprintf(repo, sizeof(repo), "%s", th_mktempdir("cbm-urinc"));
@@ -148,7 +150,11 @@ static bool ur_case_run_ex(const ur_case_t *c, bool parallel, bool fail_standin)
     if (ok && fail_standin) {
         cbm_delta_test_fail_standin_load_once();
     }
-    ok = ok && ur_run(repo, inc_db, &route) && ur_run(repo, full_db, NULL);
+    ok = ok && ur_run(repo, inc_db, &route);
+    if (ok && then) {
+        ok = ur_write(repo, then->name, then->content) && ur_run(repo, inc_db, &route);
+    }
+    ok = ok && ur_run(repo, full_db, NULL);
     if (parallel) {
         if (saved) {
             cbm_setenv("CBM_WORKERS", saved, 1);
@@ -185,7 +191,7 @@ static bool ur_case_run_ex(const ur_case_t *c, bool parallel, bool fail_standin)
 }
 
 static bool ur_case_run(const ur_case_t *c, bool parallel) {
-    return ur_case_run_ex(c, parallel, false);
+    return ur_case_run_ex(c, NULL, parallel, false);
 }
 
 #define UR_COUNT(a) ((int)(sizeof(a) / sizeof((a)[0])))
@@ -570,6 +576,90 @@ TEST(update_repair_rust_impl_in_other_file_parallel) {
     PASS();
 }
 
+/* ── The order of equal candidates: a full index takes the first by path, and
+ *    so must an update, though it reads the edited file apart from the rest ── */
+
+/* Rust: five types have the method, the receiver's type is unknown. The edited
+ * file holds the first of them. */
+#define UR_TARGET "pub struct Target;\nimpl Target {\n    pub fn kind(&self) {}\n}\n"
+static const ur_file_t name_order_files[] = {
+    {"Cargo.toml", "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n"},
+    {"src/lib.rs", "pub mod a;\npub mod b;\npub mod c;\npub mod d;\npub mod run;\n"},
+    {"src/a.rs", UR_TARGET},
+    {"src/b.rs", UR_TARGET},
+    {"src/c.rs", UR_TARGET},
+    {"src/d.rs", UR_TARGET},
+    {"src/run.rs", "pub fn run(target: &Unknown) {\n    target.kind();\n}\n"},
+};
+static const char *const name_order_wanted[] = {
+    "CALLS urinc.src.run.run>urinc.src.a.Target.kind\n", NULL};
+static const ur_case_t name_order_case = {
+    name_order_files,
+    UR_COUNT(name_order_files),
+    "src/a.rs",
+    "pub struct Target;\nimpl Target {\n    pub fn kind(&self) -> u8 {\n        1\n    }\n}\n",
+    "src/pad%d.rs",
+    "pub fn pad%d() -> i32 {\n    %d\n}\n",
+    false,
+    name_order_wanted,
+    0};
+/* Then the caller alone is edited: what the first update wrote has the highest
+ * ids of the stored graph, and is still first by path. */
+static const ur_file_t caller_edit = {
+    "src/run.rs", "pub fn run(target: &Unknown) {\n    target.kind();\n}\n// edited\n"};
+
+TEST(update_repair_keeps_candidate_order) {
+    ASSERT_TRUE(ur_case_run(&name_order_case, false));
+    PASS();
+}
+
+TEST(update_repair_keeps_candidate_order_parallel) {
+    ASSERT_TRUE(ur_case_run(&name_order_case, true));
+    PASS();
+}
+
+TEST(update_repair_keeps_candidate_order_after_update) {
+    ASSERT_TRUE(ur_case_run_ex(&name_order_case, &caller_edit, false, false));
+    PASS();
+}
+
+TEST(update_repair_keeps_candidate_order_after_update_parallel) {
+    ASSERT_TRUE(ur_case_run_ex(&name_order_case, &caller_edit, true, false));
+    PASS();
+}
+
+/* Kotlin: an import of a whole package stands for its first file; the edited
+ * file is a later one of the package. */
+static const ur_file_t package_order_files[] = {
+    {"kt/main.kt", "package com.demo.app\n\nimport com.demo.util.*\n\nfun main() {\n"
+                   "    helper2()\n}\n"},
+    {"kt/util0.kt", "package com.demo.util\n\nfun helper0(): Int = 0\n"},
+    {"kt/util1.kt", "package com.demo.util\n\nfun helper1(): Int = 1\n"},
+    {"kt/util2.kt", "package com.demo.util\n\nfun helper2(): Int = 2\n"},
+};
+static const char *const package_order_wanted[] = {
+    "IMPORTS urinc.kt.main.kt.__file__>urinc.kt.util0.kt.__file__\n", NULL};
+static const ur_case_t package_order_case = {
+    package_order_files,
+    UR_COUNT(package_order_files),
+    "kt/util2.kt",
+    "package com.demo.util\n\nfun helper2(): Long = 2L\n",
+    "pad/pad%d.kt",
+    "package com.demo.pad\n\nfun pad%d(): Int = %d\n",
+    false,
+    package_order_wanted,
+    0};
+
+TEST(update_repair_keeps_package_file_order) {
+    ASSERT_TRUE(ur_case_run(&package_order_case, false));
+    PASS();
+}
+
+TEST(update_repair_keeps_package_file_order_parallel) {
+    ASSERT_TRUE(ur_case_run(&package_order_case, true));
+    PASS();
+}
+
 /* ── Python: no edit found that takes the repair route (removals,
  *    re-typed definitions and body edits rebuild in full), so the graph is
  *    compared whatever the route ─────────────────────────────────── */
@@ -671,12 +761,12 @@ TEST(update_repair_standin_edges_are_not_written) {
 /* A stand-in load that fails would lose the overrides of kept bases: the
  * repair declines to a full rebuild instead. */
 TEST(update_repair_failed_standin_load_rebuilds) {
-    ASSERT_TRUE(ur_case_run_ex(&java_case, false, true));
+    ASSERT_TRUE(ur_case_run_ex(&java_case, NULL, false, true));
     PASS();
 }
 
 TEST(update_repair_failed_standin_load_rebuilds_parallel) {
-    ASSERT_TRUE(ur_case_run_ex(&java_case, true, true));
+    ASSERT_TRUE(ur_case_run_ex(&java_case, NULL, true, true));
     PASS();
 }
 
@@ -730,6 +820,12 @@ SUITE(update_repair) {
     RUN_TEST(update_repair_rust_parallel);
     RUN_TEST(update_repair_rust_impl_in_other_file);
     RUN_TEST(update_repair_rust_impl_in_other_file_parallel);
+    RUN_TEST(update_repair_keeps_candidate_order);
+    RUN_TEST(update_repair_keeps_candidate_order_parallel);
+    RUN_TEST(update_repair_keeps_candidate_order_after_update);
+    RUN_TEST(update_repair_keeps_candidate_order_after_update_parallel);
+    RUN_TEST(update_repair_keeps_package_file_order);
+    RUN_TEST(update_repair_keeps_package_file_order_parallel);
     RUN_TEST(update_repair_python);
     RUN_TEST(update_repair_python_parallel);
 }

@@ -6466,7 +6466,7 @@ TEST(tool_search_graph_semantic_pagination_is_lossless_and_independent) {
     cbm_store_t *store = cbm_mcp_server_store(srv);
     ASSERT_NOT_NULL(store);
     const char *project = "semantic-pagination";
-    const char *token = "semantic-page-token";
+    const char *token = "semanticpage"; /* one index word: the index splits on dashes */
     cbm_mcp_server_set_project(srv, project);
     ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/semantic-pagination"), CBM_STORE_OK);
     ASSERT_EQ(cbm_store_exec(store,
@@ -6682,8 +6682,8 @@ TEST(tool_search_graph_semantic_pagination_is_lossless_and_independent) {
      * decoys put the genuinely balanced result just beyond the initial 5x
      * window; every small page must still equal the corresponding full ranks. */
     const char *stable_project = "semantic-page-stability";
-    const char *first_token = "semantic-rank-first";
-    const char *second_token = "semantic-rank-second";
+    const char *first_token = "rankfirst"; /* index words: no dashes */
+    const char *second_token = "ranksecond";
     ASSERT_EQ(cbm_store_upsert_project(store, stable_project, "/tmp/semantic-page-stability"),
               CBM_STORE_OK);
     cbm_mcp_server_set_project(srv, stable_project);
@@ -6844,7 +6844,7 @@ TEST(tool_search_graph_semantic_store_error_fails_closed) {
 
     /* No node_vectors table at all: an empty page with the reindex hint. */
     const char *semantic_only_args =
-        "{\"project\":\"semantic-store-error\",\"semantic_query\":[\"semantic-error-token\"],"
+        "{\"project\":\"semantic-store-error\",\"semantic_query\":[\"semanticerror\"],"
         "\"format\":\"json\"}";
     char *response = cbm_mcp_handle_tool(srv, "search_graph", semantic_only_args);
     ASSERT_NOT_NULL(response);
@@ -6852,12 +6852,26 @@ TEST(tool_search_graph_semantic_store_error_fails_closed) {
     ASSERT_NOT_NULL(strstr(response, "moderate/full index"));
     free(response);
 
-    /* The table exists and holds a vector, but scoring fails mid-scan. */
-    ASSERT_EQ(cbm_store_exec(store, "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
-                                    "project TEXT NOT NULL,vector BLOB NOT NULL);"),
+    /* The table exists and holds a vector, but reading it fails mid-scan:
+     * the vector is a generated column whose function fails once replaced
+     * below. The scan only runs for a query word the index knows, so the
+     * token table holds it. */
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,raw BLOB NOT NULL,vector BLOB GENERATED "
+                             "ALWAYS AS (cbm_cosine_i8(raw, raw)) VIRTUAL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
               CBM_STORE_OK);
-    ASSERT_EQ(mcp_test_insert_semantic_vector(store, "node_vectors", project, id, NULL, 127, 0),
+    ASSERT_EQ(mcp_test_insert_semantic_vector(store, "token_vectors", project, 0, "semanticerror",
+                                              127, 0),
               CBM_STORE_OK);
+    char insert_sql[CBM_SZ_256];
+    snprintf(insert_sql, sizeof(insert_sql),
+             "INSERT INTO node_vectors(node_id,project,raw) VALUES(%lld,'%s',zeroblob(768));",
+             (long long)id, project);
+    ASSERT_EQ(cbm_store_exec(store, insert_sql), CBM_STORE_OK);
     sqlite3 *db = cbm_store_get_db(store);
     ASSERT_NOT_NULL(db);
     ASSERT_EQ(sqlite3_create_function(db, "cbm_cosine_i8", 2, SQLITE_UTF8 | SQLITE_DETERMINISTIC,
@@ -6878,12 +6892,743 @@ TEST(tool_search_graph_semantic_store_error_fails_closed) {
      * structural page pretends the semantic half simply found nothing. */
     response = cbm_mcp_handle_tool(
         srv, "search_graph",
-        "{\"project\":\"semantic-store-error\",\"semantic_query\":[\"semantic-error-token\"],"
+        "{\"project\":\"semantic-store-error\",\"semantic_query\":[\"semanticerror\"],"
         "\"name_pattern\":\"semantic_error\",\"format\":\"json\"}");
     ASSERT_NOT_NULL(response);
     ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
     ASSERT_NULL(strstr(response, "semantic_error_probe"));
     free(response);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* One token or node vector along up to three axes (value 127 there, 0
+ * elsewhere; -1 = no axis): a node made of several words has one per word. */
+static int mcp_test_insert_axis_vector(cbm_store_t *store, const char *table, const char *project,
+                                       int64_t node_id, const char *token, int axis_a, int axis_b,
+                                       int axis_c) {
+    static const char digits[] = "0123456789abcdef";
+    char hex[MCP_TEST_SEMANTIC_VECTOR_DIM * 2 + 1];
+    for (int i = 0; i < MCP_TEST_SEMANTIC_VECTOR_DIM; i++) {
+        unsigned char v = (i == axis_a || i == axis_b || i == axis_c) ? 127 : 0;
+        hex[i * 2] = digits[v >> 4];
+        hex[i * 2 + 1] = digits[v & 0x0f];
+    }
+    hex[sizeof(hex) - 1] = '\0';
+    char sql[CBM_SZ_4K];
+    if (strcmp(table, "token_vectors") == 0) {
+        snprintf(sql, sizeof(sql),
+                 "INSERT INTO token_vectors(project,token,vector,idf) VALUES('%s','%s',X'%s',1);",
+                 project, token, hex);
+    } else {
+        snprintf(sql, sizeof(sql),
+                 "INSERT INTO node_vectors(node_id,project,vector) VALUES(%lld,'%s',X'%s');",
+                 (long long)node_id, project, hex);
+    }
+    return cbm_store_exec(store, sql);
+}
+
+/* The first semantic row's QN ("" when there is none) and the hint, if any. */
+static void mcp_test_semantic_first(cbm_mcp_server_t *srv, const char *project,
+                                    const char *query_json, char *first, size_t first_size,
+                                    char *hint, size_t hint_size) {
+    char args[CBM_SZ_512];
+    snprintf(args, sizeof(args), "{\"project\":\"%s\",\"semantic_query\":%s,\"format\":\"json\"}",
+             project, query_json);
+    char *response = NULL;
+    char *inner = NULL;
+    yyjson_doc *doc = mcp_test_semantic_page(srv, args, &response, &inner);
+    first[0] = '\0';
+    hint[0] = '\0';
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *semantic = root ? yyjson_obj_get(root, "semantic") : NULL;
+    yyjson_val *rows = semantic ? yyjson_obj_get(semantic, "rows") : NULL;
+    yyjson_val *row0 = rows ? yyjson_arr_get(rows, 0) : NULL;
+    const char *qn = row0 ? yyjson_get_str(yyjson_arr_get(row0, 0)) : NULL;
+    snprintf(first, first_size, "%s", qn ? qn : "");
+    const char *h = root ? yyjson_get_str(yyjson_obj_get(root, "hint")) : NULL;
+    snprintf(hint, hint_size, "%s", h ? h : "");
+    yyjson_doc_free(doc);
+    free(inner);
+    free(response);
+}
+
+/* #1417 / #2783: the index stores a name's words (url_for is url + for,
+ * FindGreaterOrEqual is find + greater + equal), so a query keyword is split
+ * the same way and composed from the words the index knows. A keyword of
+ * which no word is known is left out and named; it never ranks by a random
+ * vector. A one-letter word and non-Latin text keep working or say why not. */
+TEST(tool_search_graph_semantic_query_uses_index_words_issue1417) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "semantic-words";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/semantic-words"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
+              CBM_STORE_OK);
+    static const struct {
+        const char *token;
+        int axis;
+    } words[] = {{"url", 0},   {"for", 1}, {"find", 2},   {"greater", 3}, {"equal", 4},
+                 {"flash", 5}, {"x", 6},   {"camera", 7}, {"decoy", 8}};
+    for (size_t i = 0; i < sizeof(words) / sizeof(words[0]); i++) {
+        ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, words[i].token,
+                                              words[i].axis, -1, -1),
+                  CBM_STORE_OK);
+    }
+    static const struct {
+        const char *name;
+        int axis_a;
+        int axis_b;
+        int axis_c;
+    } nodes[] = {{"url_for", 0, 1, -1}, {"find_greater", 2, 3, -1}, {"FindGreaterOrEqual", 2, 3, 4},
+                 {"flash", 5, -1, -1},  {"x", 6, -1, -1},           {"camera", 7, -1, -1},
+                 {"decoy", 8, -1, -1}};
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+        char qn[64];
+        char path[64];
+        snprintf(qn, sizeof(qn), "words.%s", nodes[i].name);
+        snprintf(path, sizeof(path), "src/words_%zu.c", i);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = nodes[i].name,
+                           .qualified_name = qn,
+                           .file_path = path,
+                           .start_line = 1,
+                           .end_line = 2};
+        int64_t id = cbm_store_upsert_node(store, &node);
+        ASSERT_GT(id, 0);
+        ASSERT_EQ(mcp_test_insert_axis_vector(store, "node_vectors", project, id, NULL,
+                                              nodes[i].axis_a, nodes[i].axis_b, nodes[i].axis_c),
+                  CBM_STORE_OK);
+    }
+    char first[CBM_SZ_256];
+    char hint[CBM_SZ_1K];
+
+    /* An identifier is its words. */
+    mcp_test_semantic_first(srv, project, "[\"url_for\"]", first, sizeof(first), hint,
+                            sizeof(hint));
+    ASSERT_STR_EQ(first, "words.url_for");
+    mcp_test_semantic_first(srv, project, "[\"FindGreaterOrEqual\"]", first, sizeof(first), hint,
+                            sizeof(hint));
+    ASSERT_STR_EQ(first, "words.FindGreaterOrEqual");
+    /* A capital letter, a phrase (\"or\" is no word of the index), one letter. */
+    mcp_test_semantic_first(srv, project, "[\"Flash\"]", first, sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "words.flash");
+    mcp_test_semantic_first(srv, project, "[\"find greater or equal\"]", first, sizeof(first), hint,
+                            sizeof(hint));
+    ASSERT_STR_EQ(first, "words.FindGreaterOrEqual");
+    ASSERT_EQ(hint[0], '\0');
+    mcp_test_semantic_first(srv, project, "[\"x\"]", first, sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "words.x");
+    /* Stopwords: dropped beside another known word, kept when alone. */
+    mcp_test_semantic_first(srv, project, "[\"the camera\"]", first, sizeof(first), hint,
+                            sizeof(hint));
+    ASSERT_STR_EQ(first, "words.camera");
+    mcp_test_semantic_first(srv, project, "[\"for\"]", first, sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "words.url_for");
+    ASSERT_EQ(hint[0], '\0');
+
+    /* #1417's control: a word the index never saw ranks nothing; it is named. */
+    mcp_test_semantic_first(srv, project, "[\"camera\"]", first, sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "words.camera");
+    mcp_test_semantic_first(srv, project, "[\"xyzzy\"]", first, sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "");
+    ASSERT_NOT_NULL(strstr(hint, "No semantic matches"));
+    ASSERT_NOT_NULL(strstr(hint, "\"xyzzy\""));
+    /* Half known: the known keyword ranks, the unknown one is left out by name. */
+    mcp_test_semantic_first(srv, project, "[\"xyzzy\",\"camera\"]", first, sizeof(first), hint,
+                            sizeof(hint));
+    ASSERT_STR_EQ(first, "words.camera");
+    ASSERT_NOT_NULL(strstr(hint,
+                           "left out keywords found in no name, path or docstring of this index: "
+                           "\"xyzzy\""));
+    /* #1402: text with no Latin letter has no index word; it is named, not
+     * ranked by a vector that scored every node negative. */
+    mcp_test_semantic_first(srv, project, "[\"\xe3\x82\xab\xe3\x83\xa1\xe3\x83\xa9\"]", first,
+                            sizeof(first), hint, sizeof(hint));
+    ASSERT_STR_EQ(first, "");
+    ASSERT_NOT_NULL(strstr(hint, "No semantic matches"));
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* The left-out keywords come from outside: a line break or control character
+ * in one is shown as '?' so the tree text stays one line per field, and a list
+ * longer than the hint is cut after a whole keyword with one "...". A token
+ * table that exists but cannot be read fails the call: it is never zero
+ * matches. */
+TEST(tool_search_graph_semantic_left_out_hint_is_safe) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "semantic-hint";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/semantic-hint"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
+              CBM_STORE_OK);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "camera", 0, -1, -1),
+              CBM_STORE_OK);
+    cbm_node_t node = {.project = project,
+                       .label = "Function",
+                       .name = "camera",
+                       .qualified_name = "hint.camera",
+                       .file_path = "src/camera.c",
+                       .start_line = 1,
+                       .end_line = 2};
+    int64_t id = cbm_store_upsert_node(store, &node);
+    ASSERT_GT(id, 0);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "node_vectors", project, id, NULL, 0, -1, -1),
+              CBM_STORE_OK);
+
+    /* Tree output: the keyword's line break and control byte never reach it raw. */
+    char *response =
+        cbm_mcp_handle_tool(srv, "search_graph",
+                            "{\"project\":\"semantic-hint\","
+                            "\"semantic_query\":[\"camera\",\"zq\\nxj\",\"vq\\u0001wk\"]}");
+    ASSERT_NOT_NULL(response);
+    char *tree = extract_text_content(response);
+    ASSERT_NOT_NULL(tree);
+    const char *hint = strstr(tree, "left out keywords found in no name, path or docstring");
+    ASSERT_NOT_NULL(hint);
+    const char *eol = strchr(hint, '\n');
+    size_t line = eol ? (size_t)(eol - hint) : strlen(hint);
+    char shown[CBM_SZ_256];
+    snprintf(shown, sizeof(shown), "%.*s", (int)line, hint);
+    ASSERT_NOT_NULL(strstr(shown, "zq?xj"));
+    ASSERT_NOT_NULL(strstr(shown, "vq?wk"));
+    ASSERT_NULL(strstr(tree, "\nxj"));
+    free(tree);
+    free(response);
+
+    /* More unknown keywords than the hint holds: whole keywords, then "...". */
+    char args[CBM_SZ_4K];
+    size_t at = (size_t)snprintf(args, sizeof(args),
+                                 "{\"project\":\"semantic-hint\",\"format\":\"json\","
+                                 "\"semantic_query\":[\"camera\"");
+    for (int i = 0; i < 30; i++) {
+        at += (size_t)snprintf(args + at, sizeof(args) - at, ",\"zzzzzzzzzzzzzzzzzzzzzzzzzzzzz%c\"",
+                               'a' + (i % 26));
+    }
+    snprintf(args + at, sizeof(args) - at, "]}");
+    char *inner = NULL;
+    yyjson_doc *doc = mcp_test_semantic_page(srv, args, &response, &inner);
+    ASSERT_NOT_NULL(doc);
+    const char *h = yyjson_get_str(yyjson_obj_get(yyjson_doc_get_root(doc), "hint"));
+    ASSERT_NOT_NULL(h);
+    size_t hl = strlen(h);
+    ASSERT_TRUE(hl > 6 && strcmp(h + hl - 6, ", ....") == 0);
+    int quotes = 0;
+    for (const char *c = h; *c; c++) {
+        quotes += *c == '"';
+    }
+    ASSERT_EQ(quotes % 2, 0);
+    yyjson_doc_free(doc);
+    free(inner);
+    free(response);
+
+    /* A token table that exists but cannot be read is an error. */
+    ASSERT_EQ(cbm_store_exec(store, "DROP TABLE token_vectors;"
+                                    "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                                    "project TEXT NOT NULL,token TEXT NOT NULL);"),
+              CBM_STORE_OK);
+    response = cbm_mcp_handle_tool(srv, "search_graph",
+                                   "{\"project\":\"semantic-hint\",\"semantic_query\":[\"camera\"],"
+                                   "\"format\":\"json\"}");
+    ASSERT_NOT_NULL(response);
+    ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(response, "semantic search failed"));
+    free(response);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* The first `max` semantic rows' QNs of a JSON answer, and their count. */
+static int mcp_test_semantic_qns(cbm_mcp_server_t *srv, const char *args, char (*qns)[64], int max,
+                                 char *hint, size_t hint_size) {
+    char *response = NULL;
+    char *inner = NULL;
+    yyjson_doc *doc = mcp_test_semantic_page(srv, args, &response, &inner);
+    yyjson_val *root = doc ? yyjson_doc_get_root(doc) : NULL;
+    yyjson_val *semantic = root ? yyjson_obj_get(root, "semantic") : NULL;
+    yyjson_val *rows = semantic ? yyjson_obj_get(semantic, "rows") : NULL;
+    int n = 0;
+    for (; rows && n < max && n < (int)yyjson_arr_size(rows); n++) {
+        const char *qn = yyjson_get_str(yyjson_arr_get(yyjson_arr_get(rows, (size_t)n), 0));
+        snprintf(qns[n], 64, "%s", qn ? qn : "");
+    }
+    const char *h = root ? yyjson_get_str(yyjson_obj_get(root, "hint")) : NULL;
+    snprintf(hint, hint_size, "%s", h ? h : "");
+    yyjson_doc_free(doc);
+    free(inner);
+    free(response);
+    return n;
+}
+
+/* #2783: semantic_query also ranks by the keywords' own words (BM25 over
+ * nodes_fts) and fuses that ranking with the vectors by reciprocal rank. A
+ * symbol named by the query rises above one the vectors alone prefer; a
+ * keyword the vectors cannot use but a name holds is used, not left out; the
+ * order is the same for every limit. Without nodes_fts, or with the
+ * four-column table an older build wrote, the search still answers: the
+ * vectors alone as before, or the words of the four identifier columns. A
+ * table that cannot be read is an error, never zero matches. */
+TEST(tool_search_graph_semantic_query_word_channel_issue2783) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "semantic-lexical";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/semantic-lexical"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
+              CBM_STORE_OK);
+    /* The vectors know "lens" and "shutter"; "header" and "map" they do not. */
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "lens", 0, -1, -1),
+              CBM_STORE_OK);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "shutter", 1, -1, -1),
+              CBM_STORE_OK);
+    static const struct {
+        const char *name;
+        int axis;
+    } nodes[] = {{"aperture", 0}, {"lens_cap", 2}, {"HeaderMap", 3}, {"shutter", 1}, {"tripod", 4}};
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+        char qn[64];
+        char path[64];
+        snprintf(qn, sizeof(qn), "optics.%s", nodes[i].name);
+        snprintf(path, sizeof(path), "src/optics_%zu.c", i);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = nodes[i].name,
+                           .qualified_name = qn,
+                           .file_path = path,
+                           .start_line = 1,
+                           .end_line = 2};
+        int64_t id = cbm_store_upsert_node(store, &node);
+        ASSERT_GT(id, 0);
+        ASSERT_EQ(mcp_test_insert_axis_vector(store, "node_vectors", project, id, NULL,
+                                              nodes[i].axis, -1, -1),
+                  CBM_STORE_OK);
+    }
+    char qns[8][64];
+    char hint[CBM_SZ_1K];
+    const char *lens = "{\"project\":\"semantic-lexical\",\"format\":\"json\","
+                       "\"semantic_query\":[\"lens\"]}";
+    /* Before the word index is filled the vectors alone rank: aperture. */
+    ASSERT_GT(mcp_test_semantic_qns(srv, lens, qns, 8, hint, sizeof(hint)), 0);
+    ASSERT_STR_EQ(qns[0], "optics.aperture");
+    ASSERT_EQ(cbm_store_fts_rebuild(store, NULL, 0), CBM_STORE_OK);
+
+    /* The symbol the query names comes first, the vectors' choice next. */
+    ASSERT_GT(mcp_test_semantic_qns(srv, lens, qns, 8, hint, sizeof(hint)), 1);
+    ASSERT_STR_EQ(qns[0], "optics.lens_cap");
+    ASSERT_STR_EQ(qns[1], "optics.aperture");
+    ASSERT_EQ(hint[0], '\0');
+    /* A name the vectors cannot split into known words is found by its own. */
+    const char *header = "{\"project\":\"semantic-lexical\",\"format\":\"json\","
+                         "\"semantic_query\":[\"HeaderMap\",\"xyzzy\"]}";
+    ASSERT_GT(mcp_test_semantic_qns(srv, header, qns, 8, hint, sizeof(hint)), 0);
+    ASSERT_STR_EQ(qns[0], "optics.HeaderMap");
+    ASSERT_NOT_NULL(strstr(hint, "left out keywords found in no name, path or docstring of this "
+                                 "index: \"xyzzy\""));
+    ASSERT_NULL(strstr(hint, "HeaderMap"));
+    /* FTS5 syntax in a keyword is only text: no operator, no error. */
+    const char *syntax = "{\"project\":\"semantic-lexical\",\"format\":\"json\","
+                         "\"semantic_query\":[\"NOT lens\",\"OR\",\"lens* \\\"(\"]}";
+    ASSERT_GT(mcp_test_semantic_qns(srv, syntax, qns, 8, hint, sizeof(hint)), 0);
+    ASSERT_STR_EQ(qns[0], "optics.lens_cap");
+
+    /* Every top-K is a prefix of every larger one. */
+    const char *kw[] = {"lens", "shutter"};
+    cbm_vector_result_t *all = NULL;
+    int nall = 0;
+    ASSERT_EQ(cbm_store_vector_search(store, project, kw, 2, 50, NULL, &all, &nall, NULL),
+              CBM_STORE_OK);
+    ASSERT_EQ(nall, 5);
+    for (int k = 1; k <= nall; k++) {
+        cbm_vector_result_t *top = NULL;
+        int ntop = 0;
+        ASSERT_EQ(cbm_store_vector_search(store, project, kw, 2, k, NULL, &top, &ntop, NULL),
+                  CBM_STORE_OK);
+        ASSERT_EQ(ntop, k);
+        for (int i = 0; i < k; i++) {
+            ASSERT_EQ(top[i].node_id, all[i].node_id);
+        }
+        cbm_store_free_vector_results(top, ntop);
+    }
+    cbm_store_free_vector_results(all, nall);
+
+    /* An older build's nodes_fts has four columns and no body: still words. */
+    ASSERT_EQ(cbm_store_exec(store,
+                             "DROP TABLE nodes_fts;"
+                             "CREATE VIRTUAL TABLE nodes_fts USING fts5(name, qualified_name,"
+                             " label, file_path, content='',"
+                             " tokenize='unicode61 remove_diacritics 2');"),
+              CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_fts_rebuild(store, NULL, 0), CBM_STORE_OK);
+    ASSERT_GT(mcp_test_semantic_qns(srv, lens, qns, 8, hint, sizeof(hint)), 1);
+    ASSERT_STR_EQ(qns[0], "optics.lens_cap");
+
+    /* No nodes_fts: the vectors alone, with their cosine, as before. */
+    ASSERT_EQ(cbm_store_exec(store, "DROP TABLE nodes_fts;"), CBM_STORE_OK);
+    cbm_vector_result_t *vec = NULL;
+    int nvec = 0;
+    cbm_vector_search_info_t info = {.left_out = 0, .lexical = true};
+    const char *one[] = {"lens", "xyzzy"};
+    ASSERT_EQ(cbm_store_vector_search(store, project, one, 2, 5, NULL, &vec, &nvec, &info),
+              CBM_STORE_OK);
+    ASSERT_GT(nvec, 0);
+    ASSERT_STR_EQ(vec[0].name, "aperture");
+    ASSERT_TRUE(vec[0].score > 0.99);
+    ASSERT_FALSE(info.lexical);
+    ASSERT_EQ(info.left_out, 2u);
+    cbm_store_free_vector_results(vec, nvec);
+    const char *half = "{\"project\":\"semantic-lexical\",\"format\":\"json\","
+                       "\"semantic_query\":[\"xyzzy\",\"lens\"]}";
+    ASSERT_GT(mcp_test_semantic_qns(srv, half, qns, 8, hint, sizeof(hint)), 0);
+    ASSERT_STR_EQ(qns[0], "optics.aperture");
+    ASSERT_NOT_NULL(strstr(hint, "left out keywords this index cannot rank by (no such word, or "
+                                 "one in nearly every symbol): \"xyzzy\""));
+
+    /* A nodes_fts that cannot be searched fails the call. */
+    ASSERT_EQ(cbm_store_exec(store, "CREATE TABLE nodes_fts(name TEXT);"), CBM_STORE_OK);
+    char *response = cbm_mcp_handle_tool(srv, "search_graph", lens);
+    ASSERT_NOT_NULL(response);
+    ASSERT_NOT_NULL(strstr(response, "\"isError\":true"));
+    ASSERT_NOT_NULL(strstr(response, "semantic search failed"));
+    free(response);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Two index runs of one tree number their nodes differently, so an equal
+ * score must not be ordered by id. In each pair below the node written first
+ * (lower id) has the later qualified name, and the answer follows the name:
+ * a tie of two equal vectors, a tie of two equal word scores, and a vector
+ * hit that ties with a word hit in the fused order. */
+TEST(tool_search_graph_semantic_ties_follow_names_issue2783) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "semantic-ties";
+    cbm_mcp_server_set_project(srv, project);
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/semantic-ties"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
+              CBM_STORE_OK);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "optic", 0, -1, -1),
+              CBM_STORE_OK);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "glass", 1, -1, -1),
+              CBM_STORE_OK);
+    /* axis -2: no node vector at all */
+    static const struct {
+        const char *name;
+        const char *file;
+        int axis;
+    } nodes[] = {{"zeta_scope", "src/z.c", 0}, {"alpha_scope", "src/a.c", 0},
+                 {"lens_b", "src/b.c", -2},    {"lens_a", "src/a.c", -2},
+                 {"prism", "src/p.c", 1},      {"glass_case", "src/g.c", -2}};
+    for (size_t i = 0; i < sizeof(nodes) / sizeof(nodes[0]); i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "ties.%s", nodes[i].name);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = nodes[i].name,
+                           .qualified_name = qn,
+                           .file_path = nodes[i].file,
+                           .start_line = 1,
+                           .end_line = 2};
+        int64_t id = cbm_store_upsert_node(store, &node);
+        ASSERT_GT(id, 0);
+        if (nodes[i].axis != -2) {
+            ASSERT_EQ(mcp_test_insert_axis_vector(store, "node_vectors", project, id, NULL,
+                                                  nodes[i].axis, -1, -1),
+                      CBM_STORE_OK);
+        }
+    }
+    ASSERT_EQ(cbm_store_fts_rebuild(store, NULL, 0), CBM_STORE_OK);
+    char qns[8][64];
+    char hint[CBM_SZ_1K];
+
+    /* Equal vectors, no word hit: the earlier name first. */
+    ASSERT_GT(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"semantic-ties\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"optic\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              1);
+    ASSERT_STR_EQ(qns[0], "ties.alpha_scope");
+    ASSERT_STR_EQ(qns[1], "ties.zeta_scope");
+    /* Equal word scores, no vector: the earlier name first. */
+    ASSERT_GT(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"semantic-ties\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"lens\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              1);
+    ASSERT_STR_EQ(qns[0], "ties.lens_a");
+    ASSERT_STR_EQ(qns[1], "ties.lens_b");
+    /* prism is first by vector, glass_case first by word: 1 / 61 each. */
+    ASSERT_GT(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"semantic-ties\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"glass\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              1);
+    ASSERT_STR_EQ(qns[0], "ties.glass_case");
+    ASSERT_STR_EQ(qns[1], "ties.prism");
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Four functions whose names hold "lens". lens_check (in tests/) and
+ * lens_fixture (is_test property, production path) are tests by
+ * trace_path's rule, and both carry exactly the vector the keyword names, so
+ * by score they come first. lens_user and lens_fixture call lens_core. */
+static int mcp_test_tests_last_fixture(cbm_store_t *store, const char *project, int64_t *ids) {
+    if (cbm_store_upsert_project(store, project, "/tmp/tests-last") != CBM_STORE_OK ||
+        cbm_store_exec(store, "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                              "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                              "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                              "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                              "idf INTEGER NOT NULL);") != CBM_STORE_OK ||
+        mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "lens", 0, -1, -1) !=
+            CBM_STORE_OK) {
+        return -1;
+    }
+    static const struct {
+        const char *name;
+        const char *file;
+        const char *props;
+        int axis_a;
+        int axis_b;
+        int axis_c;
+    } nodes[] = {{"lens_check", "tests/lens_check.c", NULL, 0, -1, -1},
+                 {"lens_fixture", "src/fixture.c", "{\"is_test\":true}", 0, -1, -1},
+                 {"lens_user", "src/user.c", NULL, 0, 1, -1},
+                 {"lens_core", "src/core.c", NULL, 0, 1, 2}};
+    for (int i = 0; i < 4; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "tl.%s", nodes[i].name);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = nodes[i].name,
+                           .qualified_name = qn,
+                           .file_path = nodes[i].file,
+                           .start_line = 1,
+                           .end_line = 2,
+                           .properties_json = nodes[i].props};
+        ids[i] = cbm_store_upsert_node(store, &node);
+        if (ids[i] <= 0 || mcp_test_insert_axis_vector(store, "node_vectors", project, ids[i], NULL,
+                                                       nodes[i].axis_a, nodes[i].axis_b,
+                                                       nodes[i].axis_c) != CBM_STORE_OK) {
+            return -1;
+        }
+    }
+    cbm_edge_t from_user = {
+        .project = project, .source_id = ids[2], .target_id = ids[3], .type = "CALLS"};
+    cbm_edge_t from_fixture = {
+        .project = project, .source_id = ids[1], .target_id = ids[3], .type = "CALLS"};
+    if (cbm_store_insert_edge(store, &from_user) <= 0 ||
+        cbm_store_insert_edge(store, &from_fixture) <= 0) {
+        return -1;
+    }
+    return cbm_store_fts_rebuild(store, NULL, 0) == CBM_STORE_OK ? 0 : -1;
+}
+
+static bool mcp_test_is_test_node(const cbm_node_t *node) {
+    return (node->file_path && strncmp(node->file_path, "tests/", 6) == 0) ||
+           (node->properties_json && strstr(node->properties_json, "\"is_test\":true"));
+}
+
+static bool mcp_test_is_one_of(const char *qn, const char *a, const char *b) {
+    return strcmp(qn, a) == 0 || strcmp(qn, b) == 0;
+}
+
+/* #2783 part (a): who asks for code gets code first, tests after it, each in
+ * rank order, scores unchanged; a keyword that asks for tests keeps the plain
+ * rank order; the two groups are the same for every limit. */
+TEST(tool_search_graph_semantic_tests_come_last_issue2783) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "tests-last";
+    cbm_mcp_server_set_project(srv, project);
+    int64_t ids[4];
+    ASSERT_EQ(mcp_test_tests_last_fixture(store, project, ids), 0);
+    char qns[8][64];
+    char hint[CBM_SZ_1K];
+
+    ASSERT_EQ(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"tests-last\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"lens\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              4);
+    ASSERT_TRUE(mcp_test_is_one_of(qns[0], "tl.lens_user", "tl.lens_core"));
+    ASSERT_TRUE(mcp_test_is_one_of(qns[1], "tl.lens_user", "tl.lens_core"));
+    ASSERT_TRUE(mcp_test_is_one_of(qns[2], "tl.lens_check", "tl.lens_fixture"));
+    ASSERT_TRUE(mcp_test_is_one_of(qns[3], "tl.lens_check", "tl.lens_fixture"));
+    /* Asked for tests: the plain rank order, the test first. */
+    ASSERT_GT(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"tests-last\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"lens\",\"tests\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              0);
+    ASSERT_STR_EQ(qns[0], "tl.lens_check");
+    ASSERT_GT(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"tests-last\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"lensTest\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              0);
+    ASSERT_TRUE(mcp_test_is_one_of(qns[0], "tl.lens_check", "tl.lens_fixture"));
+
+    /* Every top-K is a prefix of every larger one. */
+    const char *kw[] = {"lens"};
+    cbm_vector_result_t *all = NULL;
+    int nall = 0;
+    ASSERT_EQ(cbm_store_vector_search(store, project, kw, 1, 50, mcp_test_is_test_node, &all, &nall,
+                                      NULL),
+              CBM_STORE_OK);
+    ASSERT_EQ(nall, 4);
+    for (int k = 1; k <= nall; k++) {
+        cbm_vector_result_t *top = NULL;
+        int ntop = 0;
+        ASSERT_EQ(cbm_store_vector_search(store, project, kw, 1, k, mcp_test_is_test_node, &top,
+                                          &ntop, NULL),
+                  CBM_STORE_OK);
+        ASSERT_EQ(ntop, k);
+        for (int i = 0; i < k; i++) {
+            ASSERT_EQ(top[i].node_id, all[i].node_id);
+        }
+        cbm_store_free_vector_results(top, ntop);
+    }
+    cbm_store_free_vector_results(all, nall);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* "Test" means the same in search_graph's semantic_query and in trace_path:
+ * lens_fixture is a test only by its is_test property, and both tools treat
+ * it as one. */
+/* A run of equal scores below the answer moves up when the tests above it go
+ * to the end; it is then ordered by name like any other tie. tl_b is written
+ * before tl_a (lower id) and ties with it. */
+TEST(tool_search_graph_semantic_ties_after_tests_move_issue2783) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "tests-ties";
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/tests-ties"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
+              CBM_STORE_OK);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "optic", 0, -1, -1),
+              CBM_STORE_OK);
+    static const struct {
+        const char *name;
+        const char *file;
+        int axis_b;
+        int axis_c;
+    } nodes[] = {{"check_one", "tests/one.c", -1, -1},
+                 {"check_two", "tests/two.c", -1, -1},
+                 {"prime", "src/prime.c", 1, -1},
+                 {"tl_b", "src/b.c", 1, 2},
+                 {"tl_a", "src/a.c", 1, 2}};
+    for (int i = 0; i < 5; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "tt.%s", nodes[i].name);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = nodes[i].name,
+                           .qualified_name = qn,
+                           .file_path = nodes[i].file,
+                           .start_line = 1,
+                           .end_line = 2};
+        int64_t id = cbm_store_upsert_node(store, &node);
+        ASSERT_GT(id, 0);
+        ASSERT_EQ(mcp_test_insert_axis_vector(store, "node_vectors", project, id, NULL, 0,
+                                              nodes[i].axis_b, nodes[i].axis_c),
+                  CBM_STORE_OK);
+    }
+    /* By score: check_one, check_two, prime, then tl_b and tl_a tied. */
+    const char *kw[] = {"optic"};
+    cbm_vector_result_t *top = NULL;
+    int ntop = 0;
+    ASSERT_EQ(
+        cbm_store_vector_search(store, project, kw, 1, 2, mcp_test_is_test_node, &top, &ntop, NULL),
+        CBM_STORE_OK);
+    ASSERT_EQ(ntop, 2);
+    ASSERT_STR_EQ(top[0].name, "prime");
+    ASSERT_STR_EQ(top[1].name, "tl_a");
+    cbm_store_free_vector_results(top, ntop);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+TEST(tool_search_and_trace_agree_on_tests_issue2783) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "tests-last";
+    cbm_mcp_server_set_project(srv, project);
+    int64_t ids[4];
+    ASSERT_EQ(mcp_test_tests_last_fixture(store, project, ids), 0);
+
+    char *resp = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"tools/call\",\"params\":{"
+             "\"name\":\"trace_call_path\",\"arguments\":{\"project\":\"tests-last\","
+             "\"function_name\":\"lens_core\",\"direction\":\"inbound\"}}}");
+    ASSERT_NOT_NULL(resp);
+    char *inner = extract_text_content(resp);
+    free(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "callers_total: 1"));
+    ASSERT_NULL(strstr(inner, "lens_fixture"));
+    free(inner);
+
+    char qns[8][64];
+    char hint[CBM_SZ_1K];
+    ASSERT_EQ(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"tests-last\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"lens\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              4);
+    ASSERT_TRUE(strcmp(qns[0], "tl.lens_fixture") != 0 && strcmp(qns[1], "tl.lens_fixture") != 0);
+    ASSERT_TRUE(strcmp(qns[2], "tl.lens_fixture") == 0 || strcmp(qns[3], "tl.lens_fixture") == 0);
 
     cbm_mcp_server_free(srv);
     PASS();
@@ -11056,17 +11801,18 @@ TEST(tool_trace_union_records_min_hop_across_seeds) {
 
 /* The server's side of links from other projects, as the cross-repo pass writes
  * it: each CROSS_* edge runs from the handler to its own Route and names the
- * caller. `gateway` is a call out of this project, and `checkout` calls the
- * handler from inside it. */
+ * caller. `checkout` calls the handler from inside. `gateway` and `pay` call out
+ * of this project, so their edges name the callee; the server of `report` is in
+ * no indexed project, so it has no CROSS_* edge. */
 static cbm_mcp_server_t *remote_callers_fixture(void) {
     cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
     cbm_store_t *st = cbm_mcp_server_store(srv);
     const char *proj = "carts";
     cbm_mcp_server_set_project(srv, proj);
     cbm_store_upsert_project(st, proj, "/tmp/carts");
-    static const char *const names[] = {"GetCart", "checkout", "gateway", "other"};
-    int64_t ids[4];
-    for (int i = 0; i < 4; i++) {
+    static const char *const names[] = {"GetCart", "checkout", "gateway", "other", "pay", "report"};
+    int64_t ids[6];
+    for (int i = 0; i < 6; i++) {
         char qn[64];
         snprintf(qn, sizeof(qn), "carts.server.%s", names[i]);
         cbm_node_t n = {.project = proj,
@@ -11079,12 +11825,15 @@ static cbm_mcp_server_t *remote_callers_fixture(void) {
         ids[i] = cbm_store_upsert_node(st, &n);
     }
     static const char *const points[] = {"__grpc__shop.CartService/GetCart", "__route__GET__/cart",
-                                         "__route__GET__/stock"};
-    int64_t routes[3];
-    for (int i = 0; i < 3; i++) {
+                                         "__route__GET__/stock", "__grpc__pay.v1.PayService/Charge",
+                                         "__route__POST__/report"};
+    static const char *const point_names[] = {"shop.CartService/GetCart", "/cart", "/stock",
+                                              "pay.v1.PayService/Charge", "/report"};
+    int64_t routes[5];
+    for (int i = 0; i < 5; i++) {
         cbm_node_t n = {.project = proj,
                         .label = "Route",
-                        .name = points[i],
+                        .name = point_names[i],
                         .qualified_name = points[i],
                         .file_path = "server.go"};
         routes[i] = cbm_store_upsert_node(st, &n);
@@ -11115,6 +11864,19 @@ static cbm_mcp_server_t *remote_callers_fixture(void) {
          .properties_json = "{\"target_project\":\"stock\",\"target_function\":\"GetStock\","
                             "\"target_file\":\"stock.go\"}"},
         {.source_id = ids[3], .target_id = ids[2], .type = "CALLS"},
+        {.source_id = ids[2], .target_id = ids[4], .type = "CALLS"},
+        {.source_id = ids[4], .target_id = routes[3], .type = "GRPC_CALLS"},
+        {.source_id = ids[4],
+         .target_id = routes[3],
+         .type = "CROSS_GRPC_CALLS",
+         .properties_json =
+             "{\"target_project\":\"payments\",\"target_function\":\"Charge\","
+             "\"target_file\":\"pay/server.go\",\"targets\":[{\"target_project\":\"payments\","
+             "\"target_function\":\"Charge\",\"target_file\":\"pay/server.go\"},"
+             "{\"target_project\":\"bank\",\"target_function\":\"FakeCharge\","
+             "\"target_file\":\"tests/test_pay.py\"},{\"target_project\":\"apis\","
+             "\"target_function\":\"ChargeRpc\",\"target_file\":\"pay.proto\"}]}"},
+        {.source_id = ids[5], .target_id = routes[4], .type = "HTTP_CALLS"},
     };
     bool ok = true;
     for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
@@ -11129,7 +11891,7 @@ static cbm_mcp_server_t *remote_callers_fixture(void) {
     return srv;
 }
 
-/* The text of an inbound trace of `function` with the extra arguments. */
+/* The text of a trace of `function` with the extra arguments. */
 static char *remote_callers_trace(cbm_mcp_server_t *srv, const char *function, const char *extra) {
     char request[512];
     snprintf(request, sizeof(request),
@@ -11222,6 +11984,254 @@ TEST(tool_trace_remote_callers_keep_the_output_budget) {
     ASSERT_NOT_NULL(strstr(text, "remote_callers_total: 3"));
     ASSERT_NOT_NULL(strstr(text, "remote_callers_truncated: true"));
     free(text);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Which function of which project serves a call is an answer of an outbound
+ * mode=cross_service, for the traced function and for what it calls here. The
+ * edge is enough: none of the far projects is open. */
+TEST(tool_trace_cross_service_lists_callees_in_other_projects) {
+    cbm_mcp_server_t *srv = remote_callers_fixture();
+    ASSERT_NOT_NULL(srv);
+    char *text = remote_callers_trace(srv, "other",
+                                      ",\"direction\":\"outbound\",\"mode\":\"cross_service\"");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "remote_callees_total: 3"));
+    const char *http = strstr(text, "stock GetStock stock.go CROSS_HTTP_CALLS /stock "
+                                    "carts.server.gateway");
+    const char *grpc = strstr(text, "payments Charge pay/server.go CROSS_GRPC_CALLS "
+                                    "pay.v1.PayService/Charge carts.server.pay");
+    const char *proto = strstr(text, "apis ChargeRpc pay.proto CROSS_GRPC_CALLS ");
+    ASSERT_NOT_NULL(http);
+    ASSERT_NOT_NULL(grpc);
+    ASSERT_NOT_NULL(proto);
+    /* the nearest call first, and the server before the declaration */
+    ASSERT(http < grpc && grpc < proto);
+    ASSERT_NULL(strstr(text, "FakeCharge"));
+    ASSERT_NULL(strstr(text, "remote_callers"));
+    free(text);
+
+    text = remote_callers_trace(srv, "pay",
+                                ",\"mode\":\"cross_service\",\"format\":\"json\","
+                                "\"include_tests\":true,\"limit\":2");
+    ASSERT_NOT_NULL(text);
+    ASSERT_NOT_NULL(strstr(text, "\"remote_callees_total\":3"));
+    ASSERT_NOT_NULL(strstr(text, "{\"project\":\"payments\",\"function\":\"Charge\","
+                                 "\"file\":\"pay/server.go\",\"type\":\"CROSS_GRPC_CALLS\","
+                                 "\"route\":\"pay.v1.PayService/Charge\","
+                                 "\"caller\":\"carts.server.pay\"}"));
+    ASSERT_NOT_NULL(strstr(text, "FakeCharge"));
+    ASSERT_NULL(strstr(text, "ChargeRpc"));
+    ASSERT_NOT_NULL(strstr(text, "\"remote_callees_truncated\":true"));
+    ASSERT_NOT_NULL(strstr(text, "\"remote_callers_total\":0"));
+    free(text);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* No link, no callee: a call whose server is in no indexed project keeps its
+ * route, and what a handler's edge names is its caller. */
+TEST(tool_trace_cross_service_without_a_link_has_no_remote_callee) {
+    static const char *const functions[] = {"report", "GetCart"};
+    cbm_mcp_server_t *srv = remote_callers_fixture();
+    ASSERT_NOT_NULL(srv);
+    for (int i = 0; i < 2; i++) {
+        char *text = remote_callers_trace(srv, functions[i],
+                                          ",\"direction\":\"outbound\",\"mode\":\"cross_service\"");
+        ASSERT_NOT_NULL(text);
+        ASSERT_NOT_NULL(strstr(text, "remote_callees_total: 0"));
+        ASSERT_NULL(strstr(text, "ShowCart"));
+        ASSERT(i > 0 || strstr(text, "/report"));
+        free(text);
+    }
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* The other modes and directions answer as they did. */
+TEST(tool_trace_other_modes_have_no_remote_callees) {
+    static const char *const extras[] = {",\"direction\":\"outbound\"", ",\"direction\":\"both\"",
+                                         ",\"direction\":\"outbound\",\"mode\":\"data_flow\"",
+                                         ",\"direction\":\"inbound\",\"mode\":\"cross_service\""};
+    cbm_mcp_server_t *srv = remote_callers_fixture();
+    ASSERT_NOT_NULL(srv);
+    for (size_t i = 0; i < sizeof(extras) / sizeof(extras[0]); i++) {
+        char *text = remote_callers_trace(srv, "gateway", extras[i]);
+        ASSERT_NOT_NULL(text);
+        ASSERT_NULL(strstr(text, "remote_callees"));
+        ASSERT_NULL(strstr(text, "GetStock"));
+        free(text);
+    }
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Under a small output budget the list gives way, never the count. */
+TEST(tool_trace_remote_callees_keep_the_output_budget) {
+    cbm_mcp_server_t *srv = remote_callers_fixture();
+    ASSERT_NOT_NULL(srv);
+    char *text = remote_callers_trace(srv, "other",
+                                      ",\"direction\":\"outbound\",\"mode\":\"cross_service\","
+                                      "\"max_output_tokens\":128");
+    ASSERT_NOT_NULL(text);
+    ASSERT_LTE((int)strlen(text), 128 * 4);
+    ASSERT_NOT_NULL(strstr(text, "remote_callees_total: 3"));
+    ASSERT_NOT_NULL(strstr(text, "remote_callees_truncated: true"));
+    free(text);
+
+    /* fourteen callers and one callee: the longer list gives way first */
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    cbm_node_t *found = NULL;
+    int count = 0;
+    ASSERT_EQ(cbm_store_find_nodes_by_name(st, "carts", "GetCart", &found, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    int64_t handler = found[0].id;
+    cbm_store_free_nodes(found, count);
+    ASSERT_EQ(cbm_store_find_nodes_by_name(st, "carts", "report", &found, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    cbm_edge_t call = {
+        .project = "carts", .source_id = handler, .target_id = found[0].id, .type = "CALLS"};
+    ASSERT_GT(cbm_store_insert_edge(st, &call), 0);
+    cbm_store_free_nodes(found, count);
+    ASSERT_EQ(cbm_store_find_nodes_by_name(st, "carts", "/report", &found, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    cbm_edge_t link = {.project = "carts",
+                       .source_id = call.target_id,
+                       .target_id = found[0].id,
+                       .type = "CROSS_HTTP_CALLS",
+                       .properties_json = "{\"target_project\":\"docs\",\"target_function\":"
+                                          "\"Print\",\"target_file\":\"print.go\"}"};
+    ASSERT_GT(cbm_store_insert_edge(st, &link), 0);
+    cbm_store_free_nodes(found, count);
+    ASSERT_EQ(cbm_store_find_nodes_by_name(st, "carts", "/cart", &found, &count), CBM_STORE_OK);
+    ASSERT_EQ(count, 1);
+    char many[2048] = "{\"targets\":[";
+    for (int i = 0; i < 12; i++) {
+        size_t len = strlen(many);
+        snprintf(many + len, sizeof(many) - len,
+                 "%s{\"target_project\":\"shop-app\",\"target_function\":\"load%d\","
+                 "\"target_file\":\"src/api.ts\"}",
+                 i ? "," : "", i);
+    }
+    snprintf(many + strlen(many), sizeof(many) - strlen(many), "]}");
+    cbm_edge_t callers = {.project = "carts",
+                          .source_id = handler,
+                          .target_id = found[0].id,
+                          .type = "CROSS_HTTP_CALLS",
+                          .properties_json = many};
+    ASSERT_GT(cbm_store_insert_edge(st, &callers), 0);
+    cbm_store_free_nodes(found, count);
+    text = NULL;
+    for (int tokens = 600; tokens >= 128 && (!text || !strstr(text, "_truncated: true"));
+         tokens -= 8) {
+        char extra[96];
+        snprintf(extra, sizeof(extra), ",\"mode\":\"cross_service\",\"max_output_tokens\":%d",
+                 tokens);
+        free(text);
+        text = remote_callers_trace(srv, "GetCart", extra);
+        ASSERT_NOT_NULL(text);
+    }
+    ASSERT_NOT_NULL(strstr(text, "remote_callers_total: 14"));
+    ASSERT_NOT_NULL(strstr(text, "remote_callers_truncated: true"));
+    ASSERT_NULL(strstr(text, "remote_callees_truncated"));
+    ASSERT_NOT_NULL(strstr(text, "docs Print print.go CROSS_HTTP_CALLS /report "));
+    free(text);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Two functions of one name are both roots of a trace (a definition and a
+ * body-less stub, bfs_union_same_name), and the definition calls the stub. The
+ * inbound trace from the stub reaches the definition again: its caller in
+ * another project is still one caller. */
+TEST(tool_trace_same_named_roots_list_a_remote_caller_once) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *st = cbm_mcp_server_store(srv);
+    const char *proj = "carts";
+    cbm_mcp_server_set_project(srv, proj);
+    cbm_store_upsert_project(st, proj, "/tmp/carts");
+    cbm_node_t def = {.project = proj,
+                      .label = "Function",
+                      .name = "serve",
+                      .qualified_name = "carts.a.serve",
+                      .file_path = "a.go",
+                      .start_line = 1,
+                      .end_line = 20};
+    cbm_node_t stub = {.project = proj,
+                       .label = "Function",
+                       .name = "serve",
+                       .qualified_name = "carts.b.serve",
+                       .file_path = "b.d.ts",
+                       .start_line = 1,
+                       .end_line = 1};
+    cbm_node_t route = {.project = proj,
+                        .label = "Route",
+                        .name = "/cart",
+                        .qualified_name = "__route__GET__/cart",
+                        .file_path = "a.go"};
+    int64_t id_def = cbm_store_upsert_node(st, &def);
+    int64_t id_stub = cbm_store_upsert_node(st, &stub);
+    int64_t id_route = cbm_store_upsert_node(st, &route);
+    ASSERT(id_def > 0 && id_stub > 0 && id_route > 0);
+    cbm_edge_t edges[] = {
+        {.project = proj, .source_id = id_def, .target_id = id_stub, .type = "CALLS"},
+        {.project = proj, .source_id = id_def, .target_id = id_route, .type = "HANDLES"},
+        {.project = proj,
+         .source_id = id_def,
+         .target_id = id_route,
+         .type = "CROSS_HTTP_CALLS",
+         .properties_json = "{\"target_project\":\"shop\",\"target_function\":\"load\","
+                            "\"target_file\":\"src/api.ts\"}"},
+    };
+    for (size_t i = 0; i < sizeof(edges) / sizeof(edges[0]); i++) {
+        ASSERT_GT(cbm_store_insert_edge(st, &edges[i]), 0);
+    }
+    char *text =
+        remote_callers_trace(srv, "serve", ",\"direction\":\"inbound\",\"mode\":\"cross_service\"");
+    ASSERT_NOT_NULL(text);
+    const char *row = strstr(text, "shop load src/api.ts CROSS_HTTP_CALLS");
+    ASSERT_NOT_NULL(row);
+    ASSERT_NULL(strstr(row + 1, "shop load src/api.ts CROSS_HTTP_CALLS"));
+    ASSERT_NOT_NULL(strstr(text, "remote_callers_total: 1"));
+    free(text);
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* The far callees yield to this project's answer: under a shrinking budget
+ * their rows go first, then their block shrinks to its total and the flag,
+ * and only then a local row goes (here the route `gateway` calls). So at no
+ * budget does their list header stand beside a cut local answer, and at
+ * some budget the short block stands beside the whole local one, in either
+ * format, down to the smallest budget. */
+TEST(tool_trace_remote_callees_yield_to_local_rows) {
+    static const char *const formats[] = {"", ",\"format\":\"json\""};
+    static const char *const headers[] = {"remote_callees: ", "\"remote_callees\":"};
+    static const char *const totals[] = {"remote_callees_total: ", "\"remote_callees_total\":"};
+    cbm_mcp_server_t *srv = remote_callers_fixture();
+    ASSERT_NOT_NULL(srv);
+    for (int i = 0; i < 2; i++) {
+        bool short_block_seen = false;
+        /* 2 tokens (8 bytes) a step: the json list header is about 20 bytes */
+        for (int tokens = 600; tokens >= 128; tokens -= 2) {
+            char extra[160];
+            snprintf(extra, sizeof(extra),
+                     ",\"direction\":\"outbound\",\"mode\":\"cross_service\","
+                     "\"max_output_tokens\":%d%s",
+                     tokens, formats[i]);
+            char *text = remote_callers_trace(srv, "gateway", extra);
+            ASSERT_NOT_NULL(text);
+            bool header = strstr(text, headers[i]) != NULL;
+            bool local = strstr(text, "__route__GET__/stock") != NULL;
+            ASSERT_NOT_NULL(strstr(text, totals[i]));
+            ASSERT(!header || local);
+            short_block_seen = short_block_seen || (!header && local);
+            free(text);
+        }
+        ASSERT(short_block_seen);
+    }
     cbm_mcp_server_free(srv);
     PASS();
 }
@@ -34276,6 +35286,13 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_semantic_pagination_is_lossless_and_independent);
     RUN_TEST(tool_search_graph_semantic_query_rejects_non_string_elements);
     RUN_TEST(tool_search_graph_semantic_store_error_fails_closed);
+    RUN_TEST(tool_search_graph_semantic_query_uses_index_words_issue1417);
+    RUN_TEST(tool_search_graph_semantic_left_out_hint_is_safe);
+    RUN_TEST(tool_search_graph_semantic_query_word_channel_issue2783);
+    RUN_TEST(tool_search_graph_semantic_ties_follow_names_issue2783);
+    RUN_TEST(tool_search_graph_semantic_tests_come_last_issue2783);
+    RUN_TEST(tool_search_and_trace_agree_on_tests_issue2783);
+    RUN_TEST(tool_search_graph_semantic_ties_after_tests_move_issue2783);
     RUN_TEST(tool_search_graph_budget_preserves_long_values_and_continuation);
     RUN_TEST(mcp_resource_discovery_methods_return_empty_lists);
     RUN_TEST(tool_query_graph_basic);
@@ -34343,6 +35360,12 @@ SUITE(mcp) {
     RUN_TEST(tool_trace_calls_points_at_callers_in_other_projects);
     RUN_TEST(tool_trace_cross_service_callee_is_not_a_remote_caller);
     RUN_TEST(tool_trace_remote_callers_keep_the_output_budget);
+    RUN_TEST(tool_trace_cross_service_lists_callees_in_other_projects);
+    RUN_TEST(tool_trace_cross_service_without_a_link_has_no_remote_callee);
+    RUN_TEST(tool_trace_other_modes_have_no_remote_callees);
+    RUN_TEST(tool_trace_remote_callees_keep_the_output_budget);
+    RUN_TEST(tool_trace_same_named_roots_list_a_remote_caller_once);
+    RUN_TEST(tool_trace_remote_callees_yield_to_local_rows);
     RUN_TEST(tool_trace_path_possible_callees_stay_apart_from_calls);
     RUN_TEST(tool_trace_path_possible_callees_follow_the_hierarchy);
     RUN_TEST(tool_trace_path_possible_callees_filter_tests_and_non_callables);

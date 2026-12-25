@@ -1214,6 +1214,86 @@ TEST(lsh_reused_seen_set_matches_fresh_query) {
     PASS();
 }
 
+/* Build a Go function whose body is WIDE_PREFIX_STMTS statements of one kind (A or
+ * B) followed by `filler` ordinary statements, fingerprint it, and copy the
+ * signature out. False when no fingerprint was produced. */
+enum { WIDE_PREFIX_STMTS = 8 };
+
+static bool wide_body_fingerprint(char kind, int filler, uint32_t out[CBM_MINHASH_K]) {
+    static const char *const prefix_a = "\tfor i := 0; i < n; i++ {\n\t\tswitch i {\n\t\tcase 1:\n"
+                                        "\t\t\tbreak\n\t\t}\n\t}\n";
+    static const char *const prefix_b = "\tgo func() {\n\t\tdefer cleanup()\n\t\tselect {\n"
+                                        "\t\tcase <-done:\n\t\t\treturn\n\t\t}\n\t}()\n";
+    static const char *const fill[] = {"\tif a > 0 {\n\t\tb++\n\t}\n", "\tc = append(c, d[1:])\n",
+                                       "\tm[k] = f(x, y)\n", "\tvar v int = len(s) * 2\n"};
+    size_t cap = (size_t)(filler + WIDE_PREFIX_STMTS) * 96 + 64;
+    char *src = malloc(cap);
+    if (!src) {
+        return false;
+    }
+    size_t pos = 0;
+    int n = snprintf(src, cap, "package main\nfunc Wide() {\n");
+    for (int i = 0; n >= 0 && i < WIDE_PREFIX_STMTS + filler; i++) {
+        pos += (size_t)n;
+        const char *stmt = i < WIDE_PREFIX_STMTS ? (kind == 'A' ? prefix_a : prefix_b)
+                                                 : fill[(i - WIDE_PREFIX_STMTS) % 4];
+        n = snprintf(src + pos, cap - pos, "%s", stmt);
+        if (n < 0 || pos + (size_t)n >= cap) {
+            n = -1;
+        }
+    }
+    if (n < 0 || pos + (size_t)n + 3 >= cap) {
+        free(src);
+        return false;
+    }
+    memcpy(src + pos + (size_t)n, "}\n", 3);
+
+    CBMFileResult *r = extract_one(src, CBM_LANG_GO, "test", "wide.go");
+    free(src);
+    if (!r) {
+        return false;
+    }
+    const CBMDefinition *d = find_def(r, "Wide");
+    bool ok = d && d->fingerprint && d->fingerprint_k == CBM_MINHASH_K;
+    if (ok) {
+        memcpy(out, d->fingerprint, (size_t)CBM_MINHASH_K * sizeof(uint32_t));
+    }
+    cbm_free_result(r);
+    return ok;
+}
+
+/* The token walk once kept pending nodes in a 2048-slot stack and dropped the
+ * leading children of a node wider than that, so two bodies that differ only
+ * in their first statements got the same fingerprint. Now it follows the
+ * tree with a cursor: the leading statements always count. */
+TEST(minhash_wide_body_keeps_leading_statements) {
+    uint32_t a[CBM_MINHASH_K];
+    uint32_t b[CBM_MINHASH_K];
+    uint32_t a2[CBM_MINHASH_K];
+    enum { NARROW = 64, LAST_FIT = 2039, WIDE_OVER = 2048 };
+
+    /* Controls: well under the old cap, and exactly at its last fitting width
+     * (8 + 2039 statements fill the 2047 free stack slots). */
+    ASSERT_TRUE(wide_body_fingerprint('A', NARROW, a));
+    ASSERT_TRUE(wide_body_fingerprint('B', NARROW, b));
+    ASSERT_TRUE(memcmp(a, b, sizeof(a)) != 0);
+    ASSERT_TRUE(wide_body_fingerprint('A', LAST_FIT, a));
+    ASSERT_TRUE(wide_body_fingerprint('B', LAST_FIT, b));
+    ASSERT_TRUE(memcmp(a, b, sizeof(a)) != 0);
+
+    /* 8 + 2048 statements: the old stack dropped all 8 leading ones. */
+    ASSERT_TRUE(wide_body_fingerprint('A', WIDE_OVER, a));
+    ASSERT_TRUE(wide_body_fingerprint('B', WIDE_OVER, b));
+    ASSERT_TRUE(memcmp(a, b, sizeof(a)) != 0);
+
+    /* The token window does not depend on the width: both bodies carry far
+     * more than the token budget of filler, so the leading statements decide
+     * the whole fingerprint at either width. */
+    ASSERT_TRUE(wide_body_fingerprint('A', LAST_FIT, a2));
+    ASSERT_MEM_EQ(a, a2, sizeof(a));
+    PASS();
+}
+
 SUITE(simhash) {
     /* Suite 1: MinHash Core */
     RUN_TEST(minhash_identical_source_same_fingerprint);
@@ -1222,6 +1302,7 @@ SUITE(simhash) {
     RUN_TEST(minhash_minor_edit_high_jaccard);
     RUN_TEST(minhash_empty_body_skipped);
     RUN_TEST(minhash_type_annotation_normalized);
+    RUN_TEST(minhash_wide_body_keeps_leading_statements);
 
     /* Suite 2: Jaccard + LSH */
     RUN_TEST(jaccard_identical);

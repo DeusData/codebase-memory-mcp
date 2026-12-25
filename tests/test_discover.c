@@ -390,6 +390,44 @@ TEST(discover_simple) {
     PASS();
 }
 
+/* The files come by the bytes of their relative path, whatever order the
+ * directories are listed in: '/' sorts before every letter (a backslash
+ * between the parts would put a/x.c after aB.c), capitals before small
+ * letters, and bytes above ASCII last. */
+TEST(discover_lists_files_by_path_bytes) {
+    static const char *const want[] = {"Z.c", "a-b.c", "a.c",     "a/x.c",
+                                       "aB.c", "b.c",  "b/c/d.c", "\xc3\xa9.c"};
+    enum { WANT = sizeof(want) / sizeof(want[0]) };
+    char *base = th_mktempdir("cbm_disc_order");
+    ASSERT(base != NULL);
+    for (int i = 0; i < WANT; i++) {
+        th_write_file(TH_PATH(base, want[i]), "int x;\n");
+    }
+    int wrong = 0;
+    for (uint32_t seed = 0; seed < 4; seed++) {
+        cbm_discover_opts_t opts = {0};
+        cbm_file_info_t *files = NULL;
+        int count = 0;
+        cbm_discover_set_shuffle_for_testing(seed);
+        int rc = cbm_discover(base, &opts, &files, &count);
+        cbm_discover_set_shuffle_for_testing(0);
+        if (rc != 0 || count != WANT) {
+            printf("  order %u: rc %d, %d files\n", seed, rc, count);
+            wrong++;
+        }
+        for (int i = 0; rc == 0 && count == WANT && i < count; i++) {
+            if (strcmp(files[i].rel_path, want[i]) != 0) {
+                printf("  order %u: %s at %d, want %s\n", seed, files[i].rel_path, i, want[i]);
+                wrong++;
+            }
+        }
+        cbm_discover_free(files, count);
+    }
+    th_cleanup(base);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* A directory with more immediate subdirectories than the walk stack's
  * initial capacity must still be fully discovered — dotnet/runtime's
  * src/tests/JIT/Regression/JitBlue holds 855 sibling dirs and made the whole
@@ -3081,6 +3119,7 @@ SUITE(discover) {
 
     /* Integration tests (cross-platform) */
     RUN_TEST(discover_simple);
+    RUN_TEST(discover_lists_files_by_path_bytes);
     RUN_TEST(discover_wide_sibling_fanout_exceeds_initial_walk_stack);
     RUN_TEST(discover_bounded_count_is_allocation_free_and_limit_exact);
     RUN_TEST(discover_bounded_count_fails_closed_after_deadline);

@@ -1998,6 +1998,46 @@ int cbm_discover_ex(const char *repo_path, const cbm_discover_opts_t *opts, cbm_
                             NULL, NULL);
 }
 
+#ifdef CBM_ENABLE_TEST_SEAMS
+static uint32_t g_shuffle_seed;
+
+void cbm_discover_set_shuffle_for_testing(uint32_t seed) {
+    g_shuffle_seed = seed;
+}
+
+/* Another order the walk could have delivered the files in. */
+static void file_list_shuffle(file_list_t *fl) {
+    uint32_t x = g_shuffle_seed;
+    for (int i = fl->count - SKIP_ONE; x != 0 && i > 0; i--) {
+        x = (x * 1664525U) + 1013904223U;
+        int j = (int)((x / CBM_SZ_256) % (uint32_t)(i + SKIP_ONE));
+        cbm_file_info_t moved = fl->files[i];
+        fl->files[i] = fl->files[j];
+        fl->files[j] = moved;
+    }
+}
+#endif
+
+static int file_info_cmp(const void *left, const void *right) {
+    const cbm_file_info_t *a = left;
+    const cbm_file_info_t *b = right;
+    return strcmp(a->rel_path, b->rel_path);
+}
+
+/* The one order of a file list: the bytes of the relative path, which has '/'
+ * between its parts on every platform. A directory comes as the file system
+ * lists it, a hash order here and the order of creation there, and the graph
+ * follows the list wherever the first of several equal candidates is taken. A
+ * list handed in for a frozen build is in this order too (frozen_copy_list). */
+static void file_list_order(file_list_t *fl) {
+#ifdef CBM_ENABLE_TEST_SEAMS
+    file_list_shuffle(fl);
+#endif
+    if (fl->count > 1) {
+        qsort(fl->files, (size_t)fl->count, sizeof(*fl->files), file_info_cmp);
+    }
+}
+
 static cbm_discover_status_t discover_impl(const char *repo_path, const cbm_discover_opts_t *opts,
                                            cbm_file_info_t **out, int *count, char ***excluded_out,
                                            int *excluded_count_out,
@@ -2179,6 +2219,7 @@ static cbm_discover_status_t discover_impl(const char *repo_path, const cbm_disc
         return fl.limit_exceeded ? CBM_DISCOVER_LIMIT_EXCEEDED : CBM_DISCOVER_ERROR;
     }
 
+    file_list_order(&fl);
     *out = fl.files;
     *count = fl.count;
 

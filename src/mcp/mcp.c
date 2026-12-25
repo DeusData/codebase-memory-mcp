@@ -604,7 +604,9 @@ static const tool_def_t TOOLS[] = {
      "\"max_degree\":{\"type\":\"integer\"},\"exclude_entry_points\":{\"type\":\"boolean\"},"
      "\"include_connected\":{\"type\":\"boolean\"},\"semantic_query\":{"
      "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keywords; [] ignored; "
-     "else omit query.\"},"
+     "else omit query. Ranked by meaning and by name and docstring words, fused; names and "
+     "phrases are split into words; a keyword neither can use is left out and named in hint. "
+     "Code first, then tests, unless a keyword asks for tests.\"},"
      "\"semantic_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":0,"
      "\"maximum\":500},"
      "\"semantic_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0,"
@@ -4864,17 +4866,109 @@ typedef enum {
     SQ_RUN_STORE_ERROR, /* the vector scan itself failed */
 } sq_run_status_t;
 
-/* Run the semantic_query vector search from raw args. Sets *out_vresults /
+/* Append `"keyword"` (after ", " unless first) to the hint list in `buf` when it
+ * fits whole, keeping room for a closing ", ..."; a keyword comes from outside,
+ * so a control character is shown as '?' and a quote as an apostrophe, and the
+ * line stays one line. False, with nothing written, when it does not fit. */
+static bool sq_name_keyword(char *buf, size_t size, size_t *used, bool comma, const char *kw) {
+    enum { SQ_CUT_ROOM = sizeof(", ...") };
+    size_t need = (comma ? 2 : 0) + 2 + strlen(kw);
+    if (*used + need + SQ_CUT_ROOM > size) {
+        return false;
+    }
+    char *p = buf + *used;
+    if (comma) {
+        *p++ = ',';
+        *p++ = ' ';
+    }
+    *p++ = '"';
+    for (const unsigned char *c = (const unsigned char *)kw; *c; c++) {
+        *p++ = (*c < 0x20 || *c == 0x7f) ? '?' : (*c == '"' ? '\'' : (char)*c);
+    }
+    *p++ = '"';
+    *p = '\0';
+    *used = (size_t)(p - buf);
+    return true;
+}
+
+/* The rule for test code that trace_path's include_tests and semantic_query's
+ * order share (defined with the trace helpers below). */
+static bool trace_node_is_test(const cbm_node_t *node);
+
+static bool sq_is_alnum(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9');
+}
+
+/* text[0..len) equals the lowercase word `lit`, ASCII case ignored. */
+static bool sq_word_is(const char *text, size_t len, const char *lit) {
+    size_t i = 0;
+    for (; i < len && lit[i]; i++) {
+        char c = text[i] >= 'A' && text[i] <= 'Z' ? (char)(text[i] - 'A' + 'a') : text[i];
+        if (c != lit[i]) {
+            return false;
+        }
+    }
+    return i == len && lit[i] == '\0';
+}
+
+/* Does the query ask for tests? One of its words, split at delimiters and
+ * camelCase boundaries, is test, tests, testing, unittest, spec or specs (the
+ * words #2783 proposed). Then tests keep their rank among the code. */
+static bool sq_query_asks_for_tests(const char **keywords, int keyword_count) {
+    static const char *const words[] = {"test", "tests", "testing", "unittest",
+                                        "spec", "specs", NULL};
+    for (int k = 0; k < keyword_count; k++) {
+        const char *text = keywords[k] ? keywords[k] : "";
+        size_t start = 0;
+        bool in_word = false;
+        for (size_t i = 0;; i++) {
+            char c = text[i];
+            bool alnum = c != '\0' && sq_is_alnum(c);
+            bool upper = c >= 'A' && c <= 'Z';
+            bool camel = alnum && in_word && upper &&
+                         ((text[i - SKIP_ONE] >= 'a' && text[i - SKIP_ONE] <= 'z') ||
+                          (text[i - SKIP_ONE] >= 'A' && text[i - SKIP_ONE] <= 'Z' &&
+                           text[i + SKIP_ONE] >= 'a' && text[i + SKIP_ONE] <= 'z'));
+            if (in_word && (!alnum || camel)) {
+                size_t len = i - start;
+                for (int w = 0; words[w]; w++) {
+                    if (sq_word_is(text + start, len, words[w])) {
+                        return true;
+                    }
+                }
+                in_word = false;
+            }
+            if (alnum && !in_word) {
+                start = i;
+                in_word = true;
+            }
+            if (c == '\0') {
+                break;
+            }
+        }
+    }
+    return false;
+}
+
+/* Run the semantic_query search from raw args. Sets *out_vresults /
  * *out_vcount (caller frees via cbm_store_free_vector_results when vcount>0).
  * A store without a vector table (lean index) is an empty result; a failed
- * scan is SQ_RUN_STORE_ERROR and must never be rendered as zero matches. */
+ * scan is SQ_RUN_STORE_ERROR and must never be rendered as zero matches.
+ * `left_out` receives the keywords neither ranking could use, quoted and
+ * comma-separated ("" when every keyword was used); *out_all_left_out is set
+ * when that is every keyword, *out_lexical when the word ranking took part. */
 static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *store,
                                                const char *project, int materialize_limit,
                                                cbm_vector_result_t **out_vresults, int *out_vcount,
-                                               bool *out_present) {
+                                               bool *out_present, char *left_out,
+                                               size_t left_out_size, bool *out_all_left_out,
+                                               bool *out_lexical) {
     enum { MAX_KW_SEARCH = 32 };
     *out_vresults = NULL;
     *out_vcount = 0;
+    left_out[0] = '\0';
+    *out_all_left_out = false;
+    *out_lexical = false;
     if (out_present) {
         *out_present = false;
     }
@@ -4895,8 +4989,33 @@ static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *st
         } else {
             cbm_vector_result_t *vresults = NULL;
             int vcount = 0;
+            cbm_vector_search_info_t info = {0};
+            cbm_node_test_fn tests_last =
+                sq_query_asks_for_tests(keywords, ki) ? NULL : trace_node_is_test;
             int rc = cbm_store_vector_search(store, project, keywords, ki, materialize_limit,
-                                             &vresults, &vcount);
+                                             tests_last, &vresults, &vcount, &info);
+            uint32_t unknown = info.left_out;
+            *out_lexical = info.lexical;
+            int left = 0;
+            int nonempty = 0;
+            size_t used = 0;
+            bool cut = false;
+            for (int k = 0; k < ki; k++) {
+                if (!keywords[k] || !keywords[k][0]) {
+                    continue;
+                }
+                nonempty++;
+                if (rc != CBM_STORE_OK || !(unknown & ((uint32_t)1 << k))) {
+                    continue;
+                }
+                cut =
+                    cut || !sq_name_keyword(left_out, left_out_size, &used, left > 0, keywords[k]);
+                left++;
+            }
+            if (cut) {
+                (void)snprintf(left_out + used, left_out_size - used, "%s...", used ? ", " : "");
+            }
+            *out_all_left_out = left > 0 && left == nonempty;
             if (rc == CBM_STORE_ERR) {
                 status = SQ_RUN_STORE_ERROR;
             } else if (rc == CBM_STORE_OK && vcount > 0) {
@@ -5792,8 +5911,12 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     cbm_vector_result_t *vresults = NULL;
     int vcount = 0;
     bool sq_present = false;
+    char sq_left_out[CBM_SZ_512];
+    bool sq_all_left_out = false;
+    bool sq_lexical = false;
     sq_run_status_t sq_status = run_semantic_query_core(
-        args, store, project, semantic_materialize_limit, &vresults, &vcount, &sq_present);
+        args, store, project, semantic_materialize_limit, &vresults, &vcount, &sq_present,
+        sq_left_out, sizeof(sq_left_out), &sq_all_left_out, &sq_lexical);
     if (sq_status != SQ_RUN_OK) {
         if (fields_owner) {
             yyjson_doc_free(fields_owner);
@@ -5806,7 +5929,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         free(relationship);
         if (sq_status == SQ_RUN_STORE_ERROR) {
             return cbm_mcp_text_result(
-                "semantic search failed: the vector index could not be scanned — see the "
+                "semantic search failed: the vector or word index could not be read — see the "
                 "server log for the SQLite error; reindex the project if it persists.",
                 true);
         }
@@ -5845,8 +5968,29 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     }
 
     const char *diagnostic_hint = NULL;
+    char sq_hint[CBM_SZ_1K];
+    /* A word the vectors do not know is either absent or in nearly every
+     * symbol (the vocabulary drops words of idf <= 0.01); only the word
+     * ranking can tell the two apart, and it uses the second kind. */
+    if (sq_left_out[0] && sq_lexical) {
+        snprintf(sq_hint, sizeof(sq_hint),
+                 sq_all_left_out ? "No semantic matches: no word of semantic_query %s is in a "
+                                   "name, path or docstring of this index."
+                                 : "semantic_query left out keywords found in no name, path or "
+                                   "docstring of this index: %s.",
+                 sq_left_out);
+    } else if (sq_left_out[0]) {
+        snprintf(sq_hint, sizeof(sq_hint),
+                 sq_all_left_out ? "No semantic matches: this index cannot rank by semantic_query "
+                                   "%s (no such word, or one in nearly every symbol)."
+                                 : "semantic_query left out keywords this index cannot rank by "
+                                   "(no such word, or one in nearly every symbol): %s.",
+                 sq_left_out);
+    }
     if (semantic_only && vcount == 0) {
-        diagnostic_hint = "No semantic matches; use a moderate/full index or broader keywords.";
+        diagnostic_hint =
+            sq_left_out[0] ? sq_hint
+                           : "No semantic matches; use a moderate/full index or broader keywords.";
     } else if (!semantic_only && out.total == 0) {
         if (file_pattern && strpbrk(file_pattern, "^$|()")) {
             /* file_pattern is a glob; regex metacharacters match literally. */
@@ -5856,6 +6000,8 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
             diagnostic_hint =
                 "No results match the current filters; broaden or remove filters and retry.";
         }
+    } else if (sq_left_out[0]) {
+        diagnostic_hint = sq_hint;
     } else if (core_fields_requested) {
         diagnostic_hint = "Core qn/name/label/file/lines fields are already present.";
     }
@@ -10875,7 +11021,8 @@ static yyjson_doc *resolve_trace_edge_types(const char *args, const char *mode,
     return NULL;
 }
 
-/* Same rule as TESTS edges and importance, plus the node's is_test property. */
+/* Same rule as TESTS edges and importance, plus the node's is_test property.
+ * semantic_query orders its answer by the same rule: code first, then tests. */
 static bool trace_node_is_test(const cbm_node_t *node) {
     return cbm_is_test_path(node->file_path) ||
            (node->properties_json && cbm_mcp_get_bool_arg(node->properties_json, "is_test"));
@@ -12328,20 +12475,76 @@ static void trace_possibles_tree(cbm_sb_t *sb, const cbm_traverse_result_t *tr,
     }
 }
 
-/* A caller in another indexed project. A CROSS_* edge cannot point into another
- * store, so on the server's side it runs from the handler to its own Route or
- * Channel and names the caller in its properties: no traversal reaches it. */
+/* A caller or a callee in another indexed project. A CROSS_* edge cannot point
+ * into another store, so on either side it runs from the function here to its own
+ * Route or Channel and names the far end in its properties: no traversal reaches
+ * it. */
 typedef struct {
     char *project;
     char *function;
     char *file;
     char *type;
-    char *callee; /* qualified name of the handler it reaches */
+    char *route; /* name of the Route or Channel between the two */
+    char *local; /* qualified name of the function on this side */
 } trace_remote_t;
+
+/* What the two lists differ in. The far end of an edge is a caller where the
+ * node serves what the edge points at; on a call it is the callee. */
+typedef struct {
+    const char *sql;
+    const char *list;
+    const char *total;
+    const char *truncated;
+    const char *incomplete;
+    const char *hint_key;
+    const char *hint; /* for a calls trace; NULL: that trace has no such list */
+    const char *local;
+    bool route; /* the rows name the route */
+} trace_remote_side_t;
+
+/* An edge with several far ends lists them in `targets`. */
+#define TRACE_REMOTE_SQL(served, order)                                                  \
+    "SELECT json_extract(f.value, '$.target_project') AS far_project, "                  \
+    "coalesce(json_extract(f.value, '$.target_function'), '') AS far_function, "         \
+    "coalesce(json_extract(f.value, '$.target_file'), '') AS far_file, e.type, r.name, " \
+    "n.qualified_name FROM edges e JOIN nodes n ON n.id = e.source_id "                  \
+    "JOIN nodes r ON r.id = e.target_id, "                                               \
+    "json_each(coalesce(json_extract(e.properties, '$.targets'), "                       \
+    "json_array(json(e.properties)))) f "                                                \
+    "WHERE e.source_id = ?1 AND e.type LIKE 'CROSS\\_%' ESCAPE '\\' "                    \
+    "AND far_project IS NOT NULL AND " served " (SELECT 1 FROM edges h WHERE "           \
+    "h.source_id = e.source_id AND h.target_id = e.target_id "                           \
+    "AND h.type IN ('HANDLES', 'LISTENS_ON')) ORDER BY " order
+
+static const trace_remote_side_t trace_remote_callers = {
+    .sql = TRACE_REMOTE_SQL("EXISTS", "far_project, far_file, far_function, e.type"),
+    .list = "remote_callers",
+    .total = "remote_callers_total",
+    .truncated = "remote_callers_truncated",
+    .incomplete = "remote_callers_incomplete",
+    .hint_key = "remote_callers_hint",
+    .hint = "other indexed projects call this too: re-call with mode=cross_service to list them",
+    .local = "callee",
+};
+
+/* The far ends of one call stay in the edge's order: the code that serves it
+ * before a .proto file that declares it. */
+static const trace_remote_side_t trace_remote_callees = {
+    .sql = TRACE_REMOTE_SQL("NOT EXISTS", "e.type, r.name, r.id, f.key"),
+    .list = "remote_callees",
+    .total = "remote_callees_total",
+    .truncated = "remote_callees_truncated",
+    .incomplete = "remote_callees_incomplete",
+    .local = "caller",
+    .route = true,
+};
 
 typedef struct {
     CBM_DYN_ARRAY(trace_remote_t) items;
-    bool failed; /* a query failed; the list may be incomplete */
+    const trace_remote_side_t *side; /* NULL: the answer has no such list */
+    int shown;                       /* rows to print */
+    bool compact;                    /* the budget took the list: only its total and the flags */
+    bool failed;                     /* a query failed; the list may be incomplete */
 } trace_remotes_t;
 
 static void trace_remotes_free(trace_remotes_t *r) {
@@ -12351,7 +12554,8 @@ static void trace_remotes_free(trace_remotes_t *r) {
         cbm_free(CBM_MEM_CLASS_OTHER, one->function);
         cbm_free(CBM_MEM_CLASS_OTHER, one->file);
         cbm_free(CBM_MEM_CLASS_OTHER, one->type);
-        cbm_free(CBM_MEM_CLASS_OTHER, one->callee);
+        cbm_free(CBM_MEM_CLASS_OTHER, one->route);
+        cbm_free(CBM_MEM_CLASS_OTHER, one->local);
     }
     cbm_da_free(&r->items);
 }
@@ -12361,9 +12565,7 @@ static char *trace_remote_text(sqlite3_stmt *s, int column) {
     return text ? cbm_mem_strdup(CBM_MEM_CLASS_OTHER, text) : NULL;
 }
 
-/* Add the callers the CROSS_* edges of handler `id` name. The far end of an
- * edge is a caller where the node serves what the edge points at; on a call it
- * is the callee. An edge with several far ends lists them in `targets`. */
+/* Add the far ends the CROSS_* edges of node `id` name. */
 static void trace_remotes_of(sqlite3_stmt *s, int64_t id, bool include_tests, trace_remotes_t *r) {
     sqlite3_reset(s);
     sqlite3_bind_int64(s, 1, id);
@@ -12378,104 +12580,126 @@ static void trace_remotes_of(sqlite3_stmt *s, int64_t id, bool include_tests, tr
             .function = trace_remote_text(s, 1),
             .file = trace_remote_text(s, 2),
             .type = trace_remote_text(s, 3),
-            .callee = trace_remote_text(s, 4),
+            .route = trace_remote_text(s, 4),
+            .local = trace_remote_text(s, 5),
         };
         cbm_da_push(&r->items, one);
     }
     r->failed = r->failed || rc != SQLITE_DONE;
 }
 
-/* Callers in other projects of the traced functions and of their callers here,
- * nearest first. */
+/* The callers or callees in other projects of the traced functions and of what
+ * the trace found here, nearest first. */
 static void trace_remotes_find(cbm_store_t *store, const cbm_node_t *roots, int root_count,
-                               const cbm_traverse_result_t *inbound, bool include_tests,
-                               trace_remotes_t *r) {
+                               const cbm_traverse_result_t *found, bool include_tests, int limit,
+                               const trace_remote_side_t *side, trace_remotes_t *r) {
     struct sqlite3 *db = cbm_store_get_db(store);
     sqlite3_stmt *s = NULL;
-    if (!db || sqlite3_prepare_v2(
-                   db,
-                   "SELECT json_extract(f.value, '$.target_project') AS caller_project, "
-                   "coalesce(json_extract(f.value, '$.target_function'), '') AS caller, "
-                   "coalesce(json_extract(f.value, '$.target_file'), '') AS caller_file, e.type, "
-                   "n.qualified_name FROM edges e JOIN nodes n ON n.id = e.source_id, "
-                   "json_each(coalesce(json_extract(e.properties, '$.targets'), "
-                   "json_array(json(e.properties)))) f "
-                   "WHERE e.source_id = ?1 AND e.type LIKE 'CROSS\\_%' ESCAPE '\\' "
-                   "AND caller_project IS NOT NULL AND EXISTS (SELECT 1 FROM edges h WHERE "
-                   "h.source_id = e.source_id AND h.target_id = e.target_id "
-                   "AND h.type IN ('HANDLES', 'LISTENS_ON')) ORDER BY caller_project, caller_file, "
-                   "caller, e.type",
-                   -1, &s, NULL) != SQLITE_OK) {
+    r->side = side;
+    if (!db || sqlite3_prepare_v2(db, side->sql, -1, &s, NULL) != SQLITE_OK) {
         r->failed = true;
         return;
     }
     for (int i = 0; i < root_count; i++) {
         trace_remotes_of(s, roots[i].id, include_tests, r);
     }
-    for (int i = 0; i < inbound->visited_count; i++) {
-        trace_remotes_of(s, inbound->visited[i].node.id, include_tests, r);
+    for (int i = 0; i < found->visited_count; i++) {
+        int64_t id = found->visited[i].node.id;
+        bool root = false; /* one same-named root can reach another */
+        for (int k = 0; k < root_count && !root; k++) {
+            root = roots[k].id == id;
+        }
+        if (!root) {
+            trace_remotes_of(s, id, include_tests, r);
+        }
     }
     sqlite3_finalize(s);
+    r->shown = r->items.count < limit ? r->items.count : limit;
 }
 
-static const char trace_remotes_hint[] =
-    "other indexed projects call this too: re-call with mode=cross_service to list them";
-
-/* `shown` rows of the list, or with `list` false only their number and how to
- * get them. */
-static void trace_remotes_tree(cbm_sb_t *sb, const trace_remotes_t *r, bool list, int shown) {
-    static const char *const cols[] = {"project", "function", "file", "type", "callee"};
-    if (list) {
-        cbm_tree_scalar_int(sb, "remote_callers_total", r->items.count);
-        cbm_tree_table_header(sb, "remote_callers", shown, cols,
-                              (int)(sizeof(cols) / sizeof(cols[0])));
-        for (int i = 0; i < shown; i++) {
+/* The first `shown` rows of the list, or with `list` false only their number and
+ * how to get them. */
+static void trace_remotes_tree(cbm_sb_t *sb, const trace_remotes_t *r, bool list) {
+    const trace_remote_side_t *side = r->side;
+    if (!side) {
+        return;
+    }
+    if (list && r->compact) {
+        cbm_tree_scalar_int(sb, side->total, r->items.count);
+        if (r->items.count > 0) {
+            cbm_tree_scalar_bool(sb, side->truncated, true);
+        }
+    } else if (list) {
+        const char *cols[6] = {"project", "function", "file", "type"};
+        int col_count = 4;
+        if (side->route) {
+            cols[col_count++] = "route";
+        }
+        cols[col_count++] = side->local;
+        cbm_tree_scalar_int(sb, side->total, r->items.count);
+        cbm_tree_table_header(sb, side->list, r->shown, cols, col_count);
+        for (int i = 0; i < r->shown; i++) {
             const trace_remote_t *one = &r->items.items[i];
             cbm_tree_row_begin(sb);
             cbm_tree_cell_str(sb, one->project, true);
             cbm_tree_cell_str(sb, one->function, false);
             cbm_tree_cell_str(sb, one->file, false);
             cbm_tree_cell_str(sb, one->type, false);
-            cbm_tree_cell_str(sb, one->callee, false);
+            if (side->route) {
+                cbm_tree_cell_str(sb, one->route, false);
+            }
+            cbm_tree_cell_str(sb, one->local, false);
             cbm_tree_row_end(sb);
         }
-        if (shown < r->items.count) {
-            cbm_tree_scalar_bool(sb, "remote_callers_truncated", true);
+        if (r->shown < r->items.count) {
+            cbm_tree_scalar_bool(sb, side->truncated, true);
         }
-    } else if (r->items.count > 0) {
-        cbm_tree_scalar_int(sb, "remote_callers_total", r->items.count);
-        cbm_tree_scalar_str(sb, "remote_callers_hint", trace_remotes_hint);
+    } else if (r->items.count > 0 && side->hint) {
+        cbm_tree_scalar_int(sb, side->total, r->items.count);
+        cbm_tree_scalar_str(sb, side->hint_key, side->hint);
     }
     if (r->failed) {
-        cbm_tree_scalar_bool(sb, "remote_callers_incomplete", true);
+        cbm_tree_scalar_bool(sb, side->incomplete, true);
     }
 }
 
 static void trace_remotes_json(yyjson_mut_doc *doc, yyjson_mut_val *root, const trace_remotes_t *r,
-                               bool list, int shown) {
-    if (list) {
-        yyjson_mut_obj_add_int(doc, root, "remote_callers_total", r->items.count);
+                               bool list) {
+    const trace_remote_side_t *side = r->side;
+    if (!side) {
+        return;
+    }
+    if (list && r->compact) {
+        yyjson_mut_obj_add_int(doc, root, side->total, r->items.count);
+        if (r->items.count > 0) {
+            yyjson_mut_obj_add_bool(doc, root, side->truncated, true);
+        }
+    } else if (list) {
+        yyjson_mut_obj_add_int(doc, root, side->total, r->items.count);
         yyjson_mut_val *arr = yyjson_mut_arr(doc);
-        for (int i = 0; i < shown; i++) {
+        for (int i = 0; i < r->shown; i++) {
             const trace_remote_t *one = &r->items.items[i];
             yyjson_mut_val *row = yyjson_mut_obj(doc);
             yyjson_mut_obj_add_str(doc, row, "project", one->project);
             yyjson_mut_obj_add_str(doc, row, "function", one->function);
             yyjson_mut_obj_add_str(doc, row, "file", one->file);
             yyjson_mut_obj_add_str(doc, row, "type", one->type);
-            yyjson_mut_obj_add_str(doc, row, "callee", one->callee);
+            if (side->route) {
+                yyjson_mut_obj_add_str(doc, row, "route", one->route);
+            }
+            yyjson_mut_obj_add_str(doc, row, side->local, one->local);
             yyjson_mut_arr_add_val(arr, row);
         }
-        yyjson_mut_obj_add_val(doc, root, "remote_callers", arr);
-        if (shown < r->items.count) {
-            yyjson_mut_obj_add_bool(doc, root, "remote_callers_truncated", true);
+        yyjson_mut_obj_add_val(doc, root, side->list, arr);
+        if (r->shown < r->items.count) {
+            yyjson_mut_obj_add_bool(doc, root, side->truncated, true);
         }
-    } else if (r->items.count > 0) {
-        yyjson_mut_obj_add_int(doc, root, "remote_callers_total", r->items.count);
-        yyjson_mut_obj_add_str(doc, root, "remote_callers_hint", trace_remotes_hint);
+    } else if (r->items.count > 0 && side->hint) {
+        yyjson_mut_obj_add_int(doc, root, side->total, r->items.count);
+        yyjson_mut_obj_add_str(doc, root, side->hint_key, side->hint);
     }
     if (r->failed) {
-        yyjson_mut_obj_add_bool(doc, root, "remote_callers_incomplete", true);
+        yyjson_mut_obj_add_bool(doc, root, side->incomplete, true);
     }
 }
 
@@ -13589,16 +13813,20 @@ static char *handle_trace_call_path(cbm_mcp_server_t *srv, const char *args) {
         trace_possibles_for_page(store, nodes, node_count, &tr_out, out_start, requested_out_len,
                                  include_tests, &possibles);
     }
-    /* Callers in other projects, on the first page only: cross_service lists
-     * them, a calls trace says that they exist. */
-    trace_remotes_t remotes = {0};
+    /* Callers and callees in other projects, on the first page only:
+     * cross_service lists them, a calls trace says that there are callers. */
+    trace_remotes_t remote_in = {0};
+    trace_remotes_t remote_out = {0};
     bool list_remotes = mode && strcmp(mode, "cross_service") == 0;
-    bool emit_remotes = do_inbound && !have_cursor &&
-                        (list_remotes || !mode || !mode[0] || strcmp(mode, "calls") == 0);
-    if (emit_remotes) {
-        trace_remotes_find(store, nodes, node_count, &tr_in, include_tests, &remotes);
+    if (do_inbound && !have_cursor &&
+        (list_remotes || !mode || !mode[0] || strcmp(mode, "calls") == 0)) {
+        trace_remotes_find(store, nodes, node_count, &tr_in, include_tests, trace_limit,
+                           &trace_remote_callers, &remote_in);
     }
-    int remotes_shown = remotes.items.count < trace_limit ? remotes.items.count : trace_limit;
+    if (do_outbound && !have_cursor && list_remotes) {
+        trace_remotes_find(store, nodes, node_count, &tr_out, include_tests, trace_limit,
+                           &trace_remote_callees, &remote_out);
+    }
     bool unresolved_out = false;
     bool unresolved_in = false;
     trace_coverage_scope_t coverage_scope = {.roots = nodes,
@@ -13728,6 +13956,7 @@ render_trace_output:;
                 cbm_tree_scalar_bool(&sb, "possible_callees_incomplete", true);
             }
         }
+        trace_remotes_tree(&sb, &remote_out, list_remotes);
         if (do_inbound) {
             cbm_tree_scalar_int(&sb, "callers_total", in_total);
             cbm_tree_scalar_str(&sb, "callers_total_relation", in_relation);
@@ -13739,9 +13968,7 @@ render_trace_output:;
                                            &in_edge_ctx);
             }
         }
-        if (emit_remotes) {
-            trace_remotes_tree(&sb, &remotes, list_remotes, remotes_shown);
-        }
+        trace_remotes_tree(&sb, &remote_in, list_remotes);
         if (trace_truncated) {
             cbm_tree_scalar_bool(&sb, "truncated", true);
             cbm_tree_scalar_bool(&sb, "has_more", more_rows);
@@ -13820,6 +14047,7 @@ render_trace_output:;
                 yyjson_mut_obj_add_bool(doc, root, "possible_callees_incomplete", true);
             }
         }
+        trace_remotes_json(doc, root, &remote_out, list_remotes);
         if (do_inbound) {
             yyjson_mut_obj_add_int(doc, root, "callers_total", in_total);
             yyjson_mut_obj_add_str(doc, root, "callers_total_relation", in_relation);
@@ -13829,9 +14057,7 @@ render_trace_output:;
                                  data_flow && emit_optional_fields,
                                  include_evidence && emit_optional_fields, &in_edge_ctx));
         }
-        if (emit_remotes) {
-            trace_remotes_json(doc, root, &remotes, list_remotes, remotes_shown);
-        }
+        trace_remotes_json(doc, root, &remote_in, list_remotes);
         if (trace_truncated) {
             yyjson_mut_obj_add_bool(doc, root, "truncated", true);
             yyjson_mut_obj_add_bool(doc, root, "has_more", more_rows);
@@ -13883,8 +14109,16 @@ render_trace_output:;
             optional_fields_omitted = true;
             goto render_trace_output;
         }
-        if (list_remotes && remotes_shown > 0) {
-            remotes_shown /= 2;
+        trace_remotes_t *longer = remote_in.shown > remote_out.shown ? &remote_in : &remote_out;
+        if (list_remotes && longer->shown > 0) {
+            longer->shown /= 2;
+            goto render_trace_output;
+        }
+        /* No row of the far callees is left and the answer still does not
+         * fit: their block shrinks to its total before a row of this project
+         * goes. The far callers keep their header, as they did before. */
+        if (list_remotes && remote_out.side && !remote_out.compact) {
+            remote_out.compact = true;
             goto render_trace_output;
         }
         if (row_target <= 1 || requested_page_rows == 0) {
@@ -13898,13 +14132,12 @@ render_trace_output:;
                     cbm_tree_scalar_int(&floor, "callees_total", out_total);
                     cbm_tree_scalar_str(&floor, "callees_total_relation", out_relation);
                 }
+                trace_remotes_tree(&floor, &remote_out, list_remotes);
                 if (do_inbound) {
                     cbm_tree_scalar_int(&floor, "callers_total", in_total);
                     cbm_tree_scalar_str(&floor, "callers_total_relation", in_relation);
                 }
-                if (emit_remotes) {
-                    trace_remotes_tree(&floor, &remotes, list_remotes, 0);
-                }
+                trace_remotes_tree(&floor, &remote_in, list_remotes);
                 cbm_tree_scalar_bool(&floor, "has_more", floor_has_more);
                 if (floor_has_more) {
                     cbm_tree_scalar_bool(&floor, "continuation_requires_higher_budget", true);
@@ -13934,13 +14167,12 @@ render_trace_output:;
                     yyjson_mut_obj_add_str(floor_doc, floor, "callees_total_relation",
                                            out_relation);
                 }
+                trace_remotes_json(floor_doc, floor, &remote_out, list_remotes);
                 if (do_inbound) {
                     yyjson_mut_obj_add_int(floor_doc, floor, "callers_total", in_total);
                     yyjson_mut_obj_add_str(floor_doc, floor, "callers_total_relation", in_relation);
                 }
-                if (emit_remotes) {
-                    trace_remotes_json(floor_doc, floor, &remotes, list_remotes, 0);
-                }
+                trace_remotes_json(floor_doc, floor, &remote_in, list_remotes);
                 yyjson_mut_obj_add_bool(floor_doc, floor, "has_more", floor_has_more);
                 if (floor_has_more) {
                     yyjson_mut_obj_add_bool(floor_doc, floor, "continuation_requires_higher_budget",
@@ -14012,7 +14244,8 @@ trace_output_ready:
     free(mode);
     free(param_name);
     trace_possibles_free(&possibles);
-    trace_remotes_free(&remotes);
+    trace_remotes_free(&remote_in);
+    trace_remotes_free(&remote_out);
     if (et_doc_keep) {
         yyjson_doc_free(et_doc_keep);
     }
