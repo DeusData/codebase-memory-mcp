@@ -604,8 +604,8 @@ static const tool_def_t TOOLS[] = {
      "\"max_degree\":{\"type\":\"integer\"},\"exclude_entry_points\":{\"type\":\"boolean\"},"
      "\"include_connected\":{\"type\":\"boolean\"},\"semantic_query\":{"
      "\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"Keywords; [] ignored; "
-     "else omit query. Names and phrases are split into the index's words; a keyword with no "
-     "known word is left out and named in hint.\"},"
+     "else omit query. Ranked by meaning and by name and docstring words, fused; names and "
+     "phrases are split into words; a keyword neither can use is left out and named in hint.\"},"
      "\"semantic_limit\":{\"type\":\"integer\",\"default\":50,\"minimum\":0,"
      "\"maximum\":500},"
      "\"semantic_offset\":{\"type\":\"integer\",\"default\":0,\"minimum\":0,"
@@ -4890,23 +4890,25 @@ static bool sq_name_keyword(char *buf, size_t size, size_t *used, bool comma, co
     return true;
 }
 
-/* Run the semantic_query vector search from raw args. Sets *out_vresults /
+/* Run the semantic_query search from raw args. Sets *out_vresults /
  * *out_vcount (caller frees via cbm_store_free_vector_results when vcount>0).
  * A store without a vector table (lean index) is an empty result; a failed
  * scan is SQ_RUN_STORE_ERROR and must never be rendered as zero matches.
- * `left_out` receives the keywords the index knows none of the words of, quoted
- * and comma-separated ("" when every keyword is known); *out_all_left_out is
- * set when that is every keyword. */
+ * `left_out` receives the keywords neither ranking could use, quoted and
+ * comma-separated ("" when every keyword was used); *out_all_left_out is set
+ * when that is every keyword, *out_lexical when the word ranking took part. */
 static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *store,
                                                const char *project, int materialize_limit,
                                                cbm_vector_result_t **out_vresults, int *out_vcount,
                                                bool *out_present, char *left_out,
-                                               size_t left_out_size, bool *out_all_left_out) {
+                                               size_t left_out_size, bool *out_all_left_out,
+                                               bool *out_lexical) {
     enum { MAX_KW_SEARCH = 32 };
     *out_vresults = NULL;
     *out_vcount = 0;
     left_out[0] = '\0';
     *out_all_left_out = false;
+    *out_lexical = false;
     if (out_present) {
         *out_present = false;
     }
@@ -4927,9 +4929,11 @@ static sq_run_status_t run_semantic_query_core(const char *args, cbm_store_t *st
         } else {
             cbm_vector_result_t *vresults = NULL;
             int vcount = 0;
-            uint32_t unknown = 0;
+            cbm_vector_search_info_t info = {0};
             int rc = cbm_store_vector_search(store, project, keywords, ki, materialize_limit,
-                                             &vresults, &vcount, &unknown);
+                                             &vresults, &vcount, &info);
+            uint32_t unknown = info.left_out;
+            *out_lexical = info.lexical;
             int left = 0;
             int nonempty = 0;
             size_t used = 0;
@@ -5847,9 +5851,10 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
     bool sq_present = false;
     char sq_left_out[CBM_SZ_512];
     bool sq_all_left_out = false;
+    bool sq_lexical = false;
     sq_run_status_t sq_status = run_semantic_query_core(
         args, store, project, semantic_materialize_limit, &vresults, &vcount, &sq_present,
-        sq_left_out, sizeof(sq_left_out), &sq_all_left_out);
+        sq_left_out, sizeof(sq_left_out), &sq_all_left_out, &sq_lexical);
     if (sq_status != SQ_RUN_OK) {
         if (fields_owner) {
             yyjson_doc_free(fields_owner);
@@ -5862,7 +5867,7 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
         free(relationship);
         if (sq_status == SQ_RUN_STORE_ERROR) {
             return cbm_mcp_text_result(
-                "semantic search failed: the vector index could not be scanned — see the "
+                "semantic search failed: the vector or word index could not be read — see the "
                 "server log for the SQLite error; reindex the project if it persists.",
                 true);
         }
@@ -5902,11 +5907,22 @@ static char *handle_search_graph(cbm_mcp_server_t *srv, const char *args) {
 
     const char *diagnostic_hint = NULL;
     char sq_hint[CBM_SZ_1K];
-    if (sq_left_out[0]) {
+    /* A word the vectors do not know is either absent or in nearly every
+     * symbol (the vocabulary drops words of idf <= 0.01); only the word
+     * ranking can tell the two apart, and it uses the second kind. */
+    if (sq_left_out[0] && sq_lexical) {
         snprintf(sq_hint, sizeof(sq_hint),
-                 sq_all_left_out
-                     ? "No semantic matches: no word of semantic_query %s is in this index."
-                     : "semantic_query left out keywords with no word in this index: %s.",
+                 sq_all_left_out ? "No semantic matches: no word of semantic_query %s is in a "
+                                   "name, path or docstring of this index."
+                                 : "semantic_query left out keywords found in no name, path or "
+                                   "docstring of this index: %s.",
+                 sq_left_out);
+    } else if (sq_left_out[0]) {
+        snprintf(sq_hint, sizeof(sq_hint),
+                 sq_all_left_out ? "No semantic matches: this index cannot rank by semantic_query "
+                                   "%s (no such word, or one in nearly every symbol)."
+                                 : "semantic_query left out keywords this index cannot rank by "
+                                   "(no such word, or one in nearly every symbol): %s.",
                  sq_left_out);
     }
     if (semantic_only && vcount == 0) {
