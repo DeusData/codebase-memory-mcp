@@ -4363,6 +4363,264 @@ static TSTree *groovy_retry_doc_parse(CBMArena *a, TSParser *parser, TSTree *tre
     return tree;
 }
 
+/* `<<` with no closing line is a scan to the end of the file; stop after these. */
+enum { BASH_HEREDOC_MAX_UNENDED = 64 };
+
+typedef struct {
+    int op;       /* offset of `<<` */
+    int word_end; /* just past the delimiter */
+    int body;     /* first byte of the body */
+    int end;      /* just past the closing delimiter */
+    bool expands; /* unquoted delimiter: bash expands the body */
+} bash_heredoc_t;
+
+/* End of the logical line holding `i`: a backslash joins the next line to it. */
+static int bash_logical_line_end(const char *source, int source_len, int i) {
+    while (i < source_len && (source[i] != '\n' || (i > 0 && source[i - 1] == '\\'))) {
+        i++;
+    }
+    return i;
+}
+
+/* Reads the delimiter after `<<` or `<<-` into *word and *word_len. */
+static bool bash_heredoc_word(const char *source, int source_len, bash_heredoc_t *h, int *word,
+                              int *word_len) {
+    int i = h->op + PAIR_LEN;
+    if (i < source_len && source[i] == '-') {
+        i++;
+    }
+    while (i < source_len && (source[i] == ' ' || source[i] == '\t')) {
+        i++;
+    }
+    char quote = '\0';
+    if (i < source_len && (source[i] == '\'' || source[i] == '"' || source[i] == '\\')) {
+        quote = source[i++];
+    }
+    h->expands = quote == '\0';
+    *word = i;
+    while (i < source_len && (isalnum((unsigned char)source[i]) || source[i] == '_' ||
+                              source[i] == '-' || source[i] == '.')) {
+        i++;
+    }
+    *word_len = i - *word;
+    if (quote == '\'' || quote == '"') {
+        if (i >= source_len || source[i] != quote) {
+            return false;
+        }
+        i++;
+    }
+    h->word_end = i;
+    return *word_len > 0;
+}
+
+/* True when source[from, to) opens a heredoc with this delimiter. */
+static bool bash_opens_heredoc(const char *source, int from, int to, int word, int word_len) {
+    for (int i = from; i + SKIP_ONE < to; i++) {
+        bash_heredoc_t inner = {.op = i};
+        int inner_word = 0;
+        int inner_len = 0;
+        if (source[i] == '<' && source[i + SKIP_ONE] == '<' &&
+            bash_heredoc_word(source, to, &inner, &inner_word, &inner_len) &&
+            inner_len == word_len &&
+            memcmp(source + inner_word, source + word, (size_t)word_len) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Finds the line that is exactly the delimiter. A body that opens the same
+ * heredoc again means the first `<<` was text (a comment, a usage string). */
+static bool bash_heredoc_close(const char *source, int source_len, bash_heredoc_t *h, int word,
+                               int word_len) {
+    bool strip_tabs = source[h->op + PAIR_LEN] == '-';
+    for (int line = h->body; line < source_len;) {
+        const char *nl = memchr(source + line, '\n', (size_t)(source_len - line));
+        int eol = nl ? (int)(nl - source) : source_len;
+        int start = line;
+        while (strip_tabs && start < eol && source[start] == '\t') {
+            start++;
+        }
+        int stop = eol > start && source[eol - SKIP_ONE] == '\r' ? eol - SKIP_ONE : eol;
+        if (stop - start == word_len &&
+            memcmp(source + start, source + word, (size_t)word_len) == 0) {
+            h->end = stop;
+            return true;
+        }
+        if (bash_opens_heredoc(source, line, eol, word, word_len)) {
+            return false;
+        }
+        line = eol + SKIP_ONE;
+    }
+    return false;
+}
+
+static void bash_blank(char *view, int from, int to) {
+    for (int i = from; i < to; i++) {
+        if (view[i] != '\n' && view[i] != '\r') {
+            view[i] = ' ';
+        }
+    }
+}
+
+/* Just past the `$name`, `${...}` or `$(...)` at `i`: `i` when it is none of
+ * these, more than `end` when it never closes. */
+static int bash_expansion_end(const char *source, int i, int end) {
+    int j = i + SKIP_ONE;
+    if (j < end && (isalpha((unsigned char)source[j]) || source[j] == '_')) {
+        while (j < end && (isalnum((unsigned char)source[j]) || source[j] == '_')) {
+            j++;
+        }
+        return j;
+    }
+    bool arithmetic = j + SKIP_ONE < end && source[j] == '(' && source[j + SKIP_ONE] == '(';
+    if (j >= end || (source[j] != '(' && source[j] != '{') || arithmetic) {
+        return i;
+    }
+    char open = source[j];
+    char close = open == '(' ? ')' : '}';
+    for (int depth = 0; j < end; j++) {
+        if (source[j] == open) {
+            depth++;
+        } else if (source[j] == close && --depth == 0) {
+            return j + SKIP_ONE;
+        }
+    }
+    return end + SKIP_ONE;
+}
+
+/* Blanks a heredoc body. What bash expands in it stays, each expansion as the
+ * target of a `<`: a statement of redirects alone has no command name. */
+static void bash_blank_heredoc_body(char *view, const char *source, const bash_heredoc_t *h) {
+    bash_blank(view, h->body, h->end);
+    for (int i = h->body; h->expands && i < h->end; i++) {
+        if (source[i] == '\\') {
+            i++;
+            continue;
+        }
+        int past = source[i] == '$' ? bash_expansion_end(source, i, h->end) : i;
+        if (past > h->end) {
+            return;
+        }
+        if (past == i) {
+            continue;
+        }
+        memcpy(view + i, source + i, (size_t)(past - i));
+        if (i > h->body && view[i - SKIP_ONE] == ' ') {
+            view[i - SKIP_ONE] = '<';
+        }
+        i = past - SKIP_ONE;
+    }
+}
+
+/* True when a command follows the heredoc on its own line. */
+static bool bash_command_follows(const char *source, int from, int line_end) {
+    for (int i = from; i < line_end; i++) {
+        if (source[i] == '|' || source[i] == ';' ||
+            (source[i] == '&' && i + SKIP_ONE < line_end && source[i + SKIP_ONE] == '&')) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Bash: tree-sitter-bash reads the rest of a heredoc's line (`cat <<EOF | while
+ * read -r l; do`) as part of the heredoc redirect. When that opens a block, the
+ * block's own body starts only after the heredoc, so the heredoc text is parsed
+ * as commands and the rest of the file is lost (#1626). The view blanks the
+ * operator, delimiter and body of such a heredoc: same length and line breaks,
+ * so every offset is the source's own. Returns `source` when nothing changes. */
+static const char *bash_mask_heredocs(CBMArena *a, const char *source, int source_len) {
+    char *view = NULL;
+    int unended = 0;
+    int line_end = 0;
+    int next = 0; /* where the line after this one, or its next heredoc body, starts */
+    for (int i = 0; i + PAIR_LEN < source_len && unended < BASH_HEREDOC_MAX_UNENDED; i++) {
+        if (i >= line_end) {
+            i = next > i ? next : i;
+            line_end = bash_logical_line_end(source, source_len, i);
+            next = line_end + SKIP_ONE;
+        }
+        if (i + PAIR_LEN >= source_len || source[i] != '<' || source[i + SKIP_ONE] != '<') {
+            continue;
+        }
+        if (source[i + PAIR_LEN] == '<') { /* here-string */
+            i += PAIR_LEN;
+            continue;
+        }
+        bash_heredoc_t h = {.op = i, .body = next};
+        int word = 0;
+        int word_len = 0;
+        if (!bash_heredoc_word(source, source_len, &h, &word, &word_len)) {
+            continue;
+        }
+        if (!bash_heredoc_close(source, source_len, &h, word, word_len)) {
+            unended++;
+            continue;
+        }
+        next = h.end;
+        if (!bash_command_follows(source, h.word_end, line_end)) {
+            continue;
+        }
+        if (!view) {
+            view = cbm_arena_strndup(a, source, (size_t)source_len);
+            if (!view) {
+                return source;
+            }
+        }
+        bash_blank(view, h.op, h.word_end);
+        bash_blank_heredoc_body(view, source, &h);
+    }
+    return view ? view : source;
+}
+
+typedef struct {
+    uint64_t file_lines;
+    uint64_t lines;
+} bash_open_heredoc_t;
+
+static void bash_count_open_heredoc(TSNode node, void *arg) {
+    bash_open_heredoc_t *open = (bash_open_heredoc_t *)arg;
+    if (!ts_node_is_missing(node) || strcmp(ts_node_type(node), "heredoc_end") != 0) {
+        return;
+    }
+    uint64_t row = ts_node_start_point(ts_node_parent(node)).row;
+    open->lines += open->file_lines > row ? open->file_lines - row : 0;
+}
+
+/* A heredoc that never closed took the lines down to the end of the file. The
+ * coverage report leaves that MISSING node out as an absent final newline, so a
+ * negative length makes the walk visit it. */
+static uint64_t bash_lost_lines(TSTree *tree, const char *source, int source_len) {
+    bash_open_heredoc_t open = {cbm_source_line_count(source, source_len), 0};
+    cbm_walk_error_nodes(ts_tree_root_node(tree), source, -1, bash_count_open_heredoc, &open);
+    return groovy_error_lines(tree, source, source_len) + open.lines;
+}
+
+/* Keep the heredoc view's parse only when it reads more of the file. */
+static TSTree *bash_retry_heredoc_parse(CBMArena *a, TSParser *parser, TSTree *tree,
+                                        CBMLanguage language, const char *source, int source_len,
+                                        TSParseOptions opts) {
+    if (!tree || language != CBM_LANG_BASH || !ts_node_has_error(ts_tree_root_node(tree))) {
+        return tree;
+    }
+    const char *view = bash_mask_heredocs(a, source, source_len);
+    if (view == source) {
+        return tree;
+    }
+    ts_parser_reset(parser);
+    TSTree *retry = cbm_parse_source(parser, view, (uint32_t)source_len, opts);
+    if (retry &&
+        bash_lost_lines(retry, view, source_len) < bash_lost_lines(tree, source, source_len)) {
+        ts_tree_delete(tree);
+        return retry;
+    }
+    if (retry) {
+        ts_tree_delete(retry);
+    }
+    return tree;
+}
+
 /* Masking can also make a file read worse: an `#error` line from a dropped
  * branch stays in a type body. Keep the re-parse only when its error regions
  * cover no more lines than the first parse's (#2061). Counting regions instead
@@ -5326,6 +5584,7 @@ static CBMFileResult *extract_file_ex_body(
     TSTree *tree = cbm_parse_source(parser, source, (uint32_t)source_len, opts);
     tree = swift_retry_conditional_parse(a, parser, tree, language, source, source_len, opts);
     tree = groovy_retry_doc_parse(a, parser, tree, language, source, source_len, opts);
+    tree = bash_retry_heredoc_parse(a, parser, tree, language, source, source_len, opts);
     if (sql_ranged) {
         (void)ts_parser_set_included_ranges(parser, NULL, 0);
     }
