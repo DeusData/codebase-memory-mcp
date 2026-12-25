@@ -1201,6 +1201,12 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_import_node(const cbm_pipeline_ctx_t
  * named import also records its request in `barrels` (pass_lsp_cross.h;
  * nullable). */
 struct CBMTsBarrels;
+/* In the properties of an IMPORTS edge: the import binds no name
+ * (`import './x'`), its local_name is the path's last segment
+ * (CBMImport.local_name_synthesized). When a re-export or an import of that
+ * very name has the same target, the two share one edge, and this one gives way:
+ * the graph buffer keeps the greater text (edge_props_should_replace). */
+#define CBM_IMPORT_PROP_STAND_IN "\"binds\":false"
 void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
                                      const CBMImport *imp, const cbm_gbuf_node_t *source,
                                      const cbm_gbuf_node_t *target, struct CBMTsBarrels *barrels);
@@ -2648,9 +2654,11 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      `export { X as Y } from './x'`, `import { X } from './x'; export { X }`)
  *      reaches the definition behind it, over any number of files, and a
  *      re-export statement has one IMPORTS edge per exported name instead of one
- *      for the statement; the stored scope of a file also lists the names an
- *      exported pattern binds (extract_imports.c, doclink_ts.c,
- *      pass_lsp_cross.c, pass_calls.c). An index built before holds the old
+ *      for the statement. The edge of an import that binds no name says so
+ *      (`binds`), and the stored scope of a file also lists the names an
+ *      exported pattern binds and which exports are types only
+ *      (extract_imports.c, doclink_ts.c, pass_pkgmap.c, pass_lsp_cross.c,
+ *      pass_calls.c). An index built before holds the old
  *      targets and edges for its unchanged files, so it rebuilds once on
  *      upgrade.
  * The unresolved-call coverage threshold remains independent. */

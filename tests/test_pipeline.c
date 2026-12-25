@@ -33116,6 +33116,12 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
                     "export function viaPushParam(push: (url: string) => void): void {\n"
                     "  push('/api/push');\n"
                     "}\n");
+    /* `import './grab'` binds no name, so `grab` is axios's */
+    write_temp_file(tmp, "src/grab.ts", "export const loaded = 1;\n");
+    write_temp_file(tmp, "src/ext_beside.ts",
+                    "import './grab';\n"
+                    "import { get as grab } from 'axios';\n"
+                    "export function viaBeside(): unknown { return grab('/api/beside'); }\n");
     write_temp_file(tmp, "src/ext_py.py",
                     "from requests import post as http_post\n"
                     "from urllib.parse import urljoin\n"
@@ -33153,6 +33159,7 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
     bool opened[2] = {false, false};
     int typed_get[2] = {-1, -1};
     int beside_reexport[2] = {-1, -1};
+    int beside_unbound[2] = {-1, -1};
     int typed_post[2] = {-1, -1};
     int published[2] = {-1, -1};
     int shadow_calls[2] = {-1, -1};
@@ -33178,6 +33185,7 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
         if (s && project) {
             typed_get[mode] = http_calls_to_route(s, project, "viaAxiosAlias", "__route__GET__");
             beside_reexport[mode] = http_calls_to_route(s, project, "viaGrab", "__route__GET__");
+            beside_unbound[mode] = http_calls_to_route(s, project, "viaBeside", "__route__GET__");
             typed_post[mode] = http_calls_to_route(s, project, "py_post", "__route__POST__");
             published[mode] = named_edge_count(s, project, "ASYNC_CALLS", "viaMqtt", "tenant/ts");
             shadow_calls[mode] = named_edge_count(s, project, "CALLS", "shadowed", "send");
@@ -33210,6 +33218,7 @@ TEST(pipeline_external_import_binding_controls_sequential_parallel) {
         ASSERT_TRUE(opened[mode]);
         ASSERT_EQ(typed_get[mode], 1);
         ASSERT_EQ(beside_reexport[mode], 1);
+        ASSERT_EQ(beside_unbound[mode], 1);
         ASSERT_EQ(typed_post[mode], 1);
         ASSERT_EQ(published[mode], 1);
         ASSERT_GTE(shadow_calls[mode], 1);

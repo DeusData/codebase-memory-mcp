@@ -4446,7 +4446,8 @@ static void import_props_write(char *buf, size_t size, const CBMImport *imp, con
         n += snprintf(buf + n, size - (size_t)n, "\",\"reexport\":\"%s",
                       imp->reexport == CBM_REEXPORT_STAR ? "star" : "namespace");
     }
-    snprintf(buf + n, size - (size_t)n, "\"}");
+    bool stand_in = imp->local_name_synthesized && imp->reexport == CBM_REEXPORT_NONE;
+    snprintf(buf + n, size - (size_t)n, stand_in ? "\"," CBM_IMPORT_PROP_STAND_IN "}" : "\"}");
 }
 
 void cbm_pipeline_insert_import_edge(const cbm_pipeline_ctx_t *ctx, const char *rel,
