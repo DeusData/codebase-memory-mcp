@@ -87,3 +87,48 @@ static void py_builtins_inject_defs(CBMFileResult *result, CBMArena *arena) {
         cbm_defs_push(&result->defs, arena, def);
     }
 }
+
+/*
+ * Inject typed-only synthetic Method definitions for stdlib operator dunders
+ * resolved during the per-file Python LSP walk (e.g. `Path("root") / "leaf"` ->
+ * `pathlib.PurePath.__truediv__`). Marked CBM_PROP_TYPED_ONLY so name-based /
+ * untyped lookups never bind to them, and placed in `<python-builtins>` so
+ * pass_definitions / pass_parallel do not emit DEFINES edges from the calling
+ * file.
+ */
+static void py_stdlib_inject_resolved_operator_defs(CBMFileResult *result, CBMArena *arena) {
+    if (!result || !arena) {
+        return;
+    }
+    static const char *kTypedOnlyProps[] = {CBM_PROP_TYPED_ONLY, CBM_TYPED_ONLY_TRUE, NULL};
+    for (int i = 0; i < result->resolved_calls.count; i++) {
+        const CBMResolvedCall *rc = &result->resolved_calls.items[i];
+        if (!rc->strategy || strcmp(rc->strategy, "lsp_operator_dunder") != 0 ||
+            !rc->callee_qn || !rc->callee_qn[0]) {
+            continue;
+        }
+        bool exists = false;
+        for (int d = 0; d < result->defs.count; d++) {
+            if (result->defs.items[d].qualified_name &&
+                strcmp(result->defs.items[d].qualified_name, rc->callee_qn) == 0) {
+                exists = true;
+                break;
+            }
+        }
+        if (exists) {
+            continue;
+        }
+        const char *dot = strrchr(rc->callee_qn, '.');
+        const char *short_name = dot ? dot + 1 : rc->callee_qn;
+        CBMDefinition def;
+        memset(&def, 0, sizeof(def));
+        def.name = cbm_arena_strdup(arena, short_name);
+        def.qualified_name = cbm_arena_strdup(arena, rc->callee_qn);
+        def.label = "Method";
+        def.file_path = "<python-builtins>";
+        def.start_line = 1;
+        def.end_line = 1;
+        def.extra_props = kTypedOnlyProps;
+        cbm_defs_push(&result->defs, arena, def);
+    }
+}

@@ -1872,7 +1872,8 @@ static int register_and_link_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *d
                                                     def->file_path, lang, marked, sizeof(marked))
                          : def->qualified_name;
     const cbm_gbuf_node_t *def_node = cbm_gbuf_find_by_qn(ctx->gbuf, qn);
-    if (file_node_id > 0 && def_node) {
+    if (file_node_id > 0 && def_node &&
+        cbm_registry_synthetic_path_language(def->file_path) == CBM_LANG_COUNT) {
         cbm_gbuf_insert_edge(ctx->gbuf, file_node_id, def_node->id, "DEFINES", "{}");
         edges++;
     }

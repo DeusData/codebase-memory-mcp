@@ -557,7 +557,8 @@ static void process_def(cbm_pipeline_ctx_t *ctx, const CBMDefinition *def, const
     char *file_qn = cbm_pipeline_fqn_compute(ctx->project_name, rel, "__file__");
     const cbm_gbuf_node_t *file_node = cbm_gbuf_find_by_qn(ctx->gbuf, file_qn);
     pd_add_file_doc(ctx->gbuf, file_node, file_doc);
-    if (file_node && node_id > 0) {
+    if (file_node && node_id > 0 &&
+        cbm_registry_synthetic_path_language(def->file_path) == CBM_LANG_COUNT) {
         cbm_gbuf_insert_edge(ctx->gbuf, file_node->id, node_id, "DEFINES", "{}");
     }
     free(file_qn);

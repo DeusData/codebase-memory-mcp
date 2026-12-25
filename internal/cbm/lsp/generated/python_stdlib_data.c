@@ -16213,7 +16213,7 @@ void cbm_python_stdlib_register(CBMTypeRegistry* reg, CBMArena* arena) {
     cbm_registry_add_func(reg, rf);
 
     /* ===== module: pathlib ===== */
-    static const char* py_methods_737[] = { "full_match", "parts", "drive", "root", "anchor", "name", "suffix", "suffixes", "stem", "__new__", "__init__", "as_posix", "as_uri", "is_absolute", "is_reserved", "is_relative_to", "match", "relative_to", "with_name", "with_stem", "with_suffix", "joinpath", "parents", "parent", "__class_getitem__", "with_segments", NULL };
+    static const char* py_methods_737[] = { "full_match", "parts", "drive", "root", "anchor", "name", "suffix", "suffixes", "stem", "__new__", "__init__", "__truediv__", "__rtruediv__", "as_posix", "as_uri", "is_absolute", "is_reserved", "is_relative_to", "match", "relative_to", "with_name", "with_stem", "with_suffix", "joinpath", "parents", "parent", "__class_getitem__", "with_segments", NULL };
     memset(&rt, 0, sizeof(rt));
     rt.qualified_name = "pathlib.PurePath";
     rt.short_name = "PurePath";
@@ -16272,6 +16272,16 @@ void cbm_python_stdlib_register(CBMTypeRegistry* reg, CBMArena* arena) {
     memset(&rf, 0, sizeof(rf));
     rf.qualified_name = "pathlib.PurePath.__init__";
     rf.short_name = "__init__";
+    rf.receiver_type = "pathlib.PurePath";
+    cbm_registry_add_func(reg, rf);
+    memset(&rf, 0, sizeof(rf));
+    rf.qualified_name = "pathlib.PurePath.__truediv__";
+    rf.short_name = "__truediv__";
+    rf.receiver_type = "pathlib.PurePath";
+    cbm_registry_add_func(reg, rf);
+    memset(&rf, 0, sizeof(rf));
+    rf.qualified_name = "pathlib.PurePath.__rtruediv__";
+    rf.short_name = "__rtruediv__";
     rf.receiver_type = "pathlib.PurePath";
     cbm_registry_add_func(reg, rf);
     memset(&rf, 0, sizeof(rf));

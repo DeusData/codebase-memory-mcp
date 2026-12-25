@@ -2768,8 +2768,11 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                 const CBMRegisteredFunc *f =
                     py_lookup_attribute(ctx, lt->data.named.qualified_name, dunder);
                 if (f) {
-                    return py_func_return_type_recv(ctx, f->qualified_name,
-                                                    lt->data.named.qualified_name);
+                    const CBMType *rt = py_func_return_type_recv(
+                        ctx, f->qualified_name, lt->data.named.qualified_name);
+                    if (rt && rt->kind != CBM_TYPE_UNKNOWN) {
+                        return rt;
+                    }
                 }
             }
         }
@@ -7593,6 +7596,7 @@ void cbm_run_py_lsp(CBMArena *arena, CBMFileResult *result, const char *source, 
     py_members_begin(&ctx);
     py_lsp_process_file(&ctx, root);
     py_members_end(&ctx);
+    py_stdlib_inject_resolved_operator_defs(result, arena);
     if (ctx.eval_failure)
         cbm_py_lsp_record_failure(result, ctx.eval_failure);
     cbm_arena_destroy(&idx_arena);
