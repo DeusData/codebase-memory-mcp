@@ -1689,6 +1689,10 @@ static int resolve_single_call(cbm_pipeline_ctx_t *ctx, CBMCall *call, const CBM
         (lang == CBM_LANG_PYTHON && cbm_suppress_weak_import_bound_call(true, true, res.strategy) &&
          cbm_python_import_binding_contradicts(imports, call->callee_name, res.qualified_name,
                                                ctx->gbuf, ctx->project_name, rel)) ||
+        /* `click.command()` is no method of a class (Group.command): a module
+         * has none. MUST match pass_parallel.c exactly. */
+        (lang == CBM_LANG_PYTHON && cbm_pipeline_python_module_has_no_method(
+                                        lsp_index, lsp_calls, call, &res, ctx->registry)) ||
         cbm_suppress_external_import_shadow(call->callee_name, res.strategy, imports, imp_keys,
                                             imp_count, cbm_pipeline_get_pkgmap(),
                                             cbm_pipeline_get_nsmap()) ||
