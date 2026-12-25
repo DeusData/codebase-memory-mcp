@@ -13892,6 +13892,61 @@ static int vs_rank(vs_cand_t **cands_io, int nvec, const vs_cand_t *lex, int nle
     return CBM_STORE_OK;
 }
 
+/* Put the ranked cands[0..n) in two groups: the nodes `is_test` calls no
+ * test first, then the tests, each in rank order. Only the first `upto` places
+ * are decided, so nodes are looked up in rank order until `upto` non-tests are
+ * found, and then to the end of the run of equal scores the walk stopped in,
+ * so that its ties can be ordered by name: *out_code non-tests then tests fill
+ * cands[0..*out_walked). Every top-K stays a prefix of every larger one. */
+static int vs_tests_last(cbm_store_t *s, vs_cand_t *cands, int n, int upto,
+                         cbm_node_test_fn is_test, int *out_code, int *out_walked) {
+    *out_code = 0;
+    *out_walked = 0;
+    sqlite3_stmt *stmt = NULL;
+    const char *sql = "SELECT name, file_path, properties FROM nodes WHERE id = ?1";
+    if (sqlite3_prepare_v2(s->db, sql, SQLITE_AUTO_LEN, &stmt, NULL) != SQLITE_OK) {
+        (void)fprintf(stderr, "vector_search: %s\n", sqlite3_errmsg(s->db));
+        return CBM_STORE_ERR;
+    }
+    vs_cand_t *code = cbm_alloc(CBM_MEM_CLASS_STORE, (size_t)(n + SKIP_ONE) * sizeof(*code));
+    vs_cand_t *tests = cbm_alloc(CBM_MEM_CLASS_STORE, (size_t)(n + SKIP_ONE) * sizeof(*tests));
+    int rc = code && tests ? CBM_STORE_OK : CBM_STORE_ERR;
+    int ncode = 0;
+    int ntests = 0;
+    int i = 0;
+    for (; rc == CBM_STORE_OK && i < n &&
+           (ncode < upto || cands[i].score == cands[i - SKIP_ONE].score);
+         i++) {
+        sqlite3_reset(stmt);
+        sqlite3_bind_int64(stmt, SKIP_ONE, cands[i].node_id);
+        if (sqlite3_step(stmt) != SQLITE_ROW) {
+            rc = CBM_STORE_ERR;
+            break;
+        }
+        cbm_node_t node = {
+            .id = cands[i].node_id,
+            .name = (const char *)sqlite3_column_text(stmt, 0),
+            .file_path = (const char *)sqlite3_column_text(stmt, SKIP_ONE),
+            .properties_json = (const char *)sqlite3_column_text(stmt, ST_COL_2),
+        };
+        if (is_test(&node)) {
+            tests[ntests++] = cands[i];
+        } else {
+            code[ncode++] = cands[i];
+        }
+    }
+    sqlite3_finalize(stmt);
+    if (rc == CBM_STORE_OK) {
+        memcpy(cands, code, (size_t)ncode * sizeof(*cands));
+        memcpy(cands + ncode, tests, (size_t)ntests * sizeof(*cands));
+        *out_code = ncode;
+        *out_walked = ncode + ntests;
+    }
+    cbm_free(CBM_MEM_CLASS_STORE, code);
+    cbm_free(CBM_MEM_CLASS_STORE, tests);
+    return rc;
+}
+
 /* Display fields for the first `count` ranked candidates. */
 static int vs_materialize(cbm_store_t *s, const vs_cand_t *cands, int count,
                           cbm_vector_result_t **out) {
@@ -13946,7 +14001,8 @@ static int vs_materialize(cbm_store_t *s, const vs_cand_t *cands, int count,
 }
 
 int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **keywords,
-                            int keyword_count, int limit, cbm_vector_result_t **out, int *out_count,
+                            int keyword_count, int limit, cbm_node_test_fn tests_last,
+                            cbm_vector_result_t **out, int *out_count,
                             cbm_vector_search_info_t *info) {
     *out = NULL;
     *out_count = 0;
@@ -13999,7 +14055,19 @@ int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **ke
     if (rc == CBM_STORE_OK) {
         rc = vs_rank(&cands, nvec, lex, nlex, &total);
     }
-    if (rc == CBM_STORE_OK && nlex > 0) {
+    if (rc == CBM_STORE_OK && tests_last) {
+        /* Ties are ordered within each group: tests leaving the top can bring
+         * up a run of equal scores that lay below it. */
+        int ncode = 0;
+        int nwalked = 0;
+        rc = vs_tests_last(s, cands, total, requested, tests_last, &ncode, &nwalked);
+        if (rc == CBM_STORE_OK) {
+            rc = vs_break_ties(s, cands, ncode, requested, NULL, 0);
+        }
+        if (rc == CBM_STORE_OK && ncode < requested) {
+            rc = vs_break_ties(s, cands + ncode, nwalked - ncode, requested - ncode, NULL, 0);
+        }
+    } else if (rc == CBM_STORE_OK && nlex > 0) {
         rc = vs_break_ties(s, cands, total, requested, NULL, 0);
     }
     cbm_free(CBM_MEM_CLASS_STORE, lex);

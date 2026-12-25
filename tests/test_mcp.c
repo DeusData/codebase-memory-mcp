@@ -7263,12 +7263,13 @@ TEST(tool_search_graph_semantic_query_word_channel_issue2783) {
     const char *kw[] = {"lens", "shutter"};
     cbm_vector_result_t *all = NULL;
     int nall = 0;
-    ASSERT_EQ(cbm_store_vector_search(store, project, kw, 2, 50, &all, &nall, NULL), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_vector_search(store, project, kw, 2, 50, NULL, &all, &nall, NULL),
+              CBM_STORE_OK);
     ASSERT_EQ(nall, 5);
     for (int k = 1; k <= nall; k++) {
         cbm_vector_result_t *top = NULL;
         int ntop = 0;
-        ASSERT_EQ(cbm_store_vector_search(store, project, kw, 2, k, &top, &ntop, NULL),
+        ASSERT_EQ(cbm_store_vector_search(store, project, kw, 2, k, NULL, &top, &ntop, NULL),
                   CBM_STORE_OK);
         ASSERT_EQ(ntop, k);
         for (int i = 0; i < k; i++) {
@@ -7295,7 +7296,8 @@ TEST(tool_search_graph_semantic_query_word_channel_issue2783) {
     int nvec = 0;
     cbm_vector_search_info_t info = {.left_out = 0, .lexical = true};
     const char *one[] = {"lens", "xyzzy"};
-    ASSERT_EQ(cbm_store_vector_search(store, project, one, 2, 5, &vec, &nvec, &info), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_vector_search(store, project, one, 2, 5, NULL, &vec, &nvec, &info),
+              CBM_STORE_OK);
     ASSERT_GT(nvec, 0);
     ASSERT_STR_EQ(vec[0].name, "aperture");
     ASSERT_TRUE(vec[0].score > 0.99);
@@ -7399,6 +7401,234 @@ TEST(tool_search_graph_semantic_ties_follow_names_issue2783) {
               1);
     ASSERT_STR_EQ(qns[0], "ties.glass_case");
     ASSERT_STR_EQ(qns[1], "ties.prism");
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* Four functions whose names hold "lens". lens_check (in tests/) and
+ * lens_fixture (is_test property, production path) are tests by
+ * trace_path's rule, and both carry exactly the vector the keyword names, so
+ * by score they come first. lens_user and lens_fixture call lens_core. */
+static int mcp_test_tests_last_fixture(cbm_store_t *store, const char *project, int64_t *ids) {
+    if (cbm_store_upsert_project(store, project, "/tmp/tests-last") != CBM_STORE_OK ||
+        cbm_store_exec(store, "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                              "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                              "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                              "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                              "idf INTEGER NOT NULL);") != CBM_STORE_OK ||
+        mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "lens", 0, -1, -1) !=
+            CBM_STORE_OK) {
+        return -1;
+    }
+    static const struct {
+        const char *name;
+        const char *file;
+        const char *props;
+        int axis_a;
+        int axis_b;
+        int axis_c;
+    } nodes[] = {{"lens_check", "tests/lens_check.c", NULL, 0, -1, -1},
+                 {"lens_fixture", "src/fixture.c", "{\"is_test\":true}", 0, -1, -1},
+                 {"lens_user", "src/user.c", NULL, 0, 1, -1},
+                 {"lens_core", "src/core.c", NULL, 0, 1, 2}};
+    for (int i = 0; i < 4; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "tl.%s", nodes[i].name);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = nodes[i].name,
+                           .qualified_name = qn,
+                           .file_path = nodes[i].file,
+                           .start_line = 1,
+                           .end_line = 2,
+                           .properties_json = nodes[i].props};
+        ids[i] = cbm_store_upsert_node(store, &node);
+        if (ids[i] <= 0 || mcp_test_insert_axis_vector(store, "node_vectors", project, ids[i], NULL,
+                                                       nodes[i].axis_a, nodes[i].axis_b,
+                                                       nodes[i].axis_c) != CBM_STORE_OK) {
+            return -1;
+        }
+    }
+    cbm_edge_t from_user = {
+        .project = project, .source_id = ids[2], .target_id = ids[3], .type = "CALLS"};
+    cbm_edge_t from_fixture = {
+        .project = project, .source_id = ids[1], .target_id = ids[3], .type = "CALLS"};
+    if (cbm_store_insert_edge(store, &from_user) <= 0 ||
+        cbm_store_insert_edge(store, &from_fixture) <= 0) {
+        return -1;
+    }
+    return cbm_store_fts_rebuild(store, NULL, 0) == CBM_STORE_OK ? 0 : -1;
+}
+
+static bool mcp_test_is_test_node(const cbm_node_t *node) {
+    return (node->file_path && strncmp(node->file_path, "tests/", 6) == 0) ||
+           (node->properties_json && strstr(node->properties_json, "\"is_test\":true"));
+}
+
+static bool mcp_test_is_one_of(const char *qn, const char *a, const char *b) {
+    return strcmp(qn, a) == 0 || strcmp(qn, b) == 0;
+}
+
+/* #2783 part (a): who asks for code gets code first, tests after it, each in
+ * rank order, scores unchanged; a keyword that asks for tests keeps the plain
+ * rank order; the two groups are the same for every limit. */
+TEST(tool_search_graph_semantic_tests_come_last_issue2783) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "tests-last";
+    cbm_mcp_server_set_project(srv, project);
+    int64_t ids[4];
+    ASSERT_EQ(mcp_test_tests_last_fixture(store, project, ids), 0);
+    char qns[8][64];
+    char hint[CBM_SZ_1K];
+
+    ASSERT_EQ(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"tests-last\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"lens\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              4);
+    ASSERT_TRUE(mcp_test_is_one_of(qns[0], "tl.lens_user", "tl.lens_core"));
+    ASSERT_TRUE(mcp_test_is_one_of(qns[1], "tl.lens_user", "tl.lens_core"));
+    ASSERT_TRUE(mcp_test_is_one_of(qns[2], "tl.lens_check", "tl.lens_fixture"));
+    ASSERT_TRUE(mcp_test_is_one_of(qns[3], "tl.lens_check", "tl.lens_fixture"));
+    /* Asked for tests: the plain rank order, the test first. */
+    ASSERT_GT(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"tests-last\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"lens\",\"tests\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              0);
+    ASSERT_STR_EQ(qns[0], "tl.lens_check");
+    ASSERT_GT(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"tests-last\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"lensTest\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              0);
+    ASSERT_TRUE(mcp_test_is_one_of(qns[0], "tl.lens_check", "tl.lens_fixture"));
+
+    /* Every top-K is a prefix of every larger one. */
+    const char *kw[] = {"lens"};
+    cbm_vector_result_t *all = NULL;
+    int nall = 0;
+    ASSERT_EQ(cbm_store_vector_search(store, project, kw, 1, 50, mcp_test_is_test_node, &all, &nall,
+                                      NULL),
+              CBM_STORE_OK);
+    ASSERT_EQ(nall, 4);
+    for (int k = 1; k <= nall; k++) {
+        cbm_vector_result_t *top = NULL;
+        int ntop = 0;
+        ASSERT_EQ(cbm_store_vector_search(store, project, kw, 1, k, mcp_test_is_test_node, &top,
+                                          &ntop, NULL),
+                  CBM_STORE_OK);
+        ASSERT_EQ(ntop, k);
+        for (int i = 0; i < k; i++) {
+            ASSERT_EQ(top[i].node_id, all[i].node_id);
+        }
+        cbm_store_free_vector_results(top, ntop);
+    }
+    cbm_store_free_vector_results(all, nall);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+/* "Test" means the same in search_graph's semantic_query and in trace_path:
+ * lens_fixture is a test only by its is_test property, and both tools treat
+ * it as one. */
+/* A run of equal scores below the answer moves up when the tests above it go
+ * to the end; it is then ordered by name like any other tie. tl_b is written
+ * before tl_a (lower id) and ties with it. */
+TEST(tool_search_graph_semantic_ties_after_tests_move_issue2783) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "tests-ties";
+    ASSERT_EQ(cbm_store_upsert_project(store, project, "/tmp/tests-ties"), CBM_STORE_OK);
+    ASSERT_EQ(cbm_store_exec(store,
+                             "CREATE TABLE node_vectors(node_id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,vector BLOB NOT NULL);"
+                             "CREATE TABLE token_vectors(id INTEGER PRIMARY KEY,"
+                             "project TEXT NOT NULL,token TEXT NOT NULL,vector BLOB NOT NULL,"
+                             "idf INTEGER NOT NULL);"),
+              CBM_STORE_OK);
+    ASSERT_EQ(mcp_test_insert_axis_vector(store, "token_vectors", project, 0, "optic", 0, -1, -1),
+              CBM_STORE_OK);
+    static const struct {
+        const char *name;
+        const char *file;
+        int axis_b;
+        int axis_c;
+    } nodes[] = {{"check_one", "tests/one.c", -1, -1},
+                 {"check_two", "tests/two.c", -1, -1},
+                 {"prime", "src/prime.c", 1, -1},
+                 {"tl_b", "src/b.c", 1, 2},
+                 {"tl_a", "src/a.c", 1, 2}};
+    for (int i = 0; i < 5; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "tt.%s", nodes[i].name);
+        cbm_node_t node = {.project = project,
+                           .label = "Function",
+                           .name = nodes[i].name,
+                           .qualified_name = qn,
+                           .file_path = nodes[i].file,
+                           .start_line = 1,
+                           .end_line = 2};
+        int64_t id = cbm_store_upsert_node(store, &node);
+        ASSERT_GT(id, 0);
+        ASSERT_EQ(mcp_test_insert_axis_vector(store, "node_vectors", project, id, NULL, 0,
+                                              nodes[i].axis_b, nodes[i].axis_c),
+                  CBM_STORE_OK);
+    }
+    /* By score: check_one, check_two, prime, then tl_b and tl_a tied. */
+    const char *kw[] = {"optic"};
+    cbm_vector_result_t *top = NULL;
+    int ntop = 0;
+    ASSERT_EQ(
+        cbm_store_vector_search(store, project, kw, 1, 2, mcp_test_is_test_node, &top, &ntop, NULL),
+        CBM_STORE_OK);
+    ASSERT_EQ(ntop, 2);
+    ASSERT_STR_EQ(top[0].name, "prime");
+    ASSERT_STR_EQ(top[1].name, "tl_a");
+    cbm_store_free_vector_results(top, ntop);
+
+    cbm_mcp_server_free(srv);
+    PASS();
+}
+
+TEST(tool_search_and_trace_agree_on_tests_issue2783) {
+    cbm_mcp_server_t *srv = cbm_mcp_server_new(NULL);
+    ASSERT_NOT_NULL(srv);
+    cbm_store_t *store = cbm_mcp_server_store(srv);
+    ASSERT_NOT_NULL(store);
+    const char *project = "tests-last";
+    cbm_mcp_server_set_project(srv, project);
+    int64_t ids[4];
+    ASSERT_EQ(mcp_test_tests_last_fixture(store, project, ids), 0);
+
+    char *resp = cbm_mcp_server_handle(
+        srv, "{\"jsonrpc\":\"2.0\",\"id\":92,\"method\":\"tools/call\",\"params\":{"
+             "\"name\":\"trace_call_path\",\"arguments\":{\"project\":\"tests-last\","
+             "\"function_name\":\"lens_core\",\"direction\":\"inbound\"}}}");
+    ASSERT_NOT_NULL(resp);
+    char *inner = extract_text_content(resp);
+    free(resp);
+    ASSERT_NOT_NULL(inner);
+    ASSERT_NOT_NULL(strstr(inner, "callers_total: 1"));
+    ASSERT_NULL(strstr(inner, "lens_fixture"));
+    free(inner);
+
+    char qns[8][64];
+    char hint[CBM_SZ_1K];
+    ASSERT_EQ(mcp_test_semantic_qns(srv,
+                                    "{\"project\":\"tests-last\",\"format\":\"json\","
+                                    "\"semantic_query\":[\"lens\"]}",
+                                    qns, 8, hint, sizeof(hint)),
+              4);
+    ASSERT_TRUE(strcmp(qns[0], "tl.lens_fixture") != 0 && strcmp(qns[1], "tl.lens_fixture") != 0);
+    ASSERT_TRUE(strcmp(qns[2], "tl.lens_fixture") == 0 || strcmp(qns[3], "tl.lens_fixture") == 0);
 
     cbm_mcp_server_free(srv);
     PASS();
@@ -34795,6 +35025,9 @@ SUITE(mcp) {
     RUN_TEST(tool_search_graph_semantic_left_out_hint_is_safe);
     RUN_TEST(tool_search_graph_semantic_query_word_channel_issue2783);
     RUN_TEST(tool_search_graph_semantic_ties_follow_names_issue2783);
+    RUN_TEST(tool_search_graph_semantic_tests_come_last_issue2783);
+    RUN_TEST(tool_search_and_trace_agree_on_tests_issue2783);
+    RUN_TEST(tool_search_graph_semantic_ties_after_tests_move_issue2783);
     RUN_TEST(tool_search_graph_budget_preserves_long_values_and_continuation);
     RUN_TEST(mcp_resource_discovery_methods_return_empty_lists);
     RUN_TEST(tool_query_graph_basic);

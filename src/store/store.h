@@ -1403,6 +1403,10 @@ typedef struct {
     double score;
 } cbm_vector_result_t;
 
+/* The caller's rule for which nodes are test code. The store fills in id,
+ * name, file_path and properties_json only. */
+typedef bool (*cbm_node_test_fn)(const cbm_node_t *node);
+
 /* What a vector search could use of its keywords, for the caller's hint. */
 typedef struct {
     uint32_t left_out; /* bit k (k < 32): keyword k was used by neither ranking */
@@ -1422,9 +1426,12 @@ typedef struct {
  * CBM_STORE_NOT_FOUND when the store carries no node_vectors table (lean
  * index — an empty universe, not a fault), or CBM_STORE_ERR when a table
  * exists but could not be read; callers must not render CBM_STORE_ERR as zero
- * matches. Caller must free with cbm_store_free_vector_results. */
+ * matches. With `tests_last` the answer comes in two groups, first the nodes
+ * it calls no test, then the tests, each in rank order, scores unchanged.
+ * Caller must free with cbm_store_free_vector_results. */
 int cbm_store_vector_search(cbm_store_t *s, const char *project, const char **keywords,
-                            int keyword_count, int limit, cbm_vector_result_t **out, int *out_count,
+                            int keyword_count, int limit, cbm_node_test_fn tests_last,
+                            cbm_vector_result_t **out, int *out_count,
                             cbm_vector_search_info_t *info);
 
 /* Free vector search results. */
