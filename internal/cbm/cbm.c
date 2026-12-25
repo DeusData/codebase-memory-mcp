@@ -1598,9 +1598,7 @@ typedef struct {
     int dropped;
 } cbm_error_regions_t;
 
-static void cbm_error_regions_push(cbm_error_regions_t *acc, TSNode n) {
-    TSPoint start = ts_node_start_point(n);
-    TSPoint end = ts_node_end_point(n);
+static void cbm_error_regions_push_points(cbm_error_regions_t *acc, TSPoint start, TSPoint end) {
     uint32_t start_line = start.row + 1;
     uint32_t end_line = end.row + 1;
 
@@ -1641,6 +1639,10 @@ static void cbm_error_regions_push(cbm_error_regions_t *acc, TSNode n) {
     acc->starts[acc->count] = start_line;
     acc->ends[acc->count] = end_line;
     acc->count++;
+}
+
+static void cbm_error_regions_push(cbm_error_regions_t *acc, TSNode n) {
+    cbm_error_regions_push_points(acc, ts_node_start_point(n), ts_node_end_point(n));
 }
 
 /* #1610: a file that does not end with a newline leaves the grammar's
@@ -4299,9 +4301,8 @@ static uint64_t swift_error_lines(TSTree *tree, const char *source, int source_l
     return lines;
 }
 
-/* The lines a tree reads as errors, as the parse-coverage report counts them:
- * a root that is itself ERROR is the whole file. */
-static uint64_t groovy_error_lines(TSTree *tree, const char *source, int source_len) {
+/* A root that is itself ERROR covers the whole file. */
+static uint64_t parse_error_lines(TSTree *tree, const char *source, int source_len) {
     TSNode root = ts_tree_root_node(tree);
     if (strcmp(ts_node_type(root), "ERROR") == 0) {
         return cbm_source_line_count(source, source_len);
@@ -4352,14 +4353,131 @@ static TSTree *groovy_retry_doc_parse(CBMArena *a, TSParser *parser, TSTree *tre
     }
     ts_parser_reset(parser);
     TSTree *retry = cbm_parse_source(parser, view, (uint32_t)source_len, opts);
-    if (retry && groovy_error_lines(retry, view, source_len) <
-                     groovy_error_lines(tree, source, source_len)) {
+    if (retry &&
+        parse_error_lines(retry, view, source_len) < parse_error_lines(tree, source, source_len)) {
         ts_tree_delete(tree);
         return retry;
     }
     if (retry) {
         ts_tree_delete(retry);
     }
+    return tree;
+}
+
+typedef struct {
+    CBMArena *arena;
+    const char *source;
+    int length;
+    char *view;
+    cbm_error_regions_t *gaps;
+} SqlFunctionRetry;
+
+static void sql_mask_failed_function(TSNode error, void *arg) {
+    SqlFunctionRetry *retry = arg;
+    TSNode first = ts_node_named_child(error, 0);
+    if (!ts_node_is_error(error) || ts_node_is_null(first) ||
+        strcmp(ts_node_type(first), "keyword_create") != 0) {
+        return;
+    }
+    bool function = false;
+    bool quoted = false;
+    bool closed = false;
+    TSNode begin = {0};
+    TSNode end = {0};
+    TSNode node = ts_node_next_named_sibling(first);
+    while (!ts_node_is_null(node)) {
+        if (ts_node_is_error(node) && ts_node_named_child_count(node) > 0) {
+            node = ts_node_named_child(node, 0);
+            continue;
+        }
+        const char *type = ts_node_type(node);
+        if (strcmp(type, "keyword_function") == 0) {
+            function = true;
+        } else if (function && strcmp(type, "dollar_quote") == 0) {
+            if (quoted) {
+                closed = true;
+                break;
+            }
+            quoted = true;
+        } else if (quoted && strcmp(type, "keyword_begin") == 0 && ts_node_is_null(begin)) {
+            begin = node;
+        } else if (quoted && strcmp(type, "keyword_end") == 0) {
+            end = node;
+        }
+        /* Recovery can wrap the body in a nested ERROR when a later SQL
+         * statement gives the parser a place to resume. */
+        while (ts_node_is_null(ts_node_next_named_sibling(node))) {
+            node = ts_node_parent(node);
+            if (ts_node_eq(node, error)) {
+                break;
+            }
+        }
+        if (ts_node_eq(node, error)) {
+            break;
+        }
+        node = ts_node_next_named_sibling(node);
+    }
+    TSRange statement;
+    if (!closed || ts_node_is_null(begin) || ts_node_is_null(end) ||
+        !cbm_sql_plpgsql_final_statement(retry->source, ts_node_end_point(begin),
+                                         ts_node_end_byte(begin), ts_node_start_byte(end),
+                                         &statement)) {
+        return;
+    }
+    const char placeholder[] = "RETURN 0";
+    const uint32_t width = sizeof(placeholder) - 1;
+    if (statement.end_byte - statement.start_byte < width ||
+        memchr(retry->source + statement.start_byte, '\n', width) ||
+        memchr(retry->source + statement.start_byte, '\r', width)) {
+        return;
+    }
+    if (!retry->view) {
+        retry->view = (char *)cbm_arena_alloc(retry->arena, (size_t)retry->length + 1);
+        if (!retry->view) {
+            return;
+        }
+        memcpy(retry->view, retry->source, (size_t)retry->length);
+        retry->view[retry->length] = '\0';
+    }
+    for (uint32_t i = statement.start_byte; i < statement.end_byte; i++) {
+        if (retry->view[i] != '\n' && retry->view[i] != '\r') {
+            retry->view[i] = ' ';
+        }
+    }
+    memcpy(retry->view + statement.start_byte, placeholder, width);
+    cbm_error_regions_push_points(retry->gaps, statement.start_point, statement.end_point);
+}
+
+/* Recover function declarations without losing the diagnostic for the
+ * unsupported body statement. The retry uses the original byte/line offsets. */
+static TSTree *sql_retry_failed_functions(CBMArena *arena, TSParser *parser, TSTree *tree,
+                                          const char *source, int length, TSParseOptions opts,
+                                          cbm_error_regions_t *gaps) {
+    if (!tree || !ts_node_has_error(ts_tree_root_node(tree))) {
+        return tree;
+    }
+    SqlFunctionRetry mask = {arena, source, length, NULL, gaps};
+    TSNode root = ts_tree_root_node(tree);
+    if (ts_node_is_error(root)) {
+        sql_mask_failed_function(root, &mask);
+    } else {
+        cbm_walk_error_nodes(root, source, length, sql_mask_failed_function, &mask);
+    }
+    if (!mask.view) {
+        return tree;
+    }
+    ts_parser_reset(parser);
+    TSTree *retry = cbm_parse_source(parser, mask.view, (uint32_t)length, opts);
+    if (retry &&
+        parse_error_lines(retry, mask.view, length) < parse_error_lines(tree, source, length)) {
+        ts_tree_delete(tree);
+        return retry;
+    }
+    if (retry) {
+        ts_tree_delete(retry);
+    }
+    gaps->count = 0;
+    gaps->dropped = 0;
     return tree;
 }
 
@@ -5324,6 +5442,10 @@ static CBMFileResult *extract_file_ex_body(
                       cbm_sql_values_kept_ranges(source, (uint32_t)source_len, &sql_kept) &&
                       ts_parser_set_included_ranges(parser, sql_kept.items, sql_kept.count);
     TSTree *tree = cbm_parse_source(parser, source, (uint32_t)source_len, opts);
+    cbm_error_regions_t sql_gaps = {{0}, {0}, 0, 0};
+    if (language == CBM_LANG_SQL) {
+        tree = sql_retry_failed_functions(a, parser, tree, source, source_len, opts, &sql_gaps);
+    }
     tree = swift_retry_conditional_parse(a, parser, tree, language, source, source_len, opts);
     tree = groovy_retry_doc_parse(a, parser, tree, language, source, source_len, opts);
     if (sql_ranged) {
@@ -6174,7 +6296,7 @@ static CBMFileResult *extract_file_ex_body(
      * subtracted first — a region fully re-extracted as definitions is not a
      * miss, and a fully recovered file is not flagged at all. Detection aid
      * only: the absence of this flag is NOT a completeness guarantee. */
-    if (ts_node_has_error(root)) {
+    if (ts_node_has_error(root) || sql_gaps.count > 0) {
         result->tree_has_error = true; /* before any region counts as recovered */
         cbm_error_regions_t regs = {{0}, {0}, 0, 0};
         if (strcmp(ts_node_type(root), "ERROR") == 0) {
@@ -6201,6 +6323,12 @@ static CBMFileResult *extract_file_ex_body(
          * refinement, because its evidence is per-line: a narrow range points at
          * the call itself instead of the whole blob around it. */
         cbm_subtract_macro_invocation_regions(&regs, &result->defs, source, source_len);
+        regs.dropped += sql_gaps.dropped;
+        for (int i = 0; i < sql_gaps.count; i++) {
+            TSPoint start = {sql_gaps.starts[i] - 1, 0};
+            TSPoint end = {sql_gaps.ends[i] - 1, 1};
+            cbm_error_regions_push_points(&regs, start, end);
+        }
         /* A file whose kept list is empty but whose cap still bound is NOT clean:
          * the ranges the cap threw away were never judged by the two rules
          * above, so nothing proves they were recovered. Flag it. */
