@@ -5765,6 +5765,7 @@ int cbm_pipeline_run_incremental(cbm_pipeline_t *p, const char *db_path, cbm_fil
      * update through the manifest check below. */
     cbm_clock_gettime(CLOCK_MONOTONIC, &t);
     bool flows_ok = cbm_pipeline_route_data_flows_scoped(existing, changed_files, ci) >= 0;
+    (void)cbm_pipeline_tests_over_routes(existing);
     if (flows_ok) {
         cbm_log_info("pass.timing", "pass", "incr_data_flows", "elapsed_ms",
                      itoa_buf((int)elapsed_ms(t)));

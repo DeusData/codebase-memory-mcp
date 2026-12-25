@@ -15,6 +15,7 @@
 #include "../../../src/foundation/mem_core.h"
 #include "../cbm.h"
 #include "../helpers.h"
+#include "../service_patterns.h"                /* external HTTP client classes */
 #include "../../../src/foundation/hash_table.h" /* module-scope suffix index (re-exports) */
 #include "lsp_node_iter.h"
 #include "tree_sitter/api.h"
@@ -2308,6 +2309,53 @@ static bool py_names_submodule(PyLSPContext *ctx, const char *qn) {
 #endif
 }
 
+/* Whether `qn` ("httpx.AsyncClient") is the client class of an HTTP library the
+ * project imports: a class the registry does not know, in a package the service
+ * patterns do. A project module of the library's name keeps its own classes. */
+static bool py_is_external_http_client(PyLSPContext *ctx, const char *qn) {
+    const char *dot = qn ? strchr(qn, '.') : NULL;
+    if (!dot || dot == qn) {
+        return false;
+    }
+    const char *cls = strrchr(qn, '.') + 1;
+    size_t len = strlen(cls);
+    if (!(cls[0] >= 'A' && cls[0] <= 'Z') ||
+        !((len >= 6 && strcmp(cls + len - 6, "Client") == 0) ||
+          (len >= 7 && strcmp(cls + len - 7, "Session") == 0))) {
+        return false;
+    }
+    char *root = cbm_arena_strndup(ctx->arena, qn, (size_t)(dot - qn));
+    if (!root || cbm_service_pattern_match(root) != CBM_SVC_HTTP ||
+        cbm_registry_lookup_type(ctx->registry, qn)) {
+        return false;
+    }
+    char *module = cbm_arena_strndup(ctx->arena, qn, (size_t)(cls - 1 - qn));
+    return module && !py_module_member(ctx, module, cls).type;
+}
+
+/* The external HTTP client class `type` is, `None` aside; NULL when it is not
+ * certain. */
+static const char *py_external_http_client(PyLSPContext *ctx, const CBMType *type) {
+    if (type && type->kind == CBM_TYPE_NAMED) {
+        const char *qn = type->data.named.qualified_name;
+        return py_is_external_http_client(ctx, qn) ? qn : NULL;
+    }
+    const char *client = NULL;
+    for (int i = 0; type && type->kind == CBM_TYPE_UNION && i < type->data.union_type.count; i++) {
+        const CBMType *m = type->data.union_type.members[i];
+        if (m && m->kind == CBM_TYPE_BUILTIN && m->data.builtin.name &&
+            strcmp(m->data.builtin.name, "None") == 0) {
+            continue;
+        }
+        if (!m || m->kind != CBM_TYPE_NAMED ||
+            !py_is_external_http_client(ctx, m->data.named.qualified_name)) {
+            return NULL;
+        }
+        client = m->data.named.qualified_name;
+    }
+    return client;
+}
+
 static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node) {
     if (!ctx || ts_node_is_null(node))
         return cbm_type_unknown();
@@ -2641,7 +2689,7 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                 if (in_scope->kind == CBM_TYPE_NAMED) {
                     const CBMRegisteredType *rt = cbm_registry_lookup_type(
                         ctx->registry, in_scope->data.named.qualified_name);
-                    if (rt)
+                    if (rt || py_is_external_http_client(ctx, in_scope->data.named.qualified_name))
                         return in_scope; // NAMED(ClassName) = instance type
                 }
                 // CALLABLE in scope -> calling it returns its return type.
@@ -2714,6 +2762,9 @@ static const CBMType *py_eval_expr_type_uncached(PyLSPContext *ctx, TSNode node)
                     return py_func_return_type(ctx, mm.func->qualified_name);
                 if (mm.type) // `mod.Class()` constructs an instance
                     return cbm_type_named(ctx->arena, mm.type->qualified_name);
+                const char *cls = cbm_arena_sprintf(ctx->arena, "%s.%s", mod, attr_name);
+                if (py_is_external_http_client(ctx, cls)) // `httpx.AsyncClient()`
+                    return cbm_type_named(ctx->arena, cls);
             }
             if (obj_type->kind == CBM_TYPE_NAMED) {
                 const CBMRegisteredFunc *f =
@@ -3856,6 +3907,15 @@ static void py_emit_call_for(PyLSPContext *ctx, TSNode call_node) {
                                       call_node);
                 return;
             }
+        }
+        /* `self._client.post("/x")` on an httpx.AsyncClient sends a request. The
+         * class has no node, so the row carries the external name, and the
+         * pipeline classifies the call by it instead of by the bare verb. */
+        const char *client = py_external_http_client(ctx, obj_type);
+        const char *request =
+            client ? cbm_arena_sprintf(ctx->arena, "%s.%s", client, attr_name) : NULL;
+        if (request && cbm_service_pattern_http_method(request)) {
+            py_emit_resolved_call(ctx, request, "py_external_receiver", 0.95f, call_node);
         }
         return;
     }

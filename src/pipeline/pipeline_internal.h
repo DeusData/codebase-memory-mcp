@@ -1734,6 +1734,14 @@ int cbm_pipeline_pass_semantic(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *f
 
 int cbm_pipeline_pass_tests(cbm_pipeline_ctx_t *ctx, const cbm_file_info_t *files, int file_count);
 
+/* TESTS from a test function to each Route it requests (HTTP_CALLS) that
+ * production code of the project HANDLES. Runs once the Routes have their
+ * handlers. An update runs it over the Routes it touched (cbm_delta_data_flows)
+ * and finds the edges whose handler is gone by these properties. Returns how
+ * many it made. */
+#define CBM_TESTS_OVER_HTTP_PROPS "{\"via\":\"http_call\"}"
+int cbm_pipeline_tests_over_routes(cbm_gbuf_t *gb);
+
 int cbm_pipeline_pass_githistory(cbm_pipeline_ctx_t *ctx);
 
 /* Pre-computed git history result for fused post-pass parallelism. */
@@ -2598,8 +2606,13 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      both nodes exist (extract_defs.c, registry.c). An index built before
  *      holds the old targets for its unchanged files, so it rebuilds once on
  *      upgrade.
+ *  69: Python: a request on an object of an HTTP library's client class is an
+ *      HTTP_CALLS edge, no longer the registration of a route (py_lsp.c). An
+ *      index built before keeps the registration for its unchanged files, so
+ *      it rebuilds once on upgrade. A test's request to a route the project
+ *      serves is a TESTS edge too, in every language (pass_tests.c).
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 66 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 69 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;
@@ -2713,7 +2726,9 @@ int cbm_delta_link_grpc_short_routes(cbm_store_t *store, const char *project);
  * mapping onto them through INFRA_MAPS, are loaded with their callers,
  * handlers, hops and the CALLS between them into a scratch buffer under their
  * database ids, cbm_pipeline_route_data_flows_scoped pairs them, and the new
- * flows are written. Returns how many, or -1 on failure. */
+ * flows are written. So are the TESTS of those Routes
+ * (cbm_pipeline_tests_over_routes); the ones whose Route lost its handler are
+ * deleted. Returns how many were written, or -1 on failure. */
 int cbm_delta_data_flows(cbm_store_t *store, const char *project, const char *repo_path,
                          const cbm_file_info_t *files, int file_count);
 /* An Image's build edges (Image -DEPENDS_ON {via:build}-> Dockerfile,
