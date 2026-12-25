@@ -1758,6 +1758,9 @@ typedef struct {
     /* Go: the file's package-level constants (extract_calls.c), NULL until a gorilla/mux path
      * names one; allocated in `scratch`. */
     void *go_file_consts;
+    /* Go: the names the file assigns again or takes the address of (extract_calls.c), NULL until
+     * a gorilla/mux handler is a local variable; allocated in `scratch`. */
+    void *go_reassigned;
     /* Go: the last `r.Path(...)` asked for whether its chain goes on to a route (extract_calls.c),
      * and the answer, which is that of every step inside it. */
     const void *go_mux_step_asked;
