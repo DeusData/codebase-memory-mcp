@@ -2611,8 +2611,12 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      that re-creates the type re-parses that file (pass_semantic.c,
  *      store.c). An update before lost the edge, and the OVERRIDE edges that
  *      rest on it, so an index built before rebuilds once on upgrade.
+ *  68: every Folder has the CONTAINS_FOLDER edge from its parent. The first
+ *      subfolder met in a folder without earlier files had none (pipeline.c,
+ *      create_folder_chain). Updates keep these edges as stored, so an index
+ *      built before rebuilds once on upgrade.
  * The unresolved-call coverage threshold remains independent. */
-enum { CBM_SEMANTIC_INDEX_VERSION = 67 };
+enum { CBM_SEMANTIC_INDEX_VERSION = 68 };
 
 typedef struct {
     cbm_gbuf_t *gbuf;

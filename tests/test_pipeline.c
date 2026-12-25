@@ -1800,7 +1800,47 @@ TEST(pipeline_structure_edges) {
     teardown_test_repo();
 
     ASSERT_GTE(cf_count, 3); /* project->main.go, pkg->service.go, util->helper.go */
-    ASSERT_GTE(cd_count, 1); /* project->pkg (pkg->util may merge on some platforms) */
+    ASSERT_EQ(cd_count, 2);  /* project->pkg, pkg->util */
+    PASS();
+}
+
+/* Every folder hangs on its parent, whichever file the walk meets first: the
+ * folders above a deep file exist before the edges between them are made. */
+TEST(pipeline_every_folder_has_its_parent) {
+    char repo[256];
+    snprintf(repo, sizeof(repo), "%s", th_mktempdir("cbm-folders"));
+    ASSERT_TRUE(repo[0] != '\0');
+    static const char *const files[] = {"a/b/c/deep.py", "a/b/d/other.py", "a/e/f/third.py",
+                                        "g/h/fourth.py", "g/fifth.py",     "top.py"};
+    for (size_t i = 0; i < sizeof(files) / sizeof(files[0]); i++) {
+        ASSERT_EQ(th_write_file(TH_PATH(repo, files[i]), "x = 1\n"), 0);
+    }
+    char db_path[512];
+    snprintf(db_path, sizeof(db_path), "%s/test.db", repo);
+    cbm_pipeline_t *p = cbm_pipeline_new(repo, db_path, CBM_MODE_FULL);
+    ASSERT_NOT_NULL(p);
+    ASSERT_EQ(cbm_pipeline_run(p), 0);
+    cbm_store_t *s = cbm_store_open_path(db_path);
+    ASSERT_NOT_NULL(s);
+
+    char got[512] = "";
+    sqlite3_stmt *st = NULL;
+    ASSERT_EQ(sqlite3_prepare_v2(cbm_store_get_db(s),
+                                 "SELECT coalesce(group_concat(l, ' '), '') FROM (SELECT "
+                                 "iif(s.label = 'Folder', s.file_path, '') || '>' || t.file_path "
+                                 "AS l FROM edges e JOIN nodes s ON s.id = e.source_id JOIN nodes "
+                                 "t ON t.id = e.target_id WHERE e.type = 'CONTAINS_FOLDER' "
+                                 "ORDER BY t.file_path)",
+                                 -1, &st, NULL),
+              SQLITE_OK);
+    if (sqlite3_step(st) == SQLITE_ROW) {
+        snprintf(got, sizeof(got), "%s", (const char *)sqlite3_column_text(st, 0));
+    }
+    sqlite3_finalize(st);
+    cbm_store_close(s);
+    cbm_pipeline_free(p);
+    th_rmtree(repo);
+    ASSERT_STR_EQ(got, ">a a>a/b a/b>a/b/c a/b>a/b/d a>a/e a/e>a/e/f >g g>g/h");
     PASS();
 }
 
@@ -58101,6 +58141,7 @@ SUITE(pipeline) {
     RUN_TEST(pipeline_ts_namespace_qualified_class_sequential);
     RUN_TEST(pipeline_ts_namespace_qualified_class_parallel);
     RUN_TEST(pipeline_structure_edges);
+    RUN_TEST(pipeline_every_folder_has_its_parent);
     RUN_TEST(pipeline_branch_root_structure);
     RUN_TEST(pipeline_project_name_derived);
     RUN_TEST(pipeline_fast_mode);
