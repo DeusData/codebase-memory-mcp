@@ -4482,11 +4482,6 @@ void cbm_pxc_build_cross_registries(CBMArena *arena, CBMLSPDef *defs, int def_co
     }
 }
 
-void cbm_pxc_prepare_subset_defs(CBMArena *arena, CBMLSPDef *defs, int def_count) {
-    cbm_c_resolve_def_bases(arena, defs, def_count);
-    cbm_c_resolve_out_of_line_methods(defs, def_count);
-}
-
 void cbm_pxc_reconcile_cpp_namespace_defs(const cbm_gbuf_t *gbuf, CBMLSPDef *defs, int def_count) {
     if (!gbuf || !defs || def_count <= 0) {
         return;

@@ -7566,7 +7566,8 @@ TEST(pipeline_cpp_out_of_line_method_outside_header_folder_filter_issue3476) {
 
     CBMArena prep_arena;
     cbm_arena_init(&prep_arena);
-    cbm_pxc_prepare_subset_defs(&prep_arena, defs, 4);
+    cbm_c_resolve_def_bases(&prep_arena, defs, 4);
+    cbm_c_resolve_out_of_line_methods(defs, 4);
     ASSERT_STR_EQ(defs[2].cpp_decl_owner_qn, "proj.include.db.parser.db.Parser");
     ASSERT_STR_EQ(defs[3].cpp_decl_owner_qn, "proj.include.db.parser.db.Lexer");
 
