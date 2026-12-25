@@ -1895,6 +1895,10 @@ static bool delta_each_path(delta_flows_t *q, const char *sql, const char *const
     return ok && !q->routes.failed;
 }
 
+static const char *delta_text(sqlite3_stmt *stmt, int col) {
+    return (const char *)sqlite3_column_text(stmt, col);
+}
+
 /* The handlers that the registrations of one Route name, each with a value when
  * a kept file does. */
 static bool delta_route_registrars(delta_handlers_t *h, int64_t route, CBMHashTable *named) {
@@ -1919,7 +1923,7 @@ static bool delta_route_registrars(delta_handlers_t *h, int64_t route, CBMHashTa
  * registration names, or a decorator of the handler makes too, belongs to the
  * handler's file. */
 static bool delta_route_handlers(delta_handlers_t *h, int64_t route) {
-    enum { COL_HANDLER = 4, COL_FILE = 5, COL_EDGE = 6, COL_DECORATED = 7 };
+    enum { COL_HANDLER = 0, COL_ROUTE = 1, COL_FILE = 4, COL_EDGE = 5, COL_PROPS = 6 };
     CBMHashTable *named = cbm_ht_create(0);
     bool ok = named && delta_route_registrars(h, route, named);
     int rc = SQLITE_DONE;
@@ -1930,8 +1934,11 @@ static bool delta_route_handlers(delta_handlers_t *h, int64_t route) {
         ok = handler && file;
         bool registered = ok && cbm_ht_has(named, handler);
         bool parsed = ok && cbm_ht_has(h->parsed, file);
-        bool decorated = sqlite3_column_int(h->handlers, COL_DECORATED) != 0;
-        bool stands = registered && (cbm_ht_get(named, handler) || (decorated && !parsed));
+        bool stands =
+            registered &&
+            (cbm_ht_get(named, handler) ||
+             (!parsed && cbm_pipeline_decorates_route(delta_text(h->handlers, COL_PROPS),
+                                                      delta_text(h->handlers, COL_ROUTE))));
         if (!registered || parsed != stands) {
             continue; /* of a kept handler and stands, or the purge takes it for good */
         }
@@ -1983,8 +1990,7 @@ int cbm_delta_unlink_handlers(cbm_store_t *store, const char *project, const cha
                             &h.registrars) &&
         delta_flows_prepare(&h.q,
                             "SELECT n.qualified_name, r.qualified_name, e.type, e.properties,"
-                            " json_extract(e.properties, '$.handler'), n.file_path, e.id,"
-                            " instr(n.properties, '\"route_path\":\"' || r.name || '\"') > 0"
+                            " n.file_path, e.id, n.properties"
                             " FROM edges e JOIN nodes n ON n.id = e.source_id"
                             " JOIN nodes r ON r.id = e.target_id"
                             " WHERE e.project = ?1 AND e.target_id = ?2 AND e.type = 'HANDLES'",

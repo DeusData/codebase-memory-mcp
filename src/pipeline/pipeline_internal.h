@@ -1032,12 +1032,17 @@ const cbm_gbuf_node_t *cbm_pipeline_resolve_route_handler(
 
 /* The edges of one route registration: the registering function CALLS the Route
  * and, when the registration names one the project has, `handler` HANDLES it.
- * The CALLS edge names each such handler too ("handlers"): an update learns from
- * it which file a HANDLES edge comes from (cbm_delta_unlink_handlers). */
+ * The CALLS edge names each such handler too (`handlers`,
+ * cbm_gbuf_note_handler): an update learns from it which file a HANDLES edge
+ * comes from (cbm_delta_unlink_handlers). */
 #define CBM_ROUTE_REGISTRATION_PROP "\"via\":\"route_registration\""
 bool cbm_pipeline_emit_route_registration(cbm_gbuf_t *gb, int64_t source_id, int64_t route_id,
                                           const char *callee, const char *path,
                                           const cbm_gbuf_node_t *handler);
+
+/* Whether the decorator, annotation or file of a definition with these node
+ * properties makes the Route `route_qn` by itself. */
+bool cbm_pipeline_decorates_route(const char *properties_json, const char *route_qn);
 
 /* Where composer's PSR-4 autoloader places a PHP class member. Tri-state, so
  * "no prefix covers the class" (another strategy may answer) is never

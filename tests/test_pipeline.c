@@ -50177,6 +50177,161 @@ TEST(incremental_routes_decorator_and_registration_move_together) {
     PASS();
 }
 
+/* A decorator makes its own Route and no other: not the one of the same path
+ * with another method, and the same one however the path spells its parameter. */
+TEST(incremental_routes_decorator_counts_for_its_own_route) {
+#define RTI_MOUNTS(call) "from api import h\n\n\ndef setup(app):\n    app.state = 1\n" call
+    const struct {
+        const char *name;
+        const char *own;
+        const char *mounts;
+        const char *route;
+        bool stays;
+        const char *own_row;
+    } cases[] = {
+        {"another method",
+         "from fastapi import APIRouter\n\nrouter = APIRouter()\n\n\n"
+         "@router.get('/items')\ndef items():\n    return 1\n",
+         RTI_MOUNTS("    app.add_api_route('/items', h.items, methods=['HEAD'])\n"),
+         "__route__ANY__/items", false, "HANDLES fdinc.api.h.items -> __route__GET__/items "},
+        {"another spelling",
+         "from flask import Flask\n\napp = Flask(__name__)\n\n\n"
+         "@app.route('/items/<id>')\ndef items(id):\n    return 1\n",
+         RTI_MOUNTS("    app.add_url_rule('/items/<int:id>', 'x', h.items)\n"),
+         "__route__ANY__/items/{}", true, "HANDLES fdinc.api.h.items -> __route__ANY__/items/{} "},
+    };
+    const rti_edit_t unmounted = {"api/r.py", RTI_MOUNTS("")};
+    int wrong = 0;
+    for (size_t i = 0; i < 2 * sizeof(cases) / sizeof(cases[0]); i++) {
+        const size_t k = i / 2;
+        const rti_edit_t files[] = {
+            {"api/__init__.py", ""}, {"api/h.py", cases[k].own}, {"api/r.py", cases[k].mounts}};
+        const rti_case_t c = {.name = cases[k].name,
+                              .fillers = i % 2 ? 60 : 0,
+                              .extra = files,
+                              .n_extra = sizeof(files) / sizeof(files[0]),
+                              .edits = &unmounted,
+                              .n_edits = 1,
+                              .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                              .base_qn = cases[k].route,
+                              .after_qn = cases[k].route,
+                              .after_present = cases[k].stays,
+                              .all_props = true,
+                              .base_call = cases[k].own_row,
+                              .after_call = cases[k].own_row};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+#undef RTI_MOUNTS
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
+/* One name in two files, as build tags have it, is one node. Each file is read
+ * by some worker and registers the path with its own handler: the CALLS edge
+ * names both, in every full index, and so an edit of either keeps its edge. */
+#define RTI_TAGGED(tag, handler)                                                    \
+    "//go:build " tag "\n\npackage srv\n\nimport \"net/http\"\n\nfunc Setup() {\n"     \
+    "\thttp.HandleFunc(\"/x\", " handler ")\n}\n"
+#define RTI_TAG_HANDLER(name, body)                                                 \
+    "package srv\n\nimport \"net/http\"\n\nfunc " name                               \
+    "(w http.ResponseWriter, r *http.Request) {\n\t_ = " body "\n}\n"
+static const rti_edit_t RTI_TAGS[] = {{"go.mod", "module example.com/m\n\ngo 1.22\n"},
+                                      {"srv/a.go", RTI_TAG_HANDLER("A", "1")},
+                                      {"srv/b.go", RTI_TAG_HANDLER("B", "1")},
+                                      {"srv/s_linux.go", RTI_TAGGED("linux", "A")},
+                                      {"srv/s_darwin.go", RTI_TAGGED("darwin", "B")}};
+enum { RTI_TAG_FILES = sizeof(RTI_TAGS) / sizeof(RTI_TAGS[0]) };
+TEST(route_handlers_of_one_name_in_two_files_are_the_same_in_every_index) {
+    enum { RUNS = 12 };
+    char tmp[256] = "/tmp/cbm_rtinc_XXXXXX";
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char repo[512];
+    snprintf(repo, sizeof(repo), "%s/repo", tmp);
+    rti_write_project(repo, 60);
+    rti_apply(repo, RTI_TAGS, RTI_TAG_FILES);
+    XlangEnvSave env = xlang_env_select(true);
+    int right = 0;
+    for (int run = 0; run < RUNS; run++) {
+        char db[512];
+        snprintf(db, sizeof(db), "%s/full%d.db", tmp, run);
+        cbm_store_t *s = fdi_index(repo, db) == 0 ? cbm_store_open_path(db) : NULL;
+        cbm_edge_t *edges = NULL;
+        int count = 0;
+        if (s && cbm_store_find_edges_by_type(s, "fdinc", "CALLS", &edges, &count) == CBM_STORE_OK) {
+            for (int i = 0; i < count; i++) {
+                right += strstr(edges[i].properties_json,
+                                "\"handlers\":[\"fdinc.srv.A\",\"fdinc.srv.B\"]") != NULL;
+            }
+            cbm_store_free_edges(edges, count);
+        }
+        if (s) {
+            cbm_store_close(s);
+        }
+    }
+    xlang_env_restore(&env);
+    th_rmtree(tmp);
+    ASSERT_EQ(right, RUNS);
+    PASS();
+}
+
+TEST(incremental_routes_of_one_name_in_two_files) {
+    const rti_edit_t edits[] = {{"srv/a.go", RTI_TAG_HANDLER("A", "2")},
+                                {"srv/b.go", RTI_TAG_HANDLER("B", "2")}};
+    XlangEnvSave env = xlang_env_select(true);
+    int wrong = 0;
+    for (int i = 0; i < 2; i++) {
+        const rti_case_t c = {.name = i ? "the second handler" : "the first handler",
+                              .fillers = 60,
+                              .extra = RTI_TAGS,
+                              .n_extra = RTI_TAG_FILES,
+                              .edits = &edits[i],
+                              .n_edits = 1,
+                              .want_route = CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR,
+                              .base_qn = "__route__ANY__/x",
+                              .after_qn = "__route__ANY__/x",
+                              .after_present = true,
+                              .all_props = true,
+                              .base_call = "HANDLES fdinc.srv.A -> __route__ANY__/x ",
+                              .after_call = "HANDLES fdinc.srv.B -> __route__ANY__/x "};
+        wrong += rti_run_case(&c, NULL) != 0;
+    }
+    xlang_env_restore(&env);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+#undef RTI_TAG_HANDLER
+#undef RTI_TAGGED
+
+/* The memory a function takes that registers `count` handlers for one path. */
+static size_t rti_registration_bytes(int count) {
+    cbm_mem_class_flush_thread();
+    size_t before = cbm_mem_tracked_live_bytes();
+    cbm_gbuf_t *gb = cbm_gbuf_new("test", "/tmp");
+    int64_t source = cbm_gbuf_upsert_node(gb, "Function", "setup", "p.setup", "a.js", 1, 2, "{}");
+    int64_t route = cbm_gbuf_upsert_node(gb, "Route", "/x", "__route__GET__/x", "", 0, 0, "{}");
+    for (int i = 0; i < count; i++) {
+        char qn[64];
+        snprintf(qn, sizeof(qn), "a_project.a_folder.a_file.handler_%05d", i);
+        int64_t id = cbm_gbuf_upsert_node(gb, "Function", qn, qn, "h.js", i + 1, i + 1, "{}");
+        cbm_pipeline_emit_route_registration(gb, source, route, "app.get", "/x",
+                                             cbm_gbuf_find_by_id(gb, id));
+    }
+    cbm_gbuf_settle_variants(gb);
+    cbm_mem_class_flush_thread();
+    size_t after = cbm_mem_tracked_live_bytes();
+    cbm_gbuf_free(gb);
+    return after - before;
+}
+
+TEST(route_registration_memory_is_linear_in_the_handlers) {
+    size_t half = rti_registration_bytes(1000);
+    size_t whole = rti_registration_bytes(2000);
+    printf("  1000 handlers %zu bytes, 2000 handlers %zu bytes\n", half, whole);
+    ASSERT_GT(half, 0);
+    ASSERT_LT(whole, 3 * half); /* about 2; a list written anew for each of them gives 4 */
+    PASS();
+}
+
 /* Whether the store holds the CROSS_HTTP_CALLS edge source -> target; with
  * `add`, puts it there first, as a cross-repo run does. */
 static bool rti_cross_edge(const char *db, const char *source, const char *target, bool add) {
@@ -60637,6 +60792,10 @@ SUITE(pipeline_c) {
     RUN_TEST(incremental_routes_follow_the_registering_file_parallel);
     RUN_TEST(incremental_routes_keep_the_other_handlers);
     RUN_TEST(incremental_routes_decorator_and_registration_move_together);
+    RUN_TEST(incremental_routes_decorator_counts_for_its_own_route);
+    RUN_TEST(route_handlers_of_one_name_in_two_files_are_the_same_in_every_index);
+    RUN_TEST(incremental_routes_of_one_name_in_two_files);
+    RUN_TEST(route_registration_memory_is_linear_in_the_handlers);
     RUN_TEST(incremental_routes_keep_the_links_of_other_projects);
     RUN_TEST(incremental_routes_python_grpc_client);
     RUN_TEST(incremental_routes_grpc_short_route_issue953);

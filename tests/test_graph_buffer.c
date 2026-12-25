@@ -1162,6 +1162,41 @@ TEST(gbuf_variants_travel_through_worker_merge) {
     PASS();
 }
 
+/* The handlers a function registers for a Route travel with the merge of the
+ * worker buffers too: the CALLS edge names all of them, each once, whichever
+ * worker merges first. The rest of its properties keeps its bytes. */
+TEST(gbuf_handlers_travel_through_worker_merge) {
+    static const char call[] = "{\"callee\":\"a\\/b\",\"n\":0.50}";
+    for (int order = 0; order < 2; order++) {
+        cbm_gbuf_t *main_gb = cbm_gbuf_new("test", "/tmp");
+        cbm_gbuf_t *workers[2];
+        for (int w = 0; w < 2; w++) {
+            cbm_gbuf_t *gb = workers[w] = cbm_gbuf_new("test", "/tmp");
+            int64_t setup = cbm_gbuf_upsert_node(gb, "Function", "Setup", "p.Setup", "a.go", 1, 2,
+                                                 "{}");
+            int64_t route = cbm_gbuf_upsert_node(gb, "Route", "/x", "__route__GET__/x", "", 0, 0,
+                                                 "{}");
+            cbm_gbuf_insert_edge(gb, setup, route, "CALLS", call);
+            cbm_gbuf_note_handler(gb, setup, route, w ? "p.A" : "p.C\"");
+            cbm_gbuf_note_handler(gb, setup, route, "p.B");
+        }
+        ASSERT_EQ(cbm_gbuf_merge(main_gb, workers[order]), 0);
+        ASSERT_EQ(cbm_gbuf_merge(main_gb, workers[1 - order]), 0);
+        cbm_gbuf_settle_variants(main_gb);
+        const cbm_gbuf_edge_t **edges = NULL;
+        int count = 0;
+        ASSERT_EQ(cbm_gbuf_find_edges_by_type(main_gb, "CALLS", &edges, &count), 0);
+        ASSERT_EQ(count, 1);
+        ASSERT_STR_EQ(edges[0]->properties_json,
+                      "{\"callee\":\"a\\/b\",\"n\":0.50,\"handlers\":"
+                      "[\"p.A\",\"p.B\",\"p.C\\\"\"]}");
+        cbm_gbuf_free(workers[0]);
+        cbm_gbuf_free(workers[1]);
+        cbm_gbuf_free(main_gb);
+    }
+    PASS();
+}
+
 /* The list is written once, on export: the properties come out the same
  * whether the collision happened in the main buffer or in a worker's, after
  * a later pass appended a key with its own number text. */
@@ -2403,6 +2438,7 @@ SUITE(graph_buffer) {
     RUN_TEST(gbuf_variants_cross_label_order_independent);
     RUN_TEST(gbuf_variants_keep_every_span);
     RUN_TEST(gbuf_variants_travel_through_worker_merge);
+    RUN_TEST(gbuf_handlers_travel_through_worker_merge);
     RUN_TEST(gbuf_variants_written_once_at_export);
     RUN_TEST(gbuf_upsert_long_qn);
     RUN_TEST(gbuf_find_by_qn_missing);

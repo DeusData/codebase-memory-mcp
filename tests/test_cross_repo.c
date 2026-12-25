@@ -3040,6 +3040,29 @@ TEST(cross_repo_writes_the_edge_of_a_handler_once_for_all_callers) {
     PASS();
 }
 
+/* A Route with two handlers: a link names the first one by its name, not the
+ * one whose edge came first. An update gives the edges new ids. */
+TEST(cross_repo_takes_the_first_handler_by_name) {
+    const cross_repo_kind_t *kind = &cross_repo_kinds[0];
+    for (int order = 0; order < 2; order++) {
+        cross_repo_fixture_t fixture;
+        bool ok = cross_repo_fixture_begin(&fixture) &&
+                  cross_repo_seed_edge(&fixture, "client-a", "show", kind->call, kind->point,
+                                       kind->props) &&
+                  cross_repo_seed_edge(&fixture, "server", order ? "serve_b" : "serve_a",
+                                       "HANDLES", kind->point, "{}") &&
+                  cross_repo_seed_edge(&fixture, "server", order ? "serve_a" : "serve_b",
+                                       "HANDLES", kind->point, "{}") &&
+                  cross_repo_link_all("client-a") == 1;
+        int first = cross_repo_count_props_equal(&fixture, "client-a", kind->cross,
+                                                 "$.target_function", "serve_a");
+        cross_repo_fixture_end(&fixture);
+        ASSERT_TRUE(ok);
+        ASSERT_EQ(first, 1);
+    }
+    PASS();
+}
+
 /* A gRPC call that names no package is linked from the server's side as from
  * the caller's: when one service of the run has the name, not when two do. */
 TEST(cross_repo_grpc_unknown_package_from_the_server_side) {
@@ -3245,6 +3268,7 @@ SUITE(cross_repo) {
     RUN_TEST(cross_repo_links_do_not_depend_on_the_order_of_runs);
     RUN_TEST(cross_repo_rerun_removes_links_of_a_removed_call);
     RUN_TEST(cross_repo_writes_the_edge_of_a_handler_once_for_all_callers);
+    RUN_TEST(cross_repo_takes_the_first_handler_by_name);
     RUN_TEST(cross_repo_grpc_unknown_package_from_the_server_side);
     RUN_TEST(cross_repo_grpc_code_goes_before_the_proto_in_targets_issue953);
     RUN_TEST(python_grpc_server_methods_handle_their_rpcs_issue953);
