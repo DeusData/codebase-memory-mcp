@@ -2741,7 +2741,8 @@ int cbm_pipeline_build_fresh_semantic_manifest(cbm_pipeline_t *p, const char *pr
  *      exported pattern binds, which exports are types only and whether there
  *      is an export line that could not be read
  *      (extract_imports.c, doclink_ts.c, pass_pkgmap.c, pass_lsp_cross.c,
- *      pass_calls.c). An index built before holds the old
+ *      pass_calls.c); its surface row has a fingerprint of what it declares
+ *      (lsp_surface.c). An index built before holds the old
  *      targets and edges for its unchanged files, so it rebuilds once on
  *      upgrade.
  * The unresolved-call coverage threshold remains independent. */

@@ -35,6 +35,8 @@
 #include "pipeline/doc_links.h"  /* cbm_doclinks_storable_scope */
 #include "pipeline/type_scope.h" /* the type labels identities may name */
 #include "pipeline/worker_pool.h"
+#define XXH_INLINE_ALL
+#include "xxhash/xxhash.h"
 #include "yyjson/yyjson.h"
 
 /* 3: Go defs carry their parsed result list `|`-joined in "ret" (F-G8 D1);
@@ -502,6 +504,26 @@ int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, cons
     return changed;
 }
 
+/* A JS/TS row's key for what its file declares (surface_declared). */
+#define SURFACE_DECLARED "see"
+
+bool cbm_lsp_surface_same_declarations(const char *old_json, const char *new_json) {
+    static const char *const keys[] = {SURFACE_DECLARED, "dl", "grpc"};
+    yyjson_doc *old_doc = old_json ? yyjson_read(old_json, strlen(old_json), 0) : NULL;
+    yyjson_doc *new_doc = new_json ? yyjson_read(new_json, strlen(new_json), 0) : NULL;
+    yyjson_val *old_root = yyjson_doc_get_root(old_doc);
+    yyjson_val *new_root = yyjson_doc_get_root(new_doc);
+    bool same = yyjson_obj_get(old_root, SURFACE_DECLARED) != NULL;
+    for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+        yyjson_val *ov = yyjson_obj_get(old_root, keys[i]);
+        yyjson_val *nv = yyjson_obj_get(new_root, keys[i]);
+        same = same && (ov && nv ? yyjson_equals(ov, nv) : ov == nv);
+    }
+    yyjson_doc_free(old_doc);
+    yyjson_doc_free(new_doc);
+    return same;
+}
+
 int cbm_lsp_surface_python_change(const char *old_json, const char *new_json) {
     if (!old_json) {
         return -1;
@@ -937,6 +959,46 @@ int cbm_lsp_surface_scope_from_json(CBMArena *arena, const char *json, cbm_lsp_s
     return SKIP_ONE;
 }
 
+/* What a file declares, as its source text has it: names, kinds, bases,
+ * signatures, types of fields, decorators, no bodies. Everything that a JS/TS
+ * row is made of (cbm_pxc_collect_all_defs) belongs here, or stands in the export
+ * and import lines ("dl"): an edit that keeps both must keep the row of a full
+ * index (cbm_lsp_surface_same_declarations). */
+static uint64_t surface_declared_text(uint64_t hash, const char *text) {
+    text = text ? text : "";
+    return XXH3_64bits_withSeed(text, strlen(text) + SKIP_ONE, hash);
+}
+
+static uint64_t surface_declared(const CBMFileResult *result) {
+    uint64_t hash = 0;
+    for (int i = 0; i < result->defs.count; i++) {
+        const CBMDefinition *d = &result->defs.items[i];
+        const char *const texts[] = {
+            d->label,     d->qualified_name, d->parent_class,
+            d->signature, d->return_type,    d->is_getter ? "get" : d->is_setter ? "set" : ""};
+        for (size_t t = 0; t < sizeof(texts) / sizeof(texts[0]); t++) {
+            hash = surface_declared_text(hash, texts[t]);
+        }
+        const char *const *const lists[] = {d->base_classes, d->decorators};
+        for (size_t l = 0; l < sizeof(lists) / sizeof(lists[0]); l++) {
+            for (const char *const *text = lists[l]; text && *text; text++) {
+                hash = surface_declared_text(hash, *text);
+            }
+            hash = surface_declared_text(hash, NULL);
+        }
+        for (int p = 0; d->signature_param_types && p < d->signature_param_count; p++) {
+            hash = surface_declared_text(hash, d->signature_param_types[p]);
+        }
+    }
+    for (int i = 0; i < result->field_types.count; i++) {
+        const CBMFieldType *field = &result->field_types.items[i];
+        hash = surface_declared_text(hash, field->class_qn);
+        hash = surface_declared_text(hash, field->field_name);
+        hash = surface_declared_text(hash, field->type_text);
+    }
+    return hash;
+}
+
 /* Serialize one file's surface: its slice of all_defs plus the registry-only
  * symbols from its raw extraction defs. Returns the JSON string (malloc'd, or
  * from `alc` when given) and its length. With `stored`, each def's
@@ -1033,6 +1095,11 @@ static char *surface_file_to_json(const CBMFileResult *result, CBMLanguage langu
         }
     }
     yyjson_mut_obj_add_val(doc, root, "reg", reg);
+
+    if (result && (language == CBM_LANG_JAVASCRIPT || language == CBM_LANG_TYPESCRIPT ||
+                   language == CBM_LANG_TSX)) {
+        yyjson_mut_obj_add_uint(doc, root, SURFACE_DECLARED, surface_declared(result));
+    }
 
     /* VB.NET declared types the cross-file receiver resolution reads
      * (review #3402): Field/Property return types and <Extension()>

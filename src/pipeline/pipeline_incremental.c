@@ -4215,7 +4215,8 @@ static int closure_try_plan(cbm_pipeline_t *p, cbm_store_t *store, const char *p
         if (why) {
             break;
         }
-        if (strcmp(stored_row->surface_sha, fresh_row->surface_sha) == 0) {
+        if (strcmp(stored_row->surface_sha, fresh_row->surface_sha) == 0 ||
+            cbm_lsp_surface_same_declarations(stored_row->defs_json, fresh_row->defs_json)) {
             /* body edit: the file re-resolves, and of the others only the
              * documents bound to its lines (below) */
             body_targets[body_target_count++] = changed_paths[i];

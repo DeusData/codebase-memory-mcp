@@ -2786,6 +2786,134 @@ TEST(ei_ts_star_target_that_loses_a_name_rebuilds) {
     PASS();
 }
 
+/* The update tells an edit that importers see from one of a body or a comment by a
+ * fingerprint of the declarations. An edit of each kind: every one that can change
+ * what a call in another file reaches has to count. Class E has a base and types
+ * from another file, which the update does not know when it looks at a.ts. */
+TEST(ei_ts_every_change_that_importers_see_counts) {
+#define EI_CLASS(deco, exp, base, impl, field, made, getter, param, ret, dep, body)              \
+    "import { Base, Other, Shape, Form } from './base';\n" deco "\n" exp "class E extends " base \
+    " implements " impl " {\n  part: " field ";\n  static made: " made ";\n  " getter            \
+    " { return null!; }\n  constructor(private readonly dep: " dep                               \
+    ") { super(); }\n  go(x: " param "): " ret " { " body " }\n}\n"
+#define EI_PLAIN(text) "import { Base, Other, Shape, Form } from './base';\n" text "\n"
+    static const char whole[] = EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base",
+                                         "get size(): Base", "Base", "Base", "Base", "return x;");
+    static const struct {
+        const char *what;
+        const char *before;
+        const char *after;
+        bool seen;
+    } edits[] = {
+        {"base class", whole,
+         EI_CLASS("@deco()", "export ", "Other", "Shape", "Base", "Base", "get size(): Base",
+                  "Base", "Base", "Base", "return x;"),
+         true},
+        {"interface", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Form", "Base", "Base", "get size(): Base", "Base",
+                  "Base", "Base", "return x;"),
+         true},
+        {"field type", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Other", "Base", "get size(): Base",
+                  "Base", "Base", "Base", "return x;"),
+         true},
+        {"static field type", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Other", "get size(): Base",
+                  "Base", "Base", "Base", "return x;"),
+         true},
+        {"getter's type", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "get size(): Other",
+                  "Base", "Base", "Base", "return x;"),
+         true},
+        {"getter to method", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "size(): Base", "Base",
+                  "Base", "Base", "return x;"),
+         true},
+        {"parameter type", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "get size(): Base",
+                  "Other", "Base", "Base", "return x;"),
+         true},
+        {"return type", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "get size(): Base", "Base",
+                  "Other", "Base", "return x;"),
+         true},
+        {"field in the constructor", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "get size(): Base", "Base",
+                  "Base", "Other", "return x;"),
+         true},
+        {"decorator", whole,
+         EI_CLASS("@other()", "export ", "Base", "Shape", "Base", "Base", "get size(): Base",
+                  "Base", "Base", "Base", "return x;"),
+         true},
+        {"not exported", whole,
+         EI_CLASS("@deco()", "", "Base", "Shape", "Base", "Base", "get size(): Base", "Base",
+                  "Base", "Base", "return x;"),
+         true},
+        {"interface field", EI_PLAIN("export interface E { part: Base }"),
+         EI_PLAIN("export interface E { part: Other }"), true},
+        {"interface base", EI_PLAIN("export interface E extends Shape { a: number }"),
+         EI_PLAIN("export interface E extends Form { a: number }"), true},
+        {"function's type", EI_PLAIN("export function E(x: Base): Base { return x; }"),
+         EI_PLAIN("export function E(x: Base): Other { return x; }"), true},
+        {"value to function", EI_PLAIN("export const E = 1;"),
+         EI_PLAIN("export function E() { return 1; }"), true},
+        {"interface to class", EI_PLAIN("export interface E { a: number }"),
+         EI_PLAIN("export class E { a: number }"), true},
+        {"one of two overloads",
+         EI_PLAIN("export function E(x: Base): Base;\nexport function E(x: Other): Other;\n"
+                  "export function E(x: any) { return x; }"),
+         EI_PLAIN("export function E(x: Base): Base;\nexport function E(x: any) { return x; }"),
+         true},
+        {"method's body", whole,
+         EI_CLASS("@deco()", "export ", "Base", "Shape", "Base", "Base", "get size(): Base", "Base",
+                  "Base", "Base", "return this.dep;"),
+         false},
+        {"comment", whole,
+         EI_CLASS("@deco()", "/* c */ export ", "Base", "Shape", "Base", "Base", "get size(): Base",
+                  "Base", "Base", "Base", "return x;"),
+         false},
+        {"function's body", EI_PLAIN("export function E(x: Base): Base { return x; }"),
+         EI_PLAIN("export function E(x: Base): Base { return x.base(); }"), false},
+        {"value", EI_PLAIN("export const E = 1;"), EI_PLAIN("export const E = 2;"), false},
+    };
+#undef EI_CLASS
+#undef EI_PLAIN
+    static const EILangFile f[] = {
+        {"src/base.ts", "export class Base { base(): Base { return this; } }\n"
+                        "export class Other { other(): number { return 2; } }\n"
+                        "export interface Shape { a: number }\n"
+                        "export interface Form { b: number }\n"},
+        {"src/a.ts", whole},
+        {"src/lib.ts", "export * from './a';\n"},
+        {"src/app.ts", "import { E } from './lib';\n"
+                       "export function run(e: E) { return e; }\n"},
+    };
+    EILangProj lp;
+    cbm_store_t *store = ei_index_files(&lp, f, (int)(sizeof(f) / sizeof(f[0])));
+    const char *now = whole;
+    int wrong = 0;
+    for (int i = 0; i < (int)(sizeof(edits) / sizeof(edits[0])); i++) {
+        if (strcmp(now, edits[i].before) != 0) {
+            const EILangFile before = {"src/a.ts", edits[i].before};
+            store = ei_rewrite_and_reindex(&lp, store, &before);
+        }
+        const EILangFile after = {"src/a.ts", edits[i].after};
+        store = ei_rewrite_and_reindex(&lp, store, &after);
+        ASSERT_NOT_NULL(store);
+        now = edits[i].after;
+        cbm_incremental_closure_plan_t plan = cbm_pipeline_incremental_test_last_closure_plan();
+        bool seen = plan.decline != NULL || plan.surface_changed == 1;
+        if (seen != edits[i].seen || (!seen && plan.files != 1)) {
+            printf("  [ts/seen] %s: %s, surface changed %d, %d files read\n", edits[i].what,
+                   plan.decline ? plan.decline : "repaired", plan.surface_changed, plan.files);
+            wrong++;
+        }
+    }
+    ei_cleanup(&lp, store);
+    ASSERT_EQ(wrong, 0);
+    PASS();
+}
+
 /* ═══════════════════════════════════════════════════════════════════════════
  * RED REPRODUCTION — Rust
  *
@@ -4574,6 +4702,7 @@ SUITE(edge_imports) {
     RUN_TEST(ei_ts_explicit_export_update_keeps_targets);
     RUN_TEST(ei_ts_export_under_another_name_full_equals_update);
     RUN_TEST(ei_ts_star_target_that_loses_a_name_rebuilds);
+    RUN_TEST(ei_ts_every_change_that_importers_see_counts);
     RUN_TEST(ei_typescript_long_reexport_names_keep_whole_properties);
 
     /* ── RED REPRODUCTIONS — Rust (expected to FAIL until pipeline fixed) ── */

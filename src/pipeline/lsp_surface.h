@@ -99,9 +99,16 @@ int cbm_lsp_surface_python_change(const char *old_json, const char *new_json);
 /* Whether two surface rows' values under `key` differ: "vb", the VB.NET
  * declared-type payload (Field and Property return types, <Extension()>
  * receiver types — review #3402), or "grpc", the gRPC services Go code is
- * generated for or serves. Returns 1 when they differ or exactly one row carries the key,
- * 0 when both are absent or equal, -1 when either row is unreadable. */
+ * generated for or serves. Returns 1 when they differ or exactly one row
+ * carries the key, 0 when both are absent or equal, -1 when either row is unreadable. */
 int cbm_lsp_surface_key_changed(const char *old_json, const char *new_json, const char *key);
+
+/* Whether two rows of one JS/TS file declare the same, though their hashes
+ * differ: the closure plan reads a changed file alone, where the types that come
+ * from other files have no resolved name, so after an edit of a body or a comment
+ * its row is not the stored one. False for every other language, and when a row
+ * cannot be read. */
+bool cbm_lsp_surface_same_declarations(const char *old_json, const char *new_json);
 
 /* Whether a closure repair keeps every stored declared-type identity valid.
  * An identity depends on the writing file's own content, which the surface
