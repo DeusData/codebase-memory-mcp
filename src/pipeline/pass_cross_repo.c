@@ -480,11 +480,16 @@ static bool cr_edge_rewrite(struct sqlite3 *db, int64_t id, const char *props) {
 
 /* Remove what the CROSS_* edges of `project` say about the project `other`, and
  * the stand-ins left without an edge, so that matching the pair again leaves
- * nothing of an earlier run. */
+ * nothing of an earlier run. In one transaction: a project can have thousands of
+ * links to the other one, and a cancelled run keeps them all. */
 static cr_run_status_t cr_forget_project(cbm_store_t *store, const char *project, const char *other,
                                          cr_run_context_t *ctx) {
     struct sqlite3 *db = cbm_store_get_db(store);
-    bool ok = db != NULL;
+    if (!db || cbm_store_begin(store) != CBM_STORE_OK) {
+        return CR_RUN_FAILED;
+    }
+    bool ok = true;
+    bool changed = false;
     for (size_t i = 0; ok && i < sizeof(cr_edge_types) / sizeof(cr_edge_types[0]); i++) {
         sqlite3_stmt *s = NULL;
         ok = sqlite3_prepare_v2(db,
@@ -506,7 +511,7 @@ static cr_run_status_t cr_forget_project(cbm_store_t *store, const char *project
                 ok = false;
             } else if (!left || strcmp(left, props) != 0) {
                 ok = cr_edge_rewrite(db, sqlite3_column_int64(s, 0), left);
-                ctx->mutated = ctx->mutated || ok;
+                changed = true;
             }
             cbm_free(CBM_MEM_CLASS_OTHER, left);
             cr_targets_free(&kept);
@@ -514,8 +519,15 @@ static cr_run_status_t cr_forget_project(cbm_store_t *store, const char *project
         ok = sqlite3_finalize(s) == SQLITE_OK && ok &&
              (step_rc == SQLITE_DONE || cr_cancel_requested(ctx));
     }
-    ok = ok && (cr_cancel_requested(ctx) || delete_unused_stand_ins(store, project, ctx));
-    return !ok ? CR_RUN_FAILED : (cr_cancel_requested(ctx) ? CR_RUN_CANCELLED : CR_RUN_OK);
+    const bool cancelled = cr_cancel_requested(ctx);
+    ok = ok && (cancelled || (delete_unused_stand_ins(store, project, ctx) &&
+                              cbm_store_commit(store) == CBM_STORE_OK));
+    if (!ok || cancelled) {
+        (void)cbm_store_rollback(store);
+        return ok ? CR_RUN_CANCELLED : CR_RUN_FAILED;
+    }
+    ctx->mutated = ctx->mutated || changed;
+    return CR_RUN_OK;
 }
 
 /* The key of an edge in cr_pending_t.by_key. A matcher writes edges of one type,
