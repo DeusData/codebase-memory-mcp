@@ -6,10 +6,13 @@
 #include "extract_unified.h"
 #include "extract_url_fold.h" // URL constant folding (#706, #1147)
 #include "foundation/constants.h"
+#include "foundation/log.h"
+#include "foundation/mem_core.h"
 #include "extract_node_stack.h"
 #include "service_patterns.h" // cbm_service_pattern_route_method (#952)
 #include "tree_sitter/api.h"  // TSNode, ts_node_*
-#include <stdint.h>           // uint32_t
+#include <limits.h>           // INT_MAX
+#include <stdint.h>           // uint32_t, SIZE_MAX
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -6792,39 +6795,283 @@ static TSNode js_receiver_root(TSNode obj) {
     return obj;
 }
 
+static const uint32_t NS_ALIAS_FNV_OFFSET = 2166136261U;
+static const uint32_t NS_ALIAS_FNV_PRIME = 16777619U;
+static const uint32_t NS_ALIAS_HASH_NONZERO = 1U;
+static const uint32_t NS_ALIAS_PROBE_STEP = 1U;
+
+enum {
+    NS_ALIAS_EMPTY_HEAD = -1,
+    NS_ALIAS_LOAD_NUM = 7,
+    NS_ALIAS_LOAD_DEN = 10,
+    NS_ALIAS_GROW_FACTOR = 2,
+    NS_ALIAS_PENDING_BUF = 24,
+};
+
+static uint32_t ns_alias_hash_n(const char *s, size_t len) {
+    uint32_t h = NS_ALIAS_FNV_OFFSET;
+    for (size_t i = 0; i < len; i++) {
+        h = (h ^ (unsigned char)s[i]) * NS_ALIAS_FNV_PRIME;
+    }
+    return h ? h : NS_ALIAS_HASH_NONZERO; /* 0 marks an empty slot */
+}
+
+static size_t ns_alias_prefix_len(const char *name) {
+    const char *sep = strstr(name, "::");
+    return sep ? (size_t)(sep - name) : strlen(name);
+}
+
+static int ns_alias_find_slot_index(const CBMNsAliasSlot *slots, int capacity, const char *name,
+                                    size_t len, uint32_t hash) {
+    uint32_t mask = (uint32_t)(capacity - SKIP_ONE);
+    uint32_t idx = hash & mask;
+    for (;;) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_LOOKUP_PROBES, SKIP_ONE);
+        const CBMNsAliasSlot *slot = &slots[idx];
+        if (slot->hash == 0) {
+            return (int)idx;
+        }
+        if (slot->hash == hash && slot->name_len == len && memcmp(slot->name, name, len) == 0) {
+            return (int)idx;
+        }
+        idx = (idx + NS_ALIAS_PROBE_STEP) & mask;
+    }
+}
+
+static void ns_alias_rebuild_slots(WalkState *state, CBMNsAliasSlot *slots, int capacity) {
+    memset(slots, 0, (size_t)capacity * sizeof(*slots));
+    state->ns_alias_slots = slots;
+    state->ns_alias_slot_capacity = capacity;
+    state->ns_alias_slot_used = 0;
+    for (int i = 0; i < state->ns_alias_count; i++) {
+        CBMNsAlias *entry = &state->ns_aliases[i];
+        int slot_idx =
+            ns_alias_find_slot_index(slots, capacity, entry->name, entry->name_len, entry->hash);
+        CBMNsAliasSlot *slot = &slots[slot_idx];
+        if (slot->hash == 0) {
+            slot->hash = entry->hash;
+            slot->name = entry->name;
+            slot->name_len = entry->name_len;
+            slot->head = NS_ALIAS_EMPTY_HEAD;
+            state->ns_alias_slot_used++;
+        }
+        entry->prev_for_name = slot->head;
+        slot->head = i;
+    }
+}
+
+/* Pre-order walk visits nodes with non-decreasing start bytes, and nested
+ * scopes have non-increasing end bytes, so expired aliases sit at the top of
+ * the stack and unwind in LIFO order. */
+static void ns_alias_prune(WalkState *state, uint32_t at) {
+    while (state->ns_alias_count > 0) {
+        int top = state->ns_alias_count - SKIP_ONE;
+        const CBMNsAlias *entry = &state->ns_aliases[top];
+        if (at < entry->scope_end) {
+            break;
+        }
+        int slot_idx =
+            ns_alias_find_slot_index(state->ns_alias_slots, state->ns_alias_slot_capacity,
+                                     entry->name, entry->name_len, entry->hash);
+        CBMNsAliasSlot *slot = &state->ns_alias_slots[slot_idx];
+        if (slot->hash != 0 && slot->head == top) {
+            slot->head = entry->prev_for_name;
+        }
+        state->ns_alias_count--;
+    }
+}
+
+static bool ns_alias_ensure_slot_capacity(WalkState *state) {
+    if ((size_t)(state->ns_alias_slot_used + SKIP_ONE) * NS_ALIAS_LOAD_DEN <
+        (size_t)state->ns_alias_slot_capacity * NS_ALIAS_LOAD_NUM) {
+        return true;
+    }
+    int new_cap = 0;
+    CBMNsAliasSlot *grown = NULL;
+    if (state->ns_alias_slot_capacity <= INT_MAX / NS_ALIAS_GROW_FACTOR) {
+        new_cap = state->ns_alias_slot_capacity * NS_ALIAS_GROW_FACTOR;
+        if ((size_t)new_cap <= SIZE_MAX / sizeof(*grown)) {
+            grown = (CBMNsAliasSlot *)cbm_alloc(CBM_MEM_CLASS_EXTRACT,
+                                                (size_t)new_cap * sizeof(*grown));
+        }
+    }
+    if (!grown) {
+        char pending[NS_ALIAS_PENDING_BUF];
+        snprintf(pending, sizeof(pending), "%d", state->ns_alias_count + SKIP_ONE);
+        cbm_log_error("extract.walk_stack_alloc_failed", "walker", "cpp_ns_alias_slots", "pending",
+                      pending);
+        return false;
+    }
+    CBMNsAliasSlot *old = state->ns_alias_slots;
+    ns_alias_rebuild_slots(state, grown, new_cap);
+    if (old != state->inline_ns_alias_slots) {
+        cbm_free(CBM_MEM_CLASS_EXTRACT, old);
+    }
+    return true;
+}
+
+static bool ns_alias_target_kind(const char *kind) {
+    return strcmp(kind, "namespace_identifier") == 0 ||
+           strcmp(kind, "nested_namespace_specifier") == 0 || strcmp(kind, "identifier") == 0;
+}
+
+/* Read `namespace <name> = <target>;` via field + cursor so inline comments
+ * (named extras in cpp/cuda) or error-recovered trailing tokens cannot displace
+ * the alias name or corrupt its target. */
+static bool ns_alias_read_parts(const CBMExtractCtx *ctx, CBMArena *scratch, TSNode node,
+                                const char **out_alias, const char **out_target) {
+    TSNode name_node = ts_node_child_by_field_name(node, TS_FIELD("name"));
+    if (ts_node_is_null(name_node) || !ns_alias_target_kind(ts_node_type(name_node))) {
+        return false;
+    }
+    TSNode target_node = {0};
+    TSTreeCursor cur = ts_tree_cursor_new(node);
+    if (ts_tree_cursor_goto_first_child(&cur)) {
+        bool past_name = false;
+        do {
+            TSNode child = ts_tree_cursor_current_node(&cur);
+            if (!past_name) {
+                past_name = ts_node_eq(child, name_node);
+                continue;
+            }
+            if (ts_node_is_named(child) && ns_alias_target_kind(ts_node_type(child))) {
+                target_node = child;
+                break;
+            }
+        } while (ts_tree_cursor_goto_next_sibling(&cur));
+    }
+    ts_tree_cursor_delete(&cur);
+    if (ts_node_is_null(target_node)) {
+        return false;
+    }
+    const char *alias = cbm_node_text(scratch, name_node, ctx->source);
+    const char *target = cbm_node_text(scratch, target_node, ctx->source);
+    if (!alias || !alias[0] || !target || !target[0] || strstr(alias, "::") != NULL) {
+        return false;
+    }
+    *out_alias = alias;
+    *out_target = target;
+    return true;
+}
+
+static void ns_alias_push(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    if (!state->ns_aliases || !state->ns_alias_slots || state->ns_alias_slot_capacity <= 0) {
+        return;
+    }
+    CBMArena *scratch = ctx->scratch ? ctx->scratch : ctx->arena;
+    const char *alias = NULL;
+    const char *target = NULL;
+    if (!ns_alias_read_parts(ctx, scratch, node, &alias, &target)) {
+        return;
+    }
+    size_t name_len = strlen(alias);
+    if (name_len > UINT32_MAX || state->ns_alias_count >= INT_MAX) {
+        return;
+    }
+    uint32_t at = ts_node_start_byte(node);
+    ns_alias_prune(state, at);
+    /* Expand target against active aliases before inserting `alias`, so
+     * self-shadowing (`namespace a = a::sub;`) reads the outer binding. */
+    const char *expanded_target = cbm_ns_alias_expand(state, scratch, target, at);
+    if (!cbm_walk_stack_reserve((void **)&state->ns_aliases, &state->ns_alias_capacity,
+                                state->ns_alias_count + SKIP_ONE, sizeof(CBMNsAlias),
+                                state->inline_ns_aliases, "cpp_ns_alias")) {
+        return;
+    }
+    if (!ns_alias_ensure_slot_capacity(state)) {
+        return;
+    }
+    uint32_t hash = ns_alias_hash_n(alias, name_len);
+    TSNode scope = ts_node_parent(node);
+    uint32_t scope_end = ts_node_is_null(scope) ? UINT32_MAX : ts_node_end_byte(scope);
+    int slot_idx = ns_alias_find_slot_index(state->ns_alias_slots, state->ns_alias_slot_capacity,
+                                            alias, name_len, hash);
+    CBMNsAliasSlot *slot = &state->ns_alias_slots[slot_idx];
+    if (slot->hash == 0) {
+        slot->hash = hash;
+        slot->name = alias;
+        slot->name_len = (uint32_t)name_len;
+        slot->head = NS_ALIAS_EMPTY_HEAD;
+        state->ns_alias_slot_used++;
+    }
+    int idx = state->ns_alias_count++;
+    state->ns_aliases[idx].name = alias;
+    state->ns_aliases[idx].target = expanded_target;
+    state->ns_aliases[idx].name_len = (uint32_t)name_len;
+    state->ns_aliases[idx].scope_end = scope_end;
+    state->ns_aliases[idx].hash = hash;
+    state->ns_aliases[idx].prev_for_name = slot->head;
+    slot->head = idx;
+}
+
+void cbm_ns_alias_release(WalkState *state) {
+    if (!state) {
+        return;
+    }
+    if (state->ns_aliases && state->ns_aliases != state->inline_ns_aliases) {
+        cbm_walk_stack_release(state->ns_aliases, state->inline_ns_aliases);
+    }
+    state->ns_aliases = state->inline_ns_aliases;
+    state->ns_alias_capacity = CBM_NS_ALIAS_INLINE;
+    if (state->ns_alias_slots && state->ns_alias_slots != state->inline_ns_alias_slots) {
+        cbm_free(CBM_MEM_CLASS_EXTRACT, state->ns_alias_slots);
+    }
+    memset(state->inline_ns_alias_slots, 0, sizeof(state->inline_ns_alias_slots));
+    state->ns_alias_slots = state->inline_ns_alias_slots;
+    state->ns_alias_slot_capacity = CBM_NS_ALIAS_SLOT_INLINE;
+    state->ns_alias_count = 0;
+    state->ns_alias_slot_used = 0;
+}
+
 const char *cbm_ns_alias_expand(const WalkState *state, CBMArena *arena, const char *name,
                                 uint32_t at) {
-    for (int i = state->ns_alias_count - 1; name && i >= 0; i--) {
-        size_t n = strlen(state->ns_alias_names[i]);
-        if (at < state->ns_alias_scope_end[i] && strncmp(name, state->ns_alias_names[i], n) == 0 &&
-            (name[n] == '\0' || (name[n] == ':' && name[n + 1] == ':'))) {
-            return cbm_arena_sprintf(arena, "%s%s", state->ns_alias_targets[i], name + n);
+    if (!state || !name || !name[0] || state->ns_alias_count == 0 || !state->ns_aliases ||
+        !state->ns_alias_slots || state->ns_alias_slot_capacity <= 0) {
+        return name;
+    }
+    size_t prefix_len = ns_alias_prefix_len(name);
+    if (prefix_len == 0) {
+        return name;
+    }
+    uint32_t hash = ns_alias_hash_n(name, prefix_len);
+    int slot_idx = ns_alias_find_slot_index(state->ns_alias_slots, state->ns_alias_slot_capacity,
+                                            name, prefix_len, hash);
+    const CBMNsAliasSlot *slot = &state->ns_alias_slots[slot_idx];
+    if (slot->hash == 0) {
+        return name;
+    }
+    for (int idx = slot->head; idx >= 0; idx = state->ns_aliases[idx].prev_for_name) {
+        cbm_resolve_stats_add(CBM_RESOLVE_STAT_LOOKUP_PROBES, SKIP_ONE);
+        const CBMNsAlias *entry = &state->ns_aliases[idx];
+        if (at < entry->scope_end) {
+            const char *expanded =
+                cbm_arena_sprintf(arena, "%s%s", entry->target, name + prefix_len);
+            return expanded ? expanded : name;
         }
     }
     return name;
 }
 
+static void ns_alias_record(CBMExtractCtx *ctx, WalkState *state, TSNode node) {
+    if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
+        strcmp(ts_node_type(node), "namespace_alias_definition") == 0) {
+        ns_alias_push(ctx, state, node);
+    }
+}
+
+static const char *ns_alias_expand_at(WalkState *state, CBMArena *arena, const char *name,
+                                      uint32_t at) {
+    if (state->ns_alias_count == 0) {
+        return name;
+    }
+    ns_alias_prune(state, at);
+    return cbm_ns_alias_expand(state, arena, name, at);
+}
+
 CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBMLangSpec *spec,
                                      WalkState *state) {
     CBMInvocationDescriptor invocation = {0};
-    if ((ctx->language == CBM_LANG_CPP || ctx->language == CBM_LANG_CUDA) &&
-        state->ns_alias_count < CBM_NS_ALIAS_MAX &&
-        strcmp(ts_node_type(node), "namespace_alias_definition") == 0 &&
-        ts_node_named_child_count(node) >= 2) {
-        char *alias = cbm_node_text(ctx->arena, ts_node_named_child(node, 0), ctx->source);
-        char *target = cbm_node_text(ctx->arena,
-                                     ts_node_named_child(node, ts_node_named_child_count(node) - 1),
-                                     ctx->source);
-        if (alias && alias[0] && target && target[0]) {
-            TSNode scope = ts_node_parent(node);
-            state->ns_alias_names[state->ns_alias_count] = alias;
-            state->ns_alias_targets[state->ns_alias_count] =
-                cbm_ns_alias_expand(state, ctx->arena, target, ts_node_start_byte(node));
-            state->ns_alias_scope_end[state->ns_alias_count] =
-                ts_node_is_null(scope) ? UINT32_MAX : ts_node_end_byte(scope);
-            state->ns_alias_count++;
-        }
-    }
+    ns_alias_record(ctx, state, node);
     bool callable_reference = is_callable_reference_value(ctx->language, node);
     if (callable_reference) {
         invocation = describe_callable_reference(ctx, node);
@@ -6843,7 +7090,7 @@ CBMInvocationDescriptor handle_calls(CBMExtractCtx *ctx, TSNode node, const CBML
             const char *vb_receiver_type = NULL;
             call.callee_name = callee.name;
             call.callee_name =
-                cbm_ns_alias_expand(state, ctx->arena, call.callee_name, ts_node_start_byte(node));
+                ns_alias_expand_at(state, ctx->arena, call.callee_name, ts_node_start_byte(node));
             call.enclosing_func_qn = state->enclosing_func_qn;
             call.loop_depth = state->loop_depth;     // enclosing loop nesting at this call
             call.branch_depth = state->branch_depth; // enclosing branch nesting at this call

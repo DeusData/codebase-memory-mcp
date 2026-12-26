@@ -3508,6 +3508,10 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
     state.scope_capacity = MAX_SCOPES;
     state.lexical_scopes = state.inline_lexical_scopes;
     state.lexical_scope_capacity = INLINE_LEXICAL_SCOPES;
+    state.ns_aliases = state.inline_ns_aliases;
+    state.ns_alias_capacity = CBM_NS_ALIAS_INLINE;
+    state.ns_alias_slots = state.inline_ns_alias_slots;
+    state.ns_alias_slot_capacity = CBM_NS_ALIAS_SLOT_INLINE;
     state.py_param_slots = state.inline_py_param_slots;
     state.py_param_slot_capacity = INLINE_PY_PARAM_SLOTS;
     state.py_param_slot_used = 0;
@@ -3654,6 +3658,7 @@ void cbm_extract_unified_scoped(CBMExtractCtx *ctx, CBMScopeWalk *scope) {
          * alone from the node the budget stopped at */
         cbm_scope_walk_rest(scope, &cursor, depth);
     }
+    cbm_ns_alias_release(&state);
     ts_tree_cursor_delete(&occurrence_cursor);
     ts_tree_cursor_delete(&cursor);
 }

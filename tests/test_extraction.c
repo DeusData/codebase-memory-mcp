@@ -377,6 +377,232 @@ TEST(extract_cpp_namespace_alias_call_is_named_by_its_target) {
     PASS();
 }
 
+/* #2388: namespace alias expansion must not stop after 16 aliases. Test the
+ * exact boundary (15..18) plus a 200-alias file (both LF and CRLF) with
+ * chained aliases and prefix/global-qualifier decoys that must stay untouched. */
+static int check_cpp_ns_alias_count(int n, const char *eol) {
+    size_t cap = (size_t)(n + 16) * 160;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    for (int i = 0; i < n; i++) {
+        int w = snprintf(src + pos, cap - pos, "namespace a%d = ns%d;%s", i, i, eol);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    int w = snprintf(src + pos, cap - pos,
+                     "namespace chain = a%d::sub;%s"
+                     "namespace bare_chain = a%d;%s"
+                     "int go() {%s",
+                     n - 1, eol, n - 1, eol, eol);
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < n; i++) {
+        w = snprintf(src + pos, cap - pos, "  a%d::target();%s", i, eol);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "  chain::leaf();%s"
+                 "  bare_chain::direct();%s"
+                 "  a0_extra::target();%s"
+                 "  ::a0::target();%s"
+                 "  elsewhere::target();%s"
+                 "  return 0;%s}%s",
+                 eol, eol, eol, eol, eol, eol, eol);
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "proj", "src/many_aliases.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, n + 5);
+    for (int i = 0; i < n; i++) {
+        char want[64];
+        char raw[64];
+        snprintf(want, sizeof(want), "ns%d::target", i);
+        snprintf(raw, sizeof(raw), "a%d::target", i);
+        ASSERT_EQ(count_calls_named(r, want), 1);
+        ASSERT_EQ(count_calls_named(r, raw), 0);
+    }
+    char want_chain[64];
+    char want_bare[64];
+    snprintf(want_chain, sizeof(want_chain), "ns%d::sub::leaf", n - 1);
+    snprintf(want_bare, sizeof(want_bare), "ns%d::direct", n - 1);
+    ASSERT_EQ(count_calls_named(r, want_chain), 1);
+    ASSERT_EQ(count_calls_named(r, "chain::leaf"), 0);
+    ASSERT_EQ(count_calls_named(r, want_bare), 1);
+    ASSERT_EQ(count_calls_named(r, "bare_chain::direct"), 0);
+    ASSERT_EQ(count_calls_named(r, "a0_extra::target"), 1);
+    ASSERT_EQ(count_calls_named(r, "::a0::target"), 1);
+    ASSERT_EQ(count_calls_named(r, "elsewhere::target"), 1);
+    cbm_free_result(r);
+    return 0;
+}
+
+TEST(extract_cpp_namespace_aliases_past_sixteen_boundary) {
+    static const int counts[] = {15, 16, 17, 18, 200};
+    for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); i++) {
+        if (check_cpp_ns_alias_count(counts[i], "\n") != 0) {
+            return 1;
+        }
+    }
+    if (check_cpp_ns_alias_count(200, "\r\n") != 0) {
+        return 1;
+    }
+    PASS();
+}
+
+TEST(extract_cpp_scoped_namespace_aliases_retire_and_restore_past_sixteen) {
+    enum { SEQ_FUNCS = 24, PAD_ALIASES = 18 };
+    size_t cap = 16384;
+    char *src = (char *)malloc(cap);
+    ASSERT_NOT_NULL(src);
+    size_t pos = 0;
+    int w = snprintf(src + pos, cap - pos, "namespace shared = outer_ns;\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < SEQ_FUNCS; i++) {
+        w = snprintf(src + pos, cap - pos,
+                     "int fn_%d() { namespace loc_%d = tgt_%d; return loc_%d::run(); }\n", i, i, i,
+                     i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    for (int i = 0; i < PAD_ALIASES; i++) {
+        w = snprintf(src + pos, cap - pos, "namespace pad_%d = pns_%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "int leaked() { loc_0::run(); return loc_23::run(); }\n"
+                 "int shadowed() {\n"
+                 "  {\n"
+                 "    namespace shared = inner_ns;\n"
+                 "    shared::inner_hit();\n"
+                 "  }\n"
+                 "  shared::outer_restored();\n"
+                 "  {\n"
+                 "    namespace shared = shared::nested;\n"
+                 "    shared::self_hit();\n"
+                 "  }\n"
+                 "  shared::after_self();\n"
+                 "  {\n"
+                 "    namespace shared = grow_ns;\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    pos += (size_t)w;
+    for (int i = 0; i < 40; i++) {
+        w = snprintf(src + pos, cap - pos, "    namespace blk_%d = bns_%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+        pos += (size_t)w;
+    }
+    w = snprintf(src + pos, cap - pos,
+                 "    shared::during_grow();\n"
+                 "    blk_39::inside_grow();\n"
+                 "  }\n"
+                 "  shared::after_grow();\n"
+                 "  blk_39::after_grow();\n"
+                 "  return pad_17::done();\n"
+                 "}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < cap);
+    CBMFileResult *r = extract(src, CBM_LANG_CPP, "proj", "src/scoped_aliases.cpp");
+    free(src);
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    for (int i = 0; i < SEQ_FUNCS; i++) {
+        char want[64];
+        snprintf(want, sizeof(want), "tgt_%d::run", i);
+        ASSERT_EQ(count_calls_named(r, want), 1);
+    }
+    ASSERT_EQ(count_calls_named(r, "loc_0::run"), 1);
+    ASSERT_EQ(count_calls_named(r, "loc_23::run"), 1);
+    ASSERT_EQ(count_calls_named(r, "inner_ns::inner_hit"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::inner_hit"), 0);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::outer_restored"), 1);
+    ASSERT_EQ(count_calls_named(r, "inner_ns::outer_restored"), 0);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::nested::self_hit"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::after_self"), 1);
+    ASSERT_EQ(count_calls_named(r, "grow_ns::during_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "bns_39::inside_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "outer_ns::after_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "grow_ns::after_grow"), 0);
+    ASSERT_EQ(count_calls_named(r, "blk_39::after_grow"), 1);
+    ASSERT_EQ(count_calls_named(r, "pns_17::done"), 1);
+    ASSERT_EQ(count_calls_named(r, "pad_17::done"), 0);
+    ASSERT_EQ(r->calls.count, SEQ_FUNCS + 11);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cuda_namespace_aliases_past_sixteen) {
+    enum { N = 20 };
+    char src[4096];
+    size_t pos = 0;
+    for (int i = 0; i < N; i++) {
+        int w = snprintf(src + pos, sizeof(src) - pos, "namespace g%d = gpu%d;\n", i, i);
+        ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+        pos += (size_t)w;
+    }
+    int w = snprintf(src + pos, sizeof(src) - pos,
+                     "namespace ch = g19::sub;\n"
+                     "__global__ void run() {\n"
+                     "  g0::launch();\n"
+                     "  g16::launch();\n"
+                     "  g19::launch();\n"
+                     "  ch::launch();\n"
+                     "  g19_other::launch();\n"
+                     "}\n");
+    ASSERT_TRUE(w > 0 && pos + (size_t)w < sizeof(src));
+    CBMFileResult *r = extract(src, CBM_LANG_CUDA, "proj", "src/kernel.cu");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, 5);
+    ASSERT_EQ(count_calls_named(r, "gpu0::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu16::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu19::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "gpu19::sub::launch"), 1);
+    ASSERT_EQ(count_calls_named(r, "g19::launch"), 0);
+    ASSERT_EQ(count_calls_named(r, "g19_other::launch"), 1);
+    cbm_free_result(r);
+    PASS();
+}
+
+TEST(extract_cpp_namespace_alias_ignores_comments_and_broken_target) {
+    CBMFileResult *r = extract("namespace /* before */ c1 = target_one::sub;\n"
+                               "namespace c2 = target_two::sub /* after */;\n"
+                               "namespace /* a */ c3 /* b */ = /* c */ target_three // eol\n"
+                               ";\n"
+                               "namespace dup = first_ns;\n"
+                               "namespace dup = second_ns;\n"
+                               "int ok() {\n"
+                               "  c1::go();\n"
+                               "  c2::go();\n"
+                               "  c3::go();\n"
+                               "  dup::go();\n"
+                               "  return 0;\n"
+                               "}\n",
+                               CBM_LANG_CPP, "proj", "src/comment_alias.cpp");
+    ASSERT_NOT_NULL(r);
+    ASSERT_FALSE(r->has_error);
+    ASSERT_EQ(r->calls.count, 4);
+    ASSERT_EQ(count_calls_named(r, "target_one::sub::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "target_two::sub::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "target_three::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "second_ns::go"), 1);
+    ASSERT_EQ(count_calls_named(r, "first_ns::go"), 0);
+    ASSERT_EQ(count_calls_named(r, "c1::go"), 0);
+    ASSERT_EQ(count_calls_named(r, "/* after */::go"), 0);
+    cbm_free_result(r);
+
+    CBMFileResult *broken = extract("namespace bad /* comment */ = ;\n"
+                                    "int keep() { return bad::go(); }\n",
+                                    CBM_LANG_CPP, "proj", "src/broken_alias.cpp");
+    ASSERT_NOT_NULL(broken);
+    ASSERT_EQ(count_calls_named(broken, "bad::go"), 1);
+    ASSERT_EQ(count_calls_named(broken, "/* comment */::go"), 0);
+    cbm_free_result(broken);
+    PASS();
+}
+
 TEST(extract_cpp_macros_issue375) {
     CBMFileResult *r = extract("#define MAX(a, b) ((a) > (b) ? (a) : (b))\n"
                                "#define PI 3.14159\n"
@@ -25198,6 +25424,10 @@ SUITE(extraction) {
     RUN_TEST(extract_c_macros_issue375);
     RUN_TEST(extract_cpp_inc_linkage_and_callback);
     RUN_TEST(extract_cpp_namespace_alias_call_is_named_by_its_target);
+    RUN_TEST(extract_cpp_namespace_aliases_past_sixteen_boundary);
+    RUN_TEST(extract_cpp_scoped_namespace_aliases_retire_and_restore_past_sixteen);
+    RUN_TEST(extract_cuda_namespace_aliases_past_sixteen);
+    RUN_TEST(extract_cpp_namespace_alias_ignores_comments_and_broken_target);
     RUN_TEST(extract_cpp_macros_issue375);
     RUN_TEST(extract_cpp_functionlike_macro_type_arg_no_false_parse_partial_issue1071);
     RUN_TEST(extract_cpp_real_in_body_error_still_flagged_issue1071);
