@@ -37025,10 +37025,10 @@ static int python_typed_field_scope_case(bool external) {
             if (defs[i].qualified_name &&
                 strcmp(defs[i].qualified_name, "proj.models.Holder") == 0) {
                 holders++;
-                field_ok = external
-                               ? !defs[i].field_defs
-                               : defs[i].field_defs &&
-                                     strcmp(defs[i].field_defs, "field:proj.models.TestCase") == 0;
+                /* "field:" declares the field with no type. */
+                field_ok = defs[i].field_defs &&
+                           strcmp(defs[i].field_defs,
+                                  external ? "field:" : "field:proj.models.TestCase") == 0;
             }
         }
         ok = candidate && holders == 1 && field_ok;
