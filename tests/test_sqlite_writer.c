@@ -1063,6 +1063,72 @@ TEST(sw_publish_failure_reports_the_rename_not_the_cleanup) {
     PASS();
 }
 
+TEST(sw_overflow_skips_pending_byte_page) {
+    char path[256];
+    ASSERT_EQ(make_temp_db(path, sizeof(path)), 0);
+
+    /* 16 nodes each with a 64 MiB properties string spill 1024 overflow pages per
+     * node (~16384 overflow pages total from page 2), crossing the 1 GiB
+     * pending-byte page (page 16385 for 64 KiB pages) inside
+     * write_overflow_pages. Reusing one properties buffer keeps test RAM ~64 MiB. */
+    enum { PROP_LEN = 64 * 1024 * 1024, NODE_COUNT = 16 };
+    char *big_props = (char *)malloc((size_t)PROP_LEN + 1);
+    ASSERT_NOT_NULL(big_props);
+    memset(big_props, 'x', PROP_LEN);
+    big_props[0] = '"';
+    big_props[PROP_LEN - 1] = '"';
+    big_props[PROP_LEN] = '\0';
+
+    CBMDumpNode nodes[NODE_COUNT];
+    char names[NODE_COUNT][16];
+    char qns[NODE_COUNT][32];
+    for (int i = 0; i < NODE_COUNT; i++) {
+        snprintf(names[i], sizeof(names[i]), "fn_%02d", i);
+        snprintf(qns[i], sizeof(qns[i]), "test.fn_%02d", i);
+        nodes[i] = (CBMDumpNode){
+            .id = i + 1,
+            .project = "test",
+            .label = "Function",
+            .name = names[i],
+            .qualified_name = qns[i],
+            .file_path = "big.go",
+            .start_line = i + 1,
+            .end_line = i + 1,
+            .properties = big_props,
+        };
+    }
+
+    int rc = cbm_write_db(path, "test", "/tmp/test", "2026-03-28T00:00:00Z", nodes, NODE_COUNT,
+                          NULL, 0, NULL, 0, NULL, 0);
+    free(big_props);
+    ASSERT_EQ(rc, 0);
+
+    sqlite3 *db = NULL;
+    int open_rc = sqlite3_open(path, &db);
+    if (open_rc != SQLITE_OK) {
+        sqlite3_close(db);
+        unlink(path);
+        ASSERT_EQ(open_rc, SQLITE_OK);
+    }
+
+    sqlite3_stmt *stmt = NULL;
+    int prep_rc = sqlite3_prepare_v2(db, "PRAGMA integrity_check", -1, &stmt, NULL);
+    int step_rc = (prep_rc == SQLITE_OK) ? sqlite3_step(stmt) : SQLITE_ERROR;
+    char integrity[256] = "";
+    if (step_rc == SQLITE_ROW) {
+        const char *txt = (const char *)sqlite3_column_text(stmt, 0);
+        snprintf(integrity, sizeof(integrity), "%s", txt ? txt : "");
+    }
+    sqlite3_finalize(stmt);
+    sqlite3_close(db);
+    unlink(path);
+
+    ASSERT_EQ(prep_rc, SQLITE_OK);
+    ASSERT_EQ(step_rc, SQLITE_ROW);
+    ASSERT_STR_EQ(integrity, "ok");
+    PASS();
+}
+
 SUITE(sqlite_writer) {
     RUN_TEST(sw_minimal_data);
     RUN_TEST(sw_imports_local_name_unique);
@@ -1080,4 +1146,5 @@ SUITE(sqlite_writer) {
     RUN_TEST(sw_page_offsets_do_not_wrap_past_4gib);
     RUN_TEST(sw_open_truncated_path_names_its_reason);
     RUN_TEST(sw_publish_failure_reports_the_rename_not_the_cleanup);
+    RUN_TEST(sw_overflow_skips_pending_byte_page);
 }
