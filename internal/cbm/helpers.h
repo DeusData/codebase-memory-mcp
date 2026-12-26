@@ -46,6 +46,10 @@ bool cbm_is_resolvable_builtin(const char *name, CBMLanguage lang);
 int cbm_env_address(const char *key, const char *value, char *svc, size_t svc_sz, char *ns,
                     size_t ns_sz);
 
+// Check if a name looks like an environment variable (upper case, digits and
+// underscores).
+bool cbm_env_key_valid(const char *s);
+
 // Classify a string literal as URL, config, or neither.
 // Returns CBM_STRREF_URL (0), CBM_STRREF_CONFIG (1), or -1 for neither.
 int cbm_classify_string(const char *str, int len);

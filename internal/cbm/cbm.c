@@ -5433,6 +5433,7 @@ static CBMFileResult *extract_file_ex_body(
     }
     cbm_scope_end(scope);
     cbm_swift_type_imports(result, language);
+    cbm_extract_go_env_tags(&ctx);
     cbm_go_grpc_types(result, source, source_len, language);
     cbm_py_grpc_types(result, source, source_len, language);
     if (cbm_lang_needs_cpp_branch_views(language)) {

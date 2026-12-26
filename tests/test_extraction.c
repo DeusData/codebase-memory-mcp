@@ -11604,6 +11604,170 @@ TEST(extract_python_nested_def_env_access_attributed_to_it_issue1548) {
     PASS();
 }
 
+/* The env reads of a Go file as "<reader without the project>=<NAME>;..." in
+ * source order. */
+static const char *go_env_reads(const char *src, char *out, size_t out_sz) {
+    CBMFileResult *r = extract(src, CBM_LANG_GO, "t", "config/config.go");
+    size_t at = 0;
+    out[0] = '\0';
+    for (int i = 0; r && i < r->env_accesses.count && at < out_sz; i++) {
+        const CBMEnvAccess *ea = &r->env_accesses.items[i];
+        const char *qn = ea->enclosing_func_qn ? ea->enclosing_func_qn : "?";
+        const char *dot = strrchr(qn, '.');
+        at += (size_t)snprintf(out + at, out_sz - at, "%s=%s;", dot ? dot + 1 : qn, ea->env_key);
+    }
+    if (r) {
+        cbm_free_result(r);
+    }
+    return out;
+}
+
+#define GO_CAARLOS "package config\n\nimport \"github.com/caarlos0/env/v11\"\n\n"
+#define GO_ENVCONFIG "package config\n\nimport \"github.com/kelseyhightower/envconfig\"\n\n"
+
+/* caarlos0/env: the struct that declares the field reads the name of its tag,
+ * after the envPrefix of every field that leads to it. */
+TEST(extract_go_env_tags) {
+    char got[CBM_SZ_1K];
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS
+                               "type Config struct {\n"
+                               "\tHost string `env:\"DB_HOST,required\"`\n"
+                               "\tPort int `json:\"port\" env:\"DB_PORT\" envDefault:\"1\"`\n"
+                               "\tName string\n"
+                               "}\n"
+                               "func Load() (c Config, err error) {\n"
+                               "\terr = env.Parse(&c)\n"
+                               "\treturn\n"
+                               "}\n",
+                               got, sizeof(got)),
+                  "Config=DB_HOST;Config=DB_PORT;");
+    /* One struct under two prefixes, a prefix in a prefix, an embedded struct
+     * and a pointer; the held structs read no bare name. */
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS "type (\n"
+                                          "\tPool struct {\n\t\tSize int `env:\"SIZE\"`\n\t}\n"
+                                          "\tDB struct {\n"
+                                          "\t\tHost string `env:\"HOST\"`\n"
+                                          "\t\tPool Pool `envPrefix:\"POOL_\"`\n"
+                                          "\t}\n"
+                                          "\tBase struct {\n\t\tDebug bool `env:\"DEBUG\"`\n\t}\n"
+                                          "\tConfig struct {\n"
+                                          "\t\tBase\n"
+                                          "\t\tCarts DB `envPrefix:\"CARTS_\"`\n"
+                                          "\t\tOrders *DB `envPrefix:\"ORDERS_\"`\n"
+                                          "\t}\n"
+                                          ")\n",
+                               got, sizeof(got)),
+                  "Base=DEBUG;DB=CARTS_HOST;Pool=CARTS_POOL_SIZE;DB=ORDERS_HOST;"
+                  "Pool=ORDERS_POOL_SIZE;");
+    /* Structs without a name: the one that holds them, the function around. */
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS "type Config struct {\n"
+                                          "\tDB struct {\n"
+                                          "\t\tHost string `env:\"HOST\"`\n"
+                                          "\t} `envPrefix:\"DB_\"`\n"
+                                          "}\n"
+                                          "func Load() error {\n"
+                                          "\tvar c struct {\n"
+                                          "\t\tTTL int `env:\"CART_TTL\"`\n"
+                                          "\t}\n"
+                                          "\treturn env.Parse(&c)\n"
+                                          "}\n",
+                               got, sizeof(got)),
+                  "Config=DB_HOST;Load=CART_TTL;");
+    PASS();
+}
+
+/* envconfig: the name in upper case. On a struct it is a prefix the fallback
+ * name does not have. */
+TEST(extract_go_envconfig_tags) {
+    char got[CBM_SZ_1K];
+    ASSERT_STR_EQ(go_env_reads(GO_ENVCONFIG
+                               "type Level string\n"
+                               "type DB struct {\n\tHost string `envconfig:\"db_host\"`\n}\n"
+                               "type Config struct {\n"
+                               "\tDB DB `envconfig:\"DB\"`\n"
+                               "\tTTL time.Duration `envconfig:\"CART_TTL\" default:\"1m\"`\n"
+                               "\tLevel Level `envconfig:\"LOG_LEVEL\"`\n"
+                               "\tHosts []string `envconfig:\"HOSTS\"`\n"
+                               "\tOld string `envconfig:\"OLD\" ignored:\"true\"`\n"
+                               "\tCache cache.Config `envconfig:\"CACHE\"`\n"
+                               "\tPort int\n"
+                               "}\n",
+                               got, sizeof(got)),
+                  "DB=DB_HOST;Config=CART_TTL;Config=LOG_LEVEL;Config=HOSTS;");
+    PASS();
+}
+
+/* Nothing is read where the file does not show which name, or that the tag is
+ * the library's at all. */
+TEST(extract_go_env_tags_left_out) {
+    char got[CBM_SZ_1K];
+    /* No library imported, or another one's import. */
+    ASSERT_STR_EQ(go_env_reads("package config\n\n"
+                               "type Config struct {\n\tHost string `env:\"DB_HOST\"`\n}\n",
+                               got, sizeof(got)),
+                  "");
+    ASSERT_STR_EQ(go_env_reads("package config\n\n"
+                               "import \"example.com/github.com/caarlos0/env\"\n"
+                               "import \"github.com/caarlos0/environment\"\n\n"
+                               "type Config struct {\n\tHost string `env:\"DB_HOST\"`\n}\n",
+                               got, sizeof(got)),
+                  "");
+    /* The tag of the library the file does not import. */
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS
+                               "type Config struct {\n\tHost string `envconfig:\"DB_HOST\"`\n}\n",
+                               got, sizeof(got)),
+                  "");
+    ASSERT_STR_EQ(go_env_reads(GO_ENVCONFIG
+                               "type Config struct {\n\tHost string `env:\"DB_HOST\"`\n}\n",
+                               got, sizeof(got)),
+                  "");
+    /* Unexported, skipped, nameless; a tag inside another one's value. */
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS "type Config struct {\n"
+                                          "\thost string `env:\"DB_HOST\"`\n"
+                                          "\tA string `env:\"-\"`\n"
+                                          "\tB string `env:\",required\"`\n"
+                                          "\tC string `doc:\"env:X_C\"`\n"
+                                          "\tD string `myenv:\"X_D\"`\n"
+                                          "}\n",
+                               got, sizeof(got)),
+                  "");
+    /* A slice of structs: the names carry an index. */
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS
+                               "type Shop struct {\n\tHost string `env:\"HOST\"`\n}\n"
+                               "type Config struct {\n\tShops []Shop `envPrefix:\"SHOP\"`\n}\n",
+                               got, sizeof(got)),
+                  "");
+    /* A struct that is no config holds one read under a prefix. */
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS "type DB struct {\n\tHost string `env:\"HOST\"`\n}\n"
+                                          "type Config struct {\n\tDB DB `envPrefix:\"DB_\"`\n}\n"
+                                          "type App struct {\n\tDB DB\n}\n",
+                               got, sizeof(got)),
+                  "DB=DB_HOST;");
+    /* Two types of one name: which of them the field holds is not known. */
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS
+                               "type DB struct {\n\tHost string `env:\"HOST\"`\n}\n"
+                               "type Config struct {\n\tDB DB `envPrefix:\"DB_\"`\n}\n"
+                               "func f() {\n"
+                               "\ttype DB struct {\n\t\tPort int `env:\"PORT\"`\n\t}\n"
+                               "}\n",
+                               got, sizeof(got)),
+                  "");
+    /* Options that change every name of the file. */
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS
+                               "type Config struct {\n\tHost string `env:\"HOST\"`\n}\n"
+                               "func Load(c *Config) error {\n"
+                               "\treturn env.ParseWithOptions(c, env.Options{Prefix: \"DB_\"})\n"
+                               "}\n",
+                               got, sizeof(got)),
+                  "");
+    /* Structs that hold each other. */
+    ASSERT_STR_EQ(go_env_reads(GO_CAARLOS "type A struct {\n\tB *B\n\tX int `env:\"XX\"`\n}\n"
+                                          "type B struct {\n\tA *A\n}\n",
+                               got, sizeof(got)),
+                  "");
+    PASS();
+}
+
 TEST(js_index_module_qn_not_collide_with_folder) {
     /* Same bug for JS/TS index.ts files */
     CBMFileResult *r = extract("export function App() { return null; }\n", CBM_LANG_TYPESCRIPT,
@@ -25616,6 +25780,9 @@ SUITE(extraction) {
     RUN_TEST(extract_python_nested_def_named_like_its_method_issue1548);
     RUN_TEST(extract_python_lambda_and_comprehension_stay_in_enclosing_def_issue1548);
     RUN_TEST(extract_python_nested_def_env_access_attributed_to_it_issue1548);
+    RUN_TEST(extract_go_env_tags);
+    RUN_TEST(extract_go_envconfig_tags);
+    RUN_TEST(extract_go_env_tags_left_out);
     RUN_TEST(js_index_module_qn_not_collide_with_folder);
     RUN_TEST(python_regular_module_qn_unchanged);
     RUN_TEST(extract_java_method_annotations_issue382);
