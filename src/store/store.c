@@ -7005,10 +7005,10 @@ int cbm_store_find_edges_by_url_path(cbm_store_t *s, const char *project, const 
 
     /* Search properties JSON for url_path containing keyword */
     char like_pattern[CBM_SZ_512];
-    snprintf(like_pattern, sizeof(like_pattern), "%%\"url_path\":\"%%%s%%\"%%", keyword);
+    snprintf(like_pattern, sizeof(like_pattern), "%%%s%%", keyword);
 
     const char *sql = "SELECT id, project, source_id, target_id, type, properties FROM edges "
-                      "WHERE project = ?1 AND properties LIKE ?2";
+                      "WHERE project = ?1 AND url_path_gen >= '' AND url_path_gen LIKE ?2";
 
     sqlite3_stmt *stmt = NULL;
     int rc = sqlite3_prepare_v2(s->db, sql, CBM_NOT_FOUND, &stmt, NULL);
