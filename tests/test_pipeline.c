@@ -6349,8 +6349,10 @@ static NamedEdgeObservation observe_named_edge(const char *repo_path, const char
  * RED before the fused-path consumer is added: sequential definition insertion
  * creates envParityRead -> CBM_PARITY_TOKEN, while cbm_build_registry_from_cache
  * ignores result->env_accesses and the parallel graph contains neither target
- * nor edge. */
-TEST(pipeline_env_access_configures_sequential_parallel_parity) {
+ * nor edge.
+ *
+ * `source` as env.go: `reader` CONFIGURES the variable `key` on both routes. */
+static int env_access_parity(const char *source, const char *reader, const char *key) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_env_parity_XXXXXX");
     if (!cbm_mkdtemp(tmp)) {
@@ -6358,23 +6360,18 @@ TEST(pipeline_env_access_configures_sequential_parallel_parity) {
     }
     char source_path[512];
     snprintf(source_path, sizeof(source_path), "%s/env.go", tmp);
-    if (th_write_file(source_path, "package envparity\n\n"
-                                   "import \"os\"\n\n"
-                                   "func envParityRead() string {\n"
-                                   "    return os.Getenv(\"CBM_PARITY_TOKEN\")\n"
-                                   "}\n") != 0) {
+    if (th_write_file(source_path, source) != 0) {
         th_rmtree(tmp);
         FAIL("failed to write env-access fixture");
     }
     for (int i = 0; i < 50; i++) {
         char filename[64];
         char path[512];
-        char source[128];
+        char pad[128];
         snprintf(filename, sizeof(filename), "env_pad_%02d.ts", i);
         snprintf(path, sizeof(path), "%s/%s", tmp, filename);
-        snprintf(source, sizeof(source), "export function envPad%02d(): number { return %d; }\n", i,
-                 i);
-        if (th_write_file(path, source) != 0) {
+        snprintf(pad, sizeof(pad), "export function envPad%02d(): number { return %d; }\n", i, i);
+        if (th_write_file(path, pad) != 0) {
             th_rmtree(tmp);
             FAIL("failed to write env parity filler");
         }
@@ -6386,13 +6383,13 @@ TEST(pipeline_env_access_configures_sequential_parallel_parity) {
     char *saved_single = old_single ? strdup(old_single) : NULL;
 
     cbm_setenv("CBM_INDEX_SINGLE_THREAD", "1", 1);
-    NamedEdgeObservation sequential = observe_named_edge(tmp, "env-sequential.db", "CONFIGURES",
-                                                         "envParityRead", "CBM_PARITY_TOKEN");
+    NamedEdgeObservation sequential =
+        observe_named_edge(tmp, "env-sequential.db", "CONFIGURES", reader, key);
 
     cbm_unsetenv("CBM_INDEX_SINGLE_THREAD");
     cbm_setenv("CBM_WORKERS", "4", 1);
-    NamedEdgeObservation parallel = observe_named_edge(tmp, "env-parallel.db", "CONFIGURES",
-                                                       "envParityRead", "CBM_PARITY_TOKEN");
+    NamedEdgeObservation parallel =
+        observe_named_edge(tmp, "env-parallel.db", "CONFIGURES", reader, key);
 
     if (saved_workers) {
         cbm_setenv("CBM_WORKERS", saved_workers, 1);
@@ -6420,6 +6417,32 @@ TEST(pipeline_env_access_configures_sequential_parallel_parity) {
     ASSERT_EQ(parallel.target_nodes, sequential.target_nodes);
     ASSERT_EQ(parallel.edge_count, sequential.edge_count);
     PASS();
+}
+
+TEST(pipeline_env_access_configures_sequential_parallel_parity) {
+    return env_access_parity("package envparity\n\n"
+                             "import \"os\"\n\n"
+                             "func envParityRead() string {\n"
+                             "    return os.Getenv(\"CBM_PARITY_TOKEN\")\n"
+                             "}\n",
+                             "envParityRead", "CBM_PARITY_TOKEN");
+}
+
+/* A variable a struct tag names is read by the struct that declares it. */
+TEST(pipeline_go_env_tag_configures_struct) {
+    return env_access_parity("package envparity\n\n"
+                             "import \"github.com/caarlos0/env/v11\"\n\n"
+                             "type ParityDB struct {\n"
+                             "    Host string `env:\"HOST\"`\n"
+                             "}\n\n"
+                             "type ParityConfig struct {\n"
+                             "    DB ParityDB `envPrefix:\"PARITY_DB_\"`\n"
+                             "}\n\n"
+                             "func ParityLoad() (c ParityConfig, err error) {\n"
+                             "    err = env.Parse(&c)\n"
+                             "    return\n"
+                             "}\n",
+                             "ParityDB", "PARITY_DB_HOST");
 }
 
 typedef struct {
@@ -60451,6 +60474,7 @@ SUITE(pipeline_d) {
     RUN_TEST(pipeline_objectscript_export_range_join_keeps_one_trailing_marker);
 #endif
     RUN_TEST(pipeline_env_access_configures_sequential_parallel_parity);
+    RUN_TEST(pipeline_go_env_tag_configures_struct);
     RUN_TEST(pipeline_cpp_bare_call_unrelated_method_seq_par_parity_issue3475);
     RUN_TEST(pipeline_cpp_bare_call_shapes_seq_par_issue3475);
     RUN_TEST(pipeline_cpp_bare_call_unclean_facts_keep_issue3475);
