@@ -122,6 +122,13 @@ typedef struct {
     int lambda_count;
     int lambda_cap;
 
+    // Last answer of py_type_argument_attribute: the attribute's source, the
+    // class of the type argument, the start of the function.
+    const char *type_arg_text;
+    const char *type_arg_class;
+    uint32_t type_arg_func;
+    bool type_arg_fits;
+
     // Dict-literal-as-dispatch-table tracking.
     CBMDictLiteralEntry *dict_literals;
     int dict_literal_count;

@@ -6250,6 +6250,10 @@ static int pxc_field_items(CBMArena *arena, const CBMFileResult *fr, const pxc_e
         const char *name = e->field_type_name ? e->field_type_name(arena, ft->type_text)
                                               : pxc_py_annotation_type_name(arena, ft->type_text);
         const char *qn = name ? pxc_resolve_base_qn(bs, name, module_qn, NULL) : NULL;
+        /* Python: a field of another type is declared all the same, "name:". */
+        if (!qn && bs->lang == CBM_LANG_PYTHON) {
+            qn = "";
+        }
         if (qn && ft->field_name && ft->field_name[0]) {
             items[n++] = (pxc_field_item_t){ft->class_qn, ft->field_name, qn, 0};
         }
