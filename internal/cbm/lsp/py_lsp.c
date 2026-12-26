@@ -4856,6 +4856,38 @@ static const char **py_split_subscript_args(CBMArena *arena, const char *s, int 
     return out;
 }
 
+/* The members of `A | B | None`, split at the bars outside brackets. NULL when
+ * the text has no such bar. */
+static const char **py_split_union(CBMArena *arena, const char *ann, int *out_n) {
+    int bars = 0;
+    int depth = 0;
+    for (const char *p = ann; *p; p++) {
+        depth += (*p == '[' || *p == '(' || *p == '{') - (*p == ']' || *p == ')' || *p == '}');
+        bars += *p == '|' && depth == 0;
+    }
+    const char **out =
+        bars > 0 ? (const char **)cbm_arena_alloc(arena, (size_t)(bars + 2) * sizeof(const char *))
+                 : NULL;
+    *out_n = 0;
+    if (!out)
+        return NULL;
+    const char *start = ann;
+    depth = 0;
+    for (const char *p = ann;; p++) {
+        if (!*p || (*p == '|' && depth == 0)) {
+            char *part = py_trim_ws(arena, start, (size_t)(p - start));
+            if (part && part[0])
+                out[(*out_n)++] = part;
+            if (!*p)
+                break;
+            start = p + 1;
+        }
+        depth += (*p == '[' || *p == '(' || *p == '{') - (*p == ']' || *p == ')' || *p == '}');
+    }
+    out[*out_n] = NULL;
+    return out;
+}
+
 /* The resolved type identities of the cross-file def whose annotations are
  * being parsed (CBMLSPDef.type_scope, resolved once in the scope of the module
  * that wrote them, indexed). Bound by py_register_lsp_defs around one def's
@@ -4874,6 +4906,19 @@ static const CBMType *py_parse_type_text_qn(CBMArena *arena, const char *ann,
             memcpy(unquoted, ann + 1, len - 2);
             unquoted[len - 2] = '\0';
             return py_parse_type_text_qn(arena, unquoted, module_qn);
+        }
+    }
+
+    // `A | B`, before the brackets: `list[A] | list[B]` is no subscript.
+    int member_n = 0;
+    const char **member_strs = py_split_union(arena, ann, &member_n);
+    if (member_strs && member_n >= 2) {
+        const CBMType **members = (const CBMType **)cbm_arena_alloc(
+            arena, (size_t)(member_n + 1) * sizeof(const CBMType *));
+        if (members) {
+            for (int i = 0; i < member_n; i++)
+                members[i] = py_parse_type_text_qn(arena, member_strs[i], module_qn);
+            return cbm_type_union(arena, members, member_n);
         }
     }
 
@@ -4974,42 +5019,6 @@ static const CBMType *py_parse_type_text_qn(CBMArena *arena, const char *ann,
         }
     }
 
-    {
-        int cap = 4;
-        const char **out =
-            (const char **)cbm_arena_alloc(arena, (size_t)(cap + 1) * sizeof(const char *));
-        if (out) {
-            int onum = 0;
-            int d2 = 0;
-            size_t start = 0;
-            bool seen_pipe = false;
-            for (size_t j = 0; j <= len; j++) {
-                char cc = (j < len) ? ann[j] : '|';
-                if (cc == '[' || cc == '(' || cc == '{')
-                    d2++;
-                else if (cc == ']' || cc == ')' || cc == '}')
-                    d2--;
-                else if (cc == '|' && d2 == 0) {
-                    seen_pipe = (j < len);
-                    char *p = py_trim_ws(arena, ann + start, j - start);
-                    if (p && p[0] && onum < cap)
-                        out[onum++] = p;
-                    start = j + 1;
-                }
-            }
-            if (seen_pipe && onum >= 2) {
-                const CBMType **members = (const CBMType **)cbm_arena_alloc(
-                    arena, (size_t)(onum + 1) * sizeof(const CBMType *));
-                if (members) {
-                    for (int j = 0; j < onum; j++) {
-                        members[j] = py_parse_type_text_qn(arena, out[j], module_qn);
-                    }
-                    return cbm_type_union(arena, members, onum);
-                }
-            }
-        }
-    }
-
     static const char *builtins[] = {"int",     "str",       "bool",   "float", "bytes", "None",
                                      "complex", "bytearray", "object", "type",  NULL};
     for (int i = 0; builtins[i]; i++) {
@@ -5099,6 +5108,19 @@ static const CBMType *py_resolve_annotation(PyLSPContext *ctx, const char *ann) 
             memcpy(unquoted, ann + 1, len - 2);
             unquoted[len - 2] = '\0';
             return py_resolve_annotation(ctx, unquoted);
+        }
+    }
+
+    // `A | B`, before the brackets: `list[A] | list[B]` is no subscript.
+    int member_n = 0;
+    const char **member_strs = py_split_union(ctx->arena, ann, &member_n);
+    if (member_strs && member_n >= 2) {
+        const CBMType **members = (const CBMType **)cbm_arena_alloc(
+            ctx->arena, (size_t)(member_n + 1) * sizeof(const CBMType *));
+        if (members) {
+            for (int i = 0; i < member_n; i++)
+                members[i] = py_resolve_annotation(ctx, member_strs[i]);
+            return cbm_type_union(ctx->arena, members, member_n);
         }
     }
 
@@ -5197,58 +5219,6 @@ static const CBMType *py_resolve_annotation(PyLSPContext *ctx, const char *ann) 
                     return cbm_type_template(ctx->arena, btrim, arg_types, arg_n);
                 }
                 return py_resolve_annotation(ctx, btrim);
-            }
-        }
-    }
-
-    // X | Y top-level union (PEP 604).
-    {
-        int depth = 0;
-        for (size_t i = 0; i < len; i++) {
-            char c = ann[i];
-            if (c == '[' || c == '(' || c == '{')
-                depth++;
-            else if (c == ']' || c == ')' || c == '}')
-                depth--;
-            else if (c == '|' && depth == 0) {
-                int n = 0;
-                const char **parts = py_split_subscript_args(ctx->arena, ann, &n);
-                // py_split splits on commas — manually split on '|' at depth 0
-                (void)parts;
-                (void)n;
-                // Simpler: walk again splitting on '|'.
-                int cap = 4;
-                const char **out = (const char **)cbm_arena_alloc(
-                    ctx->arena, (size_t)(cap + 1) * sizeof(const char *));
-                if (!out)
-                    break;
-                int onum = 0;
-                int d2 = 0;
-                size_t start = 0;
-                for (size_t j = 0; j <= len; j++) {
-                    char cc = (j < len) ? ann[j] : '|';
-                    if (cc == '[' || cc == '(' || cc == '{')
-                        d2++;
-                    else if (cc == ']' || cc == ')' || cc == '}')
-                        d2--;
-                    else if (cc == '|' && d2 == 0) {
-                        char *p = py_trim_ws(ctx->arena, ann + start, j - start);
-                        if (p && p[0] && onum < cap)
-                            out[onum++] = p;
-                        start = j + 1;
-                    }
-                }
-                if (onum >= 2) {
-                    const CBMType **members = (const CBMType **)cbm_arena_alloc(
-                        ctx->arena, (size_t)(onum + 1) * sizeof(const CBMType *));
-                    if (!members)
-                        break;
-                    for (int j = 0; j < onum; j++) {
-                        members[j] = py_resolve_annotation(ctx, out[j]);
-                    }
-                    return cbm_type_union(ctx->arena, members, onum);
-                }
-                break;
             }
         }
     }
@@ -7695,12 +7665,13 @@ static bool py_register_def(CBMArena *arena, CBMTypeRegistry *reg, CBMDefinition
         py_register_func_decorators(&rf, d->decorators);
 
         const CBMType **ret_types = NULL;
-        // Prefer d->return_type (full text) when it has subscript brackets
+        // Prefer d->return_type (full text) when it has subscript brackets or
+        // is a union: the array form keeps the first word of `Foo | None`
         // — extract_defs.c::extract_return_types strips them in its array
         // form, which loses subscript args like Optional[Foo]. d->return_type
         // is the cbm_node_text of the whole annotation node, which is the
         // form py_parse_type_text_qn expects.
-        bool prefer_full = d->return_type && d->return_type[0] && strchr(d->return_type, '[');
+        bool prefer_full = d->return_type && d->return_type[0] && strpbrk(d->return_type, "[|");
         if (prefer_full) {
             ret_types = (const CBMType **)cbm_arena_alloc(arena, 2 * sizeof(const CBMType *));
             ret_types[0] = py_parse_type_text_qn(arena, d->return_type, module_qn);
