@@ -7,6 +7,7 @@
 #include "test_framework.h"
 #include "../src/foundation/compat.h"
 #include "../src/foundation/compat_thread.h"
+#include "../src/foundation/mem_core.h"
 #include <semantic/rotsq.h>
 #include <semantic/semantic.h>
 
@@ -324,6 +325,79 @@ TEST(sem_corpus_idf) {
     /* IDF for "b" (appears in 1 doc): log(2/1) > 0 */
     float idf_b = cbm_sem_corpus_idf(c, "b");
     ASSERT_TRUE(idf_b > 0.0f);
+    cbm_sem_corpus_free(c);
+    PASS();
+}
+
+static double sem_elapsed_ms(struct timespec a, struct timespec b) {
+    return ((double)(b.tv_sec - a.tv_sec) * 1000.0) + ((double)(b.tv_nsec - a.tv_nsec) / 1e6);
+}
+
+/* Large growing vocabulary across 2,000 docs (12,002 unique tokens):
+ * verifies doc_freq/IDF accuracy with per-doc duplicates and measures
+ * add_doc wall-clock latency + SEMANTIC memory footprint. */
+TEST(sem_corpus_add_doc_large_vocab_idf) {
+    enum { GROW_DOCS = 1500, STEADY_DOCS = 500, UNIQ_PER_DOC = 8, TOKENS_PER_DOC = 11 };
+    cbm_sem_corpus_t *c = cbm_sem_corpus_new();
+    ASSERT_NOT_NULL(c);
+
+    char tok_buf[UNIQ_PER_DOC][32];
+    const char *doc[TOKENS_PER_DOC];
+
+    struct timespec t0, t1, t2;
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t0);
+
+    for (int d = 0; d < GROW_DOCS; d++) {
+        doc[0] = "shared_dup";
+        doc[1] = "shared_dup"; /* duplicate within doc: doc_freq increments once */
+        doc[2] = (d % 2 == 0) ? "shared_even" : "shared_dup";
+        for (int k = 0; k < UNIQ_PER_DOC; k++) {
+            (void)snprintf(tok_buf[k], sizeof(tok_buf[k]), "tok_%d_%d", d, k);
+            doc[3 + k] = tok_buf[k];
+        }
+        cbm_sem_corpus_add_doc(c, doc, TOKENS_PER_DOC);
+    }
+
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t1);
+
+    /* Phase 2: steady vocabulary (12,002 tokens already interned), isolates
+     * per-doc seen[] + doc_token_ids[] allocation overhead. */
+    cbm_mem_class_flush_thread();
+    cbm_mem_class_reset_peaks();
+    size_t live_before = cbm_mem_class_live_bytes(CBM_MEM_CLASS_SEMANTIC);
+
+    for (int k = 0; k < UNIQ_PER_DOC; k++) {
+        (void)snprintf(tok_buf[k], sizeof(tok_buf[k]), "tok_1000_%d", k);
+    }
+    for (int d = 0; d < STEADY_DOCS; d++) {
+        doc[0] = "shared_dup";
+        doc[1] = "shared_dup";
+        doc[2] = (d % 2 == 0) ? "shared_even" : "shared_dup";
+        for (int k = 0; k < UNIQ_PER_DOC; k++) {
+            doc[3 + k] = tok_buf[k];
+        }
+        cbm_sem_corpus_add_doc(c, doc, TOKENS_PER_DOC);
+    }
+
+    cbm_clock_gettime(CLOCK_MONOTONIC, &t2);
+    cbm_mem_class_flush_thread();
+    size_t live_after = cbm_mem_class_live_bytes(CBM_MEM_CLASS_SEMANTIC);
+    size_t peak_after = cbm_mem_class_peak_bytes(CBM_MEM_CLASS_SEMANTIC);
+
+    const int total_docs = GROW_DOCS + STEADY_DOCS;
+    ASSERT_EQ(cbm_sem_corpus_doc_count(c), total_docs);
+    ASSERT_EQ(cbm_sem_corpus_token_count(c), GROW_DOCS * UNIQ_PER_DOC + 2);
+    ASSERT_FLOAT_EQ(cbm_sem_corpus_idf(c, "shared_dup"), 0.0F, 1e-6);
+    ASSERT_FLOAT_EQ(cbm_sem_corpus_idf(c, "shared_even"), logf(2.0F), 1e-5);
+    ASSERT_FLOAT_EQ(cbm_sem_corpus_idf(c, "tok_0_0"), logf((float)total_docs), 1e-5);
+    ASSERT_FLOAT_EQ(cbm_sem_corpus_idf(c, "tok_1000_0"),
+                    logf((float)total_docs / (float)(1 + STEADY_DOCS)), 1e-5);
+
+    printf("\n    [bench] grow(%d docs, %d vocab)=%.2f ms, steady(%d docs)=%.2f ms, "
+           "sem_live=%zu->%zu B, sem_peak=%zu B\n",
+           GROW_DOCS, cbm_sem_corpus_token_count(c), sem_elapsed_ms(t0, t1), STEADY_DOCS,
+           sem_elapsed_ms(t1, t2), live_before, live_after, peak_after);
+
     cbm_sem_corpus_free(c);
     PASS();
 }
@@ -915,6 +989,7 @@ SUITE(semantic) {
     RUN_TEST(sem_corpus_new_free);
     RUN_TEST(sem_corpus_add_one_doc);
     RUN_TEST(sem_corpus_idf);
+    RUN_TEST(sem_corpus_add_doc_large_vocab_idf);
     RUN_TEST(sem_corpus_index_accessors_match_name_lookups);
     RUN_TEST(sem_tfidf_terms_compare_vocabulary_not_positions);
     RUN_TEST(sem_combine_weighs_signals);
