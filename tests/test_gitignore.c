@@ -438,7 +438,61 @@ TEST(gi_character_classes_do_not_cross_path_separators) {
     PASS();
 }
 
+/* What counts as a member of a bracket class: a leading ']', POSIX classes, and
+ * what may start a range.
+ * Expected values checked with `git check-ignore --no-index`. */
+TEST(gi_character_class_members) {
+    const struct {
+        const char *pattern, *path;
+        bool ignored;
+    } rows[] = {
+        /* ']' in first position does not close the class */
+        {"x[]a]", "x]", true},
+        {"x[]a]", "xa", true},
+        {"x[]a]", "xb", false},
+        {"x[!]a]", "xb", true},
+        {"x[!]a]", "x]", false},
+        {"x[^]]", "xb", true},
+        {"x[]-a]", "x_", true},
+        {"x[]", "x]", false},
+        {"x[!]", "xb", false},
+        /* POSIX classes */
+        {"*.[[:digit:]]", "grub.1", true},
+        {"*.[[:digit:]]", "grub.c", false},
+        {"*.[[:digit:]]", "grub.d", false},
+        {"v[[:alpha:]_]", "v_", true},
+        {"v[[:alpha:]_]", "v1", false},
+        {"v[![:space:]]", "v1", true},
+        {"v[![:space:]]", "v ", false},
+        {"v[[:upper:][:digit:]]", "v7", true},
+        {"v[[:upper:][:digit:]]", "vx", false},
+        {"v[[:digit:]-z]", "v-", true},
+        {"v[[:digit:]-z]", "vb", false},
+        /* an unknown name matches nothing; without ":]" the '[' is a member */
+        {"v[[:nope:]a]", "va", false},
+        {"v[![:nope:]]", "va", false},
+        {"v[[:a]", "v[", true},
+        {"v[[:]", "v:", true},
+        /* the end of a range does not start another one */
+        {"v[a-c-e]", "vd", false},
+        {"v[a-c-e]", "v-", true},
+    };
+    for (size_t i = 0; i < sizeof(rows) / sizeof(rows[0]); i++) {
+        cbm_gitignore_t *gi = cbm_gitignore_parse(rows[i].pattern);
+        ASSERT_NOT_NULL(gi);
+        bool ignored = cbm_gitignore_matches(gi, rows[i].path, false);
+        cbm_gitignore_free(gi);
+        if (ignored != rows[i].ignored) {
+            fprintf(stderr, "pattern %s path %s: ignored=%d\n", rows[i].pattern, rows[i].path,
+                    ignored);
+        }
+        ASSERT_EQ(ignored, rows[i].ignored);
+    }
+    PASS();
+}
+
 SUITE(gitignore) {
+    RUN_TEST(gi_character_class_members);
     RUN_TEST(gi_character_classes_do_not_cross_path_separators);
     RUN_TEST(gi_consecutive_stars_inside_component_do_not_cross_slash);
     RUN_TEST(gi_doublestar_backtracking_terminates);
