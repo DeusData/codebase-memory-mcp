@@ -2372,8 +2372,8 @@ void cbm_pipeline_mux_route_next(CBMCall *one, const char **rest, char *buf, siz
     *rest = comma ? comma + SKIP_ONE : NULL;
 }
 
-static const char *find_route_path_in_args(const CBMCall *call, const char **out_handler,
-                                           CBMLanguage lang) {
+const char *cbm_pipeline_route_path_in_args(const CBMCall *call, const char **out_handler,
+                                            CBMLanguage lang) {
     *out_handler = NULL;
     /* 1. First string arg starting with / */
     if (is_route_path_shaped(call->first_string_arg)) {
@@ -2381,7 +2381,7 @@ static const char *find_route_path_in_args(const CBMCall *call, const char **out
         return call->first_string_arg;
     }
     /* 1b. Go ServeMux pattern with a method or host before the path (#2537),
-     * read for Handle / HandleFunc only. MUST match pass_calls.c route_reg_path. */
+     * read for Handle / HandleFunc only. */
     const char *mux_path = cbm_pipeline_mux_route_path(call, lang);
     if (mux_path) {
         *out_handler = call->second_arg_name;
@@ -2643,12 +2643,14 @@ static bool pp_client_navigation_lang(CBMLanguage lang) {
            lang == CBM_LANG_SVELTE || lang == CBM_LANG_ASTRO;
 }
 
-/* Detect API paths in call arguments and create HTTP_CALLS edges. */
-static void detect_url_in_args(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source, const CBMCall *call,
-                               cbm_svc_kind_t svc, bool js_family) {
+/* Detect API paths in call arguments and create HTTP_CALLS edges. Both call
+ * passes ask here (pipeline_internal.h). */
+void cbm_pipeline_detect_url_in_args(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
+                                     const CBMCall *call, cbm_svc_kind_t svc, CBMLanguage lang) {
     /* Only the generic argument heuristic is suppressed: explicit HTTP service
      * classification above this call still emits its edge. */
-    if (cbm_service_pattern_is_client_navigation(js_family, call->callee_name)) {
+    if (cbm_service_pattern_is_client_navigation(pp_client_navigation_lang(lang),
+                                                 call->callee_name)) {
         return;
     }
     /* A resolved alias may be ASYNC even when its source spelling is unknown.
@@ -3017,7 +3019,7 @@ bool cbm_pipeline_emit_rpc_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
 
 /* When suppress_plain_calls is true (a TS/JS/TSX weak short-name member-call
  * match, #592/#606), every service classification below still runs — only the
- * plain CALLS fall-through (emit_normal_calls_edge) is skipped. detect_url_in_args
+ * plain CALLS fall-through (emit_normal_calls_edge) is skipped. The arg-URL step
  * and the HTTP/ASYNC/gRPC/GraphQL/tRPC/CONFIG/route branches are unaffected, so
  * a verb-suffix HTTP client (api.patch('/x')), broker, or route registration
  * keeps its edge; only the fabricated project CALLS edge is dropped. */
@@ -3044,7 +3046,7 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
 
     if (svc == CBM_SVC_ROUTE_REG) {
         const char *handler_ref = NULL;
-        const char *route_path = find_route_path_in_args(call, &handler_ref, lang);
+        const char *route_path = cbm_pipeline_route_path_in_args(call, &handler_ref, lang);
         if (route_path) {
             return emit_route_registration(gbuf, source, call, route_path, handler_ref, module_qn,
                                            project_name, result, registry, main_gbuf, imp_keys,
@@ -3075,7 +3077,7 @@ static bool emit_service_edge(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *source,
      * __route__ANY__ twin of the typed edge, which cross-repo matching then
      * bound to server handlers of any method. */
     if (!http_edge_emitted) {
-        detect_url_in_args(gbuf, source, call, svc, pp_client_navigation_lang(lang));
+        cbm_pipeline_detect_url_in_args(gbuf, source, call, svc, lang);
     }
     return calls_emitted;
 }
@@ -3104,7 +3106,7 @@ static bool emit_xlang_refused_route(cbm_gbuf_t *gbuf, const cbm_gbuf_node_t *so
         return false;
     }
     const char *handler_ref = NULL;
-    const char *route_path = find_route_path_in_args(call, &handler_ref, lang);
+    const char *route_path = cbm_pipeline_route_path_in_args(call, &handler_ref, lang);
     if (route_path) {
         return emit_route_registration(gbuf, source, call, route_path, handler_ref, module_qn,
                                        project_name, result, registry, main_gbuf, imp_keys,
@@ -4378,7 +4380,7 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
         /* Dynamic-language weak-member suppression (#592/#606/#1276). The
          * receiver-aware guard must NOT drop this call here: doing so would also
          * skip the #523 callee-name service bypass below, emit_service_edge's
-         * route/gRPC/config branches, and its detect_url_in_args
+         * route/gRPC/config branches, and its arg-URL step
          * (which classifies verb-suffix HTTP clients like api.patch('/x')).
          * Instead, defer to the emit path and suppress ONLY the plain-CALLS
          * fall-through (emit_normal_calls_edge), so every service edge stays
@@ -4575,7 +4577,8 @@ static void resolve_file_calls(resolve_ctx_t *rc, resolve_worker_state_t *ws, CB
                  * rust_crates_seed.c) while still allowing arg-URL folding
                  * (e.g. reqwest::Client::post(make_url(...)), #3115). */
                 if (rust_external) {
-                    detect_url_in_args(ws->local_edge_buf, source_node, call, CBM_SVC_NONE, false);
+                    cbm_pipeline_detect_url_in_args(ws->local_edge_buf, source_node, call,
+                                                    CBM_SVC_NONE, lang);
                 } else {
                     site_evidence->calls_emitted |= emit_service_edge(
                         ws->local_edge_buf, source_node, source_node, call, &fake_res, module_qn,

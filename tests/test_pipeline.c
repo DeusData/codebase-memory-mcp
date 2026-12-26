@@ -27110,7 +27110,7 @@ TEST(pipeline_tsjs_same_module_bound_receiver_not_bound_parallel) {
  * pass_parallel.c's resolve_file_calls). The guard must not drop a weak member
  * match before the service classification runs — it suppresses ONLY the plain
  * CALLS fall-through, so every service edge (HTTP_CALLS via the #523 callee
- * bypass or emit_service_edge's unconditional detect_url_in_args, Route via the
+ * bypass or emit_service_edge's unconditional arg-URL step, Route via the
  * ROUTE_REG fall-through, …) is emitted exactly as on main. These callees are
  * classified by main's verb-suffix + URL-arg heuristic, NOT by an HTTP library
  * name in the callee — a duplicated predicate keyed on the resolved QN lost them
@@ -27866,9 +27866,9 @@ TEST(pipeline_tsjs_receiver_parallel_keeps_service_edges) {
                     "  return request(app).get('/y');\n"
                     "}\n");
     /* `dev.load('/data')`: `.load` is NOT a route suffix and `dev` is not an HTTP
-     * lib, so main classifies it via the unconditional detect_url_in_args (URL
+     * lib, so main classifies it via the unconditional arg-URL step (URL
      * arg) -> HTTP_CALLS, while the weak plain match to ApiThing.load is the false
-     * edge that must be suppressed. This is exactly the detect_url_in_args path
+     * edge that must be suppressed. This is exactly the arg-URL step
      * the previous (predicate-duplicating) guard skipped by dropping the call
      * before emit_service_edge ran — the class of ~399 HTTP_CALLS it lost. */
     write_temp_file(tmp, "src/load.ts",
@@ -27914,7 +27914,7 @@ TEST(pipeline_tsjs_receiver_parallel_keeps_service_edges) {
     /* (1) Genuine HTTP_CALLS survive under the guard:
      *   - axios.get('/api/orders') -> 1 edge, typed GET (recognized lib #523
      *     callee bypass; no method-less arg-URL twin), and
-     *   - dev.load('/api/data')    -> 1 edge via detect_url_in_args, which runs
+     *   - dev.load('/api/data')    -> 1 edge via the arg-URL step, which runs
      *     after emit_service_edge's branch even when the plain fall-through is
      *     suppressed.
      * dev.load is the class the predicate-duplicating guard lost: `.load` is not
@@ -29032,7 +29032,7 @@ static int count_edges_with_url_path(cbm_store_t *s, const char *project, const 
     return n;
 }
 
-/* Distilled from PR #1245: detect_url_in_args (parallel resolver, >= 50 files)
+/* Distilled from PR #1245: the arg-URL step (parallel resolver, >= 50 files)
  * runs for EVERY resolved call with no callee gating, so a filesystem path
  * with a document/log extension passed to a project-defined open/read/write
  * helper passed normalize_url_arg (second slash, no space) and the route
@@ -31810,10 +31810,15 @@ TEST(pipeline_native_fetch_parallel_classified_as_http_calls) {
     PASS();
 }
 
+static int http_calls_with_prop(cbm_store_t *s, const char *project, const char *source_name,
+                                const char *prop);
+
 /* Native `fetch()` (#856): a LOCAL `fetch` definition must win over the
  * global-API guess. Registry resolution finds this project's own top-level
- * `fetch` function, so the call is a plain CALLS edge to it — never
- * HTTP_CALLS. Isolated in its own project: the registry's project-wide
+ * `fetch` function, so the call is a plain CALLS edge to it, never the native
+ * API's HTTP_CALLS. Its API-path argument still gets the arg-URL heuristic's
+ * edge, as a project wrapper's does (`callApi('/api/orders')`), on both
+ * resolvers (#2848). Isolated in its own project: the registry's project-wide
  * unique-name fallback means a local `fetch` anywhere in a project can
  * legitimately capture bare `fetch()` calls project-wide, so this must not
  * share a project with the genuine-native-fetch test above. */
@@ -31842,7 +31847,8 @@ TEST(pipeline_local_fetch_shadow_not_classified_as_http) {
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
 
-    ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HTTP_CALLS"), 0);
+    ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HTTP_CALLS"), 1);
+    ASSERT_EQ(http_calls_with_prop(s, project, "useLocalFetch", "\"via\":\"arg_url\""), 1);
     ASSERT_TRUE(cross_file_call_exists(s, project, "useLocalFetch", "fetch"));
 
     cbm_store_close(s);
@@ -31984,7 +31990,8 @@ TEST(pipeline_js_fetch_axios_options_method_parallel_issue1611) {
 }
 
 /* Issue #1611 control: a local `fetch(u, o)` function must still resolve
- * locally with zero HTTP_CALLS edges even when called with `{ method: 'POST' }`. */
+ * locally even when called with `{ method: 'POST' }`: no POST route, only the
+ * arg-URL heuristic's method-less edge a project wrapper gets (#2848). */
 TEST(pipeline_local_fetch_with_options_method_resolves_locally_issue1611) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_local_fetch_opt_XXXXXX");
@@ -32010,7 +32017,9 @@ TEST(pipeline_local_fetch_with_options_method_resolves_locally_issue1611) {
     cbm_store_t *s = cbm_store_open_path(db_path);
     ASSERT_NOT_NULL(s);
 
-    ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HTTP_CALLS"), 0);
+    ASSERT_EQ(cbm_store_count_edges_by_type(s, project, "HTTP_CALLS"), 1);
+    ASSERT_EQ(http_calls_with_prop(s, project, "submitLocal", "\"via\":\"arg_url\""), 1);
+    ASSERT_EQ(http_calls_to_route(s, project, "submitLocal", "__route__ANY__/api/orders"), 1);
     ASSERT_TRUE(cross_file_call_exists(s, project, "submitLocal", "fetch"));
 
     cbm_store_close(s);
@@ -32021,7 +32030,7 @@ TEST(pipeline_local_fetch_with_options_method_resolves_locally_issue1611) {
 
 /* A call the HTTP service patterns classify (axios, an axios.create instance)
  * gets exactly ONE HTTP_CALLS edge, typed with the verb its callee names. The
- * arg-URL heuristic (detect_url_in_args, via=arg_url) exists for calls the
+ * arg-URL heuristic (via=arg_url) exists for calls the
  * patterns do not know -- a local fetch wrapper such as callApi('/api/orders')
  * -- and must not add a second, method-less __route__ANY__ edge for the same
  * call site. On microsoft/healthcare-ai-model-evaluator 59 of 129 HTTP_CALLS
@@ -32090,11 +32099,9 @@ static int typed_http_no_url_twin_case(int fillers) {
         ASSERT_EQ(http_calls_to_route(s, project, typed[i].caller, "__route__ANY__"), 0);
         ASSERT_EQ(http_calls_to_route(s, project, typed[i].caller, "__route__"), 1);
     }
-    if (fillers > 0) {
-        /* Control: the heuristic still covers the call no pattern knows. The
-         * sequential resolver has no arg-URL heuristic yet (#2235). */
-        ASSERT_EQ(http_calls_to_route(s, project, "listOrders", "__route__ANY__"), 1);
-    }
+    /* Control: the heuristic still covers the call no pattern knows, on both
+     * resolvers (#2848). */
+    ASSERT_EQ(http_calls_to_route(s, project, "listOrders", "__route__ANY__"), 1);
 
     cbm_store_close(s);
     cbm_pipeline_free(p);
@@ -32217,7 +32224,7 @@ TEST(pipeline_angular_http_client_typed_sequential) {
     return angular_http_client_typed_case(0);
 }
 
-/* #2768: the arg-URL heuristic (detect_url_in_args, via=arg_url) covers calls
+/* #2768: the arg-URL heuristic (via=arg_url) covers calls
  * no service pattern knows, and it now types the edge with the verb the callee
  * names instead of minting a method-less __route__ANY__ route. Two wrapper
  * shapes reach it on the parallel resolver:
@@ -32227,8 +32234,8 @@ TEST(pipeline_angular_http_client_typed_sequential) {
  *   - a route-verb wrapper (`.get`) whose URL is not route shaped for the
  *     registration reader: here a keyword it does not read as a path
  *     (`self.session.get(resource="/items/list")`).
- * Parallel only: the sequential resolver has no arg-URL heuristic (#2848). */
-TEST(pipeline_arg_url_wrapper_call_typed_with_verb_issue2768) {
+ * `fillers` > 0 selects the parallel resolver, 0 the sequential one (#2848). */
+static int arg_url_wrapper_verb_case(int fillers) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_arg_url_verb_XXXXXX");
     if (!cbm_mkdtemp(tmp)) {
@@ -32265,7 +32272,7 @@ TEST(pipeline_arg_url_wrapper_call_typed_with_verb_issue2768) {
                     "\n"
                     "    def read_items(self):\n"
                     "        return self.session.get(resource=\"/items/list\")\n");
-    for (int i = 0; i < 52; i++) {
+    for (int i = 0; i < fillers; i++) {
         char name[64];
         char body[128];
         snprintf(name, sizeof(name), "src/filler%d.ts", i);
@@ -32313,6 +32320,14 @@ TEST(pipeline_arg_url_wrapper_call_typed_with_verb_issue2768) {
     PASS();
 }
 
+TEST(pipeline_arg_url_wrapper_call_typed_with_verb_issue2768) {
+    return arg_url_wrapper_verb_case(52);
+}
+
+TEST(pipeline_arg_url_wrapper_call_typed_with_verb_sequential_issue2768) {
+    return arg_url_wrapper_verb_case(0);
+}
+
 /* HTTP_CALLS edges out of the function `source_name` whose properties
  * contain `prop`. */
 static int http_calls_with_prop(cbm_store_t *s, const char *project, const char *source_name,
@@ -32345,9 +32360,9 @@ static int http_calls_with_prop(cbm_store_t *s, const char *project, const char 
  * HTTP_CALLS edge typed with the client's verb, or a method-less one inside a
  * call no HTTP pattern knows (a pagination constructor). The folded value
  * never reaches the route-registration reader (#3114): no CALLS edge to a
- * Route. The pad files select the parallel resolver, the only one with the
- * arg-URL heuristic (#2848). */
-TEST(pipeline_rust_url_helper_mints_http_call_issue3115) {
+ * Route. `pad_files` > 0 selects the parallel resolver, 0 the sequential one
+ * (#2848). */
+static int rust_url_helper_case(int pad_files) {
     char tmp[256];
     snprintf(tmp, sizeof(tmp), "/tmp/cbm_rust_url_helper_XXXXXX");
     if (!cbm_mkdtemp(tmp)) {
@@ -32383,7 +32398,7 @@ TEST(pipeline_rust_url_helper_mints_http_call_issue3115) {
         "    }\n"
         "}\n");
     cbm_pipeline_t *p = NULL;
-    cbm_store_t *s = rust_fixture_run(tmp, 52, "rust_url_helper.db", &p);
+    cbm_store_t *s = rust_fixture_run(tmp, pad_files, "rust_url_helper.db", &p);
     ASSERT_NOT_NULL(s);
     const char *project = cbm_pipeline_project_name(p);
 
@@ -32405,6 +32420,14 @@ TEST(pipeline_rust_url_helper_mints_http_call_issue3115) {
     cbm_pipeline_free(p);
     th_rmtree(tmp);
     PASS();
+}
+
+TEST(pipeline_rust_url_helper_mints_http_call_issue3115) {
+    return rust_url_helper_case(52);
+}
+
+TEST(pipeline_rust_url_helper_mints_http_call_sequential_issue3115) {
+    return rust_url_helper_case(0);
 }
 
 /* #3114: Rust HTTP client calls (reqwest typed local / `&Client` param / struct
@@ -58088,6 +58111,312 @@ TEST(pipeline_c_header_edit_refreshes_includers_incrementally) {
     PASS();
 }
 
+/* Every node row and every edge row of the graph at `db_path` as one text, a
+ * row per line in sorted order; NULL when it cannot be read. The properties of
+ * CALLS and CONFIGURES edges are left out: one worker still writes their keys
+ * in another order and their argument text unshortened (#2848). */
+static char *route_parity_rows(const char *db_path) {
+    static const char *const queries[] = {
+        "SELECT label||'|'||qualified_name||'|'||file_path||'|'||start_line||'|'||end_line||'|'||"
+        "properties FROM nodes ORDER BY 1",
+        "SELECT e.type||'|'||s.qualified_name||'|'||t.qualified_name||'|'||CASE WHEN e.type IN "
+        "('CALLS','CONFIGURES') THEN '' ELSE e.properties END FROM edges e JOIN nodes s ON "
+        "s.id=e.source_id JOIN nodes t ON t.id=e.target_id ORDER BY 1",
+    };
+    sqlite3 *db = NULL;
+    size_t len = 0;
+    size_t cap = CBM_SZ_4K;
+    char *text = malloc(cap);
+    bool ok = text && sqlite3_open_v2(db_path, &db, SQLITE_OPEN_READONLY, NULL) == SQLITE_OK;
+    for (size_t q = 0; ok && q < sizeof(queries) / sizeof(queries[0]); q++) {
+        sqlite3_stmt *stmt = NULL;
+        ok = sqlite3_prepare_v2(db, queries[q], -1, &stmt, NULL) == SQLITE_OK;
+        while (ok && sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *row = (const char *)sqlite3_column_text(stmt, 0);
+            size_t n = row ? strlen(row) : 0;
+            while (ok && len + n + 2 > cap) {
+                char *grown = realloc(text, cap * 2);
+                ok = grown != NULL;
+                text = grown ? grown : text;
+                cap *= 2;
+            }
+            if (ok) {
+                memcpy(text + len, row ? row : "", n);
+                len += n;
+                text[len++] = '\n';
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+    sqlite3_close(db);
+    if (!ok) {
+        free(text);
+        return NULL;
+    }
+    text[len] = '\0';
+    return text;
+}
+
+/* Rows of `a` and `b`, NULL ones included, are the same; else print the first
+ * row they differ in. */
+static bool route_parity_same(const char *a, const char *b, const char *name_a,
+                              const char *name_b) {
+    if (a && b && strcmp(a, b) == 0) {
+        return true;
+    }
+    if (a && b) {
+        size_t i = 0;
+        size_t line = 0;
+        while (a[i] && a[i] == b[i]) {
+            line = a[i] == '\n' ? i + 1 : line;
+            i++;
+        }
+        printf("  first differing row\n  %s: %.*s\n  %s: %.*s\n", name_a,
+               (int)strcspn(a + line, "\n"), a + line, name_b, (int)strcspn(b + line, "\n"),
+               b + line);
+    }
+    return false;
+}
+
+static int route_parity_count(const char *text, const char *needle) {
+    int n = 0;
+    for (const char *at = text ? strstr(text, needle) : NULL; at; at = strstr(at + 1, needle)) {
+        n++;
+    }
+    return n;
+}
+
+/* #2848: the route is a way to build the graph, not a level of quality. A
+ * multi-language project past MIN_FILES_FOR_PARALLEL, indexed with one worker
+ * (sequential) and with four (parallel), gives the same nodes and edges:
+ * Routes of Flask and FastAPI decorators, a FastAPI router mounted at a
+ * `prefix=`, an Express app and a Go mux, typed HTTP calls (requests, axios),
+ * calls that name a URL in an argument (project wrappers, a route verb on an
+ * untyped receiver, a Rust client of another crate), a test, and class
+ * hierarchies in Python, TypeScript and Java. The sequential route had no
+ * arg-URL step and read no `prefix=`: the four "via":"arg_url" HTTP_CALLS
+ * edges, their Routes and the mount came from four workers only. */
+TEST(pipeline_sequential_and_parallel_route_build_one_graph_issue2848) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_route_parity_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char root[512];
+    snprintf(root, sizeof(root), "%s/repo", tmp);
+    write_temp_file(root, "api/views.py",
+                    "from flask import Flask\n"
+                    "import requests\n"
+                    "\n"
+                    "app = Flask(__name__)\n"
+                    "\n"
+                    "\n"
+                    "@app.route(\"/api/items\")\n"
+                    "def list_items():\n"
+                    "    return fetch_stock()\n"
+                    "\n"
+                    "\n"
+                    "def fetch_stock():\n"
+                    "    return requests.get(\"http://inventory/api/stock\")\n");
+    write_temp_file(root, "api/cart.py",
+                    "def send(method, path):\n"
+                    "    return method + path\n"
+                    "\n"
+                    "\n"
+                    "def add_item():\n"
+                    "    return send(\"POST\", \"/api/cart\")\n"
+                    "\n"
+                    "\n"
+                    "def read_items(client):\n"
+                    "    return client.get(resource=\"/api/items/list\")\n");
+    write_temp_file(root, "api/routers.py",
+                    "from fastapi import FastAPI, APIRouter\n"
+                    "\n"
+                    "service = FastAPI()\n"
+                    "stock_router = APIRouter()\n"
+                    "\n"
+                    "\n"
+                    "@stock_router.get(\"/stock\")\n"
+                    "def stock():\n"
+                    "    return []\n"
+                    "\n"
+                    "\n"
+                    "service.include_router(stock_router, prefix=\"/api/v1\")\n");
+    write_temp_file(root, "api/shapes.py",
+                    "class Shape:\n"
+                    "    def area(self):\n"
+                    "        return 0\n"
+                    "\n"
+                    "\n"
+                    "class Square(Shape):\n"
+                    "    def area(self):\n"
+                    "        return 4\n");
+    write_temp_file(root, "tests/test_cart.py",
+                    "from api.cart import add_item\n"
+                    "\n"
+                    "\n"
+                    "def test_add_item():\n"
+                    "    assert add_item()\n");
+    write_temp_file(root, "web/orders.ts",
+                    "import axios from 'axios';\n"
+                    "\n"
+                    "function callApi(path: string): Promise<Response> {\n"
+                    "  return fetch(path);\n"
+                    "}\n"
+                    "\n"
+                    "export function listOrders() {\n"
+                    "  return callApi('/api/orders');\n"
+                    "}\n"
+                    "\n"
+                    "export function createOrder(body: unknown) {\n"
+                    "  return axios.post('/api/orders', body);\n"
+                    "}\n"
+                    "\n"
+                    "export class Repo {\n"
+                    "  find(): number {\n"
+                    "    return 0;\n"
+                    "  }\n"
+                    "}\n"
+                    "\n"
+                    "export class OrderRepo extends Repo {\n"
+                    "  find(): number {\n"
+                    "    return 1;\n"
+                    "  }\n"
+                    "}\n");
+    write_temp_file(root, "server/app.js",
+                    "const express = require('express');\n"
+                    "const app = express();\n"
+                    "\n"
+                    "function orders(req, res) {\n"
+                    "  res.send('ok');\n"
+                    "}\n"
+                    "\n"
+                    "app.get('/api/orders', orders);\n");
+    write_temp_file(root, "svc/main.go",
+                    "package main\n"
+                    "\n"
+                    "import \"net/http\"\n"
+                    "\n"
+                    "func health(w http.ResponseWriter, r *http.Request) {}\n"
+                    "\n"
+                    "func main() {\n"
+                    "\thttp.HandleFunc(\"/health\", health)\n"
+                    "}\n");
+    write_temp_file(root, "svc/users.rs",
+                    "pub struct Users {\n"
+                    "    pub client: reqwest::Client,\n"
+                    "    pub base: url::Url,\n"
+                    "}\n"
+                    "\n"
+                    "impl Users {\n"
+                    "    fn make_url(&self, endpoint: &str) -> Result<url::Url, Error> {\n"
+                    "        Ok(self.base.join(endpoint)?)\n"
+                    "    }\n"
+                    "\n"
+                    "    pub fn create_user(&self) -> Result<(), Error> {\n"
+                    "        let _r = self.client.post(self.make_url(\"v2/users\")?).build()?;\n"
+                    "        Ok(())\n"
+                    "    }\n"
+                    "}\n");
+    write_temp_file(root, "shop/Animal.java",
+                    "package shop;\n"
+                    "\n"
+                    "class Animal {\n"
+                    "    void speak() {}\n"
+                    "}\n"
+                    "\n"
+                    "class Dog extends Animal {\n"
+                    "    @Override\n"
+                    "    void speak() {}\n"
+                    "}\n");
+    for (int i = 0; i < 50; i++) {
+        char name[64];
+        char body[96];
+        snprintf(name, sizeof(name), "fill/fill_%02d.py", i);
+        snprintf(body, sizeof(body), "def fill_%02d():\n    return %d\n", i, i);
+        write_temp_file(root, name, body);
+    }
+
+    static const char *const workers[] = {"1", "4"};
+    enum { RUNS = sizeof(workers) / sizeof(workers[0]) };
+    const char *old = getenv("CBM_WORKERS");
+    char *saved = old ? strdup(old) : NULL;
+    int rc[RUNS];
+    char *rows[RUNS];
+    for (int i = 0; i < RUNS; i++) {
+        char db[512];
+        snprintf(db, sizeof(db), "%s/graph%d.db", tmp, i);
+        cbm_setenv("CBM_WORKERS", workers[i], 1);
+        rc[i] = inc_root_index_from(root, db, root);
+        rows[i] = route_parity_rows(db);
+    }
+    inc_restore_workers(saved);
+    th_rmtree(tmp);
+    bool same = route_parity_same(rows[0], rows[1], "one worker", "four workers");
+    int arg_url[RUNS];
+    int handles[RUNS];
+    for (int i = 0; i < RUNS; i++) {
+        arg_url[i] = route_parity_count(rows[i], "\"via\":\"arg_url\"");
+        handles[i] = route_parity_count(rows[i], "\nHANDLES|");
+        free(rows[i]);
+    }
+    for (int i = 0; i < RUNS; i++) {
+        ASSERT_EQ(rc[i], 0);
+        ASSERT_EQ(arg_url[i], 4);
+        ASSERT_EQ(handles[i], 5);
+    }
+    ASSERT(same);
+    PASS();
+}
+
+/* #2848: a project of 50 files or fewer is indexed on the sequential route and
+ * updated on the parallel one (closure repair). A comment added to its one
+ * file must not give it the HTTP_CALLS edge of `send("POST", "/api/cart")`
+ * that its full index lacked: the update and a fresh full index of the same
+ * file give the same graph, and both have the edge. */
+TEST(pipeline_small_project_update_matches_full_index_issue2848) {
+    char tmp[256];
+    snprintf(tmp, sizeof(tmp), "%s/cbm_small_update_XXXXXX", cbm_tmpdir());
+    ASSERT_NOT_NULL(cbm_mkdtemp(tmp));
+    char root[512];
+    snprintf(root, sizeof(root), "%s/repo", tmp);
+    static const char cart[] = "def send(method, path):\n"
+                               "    return method + path\n"
+                               "\n"
+                               "\n"
+                               "def add_item():\n"
+                               "    return send(\"POST\", \"/api/cart\")\n";
+    write_temp_file(root, "cart.py", cart);
+    char db[512];
+    char fresh_db[512];
+    snprintf(db, sizeof(db), "%s/graph.db", tmp);
+    snprintf(fresh_db, sizeof(fresh_db), "%s/fresh.db", tmp);
+    int rc_full = inc_root_index_from(root, db, root);
+    char *full_rows = route_parity_rows(db);
+    char edited[sizeof(cart) + 16];
+    snprintf(edited, sizeof(edited), "%s# a comment\n", cart);
+    write_temp_file(root, "cart.py", edited);
+    cbm_pipeline_incremental_test_reset_faults();
+    int rc_incr = inc_root_index_from(root, db, root);
+    cbm_incremental_route_t route = cbm_pipeline_incremental_test_last_route();
+    int rc_fresh = inc_root_index_from(root, fresh_db, root);
+    char *incr_rows = route_parity_rows(db);
+    char *fresh_rows = route_parity_rows(fresh_db);
+    th_rmtree(tmp);
+    bool same = route_parity_same(incr_rows, fresh_rows, "update", "full index");
+    int full_calls = route_parity_count(full_rows, "\"via\":\"arg_url\"");
+    int incr_calls = route_parity_count(incr_rows, "\"via\":\"arg_url\"");
+    free(full_rows);
+    free(incr_rows);
+    free(fresh_rows);
+    ASSERT_EQ(rc_full, 0);
+    ASSERT_EQ(rc_incr, 0);
+    ASSERT_EQ(route, CBM_INCREMENTAL_ROUTE_CLOSURE_REPAIR);
+    ASSERT_EQ(rc_fresh, 0);
+    ASSERT_EQ(full_calls, 1);
+    ASSERT_EQ(incr_calls, 1);
+    ASSERT(same);
+    PASS();
+}
+
 /* The graph's content digest of a full index whose directory walk delivers
  * the files in the order `seed` gives. */
 static bool listing_order_digest(const char *root, const char *db, uint32_t seed,
@@ -60255,6 +60584,8 @@ TEST(pipeline_cpp_namespace_includers_over_budget_decline_to_full) {
 SUITE(pipeline) {
     RUN_TEST(pipeline_cpp_update_keeps_calls_onto_unclear_class);
     RUN_TEST(pipeline_c_header_edit_refreshes_includers_incrementally);
+    RUN_TEST(pipeline_sequential_and_parallel_route_build_one_graph_issue2848);
+    RUN_TEST(pipeline_small_project_update_matches_full_index_issue2848);
     RUN_TEST(pipeline_graph_does_not_follow_listing_order);
     RUN_TEST(pipeline_graph_does_not_follow_listing_order_parallel);
     RUN_TEST(pipeline_c_include_lookup_uses_repo_root);
@@ -60742,7 +61073,9 @@ SUITE(pipeline_b) {
     RUN_TEST(pipeline_angular_http_client_typed_parallel);
     RUN_TEST(pipeline_angular_http_client_typed_sequential);
     RUN_TEST(pipeline_arg_url_wrapper_call_typed_with_verb_issue2768);
+    RUN_TEST(pipeline_arg_url_wrapper_call_typed_with_verb_sequential_issue2768);
     RUN_TEST(pipeline_rust_url_helper_mints_http_call_issue3115);
+    RUN_TEST(pipeline_rust_url_helper_mints_http_call_sequential_issue3115);
     RUN_TEST(pipeline_rust_url_helper_no_fabrication_issue3115);
     RUN_TEST(pipeline_rust_http_client_not_route_sequential_issue3114);
     RUN_TEST(pipeline_rust_http_client_not_route_parallel_issue3114);
