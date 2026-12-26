@@ -3033,7 +3033,8 @@ static bool eval_condition(const cbm_condition_t *c, binding_t *b) {
         actual = c->coalesce_default;
     }
     if (!actual) {
-        return true;
+        static const char *const null_op[2] = {"IS NULL", "IS NOT NULL"};
+        return strcmp(c->op, null_op[(int)c->negated]) == 0;
     }
 
     bool result;
