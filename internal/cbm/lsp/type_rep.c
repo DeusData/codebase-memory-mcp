@@ -271,7 +271,9 @@ const CBMType *cbm_type_union(CBMArena *a, const CBMType **members, int count) {
         return &unknown_singleton;
 
     // Flatten: nested UNIONs unfold their members into the parent.
-    int flat_cap = count * 2 + 4;
+    int flat_cap = 1;
+    for (int i = 0; i < count; i++)
+        flat_cap += cbm_type_is_union(members[i]) ? members[i]->data.union_type.count : 1;
     const CBMType **flat = (const CBMType **)cbm_arena_alloc(a, flat_cap * sizeof(const CBMType *));
     if (!flat)
         return &unknown_singleton;
