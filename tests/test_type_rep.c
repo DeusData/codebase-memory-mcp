@@ -56,6 +56,43 @@ TEST(typerep_union_flattens_nested) {
     PASS();
 }
 
+TEST(typerep_union_flattens_large_nested) {
+    CBMArena a;
+    cbm_arena_init(&a);
+    const char *names[12] = {"T0", "T1", "T2", "T3", "T4",  "T5",
+                             "T6", "T7", "T8", "T9", "T10", "T11"};
+    const CBMType *m1[6];
+    const CBMType *m2[6];
+    for (int i = 0; i < 6; i++) {
+        m1[i] = cbm_type_builtin(&a, names[i]);
+        m2[i] = cbm_type_builtin(&a, names[i + 6]);
+    }
+    const CBMType *u1 = cbm_type_union(&a, m1, 6);
+    const CBMType *u2 = cbm_type_union(&a, m2, 6);
+    ASSERT(cbm_type_is_union(u1));
+    ASSERT_EQ(u1->data.union_type.count, 6);
+    ASSERT(cbm_type_is_union(u2));
+    ASSERT_EQ(u2->data.union_type.count, 6);
+
+    const CBMType *pair[2] = {u1, u2};
+    const CBMType *u = cbm_type_union(&a, pair, 2);
+    ASSERT(cbm_type_is_union(u));
+    ASSERT_EQ(u->data.union_type.count, 12);
+    for (int i = 0; i < 12; i++) {
+        bool found = false;
+        for (int j = 0; j < u->data.union_type.count; j++) {
+            const CBMType *mem = u->data.union_type.members[j];
+            if (mem->kind == CBM_TYPE_BUILTIN && strcmp(mem->data.builtin.name, names[i]) == 0) {
+                found = true;
+                break;
+            }
+        }
+        ASSERT(found);
+    }
+    cbm_arena_destroy(&a);
+    PASS();
+}
+
 TEST(typerep_union_single_member_collapses) {
     CBMArena a;
     cbm_arena_init(&a);
@@ -298,6 +335,7 @@ SUITE(type_rep) {
     RUN_TEST(typerep_union_two_distinct);
     RUN_TEST(typerep_union_dedupes_duplicates);
     RUN_TEST(typerep_union_flattens_nested);
+    RUN_TEST(typerep_union_flattens_large_nested);
     RUN_TEST(typerep_union_single_member_collapses);
     RUN_TEST(typerep_union_empty_is_unknown);
     RUN_TEST(typerep_optional_is_union_with_none);
